@@ -3,7 +3,7 @@
 """Offline or HTTPS-only issuer discovery preflight for Issue #125.
 
 This validates *advertised* RFC 8414/RFC 9207 capabilities against AChrix's
-first proposed OAuth profile, not a working issuer, token security, or client
+bounded OAuth profile, not a working issuer, token security, or client
 interoperability. It does not fetch optional endpoint URLs or send credentials.
 
 Usage:
