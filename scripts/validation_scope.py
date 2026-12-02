@@ -31,15 +31,16 @@ DOCUMENTS = {
     "media/testdata/README.md", "installation/README.md", "multisite/README.md",
     "multisite/remote/README.md", "bridge/README.md", "oauth/README.md",
 }
-# Shared execution/inventory changes need end-to-end proof. Changes to the
-# focused regression tests themselves do not require an unrelated Go suite.
+# Shared execution/inventory changes need end-to-end proof. Selection and
+# evidence-planning changes affect routing proof, not previously executed
+# runtime inputs. Recompute cumulative selection and validate routing itself.
 SHARED = {
-    ".github/workflows/baseline.yml", "scripts/validation_scope.py",
+    ".github/workflows/baseline.yml",
     "scripts/validate.sh", "scripts/validation_diagnostics.py",
     "scripts/setup-validation-postgres.sh", "scripts/setup-quality-tools.sh",
     "scripts/validation-go-version", "scripts/validation_content.py",
     "scripts/check-gofmt.sh", "scripts/modules.py", "modules.json",
-    "scripts/validate-admin-browser.sh", "scripts/verify_consumer.py", "scripts/validation_reuse.py",
+    "scripts/validate-admin-browser.sh", "scripts/verify_consumer.py",
 }
 PACKAGING = {".github/workflows/release.yml", "scripts/prepare_release.py",
              "scripts/test_module_packaging.py"}
@@ -124,7 +125,7 @@ def classify(changes, changed_files_are_regular=True):
             packaging = True
         elif path in METADATA:
             metadata = True
-        elif path in {"scripts/test_validation_scope.py", "scripts/test_validation_diagnostics.py", "scripts/test_validation_reuse.py", "scripts/test_validation_content.py"}:
+        elif path in {"scripts/validation_scope.py", "scripts/validation_reuse.py", "scripts/test_validation_scope.py", "scripts/test_validation_diagnostics.py", "scripts/test_validation_reuse.py", "scripts/test_validation_content.py"}:
             routing = True
         elif path == "scripts/test_go_quality.py":
             quality = True

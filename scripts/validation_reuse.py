@@ -66,18 +66,20 @@ def logged_identity(log):
     return records[0] if len(records) == 1 else None
 
 
-def same_pr(run, number, branch, base):
+def same_pr(run, number, branch):
     if (run.get("event") != "pull_request" or run.get("path") != WORKFLOW
             or run.get("status") != "completed" or run.get("conclusion") != "success"
             or run.get("head_branch") != branch
             or (run.get("head_repository") or {}).get("full_name") != REPO
             or not SHA.fullmatch(run.get("head_sha") or "")):
         return False
-    # Require the provider's association, not just a reused branch name.
+    # GitHub's PR association may project the *current* head/base SHA even
+    # for a completed historical run. Use it only for PR/ref association.
+    # Immutable run/job head, recorded base/head and provider merge parents
+    # are independently checked by prior_proof.
     return any(pr.get("number") == number and
                pr.get("base", {}).get("ref") == "main" and
-               pr.get("base", {}).get("sha") == base and
-               pr.get("head", {}).get("sha") == run["head_sha"]
+               pr.get("head", {}).get("ref") == branch
                for pr in run.get("pull_requests", []))
 
 
@@ -189,7 +191,7 @@ def reusable(base, head, needed, image, db):
     for run in runs:
         if time.monotonic() >= deadline:
             break
-        if not same_pr(run, number, branch, base):
+        if not same_pr(run, number, branch):
             continue
         try:
             prior = prior_proof(run, base, number, image, db)

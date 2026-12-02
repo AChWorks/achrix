@@ -27,7 +27,7 @@ class ReuseTests(unittest.TestCase):
                         path=WORKFLOW, status="completed", conclusion="success",
                         head_branch="feature", head_repository={"full_name": REPO},
                         pull_requests=[dict(number=143, base={"ref": "main", "sha": BASE},
-                                            head={"sha": HEAD})])
+                                            head={"ref": "feature", "sha": HEAD})])
         self.job = dict(id=13, name="baseline", run_id=12, head_sha=HEAD,
                         status="completed", conclusion="success",
                         steps=[dict(name=name, conclusion="success") for name in (
@@ -85,17 +85,23 @@ class ReuseTests(unittest.TestCase):
                 self.merge = original
 
     def test_provider_pr_association_must_match(self):
-        self.assertTrue(same_pr(self.run, 143, "feature", BASE))
+        self.assertTrue(same_pr(self.run, 143, "feature"))
         for name, value in (("head_repository", {"full_name": "other/repo"}),
                             ("head_branch", "other"), ("conclusion", "failure"),
                             ("path", ".github/workflows/other.yml"), ("pull_requests", [])):
             with self.subTest(name=name):
                 original = copy.deepcopy(self.run)
                 self.run[name] = value
-                self.assertFalse(same_pr(self.run, 143, "feature", BASE))
+                self.assertFalse(same_pr(self.run, 143, "feature"))
                 self.run = original
-        self.assertFalse(same_pr(self.run, 144, "feature", BASE))
-        self.assertFalse(same_pr(self.run, 143, "feature", HEAD))
+        self.assertFalse(same_pr(self.run, 144, "feature"))
+        # GitHub projects current PR SHAs onto old run associations.
+        self.run["pull_requests"][0]["head"]["sha"] = SOURCE
+        self.run["pull_requests"][0]["base"]["sha"] = SOURCE
+        self.assertTrue(same_pr(self.run, 143, "feature"))
+        self.assertEqual(self.result(), (MERGE, TREE, FRESH))
+        self.record["base"] = SOURCE
+        self.assertIsNone(self.result())
 
     def test_reject_unsuccessful_or_missing_step_and_unknown_proofs(self):
         self.job["conclusion"] = "failure"
@@ -178,8 +184,14 @@ class TreeTests(unittest.TestCase):
         self.assertEqual(self.remaining(), proofs(FULL) - {
             "backend:media", "backend:consumer", "backend:notes-unit", "browser:notes"})
 
-    def test_shared_delta_invalidates_every_proof(self):
+    def test_planner_delta_invalidates_only_routing(self):
+        self.write("scripts/validation_reuse.py", "changed\n")
         self.write("scripts/validation_scope.py", "changed\n")
+        self.commit()
+        self.assertEqual(self.remaining(), proofs(FULL) - {"routing_tests"})
+
+    def test_shared_delta_invalidates_every_proof(self):
+        self.write("scripts/validate.sh", "changed\n")
         self.commit()
         self.assertEqual(self.remaining(), set())
 

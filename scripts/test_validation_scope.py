@@ -80,6 +80,8 @@ class SelectionTests(unittest.TestCase):
             (".github/workflows/release.yml", choice(packaging=True)),
             ("scripts/test_module_packaging.py", choice(packaging=True)),
             ("scripts/test_go_quality.py", choice(quality=True)),
+            ("scripts/validation_scope.py", choice(routing=True)),
+            ("scripts/validation_reuse.py", choice(routing=True)),
             ("scripts/test_validation_scope.py", choice(routing=True)),
             ("scripts/test_validation_diagnostics.py", choice(routing=True)),
             ("scripts/admin_browser.cjs", choice(browser="notes", postgres=True)),
@@ -92,7 +94,7 @@ class SelectionTests(unittest.TestCase):
     def test_shared_inputs_and_unknown_paths_fall_back(self):
         for path in ("modules.json", ".github/workflows/baseline.yml", "scripts/validate.sh",
                      "scripts/modules.py", "scripts/setup-quality-tools.sh",
-                     "scripts/validation_scope.py", "scripts/verify_consumer.py",
+                     "scripts/verify_consumer.py",
                      "scripts/validation_diagnostics.py", "scripts/validate-admin-browser.sh",
                      "new-module/README.md", "new-module/go.mod", "go.work", "new-input",
                      "media/child/go.mod", "media/go.work", "docs/guide.md\nachrix.go"):
