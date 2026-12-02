@@ -6,17 +6,28 @@ stage=toolchain
 failure_line=0
 trap 'failure_line=$LINENO' ERR
 
-# Default remains the complete proof; focused development/CI may select Core.
+# Default remains complete; select independently owned validation profiles.
 scope=${1:-full}
-if [[ $# -gt 1 || ( $scope != full && $scope != core ) ]]; then
-  echo 'Usage: scripts/validate.sh [full|core]' >&2; exit 2
+if [[ $# -gt 1 || ! $scope =~ ^[a-z][a-z0-9-]*(,[a-z][a-z0-9-]*)*$ ]]; then
+  echo 'Usage: scripts/validate.sh [full|component[,component...]|consumer|notes-unit]' >&2; exit 2
 fi
+selected() { [[ $scope == full || ,$scope, == *,$1,* ]]; }
 
 repository=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
 cd "$repository"
 export GOWORK=off
-if [[ $(go env GOVERSION) != go1.27.3 ]]; then
-  echo 'Go 1.27.3 is required for the documented proof' >&2; exit 1
+required_go=$(<"$repository/scripts/validation-go-version")
+module_names=$(python3 -c 'import sys; sys.path.insert(0,"scripts"); from modules import inventory; print(" ".join(m["name"] for m in inventory()))')
+if [[ $scope != full ]]; then
+  IFS=, read -ra requested <<< "$scope"
+  for name in "${requested[@]}"; do
+    if [[ $name != consumer && $name != notes-unit && " $module_names " != *" $name "* ]]; then
+      echo "Unknown validation component: $name" >&2; exit 2
+    fi
+  done
+fi
+if [[ $(go env GOVERSION) != "go$required_go" ]]; then
+  echo "Go $required_go is required for the documented proof" >&2; exit 1
 fi
 if [[ $(go env GOSUMDB) == off ]]; then
   echo 'Checksum verification must remain enabled' >&2; exit 1
@@ -83,10 +94,14 @@ scripts/check-gofmt.sh
 stage=quality_tools
 scripts/setup-quality-tools.sh "$validation_root/quality-tools"
 quality_bin="$validation_root/quality-tools/bin"
+python3 scripts/modules.py check
 mapfile -t module_directories < <(python3 scripts/modules.py directories)
-if [[ $scope == full ]]; then python3 scripts/modules.py check; else module_directories=(.); fi
+read -ra module_names_array <<< "$module_names"
 stage=component_analysis
-for module_directory in "${module_directories[@]}"; do
+for index in "${!module_directories[@]}"; do
+  module_directory=${module_directories[index]}
+  name=${module_names_array[index]}
+  selected "$name" || continue
   (
     cd "$repository/$module_directory"
     "$quality_bin/staticcheck" ./...
@@ -95,12 +110,31 @@ for module_directory in "${module_directories[@]}"; do
     go mod verify
   )
 done
-if [[ $scope == core ]]; then
-  go test -race -count=1 -timeout=30s ./...
-  echo 'Core validation verified; consumer/PostgreSQL proof not selected'
+# In-process modules require no PostgreSQL setup.
+for index in "${!module_directories[@]}"; do
+  module_directory=${module_directories[index]}
+  name=${module_names_array[index]}
+  selected "$name" || continue
+  case "$name" in audit|identity|media|oauth) continue;; esac
+  timeout=90s
+  if [[ $name == core ]]; then timeout=30s; fi
+  (cd "$repository/$module_directory" && go test -vet=off -race -count=1 -timeout="$timeout" ./...)
+done
+if selected notes-unit && ! selected consumer; then
+  stage=consumer_unit
+  (
+    cd "$repository/fixtures/notes"
+    "$quality_bin/staticcheck" ./internal/... ./cmd/...
+    "$quality_bin/govulncheck" -test -db https://vuln.go.dev -show version,verbose ./internal/... ./cmd/...
+    go vet ./internal/... ./cmd/...
+    go mod verify
+    go test -vet=off -race -count=1 -timeout=60s ./internal/... ./cmd/...
+  )
+fi
+if ! selected audit && ! selected identity && ! selected media && ! selected oauth && ! selected consumer; then
+  echo "Selected component validation verified: $scope"
   exit 0
 fi
-go test -race -count=1 -timeout=30s .
 
 stage=postgres_prerequisites
 if [[ -n ${ACHRIX_PG_BIN:-} ]]; then export PATH="$ACHRIX_PG_BIN:$PATH"; fi
@@ -121,66 +155,70 @@ pg_ctl -D "$validation_root/database" -l "$validation_root/postgres.log" \
   -o "-k $validation_root/socket -h ''" -w start >/dev/null
 export PGHOST="$validation_root/socket" PGPORT=5432 PGUSER
 PGUSER=$(id -un)
-createdb -T template0 achrix_test_notes
-createdb -T template0 achrix_test_bridge
-createdb -T template0 achrix_test_restore
-createdb -T template0 achrix_identity_test
-createdb -T template0 achrix_oauth_test
-createdb -T template0 achrix_oauth_restore
-createdb -T template0 achrix_audit_test
-createdb -T template0 achrix_identity_consumer
-createdb -T template0 achrix_identity_restore
-createdb -T template0 achrix_media_test
-createdb -T template0 achrix_admin_test
-createdb -T template0 achrix_media_consumer
-createdb -T template0 achrix_media_restore
-createdb -T template0 achrix_test_management_a
-createdb -T template0 achrix_test_management_b
-createdb -T template0 achrix_install_consumer
-mkdir -m 0700 "$validation_root/media-module" "$validation_root/media-source" "$validation_root/media-restored"
+stage=component_tests
+# Preserve each selected persisted component's existing DSN/restore contract.
+dsn() { printf 'host=%s port=%s user=%s dbname=%s sslmode=disable' "$PGHOST" "$PGPORT" "$PGUSER" "$1"; }
+if selected audit; then
+  createdb -T template0 achrix_audit_test
+  (cd "$repository/audit" && ACHRIX_AUDIT_TEST_DSN=$(dsn achrix_audit_test) go test -vet=off -race -count=1 -timeout=90s ./...)
+fi
+if selected identity; then
+  createdb -T template0 achrix_identity_test
+  createdb -T template0 achrix_admin_test
+  (cd "$repository/identity" && ACHRIX_IDENTITY_TEST_DSN=$(dsn achrix_identity_test) ACHRIX_ADMIN_TEST_DSN=$(dsn achrix_admin_test) go test -vet=off -race -count=1 -timeout=90s ./...)
+fi
+if selected media; then
+  createdb -T template0 achrix_media_test
+  mkdir -m 0700 "$validation_root/media-module"
+  (cd "$repository/media" && ACHRIX_MEDIA_TEST_DSN=$(dsn achrix_media_test) ACHRIX_MEDIA_TEST_ROOT="$validation_root/media-module" go test -vet=off -race -count=1 -timeout=90s ./...)
+fi
+if selected oauth; then
+  createdb -T template0 achrix_oauth_test
+  createdb -T template0 achrix_oauth_restore
+  export ACHRIX_OAUTH_TEST_ROOT="$validation_root"
+  export ACHRIX_OAUTH_TEST_DSN=$(dsn achrix_oauth_test)
+  (cd "$repository/oauth" && go test -vet=off -race -count=1 -timeout=90s ./...)
+  # Leave a deterministic retained dataset only once, after other tests.
+  (cd "$repository/oauth" && ACHRIX_OAUTH_RESTORE_SEED=1 go test -vet=off -race -count=1 -timeout=90s -run '^TestSeedOAuthRetainedStateForRestore$' .)
+  unset ACHRIX_OAUTH_TEST_DSN
+
+  stage=oauth_restore
+  # Native trusted whole-schema capture after OAuth ingress/tests stop. Never
+  # export raw client secrets, browser cookies, codes or refresh credentials.
+  pg_dump -Fc -Z0 --no-owner --no-acl -f "$validation_root/oauth.dump" achrix_oauth_test
+  (cd "$validation_root" && sha256sum oauth.dump > oauth.dump.sha256 && sha256sum -c oauth.dump.sha256)
+  pg_restore --exit-on-error --no-owner --no-acl -d achrix_oauth_restore "$validation_root/oauth.dump"
+  for table in grants ceremonies codes access_tokens refresh_tokens schema_migrations; do
+    for database in achrix_oauth_test achrix_oauth_restore; do
+      PGTZ=UTC psql -XAt -d "$database" -c "SELECT row_to_json(t) FROM oauth.$table t ORDER BY row_to_json(t)::text" > "$validation_root/$database-$table.jsonl"
+    done
+    cmp "$validation_root/achrix_oauth_test-$table.jsonl" "$validation_root/achrix_oauth_restore-$table.jsonl"
+  done
+  export ACHRIX_OAUTH_RESTORE_DSN="host=$PGHOST port=$PGPORT user=$PGUSER dbname=achrix_oauth_restore sslmode=disable"
+  (cd "$repository/oauth" && go test -vet=off -race -count=1 -timeout=60s -run '^TestVerifiedOAuthRestore$' ./...)
+  unset ACHRIX_OAUTH_RESTORE_DSN ACHRIX_OAUTH_TEST_ROOT
+
+fi
+if ! selected consumer; then
+  echo "Selected persisted component/restore validation verified: $scope"
+  exit 0
+fi
+stage=consumer_databases
+for database in achrix_test_notes achrix_test_bridge achrix_test_restore achrix_identity_consumer achrix_identity_restore achrix_media_consumer achrix_media_restore achrix_test_management_a achrix_test_management_b achrix_install_consumer; do
+  createdb -T template0 "$database"
+done
+mkdir -m 0700 "$validation_root/media-source" "$validation_root/media-restored"
 createdb -T template0 -E LATIN1 achrix_test_latin1
 createdb -T template0 -E SQL_ASCII achrix_test_sqlascii
-
-stage=component_tests
-# Module tests use distinct private databases: Go can run packages concurrently.
-# Full scope runs their unit and real persisted tests once with explicit DSNs.
-export ACHRIX_IDENTITY_TEST_DSN="host=$PGHOST port=$PGPORT user=$PGUSER dbname=achrix_identity_test sslmode=disable"
-export ACHRIX_OAUTH_TEST_ROOT="$validation_root"
-export ACHRIX_OAUTH_TEST_DSN="host=$PGHOST port=$PGPORT user=$PGUSER dbname=achrix_oauth_test sslmode=disable"
-export ACHRIX_AUDIT_TEST_DSN="host=$PGHOST port=$PGPORT user=$PGUSER dbname=achrix_audit_test sslmode=disable"
-export ACHRIX_MEDIA_TEST_DSN="host=$PGHOST port=$PGPORT user=$PGUSER dbname=achrix_media_test sslmode=disable"
-export ACHRIX_ADMIN_TEST_DSN="host=$PGHOST port=$PGPORT user=$PGUSER dbname=achrix_admin_test sslmode=disable"
-export ACHRIX_MEDIA_TEST_ROOT="$validation_root/media-module"
-for module_directory in "${module_directories[@]}"; do
-  [[ $module_directory == . ]] && continue
-  (cd "$repository/$module_directory" && go test -race -count=1 -timeout=90s ./...)
-done
-# An independent final fixture leaves durable OAuth grants, hashed tokens and
-# revocation evidence for the exact native database restore below.
-(cd "$repository/oauth" && go test -race -count=1 -timeout=90s -run '^TestSeedOAuthRetainedStateForRestore$' ./...)
-unset ACHRIX_IDENTITY_TEST_DSN ACHRIX_AUDIT_TEST_DSN ACHRIX_MEDIA_TEST_DSN ACHRIX_MEDIA_TEST_ROOT ACHRIX_ADMIN_TEST_DSN ACHRIX_OAUTH_TEST_DSN
-
-stage=oauth_restore
-# Native trusted whole-schema capture after OAuth ingress/tests stop. Never
-# export raw client secrets, browser cookies, codes or refresh credentials.
-pg_dump -Fc -Z0 --no-owner --no-acl -f "$validation_root/oauth.dump" achrix_oauth_test
-(cd "$validation_root" && sha256sum oauth.dump > oauth.dump.sha256 && sha256sum -c oauth.dump.sha256)
-pg_restore --exit-on-error --no-owner --no-acl -d achrix_oauth_restore "$validation_root/oauth.dump"
-for table in grants ceremonies codes access_tokens refresh_tokens schema_migrations; do
-  for database in achrix_oauth_test achrix_oauth_restore; do
-    PGTZ=UTC psql -XAt -d "$database" -c "SELECT row_to_json(t) FROM oauth.$table t ORDER BY row_to_json(t)::text" > "$validation_root/$database-$table.jsonl"
-  done
-  cmp "$validation_root/achrix_oauth_test-$table.jsonl" "$validation_root/achrix_oauth_restore-$table.jsonl"
-done
-export ACHRIX_OAUTH_RESTORE_DSN="host=$PGHOST port=$PGPORT user=$PGUSER dbname=achrix_oauth_restore sslmode=disable"
-(cd "$repository/oauth" && go test -race -count=1 -timeout=60s -run '^TestVerifiedOAuthRestore$' ./...)
-unset ACHRIX_OAUTH_RESTORE_DSN ACHRIX_OAUTH_TEST_ROOT
 
 stage=isolated_consumer
 # Copy consumer-owned source only. Foundation source is downloaded as a pinned
 # normal Go module into a cold module cache; no replacement/workspace is used.
 cp -R fixtures/notes "$validation_root/consumer"
 export GOMODCACHE="$validation_root/module-cache"
+if [[ ${GITHUB_ACTIONS:-} == true && ${ACHRIX_CONSUMER_CACHE:-} == "${RUNNER_TEMP:?}/achrix-consumer-module-cache" ]]; then
+  export GOMODCACHE="$ACHRIX_CONSUMER_CACHE"
+fi
 cd "$validation_root/consumer"
 go mod download
 go mod verify
@@ -211,9 +249,11 @@ PYCORE
 if go mod edit -json | python3 -c 'import json,sys; sys.exit(0 if json.load(sys.stdin).get("Replace") else 1)'; then
   echo 'Local dependency replacements are prohibited in this proof' >&2; exit 1
 fi
-"$quality_bin/staticcheck" ./...
-"$quality_bin/govulncheck" -test -db https://vuln.go.dev -show version,verbose ./...
-go vet ./...
+consumer_packages=(.)
+if selected notes-unit; then consumer_packages=(./...); fi
+"$quality_bin/staticcheck" "${consumer_packages[@]}"
+"$quality_bin/govulncheck" -test -db https://vuln.go.dev -show version,verbose "${consumer_packages[@]}"
+go vet "${consumer_packages[@]}"
 export NOTES_TEST_DATABASE_URL="host=$PGHOST port=$PGPORT user=$PGUSER dbname=achrix_test_notes sslmode=disable"
 export NOTES_BRIDGE_DATABASE_URL="host=$PGHOST port=$PGPORT user=$PGUSER dbname=achrix_test_bridge sslmode=disable"
 export NOTES_TEST_LATIN1_DATABASE_URL="host=$PGHOST port=$PGPORT user=$PGUSER dbname=achrix_test_latin1 sslmode=disable"
@@ -225,7 +265,7 @@ export NOTES_MANAGEMENT_A_DATABASE_URL="host=$PGHOST port=$PGPORT user=$PGUSER d
 export NOTES_MANAGEMENT_B_DATABASE_URL="host=$PGHOST port=$PGPORT user=$PGUSER dbname=achrix_test_management_b sslmode=disable"
 export NOTES_INSTALL_DATABASE_URL="host=$PGHOST port=$PGPORT user=$PGUSER dbname=achrix_install_consumer sslmode=disable"
 stage=consumer_tests
-go test -race -count=1 -timeout=60s ./...
+go test -vet=off -race -count=1 -timeout=60s "${consumer_packages[@]}"
 
 stage=restore
 # Native trusted logical backup, no compression required. It covers this fixture's
@@ -237,7 +277,7 @@ pg_restore --exit-on-error --no-owner --no-acl -d achrix_test_restore "$validati
 PGTZ=UTC psql -XAt -d achrix_test_restore -c 'SELECT row_to_json(e) FROM notes.entries e ORDER BY id' > "$validation_root/restore.jsonl"
 cmp "$validation_root/source.jsonl" "$validation_root/restore.jsonl"
 export NOTES_TEST_DATABASE_URL="host=$PGHOST port=$PGPORT user=$PGUSER dbname=achrix_test_restore sslmode=disable"
-NOTES_RESTORE_VERIFY=1 go test -race -count=1 -timeout=30s -run '^TestTrustedRestore$' .
+NOTES_RESTORE_VERIFY=1 go test -vet=off -race -count=1 -timeout=30s -run '^TestTrustedRestore$' .
 
 # The consumer has stopped ingress/Modules before this quiescent native capture.
 # Identity and atomic Audit are restored together; neither schema is separately
@@ -258,7 +298,7 @@ for dataset in audit accounts credentials sessions; do
 done
 cmp "$validation_root/achrix_identity_consumer-ledgers.txt" "$validation_root/achrix_identity_restore-ledgers.txt"
 export NOTES_IDENTITY_DATABASE_URL="host=$PGHOST port=$PGPORT user=$PGUSER dbname=achrix_identity_restore sslmode=disable"
-NOTES_IDENTITY_RESTORE_VERIFY=1 go test -race -count=1 -timeout=30s -run '^TestIdentityAuditTrustedRestore$' .
+NOTES_IDENTITY_RESTORE_VERIFY=1 go test -vet=off -race -count=1 -timeout=30s -run '^TestIdentityAuditTrustedRestore$' .
 
 # Media consumer ingress and all Modules stopped before this coherent capture.
 # This private profile restores the whole participating product database plus the
@@ -321,7 +361,7 @@ done
 cmp "$validation_root/achrix_media_consumer-ledgers.txt" "$validation_root/achrix_media_restore-ledgers.txt"
 export NOTES_MEDIA_DATABASE_URL="host=$PGHOST port=$PGPORT user=$PGUSER dbname=achrix_media_restore sslmode=disable"
 export NOTES_MEDIA_STORAGE_ROOT="$validation_root/media-restored"
-NOTES_MEDIA_RESTORE_VERIFY=1 go test -race -count=1 -timeout=30s -run '^TestMediaTrustedRestore$' .
+NOTES_MEDIA_RESTORE_VERIFY=1 go test -vet=off -race -count=1 -timeout=30s -run '^TestMediaTrustedRestore$' .
 
 build_identity=$(git -C "$repository" rev-parse HEAD)
 if [[ -n $(git -C "$repository" status --porcelain) ]]; then build_identity="$build_identity-dirty"; fi
@@ -342,4 +382,4 @@ go build -trimpath -o "$validation_root/componentidentity" ./cmd/componentidenti
 "$validation_root/componentidentity" > "$validation_root/components.json"
 python3 "$repository/scripts/verify_consumer.py" components "$validation_root/modules.json" "$validation_root/components.json"
 sha256sum "$validation_root/notes"
-echo 'Foundation, isolated consumer, Identity/Audit/Media/Admin, PostgreSQL, migrations, authorization and coherent retained database/assets restore verified'
+echo "Selected validation verified ($scope): isolated pinned consumer, PostgreSQL and retained database/assets restore"

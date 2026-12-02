@@ -12,6 +12,9 @@ import (
 // Separate, ordered fixture for scripts/validate.sh: leave retained grant,
 // hashed token and revocation state in the task-owned database for pg_dump.
 func TestSeedOAuthRetainedStateForRestore(t *testing.T) {
+	if os.Getenv("ACHRIX_OAUTH_RESTORE_SEED") != "1" {
+		t.Skip("ordered restore seed is run explicitly by validate.sh")
+	}
 	f := newFixture(t)
 	code, _ := f.consent("public.example", "alice")
 	a := f.tokens("public.example", "", "authorization_code", code)

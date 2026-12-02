@@ -31,7 +31,34 @@ async function probe() {
 function sameState(before,after,label) {
   for (const key of ["accounts","audit","readyAssets","deletedAssets","digest"]) assert.equal(after[key],before[key],label+": "+key);
 }
+// Expected messages come from the independently resolved, checksum-verified
+// modules, not the page under test or duplicated English/Persian copy.
+const catalogs = {};
+async function loadCatalogs() {
+  for (const [domain, dir] of Object.entries({
+    admin: process.env.ACHRIX_NOTES_ADMIN_CATALOG_DIR,
+    identity: process.env.ACHRIX_NOTES_IDENTITY_CATALOG_DIR,
+    media: process.env.ACHRIX_NOTES_MEDIA_CATALOG_DIR
+  })) {
+    catalogs[domain] = {};
+    for (const language of ["en", "fa"]) {
+      const doc = JSON.parse(await fs.readFile(path.join(dir, language+".json"), "utf8"));
+      assert.equal(doc.domain, domain);
+      assert.equal(doc.locale, language);
+      catalogs[domain][language] = doc.messages;
+    }
+  }
+}
+function copy(language, domain, key, params={}) {
+  const forms = catalogs[domain][language][key] ?? catalogs[domain].en[key];
+  assert(forms && typeof forms.other === "string" && forms.other.length, "expected catalog key: "+domain+"/"+key);
+  return forms.other.replace(/\{([A-Za-z][A-Za-z0-9_]*)\}/g, (_, name) => {
+    assert(Object.hasOwn(params, name), "missing expected parameter: "+name);
+    return params[name];
+  });
+}
 async function main() {
+  await loadCatalogs();
   const metadata=JSON.parse(await fs.readFile(fixturePath,"utf8"));
   assert.deepEqual(metadata.endpoints.map(e=>e.language),["en","fa"]);
   const origins=new Set(metadata.endpoints.map(e=>e.origin));
@@ -49,8 +76,8 @@ async function main() {
     assert.equal(browser.version(),"153.0.8010.12","pinned Chromium browser profile");
     for (const endpoint of metadata.endpoints) {
       const fa=endpoint.language==="fa";
-      const completed=fa?"انجام شد":"Completed";
-      const unknown=fa?"نتیجه قابل تأیید نیست":"outcome could not be confirmed";
+      const message=key=>copy(endpoint.language,"admin",key);
+      const unknown=message("outcome_unknown");
       const context=await browser.newContext({viewport:{width:1280,height:900},ignoreHTTPSErrors:false});
       await context.route("**/*",route=>{
         const u=new URL(route.request().url());
@@ -103,7 +130,9 @@ async function main() {
         if(source.origin!==undefined) assert.equal(source.origin,endpoint.origin,"UI CSRF Origin remains exact");
         await page.waitForFunction(()=>document.querySelector('form[aria-busy="true"]')===null);
         if(status===200||status===204) {
-          assert((await page.locator("#status").innerText()).includes(completed));
+          const result=status===204?{}:await response.json();
+          const expected=message(result.warning==="permissions_unavailable"?"permissions_unavailable":"completed");
+          assert.equal(await page.locator("#status").innerText(),expected);
           assert.equal(await page.locator("#status").evaluate(e=>e===document.activeElement),true,"completion announced and focused");
         }
         return response;
@@ -155,8 +184,8 @@ async function main() {
       assert.equal((await rejectedLogin).status(),401);
       await page.waitForFunction(()=>document.querySelector('form[aria-busy="true"]')===null);
       const rejectedMessage=await page.locator("#status").innerText();
-      assert(rejectedMessage.includes(fa?"شناسهٔ ورود یا رمز عبور":"login or password"),"wrong credentials have their own localized instruction");
-      assert(!rejectedMessage.includes(fa?"نشست منقضی":"session expired"),"wrong password is not an expired session");
+      assert(rejectedMessage.includes(message("credentials_invalid")),"wrong credentials have their own localized instruction");
+      assert(!rejectedMessage.includes(message("session_expired")),"wrong password is not an expired session");
       assert.equal(await page.locator("#password").inputValue(),"");
       assert.equal(calls.slice(loginCalls).filter(c=>c.path==="/auth/login").length,1,"failed login does not replay");
       await signIn(metadata.login);
@@ -211,7 +240,7 @@ async function main() {
       });
       await responseSubmit(create,"/admin/identity/create",408);
       const timeoutMessage=await page.locator("#status").innerText();
-      assert(timeoutMessage.includes(fa?"عملیات شروع نشد":"operation was not started"));
+      assert(timeoutMessage.includes(message("request_timeout")));
       assert(timeoutMessage.includes("browser-body-timeout"),"safe correlation shown with actionable failure");
       assert(!timeoutMessage.includes(unknown),"proven non-execution is not unknown mutation");
       assert(beforeBodyTimeout,"full state captured after CSRF refresh and before injected response");
@@ -239,7 +268,7 @@ async function main() {
       const created=await responseSubmit(create,"/admin/identity/create");
       await page.unroute("**/admin/identity/create");
       assert.equal(warningCreates,1,"permission hint failure never replays successful create");
-      assert((await page.locator("#status").innerText()).includes(fa?"بررسی مجوز":"permissions could not be checked"));
+      assert((await page.locator("#status").innerText()).includes(message("permissions_unavailable")));
       assert.equal(await page.locator('#account form:not([hidden])').count(),0,"unverified actions disabled after confirmed create");
       const createdBody=await created.json();
       const id=createdBody.account.id;
@@ -274,7 +303,7 @@ async function main() {
       await enabledForm.locator("[data-confirm]").check();
       await responseSubmit(enabledForm,"/admin/identity/enabled",204);
       await responseSubmit(page.locator('form[data-operation="lookup"]'),"/admin/identity/lookup");
-      assert.equal(await page.locator("#account-enabled").innerText(),fa?"غیرفعال":"Disabled");
+      assert.equal(await page.locator("#account-enabled").innerText(),copy(endpoint.language,"identity","state.disabled"));
       const revokeForm=page.locator('form[data-operation="revoke"]');
       await revokeForm.locator("[data-confirm]").check();
       await responseSubmit(revokeForm,"/admin/identity/revoke",204);
@@ -303,7 +332,7 @@ async function main() {
       await unknownSubmitted;
       await page.waitForFunction(()=>document.querySelector('form[data-operation="create"]').getAttribute("aria-busy")==="true");
       assert.equal(await create.locator("button").isDisabled(),true,"busy admits no duplicate action");
-      await page.waitForFunction(()=>document.querySelector('#status').textContent.includes(document.documentElement.lang==='fa'?'صبر':'wait'));
+      await page.waitForFunction(text=>document.querySelector("#status").textContent.includes(text),message("working"));
       await withDeadline(serverCommitted,12000,"lost-ack server commit deadline");
       assert.equal((await probe()).accounts,beforeUnknown.accounts+1,"server committed before delivery abort");
       release();
@@ -360,7 +389,7 @@ async function main() {
       await page.locator('form[data-operation="lookup-login"] button').click();
       assert.equal((await expired).status(),401);
       await page.waitForFunction(()=>document.querySelector('form[aria-busy="true"]')===null);
-      assert((await page.locator("#status").innerText()).includes(fa?"نشست منقضی":"session expired"));
+      assert((await page.locator("#status").innerText()).includes(message("session_expired")));
       await signIn(metadata.viewerLogin);
       await navigate("/admin/identity");
       assert.equal(await page.locator('form[data-operation="create"]').count(),0,"presentation reflects viewer permission");
@@ -468,7 +497,7 @@ async function pickerProof({page,endpoint,asset,probe,selectable,nonMedia=false,
     assert.equal(first.status(),503,"test must prove failed initial localization load");
     const alert=root.locator('p[role="alert"]');
     await alert.waitFor({state:"visible"});
-    assert.equal(await alert.innerText(),await page.evaluate(()=>window.AChrixI18n.text("admin","service_unavailable")));
+    assert.equal(await alert.innerText(),copy(endpoint.language,"admin","service_unavailable"));
     assert.equal(await root.evaluate(node=>node.initialized===true),false,"failed initialization must be retryable");
     const retry=page.waitForResponse(response=>new URL(response.url()).pathname==="/admin/media/picker/messages");
     await root.evaluate(node=>{node.remove();document.body.append(node);});
@@ -477,7 +506,7 @@ async function pickerProof({page,endpoint,asset,probe,selectable,nonMedia=false,
   } else assert.equal(first.status(),200,"authenticated Media catalog load");
   await root.locator("summary").waitFor({state:"visible"});
   assert.equal(await root.locator("summary").innerText(),
-    endpoint.language==="fa"?"انتخاب فایل موجود":"Choose an existing file",
+    copy(endpoint.language,"media","picker.open"),
     "composed picker label must use active EN/FA request locale");
   assert.equal(await root.locator("details").getAttribute("dir"),null,"picker inherits product document direction");
   const listed=page.waitForResponse(response=>new URL(response.url()).pathname==="/admin/media/picker/page");
@@ -503,7 +532,7 @@ async function pickerProof({page,endpoint,asset,probe,selectable,nonMedia=false,
     assert(!("sha256" in selections[0]) && !("content" in selections[0]),"picker emits only safe reference metadata");
     const confirmation=await root.locator('p[role="status"]').last().innerText();
     assert(confirmation.includes(asset.filename),"localized selection result preserves filename");
-    assert(confirmation.includes(endpoint.language==="fa"?"انتخاب شد":"Selected"),
+    assert.equal(confirmation,copy(endpoint.language,"media","picker.selected",{Filename:asset.filename}),
       "result translated through Media's request-selected locale");
     assert.equal(await root.locator("summary").evaluate(node=>node===document.activeElement),true,"selection restores keyboard focus");
   } else {
@@ -766,7 +795,7 @@ async function pickerEndpointProof({page,endpoint,assets,probe}) {
     await a.locator("summary").waitFor();
     assert.equal(await a.evaluate(node=>node.root),routes.b);
     assert.equal(await a.locator("summary").innerText(),
-      endpoint.language==="fa"?"انتخاب فایل موجود":"Choose an existing file");
+      copy(endpoint.language,"media","picker.open"));
 
     // Invalid endpoint syntax may not fall back to the global default, touch
     // the network, or be browser-normalized into another application's route.
@@ -1004,7 +1033,7 @@ async function mediaFlow({page,navigate,responseSubmit,request,csrf,probe,endpoi
   await withDeadline(uploadCommitted,12000,"lost-upload server commit deadline");
   assert.equal((await probe()).readyAssets,beforeLostUpload.readyAssets+1,"one upload committed before delivery abort");
   releaseUpload();
-  const unknownUpload=fa?"نتیجه قابل تأیید نیست":"outcome could not be confirmed";
+  const unknownUpload=copy(endpoint.language,"admin","outcome_unknown");
   await page.waitForFunction(text=>document.querySelector("#status").textContent.includes(text),unknownUpload);
   await page.waitForFunction(()=>document.querySelector('form[aria-busy="true"]')===null);
   await page.unroute("**/admin/media/upload");
@@ -1012,7 +1041,7 @@ async function mediaFlow({page,navigate,responseSubmit,request,csrf,probe,endpoi
   assert.equal(await page.locator("#media-file").inputValue(),"","unknown upload clears file selection");
   assert.equal(await page.locator("#media-status-id").inputValue(),"","no acknowledged new ID means no fabricated operation identity");
   assert.equal(await page.locator("#asset-status").innerText(),"","prior status is cleared after a wholly lost upload response");
-  assert((await page.locator("#upload-result").innerText()).includes(fa?"نتیجه نامعلوم":"Outcome unknown"));
+  assert((await page.locator("#upload-result").innerText()).includes(copy(endpoint.language,"media","upload.unknown")));
   assert.equal((await probe()).readyAssets,beforeLostUpload.readyAssets+1,"no hidden upload replay");
   const evidence=(await (await responseSubmit(page.locator("#media-refresh"),"/admin/media/list")).json()).assets;
   assert.equal(evidence.length,2);

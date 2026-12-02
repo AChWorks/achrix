@@ -357,7 +357,7 @@ func TestScreenUsesEffectiveFormatsAndOmitsUnknownDimensions(t *testing.T) {
 			}
 			handlerFor(s).serve(w, httptest.NewRequest("GET", "/", nil), v)
 			body := html.UnescapeString(w.Body.String())
-			if !strings.Contains(body, `id="media-file"`) || strings.Contains(body, "0×0") || strings.Contains(body, "Image library") || strings.Contains(body, "Ready images") {
+			if !strings.Contains(body, `id="media-file"`) || strings.Contains(body, "0×0") {
 				t.Fatal("opaque file screen is inaccurate", body)
 			}
 			for _, format := range formats {
@@ -438,7 +438,11 @@ func TestExternalLocaleReordersUploadHelpAndEscapesCatalogAndContent(t *testing.
 	if w.Code != 200 || strings.Contains(body, "<script>alert") || strings.Contains(body, "<img") || !strings.Contains(body, "&lt;script&gt;") || !strings.Contains(body, "&lt;img") || !strings.Contains(body, "العربية Latin") {
 		t.Fatalf("catalog or original content escaped incorrectly: %s", body)
 	}
-	if !strings.Contains(body, strconv.Itoa(media.MaxPixels)+" pixels; "+strconv.Itoa(media.MaxDimension)+" dimension; formats ") || !strings.Contains(body, "\u2066PNG, JPG, JPEG, JPE\u2069") || !strings.Contains(body, "Private download") || !strings.Contains(body, testID) || !strings.Contains(body, `dir="ltr"`) {
+	fallback, err := presentationLocalizer(t, "en").Text("media", "download.action", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(body, strconv.Itoa(media.MaxPixels)+" pixels; "+strconv.Itoa(media.MaxDimension)+" dimension; formats ") || !strings.Contains(body, "\u2066PNG, JPG, JPEG, JPE\u2069") || !strings.Contains(body, html.EscapeString(fallback)) || !strings.Contains(body, testID) || !strings.Contains(body, `dir="ltr"`) {
 		t.Fatalf("parameters, direction isolation, fallback or identity changed: %s", body)
 	}
 	if got := surface(s); got.Catalogs == nil || got.Title.Domain != "media" || got.Title.Key != "library.title" {

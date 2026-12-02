@@ -223,7 +223,61 @@ class ConsumerSourceTests(unittest.TestCase):
                     verify_consumer.verify_sources(repo, root / "resolved.json")
                 (downloaded / "removed.go").unlink()
                 verify_consumer.verify_sources(repo, root / "resolved.json")
+                (repo / "achrix.go").write_text("package achrix\n// Ordinary explanatory prose.\n")
+                verify_consumer.verify_sources(repo, root / "resolved.json")
+                (repo / "achrix.go").write_text("package achrix\n// Ordinary \ufeffexplanatory prose.\n")
+                with self.assertRaisesRegex(ValueError, "source drift: achrix.go"):
+                    verify_consumer.verify_sources(repo, root / "resolved.json")
+                (repo / "achrix.go").write_text("package achrix\nvar changed = true\n")
+                with self.assertRaisesRegex(ValueError, "source drift"):
+                    verify_consumer.verify_sources(repo, root / "resolved.json")
+                (repo / "achrix.go").write_text("package achrix\n")
+                (repo / "go.mod").write_text("module example.com/core\n")
+                (downloaded / "go.mod").write_text("module example.com/core\n")
+                verify_consumer.verify_sources(repo, root / "resolved.json")
+                (repo / "go.mod").write_text("module example.com/core\ngo 1.27.3\n")
+                with self.assertRaisesRegex(ValueError, "source drift: go.mod"):
+                    verify_consumer.verify_sources(repo, root / "resolved.json")
 
+
+    def test_embedded_go_data_must_match_published_bytes_and_file_set(self):
+        with tempfile.TemporaryDirectory(prefix="achrix-embedded-source-") as temporary:
+            root = Path(temporary)
+            repo, cache = root / "repo", root / "cache"
+            local = repo / "admin"
+            downloaded = cache / "component"
+            module = {"name": "admin", "directory": "admin",
+                      "path": modules.MODULE_PATH + "/admin"}
+            original = b"package asset\n// Ordinary explanation.\n"
+            for directory in (local, downloaded):
+                (directory / "assets").mkdir(parents=True)
+                (directory / "admin.go").write_text("package admin\n")
+                (directory / "assets/example_test.go").write_bytes(original)
+                (directory / "assets/example.go").write_bytes(original)
+            value = {"Path": module["path"], "Version": "v0.2.0",
+                     "Sum": "h1:fixture", "GoModSum": "h1:fixture", "Dir": str(downloaded)}
+            with mock.patch.dict(os.environ, {"GOMODCACHE": str(cache)}), \
+                    mock.patch.object(verify_consumer, "inventory", return_value=[module]), \
+                    mock.patch.object(verify_consumer.subprocess, "check_output", return_value=json.dumps(value)):
+                destination = root / "resolved.json"
+                verify_consumer.verify_sources(repo, destination)
+                for name in ("example.go", "example_test.go"):
+                    asset = local / "assets" / name
+                    with self.subTest(name=name):
+                        asset.write_bytes(original.replace(b"Ordinary", b"Clarified"))
+                        with self.assertRaisesRegex(ValueError, "source drift: admin/assets/" + name):
+                            verify_consumer.verify_sources(repo, destination)
+                        asset.unlink()
+                        with self.assertRaisesRegex(ValueError, "runtime file set drift"):
+                            verify_consumer.verify_sources(repo, destination)
+                        asset.write_bytes(original)
+                added = local / "assets/new_test.go"
+                added.write_bytes(original)
+                with self.assertRaisesRegex(ValueError, "runtime file set drift"):
+                    verify_consumer.verify_sources(repo, destination)
+                added.unlink()
+                (local / "admin_test.go").write_bytes(original)
+                verify_consumer.verify_sources(repo, destination)
 
     def test_catalog_bytes_and_file_sets_are_runtime_inputs(self):
         with tempfile.TemporaryDirectory(prefix="achrix-catalog-source-") as temporary:
@@ -235,6 +289,10 @@ class ConsumerSourceTests(unittest.TestCase):
             catalog.write_text('{"messages":{"title":{"other":"Administration"}}}')
             actual = verify_consumer.runtime_sources(root, module, [module])
             self.assertEqual(actual, {"locales/en.json": catalog.read_bytes()})
+            (root / "assets").mkdir()
+            (root / "assets/icon.png").write_bytes(b"fixture")
+            self.assertEqual(verify_consumer.runtime_sources(root, module, [module])["assets/icon.png"], b"fixture")
+            (root / "assets/icon.png").unlink()
             catalog.write_text('{"messages":{"title":{"other":"Changed"}}}')
             changed = verify_consumer.runtime_sources(root, module, [module])
             self.assertNotEqual(actual, changed)

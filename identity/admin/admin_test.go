@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"html"
 	"io/fs"
 	"net/http/httptest"
 	"strings"
@@ -227,7 +228,11 @@ func TestExternalLocaleEscapesTranslatedTextAndPreservesEnglishFallback(t *testi
 	}
 	serve(&accountStub{}, w, httptest.NewRequest("GET", "/", nil), v)
 	body := w.Body.String()
-	if w.Code != 200 || strings.Contains(body, "<img") || !strings.Contains(body, "&lt;img") || !strings.Contains(body, "العربية Latin") || !strings.Contains(body, "Account creation is not permitted.") {
+	fallback, err := presentationLocalizer(t, "en").Text("identity", "create.denied", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if w.Code != 200 || strings.Contains(body, "<img") || !strings.Contains(body, "&lt;img") || !strings.Contains(body, "العربية Latin") || !strings.Contains(body, html.EscapeString(fallback)) {
 		t.Fatalf("catalog text was trusted or fallback failed: %s", body)
 	}
 	if got := surface(&accountStub{}); got.Catalogs == nil || got.Title.Domain != "identity" || got.Title.Key != "accounts.title" {

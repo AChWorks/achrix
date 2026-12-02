@@ -7,6 +7,7 @@ import tempfile
 import unittest
 
 SCRIPTS = pathlib.Path(__file__).resolve().parent
+REQUIRED_GO = (SCRIPTS / "validation-go-version").read_text().strip()
 
 
 class GoQualityTests(unittest.TestCase):
@@ -33,7 +34,7 @@ esac
         stub.chmod(0o755)
         self.environment = dict(os.environ, PATH=f"{self.bin}:{os.environ['PATH']}",
                                 FAKE_GO_LOG=str(self.log), FAKE_GO_ROOT=str(self.root),
-                                FAKE_GOVERSION="go1.27.3", FAKE_GOSUMDB="sum.golang.org")
+                                FAKE_GOVERSION="go" + REQUIRED_GO, FAKE_GOSUMDB="sum.golang.org")
 
     def setup_tools(self, destination, **environment):
         return subprocess.run(
@@ -42,7 +43,7 @@ esac
         )
 
     def test_wrong_go_and_disabled_checksums_cannot_acquire_tools(self):
-        for override, message in (({"FAKE_GOVERSION": "go1.26.0"}, "Go 1.27.3"),
+        for override, message in (({"FAKE_GOVERSION": "go1.26.0"}, "Go " + REQUIRED_GO),
                                   ({"FAKE_GOSUMDB": "off"}, "Checksum verification")):
             with self.subTest(override=override):
                 destination = self.root / "tools"

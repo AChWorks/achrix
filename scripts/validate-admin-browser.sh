@@ -5,12 +5,17 @@ stage=browser_prerequisites
 failure_line=0
 trap 'failure_line=$LINENO' ERR
 umask 077
-if [[ $# != 0 ]]; then echo 'Usage: scripts/validate-admin-browser.sh' >&2; exit 2; fi
+scope=${1:-all}
+if [[ $# -gt 1 || ( $scope != all && $scope != notes && $scope != oauth ) ]]; then
+  echo 'Usage: scripts/validate-admin-browser.sh [all|notes|oauth]' >&2; exit 2
+fi
 repository=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
 cd "$repository"
 export GOWORK=off
+original_modcache=$(go env GOMODCACHE)
+required_go=$(<"$repository/scripts/validation-go-version")
 if [[ $(id -u) == 0 ]]; then echo 'Run browser validation as a non-root user' >&2; exit 1; fi
-if [[ $(go env GOVERSION) != go1.27.3 || $(go env GOSUMDB) == off ]]; then echo 'Go 1.27.3 with checksum verification is required' >&2; exit 1; fi
+if [[ $(go env GOVERSION) != "go$required_go" || $(go env GOSUMDB) == off ]]; then echo "Go $required_go with checksum verification is required" >&2; exit 1; fi
 # Keep the already verified toolchain when the isolated dependency cache is cold.
 export PATH="$(go env GOROOT)/bin:$PATH"
 node=${ACHRIX_BROWSER_NODE:-node}
@@ -83,56 +88,69 @@ mkdir "$validation_root/socket"
 initdb -D "$validation_root/database" -A trust --no-locale -E UTF8 >/dev/null
 start_attempted=1
 pg_ctl -D "$validation_root/database" -l "$validation_root/postgres.log" -o "-k $validation_root/socket -h ''" -w start >/dev/null
-PGHOST="$validation_root/socket" PGPORT=5432 PGUSER=$(id -un) createdb -T template0 achrix_admin_test
-PGHOST="$validation_root/socket" PGPORT=5432 PGUSER=$(id -un) createdb -T template0 achrix_oauth_test
-stage=isolated_consumer
-# Consumer-owned fixture source only: the complete SDK comes from Go resolution.
-cp -R fixtures/notes "$validation_root/consumer"
-export GOMODCACHE="$validation_root/module-cache"
-cd "$validation_root/consumer"
-go mod download
-go mod verify
-python3 "$repository/scripts/verify_consumer.py" source "$repository" "$validation_root/modules.json"
-go vet .
-export NOTES_ADMIN_BROWSER=1 NOTES_ADMIN_BROWSER_ROOT="$validation_root"
-export NOTES_ADMIN_TEST_DSN="host=$validation_root/socket port=5432 user=$(id -un) dbname=achrix_admin_test sslmode=disable"
-stage=browser_fixture
-go test -race -count=1 -timeout=240s -run '^TestAdminBrowserFixture$' -v . > "$validation_root/fixture.log" 2>&1 &
-fixture_pid=$!
-for ((attempt=0; attempt<900; attempt++)); do
- if [[ -f $validation_root/fixture.json ]]; then break; fi
- if ! kill -0 "$fixture_pid" 2>/dev/null; then echo "Browser fixture exited before readiness; see retained private evidence" >&2; exit 1; fi
- sleep 0.1
-done
-if [[ ! -f $validation_root/fixture.json ]]; then echo 'Browser fixture startup deadline exceeded' >&2; exit 1; fi
-stage=https_browser
-NODE_EXTRA_CA_CERTS="$validation_root/fixture-ca.pem" "$node" "$repository/scripts/admin_browser.cjs" "$validation_root/fixture.json"
-printf 'PASS\n' > "$validation_root/done"
-wait "$fixture_pid"
-fixture_pid=''
-cat "$validation_root/fixture.log"
-echo 'Actual HTTPS browser/normal SDK/Identity/Media/Admin proof passed'
+export PGHOST="$validation_root/socket" PGPORT=5432 PGUSER=$(id -un)
+if [[ $scope == all || $scope == notes ]]; then
+  createdb -T template0 achrix_admin_test
+  stage=isolated_consumer
+  # Consumer-owned fixture source only: the complete SDK comes from Go resolution.
+  cp -R fixtures/notes "$validation_root/consumer"
+  export GOMODCACHE="$validation_root/module-cache"
+  if [[ ${GITHUB_ACTIONS:-} == true && ${ACHRIX_CONSUMER_CACHE:-} == "${RUNNER_TEMP:?}/achrix-consumer-module-cache" ]]; then
+    export GOMODCACHE="$ACHRIX_CONSUMER_CACHE"
+  fi
+  cd "$validation_root/consumer"
+  go mod download
+  go mod verify
+  python3 "$repository/scripts/verify_consumer.py" source "$repository" "$validation_root/modules.json"
+  # Catalog expectations use the same verified normal module resolution, not
+  # a second set of translations or text read back from the browser.
+  export ACHRIX_NOTES_ADMIN_CATALOG_DIR="$(go list -m -f '{{.Dir}}' github.com/AChWorks/achrix/admin)/locales"
+  export ACHRIX_NOTES_IDENTITY_CATALOG_DIR="$(go list -m -f '{{.Dir}}' github.com/AChWorks/achrix/identity)/admin/locales"
+  export ACHRIX_NOTES_MEDIA_CATALOG_DIR="$(go list -m -f '{{.Dir}}' github.com/AChWorks/achrix/media)/admin/locales"
+  export NOTES_ADMIN_BROWSER=1 NOTES_ADMIN_BROWSER_ROOT="$validation_root"
+  export NOTES_ADMIN_TEST_DSN="host=$validation_root/socket port=5432 user=$(id -un) dbname=achrix_admin_test sslmode=disable"
+  stage=browser_fixture
+  go test -vet=off -race -count=1 -timeout=240s -run '^TestAdminBrowserFixture$' -v . > "$validation_root/fixture.log" 2>&1 &
+  fixture_pid=$!
+  for ((attempt=0; attempt<900; attempt++)); do
+   if [[ -f $validation_root/fixture.json ]]; then break; fi
+   if ! kill -0 "$fixture_pid" 2>/dev/null; then echo "Browser fixture exited before readiness; see retained private evidence" >&2; exit 1; fi
+   sleep 0.1
+  done
+  if [[ ! -f $validation_root/fixture.json ]]; then echo 'Browser fixture startup deadline exceeded' >&2; exit 1; fi
+  stage=https_browser
+  NODE_EXTRA_CA_CERTS="$validation_root/fixture-ca.pem" "$node" "$repository/scripts/admin_browser.cjs" "$validation_root/fixture.json"
+  printf 'PASS\n' > "$validation_root/done"
+  wait "$fixture_pid"
+  fixture_pid=''
+  cat "$validation_root/fixture.log"
+  echo 'Actual HTTPS browser/normal SDK/Identity/Media/Admin proof passed'
 
-# A separate product-composed OAuth issuer uses the same private PostgreSQL
-# cluster, but its own guarded database. The Chrome test does not weaken the
-# no-public-issuer release gate or add Node dependencies to runtime modules.
-stage=oauth_browser_fixture
-fixture_done=oauth-done
-export ACHRIX_OAUTH_BROWSER=1 ACHRIX_OAUTH_BROWSER_ROOT="$validation_root"
-export ACHRIX_OAUTH_TEST_ROOT="$validation_root"
-export ACHRIX_OAUTH_TEST_DSN="host=$validation_root/socket port=5432 user=$(id -un) dbname=achrix_oauth_test sslmode=disable"
-( cd "$repository/oauth" && go test -race -count=1 -timeout=220s -run '^TestOAuthBrowserFixture$' -v . ) > "$validation_root/oauth-fixture.log" 2>&1 &
-fixture_pid=$!
-for ((attempt=0; attempt<900; attempt++)); do
- if [[ -f $validation_root/oauth-fixture.json ]]; then break; fi
- if ! kill -0 "$fixture_pid" 2>/dev/null; then echo 'OAuth browser fixture exited before readiness; see private evidence' >&2; exit 1; fi
- sleep 0.1
-done
-if [[ ! -f $validation_root/oauth-fixture.json ]]; then echo 'OAuth browser fixture startup deadline exceeded' >&2; exit 1; fi
-stage=oauth_https_browser
-"$node" "$repository/scripts/oauth_browser.cjs" "$validation_root/oauth-fixture.json"
-printf 'PASS\n' > "$validation_root/oauth-done"
-wait "$fixture_pid"
-fixture_pid=''
-cat "$validation_root/oauth-fixture.log"
-echo 'Actual HTTPS Chromium product login/consent/OAuth2/Bridge proof passed'
+fi
+if [[ $scope == all || $scope == oauth ]]; then
+  createdb -T template0 achrix_oauth_test
+  # A separate product-composed OAuth issuer uses the same private PostgreSQL
+  # cluster, but its own guarded database. The Chrome test does not weaken the
+  # no-public-issuer release gate or add Node dependencies to runtime modules.
+  export GOMODCACHE="$original_modcache"
+  stage=oauth_browser_fixture
+  fixture_done=oauth-done
+  export ACHRIX_OAUTH_BROWSER=1 ACHRIX_OAUTH_BROWSER_ROOT="$validation_root"
+  export ACHRIX_OAUTH_TEST_ROOT="$validation_root"
+  export ACHRIX_OAUTH_TEST_DSN="host=$validation_root/socket port=5432 user=$(id -un) dbname=achrix_oauth_test sslmode=disable"
+  ( cd "$repository/oauth" && go test -vet=off -race -count=1 -timeout=220s -run '^TestOAuthBrowserFixture$' -v . ) > "$validation_root/oauth-fixture.log" 2>&1 &
+  fixture_pid=$!
+  for ((attempt=0; attempt<900; attempt++)); do
+   if [[ -f $validation_root/oauth-fixture.json ]]; then break; fi
+   if ! kill -0 "$fixture_pid" 2>/dev/null; then echo 'OAuth browser fixture exited before readiness; see private evidence' >&2; exit 1; fi
+   sleep 0.1
+  done
+  if [[ ! -f $validation_root/oauth-fixture.json ]]; then echo 'OAuth browser fixture startup deadline exceeded' >&2; exit 1; fi
+  stage=oauth_https_browser
+  "$node" "$repository/scripts/oauth_browser.cjs" "$validation_root/oauth-fixture.json"
+  printf 'PASS\n' > "$validation_root/oauth-done"
+  wait "$fixture_pid"
+  fixture_pid=''
+  cat "$validation_root/oauth-fixture.log"
+  echo 'Actual HTTPS Chromium product login/consent/OAuth2/Bridge proof passed'
+fi
