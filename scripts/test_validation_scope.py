@@ -39,6 +39,22 @@ class SelectionTests(unittest.TestCase):
         for path in ("diagnostics_test.go", "new_bench_test.go"):
             self.assertEqual(classify([("M", path)]), choice("core"))
 
+    def test_embedded_data_ownership_precedes_test_filename(self):
+        for owner, root in (("admin", "admin/assets/"),
+                            ("identity", "identity/admin/assets/"),
+                            ("media", "media/admin/assets/"),
+                            ("audit", "audit/migrations/")):
+            expected = choice(",".join(sorted({owner, "consumer", "notes-unit"})), "notes", True)
+            for filename in ("example_test.go", "nested/example.go", "example.md"):
+                for status in ("A", "M", "D"):
+                    with self.subTest(root=root, filename=filename, status=status):
+                        self.assertEqual(classify([(status, root + filename)]), expected)
+            self.assertEqual(classify([("M", owner + "/example_test.go")]),
+                             choice(owner, postgres=owner in {"audit", "identity", "media"}))
+        self.assertEqual(classify([("M", "media/testdata/example_test.go")]), choice("media", postgres=True))
+        self.assertEqual(classify([("M", "fixtures/notes/internal/infrastructure/migrations/example_test.go")]),
+                         choice("consumer,notes-unit", postgres=True))
+
     def test_fixture_ownership_and_unit_only_profile(self):
         for path in ("go.mod", "go.sum"):
             self.assertEqual(classify([("M", "fixtures/notes/" + path)]),
@@ -182,6 +198,36 @@ class GitSelectionTests(unittest.TestCase):
         self.write("achrix.go", "package achrix\n// Clarified prose.\nfunc f() { panic(1) }\n")
         self.commit()
         self.assertEqual(select(base, self.root), choice("consumer,core,notes-unit", "notes", True))
+
+    def test_real_diff_invalid_comment_bom_selects_affected_proofs(self):
+        path = "admin/admin.go"
+        original = "package admin\n// Ordinary explanation.\nfunc f() {}\n"
+        self.write(path, original)
+        self.commit()
+        base = self.git("rev-parse", "HEAD").strip()
+        self.write(path, original.replace("explanation", "\ufeffexplanation"))
+        self.commit()
+        self.assertEqual(select(base, self.root), choice("admin,consumer,notes-unit", "notes", True))
+        self.write(path, original.replace("Ordinary", "Clarified"))
+        self.commit()
+        self.assertEqual(select(base, self.root), choice())
+
+    def test_real_diff_embedded_go_data_add_modify_delete(self):
+        path = "admin/assets/example_test.go"
+        original = "package asset\n// Ordinary explanation.\n"
+        expected = choice("admin,consumer,notes-unit", "notes", True)
+        base = self.base
+        self.write(path, original)
+        self.commit()
+        self.assertEqual(select(base, self.root), expected)
+        base = self.git("rev-parse", "HEAD").strip()
+        self.write(path, original.replace("Ordinary", "Clarified"))
+        self.commit()
+        self.assertEqual(select(base, self.root), expected)
+        base = self.git("rev-parse", "HEAD").strip()
+        (self.root / path).unlink()
+        self.commit()
+        self.assertEqual(select(base, self.root), expected)
 
     def test_regular_mode_change_is_not_prose(self):
         (self.root / "README.md").chmod(0o755)

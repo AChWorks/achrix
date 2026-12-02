@@ -184,6 +184,39 @@ class TreeTests(unittest.TestCase):
         self.assertEqual(self.remaining(), proofs(FULL) - {
             "backend:media", "backend:consumer", "backend:notes-unit", "browser:notes"})
 
+    def test_embedded_data_deltas_invalidate_owning_and_consumer_proofs(self):
+        path = "admin/assets/example_test.go"
+        original = "package asset\n// Ordinary explanation.\n"
+        affected = {"backend:admin", "backend:consumer", "backend:notes-unit", "browser:notes"}
+        self.write(path, original)
+        self.commit()
+        self.assertEqual(self.remaining(), proofs(FULL) - affected)
+        self.previous = self.git("rev-parse", "HEAD")
+        self.tree = self.git("rev-parse", "HEAD^{tree}")
+        self.write(path, original.replace("Ordinary", "Clarified"))
+        self.commit()
+        self.assertEqual(self.remaining(), proofs(FULL) - affected)
+        self.previous = self.git("rev-parse", "HEAD")
+        self.tree = self.git("rev-parse", "HEAD^{tree}")
+        (self.root / path).unlink()
+        self.commit()
+        self.assertEqual(self.remaining(), proofs(FULL) - affected)
+
+    def test_invalid_comment_bom_invalidates_prior_proofs(self):
+        path = "admin/admin.go"
+        original = "package admin\n// Ordinary explanation.\nfunc f() {}\n"
+        self.write(path, original)
+        self.commit()
+        self.previous = self.git("rev-parse", "HEAD")
+        self.tree = self.git("rev-parse", "HEAD^{tree}")
+        self.write(path, original.replace("Ordinary", "Clarified"))
+        self.commit()
+        self.assertEqual(self.remaining(), proofs(FULL))
+        self.write(path, original.replace("explanation", "\ufeffexplanation"))
+        self.commit()
+        self.assertEqual(self.remaining(), proofs(FULL) - {
+            "backend:admin", "backend:consumer", "backend:notes-unit", "browser:notes"})
+
     def test_planner_delta_invalidates_only_routing(self):
         self.write("scripts/validation_reuse.py", "changed\n")
         self.write("scripts/validation_scope.py", "changed\n")

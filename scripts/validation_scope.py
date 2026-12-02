@@ -7,7 +7,7 @@ from pathlib import Path, PurePosixPath
 from typing import NamedTuple
 
 from modules import inventory
-from validation_content import CATALOGS, content_only
+from validation_content import CATALOGS, content_only, embedded_runtime, go_source, test_only
 
 COMPONENTS = {m["directory"]: m["name"] for m in inventory() if m["directory"] != "."}
 DATABASE = {"audit", "identity", "media", "oauth", "consumer"}
@@ -100,7 +100,7 @@ def component_proofs(scopes, browsers, owner, path):
     if owner == "oauth":
         if path not in OAUTH_BACKEND_TESTS:
             browsers.add("oauth")
-    if owner in NOTES_MODULES and not (path.endswith("_test.go") or path.startswith("media/testdata/")):
+    if owner in NOTES_MODULES and not test_only(path):
         scopes.update(("consumer", "notes-unit"))
         if owner not in NOTES_NON_BROWSER_MODULES:
             browsers.add("notes")
@@ -117,7 +117,7 @@ def classify(changes, changed_files_are_regular=True):
     for status, path in changes:
         if status not in {"A", "M", "D"} or "\n" in path or "\r" in path:
             return FULL
-        if path in DOCUMENTS or (path.startswith("docs/") and path.endswith(".md")):
+        if not embedded_runtime(path) and (path in DOCUMENTS or (path.startswith("docs/") and path.endswith(".md"))):
             continue
         if path in SHARED:
             return FULL
@@ -140,11 +140,11 @@ def classify(changes, changed_files_are_regular=True):
             if PurePosixPath(path).name in {"go.mod", "go.work"} and path != "fixtures/notes/go.mod":
                 return FULL
             independent = path.startswith(("fixtures/notes/internal/", "fixtures/notes/cmd/"))
-            if independent and status != "A" and path.endswith("_test.go"):
+            if independent and status != "A" and test_only(path):
                 scopes.add("notes-unit")
                 continue
             scopes.add("consumer")
-            if independent or not path.endswith("_test.go"):
+            if independent or not test_only(path):
                 scopes.add("notes-unit")
             if not independent:
                 browsers.add("notes")
@@ -206,7 +206,7 @@ def select(base, directory=None, head="HEAD", *, whitespace=True):
                 return FULL
             # Only the existing Go/catalog paths can use byte-equivalence;
             # additions/deletions and unsafe mode changes remain functional.
-            if path.endswith(".go") or path in CATALOGS:
+            if go_source(path) or path in CATALOGS:
                 try:
                     before, after = (subprocess.check_output(
                         git + ["show", revision + ":" + path], stderr=subprocess.PIPE)

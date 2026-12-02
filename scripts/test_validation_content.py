@@ -2,7 +2,7 @@
 import json
 import unittest
 
-from validation_content import content_only
+from validation_content import content_only, embedded_runtime, test_only
 
 
 class NonfunctionalTests(unittest.TestCase):
@@ -12,6 +12,46 @@ class NonfunctionalTests(unittest.TestCase):
                       before.replace(b"// Old prose.\n", b""),
                       before.replace(b"// Old prose.\n", b"// New explanation.\n// More detail.\n")):
             self.assertTrue(content_only("p.go", before, after))
+
+    def test_invalid_or_uncertain_go_comment_bytes_require_validation(self):
+        before = b"package p\n// Ordinary explanation.\nfunc f() {}\n"
+        for after in (
+            before.replace(b"explanation", b"\xef\xbb\xbfexplanation"),
+            before.replace(b"explanation", b"\xffexplanation"),
+            before.replace(b"explanation", b"\x00explanation"),
+            before.replace(b"// Ordinary", b"\x0b// Ordinary"),
+            before.replace(b"// Ordinary", b"\x0c// Ordinary"),
+            before.replace(b"// Ordinary", b"\r// Ordinary"),
+            b"\xef\xbb\xbf" + before,
+        ):
+            with self.subTest(after=after):
+                self.assertFalse(content_only("p.go", before, after))
+                self.assertFalse(content_only("p.go", after, before))
+        self.assertTrue(content_only("p.go", before, before.replace(
+            b"explanation", "explanation: \u062a\u0648\u0636\u06cc\u062d".encode("utf-8"))))
+
+    def test_runtime_data_never_uses_go_prose_or_test_suffix_exception(self):
+        before = b"package asset\n// Ordinary explanation.\n"
+        after = before.replace(b"Ordinary", b"Clarified")
+        for path in (
+            "admin/assets/example_test.go",
+            "identity/admin/assets/nested/example.go",
+            "media/admin/assets/example_test.go",
+            "admin/locales/example_test.go",
+            "audit/migrations/example.go",
+            "bridge/assets/new/example_test.go",
+            "fixtures/notes/internal/infrastructure/migrations/example_test.go",
+        ):
+            with self.subTest(path=path):
+                self.assertTrue(embedded_runtime(path))
+                self.assertFalse(test_only(path))
+                self.assertFalse(content_only(path, before, after))
+        self.assertTrue(test_only("admin/example_test.go"))
+        self.assertTrue(content_only("admin/example_test.go", before, after))
+        self.assertFalse(embedded_runtime("docs/assets/example_test.go"))
+        self.assertTrue(test_only("media/testdata/assets/example_test.go"))
+        self.assertTrue(test_only("media/testdata/example.go"))
+        self.assertFalse(content_only("media/testdata/example.go", before, after))
 
     def test_go_code_literals_and_directives_are_not_prose(self):
         cases = [
