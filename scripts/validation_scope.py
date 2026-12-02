@@ -26,6 +26,7 @@ SHARED = {
     ".github/workflows/baseline.yml", "scripts/validation_scope.py",
     "scripts/validate.sh", "scripts/validation_diagnostics.py",
     "scripts/setup-validation-postgres.sh", "scripts/setup-quality-tools.sh",
+    "scripts/validation-go-version",
     "scripts/check-gofmt.sh", "scripts/modules.py", "modules.json",
     "scripts/validate-admin-browser.sh", "scripts/verify_consumer.py", "scripts/validation_reuse.py",
 }

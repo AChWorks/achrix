@@ -16,6 +16,7 @@ selected() { [[ $scope == full || ,$scope, == *,$1,* ]]; }
 repository=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
 cd "$repository"
 export GOWORK=off
+required_go=$(<"$repository/scripts/validation-go-version")
 module_names=$(python3 -c 'import sys; sys.path.insert(0,"scripts"); from modules import inventory; print(" ".join(m["name"] for m in inventory()))')
 if [[ $scope != full ]]; then
   IFS=, read -ra requested <<< "$scope"
@@ -25,8 +26,8 @@ if [[ $scope != full ]]; then
     fi
   done
 fi
-if [[ $(go env GOVERSION) != go1.27.3 ]]; then
-  echo 'Go 1.27.3 is required for the documented proof' >&2; exit 1
+if [[ $(go env GOVERSION) != "go$required_go" ]]; then
+  echo "Go $required_go is required for the documented proof" >&2; exit 1
 fi
 if [[ $(go env GOSUMDB) == off ]]; then
   echo 'Checksum verification must remain enabled' >&2; exit 1

@@ -36,7 +36,7 @@ jobs:
           python3 scripts/validation_scope.py "$BASE_SHA" | tee -a "$GITHUB_OUTPUT"
           checkout_sha=$(git rev-parse HEAD)
           checkout_tree=$(git rev-parse 'HEAD^{tree}')
-          printf 'checkout_sha=%s\ncheckout_tree=%s\n' "$checkout_sha" "$checkout_tree" >> "$GITHUB_OUTPUT"
+          printf 'checkout_sha=%s\ncheckout_tree=%s\ngo_version=%s\n' "$checkout_sha" "$checkout_tree" "$(cat scripts/validation-go-version)" >> "$GITHUB_OUTPUT"
           printf 'Validation identity: checkout=%s tree=%s PR/source-head=%s base=%s\n' "$checkout_sha" "$checkout_tree" "$PR_HEAD_SHA" "$BASE_SHA"
       - name: Reuse exact successful PR proof after integration
         id: reuse
@@ -62,7 +62,7 @@ jobs:
       - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
         if: steps.reuse.outputs.reused != 'true' && (steps.scope.outputs.scope != 'docs' || steps.scope.outputs.browser != 'none' || steps.scope.outputs.quality_tests == 'true' || steps.scope.outputs.packaging_tests == 'true')
         with:
-          go-version: '1.27.3'
+          go-version: ${{ steps.scope.outputs.go_version }}
           cache: false
       - name: Check quality-tool guards and formatter failures
         if: steps.reuse.outputs.reused != 'true' && (steps.scope.outputs.quality_tests == 'true')

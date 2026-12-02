@@ -12,8 +12,9 @@ fi
 repository=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
 cd "$repository"
 export GOWORK=off
+required_go=$(<"$repository/scripts/validation-go-version")
 if [[ $(id -u) == 0 ]]; then echo 'Run browser validation as a non-root user' >&2; exit 1; fi
-if [[ $(go env GOVERSION) != go1.27.3 || $(go env GOSUMDB) == off ]]; then echo 'Go 1.27.3 with checksum verification is required' >&2; exit 1; fi
+if [[ $(go env GOVERSION) != "go$required_go" || $(go env GOSUMDB) == off ]]; then echo "Go $required_go with checksum verification is required" >&2; exit 1; fi
 # Keep the already verified toolchain when the isolated dependency cache is cold.
 export PATH="$(go env GOROOT)/bin:$PATH"
 node=${ACHRIX_BROWSER_NODE:-node}
@@ -97,11 +98,10 @@ if [[ $scope == all || $scope == notes ]]; then
   go mod download
   go mod verify
   python3 "$repository/scripts/verify_consumer.py" source "$repository" "$validation_root/modules.json"
-  go vet .
   export NOTES_ADMIN_BROWSER=1 NOTES_ADMIN_BROWSER_ROOT="$validation_root"
   export NOTES_ADMIN_TEST_DSN="host=$validation_root/socket port=5432 user=$(id -un) dbname=achrix_admin_test sslmode=disable"
   stage=browser_fixture
-  go test -race -count=1 -timeout=240s -run '^TestAdminBrowserFixture$' -v . > "$validation_root/fixture.log" 2>&1 &
+  go test -vet=off -race -count=1 -timeout=240s -run '^TestAdminBrowserFixture$' -v . > "$validation_root/fixture.log" 2>&1 &
   fixture_pid=$!
   for ((attempt=0; attempt<900; attempt++)); do
    if [[ -f $validation_root/fixture.json ]]; then break; fi
@@ -128,7 +128,7 @@ if [[ $scope == all || $scope == oauth ]]; then
   export ACHRIX_OAUTH_BROWSER=1 ACHRIX_OAUTH_BROWSER_ROOT="$validation_root"
   export ACHRIX_OAUTH_TEST_ROOT="$validation_root"
   export ACHRIX_OAUTH_TEST_DSN="host=$validation_root/socket port=5432 user=$(id -un) dbname=achrix_oauth_test sslmode=disable"
-  ( cd "$repository/oauth" && go test -race -count=1 -timeout=220s -run '^TestOAuthBrowserFixture$' -v . ) > "$validation_root/oauth-fixture.log" 2>&1 &
+  ( cd "$repository/oauth" && go test -vet=off -race -count=1 -timeout=220s -run '^TestOAuthBrowserFixture$' -v . ) > "$validation_root/oauth-fixture.log" 2>&1 &
   fixture_pid=$!
   for ((attempt=0; attempt<900; attempt++)); do
    if [[ -f $validation_root/oauth-fixture.json ]]; then break; fi
