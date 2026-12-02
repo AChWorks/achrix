@@ -223,6 +223,18 @@ class ConsumerSourceTests(unittest.TestCase):
                     verify_consumer.verify_sources(repo, root / "resolved.json")
                 (downloaded / "removed.go").unlink()
                 verify_consumer.verify_sources(repo, root / "resolved.json")
+                (repo / "achrix.go").write_text("package achrix\n// Ordinary explanatory prose.\n")
+                verify_consumer.verify_sources(repo, root / "resolved.json")
+                (repo / "achrix.go").write_text("package achrix\nvar changed = true\n")
+                with self.assertRaisesRegex(ValueError, "source drift"):
+                    verify_consumer.verify_sources(repo, root / "resolved.json")
+                (repo / "achrix.go").write_text("package achrix\n")
+                (repo / "go.mod").write_text("module example.com/core\n")
+                (downloaded / "go.mod").write_text("module example.com/core\n")
+                verify_consumer.verify_sources(repo, root / "resolved.json")
+                (repo / "go.mod").write_text("module example.com/core\ngo 1.27.3\n")
+                with self.assertRaisesRegex(ValueError, "source drift: go.mod"):
+                    verify_consumer.verify_sources(repo, root / "resolved.json")
 
 
     def test_catalog_bytes_and_file_sets_are_runtime_inputs(self):

@@ -9,7 +9,7 @@ trap 'failure_line=$LINENO' ERR
 # Default remains complete; select independently owned validation profiles.
 scope=${1:-full}
 if [[ $# -gt 1 || ! $scope =~ ^[a-z][a-z0-9-]*(,[a-z][a-z0-9-]*)*$ ]]; then
-  echo 'Usage: scripts/validate.sh [full|component[,component...]|consumer]' >&2; exit 2
+  echo 'Usage: scripts/validate.sh [full|component[,component...]|consumer|notes-unit]' >&2; exit 2
 fi
 selected() { [[ $scope == full || ,$scope, == *,$1,* ]]; }
 
@@ -21,7 +21,7 @@ module_names=$(python3 -c 'import sys; sys.path.insert(0,"scripts"); from module
 if [[ $scope != full ]]; then
   IFS=, read -ra requested <<< "$scope"
   for name in "${requested[@]}"; do
-    if [[ $name != consumer && " $module_names " != *" $name "* ]]; then
+    if [[ $name != consumer && $name != notes-unit && " $module_names " != *" $name "* ]]; then
       echo "Unknown validation component: $name" >&2; exit 2
     fi
   done
@@ -120,6 +120,17 @@ for index in "${!module_directories[@]}"; do
   if [[ $name == core ]]; then timeout=30s; fi
   (cd "$repository/$module_directory" && go test -vet=off -race -count=1 -timeout="$timeout" ./...)
 done
+if selected notes-unit && ! selected consumer; then
+  stage=consumer_unit
+  (
+    cd "$repository/fixtures/notes"
+    "$quality_bin/staticcheck" ./internal/... ./cmd/...
+    "$quality_bin/govulncheck" -test -db https://vuln.go.dev -show version,verbose ./internal/... ./cmd/...
+    go vet ./internal/... ./cmd/...
+    go mod verify
+    go test -vet=off -race -count=1 -timeout=60s ./internal/... ./cmd/...
+  )
+fi
 if ! selected audit && ! selected identity && ! selected media && ! selected oauth && ! selected consumer; then
   echo "Selected component validation verified: $scope"
   exit 0
@@ -205,6 +216,9 @@ stage=isolated_consumer
 # normal Go module into a cold module cache; no replacement/workspace is used.
 cp -R fixtures/notes "$validation_root/consumer"
 export GOMODCACHE="$validation_root/module-cache"
+if [[ ${GITHUB_ACTIONS:-} == true && ${ACHRIX_CONSUMER_CACHE:-} == "${RUNNER_TEMP:?}/achrix-consumer-module-cache" ]]; then
+  export GOMODCACHE="$ACHRIX_CONSUMER_CACHE"
+fi
 cd "$validation_root/consumer"
 go mod download
 go mod verify
@@ -235,9 +249,11 @@ PYCORE
 if go mod edit -json | python3 -c 'import json,sys; sys.exit(0 if json.load(sys.stdin).get("Replace") else 1)'; then
   echo 'Local dependency replacements are prohibited in this proof' >&2; exit 1
 fi
-"$quality_bin/staticcheck" ./...
-"$quality_bin/govulncheck" -test -db https://vuln.go.dev -show version,verbose ./...
-go vet ./...
+consumer_packages=(.)
+if selected notes-unit; then consumer_packages=(./...); fi
+"$quality_bin/staticcheck" "${consumer_packages[@]}"
+"$quality_bin/govulncheck" -test -db https://vuln.go.dev -show version,verbose "${consumer_packages[@]}"
+go vet "${consumer_packages[@]}"
 export NOTES_TEST_DATABASE_URL="host=$PGHOST port=$PGPORT user=$PGUSER dbname=achrix_test_notes sslmode=disable"
 export NOTES_BRIDGE_DATABASE_URL="host=$PGHOST port=$PGPORT user=$PGUSER dbname=achrix_test_bridge sslmode=disable"
 export NOTES_TEST_LATIN1_DATABASE_URL="host=$PGHOST port=$PGPORT user=$PGUSER dbname=achrix_test_latin1 sslmode=disable"
@@ -249,7 +265,7 @@ export NOTES_MANAGEMENT_A_DATABASE_URL="host=$PGHOST port=$PGPORT user=$PGUSER d
 export NOTES_MANAGEMENT_B_DATABASE_URL="host=$PGHOST port=$PGPORT user=$PGUSER dbname=achrix_test_management_b sslmode=disable"
 export NOTES_INSTALL_DATABASE_URL="host=$PGHOST port=$PGPORT user=$PGUSER dbname=achrix_install_consumer sslmode=disable"
 stage=consumer_tests
-go test -vet=off -race -count=1 -timeout=60s ./...
+go test -vet=off -race -count=1 -timeout=60s "${consumer_packages[@]}"
 
 stage=restore
 # Native trusted logical backup, no compression required. It covers this fixture's

@@ -10,6 +10,7 @@ from pathlib import Path
 import subprocess
 
 from modules import inventory, owns_path
+from validation_content import content_only
 
 EXTENSIONS = {".go", ".sql", ".js", ".css", ".html", ".json"}
 
@@ -20,7 +21,7 @@ def runtime_sources(root, module, modules):
     for source in sorted(root.rglob("*")):
         relative = source.relative_to(root)
         repository_relative = relative if module["directory"] == "." else Path(module["directory"]) / relative
-        if (source.suffix not in EXTENSIONS or source.name.endswith("_test.go")
+        if ((source.suffix not in EXTENSIONS and source.name not in {"go.mod", "go.sum"}) or source.name.endswith("_test.go")
                 or not owns_path(module, repository_relative.as_posix(), modules)):
             continue
         if source.is_symlink():
@@ -34,6 +35,7 @@ def verify_sources(repository, destination):
     modules = inventory(repository)
     resolved = {}
     digest = hashlib.sha256()
+    nonfunctional = []
     cache = Path(os.environ["GOMODCACHE"]).resolve()
     for module in modules:
         if module.get("status") in {"candidate", "preview"}:
@@ -80,13 +82,17 @@ def verify_sources(repository, destination):
                 if published not in {local, without_opt_in}:
                     raise ValueError("published Core component inventory drift")
                 local = published
-            if local != published:
-                raise ValueError("normal consumer source drift: " + module["name"] + "/" + name)
             relative = name if module["directory"] == "." else module["directory"] + "/" + name
-            digest.update(relative.encode() + b"\0" + local)
+            if local != published:
+                if not content_only(relative, published, local):
+                    raise ValueError("normal consumer source drift: " + relative)
+                nonfunctional.append(relative)
+            digest.update(relative.encode() + b"\0" + published)
         resolved[module["path"]] = {key: value[key] for key in ("Path", "Version", "Sum", "GoModSum")}
     destination.write_text(json.dumps(resolved, sort_keys=True) + "\n")
     print("Verified independently pinned module source SHA-256:", digest.hexdigest())
+    if nonfunctional:
+        print("Pinned runtime differs only by proven prose/copy:", ", ".join(nonfunctional))
     for path, module in sorted(resolved.items()):
         print("Verified isolated pinned module:", path, module["Version"])
 

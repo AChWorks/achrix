@@ -12,6 +12,7 @@ fi
 repository=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
 cd "$repository"
 export GOWORK=off
+original_modcache=$(go env GOMODCACHE)
 required_go=$(<"$repository/scripts/validation-go-version")
 if [[ $(id -u) == 0 ]]; then echo 'Run browser validation as a non-root user' >&2; exit 1; fi
 if [[ $(go env GOVERSION) != "go$required_go" || $(go env GOSUMDB) == off ]]; then echo "Go $required_go with checksum verification is required" >&2; exit 1; fi
@@ -94,10 +95,18 @@ if [[ $scope == all || $scope == notes ]]; then
   # Consumer-owned fixture source only: the complete SDK comes from Go resolution.
   cp -R fixtures/notes "$validation_root/consumer"
   export GOMODCACHE="$validation_root/module-cache"
+  if [[ ${GITHUB_ACTIONS:-} == true && ${ACHRIX_CONSUMER_CACHE:-} == "${RUNNER_TEMP:?}/achrix-consumer-module-cache" ]]; then
+    export GOMODCACHE="$ACHRIX_CONSUMER_CACHE"
+  fi
   cd "$validation_root/consumer"
   go mod download
   go mod verify
   python3 "$repository/scripts/verify_consumer.py" source "$repository" "$validation_root/modules.json"
+  # Catalog expectations use the same verified normal module resolution, not
+  # a second set of translations or text read back from the browser.
+  export ACHRIX_NOTES_ADMIN_CATALOG_DIR="$(go list -m -f '{{.Dir}}' github.com/AChWorks/achrix/admin)/locales"
+  export ACHRIX_NOTES_IDENTITY_CATALOG_DIR="$(go list -m -f '{{.Dir}}' github.com/AChWorks/achrix/identity)/admin/locales"
+  export ACHRIX_NOTES_MEDIA_CATALOG_DIR="$(go list -m -f '{{.Dir}}' github.com/AChWorks/achrix/media)/admin/locales"
   export NOTES_ADMIN_BROWSER=1 NOTES_ADMIN_BROWSER_ROOT="$validation_root"
   export NOTES_ADMIN_TEST_DSN="host=$validation_root/socket port=5432 user=$(id -un) dbname=achrix_admin_test sslmode=disable"
   stage=browser_fixture
@@ -123,6 +132,7 @@ if [[ $scope == all || $scope == oauth ]]; then
   # A separate product-composed OAuth issuer uses the same private PostgreSQL
   # cluster, but its own guarded database. The Chrome test does not weaken the
   # no-public-issuer release gate or add Node dependencies to runtime modules.
+  export GOMODCACHE="$original_modcache"
   stage=oauth_browser_fixture
   fixture_done=oauth-done
   export ACHRIX_OAUTH_BROWSER=1 ACHRIX_OAUTH_BROWSER_ROOT="$validation_root"

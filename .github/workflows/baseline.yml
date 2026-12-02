@@ -22,10 +22,11 @@ jobs:
         with:
           persist-credentials: false
           fetch-depth: 2
-      - name: Select validation from the complete changed tree
+      - name: Select changed and reusable validation proofs
         id: scope
         shell: bash
         env:
+          GH_TOKEN: ${{ github.token }}
           BASE_SHA: ${{ github.event.pull_request.base.sha || github.event.before }}
           PR_HEAD_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
         run: |
@@ -33,43 +34,50 @@ jobs:
           if [[ "$BASE_SHA" =~ ^[0-9a-f]{40}$ ]] && ! git cat-file -e "$BASE_SHA^{commit}" 2>/dev/null; then
             git fetch --no-tags --depth=1 origin "$BASE_SHA" || true
           fi
-          python3 scripts/validation_scope.py "$BASE_SHA" | tee -a "$GITHUB_OUTPUT"
+          python3 scripts/validation_reuse.py plan "$BASE_SHA" "$PR_HEAD_SHA" | tee -a "$GITHUB_OUTPUT"
           checkout_sha=$(git rev-parse HEAD)
           checkout_tree=$(git rev-parse 'HEAD^{tree}')
           printf 'checkout_sha=%s\ncheckout_tree=%s\ngo_version=%s\n' "$checkout_sha" "$checkout_tree" "$(cat scripts/validation-go-version)" >> "$GITHUB_OUTPUT"
           printf 'Validation identity: checkout=%s tree=%s PR/source-head=%s base=%s\n' "$checkout_sha" "$checkout_tree" "$PR_HEAD_SHA" "$BASE_SHA"
-      - name: Reuse exact successful PR proof after integration
-        id: reuse
-        if: github.event_name == 'push' && (steps.scope.outputs.scope != 'docs' || steps.scope.outputs.browser != 'none' || steps.scope.outputs.routing_tests == 'true' || steps.scope.outputs.quality_tests == 'true' || steps.scope.outputs.packaging_tests == 'true' || steps.scope.outputs.metadata_tests == 'true')
-        env:
-          GH_TOKEN: ${{ github.token }}
-          BASE_SHA: ${{ github.event.before }}
-          SOURCE_SHA: ${{ github.sha }}
-        run: |
-          set -euo pipefail
-          python3 scripts/validation_reuse.py reuse "$BASE_SHA" "$SOURCE_SHA" | tee -a "$GITHUB_OUTPUT"
       - name: Verify changed OAuth issuer metadata tooling
-        if: steps.reuse.outputs.reused != 'true' && (steps.scope.outputs.metadata_tests == 'true')
+        if: steps.scope.outputs.metadata_tests == 'true'
         run: |
           python3 -m unittest discover -s scripts -p 'test_oauth_metadata_probe.py'
       - name: Validate changed routing and shell entry points
-        if: steps.reuse.outputs.reused != 'true' && (steps.scope.outputs.routing_tests == 'true')
+        if: steps.scope.outputs.routing_tests == 'true'
         run: |
           python3 -m unittest discover -s scripts -p 'test_validation_scope.py'
           python3 -m unittest discover -s scripts -p 'test_validation_diagnostics.py'
           python3 -m unittest discover -s scripts -p 'test_validation_reuse.py'
-          bash -n scripts/validate.sh scripts/validate-admin-browser.sh scripts/setup-validation-postgres.sh scripts/setup-quality-tools.sh scripts/check-gofmt.sh
+          python3 -m unittest discover -s scripts -p 'test_validation_content.py'
+          for script in scripts/*.sh; do bash -n "$script"; done
       - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
-        if: steps.reuse.outputs.reused != 'true' && (steps.scope.outputs.scope != 'docs' || steps.scope.outputs.browser != 'none' || steps.scope.outputs.quality_tests == 'true' || steps.scope.outputs.packaging_tests == 'true')
+        if: steps.scope.outputs.scope != 'docs' || steps.scope.outputs.browser != 'none' || steps.scope.outputs.quality_tests == 'true' || steps.scope.outputs.packaging_tests == 'true'
         with:
           go-version: ${{ steps.scope.outputs.go_version }}
           cache: false
       - name: Check quality-tool guards and formatter failures
-        if: steps.reuse.outputs.reused != 'true' && (steps.scope.outputs.quality_tests == 'true')
+        if: steps.scope.outputs.quality_tests == 'true'
         run: python3 -m unittest discover -s scripts -p 'test_go_quality.py'
       - name: Check module packaging and release tooling
-        if: steps.reuse.outputs.reused != 'true' && (steps.scope.outputs.packaging_tests == 'true')
+        if: steps.scope.outputs.packaging_tests == 'true'
         run: python3 -m unittest discover -s scripts -p 'test_module_packaging.py'
+      - name: Resolve and verify affected consumer pins before expensive setup
+        if: contains(steps.scope.outputs.fresh, 'backend:consumer') || steps.scope.outputs.browser == 'notes' || steps.scope.outputs.browser == 'all'
+        env:
+          GOMODCACHE: ${{ runner.temp }}/achrix-consumer-module-cache
+          GOWORK: 'off'
+        run: |
+          mkdir -m 0700 "$GOMODCACHE"
+          preflight="$RUNNER_TEMP/achrix-consumer-preflight"
+          mkdir -m 0700 "$preflight"
+          cp fixtures/notes/go.mod fixtures/notes/go.sum "$preflight/"
+          cd "$preflight"
+          go mod download
+          go mod verify
+          cmp go.mod "$GITHUB_WORKSPACE/fixtures/notes/go.mod"
+          cmp go.sum "$GITHUB_WORKSPACE/fixtures/notes/go.sum"
+          python3 "$GITHUB_WORKSPACE/scripts/verify_consumer.py" source "$GITHUB_WORKSPACE" "$RUNNER_TEMP/achrix-consumer-preflight.json"
       # Cache only native tools. The setup digest includes the official source
       # checksum, exact version and build options; never restore a prefix match.
       - name: Restore exact PostgreSQL validation tools
@@ -93,13 +101,14 @@ jobs:
         run: scripts/setup-validation-postgres.sh "$RUNNER_TEMP/achrix-postgres"
       - name: Run the selected validation
         id: backend
-        if: steps.reuse.outputs.reused != 'true' && (steps.scope.outputs.scope != 'docs')
+        if: steps.scope.outputs.scope != 'docs'
         env:
           ACHRIX_PG_BIN: ${{ runner.temp }}/achrix-postgres/install/bin
           VALIDATION_SCOPE: ${{ steps.scope.outputs.scope }}
+          ACHRIX_CONSUMER_CACHE: ${{ runner.temp }}/achrix-consumer-module-cache
         run: scripts/validate.sh "$VALIDATION_SCOPE"
       - name: Exact test-only Node
-        if: steps.reuse.outputs.reused != 'true' && (steps.scope.outputs.browser != 'none')
+        if: steps.scope.outputs.browser != 'none'
         uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
         timeout-minutes: 3
         with:
@@ -107,7 +116,7 @@ jobs:
           package-manager-cache: false
       - name: Install locked browser tools
         id: browser-tools
-        if: steps.reuse.outputs.reused != 'true' && (steps.scope.outputs.browser != 'none')
+        if: steps.scope.outputs.browser != 'none'
         timeout-minutes: 5
         env:
           PLAYWRIGHT_BROWSERS_PATH: ${{ runner.temp }}/achrix-browser-tools/browsers
@@ -120,13 +129,14 @@ jobs:
           node "$RUNNER_TEMP/achrix-browser-tools/node_modules/playwright/cli.js" install --with-deps chromium
       - name: Run the existing HTTPS browser proof
         id: browser
-        if: steps.reuse.outputs.reused != 'true' && (steps.scope.outputs.browser != 'none')
+        if: steps.scope.outputs.browser != 'none'
         timeout-minutes: 8
         env:
           ACHRIX_PG_BIN: ${{ runner.temp }}/achrix-postgres/install/bin
           ACHRIX_PLAYWRIGHT_MODULE: ${{ runner.temp }}/achrix-browser-tools/node_modules/playwright
           PLAYWRIGHT_BROWSERS_PATH: ${{ runner.temp }}/achrix-browser-tools/browsers
           BROWSER_SCOPE: ${{ steps.scope.outputs.browser }}
+          ACHRIX_CONSUMER_CACHE: ${{ runner.temp }}/achrix-consumer-module-cache
         run: |
           browser_started=$SECONDS
           record_duration() {
@@ -148,7 +158,9 @@ jobs:
           BROWSER_SETUP_RESULT: ${{ steps.browser-tools.outcome }}
           BROWSER_RESULT: ${{ steps.browser.outcome }}
           BROWSER_SECONDS: ${{ steps.browser.outputs.duration_seconds }}
-          REUSED_RUN: ${{ steps.reuse.outputs.source_run }}
+          PLANNED: ${{ steps.scope.outputs.planned }}
+          FRESH: ${{ steps.scope.outputs.fresh }}
+          REUSED: ${{ steps.scope.outputs.reused }}
         run: |
           {
             printf '## Validation evidence\n\n'
@@ -158,7 +170,13 @@ jobs:
             printf '| Backend scope / result | %s / %s |\n' "$SELECTED_SCOPE" "$BACKEND_RESULT"
             printf '| Browser selected / setup / result | %s / %s / %s |\n' "$BROWSER_SELECTED" "$BROWSER_SETUP_RESULT" "$BROWSER_RESULT"
             printf '| HTTPS proof seconds | %s |\n' "$BROWSER_SECONDS"
-            if [[ -n $REUSED_RUN ]]; then printf '| Reused exact successful PR proof | [run %s](https://github.com/AChWorks/achrix/actions/runs/%s) |\n' "$REUSED_RUN" "$REUSED_RUN"; fi
+            printf '| Planned proofs | %s |\n| Fresh proofs | %s |\n' "$PLANNED" "$FRESH"
+            if [[ -n $REUSED ]]; then
+              IFS=, read -ra reused <<< "$REUSED"
+              for proof in "${reused[@]}"; do
+                printf '| Reused %s | [run %s](https://github.com/AChWorks/achrix/actions/runs/%s) |\n' "${proof%@*}" "${proof##*@}" "${proof##*@}"
+              done
+            fi
             printf '\nPR validation uses the effective merge checkout; its source head is recorded separately. Skipped steps claim no executed proof. Failure logs retain the safe stage/exit/support summary, including source-owned fixture test/location/reason and typed cause fields. Raw private fixture/database logs are not automatically exported and expire with the hosted runner; use the documented persistent-host command when protected cause inspection is needed.\n'
           } >> "$GITHUB_STEP_SUMMARY"
       # Publish only after successful selected validation of trusted integrated main.
@@ -170,9 +188,11 @@ jobs:
         with:
           path: ${{ runner.temp }}/achrix-postgres/install
           key: ${{ steps.postgres-tools.outputs.cache-primary-key }}
-      - name: Record completed PR proof identity
-        if: github.event_name == 'pull_request' && (steps.scope.outputs.scope != 'docs' || steps.scope.outputs.browser != 'none' || steps.scope.outputs.routing_tests == 'true' || steps.scope.outputs.quality_tests == 'true' || steps.scope.outputs.packaging_tests == 'true' || steps.scope.outputs.metadata_tests == 'true')
+      - name: Record fresh PR proof identity
+        if: github.event_name == 'pull_request' && steps.scope.outputs.fresh != ''
         env:
           BASE_SHA: ${{ github.event.pull_request.base.sha }}
           PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          FRESH_PROOFS: ${{ steps.scope.outputs.fresh }}
+          VALIDATION_DB: ${{ steps.scope.outputs.vulnerability_db }}
         run: python3 scripts/validation_reuse.py record "$BASE_SHA" "$PR_HEAD_SHA"

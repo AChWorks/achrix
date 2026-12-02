@@ -5,7 +5,7 @@ import subprocess
 import tempfile
 import unittest
 
-from validation_scope import FULL, Selection, classify, select, DOCUMENTS, COMPONENTS
+from validation_scope import FULL, Selection, classify, select, DOCUMENTS, COMPONENTS, from_proofs, proofs
 
 
 def choice(scope="docs", browser="none", postgres=False, routing=False,
@@ -20,38 +20,56 @@ class SelectionTests(unittest.TestCase):
                 with self.subTest(path=path, status=status):
                     self.assertEqual(classify([(status, path)]), choice())
 
-    def test_component_ownership_and_real_database_requirements(self):
+    def test_component_and_pinned_consumer_ownership(self):
         for directory, name in COMPONENTS.items():
-            for path in ("new.go", "go.mod", "go.sum", "nested/test_test.go",
-                         "assets/app.js", "migrations/new.sql"):
+            for path in ("new.go", "go.mod", "go.sum", "assets/app.js", "migrations/new.sql"):
                 with self.subTest(directory=directory, path=path):
-                    self.assertEqual(classify([("M", directory + "/" + path)]),
-                        choice(name, "oauth" if name == "oauth" else "none",
-                               name in {"audit", "identity", "media", "oauth"}))
-        for path in ("achrix.go", "diagnostics_test.go", "new_bench_test.go", "go.mod"):
+                    if name == "oauth":
+                        expected = choice("oauth", "oauth", True)
+                    else:
+                        expected = choice(",".join(sorted({name, "consumer", "notes-unit"})),
+                                          "none" if name in {"bridge", "installation", "multisite"} else "notes",
+                                          True)
+                    self.assertEqual(classify([("M", directory + "/" + path)]), expected)
+            expected = choice(name, "oauth" if name == "oauth" else "none",
+                              name in {"audit", "identity", "media", "oauth"})
+            self.assertEqual(classify([("M", directory + "/nested/test_test.go")]), expected)
+        for path in ("achrix.go", "go.mod"):
+            self.assertEqual(classify([("M", path)]), choice("consumer,core,notes-unit", "notes", True))
+        for path in ("diagnostics_test.go", "new_bench_test.go"):
             self.assertEqual(classify([("M", path)]), choice("core"))
 
-    def test_fixture_uses_pins_not_other_local_module_sources(self):
-        for path in ("go.mod", "go.sum", "media_test.go"):
+    def test_fixture_ownership_and_unit_only_profile(self):
+        for path in ("go.mod", "go.sum"):
             self.assertEqual(classify([("M", "fixtures/notes/" + path)]),
-                             choice("consumer", "notes", True))
+                             choice("consumer,notes-unit", "notes", True))
+        self.assertEqual(classify([("M", "fixtures/notes/media_test.go")]),
+                         choice("consumer", "notes", True))
         self.assertEqual(classify([("M", "fixtures/notes/internal/domain/note.go")]),
-                         choice("consumer", postgres=True))
+                         choice("consumer,notes-unit", postgres=True))
+        self.assertEqual(classify([("M", "fixtures/notes/internal/domain/note_test.go")]),
+                         choice("notes-unit"))
         self.assertEqual(classify([("M", "oauth/restore_integration_test.go")]),
                          choice("oauth", postgres=True))
         self.assertEqual(classify([("M", "oauth/test_database_test.go")]),
                          choice("oauth", "oauth", True))
         self.assertEqual(classify([("M", "media/media.go"), ("M", "fixtures/notes/go.mod")]),
-                         choice("consumer,media", "notes", True))
+                         choice("consumer,media,notes-unit", "notes", True))
 
     def test_mixed_changes_union_all_relevant_profiles(self):
         self.assertEqual(classify([("M", "media/media.go"), ("D", "bridge/old.go"),
                                    ("M", "oauth/storage.go"), ("A", "README.md"),
                                    ("M", "scripts/admin_browser.cjs")]),
-                         choice("bridge,media,oauth", "all", True))
+                         choice("bridge,consumer,media,notes-unit,oauth", "all", True))
         self.assertEqual(classify([("M", "scripts/oauth_metadata_probe.py"),
                                    ("M", "scripts/prepare_release.py")]),
                          choice(packaging=True, metadata=True))
+
+    def test_proof_projection_roundtrip(self):
+        self.assertEqual(from_proofs(proofs(FULL)), FULL)
+        self.assertEqual(from_proofs(set()), choice())
+        subset = {"backend:core", "backend:notes-unit", "browser:oauth", "metadata_tests"}
+        self.assertEqual(proofs(from_proofs(subset)), subset)
 
     def test_independent_tooling_profiles(self):
         for path, expected in (
@@ -80,7 +98,7 @@ class SelectionTests(unittest.TestCase):
             self.assertEqual(classify([("M", path)]), FULL, path)
         for status in ("T", "U", "R100", "X", ""):
             self.assertEqual(classify([(status, "README.md")]), FULL)
-        self.assertEqual(classify([]), FULL)
+        self.assertEqual(classify([]), choice())
         self.assertEqual(classify([("M", "README.md")], False), FULL)
 
 
@@ -122,13 +140,13 @@ class GitSelectionTests(unittest.TestCase):
         self.write("README.md")
         (self.root / "achrix.go").unlink()
         self.commit()
-        self.assertEqual(select(self.base, self.root), choice("core,media", postgres=True))
+        self.assertEqual(select(self.base, self.root), choice("consumer,core,media,notes-unit", "notes", True))
 
     def test_rename_runtime_to_document_keeps_old_owner(self):
         (self.root / "media/README.md").unlink()
         (self.root / "media/media.go").rename(self.root / "media/README.md")
         self.commit()
-        self.assertEqual(select(self.base, self.root), choice("media", postgres=True))
+        self.assertEqual(select(self.base, self.root), choice("consumer,media,notes-unit", "notes", True))
 
     def test_symlink_added_changed_and_deleted_cannot_hide_as_prose(self):
         (self.root / "media/README.md").unlink()
@@ -145,10 +163,32 @@ class GitSelectionTests(unittest.TestCase):
             self.assertEqual(select(base, self.root), FULL)
         self.assertEqual(select(self.base, self.root), choice())
 
+    def test_real_go_comment_and_catalog_copy_select_no_runtime(self):
+        import json
+        catalog = {"schema": 1, "locale": "en", "name": "English", "direction": "ltr",
+                   "domain": "admin", "messages": {"save": {"other": "Save"}}}
+        self.write("achrix.go", "package achrix\n// Earlier prose.\nfunc f() {}\n")
+        self.write("admin/locales/en.json", json.dumps(catalog))
+        self.commit()
+        base = self.git("rev-parse", "HEAD").strip()
+        self.write("achrix.go", "package achrix\n// Clarified prose.\nfunc f() {}\n")
+        catalog["messages"]["save"]["other"] = "Save changes"
+        self.write("admin/locales/en.json", json.dumps(catalog))
+        self.commit()
+        self.assertEqual(select(base, self.root), choice())
+        self.write("achrix.go", "package achrix\n// Clarified prose.\nfunc f() { panic(1) }\n")
+        self.commit()
+        self.assertEqual(select(base, self.root), choice("consumer,core,notes-unit", "notes", True))
+
+    def test_regular_mode_change_is_not_prose(self):
+        (self.root / "README.md").chmod(0o755)
+        self.commit()
+        self.assertEqual(select(self.base, self.root), FULL)
+
     def test_literal_path_and_runtime_whitespace_failure(self):
         self.write("media/[name].go")
         self.commit()
-        self.assertEqual(select(self.base, self.root), choice("media", postgres=True))
+        self.assertEqual(select(self.base, self.root), choice("consumer,media,notes-unit", "notes", True))
         self.write("achrix.go", "trailing whitespace \n")
         self.commit()
         with self.assertRaises(subprocess.CalledProcessError):

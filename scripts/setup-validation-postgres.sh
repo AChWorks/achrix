@@ -17,7 +17,7 @@ echo '555610c24d53e4316da5b7d3fc25c279d96856d5e0e23ee308c328c5fa881d9f  postgres
 tar -xjf postgresql-18.6.tar.bz2
 cd postgresql-18.6
 ./configure --prefix="$destination/install" --without-icu --without-readline --without-zlib > "$destination/configure.log"
-make -j2 > "$destination/build.log"
+make -j"$(nproc)" > "$destination/build.log"
 make install > "$destination/install.log"
 "$destination/install/bin/postgres" --version
 echo "Validation binaries: $destination/install/bin"
