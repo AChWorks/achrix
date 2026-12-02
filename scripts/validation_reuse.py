@@ -66,7 +66,7 @@ def logged_identity(log):
     return records[0] if len(records) == 1 else None
 
 
-def same_pr(run, number, branch):
+def same_pr(run, number, branch, merged_heads=()):
     if (run.get("event") != "pull_request" or run.get("path") != WORKFLOW
             or run.get("status") != "completed" or run.get("conclusion") != "success"
             or run.get("head_branch") != branch
@@ -77,10 +77,18 @@ def same_pr(run, number, branch):
     # for a completed historical run. Use it only for PR/ref association.
     # Immutable run/job head, recorded base/head and provider merge parents
     # are independently checked by prior_proof.
-    return any(pr.get("number") == number and
-               pr.get("base", {}).get("ref") == "main" and
-               pr.get("head", {}).get("ref") == branch
-               for pr in run.get("pull_requests", []))
+    associations = run.get("pull_requests")
+    # After integration/automatic branch deletion GitHub can return an
+    # explicitly empty association list. Only a provider-verified merged PR
+    # may substitute its own commit membership; conflicting associations do
+    # not qualify. prior_proof still binds the exact PR, base, head and tree.
+    if associations == []:
+        return run["head_sha"] in merged_heads
+    return isinstance(associations, list) and any(
+        pr.get("number") == number and
+        pr.get("base", {}).get("ref") == "main" and
+        pr.get("head", {}).get("ref") == branch
+        for pr in associations)
 
 
 def successful_step(job, name):
@@ -164,34 +172,51 @@ def pr_context(base, head):
                 or pr["head"]["sha"] != head or pr["head"]["repo"]["full_name"] != REPO
                 or git("rev-parse", "HEAD^1") != base or git("rev-parse", "HEAD^2") != head):
             return None
-        return pr["number"], pr["head"]["ref"]
+        return pr["number"], pr["head"]["ref"], None
     if (event != "push" or os.environ.get("GITHUB_REF") != "refs/heads/main"
             or git("rev-parse", "HEAD") != head or git("rev-parse", "HEAD^") != base):
         return None
     matches = [pr for pr in api(f"/commits/{head}/pulls?per_page=100")
                if pr.get("merge_commit_sha") == head and pr.get("merged_at")
                and pr.get("base", {}).get("ref") == "main"
-               and (pr.get("head", {}).get("repo") or {}).get("full_name") == REPO]
+               and pr.get("base", {}).get("sha") == base
+               and (pr.get("base", {}).get("repo") or {}).get("full_name") == REPO
+               and (pr.get("head", {}).get("repo") or {}).get("full_name") == REPO
+               and SHA.fullmatch(pr.get("head", {}).get("sha") or "")]
     if len(matches) != 1:
         return None
-    return matches[0]["number"], matches[0]["head"]["ref"]
+    return matches[0]["number"], matches[0]["head"]["ref"], matches[0]["head"]["sha"]
 
 
 def reusable(base, head, needed, image, db):
     context = pr_context(base, head)
     if not context or not image:
         return {}
-    number, branch = context
+    number, branch, merged_head = context
     # Bounded API page; absence or older evidence simply runs fresh checks.
     from urllib.parse import urlencode
     query = urlencode(dict(branch=branch, event="pull_request", status="success", per_page=20))
     runs = api("/actions/workflows/baseline.yml/runs?" + query)["workflow_runs"]
     reused = {}
+    merged_heads = {merged_head} if merged_head else set()
+    looked_up_membership = False
     deadline = time.monotonic() + 20  # optimization budget; never a validation limit
     for run in runs:
         if time.monotonic() >= deadline:
             break
-        if not same_pr(run, number, branch):
+        if (merged_head and run.get("pull_requests") == [] and
+                run.get("head_sha") not in merged_heads and not looked_up_membership):
+            # A follow-up PR run may itself have reused fresh proofs from an
+            # earlier head. Recover only known members of this merged PR.
+            # Missing/partial history means fresh checks, never assumed reuse.
+            looked_up_membership = True
+            try:
+                merged_heads.update(item["sha"] for item in
+                                    api(f"/pulls/{number}/commits?per_page=100")
+                                    if SHA.fullmatch(item.get("sha") or ""))
+            except (OSError, subprocess.SubprocessError, ValueError, KeyError, TypeError):
+                pass
+        if not same_pr(run, number, branch, merged_heads):
             continue
         try:
             prior = prior_proof(run, base, number, image, db)

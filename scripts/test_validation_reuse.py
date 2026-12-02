@@ -2,6 +2,7 @@
 """Provider-bound fresh proof reuse and actual effective-tree invalidation."""
 import copy
 import json
+import os
 import pathlib
 import subprocess
 import tempfile
@@ -9,7 +10,7 @@ import unittest
 from unittest.mock import patch
 
 from validation_reuse import (MARKER, REPO, WORKFLOW, RECORD_STEP, logged_identity,
-                              same_pr, prior_proof, reusable, unchanged_proofs)
+                              same_pr, prior_proof, pr_context, reusable, unchanged_proofs)
 from validation_scope import FULL, proofs
 
 BASE, SOURCE, HEAD, TREE, MERGE = [c * 40 for c in "abcde"]
@@ -103,6 +104,74 @@ class ReuseTests(unittest.TestCase):
         self.record["base"] = SOURCE
         self.assertIsNone(self.result())
 
+    def test_deleted_branch_association_requires_verified_merged_head(self):
+        self.run["pull_requests"] = []
+        self.assertFalse(same_pr(self.run, 143, "feature"))
+        self.assertFalse(same_pr(self.run, 143, "feature", {SOURCE}))
+        self.assertTrue(same_pr(self.run, 143, "feature", {HEAD}))
+        self.run["head_repository"] = {"full_name": "other/repo"}
+        self.assertFalse(same_pr(self.run, 143, "feature", {HEAD}))
+        self.run["head_repository"] = {"full_name": REPO}
+        self.run["pull_requests"] = [{"number": 144, "base": {"ref": "main"},
+                                      "head": {"ref": "feature"}}]
+        self.assertFalse(same_pr(self.run, 143, "feature", {HEAD}))
+        del self.run["pull_requests"]
+        self.assertFalse(same_pr(self.run, 143, "feature", {HEAD}))
+
+    def test_main_context_binds_provider_merge_base_repo_and_source_head(self):
+        pr = dict(number=143, merged_at="2026-12-02T00:00:00Z",
+                  merge_commit_sha=MERGE,
+                  base={"ref": "main", "sha": BASE, "repo": {"full_name": REPO}},
+                  head={"ref": "feature", "sha": HEAD, "repo": {"full_name": REPO}})
+        with patch.dict(os.environ, {"GITHUB_REPOSITORY": REPO,
+                                    "GITHUB_EVENT_NAME": "push",
+                                    "GITHUB_REF": "refs/heads/main"}), \
+             patch("validation_reuse.git", side_effect=lambda *args: MERGE if args[-1] == "HEAD" else BASE), \
+             patch("validation_reuse.api", return_value=[pr]) as provider:
+            self.assertEqual(pr_context(BASE, MERGE), (143, "feature", HEAD))
+            provider.assert_called_with(f"/commits/{MERGE}/pulls?per_page=100")
+            for section, field, wrong in (
+                ("base", "sha", SOURCE), ("base", "ref", "other"),
+                ("base", "repo", {"full_name": "other/repo"}),
+                ("head", "sha", ""), ("head", "repo", {"full_name": "other/repo"}),
+            ):
+                with self.subTest(section=section, field=field):
+                    original = pr[section][field]
+                    pr[section][field] = wrong
+                    self.assertIsNone(pr_context(BASE, MERGE))
+                    pr[section][field] = original
+            provider.return_value = [pr, pr]
+            self.assertIsNone(pr_context(BASE, MERGE))
+
+    def test_post_merge_reuses_exact_and_prior_heads_only_with_membership(self):
+        self.run["pull_requests"] = []
+        needed = FRESH
+        def provider(path, **kwargs):
+            if path.startswith("/pulls/143/commits"):
+                return [{"sha": SOURCE}, {"sha": HEAD}]
+            return self.api(path, **kwargs)
+        with patch("validation_reuse.pr_context", return_value=(143, "feature", HEAD)), \
+             patch("validation_reuse.api", side_effect=provider) as api, \
+             patch("validation_reuse.unchanged_proofs", return_value=proofs(FULL)):
+            self.assertEqual(reusable(BASE, MERGE, needed, IMAGE, DB), {name: 12 for name in needed})
+            self.assertFalse(any("/pulls/143/commits" in call.args[0] for call in api.call_args_list))
+        with patch("validation_reuse.pr_context", return_value=(143, "feature", SOURCE)), \
+             patch("validation_reuse.api", side_effect=provider), \
+             patch("validation_reuse.unchanged_proofs", return_value=proofs(FULL)):
+            self.assertEqual(reusable(BASE, MERGE, needed, IMAGE, DB), {name: 12 for name in needed})
+        def unrelated(path, **kwargs):
+            if path.startswith("/pulls/143/commits"):
+                return [{"sha": SOURCE}]
+            return self.api(path, **kwargs)
+        with patch("validation_reuse.pr_context", return_value=(143, "feature", SOURCE)), \
+             patch("validation_reuse.api", side_effect=unrelated), \
+             patch("validation_reuse.unchanged_proofs", return_value=proofs(FULL)):
+            self.assertEqual(reusable(BASE, MERGE, needed, IMAGE, DB), {})
+        with patch("validation_reuse.pr_context", return_value=(143, "feature", None)), \
+             patch("validation_reuse.api", side_effect=provider), \
+             patch("validation_reuse.unchanged_proofs", return_value=proofs(FULL)):
+            self.assertEqual(reusable(BASE, SOURCE, needed, IMAGE, DB), {})
+
     def test_reject_unsuccessful_or_missing_step_and_unknown_proofs(self):
         self.job["conclusion"] = "failure"
         self.assertIsNone(self.result())
@@ -124,7 +193,7 @@ class ReuseTests(unittest.TestCase):
 
     def test_reuse_only_intersection_of_fresh_unaffected_and_required(self):
         needed = {"backend:core", "backend:media", "browser:oauth", "routing_tests"}
-        with patch("validation_reuse.pr_context", return_value=(143, "feature")), \
+        with patch("validation_reuse.pr_context", return_value=(143, "feature", None)), \
              patch("validation_reuse.api", side_effect=self.api), \
              patch("validation_reuse.unchanged_proofs", return_value={"backend:media", "routing_tests", "browser:oauth"}):
             self.assertEqual(reusable(BASE, SOURCE, needed, IMAGE, DB),
