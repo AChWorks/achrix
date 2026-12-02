@@ -99,7 +99,7 @@ def component_proofs(scopes, browsers, owner, path):
     if owner == "oauth":
         if path not in OAUTH_BACKEND_TESTS:
             browsers.add("oauth")
-    if owner in NOTES_MODULES and not path.endswith("_test.go"):
+    if owner in NOTES_MODULES and not (path.endswith("_test.go") or path.startswith("media/testdata/")):
         scopes.update(("consumer", "notes-unit"))
         if owner not in NOTES_NON_BROWSER_MODULES:
             browsers.add("notes")

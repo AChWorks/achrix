@@ -21,8 +21,14 @@ def runtime_sources(root, module, modules):
     for source in sorted(root.rglob("*")):
         relative = source.relative_to(root)
         repository_relative = relative if module["directory"] == "." else Path(module["directory"]) / relative
-        if ((source.suffix not in EXTENSIONS and source.name not in {"go.mod", "go.sum"}) or source.name.endswith("_test.go")
-                or not owns_path(module, repository_relative.as_posix(), modules)):
+        # Existing embeds include assets/*, locales/*.json and migrations/*.sql.
+        # In particular, do not let a newly embedded non-code asset escape
+        # source verification merely because its extension is not known.
+        embedded_asset = "assets" in relative.parts[:-1]
+        test_only = source.name.endswith("_test.go") or (
+            module["name"] == "media" and relative.parts[0] == "testdata")
+        if ((not embedded_asset and source.suffix not in EXTENSIONS and source.name not in {"go.mod", "go.sum"})
+                or test_only or not owns_path(module, repository_relative.as_posix(), modules)):
             continue
         if source.is_symlink():
             raise ValueError("source boundary contains symlink")

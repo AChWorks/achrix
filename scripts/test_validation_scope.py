@@ -43,6 +43,7 @@ class SelectionTests(unittest.TestCase):
         for path in ("go.mod", "go.sum"):
             self.assertEqual(classify([("M", "fixtures/notes/" + path)]),
                              choice("consumer,notes-unit", "notes", True))
+        self.assertEqual(classify([("M", "media/testdata/sample.png")]), choice("media", postgres=True))
         self.assertEqual(classify([("M", "fixtures/notes/media_test.go")]),
                          choice("consumer", "notes", True))
         self.assertEqual(classify([("M", "fixtures/notes/internal/domain/note.go")]),
