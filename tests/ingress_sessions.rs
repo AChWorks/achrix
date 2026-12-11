@@ -1,7 +1,10 @@
 // SPDX-License-Identifier: MPL-2.0
 //! Ordinary management session and binding qualification in a disposable
-//! application instance. The handler is only a synthetic counter.
+//! application instance. The shared HTTP fixture is test-only.
+#[path = "support/management.rs"]
+mod management;
 use app::{
+    accounts::{self, Accounts, CreationOutcome, Grants, LoginNamespace},
     config::topology::{Scope, Topology},
     sessions,
     sites::{
@@ -12,11 +15,17 @@ use app::{
 use cookie::Cookie;
 use laravel::{
     Application, Result,
-    config::Env,
+    auth::UserProvider,
     db,
-    session::{Session, SessionStore},
+    hash::Password,
+    session::SessionStore,
+    task,
     testing::{MakesHttpRequests, TestResponse},
+    time::ToSpan,
 };
+use management::{ENTERED, RELEASED};
+use serde_json::json;
+use std::sync::atomic::Ordering;
 use uuid::Uuid;
 
 const A: &str = "10000000-0000-4000-8000-000000000002";
@@ -40,43 +49,44 @@ fn canonical_binding_addresses() -> Result<()> {
     Ok(())
 }
 
-async fn counter(session: Session) -> Result<String> {
-    let scope = ingress::current_management()?.scope;
-    let count = session.get::<u64>("fixture.count").unwrap_or(0) + 1;
-    session.put("fixture.count", count);
-    Ok(format!("{}:{count}", scope.connection_name()))
+async fn await_held() -> Result<()> {
+    task::timeout(8.seconds(), async {
+        while !ENTERED.load(Ordering::Acquire) {
+            task::sleep(10.milliseconds()).await;
+        }
+    })
+    .await
+}
+
+fn reset_hold() {
+    ENTERED.store(false, Ordering::Release);
+    RELEASED.store(false, Ordering::Release);
 }
 
 fn fixture() -> Application {
-    let path = std::path::PathBuf::from(std::env::var("ACHRIX_TOPOLOGY_FILE").unwrap());
-    let topology = Topology::load(&path).unwrap();
-    app::app::configure(Env::from_process(), topology, None, false, path)
-        .unwrap()
-        .with_env("SESSION_COOKIE", "achrix_session")
-        .with_env("SESSION_ENCRYPT", "true")
-        .with_env("SESSION_LIFETIME", "2")
-        .with_routing(|r, _| {
-            r.web(|r| {
-                r.get("/probe", counter);
-                r.get("/team/probe", counter);
-                r.get("/control/probe", counter);
-            });
-        })
-        .create()
+    fixture_with_rounds("4")
 }
 
-fn check_cookie(response: &TestResponse, scope: Scope, path: &str, minutes: i32) {
+fn fixture_with_rounds(rounds: &str) -> Application {
+    management::builder(rounds, true).unwrap().create()
+}
+
+fn scoped_cookie(response: &TestResponse, scope: Scope) -> Cookie<'_> {
     let suffix = match scope {
         Scope::Control => "_control".to_owned(),
         Scope::Site(id) => format!("_site_{}", id.simple()),
     };
-    let cookie = response
+    response
         .headers()
         .get_all("set-cookie")
         .iter()
         .filter_map(|h| Cookie::parse_encoded(h.to_str().ok()?).ok())
         .find(|c| c.name().starts_with("achrix_session_") && c.name().ends_with(&suffix))
-        .expect("expected scoped session cookie");
+        .expect("expected scoped session cookie")
+}
+
+fn check_cookie(response: &TestResponse, scope: Scope, path: &str, minutes: i32) {
+    let cookie = scoped_cookie(response, scope);
     assert_eq!(cookie.path(), Some(path));
     assert_eq!(cookie.domain(), None);
     assert_eq!(cookie.secure(), Some(true));
@@ -193,5 +203,519 @@ async fn postgres_ingress_sessions() -> Result<()> {
     println!(
         "PASS: catalog binding ownership, native cookie attributes, persisted ordinary sessions, renewal, expiry and scoped cleanup"
     );
+    // A disabled deeper declaration still owns its path. Verify the
+    // public resolver and actual management middleware without falling
+    // back to the parent binding. Only synthetic catalog rows are changed.
+    let b_id = B;
+    recreated
+        .scope(async || {
+            db::query!(
+                db::connection("control")?,
+                "UPDATE sites SET enabled=false WHERE id={b_id}::uuid"
+            )
+            .update()
+            .await?;
+            let config = laravel::config();
+            let topology = config.section::<Topology>();
+            assert!(
+                ingress::resolve(
+                    topology,
+                    "https://a.example.test",
+                    "/news/item",
+                    Channel::Public
+                )
+                .await?
+                .is_none()
+            );
+            assert_eq!(
+                ingress::resolve(
+                    topology,
+                    "https://a.example.test",
+                    "/newspaper",
+                    Channel::Public
+                )
+                .await?
+                .unwrap()
+                .scope,
+                site(A)
+            );
+            Ok::<(), laravel::Error>(())
+        })
+        .await?;
+    recreated
+        .get(format!("{B_URL}/probe"))
+        .await
+        .assert_not_found();
+    recreated
+        .get(format!("{A_URL}/probe"))
+        .with_cookies_from(&renewed)
+        .await
+        .assert_ok();
+    recreated
+        .scope(async || {
+            db::query!(
+                db::connection("control")?,
+                "UPDATE sites SET enabled=true WHERE id={b_id}::uuid"
+            )
+            .update()
+            .await?;
+            Ok::<(), laravel::Error>(())
+        })
+        .await?;
+    println!("PASS: disabled deeper binding retains path ownership without parent fallback");
+    authenticated_journey(&recreated).await
+}
+
+fn session_id(response: &TestResponse, scope: Scope) -> String {
+    response
+        .cookie(scoped_cookie(response, scope).name())
+        .expect("expected persisted scoped session cookie")
+}
+
+async fn row_exists(app: &Application, id: &str, scope: Scope) -> Result<bool> {
+    let scope = scope.connection_name();
+    app.scope(async || {
+        Ok(db::query!(
+            db::connection("control")?,
+            "SELECT EXISTS(SELECT 1 FROM interactive_sessions WHERE id={id} AND scope={scope})"
+        )
+        .scalar::<bool>()
+        .await?
+        .unwrap_or(false))
+    })
+    .await
+}
+
+async fn row_lifetime(app: &Application, id: &str, minutes: i32) -> Result<bool> {
+    app.scope(async || {
+        Ok(db::query!(db::connection("control")?,
+            "SELECT expires_at-last_activity=make_interval(mins=>{minutes}) FROM interactive_sessions WHERE id={id}")
+            .scalar::<bool>().await?.unwrap_or(false))
+    }).await
+}
+
+async fn local_session(app: &Application, base: &str, login: &str, password: &str) -> TestResponse {
+    let response = app
+        .post(format!("{base}/login/local"))
+        .json(json!({"login":login,"password":password}))
+        .await;
+    response.assert_ok();
+    response
+}
+
+// The shell fixture runs postgres_accounts first. Its three owner accounts
+// have equal local IDs and independent credentials; use those retained
+// identities, then create a separate shared credential for this journey.
+async fn authenticated_journey(app: &Application) -> Result<()> {
+    const CONTROL_PASSWORD: &str = "synthetic-control-password";
+    const A_PASSWORD: &str = "synthetic-local-a-password";
+    const B_PASSWORD: &str = "synthetic-local-b-password";
+    const SHARED: &str = "synthetic-persistent-shared-password";
+    const CHANGED: &str = "synthetic-persistent-new-password";
+    let member = Grants {
+        administrator: false,
+        content_read: true,
+        draft_edit: false,
+    };
+    let editor = Grants {
+        administrator: false,
+        content_read: false,
+        draft_edit: true,
+    };
+    let shared_id = Uuid::from_u128(201);
+    let (control, a_link, b_link) = app
+        .scope(async || {
+            accounts::with_request_scope(Scope::Control);
+            accounts::with_login_namespace(LoginNamespace::Local);
+            let control = Accounts
+                .find_for_login("owner")
+                .await?
+                .expect("fixture Control owner");
+            let password = Password::from(SHARED.to_owned());
+            assert_eq!(
+                accounts::create_shared_identity(
+                    &control,
+                    shared_id,
+                    "persistent-shared",
+                    &password
+                )
+                .await?,
+                CreationOutcome::Created(shared_id)
+            );
+            let CreationOutcome::Created(a_link) = accounts::create_linked(
+                &control,
+                Uuid::parse_str(A).unwrap(),
+                Uuid::from_u128(202),
+                shared_id,
+                editor,
+            )
+            .await?
+            else {
+                panic!("fresh A link")
+            };
+            let CreationOutcome::Created(b_link) = accounts::create_linked(
+                &control,
+                Uuid::parse_str(B).unwrap(),
+                Uuid::from_u128(203),
+                shared_id,
+                member,
+            )
+            .await?
+            else {
+                panic!("fresh B link")
+            };
+            Ok::<_, laravel::Error>((control, a_link, b_link))
+        })
+        .await?;
+
+    let guest = app.get(format!("{A_URL}/probe")).await;
+    guest.assert_ok();
+    let guest_id = session_id(&guest, site(A));
+    let a = app
+        .post(format!("{A_URL}/login/local"))
+        .with_cookies_from(&guest)
+        .json(json!({"login":"owner","password":A_PASSWORD}))
+        .await;
+    a.assert_ok().assert_see("1:owner");
+    let a_id = session_id(&a, site(A));
+    assert_ne!(a_id, guest_id);
+    assert!(!row_exists(app, &guest_id, site(A)).await?);
+    assert!(row_exists(app, &a_id, site(A)).await?);
+    let b = local_session(app, B_URL, "owner", B_PASSWORD).await;
+    let c = local_session(app, CONTROL_URL, "owner", CONTROL_PASSWORD).await;
+    assert!(row_exists(app, &session_id(&b, site(B)), site(B)).await?);
+    assert!(row_exists(app, &session_id(&c, Scope::Control), Scope::Control).await?);
+    let restarted = fixture();
+    for (url, response, expected) in [
+        (A_URL, &a, format!("site:{A}:1:owner:true:true")),
+        (B_URL, &b, format!("site:{B}:1:owner:true:false")),
+        (CONTROL_URL, &c, "control:1:owner:true:true".to_owned()),
+    ] {
+        restarted
+            .get(format!("{url}/who"))
+            .with_cookies_from(response)
+            .await
+            .assert_ok()
+            .assert_see(&expected);
+    }
+    println!(
+        "PASS: equal local IDs authenticated through verified management ingress, native rotation and PostgreSQL persistence across application recreation"
+    );
+
+    // Native verified Control authority can perform one selected-site
+    // operation without borrowing a site's authenticated identity.
+    restarted
+        .post(format!("{A_URL}/selected"))
+        .with_cookies_from(&a)
+        .json(json!({}))
+        .await
+        .assert_forbidden();
+    restarted
+        .post(format!("{B_URL}/selected"))
+        .with_cookies_from(&b)
+        .json(json!({}))
+        .await
+        .assert_forbidden();
+    let selected = restarted
+        .post(format!("{CONTROL_URL}/selected"))
+        .with_cookies_from(&c)
+        .json(json!({}))
+        .await;
+    selected.assert_ok();
+    let selected_id = selected
+        .text()
+        .strip_prefix("created:")
+        .expect("fresh selected-site account")
+        .to_owned();
+    restarted
+        .post(format!("{CONTROL_URL}/selected"))
+        .with_cookies_from(&c)
+        .json(json!({}))
+        .await
+        .assert_ok()
+        .assert_see(&format!("retained:{selected_id}"));
+    let selected_login = local_session(
+        &restarted,
+        B_URL,
+        "persistent-selected",
+        "synthetic-persistent-selected-password",
+    )
+    .await;
+    restarted
+        .get(format!("{B_URL}/who"))
+        .with_cookies_from(&selected_login)
+        .await
+        .assert_ok()
+        .assert_see(&format!(
+            "site:{B}:{selected_id}:persistent-selected:true:false"
+        ));
+    println!(
+        "PASS: selected-site current authority and exact retained account retry through verified ingress"
+    );
+
+    // Same-session ordinary requests overlap with a legitimate policy
+    // change. Both authorized reads may finish; subsequent renewal uses
+    // the current policy, not the value from request start.
+    reset_hold();
+    let held = restarted
+        .get(format!("{A_URL}/held-who"))
+        .with_cookies_from(&a);
+    let pending = restarted
+        .scope(async || task::spawn(async move { held.await }))
+        .await;
+    await_held().await?;
+    let ordinary = restarted
+        .get(format!("{A_URL}/who"))
+        .with_cookies_from(&a)
+        .await;
+    ordinary.assert_ok();
+    restarted
+        .scope(async || sessions::set_idle_minutes(&control, site(A), Some(180)).await)
+        .await?;
+    RELEASED.store(true, Ordering::Release);
+    let completed = task::timeout(8.seconds(), pending).await??;
+    completed.assert_ok();
+    assert!(row_lifetime(&restarted, &a_id, 180).await?);
+    check_cookie(&completed, site(A), "/", 180);
+    restarted
+        .get(format!("{A_URL}/who"))
+        .with_cookies_from(&completed)
+        .await
+        .assert_ok();
+    // The current Control default changes inherited sessions, not
+    // independent site overrides. Check the actual retained auth rows.
+    restarted
+        .scope(async || sessions::set_idle_minutes(&control, Scope::Control, Some(120)).await)
+        .await?;
+    assert!(row_lifetime(&restarted, &session_id(&c, Scope::Control), 120).await?);
+    assert!(row_lifetime(&restarted, &session_id(&b, site(B)), 240).await?);
+    assert!(row_lifetime(&restarted, &a_id, 180).await?);
+    restarted
+        .scope(async || sessions::set_idle_minutes(&control, Scope::Control, None).await)
+        .await?;
+    println!("PASS: overlapping ordinary authenticated requests and current idle-policy renewal");
+
+    // Ordinary logout invalidates only this device's session. An already
+    // admitted read may finish, but must not renew the destroyed record.
+    let a_other = local_session(&restarted, A_URL, "owner", A_PASSWORD).await;
+    reset_hold();
+    let held = restarted
+        .get(format!("{A_URL}/held-who"))
+        .with_cookies_from(&completed);
+    let pending = restarted
+        .scope(async || task::spawn(async move { held.await }))
+        .await;
+    await_held().await?;
+    let logged_out = restarted
+        .post(format!("{A_URL}/logout"))
+        .with_cookies_from(&completed)
+        .json(json!({}))
+        .await;
+    logged_out.assert_ok();
+    RELEASED.store(true, Ordering::Release);
+    let completed_read = task::timeout(8.seconds(), pending).await??;
+    completed_read.assert_ok();
+    assert!(!row_exists(&restarted, &a_id, site(A)).await?);
+    assert!(
+        completed_read
+            .headers()
+            .get_all("set-cookie")
+            .iter()
+            .filter_map(|h| Cookie::parse_encoded(h.to_str().ok()?).ok())
+            .all(|cookie| !cookie.name().starts_with("achrix_session_"))
+    );
+    restarted
+        .get(format!("{A_URL}/who"))
+        .with_cookies_from(&logged_out)
+        .await
+        .assert_unauthorized();
+    restarted
+        .get(format!("{A_URL}/who"))
+        .with_cookies_from(&a_other)
+        .await
+        .assert_ok();
+    println!(
+        "PASS: ordinary device logout and concurrent read preserve independent session lifecycle"
+    );
+
+    let a_shared = restarted
+        .post(format!("{A_URL}/login/shared"))
+        .json(json!({"login":"persistent-shared","password":SHARED}))
+        .await;
+    let b_shared = restarted
+        .post(format!("{B_URL}/login/shared"))
+        .json(json!({"login":"persistent-shared","password":SHARED}))
+        .await;
+    a_shared.assert_ok();
+    b_shared.assert_ok();
+    restarted
+        .get(format!("{A_URL}/who"))
+        .with_cookies_from(&a_shared)
+        .await
+        .assert_ok()
+        .assert_see(&format!("{a_link}:persistent-shared:false:true"));
+    restarted
+        .get(format!("{B_URL}/who"))
+        .with_cookies_from(&b_shared)
+        .await
+        .assert_ok()
+        .assert_see(&format!("{b_link}:persistent-shared:true:false"));
+    restarted
+        .scope(async || accounts::set_grants(&control, site(A), a_link, member).await)
+        .await?;
+    restarted
+        .get(format!("{A_URL}/who"))
+        .with_cookies_from(&a_shared)
+        .await
+        .assert_ok()
+        .assert_see(&format!("{a_link}:persistent-shared:true:false"));
+    // Password change uses the native provider, fingerprint and ID
+    // rotation. The other linked site has its own session and current
+    // access is governed by the one changed credential.
+    let old_a = session_id(&a_shared, site(A));
+    let changed = restarted
+        .post(format!("{A_URL}/change"))
+        .with_cookies_from(&a_shared)
+        .json(json!({"current":SHARED,"next":CHANGED}))
+        .await;
+    changed.assert_ok();
+    let new_a = session_id(&changed, site(A));
+    assert_ne!(old_a, new_a);
+    assert!(!row_exists(&restarted, &old_a, site(A)).await?);
+    let rehashed = fixture_with_rounds("5");
+    rehashed
+        .get(format!("{A_URL}/who"))
+        .with_cookies_from(&changed)
+        .await
+        .assert_ok();
+    rehashed
+        .get(format!("{B_URL}/who"))
+        .with_cookies_from(&b_shared)
+        .await
+        .assert_unauthorized();
+    let b_new = rehashed
+        .post(format!("{B_URL}/login/shared"))
+        .json(json!({"login":"persistent-shared","password":CHANGED}))
+        .await;
+    b_new.assert_ok();
+    rehashed
+        .get(format!("{B_URL}/who"))
+        .with_cookies_from(&b_new)
+        .await
+        .assert_ok();
+    let shared_key = shared_id.to_string();
+    rehashed
+        .scope(async || {
+            assert_eq!(
+                db::query!(
+                    db::connection("control")?,
+                    "SELECT hash_revision FROM credentials WHERE id={shared_key}::uuid"
+                )
+                .scalar::<i64>()
+                .await?,
+                Some(3)
+            );
+            accounts::set_account_enabled(&control, site(B), b_link, false).await?;
+            accounts::set_account_enabled(&control, site(B), b_link, true).await
+        })
+        .await?;
+    rehashed
+        .get(format!("{B_URL}/who"))
+        .with_cookies_from(&b_new)
+        .await
+        .assert_unauthorized();
+    rehashed
+        .get(format!("{B_URL}/who"))
+        .with_cookies_from(&b)
+        .await
+        .assert_ok();
+    rehashed
+        .get(format!("{CONTROL_URL}/who"))
+        .with_cookies_from(&c)
+        .await
+        .assert_ok();
+    // Reestablish current sessions after rehash/membership rotation.
+    // Unlinking A leaves B's membership and shared credential current.
+    let a_current = rehashed
+        .post(format!("{A_URL}/login/shared"))
+        .json(json!({"login":"persistent-shared","password":CHANGED}))
+        .await;
+    let b_current = rehashed
+        .post(format!("{B_URL}/login/shared"))
+        .json(json!({"login":"persistent-shared","password":CHANGED}))
+        .await;
+    a_current.assert_ok();
+    b_current.assert_ok();
+    rehashed
+        .scope(async || {
+            accounts::unlink_shared(&control, Uuid::parse_str(A).unwrap(), a_link).await
+        })
+        .await?;
+    rehashed
+        .get(format!("{A_URL}/who"))
+        .with_cookies_from(&a_current)
+        .await
+        .assert_unauthorized();
+    rehashed
+        .get(format!("{B_URL}/who"))
+        .with_cookies_from(&b_current)
+        .await
+        .assert_ok();
+    rehashed
+        .scope(async || {
+            accounts::set_credential_enabled(&control, Scope::Control, shared_id, false).await?;
+            accounts::set_credential_enabled(&control, Scope::Control, shared_id, true).await
+        })
+        .await?;
+    rehashed
+        .get(format!("{B_URL}/who"))
+        .with_cookies_from(&b_current)
+        .await
+        .assert_unauthorized();
+    rehashed
+        .get(format!("{B_URL}/who"))
+        .with_cookies_from(&b)
+        .await
+        .assert_ok();
+    rehashed
+        .get(format!("{CONTROL_URL}/who"))
+        .with_cookies_from(&c)
+        .await
+        .assert_ok();
+    println!(
+        "PASS: shared credential, current independent grants, native password rotation, rehash, membership unlink and credential revocation using persisted sessions"
+    );
+
+    // Expiry/cleanup on an authenticated session using fixture timestamps.
+    let other_id = session_id(&a_other, site(A));
+    rehashed.scope(async || {
+        let conn=db::connection("control")?;
+        db::query!(conn,"UPDATE interactive_sessions SET last_activity=statement_timestamp()-interval '10 minutes',expires_at=statement_timestamp()+interval '170 minutes' WHERE id={other_id}").update().await?;
+        Ok::<(),laravel::Error>(())
+    }).await?;
+    let renewed = rehashed
+        .get(format!("{A_URL}/who"))
+        .with_cookies_from(&a_other)
+        .await;
+    renewed.assert_ok();
+    assert!(row_lifetime(&rehashed, &other_id, 180).await?);
+    rehashed.scope(async || {
+        let conn=db::connection("control")?;
+        assert!(db::query!(conn,"SELECT last_activity > statement_timestamp()-interval '1 minute' FROM interactive_sessions WHERE id={other_id}").scalar::<bool>().await?.unwrap_or(false));
+        db::query!(conn,"UPDATE interactive_sessions SET last_activity=statement_timestamp()-interval '181 minutes',expires_at=statement_timestamp()-interval '1 minute' WHERE id={other_id}").update().await?;
+        sessions::ScopedStore.collect_garbage(std::time::Duration::from_secs(1)).await
+    }).await?;
+    assert!(!row_exists(&rehashed, &other_id, site(A)).await?);
+    rehashed
+        .get(format!("{A_URL}/who"))
+        .with_cookies_from(&renewed)
+        .await
+        .assert_unauthorized();
+    rehashed
+        .get(format!("{B_URL}/who"))
+        .with_cookies_from(&b)
+        .await
+        .assert_ok();
+    println!("PASS: authenticated persistent renewal, expiry and scoped cleanup");
     Ok(())
 }

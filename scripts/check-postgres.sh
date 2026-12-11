@@ -155,6 +155,16 @@ printf 'site-data' >"$work/a/retained.txt"
 # The previous Control prefix already has its site/account schema.
 # Reenter forward migration with the existing root binding and private data.
 admin -d "${prefix}_control" -c "DROP TABLE interactive_sessions, interactive_session_defaults; ALTER TABLE sites DROP COLUMN session_idle_minutes, DROP COLUMN public_base_path, DROP COLUMN management_base_path; DROP INDEX sites_public_origin_idx, sites_management_origin_idx; DELETE FROM migrations WHERE migration IN ('0004_site_bindings','0005_scoped_sessions')" >/dev/null
+# The old registration path canonicalized origins but did not reject
+# two distinct site owners at the same address. Retain that representable
+# old state and prove atomic refusal; never guess which owner should win.
+admin -d "${prefix}_control" -c "INSERT INTO sites (id,public_origin,management_origin) VALUES ('$b','https://a.example.test','https://manage-b.example.test')" >/dev/null
+expect_failure ambiguous-retained-bindings "Ambiguous retained site bindings" migrate control
+test "$(admin -At -d "${prefix}_control" -c "SELECT count(*) FROM sites")" = 2
+test "$(admin -At -d "${prefix}_control" -c "SELECT count(*) FROM information_schema.columns WHERE table_name='sites' AND column_name IN ('public_base_path','management_base_path')")" = 0
+test "$(admin -At -d "${prefix}_control" -c "SELECT count(*) FROM migrations WHERE migration IN ('0004_site_bindings','0005_scoped_sessions')")" = 0
+# Reconcile only the synthetic conflicting catalog record, then reenter.
+admin -d "${prefix}_control" -c "DELETE FROM sites WHERE id='$b'" >/dev/null
 migrate control
 test "$(admin -At -d "${prefix}_control" -c "SELECT public_base_path='/' AND management_base_path='/' FROM sites WHERE id='$a'")" = t
 test "$(admin -At -d "${prefix}_control" -c 'SELECT idle_minutes FROM interactive_session_defaults')" = 129600
@@ -180,6 +190,14 @@ test "$(cat "$work/b/.achrix-site-owner")" = "$b"
 "$app" achrix:ready
 "$app" achrix:ready --site "$a"
 "$app" achrix:ready --site "$b"
+python3 - <<'PYTHON'
+import json,os,pathlib
+path=pathlib.Path(os.environ["ACHRIX_TOPOLOGY_FILE"])
+topology=json.loads(path.read_text())
+topology["control_management_url"]="https://manage-a.example.test/team"
+(path.parent/"conflicting-control.json").write_text(json.dumps(topology))
+PYTHON
+expect_failure conflicting-retained-control-readiness "Conflicting site binding ownership" env ACHRIX_TOPOLOGY_FILE="$work/conflicting-control.json" "$app" achrix:ready
 expect_failure wrong-database-readiness "database ownership does not match configured identity" env ACHRIX_TOPOLOGY_FILE="$work/wrong.json" "$app" achrix:ready --site "$a"
 expect_failure wrong-database-migration "database ownership does not match configured identity" env ACHRIX_TOPOLOGY_FILE="$work/wrong.json" ACHRIX_MIGRATION_TARGET="site:$a" "$app" migrate --force
 ACHRIX_TOPOLOGY_FILE="$work/offline.json" "$app" achrix:site "$b"
@@ -250,3 +268,9 @@ for attempt in 1 2; do
     kill "$server"; wait "$server" || true; server=
 done
 echo 'PASS: PostgreSQL ownership, native migration targeting/reentry, retained-data refusal, independent grants, catalog retry, root identity, offline-site catalog, restart and HTTP health'
+
+# Optional real TLS/browser qualification uses the same disposable accounts
+# and a test-only executable; the normal CI profile needs no proxy/browser.
+if [[ -n "${ACHRIX_TEST_HTTPS:-}" ]]; then
+    bash scripts/check-management-https.sh
+fi
