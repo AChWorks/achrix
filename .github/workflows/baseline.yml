@@ -1,0 +1,56 @@
+# SPDX-License-Identifier: MPL-2.0
+name: AChrix baseline
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+permissions:
+  contents: read
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+jobs:
+  baseline:
+    name: baseline
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - name: Check documentation transition
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha || github.event.before }}
+        run: |
+          set -euo pipefail
+          if git cat-file -e "$BASE_SHA^{commit}" 2>/dev/null; then
+            git diff --check "$BASE_SHA" HEAD
+          else
+            git show --format= --check HEAD
+          fi
+          python3 - <<'PYTHON'
+          from pathlib import Path
+          import re
+          import subprocess
+          from urllib.parse import unquote, urlsplit
+
+          root = Path.cwd().resolve()
+          errors = []
+          # This transition contains ordinary Markdown file links. Full descriptor
+          # validation and review of external/fragment references are separate.
+          files = subprocess.check_output(["git", "ls-files", "-z", "*.md"]).decode().split("\0")
+          for name in filter(None, files):
+              source = root / name
+              for target in re.findall(r"\]\(([^\s)]+)\)", source.read_text(encoding="utf-8")):
+                  parsed = urlsplit(target)
+                  if parsed.scheme or parsed.netloc or not parsed.path:
+                      continue
+                  dest = (source.parent / unquote(parsed.path)).resolve()
+                  if not dest.is_relative_to(root) or not dest.exists():
+                      errors.append(f"{name}: {target}")
+          if errors:
+              raise SystemExit("Broken local Markdown targets:\n" + "\n".join(errors))
+          print("Local Markdown targets resolved")
+          PYTHON
+          git rev-parse HEAD HEAD^{tree}

@@ -1,0 +1,9 @@
+# Contributing
+
+Start with the [product specification](docs/MASTER-SPEC.md), relevant [contracts](docs/product-contracts.md), [operations](docs/operations.md), [architecture decision state](docs/architecture.md) and current Issue/PR. The README is the navigation entry. Do not treat historical legacy work as a ready backlog.
+
+Use a coherent isolated branch and Pull Request for tracked changes. Establish scope and exact candidate, inspect the complete effective diff, run applicable checks, respect current GitHub rules and independent review/Owner decisions. Choose validation for the actual change and risk; use real database/authorization/transport/browser/recovery evidence when required, not mocks or compile-only success. Reuse earlier evidence only when its affected inputs and assumptions still match. Source integration, release and delivery remain separate.
+
+In the documentation-only transition, the baseline checks whitespace and local Markdown targets; additionally validate the product descriptor against the current Koinon schema from an authorized checkout. No CMS executable or legacy Go tests are claimed. As actual implementation begins, extend validation in the same change to the affected product contracts and real supported profiles; do not leave a documentation-only gate as runtime acceptance.
+
+Follow [Governance](GOVERNANCE.md), [Licensing](docs/legal/licensing.md), the existing [Contribution Agreement](docs/legal/cla.md) where applicable and [Trademarks](TRADEMARKS.md). Preserve third-party terms and original published rights. Verify rights/covered agreement acceptance before external contributions where required; do not invent signatures or broaden consent. Keep credentials, private records and customer data out of public Git. Report suspected security issues privately as described in [Security](SECURITY.md).

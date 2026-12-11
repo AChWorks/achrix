@@ -1,0 +1,20 @@
+schemaVersion: achworks.dev/v1alpha1
+kind: Product
+
+metadata:
+  name: achrix
+  title: AChrix
+  description: Independent lightweight CMS product in the specification and architecture-decision phase, focused on site ownership and static semantic publication.
+
+spec:
+  type: content-management-system
+  lifecycle: development
+  system: achrix
+  ownership: AChWorks
+
+  documentation:
+    path: docs/
+
+  source:
+    repository: AChWorks/achrix
+    url: https://github.com/AChWorks/achrix
