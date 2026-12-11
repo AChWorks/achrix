@@ -6,7 +6,9 @@ version = 4
 name = "achrix"
 version = "0.1.0"
 dependencies = [
+ "cookie",
  "laravel-rust",
+ "percent-encoding",
  "serde",
  "serde_json",
  "tempfile",

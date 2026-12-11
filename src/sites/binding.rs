@@ -1,0 +1,116 @@
+// SPDX-License-Identifier: MPL-2.0
+//! Canonical configured address and segment-based route ownership. A binding
+//! is not a browser trust boundary or an authorization grant.
+use laravel::{Error, Result};
+use percent_encoding::percent_decode_str;
+use url::Url;
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct Binding {
+    origin: String,
+    base_path: String,
+}
+
+impl Binding {
+    pub fn parse(address: &str) -> Result<Self> {
+        let url = Url::parse(address).map_err(|_| Error::msg("Invalid HTTP(S) binding"))?;
+        if !matches!(url.scheme(), "http" | "https")
+            || url.host().is_none()
+            || !url.username().is_empty()
+            || url.password().is_some()
+            || url.query().is_some()
+            || url.fragment().is_some()
+        {
+            return Err(Error::msg(
+                "Expected an HTTP(S) binding without credentials, query or fragment",
+            ));
+        }
+        Ok(Self {
+            origin: url.origin().ascii_serialization(),
+            base_path: normalize_path(url.path())?,
+        })
+    }
+
+    pub fn from_parts(origin: &str, base_path: &str) -> Result<Self> {
+        let mut binding = Self::parse(origin)?;
+        if binding.base_path != "/" {
+            return Err(Error::msg("Expected an HTTP(S) origin without a base path"));
+        }
+        binding.base_path = normalize_path(base_path)?;
+        Ok(binding)
+    }
+
+    pub fn origin(&self) -> &str {
+        &self.origin
+    }
+
+    pub fn base_path(&self) -> &str {
+        &self.base_path
+    }
+
+    pub fn address(&self) -> String {
+        format!("{}{}", self.origin, self.base_path)
+    }
+
+    // The caller supplies a normalized request path, not an arbitrary URL.
+    pub(super) fn owns(&self, path: &str) -> bool {
+        self.base_path == "/"
+            || path == self.base_path
+            || path
+                .strip_prefix(&self.base_path)
+                .is_some_and(|tail| tail.starts_with('/'))
+    }
+}
+
+pub(super) fn request_origin(origin: &str) -> Result<String> {
+    Ok(Binding::from_parts(origin, "/")?.origin)
+}
+
+// Normalize by URL segment, never by a raw string prefix. Paths which would
+// require a different interpretation by another routing/serving layer are
+// outside this verified representation. A trailing slash denotes the same
+// binding; the original request remains available to native routing.
+pub(super) fn normalize_path(path: &str) -> Result<String> {
+    let invalid = || Error::msg("Invalid or ambiguous binding path");
+    let Some(path) = path.strip_prefix('/') else {
+        return Err(invalid());
+    };
+    if path.is_empty() {
+        return Ok("/".into());
+    }
+    let path = path.strip_suffix('/').unwrap_or(path);
+    if path.is_empty() {
+        return Err(invalid());
+    }
+    let mut canonical = Url::parse("https://binding.invalid/").expect("constant URL");
+    {
+        let mut parts = canonical.path_segments_mut().expect("HTTP URL");
+        parts.clear();
+        for raw in path.split('/') {
+            if raw.is_empty() || raw.contains(['?', '#']) {
+                return Err(invalid());
+            }
+            let bytes = raw.as_bytes();
+            for (i, b) in bytes.iter().enumerate() {
+                if *b == b'%'
+                    && !bytes
+                        .get(i + 1..i + 3)
+                        .is_some_and(|p| p.iter().all(u8::is_ascii_hexdigit))
+                {
+                    return Err(invalid());
+                }
+            }
+            let segment = percent_decode_str(raw)
+                .decode_utf8()
+                .map_err(|_| invalid())?;
+            if matches!(segment.as_ref(), "." | "..")
+                || segment.contains(['/', '\\'])
+                || segment.chars().any(char::is_control)
+            {
+                return Err(invalid());
+            }
+            parts.push(&segment);
+        }
+    }
+    Ok(canonical.path().to_owned())
+}

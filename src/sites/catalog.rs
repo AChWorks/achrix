@@ -1,70 +1,125 @@
 // SPDX-License-Identifier: MPL-2.0
+use super::binding::Binding;
 use crate::config::topology::{Scope, Topology, parse_id};
 use laravel::{Error, Result, db};
-use url::Url;
 
 #[derive(db::FromRow)]
 pub struct Site {
     pub id: String,
     pub public_origin: String,
+    pub public_base_path: String,
     pub management_origin: String,
+    pub management_base_path: String,
     pub enabled: bool,
 }
 
-fn origin(value: &str) -> Result<String> {
-    let url = Url::parse(value).map_err(|_| Error::msg("Invalid site origin"))?;
-    if !matches!(url.scheme(), "http" | "https")
-        || url.host().is_none()
-        || !url.username().is_empty()
-        || url.password().is_some()
-        || url.path() != "/"
-        || url.query().is_some()
-        || url.fragment().is_some()
-    {
-        return Err(Error::msg(
-            "Expected an HTTP(S) origin without credentials, path, query or fragment",
-        ));
+impl Site {
+    pub fn public_binding(&self) -> Result<Binding> {
+        Binding::from_parts(&self.public_origin, &self.public_base_path)
     }
-    Ok(url.origin().ascii_serialization())
+    pub fn management_binding(&self) -> Result<Binding> {
+        Binding::from_parts(&self.management_origin, &self.management_base_path)
+    }
+
+    fn matches(&self, public: &Binding, management: &Binding) -> Result<bool> {
+        Ok(self.public_binding()? == *public && self.management_binding()? == *management)
+    }
+}
+
+fn conflict() -> Error {
+    Error::msg("Conflicting site binding ownership; retained binding unchanged")
+}
+
+fn validate_claim(
+    topology: &Topology,
+    id: &str,
+    public: &Binding,
+    management: &Binding,
+    others: &[Site],
+) -> Result<()> {
+    if topology
+        .control_management()
+        .is_some_and(|c| c == public || c == management)
+    {
+        return Err(conflict());
+    }
+    for site in others.iter().filter(|s| s.id != id) {
+        let p = site.public_binding()?;
+        let m = site.management_binding()?;
+        if [public, management].into_iter().any(|b| *b == p || *b == m) {
+            return Err(conflict());
+        }
+    }
+    Ok(())
 }
 
 // Host-lifecycle registration only; not a site-user authorization or login
-// operation. A matching retry is harmless and does not change retained state.
+// operation. An exact retry reconciles ownership without changing retained
+// state. Serialize competing claims in the Control owner transaction.
 pub async fn register(
     topology: &Topology,
     site_id: &str,
-    public: &str,
-    management: &str,
+    public: &Binding,
+    management: &Binding,
 ) -> Result<()> {
     let id = parse_id(site_id)?;
     topology.site(id)?;
-    let public = origin(public)?;
-    let management = origin(management)?;
-    if let Some(existing) = find(site_id).await? {
-        if existing.public_origin != public || existing.management_origin != management {
-            return Err(Error::msg(
-                "Site identity already registered with different origins; retained binding unchanged",
-            ));
-        }
-        super::ownership::verify_ready(topology, Scope::Site(id)).await?;
-        return super::private_root::reconcile(topology, id);
+    let key = id.to_string();
+    let existing = find(&key).await?;
+    if let Some(existing) = &existing
+        && !existing.matches(public, management)?
+    {
+        return Err(Error::msg(
+            "Site identity already registered with different origins or base paths; retained binding unchanged",
+        ));
     }
-    super::ownership::verify_ready(topology, Scope::Site(id)).await?;
-    super::private_root::initialize(topology, id)?;
-    let id = id.to_string();
+    let p = public.origin();
+    let m = management.origin();
     let connection = db::connection("control")?;
+    let candidates: Vec<Site> = db::query!(connection, "SELECT id::text AS id, public_origin, public_base_path, management_origin, management_base_path, enabled FROM sites WHERE public_origin IN ({p},{m}) OR management_origin IN ({p},{m})").select_as().await?;
+    validate_claim(topology, &key, public, management, &candidates)?;
+    super::ownership::verify_ready(topology, Scope::Site(id)).await?;
+    if existing.is_some() {
+        super::private_root::reconcile(topology, id)?;
+    } else {
+        super::private_root::initialize(topology, id)?;
+    }
+    let pp = public.base_path();
+    let mp = management.base_path();
     connection.transaction(async |tx| {
-        db::query!(tx, "INSERT INTO sites (id, public_origin, management_origin) VALUES ({id}::uuid, {public}, {management}) ON CONFLICT (id) DO NOTHING").insert().await?;
-        let actual: Site = db::query!(tx, "SELECT id::text AS id, public_origin, management_origin, enabled FROM sites WHERE id = {id}::uuid").select_one_as().await?.ok_or_else(|| Error::msg("Site catalog record missing"))?;
-        if actual.public_origin != public || actual.management_origin != management {
-            return Err(Error::msg("Site identity already registered with different origins; retained binding unchanged"));
+        tx.query("SELECT singleton FROM achrix_ownership WHERE singleton FOR UPDATE")
+            .scalar::<bool>().await?.ok_or_else(|| Error::msg("Missing Control ownership"))?;
+        let candidates: Vec<Site> = db::query!(tx, "SELECT id::text AS id, public_origin, public_base_path, management_origin, management_base_path, enabled FROM sites WHERE public_origin IN ({p},{m}) OR management_origin IN ({p},{m})").select_as().await?;
+        validate_claim(topology, &key, public, management, &candidates)?;
+        db::query!(tx, "INSERT INTO sites (id, public_origin, public_base_path, management_origin, management_base_path) VALUES ({key}::uuid, {p}, {pp}, {m}, {mp}) ON CONFLICT (id) DO NOTHING").insert().await?;
+        let actual: Site = db::query!(tx, "SELECT id::text AS id, public_origin, public_base_path, management_origin, management_base_path, enabled FROM sites WHERE id = {key}::uuid").select_one_as().await?.ok_or_else(|| Error::msg("Site catalog record missing"))?;
+        if !actual.matches(public, management)? {
+            return Err(Error::msg("Site identity already registered with different origins or base paths; retained binding unchanged"));
         }
         Ok(())
     }).await
 }
 
-// Catalog lookup never opens a site database.
+// Catalog lookups never open a site database.
 pub async fn find(site_id: &str) -> Result<Option<Site>> {
     let id = parse_id(site_id)?.to_string();
-    db::query!(db::connection("control")?, "SELECT id::text AS id, public_origin, management_origin, enabled FROM sites WHERE id = {id}::uuid").select_one_as().await
+    db::query!(db::connection("control")?, "SELECT id::text AS id, public_origin, public_base_path, management_origin, management_base_path, enabled FROM sites WHERE id = {id}::uuid").select_one_as().await
+}
+
+pub(super) async fn at_origin(origin: &str) -> Result<Vec<Site>> {
+    db::query!(db::connection("control")?, "SELECT id::text AS id, public_origin, public_base_path, management_origin, management_base_path, enabled FROM sites WHERE public_origin = {origin} OR management_origin = {origin}").select_as().await
+}
+
+// A changed protected Control address may conflict with a retained site.
+// Validate at startup as well as at registration; never resolve an exact
+// collision by configuration order.
+pub async fn verify_control_binding(topology: &Topology) -> Result<()> {
+    if let Some(control) = topology.control_management() {
+        for site in at_origin(control.origin()).await? {
+            if site.public_binding()? == *control || site.management_binding()? == *control {
+                return Err(conflict());
+            }
+        }
+    }
+    Ok(())
 }

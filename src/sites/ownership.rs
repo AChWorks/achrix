@@ -159,7 +159,7 @@ pub async fn verify(
     }
     let current = migrations::current(connection, scope).await?;
     if current && scope == Scope::Control {
-        connection.query("SELECT id, public_origin, management_origin, enabled FROM public.sites WHERE false")
+        connection.query("SELECT id, public_origin, public_base_path, management_origin, management_base_path, enabled FROM public.sites WHERE false")
             .select().await.map_err(|e| e.context("Incompatible Control catalog"))?;
     }
     Ok(current)

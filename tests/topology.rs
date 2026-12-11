@@ -134,3 +134,23 @@ fn serving_layout_reconciles_paths_without_opening_site_databases() {
             .contains("alias overlaps")
     );
 }
+
+#[test]
+fn native_ingress_configuration_accepts_operator_networks() {
+    let configured = json!({
+        "installation_id": CONTROL,
+        "control_database_url": "postgres://control@localhost/control",
+        "control_management_url": "https://control.example.test/management",
+        "trusted_proxies": ["127.0.0.1", "192.0.2.0/24"],
+        "trusted_hosts": ["control.example.test"]
+    });
+    let t = Topology::from_json(&serde_json::to_vec(&configured).unwrap()).unwrap();
+    assert_eq!(
+        t.control_management().unwrap().address(),
+        "https://control.example.test/management"
+    );
+    t.configure_ingress(&mut laravel::http::MiddlewareConfig::default());
+    let mut invalid = configured;
+    invalid["trusted_proxies"] = json!(["not-a-network"]);
+    assert!(Topology::from_json(&serde_json::to_vec(&invalid).unwrap()).is_err());
+}

@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MPL-2.0
 use crate::{
     config::topology::{Scope, Topology, parse_id},
-    sites::{catalog, ownership},
+    sites::{binding::Binding, catalog, ownership},
 };
 use laravel::console::{Console, command};
 
@@ -34,13 +34,20 @@ async fn register_site(
     id: String,
     #[arg(long)] public_origin: String,
     #[arg(long)] management_origin: String,
+    #[arg(long)] public_base_path: Option<String>,
+    #[arg(long)] management_base_path: Option<String>,
     console: &mut Console,
 ) -> laravel::Result<()> {
+    let public = Binding::from_parts(&public_origin, public_base_path.as_deref().unwrap_or("/"))?;
+    let management = Binding::from_parts(
+        &management_origin,
+        management_base_path.as_deref().unwrap_or("/"),
+    )?;
     catalog::register(
         laravel::config().section::<Topology>(),
         &id,
-        &public_origin,
-        &management_origin,
+        &public,
+        &management,
     )
     .await?;
     console.success(format!("Site {id}: catalog registration verified"));
@@ -55,7 +62,10 @@ async fn site(id: String, console: &mut Console) -> laravel::Result<()> {
         .ok_or_else(|| laravel::Error::msg("Site not registered"))?;
     console.info(format!(
         "{} enabled={} public={} management={}",
-        site.id, site.enabled, site.public_origin, site.management_origin
+        site.id,
+        site.enabled,
+        site.public_binding()?.address(),
+        site.management_binding()?.address()
     ));
     Ok(())
 }

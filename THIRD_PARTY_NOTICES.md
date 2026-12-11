@@ -7,6 +7,6 @@ Record the actual terms/notices of any new distributed dependency or asset when 
 
 ## Initial native application
 
-The direct Rust dependencies are Laravel Rust (MIT), serde, serde_json, url and tempfile (MIT OR Apache-2.0), and uuid (Apache-2.0 OR MIT). Exact dependency versions and registry checksums are owned by the committed Cargo lockfile. The resolved Linux dependency graph includes other permissive license expressions and their accompanying notices; dependency license metadata is not a substitute for the applicable license texts and distribution audit.
+The direct Rust dependencies are Laravel Rust (MIT), serde, serde_json, url, tempfile, cookie and percent-encoding (MIT OR Apache-2.0), and uuid (Apache-2.0 OR MIT). Exact dependency versions and registry checksums are owned by the committed Cargo lockfile. The resolved Linux dependency graph includes other permissive license expressions and their accompanying notices; dependency license metadata is not a substitute for the applicable license texts and distribution audit.
 
 Inspect the resolved target-specific graph with `cargo tree --locked --target x86_64-unknown-linux-gnu --prefix none --format '{p} | {l}'`. Before distributing an artifact, verify its actual dependency/asset set, required notices, source and license obligations, and include the appropriate texts with the artifact under the licensing contract. No production artifact is distributed by this development slice.

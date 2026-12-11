@@ -53,7 +53,7 @@ python3 - <<'PY'
 import os,json,pathlib
 e=os.environ; root=pathlib.Path(e['FIXTURE_DIR'])
 def url(scope): return f"postgres://{e['FIXTURE_PREFIX']}_{scope}:{e['FIXTURE_PW']}@{e['FIXTURE_HOST']}:{e['PGPORT']}/{e['FIXTURE_PREFIX']}_{scope}"
-data={'installation_id':e['CONTROL_ID'],'control_database_url':url('control'),'sites':[
+data={'installation_id':e['CONTROL_ID'],'control_database_url':url('control'),'control_management_url':'https://control.other.test:8443/control','trusted_proxies':['127.0.0.1'],'trusted_hosts':['127.0.0.1','a.example.test','manage-a.example.test','control.other.test'],'sites':[
     {'id':e['SITE_A'],'database_url':url('a'),'private_root':str(root/'a')},
     {'id':e['SITE_B'],'database_url':url('b'),'private_root':str(root/'b')}]}
 (root/'topology.json').write_text(json.dumps(data))
@@ -104,13 +104,13 @@ expect_failure wrong-migration-connection "database connection \`site:$a\` isn't
 test "$(admin -At -d "${prefix}_a" -c "SELECT to_regclass('public.migrations') IS NULL")" = t
 # Model the native committed first migration with the second still pending.
 # This is an empty, disposable Control catalog, before any registration.
-admin -d "${prefix}_control" -c "DROP TABLE accounts, credentials, sites; DELETE FROM migrations WHERE migration IN ('0002_control_catalog','0003_accounts')" >/dev/null
+admin -d "${prefix}_control" -c "DROP TABLE interactive_sessions, interactive_session_defaults, accounts, credentials, sites; DELETE FROM migrations WHERE migration <> '0001_database_ownership'" >/dev/null
 expect_failure incomplete-native-history "incomplete migration state" "$app" achrix:ready
 test "$(admin -At -d "${prefix}_control" -c 'SELECT count(*) FROM migrations')" = 1
 test "$(admin -At -d "${prefix}_control" -c "SELECT to_regclass('public.sites') IS NULL")" = t
 migrate control
 test "$(admin -At -d "${prefix}_control" -c 'SELECT identity FROM achrix_ownership')" = "$control"
-test "$(admin -At -d "${prefix}_control" -c 'SELECT count(*) FROM migrations')" = 3
+test "$(admin -At -d "${prefix}_control" -c 'SELECT count(*) FROM migrations')" = 5
 # Unowned retained data is never adopted as a blank site.
 admin -d "${prefix}_a" -c "CREATE TABLE foreign_state (value text); INSERT INTO foreign_state VALUES ('retained')" >/dev/null
 expect_failure unowned-retained-table "unowned nonempty database" env ACHRIX_MIGRATION_TARGET="site:$a" "$app" migrate --force
@@ -135,7 +135,7 @@ migrate "site:$a"
 migrate "site:$b"
 for scope in control a b; do
     expected=2; target="site:$a"
-    if [[ "$scope" = control ]]; then expected=3; target=control; elif [[ "$scope" = b ]]; then target="site:$b"; fi
+    if [[ "$scope" = control ]]; then expected=5; target=control; elif [[ "$scope" = b ]]; then target="site:$b"; fi
     migrate "$target"
     test "$(admin -At -d "${prefix}_$scope" -c 'SELECT count(*) FROM migrations')" = "$expected"
 done
@@ -144,7 +144,7 @@ test "$(admin -At -d "${prefix}_b" -c 'SELECT identity FROM achrix_ownership')" 
 test "$(admin -At -d "${prefix}_a" -c "SELECT to_regclass('public.sites') IS NULL")" = t
 # Actual role separation with distinct database ownership and grants.
 expect_failure independent-role-denial "permission denied for database" env PGPASSWORD="$pw" psql -X -h "$app_host" -p "$PGPORT" -U "${prefix}_a" -d "${prefix}_b" -c 'SELECT 1'
-register() { "$app" achrix:register-site "$1" --public-origin "$2" --management-origin "$3"; }
+register() { local id="$1" pub="$2" manage="$3"; shift 3; "$app" achrix:register-site "$id" --public-origin "$pub" --management-origin "$manage" "$@"; }
 printf 'retained' >"$work/a/retained.txt"
 expect_failure unowned-retained-root "unowned nonempty private root" register "$a" https://a.example.test https://manage-a.example.test
 test "$(cat "$work/a/retained.txt")" = retained
@@ -152,6 +152,14 @@ test "$(admin -At -d "${prefix}_control" -c 'SELECT count(*) FROM sites')" = 0
 rm "$work/a/retained.txt"
 register "$a" https://a.example.test https://manage-a.example.test
 printf 'site-data' >"$work/a/retained.txt"
+# The previous Control prefix already has its site/account schema.
+# Reenter forward migration with the existing root binding and private data.
+admin -d "${prefix}_control" -c "DROP TABLE interactive_sessions, interactive_session_defaults; ALTER TABLE sites DROP COLUMN session_idle_minutes, DROP COLUMN public_base_path, DROP COLUMN management_base_path; DROP INDEX sites_public_origin_idx, sites_management_origin_idx; DELETE FROM migrations WHERE migration IN ('0004_site_bindings','0005_scoped_sessions')" >/dev/null
+migrate control
+test "$(admin -At -d "${prefix}_control" -c "SELECT public_base_path='/' AND management_base_path='/' FROM sites WHERE id='$a'")" = t
+test "$(admin -At -d "${prefix}_control" -c 'SELECT idle_minutes FROM interactive_session_defaults')" = 129600
+expect_failure conflicting-site-binding "Conflicting site binding ownership" register "$b" https://a.example.test https://other.example.test
+expect_failure conflicting-control-binding "Conflicting site binding ownership" register "$b" https://b.example.test https://control.other.test:8443 --management-base-path /control
 # Visible ownership marker, but no committed catalog row: model an
 # interruption after publication. The retry must confirm durability.
 printf '%s
@@ -161,7 +169,8 @@ test "$(cat "$work/b/.achrix-site-owner")" = "$a"
 test "$(admin -At -d "${prefix}_control" -c 'SELECT count(*) FROM sites')" = 1
 printf '%s
 ' "$b" >"$work/b/.achrix-site-owner"
-register "$b" https://b.example.test https://manage-b.example.test
+register "$b" https://a.example.test https://manage-a.example.test --public-base-path /news --management-base-path /team
+register "$b" https://a.example.test https://manage-a.example.test --public-base-path /news/ --management-base-path /team/
 register "$a" https://a.example.test https://manage-a.example.test
 expect_failure changed-origin "already registered with different origins" "$app" achrix:register-site "$a" --public-origin https://changed.example.test --management-origin https://manage-a.example.test
 test "$(admin -At -d "${prefix}_control" -c 'SELECT count(*) FROM sites')" = 2
@@ -189,12 +198,11 @@ expect_failure incompatible-native-history "incompatible migration history" "$ap
 test "$(admin -At -d "${prefix}_b" -c "SELECT count(*) FROM migrations WHERE migration='retained_unknown_history'")" = 1
 admin -d "${prefix}_b" -c "UPDATE migrations SET migration='0001_database_ownership' WHERE migration='retained_unknown_history'" >/dev/null
 "$app" achrix:ready
-# Simulate the actual previous native migration prefix with retained
-# catalog and private data. Only the new, empty account tables are removed
-# in this disposable fixture. Forward migration must preserve prior state.
-for scope in control a b; do
+# Reenter the previous common migration prefix in the disposable site databases.
+# The Control prefix has already been exercised above.
+for scope in a b; do
     target="site:$a"
-    if [[ "$scope" = control ]]; then target=control; elif [[ "$scope" = b ]]; then target="site:$b"; fi
+    if [[ "$scope" = b ]]; then target="site:$b"; fi
     admin -d "${prefix}_$scope" -c "DROP TABLE accounts, credentials; DELETE FROM migrations WHERE migration='0003_accounts'" >/dev/null
     migrate "$target"
 done
@@ -204,6 +212,7 @@ test "$(cat "$work/a/retained.txt")" = site-data
 # Exercise product account operations and native guard against these actual
 # databases. Fixture-only HTTP routes are absent from the installed binary.
 BCRYPT_ROUNDS=4 cargo test --locked --test accounts postgres_accounts -- --ignored --nocapture
+cargo test --locked --test ingress_sessions postgres_ingress_sessions -- --ignored --nocapture
 test "$(admin -At -d "${prefix}_control" -c "SELECT count(*) FROM credentials WHERE login='owner-shared'")" = 1
 test "$(admin -At -d "${prefix}_a" -c "SELECT count(*) FROM credentials WHERE login='owner-shared'")" = 1
 test "$(admin -At -d "${prefix}_b" -c "SELECT count(*) FROM credentials WHERE login='owner-shared'")" = 0

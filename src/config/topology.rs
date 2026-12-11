@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: MPL-2.0
+use crate::sites::binding::Binding;
 use laravel::{
     Error, Result,
     config::{
@@ -30,6 +31,12 @@ struct RawTopology {
     installation_id: String,
     control_database_url: String,
     #[serde(default)]
+    control_management_url: Option<String>,
+    #[serde(default)]
+    trusted_proxies: Vec<String>,
+    #[serde(default)]
+    trusted_hosts: Option<Vec<String>>,
+    #[serde(default)]
     sites: Vec<SiteBinding>,
 }
 
@@ -39,6 +46,9 @@ struct RawTopology {
 pub struct Topology {
     installation_id: Uuid,
     control_database_url: String,
+    control_management: Option<Binding>,
+    trusted_proxies: Vec<String>,
+    trusted_hosts: Option<Vec<String>>,
     sites: BTreeMap<Uuid, SiteBinding>,
 }
 
@@ -107,6 +117,16 @@ impl Topology {
         })?;
         let installation_id = parse_id(&raw.installation_id)?;
         check_database_url(&raw.control_database_url)?;
+        let control_management = raw
+            .control_management_url
+            .as_deref()
+            .map(Binding::parse)
+            .transpose()?;
+        // Validate operator-supplied proxy networks through the same native
+        // API that installs trust. No guessed networks or automatic wildcard.
+        laravel::http::MiddlewareConfig::default()
+            .try_trust_proxies(&raw.trusted_proxies)
+            .map_err(|e| Error::msg(format!("Invalid ingress proxy configuration: {e}")))?;
         let mut sites = BTreeMap::new();
         for binding in raw.sites {
             let id = parse_id(&binding.id)?;
@@ -136,6 +156,9 @@ impl Topology {
         Ok(Self {
             installation_id,
             control_database_url: raw.control_database_url,
+            control_management,
+            trusted_proxies: raw.trusted_proxies,
+            trusted_hosts: raw.trusted_hosts,
             sites,
         })
     }
@@ -144,6 +167,19 @@ impl Topology {
         match scope {
             Scope::Control => self.installation_id,
             Scope::Site(id) => id,
+        }
+    }
+
+    pub fn control_management(&self) -> Option<&Binding> {
+        self.control_management.as_ref()
+    }
+
+    // Deployment ingress trust and catalog ownership are different layers.
+    // Native host restrictions do not establish a site or account grant.
+    pub fn configure_ingress(&self, middleware: &mut laravel::http::MiddlewareConfig) {
+        middleware.trust_proxies(&self.trusted_proxies);
+        if let Some(hosts) = &self.trusted_hosts {
+            middleware.trust_hosts(hosts.clone());
         }
     }
 
