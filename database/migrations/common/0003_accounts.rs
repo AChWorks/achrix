@@ -6,6 +6,7 @@ pub async fn migrate(tx: &mut Transaction<'_>) -> laravel::Result<()> {
         id uuid PRIMARY KEY,
         login text COLLATE "C" NOT NULL UNIQUE CHECK (login <> ''),
         password_hash text NOT NULL,
+        hash_revision bigint NOT NULL DEFAULT 1,
         enabled boolean NOT NULL DEFAULT true,
         epoch bigint NOT NULL DEFAULT 1
     )"#).statement().await?;

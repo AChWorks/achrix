@@ -20,6 +20,7 @@ pub(super) struct Credential {
     pub id: String,
     pub login: String,
     pub password_hash: PasswordHash,
+    pub hash_revision: i64,
     pub enabled: bool,
     pub epoch: i64,
 }
@@ -47,29 +48,26 @@ pub fn validate_new_password(password: &Password) -> Result<()> {
 pub(super) async fn by_id(scope: Scope, id: Uuid) -> Result<Option<Credential>> {
     let conn = connection(scope).await?;
     let id = id.to_string();
-    db::query!(conn, "SELECT id::text AS id, login, password_hash, enabled, epoch FROM credentials WHERE id={id}::uuid").select_one_as().await
+    db::query!(conn, "SELECT id::text AS id, login, password_hash, hash_revision, enabled, epoch FROM credentials WHERE id={id}::uuid").select_one_as().await
 }
 
 pub(super) async fn by_login(scope: Scope, login: &str) -> Result<Option<Credential>> {
     let conn = connection(scope).await?;
-    db::query!(conn, "SELECT id::text AS id, login, password_hash, enabled, epoch FROM credentials WHERE login={login} AND enabled").select_one_as().await
+    db::query!(conn, "SELECT id::text AS id, login, password_hash, hash_revision, enabled, epoch FROM credentials WHERE login={login} AND enabled").select_one_as().await
 }
 
-// Used by native Auth for rehash and password updates. Compare against the
-// credential actually authenticated, not only its ID. A concurrent password
-// change or revocation must not be overwritten by an earlier login.
+// Called within the credential owner's mutation transaction, after admission.
+// The revision identifies the exact native password write, separately from
+// enablement epoch and the stable native user/session identity.
 pub(super) async fn replace_hash(
-    scope: Scope,
+    tx: &mut db::Transaction<'_>,
     credential: &Credential,
     next: &PasswordHash,
-) -> Result<()> {
-    let conn = connection(scope).await?;
+) -> Result<i64> {
     let id = &credential.id;
     let epoch = credential.epoch;
+    let revision = credential.hash_revision;
     let old = &credential.password_hash;
-    let updated = db::query!(conn, "UPDATE credentials SET password_hash={next} WHERE id={id}::uuid AND enabled AND epoch={epoch} AND password_hash={old}").update().await?;
-    if updated != 1 {
-        return Err(conflict());
-    }
-    Ok(())
+    db::query!(tx, "UPDATE credentials SET password_hash={next}, hash_revision=hash_revision+1 WHERE id={id}::uuid AND enabled AND epoch={epoch} AND hash_revision={revision} AND password_hash={old} RETURNING hash_revision")
+        .scalar::<i64>().await?.ok_or_else(conflict)
 }

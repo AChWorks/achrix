@@ -2,7 +2,7 @@
 use super::{
     Account, Grants, account_by_id, connection,
     credentials::{self, Credential, LoginNamespace},
-    installation, validate_new_password, validate_password_input,
+    installation, lock_mutation, validate_new_password, validate_password_input,
 };
 use crate::config::topology::{Scope, parse_id};
 use laravel::{
@@ -15,6 +15,21 @@ use uuid::Uuid;
 
 const REQUEST_SCOPE: &str = "achrix.request.scope";
 const LOGIN_NAMESPACE: &str = "achrix.login.namespace";
+const NATIVE_REFRESH: &str = "achrix.auth.native_refresh";
+
+// Only revision metadata, never the password or hash, enters request
+// context. Native validate/update_password refresh the same auth ID after
+// their provider write. Bind that one refresh to the exact committed write.
+type Refresh = (String, i64);
+
+fn take_refresh(id: &str) -> Option<i64> {
+    let (expected_id, revision) = context::get_hidden::<Refresh>(NATIVE_REFRESH)?;
+    if expected_id != id {
+        return None;
+    }
+    context::forget_hidden(NATIVE_REFRESH);
+    Some(revision)
+}
 
 // Call only after ingress is resolved by the owning application. These
 // context keys are private request values, never headers/client actor fields.
@@ -80,8 +95,31 @@ impl Principal {
             return Ok(None);
         };
         Ok((current.auth_id() == self.auth_id()
+            && current.credential.hash_revision == self.credential.hash_revision
             && current.credential.password_hash == self.credential.password_hash)
             .then_some(current))
+    }
+
+    pub(super) async fn administrator_current(&self) -> Result<bool> {
+        if self.installation != installation() {
+            return Ok(false);
+        }
+        if self.scope == self.credential_scope {
+            // Account and credential have the same database owner. Check
+            // both in one statement even for Control-selected-site work.
+            let conn = connection(self.scope).await?;
+            let account = self.account.id;
+            let membership_epoch = self.account.epoch;
+            let credential = &self.credential.id;
+            let credential_epoch = self.credential.epoch;
+            let revision = self.credential.hash_revision;
+            let password_hash = &self.credential.password_hash;
+            return Ok(db::query!(conn, "SELECT EXISTS(SELECT 1 FROM accounts a JOIN credentials c ON c.id=a.local_credential_id WHERE a.id={account} AND a.enabled AND a.administrator AND a.epoch={membership_epoch} AND c.id={credential}::uuid AND c.enabled AND c.epoch={credential_epoch} AND c.hash_revision={revision} AND c.password_hash={password_hash})").scalar::<bool>().await?.unwrap_or(false));
+        }
+        Ok(self
+            .current()
+            .await?
+            .is_some_and(|p| p.grants().administrator))
     }
 }
 
@@ -147,7 +185,11 @@ impl Accounts {
         password: &Password,
     ) -> Result<Principal> {
         validate_password_input(password)?;
-        auth.attempt(login, password).await
+        context::forget_hidden(NATIVE_REFRESH);
+        let result = auth.attempt(login, password).await;
+        context::forget_hidden(NATIVE_REFRESH);
+        let principal = result?;
+        Self::confirm_current(auth, principal).await
     }
 
     pub async fn change_password(
@@ -160,7 +202,29 @@ impl Accounts {
         if !auth.check_password(current).await? {
             return Err(laravel::abort(403));
         }
-        auth.update_password(next).await
+        context::forget_hidden(NATIVE_REFRESH);
+        let result = auth.update_password(next).await;
+        context::forget_hidden(NATIVE_REFRESH);
+        result?;
+        // Native update_password can log out and return Ok when its refresh
+        // no longer resolves. That is not a successful current login.
+        let principal = auth.user().await?.ok_or_else(super::conflict)?;
+        Self::confirm_current(auth, principal).await?;
+        Ok(())
+    }
+
+    async fn confirm_current(auth: &Auth<Principal>, principal: Principal) -> Result<Principal> {
+        match principal.current().await {
+            Ok(Some(current)) => Ok(current),
+            Ok(None) => {
+                auth.logout().await?;
+                Err(super::conflict())
+            }
+            Err(error) => {
+                auth.logout().await?;
+                Err(error)
+            }
+        }
     }
 }
 
@@ -178,9 +242,11 @@ impl UserProvider for Accounts {
         let Some(account) = parts.next().and_then(|value| value.parse::<i64>().ok()) else {
             return Ok(None);
         };
-        Ok(resolve(scope, account)
-            .await?
-            .filter(|principal| principal.auth_id() == *id))
+        let expected = take_refresh(id);
+        Ok(resolve(scope, account).await?.filter(|principal| {
+            principal.auth_id() == *id
+                && expected.is_none_or(|revision| principal.credential.hash_revision == revision)
+        }))
     }
 
     async fn find_for_login(&self, login: &str) -> Result<Option<Principal>> {
@@ -217,15 +283,28 @@ impl UserProvider for Accounts {
     }
 
     async fn update_password(&self, user: &Principal, password: &PasswordHash) -> Result<()> {
-        if request_scope()? != user.scope || user.current().await?.is_none() {
+        if request_scope()? != user.scope {
             return Err(laravel::abort(403));
         }
-        credentials::replace_hash(user.credential_scope, &user.credential, password).await
+        let conn = connection(user.credential_scope).await?;
+        let revision = conn
+            .transaction(async |tx| {
+                lock_mutation(tx).await?;
+                // Reconcile membership and credential only after the owner gate.
+                // Native named connections join their own active transaction.
+                if user.current().await?.is_none() {
+                    return Err(super::conflict());
+                }
+                credentials::replace_hash(tx, &user.credential, password).await
+            })
+            .await?;
+        context::add_hidden(NATIVE_REFRESH, (user.auth_id(), revision));
+        Ok(())
     }
 
     async fn update_remember_token(&self, _user: &Principal, _token: &str) -> Result<()> {
-        // No remember-login capability is part of the accepted ordinary
-        // lifetime. Native Auth never calls this on our ordinary login.
-        Err(laravel::abort(400))
+        // Native logout invokes this even for an ordinary session. There
+        // is no stored remember token to rotate; remember_token() is None.
+        Ok(())
     }
 }

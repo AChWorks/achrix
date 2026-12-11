@@ -7,8 +7,8 @@ mod provider;
 
 pub use credentials::{LoginNamespace, validate_new_password, validate_password_input};
 pub use management::{
-    CreateAccount, bootstrap_control, create_linked, create_local, create_shared_identity,
-    set_account_enabled, set_credential_enabled, set_grants, unlink_shared,
+    CreateAccount, CreationOutcome, bootstrap_control, create_linked, create_local,
+    create_shared_identity, set_account_enabled, set_credential_enabled, set_grants, unlink_shared,
 };
 pub use provider::{Accounts, Principal, with_login_namespace, with_request_scope};
 
@@ -109,4 +109,15 @@ fn conflict() -> Error {
 async fn account_by_id(scope: Scope, id: i64) -> Result<Option<Account>> {
     let conn = connection(scope).await?;
     db::query!(conn, "SELECT id, creation_id::text AS creation_id, local_credential_id::text AS local_credential_id, shared_installation_id::text AS shared_installation_id, shared_credential_id::text AS shared_credential_id, enabled, epoch, administrator, content_read, draft_edit FROM accounts WHERE id={id}").select_one_as().await
+}
+
+// Reuse the existing per-owned-database creation gate for short account
+// mutation transactions. Reads and password hashing remain outside it.
+// This is not an installation-wide lock: each physical owner is independent.
+async fn lock_mutation(tx: &mut db::Transaction<'_>) -> Result<()> {
+    tx.query("SELECT singleton FROM achrix_ownership WHERE singleton FOR UPDATE")
+        .scalar::<bool>()
+        .await?
+        .ok_or_else(|| Error::msg("Missing database ownership"))?;
+    Ok(())
 }

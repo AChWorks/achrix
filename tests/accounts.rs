@@ -1,19 +1,28 @@
 // SPDX-License-Identifier: MPL-2.0
 //! Real PostgreSQL and native middleware/guard regression. Test routes are
 //! compiled only into this integration test, not the AChrix application.
+use CreationOutcome::{Created, CurrentStateMatches};
 use app::{
-    accounts::{self, Accounts, CreateAccount, Grants, LoginNamespace, Principal},
+    accounts::{self, Accounts, CreateAccount, CreationOutcome, Grants, LoginNamespace, Principal},
     config::topology::{Scope, Topology},
 };
 use laravel::{
     auth::{Auth, Authenticatable, UserProvider},
     config::Env,
-    hash::{MAX_PASSWORD_BYTES, Password},
+    context, db,
+    foundation::ApplicationBuilder,
+    hash::{MAX_PASSWORD_BYTES, Password, PasswordHash},
     http::{Next, middleware},
     prelude::*,
-    testing::MakesHttpRequests,
+    task,
+    testing::{MakesHttpRequests, TestRequest, TestResponse},
+    time::ToSpan,
 };
 use serde_json::json;
+use std::sync::{
+    Arc,
+    atomic::{AtomicBool, Ordering},
+};
 use uuid::Uuid;
 
 const A: &str = "10000000-0000-4000-8000-000000000002";
@@ -86,6 +95,7 @@ async fn fixture_scope(request: Request, next: Next) -> laravel::Result<Response
         _ => return Err(laravel::abort(404)),
     };
     accounts::with_request_scope(scope);
+    context::add_hidden("fixture.pause", request.path().contains("/held-"));
     if request.path().ends_with("/shared") {
         accounts::with_login_namespace(LoginNamespace::Shared);
     } else {
@@ -132,16 +142,61 @@ async fn selected(auth: Auth<Principal>) -> laravel::Result<String> {
     let p = auth.user().await?.ok_or_else(|| laravel::abort(401))?;
     let password = Password::from("synthetic-selected-password".to_owned());
     let id = accounts::create_local(&p, site(B), create(99, "selected", &password, MEMBER)).await?;
-    Ok(id.to_string())
+    Ok(match id {
+        Created(id) => format!("created:{id}"),
+        CurrentStateMatches(id) => format!("retained:{id}"),
+    })
 }
 
-fn fixture() -> Application {
-    let path = std::path::PathBuf::from(std::env::var("ACHRIX_TOPOLOGY_FILE").unwrap());
-    let topology = Topology::load(&path).unwrap();
-    app::app::configure(Env::from_process(), topology, None, false, path)
-        .unwrap()
+#[laravel::input]
+#[validate(anyone)]
+struct PendingCreation {
+    key: u64,
+}
+
+async fn pending_create(
+    auth: Auth<Principal>,
+    Valid(form): Valid<PendingCreation>,
+) -> laravel::Result<&'static str> {
+    let actor = auth.user().await?.ok_or_else(|| laravel::abort(401))?;
+    let target = if actor.scope() == Scope::Control {
+        site(B)
+    } else {
+        actor.scope()
+    };
+    let login = format!("admission-{}", form.key);
+    accounts::create_local(
+        &actor,
+        target,
+        create(
+            form.key.into(),
+            &login,
+            &Password::from(LOCAL_A.to_owned()),
+            MEMBER,
+        ),
+    )
+    .await?;
+    Ok("created")
+}
+
+async fn pending_link(auth: Auth<Principal>) -> laravel::Result<&'static str> {
+    let actor = auth.user().await?.ok_or_else(|| laravel::abort(401))?;
+    accounts::create_linked(
+        &actor,
+        Uuid::parse_str(B).unwrap(),
+        id(121),
+        id(120),
+        MEMBER,
+    )
+    .await?;
+    Ok("linked")
+}
+
+fn fixture_routes(builder: ApplicationBuilder, rounds: &str) -> Application {
+    builder
         .with_env("SESSION_DRIVER", "memory")
-        .with_env("BCRYPT_ROUNDS", "4")
+        .with_env("CACHE_STORE", "memory")
+        .with_env("BCRYPT_ROUNDS", rounds)
         .with_middleware(|mw, _| {
             mw.web(|web| {
                 web.prepend(fixture_scope);
@@ -154,9 +209,465 @@ fn fixture() -> Application {
                 r.get("/{scope}/who", who);
                 r.post("/{scope}/change", change);
                 r.post("/{scope}/selected", selected);
+                r.post("/{scope}/pending-create", pending_create);
+                r.post("/{scope}/pending-link", pending_link);
+                r.post("/{scope}/held-change", change);
+                r.post("/{scope}/held-login/local", login);
             });
         })
         .create()
+}
+
+fn fixture() -> Application {
+    let path = std::path::PathBuf::from(std::env::var("ACHRIX_TOPOLOGY_FILE").unwrap());
+    let topology = Topology::load(&path).unwrap();
+    fixture_routes(
+        app::app::configure(Env::from_process(), topology, None, false, path).unwrap(),
+        "4",
+    )
+}
+
+// A test-only provider decorator delegates every operation to Accounts.
+// The checkpoint is available only in this synthetic in-process fixture.
+#[derive(Default)]
+struct Pause {
+    entered: AtomicBool,
+    released: AtomicBool,
+}
+impl Pause {
+    async fn entered(&self) -> laravel::Result<()> {
+        task::timeout(8.seconds(), async {
+            while !self.entered.load(Ordering::Acquire) {
+                task::sleep(10.milliseconds()).await;
+            }
+        })
+        .await
+    }
+    async fn after_write(&self) -> laravel::Result<()> {
+        self.entered.store(true, Ordering::Release);
+        task::timeout(8.seconds(), async {
+            while !self.released.load(Ordering::Acquire) {
+                task::sleep(10.milliseconds()).await;
+            }
+        })
+        .await
+    }
+    fn release(&self) {
+        self.released.store(true, Ordering::Release);
+    }
+}
+struct PausedProvider(Arc<Pause>);
+impl UserProvider for PausedProvider {
+    type User = Principal;
+    async fn find(&self, id: &String) -> laravel::Result<Option<Principal>> {
+        Accounts.find(id).await
+    }
+    async fn find_for_login(&self, login: &str) -> laravel::Result<Option<Principal>> {
+        Accounts.find_for_login(login).await
+    }
+    async fn update_password(
+        &self,
+        user: &Principal,
+        password: &PasswordHash,
+    ) -> laravel::Result<()> {
+        Accounts.update_password(user, password).await?;
+        if context::get_hidden::<bool>("fixture.pause").unwrap_or(false) {
+            self.0.after_write().await?;
+        }
+        Ok(())
+    }
+    async fn update_remember_token(&self, user: &Principal, token: &str) -> laravel::Result<()> {
+        Accounts.update_remember_token(user, token).await
+    }
+}
+
+fn controlled_fixture(rounds: &str) -> (Application, Arc<Pause>) {
+    let path = std::path::PathBuf::from(std::env::var("ACHRIX_TOPOLOGY_FILE").unwrap());
+    let topology = Topology::load(&path).unwrap();
+    let database = topology.database(None).unwrap();
+    let pause = Arc::new(Pause::default());
+    let provider = PausedProvider(pause.clone());
+    let builder = Application::configure()
+        .replace_env(Env::from_process())
+        .with_config(move |config, _| {
+            config.set(topology);
+            config.set(database);
+        })
+        .with_services(move |services| {
+            services.instance(provider);
+        })
+        .with_auth(|auth, _| {
+            auth.session::<PausedProvider>();
+        });
+    (fixture_routes(builder, rounds), pause)
+}
+
+// Hold the existing owner gate until PostgreSQL confirms the pending
+// authenticated request is waiting, then commit the authorized state change.
+// No timings are used to guess whether the operation reached admission.
+async fn gated_request(
+    app: &Application,
+    target: Scope,
+    request: TestRequest,
+    change: impl AsyncFnOnce() -> laravel::Result<()>,
+) -> laravel::Result<TestResponse> {
+    app.scope(async || {
+        let conn = db::connection(&target.connection_name())?;
+        let mut tx = conn.begin().await?;
+        tx.query("SELECT singleton FROM achrix_ownership WHERE singleton FOR UPDATE").scalar::<bool>().await?;
+        let pending = task::spawn(async move { request.await });
+        task::timeout(8.seconds(), async {
+            loop {
+                let waiting = tx.query("SELECT EXISTS(SELECT 1 FROM pg_locks WHERE NOT granted AND pid IS NOT NULL AND pg_backend_pid()=ANY(pg_blocking_pids(pid)))")
+                    .scalar::<bool>().await?.unwrap_or(false);
+                if waiting { return Ok::<(), laravel::Error>(()); }
+                task::sleep(10.milliseconds()).await;
+            }
+        }).await??;
+        tx.scope(async |_| change().await).await?;
+        tx.commit().await?;
+        Ok(task::timeout(8.seconds(), pending).await??)
+    }).await
+}
+
+async fn assert_absent(app: &Application, scope: Scope, keys: &[u128]) -> laravel::Result<()> {
+    app.scope(async || {
+        let conn = db::connection(&scope.connection_name())?;
+        for key in keys {
+            let key = id(*key).to_string();
+            assert_eq!(
+                db::query!(
+                    conn,
+                    "SELECT count(*) FROM accounts WHERE creation_id={key}::uuid"
+                )
+                .scalar::<i64>()
+                .await?,
+                Some(0)
+            );
+            assert_eq!(
+                db::query!(
+                    conn,
+                    "SELECT count(*) FROM credentials WHERE id={key}::uuid"
+                )
+                .scalar::<i64>()
+                .await?,
+                Some(0)
+            );
+        }
+        Ok(())
+    })
+    .await
+}
+
+async fn admission_regression(app: &Application, control: &Principal) -> laravel::Result<()> {
+    let (local_id, control_id) = app
+        .scope(async || -> laravel::Result<_> {
+            let pw = Password::from(LOCAL_A.to_owned());
+            let Created(local_id) = accounts::create_local(
+                control,
+                site(A),
+                create(100, "site-admission", &pw, Grants::ADMINISTRATOR),
+            )
+            .await?
+            else {
+                panic!("expected fixture account")
+            };
+            let Created(control_id) = accounts::create_local(
+                control,
+                Scope::Control,
+                create(101, "control-admission", &pw, Grants::ADMINISTRATOR),
+            )
+            .await?
+            else {
+                panic!("expected fixture account")
+            };
+            accounts::create_shared_identity(control, id(120), "link-admission", &pw).await?;
+            Ok((local_id, control_id))
+        })
+        .await?;
+    let local = app
+        .post("/a/login/local")
+        .json(json!({"login":"site-admission","password":LOCAL_A}))
+        .await;
+    local.assert_ok();
+    let operator = app
+        .post("/control/login/local")
+        .json(json!({"login":"control-admission","password":LOCAL_A}))
+        .await;
+    operator.assert_ok();
+    let primary = app
+        .post("/control/login/local")
+        .json(json!({"login":"owner","password":OWNER}))
+        .await;
+    primary.assert_ok();
+    let response = gated_request(
+        app,
+        site(A),
+        app.post("/a/pending-create")
+            .with_cookies_from(&local)
+            .json(json!({"key":110})),
+        async || accounts::set_grants(control, site(A), local_id, MEMBER).await,
+    )
+    .await?;
+    response.assert_forbidden();
+    app.scope(async || {
+        accounts::set_grants(control, site(A), local_id, Grants::ADMINISTRATOR).await
+    })
+    .await?;
+    let response = gated_request(
+        app,
+        site(A),
+        app.post("/a/pending-create")
+            .with_cookies_from(&local)
+            .json(json!({"key":111})),
+        async || accounts::set_account_enabled(control, site(A), local_id, false).await,
+    )
+    .await?;
+    response.assert_forbidden();
+    let response = gated_request(
+        app,
+        site(B),
+        app.post("/control/pending-create")
+            .with_cookies_from(&operator)
+            .json(json!({"key":112})),
+        async || accounts::set_credential_enabled(control, Scope::Control, id(101), false).await,
+    )
+    .await?;
+    response.assert_forbidden();
+    let response = gated_request(
+        app,
+        site(B),
+        app.post("/control/pending-link")
+            .with_cookies_from(&primary)
+            .json(json!({})),
+        async || accounts::set_credential_enabled(control, Scope::Control, id(120), false).await,
+    )
+    .await?;
+    response.assert_status(404);
+    assert_absent(app, site(A), &[110, 111]).await?;
+    assert_absent(app, site(B), &[112, 121]).await?;
+    app.get("/control/who")
+        .with_cookies_from(&primary)
+        .await
+        .assert_ok();
+    app.scope(async || {
+        accounts::set_account_enabled(control, site(A), local_id, true).await?;
+        accounts::set_credential_enabled(control, Scope::Control, id(101), true).await?;
+        accounts::set_credential_enabled(control, Scope::Control, id(120), true).await?;
+        // Verify the authorized operator retains its stable identity.
+        let conn = db::connection("control")?;
+        let key = id(101).to_string();
+        assert_eq!(
+            db::query!(
+                conn,
+                "SELECT id FROM accounts WHERE creation_id={key}::uuid"
+            )
+            .scalar::<i64>()
+            .await?,
+            Some(control_id)
+        );
+        Ok::<(), laravel::Error>(())
+    })
+    .await?;
+    app.post("/control/pending-create")
+        .with_cookies_from(&primary)
+        .json(json!({"key":113}))
+        .await
+        .assert_ok();
+    app.post("/control/pending-link")
+        .with_cookies_from(&primary)
+        .json(json!({}))
+        .await
+        .assert_ok();
+    println!(
+        "PASS: native authenticated admission after owner-gate waits; retained effects verified"
+    );
+    Ok(())
+}
+
+async fn credential_regression(app: &Application, control: &Principal) -> laravel::Result<()> {
+    app.scope(async || {
+        let pw = Password::from(LOCAL_A.to_owned());
+        for (key, login) in [
+            (130, "revision-local"),
+            (131, "revision-rehash"),
+            (132, "rehash-normal"),
+        ] {
+            accounts::create_local(control, site(B), create(key, login, &pw, MEMBER)).await?;
+        }
+        Ok::<(), laravel::Error>(())
+    })
+    .await?;
+    let (auth_app, pause) = controlled_fixture("4");
+    let session = auth_app
+        .post("/b/login/local")
+        .json(json!({"login":"revision-local","password":LOCAL_A}))
+        .await;
+    session.assert_ok();
+    let other = auth_app
+        .post("/b/login/local")
+        .json(json!({"login":"revision-local","password":LOCAL_A}))
+        .await;
+    other.assert_ok();
+    let held = auth_app
+        .post("/b/held-change")
+        .with_cookies_from(&session)
+        .json(json!({"current":LOCAL_A,"next":CHANGED}));
+    let pending = auth_app
+        .scope(async || task::spawn(async move { held.await }))
+        .await;
+    pause.entered().await?;
+    let renewed = auth_app
+        .post("/b/login/local")
+        .json(json!({"login":"revision-local","password":CHANGED}))
+        .await;
+    renewed.assert_ok();
+    let latest = auth_app
+        .post("/b/change")
+        .with_cookies_from(&renewed)
+        .json(json!({"current":CHANGED,"next":LOCAL_B}))
+        .await;
+    latest.assert_ok();
+    pause.release();
+    let superseded = task::timeout(8.seconds(), pending).await??;
+    superseded.assert_conflict();
+    auth_app
+        .get("/b/who")
+        .with_cookies_from(&superseded)
+        .await
+        .assert_unauthorized();
+    auth_app
+        .get("/b/who")
+        .with_cookies_from(&other)
+        .await
+        .assert_unauthorized();
+    auth_app
+        .get("/b/who")
+        .with_cookies_from(&latest)
+        .await
+        .assert_ok();
+    let (rehash_app, pause) = controlled_fixture("5");
+    let normal = rehash_app
+        .post("/b/login/local")
+        .json(json!({"login":"rehash-normal","password":LOCAL_A}))
+        .await;
+    normal.assert_ok();
+    rehash_app
+        .get("/b/who")
+        .with_cookies_from(&normal)
+        .await
+        .assert_ok();
+    let held = rehash_app
+        .post("/b/held-login/local")
+        .json(json!({"login":"revision-rehash","password":LOCAL_A}));
+    let pending = rehash_app
+        .scope(async || task::spawn(async move { held.await }))
+        .await;
+    pause.entered().await?;
+    let current = rehash_app
+        .post("/b/login/local")
+        .json(json!({"login":"revision-rehash","password":LOCAL_A}))
+        .await;
+    current.assert_ok();
+    let latest = rehash_app
+        .post("/b/change")
+        .with_cookies_from(&current)
+        .json(json!({"current":LOCAL_A,"next":CHANGED}))
+        .await;
+    latest.assert_ok();
+    pause.release();
+    let superseded = task::timeout(8.seconds(), pending).await??;
+    superseded.assert_unprocessable();
+    rehash_app
+        .get("/b/who")
+        .with_cookies_from(&superseded)
+        .await
+        .assert_unauthorized();
+    rehash_app
+        .get("/b/who")
+        .with_cookies_from(&latest)
+        .await
+        .assert_ok();
+    rehash_app
+        .get("/b/who")
+        .with_cookies_from(&normal)
+        .await
+        .assert_ok();
+    app.scope(async || {
+        let conn = db::connection(&site(B).connection_name())?;
+        for (key, revision) in [(130, 3), (131, 3), (132, 2)] {
+            let key = id(key).to_string();
+            assert_eq!(
+                db::query!(
+                    conn,
+                    "SELECT hash_revision FROM credentials WHERE id={key}::uuid"
+                )
+                .scalar::<i64>()
+                .await?,
+                Some(revision)
+            );
+        }
+        Ok::<(), laravel::Error>(())
+    })
+    .await?;
+    println!(
+        "PASS: native password change and automatic rehash retain only current credential revision"
+    );
+    Ok(())
+}
+
+async fn reconciliation_regression(app: &Application, control: &Principal) -> laravel::Result<()> {
+    let local = app
+        .scope(async || -> laravel::Result<_> {
+            let pw = Password::from(LOCAL_A.to_owned());
+            let Created(local) =
+                accounts::create_local(control, site(B), create(140, "retry-local", &pw, MEMBER))
+                    .await?
+            else {
+                panic!("expected fresh local")
+            };
+            Ok(local)
+        })
+        .await?;
+    let session = app
+        .post("/b/login/local")
+        .json(json!({"login":"retry-local","password":LOCAL_A}))
+        .await;
+    session.assert_ok();
+    let changed = app
+        .post("/b/change")
+        .with_cookies_from(&session)
+        .json(json!({"current":LOCAL_A,"next":CHANGED}))
+        .await;
+    changed.assert_ok();
+    app.scope(async || {
+        accounts::set_grants(control, site(B), local, EDITOR).await?;
+        let old = Password::from(LOCAL_A.to_owned());
+        let current = Password::from(CHANGED.to_owned());
+        assert!(accounts::create_local(control,site(B),create(140,"retry-local",&old,MEMBER)).await.is_err());
+        assert_eq!(accounts::create_local(control,site(B),create(140,"retry-local",&current,EDITOR)).await?,CurrentStateMatches(local));
+        assert!(accounts::create_local(control,site(B),create(141,"retry-local",&current,EDITOR)).await.is_err());
+        let old_shared = Password::from(SHARED.to_owned());
+        assert!(accounts::create_shared_identity(control,id(40),"owner-shared",&old_shared).await.is_err());
+        assert_eq!(accounts::create_shared_identity(control,id(40),"owner-shared",&current).await?,CurrentStateMatches(id(40)));
+        // A removed membership stays removed; the original creation ID
+        // cannot restore an obsolete link or its grants.
+        assert!(accounts::create_linked(control,Uuid::parse_str(A).unwrap(),id(50),id(40),EDITOR).await.is_err());
+        let conn = db::connection(&site(B).connection_name())?;
+        assert_eq!(conn.query("SELECT count(*) FROM credentials WHERE login='retry-local'").scalar::<i64>().await?,Some(1));
+        let conn = db::connection(&site(A).connection_name())?;
+        let key = id(50).to_string();
+        assert_eq!(db::query!(conn,"SELECT count(*) FROM accounts WHERE creation_id={key}::uuid AND shared_credential_id IS NULL").scalar::<i64>().await?,Some(1));
+        Ok::<(), laravel::Error>(())
+    }).await?;
+    app.get("/b/who")
+        .with_cookies_from(&changed)
+        .await
+        .assert_ok();
+    println!(
+        "PASS: typed creation/current-state outcomes preserve evolved credentials and memberships"
+    );
+    Ok(())
 }
 
 // Used solely to seed and inspect the domain within the isolated test.
@@ -175,14 +686,15 @@ async fn postgres_accounts() -> laravel::Result<()> {
     let (control, a_shared, b_shared) = app
         .scope(async || -> laravel::Result<_> {
             let password = Password::from(OWNER.to_owned());
-            let control_id =
-                accounts::bootstrap_control(create(10, "owner", &password, Grants::ADMINISTRATOR))
-                    .await?;
-            assert_eq!(control_id, 1);
             assert_eq!(
                 accounts::bootstrap_control(create(10, "owner", &password, Grants::ADMINISTRATOR))
                     .await?,
-                control_id
+                Created(1)
+            );
+            assert_eq!(
+                accounts::bootstrap_control(create(10, "owner", &password, Grants::ADMINISTRATOR))
+                    .await?,
+                CurrentStateMatches(1)
             );
             assert!(
                 accounts::bootstrap_control(create(11, "other", &password, Grants::ADMINISTRATOR))
@@ -199,12 +711,12 @@ async fn postgres_accounts() -> laravel::Result<()> {
                     create(20, "owner", &a_pw, Grants::ADMINISTRATOR)
                 )
                 .await?,
-                1
+                Created(1)
             );
             assert_eq!(
                 accounts::create_local(&control, site(B), create(30, "owner", &b_pw, MEMBER))
                     .await?,
-                1
+                Created(1)
             );
             let local = fixture_principal(site(A), LoginNamespace::Local, "owner").await;
             assert_ne!(local.auth_id(), control.auth_id());
@@ -214,29 +726,43 @@ async fn postgres_accounts() -> laravel::Result<()> {
                     .is_err()
             );
             let shared_pw = Password::from(SHARED.to_owned());
-            accounts::create_shared_identity(&control, id(40), "owner-shared", &shared_pw).await?;
-            accounts::create_shared_identity(&control, id(40), "owner-shared", &shared_pw).await?;
+            assert_eq!(
+                accounts::create_shared_identity(&control, id(40), "owner-shared", &shared_pw)
+                    .await?,
+                Created(id(40))
+            );
+            assert_eq!(
+                accounts::create_shared_identity(&control, id(40), "owner-shared", &shared_pw)
+                    .await?,
+                CurrentStateMatches(id(40))
+            );
             assert!(
                 accounts::create_shared_identity(&control, id(41), "owner-shared", &shared_pw)
                     .await
                     .is_err()
             );
-            let a_shared = accounts::create_linked(
+            let Created(a_shared) = accounts::create_linked(
                 &control,
                 Uuid::parse_str(A).unwrap(),
                 id(50),
                 id(40),
                 EDITOR,
             )
-            .await?;
-            let b_shared = accounts::create_linked(
+            .await?
+            else {
+                panic!("expected fresh A membership")
+            };
+            let Created(b_shared) = accounts::create_linked(
                 &control,
                 Uuid::parse_str(B).unwrap(),
                 id(60),
                 id(40),
                 MEMBER,
             )
-            .await?;
+            .await?
+            else {
+                panic!("expected fresh B membership")
+            };
             assert_eq!(
                 accounts::create_linked(
                     &control,
@@ -246,7 +772,7 @@ async fn postgres_accounts() -> laravel::Result<()> {
                     EDITOR
                 )
                 .await?,
-                a_shared
+                CurrentStateMatches(a_shared)
             );
             assert!(
                 accounts::create_linked(
@@ -302,7 +828,14 @@ async fn postgres_accounts() -> laravel::Result<()> {
                 )
                 .await
             });
-            assert_eq!(one.await.unwrap()?, two.await.unwrap()?);
+            let one = one.await.unwrap()?;
+            let two = two.await.unwrap()?;
+            match (one, two) {
+                (Created(a), CurrentStateMatches(b)) | (CurrentStateMatches(a), Created(b)) => {
+                    assert_eq!(a, b)
+                }
+                other => panic!("expected one creation and one retained match: {other:?}"),
+            }
             Ok((control, a_shared, b_shared))
         })
         .await?;
@@ -387,6 +920,33 @@ async fn postgres_accounts() -> laravel::Result<()> {
 
     app.scope(async || accounts::set_grants(&control, site(A), a_shared, MEMBER).await)
         .await?;
+    app.scope(async || {
+        assert!(
+            accounts::create_linked(
+                &control,
+                Uuid::parse_str(A).unwrap(),
+                id(50),
+                id(40),
+                EDITOR
+            )
+            .await
+            .is_err()
+        );
+        assert_eq!(
+            accounts::create_linked(
+                &control,
+                Uuid::parse_str(A).unwrap(),
+                id(50),
+                id(40),
+                MEMBER
+            )
+            .await?,
+            CurrentStateMatches(a_shared)
+        );
+        Ok::<(), laravel::Error>(())
+    })
+    .await?;
+
     app.get("/a/who")
         .with_cookies_from(&a)
         .await
@@ -484,5 +1044,8 @@ async fn postgres_accounts() -> laravel::Result<()> {
         .json(json!({"current":format!("{long}x"),"next":CHANGED}))
         .await
         .assert_unprocessable();
+    reconciliation_regression(&app, &control).await?;
+    admission_regression(&app, &control).await?;
+    credential_regression(&app, &control).await?;
     Ok(())
 }
