@@ -1,0 +1,23 @@
+[package]
+name = "achrix"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.99"
+license = "MPL-2.0"
+publish = false
+
+[lib]
+name = "app"
+path = "src/lib.rs"
+
+[dependencies]
+laravel-rust = { version = "=0.3.0", default-features = false, features = ["database-postgres"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+uuid = "1"
+url = "2"
+tempfile = "3"
+
+[profile.dev]
+debug = 0
+incremental = false
