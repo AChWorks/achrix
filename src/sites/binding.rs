@@ -52,6 +52,11 @@ impl Binding {
         format!("{}{}", self.origin, self.base_path)
     }
 
+    /// Whether a request names the exact configured management address.
+    pub(crate) fn is_address_path(&self, path: &str) -> Result<bool> {
+        Ok(normalize_path(path)? == self.base_path)
+    }
+
     // The caller supplies a normalized request path, not an arbitrary URL.
     pub(super) fn owns(&self, path: &str) -> bool {
         self.base_path == "/"

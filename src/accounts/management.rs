@@ -309,3 +309,95 @@ pub async fn set_credential_enabled(
         Ok(())
     }).await
 }
+
+/// Account presentation without credential hashes or session identifiers.
+#[derive(serde::Serialize)]
+pub struct AccountSummary {
+    pub id: String,
+    pub login: Option<String>,
+    pub kind: &'static str,
+    pub enabled: bool,
+    pub credential_enabled: bool,
+    pub grants: Grants,
+}
+
+#[derive(db::FromRow)]
+struct ListedAccount {
+    id: String,
+    local_credential_id: Option<String>,
+    shared_installation_id: Option<String>,
+    shared_credential_id: Option<String>,
+    login: Option<String>,
+    credential_enabled: Option<bool>,
+    enabled: bool,
+    administrator: bool,
+    content_read: bool,
+    draft_edit: bool,
+}
+
+#[derive(db::FromRow, serde::Serialize)]
+pub struct SharedIdentitySummary {
+    pub id: String,
+    pub login: String,
+    pub enabled: bool,
+}
+
+pub async fn list_accounts(actor: &Principal, target: Scope) -> Result<Vec<AccountSummary>> {
+    authorize(actor, target).await?;
+    let conn = connection(target).await?;
+    let rows: Vec<ListedAccount> = conn.query("SELECT a.id::text AS id, a.local_credential_id::text AS local_credential_id, a.shared_installation_id::text AS shared_installation_id, a.shared_credential_id::text AS shared_credential_id, c.login, c.enabled AS credential_enabled, a.enabled, a.administrator, a.content_read, a.draft_edit FROM accounts a LEFT JOIN credentials c ON c.id=a.local_credential_id ORDER BY a.id").select_as().await?;
+    let installation = installation().to_string();
+    let ids: Vec<String> = rows
+        .iter()
+        .filter(|r| r.shared_installation_id.as_deref() == Some(&installation))
+        .filter_map(|r| r.shared_credential_id.clone())
+        .collect();
+    let shared: std::collections::BTreeMap<String, SharedIdentitySummary> = if ids.is_empty() {
+        Default::default()
+    } else {
+        let entries: Vec<SharedIdentitySummary> = db::query!(connection(Scope::Control).await?, "SELECT id::text AS id, login, enabled FROM credentials WHERE id IN (SELECT value::uuid FROM jsonb_array_elements_text({ids}::jsonb))").select_as().await?;
+        entries
+            .into_iter()
+            .map(|entry| (entry.id.clone(), entry))
+            .collect()
+    };
+    Ok(rows
+        .into_iter()
+        .map(|row| {
+            let linked = row.shared_installation_id.as_deref() == Some(&installation);
+            let credential = if linked {
+                row.shared_credential_id
+                    .as_ref()
+                    .and_then(|id| shared.get(id))
+            } else {
+                None
+            };
+            let kind = if row.local_credential_id.is_some() {
+                "local"
+            } else if credential.is_some() {
+                "shared"
+            } else {
+                "unlinked"
+            };
+            AccountSummary {
+                id: row.id,
+                login: row.login.or_else(|| credential.map(|c| c.login.clone())),
+                kind,
+                enabled: row.enabled,
+                credential_enabled: row
+                    .credential_enabled
+                    .unwrap_or_else(|| credential.is_some_and(|c| c.enabled)),
+                grants: Grants {
+                    administrator: row.administrator,
+                    content_read: row.content_read,
+                    draft_edit: row.draft_edit,
+                },
+            }
+        })
+        .collect())
+}
+
+pub async fn list_shared_identities(actor: &Principal) -> Result<Vec<SharedIdentitySummary>> {
+    authorize(actor, Scope::Control).await?;
+    connection(Scope::Control).await?.query("SELECT c.id::text AS id, c.login, c.enabled FROM credentials c WHERE NOT EXISTS (SELECT 1 FROM accounts a WHERE a.local_credential_id=c.id) ORDER BY c.login, c.id").select_as().await
+}

@@ -10,6 +10,12 @@ test "${ACHRIX_TEST_POSTGRES:-}" = 1
 : "${FIXTURE_PREFIX:?Requires check-postgres.sh}"
 mode="${ACHRIX_TEST_HTTPS:-check}"
 case "$mode" in check|browser) ;; *) echo "Expected HTTPS fixture mode: check or browser" >&2; exit 2;; esac
+if [[ "$mode" = browser ]]; then
+    test -f public/build/.vite/manifest.json
+    mkdir -p "$FIXTURE_DIR/public" "$FIXTURE_DIR/resources"
+    cp -a public/build "$FIXTURE_DIR/public/"
+    cp -a resources/views resources/lang "$FIXTURE_DIR/resources/"
+fi
 d="$FIXTURE_DIR/https"
 mkdir "$d" "$d/public-a" "$d/public-b"
 app_pid= proxy_pid=

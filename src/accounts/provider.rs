@@ -174,6 +174,25 @@ async fn principal(scope: Scope, account: Account) -> Result<Option<Principal>> 
     }))
 }
 
+/// Coarse account types for the current site's login form, not a username lookup.
+pub async fn login_options(scope: Scope) -> Result<Vec<&'static str>> {
+    if scope == Scope::Control {
+        return Ok(vec!["local"]);
+    }
+    let conn = connection(scope).await?;
+    let installation = installation().to_string();
+    let local = conn.query("SELECT EXISTS(SELECT 1 FROM accounts WHERE enabled AND local_credential_id IS NOT NULL)").scalar::<bool>().await?.unwrap_or(false);
+    let shared = db::query!(conn, "SELECT EXISTS(SELECT 1 FROM accounts WHERE enabled AND shared_installation_id={installation}::uuid AND shared_credential_id IS NOT NULL)").scalar::<bool>().await?.unwrap_or(false);
+    let mut options = Vec::new();
+    if local || !shared {
+        options.push("local");
+    }
+    if shared {
+        options.push("shared");
+    }
+    Ok(options)
+}
+
 pub struct Accounts;
 
 impl Accounts {

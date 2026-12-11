@@ -1,0 +1,13 @@
+@import "tailwindcss";
+@source "../js";
+
+:root {
+  font-family: system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+  color: #172238;
+  background: #f6f7f9;
+  color-scheme: light;
+}
+body { margin: 0; min-width: 0; }
+button, input, select { font: inherit; }
+:focus-visible { outline: 3px solid #537cae; outline-offset: 3px; }
+button:disabled { cursor: wait; opacity: .65; }

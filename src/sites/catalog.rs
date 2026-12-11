@@ -123,3 +123,9 @@ pub async fn verify_control_binding(topology: &Topology) -> Result<()> {
     }
     Ok(())
 }
+
+/// Authorized inventory; do not open every site's database to render it.
+pub async fn inventory(actor: &crate::accounts::Principal) -> Result<Vec<Site>> {
+    crate::accounts::authorize_management(actor, Scope::Control).await?;
+    db::connection("control")?.query("SELECT id::text AS id, public_origin, public_base_path, management_origin, management_base_path, enabled FROM sites ORDER BY public_origin, public_base_path, id").select_as().await
+}

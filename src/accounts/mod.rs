@@ -7,11 +7,12 @@ mod provider;
 
 pub use credentials::{LoginNamespace, validate_new_password, validate_password_input};
 pub use management::{
-    CreateAccount, CreationOutcome, create_linked, create_local, create_shared_identity,
-    set_account_enabled, set_credential_enabled, set_grants, unlink_shared,
+    AccountSummary, CreateAccount, CreationOutcome, create_linked, create_local,
+    create_shared_identity, list_accounts, list_shared_identities, set_account_enabled,
+    set_credential_enabled, set_grants, unlink_shared,
 };
 pub(crate) use management::{authorize as authorize_management, bootstrap_initial};
-pub use provider::{Accounts, Principal, with_login_namespace, with_request_scope};
+pub use provider::{Accounts, Principal, login_options, with_login_namespace, with_request_scope};
 
 use crate::{
     config::topology::{Scope, Topology, parse_id},
@@ -20,7 +21,7 @@ use crate::{
 use laravel::{Error, Result, db};
 use uuid::Uuid;
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Serialize)]
 pub struct Grants {
     pub administrator: bool,
     pub content_read: bool,
