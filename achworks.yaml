@@ -4,7 +4,7 @@ kind: Product
 metadata:
   name: achrix
   title: AChrix
-  description: Independent lightweight CMS product in the specification and architecture-decision phase, focused on site ownership and static semantic publication.
+  description: Independent CMS designed for lightweight sites and long-term growth, with accepted Laravel Rust and PostgreSQL architecture, site ownership and static semantic publication.
 
 spec:
   type: content-management-system

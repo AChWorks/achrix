@@ -1,15 +1,15 @@
 # AChrix CMS
 
-AChrix is AChWorks' lightweight content management product for blogs and small sites, designed for independent site ownership, straightforward administration and efficient static public delivery.
+AChrix is AChWorks' CMS, designed to start with lightweight blogs and small sites and evolve into a broad, general-purpose CMS. It prioritizes independent site ownership, straightforward administration and efficient static public content delivery.
 
-The current development direction recovers the useful product knowledge of the former Rixa CMS. It does not continue the former Go application Foundation, copy its runtime or promise compatibility with its APIs. This repository is in a **documentation and architecture-decision phase**: no new CMS executable, installer, supported hosting profile or production release is available from the current product tree. Laravel Rust is a candidate, not an accepted implementation stack.
+The accepted architecture is a native-first modular monolith based on Laravel Rust and PostgreSQL, designed for efficient small installations and future growth. The current tree contains the specification and architecture, not a CMS executable, installer, supported hosting profile or production release. The product does not depend on the retired Go Foundation or promise its API compatibility.
 
 ## Project map
 
 - [Product specification](docs/MASTER-SPEC.md) — accepted product outcomes and scope.
 - [Product contracts](docs/product-contracts.md) — editorial, Media, Themes, public publication, access and localization.
 - [Installation and operations](docs/operations.md) — supported-experience goals, independent site transfer and lifecycle/recovery boundaries.
-- [Architecture decision state](docs/architecture.md) — technology and representative validation decisions still required.
+- [Architecture](docs/architecture.md) — accepted stack, ownership, evolution, resource efficiency and qualification boundaries.
 - [Retained experience and compatibility](docs/legacy-experience.md) — historical Rixa/Go Foundation evidence, limitations and obligations, not current product support.
 - [Contributing](CONTRIBUTING.md), [governance](GOVERNANCE.md), [security reporting](SECURITY.md), [license](LICENSE) and [trademarks](TRADEMARKS.md).
 
