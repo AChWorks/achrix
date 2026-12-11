@@ -168,6 +168,26 @@ admin -d "${prefix}_control" -c "DELETE FROM sites WHERE id='$b'" >/dev/null
 migrate control
 test "$(admin -At -d "${prefix}_control" -c "SELECT public_base_path='/' AND management_base_path='/' FROM sites WHERE id='$a'")" = t
 test "$(admin -At -d "${prefix}_control" -c 'SELECT idle_minutes FROM interactive_session_defaults')" = 129600
+# Reenter the previous common migration prefix before initial site setup.
+admin -d "${prefix}_a" -c "DROP TABLE accounts, credentials; DELETE FROM migrations WHERE migration='0003_accounts'" >/dev/null
+migrate "site:$a"
+# Exercise the actual one-site configuration before registration of B or
+# creation of a Control administrator. The CLI is registered in the installed
+# binary; without an interactive secret it must fail without mutation.
+python3 - <<'PYTHON'
+import json,os,pathlib
+path=pathlib.Path(os.environ["ACHRIX_TOPOLOGY_FILE"])
+topology=json.loads(path.read_text())
+topology.pop("control_management_url",None)
+topology["sites"]=[site for site in topology["sites"] if site["id"]==os.environ["SITE_A"]]
+(path.parent/"single.json").write_text(json.dumps(topology))
+PYTHON
+expect_failure bootstrap-no-interaction "without an interactive terminal" env ACHRIX_TOPOLOGY_FILE="$work/single.json" "$app" achrix:bootstrap-admin "site:$a" --no-interaction </dev/null
+test "$(admin -At -d "${prefix}_a" -c 'SELECT count(*) FROM accounts')" = 0
+test "$(admin -At -d "${prefix}_control" -c 'SELECT count(*) FROM accounts')" = 0
+ACHRIX_TOPOLOGY_FILE="$work/single.json" cargo test --locked --test ingress_sessions postgres_initial_site -- --ignored --nocapture
+test "$(admin -At -d "${prefix}_control" -c 'SELECT count(*) FROM sites')" = 1
+test "$(admin -At -d "${prefix}_control" -c 'SELECT count(*) FROM accounts')" = 0
 expect_failure conflicting-site-binding "Conflicting site binding ownership" register "$b" https://a.example.test https://other.example.test
 expect_failure conflicting-control-binding "Conflicting site binding ownership" register "$b" https://b.example.test https://control.other.test:8443 --management-base-path /control
 # Visible ownership marker, but no committed catalog row: model an
@@ -216,14 +236,10 @@ expect_failure incompatible-native-history "incompatible migration history" "$ap
 test "$(admin -At -d "${prefix}_b" -c "SELECT count(*) FROM migrations WHERE migration='retained_unknown_history'")" = 1
 admin -d "${prefix}_b" -c "UPDATE migrations SET migration='0001_database_ownership' WHERE migration='retained_unknown_history'" >/dev/null
 "$app" achrix:ready
-# Reenter the previous common migration prefix in the disposable site databases.
-# The Control prefix has already been exercised above.
-for scope in a b; do
-    target="site:$a"
-    if [[ "$scope" = b ]]; then target="site:$b"; fi
-    admin -d "${prefix}_$scope" -c "DROP TABLE accounts, credentials; DELETE FROM migrations WHERE migration='0003_accounts'" >/dev/null
-    migrate "$target"
-done
+# The Control and A prefixes were exercised before initial setup. Reenter
+# B's previous common prefix without touching the retained A administrator.
+admin -d "${prefix}_b" -c "DROP TABLE accounts, credentials; DELETE FROM migrations WHERE migration='0003_accounts'" >/dev/null
+migrate "site:$b"
 test "$(admin -At -d "${prefix}_control" -c 'SELECT count(*) FROM sites')" = 2
 test "$(admin -At -d "${prefix}_a" -c 'SELECT identity FROM achrix_ownership')" = "$a"
 test "$(cat "$work/a/retained.txt")" = site-data

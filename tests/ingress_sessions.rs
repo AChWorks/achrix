@@ -17,10 +17,10 @@ use laravel::{
     Application, Result,
     auth::UserProvider,
     db,
-    hash::Password,
+    hash::{MAX_PASSWORD_BYTES, Password},
     session::SessionStore,
     task,
-    testing::{MakesHttpRequests, TestResponse},
+    testing::{MakesConsoleRequests, MakesHttpRequests, TestResponse},
     time::ToSpan,
 };
 use management::{ENTERED, RELEASED};
@@ -95,6 +95,220 @@ fn check_cookie(response: &TestResponse, scope: Scope, path: &str, minutes: i32)
         cookie.max_age().unwrap().whole_seconds(),
         i64::from(minutes) * 60
     );
+}
+
+// Runs before B is registered and before any Control administrator
+// exists, using an actual one-site topology without a Control address.
+#[laravel::test]
+#[ignore = "requires single-site disposable PostgreSQL from scripts/check-postgres.sh"]
+async fn postgres_initial_site() -> Result<()> {
+    assert_eq!(std::env::var("ACHRIX_TEST_POSTGRES").as_deref(), Ok("1"));
+    let app = fixture();
+    app.scope(async || {
+        let config = laravel::config();
+        let topology = config.section::<Topology>();
+        assert!(topology.control_management().is_none());
+        assert!(topology.site(Uuid::parse_str(B).unwrap()).is_err());
+        assert_eq!(
+            db::query!(db::connection("control")?, "SELECT count(*) FROM sites")
+                .scalar::<i64>()
+                .await?,
+            Some(1)
+        );
+        Ok::<(), laravel::Error>(())
+    })
+    .await?;
+    let command = format!("achrix:bootstrap-admin site:{A}");
+    let password = "synthetic-local-a-password";
+    let bootstrap = |login: &str, supplied: &str, confirm: bool| {
+        app.command(&command)
+            .expects_question("Administrator username", login)
+            .expects_password("Administrator password", supplied)
+            .expects_password("Confirm password", supplied)
+            .expects_confirmation("Initialize this administrator?", confirm)
+    };
+    app.command(&command).await.assert_failed();
+    // The native masked prompts must not impose their own character-content
+    // policy. Exercise the actual command before any account is created.
+    for accepted in [
+        " ".repeat(12),
+        "\u{2003}".repeat(12),
+        "ش".repeat(12),
+        " ".repeat(MAX_PASSWORD_BYTES),
+        "  synthetic-local-a-password  ".to_owned(),
+    ] {
+        accounts::validate_new_password(&Password::from(accepted.clone()))?;
+        bootstrap("owner", &accepted, false)
+            .await
+            .assert_successful()
+            .assert_error_output_contains("Cancelled");
+    }
+    for (invalid, diagnostic) in [
+        (String::new(), "at least 12 characters"),
+        (" ".repeat(11), "at least 12 characters"),
+        (
+            "a".repeat(MAX_PASSWORD_BYTES + 1),
+            "The password may not be longer than",
+        ),
+    ] {
+        assert!(accounts::validate_new_password(&Password::from(invalid.clone())).is_err());
+        app.command(&command)
+            .expects_question("Administrator username", "owner")
+            .expects_password("Administrator password", invalid)
+            .await
+            .assert_failed()
+            .assert_error_output_contains(diagnostic);
+    }
+    // Neither prompt trims or silently substitutes input.
+    for confirmation in [" ".repeat(13), String::new()] {
+        app.command(&command)
+            .expects_question("Administrator username", "owner")
+            .expects_password("Administrator password", " ".repeat(12))
+            .expects_password("Confirm password", confirmation)
+            .await
+            .assert_failed()
+            .assert_error_output_contains("Passwords do not match");
+    }
+    println!(
+        "PASS: native bootstrap password prompts follow owning character/byte policy and exact confirmation"
+    );
+    app.command(&command)
+        .expects_question("Administrator username", "owner")
+        .expects_password("Administrator password", password)
+        .expects_password("Confirm password", "synthetic-different-password")
+        .await
+        .assert_failed()
+        .assert_error_output_contains("Passwords do not match")
+        .assert_output_missing(password)
+        .assert_error_output_missing(password);
+    bootstrap("owner", password, false)
+        .await
+        .assert_successful()
+        .assert_error_output_contains("Cancelled");
+    app.scope(async || {
+        for scope in [Scope::Control, site(A)] {
+            let conn = db::connection(&scope.connection_name())?;
+            assert_eq!(
+                db::query!(conn, "SELECT count(*) FROM accounts")
+                    .scalar::<i64>()
+                    .await?,
+                Some(0)
+            );
+            assert_eq!(
+                db::query!(conn, "SELECT count(*) FROM credentials")
+                    .scalar::<i64>()
+                    .await?,
+                Some(0)
+            );
+        }
+        Ok::<(), laravel::Error>(())
+    })
+    .await?;
+    bootstrap("owner", password, true)
+        .await
+        .assert_successful()
+        .assert_error_output_contains("created: account 1")
+        .assert_error_output_contains(A_URL)
+        .assert_output_missing(password)
+        .assert_error_output_missing(password);
+    bootstrap("owner", password, true)
+        .await
+        .assert_successful()
+        .assert_error_output_contains("retained match: account 1");
+    bootstrap("different", password, true)
+        .await
+        .assert_failed()
+        .assert_error_output_contains("Existing administrator state does not match");
+    bootstrap("owner", "synthetic-different-password", true)
+        .await
+        .assert_failed()
+        .assert_error_output_contains("Existing administrator state does not match");
+    let first = app
+        .post(format!("{A_URL}/login/local"))
+        .json(json!({"login":"owner","password":password}))
+        .await;
+    first.assert_ok().assert_see("1:owner");
+    let id = session_id(&first, site(A));
+    assert!(row_exists(&app, &id, site(A)).await?);
+    let recreated = fixture();
+    recreated
+        .get(format!("{A_URL}/who"))
+        .with_cookies_from(&first)
+        .await
+        .assert_ok()
+        .assert_see(&format!("site:{A}:1:owner:true:true"));
+    recreated
+        .get(format!("{CONTROL_URL}/probe"))
+        .await
+        .assert_not_found();
+    recreated
+        .scope(async || {
+            let conn = db::connection("control")?;
+            assert_eq!(
+                db::query!(conn, "SELECT count(*) FROM accounts")
+                    .scalar::<i64>()
+                    .await?,
+                Some(0)
+            );
+            assert_eq!(
+                db::query!(conn, "SELECT count(*) FROM credentials")
+                    .scalar::<i64>()
+                    .await?,
+                Some(0)
+            );
+            let conn = db::connection(&site(A).connection_name())?;
+            assert_eq!(
+                db::query!(conn, "SELECT count(*) FROM accounts")
+                    .scalar::<i64>()
+                    .await?,
+                Some(1)
+            );
+            assert_eq!(
+                db::query!(conn, "SELECT count(*) FROM credentials")
+                    .scalar::<i64>()
+                    .await?,
+                Some(1)
+            );
+            assert_eq!(
+                db::query!(
+                    conn,
+                    "SELECT hash_revision FROM credentials WHERE id={A}::uuid"
+                )
+                .scalar::<i64>()
+                .await?,
+                Some(1)
+            );
+            Ok::<(), laravel::Error>(())
+        })
+        .await?;
+    // End this fixture device's session normally before the expanded
+    // regression, whose ordinary guest-session counts are independent.
+    let logged_out = recreated
+        .post(format!("{A_URL}/logout"))
+        .with_cookies_from(&first)
+        .json(json!({}))
+        .await;
+    logged_out.assert_ok();
+    assert!(!row_exists(&recreated, &id, site(A)).await?);
+    // Remove only the new anonymous session created by this synthetic
+    // device's logout; the following independent fixture starts empty.
+    let guest = session_id(&logged_out, site(A));
+    let scope = site(A).connection_name();
+    recreated
+        .scope(async || {
+            db::query!(
+                db::connection("control")?,
+                "DELETE FROM interactive_sessions WHERE id={guest} AND scope={scope}"
+            )
+            .delete()
+            .await?;
+            Ok::<(), laravel::Error>(())
+        })
+        .await?;
+    println!(
+        "PASS: protected native first-admin setup, actual single-site ingress login and retained PostgreSQL session before Control or second site activation"
+    );
+    Ok(())
 }
 
 #[laravel::test]

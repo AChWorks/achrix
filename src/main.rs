@@ -44,7 +44,13 @@ fn run() -> Result<ExitCode> {
     };
     // This initial single-host lifecycle profile serializes operations by
     // protected topology directory. The lock is held until the command exits.
-    let lifecycle = migration || args.iter().any(|arg| arg == "achrix:register-site");
+    let lifecycle = migration
+        || args.iter().any(|arg| {
+            matches!(
+                arg.as_str(),
+                "achrix:register-site" | "achrix:bootstrap-admin"
+            )
+        });
     let _lock: Option<File> = if lifecycle {
         let lock = OpenOptions::new()
             .read(true)

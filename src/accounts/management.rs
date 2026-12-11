@@ -75,13 +75,31 @@ async fn created_account(tx: &mut db::Transaction<'_>, key: &str) -> Result<Opti
     db::query!(tx, "SELECT id, creation_id::text AS creation_id, local_credential_id::text AS local_credential_id, shared_installation_id::text AS shared_installation_id, shared_credential_id::text AS shared_credential_id, enabled, epoch, administrator, content_read, draft_edit FROM accounts WHERE creation_id={key}::uuid").select_one_as().await
 }
 
-/// Initial setup primitive for a protected installation lifecycle caller,
-/// not a public signup or an alternative privileged login.
-pub async fn bootstrap_control(creation: CreateAccount<'_>) -> Result<CreationOutcome<i64>> {
-    if creation.grants != Grants::ADMINISTRATOR {
-        return Err(laravel::abort(422));
+/// Initial setup primitive for the protected host lifecycle caller only.
+/// Not a public signup, password reset, or alternative privileged login.
+/// A scope's durable identity is the stable creation key of its initial
+/// administrator. Retrying never replaces existing account/credential state.
+pub(crate) async fn bootstrap_initial(
+    target: Scope,
+    login: &str,
+    password: &Password,
+) -> Result<CreationOutcome<i64>> {
+    let config = laravel::config();
+    let topology = config.section::<crate::config::topology::Topology>();
+    if let Scope::Site(id) = target {
+        crate::sites::private_root::verify(topology, id)?;
     }
-    create_local_inner(Scope::Control, creation, None).await
+    create_local_inner(
+        target,
+        CreateAccount {
+            creation_id: topology.identity(target),
+            login,
+            password,
+            grants: Grants::ADMINISTRATOR,
+        },
+        None,
+    )
+    .await
 }
 
 pub async fn create_local(

@@ -15,7 +15,7 @@ use laravel::{
     http::{Next, middleware},
     prelude::*,
     task,
-    testing::{MakesHttpRequests, TestRequest, TestResponse},
+    testing::{MakesConsoleRequests, MakesHttpRequests, TestRequest, TestResponse},
     time::ToSpan,
 };
 use serde_json::json;
@@ -686,36 +686,53 @@ async fn fixture_principal(scope: Scope, namespace: LoginNamespace, login: &str)
 async fn postgres_accounts() -> laravel::Result<()> {
     assert_eq!(std::env::var("ACHRIX_TEST_POSTGRES").as_deref(), Ok("1"));
     let app = fixture();
+    // Site A already has its first administrator from the actual
+    // single-site setup phase of check-postgres.sh. The expanded topology
+    // must preserve that site-local account and its independent password.
+    let first = app
+        .post("/a/login/local")
+        .json(json!({"login":"owner","password":LOCAL_A}))
+        .await;
+    first.assert_ok().assert_see("1:owner");
+    app.get("/a/who")
+        .with_cookies_from(&first)
+        .await
+        .assert_ok()
+        .assert_see("1:owner:true:true");
+    let bootstrap = |command: &str, login: &str, password: &str| {
+        app.command(command)
+            .expects_question("Administrator username", login)
+            .expects_password("Administrator password", password)
+            .expects_password("Confirm password", password)
+            .expects_confirmation("Initialize this administrator?", true)
+    };
+    // Expand with a separate Control administrator; no change to site A.
+    bootstrap("achrix:bootstrap-admin control", "owner", OWNER)
+        .await
+        .assert_successful()
+        .assert_error_output_contains("created: account 1");
+    bootstrap("achrix:bootstrap-admin control", "owner", OWNER)
+        .await
+        .assert_successful()
+        .assert_error_output_contains("retained match: account 1");
+    bootstrap("achrix:bootstrap-admin control", "other", OWNER)
+        .await
+        .assert_failed()
+        .assert_error_output_contains("Existing administrator state does not match");
+    app.scope(async || {
+        let conn = db::connection(&site(A).connection_name())?;
+        assert_eq!(db::query!(conn,"SELECT count(*) FROM accounts WHERE id=1 AND creation_id={A}::uuid AND local_credential_id={A}::uuid AND administrator AND content_read AND draft_edit AND enabled AND epoch=1").scalar::<i64>().await?, Some(1));
+        assert_eq!(db::query!(conn,"SELECT hash_revision FROM credentials WHERE id={A}::uuid").scalar::<i64>().await?, Some(1));
+        Ok::<(),laravel::Error>(())
+    }).await?;
+    println!(
+        "PASS: expanded topology establishes separate Control administrator and retains original site account/credential"
+    );
     let (control, a_shared, b_shared) = app
         .scope(async || -> laravel::Result<_> {
-            let password = Password::from(OWNER.to_owned());
-            assert_eq!(
-                accounts::bootstrap_control(create(10, "owner", &password, Grants::ADMINISTRATOR))
-                    .await?,
-                Created(1)
-            );
-            assert_eq!(
-                accounts::bootstrap_control(create(10, "owner", &password, Grants::ADMINISTRATOR))
-                    .await?,
-                CurrentStateMatches(1)
-            );
-            assert!(
-                accounts::bootstrap_control(create(11, "other", &password, Grants::ADMINISTRATOR))
-                    .await
-                    .is_err()
-            );
             let control = fixture_principal(Scope::Control, LoginNamespace::Local, "owner").await;
             let a_pw = Password::from(LOCAL_A.to_owned());
             let b_pw = Password::from(LOCAL_B.to_owned());
-            assert_eq!(
-                accounts::create_local(
-                    &control,
-                    site(A),
-                    create(20, "owner", &a_pw, Grants::ADMINISTRATOR)
-                )
-                .await?,
-                Created(1)
-            );
             assert_eq!(
                 accounts::create_local(&control, site(B), create(30, "owner", &b_pw, MEMBER))
                     .await?,
@@ -843,6 +860,16 @@ async fn postgres_accounts() -> laravel::Result<()> {
         })
         .await?;
 
+    // A nonempty scope is not a new setup target, even if the supplied
+    // password belongs to an existing ordinary member.
+    bootstrap(
+        &format!("achrix:bootstrap-admin site:{B}"),
+        "owner",
+        LOCAL_B,
+    )
+    .await
+    .assert_failed()
+    .assert_error_output_contains("Existing administrator state does not match");
     let control_session = app
         .post("/control/login/local")
         .json(json!({"login":"owner","password":OWNER}))
