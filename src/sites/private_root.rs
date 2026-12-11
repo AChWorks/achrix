@@ -1,7 +1,11 @@
 // SPDX-License-Identifier: MPL-2.0
 use crate::config::topology::Topology;
 use laravel::{Error, Result};
-use std::{fs, io::Write, path::Path};
+use std::{
+    fs,
+    io::{Read, Write},
+    path::Path,
+};
 use uuid::Uuid;
 
 const MARKER: &str = ".achrix-site-owner";
@@ -10,7 +14,7 @@ fn failure(id: Uuid, phase: &str, error: impl std::fmt::Display) -> Error {
     Error::msg(format!("Site {id}: {phase}: {error}"))
 }
 
-fn verify_marker(root: &Path, id: Uuid) -> Result<()> {
+fn matching_marker(root: &Path, id: Uuid) -> Result<fs::File> {
     let path = root.join(MARKER);
     let meta =
         fs::symlink_metadata(&path).map_err(|e| failure(id, "read private-root ownership", e))?;
@@ -19,14 +23,42 @@ fn verify_marker(root: &Path, id: Uuid) -> Result<()> {
             "Site {id}: invalid private-root ownership marker"
         )));
     }
-    let actual =
-        fs::read_to_string(path).map_err(|e| failure(id, "read private-root ownership", e))?;
+    let mut file =
+        fs::File::open(path).map_err(|e| failure(id, "open private-root ownership", e))?;
+    let mut actual = String::new();
+    file.read_to_string(&mut actual)
+        .map_err(|e| failure(id, "read private-root ownership", e))?;
     if actual != format!("{id}\n") {
         return Err(Error::msg(format!(
             "Site {id}: private root belongs to another identity"
         )));
     }
-    Ok(())
+    Ok(file)
+}
+
+fn verify_marker(root: &Path, id: Uuid) -> Result<()> {
+    matching_marker(root, id).map(drop)
+}
+
+fn reconcile_marker_with(
+    root: &Path,
+    id: Uuid,
+    synchronize: impl FnOnce(fs::File, &Path) -> std::io::Result<()>,
+) -> Result<()> {
+    let file = matching_marker(root, id)?;
+    synchronize(file, root).map_err(|e| failure(id, "confirm private-root ownership durability", e))
+}
+
+fn reconcile_marker(root: &Path, id: Uuid) -> Result<()> {
+    reconcile_marker_with(root, id, |file, root| {
+        file.sync_all()?;
+        fs::File::open(root)?.sync_all()
+    })
+}
+
+pub fn reconcile(topology: &Topology, id: Uuid) -> Result<()> {
+    let root = topology.private_root(id, &laravel::config().app.public_path(""))?;
+    reconcile_marker(&root, id)
 }
 
 pub fn verify(topology: &Topology, id: Uuid) -> Result<()> {
@@ -39,7 +71,7 @@ pub fn verify(topology: &Topology, id: Uuid) -> Result<()> {
 pub fn initialize(topology: &Topology, id: Uuid) -> Result<()> {
     let root = topology.private_root(id, &laravel::config().app.public_path(""))?;
     match fs::symlink_metadata(root.join(MARKER)) {
-        Ok(_) => return verify_marker(&root, id),
+        Ok(_) => return reconcile_marker(&root, id),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
         Err(e) => return Err(failure(id, "inspect private-root ownership", e)),
     }
@@ -66,8 +98,32 @@ pub fn initialize(topology: &Topology, id: Uuid) -> Result<()> {
         Err(e) if e.error.kind() == std::io::ErrorKind::AlreadyExists => {}
         Err(e) => return Err(failure(id, "commit private-root ownership", e.error)),
     }
-    fs::File::open(&root)
-        .and_then(|directory| directory.sync_all())
-        .map_err(|e| failure(id, "sync private root", e))?;
-    verify_marker(&root, id)
+    reconcile_marker(&root, id)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn existing_marker_is_not_confirmed_until_durable() {
+        let dir = tempfile::tempdir().unwrap();
+        let id = Uuid::from_u128(1);
+        fs::write(dir.path().join(MARKER), format!("{id}\n")).unwrap();
+        let failure = reconcile_marker_with(dir.path(), id, |_, _| {
+            Err(std::io::Error::other("synthetic directory sync failure"))
+        })
+        .unwrap_err();
+        assert!(
+            failure
+                .to_string()
+                .contains("confirm private-root ownership durability")
+        );
+        assert_eq!(
+            fs::read_to_string(dir.path().join(MARKER)).unwrap(),
+            format!("{id}\n")
+        );
+        reconcile_marker(dir.path(), id).unwrap();
+        assert!(reconcile_marker(dir.path(), Uuid::from_u128(2)).is_err());
+    }
 }

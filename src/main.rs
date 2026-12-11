@@ -60,7 +60,7 @@ fn run() -> Result<ExitCode> {
         None
     };
     let topology = Topology::load(&path)?;
-    Ok(app::app::configure(env, topology, target, migration)?.run())
+    Ok(app::app::configure(env, topology, target, migration, path)?.run())
 }
 
 fn main() -> ExitCode {

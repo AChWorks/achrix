@@ -1,11 +1,15 @@
 // SPDX-License-Identifier: MPL-2.0
 use laravel::{
     Error, Result,
-    config::database::{ConnectionConfig, Database},
+    config::{
+        Config,
+        database::{ConnectionConfig, Database},
+        filesystems::DiskConfig,
+    },
 };
 use serde::Deserialize;
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     fs,
     path::{Path, PathBuf},
 };
@@ -174,6 +178,35 @@ impl Topology {
         Ok(database)
     }
 
+    /// Check native serving roots before the listener is enabled. Resolve
+    /// configured paths even for an offline, not-yet-mounted site, without
+    /// acquiring its database or traversing its private contents.
+    pub fn validate_serving_layout(&self, topology_path: &Path, config: &Config) -> Result<()> {
+        let topology_path = resolve_path(topology_path)?;
+        let mut protected = vec![topology_path.clone()];
+        for binding in self.sites.values() {
+            protected.push(resolve_path(&binding.private_root)?);
+        }
+        let mut serving = BTreeSet::new();
+        serving.insert(resolve_path(&config.app.public_path(""))?);
+        for disk in config.filesystems.disks.values() {
+            if let DiskConfig::Local(disk) = disk
+                && disk.public
+                && disk.mount.is_some()
+            {
+                serving.insert(resolve_path(&config.app.base_path.join(&disk.root))?);
+            }
+        }
+        for root in serving {
+            check_served_path(&root, &protected)?;
+            // The initial native public directories contain application
+            // assets, not site-owned content. Check reachable aliases there;
+            // never walk a protected root.
+            inspect_served_tree(&root, &protected, &topology_path)?;
+        }
+        Ok(())
+    }
+
     pub fn private_root(&self, id: Uuid, public_root: &Path) -> Result<PathBuf> {
         let root = self
             .site(id)?
@@ -207,26 +240,133 @@ impl Topology {
     }
 }
 
+fn check_served_path(path: &Path, protected: &[PathBuf]) -> Result<()> {
+    if protected
+        .iter()
+        .any(|private| path.starts_with(private) || private.starts_with(path))
+    {
+        return Err(Error::msg(
+            "Protected configuration or private root overlaps a native public serving path",
+        ));
+    }
+    Ok(())
+}
+
+fn inspect_served_tree(root: &Path, protected: &[PathBuf], topology_path: &Path) -> Result<()> {
+    use std::os::unix::fs::MetadataExt;
+    let topology_meta = fs::metadata(topology_path)
+        .map_err(|e| Error::msg(format!("Cannot inspect protected topology file: {e}")))?;
+    let protected_dirs: BTreeSet<_> = protected
+        .iter()
+        .skip(1)
+        .filter_map(|path| {
+            fs::metadata(path)
+                .ok()
+                .filter(|meta| meta.is_dir())
+                .map(|meta| (meta.dev(), meta.ino()))
+        })
+        .collect();
+    let mut pending = vec![root.to_path_buf()];
+    let mut visited = BTreeSet::new();
+    while let Some(path) = pending.pop() {
+        let metadata = match fs::symlink_metadata(&path) {
+            Ok(meta) => meta,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(e) => {
+                return Err(Error::msg(format!(
+                    "Cannot inspect native public serving layout: {e}"
+                )));
+            }
+        };
+        let (path, metadata) = if metadata.file_type().is_symlink() {
+            let canonical = resolve_path(&path)?;
+            check_served_path(&canonical, protected)?;
+            match fs::metadata(&canonical) {
+                Ok(meta) => (canonical, meta),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(e) => {
+                    return Err(Error::msg(format!(
+                        "Cannot inspect native public serving alias: {e}"
+                    )));
+                }
+            }
+        } else {
+            (path, metadata)
+        };
+        let identity = (metadata.dev(), metadata.ino());
+        if identity == (topology_meta.dev(), topology_meta.ino())
+            || protected_dirs.contains(&identity)
+        {
+            return Err(Error::msg(
+                "Native public serving alias overlaps protected configuration or private root",
+            ));
+        }
+        if metadata.is_dir() && visited.insert(identity) {
+            for entry in fs::read_dir(path).map_err(|e| {
+                Error::msg(format!(
+                    "Cannot inspect native public serving directory: {e}"
+                ))
+            })? {
+                pending.push(
+                    entry
+                        .map_err(|e| {
+                            Error::msg(format!("Cannot inspect native public serving entry: {e}"))
+                        })?
+                        .path(),
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
 fn resolve_path(path: &Path) -> Result<PathBuf> {
     let path = std::path::absolute(path)
-        .map_err(|e| Error::msg(format!("Cannot resolve public root: {e}")))?;
+        .map_err(|e| Error::msg(format!("Cannot resolve filesystem path: {e}")))?;
     let mut existing = path.as_path();
     let mut suffix = Vec::new();
-    while !existing.exists() {
-        suffix.push(
-            existing
-                .file_name()
-                .ok_or_else(|| Error::msg("Cannot resolve public root"))?,
-        );
-        existing = existing
-            .parent()
-            .ok_or_else(|| Error::msg("Cannot resolve public root"))?;
+    loop {
+        match existing.canonicalize() {
+            Ok(mut resolved) => {
+                for part in suffix.into_iter().rev() {
+                    resolved.push(part);
+                }
+                return Ok(resolved);
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                // A dangling alias is not the same as a missing ordinary
+                // directory: do not silently assume the alias target.
+                match fs::symlink_metadata(existing) {
+                    Ok(meta) if meta.file_type().is_symlink() => {
+                        let target = fs::read_link(existing).map_err(|e| {
+                            Error::msg(format!("Cannot resolve filesystem alias: {e}"))
+                        })?;
+                        let target = existing
+                            .parent()
+                            .ok_or_else(|| Error::msg("Cannot resolve filesystem alias"))?
+                            .join(target);
+                        let mut resolved = resolve_path(&target)?;
+                        for part in suffix.into_iter().rev() {
+                            resolved.push(part);
+                        }
+                        return Ok(resolved);
+                    }
+                    Ok(_) => return Err(Error::msg("Cannot resolve existing filesystem path")),
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(e) => {
+                        return Err(Error::msg(format!("Cannot inspect filesystem path: {e}")));
+                    }
+                }
+                suffix.push(
+                    existing
+                        .file_name()
+                        .ok_or_else(|| Error::msg("Cannot resolve filesystem path"))?,
+                );
+                existing = existing
+                    .parent()
+                    .ok_or_else(|| Error::msg("Cannot resolve filesystem path"))?;
+            }
+            Err(e) => return Err(Error::msg(format!("Cannot resolve filesystem path: {e}"))),
+        }
     }
-    let mut resolved = existing
-        .canonicalize()
-        .map_err(|e| Error::msg(format!("Cannot resolve public root: {e}")))?;
-    for part in suffix.into_iter().rev() {
-        resolved.push(part);
-    }
-    Ok(resolved)
 }

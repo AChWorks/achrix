@@ -47,7 +47,7 @@ pub async fn register(
             ));
         }
         super::ownership::verify_ready(topology, Scope::Site(id)).await?;
-        return super::private_root::verify(topology, id);
+        return super::private_root::reconcile(topology, id);
     }
     super::ownership::verify_ready(topology, Scope::Site(id)).await?;
     super::private_root::initialize(topology, id)?;

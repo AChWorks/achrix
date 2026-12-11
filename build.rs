@@ -1,3 +1,41 @@
+// SPDX-License-Identifier: MPL-2.0
+use std::{env, fs, path::Path};
+
 fn main() {
     println!("cargo::rerun-if-changed=database/migrations");
+    // Laravel 0.3.0 exposes native migration registration but not a public
+    // read-only iterator over its names. Generate the expected names from the
+    // very same inputs as the native macro, never from a second hand-kept list.
+    let mut generated = String::new();
+    for (set, directory) in [
+        ("common", "database/migrations/common"),
+        ("control", "database/migrations/control"),
+    ] {
+        let mut names = Vec::new();
+        for entry in fs::read_dir(directory).expect("read migration directory") {
+            let path = entry.expect("read migration entry").path();
+            if path.is_file() && path.extension().is_some_and(|ext| ext == "rs") {
+                let name = path
+                    .file_stem()
+                    .and_then(|name| name.to_str())
+                    .expect("UTF-8 migration name");
+                if !name.starts_with('.') {
+                    names.push(name.to_owned());
+                }
+            }
+        }
+        names.sort();
+        generated.push_str(&format!(
+            "laravel::db::migrations!(fn {set} = {directory:?});\n"
+        ));
+        generated.push_str(&format!(
+            "const {}: &[&str] = &{names:?};\n",
+            set.to_uppercase()
+        ));
+    }
+    fs::write(
+        Path::new(&env::var_os("OUT_DIR").unwrap()).join("migration_sets.rs"),
+        generated,
+    )
+    .expect("write generated migration metadata");
 }

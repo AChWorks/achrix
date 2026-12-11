@@ -95,3 +95,42 @@ fn unavailable_unrelated_root_does_not_prevent_control_config() {
             .is_err()
     );
 }
+
+#[test]
+fn serving_layout_reconciles_paths_without_opening_site_databases() {
+    use laravel::config::Config;
+    use std::fs;
+    let dir = tempfile::tempdir().unwrap();
+    let base = dir.path().join("app");
+    let public = base.join("public");
+    let protected = dir.path().join("topology.json");
+    let missing = dir.path().join("offline-root");
+    fs::create_dir_all(&public).unwrap();
+    fs::write(&protected, "synthetic topology fixture").unwrap();
+    let topology = topology(json!([binding(A, missing.to_str().unwrap())])).unwrap();
+    let mut config = Config::default();
+    config.app.base_path = base;
+    topology
+        .validate_serving_layout(&protected, &config)
+        .unwrap();
+
+    let alias = public.join("alias");
+    std::os::unix::fs::symlink(&missing, &alias).unwrap();
+    assert!(
+        topology
+            .validate_serving_layout(&protected, &config)
+            .unwrap_err()
+            .to_string()
+            .contains("overlaps")
+    );
+    fs::remove_file(&alias).unwrap();
+
+    fs::hard_link(&protected, &alias).unwrap();
+    assert!(
+        topology
+            .validate_serving_layout(&protected, &config)
+            .unwrap_err()
+            .to_string()
+            .contains("alias overlaps")
+    );
+}
