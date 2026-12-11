@@ -1,7 +1,2 @@
-# SPDX-License-Identifier: MPL-2.0
-.env
-*.dump
-*.test
-coverage.out
-/notes
-/scripts/__pycache__/
+.venv/
+__pycache__/
