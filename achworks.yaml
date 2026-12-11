@@ -1,27 +1,16 @@
 schemaVersion: achworks.dev/v1alpha1
-kind: Foundation
+kind: Product
 
 metadata:
   name: achrix
   title: AChrix
-  description: AChrix provides a minimal reusable Go Foundation for compiled module composition, Application authorization and lifecycle, with a separately composed PostgreSQL proving consumer; production product profiles remain independently owned.
+  description: Independent lightweight CMS product in the specification and architecture-decision phase, focused on site ownership and static semantic publication.
 
 spec:
-  type: application-base
-  lifecycle: active
+  type: content-management-system
+  lifecycle: development
   system: achrix
   ownership: AChWorks
-
-  capabilities:
-    provides:
-      - versioned-application-base
-      - application-module-composition
-      - application-capability-contracts
-    consumes:
-      - cross-project-engineering-standards
-      - lifecycle-contract
-      - validation-evidence-contract
-      - external-effect-safety-contract
 
   documentation:
     path: docs/
@@ -29,10 +18,3 @@ spec:
   source:
     repository: AChWorks/achrix
     url: https://github.com/AChWorks/achrix
-
-  extensions:
-    foundation:
-      family: web-connected-applications
-      koinon: AChWorks/koinon
-      consumption: versioned-executable
-      mandatoryAtEcosystemLevel: false
