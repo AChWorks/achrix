@@ -102,14 +102,11 @@ async fn bootstrap_admin(scope: String, console: &mut Console) -> laravel::Resul
     }
     console.info("Creates the first administrator or verifies an exact retained match; does not reset an existing account.");
     let login = console.ask("Administrator username").required(true).await?;
-    let password = Password::from(
-        console
-            .password("Administrator password")
-            .required(true)
-            .await?,
-    );
+    // Let the owning password validator decide validity; the native
+    // required prompt additionally rejects whitespace-only input.
+    let password = Password::from(console.password("Administrator password").await?);
     accounts::validate_new_password(&password)?;
-    let confirmation = Password::from(console.password("Confirm password").required(true).await?);
+    let confirmation = Password::from(console.password("Confirm password").await?);
     if password.as_str() != confirmation.as_str() {
         return Err(Error::msg("Passwords do not match; no account was changed"));
     }

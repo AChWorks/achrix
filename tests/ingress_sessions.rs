@@ -17,7 +17,7 @@ use laravel::{
     Application, Result,
     auth::UserProvider,
     db,
-    hash::Password,
+    hash::{MAX_PASSWORD_BYTES, Password},
     session::SessionStore,
     task,
     testing::{MakesConsoleRequests, MakesHttpRequests, TestResponse},
@@ -128,6 +128,50 @@ async fn postgres_initial_site() -> Result<()> {
             .expects_confirmation("Initialize this administrator?", confirm)
     };
     app.command(&command).await.assert_failed();
+    // The native masked prompts must not impose their own character-content
+    // policy. Exercise the actual command before any account is created.
+    for accepted in [
+        " ".repeat(12),
+        "\u{2003}".repeat(12),
+        "ش".repeat(12),
+        " ".repeat(MAX_PASSWORD_BYTES),
+        "  synthetic-local-a-password  ".to_owned(),
+    ] {
+        accounts::validate_new_password(&Password::from(accepted.clone()))?;
+        bootstrap("owner", &accepted, false)
+            .await
+            .assert_successful()
+            .assert_error_output_contains("Cancelled");
+    }
+    for (invalid, diagnostic) in [
+        (String::new(), "at least 12 characters"),
+        (" ".repeat(11), "at least 12 characters"),
+        (
+            "a".repeat(MAX_PASSWORD_BYTES + 1),
+            "The password may not be longer than",
+        ),
+    ] {
+        assert!(accounts::validate_new_password(&Password::from(invalid.clone())).is_err());
+        app.command(&command)
+            .expects_question("Administrator username", "owner")
+            .expects_password("Administrator password", invalid)
+            .await
+            .assert_failed()
+            .assert_error_output_contains(diagnostic);
+    }
+    // Neither prompt trims or silently substitutes input.
+    for confirmation in [" ".repeat(13), String::new()] {
+        app.command(&command)
+            .expects_question("Administrator username", "owner")
+            .expects_password("Administrator password", " ".repeat(12))
+            .expects_password("Confirm password", confirmation)
+            .await
+            .assert_failed()
+            .assert_error_output_contains("Passwords do not match");
+    }
+    println!(
+        "PASS: native bootstrap password prompts follow owning character/byte policy and exact confirmation"
+    );
     app.command(&command)
         .expects_question("Administrator username", "owner")
         .expects_password("Administrator password", password)
