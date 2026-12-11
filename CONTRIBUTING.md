@@ -1,6 +1,6 @@
 # Contributing
 
-Start with the [product specification](docs/MASTER-SPEC.md), relevant [contracts](docs/product-contracts.md), [operations](docs/operations.md), [architecture decision state](docs/architecture.md) and current Issue/PR. The README is the navigation entry. Do not treat historical legacy work as a ready backlog.
+Start with the [product specification](docs/MASTER-SPEC.md), relevant [contracts](docs/product-contracts.md), [operations](docs/operations.md), [architecture](docs/architecture.md) and current Issue/PR. The README is the navigation entry. Do not treat historical legacy work as a ready backlog.
 
 Use a coherent isolated branch and Pull Request for tracked changes. Establish scope and exact candidate, inspect the complete effective diff, run applicable checks, respect current GitHub rules and independent review/Owner decisions. Choose validation for the actual change and risk; use real database/authorization/transport/browser/recovery evidence when required, not mocks or compile-only success. Reuse earlier evidence only when its affected inputs and assumptions still match. Source integration, release and delivery remain separate.
 

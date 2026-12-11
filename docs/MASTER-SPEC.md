@@ -4,7 +4,7 @@ Canonical product-level intent. Requirements below describe the intended product
 
 ## Purpose and users
 
-Build a simple, efficient, maintained CMS for blogs and small websites, suitable for an independent single site or multiple sites sharing an installation. Start with usable real outcomes; remain adaptable as product needs grow. WordPress is a familiar comparison, not a feature, data, plugin or API compatibility target.
+Build a simple, efficient, maintained CMS that starts with blogs and small websites, suitable for an independent single site or multiple sites sharing an installation. The long-term product direction allows growth into a large, general-purpose CMS while preserving the simplicity and low operational cost of small installations. Design for extensibility, efficient execution and evolvable ownership/data/operation boundaries from the beginning; implement capabilities when real accepted needs arise, not speculative infrastructure. WordPress and other established CMS products illustrate the potential breadth and growth, not feature, data, plugin or API compatibility or a current scale guarantee.
 
 Primary users are infrastructure/control administrators, site administrators, explicitly authorized site members/editors, and public readers. Optional programmatic clients and AI act under actual user/workload authority. Public self-registration and generalized roles need not be part of the first usable product.
 
@@ -37,7 +37,7 @@ Trusted ingress identifies scope, not authority. Human and machine entry points 
 - Site-local data is the default even when sharing implementation or infrastructure. Per-site feature enablement/disablement may vary; disabling retains data unless a separately approved destructive operation applies. The implementation must account for aggregate resources and isolation; a shared host is not a promise of hard isolation or fleet capacity.
 - Independent transfer/recovery and actual retained-data obligations matter more than preserving old code, SQL schemas, protocol paths, UI details or deployment mechanics. A migration/adapter is justified only by real supported obligations.
 - Custom roles, public registration, cross-site content fan-out, broader CMS workflows, Search, Notifications, Commerce, visual builders, marketplaces, general plugins and automated updates are not an automatic backlog. Revisit only when accepted real needs justify their ownership and outcomes. No mandatory Foundation, proprietary wrapper layer, central service, hot loader or universal settings/entity model.
-- Product policy stays with AChrix. Prefer suitable native framework/platform primitives and supported extensions; create only the additional application behavior that earns maintenance. The intended Laravel Rust candidate is subject to the separate [architecture decision](architecture.md).
+- Product policy stays with AChrix. Prefer suitable native framework/platform primitives and supported extensions; create only the additional application behavior that earns maintenance. The accepted Laravel Rust/PostgreSQL direction and long-term engineering constraints belong to [architecture](architecture.md).
 
 ## Product completion and documentation authority
 
