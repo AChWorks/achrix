@@ -11,7 +11,7 @@ use crate::{
 };
 use laravel::{
     Error, Result, context,
-    http::{Next, Request, Response, middleware},
+    http::{Method, Next, Request, Response, middleware},
 };
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -109,20 +109,79 @@ pub fn current_management() -> Result<ResolvedBinding> {
     })
 }
 
-// Prepend to a management web group before native session/model/guard work.
-// The native kernel applies trusted-proxy configuration before this runs.
+// A single native internal route, not a second routing table or a public
+// management prefix. NUL is excluded by the existing canonical binding
+// contract and cannot name a real filesystem asset.
+pub(crate) const MANAGEMENT_ROUTE: &str = "/%00achrix-management";
+
+#[derive(Clone)]
+struct ManagementDispatch {
+    original: laravel::axum::http::Uri,
+    resolved: ResolvedBinding,
+}
+
+/// Select the exact management resource against the current catalog before
+/// native route matching. Other paths continue through ordinary native
+/// routing/static serving. No catalog snapshot, host rewrite or new cookie.
 #[middleware]
-pub async fn verified_management(request: Request, next: Next) -> Result<Response> {
+pub(crate) async fn dispatch_management(request: Request, next: Next) -> Result<Response> {
+    if !matches!(*request.method(), Method::GET | Method::HEAD | Method::POST) {
+        return Ok(next.run(request).await);
+    }
     let config = laravel::config();
     let topology = config.section::<Topology>();
-    let resolved = resolve(
+    let Some(resolved) = resolve(
         topology,
         &request.origin(),
         request.path(),
         Channel::Management,
     )
     .await?
-    .ok_or_else(|| laravel::abort(404))?;
+    else {
+        return Ok(next.run(request).await);
+    };
+    if !resolved.binding.is_address_path(request.path())? {
+        return Ok(next.run(request).await);
+    }
+    let original = request.uri().clone();
+    let mut request = request.into_http();
+    let mut parts = original.clone().into_parts();
+    parts.path_and_query = Some(MANAGEMENT_ROUTE.parse().expect("constant internal route"));
+    *request.uri_mut() = laravel::axum::http::Uri::from_parts(parts)
+        .map_err(|_| Error::msg("Cannot address native management handler"))?;
+    request
+        .extensions_mut()
+        .insert(ManagementDispatch { original, resolved });
+    Ok(next.run(Request::from_http(request)).await)
+}
+
+// Prepend to a management web group before native session/model/guard work.
+// The native kernel applies trusted-proxy configuration before this runs.
+#[middleware]
+pub async fn verified_management(request: Request, next: Next) -> Result<Response> {
+    let config = laravel::config();
+    let topology = config.section::<Topology>();
+    // Native route matching has completed. Restore the original URI before
+    // cookies, session, CSRF, validation, Inertia and all product operations.
+    let (request, resolved) =
+        if let Some(dispatch) = request.extension::<ManagementDispatch>().cloned() {
+            let mut raw = request.into_http();
+            *raw.uri_mut() = dispatch.original.clone();
+            raw.extensions_mut()
+                .insert(laravel::axum::extract::OriginalUri(dispatch.original));
+            raw.extensions_mut().remove::<ManagementDispatch>();
+            (Request::from_http(raw), dispatch.resolved)
+        } else {
+            let resolved = resolve(
+                topology,
+                &request.origin(),
+                request.path(),
+                Channel::Management,
+            )
+            .await?
+            .ok_or_else(|| laravel::abort(404))?;
+            (request, resolved)
+        };
     if let Scope::Site(id) = resolved.scope {
         topology.site(id)?;
     }

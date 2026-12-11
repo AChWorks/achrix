@@ -20,10 +20,6 @@ percent-encoding = "2"
 cookie = { version = "0.18", features = ["percent-encode"] }
 tempfile = "3"
 
-[[example]]
-name = "management-fixture"
-path = "tests/support/management_main.rs"
-
 [profile.dev]
 debug = 0
 incremental = false

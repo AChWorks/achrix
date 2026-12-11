@@ -124,7 +124,6 @@ pub fn builder(rounds: &str, controlled: bool) -> Result<ApplicationBuilder> {
             .with_env("SESSION_LIFETIME", "2")
             .with_routing(move |r, _| {
                 r.web(move |r| {
-                    app::admin::routes(r, &["/", "/team", "/control"]);
                     r.get("/probe", counter);
                     r.get("/team/probe", counter);
                     r.get("/control/probe", counter);

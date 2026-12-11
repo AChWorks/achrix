@@ -54,7 +54,7 @@ pub(super) async fn locked_minutes(tx: &mut db::Transaction<'_>, scope: Scope) -
         .ok_or_else(missing)
 }
 
-// Internal owning operation; no settings HTTP/UI contract is registered.
+// Owning operation used by the verified management settings surface.
 // None resets the Control default or removes a site's override. Site
 // overrides govern installation-owned interactive sessions, not site data.
 pub async fn set_idle_minutes(

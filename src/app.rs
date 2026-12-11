@@ -53,10 +53,15 @@ pub fn configure(
         })
         .with_middleware(|middleware, config| {
             config.section::<Topology>().configure_ingress(middleware);
+            // The owning credential store compares login identifiers exactly.
+            // Preserve already-valid CLI/domain identifiers in the web form.
+            middleware.replace(laravel::http::middleware::TrimStrings::except(["login"]));
             crate::sessions::configure_web(middleware);
+            middleware.append(crate::sites::ingress::dispatch_management);
         })
         .with_routing(|routing, _| {
             routing.health("/up");
+            routing.web(crate::admin::routes);
         })
         .booted(move |app| async move {
             let config = app.config();

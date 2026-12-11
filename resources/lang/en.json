@@ -72,6 +72,7 @@
     "credential_disabled": "Credential unavailable",
     "request_failed": "The result could not be confirmed. Inspect the current account state before retrying.",
     "invalid_form": "Check the form fields.",
-    "saving": "Saving…"
+    "saving": "Saving…",
+    "shared_identity_help": "Shared credentials belong to this installation. Creating an identity does not grant access to a site; link it to the intended site separately."
   }
 }

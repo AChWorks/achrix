@@ -23,16 +23,15 @@ const primary = 'inline-flex min-h-11 items-center justify-center rounded-lg bg-
 const secondary = 'inline-flex min-h-11 items-center justify-center rounded-lg border border-slate-300 bg-white px-4 py-2 font-medium text-slate-800 hover:bg-slate-100'
 const panel = 'rounded-xl border border-slate-200 bg-white p-5 shadow-sm sm:p-6'
 
-function fieldId(id: string) { return id }
 function Field({ id, label, children }: { id: string; label: string; children: ReactNode }) {
-  return <div className="space-y-1.5"><label htmlFor={fieldId(id)} className="block text-sm font-medium text-slate-800">{label}</label>{children}</div>
+  return <div className="space-y-1.5"><label htmlFor={id} className="block text-sm font-medium text-slate-800">{label}</label>{children}</div>
 }
 function PasswordField({ id, label, value, change, t, autoComplete }: { id: string; label: string; value: string; change: (s: string) => void; t: Translate; autoComplete: string }) {
   const [visible, setVisible] = useState(false)
   return <Field id={id} label={label}>
-    <div className="relative">
-      <input className={inputClass + ' pe-24'} id={id} type={visible ? 'text' : 'password'} dir="auto" autoComplete={autoComplete} value={value} onChange={(event) => change(event.target.value)} required />
-      <button className="absolute inset-y-0 end-0 rounded-e-lg px-3 text-xs font-medium text-slate-700 hover:bg-slate-100" type="button" aria-pressed={visible} aria-label={t(visible ? 'hide_password' : 'show_password')} onClick={() => setVisible(!visible)}>{t(visible ? 'hide_password' : 'show_password')}</button>
+    <div className="flex items-stretch rounded-lg border border-slate-300 bg-white shadow-sm focus-within:ring-1 focus-within:ring-slate-500">
+      <input className="min-w-0 flex-1 rounded-s-lg px-3 py-2.5 text-slate-900" id={id} type={visible ? 'text' : 'password'} dir="auto" autoComplete={autoComplete} value={value} onChange={(event) => change(event.target.value)} required />
+      <button className="shrink-0 rounded-e-lg px-3 text-xs font-medium text-slate-700 hover:bg-slate-100" type="button" aria-pressed={visible} aria-label={t(visible ? 'hide_password' : 'show_password')} onClick={() => setVisible(!visible)}>{t(visible ? 'hide_password' : 'show_password')}</button>
     </div>
   </Field>
 }
@@ -109,7 +108,7 @@ function AccountList({ p, t }: { p: Props; t: Translate }) {
     {!p.accounts?.length ? <p className="text-slate-500">{t('no_accounts')}</p> : <div className="divide-y divide-slate-200">
       {p.accounts.map((account) => <div className="py-3" key={account.id}>
         <div className="flex flex-wrap items-center justify-between gap-3">
-          <div className="min-w-0"><p className="font-medium"><bdi>{account.login || t('unlinked')}</bdi></p><p className="text-sm text-slate-500">{t(account.kind)} · {t('account_id')} <bdi>{account.id}</bdi></p></div>
+          <div className="min-w-0"><p className="font-medium"><bdi className="whitespace-pre-wrap break-all">{account.login || t('unlinked')}</bdi></p><p className="text-sm text-slate-500">{t(account.kind)} · {t('account_id')} <bdi>{account.id}</bdi></p></div>
           <div className="text-sm text-slate-700"><p>{t(account.enabled ? 'active':'disabled')}{!account.credential_enabled && ' · '+t('credential_disabled')}</p><GrantSummary grants={account.grants} t={t} /></div>
           <button type="button" className={secondary+' text-sm'} onClick={() => setEditing(editing===account.id?null:account.id)} aria-expanded={editing===account.id}>{t('edit_grants')}</button>
         </div>
@@ -136,6 +135,7 @@ function CreateAccount({ p,t,shared=false }: { p:Props;t:Translate;shared?:boole
   }
   return <section className={panel+' space-y-4'}>
     <h2 className="text-lg font-semibold">{t(shared?'create_shared_identity':'create_account')}</h2>
+    {shared&&<p className="text-sm text-slate-600">{t('shared_identity_help')}</p>}
     <form className="space-y-4" onSubmit={submit}>
       <Field id={prefix+'-login'} label={t('username')}><input className={inputClass} dir="auto" autoComplete="off" id={prefix+'-login'} required value={form.data.login} onChange={(e)=>form.setData('login',e.target.value)}/></Field>
       <PasswordField id={prefix+'-password'} label={t('password')} value={form.data.password} change={(s)=>form.setData('password',s)} t={t} autoComplete="new-password"/>
@@ -211,7 +211,7 @@ function Shell({p,t}:{p:Props;t:Translate}) {
     <header className="border-b border-slate-200 bg-white px-4 py-4 sm:px-6">
       <div className="mx-auto flex max-w-screen-2xl flex-wrap items-center justify-between gap-4">
         <Link href={p.navigation.home} className="text-xl font-semibold">AChrix</Link>
-        <div className="flex flex-wrap items-center gap-4"><LanguageSelect p={p} t={t}/><bdi className="text-sm font-medium">{actor.login}</bdi><form onSubmit={(e)=>{e.preventDefault();logout.post(p.navigation.sign_out,{headers:headers(p)})}}><button className={secondary+' text-sm'} disabled={logout.processing}>{t('sign_out')}</button></form></div>
+        <div className="flex flex-wrap items-center gap-4"><LanguageSelect p={p} t={t}/><bdi className="whitespace-pre-wrap break-all text-sm font-medium">{actor.login}</bdi><form onSubmit={(e)=>{e.preventDefault();logout.post(p.navigation.sign_out,{headers:headers(p)})}}><button className={secondary+' text-sm'} disabled={logout.processing}>{t('sign_out')}</button></form></div>
       </div>
     </header>
     <div className="mx-auto grid max-w-screen-2xl gap-5 p-4 sm:p-6 md:grid-cols-[minmax(12rem,16rem)_minmax(0,1fr)]">
@@ -224,7 +224,7 @@ function Shell({p,t}:{p:Props;t:Translate}) {
         {p.selected_address&&<Link className="inline-flex text-sm font-medium text-slate-700 underline underline-offset-4" href={p.navigation.home}>{t('back_to_sites')}</Link>}
         <header><h1 className="text-2xl font-semibold tracking-tight">{t(p.screen)}</h1><p className="mt-1 break-all text-sm text-slate-500"><bdi>{target}</bdi></p></header>
         <Feedback p={p} t={t}/>
-        {p.screen==='overview'&&<section className={panel+' space-y-2'}><p className="text-sm text-slate-600">{t('signed_in_as')}</p><p className="text-xl font-semibold"><bdi>{actor.login}</bdi></p><GrantSummary grants={actor.grants} t={t}/></section>}
+        {p.screen==='overview'&&<section className={panel+' space-y-2'}><p className="text-sm text-slate-600">{t('signed_in_as')}</p><p className="text-xl font-semibold"><bdi className="whitespace-pre-wrap break-all">{actor.login}</bdi></p><GrantSummary grants={actor.grants} t={t}/></section>}
         {p.screen==='sites'&&<Sites p={p} t={t}/>}
         {p.screen==='accounts'&&<Accounts key={target} p={p} t={t}/>}
         {p.screen==='settings'&&p.policy&&<Settings key={target} p={p} t={t}/>}

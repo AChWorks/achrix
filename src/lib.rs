@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MPL-2.0
-pub mod admin;
+mod admin;
 pub mod app;
 pub mod config;
 mod console;

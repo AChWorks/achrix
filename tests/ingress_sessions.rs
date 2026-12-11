@@ -223,11 +223,29 @@ async fn postgres_initial_site() -> Result<()> {
         .await
         .assert_failed()
         .assert_error_output_contains("Existing administrator state does not match");
+    // The product's real login page works immediately after the protected
+    // first administrator, before a separate Control address or account.
+    let guest = app.get(A_URL).await;
+    let page = guest.assert_inertia();
+    page.component("Management")
+        .equals("screen", "login")
+        .equals("scope", "site")
+        .equals("login_options", ["local"]);
     let first = app
-        .post(format!("{A_URL}/login/local"))
+        .post(format!("{A_URL}/?action=login"))
+        .header("x-inertia", "true")
+        .header("x-inertia-version", &page.page().version)
+        .header("x-csrf-token", page.prop("csrf").unwrap().as_str().unwrap())
+        .with_cookies_from(&guest)
         .json(json!({"login":"owner","password":password}))
+        .follow_redirects()
         .await;
-    first.assert_ok().assert_see("1:owner");
+    first
+        .assert_ok()
+        .assert_inertia()
+        .equals("screen", "overview")
+        .equals("actor.id", "1")
+        .equals("actor.login", "owner");
     let id = session_id(&first, site(A));
     assert!(row_exists(&app, &id, site(A)).await?);
     let recreated = fixture();

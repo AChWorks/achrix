@@ -8,14 +8,10 @@ umask 077
 test "${ACHRIX_TEST_POSTGRES:-}" = 1
 : "${FIXTURE_DIR:?Requires check-postgres.sh}"
 : "${FIXTURE_PREFIX:?Requires check-postgres.sh}"
+app="$(realpath "${1:?Pass the built AChrix executable}")"
+test -x "$app"
 mode="${ACHRIX_TEST_HTTPS:-check}"
 case "$mode" in check|browser) ;; *) echo "Expected HTTPS fixture mode: check or browser" >&2; exit 2;; esac
-if [[ "$mode" = browser ]]; then
-    test -f public/build/.vite/manifest.json
-    mkdir -p "$FIXTURE_DIR/public" "$FIXTURE_DIR/resources"
-    cp -a public/build "$FIXTURE_DIR/public/"
-    cp -a resources/views resources/lang "$FIXTURE_DIR/resources/"
-fi
 d="$FIXTURE_DIR/https"
 mkdir "$d" "$d/public-a" "$d/public-b"
 app_pid= proxy_pid=
@@ -82,9 +78,9 @@ https://127.0.0.2:$tls_port {
 }
 CADDY
 export APP_URL="$MANAGEMENT_URL" SERVER_PORT="$backend" SERVER_HOST=127.0.0.1
-cargo build --locked --example management-fixture
+export SESSION_COOKIE=achrix_session SESSION_ENCRYPT=true
 start_app() {
-    target/debug/examples/management-fixture serve >"$d/app.log" 2>&1 & app_pid=$!
+    "$app" serve >"$d/app.log" 2>&1 & app_pid=$!
     for i in $(seq 1 30); do
         if curl --noproxy '*' -fsS "http://127.0.0.1:$backend/up" >/dev/null 2>&1; then return; fi
         if ! kill -0 "$app_pid" 2>/dev/null; then cat "$d/app.log" >&2; return 1; fi
@@ -95,7 +91,7 @@ start_app() {
 start_app
 XDG_CONFIG_HOME="$d/caddy-config" XDG_DATA_HOME="$d/caddy-data" caddy run --config "$d/Caddyfile" --adapter caddyfile >"$d/proxy.log" 2>&1 & proxy_pid=$!
 for i in $(seq 1 30); do
-    if curl --noproxy '*' --cacert "$d/cert.pem" -fsS "$MANAGEMENT_URL/probe" >/dev/null 2>&1; then break; fi
+    if curl --noproxy '*' --cacert "$d/cert.pem" -fsS "$MANAGEMENT_URL/" >/dev/null 2>&1; then break; fi
     if ! kill -0 "$proxy_pid" 2>/dev/null; then cat "$d/proxy.log" >&2; exit 1; fi
     sleep 1
 done
@@ -103,7 +99,7 @@ python3 tests/support/management_https.py before
 stop_app
 start_app
 python3 tests/support/management_https.py after
-printf 'Fixture application RSS (KiB): %s\n' "$(ps -o rss= -p "$app_pid" | tr -d ' ')"
+printf 'Product application RSS (KiB): %s\n' "$(ps -o rss= -p "$app_pid" | tr -d ' ')"
 psql -X -At -v ON_ERROR_STOP=1 -d postgres -v prefix="$FIXTURE_PREFIX" <<'SQL'
 SELECT 'Fixture DB connections: ' || replace(datname, :'prefix', '') || '=' || count(*) FROM pg_stat_activity WHERE starts_with(datname, :'prefix' || '_') AND backend_type='client backend' GROUP BY datname ORDER BY datname;
 SQL

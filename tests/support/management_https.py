@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: MPL-2.0
-"""Ordinary TLS client journey, only for the disposable shell fixture."""
+"""Ordinary actual-product TLS journey, only for the disposable shell fixture."""
 import http.cookiejar
 import json
 import os
@@ -11,11 +11,13 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
+from html.parser import HTMLParser
 
+assert os.environ.get("ACHRIX_TEST_POSTGRES") == "1"
 mode = sys.argv[1]
 root = pathlib.Path(os.environ["TLS_FIXTURE_DIR"])
-a = os.environ["MANAGEMENT_URL"]
-b = a + "/team"
+a = os.environ["MANAGEMENT_URL"] + "/"
+b = os.environ["MANAGEMENT_URL"] + "/team"
 control = os.environ["CONTROL_URL"]
 public = os.environ["PUBLIC_URL"]
 jar = http.cookiejar.MozillaCookieJar(root / "client.cookies")
@@ -28,58 +30,114 @@ client = urllib.request.build_opener(
 )
 
 
-def call(url, expected, data=None, token_path=None):
-    headers = {"Accept": "application/json"}
-    if token_path is not None:
-        token = next(c for c in jar if c.name == "XSRF-TOKEN" and c.path == token_path
-                     and c.domain == ("127.0.0.1" if url.startswith(control) else "localhost.local"))
-        headers["X-XSRF-TOKEN"] = urllib.parse.unquote(token.value)
+def call(url, expected=200, data=None, token=None):
+    headers = {"Accept": "text/html, application/xhtml+xml"}
+    if token is not None:
+        headers["X-CSRF-TOKEN"] = token
     payload = None
     if data is not None:
         payload = json.dumps(data).encode()
         headers["Content-Type"] = "application/json"
     request = urllib.request.Request(url, data=payload, headers=headers)
     try:
-        with client.open(request, timeout=10) as response:
-            status, body = response.status, response.read().decode()
+        with client.open(request, timeout=15) as response:
+            status, body, headers = response.status, response.read().decode(), response.headers
     except urllib.error.HTTPError as response:
-        status, body = response.code, response.read().decode()
+        status, body, headers = response.code, response.read().decode(), response.headers
     assert status == expected, f"Unexpected HTTP status {status}, expected {expected} at {url}"
-    return body
+    return body, headers
 
 
-def who(base, scope, suffix):
-    assert call(base + "/who", 200) == f"{scope}:1:owner:{suffix}"
+class ManagementDocument(HTMLParser):
+    def __init__(self, html):
+        super().__init__()
+        self.page = None
+        self.collect = False
+        self.parts = []
+        self.assets = []
+        self.feed(html)
+
+    def handle_starttag(self, tag, attributes):
+        attrs = dict(attributes)
+        if tag == "script" and attrs.get("type") == "application/json" and attrs.get("data-page") == "app":
+            self.collect = True
+        if tag == "script" and attrs.get("type") == "module":
+            self.assets.append(attrs["src"])
+        if tag == "link" and attrs.get("rel") == "stylesheet":
+            self.assets.append(attrs["href"])
+
+    def handle_data(self, data):
+        if self.collect:
+            self.parts.append(data)
+
+    def handle_endtag(self, tag):
+        if self.collect and tag == "script":
+            self.collect = False
+            self.page = json.loads("".join(self.parts))
+
+
+def management(address, data=None, token=None):
+    html, headers = call(address, data=data, token=token)
+    doc = ManagementDocument(html)
+    assert doc.page and doc.page["component"] == "Management"
+    assert "no-store" in headers.get("Cache-Control", "")
+    return doc
+
+
+def signed_in(base, grants):
+    doc = management(base)
+    props = doc.page["props"]
+    assert props["address"] == base
+    assert props["actor"]["id"] == "1"
+    assert props["actor"]["login"] == "owner"
+    assert props["actor"]["grants"] == grants
+    return doc
 
 
 scopes = [
-    (a, "site:" + os.environ["SITE_A"], "/", "synthetic-local-a-password", "true:true"),
-    (b, "site:" + os.environ["SITE_B"], "/team", "synthetic-local-b-password", "true:false"),
-    (control, "control", "/control", "synthetic-control-password", "true:true"),
+    (a, "/", "synthetic-local-a-password", {"administrator": True, "content_read": True, "draft_edit": True}),
+    (b, "/team", "synthetic-local-b-password", {"administrator": False, "content_read": True, "draft_edit": False}),
+    (control, "/control", "synthetic-control-password", {"administrator": True, "content_read": True, "draft_edit": True}),
 ]
 if mode == "before":
-    for base, scope, path, password, suffix in scopes:
-        assert call(base + "/probe", 200).startswith(scope + ":")
-        login = {"login": "owner", "password": password}
-        call(base + "/login/local", 403, login)
-        assert call(base + "/login/local", 200, login, path) == "1:owner"
-        who(base, scope, suffix)
-    assert call(public + "/asset.txt", 200).strip() == "asset A"
-    assert call(public + "/news/asset.txt", 200).strip() == "asset B"
-    assert call(a + "/asset.txt", 200).strip() == "public fixture"
+    for base, path, password, grants in scopes:
+        guest = management(base)
+        props = guest.page["props"]
+        assert props["screen"] == "login"
+        assert props["address"] == base
+        assert len(guest.assets) >= 2
+        for asset in guest.assets:
+            parsed = urllib.parse.urlsplit(asset)
+            assert parsed.path == path
+            _, headers = call(asset)
+            assert headers.get("Content-Type","").startswith(("text/css","text/javascript","application/javascript"))
+            assert not headers.get_all("Set-Cookie")
+        credentials = {"login":"owner","password":password,"namespace":"local"}
+        call(props["navigation"]["sign_in"],403,credentials)
+        response = management(props["navigation"]["sign_in"],credentials,props["csrf"])
+        assert response.page["props"]["actor"]["login"] == "owner"
+        signed_in(base,grants)
+    assert call(public + "/asset.txt")[0].strip() == "asset A"
+    assert call(public + "/news/asset.txt")[0].strip() == "asset B"
+    assert call(a + "asset.txt")[0].strip() == "public fixture"
+    sessions = [c for c in jar if c.name.startswith("achrix_session_")]
+    assert len(sessions) == 3 and all(c.secure and c.has_nonstandard_attr("HttpOnly") for c in sessions)
+    assert sorted(c.path for c in sessions) == ["/", "/control", "/team"]
     jar.save(ignore_discard=True)
-    print("PASS: trusted test CA, actual reverse proxy, native token fallback, nested scopes and separate static roots")
+    print("PASS: actual product executable, trusted test CA, native CSRF, binding-relative generated assets, three independent scoped logins and separate static roots")
 elif mode == "after":
     samples = []
-    for base, scope, path, _, suffix in scopes:
+    for base, _, _, grants in scopes:
         for _ in range(10):
             started = time.perf_counter()
-            who(base, scope, suffix)
+            signed_in(base,grants)
             samples.append((time.perf_counter() - started) * 1000)
-    call(b + "/logout", 200, {}, "/team")
-    call(b + "/who", 401)
-    who(a, scopes[0][1], scopes[0][4])
-    who(control, scopes[2][1], scopes[2][4])
-    print(f"PASS: actual process restart retained three sessions; {len(samples)} sequential HTTPS reads, median {statistics.median(samples):.1f} ms, max {max(samples):.1f} ms")
+    props = management(b).page["props"]
+    logged_out = management(props["navigation"]["sign_out"],{},props["csrf"])
+    assert logged_out.page["props"]["screen"] == "login"
+    assert management(b).page["props"]["screen"] == "login"
+    signed_in(a,scopes[0][3])
+    signed_in(control,scopes[2][3])
+    print(f"PASS: actual product process restart retained three sessions and independent logout; {len(samples)} sequential HTTPS reads, median {statistics.median(samples):.1f} ms, max {max(samples):.1f} ms")
 else:
     raise SystemExit("Unknown fixture mode")

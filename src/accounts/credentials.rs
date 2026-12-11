@@ -7,8 +7,8 @@ use laravel::{
 };
 use uuid::Uuid;
 
-/// This is an internal selection, not a login form or public identifier
-/// syntax. A later ingress/interaction chooses the appropriate namespace.
+/// Explicit namespace selected by verified management login or an owning
+/// operation, not a prefix embedded in the login identifier.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum LoginNamespace {
     Local,

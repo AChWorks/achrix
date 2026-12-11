@@ -26,18 +26,15 @@ use uuid::Uuid;
 pub struct AdminInertia;
 impl inertia::Middleware for AdminInertia {}
 
-/// Register exact management paths with the native router. The current
-/// disposable fixture supplies these paths; installed activation remains
-/// pending the catalog-driven routing lifecycle decision.
-pub fn routes(route: &mut Router, paths: &[&str]) {
-    for path in paths {
-        route
-            .get(path, show)
-            .middleware(laravel::inertia::middleware(AdminInertia));
-        route
-            .post(path, submit)
-            .middleware(laravel::inertia::middleware(AdminInertia));
-    }
+/// One native route for the verified exact management resource.
+pub(crate) fn routes(route: &mut Router) {
+    let path = crate::sites::ingress::MANAGEMENT_ROUTE;
+    route
+        .get(path, show)
+        .middleware(laravel::inertia::middleware(AdminInertia));
+    route
+        .post(path, submit)
+        .middleware(laravel::inertia::middleware(AdminInertia));
 }
 
 #[laravel::query]
@@ -400,15 +397,19 @@ async fn submit(auth: Auth<Principal>, session: Session, request: Request) -> Re
                     .account_id
                     .parse::<i64>()
                     .map_err(|_| invalid_input())?;
-                accounts::set_grants(
-                    &actor,
-                    target,
-                    id,
-                    grants(form.administrator, form.content_read, form.draft_edit),
-                )
-                .await?;
-                return Ok(back(binding, Some("accounts"), selected_id, &locale)
-                    .with("admin.notice", "grants_saved"));
+                let next_grants = grants(form.administrator, form.content_read, form.draft_edit);
+                accounts::set_grants(&actor, target, id, next_grants).await?;
+                // A deliberate change to one's own grants can remove the
+                // Accounts capability. Report success in the remaining scope.
+                let lost_admin = target == actor.scope()
+                    && id == actor.account_id()
+                    && !next_grants.administrator;
+                let redirect = if lost_admin {
+                    back(binding, Some("overview"), None, &locale)
+                } else {
+                    back(binding, Some("accounts"), selected_id, &locale)
+                };
+                return Ok(redirect.with("admin.notice", "grants_saved"));
             }
             let result = match action {
                 "create-local" | "create-shared" => {
