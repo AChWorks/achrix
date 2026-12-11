@@ -15,4 +15,4 @@ The current development direction recovers the useful product knowledge of the f
 
 ## Former Go Foundation
 
-The prior Go Foundation is no longer the active development direction. Its original [source and documentation](https://github.com/AChWorks/achrix/tree/e72e9325b8ad581dc5907e535ef1a659b3c7bd09), published release tags and their license/notice terms remain distinct historical artifacts. Existing users should select the exact compatible historical version and its original instructions; the CMS tree is not a newer Go Foundation release. See [retained compatibility obligations](docs/legacy-experience.md#legacy-artifacts-and-retained-data).
+The prior Go Foundation is retired. Its original [source and documentation](https://github.com/AChWorks/achrix/tree/e72e9325b8ad581dc5907e535ef1a659b3c7bd09) remain historical evidence, with original license/notice terms. The Owner retired its Release and Tag identities; the CMS tree is not a newer Go Foundation release. See [retained experience and obligations](docs/legacy-experience.md#legacy-artifacts-and-retained-data) and the [transition record](https://github.com/AChWorks/koinon/issues/56).
