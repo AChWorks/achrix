@@ -1,0 +1,112 @@
+// SPDX-License-Identifier: MPL-2.0
+//! Owning account and credential operations. No management HTTP contract is
+//! registered here: verified ingress and the approved interaction own that boundary.
+mod credentials;
+mod management;
+mod provider;
+
+pub use credentials::{LoginNamespace, validate_new_password, validate_password_input};
+pub use management::{
+    CreateAccount, bootstrap_control, create_linked, create_local, create_shared_identity,
+    set_account_enabled, set_credential_enabled, set_grants, unlink_shared,
+};
+pub use provider::{Accounts, Principal, with_login_namespace, with_request_scope};
+
+use crate::{
+    config::topology::{Scope, Topology, parse_id},
+    sites::{catalog, ownership},
+};
+use laravel::{Error, Result, db};
+use uuid::Uuid;
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Grants {
+    pub administrator: bool,
+    pub content_read: bool,
+    pub draft_edit: bool,
+}
+
+impl Grants {
+    pub const ADMINISTRATOR: Self = Self {
+        administrator: true,
+        content_read: true,
+        draft_edit: true,
+    };
+    pub fn can_read(self) -> bool {
+        self.administrator || self.content_read
+    }
+    pub fn can_edit_draft(self) -> bool {
+        self.administrator || self.draft_edit
+    }
+}
+
+#[derive(Clone, db::FromRow)]
+struct Account {
+    id: i64,
+    creation_id: String,
+    local_credential_id: Option<String>,
+    shared_installation_id: Option<String>,
+    shared_credential_id: Option<String>,
+    enabled: bool,
+    epoch: i64,
+    administrator: bool,
+    content_read: bool,
+    draft_edit: bool,
+}
+
+impl Account {
+    fn grants(&self) -> Grants {
+        Grants {
+            administrator: self.administrator,
+            content_read: self.content_read,
+            draft_edit: self.draft_edit,
+        }
+    }
+
+    fn credential(&self, scope: Scope, installation: Uuid) -> Result<Option<(Scope, Uuid)>> {
+        if let Some(id) = &self.local_credential_id {
+            return Ok(Some((scope, parse_id(id)?)));
+        }
+        if let (Some(source), Some(id)) = (&self.shared_installation_id, &self.shared_credential_id)
+            && scope != Scope::Control
+            && parse_id(source)? == installation
+        {
+            return Ok(Some((Scope::Control, parse_id(id)?)));
+        }
+        // Unlinked or transferred from a different installation. Never match
+        // on names or silently adopt the source installation's credential.
+        Ok(None)
+    }
+}
+
+// Only the requested site's database is acquired; catalog resolution does
+// not open other sites. Reuse the installed ownership/readiness check so a
+// stale or incorrect physical connection never becomes an account authority.
+async fn connection(scope: Scope) -> Result<db::Connection> {
+    let config = laravel::config();
+    let topology = config.section::<Topology>();
+    if let Scope::Site(id) = scope
+        && !catalog::find(&id.to_string())
+            .await?
+            .is_some_and(|s| s.enabled)
+    {
+        return Err(laravel::abort(404));
+    }
+    ownership::verify_ready(topology, scope).await?;
+    db::connection(&scope.connection_name())
+}
+
+fn installation() -> Uuid {
+    laravel::config()
+        .section::<Topology>()
+        .identity(Scope::Control)
+}
+
+fn conflict() -> Error {
+    laravel::abort(409)
+}
+
+async fn account_by_id(scope: Scope, id: i64) -> Result<Option<Account>> {
+    let conn = connection(scope).await?;
+    db::query!(conn, "SELECT id, creation_id::text AS creation_id, local_credential_id::text AS local_credential_id, shared_installation_id::text AS shared_installation_id, shared_credential_id::text AS shared_credential_id, enabled, epoch, administrator, content_read, draft_edit FROM accounts WHERE id={id}").select_one_as().await
+}

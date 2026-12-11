@@ -38,8 +38,12 @@ pub fn configure(
         .with_config(move |config, _| {
             config.set(database);
             config.set(topology);
-            // Session/auth routes are not registered until account decisions
-            // are resolved. Future sessions use the Control connection.
+        })
+        .with_services(|services| {
+            services.singleton(|_| async { Ok(crate::accounts::Accounts) });
+        })
+        .with_auth(|auth, _| {
+            auth.session::<crate::accounts::Accounts>();
         })
         .with_routing(|routing, _| {
             routing.health("/up");
