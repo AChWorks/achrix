@@ -219,6 +219,12 @@ async fn show(auth: Auth<Principal>, session: Session, request: Request) -> Resu
             let rows = accounts::list_accounts(&actor, target).await?;
             page = page
                 .with("accounts", rows)
+                .with("creation_result", session.get::<serde_json::Value>("admin.creation_result"))
+                .with("creation_context", serde_json::json!({
+                    "installation": laravel::config().section::<crate::config::topology::Topology>().identity(Scope::Control),
+                    "actor_scope": actor.scope().connection_name(),
+                    "target_scope": target.connection_name(),
+                }))
                 .with("creation_id", Uuid::new_v4().to_string());
             if control {
                 page = page
@@ -297,6 +303,33 @@ fn back(binding: &Binding, view: Option<&str>, site: Option<&str>, lang: &str) -
         .status(303)
         .with_header("cache-control", "private, no-store")
 }
+// Correlate the ordinary session acknowledgement with the submitted
+// operation. This is transient feedback, not a durable receipt or proof
+// of current retained state.
+fn creation_feedback(
+    redirect: Redirect,
+    action: &str,
+    id: Uuid,
+    message: &str,
+    success: bool,
+) -> Redirect {
+    redirect
+        .with(
+            "admin.creation_result",
+            serde_json::json!({
+                "action": action, "id": id, "message": message, "success": success,
+            }),
+        )
+        .with(
+            if success {
+                "admin.notice"
+            } else {
+                "admin.error"
+            },
+            message,
+        )
+}
+
 fn invalid_input() -> laravel::Error {
     laravel::abort(422)
 }
@@ -411,15 +444,20 @@ async fn submit(auth: Auth<Principal>, session: Session, request: Request) -> Re
                 };
                 return Ok(redirect.with("admin.notice", "grants_saved"));
             }
-            let result = match action {
+            let (creation_id, result) = match action {
                 "create-local" | "create-shared" => {
                     let form: LocalForm = request.validate().await?;
-                    if form.password.as_str() != form.password_confirmation.as_str() {
-                        return Ok(back(binding, Some("accounts"), selected_id, &locale)
-                            .with("admin.error", "password_mismatch"));
-                    }
                     let creation_id = parse_id(&form.creation_id).map_err(|_| invalid_input())?;
-                    if action == "create-shared" {
+                    if form.password.as_str() != form.password_confirmation.as_str() {
+                        return Ok(creation_feedback(
+                            back(binding, Some("accounts"), selected_id, &locale),
+                            action,
+                            creation_id,
+                            "password_mismatch",
+                            false,
+                        ));
+                    }
+                    let result = if action == "create-shared" {
                         accounts::create_shared_identity(
                             &actor,
                             creation_id,
@@ -451,17 +489,19 @@ async fn submit(auth: Auth<Principal>, session: Session, request: Request) -> Re
                             CreationOutcome::Created(_) => "created",
                             CreationOutcome::CurrentStateMatches(_) => "retained",
                         })
-                    }
+                    };
+                    (creation_id, result)
                 }
                 "create-linked" => {
                     let Scope::Site(site) = target else {
                         return Err(invalid_input());
                     };
                     let form: LinkForm = request.validate().await?;
-                    accounts::create_linked(
+                    let creation_id = parse_id(&form.creation_id).map_err(|_| invalid_input())?;
+                    let result = accounts::create_linked(
                         &actor,
                         site,
-                        parse_id(&form.creation_id).map_err(|_| invalid_input())?,
+                        creation_id,
                         parse_id(&form.shared_id).map_err(|_| invalid_input())?,
                         grants(form.administrator, form.content_read, form.draft_edit),
                     )
@@ -469,21 +509,31 @@ async fn submit(auth: Auth<Principal>, session: Session, request: Request) -> Re
                     .map(|outcome| match outcome {
                         CreationOutcome::Created(_) => "created",
                         CreationOutcome::CurrentStateMatches(_) => "retained",
-                    })
+                    });
+                    (creation_id, result)
                 }
                 _ => unreachable!(),
             };
+            let redirect = back(binding, Some("accounts"), selected_id, &locale);
             match result {
-                Ok(message) => Ok(back(binding, Some("accounts"), selected_id, &locale)
-                    .with("admin.notice", message)),
+                Ok(message) => Ok(creation_feedback(
+                    redirect,
+                    action,
+                    creation_id,
+                    message,
+                    true,
+                )),
                 Err(error) if matches!(error.status().as_u16(), 409 | 422) => {
-                    Ok(back(binding, Some("accounts"), selected_id, &locale).with(
-                        "admin.error",
+                    Ok(creation_feedback(
+                        redirect,
+                        action,
+                        creation_id,
                         if error.status().as_u16() == 409 {
                             "creation_conflict"
                         } else {
                             "invalid_account"
                         },
+                        false,
                     ))
                 }
                 Err(error) => Err(error),

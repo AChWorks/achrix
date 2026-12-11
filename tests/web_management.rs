@@ -135,6 +135,15 @@ async fn postgres_web_management() -> Result<()> {
     assert_eq!(selected["screen"], "accounts");
     assert_eq!(selected["selected_address"], B);
     assert_eq!(selected["target_kind"], "site");
+    assert_eq!(selected["creation_context"]["actor_scope"], "control");
+    assert_eq!(
+        selected["creation_context"]["target_scope"],
+        format!("site:{SITE_B}")
+    );
+    assert_eq!(
+        selected["creation_context"]["installation"],
+        "10000000-0000-4000-8000-000000000001"
+    );
     assert_eq!(selected["actor"]["id"], "1");
     assert_ne!(selected["creation_id"], selected["link_creation_id"]);
     assert_ne!(selected["creation_id"], selected["shared_creation_id"]);
@@ -198,6 +207,12 @@ async fn postgres_web_management() -> Result<()> {
     )
     .await;
     assert_eq!(props(&refused)["error"], "password_mismatch");
+    assert_eq!(
+        props(&refused)["creation_result"],
+        json!({
+            "action":"create-local","id":initial["creation_id"],"message":"password_mismatch","success":false
+        })
+    );
     assert!(
         !props(&refused)["accounts"]
             .as_array()
@@ -214,6 +229,21 @@ async fn postgres_web_management() -> Result<()> {
     .await;
     let created_props = props(&created);
     assert_eq!(created_props["notice"], "created");
+    assert_eq!(
+        created_props["creation_result"],
+        json!({
+            "action":"create-local","id":initial["creation_id"],"message":"created","success":true
+        })
+    );
+    assert!(
+        created_props["accounts"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|row| row["creation_id"] == initial["creation_id"]
+                && row["credential_id"] == initial["creation_id"])
+    );
+    assert!(!created.text().contains(password));
     let local_id = created_props["accounts"]
         .as_array()
         .unwrap()
@@ -230,6 +260,12 @@ async fn postgres_web_management() -> Result<()> {
     .await;
     let retained_props = props(&retained);
     assert_eq!(retained_props["notice"], "retained");
+    assert_eq!(
+        retained_props["creation_result"],
+        json!({
+            "action":"create-local","id":initial["creation_id"],"message":"retained","success":true
+        })
+    );
     assert_eq!(
         retained_props["accounts"]
             .as_array()
@@ -297,6 +333,12 @@ async fn postgres_web_management() -> Result<()> {
     .await;
     let identity_props = props(&identity);
     assert_eq!(identity_props["notice"], "created");
+    assert_eq!(
+        identity_props["creation_result"],
+        json!({
+            "action":"create-shared","id":grant_props["shared_creation_id"],"message":"created","success":true
+        })
+    );
     let shared_id = identity_props["shared_identities"]
         .as_array()
         .unwrap()
@@ -316,6 +358,22 @@ async fn postgres_web_management() -> Result<()> {
     .await;
     let linked_props = props(&linked);
     assert_eq!(linked_props["notice"], "created");
+    assert_eq!(
+        linked_props["creation_result"],
+        json!({
+            "action":"create-linked","id":identity_props["link_creation_id"],"message":"created","success":true
+        })
+    );
+    assert!(
+        linked_props["accounts"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(
+                |row| row["creation_id"] == identity_props["link_creation_id"]
+                    && row["credential_id"] == shared_id
+            )
+    );
     assert!(
         linked_props["accounts"]
             .as_array()

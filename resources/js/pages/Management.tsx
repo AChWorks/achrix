@@ -1,8 +1,8 @@
 import { Link, router, useForm } from '@inertiajs/react'
-import { useEffect, useState, type FormEvent, type ReactNode } from 'react'
+import { useEffect, useRef, useState, type FormEvent, type ReactNode } from 'react'
 
 type Grants = { administrator: boolean; content_read: boolean; draft_edit: boolean }
-type Account = { id: string; login: string | null; kind: 'local' | 'shared' | 'unlinked'; enabled: boolean; credential_enabled: boolean; grants: Grants }
+type Account = { id: string; creation_id: string; credential_id: string | null; login: string | null; kind: 'local' | 'shared' | 'unlinked'; enabled: boolean; credential_enabled: boolean; grants: Grants }
 type Actor = { id: string; login: string; grants: Grants }
 type Site = { id: string; public_address: string; management_address: string; enabled: boolean; manage_url: string }
 type Identity = { id: string; login: string; enabled: boolean }
@@ -14,6 +14,8 @@ type Props = {
   actor?: Actor; selected_address?: string | null; target_kind?: 'control' | 'site'
   navigation: Navigation; login_options?: ('local' | 'shared')[]
   accounts?: Account[]; sites?: Site[]; shared_identities?: Identity[]; creation_id?: string; shared_creation_id?: string; link_creation_id?: string
+  creation_context?: { installation: string; actor_scope: string; target_scope: string }
+  creation_result?: { action: string; id: string; message: string; success: boolean } | null
   policy?: Policy; notice?: string | null; error?: string | null; errors?: Record<string, string | string[]>
 }
 type Translate = (key: string) => string
@@ -80,8 +82,8 @@ function Login({ p, t }: { p: Props; t: Translate }) {
     </div>
   </main>
 }
-function GrantFields({ prefix, value, change, t }: { prefix: string; value: Grants; change: (g: Grants) => void; t: Translate }) {
-  return <fieldset className="space-y-2">
+function GrantFields({ prefix, value, change, t, disabled }: { prefix: string; value: Grants; change: (g: Grants) => void; t: Translate; disabled?: boolean }) {
+  return <fieldset className="space-y-2" disabled={disabled}>
     <legend className="mb-1 text-sm font-medium">{t('permissions')}</legend>
     {(['administrator','content_read','draft_edit'] as const).map((key) => <label className="flex items-center gap-2 text-sm" key={key} htmlFor={prefix + '-' + key}><input type="checkbox" id={prefix + '-' + key} className="size-4 accent-slate-800" checked={key !== 'administrator' && value.administrator ? true : value[key]} disabled={key !== 'administrator' && value.administrator} onChange={(event) => change({...value, [key]:event.target.checked})} />{t(key === 'content_read' ? 'read_content' : key === 'draft_edit' ? 'edit_drafts' : key)}</label>)}
   </fieldset>
@@ -117,49 +119,215 @@ function AccountList({ p, t }: { p: Props; t: Translate }) {
     </div>}
   </section>
 }
-function CreateAccount({ p,t,shared=false }: { p:Props;t:Translate;shared?:boolean }) {
-  const form = useForm({creation_id: shared ? p.shared_creation_id || '' : p.creation_id || '', login:'', password:'', password_confirmation:'', ...member})
-  const prefix = shared?'shared-create':'local-create'
-  function submit(e:FormEvent) {
-    e.preventDefault()
-    form.post(shared?p.navigation.create_shared:p.navigation.create_local, {
-      headers:headers(p),preserveScroll:true,
-      onSuccess:(page)=>{
-        if (page.props.notice === 'created' || page.props.notice === 'retained') {
-          const id=page.props[shared?'shared_creation_id':'creation_id']
-          if(typeof id==='string') form.setData({creation_id:id,login:'',password:'',password_confirmation:'',...member})
+type CreationKind = 'local' | 'shared' | 'linked'
+type CreationIntent = Grants & {creation_id:string; login:string; shared_id:string}
+type CreationDraft = CreationIntent & {password:string; password_confirmation:string}
+
+const intent = (d:CreationIntent):CreationIntent => ({
+  creation_id:d.creation_id, login:d.login, shared_id:d.shared_id,
+  administrator:d.administrator,
+  content_read:d.administrator || d.content_read,
+  draft_edit:d.administrator || d.draft_edit,
+})
+const draft = (d:CreationIntent):CreationDraft => ({...d,password:'',password_confirmation:''})
+const creationId = (p:Props,kind:CreationKind) =>
+  (kind==='shared'?p.shared_creation_id:kind==='linked'?p.link_creation_id:p.creation_id)||''
+const emptyIntent = (p:Props,kind:CreationKind):CreationIntent =>
+  ({creation_id:creationId(p,kind),login:'',shared_id:'',...member})
+const creationUrl = (p:Props,kind:CreationKind) =>
+  kind==='shared'?p.navigation.create_shared:kind==='linked'?p.navigation.create_linked:p.navigation.create_local
+
+// These are scoped, non-secret form inputs, not an acknowledgement,
+// credential store or grant. The owning operation still verifies authority,
+// exact retained state and, for credentials, the password on every retry.
+function creationKey(p:Props,kind:CreationKind) {
+  const c=p.creation_context
+  if(!c||!p.actor||p.screen!=='accounts') return null
+  return JSON.stringify(['achrix.creation',c.installation,c.actor_scope,p.actor.id,
+    kind==='shared'?'control':c.target_scope,kind])
+}
+const pendingInMemory = new Map<string,CreationIntent|null>()
+function readPending(key:string):CreationIntent|null {
+  if(pendingInMemory.has(key))return pendingInMemory.get(key)??null
+  try {
+    const value=JSON.parse(sessionStorage.getItem(key)||'null')
+    if(value&&typeof value.creation_id==='string'&&typeof value.login==='string'&&
+      typeof value.shared_id==='string'&&typeof value.administrator==='boolean'&&
+      typeof value.content_read==='boolean'&&typeof value.draft_edit==='boolean')return intent(value)
+  } catch { /* Browser storage is best effort; the mounted document also retains the intent. */ }
+  return null
+}
+function savePending(key:string,value:CreationIntent|null) {
+  pendingInMemory.set(key,value)
+  try {
+    if(value)sessionStorage.setItem(key,JSON.stringify(intent(value)))
+    else sessionStorage.removeItem(key)
+  } catch { /* No credential or operation acknowledgement is persisted here. */ }
+}
+
+function retainedConflict(p:Props,kind:CreationKind,d:CreationIntent) {
+  if(kind==='shared') {
+    const row=p.shared_identities?.find(i=>i.id===d.creation_id)
+    return !!row&&(!row.enabled||row.login!==d.login)
+  }
+  const row=p.accounts?.find(a=>a.creation_id===d.creation_id)
+  if(kind==='linked'&&!p.shared_identities?.some(i=>i.id===d.shared_id&&i.enabled))return true
+  if(!row)return false
+  return !row.enabled||!row.credential_enabled||
+    row.grants.administrator!==d.administrator||row.grants.content_read!==d.content_read||
+    row.grants.draft_edit!==d.draft_edit||
+    (kind==='linked'?(row.kind!=='shared'||row.credential_id!==d.shared_id):
+      (row.kind!=='local'||row.credential_id!==d.creation_id||row.login!==d.login))
+}
+
+function useCreation(p:Props,kind:CreationKind) {
+  const key=creationKey(p,kind)!
+  const [pending,setPending]=useState<CreationIntent|null>(()=>readPending(key))
+  const [data,setData]=useState<CreationDraft>(()=>draft(pending??emptyIntent(p,kind)))
+  const [processing,setProcessing]=useState(false)
+  const [message,setMessage]=useState<string|null>(null)
+  const active=useRef(false)
+  function change(values:Partial<CreationDraft>) {setData(d=>({...d,...values}))}
+  function remember(value:CreationIntent|null) {
+    savePending(key,value)
+    setPending(value)
+  }
+  function finish() {
+    active.current=false
+    setProcessing(false)
+    setData(d=>({...d,password:'',password_confirmation:''}))
+  }
+  function begin() {
+    if(active.current)return false
+    active.current=true
+    setProcessing(true)
+    setMessage(null)
+    return true
+  }
+  function freshPage(value:unknown):Props|null {
+    const next=value as Props
+    return creationKey(next,kind)===key&&Array.isArray(next.accounts)&&
+      (kind==='local'||Array.isArray(next.shared_identities))?next:null
+  }
+  function post(next:Props,operation:CreationIntent,recovery:boolean,secrets:{password:string;password_confirmation:string}) {
+    const {creation_id,login,shared_id,administrator,content_read,draft_edit}=operation
+    const grants={administrator,content_read,draft_edit}
+    const body=kind==='linked'?{creation_id,shared_id,...grants}:
+      {creation_id,login,...secrets,...grants}
+    router.post(creationUrl(next,kind),body,{
+      headers:headers(next),preserveScroll:true,preserveState:true,
+      onSuccess:page=>{
+        const current=freshPage(page.props)
+        const result=current?.creation_result
+        // Generic flash notices, other forms, login redirects or a lost
+        // redirect are not acknowledgements of this operation.
+        if(!current||result?.id!==creation_id||result.action!=='create-'+kind) {
+          setMessage('request_failed')
+          return
         }
+        if(result.success&&(result.message==='created'||result.message==='retained')) {
+          remember(null)
+          setData(draft(emptyIntent(current,kind)))
+        } else if(!result.success) {
+          // A known refusal of a retry does not resolve the earlier
+          // uncertain outcome. Keep its exact identity for reconciliation.
+          if(!recovery)remember(null)
+        } else setMessage('request_failed')
       },
-      onFinish:()=>form.reset('password','password_confirmation'),
+      onError:()=>setMessage('request_failed'),
+      onHttpException:()=>{setMessage('request_failed');return false},
+      onNetworkError:()=>{setMessage('request_failed');return false},
+      onCancel:()=>setMessage('request_failed'),
+      onFinish:finish,
     })
   }
+  function refresh(operation:CreationIntent,startNew:boolean,secrets:{password:string;password_confirmation:string}) {
+    let posting=false
+    // Read the actual authorized owner/target again, even if the visible
+    // Inertia history already contains an Accounts snapshot.
+    router.get(p.navigation.accounts,{},{
+      preserveScroll:true,preserveState:true,
+      onSuccess:page=>{
+        const current=freshPage(page.props)
+        if(!current){setMessage('request_failed');return}
+        if(startNew){
+          // Deliberate operator abandonment, after showing current state;
+          // never automatically assign a new ID to an uncertain retry.
+          remember(null)
+          setData(draft(emptyIntent(current,kind)))
+          return
+        }
+        if(retainedConflict(current,kind,operation)){setMessage('creation_conflict');return}
+        // An absent row is not proof the original request never committed.
+        // The same ID and owning operation handle absence, races and drift.
+        posting=true
+        post(current,operation,true,secrets)
+      },
+      onError:()=>setMessage('request_failed'),
+      onHttpException:()=>{setMessage('request_failed');return false},
+      onNetworkError:()=>{setMessage('request_failed');return false},
+      onCancel:()=>setMessage('request_failed'),
+      onFinish:()=>{if(!posting)finish()},
+    })
+  }
+  function submit(event:FormEvent) {
+    event.preventDefault()
+    if(!begin())return
+    const secrets={password:data.password,password_confirmation:data.password_confirmation}
+    if(pending)refresh(pending,false,secrets)
+    else {
+      const operation=intent(data)
+      remember(operation)
+      post(p,operation,false,secrets)
+    }
+  }
+  function startNew() {
+    if(pending&&begin())refresh(pending,true,{password:'',password_confirmation:''})
+  }
+  return {data,change,processing,pending,message,submit,startNew}
+}
+function CreationFeedback({form,t,kind}:{form:ReturnType<typeof useCreation>;t:Translate;kind:CreationKind}) {
+  if(form.processing)return null
+  return <>
+    {form.message&&form.message!=='request_failed'&&<p role="alert" className="text-sm text-red-900">{t(form.message)}</p>}
+    {form.pending&&<p role="status" className="text-sm text-slate-700">{t('request_failed')}{kind!=='linked'&&' '+t('retry_password')}</p>}
+  </>
+}
+function CreationButtons({form,t,label}:{form:ReturnType<typeof useCreation>;t:Translate;label:string}) {
+  return <div className="flex flex-wrap gap-2">
+    <button className={primary} disabled={form.processing}>{t(form.pending?'retry_creation':label)}</button>
+    {form.pending&&<button className={secondary} type="button" disabled={form.processing} onClick={form.startNew}>{t('start_new_creation')}</button>}
+  </div>
+}
+function CreateAccount({ p,t,shared=false }: { p:Props;t:Translate;shared?:boolean }) {
+  const kind=shared?'shared':'local'
+  const form=useCreation(p,kind)
+  const prefix=shared?'shared-create':'local-create'
   return <section className={panel+' space-y-4'}>
     <h2 className="text-lg font-semibold">{t(shared?'create_shared_identity':'create_account')}</h2>
     {shared&&<p className="text-sm text-slate-600">{t('shared_identity_help')}</p>}
-    <form className="space-y-4" onSubmit={submit}>
-      <Field id={prefix+'-login'} label={t('username')}><input className={inputClass} dir="auto" autoComplete="off" id={prefix+'-login'} required value={form.data.login} onChange={(e)=>form.setData('login',e.target.value)}/></Field>
-      <PasswordField id={prefix+'-password'} label={t('password')} value={form.data.password} change={(s)=>form.setData('password',s)} t={t} autoComplete="new-password"/>
+    <CreationFeedback form={form} t={t} kind={kind}/>
+    <form className="space-y-4" onSubmit={form.submit}>
+      <Field id={prefix+'-login'} label={t('username')}><input className={inputClass} dir="auto" autoComplete="off" id={prefix+'-login'} required disabled={form.processing||!!form.pending} value={form.data.login} onChange={(e)=>form.change({login:e.target.value})}/></Field>
+      <PasswordField id={prefix+'-password'} label={t('password')} value={form.data.password} change={(s)=>form.change({password:s})} t={t} autoComplete="new-password"/>
       <p className="text-xs text-slate-600">{t('password_requirements')}</p>
-      <PasswordField id={prefix+'-confirm'} label={t('confirm_password')} value={form.data.password_confirmation} change={(s)=>form.setData('password_confirmation',s)} t={t} autoComplete="new-password"/>
-      {!shared&&<GrantFields prefix={prefix} value={form.data} change={(g)=>form.setData({...form.data,...g})} t={t}/>}
-      <button className={primary} disabled={form.processing}>{t(shared?'create_shared_identity':'create_account')}</button>
+      <PasswordField id={prefix+'-confirm'} label={t('confirm_password')} value={form.data.password_confirmation} change={(s)=>form.change({password_confirmation:s})} t={t} autoComplete="new-password"/>
+      {!shared&&<GrantFields prefix={prefix} value={form.data} change={form.change} t={t} disabled={form.processing||!!form.pending}/>}
+      <CreationButtons form={form} t={t} label={shared?'create_shared_identity':'create_account'}/>
     </form>
   </section>
 }
 function LinkIdentity({ p,t }: { p:Props;t:Translate }) {
   const identities=(p.shared_identities||[]).filter((i)=>i.enabled)
-  const form=useForm({creation_id:p.link_creation_id||'',shared_id:'',...member})
+  const form=useCreation(p,'linked')
+  const unavailable=form.pending&&!identities.some(i=>i.id===form.pending?.shared_id)
   return <section className={panel+' space-y-4'}>
     <h2 className="text-lg font-semibold">{t('link_shared_identity')}</h2>
-    {!identities.length?<p className="text-sm text-slate-600">{t('no_identities')}</p>:<form className="space-y-4" onSubmit={(event)=>{
-      event.preventDefault()
-      form.post(p.navigation.create_linked,{headers:headers(p),preserveScroll:true,onSuccess:(page)=>{
-        if((page.props.notice==='created'||page.props.notice==='retained')&&typeof page.props.link_creation_id==='string')form.setData({creation_id:page.props.link_creation_id,shared_id:'',...member})
-      }})
-    }}>
-      <Field id="link-identity" label={t('shared_identities')}><select id="link-identity" className={inputClass} required value={form.data.shared_id} onChange={(e)=>form.setData('shared_id',e.target.value)}><option value="">{t('choose_identity')}</option>{identities.map((i)=><option key={i.id} value={i.id}>{i.login}</option>)}</select></Field>
-      <GrantFields prefix="link-grants" value={form.data} change={(g)=>form.setData({...form.data,...g})} t={t}/>
-      <button className={primary} disabled={form.processing}>{t('link_shared_identity')}</button>
+    <CreationFeedback form={form} t={t} kind="linked"/>
+    {!identities.length&&!form.pending?<p className="text-sm text-slate-600">{t('no_identities')}</p>:<form className="space-y-4" onSubmit={form.submit}>
+      <Field id="link-identity" label={t('shared_identities')}><select id="link-identity" className={inputClass} required disabled={form.processing||!!form.pending} value={form.data.shared_id} onChange={(e)=>form.change({shared_id:e.target.value})}><option value="">{t('choose_identity')}</option>{unavailable&&<option value={form.pending?.shared_id}>{t('credential_disabled')}</option>}{identities.map((i)=><option key={i.id} value={i.id}>{i.login}</option>)}</select></Field>
+      <GrantFields prefix="link-grants" value={form.data} change={form.change} t={t} disabled={form.processing||!!form.pending}/>
+      <CreationButtons form={form} t={t} label="link_shared_identity"/>
     </form>}
   </section>
 }
@@ -226,7 +394,7 @@ function Shell({p,t}:{p:Props;t:Translate}) {
         <Feedback p={p} t={t}/>
         {p.screen==='overview'&&<section className={panel+' space-y-2'}><p className="text-sm text-slate-600">{t('signed_in_as')}</p><p className="text-xl font-semibold"><bdi className="whitespace-pre-wrap break-all">{actor.login}</bdi></p><GrantSummary grants={actor.grants} t={t}/></section>}
         {p.screen==='sites'&&<Sites p={p} t={t}/>}
-        {p.screen==='accounts'&&<Accounts key={target} p={p} t={t}/>}
+        {p.screen==='accounts'&&<Accounts key={creationKey(p,'local')??target} p={p} t={t}/>}
         {p.screen==='settings'&&p.policy&&<Settings key={target} p={p} t={t}/>}
       </main>
     </div>

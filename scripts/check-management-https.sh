@@ -104,10 +104,11 @@ psql -X -At -v ON_ERROR_STOP=1 -d postgres -v prefix="$FIXTURE_PREFIX" <<'SQL'
 SELECT 'Fixture DB connections: ' || replace(datname, :'prefix', '') || '=' || count(*) FROM pg_stat_activity WHERE starts_with(datname, :'prefix' || '_') AND backend_type='client backend' GROUP BY datname ORDER BY datname;
 SQL
 if [[ "$mode" = browser ]]; then
-    printf 'BROWSER_FIXTURE_READY management=%s control=%s public=%s completion=%s\n' "$MANAGEMENT_URL" "$CONTROL_URL" "$PUBLIC_URL" "$d/complete"
-    while [[ ! -e "$d/complete" ]]; do
-        kill -0 "$app_pid" "$proxy_pid" || exit 1
-        sleep 1
-    done
+    # Run the actual browser journey in this same owned, retained job.
+    # Trust only the generated fixture certificate, not all HTTPS errors.
+    export ACHRIX_TEST_CERT_SPKI
+    ACHRIX_TEST_CERT_SPKI="$(openssl x509 -in "$d/cert.pem" -pubkey -noout | openssl pkey -pubin -outform DER | openssl dgst -sha256 -binary | base64 -w0)"
+    node tests/support/management_browser.js
+    echo 'PASS: repository-owned isolated Chromium management and recovery journeys'
 fi
 echo 'PASS: isolated HTTPS transport and native process restart qualification'
