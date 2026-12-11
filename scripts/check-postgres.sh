@@ -104,13 +104,13 @@ expect_failure wrong-migration-connection "database connection \`site:$a\` isn't
 test "$(admin -At -d "${prefix}_a" -c "SELECT to_regclass('public.migrations') IS NULL")" = t
 # Model the native committed first migration with the second still pending.
 # This is an empty, disposable Control catalog, before any registration.
-admin -d "${prefix}_control" -c "DROP TABLE sites; DELETE FROM migrations WHERE migration='0002_control_catalog'" >/dev/null
+admin -d "${prefix}_control" -c "DROP TABLE accounts, credentials, sites; DELETE FROM migrations WHERE migration IN ('0002_control_catalog','0003_accounts')" >/dev/null
 expect_failure incomplete-native-history "incomplete migration state" "$app" achrix:ready
 test "$(admin -At -d "${prefix}_control" -c 'SELECT count(*) FROM migrations')" = 1
 test "$(admin -At -d "${prefix}_control" -c "SELECT to_regclass('public.sites') IS NULL")" = t
 migrate control
 test "$(admin -At -d "${prefix}_control" -c 'SELECT identity FROM achrix_ownership')" = "$control"
-test "$(admin -At -d "${prefix}_control" -c 'SELECT count(*) FROM migrations')" = 2
+test "$(admin -At -d "${prefix}_control" -c 'SELECT count(*) FROM migrations')" = 3
 # Unowned retained data is never adopted as a blank site.
 admin -d "${prefix}_a" -c "CREATE TABLE foreign_state (value text); INSERT INTO foreign_state VALUES ('retained')" >/dev/null
 expect_failure unowned-retained-table "unowned nonempty database" env ACHRIX_MIGRATION_TARGET="site:$a" "$app" migrate --force
@@ -134,8 +134,8 @@ test "$(admin -At -d "${prefix}_a" -c 'SELECT count(*) FROM migrations')" = 0
 migrate "site:$a"
 migrate "site:$b"
 for scope in control a b; do
-    expected=1; target="site:$a"
-    if [[ "$scope" = control ]]; then expected=2; target=control; elif [[ "$scope" = b ]]; then target="site:$b"; fi
+    expected=2; target="site:$a"
+    if [[ "$scope" = control ]]; then expected=3; target=control; elif [[ "$scope" = b ]]; then target="site:$b"; fi
     migrate "$target"
     test "$(admin -At -d "${prefix}_$scope" -c 'SELECT count(*) FROM migrations')" = "$expected"
 done
@@ -181,14 +181,32 @@ test "$(admin -At -d "${prefix}_b" -c 'SELECT identity FROM achrix_ownership')" 
 admin -d "${prefix}_a" -c 'ALTER TABLE migrations RENAME TO migrations_saved' >/dev/null
 expect_failure missing-native-history "incompatible migration history" "$app" achrix:ready --site "$a"
 test "$(admin -At -d "${prefix}_a" -c "SELECT to_regclass('public.migrations') IS NULL")" = t
-test "$(admin -At -d "${prefix}_a" -c 'SELECT count(*) FROM migrations_saved')" = 1
+test "$(admin -At -d "${prefix}_a" -c 'SELECT count(*) FROM migrations_saved')" = 2
 expect_failure owned-missing-history-migration "incompatible migration history" env ACHRIX_MIGRATION_TARGET="site:$a" "$app" migrate --force
 admin -d "${prefix}_a" -c 'ALTER TABLE migrations_saved RENAME TO migrations' >/dev/null
-admin -d "${prefix}_b" -c "UPDATE migrations SET migration='retained_unknown_history'" >/dev/null
+admin -d "${prefix}_b" -c "UPDATE migrations SET migration='retained_unknown_history' WHERE migration='0001_database_ownership'" >/dev/null
 expect_failure incompatible-native-history "incompatible migration history" "$app" achrix:ready --site "$b"
-test "$(admin -At -d "${prefix}_b" -c 'SELECT migration FROM migrations')" = retained_unknown_history
-admin -d "${prefix}_b" -c "UPDATE migrations SET migration='0001_database_ownership'" >/dev/null
+test "$(admin -At -d "${prefix}_b" -c "SELECT count(*) FROM migrations WHERE migration='retained_unknown_history'")" = 1
+admin -d "${prefix}_b" -c "UPDATE migrations SET migration='0001_database_ownership' WHERE migration='retained_unknown_history'" >/dev/null
 "$app" achrix:ready
+# Simulate the actual previous native migration prefix with retained
+# catalog and private data. Only the new, empty account tables are removed
+# in this disposable fixture. Forward migration must preserve prior state.
+for scope in control a b; do
+    target="site:$a"
+    if [[ "$scope" = control ]]; then target=control; elif [[ "$scope" = b ]]; then target="site:$b"; fi
+    admin -d "${prefix}_$scope" -c "DROP TABLE accounts, credentials; DELETE FROM migrations WHERE migration='0003_accounts'" >/dev/null
+    migrate "$target"
+done
+test "$(admin -At -d "${prefix}_control" -c 'SELECT count(*) FROM sites')" = 2
+test "$(admin -At -d "${prefix}_a" -c 'SELECT identity FROM achrix_ownership')" = "$a"
+test "$(cat "$work/a/retained.txt")" = site-data
+# Exercise product account operations and native guard against these actual
+# databases. Fixture-only HTTP routes are absent from the installed binary.
+BCRYPT_ROUNDS=4 cargo test --locked --test accounts postgres_accounts -- --ignored --nocapture
+test "$(admin -At -d "${prefix}_control" -c "SELECT count(*) FROM credentials WHERE login='owner-shared'")" = 1
+test "$(admin -At -d "${prefix}_a" -c "SELECT count(*) FROM credentials WHERE login='owner-shared'")" = 1
+test "$(admin -At -d "${prefix}_b" -c "SELECT count(*) FROM credentials WHERE login='owner-shared'")" = 0
 # Native serving refuses conflicting configuration before startup. These
 # paths are disposable fixtures; no real protected installation is used.
 mkdir -p "$work/unsafe/public"
