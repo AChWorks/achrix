@@ -199,6 +199,9 @@ fn fixture_routes(builder: ApplicationBuilder, rounds: &str) -> Application {
         .with_env("BCRYPT_ROUNDS", rounds)
         .with_middleware(|mw, _| {
             mw.web(|web| {
+                // This older fixture deliberately exercises native memory sessions.
+                web.remove::<app::sites::ingress::verified_management>();
+                web.remove::<app::sessions::ScopedCookies>();
                 web.prepend(fixture_scope);
             });
         })
@@ -1047,5 +1050,40 @@ async fn postgres_accounts() -> laravel::Result<()> {
     reconciliation_regression(&app, &control).await?;
     admission_regression(&app, &control).await?;
     credential_regression(&app, &control).await?;
+    // Ordinary authorized settings changes through the existing current
+    // Control administrator. Exercise inheritance and site override.
+    app.scope(async || {
+        use app::sessions::{effective_idle_minutes, set_idle_minutes};
+        assert_eq!(effective_idle_minutes(Scope::Control).await?, 90 * 24 * 60);
+        // Synthetic guest-session metadata exercises policy changes on
+        // retained rows independently of any authentication credential.
+        let conn=db::connection("control")?;
+        let scope_a=site(A).connection_name();
+        let scope_b=site(B).connection_name();
+        for (id, scope) in [("fixture-policy-a", &scope_a),("fixture-policy-b",&scope_b)] {
+            db::query!(conn,"INSERT INTO interactive_sessions (id,scope,payload,last_activity,expires_at) VALUES ({id},{scope},'{{}}',statement_timestamp()-interval '10 minutes',statement_timestamp()-interval '10 minutes'+interval '90 days')").insert().await?;
+        }
+        set_idle_minutes(&control, Scope::Control, Some(120)).await?;
+        set_idle_minutes(&control, site(B), Some(240)).await?;
+        assert_eq!(effective_idle_minutes(site(A)).await?, 120);
+        assert_eq!(effective_idle_minutes(site(B)).await?, 240);
+        assert!(conn.query("SELECT expires_at-last_activity=interval '120 minutes' FROM interactive_sessions WHERE id='fixture-policy-a'").scalar::<bool>().await?.unwrap_or(false));
+        assert!(conn.query("SELECT expires_at-last_activity=interval '240 minutes' FROM interactive_sessions WHERE id='fixture-policy-b'").scalar::<bool>().await?.unwrap_or(false));
+        set_idle_minutes(&control, site(A), Some(5)).await?;
+        set_idle_minutes(&control, site(A), None).await?;
+        assert_eq!(conn.query("SELECT count(*) FROM interactive_sessions WHERE id='fixture-policy-a'").scalar::<i64>().await?,Some(0));
+        assert!(conn.query("SELECT expires_at-last_activity=interval '240 minutes' FROM interactive_sessions WHERE id='fixture-policy-b'").scalar::<bool>().await?.unwrap_or(false));
+        conn.query("DELETE FROM interactive_sessions WHERE id='fixture-policy-b'").delete().await?;
+        set_idle_minutes(&control, site(B), None).await?;
+        assert_eq!(effective_idle_minutes(site(B)).await?, 120);
+        set_idle_minutes(&control, Scope::Control, None).await?;
+        assert_eq!(effective_idle_minutes(site(A)).await?, 90 * 24 * 60);
+        // Keep a configured site override for the subsequent ordinary
+        // persistent-session fixture in this disposable database.
+        set_idle_minutes(&control, site(B), Some(240)).await?;
+        Ok::<(), laravel::Error>(())
+    })
+    .await?;
+    println!("PASS: authorized interactive lifetime settings, inheritance and reset");
     Ok(())
 }

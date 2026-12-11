@@ -6,6 +6,7 @@ mod management;
 mod provider;
 
 pub use credentials::{LoginNamespace, validate_new_password, validate_password_input};
+pub(crate) use management::authorize as authorize_management;
 pub use management::{
     CreateAccount, CreationOutcome, bootstrap_control, create_linked, create_local,
     create_shared_identity, set_account_enabled, set_credential_enabled, set_grants, unlink_shared,

@@ -31,7 +31,7 @@ pub enum CreationOutcome<T> {
     CurrentStateMatches(T),
 }
 
-async fn authorize(actor: &Principal, target: Scope) -> Result<()> {
+pub(crate) async fn authorize(actor: &Principal, target: Scope) -> Result<()> {
     if (actor.scope() != Scope::Control && actor.scope() != target)
         || !actor.administrator_current().await?
     {

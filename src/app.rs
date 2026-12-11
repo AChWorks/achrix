@@ -35,15 +35,25 @@ pub fn configure(
         builder = builder.with_env("CACHE_STORE", "memory");
     }
     let mut builder = builder
+        .with_env("SESSION_DRIVER", crate::sessions::DRIVER)
         .with_config(move |config, _| {
             config.set(database);
             config.set(topology);
         })
         .with_services(|services| {
             services.singleton(|_| async { Ok(crate::accounts::Accounts) });
+            services
+                .sessions()
+                .extend(crate::sessions::DRIVER, |_| async {
+                    Ok(crate::sessions::ScopedStore)
+                });
         })
         .with_auth(|auth, _| {
             auth.session::<crate::accounts::Accounts>();
+        })
+        .with_middleware(|middleware, config| {
+            config.section::<Topology>().configure_ingress(middleware);
+            crate::sessions::configure_web(middleware);
         })
         .with_routing(|routing, _| {
             routing.health("/up");
@@ -73,7 +83,8 @@ pub fn configure(
                 .await
                 .map(|_| ())
             } else {
-                ownership::verify_ready(&boot_topology, scope).await
+                ownership::verify_ready(&boot_topology, scope).await?;
+                crate::sites::catalog::verify_control_binding(&boot_topology).await
             }
         });
     if let Some(target) = migration_target {
