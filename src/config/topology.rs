@@ -1,0 +1,372 @@
+// SPDX-License-Identifier: MPL-2.0
+use laravel::{
+    Error, Result,
+    config::{
+        Config,
+        database::{ConnectionConfig, Database},
+        filesystems::DiskConfig,
+    },
+};
+use serde::Deserialize;
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    fs,
+    path::{Path, PathBuf},
+};
+use url::Url;
+use uuid::Uuid;
+
+#[derive(Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SiteBinding {
+    id: String,
+    database_url: String,
+    pub private_root: PathBuf,
+}
+
+#[derive(Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawTopology {
+    installation_id: String,
+    control_database_url: String,
+    #[serde(default)]
+    sites: Vec<SiteBinding>,
+}
+
+// Physical connection bindings are protected installation configuration. The
+// Control catalog, not this file, owns site inventory and ingress declarations.
+#[derive(Clone)]
+pub struct Topology {
+    installation_id: Uuid,
+    control_database_url: String,
+    sites: BTreeMap<Uuid, SiteBinding>,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Scope {
+    Control,
+    Site(Uuid),
+}
+
+impl Scope {
+    pub fn parse(value: &str) -> Result<Self> {
+        if value == "control" {
+            return Ok(Self::Control);
+        }
+        let id = value
+            .strip_prefix("site:")
+            .ok_or_else(|| Error::msg("Expected control or site:<UUID>"))?;
+        Ok(Self::Site(parse_id(id)?))
+    }
+
+    pub fn connection_name(self) -> String {
+        match self {
+            Self::Control => "control".into(),
+            Self::Site(id) => format!("site:{id}"),
+        }
+    }
+
+    pub fn kind(self) -> &'static str {
+        match self {
+            Self::Control => "control",
+            Self::Site(_) => "site",
+        }
+    }
+}
+
+pub fn parse_id(value: &str) -> Result<Uuid> {
+    let id = Uuid::parse_str(value).map_err(|_| Error::msg("Invalid UUID"))?;
+    if id.is_nil() {
+        return Err(Error::msg("A durable identity cannot be nil"));
+    }
+    Ok(id)
+}
+
+fn check_database_url(value: &str) -> Result<()> {
+    let url = Url::parse(value).map_err(|_| Error::msg("Invalid PostgreSQL connection URL"))?;
+    if !matches!(url.scheme(), "postgres" | "postgresql") {
+        return Err(Error::msg("A PostgreSQL connection URL is required"));
+    }
+    Ok(())
+}
+
+impl Topology {
+    pub fn load(path: &Path) -> Result<Self> {
+        let bytes = fs::read(path)
+            .map_err(|e| Error::msg(format!("Cannot read topology configuration: {e}")))?;
+        Self::from_json(&bytes)
+    }
+
+    pub fn from_json(bytes: &[u8]) -> Result<Self> {
+        let raw: RawTopology = serde_json::from_slice(bytes).map_err(|e| {
+            Error::msg(format!(
+                "Invalid topology configuration at line {}, column {}",
+                e.line(),
+                e.column()
+            ))
+        })?;
+        let installation_id = parse_id(&raw.installation_id)?;
+        check_database_url(&raw.control_database_url)?;
+        let mut sites = BTreeMap::new();
+        for binding in raw.sites {
+            let id = parse_id(&binding.id)?;
+            check_database_url(&binding.database_url)?;
+            if !binding.private_root.is_absolute() {
+                return Err(Error::msg(format!(
+                    "Site {id}: private root must be absolute"
+                )));
+            }
+            if sites.insert(id, binding).is_some() {
+                return Err(Error::msg(format!("Duplicate site identity {id}")));
+            }
+        }
+        let mut roots: Vec<_> = sites
+            .iter()
+            .map(|(id, binding)| (&binding.private_root, id))
+            .collect();
+        roots.sort_unstable();
+        for pair in roots.windows(2) {
+            if pair[1].0.starts_with(pair[0].0) {
+                return Err(Error::msg(format!(
+                    "Site {}: private roots overlap",
+                    pair[1].1
+                )));
+            }
+        }
+        Ok(Self {
+            installation_id,
+            control_database_url: raw.control_database_url,
+            sites,
+        })
+    }
+
+    pub fn identity(&self, scope: Scope) -> Uuid {
+        match scope {
+            Scope::Control => self.installation_id,
+            Scope::Site(id) => id,
+        }
+    }
+
+    pub fn site(&self, id: Uuid) -> Result<&SiteBinding> {
+        self.sites
+            .get(&id)
+            .ok_or_else(|| Error::msg(format!("Site {id}: no configured physical binding")))
+    }
+
+    pub fn database(&self, migration_target: Option<Scope>) -> Result<Database> {
+        let mut database = Database {
+            default: migration_target.unwrap_or(Scope::Control).connection_name(),
+            ..Database::default()
+        };
+        if migration_target.is_none() || migration_target == Some(Scope::Control) {
+            database.add_connection(
+                "control",
+                ConnectionConfig::new(self.control_database_url.clone()),
+            );
+        }
+        for (id, binding) in &self.sites {
+            if migration_target.is_none() || migration_target == Some(Scope::Site(*id)) {
+                database.add_connection(
+                    Scope::Site(*id).connection_name(),
+                    ConnectionConfig::new(binding.database_url.clone()),
+                );
+            }
+        }
+        if let Some(Scope::Site(id)) = migration_target {
+            self.site(id)?;
+        }
+        Ok(database)
+    }
+
+    /// Check native serving roots before the listener is enabled. Resolve
+    /// configured paths even for an offline, not-yet-mounted site, without
+    /// acquiring its database or traversing its private contents.
+    pub fn validate_serving_layout(&self, topology_path: &Path, config: &Config) -> Result<()> {
+        let topology_path = resolve_path(topology_path)?;
+        let mut protected = vec![topology_path.clone()];
+        for binding in self.sites.values() {
+            protected.push(resolve_path(&binding.private_root)?);
+        }
+        let mut serving = BTreeSet::new();
+        serving.insert(resolve_path(&config.app.public_path(""))?);
+        for disk in config.filesystems.disks.values() {
+            if let DiskConfig::Local(disk) = disk
+                && disk.public
+                && disk.mount.is_some()
+            {
+                serving.insert(resolve_path(&config.app.base_path.join(&disk.root))?);
+            }
+        }
+        for root in serving {
+            check_served_path(&root, &protected)?;
+            // The initial native public directories contain application
+            // assets, not site-owned content. Check reachable aliases there;
+            // never walk a protected root.
+            inspect_served_tree(&root, &protected, &topology_path)?;
+        }
+        Ok(())
+    }
+
+    pub fn private_root(&self, id: Uuid, public_root: &Path) -> Result<PathBuf> {
+        let root = self
+            .site(id)?
+            .private_root
+            .canonicalize()
+            .map_err(|e| Error::msg(format!("Site {id}: cannot resolve private root: {e}")))?;
+        if !root.is_dir() {
+            return Err(Error::msg(format!(
+                "Site {id}: private root is not a directory"
+            )));
+        }
+        let public = resolve_path(public_root)?;
+        if root.starts_with(&public) || public.starts_with(&root) {
+            return Err(Error::msg(format!(
+                "Site {id}: private and public roots overlap"
+            )));
+        }
+        for (other, binding) in &self.sites {
+            if *other == id {
+                continue;
+            }
+            // An unmounted or unavailable unrelated site must not make
+            // Control inventory unavailable. Its own readiness will fail.
+            if let Ok(other_root) = binding.private_root.canonicalize()
+                && (root.starts_with(&other_root) || other_root.starts_with(&root))
+            {
+                return Err(Error::msg(format!("Site {id}: private roots overlap")));
+            }
+        }
+        Ok(root)
+    }
+}
+
+fn check_served_path(path: &Path, protected: &[PathBuf]) -> Result<()> {
+    if protected
+        .iter()
+        .any(|private| path.starts_with(private) || private.starts_with(path))
+    {
+        return Err(Error::msg(
+            "Protected configuration or private root overlaps a native public serving path",
+        ));
+    }
+    Ok(())
+}
+
+fn inspect_served_tree(root: &Path, protected: &[PathBuf], topology_path: &Path) -> Result<()> {
+    use std::os::unix::fs::MetadataExt;
+    let topology_meta = fs::metadata(topology_path)
+        .map_err(|e| Error::msg(format!("Cannot inspect protected topology file: {e}")))?;
+    let protected_dirs: BTreeSet<_> = protected
+        .iter()
+        .skip(1)
+        .filter_map(|path| {
+            fs::metadata(path)
+                .ok()
+                .filter(|meta| meta.is_dir())
+                .map(|meta| (meta.dev(), meta.ino()))
+        })
+        .collect();
+    let mut pending = vec![root.to_path_buf()];
+    let mut visited = BTreeSet::new();
+    while let Some(path) = pending.pop() {
+        let metadata = match fs::symlink_metadata(&path) {
+            Ok(meta) => meta,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(e) => {
+                return Err(Error::msg(format!(
+                    "Cannot inspect native public serving layout: {e}"
+                )));
+            }
+        };
+        let (path, metadata) = if metadata.file_type().is_symlink() {
+            let canonical = resolve_path(&path)?;
+            check_served_path(&canonical, protected)?;
+            match fs::metadata(&canonical) {
+                Ok(meta) => (canonical, meta),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(e) => {
+                    return Err(Error::msg(format!(
+                        "Cannot inspect native public serving alias: {e}"
+                    )));
+                }
+            }
+        } else {
+            (path, metadata)
+        };
+        let identity = (metadata.dev(), metadata.ino());
+        if identity == (topology_meta.dev(), topology_meta.ino())
+            || protected_dirs.contains(&identity)
+        {
+            return Err(Error::msg(
+                "Native public serving alias overlaps protected configuration or private root",
+            ));
+        }
+        if metadata.is_dir() && visited.insert(identity) {
+            for entry in fs::read_dir(path).map_err(|e| {
+                Error::msg(format!(
+                    "Cannot inspect native public serving directory: {e}"
+                ))
+            })? {
+                pending.push(
+                    entry
+                        .map_err(|e| {
+                            Error::msg(format!("Cannot inspect native public serving entry: {e}"))
+                        })?
+                        .path(),
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
+fn resolve_path(path: &Path) -> Result<PathBuf> {
+    let path = std::path::absolute(path)
+        .map_err(|e| Error::msg(format!("Cannot resolve filesystem path: {e}")))?;
+    let mut existing = path.as_path();
+    let mut suffix = Vec::new();
+    loop {
+        match existing.canonicalize() {
+            Ok(mut resolved) => {
+                for part in suffix.into_iter().rev() {
+                    resolved.push(part);
+                }
+                return Ok(resolved);
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                // A dangling alias is not the same as a missing ordinary
+                // directory: do not silently assume the alias target.
+                match fs::symlink_metadata(existing) {
+                    Ok(meta) if meta.file_type().is_symlink() => {
+                        let target = fs::read_link(existing).map_err(|e| {
+                            Error::msg(format!("Cannot resolve filesystem alias: {e}"))
+                        })?;
+                        let target = existing
+                            .parent()
+                            .ok_or_else(|| Error::msg("Cannot resolve filesystem alias"))?
+                            .join(target);
+                        let mut resolved = resolve_path(&target)?;
+                        for part in suffix.into_iter().rev() {
+                            resolved.push(part);
+                        }
+                        return Ok(resolved);
+                    }
+                    Ok(_) => return Err(Error::msg("Cannot resolve existing filesystem path")),
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(e) => {
+                        return Err(Error::msg(format!("Cannot inspect filesystem path: {e}")));
+                    }
+                }
+                suffix.push(
+                    existing
+                        .file_name()
+                        .ok_or_else(|| Error::msg("Cannot resolve filesystem path"))?,
+                );
+                existing = existing
+                    .parent()
+                    .ok_or_else(|| Error::msg("Cannot resolve filesystem path"))?;
+            }
+            Err(e) => return Err(Error::msg(format!("Cannot resolve filesystem path: {e}"))),
+        }
+    }
+}

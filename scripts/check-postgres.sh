@@ -1,0 +1,225 @@
+#!/usr/bin/env bash
+# SPDX-License-Identifier: MPL-2.0
+# Explicitly run against an isolated, disposable PostgreSQL test cluster.
+set -euo pipefail
+umask 077
+: "${ACHRIX_TEST_POSTGRES:?Set ACHRIX_TEST_POSTGRES=1 for a disposable cluster}"
+test "$ACHRIX_TEST_POSTGRES" = 1
+: "${PGHOST:?Set the disposable PostgreSQL admin host}"
+: "${PGPORT:?Set the disposable PostgreSQL port}"
+: "${PGUSER:?Set the disposable PostgreSQL admin role}"
+app_host="${ACHRIX_TEST_DB_HOST:-127.0.0.1}"
+app="$(realpath "${1:-target/debug/achrix}")"
+work="$(mktemp -d)"
+prefix="achrixt_$(python3 -c 'import uuid; print(uuid.uuid4().hex[:12])')"
+control=10000000-0000-4000-8000-000000000001
+a=10000000-0000-4000-8000-000000000002
+b=10000000-0000-4000-8000-000000000003
+pw="$(python3 -c 'import secrets; print(secrets.token_hex(24))')"
+roles=() dbs=() server=
+admin() { psql -X -v ON_ERROR_STOP=1 "$@"; }
+cleanup() {
+    if [[ -n "$server" ]]; then kill "$server" 2>/dev/null || true; wait "$server" 2>/dev/null || true; fi
+    for db in "${dbs[@]}"; do admin -d postgres -v db="$db" <<'SQL' >/dev/null || true
+DROP DATABASE :"db";
+SQL
+    done
+    for role in "${roles[@]}"; do admin -d postgres -v role="$role" <<'SQL' >/dev/null || true
+DROP ROLE :"role";
+SQL
+    done
+    rm -rf -- "$work"
+}
+trap cleanup EXIT
+for scope in control a b; do
+    role="${prefix}_$scope"; db="$role"
+    admin -d postgres -v role="$role" -v password="$pw" <<'SQL' >/dev/null
+CREATE ROLE :"role" LOGIN PASSWORD :'password';
+SQL
+    roles+=("$role")
+    admin -d postgres -v db="$db" -v role="$role" <<'SQL' >/dev/null
+CREATE DATABASE :"db" OWNER :"role";
+REVOKE CONNECT ON DATABASE :"db" FROM PUBLIC;
+GRANT CONNECT ON DATABASE :"db" TO :"role";
+SQL
+    dbs+=("$db")
+done
+mkdir "$work/a" "$work/b"
+export APP_ENV=local APP_DEBUG=false APP_NAME=AChrix APP_BASE_PATH="$work"
+export APP_KEY="base64:$(python3 -c 'import base64,secrets;print(base64.b64encode(secrets.token_bytes(32)).decode())')"
+export ACHRIX_TOPOLOGY_FILE="$work/topology.json"
+export CONTROL_ID="$control" SITE_A="$a" SITE_B="$b" FIXTURE_PREFIX="$prefix" FIXTURE_PW="$pw" FIXTURE_HOST="$app_host" FIXTURE_DIR="$work"
+python3 - <<'PY'
+import os,json,pathlib
+e=os.environ; root=pathlib.Path(e['FIXTURE_DIR'])
+def url(scope): return f"postgres://{e['FIXTURE_PREFIX']}_{scope}:{e['FIXTURE_PW']}@{e['FIXTURE_HOST']}:{e['PGPORT']}/{e['FIXTURE_PREFIX']}_{scope}"
+data={'installation_id':e['CONTROL_ID'],'control_database_url':url('control'),'sites':[
+    {'id':e['SITE_A'],'database_url':url('a'),'private_root':str(root/'a')},
+    {'id':e['SITE_B'],'database_url':url('b'),'private_root':str(root/'b')}]}
+(root/'topology.json').write_text(json.dumps(data))
+wrong=json.loads(json.dumps(data)); wrong['sites'][0]['database_url']=url('b')
+(root/'wrong.json').write_text(json.dumps(wrong))
+offline=json.loads(json.dumps(data)); offline['sites'][1]['database_url']=url('b')+'_missing'
+offline['sites'][1]['private_root']=str(root/'not-mounted')
+(root/'offline.json').write_text(json.dumps(offline))
+PY
+unset FIXTURE_PW
+expect_failure() {
+    local scenario="$1" diagnostic="$2"; shift 2
+    local log="$work/$scenario.log"
+    if "$@" >"$log" 2>&1; then
+        echo "FAIL $scenario: expected refusal" >&2; cat "$log" >&2; exit 1
+    fi
+    if ! grep -Fq -- "$diagnostic" "$log"; then
+        echo "FAIL $scenario: expected diagnostic: $diagnostic" >&2
+        cat "$log" >&2; exit 1
+    fi
+    printf 'PASS: %s
+' "$scenario"
+}
+migrate() { ACHRIX_MIGRATION_TARGET="$1" "$app" migrate --force; }
+expect_failure empty-control-readiness "database is not initialized" "$app" achrix:ready
+expect_failure missing-migration-target "Set ACHRIX_MIGRATION_TARGET" "$app" migrate --force
+# Verify that the native fallback cannot import an implicit schema artifact.
+mkdir -p "$work/database/schema"
+printf '%s
+' '-- disposable schema artifact' >"$work/database/schema/control-schema.sql"
+expect_failure implicit-schema-artifact "Unsupported schema artifact" env ACHRIX_MIGRATION_TARGET=control "$app" migrate --force
+test "$(admin -At -d "${prefix}_control" -c "SELECT to_regclass('public.migrations') IS NULL AND to_regclass('public.achrix_ownership') IS NULL")" = t
+rm "$work/database/schema/control-schema.sql"
+printf '%s
+' 'disposable archive marker' >"$work/database/schema/control-schema.dump"
+expect_failure implicit-schema-archive "Unsupported schema artifact" env ACHRIX_MIGRATION_TARGET=control "$app" migrate --force
+test "$(admin -At -d "${prefix}_control" -c "SELECT to_regclass('public.migrations') IS NULL AND to_regclass('public.achrix_ownership') IS NULL")" = t
+rm "$work/database/schema/control-schema.dump"
+ACHRIX_MIGRATION_TARGET=control "$app" migrate:status
+# The two processes must serialize the initial native migration.
+migrate control >"$work/migrate-first.log" 2>&1 & first=$!
+migrate control >"$work/migrate-second.log" 2>&1 & second=$!
+wait "$first" || { cat "$work/migrate-first.log"; exit 1; }
+wait "$second" || { cat "$work/migrate-second.log"; exit 1; }
+cat "$work/migrate-first.log" "$work/migrate-second.log"
+# Wrong native database option cannot select another configured binding.
+expect_failure wrong-migration-connection "database connection \`site:$a\` isn't defined" env ACHRIX_MIGRATION_TARGET=control "$app" migrate --database "site:$a" --force
+test "$(admin -At -d "${prefix}_a" -c "SELECT to_regclass('public.migrations') IS NULL")" = t
+# Model the native committed first migration with the second still pending.
+# This is an empty, disposable Control catalog, before any registration.
+admin -d "${prefix}_control" -c "DROP TABLE sites; DELETE FROM migrations WHERE migration='0002_control_catalog'" >/dev/null
+expect_failure incomplete-native-history "incomplete migration state" "$app" achrix:ready
+test "$(admin -At -d "${prefix}_control" -c 'SELECT count(*) FROM migrations')" = 1
+test "$(admin -At -d "${prefix}_control" -c "SELECT to_regclass('public.sites') IS NULL")" = t
+migrate control
+test "$(admin -At -d "${prefix}_control" -c 'SELECT identity FROM achrix_ownership')" = "$control"
+test "$(admin -At -d "${prefix}_control" -c 'SELECT count(*) FROM migrations')" = 2
+# Unowned retained data is never adopted as a blank site.
+admin -d "${prefix}_a" -c "CREATE TABLE foreign_state (value text); INSERT INTO foreign_state VALUES ('retained')" >/dev/null
+expect_failure unowned-retained-table "unowned nonempty database" env ACHRIX_MIGRATION_TARGET="site:$a" "$app" migrate --force
+test "$(admin -At -d "${prefix}_a" -c 'SELECT value FROM foreign_state')" = retained
+test "$(admin -At -d "${prefix}_a" -c "SELECT to_regclass('public.achrix_ownership') IS NULL")" = t
+admin -d "${prefix}_a" -c 'DROP TABLE foreign_state' >/dev/null
+admin -d "${prefix}_a" -c "CREATE TYPE retained_status AS ENUM ('retained')" >/dev/null
+expect_failure unowned-retained-type "unowned nonempty database" env ACHRIX_MIGRATION_TARGET="site:$a" "$app" migrate --force
+test "$(admin -At -d "${prefix}_a" -c "SELECT 'retained'::retained_status")" = retained
+test "$(admin -At -d "${prefix}_a" -c "SELECT to_regclass('public.migrations') IS NULL")" = t
+admin -d "${prefix}_a" -c 'DROP TYPE retained_status' >/dev/null
+loid="$(admin -At -d "${prefix}_a" -c "SELECT lo_from_bytea(0,convert_to('retained','UTF8'))")"
+expect_failure unowned-retained-large-object "unowned nonempty database" env ACHRIX_MIGRATION_TARGET="site:$a" "$app" migrate --force
+test "$(admin -At -d "${prefix}_a" -c "SELECT convert_from(lo_get($loid),'UTF8')")" = retained
+test "$(admin -At -d "${prefix}_a" -c "SELECT to_regclass('public.migrations') IS NULL")" = t
+admin -d "${prefix}_a" -c "SELECT lo_unlink($loid)" >/dev/null
+# Reproduce the empty history left when the native migrator creates its
+# metadata table before starting the first transactional migration.
+admin -d "${prefix}_a" -c "SET ROLE ${prefix}_a; CREATE TABLE migrations (id serial PRIMARY KEY, migration varchar(255) NOT NULL, batch integer NOT NULL)" >/dev/null
+test "$(admin -At -d "${prefix}_a" -c 'SELECT count(*) FROM migrations')" = 0
+migrate "site:$a"
+migrate "site:$b"
+for scope in control a b; do
+    expected=1; target="site:$a"
+    if [[ "$scope" = control ]]; then expected=2; target=control; elif [[ "$scope" = b ]]; then target="site:$b"; fi
+    migrate "$target"
+    test "$(admin -At -d "${prefix}_$scope" -c 'SELECT count(*) FROM migrations')" = "$expected"
+done
+test "$(admin -At -d "${prefix}_a" -c 'SELECT identity FROM achrix_ownership')" = "$a"
+test "$(admin -At -d "${prefix}_b" -c 'SELECT identity FROM achrix_ownership')" = "$b"
+test "$(admin -At -d "${prefix}_a" -c "SELECT to_regclass('public.sites') IS NULL")" = t
+# Actual role separation with distinct database ownership and grants.
+expect_failure independent-role-denial "permission denied for database" env PGPASSWORD="$pw" psql -X -h "$app_host" -p "$PGPORT" -U "${prefix}_a" -d "${prefix}_b" -c 'SELECT 1'
+register() { "$app" achrix:register-site "$1" --public-origin "$2" --management-origin "$3"; }
+printf 'retained' >"$work/a/retained.txt"
+expect_failure unowned-retained-root "unowned nonempty private root" register "$a" https://a.example.test https://manage-a.example.test
+test "$(cat "$work/a/retained.txt")" = retained
+test "$(admin -At -d "${prefix}_control" -c 'SELECT count(*) FROM sites')" = 0
+rm "$work/a/retained.txt"
+register "$a" https://a.example.test https://manage-a.example.test
+printf 'site-data' >"$work/a/retained.txt"
+# Visible ownership marker, but no committed catalog row: model an
+# interruption after publication. The retry must confirm durability.
+printf '%s
+' "$a" >"$work/b/.achrix-site-owner"
+expect_failure wrong-private-root-owner "private root belongs to another identity" register "$b" https://b.example.test https://manage-b.example.test
+test "$(cat "$work/b/.achrix-site-owner")" = "$a"
+test "$(admin -At -d "${prefix}_control" -c 'SELECT count(*) FROM sites')" = 1
+printf '%s
+' "$b" >"$work/b/.achrix-site-owner"
+register "$b" https://b.example.test https://manage-b.example.test
+register "$a" https://a.example.test https://manage-a.example.test
+expect_failure changed-origin "already registered with different origins" "$app" achrix:register-site "$a" --public-origin https://changed.example.test --management-origin https://manage-a.example.test
+test "$(admin -At -d "${prefix}_control" -c 'SELECT count(*) FROM sites')" = 2
+test "$(cat "$work/a/.achrix-site-owner")" = "$a"
+test "$(cat "$work/a/retained.txt")" = site-data
+test "$(cat "$work/b/.achrix-site-owner")" = "$b"
+"$app" achrix:ready
+"$app" achrix:ready --site "$a"
+"$app" achrix:ready --site "$b"
+expect_failure wrong-database-readiness "database ownership does not match configured identity" env ACHRIX_TOPOLOGY_FILE="$work/wrong.json" "$app" achrix:ready --site "$a"
+expect_failure wrong-database-migration "database ownership does not match configured identity" env ACHRIX_TOPOLOGY_FILE="$work/wrong.json" ACHRIX_MIGRATION_TARGET="site:$a" "$app" migrate --force
+ACHRIX_TOPOLOGY_FILE="$work/offline.json" "$app" achrix:site "$b"
+expect_failure selected-site-unavailable "does not exist" env ACHRIX_TOPOLOGY_FILE="$work/offline.json" "$app" achrix:ready --site "$b"
+test "$(admin -At -d "${prefix}_a" -c 'SELECT identity FROM achrix_ownership')" = "$a"
+test "$(admin -At -d "${prefix}_b" -c 'SELECT identity FROM achrix_ownership')" = "$b"
+# Readiness must recognize native history drift without repairing or writing.
+admin -d "${prefix}_a" -c 'ALTER TABLE migrations RENAME TO migrations_saved' >/dev/null
+expect_failure missing-native-history "incompatible migration history" "$app" achrix:ready --site "$a"
+test "$(admin -At -d "${prefix}_a" -c "SELECT to_regclass('public.migrations') IS NULL")" = t
+test "$(admin -At -d "${prefix}_a" -c 'SELECT count(*) FROM migrations_saved')" = 1
+expect_failure owned-missing-history-migration "incompatible migration history" env ACHRIX_MIGRATION_TARGET="site:$a" "$app" migrate --force
+admin -d "${prefix}_a" -c 'ALTER TABLE migrations_saved RENAME TO migrations' >/dev/null
+admin -d "${prefix}_b" -c "UPDATE migrations SET migration='retained_unknown_history'" >/dev/null
+expect_failure incompatible-native-history "incompatible migration history" "$app" achrix:ready --site "$b"
+test "$(admin -At -d "${prefix}_b" -c 'SELECT migration FROM migrations')" = retained_unknown_history
+admin -d "${prefix}_b" -c "UPDATE migrations SET migration='0001_database_ownership'" >/dev/null
+"$app" achrix:ready
+# Native serving refuses conflicting configuration before startup. These
+# paths are disposable fixtures; no real protected installation is used.
+mkdir -p "$work/unsafe/public"
+cp "$work/topology.json" "$work/unsafe/public/topology.json"
+expect_failure topology-public-layout "overlaps a native public serving path" timeout 8 env APP_BASE_PATH="$work/unsafe" ACHRIX_TOPOLOGY_FILE="$work/unsafe/public/topology.json" "$app" serve
+rm "$work/unsafe/public/topology.json"
+ln -s "$work/a" "$work/unsafe/public/private-alias"
+expect_failure private-public-alias "overlaps a native public serving path" timeout 8 env APP_BASE_PATH="$work/unsafe" "$app" serve
+rm "$work/unsafe/public/private-alias"
+mkdir -p "$work/unsafe/storage/app"
+ln -s "$work/a" "$work/unsafe/storage/app/public"
+expect_failure mounted-public-alias "overlaps a native public serving path" timeout 8 env APP_BASE_PATH="$work/unsafe" "$app" serve
+rm "$work/unsafe/storage/app/public"
+mkdir -p "$work/public"
+printf '%s
+' 'public fixture' >"$work/public/asset.txt"
+# Repeated startup with an actual native HTTP server; health is boot readiness,
+# not a claim that management auth or the external TLS profile is implemented.
+for attempt in 1 2; do
+    port="$(python3 -c 'import socket; s=socket.socket(); s.bind(("127.0.0.1",0)); print(s.getsockname()[1])')"
+    ACHRIX_TOPOLOGY_FILE="$work/offline.json" SERVER_HOST=127.0.0.1 SERVER_PORT="$port" "$app" >"$work/server.log" 2>&1 & server=$!
+    ok=0
+    for i in $(seq 1 30); do
+        if curl --noproxy '*' -fsS "http://127.0.0.1:$port/up" >/dev/null 2>&1; then ok=1; break; fi
+        if ! kill -0 "$server" 2>/dev/null; then cat "$work/server.log" >&2; exit 1; fi
+        sleep 1
+    done
+    test "$ok" = 1
+    test "$(curl --noproxy '*' -fsS "http://127.0.0.1:$port/asset.txt")" = 'public fixture'
+    test "$(curl --noproxy '*' -sS -o /dev/null -w '%{http_code}' "http://127.0.0.1:$port/retained.txt")" = 404
+    test "$(admin -At -d postgres -c "SELECT count(*) FROM pg_stat_activity WHERE datname IN ('${prefix}_a','${prefix}_b') AND backend_type='client backend'")" = 0
+    kill "$server"; wait "$server" || true; server=
+done
+echo 'PASS: PostgreSQL ownership, native migration targeting/reentry, retained-data refusal, independent grants, catalog retry, root identity, offline-site catalog, restart and HTTP health'

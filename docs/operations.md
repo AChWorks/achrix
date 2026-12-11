@@ -1,6 +1,6 @@
 # Installation, management and independent site recovery
 
-The product owns its installation and operating experience, not a reusable Foundation installer. This is the intended contract, not executable commands or supported profiles. Use established native packaging, service, database, storage and deployment capabilities where they meet it.
+The product owns its installation and operating experience, not a reusable Foundation installer. This documents the intended contract and the currently implemented development subset below; it does not itself establish a supported hosting profile. Use established native packaging, service, database, storage and deployment capabilities where they meet it.
 
 ## Supported profiles and onboarding
 
@@ -37,3 +37,47 @@ Use finite demand-based resource acquisition/reuse/reclamation, per-site isolati
 Give actionable field/precondition/phase/known-or-uncertain outcomes and next actions, preserve protected original causes/correlation before mapping errors, and avoid secret leaks, repetitive logs or loss of the only useful evidence. Diagnose lifecycle and product effects through the authorized operator path, not by exposing internal mechanics to ordinary users.
 
 Verify each profile with representative actual install/prerequisite reuse, interruption/reentry, restart, authenticated browser/CLI/TUI, coherent update, recovery/transfer and retained-data removal. Check relevant authorization, accessibility, localization and shared-resource ownership. Document the exact supported subset, not assumptions about a host brand, released archive, production capacity, zero downtime or RPO/RTO. Release/provenance, activation and live support are separate evidence boundaries.
+
+
+## Initial development profile
+
+This is a non-production, single-host lifecycle slice, not the finished setup experience. Use a protected operator-owned directory for installation configuration and the same canonical configuration directory for all lifecycle commands. Provision separate PostgreSQL databases with separate non-superuser owner roles; revoke unrelated roles' access. Use a fresh database from the standard PostgreSQL baseline with the ordinary public schema in each database. An unowned target must contain no unrelated retained objects or large objects; the only recognized interrupted-initialization exception is the matching empty native migration history and its structural dependencies. Additional objects in an unowned database require inspection rather than automatic adoption. Supply dedicated, initially empty private-root directories outside the application's public directory, with permissions appropriate to the actual service identity. Do not share database or private-root ownership across sites. The initial application does not create database roles, provision TLS, or activate services.
+
+Set `ACHRIX_TOPOLOGY_FILE` to a protected JSON file outside public paths. It binds durable installation and site UUIDs to physical databases and private roots; the Control catalog owns registered origins, not this file. Example structure (placeholder credentials, paths and identities):
+
+```json
+{
+  "installation_id": "10000000-0000-4000-8000-000000000001",
+  "control_database_url": "postgres://control:REPLACE@localhost/control",
+  "sites": [
+    {
+      "id": "10000000-0000-4000-8000-000000000002",
+      "database_url": "postgres://site:REPLACE@localhost/site",
+      "private_root": "/private/achrix/site"
+    }
+  ]
+}
+```
+
+Supply normal native environment configuration, including a protected persistent `APP_KEY` and suitable `APP_BASE_PATH`. Never commit real topology or credential files. Keep the topology and site-private roots disjoint from the effective native public directories (including mounted public local disks). Startup checks canonical path relationships and reachable serving aliases, without opening unrelated site databases or traversing their private content. Missing ordinary site roots can remain offline. The native serving directories and their links/mounts must remain operator-controlled; do not add public links, bind mounts or copies of protected data during service operation. This preflight is not a substitute for deployment/filesystem isolation. For the pre-provisioned resources, explicitly run the native migration composition for each target, then register the verified site in Control:
+
+```sh
+ACHRIX_MIGRATION_TARGET=control target/debug/achrix migrate
+ACHRIX_MIGRATION_TARGET=site:10000000-0000-4000-8000-000000000002 target/debug/achrix migrate
+target/debug/achrix achrix:register-site 10000000-0000-4000-8000-000000000002 --public-origin https://site.example.test --management-origin https://manage.example.test
+target/debug/achrix achrix:ready
+target/debug/achrix achrix:ready --site 10000000-0000-4000-8000-000000000002
+target/debug/achrix achrix:site 10000000-0000-4000-8000-000000000002
+```
+
+Use the same explicit target for native `migrate:status`. Only forward migrations are implemented by this profile; explicit schema imports and implicitly discovered native schema artifacts for the selected connection are refused before migration. Do not use destructive fresh migrations or schema import as setup recovery. The native migration history is checked read-only against the composition from the compiled migration files: a valid pending prefix needs an explicit forward migration; missing, unknown, duplicate or incompatible recorded history on an owned target requires inspection. No ordinary startup or readiness operation migrates the database. Lifecycle mutation commands hold a filesystem lock in the protected configuration directory. Do not run conflicting external provisioning or migrations against the same targets; distributed coordination is not established.
+
+The database ownership record and private-root identity marker establish matching durable identities; an exact registration retry reconciles matching ownership through file and directory synchronization before committing or confirming the catalog state. A nonempty unowned target, mismatched identity or changed registered origin requires operator inspection rather than adoption or overwrite. An interrupted filesystem marker write can leave a pending file; retain and inspect it before reentry rather than deleting unknown data. No automatic rebind, transfer, restore, purge or arbitrary origin update is implemented. Site readiness explicitly checks its registered identity, native migration history, database and root; Control catalog reads do not open unrelated site databases. Native `/up` proves successful boot only, not current full-site health or management authorization.
+
+Run the actual integration suite after building, against a **disposable** PostgreSQL cluster only. Supply `PGHOST`, `PGPORT`, `PGUSER` and authentication using standard PostgreSQL client configuration; the fixture administrator must be able to create and remove test roles and databases. Set `ACHRIX_TEST_DB_HOST` if the application's TCP endpoint differs from the administration endpoint.
+
+```sh
+ACHRIX_TEST_POSTGRES=1 scripts/check-postgres.sh
+```
+
+The test creates independent disposable roles/databases/roots, verifies forward migration and incomplete-history reentry, refusal of unsupported schema artifacts and unowned retained state, read-only history checks, catalog/root retry and durability semantics, role isolation, serving-path preflight and native HTTP boot/restart, then removes its fixture resources. It does not establish a released-state upgrade, authenticated HTTPS journey or aaPanel support.

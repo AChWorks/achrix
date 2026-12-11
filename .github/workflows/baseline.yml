@@ -19,7 +19,7 @@ jobs:
         with:
           persist-credentials: false
           fetch-depth: 0
-      - name: Check documentation transition
+      - name: Check whitespace and documentation links
         env:
           BASE_SHA: ${{ github.event.pull_request.base.sha || github.event.before }}
         run: |
@@ -37,7 +37,7 @@ jobs:
 
           root = Path.cwd().resolve()
           errors = []
-          # This transition contains ordinary Markdown file links. Full descriptor
+          # Check ordinary Markdown file links. Full descriptor
           # validation and review of external/fragment references are separate.
           files = subprocess.check_output(["git", "ls-files", "-z", "*.md"]).decode().split("\0")
           for name in filter(None, files):
@@ -54,3 +54,42 @@ jobs:
           print("Local Markdown targets resolved")
           PYTHON
           git rev-parse HEAD HEAD^{tree}
+
+  native:
+    name: native
+    runs-on: ubuntu-24.04
+    services:
+      postgres:
+        image: postgres:17
+        env:
+          POSTGRES_USER: postgres
+          POSTGRES_PASSWORD: achrix-disposable-ci
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U postgres"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 12
+    env:
+      PGHOST: 127.0.0.1
+      PGPORT: 5432
+      PGUSER: postgres
+      PGPASSWORD: achrix-disposable-ci
+      ACHRIX_TEST_POSTGRES: 1
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install pinned Rust toolchain
+        run: rustup toolchain install 1.99.0 --profile minimal --component rustfmt --component clippy
+      - name: Format, lint, test and build
+        run: |
+          cargo fmt --all -- --check
+          cargo clippy --locked --all-targets -- -D warnings
+          cargo test --locked
+          cargo build --locked
+      - name: Verify native PostgreSQL and runtime behavior
+        run: |
+          psql -X -At -d postgres -c 'SHOW server_version'
+          scripts/check-postgres.sh

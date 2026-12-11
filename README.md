@@ -2,7 +2,19 @@
 
 AChrix is AChWorks' CMS, designed to start with lightweight blogs and small sites and evolve into a broad, general-purpose CMS. It prioritizes independent site ownership, straightforward administration and efficient static public content delivery.
 
-The accepted architecture is a native-first modular monolith based on Laravel Rust and PostgreSQL, designed for efficient small installations and future growth. The current tree contains the specification and architecture, not a CMS executable, installer, supported hosting profile or production release. The product does not depend on the retired Go Foundation or promise its API compatibility.
+The accepted architecture is a native-first modular monolith based on Laravel Rust and PostgreSQL, designed for efficient small installations and future growth. The initial native application implements the persistence and install-readiness foundation. It is not yet a usable CMS, production installer, supported hosting profile or production release. The product does not depend on the retired Go Foundation or promise its API compatibility.
+
+## Development
+
+Use the pinned Rust toolchain and committed Cargo lockfile:
+
+```sh
+cargo build --locked
+cargo test --locked
+cargo clippy --locked --all-targets -- -D warnings
+```
+
+See the [initial development profile](docs/operations.md#initial-development-profile) for explicit configuration, migrations, site registration, readiness and real PostgreSQL integration checks. Account and management ingress behavior are not yet implemented.
 
 ## Project map
 

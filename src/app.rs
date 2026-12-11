@@ -1,0 +1,84 @@
+// SPDX-License-Identifier: MPL-2.0
+use crate::{
+    config::topology::{Scope, Topology},
+    sites::{migrations, ownership},
+};
+use laravel::{Application, config::Env, db, foundation::ApplicationBuilder};
+use uuid::Uuid;
+
+#[derive(Clone, Copy)]
+pub struct MigrationTarget {
+    pub scope: Scope,
+    pub identity: Uuid,
+}
+
+pub fn configure(
+    env: Env,
+    topology: Topology,
+    target: Option<Scope>,
+    allow_initial: bool,
+    topology_path: std::path::PathBuf,
+) -> laravel::Result<ApplicationBuilder> {
+    let database = topology.database(target)?;
+    let boot_topology = topology.clone();
+    let migration_target = target.map(|scope| MigrationTarget {
+        scope,
+        identity: topology.identity(scope),
+    });
+    let default_name = env.get::<String>("APP_NAME").is_none();
+    let default_cache = env.get::<String>("CACHE_STORE").is_none();
+    let mut builder = Application::configure().replace_env(env);
+    if default_name {
+        builder = builder.with_env("APP_NAME", "AChrix");
+    }
+    if default_cache {
+        builder = builder.with_env("CACHE_STORE", "memory");
+    }
+    let mut builder = builder
+        .with_config(move |config, _| {
+            config.set(database);
+            config.set(topology);
+            // Session/auth routes are not registered until account decisions
+            // are resolved. Future sessions use the Control connection.
+        })
+        .with_routing(|routing, _| {
+            routing.health("/up");
+        })
+        .booted(move |app| async move {
+            let config = app.config();
+            boot_topology.validate_serving_layout(&topology_path, config)?;
+            let scope = target.unwrap_or(Scope::Control);
+            if target.is_some() {
+                // The native CLI discovers connection-specific schema dumps even
+                // without an explicit import argument. No dump is registered in
+                // AChrix; reject its native disk fallback before any DB writes.
+                if laravel::db::SchemaDumps::default()
+                    .for_connection(&scope.connection_name(), &config.app.base_path)?
+                    .is_some()
+                {
+                    return Err(laravel::Error::msg(
+                        "Unsupported schema artifact in forward migration profile",
+                    ));
+                }
+                ownership::verify(
+                    &db::connection(&scope.connection_name())?,
+                    &boot_topology,
+                    scope,
+                    allow_initial,
+                )
+                .await
+                .map(|_| ())
+            } else {
+                ownership::verify_ready(&boot_topology, scope).await
+            }
+        });
+    if let Some(target) = migration_target {
+        let migrations = migrations::composition(target.scope);
+        builder = builder
+            .with_config(move |config, _| {
+                config.set(target);
+            })
+            .with_migrations(migrations);
+    }
+    Ok(builder)
+}
