@@ -10,7 +10,7 @@ use crate::{
         store as content,
     },
     media::store as media,
-    publication::store as publication,
+    publication::{settings, store as publication},
     sites::{binding::Binding, catalog},
 };
 use laravel::{
@@ -47,6 +47,9 @@ pub(super) fn is_action(action: &str) -> bool {
             | "publication-select"
             | "publication-apply"
             | "publication-review"
+            | "public-settings"
+            | "public-settings-save"
+            | "public-settings-select"
     )
 }
 async fn context(actor: &Principal, q: &Selection) -> Result<Uuid> {
@@ -214,6 +217,9 @@ pub(super) async fn get(actor: &Principal, binding: &Binding, q: &Selection) -> 
         "media-ready-list" => Ok(json(
             media::ready_list(actor, site, q.after.as_deref(), 30).await?,
         )),
+        "public-settings" => Ok(json(
+            settings::view(actor, site, q.after.as_deref(), q.revision.as_deref()).await?,
+        )),
         "publication-review" => Ok(json(
             publication::review(actor, site, q.after.as_deref(), 30).await?,
         )),
@@ -336,6 +342,12 @@ pub(super) async fn post(actor: &Principal, q: &Selection, request: Request) -> 
                 media::prepare(actor, site, &f.media_id, &f.source_id).await?,
             ))
         }
+        "public-settings-save" => Ok(json(
+            settings::save(actor, site, payload(&request).await?).await?,
+        )),
+        "public-settings-select" => Ok(json(
+            serde_json::json!({"intent_version":settings::select(actor,site,payload(&request).await?).await?}),
+        )),
         "publication-select" => Ok(json(
             serde_json::json!({"intent_version":publication::select(actor,site,payload(&request).await?).await?.to_string()}),
         )),

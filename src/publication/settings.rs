@@ -1,0 +1,338 @@
+// SPDX-License-Identifier: MPL-2.0
+//! Versioned public presentation policy. Management/session preferences do
+//! not participate in publication; null denotes the original built-in defaults.
+use super::store;
+use crate::{
+    accounts::{self, Principal, SiteCapability},
+    config::topology::{Topology, parse_id},
+    editorial::{document::Direction, store as editorial},
+    sites::{binding::Binding, catalog, ingress::OriginClaims},
+};
+use laravel::{Error, Result, db};
+use serde::{Deserialize, Serialize};
+use uuid::Uuid;
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct NavLink {
+    pub label: String,
+    pub href: String,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default, deny_unknown_fields)]
+pub struct Discovery {
+    pub noindex: bool,
+    pub nosnippet: bool,
+    pub openai_search_opt_out: bool,
+    pub openai_training_opt_out: bool,
+    pub anthropic_search_opt_out: bool,
+    pub anthropic_training_opt_out: bool,
+    pub google_extended_opt_out: bool,
+}
+impl Discovery {
+    pub(crate) fn meta(&self) -> String {
+        [
+            self.noindex.then_some("noindex"),
+            self.nosnippet.then_some("nosnippet"),
+        ]
+        .into_iter()
+        .flatten()
+        .collect::<Vec<_>>()
+        .join(", ")
+    }
+    pub(crate) fn agents(&self) -> Vec<&'static str> {
+        [
+            (self.openai_search_opt_out, "OAI-SearchBot"),
+            (self.openai_training_opt_out, "GPTBot"),
+            (self.anthropic_search_opt_out, "Claude-SearchBot"),
+            (self.anthropic_training_opt_out, "ClaudeBot"),
+            (self.google_extended_opt_out, "Google-Extended"),
+        ]
+        .into_iter()
+        .filter_map(|(block, agent)| block.then_some(agent))
+        .collect()
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default, deny_unknown_fields)]
+pub struct Settings {
+    pub title: String,
+    pub description: String,
+    pub language: String,
+    pub direction: Direction,
+    pub navigation: Vec<NavLink>,
+    pub discovery: Discovery,
+}
+impl Default for Settings {
+    fn default() -> Self {
+        Self {
+            title: String::new(),
+            description: String::new(),
+            language: "en".into(),
+            direction: Direction::Ltr,
+            navigation: vec![],
+            discovery: Discovery::default(),
+        }
+    }
+}
+impl Settings {
+    fn validate(&self, binding: &Binding) -> Result<()> {
+        if self.title.contains('\0')
+            || self.description.contains('\0')
+            || self.language.is_empty()
+            || !self
+                .language
+                .split('-')
+                .all(|p| !p.is_empty() && p.bytes().all(|b| b.is_ascii_alphanumeric()))
+        {
+            return Err(editorial::invalid("invalid_public_settings"));
+        }
+        for link in &self.navigation {
+            if link.label.trim().is_empty()
+                || link.label.contains('\0')
+                || link.href.chars().any(char::is_control)
+            {
+                return Err(editorial::invalid("invalid_navigation_link"));
+            }
+            self.resolve_link(binding, link)?;
+        }
+        Ok(())
+    }
+    fn resolve_link(&self, binding: &Binding, link: &NavLink) -> Result<url::Url> {
+        let base = url::Url::parse(&format!("{}/", binding.address().trim_end_matches('/')))
+            .map_err(|_| editorial::invalid("invalid_navigation_link"))?;
+        let value = base
+            .join(&link.href)
+            .map_err(|_| editorial::invalid("invalid_navigation_link"))?;
+        if link.href.trim().is_empty()
+            || !matches!(value.scheme(), "http" | "https")
+            || !value.username().is_empty()
+            || value.password().is_some()
+        {
+            return Err(editorial::invalid("invalid_navigation_link"));
+        }
+        Ok(value)
+    }
+    pub(crate) fn links(&self, binding: &Binding) -> Result<Vec<NavLink>> {
+        self.navigation
+            .iter()
+            .map(|link| {
+                Ok(NavLink {
+                    label: link.label.clone(),
+                    href: self.resolve_link(binding, link)?.to_string(),
+                })
+            })
+            .collect()
+    }
+    pub(crate) fn articles_differ(&self, other: &Self) -> bool {
+        self.title != other.title
+            || self.navigation != other.navigation
+            || self.discovery.meta() != other.discovery.meta()
+    }
+    pub(crate) fn archives_differ(&self, other: &Self) -> bool {
+        self.articles_differ(other)
+            || self.language != other.language
+            || self.direction != other.direction
+    }
+}
+
+#[derive(Clone, Debug, Serialize, db::FromRow)]
+pub struct Revision {
+    pub id: String,
+    pub parent_revision: Option<String>,
+    pub actor_key: String,
+    pub created_at: String,
+    pub settings: serde_json::Value,
+}
+#[derive(Debug, db::FromRow)]
+pub(crate) struct Heads {
+    pub head_revision: Option<String>,
+    pub intended_revision: Option<String>,
+}
+pub(crate) async fn heads(conn: &db::Connection) -> Result<Heads> {
+    conn.query("SELECT head_revision::text AS head_revision,intended_revision::text AS intended_revision FROM public_settings_state WHERE singleton").select_one_as().await?.ok_or_else(||Error::msg("Missing public settings state"))
+}
+async fn revision(conn: &db::Connection, id: &str) -> Result<Revision> {
+    let id = parse_id(id)?.to_string();
+    db::query!(conn,"SELECT id::text AS id,parent_revision::text AS parent_revision,actor_key,created_at::text AS created_at,settings FROM public_settings_revisions WHERE id={id}::uuid").select_one_as().await?.ok_or_else(||laravel::abort(404))
+}
+pub(crate) async fn value(conn: &db::Connection, id: Option<&str>) -> Result<Settings> {
+    match id {
+        Some(id) => Ok(serde_json::from_value(revision(conn, id).await?.settings)?),
+        None => Ok(Settings::default()),
+    }
+}
+pub(crate) async fn binding(site: Uuid) -> Result<Binding> {
+    catalog::find(&site.to_string())
+        .await?
+        .filter(|s| s.enabled)
+        .ok_or_else(|| laravel::abort(404))?
+        .public_binding()
+}
+#[derive(Clone, Debug, Serialize)]
+pub struct RobotsPlan {
+    pub origin: String,
+    pub base_path: String,
+    pub owner: &'static str,
+    pub excluded_bindings: Vec<String>,
+    pub opt_out_agents: Vec<&'static str>,
+    pub sitemap: Option<String>,
+}
+impl RobotsPlan {
+    pub(crate) fn new(
+        site: Uuid,
+        binding: &Binding,
+        claims: &OriginClaims,
+        value: &Settings,
+    ) -> Self {
+        let dedicated = claims.dedicated_robots_owner(site);
+        Self {
+            origin: binding.origin().into(),
+            base_path: binding.base_path().into(),
+            owner: if dedicated { "site" } else { "host" },
+            excluded_bindings: claims.other_paths(site, binding),
+            opt_out_agents: value.discovery.agents(),
+            sitemap: (!value.discovery.noindex)
+                .then(|| format!("{}/sitemap.xml", binding.address().trim_end_matches('/'))),
+        }
+    }
+    pub(crate) fn dedicated_text(&self) -> Option<Vec<u8>> {
+        if self.owner != "site" {
+            return None;
+        }
+        let mut out = String::from("User-agent: *\nDisallow:\n");
+        for agent in &self.opt_out_agents {
+            out.push_str(&format!("\nUser-agent: {agent}\nDisallow: /\n"));
+        }
+        if let Some(sitemap) = &self.sitemap {
+            out.push_str(&format!("\nSitemap: {sitemap}\n"));
+        }
+        Some(out.into_bytes())
+    }
+}
+#[derive(Debug, Serialize, db::FromRow)]
+pub struct RevisionSummary {
+    pub id: String,
+    pub parent_revision: Option<String>,
+    pub actor_key: String,
+    pub created_at: String,
+}
+#[derive(Debug, Serialize)]
+pub struct View {
+    pub head_revision: Option<String>,
+    pub intended_revision: Option<String>,
+    pub active_revision: Option<String>,
+    pub settings: Settings,
+    pub selected_revision: Option<String>,
+    pub history: editorial::Page<RevisionSummary>,
+    pub draft_robots: RobotsPlan,
+    pub active_robots: RobotsPlan,
+}
+pub async fn view(
+    actor: &Principal,
+    site: Uuid,
+    after: Option<&str>,
+    selected: Option<&str>,
+) -> Result<View> {
+    accounts::authorize_site(actor, site, SiteCapability::Publish).await?;
+    let conn = accounts::site_connection(site).await?;
+    let h = heads(&conn).await?;
+    let state = store::state(&conn).await?;
+    let binding = binding(site).await?;
+    let claims =
+        OriginClaims::load(laravel::config().section::<Topology>(), binding.origin()).await?;
+    let selected_revision = selected
+        .map(parse_id)
+        .transpose()?
+        .map(|id| id.to_string())
+        .or_else(|| h.head_revision.clone());
+    let settings = value(&conn, selected_revision.as_deref()).await?;
+    let active = value(&conn, state.settings_revision.as_deref()).await?;
+    let after = after.map(parse_id).transpose()?.map(|id| id.to_string());
+    if let Some(id) = &after {
+        revision(&conn, id).await?;
+    }
+    let size = 30;
+    let fetch = editorial::page_fetch(size)?;
+    let rows:Vec<RevisionSummary>=db::query!(conn,"SELECT id::text AS id,parent_revision::text AS parent_revision,actor_key,created_at::text AS created_at FROM public_settings_revisions WHERE ({after}::uuid IS NULL OR (created_at,id)<(SELECT created_at,id FROM public_settings_revisions WHERE id={after}::uuid)) ORDER BY created_at DESC,id DESC LIMIT {fetch}").select_as().await?;
+    let draft_robots = RobotsPlan::new(site, &binding, &claims, &settings);
+    let active_robots = RobotsPlan::new(site, &binding, &claims, &active);
+    Ok(View {
+        selected_revision,
+        head_revision: h.head_revision,
+        intended_revision: h.intended_revision,
+        active_revision: state.settings_revision,
+        settings,
+        history: editorial::page(rows, size, |r| &r.id),
+        draft_robots,
+        active_robots,
+    })
+}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Save {
+    pub revision_id: String,
+    pub expected_head: Option<String>,
+    pub settings: Settings,
+}
+#[derive(Serialize)]
+pub struct Saved {
+    pub status: &'static str,
+    pub revision_id: String,
+}
+pub async fn save(actor: &Principal, site: Uuid, request: Save) -> Result<Saved> {
+    accounts::authorize_site(actor, site, SiteCapability::Publish).await?;
+    let id = parse_id(&request.revision_id)?.to_string();
+    let parent = request
+        .expected_head
+        .as_deref()
+        .map(parse_id)
+        .transpose()?
+        .map(|v| v.to_string());
+    let key = accounts::site_actor_key(actor);
+    request.settings.validate(&binding(site).await?)?;
+    let data = serde_json::to_value(request.settings)?;
+    let conn = accounts::site_connection(site).await?;
+    conn.transaction(async|tx|{
+        accounts::admit_site_mutation(tx,actor,site,SiteCapability::Publish).await?;
+        let retained:Option<Revision>=db::query!(tx,"SELECT id::text AS id,parent_revision::text AS parent_revision,actor_key,created_at::text AS created_at,settings FROM public_settings_revisions WHERE id={id}::uuid").select_one_as().await?;
+        if let Some(retained)=retained{
+            let status=if retained.actor_key==key&&retained.parent_revision==parent&&retained.settings==data{"replayed"}else{"operation_conflict"};
+            return Ok(Saved{status,revision_id:id});
+        }
+        let h=heads(&conn).await?;
+        if h.head_revision!=parent{return Ok(Saved{status:"head_conflict",revision_id:id});}
+        db::query!(tx,"INSERT INTO public_settings_revisions(id,parent_revision,actor_key,settings) VALUES({id}::uuid,{parent}::uuid,{key},{data}::jsonb)").statement().await?;
+        db::query!(tx,"UPDATE public_settings_state SET head_revision={id}::uuid WHERE singleton").statement().await?;
+        Ok(Saved{status:"saved",revision_id:id})
+    }).await
+}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Select {
+    pub revision_id: Option<String>,
+    pub expected_intent: String,
+    pub expected_generation: Option<String>,
+}
+pub async fn select(actor: &Principal, site: Uuid, request: Select) -> Result<String> {
+    accounts::authorize_site(actor, site, SiteCapability::Publish).await?;
+    let revision_id = request
+        .revision_id
+        .as_deref()
+        .map(parse_id)
+        .transpose()?
+        .map(|v| v.to_string());
+    let conn = accounts::site_connection(site).await?;
+    conn.transaction(async|tx|{
+        accounts::admit_site_mutation(tx,actor,site,SiteCapability::Publish).await?;
+        let s=store::state(&conn).await?;
+        if s.intent_version.to_string()!=request.expected_intent||s.active_generation!=request.expected_generation{return Err(laravel::abort_with(409,"publication_review_changed".to_owned()));}
+        value(&conn,revision_id.as_deref()).await?;
+        let changed=db::query!(tx,"UPDATE public_settings_state SET intended_revision={revision_id}::uuid WHERE singleton AND intended_revision IS DISTINCT FROM {revision_id}::uuid RETURNING singleton").scalar::<bool>().await?;
+        if changed.is_none(){return Ok(s.intent_version.to_string());}
+        let next=db::query!(tx,"UPDATE publication_state SET intent_version=intent_version+1 WHERE singleton RETURNING intent_version").scalar::<i64>().await?.ok_or_else(||Error::msg("Missing site publication state"))?;
+        Ok(next.to_string())
+    }).await
+}

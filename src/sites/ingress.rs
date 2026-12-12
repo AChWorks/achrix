@@ -94,6 +94,30 @@ impl OriginClaims {
         ))?))
     }
 
+    // A path-bound or shared origin cannot independently publish the
+    // origin-level robots resource. Include disabled and management claims.
+    pub(crate) fn dedicated_robots_owner(&self, site: uuid::Uuid) -> bool {
+        self.claims.len() == 1
+            && self.claims[0].scope == Scope::Site(site)
+            && self.claims[0].channel == Channel::Public
+            && self.claims[0].binding.base_path() == "/"
+            && self.claims[0].enabled
+    }
+    pub(crate) fn other_paths(&self, site: uuid::Uuid, binding: &Binding) -> Vec<String> {
+        let mut paths = self
+            .claims
+            .iter()
+            .filter(|c| {
+                !(c.scope == Scope::Site(site) && c.channel == Channel::Public)
+                    && binding.owns(c.binding.base_path())
+            })
+            .map(|c| c.binding.base_path().to_owned())
+            .collect::<Vec<_>>();
+        paths.sort();
+        paths.dedup();
+        paths
+    }
+
     pub(crate) fn resolve(&self, path: &str, channel: Channel) -> Result<Option<ResolvedBinding>> {
         let path = normalize_path(path).map_err(|_| laravel::abort(400))?;
         let candidates = self.claims.iter().filter(|c| c.binding.owns(&path));

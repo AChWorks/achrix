@@ -10,7 +10,7 @@ use url::Url;
 
 pub const SCHEMA_VERSION: i32 = 1;
 
-#[derive(Clone, Copy, Debug, Deserialize, Serialize)]
+#[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "lowercase")]
 pub enum Direction {
     Ltr,

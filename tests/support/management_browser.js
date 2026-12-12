@@ -125,6 +125,7 @@ async function checkManagementBrowser(page, context, { management, control, publ
     await page.waitForFunction(() => document.documentElement.dir === "ltr");
     console.log("PASS: actual root login, native Inertia no-document-reload navigation, Persian RTL/mobile and desktop");
     const editorial = await checkEditorialBrowser(page, context);
+    await checkPublicSettingsBrowser(page);
 
     await page.getByRole("link",{name:"Accounts",exact:true}).click();
     const local=accountForm("local-create");
@@ -358,6 +359,58 @@ async function checkLinkedBrowser(page, context, a, b, control) {
 
 // The actual product editor and publication UI, not a standalone Tiptap
 // prototype. Interruption affects only the synthetic browser visit.
+async function checkPublicSettingsBrowser(page) {
+    const check=(condition,label)=>{if(!condition)throw new Error(label)};
+    const link=name=>page.getByRole("link",{name,exact:true});
+    const button=name=>page.getByRole("button",{name,exact:true});
+    const status=text=>page.getByRole("status").filter({hasText:text}).waitFor();
+    const state=()=>page.evaluate(async()=>{
+        const url=new URL(location.href);
+        url.searchParams.set("action","public-settings");
+        const response=await fetch(url,{headers:{Accept:"application/json"}});
+        if(!response.ok)throw new Error("Settings state HTTP "+response.status);
+        return response.json();
+    });
+    await link("Settings").click();
+    await page.getByRole("heading",{name:"Public site settings",exact:true}).waitFor();
+    const before=await state();
+    await page.getByLabel("Site title",{exact:true}).fill("Browser public settings");
+    await page.getByLabel("Site description",{exact:true}).fill("Versioned public description");
+    await page.getByLabel("Opt out of GPTBot training crawling",{exact:true}).check();
+    await button("Add link").click();
+    await page.getByLabel("Link label",{exact:true}).last().fill("Sample navigation");
+    await page.getByLabel("Link address",{exact:true}).last().fill("/fixture-publication");
+    await button("Save settings draft").click();
+    await status("Settings draft saved.");
+    const saved=await state();
+    check(saved.head_revision!==before.head_revision&&saved.active_revision===before.active_revision&&saved.intended_revision===before.intended_revision,"Save must only create an immutable settings draft");
+    check(saved.settings.title==="Browser public settings"&&saved.settings.discovery.openai_training_opt_out,"Exact saved settings");
+    await button("Select saved revision").click();
+    await status("Publication intent saved.");
+    const selected=await state();
+    check(selected.intended_revision===saved.head_revision&&selected.active_revision===before.active_revision,"Selection must not activate settings");
+    await link("Review publication").click();
+    await page.getByRole("heading",{name:"Public settings and dependency changes",exact:true}).waitFor();
+    check(await page.getByText("Browser public settings",{exact:true}).count()>0,"Review presents the selected settings difference");
+    page.once("dialog",dialog=>dialog.accept());
+    await button("Apply publication").click();
+    await status("Generation activation confirmed.");
+    await link("Settings").click();
+    await page.getByRole("heading",{name:"Public site settings",exact:true}).waitFor();
+    check((await state()).active_revision===saved.head_revision,"Applied generation owns exact settings revision");
+    await button("Select built-in defaults").click();
+    await status("Publication intent saved.");
+    await link("Review publication").click();
+    page.once("dialog",dialog=>dialog.accept());
+    await button("Apply publication").click();
+    await status("Generation activation confirmed.");
+    await link("Settings").click();
+    await page.getByRole("heading",{name:"Public site settings",exact:true}).waitFor();
+    const restored=await state();
+    check(restored.active_revision===null&&restored.head_revision===saved.head_revision,"Built-in selection is reversible without rewriting saved history");
+    console.log("PASS: actual browser versioned public settings, draft/selection/activation distinction, exact review, provider opt-out and reversible defaults");
+}
+
 async function checkEditorialBrowser(page, context) {
     const check=(condition,label)=>{if(!condition)throw new Error(label)};
     const status=text=>page.getByRole("status").filter({hasText:text}).waitFor();

@@ -520,6 +520,7 @@ function Shell({p,t}:{p:Props;t:Translate}) {
         {p.screen==='sites'&&<Sites p={p} t={t}/>}
         {p.screen==='accounts'&&<Accounts key={creationKey(p,'local')??target} p={p} t={t}/>}
         {p.screen==='settings'&&p.policy&&<Settings key={target} p={p} t={t}/>}
+        {p.screen==='settings'&&ctx&&p.public_settings&&<Suspense fallback={<p role="status">{t('loading_editorial')}</p>}><Editorial key={[ctx.site,ctx.actor_key,'settings'].join(':')} p={p} t={t}/></Suspense>}
         {ctx&&['posts','pages','media','publication'].includes(p.screen)&&<Suspense fallback={<p role="status">{t('loading_editorial')}</p>}><Editorial key={[ctx.site,ctx.actor_key,p.screen,p.open_revision?.revision_id,p.new_content_id].join(':')} p={p} t={t}/></Suspense>}
       </main>
     </div>

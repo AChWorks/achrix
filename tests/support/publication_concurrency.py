@@ -80,7 +80,41 @@ def during_route_read(action, operation, change):
         return future.result(timeout=15),result
 
 
+def concurrent_media_reuse(upload):
+    """Independent identities, same verified bytes, concurrent admissions."""
+    from threading import Barrier
+    private=publication.parent/"a"/"media"
+    staging=private/"staging"
+    prior=set(staging.iterdir()) if staging.exists() else set()
+    pixels=random.Random(164).randbytes(512*384*3)
+    data=png(512,384,pixels)
+    fields=[{"media_id":identity(),"source_id":identity()} for _ in range(2)]
+    barrier=Barrier(2)
+    def submit(field):
+        barrier.wait(timeout=10)
+        return upload(field,data)
+    start=time.perf_counter()
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        futures=[pool.submit(submit,field) for field in fields]
+        results=[future.result(timeout=30) for future in futures]
+    for field,result in zip(fields,results):
+        assert result["media_id"]==field["media_id"] and result["source_id"]==field["source_id"]
+        assert (result["width"],result["height"])==(512,384)
+    ids=[field["source_id"] for field in fields]
+    originals=[next((private/"originals"/source).iterdir()) for source in ids]
+    prepared=[next((private/"representations"/source/"clean-image-v1").iterdir()) for source in ids]
+    for file in originals:
+        assert file.read_bytes()==data
+    assert originals[0].samefile(originals[1])
+    assert prepared[0].samefile(prepared[1])
+    for field,result in zip(fields,results):
+        assert upload(field,data)==result
+    assert set(staging.iterdir())==prior
+    print("PASS: actual overlapping independent Media upload and exact retries reuse original and prepared inodes, retain both identities and release staging; bytes=%d elapsed_ms=%d"%(len(data),(time.perf_counter()-start)*1000))
+
+
 def run(action, prepare, upload):
+    concurrent_media_reuse(upload)
     media, first, second, third=identity(),identity(),identity(),identity()
     def put(source, color, head=None):
         fields={"media_id":media,"source_id":source}

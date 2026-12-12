@@ -2,10 +2,59 @@
 //! Public presentation over typed, already-resolved semantic content.
 //! The default template uses its own MiniJinja environment, not privileged
 //! application views or a browser-generated HTML representation.
+use super::settings::{NavLink, Settings};
 use crate::editorial::{document::escape, store::Revision};
+use crate::sites::binding::Binding;
 use laravel::{Error, Result};
 use serde::Serialize;
 use url::Url;
+
+// Exact source dependency, not a manually maintained release counter.
+// Settings snapshots are recorded separately on each logical generation.
+pub(crate) fn identity() -> String {
+    static ID: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| {
+        crate::digest::bytes(
+            concat!(
+                include_str!("render.rs"),
+                include_str!("settings.rs"),
+                include_str!("store/collections.rs"),
+                include_str!("store.rs"),
+                include_str!("../../Cargo.lock"),
+                include_str!("../editorial/document.rs")
+            )
+            .as_bytes(),
+        )
+    });
+    ID.clone()
+}
+#[derive(Default)]
+pub(crate) struct Presentation {
+    settings: Settings,
+    links: Vec<NavLink>,
+    robots: String,
+    home: String,
+    sitemap: String,
+    origin: String,
+}
+impl Presentation {
+    pub(crate) fn new(binding: &Binding, settings: &Settings) -> Result<Self> {
+        Ok(Self {
+            settings: settings.clone(),
+            links: settings.links(binding)?,
+            robots: settings.discovery.meta(),
+            home: format!("{}/", binding.address().trim_end_matches('/')),
+            sitemap: format!("{}/sitemap.xml", binding.address().trim_end_matches('/')),
+            origin: binding.origin().into(),
+        })
+    }
+    fn home_label(&self) -> &str {
+        if self.settings.title.is_empty() {
+            "Home"
+        } else {
+            &self.settings.title
+        }
+    }
+}
 
 #[derive(Clone, Debug, Serialize, PartialEq, Eq)]
 pub(crate) struct Entry {
@@ -25,12 +74,13 @@ const DEFAULT: &str = r#"<!doctype html>
 <meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
 <title>{{ title }}</title><meta name="description" content="{{ description }}">
 <link rel="canonical" href="{{ canonical }}">
+{% if robots %}<meta name="robots" content="{{ robots }}">{% endif %}
 {% if structured %}<script type="application/ld+json">{{ structured }}</script>{% endif %}
 <style>body{max-width:72ch;margin:0 auto;padding:1.5rem;font:1.05rem/1.7 system-ui,sans-serif;overflow-wrap:anywhere}header,footer{margin-block:1rem}main img{max-width:100%;height:auto}a{color:#174b87}blockquote{border-inline-start:.2rem solid #cbd5e1;padding-inline-start:1rem}nav ul{padding-inline-start:1.25rem}time{color:#526070;font-size:.9rem}</style>
 </head>
-<body><header><nav aria-label="Home"><a href="{{ home }}">Home</a></nav></header>
+<body><header><nav aria-label="{{ home_label }}"><a href="{{ home }}">{{ home_label }}</a>{% if navigation %}<ul>{% for link in navigation %}<li><a href="{{ link.href }}">{{ link.label }}</a></li>{% endfor %}</ul>{% endif %}</nav></header>
 <main>{% if article %}<article><h1>{{ title }}</h1>{% if published_at %}<p><time datetime="{{ published_at }}">{{ published_at[:10] }}</time></p>{% endif %}{{ body }}</article>{% else %}<h1>{{ title }}</h1>{{ body }}{% endif %}</main>
-<footer><a href="{{ sitemap }}">Sitemap</a></footer></body></html>"#;
+<footer>{% if sitemap %}<a href="{{ sitemap }}">Sitemap</a>{% endif %}</footer></body></html>"#;
 
 #[derive(Serialize)]
 struct Context<'a> {
@@ -41,6 +91,9 @@ struct Context<'a> {
     canonical: &'a str,
     home: &'a str,
     sitemap: &'a str,
+    home_label: &'a str,
+    robots: &'a str,
+    navigation: &'a [NavLink],
     article: bool,
     published_at: Option<&'a str>,
     body: minijinja::Value,
@@ -77,9 +130,8 @@ pub(crate) fn article(
     revision: &Revision,
     entry: &Entry,
     canonical: &Url,
-    home: &str,
-    sitemap: &str,
     body: String,
+    presentation: &Presentation,
 ) -> Result<Vec<u8>> {
     let ty = if revision.kind == "post" {
         "BlogPosting"
@@ -95,8 +147,15 @@ pub(crate) fn article(
         language: &revision.language,
         direction: &revision.direction,
         canonical: canonical.as_str(),
-        home,
-        sitemap,
+        home: &presentation.home,
+        sitemap: if presentation.settings.discovery.noindex {
+            ""
+        } else {
+            &presentation.sitemap
+        },
+        home_label: presentation.home_label(),
+        robots: &presentation.robots,
+        navigation: &presentation.links,
         article: true,
         published_at: Some(&entry.published_at),
         body: minijinja::Value::from_safe_string(body),
@@ -106,17 +165,16 @@ pub(crate) fn article(
 pub(crate) fn collection(
     title: &str,
     canonical: &str,
-    home: &str,
-    sitemap: &str,
-    origin: &str,
     entries: &[Entry],
     navigation: &[(String, String)],
+    presentation: &Presentation,
+    is_home: bool,
 ) -> Result<Vec<u8>> {
     let mut body = String::from("<ul>");
     for e in entries {
         body.push_str(&format!(
             "<li><a href=\"{}\">{}</a>{}</li>",
-            escape(&format!("{origin}{}", e.route)),
+            escape(&format!("{}{}", presentation.origin, e.route)),
             escape(&e.title),
             if e.description.is_empty() {
                 String::new()
@@ -135,13 +193,28 @@ pub(crate) fn collection(
     }
     body.push_str("</ul></nav>");
     render(Context {
-        title,
-        description: "",
-        language: "en",
-        direction: "ltr",
+        title: if is_home {
+            presentation.home_label()
+        } else {
+            title
+        },
+        description: if is_home {
+            &presentation.settings.description
+        } else {
+            ""
+        },
+        language: &presentation.settings.language,
+        direction: presentation.settings.direction.as_str(),
         canonical,
-        home,
-        sitemap,
+        home: &presentation.home,
+        sitemap: if presentation.settings.discovery.noindex {
+            ""
+        } else {
+            &presentation.sitemap
+        },
+        home_label: presentation.home_label(),
+        robots: &presentation.robots,
+        navigation: &presentation.links,
         article: false,
         published_at: None,
         body: minijinja::Value::from_safe_string(body),
@@ -165,6 +238,9 @@ pub(crate) fn preview(revision: &Revision, canonical: &Url, body: String) -> Res
         canonical: canonical.as_str(),
         home: canonical.as_str(),
         sitemap: canonical.as_str(),
+        home_label: "Home",
+        robots: "noindex",
+        navigation: &[],
         article: true,
         published_at: None,
         body: minijinja::Value::from_safe_string(markup),

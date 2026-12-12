@@ -106,7 +106,8 @@ fn render_page(plan: &mut Plan<'_>, page: ArchivePage<'_>) -> Result<()> {
         return plan.add(path, owner, super::Artifact::Gone);
     }
     let navigation = page_navigation(binding, page.month, page.number, page.count);
-    if same_listing(page.previous, page.current)
+    if !plan.refresh_archives
+        && same_listing(page.previous, page.current)
         && navigation == page_navigation(binding, page.month, page.number, page.previous_count)
         && plan.retained_html(&path)
     {
@@ -114,16 +115,13 @@ fn render_page(plan: &mut Plan<'_>, page: ArchivePage<'_>) -> Result<()> {
     }
     let title = format!("Archive {} - Page {}", page.month, page.number);
     let canonical = absolute(binding, &path);
-    let home = absolute(binding, &path_at(binding, "/"));
-    let sitemap = absolute(binding, &path_at(binding, "/sitemap.xml"));
     let body = render::collection(
         &title,
         &canonical,
-        &home,
-        &sitemap,
-        binding.origin(),
         page.current,
         &navigation,
+        &plan.presentation,
+        false,
     )?;
     plan.work.collections += 1;
     plan.add(path, owner, super::Artifact::Html(body))
@@ -179,6 +177,18 @@ pub(super) async fn archives(
             .or_default()
             .push(change);
     }
+    let refresh_months = if plan.refresh_archives {
+        collections
+            .keys()
+            .filter(|(kind, _)| kind == "archive")
+            .map(|(_, month)| month.clone())
+            .collect::<Vec<_>>()
+    } else {
+        Vec::new()
+    };
+    for month in &refresh_months {
+        months.entry(month).or_default();
+    }
     let mut memberships = Vec::new();
     for (month, changed) in months {
         let key = ("archive".to_owned(), month.to_owned());
@@ -186,9 +196,10 @@ pub(super) async fn archives(
         // An existing active post's first-publication date and identity
         // never change on revision correction, so pagination membership is
         // unchanged. Resolve only the pages containing those posts.
-        if changed
-            .iter()
-            .all(|c| c.previous_page.is_some() && c.revision_id.is_some())
+        if !plan.refresh_archives
+            && changed
+                .iter()
+                .all(|c| c.previous_page.is_some() && c.revision_id.is_some())
         {
             let mut pages = BTreeMap::<i32, Vec<&Change>>::new();
             for change in changed {

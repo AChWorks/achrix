@@ -210,7 +210,7 @@ if [[ -n "${ACHRIX_TEST_UPGRADE_FROM:-}" ]]; then
     cmp "$d/retained-before" "$d/retained-after"
     test "$(cat "$FIXTURE_DIR/a/retained.txt")" = retained-package-a-private-data
     for scope in a b; do
-        test "$(psql -X -At -d "${FIXTURE_PREFIX}_$scope" -c 'SELECT count(*) FROM migrations')" = 6
+        test "$(psql -X -At -d "${FIXTURE_PREFIX}_$scope" -c 'SELECT count(*) FROM migrations')" = 7
     done
     echo 'PASS: distinct prior build, explicit forward site migration, exact registration and retained ownership/accounts/credentials/sessions/private data'
 fi

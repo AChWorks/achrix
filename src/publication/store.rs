@@ -3,6 +3,7 @@
 //! No database or application service is required for public reads.
 use super::{
     render::{self, Entry},
+    settings::{self, Settings},
     tree::{Artifact, Stage, Tree},
 };
 use crate::{
@@ -72,12 +73,15 @@ pub(super) async fn file_lock(path: PathBuf) -> Result<File> {
 
 #[derive(Debug, Clone, Serialize, db::FromRow)]
 pub(super) struct State {
-    intent_version: i64,
+    pub(super) intent_version: i64,
+    pub(super) settings_revision: Option<String>,
+    renderer_digest: Option<String>,
+    claim_identity: Option<String>,
     pub(super) active_generation: Option<String>,
     pub(super) root_id: Option<String>,
 }
 pub(super) async fn state(conn: &db::Connection) -> Result<State> {
-    db::query!(conn,"SELECT s.intent_version,s.active_generation::text AS active_generation,g.root_id::text AS root_id FROM publication_state s LEFT JOIN publication_generations g ON g.id=s.active_generation WHERE s.singleton").select_one_as().await?.ok_or_else(||Error::msg("Missing site publication state"))
+    db::query!(conn,"SELECT s.intent_version,s.active_generation::text AS active_generation,g.root_id::text AS root_id,g.settings_revision::text AS settings_revision,g.renderer_digest,g.claim_identity FROM publication_state s LEFT JOIN publication_generations g ON g.id=s.active_generation WHERE s.singleton").select_one_as().await?.ok_or_else(||Error::msg("Missing site publication state"))
 }
 #[derive(Debug, Serialize, db::FromRow)]
 pub struct Pending {
@@ -98,7 +102,20 @@ pub struct Review {
     pub prepared_operation: Option<String>,
     pub resume_operation: Option<Apply>,
     pub pending_count: i64,
+    pub settings_pending: bool,
+    pub intended_settings: Option<String>,
+    pub active_settings: Option<String>,
+    pub renderer_pending: bool,
+    pub origin_pending: bool,
+    pub robots: settings::RobotsPlan,
+    pub dependency_digest: String,
+    pub proposed_settings: Settings,
+    pub previous_settings: Settings,
+    pub affected_articles: Option<i64>,
     pub pending: Page<Pending>,
+}
+fn dependency_digest(claims: &str) -> String {
+    crate::digest::bytes(format!("{claims}:{}", render::identity()).as_bytes())
 }
 pub async fn review(
     actor: &Principal,
@@ -121,9 +138,10 @@ pub async fn review(
         actor_key: String,
         expected_intent: i64,
         expected_generation: Option<String>,
+        expected_dependencies: Option<String>,
     }
     let prepared: Option<Prepared> = conn.query(
-        "SELECT id::text AS id,actor_key,expected_intent,expected_generation::text AS expected_generation FROM publication_operations WHERE state='prepared'"
+        "SELECT id::text AS id,actor_key,expected_intent,expected_generation::text AS expected_generation,delta->>'expected_dependencies' AS expected_dependencies FROM publication_operations WHERE state='prepared'"
     ).select_one_as().await?;
     let prepared_operation = prepared.as_ref().map(|p| p.id.clone());
     let resume_operation = prepared
@@ -132,6 +150,7 @@ pub async fn review(
             operation_id: p.id,
             expected_intent: p.expected_intent.to_string(),
             expected_generation: p.expected_generation,
+            expected_dependencies: p.expected_dependencies,
         });
     let pending_count = db::query!(conn, "SELECT count(*) FROM publication_content WHERE dirty")
         .scalar::<i64>()
@@ -140,7 +159,36 @@ pub async fn review(
     let after = after.map(identity).transpose()?;
     let fetch = editorial::page_fetch(size)?;
     let rows:Vec<Pending>=db::query!(conn,"SELECT p.content_id::text AS content_id,p.kind,p.active_revision::text AS active_revision,p.intended_revision::text AS intended_revision,p.active_route,r.route AS proposed_route,r.title FROM publication_content p LEFT JOIN editorial_revisions r ON r.id=p.intended_revision WHERE p.dirty AND ({after}::uuid IS NULL OR p.content_id>{after}::uuid) ORDER BY p.content_id LIMIT {fetch}").select_as().await?;
+    let h = settings::heads(&conn).await?;
+    let binding = settings::binding(site).await?;
+    let claims =
+        OriginClaims::load(laravel::config().section::<Topology>(), binding.origin()).await?;
+    let current_settings = settings::value(&conn, h.intended_revision.as_deref()).await?;
+    let robots = settings::RobotsPlan::new(site, &binding, &claims, &current_settings);
+    let identity = claims.identity()?;
+    let origin_pending = s.claim_identity.as_deref() != Some(identity.as_str());
+    let renderer_pending = s.renderer_digest.as_deref() != Some(render::identity().as_str());
+    let previous_settings = settings::value(&conn, s.settings_revision.as_deref()).await?;
+    let affected_articles = if renderer_pending
+        || current_settings.articles_differ(&previous_settings)
+    {
+        conn.query("SELECT count(*) FROM publication_content WHERE intended_revision IS NOT NULL")
+            .scalar::<i64>()
+            .await?
+    } else {
+        None
+    };
     Ok(Review {
+        dependency_digest: dependency_digest(&identity),
+        affected_articles,
+        proposed_settings: current_settings,
+        previous_settings,
+        settings_pending: s.settings_revision != h.intended_revision,
+        intended_settings: h.intended_revision,
+        active_settings: s.settings_revision,
+        renderer_pending,
+        origin_pending,
+        robots,
         intent_version: s.intent_version.to_string(),
         active_generation: s.active_generation,
         serving_configured: configured.is_some(),
@@ -197,6 +245,8 @@ struct Change {
     published_at: String,
     archive_month: String,
     previous_page: Option<i32>,
+    #[serde(default)]
+    dirty: bool,
 }
 #[derive(Clone, Debug, Deserialize, Serialize, db::FromRow, PartialEq, Eq)]
 struct Route {
@@ -213,6 +263,12 @@ struct Collection {
 }
 #[derive(Clone, Debug, Deserialize, Serialize)]
 struct Delta {
+    #[serde(default)]
+    settings_revision: Option<String>,
+    #[serde(default)]
+    expected_dependencies: Option<String>,
+    #[serde(default)]
+    renderer_digest: Option<String>,
     origin: String,
     claim_identity: String,
     contents: Vec<Change>,
@@ -242,13 +298,14 @@ struct Operation {
     actor_key: String,
     expected_intent: i64,
     expected_generation: Option<String>,
+    expected_dependencies: Option<String>,
     generation: Option<String>,
     root_id: Option<String>,
     state: String,
     delta: Value,
 }
 async fn operation(conn: &db::Connection, id: &str) -> Result<Option<Operation>> {
-    db::query!(conn,"SELECT o.id::text AS id,o.actor_key,o.expected_intent,o.expected_generation::text AS expected_generation,o.generation::text AS generation,g.root_id::text AS root_id,o.state,o.delta FROM publication_operations o LEFT JOIN publication_generations g ON g.id=o.generation WHERE o.id={id}::uuid").select_one_as().await
+    db::query!(conn,"SELECT o.id::text AS id,o.actor_key,o.expected_intent,o.expected_generation::text AS expected_generation,o.delta->>'expected_dependencies' AS expected_dependencies,o.generation::text AS generation,g.root_id::text AS root_id,o.state,o.delta FROM publication_operations o LEFT JOIN publication_generations g ON g.id=o.generation WHERE o.id={id}::uuid").select_one_as().await
 }
 #[derive(Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -256,6 +313,8 @@ pub struct Apply {
     pub operation_id: String,
     pub expected_intent: String,
     pub expected_generation: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expected_dependencies: Option<String>,
 }
 #[derive(Debug, Serialize)]
 pub struct Applied {
@@ -349,6 +408,9 @@ struct Plan<'a> {
     conn: &'a db::Connection,
     site: Uuid,
     binding: Binding,
+    presentation: render::Presentation,
+    refresh_archives: bool,
+    refresh_home: bool,
     claims: OriginClaims,
     base: Option<Uuid>,
     tree: &'a Tree,
@@ -381,6 +443,9 @@ impl Plan<'_> {
         Ok(())
     }
     fn add(&mut self, path: String, owner: String, artifact: Artifact) -> Result<()> {
+        if path == "/robots.txt" && owner != "generated:robots" {
+            return Err(conflict("publication_origin_robots_owner"));
+        }
         verify_route(self.site, &self.claims, &path)?;
         if self.routes.get(&path).is_some_and(|r| r.owner_key != owner) {
             return Err(conflict("publication_route_already_owned"));
@@ -424,12 +489,19 @@ impl Plan<'_> {
     }
 }
 
+struct SettingsSelection {
+    revision: Option<String>,
+    prior: Settings,
+    refresh_renderer: bool,
+    expected_dependencies: Option<String>,
+}
 async fn plan(
     conn: &db::Connection,
     site: Uuid,
     tree: &Tree,
     base: Option<Uuid>,
     mut changes: Vec<Change>,
+    selection: SettingsSelection,
 ) -> Result<(Delta, BTreeMap<String, Artifact>, ProjectionWork)> {
     let binding = catalog::find(&site.to_string())
         .await?
@@ -439,12 +511,18 @@ async fn plan(
     let claims =
         OriginClaims::load(laravel::config().section::<Topology>(), binding.origin()).await?;
     let claim_identity = claims.identity()?;
-    let home = absolute(&binding, &path_at(&binding, "/"));
-    let sitemap = absolute(&binding, &path_at(&binding, "/sitemap.xml"));
+    let settings = settings::value(conn, selection.revision.as_deref()).await?;
+    let refresh_archives = selection.refresh_renderer || settings.archives_differ(&selection.prior);
+    let refresh_home = refresh_archives || settings.description != selection.prior.description;
+    let presentation = render::Presentation::new(&binding, &settings)?;
+    let robots = settings::RobotsPlan::new(site, &binding, &claims, &settings);
     let mut plan = Plan {
         conn,
         site,
         binding: binding.clone(),
+        presentation,
+        refresh_archives,
+        refresh_home,
         claims,
         base,
         tree,
@@ -452,7 +530,12 @@ async fn plan(
         routes: BTreeMap::new(),
         work: ProjectionWork::default(),
     };
-    let ids = serde_json::to_value(changes.iter().map(|c| &c.content_id).collect::<Vec<_>>())?;
+    let dirty_ids = changes
+        .iter()
+        .filter(|c| c.dirty)
+        .map(|c| c.content_id.clone())
+        .collect::<BTreeSet<_>>();
+    let ids = serde_json::to_value(&dirty_ids)?;
     let mut entries = Vec::new();
     // Read the affected old reference/route ownership sets once. Keep
     // immutable representations shared across every selected document.
@@ -564,7 +647,7 @@ async fn plan(
                     .render(&canonical, |reference| wanted_media.get(reference).cloned())
                     .map_err(|err| editorial::invalid(&err.to_string()))?;
                 plan.work.articles += 1;
-                let html = render::article(&revision, &e, &canonical, &home, &sitemap, body)?;
+                let html = render::article(&revision, &e, &canonical, body, &plan.presentation)?;
                 plan.add(
                     e.route.clone(),
                     format!("content:{}", change.content_id),
@@ -582,7 +665,7 @@ async fn plan(
         ));
     }
     let mut buckets = BTreeSet::new();
-    for change in &changes {
+    for change in changes.iter().filter(|c| c.dirty) {
         let id = &change.content_id;
         let owner = format!("content:{id}");
         buckets.insert(id[..2].to_owned());
@@ -618,6 +701,13 @@ async fn plan(
             plan.add(route.route, route.owner_key, Artifact::Gone)?;
         }
     }
+    // Presentation-only regeneration is not a content mutation. Exclude
+    // unchanged selected revisions from membership/delta and sitemap work.
+    if settings.discovery.noindex != selection.prior.discovery.noindex {
+        buckets.extend(entries.iter().map(|e| e.content_id[..2].to_owned()));
+    }
+    changes.retain(|c| c.dirty);
+    entries.retain(|e| dirty_ids.contains(&e.content_id));
     // Only collection membership potentially changed by this operation is
     // queried. Latest-post projection uses the existing ordered partial index.
     let previous_latest = latest_entries(conn, &serde_json::json!([])).await?;
@@ -664,7 +754,15 @@ async fn plan(
     // active partial bucket index remains the selective local-edit path.
     // A genuinely broad change can legitimately read most active entries.
     let requested_buckets = serde_json::to_value(&buckets)?;
-    let rows: Vec<SitemapEntry> = if buckets.is_empty() {
+    if settings.discovery.noindex && !selection.prior.discovery.noindex {
+        buckets.extend(
+            collections
+                .values()
+                .filter(|c| c.kind == "sitemap" && c.bucket != "collections")
+                .map(|c| c.bucket.clone()),
+        );
+    }
+    let rows: Vec<SitemapEntry> = if buckets.is_empty() || settings.discovery.noindex {
         Vec::new()
     } else {
         db::query!(conn,"SELECT p.bucket,p.content_id::text AS content_id,p.active_route AS route,to_char(r.created_at AT TIME ZONE 'UTC','YYYY-MM-DD\"T\"HH24:MI:SS.US\"Z\"') AS modified_at FROM jsonb_array_elements_text({requested_buckets}::jsonb) AS wanted(bucket)
@@ -713,12 +811,16 @@ async fn plan(
             }))
             .collect::<Vec<_>>();
         group.sort_unstable_by_key(|e| e.0);
-        let xml = sitemap_pages(
-            &binding,
-            group
-                .into_iter()
-                .map(|(_, route, modified)| (route, modified)),
-        )?;
+        let xml = if settings.discovery.noindex {
+            Vec::new()
+        } else {
+            sitemap_pages(
+                &binding,
+                group
+                    .into_iter()
+                    .map(|(_, route, modified)| (route, modified)),
+            )?
+        };
         update_sitemap_partition(&mut plan, &mut collections, &mut updated, &bucket, xml)?;
     }
     // Home and numbered archive pages are canonical public documents too.
@@ -727,7 +829,8 @@ async fn plan(
     let collection_bucket = "collections";
     let old_archives = archive_page_counts(&previous_collections);
     let new_archives = archive_page_counts(&collections);
-    if old_archives != new_archives
+    if settings.discovery.noindex != selection.prior.discovery.noindex
+        || old_archives != new_archives
         || !collections.contains_key(&("sitemap".into(), collection_bucket.into()))
     {
         let mut paths = vec![path_at(&binding, "/")];
@@ -736,7 +839,11 @@ async fn plan(
                 paths.push(collections::archive_path(&binding, month, number));
             }
         }
-        let xml = sitemap_pages(&binding, paths.iter().map(|p| (p.as_str(), None)))?;
+        let xml = if settings.discovery.noindex {
+            Vec::new()
+        } else {
+            sitemap_pages(&binding, paths.iter().map(|p| (p.as_str(), None)))?
+        };
         update_sitemap_partition(
             &mut plan,
             &mut collections,
@@ -764,11 +871,16 @@ async fn plan(
     plan.add(
         path_at(&binding, "/sitemap.xml"),
         "generated:sitemap".into(),
-        Artifact::Xml(index.into_bytes()),
+        if settings.discovery.noindex {
+            Artifact::Gone
+        } else {
+            Artifact::Xml(index.into_bytes())
+        },
     )?;
     let home_path = path_at(&binding, "/");
     let navigation = archive_navigation(&binding, &collections);
-    if !same_listing(&previous_latest, &latest)
+    if plan.refresh_home
+        || !same_listing(&previous_latest, &latest)
         || archive_navigation(&binding, &previous_collections) != navigation
         || !plan.retained_html(&home_path)
     {
@@ -778,17 +890,39 @@ async fn plan(
             "generated:home".into(),
             Artifact::Html(render::collection(
                 "Home",
-                &home,
-                &home,
-                &sitemap,
-                binding.origin(),
+                &absolute(&binding, &path_at(&binding, "/")),
                 &latest,
                 &navigation,
+                &plan.presentation,
+                true,
             )?),
+        )?;
+    }
+    if let Some(text) = robots.dedicated_text() {
+        plan.add(
+            "/robots.txt".into(),
+            "generated:robots".into(),
+            Artifact::Text(text),
+        )?;
+    } else if plan.base.is_some_and(|root| {
+        plan.tree
+            .artifact_path(root, "/robots.txt", "txt")
+            .is_ok_and(|p| p.is_file())
+    }) && verify_route(site, &plan.claims, "/robots.txt").is_ok()
+    {
+        // Retire a previously generated site-owned robots resource. The
+        // shared host must serve its reviewed origin-level resource instead.
+        plan.add(
+            "/robots.txt".into(),
+            "generated:robots".into(),
+            Artifact::Gone,
         )?;
     }
     plan.validate_routes().await?;
     let delta = Delta {
+        settings_revision: selection.revision,
+        expected_dependencies: selection.expected_dependencies,
+        renderer_digest: Some(render::identity()),
         origin: binding.origin().to_owned(),
         claim_identity,
         contents: changes,
@@ -942,8 +1076,11 @@ async fn persist(
     let root = stage.root.to_string();
     let intent = s.intent_version;
     let previous = &s.active_generation;
+    let settings = &delta.settings_revision;
+    let renderer = &delta.renderer_digest;
+    let claims = &delta.claim_identity;
     let delta = serde_json::to_value(delta)?;
-    db::query!(tx,"INSERT INTO publication_generations(id,root_id,intent_version) VALUES({generation}::uuid,{root}::uuid,{intent})").statement().await?;
+    db::query!(tx,"INSERT INTO publication_generations(id,root_id,intent_version,settings_revision,renderer_digest,claim_identity) VALUES({generation}::uuid,{root}::uuid,{intent},{settings}::uuid,{renderer},{claims})").statement().await?;
     db::query!(tx,"INSERT INTO publication_operations(id,actor_key,expected_intent,expected_generation,generation,state,delta) VALUES({op}::uuid,{key},{intent},{previous}::uuid,{generation}::uuid,'prepared',{delta}::jsonb)").statement().await?;
     Ok(())
 }
@@ -957,6 +1094,7 @@ async fn not_started(
     key: &str,
     expected_intent: i64,
     expected: &Option<String>,
+    expected_dependencies: &Option<String>,
 ) -> Result<Applied> {
     if let Some(generation) = expected {
         let known = db::query!(
@@ -970,7 +1108,7 @@ async fn not_started(
             return Err(conflict("publication_review_changed"));
         }
     }
-    let delta = serde_json::json!({});
+    let delta = serde_json::json!({"expected_dependencies":expected_dependencies});
     db::query!(tx,"INSERT INTO publication_operations(id,actor_key,expected_intent,expected_generation,state,delta) VALUES({op}::uuid,{key},{expected_intent},{expected}::uuid,'not_started',{delta}::jsonb)").statement().await?;
     Ok(Applied {
         operation_id: op.into(),
@@ -1074,7 +1212,7 @@ async fn reconcile(
                         accounts::authorize_site(actor, site, SiteCapability::Publish).await?;
                         let config=laravel::config();
                         let claims=OriginClaims::load(config.section::<Topology>(),&delta.origin).await?;
-                        if claims.identity()?!=delta.claim_identity {
+                        if claims.identity()?!=delta.claim_identity || delta.renderer_digest.as_ref().is_some_and(|d|d!=&render::identity()) {
                             db::query!(tx,"UPDATE publication_operations SET state='stale' WHERE id={id}::uuid").statement().await?;
                             return Ok(());
                         }
@@ -1119,6 +1257,7 @@ pub async fn apply(actor: &Principal, site: Uuid, request: Apply) -> Result<Appl
         if retained.actor_key != key
             || retained.expected_intent != expected_intent
             || retained.expected_generation != expected
+            || retained.expected_dependencies != request.expected_dependencies
         {
             return Err(conflict("publication_operation_conflict"));
         }
@@ -1132,24 +1271,37 @@ pub async fn apply(actor: &Principal, site: Uuid, request: Apply) -> Result<Appl
         return Ok(outcome(&retained));
     }
     enum Admission {
-        Ready(State, Vec<Change>),
+        Ready(State, Vec<Change>, Box<SettingsSelection>),
         Terminal(Applied),
     }
     let admitted=conn.transaction(async|tx|{
         accounts::admit_site_mutation(tx,actor,site,SiteCapability::Publish).await?;
         let s=state(&conn).await?;
         if s.intent_version!=expected_intent||s.active_generation!=expected {
-            return Ok(Admission::Terminal(not_started(tx,&op,&key,expected_intent,&expected).await?));
+            return Ok(Admission::Terminal(not_started(tx,&op,&key,expected_intent,&expected,&request.expected_dependencies).await?));
         }
-        let changes:Vec<Change>=tx.query("SELECT p.content_id::text AS content_id,p.kind,p.intended_revision::text AS revision_id,NULL::text AS route,to_char(COALESCE(p.first_published_at,statement_timestamp()) AT TIME ZONE 'UTC','YYYY-MM-DD\"T\"HH24:MI:SS.US\"Z\"') AS published_at,to_char(COALESCE(p.first_published_at,statement_timestamp()) AT TIME ZONE 'UTC','YYYY-MM') AS archive_month,p.archive_page AS previous_page FROM publication_content p WHERE dirty ORDER BY content_id").select_as().await?;
-        Ok(Admission::Ready(s,changes))
+        let h=settings::heads(&conn).await?;
+        let binding=settings::binding(site).await?;
+        let claims=OriginClaims::load(laravel::config().section::<Topology>(),binding.origin()).await?;
+        let reviewed=dependency_digest(&claims.identity()?);
+        if request.expected_dependencies.as_ref().is_some_and(|d|d!=&reviewed){
+            return Ok(Admission::Terminal(not_started(tx,&op,&key,expected_intent,&expected,&request.expected_dependencies).await?));
+        }
+        if h.intended_revision!=s.settings_revision&&request.expected_dependencies.is_none(){return Err(conflict("publication_review_changed"));}
+        let prior=settings::value(&conn,s.settings_revision.as_deref()).await?;
+        let selected=settings::value(&conn,h.intended_revision.as_deref()).await?;
+        let refresh_renderer=s.renderer_digest.as_deref()!=Some(render::identity().as_str());
+        let refresh_articles=refresh_renderer||selected.articles_differ(&prior);
+        let changes:Vec<Change>=db::query!(tx,"SELECT p.content_id::text AS content_id,p.kind,p.intended_revision::text AS revision_id,NULL::text AS route,to_char(COALESCE(p.first_published_at,statement_timestamp()) AT TIME ZONE 'UTC','YYYY-MM-DD\"T\"HH24:MI:SS.US\"Z\"') AS published_at,to_char(COALESCE(p.first_published_at,statement_timestamp()) AT TIME ZONE 'UTC','YYYY-MM') AS archive_month,p.archive_page AS previous_page,p.dirty FROM publication_content p WHERE dirty OR ({refresh_articles} AND intended_revision IS NOT NULL) ORDER BY content_id").select_as().await?;
+        Ok(Admission::Ready(s,changes,Box::new(SettingsSelection{revision:h.intended_revision,prior,refresh_renderer,expected_dependencies:request.expected_dependencies.clone()})))
     }).await?;
-    let (s, changes) = match admitted {
-        Admission::Ready(s, changes) => (s, changes),
+    let (s, changes, selection) = match admitted {
+        Admission::Ready(s, changes, selection) => (s, changes, *selection),
         Admission::Terminal(result) => return Ok(result),
     };
     let base = optional_id(s.root_id.clone())?;
-    let (delta, artifacts, projections) = plan(&conn, site, &tree, base, changes).await?;
+    let (delta, artifacts, projections) =
+        plan(&conn, site, &tree, base, changes, selection).await?;
     // A disconnected HTTP caller must not release the publication lock while
     // the blocking stage still writes its unregistered immutable nodes.
     let (_lock, stage) =
@@ -1162,9 +1314,21 @@ pub async fn apply(actor: &Principal, site: Uuid, request: Apply) -> Result<Appl
             let current = state(&conn).await?;
             if current.intent_version != s.intent_version
                 || current.active_generation != s.active_generation
+                || request
+                    .expected_dependencies
+                    .as_ref()
+                    .is_some_and(|d| d != &dependency_digest(&delta.claim_identity))
             {
                 return Ok(Some(
-                    not_started(tx, &op, &key, expected_intent, &expected).await?,
+                    not_started(
+                        tx,
+                        &op,
+                        &key,
+                        expected_intent,
+                        &expected,
+                        &request.expected_dependencies,
+                    )
+                    .await?,
                 ));
             }
             persist(tx, &stage, &op, &key, &s, &generation, &delta).await?;

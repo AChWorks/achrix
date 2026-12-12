@@ -329,6 +329,18 @@ async fn show(auth: Auth<Principal>, session: Session, request: Request) -> Resu
         }
         "settings" => {
             page = page.with("policy", sessions::idle_policy(&actor, target).await?);
+            if let Scope::Site(site) = target {
+                page = page.with(
+                    "public_settings",
+                    crate::publication::settings::view(
+                        &actor,
+                        site,
+                        q.after.as_deref(),
+                        q.revision.as_deref(),
+                    )
+                    .await?,
+                );
+            }
         }
         _ => return Err(laravel::abort(404)),
     }

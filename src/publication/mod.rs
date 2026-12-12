@@ -3,5 +3,6 @@
 //! prepared immutable artifacts, not the CMS database or management session.
 pub mod maintenance;
 pub(crate) mod render;
+pub mod settings;
 pub mod store;
 pub mod tree;

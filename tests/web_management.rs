@@ -19,6 +19,8 @@ use std::{
 
 #[path = "support/editorial_grants.rs"]
 mod editorial_grants;
+#[path = "support/public_settings.rs"]
+mod public_settings;
 #[path = "support/publication_http.rs"]
 mod publication_http;
 #[path = "support/publication_recovery.rs"]
@@ -1734,46 +1736,91 @@ async fn postgres_editorial_publication() -> Result<()> {
         "PASS: exact Media source replacement, parent admission, replay, stale conflict, retained original and unchanged active publication"
     );
 
-    // Recognizable but incomplete image: retain the admitted original and
-    // make the clean representation failure observable and retryable.
-    let broken_media = uuid::Uuid::new_v4().to_string();
-    let broken_source = uuid::Uuid::new_v4().to_string();
-    let broken = png[..8].to_vec();
-    let failed = app
-        .post(format!("{A}?action=media-upload"))
-        .header("accept", "application/json")
-        .header("x-csrf-token", p["csrf"].as_str().unwrap())
-        .with_cookies_from(&posts)
-        .attach(
-            "file",
-            laravel::http::client::Attachment::from_data(broken.clone(), "incomplete.png"),
+    // The original remains recoverable for both malformed raster data and
+    // a valid PNG with two color interpretations not yet jointly qualified.
+    let mut combined = Vec::new();
+    {
+        let mut info = png::Info::with_size(2, 1);
+        info.color_type = png::ColorType::Rgba;
+        info.icc_profile = Some(
+            moxcms::ColorProfile::new_display_p3()
+                .encode()
+                .unwrap()
+                .into(),
+        );
+        let mut encoder = png::Encoder::with_info(&mut combined, info).unwrap();
+        encoder
+            .add_text_chunk("Private".into(), "specialty fixture".into())
+            .unwrap();
+        let mut writer = encoder.write_header().unwrap();
+        writer
+            .write_chunk(png::chunk::cICP, &[12, 13, 0, 1])
+            .unwrap();
+        writer
+            .write_image_data(&[12, 34, 56, 78, 90, 123, 145, 167])
+            .unwrap();
+        writer.finish().unwrap();
+    }
+    {
+        let mut reader = png::Decoder::new(std::io::Cursor::new(&combined))
+            .read_info()
+            .unwrap();
+        assert!(reader.info().icc_profile.is_some());
+        assert_eq!(
+            reader
+                .info()
+                .coding_independent_code_points
+                .unwrap()
+                .color_primaries,
+            12
+        );
+        let mut decoded = vec![0; reader.output_buffer_size().unwrap()];
+        reader.next_frame(&mut decoded).unwrap();
+        assert_eq!(decoded, [12, 34, 56, 78, 90, 123, 145, 167]);
+        reader.finish().unwrap();
+    }
+    for (filename, broken) in [
+        ("incomplete.png", png[..8].to_vec()),
+        ("combined-colors.png", combined),
+    ] {
+        let broken_media = uuid::Uuid::new_v4().to_string();
+        let broken_source = uuid::Uuid::new_v4().to_string();
+        let failed = app
+            .post(format!("{A}?action=media-upload"))
+            .header("accept", "application/json")
+            .header("x-csrf-token", p["csrf"].as_str().unwrap())
+            .with_cookies_from(&posts)
+            .attach(
+                "file",
+                laravel::http::client::Attachment::from_data(broken.clone(), filename),
+            )
+            .form([
+                ("media_id", broken_media.as_str()),
+                ("source_id", broken_source.as_str()),
+            ])
+            .await;
+        failed.assert_ok();
+        assert!(failed.json()["width"].is_null());
+        assert_eq!(failed.json()["processing_error"], "media_processing_failed");
+        let retried = editorial_action(
+            &app,
+            A,
+            &a,
+            "media-prepare",
+            json!({"media_id":broken_media,"source_id":broken_source}),
         )
-        .form([
-            ("media_id", broken_media.as_str()),
-            ("source_id", broken_source.as_str()),
-        ])
         .await;
-    failed.assert_ok();
-    assert!(failed.json()["width"].is_null());
-    assert_eq!(failed.json()["processing_error"], "media_processing_failed");
-    let retried = editorial_action(
-        &app,
-        A,
-        &a,
-        "media-prepare",
-        json!({"media_id":broken_media,"source_id":broken_source}),
-    )
-    .await;
-    retried.assert_ok();
-    assert_eq!(retried.json(), failed.json());
-    let retained = PathBuf::from(std::env::var("FIXTURE_DIR").unwrap())
-        .join("a/media/originals")
-        .join(&broken_source);
-    let files = std::fs::read_dir(retained)?.collect::<std::io::Result<Vec<_>>>()?;
-    assert_eq!(files.len(), 1);
-    assert_eq!(std::fs::read(files[0].path())?, broken);
+        retried.assert_ok();
+        assert_eq!(retried.json(), failed.json());
+        let retained = PathBuf::from(std::env::var("FIXTURE_DIR").unwrap())
+            .join("a/media/originals")
+            .join(&broken_source);
+        let files = std::fs::read_dir(retained)?.collect::<std::io::Result<Vec<_>>>()?;
+        assert_eq!(files.len(), 1);
+        assert_eq!(std::fs::read(files[0].path())?, broken);
+    }
     println!(
-        "PASS: failed clean image preparation retains exact private original and retry outcome"
+        "PASS: malformed and specialty combined ICC/CICP clean preparation failures retain exact private originals and retry outcomes"
     );
     let same = editorial_action(&app, A, &a, "publication-apply", intent).await;
     same.assert_ok();
@@ -2032,6 +2079,7 @@ async fn postgres_editorial_publication() -> Result<()> {
     )
     .await?;
 
+    public_settings::root(&app, &fresh, &tree, id, revision).await?;
     println!(
         "PASS: native editorial, exact receipt and conflicts, private Media/preview, site ownership, explicit publication, coherent correction and withdrawal"
     );
@@ -2276,6 +2324,7 @@ async fn postgres_archive_dependencies() -> Result<()> {
         Ok::<_,laravel::Error>(rows.into_iter().map(|r|(r.page,r.count)).collect::<Vec<_>>())
     }).await?;
     assert_eq!(membership, vec![(1, 20), (2, 20)]);
+    public_settings::nested(&app, &admin, &target, &tree, &archive(1)).await?;
     println!(
         "PASS: actual nested-site archive pagination, immutable unaffected files, body-only edit, indexed page membership, reflow/Gone and exact bigint transport; withdrawal in {} ms",
         start.elapsed().as_millis()
