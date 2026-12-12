@@ -43,8 +43,8 @@ def lock_wait(key, granted):
         AND classid=163 AND objid={key} AND granted IS {str(granted).upper()})""") == "t"
 
 
-def session(name):
-    return subprocess.Popen(command()+["-q"], stdin=subprocess.PIPE, stdout=subprocess.DEVNULL,
+def session(name, scope="a"):
+    return subprocess.Popen(command(scope)+["-q"], stdin=subprocess.PIPE, stdout=subprocess.DEVNULL,
         text=True, env={**os.environ,"PGAPPNAME":name})
 
 
@@ -114,26 +114,27 @@ def interrupt(root, phase, action, operation):
         locker = session("achrix-crash-holder")
         send(locker,"SELECT pg_advisory_lock(163,164);")
         wait_for(lambda:lock_wait(164,True),"fixture lock acquired")
-        if phase == "prepared":
-            send(locker,"SELECT pg_advisory_lock(163,165);")
-            wait_for(lambda:lock_wait(165,True),"fixture gate lock acquired")
         future = pool.submit(action,"publication-apply",operation)
         wait_for(lambda:lock_wait(164,False),"actual operation reached database trigger")
         assert active_generation()==previous
         if phase == "prepared":
-            # Queue a separate owner-gate transaction behind the persist
-            # transaction before releasing its INSERT trigger. This catches
-            # the next reconciliation transaction before pointer selection.
-            gate = session("achrix-crash-gate")
+            # Hold the Control ownership row exclusively while persistence
+            # is paused in the site database. Reconciliation takes this row
+            # FOR SHARE before selecting the root. Unlike queueing a site
+            # row waiter, this checkpoint does not depend on lock fairness.
+            gate = session("achrix-crash-gate", "control")
             send(gate,"BEGIN; SELECT singleton FROM achrix_ownership WHERE singleton FOR UPDATE; SELECT pg_advisory_lock(163,165);")
             wait_for(lambda:sql("""SELECT EXISTS(SELECT 1 FROM pg_stat_activity a
                 JOIN pg_locks l ON l.pid=a.pid WHERE a.datname=current_database()
-                AND a.application_name='achrix-crash-gate' AND l.granted=false
-                AND l.locktype IN ('tuple','transactionid') AND a.wait_event_type='Lock')""")=="t","queued owning row gate")
+                AND a.application_name='achrix-crash-gate' AND l.granted
+                AND l.locktype='advisory' AND l.classid=163 AND l.objid=165)""",
+                "control")=="t","Control ownership gate acquired")
             send(locker,"SELECT pg_advisory_unlock(163,164);")
-            wait_for(lambda:lock_wait(165,False) and
-                (observation(op) or [None])[0]=="prepared",
-                "durably committed stage before reconciliation")
+            wait_for(lambda:(observation(op) or [None])[0]=="prepared" and
+                sql("""SELECT EXISTS(SELECT 1 FROM pg_stat_activity a
+                WHERE a.datname=current_database() AND a.wait_event_type='Lock'
+                AND a.query LIKE 'SELECT singleton FROM achrix_ownership WHERE singleton FOR SHARE%')""",
+                "control")=="t","durably committed stage awaiting Control ownership")
         observed = observation(op)
         if phase == "stage":
             assert observed is None and pointer()==old_root
