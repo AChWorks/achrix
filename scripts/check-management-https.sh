@@ -15,12 +15,22 @@ case "$mode" in check|browser) ;; *) echo "Expected HTTPS fixture mode: check or
 d="$FIXTURE_DIR/https"
 mkdir "$d" "$d/public-a" "$d/public-b"
 app_pid= proxy_pid=
+catalog_blocked=0
+restore_catalog() {
+    if [[ "$catalog_blocked" = 1 ]]; then
+        psql -X -v ON_ERROR_STOP=1 -d postgres -v db="${FIXTURE_PREFIX}_control" <<'SQL' >/dev/null
+ALTER DATABASE :"db" WITH ALLOW_CONNECTIONS true;
+SQL
+        catalog_blocked=0
+    fi
+}
 stop_app() {
     if [[ -n "$app_pid" ]]; then kill "$app_pid" 2>/dev/null || true; wait "$app_pid" || true; app_pid=; fi
 }
 cleanup() {
     stop_app
     if [[ -n "$proxy_pid" ]]; then kill "$proxy_pid" 2>/dev/null || true; wait "$proxy_pid" || true; fi
+    restore_catalog
 }
 trap cleanup EXIT
 trap 'exit 130' INT TERM
@@ -108,7 +118,19 @@ if [[ "$mode" = browser ]]; then
     # Trust only the generated fixture certificate, not all HTTPS errors.
     export ACHRIX_TEST_CERT_SPKI
     ACHRIX_TEST_CERT_SPKI="$(openssl x509 -in "$d/cert.pem" -pubkey -noout | openssl pkey -pubin -outform DER | openssl dgst -sha256 -binary | base64 -w0)"
-    node tests/support/management_browser.js
+    # route.fetch uses Node TLS rather than the Chromium certificate pin.
+    NODE_EXTRA_CA_CERTS="$d/cert.pem" node tests/support/management_browser.js
     echo 'PASS: repository-owned isolated Chromium management and recovery journeys'
 fi
+# Qualify the current catalog dependency, without changing valid binding
+# ownership. Only this generated disposable Control database is affected.
+[[ "$FIXTURE_PREFIX" =~ ^achrixt_[0-9a-f]{12}$ ]]
+catalog_blocked=1
+psql -X -v ON_ERROR_STOP=1 -d postgres -v db="${FIXTURE_PREFIX}_control" <<'SQL' >/dev/null
+ALTER DATABASE :"db" WITH ALLOW_CONNECTIONS false;
+SELECT pg_terminate_backend(pid,5000) FROM pg_stat_activity WHERE datname=:'db';
+SQL
+python3 tests/support/management_https.py catalog-outage
+restore_catalog
+python3 tests/support/management_https.py catalog-restored
 echo 'PASS: isolated HTTPS transport and native process restart qualification'

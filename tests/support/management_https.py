@@ -139,5 +139,43 @@ elif mode == "after":
     signed_in(a,scopes[0][3])
     signed_in(control,scopes[2][3])
     print(f"PASS: actual product process restart retained three sessions and independent logout; {len(samples)} sequential HTTPS reads, median {statistics.median(samples):.1f} ms, max {max(samples):.1f} ms")
+elif mode == "catalog-outage":
+    from concurrent.futures import ThreadPoolExecutor
+
+    def observe(entry):
+        label, address = entry
+        try:
+            with client.open(address, timeout=12) as response:
+                return label, response.status, response.read().decode()
+        except urllib.error.HTTPError as response:
+            return label, response.code, response.read().decode()
+        except (TimeoutError, urllib.error.URLError):
+            return label, "unavailable", ""
+
+    with ThreadPoolExecutor(max_workers=5) as pool:
+        rows = dict((label, (status, body)) for label, status, body in pool.map(observe, [
+            ("management", a), ("control", control), ("native-health", a + "up"),
+            ("native-static", a + "asset.txt"), ("separate-public", public + "/asset.txt"),
+        ]))
+    for label, (status, _) in rows.items():
+        print(f"Catalog outage {label}: {status}")
+    assert rows["management"][0] != 200 and rows["control"][0] != 200
+    assert rows["separate-public"] == (200, "asset A\n")
+    assert all('data-page="app"' not in rows[label][1] for label in ("management", "control"))
+    print("PASS: catalog outage does not guess management ownership; independent synthetic public origin remains available")
+elif mode == "catalog-restored":
+    # Current native pool must recover without reinstalling or changing
+    # catalog bindings. This is fixture timing, not a product deadline.
+    for attempt in range(5):
+        try:
+            assert management(a).page["props"]["screen"] == "login"
+            assert management(control).page["props"]["screen"] == "login"
+            break
+        except (AssertionError, TimeoutError, urllib.error.URLError):
+            if attempt == 4:
+                raise
+            time.sleep(1)
+    assert call(a + "asset.txt")[0].strip() == "public fixture"
+    print("PASS: native management and static serving recover after Control catalog restoration")
 else:
     raise SystemExit("Unknown fixture mode")

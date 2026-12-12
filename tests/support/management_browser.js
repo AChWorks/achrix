@@ -46,11 +46,16 @@ async function checkManagementBrowser(page, context, { management, control, publ
         const handler=async route=>{
             check(route.request().method()==="POST","Expected browser creation POST");
             id=route.request().postDataJSON().creation_id;
-            if(commit){
-                const response=await route.fetch({maxRedirects:0});
-                ack=response.status();
-            }
-            await route.abort("failed");
+            try {
+                if(commit){
+                    const response=await route.fetch({maxRedirects:0});
+                    ack=response.status();
+                }
+            } catch(error) {
+                // Playwright's complete diagnostic can include synthetic
+                // session headers. Keep only the error class/first line.
+                throw new Error("Fixture acknowledgement forwarding failed: "+String(error.message).split("\n")[0]);
+            } finally { await route.abort("failed"); }
         };
         await page.route(matches,handler);
         try {

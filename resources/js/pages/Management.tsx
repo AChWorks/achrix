@@ -188,9 +188,14 @@ function useCreation(p:Props,kind:CreationKind) {
   const [message,setMessage]=useState<string|null>(null)
   const active=useRef(false)
   function change(values:Partial<CreationDraft>) {setData(d=>({...d,...values}))}
-  function remember(value:CreationIntent|null) {
+  function remember(value:CreationIntent) {
     savePending(key,value)
     setPending(value)
+  }
+  function clear(operation:CreationIntent) {
+    // A late callback from an old mount must not erase a newer operation.
+    if(readPending(key)?.creation_id===operation.creation_id)savePending(key,null)
+    setPending(value=>value?.creation_id===operation.creation_id?null:value)
   }
   function finish() {
     active.current=false
@@ -226,12 +231,12 @@ function useCreation(p:Props,kind:CreationKind) {
           return
         }
         if(result.success&&(result.message==='created'||result.message==='retained')) {
-          remember(null)
+          clear(operation)
           setData(draft(emptyIntent(current,kind)))
         } else if(!result.success) {
           // A known refusal of a retry does not resolve the earlier
           // uncertain outcome. Keep its exact identity for reconciliation.
-          if(!recovery)remember(null)
+          if(!recovery)clear(operation)
         } else setMessage('request_failed')
       },
       onError:()=>setMessage('request_failed'),
@@ -253,7 +258,7 @@ function useCreation(p:Props,kind:CreationKind) {
         if(startNew){
           // Deliberate operator abandonment, after showing current state;
           // never automatically assign a new ID to an uncertain retry.
-          remember(null)
+          clear(operation)
           setData(draft(emptyIntent(current,kind)))
           return
         }
