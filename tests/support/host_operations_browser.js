@@ -63,20 +63,27 @@ try{
     // An actual unreceived request must retain only the exact request ID,
     // not the previous reviewed digest or credentials across a reload.
     const applyPattern=url=>url.searchParams.get('action')==='host-operation-apply'
+    let observedAbort
+    const aborted=new Promise(resolve=>{observedAbort=resolve})
     const abortBeforeSend=async route=>{
         operation=JSON.parse(route.request().postDataJSON().draft_json).operation_id
         await route.abort('internetdisconnected')
+        observedAbort()
     }
     await page.route(applyPattern,abortBeforeSend)
     await confirm.focus()
     await confirm.press('Enter')
+    await Promise.race([aborted,new Promise((_,reject)=>setTimeout(()=>reject(new Error('Actual unreceived POST was not observed')),15000))])
+    await page.getByRole('alert').filter({hasText:'The response was not confirmed.'}).waitFor()
     await page.getByText('An operation request is not yet confirmed.',{exact:false}).waitFor()
     check(!!operation&&(await readdir(output)).length===0,'Unreceived request has exact ID and no capture')
     const pending=await page.evaluate(()=>Object.keys(sessionStorage).filter(key=>key.startsWith('["achrix.host-operation",')).map(key=>JSON.parse(sessionStorage.getItem(key))))
     check(pending.length===1&&pending[0].operation_id===operation&&Object.keys(pending[0]).sort().join(',')==='operation_id,task','Only non-secret exact request identity retained')
     await page.unroute(applyPattern,abortBeforeSend)
     await page.reload()
+    const reviewRequest=page.waitForRequest(request=>new URL(request.url()).searchParams.get('action')==='host-operation-review'&&request.method()==='POST')
     await page.getByRole('button',{name:'Review / resume exact operation',exact:true}).click()
+    check(JSON.parse((await reviewRequest).postDataJSON().draft_json).operation_id===operation,'Fresh authorized re-review preserves exact unreceived request')
     await confirm.waitFor()
     const exact=operation
     let interrupted=false

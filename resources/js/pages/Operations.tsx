@@ -36,7 +36,7 @@ export type OperationsView = {
 const panel='rounded-xl border border-slate-200 bg-white p-5 shadow-sm sm:p-6'
 const secondary='inline-flex min-h-11 items-center justify-center rounded-lg border border-slate-300 bg-white px-4 py-2 text-sm font-medium text-slate-800 hover:bg-slate-100 disabled:opacity-50'
 function Fact({label,value,technical=false}:{label:string;value:string;technical?:boolean}){
-  return <div className="min-w-0 space-y-1"><dt className="text-sm text-slate-600">{label}</dt><dd className="break-words text-sm font-medium">{technical?<bdi className="break-all">{value}</bdi>:value}</dd></div>
+  return <div className="min-w-0 space-y-1"><dt className="text-sm text-slate-600">{label}</dt><dd className="break-words text-sm font-medium">{technical?<bdi className="[overflow-wrap:anywhere]">{value}</bdi>:value}</dd></div>
 }
 
 function HostMaintenance({host,ctx,t,refresh}:{host:HostView;ctx:Workspace;t:Translate;refresh:()=>void}){
@@ -109,12 +109,12 @@ function HostMaintenance({host,ctx,t,refresh}:{host:HostView;ctx:Workspace;t:Tra
     {host.recovery_required&&<p role="status" className="rounded-lg bg-amber-50 p-3 text-sm text-amber-950">{t('operations_host_recovery')}</p>}
     {latest&&<div className="space-y-3 rounded-lg border border-slate-200 p-3">
       <h3 className="font-medium">{t('operations_latest')}</h3>
-      <dl className="grid gap-3 sm:grid-cols-2"><Fact label={t('operations_task')} value={t('operations_kind_'+latest.kind)}/><Fact label={t('operations_stage')} value={t('operations_phase_'+latest.phase)}/><Fact label={t('operations_receipt')} value={latest.operation_id} technical/></dl>
+      <dl className="grid gap-3 sm:grid-cols-2"><Fact label={t('operations_task')} value={t('operations_kind_'+latest.kind)}/><Fact label={t('operations_stage')} value={t('operations_phase_'+latest.phase)}/><Fact label={t('operations_request_reference')} value={latest.operation_id} technical/></dl>
       {host.recovery_required&&!host.busy&&<button type="button" className={secondary} disabled={busy||!!review} onClick={e=>{opener.current=e.currentTarget;void begin(latest.task,latest.operation_id)}}>{t('operations_resume')}</button>}
     </div>}
     {showPending&&pending&&<div className="space-y-2 rounded-lg border border-amber-200 bg-amber-50 p-3 text-sm">
       <p role="status">{t('operations_pending_request')}</p>
-      <Fact label={t('operations_receipt')} value={pending.operation_id} technical/>
+      <Fact label={t('operations_request_reference')} value={pending.operation_id} technical/>
       <button type="button" className={secondary} disabled={busy||host.busy||!!review} onClick={e=>{opener.current=e.currentTarget;void begin(pending.task,pending.operation_id)}}>{t('operations_resume')}</button>
     </div>}
     <div className="divide-y divide-slate-200">{host.tasks.map(task=><div key={task.id} className="flex flex-wrap items-center justify-between gap-3 py-3">
@@ -125,22 +125,22 @@ function HostMaintenance({host,ctx,t,refresh}:{host:HostView;ctx:Workspace;t:Tra
       <h3 ref={reviewTitle} tabIndex={-1} className="font-semibold">{t('operations_review')}</h3>
       <dl className="grid gap-3 sm:grid-cols-2">
         <Fact label={t('operations_task')} value={t('operations_kind_'+review.kind)}/>
-        <Fact label={t('operations_installation')} value={review.installation??host.installation} technical/>
         {review.kind==='update'?<>
           <Fact label={t('operations_scope')} value={t('operations_scope_installation')}/>
           {review.candidate_version&&<Fact label={t('operations_candidate_version')} value={review.candidate_version} technical/>}
           {review.registered_sites!=null&&<Fact label={t('operations_registered_sites')} value={String(review.registered_sites)} technical/>}
           {review.pending_migrations!=null&&<Fact label={t('operations_pending_migrations')} value={String(review.pending_migrations)} technical/>}
-        </>:review.site&&<Fact label={t('operations_target_site')} value={review.site} technical/>}
+        </>:review.site&&<Fact label={t(review.kind==='capture'?'operations_source_site':'operations_target_site')} value={review.site} technical/>}
         {review.public_address&&<Fact label={t(review.kind==='restore'?'operations_source_public':'public_address')} value={review.public_address} technical/>}
         {review.management_address&&<Fact label={t(review.kind==='restore'?'operations_source_management':'management_address')} value={review.management_address} technical/>}
-        <Fact label={t('operations_receipt')} value={review.operation_id} technical/>
       </dl>
       <p className="text-sm text-slate-700">{t('operations_effect_'+review.kind)}</p>
       <p className="text-sm text-slate-700">{t('operations_drain_warning')}</p>
       <details className="rounded-lg bg-slate-50 p-3 text-sm">
         <summary className="cursor-pointer font-medium">{t('details')}</summary>
         <dl className="mt-3 grid gap-3 sm:grid-cols-2">
+          <Fact label={t('operations_installation')} value={review.installation??host.installation} technical/>
+          <Fact label={t('operations_request_reference')} value={review.operation_id} technical/>
           {review.previous_artifact&&<Fact label={t('operations_previous_artifact')} value={review.previous_artifact} technical/>}
           {review.artifact&&<Fact label={t('operations_artifact')} value={review.artifact} technical/>}
           {review.candidate_source&&<Fact label={t('operations_source')} value={review.candidate_source} technical/>}

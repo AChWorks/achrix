@@ -11,7 +11,8 @@ test "${ACHRIX_TEST_POSTGRES:-}" = 1
 app="$(realpath "${1:?Pass the built AChrix executable}")"
 test -x "$app"
 mode="${ACHRIX_TEST_HTTPS:-check}"
-case "$mode" in check|browser) ;; *) echo "Expected HTTPS fixture mode: check or browser" >&2; exit 2;; esac
+case "$mode" in check|browser|host-browser) ;; *) echo "Expected HTTPS fixture mode: check, browser or host-browser" >&2; exit 2;; esac
+if [[ "$mode" = host-browser ]]; then : "${ACHRIX_TEST_HOST_ARTIFACT:?Pass the exact managed artifact for the focused browser fixture}"; fi
 proxy_profile="${ACHRIX_TEST_HTTPS_PROXY:-caddy}"
 case "$proxy_profile" in caddy|nginx|nginx-aligned) ;; *) echo "Expected HTTPS fixture proxy: caddy, nginx or nginx-aligned" >&2; exit 2;; esac
 
@@ -301,11 +302,13 @@ printf 'Product application RSS (KiB): %s\n' "$(ps -o rss= -p "$app_pid" | tr -d
 psql -X -At -v ON_ERROR_STOP=1 -d postgres -v prefix="$FIXTURE_PREFIX" <<'SQL'
 SELECT 'Fixture DB connections: ' || replace(datname, :'prefix', '') || '=' || count(*) FROM pg_stat_activity WHERE starts_with(datname, :'prefix' || '_') AND backend_type='client backend' GROUP BY datname ORDER BY datname;
 SQL
-if [[ "$mode" = browser ]]; then
+if [[ "$mode" = browser || "$mode" = host-browser ]]; then
     # Run the actual browser journey in this same owned, retained job.
     # Trust only the generated fixture certificate, not all HTTPS errors.
     export ACHRIX_TEST_CERT_SPKI
     ACHRIX_TEST_CERT_SPKI="$(openssl x509 -in "$d/cert.pem" -pubkey -noout | openssl pkey -pubin -outform DER | openssl dgst -sha256 -binary | base64 -w0)"
+fi
+if [[ "$mode" = browser ]]; then
     node tests/support/management_browser.js
     echo 'PASS: repository-owned isolated Chromium management and recovery journeys'
     # This change is limited to the synthetic retained fixture. Exercise
@@ -348,7 +351,7 @@ if [[ -s "$d/budget-proxy-failure" ]]; then
 fi
 # Final actual browser host-effect journey: reuse the same TLS proxy and
 # populated disposable site, but let the exact installed host own the app.
-if [[ "$mode" = browser && -n "${ACHRIX_TEST_HOST_ARTIFACT:-}" ]]; then
+if [[ ( "$mode" = browser || "$mode" = host-browser ) && -n "${ACHRIX_TEST_HOST_ARTIFACT:-}" ]]; then
     stop_app
     managed="$d/managed"
     captures="$d/managed-captures"

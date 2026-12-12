@@ -365,7 +365,7 @@ echo 'PASS: PostgreSQL ownership, native migration targeting/reentry, retained-d
 
 # Optional actual user-service lifecycle; not simulated with an alternate
 # process manager on CI runners without a verified user manager.
-if [[ -n "${ACHRIX_TEST_HOST_ARTIFACT:-}" ]]; then
+if [[ -n "${ACHRIX_TEST_HOST_ARTIFACT:-}" && "${ACHRIX_TEST_HTTPS:-}" != host-browser ]]; then
     python3 scripts/check-host-lifecycle.py
 fi
 
