@@ -71,3 +71,14 @@ pub(super) async fn replace_hash(
     db::query!(tx, "UPDATE credentials SET password_hash={next}, hash_revision=hash_revision+1 WHERE id={id}::uuid AND enabled AND epoch={epoch} AND hash_revision={revision} AND password_hash={old} RETURNING hash_revision")
         .scalar::<i64>().await?.ok_or_else(conflict)
 }
+
+// The installation's shared-identity inventory excludes credentials owned
+// by a distinct Control account. These lookups use the same distinction.
+pub(super) async fn shared_by_login(login: &str) -> Result<Option<Credential>> {
+    db::query!(connection(Scope::Control).await?, "SELECT c.id::text AS id, c.login, c.password_hash, c.hash_revision, c.enabled, c.epoch FROM credentials c WHERE c.login={login} AND c.enabled AND NOT EXISTS (SELECT 1 FROM accounts a WHERE a.local_credential_id=c.id)").select_one_as().await
+}
+
+pub(super) async fn shared_by_id(id: Uuid) -> Result<Option<Credential>> {
+    let id = id.to_string();
+    db::query!(connection(Scope::Control).await?, "SELECT c.id::text AS id, c.login, c.password_hash, c.hash_revision, c.enabled, c.epoch FROM credentials c WHERE c.id={id}::uuid AND c.enabled AND NOT EXISTS (SELECT 1 FROM accounts a WHERE a.local_credential_id=c.id)").select_one_as().await
+}

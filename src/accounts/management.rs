@@ -44,7 +44,7 @@ pub(crate) async fn authorize(actor: &Principal, target: Scope) -> Result<()> {
 // preparing expensive input. Same-owner queries join the transaction.
 // Cross-owner authority is observed from committed state; an operation
 // already admitted may finish, but subsequent admissions check again.
-async fn admit(actor: &Principal, target: Scope, authority: Scope) -> Result<()> {
+pub(super) async fn admit(actor: &Principal, target: Scope, authority: Scope) -> Result<()> {
     if let Scope::Site(id) = target
         && !crate::sites::catalog::find(&id.to_string())
             .await?
@@ -315,6 +315,7 @@ pub async fn set_credential_enabled(
 pub struct AccountSummary {
     pub id: String,
     pub creation_id: String,
+    pub epoch: String,
     pub credential_id: Option<String>,
     pub login: Option<String>,
     pub kind: &'static str,
@@ -327,6 +328,7 @@ pub struct AccountSummary {
 struct ListedAccount {
     id: String,
     creation_id: String,
+    epoch: String,
     local_credential_id: Option<String>,
     shared_installation_id: Option<String>,
     shared_credential_id: Option<String>,
@@ -348,7 +350,7 @@ pub struct SharedIdentitySummary {
 pub async fn list_accounts(actor: &Principal, target: Scope) -> Result<Vec<AccountSummary>> {
     authorize(actor, target).await?;
     let conn = connection(target).await?;
-    let rows: Vec<ListedAccount> = conn.query("SELECT a.id::text AS id, a.creation_id::text AS creation_id, a.local_credential_id::text AS local_credential_id, a.shared_installation_id::text AS shared_installation_id, a.shared_credential_id::text AS shared_credential_id, c.login, c.enabled AS credential_enabled, a.enabled, a.administrator, a.content_read, a.draft_edit FROM accounts a LEFT JOIN credentials c ON c.id=a.local_credential_id ORDER BY a.id").select_as().await?;
+    let rows: Vec<ListedAccount> = conn.query("SELECT a.id::text AS id, a.creation_id::text AS creation_id, a.epoch::text AS epoch, a.local_credential_id::text AS local_credential_id, a.shared_installation_id::text AS shared_installation_id, a.shared_credential_id::text AS shared_credential_id, c.login, c.enabled AS credential_enabled, a.enabled, a.administrator, a.content_read, a.draft_edit FROM accounts a LEFT JOIN credentials c ON c.id=a.local_credential_id ORDER BY a.id").select_as().await?;
     let installation = installation().to_string();
     let ids: Vec<String> = rows
         .iter()
@@ -385,6 +387,7 @@ pub async fn list_accounts(actor: &Principal, target: Scope) -> Result<Vec<Accou
             AccountSummary {
                 id: row.id,
                 creation_id: row.creation_id,
+                epoch: row.epoch,
                 credential_id: row.local_credential_id.or({
                     if linked {
                         row.shared_credential_id

@@ -494,5 +494,269 @@ async fn postgres_web_management() -> Result<()> {
         );
     }
     println!("PASS: actual product route sessions survive application recreation");
+    qualify_reassociation(&app, &control, &a, &selected_a, &chosen).await?;
+    Ok(())
+}
+
+// Actual owning HTTP operations. Use only disposable fixture identities,
+// and model an imported foreign credential reference without changing
+// the account's stable identity or permissions.
+async fn qualify_reassociation(
+    app: &Application,
+    control: &TestResponse,
+    administrator: &TestResponse,
+    selected_a: &TestResponse,
+    selected_b: &TestResponse,
+) -> Result<()> {
+    use app::accounts::{self, Accounts, LoginNamespace};
+    use app::config::topology::Scope;
+    use laravel::auth::UserProvider;
+    use uuid::Uuid;
+    const LOCAL: &str = "  synthetic reassociation local  ";
+    const SHARED: &str = "  synthetic reassociation shared  ";
+    const NAME: &str = "web-reassociation-local";
+    const DEST: &str = "web-reassociation-shared";
+    let a_id = Uuid::parse_str("10000000-0000-4000-8000-000000000002").unwrap();
+    let b_id = Uuid::parse_str(SITE_B).unwrap();
+    let selected_a = page(
+        app,
+        props(selected_a)["navigation"]["accounts"]
+            .as_str()
+            .unwrap(),
+        Some(control),
+    )
+    .await;
+    let original = props(&selected_a);
+    let local_id = Uuid::new_v4().to_string();
+    let shared_id = Uuid::new_v4().to_string();
+    let created = action(
+        app,
+        original["navigation"]["create_local"].as_str().unwrap(),
+        &selected_a,
+        json!({"creation_id":local_id,"login":NAME,"password":LOCAL,"password_confirmation":LOCAL,
+            "administrator":false,"content_read":false,"draft_edit":true}),
+    )
+    .await;
+    assert_eq!(props(&created)["notice"], "created");
+    let identity = action(app,props(&created)["navigation"]["create_shared"].as_str().unwrap(),&created,
+        json!({"creation_id":shared_id,"login":DEST,"password":SHARED,"password_confirmation":SHARED,
+            "administrator":false,"content_read":false,"draft_edit":false})).await;
+    assert_eq!(props(&identity)["notice"], "created");
+    let original_account = props(&identity)["accounts"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|a| a["creation_id"] == local_id)
+        .unwrap()
+        .clone();
+    let local = login(app, A, NAME, LOCAL, "local").await;
+    let other_local = login(app, A, NAME, LOCAL, "local").await;
+    let lp = props(&local);
+    assert_eq!(lp["can_associate"], true);
+    assert_eq!(lp["actor"]["id"], original_account["id"]);
+    let associate = lp["navigation"]["associate"].as_str().unwrap();
+    let form = |local: &str, shared: &str, confirmed: bool, login: &str| {
+        json!({
+            "login":login,"current_password":local,"password":shared,"confirmed":confirmed
+        })
+    };
+    let mut current = local;
+    for (local, shared, confirmed, login, error) in [
+        (LOCAL, SHARED, false, DEST, "confirm_association"),
+        (LOCAL.trim(), SHARED, true, DEST, "association_failed"),
+        (LOCAL, SHARED.trim(), true, DEST, "association_failed"),
+        (
+            LOCAL,
+            "synthetic-control-password",
+            true,
+            "owner",
+            "association_failed",
+        ),
+    ] {
+        current = action(
+            app,
+            associate,
+            &current,
+            form(local, shared, confirmed, login),
+        )
+        .await;
+        let p = props(&current);
+        assert_eq!(p["error"], error);
+        assert_eq!(p["actor"]["id"], original_account["id"]);
+        assert_eq!(p["actor"]["kind"], "local");
+        assert!(!current.text().contains(LOCAL));
+        assert!(!current.text().contains(SHARED));
+    }
+    // The authorized identity already linked in this site cannot acquire
+    // a second account through association.
+    current = action(
+        app,
+        associate,
+        &current,
+        form(
+            LOCAL,
+            "synthetic UI shared password",
+            true,
+            "web-fixture-shared",
+        ),
+    )
+    .await;
+    assert_eq!(props(&current)["actor"]["kind"], "local");
+    let converted = action(app, associate, &current, form(LOCAL, SHARED, true, DEST)).await;
+    let p = props(&converted);
+    assert_eq!(p["notice"], "associated");
+    assert_eq!(p["actor"]["id"], original_account["id"]);
+    assert_eq!(p["actor"]["grants"], original_account["grants"]);
+    assert_eq!(p["actor"]["login"], DEST);
+    assert_eq!(p["actor"]["kind"], "shared");
+    assert_eq!(p["can_associate"], false);
+    assert!(!converted.text().contains(LOCAL) && !converted.text().contains(SHARED));
+    assert_eq!(
+        props(&page(app, A, Some(&other_local)).await)["screen"],
+        "login"
+    );
+    let guest = page(app, A, None).await;
+    let old = action(
+        app,
+        props(&guest)["navigation"]["sign_in"].as_str().unwrap(),
+        &guest,
+        json!({"login":NAME,"password":LOCAL,"namespace":"local"}),
+    )
+    .await;
+    assert_eq!(props(&old)["screen"], "login");
+    assert_eq!(
+        props(&login(app, A, DEST, SHARED, "shared").await)["actor"]["id"],
+        original_account["id"]
+    );
+    app.scope(async || {
+        let conn=db::connection(&Scope::Site(a_id).connection_name())?;
+        assert_eq!(db::query!(conn,"SELECT count(*) FROM accounts WHERE creation_id={local_id}::uuid AND local_credential_id IS NULL AND shared_credential_id={shared_id}::uuid AND draft_edit AND NOT content_read AND epoch=2").scalar::<i64>().await?,Some(1));
+        assert_eq!(db::query!(conn,"SELECT count(*) FROM credentials WHERE id={local_id}::uuid").scalar::<i64>().await?,Some(0));
+        Ok::<(),laravel::Error>(())
+    }).await?;
+    println!(
+        "PASS: explicit existing local account association, both exact credential proofs, consent, preserved account/grants, native regenerated session and independent old-local revocation"
+    );
+
+    let selected_b = page(
+        app,
+        props(selected_b)["navigation"]["accounts"]
+            .as_str()
+            .unwrap(),
+        Some(control),
+    )
+    .await;
+    let bp = props(&selected_b);
+    let member_key = Uuid::new_v4().to_string();
+    let member=action(app,bp["navigation"]["create_linked"].as_str().unwrap(),&selected_b,
+        json!({"creation_id":member_key,"shared_id":shared_id,"administrator":false,"content_read":true,"draft_edit":false})).await;
+    assert_eq!(props(&member)["notice"], "created");
+    let original_member = props(&member)["accounts"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|a| a["creation_id"] == member_key)
+        .unwrap()
+        .clone();
+    let member_id = original_member["id"]
+        .as_str()
+        .unwrap()
+        .parse::<i64>()
+        .unwrap();
+    let stale_session = login(app, B, DEST, SHARED, "shared").await;
+    // Model a retained transferred account using its original foreign
+    // reference. Same site account ID and grants remain authoritative.
+    app.scope(async || {
+        accounts::with_request_scope(Scope::Control);
+        accounts::with_login_namespace(LoginNamespace::Local);
+        let actor=Accounts.find_for_login("owner").await?.unwrap();
+        accounts::unlink_shared(&actor,b_id,member_id).await?;
+        let foreign=Uuid::new_v4().to_string();
+        db::query!(db::connection(&Scope::Site(b_id).connection_name())?,
+            "UPDATE accounts SET shared_installation_id={foreign}::uuid, shared_credential_id={shared_id}::uuid WHERE id={member_id}").update().await?;
+        Ok::<(),laravel::Error>(())
+    }).await?;
+    let unlinked = page(
+        app,
+        bp["navigation"]["accounts"].as_str().unwrap(),
+        Some(control),
+    )
+    .await;
+    let up = props(&unlinked);
+    let row = up["accounts"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|a| a["id"] == original_member["id"])
+        .unwrap()
+        .clone();
+    assert_eq!(row["kind"], "unlinked");
+    let recover = up["navigation"]["recover_shared"].as_str().unwrap();
+    let form =
+        json!({"account_id":row["id"],"epoch":row["epoch"],"shared_id":shared_id,"confirmed":true});
+    // Site-local administration cannot bind an installation credential
+    // through the Control-only selected-site operation.
+    let local_a = props(administrator);
+    app.post(local_a["navigation"]["recover_shared"].as_str().unwrap())
+        .with_cookies_from(administrator)
+        .header("x-csrf-token", local_a["csrf"].as_str().unwrap())
+        .json(form.clone())
+        .await
+        .assert_status(403);
+    let denied = action(
+        app,
+        recover,
+        &unlinked,
+        json!({"account_id":"1","epoch":"1","shared_id":shared_id,"confirmed":true}),
+    )
+    .await;
+    assert_eq!(props(&denied)["error"], "association_conflict");
+    let recovered = action(app, recover, &denied, form.clone()).await;
+    let rp = props(&recovered);
+    assert_eq!(rp["notice"], "associated");
+    assert_eq!(rp["reassociation_result"]["account_id"], row["id"]);
+    let linked = rp["accounts"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|a| a["id"] == row["id"])
+        .unwrap();
+    assert_eq!(linked["kind"], "shared");
+    assert_eq!(linked["credential_id"], shared_id);
+    assert_eq!(linked["grants"], row["grants"]);
+    assert_eq!(linked["creation_id"], row["creation_id"]);
+    let retried = action(app, recover, &recovered, form.clone()).await;
+    assert_eq!(props(&retried)["notice"], "association_retained");
+    assert_eq!(
+        props(&page(app, B, Some(&stale_session)).await)["screen"],
+        "login"
+    );
+    assert_eq!(
+        props(&login(app, B, DEST, SHARED, "shared").await)["actor"]["id"],
+        row["id"]
+    );
+    app.scope(async || {
+        accounts::with_request_scope(Scope::Control);
+        accounts::with_login_namespace(LoginNamespace::Local);
+        let actor = Accounts.find_for_login("owner").await?.unwrap();
+        accounts::unlink_shared(&actor, b_id, member_id).await?;
+        Ok::<(), laravel::Error>(())
+    })
+    .await?;
+    let drift = action(app, recover, &retried, form).await;
+    let dp = props(&drift);
+    assert_eq!(dp["error"], "association_conflict");
+    assert_eq!(
+        dp["accounts"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|a| a["id"] == row["id"])
+            .unwrap()["kind"],
+        "unlinked"
+    );
+    println!(
+        "PASS: selected-site transferred-account recovery, existing local credential refusal, exact current-state retry, old session revocation and retained linkage drift"
+    );
     Ok(())
 }

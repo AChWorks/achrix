@@ -76,6 +76,22 @@
     "request_failed": "The result could not be confirmed. Inspect the current account state before retrying.",
     "invalid_form": "Check the form fields.",
     "saving": "Saving…",
-    "shared_identity_help": "Shared credentials belong to this installation. Creating an identity does not grant access to a site; link it to the intended site separately."
+    "shared_identity_help": "Shared credentials belong to this installation. Creating an identity does not grant access to a site; link it to the intended site separately.",
+    "associate_account": "Connect an existing shared identity",
+    "association_help": "Use the same site account with a shared identity. Your account ID, permissions and history are retained; your current local sign-in is replaced.",
+    "local_password": "Current local password",
+    "shared_username": "Shared username",
+    "shared_password": "Shared password",
+    "confirm_association": "I confirm that this account will use the selected shared identity instead of its local sign-in.",
+    "association_uncertain": "If the result is interrupted, refresh the account. If signed out, try signing in with the intended shared identity and check the retained account ID before repeating the operation.",
+    "review_account": "Review current account",
+    "review_accounts": "Review current accounts",
+    "associated": "The existing account is connected to the shared identity.",
+    "association_retained": "The current account already matches the requested association.",
+    "association_failed": "The association could not be confirmed. Check the credentials and review the current account before trying again.",
+    "association_conflict": "The account or identity has changed or already has an association. Review the current accounts.",
+    "recover_account": "Recover account",
+    "recovery_help": "Connect this unlinked account to the intended existing shared identity. Its account ID, permissions, enabled state and history are retained.",
+    "confirm_recovery": "I confirm this exact account should be connected to the selected shared identity."
   }
 }

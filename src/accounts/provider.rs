@@ -87,6 +87,28 @@ impl Principal {
         &self.credential.login
     }
 
+    pub fn is_shared_site(&self) -> bool {
+        matches!(self.scope, Scope::Site(_)) && self.credential_scope == Scope::Control
+    }
+
+    pub fn is_local_site(&self) -> bool {
+        matches!(self.scope, Scope::Site(_)) && self.credential_scope == self.scope
+    }
+
+    pub(super) fn matches_reassociation(
+        &self,
+        shared_id: Uuid,
+        previous_epoch: i64,
+        shared: &Credential,
+    ) -> Result<bool> {
+        Ok(self.credential_scope == Scope::Control
+            && previous_epoch.checked_add(1) == Some(self.account.epoch)
+            && self.credential_id()? == shared_id
+            && self.credential.epoch == shared.epoch
+            && self.credential.hash_revision == shared.hash_revision
+            && self.credential.password_hash == shared.password_hash)
+    }
+
     pub(super) async fn current(&self) -> Result<Option<Self>> {
         if self.installation != installation() {
             return Ok(None);
@@ -147,7 +169,7 @@ impl Authenticatable for Principal {
     }
 }
 
-async fn resolve(scope: Scope, id: i64) -> Result<Option<Principal>> {
+pub(super) async fn resolve(scope: Scope, id: i64) -> Result<Option<Principal>> {
     let Some(account) = account_by_id(scope, id).await?.filter(|a| a.enabled) else {
         return Ok(None);
     };
@@ -232,7 +254,10 @@ impl Accounts {
         Ok(())
     }
 
-    async fn confirm_current(auth: &Auth<Principal>, principal: Principal) -> Result<Principal> {
+    pub(super) async fn confirm_current(
+        auth: &Auth<Principal>,
+        principal: Principal,
+    ) -> Result<Principal> {
         match principal.current().await {
             Ok(Some(current)) => Ok(current),
             Ok(None) => {

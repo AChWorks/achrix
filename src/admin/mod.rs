@@ -114,6 +114,8 @@ struct Navigation {
     create_shared: String,
     create_linked: String,
     set_grants: String,
+    associate: String,
+    recover_shared: String,
 }
 fn navigation(binding: &Binding, selected: Option<&str>) -> Navigation {
     let page = |view, site| link(binding, Some(view), site, None, None);
@@ -129,6 +131,8 @@ fn navigation(binding: &Binding, selected: Option<&str>) -> Navigation {
         create_shared: action("create-shared", selected),
         create_linked: action("create-linked", selected),
         set_grants: action("set-grants", selected),
+        associate: action("associate", None),
+        recover_shared: action("recover-shared", selected),
     }
 }
 
@@ -162,6 +166,7 @@ async fn show(auth: Auth<Principal>, session: Session, request: Request) -> Resu
             "csrf" => session.token(),
             "notice" => session.get::<String>("admin.notice"),
             "error" => session.get::<String>("admin.error"),
+            "reassociation_result" => session.get::<serde_json::Value>("admin.reassociation_result"),
         },
     )
     .with_view_data(
@@ -204,9 +209,14 @@ async fn show(auth: Auth<Principal>, session: Session, request: Request) -> Resu
         .with("navigation", navigation(&resolved.binding, selected_id))
         .with("selected_address", selected_address)
         .with("target_kind", target.kind())
-        .with("actor", serde_json::json!({"id":actor.account_id().to_string(),"login":actor.login(),"grants":actor.grants()}));
+        .with("actor", serde_json::json!({"id":actor.account_id().to_string(),"login":actor.login(),"grants":actor.grants(),"kind":if actor.is_shared_site() {"shared"} else {"local"}}));
     match screen {
-        "overview" => {}
+        "overview" => {
+            page = page.with(
+                "can_associate",
+                accounts::association_available(&actor).await?,
+            );
+        }
         "sites" if control => {
             let rows = catalog::inventory(&actor)
                 .await?
@@ -250,6 +260,22 @@ struct LoginForm {
     login: String,
     password: Password,
     namespace: Option<String>,
+}
+#[laravel::input]
+#[validate(anyone)]
+struct AssociateForm {
+    login: String,
+    current_password: Password,
+    password: Password,
+    confirmed: bool,
+}
+#[laravel::input]
+#[validate(anyone)]
+struct RecoveryForm {
+    account_id: String,
+    epoch: String,
+    shared_id: String,
+    confirmed: bool,
 }
 #[laravel::input]
 #[validate(anyone)]
@@ -387,6 +413,36 @@ async fn submit(auth: Auth<Principal>, session: Session, request: Request) -> Re
                 Err(error) => Err(error),
             }
         }
+        Some("associate") => {
+            let redirect = back(binding, Some("overview"), None, &locale);
+            let form: AssociateForm = match request.validate().await {
+                Ok(value) => value,
+                Err(laravel::validation::ValidationError::Invalid(_)) => {
+                    return Ok(redirect.with("admin.error", "invalid_form"));
+                }
+                Err(error) => return Err(error.into()),
+            };
+            if !form.confirmed {
+                return Ok(redirect.with("admin.error", "confirm_association"));
+            }
+            match accounts::replace_local_with_shared(
+                &auth,
+                &form.current_password,
+                &form.login,
+                &form.password,
+            )
+            .await
+            {
+                Ok(()) => {
+                    inertia::clear_history()?;
+                    Ok(redirect.with("admin.notice", "associated"))
+                }
+                Err(error) if matches!(error.status().as_u16(), 401 | 403 | 409 | 422) => {
+                    Ok(redirect.with("admin.error", "association_failed"))
+                }
+                Err(error) => Err(error),
+            }
+        }
         Some("logout") => {
             auth.logout().await?;
             inertia::clear_history()?;
@@ -394,7 +450,7 @@ async fn submit(auth: Auth<Principal>, session: Session, request: Request) -> Re
         }
         Some(
             action @ ("settings" | "create-local" | "create-shared" | "create-linked"
-            | "set-grants"),
+            | "set-grants" | "recover-shared"),
         ) => {
             let actor = auth.user().await?.ok_or_else(|| laravel::abort(401))?;
             let (target, selected) = selected_target(&actor, q.site.as_deref()).await?;
@@ -423,6 +479,35 @@ async fn submit(auth: Auth<Principal>, session: Session, request: Request) -> Re
                 sessions::set_idle_minutes(&actor, target, minutes).await?;
                 return Ok(back(binding, Some("settings"), selected_id, &locale)
                     .with("admin.notice", "saved"));
+            }
+            if action == "recover-shared" {
+                let Scope::Site(site) = target else {
+                    return Err(invalid_input());
+                };
+                let form: RecoveryForm = request.validate().await?;
+                let redirect = back(binding, Some("accounts"), selected_id, &locale);
+                if !form.confirmed {
+                    return Ok(redirect.with("admin.error", "confirm_association"));
+                }
+                let account_id = form.account_id.parse().map_err(|_| invalid_input())?;
+                let epoch = form.epoch.parse().map_err(|_| invalid_input())?;
+                let shared_id = parse_id(&form.shared_id).map_err(|_| invalid_input())?;
+                let result =
+                    accounts::recover_shared(&actor, site, account_id, epoch, shared_id).await;
+                let (message, success) = match result {
+                    Ok(accounts::ReassociationOutcome::Associated) => ("associated", true),
+                    Ok(accounts::ReassociationOutcome::CurrentStateMatches) => {
+                        ("association_retained", true)
+                    }
+                    Err(error) if matches!(error.status().as_u16(), 404 | 409 | 422) => {
+                        ("association_conflict", false)
+                    }
+                    Err(error) => return Err(error),
+                };
+                return Ok(redirect.with("admin.reassociation_result", serde_json::json!({
+                    "site": site, "account_id": account_id.to_string(), "epoch": epoch.to_string(),
+                    "shared_id": shared_id, "success": success,
+                })).with(if success {"admin.notice"} else {"admin.error"},message));
             }
             if action == "set-grants" {
                 let form: GrantForm = request.validate().await?;
