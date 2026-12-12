@@ -42,7 +42,7 @@ export default function RichDocument(p:Props){
     onTransaction:()=>setVersion(v=>v+1),
     onContentError:()=>p.onInvalid(),
   })
-  useEffect(()=>{editor?.setEditable(p.editable)},[editor,p.editable])
+  useEffect(()=>{editor?.setEditable(p.editable,false)},[editor,p.editable])
   useEffect(()=>{if(editor&&p.selected&&p.editable){editor.chain().focus().insertContent({type:'mediaReference',attrs:{mediaId:p.selected.media_id,sourceRevision:p.selected.source_id,alt:p.selectedAlt}}).run();p.clearSelection()}},[editor,p.selected,p.selectedAlt,p.editable])
   if(!editor)return <p role="status">{p.t('loading_editorial')}</p>
   const button=(label:string,active:boolean,action:()=>void)=><button type="button" key={label} aria-pressed={active} className={'editorial-tool '+(active?'editorial-tool-active':'')} onMouseDown={e=>e.preventDefault()} onClick={action}>{p.t(label)}</button>

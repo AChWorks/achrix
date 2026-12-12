@@ -30,6 +30,9 @@ use std::{
 };
 use uuid::Uuid;
 
+mod collections;
+use collections::{archive_navigation, archives, latest_entries, same_listing};
+
 fn identity(value: &str) -> Result<String> {
     Ok(parse_id(value)
         .map_err(|_| editorial::invalid("invalid_publication_identity"))?
@@ -37,6 +40,11 @@ fn identity(value: &str) -> Result<String> {
 }
 fn conflict(reason: &str) -> Error {
     laravel::abort_with(409, reason.to_owned())
+}
+fn intent_version(value: &str) -> Result<i64> {
+    value
+        .parse()
+        .map_err(|_| editorial::invalid("invalid_publication_intent_version"))
 }
 fn optional_id(value: Option<String>) -> Result<Option<Uuid>> {
     value.map(|v| parse_id(&v)).transpose()
@@ -83,7 +91,7 @@ pub struct Pending {
 }
 #[derive(Debug, Serialize)]
 pub struct Review {
-    pub intent_version: i64,
+    pub intent_version: String,
     pub active_generation: Option<String>,
     pub serving_configured: bool,
     pub pointer_matches: bool,
@@ -122,7 +130,7 @@ pub async fn review(
         .filter(|p| p.actor_key == accounts::site_actor_key(actor))
         .map(|p| Apply {
             operation_id: p.id,
-            expected_intent: p.expected_intent,
+            expected_intent: p.expected_intent.to_string(),
             expected_generation: p.expected_generation,
         });
     let pending_count = db::query!(conn, "SELECT count(*) FROM publication_content WHERE dirty")
@@ -133,7 +141,7 @@ pub async fn review(
     let fetch = editorial::page_fetch(size)?;
     let rows:Vec<Pending>=db::query!(conn,"SELECT p.content_id::text AS content_id,p.kind,p.active_revision::text AS active_revision,p.intended_revision::text AS intended_revision,p.active_route,r.route AS proposed_route,r.title FROM publication_content p LEFT JOIN editorial_revisions r ON r.id=p.intended_revision WHERE p.dirty AND ({after}::uuid IS NULL OR p.content_id>{after}::uuid) ORDER BY p.content_id LIMIT {fetch}").select_as().await?;
     Ok(Review {
-        intent_version: s.intent_version,
+        intent_version: s.intent_version.to_string(),
         active_generation: s.active_generation,
         serving_configured: configured.is_some(),
         pointer_matches,
@@ -149,11 +157,12 @@ pub async fn review(
 pub struct Selection {
     pub content_id: String,
     pub revision_id: Option<String>,
-    pub expected_intent: i64,
+    pub expected_intent: String,
     pub expected_generation: Option<String>,
 }
 pub async fn select(actor: &Principal, site: Uuid, selection: Selection) -> Result<i64> {
     accounts::authorize_site(actor, site, SiteCapability::Publish).await?;
+    let expected_intent = intent_version(&selection.expected_intent)?;
     let content = identity(&selection.content_id)?;
     let revision = selection.revision_id.as_deref().map(identity).transpose()?;
     let expected = selection
@@ -165,7 +174,7 @@ pub async fn select(actor: &Principal, site: Uuid, selection: Selection) -> Resu
     conn.transaction(async|tx|{
         accounts::admit_site_mutation(tx,actor,site,SiteCapability::Publish).await?;
         let s=state(&conn).await?;
-        if s.intent_version!=selection.expected_intent||s.active_generation!=expected{return Err(conflict("publication_review_changed"));}
+        if s.intent_version!=expected_intent||s.active_generation!=expected{return Err(conflict("publication_review_changed"));}
         let kind=db::query!(tx,"SELECT kind FROM editorial_content WHERE id={content}::uuid").scalar::<String>().await?.ok_or_else(||laravel::abort(404))?;
         if let Some(revision)=&revision{
             let saved=editorial::exact_revision(&conn,&content,Some(revision)).await?;
@@ -187,6 +196,7 @@ struct Change {
     route: Option<String>,
     published_at: String,
     archive_month: String,
+    previous_page: Option<i32>,
 }
 #[derive(Clone, Debug, Deserialize, Serialize, db::FromRow)]
 struct Route {
@@ -206,6 +216,20 @@ struct Delta {
     contents: Vec<Change>,
     routes: Vec<Route>,
     collections: Vec<Collection>,
+    archive_memberships: Vec<ArchiveMembership>,
+}
+#[derive(Clone, Debug, Deserialize, Serialize)]
+struct ArchiveMembership {
+    content_id: String,
+    page: i32,
+}
+#[derive(Debug, Default)]
+struct ProjectionWork {
+    articles: usize,
+    collections: usize,
+    latest_rows: usize,
+    archive_rows: usize,
+    sitemap_rows: usize,
 }
 #[derive(Debug, db::FromRow)]
 struct Operation {
@@ -225,7 +249,7 @@ async fn operation(conn: &db::Connection, id: &str) -> Result<Option<Operation>>
 #[serde(deny_unknown_fields)]
 pub struct Apply {
     pub operation_id: String,
-    pub expected_intent: i64,
+    pub expected_intent: String,
     pub expected_generation: Option<String>,
 }
 #[derive(Debug, Serialize)]
@@ -326,8 +350,14 @@ struct Plan<'a> {
     tree: &'a Tree,
     artifacts: BTreeMap<String, Artifact>,
     routes: BTreeMap<String, Route>,
+    work: ProjectionWork,
 }
 impl Plan<'_> {
+    fn retained_html(&self, path: &str) -> bool {
+        self.base
+            .and_then(|root| self.tree.artifact_path(root, path, "html").ok())
+            .is_some_and(|file| file.is_file())
+    }
     async fn add(&mut self, path: String, owner: String, artifact: Artifact) -> Result<()> {
         verify_route(self.site, &self.binding, &path).await?;
         let existing: Option<Route> = db::query!(
@@ -386,7 +416,7 @@ async fn plan(
     tree: &Tree,
     base: Option<Uuid>,
     mut changes: Vec<Change>,
-) -> Result<(Delta, BTreeMap<String, Artifact>)> {
+) -> Result<(Delta, BTreeMap<String, Artifact>, ProjectionWork)> {
     let binding = catalog::find(&site.to_string())
         .await?
         .filter(|s| s.enabled)
@@ -402,6 +432,7 @@ async fn plan(
         tree,
         artifacts: BTreeMap::new(),
         routes: BTreeMap::new(),
+        work: ProjectionWork::default(),
     };
     let ids = serde_json::to_value(changes.iter().map(|c| &c.content_id).collect::<Vec<_>>())?;
     let mut entries = Vec::new();
@@ -447,6 +478,7 @@ async fn plan(
             let body = document
                 .render(&canonical, |reference| urls.get(reference).cloned())
                 .map_err(|err| editorial::invalid(&err.to_string()))?;
+            plan.work.articles += 1;
             let html = render::article(&revision, &e, &canonical, &home, &sitemap, body)?;
             plan.add(e.route.clone(), owner.clone(), Artifact::Html(html))
                 .await?;
@@ -479,10 +511,17 @@ async fn plan(
     }
     // Only collection membership potentially changed by this operation is
     // queried. Latest-post projection uses the existing ordered partial index.
-    let retained:Vec<RetainedEntry>=db::query!(conn,"SELECT p.content_id::text AS content_id,p.active_revision::text AS revision_id,r.title,r.description,p.active_route AS route,p.kind,to_char(p.first_published_at AT TIME ZONE 'UTC','YYYY-MM-DD\"T\"HH24:MI:SS.US\"Z\"') AS published_at,to_char(r.created_at AT TIME ZONE 'UTC','YYYY-MM-DD\"T\"HH24:MI:SS.US\"Z\"') AS modified_at FROM publication_content p JOIN editorial_revisions r ON r.id=p.active_revision WHERE p.active_revision IS NOT NULL AND p.kind='post' AND p.content_id NOT IN (SELECT value::uuid FROM jsonb_array_elements_text({ids}::jsonb)) ORDER BY p.first_published_at DESC,p.content_id DESC LIMIT 10").select_as().await?;
+    let previous_latest = latest_entries(conn, &serde_json::json!([])).await?;
+    let retained = if changes.iter().any(|change| change.kind == "post") {
+        let retained = latest_entries(conn, &ids).await?;
+        plan.work.latest_rows += retained.len();
+        retained
+    } else {
+        previous_latest.clone()
+    };
+    plan.work.latest_rows += previous_latest.len();
     let mut latest = retained
         .into_iter()
-        .map(Entry::from)
         .chain(entries.iter().filter(|e| e.kind == "post").cloned())
         .collect::<Vec<_>>();
     latest.sort_by(|a, b| {
@@ -502,9 +541,19 @@ async fn plan(
     for c in retained_collections {
         collections.insert((c.kind.clone(), c.bucket.clone()), c);
     }
+    let previous_collections = collections.clone();
     let mut updated = Vec::new();
+    let archive_memberships = archives(
+        &mut plan,
+        &changes,
+        &entries,
+        &mut collections,
+        &mut updated,
+    )
+    .await?;
     for bucket in buckets {
         let retained:Vec<RetainedEntry>=db::query!(conn,"SELECT p.content_id::text AS content_id,p.active_revision::text AS revision_id,r.title,r.description,p.active_route AS route,p.kind,to_char(p.first_published_at AT TIME ZONE 'UTC','YYYY-MM-DD\"T\"HH24:MI:SS.US\"Z\"') AS published_at,to_char(r.created_at AT TIME ZONE 'UTC','YYYY-MM-DD\"T\"HH24:MI:SS.US\"Z\"') AS modified_at FROM publication_content p JOIN editorial_revisions r ON r.id=p.active_revision WHERE p.active_revision IS NOT NULL AND p.bucket={bucket} AND p.content_id NOT IN (SELECT value::uuid FROM jsonb_array_elements_text({ids}::jsonb)) ORDER BY p.content_id").select_as().await?;
+        plan.work.sitemap_rows += retained.len();
         let mut group = retained
             .into_iter()
             .map(Entry::from)
@@ -568,26 +617,35 @@ async fn plan(
         Artifact::Xml(index.into_bytes()),
     )
     .await?;
-    plan.add(
-        path_at(&binding, "/"),
-        "generated:home".into(),
-        Artifact::Html(render::collection(
-            "Home",
-            &home,
-            &home,
-            &sitemap,
-            binding.origin(),
-            &latest,
-            &[],
-        )?),
-    )
-    .await?;
+    let home_path = path_at(&binding, "/");
+    let navigation = archive_navigation(&binding, &collections);
+    if !same_listing(&previous_latest, &latest)
+        || archive_navigation(&binding, &previous_collections) != navigation
+        || !plan.retained_html(&home_path)
+    {
+        plan.work.collections += 1;
+        plan.add(
+            home_path,
+            "generated:home".into(),
+            Artifact::Html(render::collection(
+                "Home",
+                &home,
+                &home,
+                &sitemap,
+                binding.origin(),
+                &latest,
+                &navigation,
+            )?),
+        )
+        .await?;
+    }
     let delta = Delta {
         contents: changes,
         routes: plan.routes.into_values().collect(),
         collections: updated,
+        archive_memberships,
     };
-    Ok((delta, plan.artifacts))
+    Ok((delta, plan.artifacts, plan.work))
 }
 
 #[derive(db::FromRow)]
@@ -682,7 +740,11 @@ async fn finish(tx: &mut db::Transaction<'_>, op: &Operation) -> Result<()> {
     let delta: Delta = serde_json::from_value(op.delta.clone())?;
     if !delta.contents.is_empty() {
         let contents = serde_json::to_value(&delta.contents)?;
-        db::query!(tx,"UPDATE publication_content p SET active_revision=c.revision_id,active_route=c.route,first_published_at=COALESCE(p.first_published_at,c.published_at),archive_month=c.archive_month FROM jsonb_to_recordset({contents}::jsonb) AS c(content_id uuid,revision_id uuid,route text,published_at timestamptz,archive_month text) WHERE p.content_id=c.content_id").statement().await?;
+        db::query!(tx,"UPDATE publication_content p SET active_revision=c.revision_id,active_route=c.route,first_published_at=COALESCE(p.first_published_at,c.published_at),archive_month=c.archive_month,archive_page=CASE WHEN c.revision_id IS NULL THEN NULL ELSE p.archive_page END FROM jsonb_to_recordset({contents}::jsonb) AS c(content_id uuid,revision_id uuid,route text,published_at timestamptz,archive_month text) WHERE p.content_id=c.content_id").statement().await?;
+    }
+    if !delta.archive_memberships.is_empty() {
+        let memberships = serde_json::to_value(&delta.archive_memberships)?;
+        db::query!(tx,"UPDATE publication_content p SET archive_page=m.page FROM jsonb_to_recordset({memberships}::jsonb) AS m(content_id uuid,page integer) WHERE p.content_id=m.content_id AND p.archive_page IS DISTINCT FROM m.page").statement().await?;
     }
     if !delta.routes.is_empty() {
         let routes = serde_json::to_value(&delta.routes)?;
@@ -778,6 +840,7 @@ async fn reconcile(
 pub async fn apply(actor: &Principal, site: Uuid, request: Apply) -> Result<Applied> {
     accounts::authorize_site(actor, site, SiteCapability::Publish).await?;
     let op = identity(&request.operation_id)?;
+    let expected_intent = intent_version(&request.expected_intent)?;
     let expected = request
         .expected_generation
         .as_deref()
@@ -792,7 +855,7 @@ pub async fn apply(actor: &Principal, site: Uuid, request: Apply) -> Result<Appl
     // An operation ID cannot be reused for a different actor or review.
     if let Some(retained) = operation(&conn, &op).await? {
         if retained.actor_key != key
-            || retained.expected_intent != request.expected_intent
+            || retained.expected_intent != expected_intent
             || retained.expected_generation != expected
         {
             return Err(conflict("publication_operation_conflict"));
@@ -809,12 +872,12 @@ pub async fn apply(actor: &Principal, site: Uuid, request: Apply) -> Result<Appl
     let (s,changes)=conn.transaction(async|tx|{
         accounts::admit_site_mutation(tx,actor,site,SiteCapability::Publish).await?;
         let s=state(&conn).await?;
-        if s.intent_version!=request.expected_intent||s.active_generation!=expected{return Err(conflict("publication_review_changed"));}
-        let changes:Vec<Change>=tx.query("SELECT p.content_id::text AS content_id,p.kind,p.intended_revision::text AS revision_id,NULL::text AS route,to_char(COALESCE(p.first_published_at,statement_timestamp()) AT TIME ZONE 'UTC','YYYY-MM-DD\"T\"HH24:MI:SS.US\"Z\"') AS published_at,to_char(COALESCE(p.first_published_at,statement_timestamp()) AT TIME ZONE 'UTC','YYYY-MM') AS archive_month FROM publication_content p WHERE dirty ORDER BY content_id").select_as().await?;
+        if s.intent_version!=expected_intent||s.active_generation!=expected{return Err(conflict("publication_review_changed"));}
+        let changes:Vec<Change>=tx.query("SELECT p.content_id::text AS content_id,p.kind,p.intended_revision::text AS revision_id,NULL::text AS route,to_char(COALESCE(p.first_published_at,statement_timestamp()) AT TIME ZONE 'UTC','YYYY-MM-DD\"T\"HH24:MI:SS.US\"Z\"') AS published_at,to_char(COALESCE(p.first_published_at,statement_timestamp()) AT TIME ZONE 'UTC','YYYY-MM') AS archive_month,p.archive_page AS previous_page FROM publication_content p WHERE dirty ORDER BY content_id").select_as().await?;
         Ok((s,changes))
     }).await?;
     let base = optional_id(s.root_id.clone())?;
-    let (delta, artifacts) = plan(&conn, site, &tree, base, changes).await?;
+    let (delta, artifacts, projections) = plan(&conn, site, &tree, base, changes).await?;
     // A disconnected HTTP caller must not release the publication lock while
     // the blocking stage still writes its unregistered immutable nodes.
     let (_lock, stage) =
@@ -833,12 +896,17 @@ pub async fn apply(actor: &Principal, site: Uuid, request: Apply) -> Result<Appl
     })
     .await?;
     eprintln!(
-        "Publication staged site={site} operation={op} generation={generation} dirs={} entries={} links={} files={} bytes={}",
+        "Publication staged site={site} operation={op} generation={generation} dirs={} entries={} links={} files={} bytes={} articles={} collections={} latest_rows={} archive_rows={} sitemap_rows={}",
         stage.work.directories,
         stage.work.entries_read,
         stage.work.links,
         stage.work.files,
-        stage.work.bytes
+        stage.work.bytes,
+        projections.articles,
+        projections.collections,
+        projections.latest_rows,
+        projections.archive_rows,
+        projections.sitemap_rows
     );
     let tree = tree_for(
         root(site)?.ok_or_else(|| editorial::invalid("publication_serving_not_configured"))?,

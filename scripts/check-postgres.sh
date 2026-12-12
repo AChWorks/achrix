@@ -87,6 +87,12 @@ expect_failure() {
 ' "$scenario"
 }
 migrate() { ACHRIX_MIGRATION_TARGET="$1" "$app" migrate --force; }
+# Distinct-build compatibility is an independent fixture, not simulated
+# migration-history editing and not a deployment/update operation.
+if [[ -n "${ACHRIX_TEST_UPGRADE_FROM:-}" ]]; then
+    bash scripts/check-package-a-upgrade.sh "$app" "$ACHRIX_TEST_UPGRADE_FROM"
+    exit
+fi
 # The guided journey owns its separate disposable topology; the original
 # migration and management regressions below keep their independent state.
 export GUIDED_TOPOLOGY_FILE="$work/guided.json"
@@ -272,6 +278,7 @@ test "$(admin -At -d "${prefix}_a" -c "SELECT count(*) FROM credentials WHERE lo
 test "$(admin -At -d "${prefix}_b" -c "SELECT count(*) FROM credentials WHERE login='owner-shared'")" = 0
 # Qualify the actual management handlers, not just representative operations.
 cargo test --locked --test web_management postgres_editorial_publication -- --ignored --nocapture
+cargo test --locked --test web_management postgres_archive_dependencies -- --ignored --nocapture
 cargo test --locked --test web_management postgres_web_management -- --ignored --nocapture
 # Model the absence of the derived locator after a forward migration;
 # no authoritative membership or credential is removed.

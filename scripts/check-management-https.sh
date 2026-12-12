@@ -98,6 +98,20 @@ start_app() {
     done
     cat "$d/app.log" >&2; return 1
 }
+next_app="$app"
+next_topology="$ACHRIX_TOPOLOGY_FILE"
+if [[ -n "${ACHRIX_TEST_UPGRADE_FROM:-}" ]]; then
+    python3 - <<'PYUPGRADE'
+import json,os,pathlib
+current=pathlib.Path(os.environ["ACHRIX_TOPOLOGY_FILE"])
+t=json.loads(current.read_text())
+for site in t["sites"]:
+    site.pop("publication_root",None)
+(current.parent/"prior-topology.json").write_text(json.dumps(t))
+PYUPGRADE
+    app="$ACHRIX_TEST_UPGRADE_FROM/target/debug/achrix"
+    export ACHRIX_TOPOLOGY_FILE="$d/prior-topology.json"
+fi
 start_app
 XDG_CONFIG_HOME="$d/caddy-config" XDG_DATA_HOME="$d/caddy-data" caddy run --config "$d/Caddyfile" --adapter caddyfile >"$d/proxy.log" 2>&1 & proxy_pid=$!
 for i in $(seq 1 30); do
@@ -106,9 +120,53 @@ for i in $(seq 1 30); do
     sleep 1
 done
 python3 tests/support/management_https.py before
+if [[ -n "${ACHRIX_TEST_UPGRADE_FROM:-}" ]]; then
+    python3 tests/support/management_https.py shared-before
+fi
 stop_app
+if [[ -n "${ACHRIX_TEST_UPGRADE_FROM:-}" ]]; then
+    # No live previous process. Hash only retained state, not raw credentials
+    # or session payloads. Compare before any new-version HTTP request.
+    snapshot() {
+        for scope in control a b; do
+            for table in achrix_ownership accounts credentials; do
+                psql -X -At -v ON_ERROR_STOP=1 -d "${FIXTURE_PREFIX}_$scope" -c "SELECT md5(COALESCE(string_agg(row_to_json(t)::text, ',' ORDER BY row_to_json(t)::text),'')) FROM $table t"
+            done
+        done
+        for table in sites interactive_sessions interactive_session_defaults; do
+            psql -X -At -v ON_ERROR_STOP=1 -d "${FIXTURE_PREFIX}_control" -c "SELECT md5(COALESCE(string_agg(row_to_json(t)::text, ',' ORDER BY row_to_json(t)::text),'')) FROM $table t"
+        done
+    }
+    snapshot >"$d/retained-before"
+    app="$next_app"
+    export ACHRIX_TOPOLOGY_FILE="$next_topology"
+    mkdir "$FIXTURE_DIR/prior-assets"
+    mv "$FIXTURE_DIR/public/build" "$FIXTURE_DIR/resources/views" "$FIXTURE_DIR/resources/lang" "$FIXTURE_DIR/prior-assets/"
+    mv "$FIXTURE_DIR/next-assets/build" "$FIXTURE_DIR/public/"
+    mv "$FIXTURE_DIR/next-assets/views" "$FIXTURE_DIR/next-assets/lang" "$FIXTURE_DIR/resources/"
+    for target in control "site:$SITE_A" "site:$SITE_B"; do
+        ACHRIX_MIGRATION_TARGET="$target" "$app" migrate --force
+    done
+    "$app" achrix:register-site "$SITE_A" --public-origin "$PUBLIC_URL" --management-origin "$MANAGEMENT_URL"
+    "$app" achrix:register-site "$SITE_B" --public-origin "$PUBLIC_URL" --management-origin "$MANAGEMENT_URL" --public-base-path /news --management-base-path /team
+    "$app" achrix:ready
+    for site in "$SITE_A" "$SITE_B"; do "$app" achrix:ready --site "$site"; done
+    snapshot >"$d/retained-after"
+    cmp "$d/retained-before" "$d/retained-after"
+    test "$(cat "$FIXTURE_DIR/a/retained.txt")" = retained-package-a-private-data
+    for scope in a b; do
+        test "$(psql -X -At -d "${FIXTURE_PREFIX}_$scope" -c 'SELECT count(*) FROM migrations')" = 4
+    done
+    echo 'PASS: distinct prior build, explicit forward site migration, exact registration and retained ownership/accounts/credentials/sessions/private data'
+fi
 start_app
 python3 tests/support/management_https.py after
+if [[ -n "${ACHRIX_TEST_UPGRADE_FROM:-}" ]]; then
+    python3 tests/support/management_https.py shared-after
+    python3 tests/support/management_https.py upgrade-editorial
+    echo 'PASS: distinct Package A to Package B executable and asset transition'
+    exit
+fi
 printf 'Product application RSS (KiB): %s\n' "$(ps -o rss= -p "$app_pid" | tr -d ' ')"
 psql -X -At -v ON_ERROR_STOP=1 -d postgres -v prefix="$FIXTURE_PREFIX" <<'SQL'
 SELECT 'Fixture DB connections: ' || replace(datname, :'prefix', '') || '=' || count(*) FROM pg_stat_activity WHERE starts_with(datname, :'prefix' || '_') AND backend_type='client backend' GROUP BY datname ORDER BY datname;

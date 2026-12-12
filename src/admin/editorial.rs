@@ -286,7 +286,7 @@ pub(super) async fn post(actor: &Principal, q: &Selection, request: Request) -> 
             ))
         }
         "publication-select" => Ok(json(
-            serde_json::json!({"intent_version":publication::select(actor,site,payload(&request).await?).await?}),
+            serde_json::json!({"intent_version":publication::select(actor,site,payload(&request).await?).await?.to_string()}),
         )),
         "publication-apply" => Ok(json(
             publication::apply(actor, site, payload(&request).await?).await?,

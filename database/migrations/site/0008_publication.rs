@@ -44,6 +44,7 @@ pub async fn migrate(tx:&mut Transaction<'_>)->laravel::Result<()>{
             active_route text,
             first_published_at timestamptz,
             archive_month text,
+            archive_page integer CHECK(archive_page > 0),
             dirty boolean GENERATED ALWAYS AS (intended_revision IS DISTINCT FROM active_revision) STORED,
             FOREIGN KEY(content_id,intended_revision) REFERENCES editorial_revisions(content_id,id),
             FOREIGN KEY(content_id,active_revision) REFERENCES editorial_revisions(content_id,id),
@@ -54,6 +55,7 @@ pub async fn migrate(tx:&mut Transaction<'_>)->laravel::Result<()>{
     tx.query("CREATE INDEX publication_latest_posts ON publication_content(first_published_at DESC,content_id DESC) WHERE active_revision IS NOT NULL AND kind='post'").statement().await?;
     tx.query("CREATE INDEX publication_sitemap_bucket ON publication_content(bucket,content_id) WHERE active_revision IS NOT NULL").statement().await?;
     tx.query("CREATE INDEX publication_archive_month ON publication_content(archive_month,first_published_at DESC,content_id DESC) WHERE active_revision IS NOT NULL AND kind='post'").statement().await?;
+    tx.query("CREATE INDEX publication_archive_page ON publication_content(archive_month,archive_page,first_published_at DESC,content_id DESC) WHERE active_revision IS NOT NULL AND kind='post'").statement().await?;
     tx.query("CREATE INDEX publication_active_revision ON publication_content(active_revision) WHERE active_revision IS NOT NULL").statement().await?;
     tx.query(r"
         CREATE TABLE publication_routes(

@@ -1223,7 +1223,9 @@ async fn editorial_action(
     value: Value,
 ) -> TestResponse {
     let token = props(session)["csrf"].as_str().unwrap().to_owned();
-    app.post(format!("{address}?action={name}"))
+    let mut url = url::Url::parse(address).expect("fixture management address");
+    url.query_pairs_mut().append_pair("action", name);
+    app.post(url.as_str())
         .header("accept", "application/json")
         .header("x-csrf-token", token)
         .with_cookies_from(session)
@@ -1372,12 +1374,12 @@ async fn postgres_editorial_publication() -> Result<()> {
     if let Some(http) = &public_http {
         assert_eq!(http.request("/fixture-publication", &[]).status, 404);
     }
-    let selection = json!({"content_id":id,"revision_id":revision,"expected_intent":0,"expected_generation":null});
+    let selection = json!({"content_id":id,"revision_id":revision,"expected_intent":"0","expected_generation":null});
     let select = editorial_action(&app, A, &a, "publication-select", selection).await;
     select.assert_ok();
-    assert_eq!(select.json()["intent_version"], 1);
+    assert_eq!(select.json()["intent_version"], "1");
     assert!(tree.active()?.is_none());
-    let intent = json!({"operation_id":uuid::Uuid::new_v4().to_string(),"expected_intent":1,"expected_generation":null});
+    let intent = json!({"operation_id":uuid::Uuid::new_v4().to_string(),"expected_intent":"1","expected_generation":null});
     let published = editorial_action(&app, A, &a, "publication-apply", intent.clone()).await;
     published.assert_ok();
     let result = published.json();
@@ -1439,9 +1441,9 @@ async fn postgres_editorial_publication() -> Result<()> {
     let saved = editorial_action(&app, A, &a, "content-save", edit).await;
     saved.assert_ok();
     let rev = saved.json()["receipt"]["revision_id"].clone();
-    let select=editorial_action(&app,A,&a,"publication-select",json!({"content_id":id,"revision_id":rev,"expected_intent":1,"expected_generation":result["generation"]})).await;
+    let select=editorial_action(&app,A,&a,"publication-select",json!({"content_id":id,"revision_id":rev,"expected_intent":"1","expected_generation":result["generation"]})).await;
     select.assert_ok();
-    let next=editorial_action(&app,A,&a,"publication-apply",json!({"operation_id":uuid::Uuid::new_v4().to_string(),"expected_intent":2,"expected_generation":result["generation"]})).await;
+    let next=editorial_action(&app,A,&a,"publication-apply",json!({"operation_id":uuid::Uuid::new_v4().to_string(),"expected_intent":"2","expected_generation":result["generation"]})).await;
     next.assert_ok();
     let second = tree.active()?.unwrap();
     assert_ne!(first, second);
@@ -1474,9 +1476,9 @@ async fn postgres_editorial_publication() -> Result<()> {
                 .contains("Corrected")
         );
     }
-    let select=editorial_action(&app,A,&a,"publication-select",json!({"content_id":id,"revision_id":null,"expected_intent":2,"expected_generation":next.json()["generation"]})).await;
+    let select=editorial_action(&app,A,&a,"publication-select",json!({"content_id":id,"revision_id":null,"expected_intent":"2","expected_generation":next.json()["generation"]})).await;
     select.assert_ok();
-    let withdrawn=editorial_action(&app,A,&a,"publication-apply",json!({"operation_id":uuid::Uuid::new_v4().to_string(),"expected_intent":3,"expected_generation":next.json()["generation"]})).await;
+    let withdrawn=editorial_action(&app,A,&a,"publication-apply",json!({"operation_id":uuid::Uuid::new_v4().to_string(),"expected_intent":"3","expected_generation":next.json()["generation"]})).await;
     withdrawn.assert_ok();
     let third = tree.active()?.unwrap();
     let site_a = uuid::Uuid::parse_str(&std::env::var("SITE_A").unwrap()).unwrap();
@@ -1517,7 +1519,7 @@ async fn postgres_editorial_publication() -> Result<()> {
     app.scope(async || {
         let conn = db::connection(&app::config::topology::Scope::Site(site_a).connection_name())?;
         db::query!(conn,"INSERT INTO publication_generations(id,root_id,intent_version) VALUES({generation}::uuid,{root_id}::uuid,3)").statement().await?;
-        let delta = json!({"contents":[],"routes":[],"collections":[]});
+        let delta = json!({"contents":[],"routes":[],"collections":[],"archive_memberships":[]});
         db::query!(conn,"INSERT INTO publication_operations(id,actor_key,expected_intent,expected_generation,generation,state,delta) SELECT {op}::uuid,actor_key,3,{previous}::uuid,{generation}::uuid,'prepared',{delta}::jsonb FROM publication_operations WHERE id={old_op}::uuid").statement().await?;
         Ok::<(),laravel::Error>(())
     }).await?;
@@ -1530,7 +1532,7 @@ async fn postgres_editorial_publication() -> Result<()> {
     let exact = review.json()["resume_operation"].clone();
     assert_eq!(
         exact,
-        json!({"operation_id":op,"expected_intent":3,"expected_generation":previous})
+        json!({"operation_id":op,"expected_intent":"3","expected_generation":previous})
     );
     let different_actor = app
         .get(format!("{CONTROL}?site={site_a}&action=publication-review"))
@@ -1568,7 +1570,7 @@ async fn postgres_editorial_publication() -> Result<()> {
         "PASS: reader-safe graph reclamation, interrupted unrecorded stage, prepared root and idempotent maintenance"
     );
     // An old terminal receipt is independent of the pending operation.
-    let old_retry = editorial_action(&app,A,&fresh,"publication-apply",json!({"operation_id":old_op,"expected_intent":3,"expected_generation":next.json()["generation"]})).await;
+    let old_retry = editorial_action(&app,A,&fresh,"publication-apply",json!({"operation_id":old_op,"expected_intent":"3","expected_generation":next.json()["generation"]})).await;
     old_retry.assert_ok();
     assert_eq!(old_retry.json(), withdrawn.json());
     let resumed = editorial_action(&app, A, &fresh, "publication-apply", exact.clone()).await;
@@ -1584,6 +1586,224 @@ async fn postgres_editorial_publication() -> Result<()> {
     );
     println!(
         "PASS: native editorial, exact receipt and conflicts, private Media/preview, site ownership, explicit publication, coherent correction and withdrawal"
+    );
+    Ok(())
+}
+
+/// Use the second owned site and the actual editorial/publication handlers.
+/// A local title correction must not rewrite other numbered pages or home;
+/// a membership change must coherently reflow the affected month.
+#[laravel::test]
+#[ignore = "requires disposable PostgreSQL and built UI from scripts/check-postgres.sh"]
+async fn postgres_archive_dependencies() -> Result<()> {
+    use std::os::unix::fs::MetadataExt;
+    use std::time::Instant;
+
+    let app = application();
+    let b = login(&app, B, "owner", "synthetic-local-b-password", "local").await;
+    app.get(format!("{B}?action=publication-review"))
+        .with_cookies_from(&b)
+        .await
+        .assert_status(403);
+    let admin = login(
+        &app,
+        CONTROL,
+        "owner",
+        "synthetic-control-password",
+        "local",
+    )
+    .await;
+    let target = format!("{CONTROL}?site={SITE_B}");
+    let site = uuid::Uuid::parse_str(SITE_B).unwrap();
+    let root = PathBuf::from(std::env::var("FIXTURE_DIR").unwrap()).join("publication-b");
+    let tree = app::publication::tree::Tree::new(root.clone())?;
+    assert!(tree.active()?.is_none());
+    // Exercise exact counter transport above JavaScript's safe-integer range.
+    app.scope(async || {
+        let conn = db::connection(&app::config::topology::Scope::Site(site).connection_name())?;
+        conn.query("UPDATE publication_state SET intent_version=9007199254740993 WHERE singleton")
+            .statement()
+            .await?;
+        Ok::<(), laravel::Error>(())
+    })
+    .await?;
+    let mut intent = json!("9007199254740993");
+    let mut generation = Value::Null;
+    let mut drafts = Vec::new();
+    let start = Instant::now();
+    for n in 1..=41 {
+        let id = format!("{n:02x}000000-0000-4000-8000-000000000001");
+        let draft = json!({"operation_id":uuid::Uuid::new_v4().to_string(),"content_id":id,"expected_head":null,
+            "kind":"post","schema_version":1,"title":format!("Archive fixture {n:02}"),
+            "description":format!("Description {n:02}"),"route":format!("/archive-fixture-{n:02}"),
+            "language":"en","direction":"ltr","document":{"type":"doc","content":[{"type":"paragraph","content":[{"type":"text","text":format!("Body {n:02}")}]}]}});
+        let saved = editorial_action(&app, &target, &admin, "content-save", draft.clone()).await;
+        saved.assert_ok();
+        let revision = saved.json()["receipt"]["revision_id"].clone();
+        let selection=editorial_action(&app,&target,&admin,"publication-select",json!({"content_id":id,"revision_id":revision,"expected_intent":intent,"expected_generation":generation})).await;
+        selection.assert_ok();
+        intent = selection.json()["intent_version"].clone();
+        drafts.push((draft, revision));
+    }
+    assert_eq!(intent, "9007199254741034");
+    println!(
+        "Archive fixture: 41 actual draft saves and intent selections in {} ms",
+        start.elapsed().as_millis()
+    );
+    let apply = |intent: Value, generation: Value| json!({"operation_id":uuid::Uuid::new_v4().to_string(),"expected_intent":intent,"expected_generation":generation});
+    let start = Instant::now();
+    let first = editorial_action(
+        &app,
+        &target,
+        &admin,
+        "publication-apply",
+        apply(intent.clone(), generation),
+    )
+    .await;
+    first.assert_ok();
+    generation = first.json()["generation"].clone();
+    let initial = tree.active()?.unwrap();
+    let month = app
+        .scope(async || {
+            let conn = db::connection(&app::config::topology::Scope::Site(site).connection_name())?;
+            conn.query("SELECT bucket FROM publication_collections WHERE kind='archive'")
+                .scalar::<String>()
+                .await
+        })
+        .await?
+        .expect("archive month");
+    let archive = |n| format!("/news/_achrix/archives/{month}/{n}");
+    let html = |root, path: &str| -> Result<String> {
+        Ok(std::fs::read_to_string(
+            tree.artifact_path(root, path, "html")?,
+        )?)
+    };
+    let inode = |root, path: &str| -> Result<u64> {
+        Ok(std::fs::metadata(tree.artifact_path(root, path, "html")?)?.ino())
+    };
+    let page1 = html(initial, &archive(1))?;
+    let page2 = html(initial, &archive(2))?;
+    let page3 = html(initial, &archive(3))?;
+    assert!(
+        page1.contains("Archive fixture 41")
+            && page1.contains("Archive fixture 22")
+            && !page1.contains("Archive fixture 21")
+    );
+    assert!(
+        page2.contains("Archive fixture 21")
+            && page2.contains("Archive fixture 02")
+            && !page2.contains("Archive fixture 01")
+    );
+    assert!(page3.contains("Archive fixture 01") && !page3.contains("Archive fixture 02"));
+    assert!(page1.contains("Next page") && !page1.contains("Previous page"));
+    assert!(page3.contains("Previous page") && !page3.contains("Next page"));
+    assert!(html(initial, "/news/")?.contains(&archive(1)));
+    println!(
+        "Archive fixture: first 41-post publication and 3 archive pages in {} ms",
+        start.elapsed().as_millis()
+    );
+    let public = publication_http::PublicHttp::start(&root);
+    if let Some(http) = &public {
+        assert_eq!(http.request(&archive(1), &[]).body, page1.as_bytes());
+        assert_eq!(http.request(&archive(3), &[]).status, 200);
+    }
+    let (draft, revision) = &drafts[0];
+    let mut correction = draft.clone();
+    correction["operation_id"] = json!(uuid::Uuid::new_v4().to_string());
+    correction["expected_head"] = revision.clone();
+    correction["title"] = json!("Corrected archived post");
+    let saved = editorial_action(&app, &target, &admin, "content-save", correction.clone()).await;
+    saved.assert_ok();
+    let corrected_revision = saved.json()["receipt"]["revision_id"].clone();
+    let selection=editorial_action(&app,&target,&admin,"publication-select",json!({"content_id":draft["content_id"],"revision_id":corrected_revision,"expected_intent":intent,"expected_generation":generation})).await;
+    selection.assert_ok();
+    intent = selection.json()["intent_version"].clone();
+    let start = Instant::now();
+    let corrected = editorial_action(
+        &app,
+        &target,
+        &admin,
+        "publication-apply",
+        apply(intent.clone(), generation),
+    )
+    .await;
+    corrected.assert_ok();
+    generation = corrected.json()["generation"].clone();
+    let second = tree.active()?.unwrap();
+    assert_eq!(inode(initial, "/news/")?, inode(second, "/news/")?);
+    for n in [1, 2] {
+        assert_eq!(inode(initial, &archive(n))?, inode(second, &archive(n))?);
+    }
+    assert_ne!(inode(initial, &archive(3))?, inode(second, &archive(3))?);
+    assert!(html(second, &archive(3))?.contains("Corrected archived post"));
+    println!(
+        "Archive fixture: non-home post correction, only page 3 changed, in {} ms",
+        start.elapsed().as_millis()
+    );
+    // A body-only edit does not affect collection presentation.
+    correction["operation_id"] = json!(uuid::Uuid::new_v4().to_string());
+    correction["expected_head"] = corrected_revision;
+    correction["document"]["content"][0]["content"][0]["text"] = json!("Body-only correction");
+    let saved = editorial_action(&app, &target, &admin, "content-save", correction).await;
+    saved.assert_ok();
+    let selection=editorial_action(&app,&target,&admin,"publication-select",json!({"content_id":draft["content_id"],"revision_id":saved.json()["receipt"]["revision_id"],"expected_intent":intent,"expected_generation":generation})).await;
+    selection.assert_ok();
+    intent = selection.json()["intent_version"].clone();
+    let body_edit = editorial_action(
+        &app,
+        &target,
+        &admin,
+        "publication-apply",
+        apply(intent.clone(), generation),
+    )
+    .await;
+    body_edit.assert_ok();
+    generation = body_edit.json()["generation"].clone();
+    let third = tree.active()?.unwrap();
+    assert_ne!(
+        inode(second, "/news/archive-fixture-01")?,
+        inode(third, "/news/archive-fixture-01")?
+    );
+    assert_eq!(inode(second, "/news/")?, inode(third, "/news/")?);
+    for n in [1, 2, 3] {
+        assert_eq!(inode(second, &archive(n))?, inode(third, &archive(n))?);
+    }
+    // Withdrawing the first member changes both remaining pages, and the
+    // now-empty final archive page becomes Gone rather than stale HTML.
+    let selection=editorial_action(&app,&target,&admin,"publication-select",json!({"content_id":drafts[40].0["content_id"],"revision_id":null,"expected_intent":intent,"expected_generation":generation})).await;
+    selection.assert_ok();
+    intent = selection.json()["intent_version"].clone();
+    let start = Instant::now();
+    let withdrawn = editorial_action(
+        &app,
+        &target,
+        &admin,
+        "publication-apply",
+        apply(intent, generation),
+    )
+    .await;
+    withdrawn.assert_ok();
+    let fourth = tree.active()?.unwrap();
+    assert!(html(fourth, &archive(1))?.contains("Archive fixture 21"));
+    assert!(html(fourth, &archive(2))?.contains("Corrected archived post"));
+    assert!(!html(fourth, &archive(2))?.contains("Next page"));
+    assert!(tree.artifact_path(fourth, &archive(3), "gone")?.is_file());
+    if let Some(http) = &public {
+        assert_eq!(http.request(&archive(3), &[]).status, 410);
+        assert_eq!(http.request(&archive(2), &[]).status, 200);
+        assert_eq!(http.request("/news/archive-fixture-41", &[]).status, 410);
+    }
+    let membership=app.scope(async || {
+        let conn=db::connection(&app::config::topology::Scope::Site(site).connection_name())?;
+        #[derive(db::FromRow)]
+        struct Count { page:i32, count:i64 }
+        let rows:Vec<Count>=conn.query("SELECT archive_page AS page,count(*) AS count FROM publication_content WHERE active_revision IS NOT NULL GROUP BY archive_page ORDER BY archive_page").select_as().await?;
+        Ok::<_,laravel::Error>(rows.into_iter().map(|r|(r.page,r.count)).collect::<Vec<_>>())
+    }).await?;
+    assert_eq!(membership, vec![(1, 20), (2, 20)]);
+    println!(
+        "PASS: actual nested-site archive pagination, immutable unaffected files, body-only edit, indexed page membership, reflow/Gone and exact bigint transport; withdrawal in {} ms",
+        start.elapsed().as_millis()
     );
     Ok(())
 }

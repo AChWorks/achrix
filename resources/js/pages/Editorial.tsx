@@ -11,7 +11,7 @@ type Revision={content_id:string;kind:'post'|'page';head_revision:string;revisio
 type History={id:string;parent_revision:string|null;title:string;route:string;created_at:string;actor_key:string}
 export type MediaItem={media_id:string;source_id:string;filename:string;format:string;byte_count:number;created_at:string;processing_error:string|null;width:number|null;height:number|null}
 type Pending={content_id:string;kind:string;active_revision:string|null;intended_revision:string|null;active_route:string|null;proposed_route:string|null;title:string|null}
-type Review={intent_version:number;active_generation:string|null;serving_configured:boolean;pointer_matches:boolean;prepared_operation:string|null;resume_operation:ApplyIntent|null;pending_count:number;pending:Page<Pending>}
+type Review={intent_version:string;active_generation:string|null;serving_configured:boolean;pointer_matches:boolean;prepared_operation:string|null;resume_operation:ApplyIntent|null;pending_count:number;pending:Page<Pending>}
 export type EditorialProps={editorial_context?:Workspace;content_rows?:Page<Summary>;open_revision?:Revision;revision_history?:Page<History>;new_content_id?:string;new_document?:JSONContent;schema_version?:number;media_rows?:Page<MediaItem>;publication_review?:Review}
 type Props=EditorialProps&{screen:string;csrf:string;locale:string}
 type T=(key:string)=>string
@@ -19,7 +19,7 @@ type RequestProps={p:Props;t:T}
 type Draft={operation_id:string;content_id:string;expected_head:string|null;kind:'post'|'page';schema_version:number;title:string;description:string;route:string;language:string;direction:'ltr'|'rtl'|'auto';document:JSONContent}
 type Receipt={operation_id:string;content_id:string;revision_id:string}
 type SaveResult={status:'saved'|'replayed'|'head_conflict'|'operation_conflict';receipt?:Receipt}
-type ApplyIntent={operation_id:string;expected_intent:number;expected_generation:string|null}
+type ApplyIntent={operation_id:string;expected_intent:string;expected_generation:string|null}
 const primary='inline-flex min-h-11 items-center justify-center rounded-lg bg-slate-800 px-4 py-2 text-sm font-medium text-white hover:bg-slate-700 disabled:opacity-50'
 const secondary='inline-flex min-h-10 items-center justify-center rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm font-medium text-slate-800 hover:bg-slate-100 disabled:opacity-50'
 const input='w-full rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm shadow-sm'
@@ -172,7 +172,7 @@ function Media({p,t}:RequestProps){
 function publicationRecoveryKey(ctx:Workspace){return JSON.stringify(['achrix.publication',ctx.site,ctx.actor_key])}
 function readPublicationRecovery(key:string):ApplyIntent|null{
   try{const value=JSON.parse(sessionStorage.getItem(key)||'null')
-    if(value&&typeof value.operation_id==='string'&&Number.isSafeInteger(value.expected_intent)&&(value.expected_generation===null||typeof value.expected_generation==='string'))
+    if(value&&typeof value.operation_id==='string'&&typeof value.expected_intent==='string'&&(value.expected_generation===null||typeof value.expected_generation==='string'))
       return {operation_id:value.operation_id,expected_intent:value.expected_intent,expected_generation:value.expected_generation}
   }catch{/* Browser storage is best effort. */}
   return null

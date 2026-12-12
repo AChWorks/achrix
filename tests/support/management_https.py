@@ -11,6 +11,7 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
+import uuid
 from html.parser import HTMLParser
 
 assert os.environ.get("ACHRIX_TEST_POSTGRES") == "1"
@@ -20,8 +21,8 @@ a = os.environ["MANAGEMENT_URL"] + "/"
 b = os.environ["MANAGEMENT_URL"] + "/team"
 control = os.environ["CONTROL_URL"]
 public = os.environ["PUBLIC_URL"]
-jar = http.cookiejar.MozillaCookieJar(root / "client.cookies")
-if mode == "after":
+jar = http.cookiejar.MozillaCookieJar(root / ("shared.cookies" if mode.startswith("shared-") else "client.cookies"))
+if mode in ("after", "shared-after", "upgrade-editorial"):
     jar.load(ignore_discard=True)
 client = urllib.request.build_opener(
     urllib.request.ProxyHandler({}),
@@ -139,6 +140,51 @@ elif mode == "after":
     signed_in(a,scopes[0][3])
     signed_in(control,scopes[2][3])
     print(f"PASS: actual product process restart retained three sessions and independent logout; {len(samples)} sequential HTTPS reads, median {statistics.median(samples):.1f} ms, max {max(samples):.1f} ms")
+elif mode == "shared-before":
+    props = management(b).page["props"]
+    assert props["screen"] == "login"
+    response = management(props["navigation"]["sign_in"],
+        {"login":"owner-shared","password":"synthetic-new-password","namespace":"shared"},props["csrf"])
+    actor = response.page["props"]["actor"]
+    assert actor["login"] == "owner-shared"
+    (root/"shared-actor.json").write_text(json.dumps(actor))
+    jar.save(ignore_discard=True)
+elif mode == "shared-after":
+    actor = management(b).page["props"]["actor"]
+    assert actor == json.loads((root/"shared-actor.json").read_text())
+    print("PASS: independently retained shared session and exact account/grants")
+elif mode == "upgrade-editorial":
+    # The retained old-version local session must reach the new owning
+    # editorial handlers without a new login or replacement identity.
+    props = management(a + "?view=posts&new=1").page["props"]
+    assert props["actor"]["id"] == "1"
+    content = props["new_content_id"]
+    def action(name, payload=None, **params):
+        url = a + "?" + urllib.parse.urlencode({"action":name, **params})
+        data = None if payload is None else {"draft_json":json.dumps(payload)}
+        body, _ = call(url,data=data,token=props["csrf"] if data is not None else None)
+        return json.loads(body)
+    draft = {"operation_id":str(uuid.uuid4()),"content_id":content,
+        "expected_head":None,"kind":"post","schema_version":props["schema_version"],
+        "title":"Retained upgrade fixture","description":"Independent build migration",
+        "route":"/retained-upgrade","language":"en","direction":"ltr",
+        "document":{"type":"doc","content":[{"type":"paragraph","content":[{"type":"text","text":"Retained upgrade content"}]}]}}
+    saved=action("content-save",draft)
+    assert saved["status"]=="saved"
+    revision=saved["receipt"]["revision_id"]
+    assert action("content-save",draft)["receipt"]==saved["receipt"]
+    body,headers=call(a+"?"+urllib.parse.urlencode({"action":"content-preview","content":content,"revision":revision}))
+    assert "Retained upgrade content" in body and "noindex" in headers["X-Robots-Tag"]
+    review=action("publication-review")
+    assert review["serving_configured"] and review["active_generation"] is None
+    selected=action("publication-select",{"content_id":content,"revision_id":revision,
+        "expected_intent":review["intent_version"],"expected_generation":None})
+    operation={"operation_id":str(uuid.uuid4()),"expected_intent":selected["intent_version"],"expected_generation":None}
+    applied=action("publication-apply",operation)
+    assert applied["state"]=="confirmed"
+    assert action("publication-apply",operation)==applied
+    assert action("publication-review")["active_generation"]==applied["generation"]
+    print("PASS: retained local session can save, recover exact revision, preview and apply new publication")
 elif mode == "catalog-outage":
     from concurrent.futures import ThreadPoolExecutor
 

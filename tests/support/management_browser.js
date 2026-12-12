@@ -419,7 +419,16 @@ async function checkEditorialBrowser(page, context) {
     check(response.status===200&&response.text.includes("متن فارسی")&&response.robots?.includes("noindex"),"Exact private preview");
     await button("Select saved revision").click();
     await status("Publication intent saved.");
-    await link("Review publication").click();
+    // Enabling the editor after a save must not mark unchanged input dirty.
+    check(await page.getByText("Unsaved changes",{exact:false}).count()===0,"Save acknowledgement must leave editor clean");
+    const unexpectedDialogs=[];
+    const unexpectedDialog=async dialog=>{unexpectedDialogs.push(dialog.type());await dialog.dismiss()};
+    page.on("dialog",unexpectedDialog);
+    try {
+        await link("Review publication").click();
+        await page.getByRole("heading",{name:"Publication",exact:true}).waitFor({timeout:10000});
+        check(unexpectedDialogs.length===0,"Confirmed draft navigation must not require a discard dialog");
+    } finally { page.off("dialog",unexpectedDialog); }
     page.once("dialog",dialog=>dialog.accept());
     const exactApply=await interrupted("publication-apply",()=>button("Apply publication").click());
     page.once("dialog",dialog=>dialog.accept());
