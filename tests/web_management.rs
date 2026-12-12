@@ -2615,6 +2615,73 @@ async fn postgres_archive_dependencies() -> Result<()> {
     }).await?;
     assert_eq!(membership, vec![(1, 20), (2, 20)]);
     public_settings::nested(&app, &admin, &target, &tree, &archive(1)).await?;
+    // Use the retained 40-post indexed archive, not a second corpus or
+    // synthetic rows. Reserve a separate host only for this fixture.
+    app.scope(async || {
+        let control=db::connection("control")?;
+        control.query("UPDATE sites SET public_origin='https://b.example.test' WHERE id='10000000-0000-4000-8000-000000000003'").statement().await?;
+        let config=laravel::config();
+        let public=app::sites::binding::Binding::parse("https://b.example.test/news")?;
+        let management=app::sites::binding::Binding::parse(B)?;
+        let preview=app::sites::binding::Binding::parse("https://preview-b.example.test/")?;
+        app::sites::catalog::register(config.section::<Topology>(),SITE_B,&public,&management,Some(&preview)).await
+    }).await?;
+    let mut theme = app::themes::model::Theme::builtin();
+    theme.sources.header.push_str(r#"{% for entry in entries %}<span data-entry="{{ entry.revision_id }}">{{ entry.modified_at }}</span>{% endfor %}"#);
+    let theme_id = uuid::Uuid::new_v4();
+    let theme_revision = uuid::Uuid::new_v4();
+    editorial_action(&app,&target,&admin,"theme-save",json!({"theme_id":theme_id,"revision_id":theme_revision,"expected_head":null,"source":theme})).await.assert_ok();
+    let current_review = async || {
+        let response = app
+            .get(format!("{target}&action=publication-review"))
+            .with_cookies_from(&admin)
+            .await;
+        response.assert_ok();
+        response.json()
+    };
+    let apply_current = async || {
+        let r = current_review().await;
+        editorial_action(&app,&target,&admin,"publication-apply",json!({"operation_id":uuid::Uuid::new_v4(),"expected_intent":r["intent_version"],"expected_generation":r["active_generation"],"expected_dependencies":r["dependency_digest"]})).await.assert_ok();
+    };
+    let r = current_review().await;
+    editorial_action(&app,&target,&admin,"theme-select",json!({"revision_id":theme_revision,"expected_intent":r["intent_version"],"expected_generation":r["active_generation"]})).await.assert_ok();
+    apply_current().await;
+    let themed = tree.active()?.unwrap();
+    let (draft, old_rev) = &drafts[39];
+    assert!(html(themed, "/news/")?.contains(old_rev.as_str().unwrap()));
+    assert!(html(themed, &archive(1))?.contains(old_rev.as_str().unwrap()));
+    let mut correction = draft.clone();
+    correction["operation_id"] = json!(uuid::Uuid::new_v4());
+    correction["expected_head"] = old_rev.clone();
+    correction["document"]["content"][0]["content"][0]["text"] =
+        json!("Custom Theme body-only correction");
+    let saved = editorial_action(&app, &target, &admin, "content-save", correction).await;
+    saved.assert_ok();
+    let new_rev = saved.json()["receipt"]["revision_id"].clone();
+    let r = current_review().await;
+    editorial_action(&app,&target,&admin,"publication-select",json!({"content_id":draft["content_id"],"revision_id":new_rev,"expected_intent":r["intent_version"],"expected_generation":r["active_generation"]})).await.assert_ok();
+    apply_current().await;
+    let updated = tree.active()?.unwrap();
+    for path in ["/news/".to_owned(), archive(1)] {
+        let body = html(updated, &path)?;
+        assert!(
+            body.contains(new_rev.as_str().unwrap()) && !body.contains(old_rev.as_str().unwrap()),
+            "current custom projection {path}"
+        );
+        assert_ne!(inode(themed, &path)?, inode(updated, &path)?);
+    }
+    assert_eq!(inode(themed, &archive(2))?, inode(updated, &archive(2))?);
+    let r = current_review().await;
+    editorial_action(&app,&target,&admin,"theme-select",json!({"revision_id":null,"expected_intent":r["intent_version"],"expected_generation":r["active_generation"]})).await.assert_ok();
+    app.scope(async || {
+        db::connection("control")?.query("UPDATE sites SET preview_origin=NULL,public_origin='https://a.example.test' WHERE id='10000000-0000-4000-8000-000000000003'").statement().await?;
+        Ok::<(),laravel::Error>(())
+    }).await?;
+    apply_current().await;
+    println!(
+        "PASS R1: actual custom entry-revision projection updates home and affected indexed archive page, unchanged page inode retained; built-in body-only path remains selective"
+    );
+
     println!(
         "PASS: actual nested-site archive pagination, immutable unaffected files, body-only edit, indexed page membership, reflow/Gone and exact bigint transport; withdrawal in {} ms",
         start.elapsed().as_millis()

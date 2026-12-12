@@ -24,6 +24,7 @@ pub enum Artifact {
     ThemeAsset {
         path: PathBuf,
         kind: crate::themes::model::AssetKind,
+        policy: Option<String>,
         digest: String,
         bytes: i64,
     },
@@ -330,6 +331,7 @@ impl Tree {
                                 | "css"
                                 | "js"
                                 | "svg"
+                                | "csp"
                                 | "webp"
                                 | "woff"
                                 | "woff2"
@@ -386,13 +388,26 @@ impl Tree {
                         digest,
                         bytes,
                         ..
-                    }
-                    | Artifact::ThemeAsset {
+                    } => copy_verified_file(source, &dest, digest, *bytes, work)?,
+                    Artifact::ThemeAsset {
                         path: source,
                         digest,
                         bytes,
-                        ..
-                    } => copy_verified_file(source, &dest, digest, *bytes, work)?,
+                        policy,
+                        kind,
+                    } => {
+                        if (*kind == crate::themes::model::AssetKind::Svg) != policy.is_some() {
+                            return Err(invalid());
+                        }
+                        copy_verified_file(source, &dest, digest, *bytes, work)?;
+                        if let Some(policy) = policy {
+                            write_bytes(
+                                &path.join(format!("{}.csp", change.hash)),
+                                policy.as_bytes(),
+                                work,
+                            )?;
+                        }
+                    }
                 }
             }
         } else {

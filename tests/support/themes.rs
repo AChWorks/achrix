@@ -4,7 +4,7 @@ use super::*;
 use app::{
     publication::tree::Tree,
     sites::{binding::Binding, catalog},
-    themes::model::Theme,
+    themes::model::{ResourceKind, Theme},
 };
 use uuid::Uuid;
 
@@ -65,6 +65,11 @@ pub(super) async fn run(app: &Application) -> Result<()> {
     let rev = Uuid::new_v4();
     let mut source = Theme::builtin();
     source.name = "Disposable Theme".into();
+    let declared = "https://theme-resources.example.test";
+    source
+        .external_resources
+        .insert(ResourceKind::Image, vec![declared.into()]);
+
     source.sources.css.push_str("\n/* fixture CSS */\n");
     let exact = json!({"theme_id":theme,"revision_id":rev,"expected_head":null,"source":source});
     let saved = editorial_action(app, A, &author, "theme-save", exact.clone()).await;
@@ -101,10 +106,22 @@ pub(super) async fn run(app: &Application) -> Result<()> {
         .assert_ok();
     select(app, &a, json!(rev)).await.assert_ok();
     assert_eq!(tree.active()?, original);
+    let proposed = review(app, &a).await;
+    assert_eq!(proposed["intended_theme_id"], json!(theme));
+    assert_eq!(proposed["intended_theme"], json!(rev));
+    assert_eq!(
+        proposed["proposed_theme_resources"]["image"],
+        json!([declared])
+    );
     apply(app, &a).await;
     assert_eq!(review(app, &a).await["active_theme"], json!(rev));
     let css_route = format!("/_achrix/theme/{}/site.css", source.asset_identity()?);
     let css_root = tree.active()?.unwrap();
+    let html = std::fs::read_to_string(tree.artifact_path(css_root, "/", "html")?)?;
+    assert!(
+        html.contains("Content-Security-Policy") && html.contains(declared),
+        "code-free Theme declares effective resource policy"
+    );
     assert_eq!(
         std::fs::read_to_string(tree.artifact_path(css_root, &css_route, "css")?)?,
         source.sources.css
@@ -121,6 +138,33 @@ pub(super) async fn run(app: &Application) -> Result<()> {
     // Preserve existing paths in the ordinary fixture; reserve a dedicated
     // execution profile only after moving the synthetic B public hostname.
     let executable = Uuid::new_v4();
+    let svg=br#"<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16"><rect width="16" height="16" fill="green"/></svg>"#;
+    let p = props(&view);
+    let uploaded = app
+        .post(format!("{A}?action=theme-asset-upload"))
+        .header("accept", "application/json")
+        .header("x-csrf-token", p["csrf"].as_str().unwrap())
+        .header(
+            "x-achrix-workspace-actor",
+            p["editorial_context"]["actor_key"].as_str().unwrap(),
+        )
+        .header(
+            "x-achrix-workspace-site",
+            p["editorial_context"]["site"].as_str().unwrap(),
+        )
+        .with_cookies_from(&view)
+        .attach(
+            "file",
+            laravel::http::client::Attachment::from_data(svg.to_vec(), "fixture.svg"),
+        )
+        .form([("path", "assets/fixture.svg")])
+        .await;
+    uploaded.assert_ok();
+    source.assets.insert(
+        "assets/fixture.svg".into(),
+        serde_json::from_value(uploaded.json())?,
+    );
+
     source.sources.javascript = "document.body.dataset.fixtureTheme = 'yes';".into();
     source
         .sources
@@ -164,6 +208,32 @@ pub(super) async fn run(app: &Application) -> Result<()> {
     let script = app.get(format!("{url}site.js")).await;
     assert_eq!(script.status().as_u16(), 200, "preview script unavailable");
     assert_eq!(script.text(), source.sources.javascript);
+    assert!(
+        !r.text().contains(declared),
+        "default preview does not admit external resource origin"
+    );
+    let svg_preview = app.get(format!("{url}assets/fixture.svg")).await;
+    svg_preview.assert_ok();
+    assert!(
+        !svg_preview
+            .header("content-security-policy")
+            .unwrap()
+            .contains(declared)
+    );
+    let opted=editorial_action(app,A,&author,"theme-preview",json!({"revision_id":executable,"content_id":null,"content_revision":null,"allow_external":true})).await;
+    opted.assert_ok();
+    let opted_json = opted.json();
+    let opted_url = opted_json["url"].as_str().unwrap();
+    let opted_html = app.get(opted_url).await;
+    assert!(opted_html.text().contains(declared));
+    let opted_svg = app.get(format!("{opted_url}assets/fixture.svg")).await;
+    assert!(
+        opted_svg
+            .header("content-security-policy")
+            .unwrap()
+            .contains(declared)
+    );
+
     // Use the actual earlier editorial fixture, including a retained
     // exact Media representation, rather than inventing a private row.
     let (content_id, content_revision, media_id, source_id) = app.scope(async || {
@@ -175,7 +245,7 @@ pub(super) async fn run(app: &Application) -> Result<()> {
     editorial_action(app, A, &author, "theme-preview", request.clone())
         .await
         .assert_status(403);
-    let authorized = editorial_action(app, A, &a, "theme-preview", request).await;
+    let authorized = editorial_action(app, A, &a, "theme-preview", request.clone()).await;
     assert_eq!(
         authorized.status().as_u16(),
         200,
@@ -193,6 +263,18 @@ pub(super) async fn run(app: &Application) -> Result<()> {
     );
     assert!(private_markup.text().contains(&media_route));
     assert!(private_markup.text().contains(&content_revision));
+    assert!(!private_markup.text().contains(declared));
+    let mut opt_in = request;
+    opt_in["allow_external"] = json!(true);
+    let allowed = editorial_action(app, A, &a, "theme-preview", opt_in).await;
+    allowed.assert_ok();
+    let allowed_json = allowed.json();
+    let allowed_markup = app.get(allowed_json["url"].as_str().unwrap()).await;
+    allowed_markup.assert_ok();
+    assert!(
+        allowed_markup.text().contains(declared)
+            && allowed_markup.text().contains(&content_revision)
+    );
     let private_image = app.get(format!("{private_url}{media_route}")).await;
     assert_eq!(
         private_image.status().as_u16(),
@@ -226,6 +308,17 @@ pub(super) async fn run(app: &Application) -> Result<()> {
     apply(app, &a).await;
     let js_route = format!("/_achrix/theme/{}/site.js", source.asset_identity()?);
     let active = tree.active()?.unwrap();
+    let svg_route = format!(
+        "/_achrix/theme/{}/assets/fixture.svg",
+        source.asset_identity()?
+    );
+    assert_eq!(
+        std::fs::read(tree.artifact_path(active, &svg_route, "svg")?)?,
+        svg
+    );
+    let stored_policy = std::fs::read_to_string(tree.artifact_path(active, &svg_route, "csp")?)?;
+    assert!(stored_policy.contains(declared));
+    assert!(std::fs::read_to_string(tree.artifact_path(active, "/", "html")?)?.contains(declared));
     assert_eq!(
         std::fs::read_to_string(tree.artifact_path(active, &js_route, "js")?)?,
         source.sources.javascript
@@ -234,9 +327,25 @@ pub(super) async fn run(app: &Application) -> Result<()> {
         let r = http.request(&js_route, &[]);
         assert_eq!(r.status, 200);
         assert!(r.header("content-type").unwrap().contains("javascript"));
+        let r = http.request(&svg_route, &[]);
+        assert_eq!(r.status, 200);
+        assert_eq!(r.body, svg);
+        assert_eq!(
+            r.header("content-security-policy"),
+            Some(stored_policy.as_str())
+        );
+        assert!(
+            http.request("/", &[])
+                .header("content-security-policy")
+                .is_none()
+        );
     }
     let update = Uuid::new_v4();
     source.sources.header.push_str("\n<p>Second revision</p>");
+    let replacement_origin = "https://theme-resources-next.example.test";
+    source
+        .external_resources
+        .insert(ResourceKind::Image, vec![replacement_origin.into()]);
     editorial_action(
         app,
         A,
@@ -252,6 +361,23 @@ pub(super) async fn run(app: &Application) -> Result<()> {
     assert_eq!(
         std::fs::metadata(tree.artifact_path(active, &js_route, "js")?)?.ino(),
         std::fs::metadata(tree.artifact_path(tree.active()?.unwrap(), &js_route, "js")?)?.ino()
+    );
+    let next = tree.active()?.unwrap();
+    let next_policy = std::fs::read_to_string(tree.artifact_path(next, &svg_route, "csp")?)?;
+    assert!(next_policy.contains(replacement_origin) && !next_policy.contains(declared));
+    assert_eq!(
+        std::fs::read_to_string(tree.artifact_path(active, &svg_route, "csp")?)?,
+        stored_policy
+    );
+    if let Some(http) = publication_http::PublicHttp::start(&root) {
+        assert_eq!(
+            http.request(&svg_route, &[])
+                .header("content-security-policy"),
+            Some(next_policy.as_str())
+        );
+    }
+    println!(
+        "PASS R2: code-free/public and executable policy, exact review declarations, standalone SVG immutable header and policy update, preview external opt-in"
     );
     let earlier = app.get(url).await;
     assert_eq!(earlier.status().as_u16(), 200);

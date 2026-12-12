@@ -335,3 +335,5 @@ theme_sample = محتوای نمونه
 theme_preview_expires = حداکثر زمان اعتبار
 theme_preview_unavailable = پیش‌نمایش آماده نشد. نسخهٔ ذخیره‌شده و پیکربندی مبدأ ایزوله را بررسی کنید.
 theme_isolated_profile_required = مبدأ اختصاصی پیش‌نمایش ایزوله لازم است.
+
+theme_no_external = هیچ منبع خارجی اعلام نشده است.

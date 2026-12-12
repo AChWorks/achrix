@@ -117,6 +117,8 @@ pub struct Review {
     pub proposed_theme_name: String,
     pub previous_theme_name: String,
     pub theme_digest: String,
+    pub intended_theme_id: Option<String>,
+    pub proposed_theme_resources: theme_model::ExternalResources,
     pub origin_pending: bool,
     pub robots: settings::RobotsPlan,
     pub dependency_digest: String,
@@ -126,6 +128,7 @@ pub struct Review {
     pub pending: Page<Pending>,
 }
 struct ThemeChoice {
+    theme_id: Option<String>,
     revision: Option<String>,
     source: Theme,
     digest: String,
@@ -134,10 +137,11 @@ struct ThemeChoice {
 impl ThemeChoice {
     async fn load(conn: &db::Connection, site: Uuid) -> Result<Self> {
         let revision = themes::intended(conn).await?;
-        let source = themes::value(conn, revision.as_deref()).await?;
+        let (theme_id, source) = themes::value_with_identity(conn, revision.as_deref()).await?;
         let digest = source.identity()?;
         let profile = theme_profile::identity(site, &source).await?;
         Ok(Self {
+            theme_id,
             revision,
             source,
             digest,
@@ -245,6 +249,8 @@ pub async fn review(
         proposed_theme_name: selected_theme.source.name,
         previous_theme_name: previous_theme.name,
         theme_digest: selected_theme.digest,
+        intended_theme_id: selected_theme.theme_id,
+        proposed_theme_resources: selected_theme.source.external_resources,
         affected_articles,
         proposed_settings: current_settings,
         previous_settings,
@@ -584,7 +590,17 @@ impl Plan<'_> {
                     Artifact::Redirect(target) => {
                         std::fs::read(file).is_ok_and(|v| v == target.as_bytes())
                     }
-                    Artifact::Image { .. } | Artifact::ThemeAsset { .. } => file.is_file(), // exact digest-addressed immutable artifact
+                    Artifact::Image { .. } => file.is_file(),
+                    Artifact::ThemeAsset { policy, .. } => {
+                        file.is_file()
+                            && policy.as_ref().is_none_or(|value| {
+                                self.tree
+                                    .artifact_path(base, &path, "csp")
+                                    .ok()
+                                    .and_then(|file| std::fs::read(file).ok())
+                                    .is_some_and(|bytes| bytes == value.as_bytes())
+                            })
+                    } // exact bytes and associated immutable policy
                 }
             } else {
                 false
@@ -681,11 +697,19 @@ async fn plan(
                 .path()
                 .to_owned();
             paths.insert(path.clone());
+            let file = themes::asset_file(site, asset)?;
+            let policy = if asset.kind == theme_model::AssetKind::Svg {
+                let svg = std::fs::read_to_string(&file)?;
+                Some(render::svg_policy(&svg, theme, false, true)?)
+            } else {
+                None
+            };
             plan.add(
                 path,
                 owner.clone(),
                 Artifact::ThemeAsset {
-                    path: themes::asset_file(site, asset)?,
+                    path: file,
+                    policy,
                     kind: asset.kind,
                     digest: asset.digest.clone(),
                     bytes: asset.byte_count,
@@ -1050,7 +1074,7 @@ async fn plan(
     let home_path = path_at(&binding, "/");
     let navigation = archive_navigation(&binding, &collections);
     if plan.refresh_home
-        || !same_listing(&previous_latest, &latest)
+        || !same_listing(&previous_latest, &latest, plan.presentation.custom_markup())
         || archive_navigation(&binding, &previous_collections) != navigation
         || !plan.retained_html(&home_path)
     {
@@ -1473,7 +1497,9 @@ pub async fn apply(actor: &Principal, site: Uuid, request: Apply) -> Result<Appl
         let selected=settings::value(&conn,h.intended_revision.as_deref()).await?;
         let previous_theme=themes::value(&conn,s.theme_revision.as_deref()).await?;
         let renderer_changed=s.renderer_digest.as_deref()!=Some(render::identity().as_str());
-        let refresh_assets=renderer_changed||s.root_id.is_none()||theme.source.asset_identity()?!=previous_theme.asset_identity()?;
+        let refresh_assets=renderer_changed||s.root_id.is_none()||theme.source.asset_identity()?!=previous_theme.asset_identity()?
+            || (theme.source.assets.values().any(|asset|asset.kind==theme_model::AssetKind::Svg)
+                && theme.source.external_resources!=previous_theme.external_resources);
         let refresh_renderer=renderer_changed||theme.source.render_identity()?!=previous_theme.render_identity()?
             ||(theme.source.custom_markup()&&selected.public_context_differs(&prior));
         let refresh_articles=refresh_renderer||selected.articles_differ(&prior);

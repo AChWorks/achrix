@@ -338,3 +338,5 @@ theme_sample = Sample content
 theme_preview_expires = Expires no later than
 theme_preview_unavailable = Preview could not be prepared. Verify the saved revision and isolated origin configuration.
 theme_isolated_profile_required = A reserved isolated preview origin is required.
+
+theme_no_external = No external resources declared.

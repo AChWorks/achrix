@@ -47,7 +47,7 @@ pub(crate) struct Compiled {
     pub theme: Theme,
     env: Environment<'static>,
     custom_markup: bool,
-    executable: bool,
+    resource_policy: bool,
 }
 impl Compiled {
     pub fn new(theme: Theme) -> Result<Self> {
@@ -61,7 +61,10 @@ impl Compiled {
         }
         Ok(Self {
             custom_markup: theme.custom_markup(),
-            executable: theme.executable_capable(),
+            resource_policy: theme.executable_capable()
+                || theme.sources.css != model::Sources::builtin().css
+                || !theme.assets.is_empty()
+                || !theme.external_resources.is_empty(),
             theme,
             env,
         })
@@ -217,6 +220,9 @@ impl Presentation {
             allow_external,
         )
     }
+    pub(crate) fn custom_markup(&self) -> bool {
+        self.theme.custom_markup
+    }
     fn home_label(&self) -> &str {
         if self.settings.title.is_empty() {
             "Home"
@@ -355,9 +361,10 @@ fn validate_markup(
     }
     Ok(())
 }
-pub(crate) fn policy(html: &str, presentation: &Presentation) -> Result<String> {
-    let document = Html::parse_document(html);
-    let mut directives: BTreeMap<&str, BTreeSet<String>> = BTreeMap::new();
+type Directives = BTreeMap<&'static str, BTreeSet<String>>;
+
+fn resource_directives(theme: &Theme, private: bool, allow_external: bool) -> Directives {
+    let mut directives: Directives = BTreeMap::new();
     for kind in [
         ResourceKind::Script,
         ResourceKind::Style,
@@ -375,16 +382,49 @@ pub(crate) fn policy(html: &str, presentation: &Presentation) -> Result<String> 
         ) {
             values.insert("data:".into());
         }
-        if presentation.allow_external
-            && let Some(origins) = presentation.theme.theme.external_resources.get(&kind)
-        {
+        if allow_external && let Some(origins) = theme.external_resources.get(&kind) {
             values.extend(origins.iter().cloned());
         }
-        if presentation.private && !presentation.allow_external && kind == ResourceKind::Form {
+        if private && !allow_external && kind == ResourceKind::Form {
             values = BTreeSet::from(["'none'".into()]);
         }
         directives.insert(kind.directive(), values);
     }
+    directives
+}
+fn attribute_hash(directives: &mut Directives, name: &str, value: &str) {
+    let directive = if name == "style" {
+        Some("style-src-attr")
+    } else if name.starts_with("on") {
+        Some("script-src-attr")
+    } else {
+        None
+    };
+    if let Some(directive) = directive {
+        directives
+            .entry(directive)
+            .or_insert_with(|| BTreeSet::from(["'unsafe-hashes'".into()]))
+            .insert(inline_hash(value));
+    }
+}
+fn serialize_policy(directives: Directives) -> String {
+    let mut result = "default-src 'none'; base-uri 'none'; object-src 'none'".to_owned();
+    for (name, values) in directives {
+        result.push_str(&format!(
+            "; {name} {}",
+            values.into_iter().collect::<Vec<_>>().join(" ")
+        ));
+    }
+    result
+}
+
+pub(crate) fn policy(html: &str, presentation: &Presentation) -> Result<String> {
+    let document = Html::parse_document(html);
+    let mut directives = resource_directives(
+        &presentation.theme.theme,
+        presentation.private,
+        presentation.allow_external,
+    );
     for script in document.select(&selector("script:not([src])")) {
         // Data scripts (including canonical JSON-LD) do not execute.
         let ty = script
@@ -414,30 +454,53 @@ pub(crate) fn policy(html: &str, presentation: &Presentation) -> Result<String> 
     // deliberately authored, use CSP hashes rather than blanket unsafe-inline.
     for node in document.select(&selector("*")) {
         for (name, value) in node.value().attrs() {
-            let directive = if name == "style" {
-                Some("style-src-attr")
-            } else if name.starts_with("on") {
-                Some("script-src-attr")
-            } else {
-                None
+            attribute_hash(&mut directives, name, value);
+        }
+    }
+    Ok(serialize_policy(directives))
+}
+
+/// Standalone SVG is XML, not HTML. Use the exact decoded XML text and
+/// the same declaration/inline-hash policy as the owning document.
+pub(crate) fn svg_policy(
+    svg: &str,
+    theme: &Theme,
+    private: bool,
+    allow_external: bool,
+) -> Result<String> {
+    let document = roxmltree::Document::parse(svg)
+        .map_err(|e| html_error(&format!("Invalid retained SVG: {e}")))?;
+    let mut directives = resource_directives(theme, private, allow_external);
+    for node in document.descendants().filter(|node| node.is_element()) {
+        if matches!(
+            node.tag_name().namespace(),
+            Some("http://www.w3.org/2000/svg" | "http://www.w3.org/1999/xhtml")
+        ) {
+            let directive = match node.tag_name().name() {
+                "script" => Some("script-src"),
+                "style" => Some("style-src"),
+                _ => None,
             };
             if let Some(directive) = directive {
-                let values = directives
-                    .entry(directive)
-                    .or_insert_with(|| BTreeSet::from(["'unsafe-hashes'".into()]));
-                values.insert(inline_hash(value));
+                let text = node
+                    .children()
+                    .filter_map(|child| child.is_text().then(|| child.text()).flatten())
+                    .collect::<String>();
+                directives
+                    .get_mut(directive)
+                    .expect("resource class")
+                    .insert(inline_hash(&text));
+            }
+        }
+        for attr in node.attributes() {
+            if attr.namespace().is_none() {
+                attribute_hash(&mut directives, attr.name(), attr.value());
             }
         }
     }
-    let mut result = "default-src 'none'; base-uri 'none'; object-src 'none'".to_owned();
-    for (name, values) in directives {
-        result.push_str(&format!(
-            "; {name} {}",
-            values.into_iter().collect::<Vec<_>>().join(" ")
-        ));
-    }
-    Ok(result)
+    Ok(serialize_policy(directives))
 }
+
 fn render(
     page: Page<'_>,
     body: String,
@@ -496,7 +559,7 @@ fn render(
             structured.as_deref(),
         )?;
     }
-    if compiled.executable || presentation.private && !presentation.inline_css {
+    if compiled.resource_policy || presentation.private && !presentation.inline_css {
         let csp = policy(&markup, presentation)?;
         // First insertion is in the application-owned head, before any
         // author-controlled markup or executable resource is encountered.

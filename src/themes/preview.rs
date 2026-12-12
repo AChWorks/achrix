@@ -254,10 +254,7 @@ pub(crate) async fn serve(site: Uuid, origin: &Binding, request: &Request) -> Re
     // preview resource policy rather than relying on its parent HTML.
     if matches!(asset.kind, model::AssetKind::Svg) {
         let svg = std::fs::read_to_string(file)?;
-        let settings = settings::value(&conn, ticket.settings_revision.as_deref()).await?;
-        let presentation =
-            render::Presentation::isolated(&public, &settings, theme, base, ticket.allow_external)?;
-        let policy = render::policy(&svg, &presentation)?;
+        let policy = render::svg_policy(&svg, &theme, true, ticket.allow_external)?;
         return Ok(bytes(svg, mime).with_header(
             "content-security-policy",
             format!("frame-ancestors 'none'; {policy}"),

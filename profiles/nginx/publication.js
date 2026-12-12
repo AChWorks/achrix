@@ -87,6 +87,15 @@ function serve(r) {
         for (let i = 0; i < bodyTypes.length; i++) {
             const type = bodyTypes[i];
             if (fileExists(path + '.' + type)) {
+                // Active document policy is part of the same immutable route
+                // leaf, resolved from the already selected root.
+                if (type === 'svg') {
+                    const policy = fs.readFileSync(path + '.csp', 'utf8');
+                    if (!policy.startsWith("default-src 'none';") || /[\r\n]/.test(policy)) {
+                        throw new Error('Invalid retained SVG resource policy');
+                    }
+                    r.variables.achrix_csp = policy;
+                }
                 r.variables.achrix_file = relative + '.' + type;
                 return r.internalRedirect('@achrix_static');
             }

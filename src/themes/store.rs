@@ -167,15 +167,23 @@ impl Row {
 async fn row(conn: &db::Connection, revision: &str) -> Result<Option<Row>> {
     db::query!(conn,"SELECT id::text AS id,theme_id::text AS theme_id,parent_revision::text AS parent_revision,actor_key,source,digest,created_at::text AS created_at FROM theme_revisions WHERE id={revision}::uuid").select_one_as().await
 }
-pub(crate) async fn value(conn: &db::Connection, revision: Option<&str>) -> Result<Theme> {
+pub(crate) async fn value_with_identity(
+    conn: &db::Connection,
+    revision: Option<&str>,
+) -> Result<(Option<String>, Theme)> {
     match revision {
-        Some(value) => Ok(row(conn, &id(value)?)
-            .await?
-            .ok_or_else(|| laravel::abort(404))?
-            .verified()?
-            .source),
-        None => Ok(Theme::builtin()),
+        Some(value) => {
+            let saved = row(conn, &id(value)?)
+                .await?
+                .ok_or_else(|| laravel::abort(404))?
+                .verified()?;
+            Ok((Some(saved.theme_id), saved.source))
+        }
+        None => Ok((None, Theme::builtin())),
     }
+}
+pub(crate) async fn value(conn: &db::Connection, revision: Option<&str>) -> Result<Theme> {
+    Ok(value_with_identity(conn, revision).await?.1)
 }
 pub(crate) async fn intended(conn: &db::Connection) -> Result<Option<String>> {
     conn.query("SELECT intended_revision::text FROM theme_state WHERE singleton")

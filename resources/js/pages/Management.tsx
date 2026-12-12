@@ -523,7 +523,7 @@ function Shell({p,t}:{p:Props;t:Translate}) {
         {p.screen==='accounts'&&<Accounts key={creationKey(p,'local')??target} p={p} t={t}/>}
         {p.screen==='settings'&&p.policy&&<Settings key={target} p={p} t={t}/>}
         {p.screen==='settings'&&ctx&&p.public_settings&&<Suspense fallback={<p role="status">{t('loading_editorial')}</p>}><Editorial key={[ctx.site,ctx.actor_key,'settings'].join(':')} p={p} t={t}/></Suspense>}
-        {ctx&&p.screen==='themes'&&p.theme_view&&<Suspense fallback={<p role="status">{t('loading_editorial')}</p>}><Themes key={[ctx.site,ctx.actor_key].join(':')} p={p} t={t}/></Suspense>}
+        {ctx&&p.screen==='themes'&&p.theme_view&&<Suspense fallback={<p role="status">{t('loading_editorial')}</p>}><Themes key={JSON.stringify([ctx.site,ctx.actor_key,p.theme_view.revision?.theme_id,p.theme_view.revision?.id])} p={p} t={t}/></Suspense>}
         {ctx&&['posts','pages','media','publication'].includes(p.screen)&&<Suspense fallback={<p role="status">{t('loading_editorial')}</p>}><Editorial key={[ctx.site,ctx.actor_key,p.screen,p.open_revision?.revision_id,p.new_content_id].join(':')} p={p} t={t}/></Suspense>}
       </main>
     </div>
