@@ -1,0 +1,167 @@
+#!/usr/bin/env bash
+# SPDX-License-Identifier: MPL-2.0
+# Called only within the disposable check-postgres.sh fixture.
+set -euo pipefail
+umask 077
+test "${ACHRIX_TEST_POSTGRES:-}" = 1
+[[ "$FIXTURE_PREFIX" =~ ^achrixt_[0-9a-f]{12}$ ]]
+: "${FIXTURE_DIR:?}" "${FIXTURE_HOST:?}" "${SITE_A:?}"
+app="$(realpath "$1")"
+d="$FIXTURE_DIR/capture-proof"
+mkdir "$d"
+backend=
+new_control="${FIXTURE_PREFIX}_transfer_control"
+new_site="${FIXTURE_PREFIX}_transfer_site"
+new_password="$(python3 -c 'import secrets; print(secrets.token_hex(24))')"
+dbs=() roles=()
+admin() { psql -X -v ON_ERROR_STOP=1 "$@"; }
+cleanup() {
+    if [[ -n "$backend" ]]; then kill "$backend" 2>/dev/null || true; wait "$backend" 2>/dev/null || true; fi
+    for db in "${dbs[@]}"; do admin -d postgres -v db="$db" <<'SQL' >/dev/null || true
+DROP DATABASE :"db";
+SQL
+    done
+    for role in "${roles[@]}"; do admin -d postgres -v role="$role" <<'SQL' >/dev/null || true
+DROP ROLE :"role";
+SQL
+    done
+}
+trap cleanup EXIT
+expect_failure() {
+    local name="$1" message="$2"; shift 2
+    if "$@" >"$d/$name.log" 2>&1 || ! grep -Fq -- "$message" "$d/$name.log"; then
+        echo "FAIL: $name" >&2; cat "$d/$name.log" >&2; exit 1
+    fi
+    printf 'PASS: %s\n' "$name"
+}
+# A real running native application holds the shared installation lease.
+port="$(python3 -c 'import socket; s=socket.socket(); s.bind(("127.0.0.1",0)); print(s.getsockname()[1])')"
+SERVER_HOST=127.0.0.1 SERVER_PORT="$port" "$app" >"$d/server.log" 2>&1 & backend=$!
+ok=0
+for i in $(seq 1 30); do
+    if curl --noproxy '*' -fsS "http://127.0.0.1:$port/up" >/dev/null 2>&1; then ok=1; break; fi
+    if ! kill -0 "$backend" 2>/dev/null; then cat "$d/server.log" >&2; exit 1; fi
+    sleep 1
+done
+test "$ok" = 1
+expect_failure capture-busy "Installation writers are active" "$app" achrix:capture-site --site "$SITE_A" --output "$d/busy.zip"
+test ! -e "$d/busy.zip"
+kill "$backend"; wait "$backend" || true; backend=
+expect_failure capture-public-output "outside site and public serving roots" "$app" achrix:capture-site --site "$SITE_A" --output "$FIXTURE_DIR/public/private.zip"
+expect_failure capture-private-output "outside site and public serving roots" "$app" achrix:capture-site --site "$SITE_A" --output "$FIXTURE_DIR/a/private.zip"
+"$app" achrix:capture-site --site "$SITE_A" --output "$d/site.zip"
+test "$(stat -c %a "$d/site.zip")" = 600
+sha="$(sha256sum "$d/site.zip" | cut -d' ' -f1)"
+"$app" achrix:verify-capture --bundle "$d/site.zip" --sha256 "$sha"
+expect_failure capture-wrong-identity "SHA-256 differs" "$app" achrix:verify-capture --bundle "$d/site.zip" --sha256 "$(printf '%064d' 0)"
+expect_failure capture-no-clobber "Capture output exists" "$app" achrix:capture-site --site "$SITE_A" --output "$d/site.zip"
+test "$(sha256sum "$d/site.zip" | cut -d' ' -f1)" = "$sha"
+# Verify a newly hashed archive with altered component bytes is refused as
+# well. Only our generated, already verified fixture is extracted here.
+export CAPTURE_PROOF="$d"
+python3 - <<'PY'
+import hashlib,json,os,pathlib,shutil,zipfile
+d=pathlib.Path(os.environ['CAPTURE_PROOF'])
+with zipfile.ZipFile(d/'site.zip') as z:
+    m=json.loads(z.read('manifest.json'))
+    assert set(z.namelist())=={'manifest.json','site.dump','private.tar.gz','publication.tar.gz'}
+    assert m['site']==os.environ['SITE_A'] and m['source_installation']==os.environ['CONTROL_ID']
+    assert m['format']=='achrix-site-capture-v1'
+    assert set(m['components'])=={'site.dump','private.tar.gz','publication.tar.gz'}
+    assert 'database_url' not in json.dumps(m) and 'APP_KEY' not in json.dumps(m)
+    for name in m['components']:
+        with z.open(name) as src,(d/name).open('xb') as out: shutil.copyfileobj(src,out)
+    with zipfile.ZipFile(d/'tampered.zip','w',allowZip64=True) as bad:
+        for name in z.namelist():
+            with z.open(name) as src,bad.open(name,'w',force_zip64=True) as out:
+                shutil.copyfileobj(src,out)
+                if name=='private.tar.gz': out.write(b'changed')
+(d/'manifest.json').write_text(json.dumps(m))
+PY
+expect_failure capture-component-mismatch "component identity differs" "$app" achrix:verify-capture --bundle "$d/tampered.zip" --sha256 "$(sha256sum "$d/tampered.zip" | cut -d' ' -f1)"
+# New, independent, non-superuser database owners; no source Control DB,
+# configuration, key or sessions are restored.
+for name in "$new_control" "$new_site"; do
+    admin -d postgres -v role="$name" -v password="$new_password" <<'SQL' >/dev/null
+CREATE ROLE :"role" LOGIN PASSWORD :'password';
+SQL
+    roles+=("$name")
+    admin -d postgres -v db="$name" -v role="$name" <<'SQL' >/dev/null
+CREATE DATABASE :"db" OWNER :"role";
+REVOKE CONNECT ON DATABASE :"db" FROM PUBLIC;
+SQL
+    dbs+=("$name")
+done
+mkdir "$d/destination" "$d/destination/private" "$d/destination/publication"
+tar --no-same-owner -xzf "$d/private.tar.gz" -C "$d/destination/private"
+tar --no-same-owner -xzf "$d/publication.tar.gz" -C "$d/destination/publication"
+PGHOST="$FIXTURE_HOST" PGUSER="$new_site" PGPASSWORD="$new_password" pg_restore --no-password --no-owner --no-acl --single-transaction --exit-on-error -d "$new_site" "$d/site.dump"
+export CAPTURE_NEW_CONTROL="$new_control" CAPTURE_NEW_SITE="$new_site" CAPTURE_NEW_PASSWORD="$new_password"
+python3 - <<'PY'
+import os,json,pathlib
+d=pathlib.Path(os.environ['CAPTURE_PROOF'])
+e=os.environ
+def url(name):return f"postgres://{name}:{e['CAPTURE_NEW_PASSWORD']}@{e['FIXTURE_HOST']}:{e['PGPORT']}/{name}"
+source=json.loads(pathlib.Path(e['ACHRIX_TOPOLOGY_FILE']).read_text())
+t={'installation_id':'40000000-0000-4000-8000-000000000001',
+   'control_database_url':url(e['CAPTURE_NEW_CONTROL']),
+   'trusted_hosts':source['trusted_hosts'],
+   'sites':[{'id':e['SITE_A'],'database_url':url(e['CAPTURE_NEW_SITE']),
+             'private_root':str(d/'destination/private'),'publication_root':str(d/'destination/publication')}]}
+p=d/'destination/topology.json';p.write_text(json.dumps(t));p.chmod(0o600)
+PY
+unset CAPTURE_NEW_PASSWORD
+# The fixture verifies equality before new login creates any destination session.
+python3 - <<'PY'
+import collections,hashlib,os,pathlib,stat,subprocess
+d=pathlib.Path(os.environ['CAPTURE_PROOF']); source=pathlib.Path(os.environ['FIXTURE_DIR'])
+def query(database,sql):
+    return subprocess.check_output(['psql','-X','-At','-v','ON_ERROR_STOP=1','-d',database,'-c',sql],text=True).strip()
+a=os.environ['FIXTURE_PREFIX']+'_a'; b=os.environ['CAPTURE_NEW_SITE']
+tables=query(a,"SELECT tablename FROM pg_tables WHERE schemaname='public' ORDER BY tablename").splitlines()
+assert tables==query(b,"SELECT tablename FROM pg_tables WHERE schemaname='public' ORDER BY tablename").splitlines()
+for table in tables:
+    ident='"'+table.replace('"','""')+'"'
+    sql=f"SELECT md5(coalesce(string_agg(to_jsonb(t)::text, E'\\n' ORDER BY to_jsonb(t)::text),'')) FROM public.{ident} t"
+    assert query(a,sql)==query(b,sql),table
+assert query(a,"SELECT coalesce(string_agg(sequencename||':'||coalesce(last_value::text,'null'),',' ORDER BY sequencename),'') FROM pg_sequences WHERE schemaname='public'")==query(b,"SELECT coalesce(string_agg(sequencename||':'||coalesce(last_value::text,'null'),',' ORDER BY sequencename),'') FROM pg_sequences WHERE schemaname='public'")
+for name in ('editorial_revisions','media_sources','theme_revisions','publication_generations','accounts'):
+    assert int(query(a,f'SELECT count(*) FROM {name}'))>0,name
+assert query(b,"SELECT to_regclass('interactive_sessions') IS NULL AND to_regclass('shared_credentials') IS NULL")=='t'
+def inspect(root):
+    entries={}; links=collections.defaultdict(list)
+    for folder,dirs,files in os.walk(root,followlinks=False):
+        for name in dirs+files:
+            p=pathlib.Path(folder)/name; k=p.relative_to(root).as_posix(); info=p.lstat()
+            if stat.S_ISLNK(info.st_mode): entries[k]=('link',os.readlink(p))
+            elif stat.S_ISDIR(info.st_mode): entries[k]=('dir',)
+            elif stat.S_ISREG(info.st_mode):
+                with p.open('rb') as f: entries[k]=('file',hashlib.file_digest(f,'sha256').hexdigest())
+                links[(info.st_dev,info.st_ino)].append(k)
+            else: raise AssertionError(k)
+    return entries,sorted(sorted(paths) for paths in links.values() if len(paths)>1)
+for old,new in [('a','private'),('publication-a','publication')]:
+    assert inspect(source/old)==inspect(d/'destination'/new),old
+print(f'PASS: native independent restore, {len(tables)} exact authoritative table snapshots, sequence state, owned file bytes, symbolic and hard-link relations')
+PY
+export ACHRIX_TOPOLOGY_FILE="$d/destination/topology.json"
+export APP_KEY="base64:$(python3 -c 'import base64,secrets;print(base64.b64encode(secrets.token_bytes(32)).decode())')"
+ACHRIX_MIGRATION_TARGET=control "$app" migrate --force
+readarray -t bindings < <(python3 - <<'PY'
+import json,os,pathlib
+m=json.loads((pathlib.Path(os.environ['CAPTURE_PROOF'])/'manifest.json').read_text())
+print(m['public_address']); print(m['management_address']);print(m['preview_address'] or '')
+PY
+)
+# Source A is a root-bound fixture; keeping its existing public binding
+# preserves the canonical addresses of the captured generation. Rebinding
+# is a separate not-yet-qualified product operation.
+args=()
+if [[ -n "${bindings[2]}" ]]; then args+=(--preview-origin "${bindings[2]%/}"); fi
+"$app" achrix:register-site "$SITE_A" --public-origin "${bindings[0]%/}" --management-origin "${bindings[1]%/}" "${args[@]}"
+"$app" achrix:ready --site "$SITE_A"
+test "$(admin -At -d "$new_control" -c 'SELECT count(*) FROM interactive_sessions')" = 0
+test "$(admin -At -d "$new_control" -c 'SELECT count(*) FROM shared_credentials')" = 0
+test "$(admin -At -d "$new_control" -c 'SELECT count(*) FROM shared_site_candidates')" = 0
+cargo test --locked --test web_management postgres_transferred_site -- --ignored --nocapture
+echo 'PASS: selected local account signs in under new installation/key, foreign shared links are not automatically admitted; fixture restore only, no product restore/rebind/activation claim'

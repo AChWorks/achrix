@@ -11,6 +11,34 @@ use std::{
 };
 use uuid::Uuid;
 
+pub(crate) mod capture;
+
+#[derive(Clone, Copy)]
+pub(crate) struct OfflineCapture;
+
+/// Compiled identity is available even without installation configuration.
+/// Source is supplied by the exact-source packaging build, not guessed from
+/// an installed directory, a tag, or the mutable latest release.
+#[derive(serde::Serialize)]
+pub struct BuildInfo {
+    pub product: &'static str,
+    pub version: &'static str,
+    pub source_commit: Option<&'static str>,
+    pub target: &'static str,
+    pub profile: &'static str,
+}
+
+pub fn build_info() -> BuildInfo {
+    let source = env!("ACHRIX_COMPILED_SOURCE");
+    BuildInfo {
+        product: "achrix",
+        version: env!("CARGO_PKG_VERSION"),
+        source_commit: (!source.is_empty()).then_some(source),
+        target: env!("ACHRIX_COMPILED_TARGET"),
+        profile: env!("ACHRIX_COMPILED_PROFILE"),
+    }
+}
+
 #[derive(Clone)]
 pub(crate) struct SetupContext {
     pub topology_path: PathBuf,
@@ -31,6 +59,33 @@ pub fn lock(topology_path: &Path) -> Result<File> {
     Ok(file)
 }
 
+/// Offline maintenance excludes every enrolled application process, not
+/// just the commands that take the short host mutation lock. The protected
+/// installation directory is stable across atomic topology-file replacement.
+pub fn runtime_lease(topology_path: &Path, exclusive: bool) -> Result<File> {
+    let parent = topology_path
+        .parent()
+        .ok_or_else(|| Error::msg("Protected topology has no installation directory"))?;
+    let file = File::open(parent)?;
+    let acquired = if exclusive {
+        file.try_lock()
+    } else {
+        file.try_lock_shared()
+    };
+    match acquired {
+        Ok(()) => Ok(file),
+        Err(std::fs::TryLockError::WouldBlock) if exclusive => Err(Error::msg(
+            "Installation writers are active; stop the owned application processes before offline capture",
+        )),
+        Err(std::fs::TryLockError::WouldBlock) => Err(Error::msg(
+            "Installation offline maintenance is active; retry after it completes",
+        )),
+        Err(error) => Err(Error::msg(format!(
+            "Cannot acquire installation runtime lease: {error}"
+        ))),
+    }
+}
+
 pub(crate) async fn register_site(
     topology: &Topology,
     id: Uuid,
@@ -41,4 +96,27 @@ pub(crate) async fn register_site(
     catalog::register(topology, &id.to_string(), public, management, preview).await?;
     crate::accounts::reconcile_registered_site(id).await.map_err(|e|
         e.context("Site registration retained; shared membership discovery reconciliation incomplete. Retry the exact registered site"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn offline_capture_excludes_enrolled_processes_across_topology_replacement() {
+        let dir = tempfile::tempdir().unwrap();
+        let first = dir.path().join("first.json");
+        let second = dir.path().join("second.json");
+        let one = runtime_lease(&first, false).unwrap();
+        let two = runtime_lease(&second, false).unwrap();
+        assert!(runtime_lease(&first, true).is_err());
+        drop(one);
+        assert!(runtime_lease(&first, true).is_err());
+        drop(two);
+        let offline = runtime_lease(&first, true).unwrap();
+        assert!(runtime_lease(&second, false).is_err());
+        assert!(runtime_lease(&second, true).is_err());
+        drop(offline);
+        assert!(runtime_lease(&second, false).is_ok());
+    }
 }

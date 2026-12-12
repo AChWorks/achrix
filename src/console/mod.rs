@@ -62,6 +62,36 @@ async fn register_site(
     Ok(())
 }
 
+/// Capture the selected site into a private, portable file while the
+/// installation's enrolled writers are stopped. Source data is not changed.
+#[command("achrix:capture-site")]
+async fn capture_site(
+    #[arg(long)] site: String,
+    #[arg(long)] output: std::path::PathBuf,
+    console: &mut Console,
+) -> laravel::Result<()> {
+    let result = crate::lifecycle::capture::capture(parse_id(&site)?, output).await?;
+    console.success(format!("Site capture written: {}", result.path.display()));
+    console.info(format!("SHA256: {}", result.sha256));
+    console.info(format!("Bytes: {}", result.bytes));
+    console.info("Capture integrity verified. Keep this private file and its digest protected; independent restoration and activation have not been performed.");
+    Ok(())
+}
+
+/// Verify an exact portable capture without extracting or restoring it.
+#[command("achrix:verify-capture")]
+async fn verify_capture(
+    #[arg(long)] bundle: std::path::PathBuf,
+    #[arg(long)] sha256: String,
+    console: &mut Console,
+) -> laravel::Result<()> {
+    let observed =
+        laravel::task::spawn_blocking(move || crate::lifecycle::capture::verify(&bundle, &sha256))
+            .await??;
+    console.success(observed);
+    Ok(())
+}
+
 /// Reclaim only unreachable publication artifacts after the serving profile
 /// has drained its shared reader leases. Retain exact operation receipts.
 #[command("achrix:reclaim-publication")]

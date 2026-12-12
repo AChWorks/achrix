@@ -23,6 +23,20 @@ pub fn configure(
     configure_inner(env, topology, target, allow_initial, topology_path, None)
 }
 
+pub fn configure_capture(
+    env: Env,
+    topology: Topology,
+    topology_path: PathBuf,
+) -> laravel::Result<ApplicationBuilder> {
+    Ok(
+        configure_inner(env, topology, None, false, topology_path, None)?.with_config(
+            |config, _| {
+                config.set(crate::lifecycle::OfflineCapture);
+            },
+        ),
+    )
+}
+
 pub fn configure_setup(
     env: Env,
     topology: Topology,

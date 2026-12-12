@@ -2703,3 +2703,45 @@ async fn postgres_publication_growth() -> Result<()> {
 async fn postgres_themes() -> Result<()> {
     themes::run(&application()).await
 }
+
+#[laravel::test]
+#[ignore = "requires independent restored destination from check-site-capture.sh"]
+async fn postgres_transferred_site() -> Result<()> {
+    let app = application();
+    let signed = login(&app, A, "owner", "synthetic-local-a-password", "local").await;
+    assert_eq!(props(&signed)["actor"]["id"], "1");
+    let posts = page(&app, &format!("{A}?view=posts"), Some(&signed)).await;
+    assert_eq!(
+        props(&posts)["editorial_context"]["public_address"],
+        "https://a.example.test/"
+    );
+    app.scope(async || {
+        let config = laravel::config();
+        let topology = config.section::<Topology>();
+        assert_eq!(
+            topology
+                .identity(app::config::topology::Scope::Control)
+                .to_string(),
+            "40000000-0000-4000-8000-000000000001"
+        );
+        let site = db::connection("site:10000000-0000-4000-8000-000000000002")?;
+        assert!(
+            site.query("SELECT count(*) FROM accounts WHERE shared_installation_id IS NOT NULL")
+                .scalar::<i64>()
+                .await?
+                .unwrap_or_default()
+                > 0
+        );
+        let control = db::connection("control")?;
+        assert_eq!(
+            control
+                .query("SELECT count(*) FROM shared_site_candidates")
+                .scalar::<i64>()
+                .await?,
+            Some(0)
+        );
+        Ok::<(), laravel::Error>(())
+    })
+    .await?;
+    Ok(())
+}

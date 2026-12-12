@@ -30,9 +30,20 @@ struct Observed {
 
 impl Observed {
     async fn read(topology: &Topology, id: Uuid) -> Result<Self> {
-        let scope = Scope::Site(id);
         let control =
             ownership::inspect(&db::connection("control")?, topology, Scope::Control, true).await?;
+        let inventory = catalog::setup_inventory(&control).await?;
+        catalog::validate_control_binding(topology, &inventory)?;
+        Self::read_with_control(topology, id, control, inventory).await
+    }
+
+    async fn read_with_control(
+        topology: &Topology,
+        id: Uuid,
+        control: Progress,
+        inventory: Vec<catalog::Site>,
+    ) -> Result<Self> {
+        let scope = Scope::Site(id);
         let site = ownership::inspect(
             &db::connection(&scope.connection_name())?,
             topology,
@@ -46,8 +57,6 @@ impl Observed {
                 crate::app::verify_migration_artifact(target, &config.app.base_path)?;
             }
         }
-        let inventory = catalog::setup_inventory(&control).await?;
-        catalog::validate_control_binding(topology, &inventory)?;
         let root_owned = private_root::inspect(topology, id)?;
         let account_state = if site.has("0003_accounts") {
             accounts::inspect_initial_accounts(id, control.has("0006_shared_site_switching"))
@@ -181,6 +190,117 @@ fn show_progress(console: &mut Console, label: &str, progress: &Progress) {
             progress.pending().len()
         ));
     }
+}
+
+/// Inspect the protected installation without initializing, migrating,
+/// registering, provisioning or starting any resource. This deliberately
+/// distinguishes local preparation from actual live service/login.
+#[command("achrix:status")]
+async fn status(
+    #[arg(long)] site: Option<String>,
+    console: &mut Console,
+    app: &Application,
+) -> Result<()> {
+    let config = app.config();
+    let context = config
+        .get::<SetupContext>()
+        .ok_or_else(|| Error::msg("Run achrix:status directly as a protected host command"))?;
+    let topology = config.section::<Topology>();
+    let _lock = lifecycle::lock(&context.topology_path)?;
+    ensure_topology(context, topology)?;
+    let build = lifecycle::build_info();
+    console.info(format!(
+        "AChrix {} ({}, {})",
+        build.version, build.target, build.profile
+    ));
+    console.info(format!(
+        "Source: {}",
+        build.source_commit.unwrap_or("not recorded in this build")
+    ));
+    console.info(format!(
+        "Installation: {}",
+        topology.identity(Scope::Control)
+    ));
+    if let Some(address) = topology.control_management() {
+        console.info(format!("Control management URL: {}", address.address()));
+    }
+    let control =
+        ownership::inspect(&db::connection("control")?, topology, Scope::Control, true).await?;
+    show_progress(console, "Control database", &control);
+    let inventory = catalog::setup_inventory(&control).await?;
+    catalog::validate_control_binding(topology, &inventory)?;
+    let configured: Vec<_> = topology.site_ids().collect();
+    console.info(format!(
+        "Sites: {} configured, {} registered",
+        configured.len(),
+        inventory.len()
+    ));
+    let selected = match site {
+        Some(id) => {
+            let id = parse_id(&id)?;
+            topology.site(id)?;
+            Some(id)
+        }
+        None if configured.len() == 1 => configured.first().copied(),
+        None => None,
+    };
+    if let Some(id) = selected {
+        let observed = Observed::read_with_control(topology, id, control, inventory).await?;
+        console.info(format!("Site: {id}"));
+        show_progress(
+            console,
+            &format!("Site database ({})", observed.site_database),
+            &observed.site,
+        );
+        console.info(if observed.root_owned {
+            "Private root: retained ownership verified"
+        } else {
+            "Private root: empty, not initialized"
+        });
+        if let Some(site) = observed.registered(id) {
+            console.info(format!(
+                "Site registration: {}",
+                if site.enabled { "enabled" } else { "disabled" }
+            ));
+            console.info(format!("Website: {}", site.public_binding()?.address()));
+            console.info(format!(
+                "Configured management URL: {}",
+                site.management_binding()?.address()
+            ));
+            if let Some(binding) = site.preview_binding()? {
+                console.info(format!("Preview: {}", binding.address()));
+            }
+            if observed.site.ready() {
+                match private_root::verify_publication(topology, id)? {
+                    Some(_) => console.success("Publication root: ownership verified"),
+                    None => console.info("Publication root: not configured"),
+                }
+            }
+        } else {
+            console.info("Site registration: missing");
+        }
+        show_administrator_state(console, observed.account_state);
+    } else if configured.len() > 1 {
+        console.info("Select a site with --site UUID to inspect its database and private root.");
+        for site in inventory {
+            console.info(format!(
+                "{}  {}  {}",
+                site.id,
+                if site.enabled { "enabled" } else { "disabled" },
+                site.management_binding()?.address()
+            ));
+        }
+    }
+    match app.encrypter() {
+        Ok(_) => console.success("Native application key: available"),
+        Err(_) => console.warn("Native application key: missing or invalid; configure APP_KEY"),
+    }
+    match crate::admin::verify_setup_resources() {
+        Ok(()) => console.success("Management build resources: available"),
+        Err(e) => console.warn(format!("Management build resources: {e}")),
+    }
+    console.info("Live service, ingress and administrator login are not verified by this command.");
+    Ok(())
 }
 
 async fn ask_binding(

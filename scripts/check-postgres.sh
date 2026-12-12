@@ -69,10 +69,11 @@ guided['sites'].append({'id':'20000000-0000-4000-8000-000000000003','database_ur
 PY
 unset FIXTURE_PW
 # The actual product UI participates in both one-site and expanded checks.
-test -f public/build/.vite/manifest.json
+resources_root="${ACHRIX_TEST_ARTIFACT_ROOT:-.}"
+test -f "$resources_root/public/build/.vite/manifest.json"
 mkdir -p "$work/public" "$work/resources"
-cp -a public/build "$work/public/"
-cp -a resources/views resources/lang "$work/resources/"
+cp -a "$resources_root/public/build" "$work/public/"
+cp -a "$resources_root/resources/views" "$resources_root/resources/lang" "$work/resources/"
 expect_failure() {
     local scenario="$1" diagnostic="$2"; shift 2
     local log="$work/$scenario.log"
@@ -104,6 +105,11 @@ env ACHRIX_TOPOLOGY_FILE="$GUIDED_TOPOLOGY_FILE" "$app" achrix:ready --site 2000
 env ACHRIX_TOPOLOGY_FILE="$GUIDED_TOPOLOGY_FILE" "$app" achrix:setup --no-interaction
 unset GUIDED_TOPOLOGY_FILE GUIDED_EXPANDED_TOPOLOGY_FILE
 
+"$app" --build-info
+"$app" achrix:status --site "$a" >"$work/initial-status.log" 2>&1
+grep -Fq 'native migration(s) pending' "$work/initial-status.log"
+grep -Fq 'Site registration: missing' "$work/initial-status.log"
+grep -Fq 'Live service, ingress and administrator login are not verified' "$work/initial-status.log"
 expect_failure empty-control-readiness "database is not initialized" "$app" achrix:ready
 expect_failure missing-migration-target "Set ACHRIX_MIGRATION_TARGET" "$app" migrate --force
 # Verify that the native fallback cannot import an implicit schema artifact.
@@ -292,6 +298,13 @@ register "$a" https://a.example.test https://manage-a.example.test
 register "$b" https://a.example.test https://manage-a.example.test --public-base-path /news --management-base-path /team
 test "$(admin -At -d "${prefix}_control" -c "SELECT count(*) FROM shared_site_candidates h JOIN credentials c ON c.id=h.credential_id WHERE c.login='web-fixture-shared'")" = 2
 echo 'PASS: exact registration retry reconstructs retained shared membership discovery'
+if [[ "${ACHRIX_TEST_CAPTURE:-}" = 1 ]]; then
+    bash scripts/check-site-capture.sh "$app"
+fi
+"$app" achrix:status --site "$a" >"$work/retained-status.log" 2>&1
+grep -Fq 'Site registration: enabled' "$work/retained-status.log"
+grep -Fq 'Enabled administrator and credential observed' "$work/retained-status.log"
+grep -Fq 'Live service, ingress and administrator login are not verified' "$work/retained-status.log"
 # Native serving refuses conflicting configuration before startup. These
 # paths are disposable fixtures; no real protected installation is used.
 mkdir -p "$work/unsafe/public"

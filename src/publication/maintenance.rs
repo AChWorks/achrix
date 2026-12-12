@@ -16,28 +16,14 @@ pub struct Reclaimed {
     pub removed_nodes: usize,
 }
 
-/// Operator-only maintenance of a verified owned site. All serving
-/// processes for this root must participate in its shared directory lease.
-/// Refuse a busy lease, unknown pointer, or graph discrepancy before any
-/// logical or physical removal. Never hold the maintenance lock per read.
-pub async fn reclaim(site: Uuid) -> Result<Reclaimed> {
-    let config = laravel::config();
-    let topology = config.section::<Topology>();
-    let scope = Scope::Site(site);
-    if catalog::find(&site.to_string()).await?.is_none() {
-        return Err(Error::msg("Site is not registered"));
-    }
-    ownership::verify_ready(topology, scope).await?;
-    let path =
-        store::root(site)?.ok_or_else(|| Error::msg("Publication root is not configured"))?;
-    let _mutation = store::file_lock(path.clone()).await?;
-    let readers = File::open(&path)?;
-    readers.try_lock().map_err(|error| Error::msg(format!(
-        "Cannot acquire exclusive publication reader lease; drain serving processes before maintenance: {error}"
-    )))?;
-    let tree = Tree::new(path)?;
-    let conn = db::connection(&scope.connection_name())?;
-    let state = store::state(&conn).await?;
+/// Reuse the exact logical/physical graph validation for offline capture
+/// and reclamation. Capture also retains earlier non-detached roots.
+async fn verify_graph(
+    conn: &db::Connection,
+    tree: &Tree,
+    include_retired: bool,
+) -> Result<BTreeMap<Uuid, BTreeMap<String, Uuid>>> {
+    let state = store::state(conn).await?;
     let active = state.root_id.as_deref().map(parse_id).transpose()?;
     if state.active_generation.is_some() != active.is_some() {
         return Err(Error::msg("Active generation has no retained root"));
@@ -70,19 +56,19 @@ pub async fn reclaim(site: Uuid) -> Result<Reclaimed> {
         segment: Option<String>,
         child: Option<String>,
     }
-    let rows: Vec<Live> = conn
-        .query(
-            "WITH RECURSIVE live(id) AS (
+    let rows: Vec<Live> = db::query!(
+        conn,
+        "WITH RECURSIVE live(id) AS (
             SELECT root_id FROM publication_generations
-            WHERE root_id IS NOT NULL AND (
+            WHERE root_id IS NOT NULL AND ({include_retired} OR
                 id=(SELECT active_generation FROM publication_state WHERE singleton)
                 OR id IN (SELECT generation FROM publication_operations WHERE state='prepared'))
             UNION SELECT e.child FROM publication_edges e JOIN live l ON l.id=e.parent
         ) SELECT l.id::text AS id,e.segment,e.child::text AS child
-            FROM live l LEFT JOIN publication_edges e ON e.parent=l.id",
-        )
-        .select_as()
-        .await?;
+            FROM live l LEFT JOIN publication_edges e ON e.parent=l.id"
+    )
+    .select_as()
+    .await?;
     let mut logical = BTreeMap::<Uuid, BTreeMap<String, Uuid>>::new();
     for row in rows {
         let children = logical.entry(parse_id(&row.id)?).or_default();
@@ -96,12 +82,66 @@ pub async fn reclaim(site: Uuid) -> Result<Reclaimed> {
             _ => return Err(Error::msg("Incomplete retained publication graph edge")),
         }
     }
-    let retained = tree.reachable(active.into_iter().chain(prepared))?;
+    let roots = if include_retired {
+        let values: Vec<String> = conn.query("SELECT DISTINCT root_id::text FROM publication_generations WHERE root_id IS NOT NULL").select_as().await?;
+        values
+            .iter()
+            .map(|value| parse_id(value))
+            .collect::<Result<Vec<_>>>()?
+    } else {
+        active.into_iter().chain(prepared).collect()
+    };
+    let retained = tree.reachable(roots)?;
     if retained != logical {
         return Err(Error::msg(
             "Retained publication graph differs from filesystem; no reclamation performed",
         ));
     }
+    Ok(retained)
+}
+
+pub(crate) async fn verify_capture(site: Uuid) -> Result<()> {
+    let conn = db::connection(&Scope::Site(site).connection_name())?;
+    match store::root(site)? {
+        Some(root) => {
+            let tree = Tree::open(root)?;
+            verify_graph(&conn, &tree, true).await?;
+        }
+        None => {
+            let state = store::state(&conn).await?;
+            let retained = conn.query("SELECT EXISTS(SELECT 1 FROM publication_generations WHERE root_id IS NOT NULL) OR EXISTS(SELECT 1 FROM publication_operations WHERE state='prepared')").scalar::<bool>().await?;
+            if state.active_generation.is_some() || retained != Some(false) {
+                return Err(Error::msg(
+                    "Retained publication requires its owned publication root",
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Operator-only maintenance of a verified owned site. All serving
+/// processes for this root must participate in its shared directory lease.
+/// Refuse a busy lease, unknown pointer, or graph discrepancy before any
+/// logical or physical removal. Never hold the maintenance lock per read.
+pub async fn reclaim(site: Uuid) -> Result<Reclaimed> {
+    let config = laravel::config();
+    let topology = config.section::<Topology>();
+    let scope = Scope::Site(site);
+    if catalog::find(&site.to_string()).await?.is_none() {
+        return Err(Error::msg("Site is not registered"));
+    }
+    ownership::verify_ready(topology, scope).await?;
+    let path =
+        store::root(site)?.ok_or_else(|| Error::msg("Publication root is not configured"))?;
+    let _mutation = store::file_lock(path.clone()).await?;
+    let readers = File::open(&path)?;
+    readers.try_lock().map_err(|error| Error::msg(format!(
+        "Cannot acquire exclusive publication reader lease; drain serving processes before maintenance: {error}"
+    )))?;
+    let tree = Tree::new(path)?;
+    let conn = db::connection(&scope.connection_name())?;
+    let retained = verify_graph(&conn, &tree, false).await?;
     let nodes = tree.owned_nodes()?;
     // Retain generation/operation identities and receipts. A historical
     // revision is republished through a new generation, not a retained root.

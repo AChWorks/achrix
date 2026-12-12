@@ -247,3 +247,42 @@ To exercise the actual optional HTTP profile alongside the disposable PostgreSQL
 ### Reclaim abandoned private Media files
 
 `achrix achrix:reclaim-media --site SITE_UUID` is explicit site-scoped maintenance, not version deletion. Run with the protected topology and database configuration. All processes writing that site's private root must use the current Media lease protocol; stop older incompatible writers before maintenance. Current writers hold shared leases through staging and promotion, including native staging copy completion after caller cancellation; new writers wait asynchronously during deliberate maintenance, without exhausting the blocking worker pool. Maintenance refuses a busy exclusive lease. It verifies the owned site and existence of retained known paths, then removes only unrecorded files in recognized immutable-source layouts and abandoned recognized staging directories (including the pinned native local-disk temporary-file layout). Unknown files, profiles, other sites and every recorded original/representation remain untouched. Missing retained bytes refuse reclamation. No database rows or public generation are changed. The operation can be repeated after interruption. Keep ordinary backups and independent ownership of the private root; do not mutate its contents outside these owning operations.
+
+
+## Package D development lifecycle
+
+This is an in-development native slice of the operating contract. It does not establish an official install channel, public release, complete updater, actual aaPanel hosting, automated independent restore or production support.
+
+### Exact native build artifact
+
+From a clean committed checkout with the pinned build tools, build the artifact rather than combining a previous executable with current UI resources:
+
+~~~sh
+python3 scripts/build-artifact.py --profile debug --output-dir target/artifacts
+~~~
+
+The default profile is release; use debug explicitly for disposable development qualification. The builder checks exact source before/after the locked frontend and native builds, records the compiled source/target/profile/version, includes matching UI assets, native views, installed language data, Nginx profile and collected notices, and produces a versioned tar archive, inventory and SHA-256 sidecar. Native migration metadata and the built-in Theme are compiled into the executable. A source checkout/build or local checksum is not a release authentication or distribution authorization. The build/test helper `scripts/check-artifact.py` verifies an independently supplied expected digest, exact file inventory, paths/types and component bytes, and optionally extracts to a new directory. It is not a network installer or permission to execute an untrusted artifact. Ordinary host operators should not have to compile or install Node/Rust; the official artifact delivery and host lifecycle are still Package D work.
+
+The executable can identify its immutable build without reading protected configuration:
+
+~~~sh
+achrix --build-info
+achrix --version
+~~~
+
+An ordinary unbound development compile reports a null source commit; it must not be presented as a source-authenticated release. Use the protected topology and native application environment for `achrix achrix:status` or `achrix achrix:status --site SITE_UUID`. This is a read-only local observation of Control/site migration progress, inventory, exact binding, root ownership, administrator/credential availability and build/key resources. It does not start services, probe ingress or prove real login. For multiple sites, explicit selected-site inspection avoids opening every site database.
+
+### Protected offline site capture
+
+For the current direct single-host development profile, use the **same canonical protected installation directory** for all application processes and lifecycle commands. Stop and confirm termination of all writers of that installation, including older unenrolled executable versions and externally managed writers. The new native application holds a shared installation-directory lease for the entire process; capture acquires the exclusive lease before observation and retains it through archive verification and commit. This coordinates enrolled AChrix invocations, not arbitrary external database/filesystem writers or unenrolled older binaries. The existing short host lifecycle lock still coordinates explicit migrations/setup. Site-scoped drain and actual managed-service coordination remain to qualify. Static readers alone do not mutate the owned publication root. Do not use the capture command as a substitute for verifying the actual deployment's writer ownership.
+
+~~~sh
+achrix achrix:capture-site --site SITE_UUID --output /protected/backups/site.zip
+achrix achrix:verify-capture --bundle /protected/backups/site.zip --sha256 EXPECTED_SHA256
+~~~
+
+Select an existing protected output directory outside native public serving paths and every configured site root. No pre-existing file is replaced. The source site must have verified ownership and native history. Capture verifies current Media and Theme asset bytes and the physical/logical graph of all retained publication roots, then uses compatible native `psql`, `pg_dump` and GNU tar (with gzip) from the operator's PATH. It binds the native PostgreSQL connection to the actual observed selected site/database/role/server identity using a private temporary service configuration; it does not print the credential-bearing URL or include it in the archive. Unsupported native connection options produce a diagnostic rather than silently choosing another database.
+
+The v1 portable ZIP contains a manifest, native PostgreSQL custom dump, private-root tar stream and optional publication-root tar stream. Native tar preserves relative symbolic links and hard-link relationships. Components are streamed to a private file with exact digests/lengths and ZIP64 support; the output is verified and committed without clobbering another file. The manifest includes source installation/site identity, observed bindings, native migration/build identity and PostgreSQL version, not deployment DSNs/TLS secrets/APP_KEY, source Control DB or active browser sessions. It includes local credential hashes and private content; protect the file and its separately recorded digest and use only trusted sources. The verifier checks bytes, not source authentication or safe activation. Restore of arbitrary untrusted SQL dumps is not supported. Capture does not activate, change bindings, retire source data or prove destination login.
+
+With a **disposable** native PostgreSQL server and compatible native clients, set `ACHRIX_TEST_CAPTURE=1` when running `scripts/check-postgres.sh`. The fixture uses actual populated site state and verifies capture refusal while an owned application process is running, private output boundaries, component integrity and no-clobber. It then restores the trusted generated components with native tools into a fresh independent Control and site database/roles, compares authoritative table/sequence state and owned file bytes/link relationships, and exercises the retained local login using the actual native management handlers. Source sessions and shared credential secrets do not transfer. This is a test-only restore procedure, not a general product restore command; changed public binding/canonical regeneration, shared-account recovery, staged restore admission/reentry and actual activation remain separate unfinished acceptance.
