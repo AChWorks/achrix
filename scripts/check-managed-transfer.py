@@ -183,8 +183,58 @@ def qualify_restore(helper, install, port, unit, root, dest, bundle, sha, site):
           "Pre-import exact cancellation retains empty target")
     check(page(port, sibling_address, cookies)["props"]["actor"]["login"] == "owner", "Sibling session retained")
     args = (*args[:-1], str(uuid.uuid4()))
-    plan = json.loads(invoke(helper, install, *args, "--plan", capture=True))
-    invoke(helper, install, *args, "--expected-review", plan["review"]["review_digest"], "--yes")
+    if os.environ.get("ACHRIX_TEST_WEB_RESTORE") == "1":
+        context_site = os.environ["SITE_A"]
+        operation, task = args[-1], str(uuid.uuid4())
+        actor = int(page(port, sibling_address, cookies)["props"]["actor"]["id"])
+        credential = query(os.environ["CAPTURE_NEW_SITE"], f"SELECT local_credential_id FROM accounts WHERE id={actor}")
+        principal = {"scope": "site:" + context_site, "account": actor, "credential": str(uuid.UUID(credential))}
+        enrollment = install / "web-operations.json"
+        host.write_json(enrollment, {"installation": "40000000-0000-4000-8000-000000000001", "tasks": [{
+            "id": task, "kind": "restore", "principal": principal, "context_site": context_site,
+            "target_site": site, "bundle": str(bundle), "sha256": sha}]})
+        enrollment.chmod(0o600)
+        worker = unit.removesuffix(".service") + "-web-operation.service"
+        def post(action, intent, disconnect=False):
+            props = page(port, sibling_address, cookies)["props"]
+            ctx = props["editorial_context"]
+            headers = {"X-CSRF-TOKEN": props["csrf"], "Accept": "application/json",
+                       "Origin": MANAGE, "Referer": sibling_address,
+                       "X-AChrix-Workspace-Actor": ctx["actor_key"], "X-AChrix-Workspace-Site": ctx["site"]}
+            try:
+                status, data, _ = request(port, sibling_address + "?action=host-operation-" + action, cookies,
+                    {"draft_json": json.dumps(intent)}, headers)
+                return status, json.loads(data) if status == 200 else None
+            except (OSError, http.client.HTTPException):
+                if disconnect:
+                    return None, None
+                raise
+        try:
+            intent = {"task": task, "operation_id": operation}
+            status, review = post("review", intent)
+            check(status == 200 and review["site"] == site and review["bundle_sha256"] == sha
+                  and review["source_installation"] != review["installation"], f"Exact reviewed independent source and target: {status}, {review}")
+            check(query(db, "SELECT to_regclass('achrix_ownership') IS NULL") == "t", "Web review has no restore effect")
+            status, _ = post("apply", {**intent, "review_digest": "0"*64})
+            check(status == 409 and query(db, "SELECT to_regclass('achrix_ownership') IS NULL") == "t",
+                  "Web stale restore review has no effect")
+            status, _ = post("apply", {**intent, "review_digest": review["review_digest"]}, disconnect=True)
+            check(status in (200, None), f"Actual web restore admission: {status}")
+            checks.wait_web_receipt(install, operation)
+            current = page(port, sibling_address + "?view=operations", cookies)["props"]["operations"]["host"]
+            check(current["latest"]["operation_id"] == operation and current["latest"]["phase"] == "verified"
+                  and current["latest"]["site"] == site, "Actual verified restore receipt through same enrolled site")
+            status, replay = post("review", intent)
+            check(status == 200 and replay["phase"] == "verified" and replay["bundle_sha256"] == sha,
+                  "Exact enrolled restore reentry without duplicate import")
+            print("PASS: actual web restore to independent empty target, exact bundle and scope, stale review refusal, detached native operation and receipt replay")
+        finally:
+            enrollment.unlink(missing_ok=True)
+            if host.unit_state(worker)["ActiveState"] in ("active", "activating"):
+                command("systemctl", "--user", "stop", worker)
+    else:
+        plan = json.loads(invoke(helper, install, *args, "--plan", capture=True))
+        invoke(helper, install, *args, "--expected-review", plan["review"]["review_digest"], "--yes")
     result = host.read_json(last)
     check(result["phase"] == "verified" and result["result"]["recovered_from"] == "empty"
           and query(control, f"SELECT count(*) FROM sites WHERE id='{site}'") == "0",

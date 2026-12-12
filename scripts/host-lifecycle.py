@@ -1123,12 +1123,39 @@ class WebOperations:
                 and web.get("context_site") == task["context_site"]
                 and (operation is None or web.get("operation_id") == operation))
 
+    @staticmethod
+    def review_scope(kind, site, artifact, native, previous=None):
+        # The owning native plan is the source of truth for the effect.
+        # Project only operator-relevant identity, never physical paths,
+        # database connection information or raw protected receipts.
+        value = {"artifact": artifact}
+        if kind == "update":
+            build = native["build"]
+            value.update({"site": None, "previous_artifact": previous,
+                          "candidate_version": build["version"],
+                          "candidate_source": build.get("source_commit"),
+                          "registered_sites": len(native["registered_sites"]),
+                          "pending_migrations": sum(len(t["pending"]) for t in native["targets"])})
+        elif kind == "capture":
+            value.update({"site": site, "public_address": native["public_address"],
+                          "management_address": native["management_address"]})
+        else:
+            value.update({"site": site, "source_installation": native["source_installation"],
+                          "bundle_sha256": native["sha256"],
+                          "public_address": native["source_public_address"],
+                          "management_address": native["source_management_address"]})
+        return value
+
     def project(self, receipt, principal, tasks):
         if not receipt or not any(self.matches(receipt, principal, task) for task in tasks):
             return None
         result = self.install.transition_summary(receipt)
-        return {key: result[key] for key in ("artifact", "phase", "site", "outcome") if key in result} | {
-            "kind": "update" if result["kind"] == "apply" else result["kind"],
+        kind = "update" if result["kind"] == "apply" else result["kind"]
+        return {
+            "kind": kind, "phase": result["phase"], "outcome": result.get("outcome"),
+            **self.review_scope(kind, result.get("site"), result["artifact"],
+                                receipt["plan"] if kind == "update" else receipt["review"],
+                                receipt.get("previous")),
             "installation": self.install.config["installation"],
             "drains_installation": True,
             "operation_id": receipt["web"]["operation_id"], "task": receipt["web"]["task"]}
@@ -1157,7 +1184,7 @@ class WebOperations:
                 "recovery_required": bool(self.install.pending.exists() or
                                           (receipt and receipt.get("phase") == "activation_pending")),
                 "tasks": [{"id": task["id"], "kind": task["kind"],
-                           "target_site": task.get("target_site", task["context_site"])} for task in tasks],
+                           "target_site": None if task["kind"] == "update" else task.get("target_site", task["context_site"])} for task in tasks],
                 "latest": self.project(receipt, principal, tasks)}
 
     def selected(self, principal, context_site, task_id):
@@ -1211,13 +1238,13 @@ class WebOperations:
                 archive, digest, release = args
                 native = self.install.apply(archive, digest, False, 30, True, release)
                 candidate = digest
-                target = context_site
+                scope = self.review_scope("update", None, candidate, native["native_plan"], native["active_artifact"])
             else:
                 target, path, digest = args
                 native = self.install.site_operation(task["kind"], target, path, operation, "plan", 30, digest)
-                candidate = native["artifact"]
+                scope = self.review_scope(task["kind"], target, native["artifact"], native["review"])
         preview = {"kind": task["kind"], "phase": "review_required", "task": task["id"],
-                   "operation_id": operation, "site": target, "artifact": candidate,
+                   "operation_id": operation, **scope,
                    "installation": self.install.config["installation"],
                    "drains_installation": True}
         preview["review_digest"] = self.review_digest(task, {"native": native, "operation": operation})

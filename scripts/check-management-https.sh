@@ -368,9 +368,13 @@ path.chmod(0o600)
 PYWEB
     python3 "$helper" --root "$managed" configure --topology "$ACHRIX_TOPOLOGY_FILE" --environment "$ACHRIX_TEST_WEB_ENV" --port "$backend"
     managed_unit="achrix-$CONTROL_ID.service"
+    managed_worker="achrix-$CONTROL_ID-web-operation.service"
+    test "$(systemctl --user show "$managed_unit" --property=LoadState --value)" = not-found
+    test "$(systemctl --user show "$managed_worker" --property=LoadState --value)" = not-found
     # The exact test-owned unit was configured in this block. Preserve
     # native data even if the browser assertion interrupts qualification.
     cleanup_managed() {
+        if systemctl --user is-active --quiet "$managed_worker"; then systemctl --user stop "$managed_worker"; fi
         python3 "$helper" --root "$managed" remove --yes || {
             systemctl --user stop "$managed_unit" || true
             systemctl --user disable "$managed_unit" || true

@@ -105,7 +105,7 @@ pub(super) async fn view(actor: &Principal, site: Uuid) -> Result<OperationsView
 struct HostTask {
     id: Uuid,
     kind: String,
-    target_site: Uuid,
+    target_site: Option<Uuid>,
 }
 
 #[derive(Deserialize, Serialize)]
@@ -151,6 +151,15 @@ pub(super) struct HostReview {
     artifact: Option<String>,
     installation: Option<Uuid>,
     drains_installation: Option<bool>,
+    previous_artifact: Option<String>,
+    candidate_version: Option<String>,
+    candidate_source: Option<String>,
+    registered_sites: Option<usize>,
+    pending_migrations: Option<usize>,
+    source_installation: Option<Uuid>,
+    bundle_sha256: Option<String>,
+    public_address: Option<String>,
+    management_address: Option<String>,
     review_digest: Option<String>,
     outcome: Option<String>,
 }

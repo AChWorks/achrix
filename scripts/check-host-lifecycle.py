@@ -643,6 +643,81 @@ def qualify_managed_capture(helper, install, root, prefix, unit):
     print("PASS: managed capture respects previously stopped service")
 
 
+def web_post(port, action, intent, cookies, address="/", disconnect=False):
+    current = page(port, address, cookies)["props"]
+    ctx = current["editorial_context"]
+    headers = {"Content-Type": "application/json", "X-CSRF-TOKEN": current["csrf"],
+               "Accept": "application/json", "Origin": "https://manage-a.example.test",
+               "Referer": "https://manage-a.example.test" + address,
+               "X-AChrix-Workspace-Actor": ctx["actor_key"], "X-AChrix-Workspace-Site": ctx["site"]}
+    payload = json.dumps({"draft_json": json.dumps(intent)})
+    try:
+        status, data = http_page(port, address + "?action=host-operation-" + action, cookies, "POST", payload, headers)
+    except (OSError, http.client.HTTPException):
+        if disconnect:
+            return None, None
+        raise
+    return status, json.loads(data) if status == 200 else None
+
+
+def wait_web_receipt(install, operation, timeout=90):
+    end = time.monotonic() + timeout
+    while time.monotonic() < end:
+        if (install / "last-transition.json").exists():
+            last = host.read_json(install / "last-transition.json")
+            if last.get("web", {}).get("operation_id") == operation and last.get("phase") == "verified":
+                return last
+        time.sleep(.25)
+    pending = install / "transition.json"
+    raise AssertionError(f"Web operation did not verify; retained phase: {host.read_json(pending).get('phase') if pending.exists() else 'none'}")
+
+
+def qualify_distinct_web_update(install, prefix, unit, port, cookies_a, cookies_b, receipt, candidate):
+    """Real previous managed build -> trusted distinct candidate through web."""
+    check(receipt is not None, "Exact trusted candidate release receipt required")
+    site = os.environ["SITE_A"]
+    prior = page(port, "/?view=operations", cookies_a)["props"]
+    actor = prior["actor"]["id"]
+    credential = query(prefix + "_a", f"SELECT local_credential_id FROM accounts WHERE id={int(actor)}")
+    principal = {"scope": "site:" + site, "account": int(actor), "credential": str(uuid.UUID(credential))}
+    task, op = str(uuid.uuid4()), str(uuid.uuid4())
+    enrollment = install / "web-operations.json"
+    host.write_json(enrollment, {"installation": os.environ["CONTROL_ID"], "tasks": [{
+        "id": task, "kind": "update", "principal": principal, "context_site": site, "receipt": str(receipt)}]})
+    enrollment.chmod(0o600)
+    worker = unit.removesuffix(".service") + "-web-operation.service"
+    try:
+        before = page(port, "/?view=operations", cookies_a)["props"]["operations"]
+        old = before["host"]["artifact"]
+        expected = digest(candidate)
+        pid = host.unit_state(unit)["MainPID"]
+        check(old != expected and before["host"]["local_health_verified"], "Healthy distinct previous artifact")
+        intent = {"task": task, "operation_id": op}
+        status, review = web_post(port, "review", intent, cookies_a)
+        check(status == 200 and review["artifact"] == expected and review["phase"] == "review_required",
+              f"Exact trusted distinct-build review: {status}, {review}")
+        status, _ = web_post(port, "apply", {**intent, "review_digest": review["review_digest"]}, cookies_a, disconnect=True)
+        check(status in (None, 200), f"Actual distinct update dispatch: {status}")
+        result = wait_web_receipt(install, op)
+        check(result["previous"] == old and result["candidate"] == expected, "Retained previous and candidate identity")
+        check(result["selected_release"] == host.release_module().read_receipt(receipt).record(), "Trusted release identity retained")
+        after = page(port, "/?view=operations", cookies_a)["props"]["operations"]
+        check(after["host"]["artifact"] == expected and after["host"]["local_health_verified"]
+              and after["host"]["latest"]["operation_id"] == op
+              and after["build"]["source_commit"] == result["plan"]["build"]["source_commit"]
+              and host.unit_state(unit)["MainPID"] != pid, "Distinct installed executable, restart and exact receipt verified")
+        assert_actor(port, "/", cookies_a)
+        assert_actor(port, "/team", cookies_b)
+        status, replay = web_post(port, "review", intent, cookies_a)
+        check(status == 200 and replay["phase"] == "verified" and replay["site"] is None
+              and replay["previous_artifact"] == old, "Exact completed update replay and true installation scope")
+        print("PASS: actual distinct trusted web update, exact selected release, application restart, native sessions and retained review scope")
+    finally:
+        enrollment.unlink(missing_ok=True)
+        if host.unit_state(worker)["ActiveState"] in ("active", "activating"):
+            command("systemctl", "--user", "stop", worker)
+
+
 def qualify_web_operations(helper, install, root, prefix, unit, port, cookies_a, cookies_b, receipt):
     """Actual management HTTP admission, independent systemd dispatch and retained result."""
     site = os.environ["SITE_A"]
@@ -660,20 +735,7 @@ def qualify_web_operations(helper, install, root, prefix, unit, port, cookies_a,
     enrollment = install / "web-operations.json"
 
     def post(action, intent, cookies=cookies_a, address="/", disconnect=False):
-        current = page(port, address, cookies)["props"]
-        ctx = current["editorial_context"]
-        headers = {"Content-Type": "application/json", "X-CSRF-TOKEN": current["csrf"],
-                   "Accept": "application/json", "Origin": "https://manage-a.example.test",
-                   "Referer": "https://manage-a.example.test" + address,
-                   "X-AChrix-Workspace-Actor": ctx["actor_key"], "X-AChrix-Workspace-Site": ctx["site"]}
-        payload = json.dumps({"draft_json": json.dumps(intent)})
-        try:
-            status, data = http_page(port, address + "?action=host-operation-" + action, cookies, "POST", payload, headers)
-        except (OSError, http.client.HTTPException):
-            if disconnect:
-                return None, None
-            raise
-        return status, json.loads(data) if status == 200 else None
+        return web_post(port, action, intent, cookies, address, disconnect)
 
     intent = {"task": task, "operation_id": op}
     status, _ = post("review", intent)
@@ -703,16 +765,7 @@ def qualify_web_operations(helper, install, root, prefix, unit, port, cookies_a,
         check(status in (200, None), f"Actual HTTP dispatch: {status}, {result}")
         # The application may already be stopping before the HTTP reply.
         # Independently observe the exact retained native receipt and service.
-        end = time.monotonic() + 90
-        while time.monotonic() < end:
-            if (install / "last-transition.json").exists():
-                last = host.read_json(install / "last-transition.json")
-                if last.get("web", {}).get("operation_id") == op and last.get("phase") == "verified":
-                    break
-            time.sleep(.25)
-        else:
-            pending = install / "transition.json"
-            raise AssertionError(f"Web capture did not verify; retained phase: {host.read_json(pending).get('phase') if pending.exists() else 'none'}")
+        wait_web_receipt(install, op)
         check((capture / (op + ".zip")).is_file(), "Exact retained capture file")
         check(host.unit_state(unit)["MainPID"] != before, "Actual managed application drained and restarted")
         assert_actor(port, "/", cookies_a)
@@ -727,7 +780,9 @@ def qualify_web_operations(helper, install, root, prefix, unit, port, cookies_a,
         if receipt is not None:
             update = {"task": update_task, "operation_id": str(uuid.uuid4())}
             status, review = post("review", update)
-            check(status == 200, f"Enrolled trusted update review: {status}")
+            check(status == 200 and review["site"] is None and review["registered_sites"] == 2
+                  and review["candidate_version"] and review["candidate_source"]
+                  and review["pending_migrations"] == 0, f"Enrolled trusted installation-wide update review: {status}, {review}")
             before = host.unit_state(unit)["MainPID"]
             status, result = post("apply", {**update, "review_digest": review["review_digest"]})
             check(status == 200 and result["phase"] == "verified"
@@ -822,7 +877,9 @@ def fixture():
             cookies_a = login(port, "/", "synthetic-local-a-password")
             cookies_b = login(port, "/team", "synthetic-local-b-password")
             before = {scope: snapshot_database(prefix + "_" + scope) for scope in ("a", "b")}
-        if previous_path:
+        if previous_path and os.environ.get("ACHRIX_TEST_WEB_UPGRADE") == "1":
+            qualify_distinct_web_update(install, prefix, unit, port, cookies_a, cookies_b, receipt, candidate)
+        elif previous_path:
             # Create only a disposable modeled durable boundary using the
             # same actual candidate stage/native plan. No product failpoint.
             with host.Installation(install).locked():

@@ -30,8 +30,13 @@ try{
     await task.focus()
     await task.press('Enter')
     await page.getByRole('button',{name:'Confirm operation',exact:true}).waitFor()
-    check(await page.getByText('Exact artifact digest',{exact:true}).isVisible(),'Exact native artifact in actual review')
-    await page.getByRole('button',{name:'Close review',exact:true}).click()
+    const review=page.getByRole('region',{name:'Review operation',exact:true})
+    check(await review.getByRole('heading',{name:'Review operation',exact:true}).evaluate(el=>document.activeElement===el),'Keyboard focus enters review')
+    await review.locator('summary').focus()
+    await page.keyboard.press('Enter')
+    check(await review.getByText('Exact artifact digest',{exact:true}).isVisible(),'Exact native artifact in actual review details')
+    await review.getByRole('button',{name:'Close review',exact:true}).click()
+    await page.waitForFunction(()=>document.activeElement?.textContent==='Review operation')
     check((await readdir(output)).length===0,'Closing review does not execute capture')
     await page.locator('#interface-language').selectOption('fa')
     await page.waitForFunction(()=>document.documentElement.dir==='rtl')
@@ -46,7 +51,27 @@ try{
     const confirm=page.getByRole('button',{name:'Confirm operation',exact:true})
     await confirm.waitFor()
     let operation
+    // An actual unreceived request must retain only the exact request ID,
+    // not the previous reviewed digest or credentials across a reload.
+    const applyPattern=url=>url.searchParams.get('action')==='host-operation-apply'
+    const abortBeforeSend=async route=>{
+        operation=JSON.parse(route.request().postDataJSON().draft_json).operation_id
+        await route.abort('internetdisconnected')
+    }
+    await page.route(applyPattern,abortBeforeSend)
+    await confirm.focus()
+    await confirm.press('Enter')
+    await page.getByText('An operation request is not yet confirmed.',{exact:false}).waitFor()
+    check(!!operation&&(await readdir(output)).length===0,'Unreceived request has exact ID and no capture')
+    const pending=await page.evaluate(()=>Object.keys(sessionStorage).filter(key=>key.startsWith('["achrix.host-operation",')).map(key=>JSON.parse(sessionStorage.getItem(key))))
+    check(pending.length===1&&pending[0].operation_id===operation&&Object.keys(pending[0]).sort().join(',')==='operation_id,task','Only non-secret exact request identity retained')
+    await page.unroute(applyPattern,abortBeforeSend)
+    await page.reload()
+    await page.getByRole('button',{name:'Review / resume exact operation',exact:true}).click()
+    await confirm.waitFor()
+    const exact=operation
     let interrupted=false
+    let failedRequest=false
     const session=await context.newCDPSession(page)
     const track=request=>{
         if(request.method()==='POST'&&new URL(request.url()).searchParams.get('action')==='host-operation-apply'){
@@ -54,6 +79,7 @@ try{
         }
     }
     page.on('request',track)
+    page.on('requestfailed',request=>{if(applyPattern(new URL(request.url())))failedRequest=true})
     session.on('Fetch.requestPaused',async event=>{
         try{
             await session.send('Fetch.failRequest',{requestId:event.requestId,errorReason:'ConnectionClosed'})
@@ -72,7 +98,8 @@ try{
         }catch{/* First receipt may still be pending. */}
         await new Promise(resolve=>setTimeout(resolve,250))
     }
-    check(retained&&operation,'Actual browser-originated independent capture verified')
+    check(retained&&operation===exact,'Actual exact recovered browser-originated capture verified')
+    check(interrupted||failedRequest,'Actual acknowledgement was lost, not merely an ordinary reload')
     await context.setOffline(true)
     await session.detach().catch(()=>{})
     await page.close()
@@ -81,8 +108,9 @@ try{
     await page.goto(address+'/?view=operations')
     await page.getByRole('heading',{name:'Latest retained operation',exact:true}).waitFor()
     await page.getByText(operation,{exact:true}).first().waitFor()
+    check(await page.getByText('Verified',{exact:true}).count()>0,'Retained result is verified')
     check(await page.getByRole('button',{name:'Sign out',exact:true}).isVisible(),'Actual same native session after service restart')
     check((await readdir(output)).filter(name=>name.endsWith('.zip')).length===1,'Exact retained capture, no duplicate replay')
-    console.log('PASS: actual enrolled Chromium review/cancel, keyboard, responsive Persian RTL, native capture, '+(interrupted?'discarded HTTP acknowledgement':'service-disconnected acknowledgement')+' and fresh retained receipt/session reentry')
+    console.log('PASS: actual enrolled Chromium review/cancel, keyboard, responsive Persian RTL, unreceived request reload/exact retry, native capture, '+(interrupted?'discarded HTTP acknowledgement':'service-disconnected acknowledgement')+' and fresh retained receipt/session reentry')
     await context.close()
 }finally{await browser.close()}
