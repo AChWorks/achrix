@@ -281,6 +281,68 @@ async function checkManagementBrowser(page, context, { management, control, publ
 }
 
 
+// Real top-level browser navigation: no shared cookies between hosts and
+// no password re-entry at the destination. The fixture supplies both
+// origins and the synthetic memberships created by the route regression.
+async function checkLinkedBrowser(page, context, a, b, control) {
+    const check = (condition,label)=>{ if(!condition)throw new Error(label); };
+    const logout=async()=>{await page.getByRole("button",{name:"Sign out",exact:true}).click();await page.locator("#login-username").waitFor();};
+    const login=async(address,name,password,kind)=>{
+        await page.goto(address);
+        await page.locator("#login-username").fill(name);
+        await page.locator("#login-password").fill(password);
+        if(await page.locator("#login-type").count())await page.locator("#login-type").selectOption(kind);
+        await page.getByRole("button",{name:"Sign in",exact:true}).click();
+        await page.getByRole("button",{name:"Sign out",exact:true}).waitFor();
+    };
+    const switchTo=async(address)=>{
+        const destination=page.locator("form").filter({has:page.getByText(address,{exact:true})});
+        await destination.getByRole("button",{name:"Switch site",exact:true}).click();
+        await page.waitForURL(u=>u.origin===new URL(address).origin&&u.pathname===new URL(address).pathname&&!u.searchParams.has("action")&&!u.hash);
+        await page.getByRole("button",{name:"Sign out",exact:true}).waitFor();
+    };
+    const local="browser-recovery-local", shared="browser-recovery-shared";
+    const localPassword="  synthetic browser local password  ", sharedPassword="synthetic browser shared password";
+    await login(a,local,localPassword,"local");
+    const oldAccount=await page.getByText(/Account ID [0-9]+/).innerText();
+    await page.getByRole("button",{name:"Connect an existing shared identity",exact:true}).click();
+    await page.locator("#associate-current").fill(localPassword);
+    await page.locator("#associate-login").fill(shared);
+    await page.locator("#associate-password").fill(sharedPassword);
+    await page.getByLabel("I confirm that this account will use the selected shared identity instead of its local sign-in.").check();
+    await page.getByRole("button",{name:"Connect an existing shared identity",exact:true}).click();
+    await page.getByRole("status").filter({hasText:"The existing account is connected to the shared identity."}).waitFor();
+    check((await page.getByText(/Account ID [0-9]+/).innerText()).match(/Account ID [0-9]+/)[0]===oldAccount.match(/Account ID [0-9]+/)[0],"Stable account identity");
+    await switchTo(b);
+    check((await page.locator("header").first().innerText()).includes(shared),"Shared target actor");
+    await switchTo(a);
+    check((await page.getByText(/Account ID [0-9]+/).innerText()).match(/Account ID [0-9]+/)[0]===oldAccount.match(/Account ID [0-9]+/)[0],"Matching source retained");
+    await page.goto(b);
+    await logout();
+    await login(b,"owner","synthetic-local-b-password","local");
+    await page.goto(a);
+    await switchTo(b);
+    await page.getByRole("alert").filter({hasText:"A different account is already signed in"}).waitFor();
+    check((await page.locator("header").first().innerText()).includes("owner"),"Different destination account retained");
+    await logout();
+    await page.goto(a);
+    await switchTo(b);
+    check((await page.locator("header").first().innerText()).includes(shared),"New target after logout");
+    await page.goto(control);
+    await login(control,"owner","synthetic-control-password","local");
+    const selected=page.locator("div.py-4").filter({has:page.getByText(b,{exact:true})});
+    await selected.getByRole("link",{name:"Manage",exact:true}).click();
+    await page.getByRole("button",{name:"Recover account",exact:true}).waitFor();
+    await page.getByRole("button",{name:"Recover account",exact:true}).click();
+    const recovery=page.locator("form").filter({has:page.getByLabel("I confirm this exact account should be connected to the selected shared identity.")});
+    await recovery.locator("select").selectOption({label:"web-reassociation-shared"});
+    await recovery.getByLabel("I confirm this exact account should be connected to the selected shared identity.").check();
+    await recovery.getByRole("button",{name:"Recover account",exact:true}).click();
+    await page.getByRole("status").filter({hasText:"The existing account is connected to the shared identity."}).waitFor();
+    check(await page.getByRole("button",{name:"Recover account",exact:true}).count()===0,"Recovered exact unlinked account");
+    console.log("PASS: actual Chromium explicit account association, cross-origin shared switch in both directions, matching destination, different-identity refusal and selected-site recovery");
+}
+
 // Repository-owned executable test. The browser runtime is supplied by the
 // isolated development/test environment, not an application dependency.
 import { createRequire } from "node:module";
@@ -293,7 +355,9 @@ try {
     const context=await browser.newContext();
     try {
         const page=await context.newPage();
-        await checkManagementBrowser(page,context,{
+        if(process.env.ACHRIX_TEST_LINKED_BROWSER==="1") {
+            await checkLinkedBrowser(page,context,process.env.MANAGEMENT_URL+"/",process.env.LINKED_DESTINATION_URL,process.env.CONTROL_URL);
+        } else await checkManagementBrowser(page,context,{
             management:process.env.MANAGEMENT_URL,
             control:process.env.CONTROL_URL,
             publicOrigin:process.env.PUBLIC_URL,

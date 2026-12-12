@@ -257,6 +257,13 @@ test "$(admin -At -d "${prefix}_a" -c "SELECT count(*) FROM credentials WHERE lo
 test "$(admin -At -d "${prefix}_b" -c "SELECT count(*) FROM credentials WHERE login='owner-shared'")" = 0
 # Qualify the actual management handlers, not just representative operations.
 cargo test --locked --test web_management postgres_web_management -- --ignored --nocapture
+# Model the absence of the derived locator after a forward migration;
+# no authoritative membership or credential is removed.
+admin -d "${prefix}_control" -c 'DELETE FROM shared_site_candidates' >/dev/null
+register "$a" https://a.example.test https://manage-a.example.test
+register "$b" https://a.example.test https://manage-a.example.test --public-base-path /news --management-base-path /team
+test "$(admin -At -d "${prefix}_control" -c "SELECT count(*) FROM shared_site_candidates h JOIN credentials c ON c.id=h.credential_id WHERE c.login='web-fixture-shared'")" = 2
+echo 'PASS: exact registration retry reconstructs retained shared membership discovery'
 # Native serving refuses conflicting configuration before startup. These
 # paths are disposable fixtures; no real protected installation is used.
 mkdir -p "$work/unsafe/public"
