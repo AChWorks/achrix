@@ -6,6 +6,8 @@ import importlib.util
 import io
 import json
 from pathlib import Path
+import subprocess
+import sys
 import tarfile
 import tempfile
 import unittest
@@ -256,6 +258,96 @@ class ReleaseTests(unittest.TestCase):
             self.assertEqual(result["user_manager"]["state"], "missing")
             self.assertEqual(result["linger"]["state"], "missing")
             run.assert_not_called()
+
+    def test_standalone_bootstrap_entry_has_no_sibling_dependency(self):
+        with tempfile.TemporaryDirectory() as d:
+            standalone = Path(d) / "achrix-install.py"
+            standalone.write_bytes(Path(release_source.__file__).read_bytes())
+            output = subprocess.run([sys.executable, "-I", standalone, "bootstrap", "--help"],
+                                    cwd=d, text=True, capture_output=True, check=True).stdout
+            self.assertIn("--output-dir", output)
+            self.assertIn("--channel", output)
+            self.assertEqual(list(Path(d).iterdir()), [standalone])
+
+    def test_bootstrap_exact_tools_and_partial_reentry(self):
+        api = FixtureGitHub()
+        choice = release_source.resolve(api, "stable", None, TARGET)
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d)
+            result = release_source.bootstrap(api, choice, root)
+            self.assertFalse(result["host_effects"])
+            tools = Path(result["tools"])
+            self.assertEqual(tools.parent, root)
+            self.assertEqual(Path(result["host_helper"]), tools / "host-lifecycle.py")
+            expected = {Path(name).name: FILES[name] for name in release_source.BOOTSTRAP_TOOLS}
+            self.assertEqual({p.name: p.read_bytes() for p in tools.iterdir()}, expected)
+            self.assertFalse((tools / "achrix").exists())
+            self.assertEqual(api.downloads, 1)
+            inodes = {p.name: p.stat().st_ino for p in tools.iterdir()}
+            self.assertEqual(release_source.bootstrap(api, choice, root), result)
+            self.assertEqual({p.name: p.stat().st_ino for p in tools.iterdir()}, inodes)
+            # A lost acknowledgement after partial materialization recovers
+            # the exact missing file without downloading or replacing others.
+            missing = tools / "host-lifecycle.py"
+            missing.unlink()
+            self.assertEqual(release_source.bootstrap(api, choice, root), result)
+            self.assertEqual(api.downloads, 1)
+            for name in expected:
+                self.assertEqual((tools / name).read_bytes(), expected[name])
+                if name != missing.name:
+                    self.assertEqual((tools / name).stat().st_ino, inodes[name])
+
+    def test_bootstrap_retained_drift_and_unknown_inventory(self):
+        api = FixtureGitHub()
+        choice = release_source.resolve(api, "stable", None, TARGET)
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d)
+            result = release_source.bootstrap(api, choice, root)
+            tools = Path(result["tools"])
+            helper = tools / "host-lifecycle.py"
+            missing = tools / "release-source.py"
+            missing.unlink()
+            helper.write_bytes(b"unrelated retained content")
+            with self.assertRaisesRegex(ValueError, "tool differs"):
+                release_source.bootstrap(api, choice, root)
+            self.assertFalse(missing.exists())
+            self.assertEqual(helper.read_bytes(), b"unrelated retained content")
+            helper.write_bytes(FILES["scripts/host-lifecycle.py"])
+            (tools / "unrelated").write_text("keep")
+            with self.assertRaisesRegex(ValueError, "inventory"):
+                release_source.bootstrap(api, choice, root)
+            self.assertEqual((tools / "unrelated").read_text(), "keep")
+            self.assertFalse(missing.exists())
+            (tools / "unrelated").unlink()
+            missing.symlink_to(helper)
+            with self.assertRaisesRegex(ValueError, "Unexpected retained bootstrap tool"):
+                release_source.bootstrap(api, choice, root)
+            self.assertTrue(missing.is_symlink())
+
+    def test_bootstrap_missing_tool_and_non_tool_component_verification(self):
+        # A valid legacy inventory without a bootstrap helper can still be
+        # inspected locally, but cannot produce the claimed operator tools.
+        old = FILES.pop("scripts/host-lifecycle.py")
+        try:
+            api = FixtureGitHub()
+        finally:
+            FILES["scripts/host-lifecycle.py"] = old
+        choice = release_source.resolve(api, "stable", None, TARGET)
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d)
+            with self.assertRaisesRegex(ValueError, "Required bootstrap tools missing"):
+                release_source.bootstrap(api, choice, root)
+            self.assertFalse((root / ("tools-" + choice.sha256)).exists())
+        api = FixtureGitHub()
+        choice = release_source.resolve(api, "stable", None, TARGET)
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d)
+            result = release_source.fetch(api, choice, root)
+            archive = Path(result["artifact"])
+            archive.write_bytes(b"changed artifact")
+            with self.assertRaisesRegex(ValueError, "byte count"):
+                release_source.bootstrap(api, choice, root)
+            self.assertFalse((root / ("tools-" + choice.sha256)).exists())
 
     def test_https_redirect_policy(self):
         handler = release_source.HttpsRedirect()

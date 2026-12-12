@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: MPL-2.0
-"""Resolve and admit official AChrix GitHub release artifacts, without execution.
+"""Standalone official AChrix release and bootstrap admission, without execution.
 
 This uses the official repository's HTTPS API, release asset digest and tag
 commit as its trust boundary. It is not an independent build attestation.
@@ -9,23 +9,17 @@ The local host lifecycle remains the owner of installation and updates.
 import argparse
 from dataclasses import asdict, dataclass
 import hashlib
-import importlib.util
 import json
 import os
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 import platform
 import re
-import sys
+import shutil
 import tarfile
 import tempfile
 from urllib.error import HTTPError, URLError
 from urllib.parse import quote, urlsplit
 from urllib.request import HTTPRedirectHandler, Request, build_opener
-
-sys.dont_write_bytecode = True
-spec = importlib.util.spec_from_file_location("artifact_check", Path(__file__).with_name("check-artifact.py"))
-artifact_check = importlib.util.module_from_spec(spec)
-spec.loader.exec_module(artifact_check)
 
 REPOSITORY = "AChWorks/achrix"
 API = f"https://api.github.com/repos/{REPOSITORY}"
@@ -40,6 +34,99 @@ ASSET = re.compile(r"achrix-(?P<version>[^/]+)-(?P<short>[0-9a-f]{12})-(?P<targe
 def require(condition, message):
     if not condition:
         raise ValueError(message)
+
+
+def valid_name(name):
+    path = PurePosixPath(name)
+    return (name == path.as_posix() and not path.is_absolute()
+            and bool(path.parts) and all(part not in ("", ".", "..") for part in path.parts)
+            and "\\" not in name and "\x00" not in name)
+
+
+def verify(artifact, expected, output=None, source=None, *, extract_files=None):
+    if not re.fullmatch(r"[0-9a-f]{64}", expected):
+        raise ValueError("Expected an exact SHA-256 build identity")
+    if output is not None and (output.exists() or output.is_symlink()):
+        raise ValueError("Extraction target must be a new directory")
+    # Work from the same open file after hashing to avoid replacing the selected
+    # path between verification and admission. The input must be operator-owned.
+    with artifact.open("rb") as raw:
+        if hashlib.file_digest(raw, "sha256").hexdigest() != expected:
+            raise ValueError("Artifact SHA-256 differs from expected build identity")
+        raw.seek(0)
+        with tarfile.open(fileobj=raw, mode="r:gz") as archive:
+            members = archive.getmembers()
+            names = {m.name for m in members}
+            if len(names) != len(members) or any(not valid_name(m.name) or not m.isfile() for m in members):
+                raise ValueError("Artifact contains duplicate, unsafe or non-regular entries")
+            if "artifact.json" not in names:
+                raise ValueError("Artifact manifest missing")
+            manifest = json.load(archive.extractfile("artifact.json"))
+            build = manifest["build"]
+            if (manifest["format"] != "achrix-install-artifact-v1" or build["product"] != "achrix"
+                    or not re.fullmatch(r"[0-9a-f]{40}", build["source_commit"])
+                    or (source is not None and build["source_commit"] != source)
+                    or build["profile"] not in ("debug", "release")):
+                raise ValueError("Unexpected artifact manifest identity")
+            files = manifest["files"]
+            if names != set(files) | {"artifact.json"} or "artifact.json" in files:
+                raise ValueError("Artifact file inventory differs from manifest")
+            required = {"achrix", "LICENSE", "notices/inventory.json", "notices/NOTICES.txt",
+                        "public/build/.vite/manifest.json", "resources/views/app.html",
+                        "resources/lang/en.ftl", "profiles/nginx/publication.js"}
+            if not required <= files.keys():
+                raise ValueError("Required artifact files missing")
+            if extract_files is not None:
+                require(output is not None and set(extract_files) <= files.keys(),
+                        "Required bootstrap tools missing from selected artifact")
+            # An archive can contain a file-prefix conflict even if all names are
+            # individually valid. Reject before writing a destination.
+            for name in names:
+                if any(str(parent) in names for parent in PurePosixPath(name).parents):
+                    raise ValueError("Artifact contains conflicting file paths")
+            parent = output.parent if output is not None else None
+            if parent is not None:
+                parent.mkdir(parents=True, exist_ok=True)
+            with tempfile.TemporaryDirectory(prefix=".achrix-verified-", dir=parent) as tmp:
+                stage = Path(tmp)
+                for member in members:
+                    name = member.name
+                    mode = 0o755 if name == "achrix" else 0o644
+                    if member.mode != mode:
+                        raise ValueError(f"Unexpected artifact file mode: {name}")
+                    with archive.extractfile(member) as stream:
+                        if name == "artifact.json":
+                            if output is not None and extract_files is None:
+                                (stage / name).write_bytes(stream.read())
+                            continue
+                        record = files[name]
+                        if member.size != record["bytes"]:
+                            raise ValueError(f"Artifact file size differs: {name}")
+                        hasher = hashlib.sha256()
+                        target = stage / name
+                        if output is not None and (extract_files is None or name in extract_files):
+                            target.parent.mkdir(parents=True, exist_ok=True)
+                            with target.open("xb") as file:
+                                for chunk in iter(lambda: stream.read(1024 * 1024), b""):
+                                    hasher.update(chunk)
+                                    file.write(chunk)
+                            target.chmod(mode)
+                        else:
+                            for chunk in iter(lambda: stream.read(1024 * 1024), b""):
+                                hasher.update(chunk)
+                        if hasher.hexdigest() != record["sha256"]:
+                            raise ValueError(f"Artifact file digest differs: {name}")
+                if output is not None:
+                    # The temporary private directory is on the destination
+                    # filesystem. Refuse a concurrent target; never adopt it.
+                    output.mkdir(mode=0o700)
+                    try:
+                        for child in stage.iterdir():
+                            os.rename(child, output / child.name)
+                    except Exception:
+                        shutil.rmtree(output)
+                        raise
+    return manifest["build"]
 
 
 def host_target():
@@ -222,10 +309,10 @@ def resolve(github, channel, tag, target):
                      version, source, value[7:], asset["size"])
 
 
-def verify_selection(path, selection):
+def verify_selection(path, selection, output=None, *, extract_files=None):
     require(path.is_file() and not path.is_symlink(), "Expected an ordinary artifact file")
     require(path.stat().st_size == selection.size, "Artifact byte count differs from official release metadata")
-    build = artifact_check.verify(path, selection.sha256, source=selection.source_commit)
+    build = verify(path, selection.sha256, output, source=selection.source_commit, extract_files=extract_files)
     verify_build(build, selection)
     return build
 
@@ -296,24 +383,87 @@ def fetch(github, selection, directory):
     return {"artifact": str(path.resolve()), "receipt": str(receipt.resolve()), **selection.record()}
 
 
+BOOTSTRAP_TOOLS = frozenset(("scripts/check-artifact.py", "scripts/release-source.py",
+                             "scripts/host-lifecycle.py"))
+
+
+def same_tool(path, expected):
+    # A retained exact partial bootstrap can be resumed, but an unknown
+    # file, link or changed helper must never become executable authority.
+    require(path.is_file() and not path.is_symlink(), f"Unexpected retained bootstrap tool: {path.name}")
+    info = path.stat()
+    require(info.st_uid == os.getuid() and not info.st_mode & 0o022,
+            f"Bootstrap tool must be operator-controlled: {path.name}")
+    with path.open("rb") as actual, expected.open("rb") as source:
+        require(hashlib.file_digest(actual, "sha256").digest() == hashlib.file_digest(source, "sha256").digest(),
+                f"Retained bootstrap tool differs: {path.name}")
+
+
+def bootstrap(github, selection, directory):
+    """Admit the selected release and its exact matching operator tools.
+
+    This is intentionally preparation, not host authority. Existing
+    configure/plan/apply commands own the installation and migration.
+    """
+    result = fetch(github, selection, directory)
+    directory = Path(result["artifact"]).parent
+    tools = directory / ("tools-" + selection.sha256)
+    with tempfile.TemporaryDirectory(prefix=".achrix-bootstrap-", dir=directory) as tmp:
+        stage = Path(tmp) / "admitted"
+        verify_selection(Path(result["artifact"]), selection, stage, extract_files=BOOTSTRAP_TOOLS)
+        expected = {Path(name).name: stage / name for name in BOOTSTRAP_TOOLS}
+        tools.mkdir(mode=0o700, exist_ok=True)
+        require(tools.is_dir() and not tools.is_symlink()
+                and tools.stat().st_uid == os.getuid() and not tools.stat().st_mode & 0o022,
+                "Select an operator-owned bootstrap tools directory")
+        require({p.name for p in tools.iterdir()} <= expected.keys(),
+                "Unexpected retained bootstrap tools inventory; no files were replaced")
+        # Check all existing entries before publishing any missing one.
+        for name, source in expected.items():
+            path = tools / name
+            if path.exists() or path.is_symlink():
+                same_tool(path, source)
+        for name, source in sorted(expected.items()):
+            path = tools / name
+            with source.open("rb") as stream:
+                os.fsync(stream.fileno())
+            try:
+                os.link(source, path)
+            except FileExistsError:
+                same_tool(path, source)
+        sync_dir(tools)
+        sync_dir(directory)
+        require({p.name for p in tools.iterdir()} == expected.keys(),
+                "Bootstrap tools inventory not confirmed")
+        for name, source in expected.items():
+            same_tool(tools / name, source)
+    return {**result, "host_helper": str(tools / "host-lifecycle.py"),
+            "tools": str(tools), "host_effects": False}
+
+
 def main():
     os.umask(0o077)
     parser = argparse.ArgumentParser(description=__doc__)
     sub = parser.add_subparsers(dest="operation", required=True)
-    for operation in ("resolve", "fetch"):
+    for operation in ("resolve", "fetch", "bootstrap"):
         cmd = sub.add_parser(operation)
         cmd.add_argument("--channel", choices=("stable", "development"), required=True)
         cmd.add_argument("--tag", help="exact published release tag; defaults to latest selected channel")
         cmd.add_argument("--target", help="exact download target; defaults to observed GNU/Linux host")
         cmd.add_argument("--timeout", type=float, default=30, help="network inactivity timeout in seconds")
-        if operation == "fetch":
+        if operation in ("fetch", "bootstrap"):
             cmd.add_argument("--output-dir", type=Path, required=True)
     args = parser.parse_args()
     try:
         require(0 < args.timeout < float("inf"), "Choose a positive finite network timeout")
         github = GitHub(args.timeout)
         selection = resolve(github, args.channel, args.tag, args.target or host_target())
-        result = selection.record() if args.operation == "resolve" else fetch(github, selection, args.output_dir)
+        if args.operation == "resolve":
+            result = selection.record()
+        elif args.operation == "fetch":
+            result = fetch(github, selection, args.output_dir)
+        else:
+            result = bootstrap(github, selection, args.output_dir)
         print(json.dumps(result, sort_keys=True, indent=2))
     except (OSError, ValueError, KeyError, TypeError, tarfile.TarError) as exc:
         raise SystemExit(f"AChrix release source: {exc}") from None

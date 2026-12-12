@@ -32,7 +32,7 @@ SQL
 }
 trap cleanup EXIT
 scopes=(control a b guided_control guided_site guided_resume)
-if [[ -n "${ACHRIX_TEST_HOST_ARTIFACT:-}" ]]; then scopes+=(host_control); fi
+if [[ -n "${ACHRIX_TEST_HOST_ARTIFACT:-}" ]]; then scopes+=(host_control host_site); fi
 for scope in "${scopes[@]}"; do
     role="${prefix}_$scope"; db="$role"
     admin -d postgres -v role="$role" -v password="$pw" <<'SQL' >/dev/null
@@ -69,7 +69,12 @@ guided={'installation_id':'20000000-0000-4000-8000-000000000001','control_databa
 guided['sites'].append({'id':'20000000-0000-4000-8000-000000000003','database_url':url('guided_resume'),'private_root':str(root/'guided-resume')})
 (root/'guided-expanded.json').write_text(json.dumps(guided))
 if e.get('ACHRIX_TEST_HOST_ARTIFACT'):
-    (root/'host-empty.json').write_text(json.dumps({'installation_id':'30000000-0000-4000-8000-000000000001','control_database_url':url('host_control'),'trusted_hosts':['127.0.0.1'],'sites':[]}))
+    (root/'host-site').mkdir(mode=0o700)
+    (root/'host-empty.json').write_text(json.dumps({'installation_id':'30000000-0000-4000-8000-000000000001',
+        'control_database_url':url('host_control'),'trusted_proxies':['127.0.0.1'],
+        'trusted_hosts':['127.0.0.1','a.example.test','manage-a.example.test'],
+        'sites':[{'id':'30000000-0000-4000-8000-000000000002','database_url':url('host_site'),
+                  'private_root':str(root/'host-site')}]}))
 PY
 unset FIXTURE_PW
 # The actual product UI participates in both one-site and expanded checks.

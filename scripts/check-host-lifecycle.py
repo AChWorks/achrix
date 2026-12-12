@@ -5,6 +5,7 @@
 Called only by check-postgres.sh, with its independently owned test DBs.
 Optional prior artifacts are exact retained development builds, not releases.
 """
+import errno
 import fcntl
 import hashlib
 import http.client
@@ -14,10 +15,14 @@ import json
 import os
 from pathlib import Path
 import re
+import pty
 import select
 import socket
+import statistics
+import struct
 import subprocess
 import sys
+import termios
 import time
 from urllib.parse import urlsplit
 import uuid
@@ -152,11 +157,11 @@ def artifact_args(path, receipt=None):
 def prepare_release_fixture(candidate, admitted, root):
     # A published release does not exist before its separate Owner gate.
     # For an actual optimized local build, exercise the entire metadata ->
-    # fetch -> receipt -> native host lifecycle path using only a labeled,
+    # bootstrap -> receipt and exact helper -> native host lifecycle path using a labeled,
     # disposable fixture transport. The real bytes are not synthetic.
     build = json.loads((admitted / "artifact.json").read_text())["build"]
     if build["profile"] != "release":
-        return None
+        return None, admitted / "scripts/host-lifecycle.py"
     source = host.release_module()
     tag = "fixture-development-" + build["source_commit"][:12]
     release_id, asset_id = 1, 2
@@ -183,9 +188,18 @@ def prepare_release_fixture(candidate, admitted, root):
 
     api = LocalRelease()
     selection = source.resolve(api, "development", tag, build["target"])
-    output = source.fetch(api, selection, root / "release-fixture")
-    print("PASS: exact optimized native artifact admitted through synthetic official metadata transport (not a published Release)")
-    return Path(output["receipt"])
+    output = source.bootstrap(api, selection, root / "release-fixture")
+    helper = Path(output["host_helper"])
+    check(not output["host_effects"] and helper.parent != admitted / "scripts",
+          "Standalone admission does not run or configure the service")
+    check(set(p.name for p in helper.parent.iterdir()) == {Path(name).name for name in source.BOOTSTRAP_TOOLS},
+          "Exact bootstrap tools, no second executable tree")
+    for name in source.BOOTSTRAP_TOOLS:
+        check(digest(helper.parent / Path(name).name) == digest(admitted / name), "Exact matching operator helper")
+    check(source.bootstrap(api, selection, root / "release-fixture") == output,
+          "Exact bootstrap reentry")
+    print("PASS: standalone bootstrap admits actual optimized artifact and exact operator tools through synthetic official metadata (not a published Release)")
+    return Path(output["receipt"]), helper
 
 
 def assert_release_transition(install, receipt):
@@ -213,6 +227,107 @@ def wait_prior(port, unit, executable):
     raise AssertionError("Exact prior service did not reach health")
 
 
+def setup_first_site(helper, install, password):
+    """Exercise the owning interactive terminal, including actual native input."""
+    prompts = [(b"Website URL (HTTP or HTTPS)", b"https://a.example.test/"),
+               (b"Management URL (HTTP or HTTPS)", b"https://manage-a.example.test/"),
+               (b"Administrator username", b"owner"),
+               (b"Administrator password", password.encode()),
+               (b"Confirm password", password.encode()),
+               (b"Apply this setup plan?", b"y")]
+    argv = [sys.executable, str(helper), "--root", str(install), "setup"]
+    pid, fd = pty.fork()
+    if pid == 0:
+        os.environ.setdefault("TERM", "xterm-256color")
+        os.execv(sys.executable, argv)
+    transcript, buffer, index = b"", b"", 0
+    try:
+        fcntl.ioctl(fd, termios.TIOCSWINSZ, struct.pack("HHHH", 35, 120, 0, 0))
+        deadline = time.monotonic() + 60
+        eof = False
+        while time.monotonic() < deadline:
+            if not eof and select.select([fd], [], [], 0.2)[0]:
+                try:
+                    chunk = os.read(fd, 16384)
+                except OSError as exc:
+                    if exc.errno != errno.EIO:
+                        raise
+                    chunk = b""
+                if not chunk:
+                    eof = True
+                else:
+                    transcript += chunk
+                    buffer += chunk
+                    if index < len(prompts) and prompts[index][0] in buffer:
+                        time.sleep(0.12)
+                        os.write(fd, prompts[index][1] + b"\r")
+                        index += 1
+                        buffer = b""
+            if eof:
+                time.sleep(0.05)
+            child, code = os.waitpid(pid, os.WNOHANG)
+            if child:
+                pid = None
+                check(os.waitstatus_to_exitcode(code) == 0 and index == len(prompts),
+                      "Native managed setup failed: " + transcript.decode(errors="replace").replace(password, "[fixture password]")[-1600:])
+                check(password.encode() not in transcript, "Native setup echoed the password")
+                return
+        raise AssertionError("Native managed setup did not complete; prompt " + str(index) + ": "
+                             + transcript.decode(errors="replace").replace(password, "[fixture password]")[-1200:])
+    finally:
+        os.close(fd)
+        if pid:
+            try:
+                os.kill(pid, 15)
+                os.waitpid(pid, 0)
+            except (ProcessLookupError, ChildProcessError):
+                pass
+
+
+def sample_managed(unit, port, scopes, databases, label):
+    """Small comparable live management workload, not production capacity."""
+    pid = int(host.unit_state(unit)["MainPID"])
+    check(pid > 0, "Expected actual managed PID")
+    root = Path("/proc") / str(pid)
+
+    def ticks():
+        fields = (root / "stat").read_text().rsplit(")", 1)[1].split()
+        return int(fields[11]) + int(fields[12])
+
+    def memory():
+        fields = dict(line.split(":", 1) for line in (root / "status").read_text().splitlines() if ":" in line)
+        return {key: int(fields[key].split()[0]) for key in ("VmRSS", "VmHWM")}
+
+    for path, cookies in scopes:
+        assert_actor(port, path, cookies)
+    initial_memory = memory()
+    begin_cpu = ticks()
+    begin = time.perf_counter()
+    times = []
+    for i in range(60):
+        path, cookies = scopes[i % len(scopes)]
+        started = time.perf_counter()
+        assert_actor(port, path, cookies)
+        times.append((time.perf_counter() - started) * 1000)
+    elapsed = time.perf_counter() - begin
+    cpu = (ticks() - begin_cpu) / os.sysconf("SC_CLK_TCK")
+    after_memory = memory()
+    check(int(host.unit_state(unit)["MainPID"]) == pid, "Sample uses one actual process")
+    connections = {}
+    for db in databases:
+        check(re.fullmatch(r"achrixt_[0-9a-f]{12}_[a-z_]+", db) is not None, "Exact fixture database")
+        connections[db.rsplit("_", 1)[-1]] = int(query("postgres",
+            f"SELECT count(*) FROM pg_stat_activity WHERE datname='{db}' AND backend_type='client backend'"))
+    print("PASS: measured managed profile " + json.dumps({
+        "profile": label, "authenticated_reads": len(times),
+        "median_ms": round(statistics.median(times), 2), "p95_ms": round(sorted(times)[56], 2),
+        "wall_seconds": round(elapsed, 3), "app_cpu_ms_per_read": round(cpu * 1000 / len(times), 3),
+        "app_rss_before_kib": initial_memory["VmRSS"], "app_rss_after_kib": after_memory["VmRSS"],
+        "app_peak_rss_kib": after_memory["VmHWM"], "db_connections_after": connections,
+        "observation": "sequential loopback management, warm authenticated sessions; not capacity"
+    }), flush=True)
+
+
 def fresh_fixture(root, prefix, candidate, helper, environment, receipt):
     fresh = root / "fresh"
     fresh.mkdir(mode=0o700)
@@ -224,9 +339,11 @@ def fresh_fixture(root, prefix, candidate, helper, environment, receipt):
     install = fresh / "host"
     unit = "achrix-30000000-0000-4000-8000-000000000001.service"
     database = prefix + "_host_control"
+    site_database = prefix + "_host_site"
+    port = free_port()
     check(host.unit_state(unit)["LoadState"] == "not-found", "Fresh fixture unit already owned")
     try:
-        invoke(helper, install, "configure", "--topology", topology, "--environment", environment, "--port", free_port())
+        invoke(helper, install, "configure", "--topology", topology, "--environment", environment, "--port", port)
         invoke(helper, install, "plan", *artifact_args(candidate, receipt))
         check(query(database, "SELECT to_regclass('public.migrations') IS NULL") == "t", "Plan does not migrate")
         fd = os.open(config, os.O_RDONLY | os.O_DIRECTORY)
@@ -243,16 +360,43 @@ def fresh_fixture(root, prefix, candidate, helper, environment, receipt):
               "Fresh exact service and listener")
         check(query(database, "SELECT count(*) FROM migrations") == "8", "Actual initial native migrations")
         assert_release_transition(install, receipt)
+        check(query(site_database, "SELECT to_regclass('public.migrations') IS NULL") == "t",
+              "Install does not silently initialize unregistered site")
+        password = "synthetic-host-single-password"
+        setup_first_site(helper, install, password)
+        check(query(database, "SELECT count(*) FROM sites") == "1"
+              and query(database, "SELECT count(*) FROM accounts") == "0",
+              "Actual single-site setup requires no separate Control administrator")
+        cookies = login(port, "/", password)
+        sample_managed(unit, port, [("/", cookies)], [database, site_database], "single-site fresh")
+        # Explicit activation via the enabled unit is a real manager-start
+        # observation, not an operating-system boot or reboot claim.
+        invoke(helper, install, "stop")
+        command("systemctl", "--user", "start", unit)
+        wait_until(lambda: http_ready(port), "Enabled unit did not regain actual health")
+        assert_actor(port, "/", cookies)
+        print("PASS: enabled single-site systemd unit starts directly and retains ordinary login (not OS reboot)")
         invoke(helper, install, "remove", "--yes")
         check(host.unit_state(unit)["LoadState"] == "not-found", "Fresh owned unit removed")
         check(query(database, "SELECT count(*) FROM migrations") == "8", "Ordinary removal keeps migrated DB")
+        check(query(site_database, "SELECT count(*) FROM accounts") == "1", "Removal retains actual site administrator")
         print("PASS: fresh managed install, actual writer-busy refusal, exact retry, native migrations and retained removal")
     finally:
+        maintenance = unit.removesuffix(".service") + "-maintenance.service"
+        if host.unit_state(maintenance).get("MainPID", "0") != "0":
+            command("systemctl", "--user", "stop", maintenance)
         state = host.unit_state(unit)
         if state.get("FragmentPath") and Path(state["FragmentPath"]).resolve() == install / unit:
             command("systemctl", "--user", "stop", unit)
             command("systemctl", "--user", "disable", unit)
             command("systemctl", "--user", "daemon-reload")
+
+
+def http_ready(port):
+    try:
+        return http_page(port, "/up", {}, management=False)[0] == 200
+    except OSError:
+        return False
 
 
 def wait_until(predicate, label, timeout=30):
@@ -479,8 +623,7 @@ def fixture():
     port = free_port()
     candidate = Path(os.environ["ACHRIX_TEST_HOST_ARTIFACT"]).resolve(strict=True)
     admitted = Path(os.environ["ACHRIX_TEST_ARTIFACT_ROOT"]).resolve(strict=True)
-    helper = admitted / "scripts/host-lifecycle.py"
-    receipt = prepare_release_fixture(candidate, admitted, root)
+    receipt, helper = prepare_release_fixture(candidate, admitted, root)
     previous_path = os.environ.get("ACHRIX_TEST_HOST_PRIOR_ARTIFACT")
     prior_c = os.environ.get("ACHRIX_TEST_HOST_PRIOR_C")
     prior_unit = None
@@ -560,6 +703,8 @@ def fixture():
         assert_actor(port, "/", cookies_a)
         assert_actor(port, "/team", cookies_b)
         print("PASS: actual managed build transition retains both native account sessions and current grants")
+        sample_managed(unit, port, [("/", cookies_a), ("/team", cookies_b)],
+                       [prefix + "_control", prefix + "_a", prefix + "_b"], "two populated sites")
         check(before == {scope: snapshot_database(prefix + "_" + scope) for scope in ("a", "b")},
               "All authoritative site tables and sequences unchanged")
         check(files == snapshot_files([Path(os.environ["FIXTURE_DIR"]) / name for name in

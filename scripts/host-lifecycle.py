@@ -918,10 +918,7 @@ class Installation:
 
 
 def release_module():
-    spec = importlib.util.spec_from_file_location("release_source", Path(__file__).with_name("release-source.py"))
-    module = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(module)
-    return module
+    return artifact_check.release_source
 
 
 def selected_artifact(archive, digest, receipt):
