@@ -8,6 +8,7 @@ mod store;
 pub use cookies::ScopedCookies;
 pub use policy::{effective_idle_minutes, idle_policy, set_idle_minutes};
 pub use store::ScopedStore;
+pub(crate) use store::require_current_rotation;
 
 use crate::sites::ingress::verified_management;
 use laravel::{

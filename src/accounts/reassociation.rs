@@ -40,7 +40,7 @@ pub async fn replace_local_with_shared(
     validate_password_input(local_password)?;
     validate_password_input(shared_password)?;
     let actor = auth.user().await?.ok_or_else(|| laravel::abort(401))?;
-    let Scope::Site(_) = actor.scope() else {
+    let Scope::Site(site) = actor.scope() else {
         return Err(laravel::abort(403));
     };
     let account_id = actor.account_id();
@@ -88,6 +88,7 @@ pub async fn replace_local_with_shared(
             || retained.password_hash != shared.password_hash || retained.login != shared.login {
             return Err(conflict());
         }
+        super::shared_sites::remember(site, shared_id).await?;
         let epoch = initial.epoch;
         let id = &shared.id;
         let changed = db::query!(tx, "UPDATE accounts SET local_credential_id=NULL, shared_installation_id={installation}::uuid, shared_credential_id={id}::uuid, epoch=epoch+1 WHERE id={account_id} AND enabled AND epoch={epoch} AND local_credential_id={local_id}::uuid AND NOT EXISTS (SELECT 1 FROM accounts WHERE shared_installation_id={installation}::uuid AND shared_credential_id={id}::uuid)").update().await?;
@@ -144,6 +145,7 @@ pub async fn recover_shared(
             && credentials::by_id(Scope::Control, parse_id(id)?).await?.is_some() {
             return Err(conflict());
         }
+        super::shared_sites::remember(site, shared_id).await?;
         let id = &shared.id;
         let changed = db::query!(tx, "UPDATE accounts SET shared_installation_id={own_installation}::uuid, shared_credential_id={id}::uuid, epoch=epoch+1 WHERE id={account_id} AND epoch={expected_epoch} AND local_credential_id IS NULL AND NOT EXISTS (SELECT 1 FROM accounts WHERE shared_installation_id={own_installation}::uuid AND shared_credential_id={id}::uuid)").update().await?;
         if changed != 1 { return Err(conflict()); }

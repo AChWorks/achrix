@@ -109,13 +109,13 @@ expect_failure wrong-migration-connection "database connection \`site:$a\` isn't
 test "$(admin -At -d "${prefix}_a" -c "SELECT to_regclass('public.migrations') IS NULL")" = t
 # Model the native committed first migration with the second still pending.
 # This is an empty, disposable Control catalog, before any registration.
-admin -d "${prefix}_control" -c "DROP TABLE interactive_sessions, interactive_session_defaults, accounts, credentials, sites; DELETE FROM migrations WHERE migration <> '0001_database_ownership'" >/dev/null
+admin -d "${prefix}_control" -c "DROP TABLE shared_site_switches, shared_site_candidates, interactive_sessions, interactive_session_defaults, accounts, credentials, sites; DELETE FROM migrations WHERE migration <> '0001_database_ownership'" >/dev/null
 expect_failure incomplete-native-history "incomplete migration state" "$app" achrix:ready
 test "$(admin -At -d "${prefix}_control" -c 'SELECT count(*) FROM migrations')" = 1
 test "$(admin -At -d "${prefix}_control" -c "SELECT to_regclass('public.sites') IS NULL")" = t
 migrate control
 test "$(admin -At -d "${prefix}_control" -c 'SELECT identity FROM achrix_ownership')" = "$control"
-test "$(admin -At -d "${prefix}_control" -c 'SELECT count(*) FROM migrations')" = 5
+test "$(admin -At -d "${prefix}_control" -c 'SELECT count(*) FROM migrations')" = 6
 # Unowned retained data is never adopted as a blank site.
 admin -d "${prefix}_a" -c "CREATE TABLE foreign_state (value text); INSERT INTO foreign_state VALUES ('retained')" >/dev/null
 expect_failure unowned-retained-table "unowned nonempty database" env ACHRIX_MIGRATION_TARGET="site:$a" "$app" migrate --force
@@ -140,7 +140,7 @@ migrate "site:$a"
 migrate "site:$b"
 for scope in control a b; do
     expected=2; target="site:$a"
-    if [[ "$scope" = control ]]; then expected=5; target=control; elif [[ "$scope" = b ]]; then target="site:$b"; fi
+    if [[ "$scope" = control ]]; then expected=6; target=control; elif [[ "$scope" = b ]]; then target="site:$b"; fi
     migrate "$target"
     test "$(admin -At -d "${prefix}_$scope" -c 'SELECT count(*) FROM migrations')" = "$expected"
 done
@@ -159,7 +159,7 @@ register "$a" https://a.example.test https://manage-a.example.test
 printf 'site-data' >"$work/a/retained.txt"
 # The previous Control prefix already has its site/account schema.
 # Reenter forward migration with the existing root binding and private data.
-admin -d "${prefix}_control" -c "DROP TABLE interactive_sessions, interactive_session_defaults; ALTER TABLE sites DROP COLUMN session_idle_minutes, DROP COLUMN public_base_path, DROP COLUMN management_base_path; DROP INDEX sites_public_origin_idx, sites_management_origin_idx; DELETE FROM migrations WHERE migration IN ('0004_site_bindings','0005_scoped_sessions')" >/dev/null
+admin -d "${prefix}_control" -c "DROP TABLE shared_site_switches, shared_site_candidates, interactive_sessions, interactive_session_defaults; ALTER TABLE sites DROP COLUMN session_idle_minutes, DROP COLUMN public_base_path, DROP COLUMN management_base_path; DROP INDEX sites_public_origin_idx, sites_management_origin_idx; DELETE FROM migrations WHERE migration IN ('0004_site_bindings','0005_scoped_sessions','0006_shared_site_switching')" >/dev/null
 # The old registration path canonicalized origins but did not reject
 # two distinct site owners at the same address. Retain that representable
 # old state and prove atomic refusal; never guess which owner should win.
@@ -167,7 +167,7 @@ admin -d "${prefix}_control" -c "INSERT INTO sites (id,public_origin,management_
 expect_failure ambiguous-retained-bindings "Ambiguous retained site bindings" migrate control
 test "$(admin -At -d "${prefix}_control" -c "SELECT count(*) FROM sites")" = 2
 test "$(admin -At -d "${prefix}_control" -c "SELECT count(*) FROM information_schema.columns WHERE table_name='sites' AND column_name IN ('public_base_path','management_base_path')")" = 0
-test "$(admin -At -d "${prefix}_control" -c "SELECT count(*) FROM migrations WHERE migration IN ('0004_site_bindings','0005_scoped_sessions')")" = 0
+test "$(admin -At -d "${prefix}_control" -c "SELECT count(*) FROM migrations WHERE migration IN ('0004_site_bindings','0005_scoped_sessions','0006_shared_site_switching')")" = 0
 # Reconcile only the synthetic conflicting catalog record, then reenter.
 admin -d "${prefix}_control" -c "DELETE FROM sites WHERE id='$b'" >/dev/null
 migrate control

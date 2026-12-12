@@ -92,6 +92,11 @@
     "association_conflict": "The account or identity has changed or already has an association. Review the current accounts.",
     "recover_account": "Recover account",
     "recovery_help": "Connect this unlinked account to the intended existing shared identity. Its account ID, permissions, enabled state and history are retained.",
-    "confirm_recovery": "I confirm this exact account should be connected to the selected shared identity."
+    "confirm_recovery": "I confirm this exact account should be connected to the selected shared identity.",
+    "switch_site": "Switch site",
+    "switching_site": "Switching site…",
+    "continue_switch": "Continue",
+    "switch_unavailable": "This site switch is unavailable. Return to the site and start again.",
+    "switch_other_identity": "A different account is already signed in at this site. Sign out there before switching."
   }
 }

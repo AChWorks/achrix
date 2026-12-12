@@ -6,6 +6,7 @@ mod language;
 pub use assets::serve_asset;
 
 use crate::{
+    accounts::switching::{self, SwitchStep},
     accounts::{self, Accounts, CreateAccount, CreationOutcome, Grants, LoginNamespace, Principal},
     config::topology::{Scope, parse_id},
     sessions,
@@ -116,6 +117,7 @@ struct Navigation {
     set_grants: String,
     associate: String,
     recover_shared: String,
+    switch_begin: String,
 }
 fn navigation(binding: &Binding, selected: Option<&str>) -> Navigation {
     let page = |view, site| link(binding, Some(view), site, None, None);
@@ -133,6 +135,7 @@ fn navigation(binding: &Binding, selected: Option<&str>) -> Navigation {
         set_grants: action("set-grants", selected),
         associate: action("associate", None),
         recover_shared: action("recover-shared", selected),
+        switch_begin: action("switch-begin", None),
     }
 }
 
@@ -182,7 +185,20 @@ async fn show(auth: Auth<Principal>, session: Session, request: Request) -> Resu
             .collect::<Vec<_>>(),
     )
     .with_header("cache-control", "private, no-store")
+    .with_header("referrer-policy", "no-referrer")
     .encrypt_history(true);
+    if let Some(step) = q.action.as_deref().and_then(SwitchStep::parse) {
+        if resolved.scope == Scope::Control {
+            return Err(laravel::abort(404));
+        }
+        return Ok(page
+            .with("screen", "switching")
+            .with("navigation", navigation(&resolved.binding, None))
+            .with(
+                "switch_action",
+                link(&resolved.binding, None, None, Some(step.action()), None),
+            ));
+    }
     let Some(actor) = actor else {
         return Ok(page
             .with("screen", "login")
@@ -212,10 +228,15 @@ async fn show(auth: Auth<Principal>, session: Session, request: Request) -> Resu
         .with("actor", serde_json::json!({"id":actor.account_id().to_string(),"login":actor.login(),"grants":actor.grants(),"kind":if actor.is_shared_site() {"shared"} else {"local"}}));
     match screen {
         "overview" => {
-            page = page.with(
-                "can_associate",
-                accounts::association_available(&actor).await?,
-            );
+            page = page
+                .with(
+                    "can_associate",
+                    accounts::association_available(&actor).await?,
+                )
+                .with(
+                    "switch_destinations",
+                    accounts::switch_destinations(&actor).await?,
+                );
         }
         "sites" if control => {
             let rows = catalog::inventory(&actor)
@@ -254,6 +275,16 @@ async fn show(auth: Auth<Principal>, session: Session, request: Request) -> Resu
     Ok(page)
 }
 
+#[laravel::input]
+#[validate(anyone)]
+struct SwitchTarget {
+    site: String,
+}
+#[laravel::input]
+#[validate(anyone)]
+struct SwitchForm {
+    flow: String,
+}
 #[laravel::input]
 #[validate(anyone)]
 struct LoginForm {
@@ -370,7 +401,56 @@ async fn submit(auth: Auth<Principal>, session: Session, request: Request) -> Re
         .get::<String>("admin.locale")
         .unwrap_or_else(|| "en".into());
     let binding = &resolved.binding;
-    match q.action.as_deref() {
+    let action = q.action.as_deref();
+    if action == Some("switch-begin") || action.and_then(SwitchStep::parse).is_some() {
+        let result: Result<Option<switching::Transition>> = async {
+            if action == Some("switch-begin") {
+                let form: SwitchTarget = request.validate().await.map_err(|_| invalid_input())?;
+                return Ok(Some(
+                    switching::begin(
+                        &auth,
+                        &session,
+                        parse_id(&form.site).map_err(|_| invalid_input())?,
+                    )
+                    .await?,
+                ));
+            }
+            let form: SwitchForm = request.validate().await.map_err(|_| invalid_input())?;
+            let locator = parse_id(&form.flow).map_err(|_| invalid_input())?;
+            match action.and_then(SwitchStep::parse).expect("checked step") {
+                SwitchStep::Prepare => {
+                    Ok(Some(switching::prepare(&auth, &session, locator).await?))
+                }
+                SwitchStep::Authorize => {
+                    Ok(Some(switching::authorize(&auth, &session, locator).await?))
+                }
+                SwitchStep::Complete => {
+                    if switching::complete(&auth, &session, locator).await? {
+                        inertia::clear_history()?;
+                    }
+                    Ok(None)
+                }
+            }
+        }
+        .await;
+        return match result {
+            Ok(Some(next)) => Ok(Redirect::to(next.url())
+                .status(303)
+                .with_header("cache-control", "private, no-store")
+                .with_header("referrer-policy", "no-referrer")),
+            Ok(None) => Ok(
+                back(binding, None, None, &locale).with_header("referrer-policy", "no-referrer")
+            ),
+            Err(e) if e.status().as_u16() == 409 => {
+                Ok(back(binding, None, None, &locale).with("admin.error", "switch_other_identity"))
+            }
+            Err(e) if e.status().is_client_error() => {
+                Ok(back(binding, None, None, &locale).with("admin.error", "switch_unavailable"))
+            }
+            Err(e) => Err(e),
+        };
+    }
+    match action {
         Some("login") => {
             if auth.user().await?.is_some() {
                 return Ok(back(binding, None, None, &locale));

@@ -426,6 +426,8 @@ async fn postgres_web_management() -> Result<()> {
         "PASS: actual shared identity creation, independent site links/grants, ordinary separate shared login and scoped logout"
     );
 
+    qualify_switch(&app, &shared_a, &logout, &b).await?;
+
     // Native Inertia returns the requested client URL, not its internal route.
     let persian = page(&app, &format!("{B}?lang=fa&view=overview"), Some(&b)).await;
     let p = props(&persian);
@@ -757,6 +759,73 @@ async fn qualify_reassociation(
     );
     println!(
         "PASS: selected-site transferred-account recovery, existing local credential refusal, exact current-state retry, old session revocation and retained linkage drift"
+    );
+    Ok(())
+}
+
+// A continuation is a native POST, not an Inertia XHR redirect. Simulate
+// navigation with the existing isolated request cookies in this fixture.
+async fn switch_post(
+    app: &Application,
+    url: &str,
+    session: &TestResponse,
+    data: Value,
+) -> TestResponse {
+    app.post(url)
+        .header("x-csrf-token", props(session)["csrf"].as_str().unwrap())
+        .with_cookies_from(session)
+        .json(data)
+        .await
+}
+fn transition(response: &TestResponse) -> (String, String) {
+    response.assert_status(303);
+    let mut url = url::Url::parse(response.header("location").unwrap()).unwrap();
+    let flow = url.fragment().unwrap().to_string();
+    url.set_fragment(None);
+    (url.to_string(), flow)
+}
+async fn qualify_switch(
+    app: &Application,
+    source: &TestResponse,
+    guest: &TestResponse,
+    other: &TestResponse,
+) -> Result<()> {
+    let source_props = props(source);
+    assert_eq!(
+        source_props["switch_destinations"],
+        json!([{"id":SITE_B,"address":B}])
+    );
+    let begin = source_props["navigation"]["switch_begin"].as_str().unwrap();
+    let started = switch_post(app, begin, source, json!({"site":SITE_B})).await;
+    let (prepare, flow) = transition(&started);
+    let target = page(app, &prepare, Some(guest)).await;
+    assert_eq!(props(&target)["screen"], "switching");
+    let prepared = switch_post(app, &prepare, &target, json!({"flow":flow})).await;
+    let (authorize, challenge) = transition(&prepared);
+    let source = page(app, &authorize, Some(source)).await;
+    let authorized = switch_post(app, &authorize, &source, json!({"flow":challenge})).await;
+    let (complete, challenge) = transition(&authorized);
+    let target = page(app, &complete, Some(&target)).await;
+    let completed = switch_post(app, &complete, &target, json!({"flow":challenge})).await;
+    completed.assert_status(303);
+    let logged = page(app, B, Some(&completed)).await;
+    assert_eq!(props(&logged)["actor"]["login"], "web-fixture-shared");
+    assert_eq!(
+        props(&logged)["actor"]["grants"],
+        json!({"administrator":false,"content_read":true,"draft_edit":false})
+    );
+    // Reusing a matching destination is allowed; another active local
+    // account must remain intact even after an explicit source switch.
+    let started = switch_post(app, begin, &source, json!({"site":SITE_B})).await;
+    let (prepare, flow) = transition(&started);
+    let target = page(app, &prepare, Some(other)).await;
+    let refusal = switch_post(app, &prepare, &target, json!({"flow":flow})).await;
+    refusal.assert_status(303);
+    let retained = page(app, B, Some(&refusal)).await;
+    assert_eq!(props(&retained)["actor"]["login"], "owner");
+    assert_eq!(props(&retained)["error"], "switch_other_identity");
+    println!(
+        "PASS: native management switch to a guest destination; target grants and refusal to replace another active identity"
     );
     Ok(())
 }

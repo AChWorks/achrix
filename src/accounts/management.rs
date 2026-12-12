@@ -218,6 +218,7 @@ pub async fn create_linked(
         // cannot retroactively undo an already admitted creation.
         let shared = credentials::by_id(Scope::Control, credential_id)
             .await?.filter(|c| c.enabled).ok_or_else(|| laravel::abort(404))?;
+        super::shared_sites::remember(site, credential_id).await?;
         let shared_id = shared.id;
         if let Some(account) = created_account(tx, &key).await? {
             if account.enabled && account.grants() == grants

@@ -87,8 +87,22 @@ impl Principal {
         &self.credential.login
     }
 
+    pub(super) fn hash_revision(&self) -> i64 {
+        self.credential.hash_revision
+    }
+
     pub fn is_shared_site(&self) -> bool {
         matches!(self.scope, Scope::Site(_)) && self.credential_scope == Scope::Control
+    }
+
+    pub(super) fn same_shared_credential(&self, other: &Self) -> bool {
+        self.is_shared_site()
+            && other.is_shared_site()
+            && self.installation == other.installation
+            && self.credential.id == other.credential.id
+            && self.credential.epoch == other.credential.epoch
+            && self.credential.hash_revision == other.credential.hash_revision
+            && self.credential.password_hash == other.credential.password_hash
     }
 
     pub fn is_local_site(&self) -> bool {
@@ -194,6 +208,20 @@ async fn principal(scope: Scope, account: Account) -> Result<Option<Principal>> 
         credential_scope,
         credential,
     }))
+}
+
+// Resolve only the exact installation-owned shared membership at the
+// verified owning site, using the same native principal as ordinary login.
+pub(super) async fn shared_principal(site: Uuid, credential: Uuid) -> Result<Option<Principal>> {
+    let scope = Scope::Site(site);
+    let conn = connection(scope).await?;
+    let install = installation().to_string();
+    let credential = credential.to_string();
+    let account: Option<Account> = db::query!(conn, "SELECT id, creation_id::text AS creation_id, local_credential_id::text AS local_credential_id, shared_installation_id::text AS shared_installation_id, shared_credential_id::text AS shared_credential_id, enabled, epoch, administrator, content_read, draft_edit FROM accounts WHERE shared_installation_id={install}::uuid AND shared_credential_id={credential}::uuid AND enabled").select_one_as().await?;
+    match account {
+        Some(account) => principal(scope, account).await,
+        None => Ok(None),
+    }
 }
 
 /// Coarse account types for the current site's login form, not a username lookup.

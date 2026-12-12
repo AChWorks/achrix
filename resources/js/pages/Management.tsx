@@ -7,7 +7,7 @@ type Actor = { id: string; login: string; grants: Grants; kind: 'local' | 'share
 type Site = { id: string; public_address: string; management_address: string; enabled: boolean; manage_url: string }
 type Identity = { id: string; login: string; enabled: boolean }
 type Policy = { default_minutes: number; override_minutes: number | null; effective_minutes: number }
-type Navigation = { home: string; accounts: string; settings: string; sign_in: string; sign_out: string; save_settings: string; create_local: string; create_shared: string; create_linked: string; set_grants: string; associate:string; recover_shared:string }
+type Navigation = { home: string; accounts: string; settings: string; sign_in: string; sign_out: string; save_settings: string; create_local: string; create_shared: string; create_linked: string; set_grants: string; associate:string; recover_shared:string; switch_begin:string }
 type Props = {
   locale: string; direction: 'ltr' | 'rtl'; languages: { code: string; name: string }[]; messages: Record<string, string>
   address: string; scope: 'control' | 'site'; screen: string; csrf: string
@@ -17,6 +17,7 @@ type Props = {
   creation_context?: { installation: string; actor_scope: string; target_scope: string }
   creation_result?: { action: string; id: string; message: string; success: boolean } | null
   reassociation_result?: {site:string;account_id:string;epoch:string;shared_id:string;success:boolean}|null
+  switch_destinations?: { id:string; address:string }[]; switch_action?:string;
   can_associate?: boolean; policy?: Policy; notice?: string | null; error?: string | null; errors?: Record<string, string | string[]>
 }
 type Translate = (key: string) => string
@@ -442,6 +443,47 @@ function Sites({p,t}:{p:Props;t:Translate}) {
     </div>)}</div>}
   </section>
 }
+// Capture only the transient correlation value on a full-page handoff.
+// Never put it in Inertia state, persistent browser storage or a URL query.
+const switchLocator = (() => {
+  const url = new URL(window.location.href)
+  if (!['switch-prepare', 'switch-authorize', 'switch-complete'].includes(url.searchParams.get('action') || '')) return ''
+  const value = url.hash.slice(1)
+  window.history.replaceState(window.history.state, '', url.pathname + url.search)
+  return value
+})()
+
+function Switching({p,t}:{p:Props;t:Translate}) {
+  const form = useRef<HTMLFormElement>(null)
+  const sent = useRef(false)
+  useEffect(() => {
+    if (switchLocator && form.current && !sent.current) {
+      sent.current = true
+      form.current.requestSubmit()
+    }
+  }, [])
+  return <main className="flex min-h-dvh items-center justify-center p-4"><section className={panel+' w-full max-w-md space-y-4'}>
+    <h1 className="text-xl font-semibold">{t(switchLocator?'switching_site':'switch_unavailable')}</h1>
+    <p className="break-all text-sm text-slate-600"><bdi>{p.address}</bdi></p>
+    {switchLocator&&<form ref={form} method="post" action={p.switch_action}>
+      <input type="hidden" name="_token" value={p.csrf}/><input type="hidden" name="flow" value={switchLocator}/>
+      <button className={primary} type="submit">{t('continue_switch')}</button>
+    </form>}
+    <a className={secondary} href={p.navigation.home}>{t('overview')}</a>
+  </section></main>
+}
+function SwitchDestinations({p,t}:{p:Props;t:Translate}) {
+  if (!p.switch_destinations?.length) return null
+  return <section className={panel+' space-y-4'}>
+    <h2 className="text-lg font-semibold">{t('switch_site')}</h2>
+    <div className="divide-y divide-slate-200">{p.switch_destinations.map(site=>
+      <form className="flex flex-wrap items-center justify-between gap-3 py-3" key={site.id} method="post" action={p.navigation.switch_begin}>
+        <input type="hidden" name="_token" value={p.csrf}/><input type="hidden" name="site" value={site.id}/>
+        <span className="min-w-0 break-all text-sm"><bdi>{site.address}</bdi></span>
+        <button className={secondary} type="submit">{t('switch_site')}</button>
+      </form>)}</div>
+  </section>
+}
 function Shell({p,t}:{p:Props;t:Translate}) {
   const actor=p.actor!
   const target=p.selected_address||p.address
@@ -468,6 +510,7 @@ function Shell({p,t}:{p:Props;t:Translate}) {
         <header><h1 className="text-2xl font-semibold tracking-tight">{t(p.screen)}</h1><p className="mt-1 break-all text-sm text-slate-500"><bdi>{target}</bdi></p></header>
         <Feedback p={p} t={t}/>
         {p.screen==='overview'&&<section className={panel+' space-y-2'}><p className="text-sm text-slate-600">{t('signed_in_as')}</p><p className="text-xl font-semibold"><bdi className="whitespace-pre-wrap break-all">{actor.login}</bdi></p><p className="text-sm text-slate-600">{t('account_id')} <bdi>{actor.id}</bdi> · {t(actor.kind)}</p><GrantSummary grants={actor.grants} t={t}/></section>}
+        {p.screen==='overview'&&<SwitchDestinations p={p} t={t}/>}
         {p.screen==='overview'&&p.can_associate&&<AssociateAccount p={p} t={t}/>}
         {p.screen==='sites'&&<Sites p={p} t={t}/>}
         {p.screen==='accounts'&&<Accounts key={creationKey(p,'local')??target} p={p} t={t}/>}
@@ -479,5 +522,6 @@ function Shell({p,t}:{p:Props;t:Translate}) {
 export default function Management(p:Props) {
   const t:Translate=(key)=>p.messages[key]??key
   useEffect(()=>{document.documentElement.lang=p.locale;document.documentElement.dir=p.direction},[p.locale,p.direction])
+  if(p.screen==='switching')return <Switching p={p} t={t}/>
   return p.screen==='login'||!p.actor?<Login p={p} t={t}/>:<Shell p={p} t={t}/>
 }
