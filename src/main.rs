@@ -25,10 +25,14 @@ fn run() -> Result<ExitCode> {
         .iter()
         .find(|arg| !arg.starts_with('-'))
         .map(String::as_str);
-    let offline = matches!(command, Some("achrix:capture-site" | "achrix:restore-site"));
+    let offline_site = matches!(command, Some("achrix:capture-site" | "achrix:restore-site"));
+    // Host-managed migration must exclude enrolled runtime writers. The
+    // existing native migration admission/ownership checks still apply.
+    let offline_migration = command == Some("migrate")
+        && env.get::<String>("ACHRIX_OFFLINE_MIGRATION").as_deref() == Some("1");
     // Keep this guard until the entire application invocation exits. The
     // shorter host lifecycle lock still serializes migration/setup phases.
-    let _runtime = app::lifecycle::runtime_lease(&path, offline)?;
+    let _runtime = app::lifecycle::runtime_lease(&path, offline_site || offline_migration)?;
     let migration = args
         .iter()
         .any(|arg| matches!(arg.as_str(), "migrate" | "migrate:status"));
@@ -61,8 +65,13 @@ fn run() -> Result<ExitCode> {
     let setup = args
         .iter()
         .find(|arg| !arg.starts_with('-'))
-        .is_some_and(|arg| matches!(arg.as_str(), "achrix:setup" | "achrix:status"));
-    let lifecycle = offline
+        .is_some_and(|arg| {
+            matches!(
+                arg.as_str(),
+                "achrix:setup" | "achrix:status" | "achrix:host-plan"
+            )
+        });
+    let lifecycle = offline_site
         || migration
         || args.iter().any(|arg| {
             matches!(
@@ -87,7 +96,7 @@ fn run() -> Result<ExitCode> {
             "Protected topology changed; run setup again to review the current targets",
         ));
     }
-    if offline {
+    if offline_site {
         return Ok(app::app::configure_offline(env, topology, path)?.run());
     }
     if setup {

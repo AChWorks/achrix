@@ -75,7 +75,7 @@ pub fn runtime_lease(topology_path: &Path, exclusive: bool) -> Result<File> {
     match acquired {
         Ok(()) => Ok(file),
         Err(std::fs::TryLockError::WouldBlock) if exclusive => Err(Error::msg(
-            "Installation writers are active; stop the owned application processes before offline capture or restore",
+            "Installation writers are active; stop the owned application processes before offline maintenance",
         )),
         Err(std::fs::TryLockError::WouldBlock) => Err(Error::msg(
             "Installation offline maintenance is active; retry after it completes",

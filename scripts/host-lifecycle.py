@@ -1,0 +1,647 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: MPL-2.0
+"""Protected local systemd user-service adapter for exact AChrix artifacts.
+
+Native AChrix owns schema, setup and account/data operations. This adapter
+owns artifact staging, the selected service, durable transition intent and
+activation. It never downloads or authenticates a release by itself.
+"""
+import argparse
+from contextlib import contextmanager
+import fcntl
+import hashlib
+import http.client
+import importlib.util
+import json
+import os
+from pathlib import Path
+import re
+import shutil
+import socket
+import stat
+import subprocess
+import sys
+import tarfile
+import tempfile
+import time
+import uuid
+
+sys.dont_write_bytecode = True
+spec = importlib.util.spec_from_file_location("artifact_check", Path(__file__).with_name("check-artifact.py"))
+artifact_check = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(artifact_check)
+
+
+class HostError(Exception):
+    pass
+
+
+def require(condition, message):
+    if not condition:
+        raise HostError(message)
+
+
+def sha(path):
+    with path.open("rb") as stream:
+        return hashlib.file_digest(stream, "sha256").hexdigest()
+
+
+def sync_dir(path):
+    fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
+def write_atomic(path, data):
+    with tempfile.NamedTemporaryFile(dir=path.parent, prefix=".achrix-pending-", delete=False) as stream:
+        temp = Path(stream.name)
+        try:
+            stream.write(data)
+            stream.flush()
+            os.fsync(stream.fileno())
+            os.replace(temp, path)
+            sync_dir(path.parent)
+        finally:
+            temp.unlink(missing_ok=True)
+
+
+def write_json(path, value):
+    write_atomic(path, (json.dumps(value, sort_keys=True, indent=2) + "\n").encode())
+
+
+def read_json(path):
+    require(path.is_file() and not path.is_symlink(), f"Expected an owned regular file: {path}")
+    return json.loads(path.read_text())
+
+
+def exact_digest(value):
+    require(bool(re.fullmatch(r"[0-9a-f]{64}", value)), "Expected an exact SHA-256 artifact identity")
+    return value
+
+
+def private_file(path):
+    require(path.is_file() and not path.is_symlink(), f"Expected a protected regular file: {path}")
+    meta = path.stat()
+    require(meta.st_uid == os.getuid() and not meta.st_mode & 0o077,
+            f"Protect the operator-owned configuration file (mode 0600): {path}")
+    return path
+
+
+def owned_dir(path):
+    require(path.is_dir() and not path.is_symlink(), f"Expected an owned directory: {path}")
+    meta = path.stat()
+    require(meta.st_uid == os.getuid() and not meta.st_mode & 0o022,
+            f"Directory must be controlled by the selected service user: {path}")
+
+
+def disjoint(a, b):
+    return not a.is_relative_to(b) and not b.is_relative_to(a)
+
+
+def run(args, *, capture=False, allow_failure=False):
+    result = subprocess.run([str(x) for x in args], text=True,
+                            stdout=subprocess.PIPE if capture else None, check=False)
+    if not allow_failure and result.returncode:
+        raise HostError(f"{Path(args[0]).name}: {args[1]} failed (exit {result.returncode})")
+    return result
+
+
+def systemctl(*args, capture=False, allow_failure=False):
+    return run(["systemctl", "--user", *args], capture=capture, allow_failure=allow_failure)
+
+
+def unit_state(name):
+    result = systemctl("show", name, "--no-pager", "--property=LoadState,ActiveState,MainPID,FragmentPath,DropInPaths,UnitFileState",
+                       capture=True, allow_failure=True)
+    fields = dict(line.split("=", 1) for line in result.stdout.splitlines() if "=" in line)
+    require("LoadState" in fields and "ActiveState" in fields,
+            "Cannot inspect the systemd user manager; connect the selected service user's manager first")
+    require(not result.returncode or fields["LoadState"] == "not-found",
+            f"systemd could not inspect {name}")
+    return fields
+
+
+def systemd_string(value):
+    value = str(value)
+    require(not any(ord(c) < 32 or ord(c) == 127 for c in value),
+            "Systemd paths and arguments must not contain control characters")
+    return '"' + value.replace("\\", "\\\\").replace('"', '\\"').replace("%", "%%") + '"'
+
+
+def systemd_path(value):
+    # These directives consume a single path, not an ExecStart argv.
+    value = str(value)
+    systemd_string(value)  # reject nonrepresentable control characters
+    require(value == value.rstrip(), "Systemd path has trailing whitespace")
+    return value.replace("%", "%%")
+
+
+class Installation:
+    def __init__(self, root):
+        self.root = root
+        self.config_file = root / "host.json"
+        self.releases = root / "releases"
+        self.storage = root / "storage"
+        self.current = root / "current"
+        self.pending = root / "transition.json"
+        self.last = root / "last-transition.json"
+        self.config = None
+
+    @contextmanager
+    def locked(self):
+        owned_dir(self.root)
+        with (self.root / ".host.lock").open("a+b") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            yield
+
+    def load(self):
+        self.config = read_json(self.config_file)
+        require(self.config["format"] == "achrix-systemd-user-v1", "Unsupported host configuration")
+        topology = self.topology()
+        require(str(uuid.UUID(topology["installation_id"])) == self.config["installation"],
+                "Protected topology installation identity changed")
+        for site in topology.get("sites", []):
+            for key in ("private_root", "publication_root"):
+                if site.get(key):
+                    require(disjoint(self.root, Path(site[key]).resolve()),
+                            f"Host artifact root overlaps site-owned {key}")
+        private_file(self.environment)
+        owned_dir(self.releases)
+        owned_dir(self.storage)
+        return self
+
+    @property
+    def environment(self):
+        return Path(self.config["environment"])
+
+    @property
+    def topology_path(self):
+        return Path(self.config["topology"])
+
+    def topology(self):
+        return read_json(private_file(self.topology_path))
+
+    @property
+    def unit(self):
+        return f"achrix-{self.config['installation']}.service"
+
+    @property
+    def maintenance_unit(self):
+        return f"achrix-{self.config['installation']}-maintenance.service"
+
+    @property
+    def unit_path(self):
+        return self.root / self.unit
+
+    def configure(self, topology, environment, port, health_host):
+        # EnvironmentFile accepts glob patterns; a literal protected file
+        # must not accidentally load a different file or additional secrets.
+        require(not any(c in str(environment) for c in "*?[]"),
+                "Choose a literal EnvironmentFile path without glob metacharacters")
+        config = {
+            "format": "achrix-systemd-user-v1",
+            "installation": str(uuid.UUID(read_json(private_file(topology))["installation_id"])),
+            "topology": str(topology), "environment": str(private_file(environment)),
+            "port": port, "health_host": health_host,
+        }
+        require(disjoint(self.root, topology) and disjoint(self.root, environment),
+                "Keep topology and environment files outside the managed artifact root")
+        for site in read_json(topology).get("sites", []):
+            for key in ("private_root", "publication_root"):
+                if site.get(key):
+                    require(disjoint(self.root, Path(site[key]).resolve()),
+                            f"Host artifact root overlaps site-owned {key}")
+        if self.config_file.exists():
+            require(read_json(self.config_file) == config, "Retained host configuration differs; no changes made")
+        else:
+            require(set(p.name for p in self.root.iterdir()) <= {".host.lock"},
+                    "Select a dedicated empty host artifact directory; unrelated files are not adopted")
+            write_json(self.config_file, config)
+        # The durable exact configuration precedes creation of its owned
+        # subdirectories, so a lost response is a normal configure retry.
+        for path in (self.releases, self.storage):
+            path.mkdir(mode=0o700, exist_ok=True)
+            owned_dir(path)
+        sync_dir(self.root)
+        self.load()
+        print(f"Configured {self.unit}; data and protected environment remain external")
+
+    def configuration_identity(self):
+        # Protected internal precondition only; do not print hashes of secrets.
+        return {"topology": sha(self.topology_path), "environment": sha(self.environment),
+                "host": sha(self.config_file)}
+
+    def release(self, digest, verify=True):
+        exact_digest(digest)
+        slot = self.releases / digest
+        owned_dir(slot)
+        require(set(p.name for p in slot.iterdir()) == {"tree", "receipt.json"},
+                f"Unknown retained release material: {slot}")
+        receipt = read_json(slot / "receipt.json")
+        tree = slot / "tree"
+        owned_dir(tree)
+        manifest_path = tree / "artifact.json"
+        require(receipt["archive_sha256"] == digest and sha(manifest_path) == receipt["manifest_sha256"],
+                "Retained release manifest differs from staged identity")
+        manifest = read_json(manifest_path)
+        require(manifest["build"] == receipt["build"], "Retained build identity differs")
+        if verify:
+            expected = manifest["files"]
+            expected_dirs = {str(parent) for name in expected
+                             for parent in Path(name).parents if parent != Path(".")}
+            observed = set()
+            for folder, dirs, files in os.walk(tree, followlinks=False):
+                for name in dirs[:]:
+                    path = Path(folder) / name
+                    if path.is_symlink():
+                        require(path == tree / "storage" and path.resolve() == self.storage,
+                                f"Unknown retained release link: {path}")
+                        dirs.remove(name)
+                    else:
+                        require(stat.S_ISDIR(path.lstat().st_mode) and path.relative_to(tree).as_posix() in expected_dirs,
+                                f"Unknown retained release directory: {path}")
+                for name in files:
+                    path = Path(folder) / name
+                    rel = path.relative_to(tree).as_posix()
+                    require(not path.is_symlink() and path.is_file(), f"Unexpected release entry: {rel}")
+                    if rel == "artifact.json":
+                        continue
+                    require(rel in expected, f"Unknown retained release file: {rel}")
+                    meta = path.stat()
+                    record = expected[rel]
+                    require(meta.st_size == record["bytes"] and sha(path) == record["sha256"]
+                            and stat.S_IMODE(meta.st_mode) == (0o755 if rel == "achrix" else 0o644),
+                            f"Retained release bytes or mode differ: {rel}")
+                    observed.add(rel)
+            require(observed == set(expected), "Retained release inventory is incomplete")
+            require((tree / "storage").is_symlink() and (tree / "storage").resolve() == self.storage,
+                    "Retained release storage binding differs")
+        return tree, receipt["build"]
+
+    def active(self):
+        if not self.current.is_symlink():
+            require(not self.current.exists(), "Current artifact is not an owned link")
+            return None
+        target = Path(os.readlink(self.current))
+        require(not target.is_absolute() and len(target.parts) == 3 and target.parts[0] == "releases"
+                and target.parts[2] == "tree", "Current artifact link is not an owned release")
+        digest = exact_digest(target.parts[1])
+        self.release(digest, verify=False)
+        return digest
+
+    def stage(self, archive, digest):
+        digest = exact_digest(digest)
+        destination = self.releases / digest
+        if destination.exists() or destination.is_symlink():
+            return self.release(digest)
+        with tempfile.TemporaryDirectory(prefix=".achrix-stage-", dir=self.releases) as tmp:
+            slot = Path(tmp) / "slot"
+            slot.mkdir(mode=0o700)
+            tree = slot / "tree"
+            build = artifact_check.verify(archive, digest, tree)
+            # Only execute the selected artifact after exact trusted digest
+            # and inventory verification; check actual native compatibility.
+            info = json.loads(run([tree / "achrix", "--build-info"], capture=True).stdout)
+            require(info == build, "Compiled artifact identity differs from manifest")
+            require(not (tree / "storage").exists(), "Artifact must not contain mutable application storage")
+            (tree / "storage").symlink_to(self.storage, target_is_directory=True)
+            for folder, _, files in os.walk(tree, topdown=False, followlinks=False):
+                for name in files:
+                    with (Path(folder) / name).open("rb") as stream:
+                        os.fsync(stream.fileno())
+                sync_dir(Path(folder))
+            write_json(slot / "receipt.json", {"archive_sha256": digest, "manifest_sha256": sha(tree / "artifact.json"),
+                                               "build": build})
+            require(not destination.exists(), "Release appeared during staging; inspect the retained target")
+            os.rename(slot, destination)
+            sync_dir(self.releases)
+        return self.release(digest, verify=False)
+
+    def argv(self, tree):
+        return ["/usr/bin/env", "-u", "ACHRIX_MIGRATION_TARGET", "-u", "ACHRIX_EXPECT_TOPOLOGY_REVISION",
+                "-u", "ACHRIX_OFFLINE_MIGRATION", f"APP_BASE_PATH={tree}",
+                f"ACHRIX_TOPOLOGY_FILE={self.topology_path}", "SERVER_HOST=127.0.0.1",
+                f"SERVER_PORT={self.config['port']}"]
+
+    def native(self, tree, *args, migration=None, topology_revision=None, capture=False, interactive=False):
+        state = unit_state(self.maintenance_unit)
+        require(state["LoadState"] == "not-found" or state["ActiveState"] in ("inactive", "failed"),
+                f"Previous native operation still active: {self.maintenance_unit}; inspect before retry")
+        argv = self.argv(tree)
+        if migration:
+            argv += [f"ACHRIX_MIGRATION_TARGET={migration}", "ACHRIX_OFFLINE_MIGRATION=1",
+                     f"ACHRIX_EXPECT_TOPOLOGY_REVISION={topology_revision}"]
+        argv += [str(tree / "achrix"), *args]
+        return run(["systemd-run", "--user", "--quiet", "--wait", "--collect",
+                    "--pty" if interactive else "--pipe", f"--unit={self.maintenance_unit}",
+                    f"--property=EnvironmentFile={self.environment}",
+                    f"--property=WorkingDirectory={tree}", *argv], capture=capture)
+
+    def native_plan(self, tree, build):
+        result = json.loads(self.native(tree, "achrix:host-plan", capture=True).stdout)
+        require(result["installation"] == self.config["installation"] and result["build"] == build,
+                "Native plan differs from selected installation/build")
+        return result
+
+    def unit_bytes(self):
+        tree = self.current
+        argv = self.argv(tree) + [tree / "achrix"]
+        # ':' disables systemd environment substitution in this fixed argv.
+        command = " ".join(systemd_string(a) for a in argv[1:])
+        return ("[Unit]\n"
+                f"Description=AChrix {self.config['installation']}\n"
+                f"ConditionPathExists=!{systemd_path(self.pending)}\n"
+                "After=network.target\n\n[Service]\n"
+                "Type=exec\n"
+                f"WorkingDirectory={systemd_path(tree)}\n"
+                f"EnvironmentFile={systemd_path(self.environment)}\n"
+                f"ExecStart=:/usr/bin/env {command}\n"
+                "Restart=on-failure\n"
+                "KillMode=control-group\n\n[Install]\nWantedBy=default.target\n").encode()
+
+    def owned_unit(self):
+        state = unit_state(self.unit)
+        if self.unit_path.exists() or self.unit_path.is_symlink():
+            require(not self.unit_path.is_symlink() and self.unit_path.read_bytes() == self.unit_bytes(),
+                    "Retained service definition differs; inspect before changing the service")
+        if state["LoadState"] != "not-found":
+            require(state.get("FragmentPath") and Path(state["FragmentPath"]).resolve() == self.unit_path
+                    and not state.get("DropInPaths"), "A different service definition or override owns this unit name")
+            require(self.unit_path.is_file(), "Owned service definition is missing")
+        return state
+
+    def ensure_unit(self):
+        state = self.owned_unit()
+        if not self.unit_path.exists():
+            write_atomic(self.unit_path, self.unit_bytes())
+            # Unit metadata is non-secret and may be read by the user manager.
+            self.unit_path.chmod(0o644)
+        if state["LoadState"] == "not-found" or state["UnitFileState"] not in ("enabled", "enabled-runtime"):
+            systemctl("enable", str(self.unit_path))
+        systemctl("daemon-reload")
+        state = self.owned_unit()
+        require(state["UnitFileState"] == "enabled", "Persistent user service was not enabled")
+
+    def stop(self):
+        state = self.owned_unit()
+        if state["LoadState"] != "not-found":
+            if state["ActiveState"] == "active":
+                digest = self.active()
+                require(digest is not None and self.pid_matches(state, digest),
+                        "Running process does not match the owned active artifact")
+            systemctl("stop", self.unit)
+        state = self.owned_unit()
+        require(state["ActiveState"] in ("inactive", "failed") and state.get("MainPID", "0") == "0",
+                "Owned service has not drained")
+        return state
+
+    def pid_matches(self, state, digest):
+        try:
+            pid = int(state.get("MainPID", "0"))
+            return pid > 0 and Path(f"/proc/{pid}/exe").resolve(strict=True) == self.release(digest, verify=False)[0] / "achrix"
+        except (OSError, ValueError):
+            return False
+
+    def health(self, digest, timeout):
+        until = time.monotonic() + timeout
+        error = "No healthy response observed"
+        while True:
+            state = self.owned_unit()
+            if state["ActiveState"] == "active" and self.pid_matches(state, digest):
+                conn = http.client.HTTPConnection("127.0.0.1", self.config["port"], timeout=2)
+                try:
+                    conn.request("GET", "/up", headers={"Host": self.config["health_host"]})
+                    response = conn.getresponse()
+                    if response.status == 200:
+                        # Confirm the same active process still owns this build.
+                        again = self.owned_unit()
+                        if again["MainPID"] == state["MainPID"] and self.pid_matches(again, digest):
+                            return
+                    error = f"Loopback /up returned HTTP {response.status}"
+                except OSError as exc:
+                    error = f"Loopback health unavailable: {exc}"
+                finally:
+                    conn.close()
+            if time.monotonic() >= until:
+                raise HostError(f"{error}; inspect systemctl --user status {self.unit} and retry exact activation")
+            time.sleep(0.4)
+
+    def switch(self, digest):
+        self.active()
+        with tempfile.TemporaryDirectory(prefix=".achrix-link-", dir=self.root) as tmp:
+            link = Path(tmp) / "current"
+            link.symlink_to(Path("releases") / digest / "tree", target_is_directory=True)
+            os.replace(link, self.current)
+            sync_dir(self.root)
+
+    def available_port(self):
+        try:
+            with socket.socket() as listener:
+                listener.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+                listener.bind(("127.0.0.1", self.config["port"]))
+        except OSError as exc:
+            raise HostError(f"Selected loopback port is still occupied after drain: {exc}") from None
+
+    def preview(self, digest, plan):
+        return {"installation": self.config["installation"], "service": self.unit,
+                "active_artifact": self.active(), "candidate_artifact": digest,
+                "native_plan": plan,
+                "effects": "Stage selected artifact; stop owned service; apply listed native migrations; activate and probe loopback. Retain external configuration and site data."}
+
+    def apply(self, archive, digest, yes, timeout, plan_only=False):
+        tree, build = self.stage(archive, digest)
+        self.owned_unit()
+        configuration = self.configuration_identity()
+        plan = self.native_plan(tree, build)
+        require(configuration == self.configuration_identity(), "Protected configuration changed while planning; review again")
+        print(json.dumps(self.preview(digest, plan), indent=2), flush=True)
+        if plan_only:
+            return
+        require(yes, "Review the plan and repeat with --yes to authorize these local effects")
+        previous = self.active()
+        if previous == digest and not self.pending.exists() and self.last.exists():
+            receipt = read_json(self.last)
+            if (receipt["candidate"] == digest and receipt["configuration"] == configuration
+                    and not any(target["pending"] for target in plan["targets"])):
+                self.ensure_unit()
+                systemctl("start", self.unit)
+                self.health(digest, timeout)
+                receipt["phase"] = "verified"
+                write_json(self.last, receipt)
+                print("Exact active artifact and local service health reverified without another migration or restart")
+                return
+        if self.pending.exists():
+            receipt = read_json(self.pending)
+            require(receipt["candidate"] == digest and receipt["configuration"] == configuration
+                    and previous in (receipt["previous"], digest),
+                    "A different or drifted transition is pending; reconcile its exact retained identity first")
+            require(receipt["plan"]["registered_sites"] == plan["registered_sites"]
+                    and receipt["plan"]["configured_sites"] == plan["configured_sites"],
+                    "Retained site inventory changed since the transition was reviewed")
+            previous_targets = {target["scope"]: target["pending"] for target in receipt["plan"]["targets"]}
+            require(set(previous_targets) == {target["scope"] for target in plan["targets"]},
+                    "Retained migration targets changed since review")
+            for target in plan["targets"]:
+                prior = previous_targets[target["scope"]]
+                remaining = target["pending"]
+                require(len(remaining) <= len(prior) and prior[len(prior) - len(remaining):] == remaining,
+                        "Native migration history no longer matches the reviewed forward plan")
+        else:
+            receipt = {"candidate": digest, "previous": previous, "configuration": configuration,
+                       "plan": plan, "phase": "prepared"}
+            write_json(self.pending, receipt)
+        self.stop()
+        self.available_port()
+        # Reobserve after drain. The persistent unit condition prevents its
+        # accidental restart before activation; enrolled native migrations
+        # separately acquire the existing exclusive runtime lease.
+        drained = self.native_plan(tree, build)
+        require(drained == plan and self.configuration_identity() == configuration,
+                "Native state changed while draining; review the retained transition before retry")
+        receipt["phase"] = "migrating"
+        write_json(self.pending, receipt)
+        for target in plan["targets"]:
+            if target["pending"]:
+                require(self.configuration_identity() == configuration, "Protected configuration changed during migration")
+                self.native(tree, "migrate", "--force", migration=target["scope"], topology_revision=configuration["topology"])
+        ready = self.native_plan(tree, build)
+        require(not any(t["pending"] for t in ready["targets"])
+                and ready["registered_sites"] == plan["registered_sites"]
+                and self.configuration_identity() == configuration,
+                "Native migration/readiness or retained inventory is not verified")
+        receipt["phase"] = "switching"
+        write_json(self.pending, receipt)
+        self.switch(digest)
+        self.ensure_unit()
+        receipt["phase"] = "activation_pending"
+        write_json(self.pending, receipt)
+        # Only now may systemd start the selected build, including after a
+        # reboot. A lost acknowledgement is recoverable from current/last.
+        os.replace(self.pending, self.last)
+        sync_dir(self.root)
+        systemctl("start", self.unit)
+        self.health(digest, timeout)
+        receipt["phase"] = "verified"
+        write_json(self.last, receipt)
+        print(f"Verified active artifact {digest}; registered database/root readiness and local service health passed. External ingress and administrator login require separate verification.")
+
+    def status(self):
+        digest = self.active()
+        state = self.owned_unit()
+        value = {"installation": self.config["installation"], "unit": self.unit, "artifact": digest,
+                 "service_state": state["ActiveState"], "enabled": state.get("UnitFileState"),
+                 "running_exact_artifact": bool(digest and self.pid_matches(state, digest))}
+        if digest:
+            value["build"] = self.release(digest, verify=False)[1]
+        if self.pending.exists():
+            receipt = read_json(self.pending)
+            value["pending_transition"] = {"artifact": receipt["candidate"], "phase": receipt["phase"]}
+        elif self.last.exists():
+            receipt = read_json(self.last)
+            value["last_transition"] = {"artifact": receipt["candidate"], "phase": receipt["phase"]}
+        print(json.dumps(value, indent=2))
+
+    def restart(self, timeout):
+        require(not self.pending.exists(), "A transition is pending; resume it instead of restarting")
+        digest = self.active()
+        require(digest is not None, "No managed artifact is installed")
+        self.release(digest)
+        self.owned_unit()
+        systemctl("restart", self.unit)
+        self.health(digest, timeout)
+        print("Verified restart and local service health")
+
+    def remove(self, yes):
+        require(yes, "Ordinary removal retains all configuration/data; repeat with --yes")
+        require(not self.pending.exists(), "A transition is pending; preserve its recovery artifacts and reconcile it first")
+        # Preflight all managed material before stopping any service.
+        slots = list(self.releases.iterdir())
+        for slot in slots:
+            self.release(slot.name)
+        digest = self.active()
+        state = self.stop()
+        if state["LoadState"] != "not-found":
+            systemctl("disable", self.unit)
+        self.unit_path.unlink(missing_ok=True)
+        systemctl("daemon-reload")
+        require(unit_state(self.unit)["LoadState"] == "not-found", "Service removal was not confirmed")
+        if digest:
+            self.current.unlink()
+            sync_dir(self.root)
+        for slot in slots:
+            # No unrecognized data is accepted by release(). The storage
+            # symlink is removed, never its external target.
+            shutil.rmtree(slot)
+        sync_dir(self.releases)
+        print("Removed verified executable releases and owned service; retained host configuration, storage, topology, keys, databases and site roots")
+
+
+def main():
+    os.umask(0o077)
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--root", type=Path, required=True, help="dedicated protected artifact/state directory")
+    sub = parser.add_subparsers(dest="command", required=True)
+    configure = sub.add_parser("configure")
+    configure.add_argument("--topology", type=Path, required=True)
+    configure.add_argument("--environment", type=Path, required=True)
+    configure.add_argument("--port", type=int, required=True)
+    configure.add_argument("--health-host", default="127.0.0.1")
+    for name in ("plan", "apply"):
+        operation = sub.add_parser(name)
+        operation.add_argument("--artifact", type=Path, required=True)
+        operation.add_argument("--sha256", required=True)
+        if name == "apply":
+            operation.add_argument("--yes", action="store_true")
+            operation.add_argument("--health-timeout", type=float, default=30)
+    sub.add_parser("status")
+    sub.add_parser("stop")
+    restart = sub.add_parser("restart")
+    restart.add_argument("--health-timeout", type=float, default=30)
+    setup = sub.add_parser("setup")
+    setup.add_argument("--site")
+    remove = sub.add_parser("remove")
+    remove.add_argument("--yes", action="store_true")
+    args = parser.parse_args()
+    try:
+        root = args.root.absolute()
+        require(not root.is_symlink(), "Host root must not be a symbolic link")
+        if args.command == "configure":
+            root.mkdir(mode=0o700, parents=True, exist_ok=True)
+        root = root.resolve(strict=True)
+        install = Installation(root)
+        with install.locked():
+            if args.command == "configure":
+                require(1 <= args.port <= 65535, "Choose a valid TCP listening port")
+                require(args.health_host and not any(ord(c) <= 32 or ord(c) == 127 for c in args.health_host),
+                        "Choose a valid trusted health Host header")
+                install.configure(args.topology.absolute(), args.environment.absolute(), args.port, args.health_host)
+                return
+            install.load()
+            if args.command in ("apply", "restart"):
+                require(args.health_timeout > 0 and args.health_timeout < float("inf"), "Health observation timeout must be positive and finite")
+            if args.command in ("plan", "apply"):
+                install.apply(args.artifact, args.sha256, getattr(args, "yes", False),
+                              getattr(args, "health_timeout", 30), args.command == "plan")
+            elif args.command == "setup":
+                require(not install.pending.exists(), "Resume the pending transition before setup")
+                digest = install.active()
+                require(digest is not None, "Install an exact artifact first")
+                tree, _ = install.release(digest)
+                install.native(tree, "achrix:setup", *(["--site", args.site] if args.site else []), interactive=True)
+            elif args.command == "status":
+                install.status()
+            elif args.command == "restart":
+                install.restart(args.health_timeout)
+            elif args.command == "stop":
+                install.stop()
+                print("Owned service stopped")
+            elif args.command == "remove":
+                install.remove(args.yes)
+    except (HostError, OSError, ValueError, KeyError, TypeError, tarfile.TarError) as exc:
+        raise SystemExit(f"Host lifecycle: {exc}") from None
+
+
+if __name__ == "__main__":
+    main()

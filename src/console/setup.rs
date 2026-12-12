@@ -303,6 +303,60 @@ async fn status(
     Ok(())
 }
 
+/// Machine-readable preflight for the protected native service adapter.
+/// Only registered scopes are considered for an installation-wide update;
+/// ordinary guided setup owns initial site registration and credentials.
+/// Do not emit protected configuration, passwords or connection URLs.
+#[command("achrix:host-plan")]
+async fn host_plan(app: &Application) -> Result<()> {
+    let config = app.config();
+    let context = config
+        .get::<SetupContext>()
+        .ok_or_else(|| Error::msg("Run host-plan directly as a protected host command"))?;
+    let topology = config.section::<Topology>();
+    let _lock = lifecycle::lock(&context.topology_path)?;
+    ensure_topology(context, topology)?;
+    app.encrypter()?;
+    crate::admin::verify_setup_resources()?;
+    let control =
+        ownership::inspect(&db::connection("control")?, topology, Scope::Control, true).await?;
+    crate::app::verify_migration_artifact(Scope::Control, &config.app.base_path)?;
+    let inventory = catalog::setup_inventory(&control).await?;
+    catalog::validate_control_binding(topology, &inventory)?;
+    let mut targets = vec![serde_json::json!({
+        "scope": "control", "pending": control.pending()
+    })];
+    let mut sites = Vec::new();
+    for site in inventory {
+        let id = parse_id(&site.id)?;
+        let scope = Scope::Site(id);
+        let connection = db::connection(&scope.connection_name())?;
+        let progress = ownership::inspect(&connection, topology, scope, false).await?;
+        crate::app::verify_migration_artifact(scope, &config.app.base_path)?;
+        private_root::verify(topology, id)?;
+        private_root::verify_publication(topology, id)?;
+        targets.push(serde_json::json!({
+            "scope": scope.connection_name(), "pending": progress.pending()
+        }));
+        sites.push(serde_json::json!({
+            "id": id, "enabled": site.enabled,
+            "management_url": site.management_binding()?.address(),
+            "public_url": site.public_binding()?.address()
+        }));
+    }
+    println!(
+        "{}",
+        serde_json::to_string(&serde_json::json!({
+            "installation": topology.identity(Scope::Control),
+            "build": lifecycle::build_info(),
+            "targets": targets,
+            "registered_sites": sites,
+            "configured_sites": topology.site_ids().count(),
+        }))?
+    );
+    Ok(())
+}
+
 async fn ask_binding(
     console: &mut Console,
     label: &str,
