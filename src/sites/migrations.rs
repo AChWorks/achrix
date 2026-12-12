@@ -24,9 +24,33 @@ fn expected(scope: Scope) -> Vec<&'static str> {
     names
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct Progress {
+    expected: Vec<&'static str>,
+    applied: usize,
+}
+
+impl Progress {
+    pub(crate) fn empty(scope: Scope) -> Self {
+        Self {
+            expected: expected(scope),
+            applied: 0,
+        }
+    }
+    pub(crate) fn pending(&self) -> &[&'static str] {
+        &self.expected[self.applied..]
+    }
+    pub(crate) fn has(&self, migration: &str) -> bool {
+        self.expected[..self.applied].contains(&migration)
+    }
+    pub(crate) fn ready(&self) -> bool {
+        self.pending().is_empty()
+    }
+}
+
 /// The native history is the only record of completed migrations.
 /// Forward-only startup recognizes only an ordered, unique prefix.
-pub async fn current(connection: &Connection, scope: Scope) -> Result<bool> {
+pub(crate) async fn progress(connection: &Connection, scope: Scope) -> Result<Progress> {
     let rows = if connection.schema().has_table("migrations").await? {
         connection
             .query("SELECT migration, batch FROM public.migrations ORDER BY batch, migration")
@@ -59,5 +83,8 @@ pub async fn current(connection: &Connection, scope: Scope) -> Result<bool> {
         }
         previous_batch = batch;
     }
-    Ok(rows.len() == expected.len())
+    Ok(Progress {
+        applied: rows.len(),
+        expected,
+    })
 }

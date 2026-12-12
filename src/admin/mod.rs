@@ -5,6 +5,18 @@ mod assets;
 mod language;
 pub use assets::serve_asset;
 
+pub(crate) fn verify_setup_resources() -> Result<()> {
+    assets::verify_setup_resources()?;
+    language::Translation::load("en")?;
+    let path = laravel::config().app.resource_path("views/app.html");
+    if !path.is_file() {
+        return Err(laravel::Error::msg("Management view unavailable"));
+    }
+    std::fs::File::open(path)
+        .map_err(|e| laravel::Error::msg(format!("Management view unavailable: {e}")))?;
+    Ok(())
+}
+
 use crate::{
     accounts::switching::{self, SwitchStep},
     accounts::{self, Accounts, CreateAccount, CreationOutcome, Grants, LoginNamespace, Principal},

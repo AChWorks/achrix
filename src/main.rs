@@ -1,11 +1,7 @@
 // SPDX-License-Identifier: MPL-2.0
 use app::config::topology::{Scope, Topology};
 use laravel::{Error, Result, config::Env};
-use std::{
-    fs::{File, OpenOptions},
-    path::PathBuf,
-    process::ExitCode,
-};
+use std::{path::PathBuf, process::ExitCode};
 
 fn run() -> Result<ExitCode> {
     let env = Env::from_process();
@@ -42,8 +38,12 @@ fn run() -> Result<ExitCode> {
         }
         (false, None) => None,
     };
-    // This initial single-host lifecycle profile serializes operations by
-    // protected topology directory. The lock is held until the command exits.
+    // The native setup command has its own staged lifecycle. It invokes
+    // native migration commands; each phase uses the same host lock.
+    let setup = args
+        .iter()
+        .find(|arg| !arg.starts_with('-'))
+        .is_some_and(|arg| arg == "achrix:setup");
     let lifecycle = migration
         || args.iter().any(|arg| {
             matches!(
@@ -51,21 +51,28 @@ fn run() -> Result<ExitCode> {
                 "achrix:register-site" | "achrix:bootstrap-admin"
             )
         });
-    let _lock: Option<File> = if lifecycle {
-        let lock = OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create(true)
-            .truncate(false)
-            .open(path.with_file_name(".achrix-lifecycle.lock"))
-            .map_err(|e| Error::msg(format!("Cannot open lifecycle lock: {e}")))?;
-        lock.lock()
-            .map_err(|e| Error::msg(format!("Cannot acquire lifecycle lock: {e}")))?;
-        Some(lock)
+    let _lock = if lifecycle {
+        Some(app::lifecycle::lock(&path)?)
     } else {
         None
     };
     let topology = Topology::load(&path)?;
+    // Guided setup passes the reviewed configuration revision to the native
+    // migration phase. The comparison occurs while the existing lock is held.
+    // Ordinary explicit native migration commands do not require this input.
+    if migration
+        && let Some(expected) = env.get::<String>("ACHRIX_EXPECT_TOPOLOGY_REVISION")
+        && topology.revision() != expected
+    {
+        return Err(Error::msg(
+            "Protected topology changed; run setup again to review the current targets",
+        ));
+    }
+    if setup {
+        let executable = std::env::current_exe()
+            .map_err(|e| Error::msg(format!("Cannot locate current AChrix executable: {e}")))?;
+        return Ok(app::app::configure_setup(env, topology, path, executable)?.run());
+    }
     Ok(app::app::configure(env, topology, target, migration, path)?.run())
 }
 

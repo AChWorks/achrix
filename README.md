@@ -2,7 +2,7 @@
 
 AChrix is AChWorks' CMS, designed to start with lightweight blogs and small sites and evolve into a broad, general-purpose CMS. It prioritizes independent site ownership, straightforward administration and efficient static public content delivery.
 
-The accepted architecture is a native-first modular monolith based on Laravel Rust and PostgreSQL, designed for efficient small installations and future growth. The initial native application implements the persistence, install-readiness, protected first-administrator CLI, internal accounts, site bindings, scoped-session foundation and initial native web management. It is not yet a usable CMS, production installer, supported hosting profile or production release. The product does not depend on the retired Go Foundation or promise its API compatibility.
+The accepted architecture is a native-first modular monolith based on Laravel Rust and PostgreSQL, designed for efficient small installations and future growth. The initial native application implements the persistence, install-readiness, protected first-administrator CLI, internal accounts, site bindings, scoped-session foundation, native web management, shared-site sign-on and existing-account reassociation. It is not yet a usable CMS, production installer, supported hosting profile or production release. The product does not depend on the retired Go Foundation or promise its API compatibility.
 
 ## Development
 
@@ -17,7 +17,7 @@ cargo test --locked
 cargo clippy --locked --all-targets -- -D warnings
 ```
 
-See the [initial development profile](docs/operations.md#initial-development-profile) for explicit configuration, migrations, site registration, initial administrator setup, readiness and real PostgreSQL integration checks. Internal account operations and scoped PostgreSQL sessions use native Laravel Rust mechanisms. The initial management surface supports verified binding-relative login, scoped logout, account and selected-site administration, and idle-policy settings. Shared sign-on, existing-account reassociation, public publication, complete guided setup and production hosting remain unfinished.
+See the [initial development profile](docs/operations.md#initial-development-profile) for explicit configuration, migrations, site registration, initial administrator setup, readiness and real PostgreSQL integration checks. Internal account operations and scoped PostgreSQL sessions use native Laravel Rust mechanisms. The initial management surface supports verified binding-relative login, scoped logout, account and selected-site administration, idle-policy settings, explicit shared-site sign-on and existing-account association/recovery. The protected guided setup prepares a pre-provisioned site through the native lifecycle. Public publication, distinct compatible-version qualification and supported production hosting remain unfinished.
 
 ## Project map
 

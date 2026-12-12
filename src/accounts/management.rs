@@ -75,6 +75,17 @@ async fn created_account(tx: &mut db::Transaction<'_>, key: &str) -> Result<Opti
     db::query!(tx, "SELECT id, creation_id::text AS creation_id, local_credential_id::text AS local_credential_id, shared_installation_id::text AS shared_installation_id, shared_credential_id::text AS shared_credential_id, enabled, epoch, administrator, content_read, draft_edit FROM accounts WHERE creation_id={key}::uuid").select_one_as().await
 }
 
+// Protected setup observes only the existence of accounts after the
+// owning database and account migration have been verified. No credential
+// material is retrieved and nonempty scopes use ordinary recovery.
+pub(crate) async fn has_initial_accounts(target: Scope) -> Result<bool> {
+    db::connection(&target.connection_name())?
+        .query("SELECT EXISTS(SELECT 1 FROM accounts)")
+        .scalar::<bool>()
+        .await?
+        .ok_or_else(|| laravel::Error::msg("Cannot determine retained account state"))
+}
+
 /// Initial setup primitive for the protected host lifecycle caller only.
 /// Not a public signup, password reset, or alternative privileged login.
 /// A scope's durable identity is the stable creation key of its initial

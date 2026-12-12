@@ -1,0 +1,432 @@
+// SPDX-License-Identifier: MPL-2.0
+//! Guided setup for the protected, pre-provisioned host profile. The
+//! recorded owning state is the progress record; no second migration or
+//! account engine, password journal, or public setup endpoint.
+use super::{initial_credentials, initialize_admin};
+use crate::{
+    accounts,
+    config::topology::{Scope, Topology, parse_id},
+    lifecycle::{self, SetupContext},
+    sites::{binding::Binding, catalog, migrations::Progress, ownership, private_root},
+};
+use laravel::{
+    Application, Error, Result,
+    console::{Console, command},
+    db,
+    process::Process,
+};
+use std::ffi::OsString;
+use uuid::Uuid;
+
+struct Observed {
+    control: Progress,
+    site: Progress,
+    inventory: Vec<catalog::Site>,
+    root_owned: bool,
+    accounts_present: bool,
+    control_database: String,
+    site_database: String,
+}
+
+impl Observed {
+    async fn read(topology: &Topology, id: Uuid) -> Result<Self> {
+        let scope = Scope::Site(id);
+        let control =
+            ownership::inspect(&db::connection("control")?, topology, Scope::Control, true).await?;
+        let site = ownership::inspect(
+            &db::connection(&scope.connection_name())?,
+            topology,
+            scope,
+            true,
+        )
+        .await?;
+        let config = laravel::config();
+        for (target, progress) in [(Scope::Control, &control), (scope, &site)] {
+            if !progress.ready() {
+                crate::app::verify_migration_artifact(target, &config.app.base_path)?;
+            }
+        }
+        let inventory = catalog::setup_inventory(&control).await?;
+        catalog::validate_control_binding(topology, &inventory)?;
+        let root_owned = private_root::inspect(topology, id)?;
+        let accounts_present =
+            site.has("0003_accounts") && accounts::has_initial_accounts(scope).await?;
+        // The actual connected database names, not a credential-bearing DSN,
+        // identify the reviewed resources for the operator.
+        let database_name = async |target: Scope| -> Result<String> {
+            db::connection(&target.connection_name())?
+                .query("SELECT current_database()::text")
+                .scalar::<String>()
+                .await?
+                .ok_or_else(|| Error::msg("Cannot determine database name"))
+        };
+        let result = Self {
+            control_database: database_name(Scope::Control).await?,
+            site_database: database_name(scope).await?,
+            control,
+            site,
+            inventory,
+            root_owned,
+            accounts_present,
+        };
+        if result.registered(id).is_some() && !root_owned {
+            return Err(Error::msg(
+                "Registered site has no matching private-root ownership marker; inspect retained state",
+            ));
+        }
+        Ok(result)
+    }
+
+    fn registered(&self, id: Uuid) -> Option<&catalog::Site> {
+        let id = id.to_string();
+        self.inventory.iter().find(|site| site.id == id)
+    }
+
+    fn verify_claim(
+        &self,
+        topology: &Topology,
+        id: Uuid,
+        public: &Binding,
+        management: &Binding,
+    ) -> Result<()> {
+        if let Some(site) = self.registered(id)
+            && !site.matches(public, management)?
+        {
+            return Err(Error::msg(
+                "Site binding changed since review; retained binding unchanged. Run setup again.",
+            ));
+        }
+        catalog::validate_claim(
+            topology,
+            &id.to_string(),
+            public,
+            management,
+            &self.inventory,
+        )
+    }
+}
+
+fn ensure_topology(context: &SetupContext, topology: &Topology) -> Result<()> {
+    if Topology::load(&context.topology_path)?.revision() != topology.revision() {
+        return Err(Error::msg(
+            "Protected topology changed; run setup again to review the current targets",
+        ));
+    }
+    Ok(())
+}
+
+async fn selected_site(
+    topology: &Topology,
+    explicit: Option<String>,
+    console: &mut Console,
+) -> Result<Uuid> {
+    if let Some(id) = explicit {
+        let id = parse_id(&id)?;
+        topology.site(id)?;
+        return Ok(id);
+    }
+    let ids: Vec<_> = topology.site_ids().collect();
+    match ids.as_slice() {
+        [] => Err(Error::msg(
+            "No site is configured. Add the site's database and private root to the protected topology first.",
+        )),
+        [id] => Ok(*id),
+        _ => {
+            console.info("Multiple sites are configured. Choose the site to set up:");
+            let options: Vec<_> = ids
+                .iter()
+                .map(|id| {
+                    laravel::console::Choice::new(
+                        id.to_string(),
+                        format!(
+                            "{}  ({})",
+                            id,
+                            topology
+                                .site(*id)
+                                .expect("configured site")
+                                .private_root
+                                .display()
+                        ),
+                    )
+                })
+                .collect();
+            // Native choice retains keyboard navigation and avoids copying UUIDs.
+            let id = console.choice("Site", options).await?;
+            parse_id(&id)
+        }
+    }
+}
+
+fn show_progress(console: &mut Console, label: &str, progress: &Progress) {
+    if progress.ready() {
+        console.success(format!("{label}: ready"));
+    } else {
+        console.info(format!(
+            "{label}: {} native migration(s) pending",
+            progress.pending().len()
+        ));
+    }
+}
+
+async fn ask_binding(
+    console: &mut Console,
+    label: &str,
+    topology: &Topology,
+    id: Uuid,
+    observed: &Observed,
+) -> Result<Binding> {
+    let topology = topology.clone();
+    let inventory = observed.inventory.clone();
+    let value = console
+        .ask(label)
+        .required(true)
+        .validate(move |value: &String| {
+            let binding = Binding::parse(value)?;
+            catalog::validate_claim(&topology, &id.to_string(), &binding, &binding, &inventory)
+        })
+        .await?;
+    Binding::parse(&value)
+}
+
+async fn migrate(
+    context: &SetupContext,
+    topology: &Topology,
+    scope: Scope,
+    console: &mut Console,
+) -> Result<()> {
+    console.step(format!(
+        "Applying native migrations: {}",
+        scope.connection_name()
+    ));
+    // The same executable's supported native command acquires the existing
+    // lifecycle lock and verifies the selected owning database before writes.
+    // No shell, undocumented framework internals or second migration engine.
+    let args = [
+        context.executable.as_os_str().to_owned(),
+        OsString::from("migrate"),
+        OsString::from("--force"),
+        OsString::from("--no-interaction"),
+    ];
+    let result =
+        Process::new(args)
+            .path(std::env::current_dir().map_err(|e| {
+                Error::msg(format!("Cannot locate operator working directory: {e}"))
+            })?)
+            .env("ACHRIX_TOPOLOGY_FILE", context.topology_path.as_os_str())
+            .env("ACHRIX_MIGRATION_TARGET", scope.connection_name())
+            .env("ACHRIX_EXPECT_TOPOLOGY_REVISION", topology.revision())
+            .forever()
+            .run()
+            .await?;
+    if result.failed() {
+        return Err(Error::msg(format!(
+            "{} migration incomplete. Run setup again after resolving the native error: {}",
+            scope.connection_name(),
+            result.error_output().trim()
+        )));
+    }
+    console.success(format!(
+        "{}: native migration command completed",
+        scope.connection_name()
+    ));
+    Ok(())
+}
+
+/// Inspect and prepare one explicitly owned site using the native lifecycle.
+#[command("achrix:setup")]
+async fn setup(
+    /// Select an existing physical site binding by UUID (otherwise choose interactively).
+    #[arg(long)]
+    site: Option<String>,
+    console: &mut Console,
+    app: &Application,
+) -> Result<()> {
+    let config = app.config();
+    let context = config
+        .get::<SetupContext>()
+        .ok_or_else(|| Error::msg("Run achrix:setup directly as a protected host command"))?;
+    let topology = config.section::<Topology>();
+    app.encrypter().map_err(|e| {
+        Error::msg(format!(
+            "Configure a valid persistent APP_KEY before setup: {e}"
+        ))
+    })?;
+    crate::admin::verify_setup_resources()?;
+
+    console.markup("<fg=cyan;options=bold>AChrix / Guided setup</>");
+    console.info(format!(
+        "Installation: {}",
+        topology.identity(Scope::Control)
+    ));
+    let id = selected_site(topology, site, console).await?;
+    let scope = Scope::Site(id);
+    console.info(format!("Site: {id}"));
+    console.info(format!(
+        "Private root: {}",
+        topology.site(id)?.private_root.display()
+    ));
+    let lock = lifecycle::lock(&context.topology_path)?;
+    ensure_topology(context, topology)?;
+    let observed = Observed::read(topology, id).await?;
+    console.new_line();
+    console.markup("<options=bold>Current state</>");
+    show_progress(
+        console,
+        &format!("Control database ({})", observed.control_database),
+        &observed.control,
+    );
+    show_progress(
+        console,
+        &format!("Site database ({})", observed.site_database),
+        &observed.site,
+    );
+    console.info(if observed.root_owned {
+        "Private root: retained ownership verified"
+    } else {
+        "Private root: empty, ready to initialize"
+    });
+    console.success("Management build and native application key available");
+
+    let (public, management, enabled) = if let Some(site) = observed.registered(id) {
+        console.success("Site registration retained");
+        (
+            site.public_binding()?,
+            site.management_binding()?,
+            site.enabled,
+        )
+    } else {
+        console.info("Site registration: not yet created");
+        let public = ask_binding(
+            console,
+            "Website URL (HTTP or HTTPS)",
+            topology,
+            id,
+            &observed,
+        )
+        .await?;
+        let management = ask_binding(
+            console,
+            "Management URL (HTTP or HTTPS)",
+            topology,
+            id,
+            &observed,
+        )
+        .await?;
+        (public, management, true)
+    };
+    observed.verify_claim(topology, id, &public, &management)?;
+    let credentials = if !enabled {
+        console.warn("Site is disabled; setup will preserve that state.");
+        None
+    } else if observed.accounts_present {
+        console.success("Existing accounts retained; no administrator password requested or reset");
+        None
+    } else {
+        console.info("Initial administrator: missing");
+        Some(initial_credentials(console, true).await?)
+    };
+
+    console.new_line();
+    console.markup("<options=bold>Review setup</>");
+    console.info(format!("Website: {}", public.address()));
+    console.info(format!("Management: {}", management.address()));
+    for (label, progress) in [
+        ("Control database", &observed.control),
+        ("Site database", &observed.site),
+    ] {
+        if !progress.ready() {
+            console.info(format!(
+                "{label}: apply {} pending migration(s)",
+                progress.pending().len()
+            ));
+            if console.verbosity() != laravel::console::Verbosity::Normal {
+                console.info(progress.pending().join(", "));
+            }
+        }
+    }
+    console.info(if observed.registered(id).is_some() {
+        "Retain site registration and reconcile membership discovery"
+    } else {
+        "Register site and initialize its owned private root"
+    });
+    if credentials.is_some() {
+        console.info("Create the first site administrator; no separate Control administrator");
+    }
+    console.info("Existing data, accounts and configuration are not replaced.");
+    if !console
+        .confirm("Apply this setup plan?")
+        .default(false)
+        .await?
+    {
+        console.info("Cancelled; no setup changes were made.");
+        return Ok(());
+    }
+    // Release the same host lock only for the native command phase, which
+    // acquires it itself. Each mutation is serialized. Reentry observes
+    // durable native state; there is no cross-database transaction.
+    drop(lock);
+    for (target, progress) in [(Scope::Control, &observed.control), (scope, &observed.site)] {
+        if !progress.ready() {
+            ensure_topology(context, topology)?;
+            migrate(context, topology, target, console).await?;
+        }
+    }
+    let _lock = lifecycle::lock(&context.topology_path)?;
+    ensure_topology(context, topology)?;
+    let current = Observed::read(topology, id).await?;
+    if current.control_database != observed.control_database
+        || current.site_database != observed.site_database
+    {
+        return Err(Error::msg(
+            "Database targets changed since review. Run setup again.",
+        ));
+    }
+    if !current.control.ready() || !current.site.ready() {
+        return Err(Error::msg(
+            "Migration state is incomplete. Run setup again to resume.",
+        ));
+    }
+    current.verify_claim(topology, id, &public, &management)?;
+    if current
+        .registered(id)
+        .is_some_and(|site| site.enabled != enabled)
+        || (observed.accounts_present && !current.accounts_present)
+    {
+        return Err(Error::msg(
+            "Site or account state changed since review. Run setup again to inspect current state.",
+        ));
+    }
+    console.step("Verifying site registration and owned private root");
+    lifecycle::register_site(topology, id, &public, &management).await
+        .map_err(|e| e.context("Native migrations retained; site registration not confirmed. Inspect the error and run setup again."))?;
+    if let Some((login, password)) = credentials {
+        console.step("Initializing the first site administrator");
+        initialize_admin(scope, &login, &password).await
+            .map_err(|e| e.context("Site registration retained; initial administrator not confirmed. Inspect current account state and run setup again."))?;
+    }
+    ownership::verify_ready(topology, Scope::Control).await?;
+    ownership::verify_ready(topology, scope).await?;
+    private_root::verify(topology, id)?;
+    let registered = catalog::find(&id.to_string())
+        .await?
+        .ok_or_else(|| Error::msg("Site registration could not be confirmed"))?;
+    if !registered.matches(&public, &management)? {
+        return Err(Error::msg(
+            "Retained site binding changed; inspect current registration",
+        ));
+    }
+    crate::sites::catalog::verify_control_binding(topology).await?;
+    crate::admin::verify_setup_resources()?;
+    console.new_line();
+    console.success("Database, registration, private root and management resources verified.");
+    if registered.enabled && accounts::has_initial_accounts(scope).await? {
+        console.info(format!(
+            "Configured management URL: {}",
+            management.address()
+        ));
+        console.info("Start or restart the configured service and verify administrator sign-in at this URL. Live service and login have not been verified by this command.");
+    } else {
+        console.warn("Site is not ready for administrator sign-in. Retained state has not been reset or enabled.");
+    }
+    Ok(())
+}

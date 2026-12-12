@@ -5,6 +5,8 @@ use crate::{
 };
 use laravel::console::{Console, command};
 
+mod setup;
+
 /// Verify the initialized Control database, or an explicitly selected site.
 #[command("achrix:ready")]
 async fn ready(#[arg(long)] site: Option<String>, console: &mut Console) -> laravel::Result<()> {
@@ -43,15 +45,13 @@ async fn register_site(
         &management_origin,
         management_base_path.as_deref().unwrap_or("/"),
     )?;
-    catalog::register(
+    crate::lifecycle::register_site(
         laravel::config().section::<Topology>(),
-        &id,
+        parse_id(&id)?,
         &public,
         &management,
     )
     .await?;
-    crate::accounts::reconcile_registered_site(parse_id(&id)?).await.map_err(|e|
-        e.context("Site registration retained; shared membership discovery reconciliation incomplete. Retry the exact registered site"))?;
     console.success(format!("Site {id}: catalog registration verified"));
     Ok(())
 }
@@ -77,8 +77,8 @@ async fn site(id: String, console: &mut Console) -> laravel::Result<()> {
 /// This is neither password recovery nor an ordinary account-creation path.
 #[command("achrix:bootstrap-admin")]
 async fn bootstrap_admin(scope: String, console: &mut Console) -> laravel::Result<()> {
-    use crate::accounts::{self, CreationOutcome};
-    use laravel::{Error, hash::Password};
+    use crate::accounts::CreationOutcome;
+    use laravel::Error;
 
     let scope = Scope::parse(&scope)?;
     let config = laravel::config();
@@ -103,16 +103,7 @@ async fn bootstrap_admin(scope: String, console: &mut Console) -> laravel::Resul
         console.info(format!("Configured management address: {address}"));
     }
     console.info("Creates the first administrator or verifies an exact retained match; does not reset an existing account.");
-    let login = console.ask("Administrator username").required(true).await?;
-    // Let the owning password validator decide validity; the native
-    // required prompt additionally rejects whitespace-only input.
-    let password = Password::from(console.password("Administrator password").await?);
-    accounts::validate_new_password(&password)?;
-    let confirmation = Password::from(console.password("Confirm password").await?);
-    if password.as_str() != confirmation.as_str() {
-        return Err(Error::msg("Passwords do not match; no account was changed"));
-    }
-    drop(confirmation);
+    let (login, password) = initial_credentials(console, false).await?;
     if !console
         .confirm("Initialize this administrator?")
         .default(false)
@@ -121,14 +112,7 @@ async fn bootstrap_admin(scope: String, console: &mut Console) -> laravel::Resul
         console.info("Cancelled; no account was changed.");
         return Ok(());
     }
-    let outcome = accounts::bootstrap_initial(scope, &login, &password).await
-        .map_err(|error| {
-            if error.status().as_u16() == 409 {
-                Error::msg("Existing administrator state does not match; no account was changed. Use authorized account management or recovery.")
-            } else {
-                error
-            }
-        })?;
+    let outcome = initialize_admin(scope, &login, &password).await?;
     match outcome {
         CreationOutcome::Created(id) => {
             console.success(format!("Initial administrator created: account {id}"))
@@ -138,4 +122,48 @@ async fn bootstrap_admin(scope: String, console: &mut Console) -> laravel::Resul
         )),
     }
     Ok(())
+}
+
+// The guided flow keeps already valid answers while retrying invalid
+// password input or confirmation. The direct bootstrap command retains
+// its existing prompt and failure contract.
+async fn initial_credentials(
+    console: &mut Console,
+    guided: bool,
+) -> laravel::Result<(String, laravel::hash::Password)> {
+    use laravel::{Error, hash::Password};
+    let login = console.ask("Administrator username").required(true).await?;
+    let retry = guided && console.is_interactive();
+    let password = loop {
+        let password = Password::from(console.password("Administrator password").await?);
+        match crate::accounts::validate_new_password(&password) {
+            Ok(()) => break password,
+            Err(error) if retry => console.warn(error.to_string()),
+            Err(error) => return Err(error),
+        }
+    };
+    loop {
+        let confirmation = Password::from(console.password("Confirm password").await?);
+        if password.as_str() == confirmation.as_str() {
+            return Ok((login, password));
+        }
+        if !retry {
+            return Err(Error::msg("Passwords do not match; no account was changed"));
+        }
+        console.warn("Passwords do not match. Confirm the same password again.");
+    }
+}
+
+async fn initialize_admin(
+    scope: Scope,
+    login: &str,
+    password: &laravel::hash::Password,
+) -> laravel::Result<crate::accounts::CreationOutcome<i64>> {
+    crate::accounts::bootstrap_initial(scope, login, password).await.map_err(|error| {
+        if error.status().as_u16() == 409 {
+            laravel::Error::msg("Existing administrator state does not match; no account was changed. Use authorized account management or recovery.")
+        } else {
+            error
+        }
+    })
 }

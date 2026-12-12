@@ -125,13 +125,13 @@ async fn verify_initial_baseline(connection: &Connection) -> Result<()> {
     Ok(())
 }
 
-/// True means the matching owned database also has current native history.
-pub async fn verify(
+/// Inspect only the owning database and its native recorded migration progress.
+pub(crate) async fn inspect(
     connection: &Connection,
     topology: &Topology,
     scope: Scope,
     allow_initial: bool,
-) -> Result<bool> {
+) -> Result<migrations::Progress> {
     require_owned_role(connection).await?;
     if !connection.schema().has_table("achrix_ownership").await? {
         if !allow_initial {
@@ -141,7 +141,7 @@ pub async fn verify(
             )));
         }
         verify_initial_baseline(connection).await?;
-        return Ok(false);
+        return Ok(migrations::Progress::empty(scope));
     }
     let ownership: Ownership = connection
         .query(
@@ -157,12 +157,24 @@ pub async fn verify(
             connection.name()
         )));
     }
-    let current = migrations::current(connection, scope).await?;
-    if current && scope == Scope::Control {
+    let progress = migrations::progress(connection, scope).await?;
+    if progress.ready() && scope == Scope::Control {
         connection.query("SELECT id, public_origin, public_base_path, management_origin, management_base_path, enabled FROM public.sites WHERE false")
             .select().await.map_err(|e| e.context("Incompatible Control catalog"))?;
     }
-    Ok(current)
+    Ok(progress)
+}
+
+/// True means the matching owned database also has current native history.
+pub async fn verify(
+    connection: &Connection,
+    topology: &Topology,
+    scope: Scope,
+    allow_initial: bool,
+) -> Result<bool> {
+    Ok(inspect(connection, topology, scope, allow_initial)
+        .await?
+        .ready())
 }
 
 pub async fn verify_ready(topology: &Topology, scope: Scope) -> Result<()> {
