@@ -142,6 +142,7 @@ async fn lock_mutation(tx: &mut db::Transaction<'_>) -> Result<()> {
 pub(crate) enum SiteCapability {
     ReadContent,
     EditDraft,
+    RecoverEditLock,
     ManageMedia,
     Publish,
 }
@@ -167,7 +168,9 @@ pub(crate) async fn authorize_site(
     let allowed = match capability {
         SiteCapability::ReadContent => grants.can_read(),
         SiteCapability::EditDraft => grants.can_edit_draft(),
-        SiteCapability::ManageMedia | SiteCapability::Publish => grants.administrator,
+        SiteCapability::ManageMedia | SiteCapability::Publish | SiteCapability::RecoverEditLock => {
+            grants.administrator
+        }
     };
     if allowed {
         Ok(())

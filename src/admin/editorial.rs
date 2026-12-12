@@ -29,6 +29,10 @@ pub(super) fn is_action(action: &str) -> bool {
         action,
         "content-save"
             | "content-receipt"
+            | "content-revision"
+            | "content-history"
+            | "content-restore"
+            | "content-lock"
             | "content-preview"
             | "revision-image"
             | "media-list"
@@ -179,6 +183,12 @@ pub(super) async fn get(actor: &Principal, binding: &Binding, q: &Selection) -> 
     let site = context(actor, q).await?;
     let action = require(&q.action)?;
     match action {
+        "content-history" => Ok(json(
+            content::history(actor, site, require(&q.content)?, q.after.as_deref(), 30).await?,
+        )),
+        "content-revision" => Ok(json(
+            content::open(actor, site, require(&q.content)?, q.revision.as_deref()).await?,
+        )),
         "content-receipt" => Ok(json(content::receipt(actor, site, require(&q.op)?).await?)),
         "media-list" => Ok(json(
             media::list(actor, site, q.after.as_deref(), 30).await?,
@@ -272,6 +282,12 @@ pub(super) async fn post(actor: &Principal, q: &Selection, request: Request) -> 
     match require(&q.action)? {
         "content-save" => Ok(json(
             content::save(actor, site, payload(&request).await?).await?,
+        )),
+        "content-restore" => Ok(json(
+            content::restore(actor, site, payload(&request).await?).await?,
+        )),
+        "content-lock" => Ok(json(
+            content::change_lock(actor, site, payload(&request).await?).await?,
         )),
         "media-upload" => {
             accounts::authorize_site(actor, site, SiteCapability::ManageMedia).await?;

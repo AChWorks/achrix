@@ -58,6 +58,7 @@ pub enum SaveOutcome {
     Replayed { receipt: Receipt },
     HeadConflict,
     OperationConflict,
+    Locked,
 }
 
 #[derive(db::FromRow)]
@@ -113,6 +114,7 @@ pub struct OpenRevision {
     #[serde(flatten)]
     pub revision: Revision,
     pub document_error: Option<String>,
+    pub edit_lock: Option<EditLock>,
 }
 
 #[derive(Debug, Serialize)]
@@ -193,12 +195,28 @@ impl Draft {
 /// Current site actor and capability are checked before looking at any
 /// site-specific state, and again under the existing site mutation gate.
 pub async fn save(actor: &Principal, site: Uuid, draft: Draft) -> Result<SaveOutcome> {
+    save_inner(actor, site, draft, None).await
+}
+
+async fn save_inner(
+    actor: &Principal,
+    site: Uuid,
+    draft: Draft,
+    restore_source: Option<String>,
+) -> Result<SaveOutcome> {
     accounts::authorize_site(actor, site, SiteCapability::EditDraft).await?;
     let (draft, document, digest) = draft.prepare()?;
+    let digest = match &restore_source {
+        Some(source) => crate::digest::bytes(format!("restore:{source}:{digest}").as_bytes()),
+        None => digest,
+    };
     let conn = accounts::site_connection(site).await?;
     let key = accounts::site_actor_key(actor);
     conn.transaction(async |tx| {
         accounts::admit_site_mutation(tx,actor,site,SiteCapability::EditDraft).await?;
+        if restore_source.is_some() {
+            accounts::authorize_site(actor,site,SiteCapability::ReadContent).await?;
+        }
         let op=&draft.operation_id;
         let id=&draft.content_id;
         let retained:Option<RetainedReceipt>=db::query!(tx,"SELECT request_digest,content_id::text AS content_id,revision_id::text AS revision_id FROM editorial_receipts WHERE actor_key={key} AND operation_id={op}::uuid").select_one_as().await?;
@@ -217,6 +235,12 @@ pub async fn save(actor: &Principal, site: Uuid, draft: Draft) -> Result<SaveOut
             (None,None)=>{},
             (Some((kind,head)),Some(expected)) if kind==draft.kind.as_str() && head==expected=>{},
             _=>return Ok(SaveOutcome::HeadConflict),
+        }
+        // Serialize with explicit lock acquisition/recovery through the same
+        // owning site gate. An exact committed receipt above remains replayable.
+        if let Some(owner)=db::query!(tx,"SELECT actor_key FROM editorial_edit_locks WHERE content_id={id}::uuid AND released_at IS NULL").scalar::<String>().await?
+            && owner != key {
+            return Ok(SaveOutcome::Locked);
         }
         // Draft-only access does not silently expand to Media selection.
         // It can retain references already present in its exact expected
@@ -342,9 +366,12 @@ pub async fn open(
     let document_error = Document::parse(revision.schema_version, &revision.document)
         .err()
         .map(|e| e.to_string());
+    let id = &revision.content_id;
+    let edit_lock = db::query!(conn,"SELECT id::text AS id,actor_key,acquired_at::text AS acquired_at FROM editorial_edit_locks WHERE content_id={id}::uuid AND released_at IS NULL").select_one_as().await?;
     Ok(OpenRevision {
         revision,
         document_error,
+        edit_lock,
     })
 }
 
@@ -379,6 +406,115 @@ pub async fn history(
         db::query!(conn,"SELECT id::text AS id,parent_revision::text AS parent_revision,title,route,created_at::text AS created_at,actor_key FROM editorial_revisions WHERE content_id={id}::uuid ORDER BY created_at DESC,id DESC LIMIT {fetch}").select_as().await?
     };
     Ok(page(rows, size, |r| &r.id))
+}
+
+/// A lock identity is never reused. Retained acquisition/release metadata
+/// records actual effects; a stale unlock cannot remove a newer lock.
+#[derive(Debug, Clone, Serialize, db::FromRow)]
+pub struct EditLock {
+    pub id: String,
+    pub actor_key: String,
+    pub acquired_at: String,
+}
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct LockChange {
+    pub content_id: String,
+    pub lock_id: String,
+    pub acquire: bool,
+}
+#[derive(Debug, Serialize)]
+pub struct LockOutcome {
+    pub status: &'static str,
+    pub edit_lock: Option<EditLock>,
+}
+pub async fn change_lock(actor: &Principal, site: Uuid, change: LockChange) -> Result<LockOutcome> {
+    accounts::authorize_site(actor, site, SiteCapability::ReadContent).await?;
+    accounts::authorize_site(actor, site, SiteCapability::EditDraft).await?;
+    let id = uuid(&change.content_id)?;
+    let lock_id = uuid(&change.lock_id)?;
+    let key = accounts::site_actor_key(actor);
+    let conn = accounts::site_connection(site).await?;
+    conn.transaction(async |tx| {
+        accounts::admit_site_mutation(tx, actor, site, SiteCapability::EditDraft).await?;
+        accounts::authorize_site(actor, site, SiteCapability::ReadContent).await?;
+        if !db::query!(tx,"SELECT EXISTS(SELECT 1 FROM editorial_content WHERE id={id}::uuid)").scalar::<bool>().await?.unwrap_or(false) {
+            return Err(laravel::abort(404));
+        }
+        let current: Option<EditLock> = db::query!(tx,"SELECT id::text AS id,actor_key,acquired_at::text AS acquired_at FROM editorial_edit_locks WHERE content_id={id}::uuid AND released_at IS NULL").select_one_as().await?;
+        let status = if change.acquire {
+            match &current {
+                Some(lock) if lock.id == lock_id && lock.actor_key == key => "unchanged",
+                Some(_) => "conflict",
+                None => {
+                    let inserted = db::query!(tx,"INSERT INTO editorial_edit_locks(id,content_id,actor_key) VALUES({lock_id}::uuid,{id}::uuid,{key}) ON CONFLICT(id) DO NOTHING RETURNING id::text").scalar::<String>().await?;
+                    if inserted.is_some() { "acquired" } else { "conflict" }
+                }
+            }
+        } else if let Some(lock) = &current {
+            if lock.id != lock_id {
+                "conflict"
+            } else {
+                if lock.actor_key != key {
+                    accounts::authorize_site(actor,site,SiteCapability::RecoverEditLock).await?;
+                }
+                db::query!(tx,"UPDATE editorial_edit_locks SET released_at=statement_timestamp(),released_by={key} WHERE id={lock_id}::uuid AND released_at IS NULL").statement().await?;
+                "released"
+            }
+        } else {
+            "unchanged"
+        };
+        let edit_lock = db::query!(tx,"SELECT id::text AS id,actor_key,acquired_at::text AS acquired_at FROM editorial_edit_locks WHERE content_id={id}::uuid AND released_at IS NULL").select_one_as().await?;
+        Ok(LockOutcome { status, edit_lock })
+    }).await
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Restore {
+    pub operation_id: String,
+    pub content_id: String,
+    pub revision_id: String,
+    pub expected_head: String,
+}
+/// Restore the authoritative retained source, not a browser reserialization.
+/// The normal save path admits its references, respects locks, and records
+/// a new immutable revision and exact receipt.
+pub async fn restore(actor: &Principal, site: Uuid, request: Restore) -> Result<SaveOutcome> {
+    accounts::authorize_site(actor, site, SiteCapability::ReadContent).await?;
+    accounts::authorize_site(actor, site, SiteCapability::EditDraft).await?;
+    let conn = accounts::site_connection(site).await?;
+    let revision = exact_revision(&conn, &request.content_id, Some(&request.revision_id)).await?;
+    let kind = match revision.kind.as_str() {
+        "post" => Kind::Post,
+        "page" => Kind::Page,
+        _ => return Err(invalid("invalid_content_kind")),
+    };
+    let direction = match revision.direction.as_str() {
+        "ltr" => Direction::Ltr,
+        "rtl" => Direction::Rtl,
+        "auto" => Direction::Auto,
+        _ => return Err(invalid("invalid_content_direction")),
+    };
+    save_inner(
+        actor,
+        site,
+        Draft {
+            operation_id: request.operation_id,
+            content_id: revision.content_id,
+            expected_head: Some(request.expected_head),
+            kind,
+            schema_version: revision.schema_version,
+            title: revision.title,
+            description: revision.description,
+            route: revision.route,
+            language: revision.language,
+            direction,
+            document: revision.document,
+        },
+        Some(revision.revision_id),
+    )
+    .await
 }
 
 /// Resolve the document's canonical public address from its owning site,

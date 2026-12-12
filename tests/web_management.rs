@@ -392,7 +392,7 @@ async fn postgres_web_management() -> Result<()> {
     println!(
         "PASS: actual selected-site local creation, exact retained retry, grants and whitespace-preserving member login"
     );
-    editorial_grants::run(&app, &member, &control).await?;
+    let locked_content = editorial_grants::run(&app, &member, &control).await?;
 
     let grant_props = props(&granted);
     let promoted = action(
@@ -406,6 +406,11 @@ async fn postgres_web_management() -> Result<()> {
     let self_admin = page(&app, &format!("{B}?view=accounts"), Some(&member)).await;
     let self_props = props(&self_admin);
     assert_eq!(self_props["actor"]["grants"]["administrator"], true);
+    let edit_lock = uuid::Uuid::new_v4().to_string();
+    let lock_request = json!({"content_id":locked_content,"lock_id":edit_lock,"acquire":true});
+    let acquire = editorial_action(&app, B, &member, "content-lock", lock_request).await;
+    acquire.assert_ok();
+    assert_eq!(acquire.json()["status"], "acquired");
     let demoted = action(
         &app,
         self_props["navigation"]["set_grants"].as_str().unwrap(),
@@ -416,6 +421,15 @@ async fn postgres_web_management() -> Result<()> {
     assert_eq!(props(&demoted)["screen"], "overview");
     assert_eq!(props(&demoted)["notice"], "grants_saved");
     assert_eq!(props(&demoted)["actor"]["grants"]["administrator"], false);
+    let release = json!({"content_id":locked_content,"lock_id":edit_lock,"acquire":false});
+    editorial_action(&app, B, &member, "content-lock", release.clone())
+        .await
+        .assert_status(403);
+    let target = format!("{CONTROL}?site={SITE_B}");
+    let recovered = editorial_action(&app, &target, &control, "content-lock", release).await;
+    recovered.assert_ok();
+    assert_eq!(recovered.json()["status"], "released");
+    assert!(recovered.json()["edit_lock"].is_null());
     println!(
         "PASS: current grant changes and deliberate self-demotion report success in the remaining view"
     );

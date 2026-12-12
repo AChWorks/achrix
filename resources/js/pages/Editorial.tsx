@@ -1,13 +1,14 @@
 // SPDX-License-Identifier: MPL-2.0
 import {Link,router} from '@inertiajs/react'
-import {lazy,Suspense,useEffect,useRef,useState,type FormEvent} from 'react'
+import {Fragment,lazy,Suspense,useEffect,useRef,useState,type FormEvent} from 'react'
 import type {JSONContent} from '@tiptap/core'
 const RichDocument=lazy(()=>import('./RichDocument'))
 
 export type Workspace={site:string;actor_key:string;public_address:string;management_address:string;selected_site?:string|null;can_read:boolean;can_edit:boolean;can_media:boolean;can_publish:boolean}
 type Page<T>={items:T[];next:string|null}
 type Summary={id:string;kind:'post'|'page';head_revision:string;title:string;route:string;created_at:string;modified_at:string;intended_revision?:string|null;active_revision?:string|null}
-type Revision={content_id:string;kind:'post'|'page';head_revision:string;revision_id:string;parent_revision:string|null;schema_version:number;title:string;description:string;route:string;language:string;direction:'ltr'|'rtl'|'auto';document:JSONContent;actor_key:string;created_at:string;document_error:string|null}
+type EditLock={id:string;actor_key:string;acquired_at:string}
+type Revision={content_id:string;kind:'post'|'page';head_revision:string;revision_id:string;parent_revision:string|null;schema_version:number;title:string;description:string;route:string;language:string;direction:'ltr'|'rtl'|'auto';document:JSONContent;actor_key:string;created_at:string;document_error:string|null;edit_lock:EditLock|null}
 type History={id:string;parent_revision:string|null;title:string;route:string;created_at:string;actor_key:string}
 export type MediaItem={media_id:string;source_id:string;filename:string;format:string;byte_count:number;created_at:string;processing_error:string|null;width:number|null;height:number|null}
 type Pending={content_id:string;kind:string;active_revision:string|null;intended_revision:string|null;active_route:string|null;proposed_route:string|null;title:string|null}
@@ -18,7 +19,7 @@ type T=(key:string)=>string
 type RequestProps={p:Props;t:T}
 type Draft={operation_id:string;content_id:string;expected_head:string|null;kind:'post'|'page';schema_version:number;title:string;description:string;route:string;language:string;direction:'ltr'|'rtl'|'auto';document:JSONContent}
 type Receipt={operation_id:string;content_id:string;revision_id:string}
-type SaveResult={status:'saved'|'replayed'|'head_conflict'|'operation_conflict';receipt?:Receipt}
+type SaveResult={status:'saved'|'replayed'|'head_conflict'|'operation_conflict'|'locked';receipt?:Receipt}
 type ApplyIntent={operation_id:string;expected_intent:string;expected_generation:string|null}
 const primary='inline-flex min-h-11 items-center justify-center rounded-lg bg-slate-800 px-4 py-2 text-sm font-medium text-white hover:bg-slate-700 disabled:opacity-50'
 const secondary='inline-flex min-h-10 items-center justify-center rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm font-medium text-slate-800 hover:bg-slate-100 disabled:opacity-50'
@@ -86,44 +87,90 @@ function Intent({p,t,content,revision}:RequestProps&{content:string;revision:str
   }catch{if(alive.current)setMessage('publication_review_required')}finally{if(alive.current)setBusy(false)}}
   return <section className={panel+' space-y-3'}><h2 className="font-semibold">{t('publication')}</h2><p className="text-sm text-slate-600">{t('intent_help')}</p><div className="flex flex-wrap gap-2"><button type="button" className={secondary} disabled={busy} onClick={()=>void choose(revision)}>{t('select_revision')}</button><button type="button" className={secondary} disabled={busy} onClick={()=>void choose(null)}>{t('withdraw_intent')}</button><Link className={secondary} href={address(ctx,{view:'publication'})}>{t('review_publication')}</Link></div><Feedback message={message} t={t}/></section>
 }
+// Comparison is read-only and works with the exact structured snapshots.
+function Comparison({p,t,left,right,leftRevision}:{p:Props;t:T;left:Draft;right:Revision;leftRevision:string|null}){
+  const ctx=p.editorial_context!
+  const fields=['title','description','route','language','direction','schema_version'] as const
+  const canonical=(value:unknown):string=>JSON.stringify(value,(_key,v)=>v&&typeof v==='object'&&!Array.isArray(v)?Object.fromEntries(Object.keys(v).sort().map(k=>[k,v[k]])):v)
+  const sameDocument=canonical(left.document)===canonical(right.document)
+  function blocks(node:JSONContent):React.ReactNode {
+    if(node.type==='text')return <span>{node.text}</span>
+    if(node.type==='hardBreak')return <br/>
+    if(node.type==='mediaReference')return <span className="block rounded border border-slate-200 p-2 text-xs" dir="auto">{t('media')} · {String(node.attrs?.alt||'')}<span className="block break-all"><bdi>{String(node.attrs?.mediaId||'')}</bdi> / <bdi>{String(node.attrs?.sourceRevision||'')}</bdi></span></span>
+    return <div className="space-y-1" dir={node.attrs?.dir||'auto'}>{node.content?.map((child,i)=><Fragment key={i}>{blocks(child)}</Fragment>)}</div>
+  }
+  return <div className="space-y-3">
+    <div className="grid gap-2 sm:grid-cols-2">
+      <div className="min-w-0 space-y-2"><h3 className="font-medium">{t('comparison_yours')}</h3>{leftRevision&&<a className={secondary} target="_blank" rel="noopener" href={action(ctx,'content-preview',{content:left.content_id,revision:leftRevision})}>{t('preview_saved')}</a>}</div>
+      <div className="min-w-0 space-y-2"><h3 className="font-medium">{t('comparison_current')}</h3><a className={secondary} target="_blank" rel="noopener" href={action(ctx,'content-preview',{content:right.content_id,revision:right.revision_id})}>{t('preview_saved')}</a></div>
+    </div>
+    {fields.map(field=><div key={field} className="space-y-1"><p className="text-xs font-medium text-slate-600">{t(field==='route'?'public_route':field==='language'?'content_language':field==='direction'?'content_direction':field)} · {t(left[field]===right[field]?'comparison_same':'comparison_changed')}</p><div className="grid gap-2 sm:grid-cols-2">{[left[field],right[field]].map((value,i)=><p key={i} dir="auto" className="min-w-0 whitespace-pre-wrap break-words rounded bg-slate-50 p-2 text-sm">{value}</p>)}</div></div>)}
+    <p className="text-xs font-medium text-slate-600">{t('document')} · {t(sameDocument?'comparison_same':'comparison_changed')}</p>
+    <div className="grid gap-2 sm:grid-cols-2">{[left.document,right.document].map((doc,i)=><div key={i} className="min-w-0 space-y-2 break-words rounded bg-slate-50 p-3 text-sm">{blocks(doc)}<details><summary>{t('retained_document')}</summary><pre className="max-h-64 overflow-auto whitespace-pre-wrap break-all text-xs" dir="ltr">{JSON.stringify(doc,null,2)}</pre></details></div>)}</div>
+  </div>
+}
 function Editor({p,t}:RequestProps){
   const ctx=p.editorial_context!,saved=p.open_revision,alive=useAlive()
   const initial:Draft={operation_id:'',content_id:saved?.content_id||p.new_content_id!,expected_head:saved?.head_revision||null,kind:p.screen==='posts'?'post':'page',schema_version:saved?.schema_version||p.schema_version!,title:saved?.title||'',description:saved?.description||'',route:saved?.route||'',language:saved?.language||'en',direction:saved?.direction||'auto',document:saved?.document||p.new_document!}
   const [draft,setDraft]=useState(initial),[confirmed,setConfirmed]=useState(saved?.revision_id||null),[pending,setPending]=useState<Draft|null>(null),[dirty,setDirty]=useState(false),[busy,setBusy]=useState(false),[message,setMessage]=useState(''),[invalid,setInvalid]=useState(!!saved?.document_error)
   const [picker,setPicker]=useState(false),[selection,setSelection]=useState<{item:MediaItem;alt:string}|null>(null)
-  const old=!!saved&&saved.revision_id!==saved.head_revision
-  const editable=ctx.can_edit&&!old&&!invalid&&!pending&&!busy
+  const [history,setHistory]=useState(p.revision_history),[current,setCurrent]=useState<Revision|null>(null),[lock,setLock]=useState<EditLock|null>(saved?.edit_lock||null),[editorGeneration,setEditorGeneration]=useState(0),[restoreSource,setRestoreSource]=useState<string|null>(null)
+  const [conflicted,setConflicted]=useState(false)
+  const old=!!saved&&confirmed===saved.revision_id&&saved.revision_id!==saved.head_revision
+  const locked=!!lock&&lock.actor_key!==ctx.actor_key
+  const editable=ctx.can_edit&&!old&&!invalid&&!pending&&!busy&&!locked
+  async function refreshHistory(after?:string){
+    if(!ctx.can_read)return
+    try{const result=await request<Page<History>>(action(ctx,'content-history',{content:draft.content_id,after}),p.csrf);if(alive.current)setHistory(result)}catch{if(alive.current)setMessage('history_unavailable')}
+  }
+  async function inspectCurrent(){
+    setBusy(true)
+    try{const value=await request<Revision>(action(ctx,'content-revision',{content:draft.content_id}),p.csrf);if(alive.current){setCurrent(value);setLock(value.edit_lock)}}catch{if(alive.current)setMessage('history_unavailable')}finally{if(alive.current)setBusy(false)}
+  }
+  async function changeLock(acquire:boolean){
+    const id=acquire?crypto.randomUUID():lock?.id
+    if(!id)return
+    setBusy(true)
+    try{const result=await request<{status:string;edit_lock:EditLock|null}>(action(ctx,'content-lock'),p.csrf,{content_id:draft.content_id,lock_id:id,acquire});if(alive.current){setLock(result.edit_lock);setMessage(result.status==='conflict'?'lock_conflict':'lock_state_updated')}}catch{if(alive.current)setMessage('lock_uncertain')}finally{if(alive.current)setBusy(false)}
+  }
+  function useCurrent(keepInput:boolean){
+    if(!current||!window.confirm(t(keepInput?'reconcile_confirm':'use_current_confirm')))return
+    if(keepInput){setDraft(d=>({...d,expected_head:current.revision_id}));setDirty(true)}
+    else{setDraft({...initial,expected_head:current.revision_id,schema_version:current.schema_version,title:current.title,description:current.description,route:current.route,language:current.language,direction:current.direction,document:current.document});setInvalid(!!current.document_error);setEditorGeneration(v=>v+1);setDirty(false)}
+    if(!keepInput){setConfirmed(current.revision_id);setCurrent(null)}setConflicted(false);setRestoreSource(null);setMessage(keepInput?'manual_reconciliation':'current_loaded')
+  }
   useLeaveGuard(dirty||!!pending,t)
   function change<K extends keyof Draft>(field:K,value:Draft[K]){setDraft(d=>({...d,[field]:value}));setDirty(true)}
   function acknowledge(receipt:Receipt,exact:Draft){
     if(receipt.operation_id!==exact.operation_id||receipt.content_id!==exact.content_id||!receipt.revision_id){setMessage('save_uncertain');return}
-    setConfirmed(receipt.revision_id);setDraft({...exact,operation_id:'',expected_head:receipt.revision_id});setDirty(false);setPending(null);setMessage('draft_saved')
+    setConfirmed(receipt.revision_id);setDraft({...exact,operation_id:'',expected_head:receipt.revision_id});setDirty(false);setPending(null);setRestoreSource(null);setConflicted(false);setCurrent(null);setMessage('draft_saved');void refreshHistory()
   }
-  async function send(exact:Draft){
+  async function send(exact:Draft,source:string|null=restoreSource){
     const retrying=!!pending
-    setPending(exact);setBusy(true);setMessage('')
-    try{const result=await request<SaveResult>(action(ctx,'content-save'),p.csrf,exact);if(!alive.current)return
+    setPending(exact);setRestoreSource(source);setBusy(true);setMessage('')
+    try{const result=await request<SaveResult>(action(ctx,source?'content-restore':'content-save'),p.csrf,source?{operation_id:exact.operation_id,content_id:exact.content_id,revision_id:source,expected_head:exact.expected_head}:exact);if(!alive.current)return
       if(result.receipt&&(result.status==='saved'||result.status==='replayed'))acknowledge(result.receipt,exact)
-      else if(result.status==='head_conflict'||result.status==='operation_conflict'){setPending(null);setMessage(result.status)}
+      else if(result.status==='head_conflict'||result.status==='operation_conflict'||result.status==='locked'){setPending(null);setRestoreSource(null);setConflicted(result.status==='head_conflict'&&ctx.can_read);setMessage(result.status==='locked'?'document_locked':result.status);if(ctx.can_read&&(result.status==='head_conflict'||result.status==='locked'))await inspectCurrent()}
       else setMessage('save_uncertain')
-    }catch(error){if(alive.current){if(known(error)&&!retrying){setPending(null);setMessage(error instanceof RequestFailure&&[401,419].includes(error.status)?'session_expired':'save_rejected')}else setMessage('save_uncertain')}}finally{if(alive.current)setBusy(false)}
+    }catch(error){if(alive.current){if(known(error)&&!retrying){setPending(null);setRestoreSource(null);setMessage(error instanceof RequestFailure&&[401,419].includes(error.status)?'session_expired':'save_rejected')}else setMessage('save_uncertain')}}finally{if(alive.current)setBusy(false)}
   }
   async function reconcile(){if(!pending)return;setBusy(true);try{const receipt=await request<Receipt|null>(action(ctx,'content-receipt',{op:pending.operation_id}),p.csrf);if(!alive.current)return;if(receipt)acknowledge(receipt,pending);else setMessage('save_uncertain')}catch{if(alive.current)setMessage('save_uncertain')}finally{if(alive.current)setBusy(false)}}
-  const history=p.revision_history
   return <div className="space-y-4">
     <div className="flex flex-wrap items-center justify-between gap-2"><Link className={secondary} href={address(ctx,{view:p.screen})}>{t('back_to_content')}</Link><div className="flex flex-wrap gap-2">
       {confirmed&&ctx.can_read&&<a className={secondary} target="_blank" rel="noopener" href={action(ctx,'content-preview',{content:draft.content_id,revision:confirmed})}>{t('preview_saved')}</a>}
-      {ctx.can_edit&&!old&&!invalid&&<button type="button" className={primary} disabled={busy||!!pending||!draft.title.trim()||!draft.route} onClick={()=>void send({...draft,operation_id:crypto.randomUUID()})}>{t('save_draft')}</button>}
+      {ctx.can_edit&&!old&&!invalid&&<button type="button" className={primary} disabled={busy||!!pending||locked||conflicted||!draft.title.trim()||!draft.route} onClick={()=>void send({...draft,operation_id:crypto.randomUUID()},null)}>{t('save_draft')}</button>}
     </div></div>
     <Feedback message={message} t={t}/>
     {pending&&<div className={panel+' space-y-2'}><p className="text-sm">{t('uncertain_help')}</p><p className="break-all text-xs" dir="ltr">{pending.operation_id}</p><div className="flex flex-wrap gap-2"><button className={secondary} disabled={busy} onClick={()=>void reconcile()}>{t('inspect_receipt')}</button><button className={primary} disabled={busy} onClick={()=>void send(pending)}>{t('retry_exact')}</button></div></div>}
     <p className="text-xs text-slate-500 break-all">{t('saved_revision')} · <bdi>{confirmed||t('not_saved')}</bdi>{dirty?' · '+t('unsaved'):''}</p>
     {old&&<p className="rounded-lg bg-slate-100 p-3 text-sm">{t('historical_revision')}</p>}
+    {ctx.can_read&&confirmed&&<section className={panel+' space-y-2'}><h2 className="font-semibold">{t('editing_lock')}</h2><p className="text-sm">{t(lock?(locked?'document_locked':'own_lock'):'document_unlocked')}</p>{lock&&<p className="break-all text-xs"><bdi>{lock.actor_key}</bdi> · <bdi>{lock.acquired_at}</bdi></p>}<div className="flex flex-wrap gap-2"><button type="button" className={secondary} disabled={busy||!!pending} onClick={()=>void inspectCurrent()}>{t('compare_current')}</button>{ctx.can_edit&&(!lock||!locked||ctx.can_publish)&&<button type="button" className={secondary} disabled={busy||!!pending} onClick={()=>{if(!locked||window.confirm(t('recover_lock_confirm')))void changeLock(!lock)}}>{t(lock?'unlock_document':'lock_document')}</button>}</div></section>}
+    {current&&<section className={panel+' space-y-3'}><h2 className="font-semibold">{t('compare_current')}</h2><p className="text-xs break-all"><bdi>{current.revision_id}</bdi> · <bdi>{current.actor_key}</bdi> · <bdi>{current.created_at}</bdi></p><Comparison p={p} t={t} left={draft} right={current} leftRevision={dirty?null:confirmed}/><div className="flex flex-wrap gap-2">{ctx.can_edit&&<button className={secondary} disabled={busy||!!pending} onClick={()=>useCurrent(false)}>{t('use_current')}</button>}{ctx.can_edit&&!old&&conflicted&&!current.document_error&&<button className={secondary} disabled={busy||!!pending||locked} onClick={()=>useCurrent(true)}>{t('reconcile_manually')}</button>}{ctx.can_edit&&old&&!invalid&&!locked&&confirmed&&current.revision_id!==confirmed&&<button className={primary} disabled={busy||!!pending} onClick={()=>{if(window.confirm(t('restore_confirm')))void send({...draft,expected_head:current.revision_id,operation_id:crypto.randomUUID()},confirmed)}}>{t('restore_revision')}</button>}<button className={secondary} onClick={()=>setCurrent(null)}>{t('close')}</button></div></section>}
     {invalid?<section className={panel+' space-y-2'}><p role="alert">{t('unsupported_document')}</p><textarea className={input+' min-h-64 font-mono'} dir="ltr" readOnly value={JSON.stringify(draft.document,null,2)} aria-label={t('retained_document')}/></section>:
     <div className="grid gap-4 xl:grid-cols-[minmax(0,1fr)_17rem]">
       <div className="min-w-0 space-y-3">
         <label className="block space-y-1 text-sm font-medium">{t('title')}<input className={input+' text-lg'} dir="auto" value={draft.title} disabled={!editable} onChange={e=>change('title',e.target.value)}/></label>
-        <Suspense fallback={<p role="status">{t('loading_editorial')}</p>}><RichDocument initial={draft.document} editable={editable} direction={draft.direction} context={ctx} revision={confirmed?{content_id:draft.content_id,revision_id:confirmed}:undefined} selected={selection?.item||null} selectedAlt={selection?.alt||''} clearSelection={()=>setSelection(null)} onUpdate={value=>change('document',value)} onInvalid={()=>setInvalid(true)} t={t}/></Suspense>
+        <Suspense fallback={<p role="status">{t('loading_editorial')}</p>}><RichDocument key={editorGeneration} initial={draft.document} editable={editable} direction={draft.direction} context={ctx} revision={confirmed?{content_id:draft.content_id,revision_id:confirmed}:undefined} selected={selection?.item||null} selectedAlt={selection?.alt||''} clearSelection={()=>setSelection(null)} onUpdate={value=>change('document',value)} onInvalid={()=>setInvalid(true)} t={t}/></Suspense>
         {editable&&ctx.can_media&&<button type="button" className={secondary} onClick={()=>setPicker(v=>!v)}>{t('insert_media')}</button>}
         {picker&&editable&&<Picker p={p} t={t} close={()=>setPicker(false)} onSelect={(item,alt)=>{setSelection({item,alt});setPicker(false)}}/>}
       </div>
@@ -135,7 +182,7 @@ function Editor({p,t}:RequestProps){
       </details>
     </div>}
     {ctx.can_publish&&confirmed&&!invalid&&<Intent p={p} t={t} content={draft.content_id} revision={confirmed}/>}
-    {history&&<section className={panel+' space-y-3'}><h2 className="font-semibold">{t('history')}</h2><div className="divide-y divide-slate-200">{history.items.map(row=><div key={row.id} className="flex flex-wrap items-center justify-between gap-2 py-3"><div className="min-w-0"><p dir="auto" className="break-words text-sm font-medium">{row.title}</p><p className="break-all text-xs text-slate-500"><bdi>{row.id}</bdi> · {row.created_at}</p></div><Link className={secondary} href={address(ctx,{view:p.screen,content:draft.content_id,revision:row.id})}>{t('open_revision')}</Link></div>)}</div>{history.next&&<Link className={secondary} href={address(ctx,{view:p.screen,content:draft.content_id,revision:saved?.revision_id,history_after:history.next})}>{t('next_page')}</Link>}</section>}
+    {history&&<section className={panel+' space-y-3'}><h2 className="font-semibold">{t('history')}</h2><div className="divide-y divide-slate-200">{history.items.map(row=><div key={row.id} className="flex flex-wrap items-center justify-between gap-2 py-3"><div className="min-w-0"><p dir="auto" className="break-words text-sm font-medium">{row.title}</p><p className="break-all text-xs text-slate-500"><bdi>{row.id}</bdi> · <bdi>{row.actor_key}</bdi> · {row.created_at}</p></div><Link className={secondary} href={address(ctx,{view:p.screen,content:draft.content_id,revision:row.id})}>{t('open_revision')}</Link></div>)}</div>{history.next&&<button className={secondary} disabled={busy||!!pending} onClick={()=>void refreshHistory(history.next!)}>{t('next_page')}</button>}</section>}
   </div>
 }
 function ContentList({p,t}:RequestProps){

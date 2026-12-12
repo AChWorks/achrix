@@ -12,7 +12,7 @@ pub(super) async fn run(
     app: &Application,
     member: &TestResponse,
     control: &TestResponse,
-) -> Result<()> {
+) -> Result<String> {
     let target = format!("{CONTROL}?site={SITE_B}");
     let list = page(app, &format!("{B}?view=posts"), Some(member)).await;
     list.assert_ok();
@@ -140,8 +140,158 @@ pub(super) async fn run(
         props(&current)["open_revision"]["document"],
         edited["document"]
     );
-    println!(
-        "PASS: draft-only saves and exact own receipt, no broad discovery/preview/media/publish, Control selected-site read, retained exact reference without new Media grant"
+    let head = retained.json()["receipt"]["revision_id"].clone();
+    let lock = Uuid::new_v4().to_string();
+    let change = json!({"content_id":id,"lock_id":lock,"acquire":true});
+    editorial_action(app, B, member, "content-lock", change.clone())
+        .await
+        .assert_status(403);
+    app.get(format!("{B}?action=content-revision&content={id}"))
+        .with_cookies_from(member)
+        .await
+        .assert_status(403);
+    app.get(format!("{B}?action=content-history&content={id}"))
+        .with_cookies_from(member)
+        .await
+        .assert_status(403);
+    let acquired = editorial_action(app, &target, control, "content-lock", change.clone()).await;
+    acquired.assert_ok();
+    assert_eq!(acquired.json()["status"], "acquired");
+    assert_eq!(acquired.json()["edit_lock"]["id"], lock);
+    assert_eq!(
+        editorial_action(app, &target, control, "content-lock", change.clone())
+            .await
+            .json()["status"],
+        "unchanged"
     );
-    Ok(())
+    // A committed receipt still replays even after a different actor locks.
+    assert_eq!(
+        editorial_action(app, B, member, "content-save", edited.clone())
+            .await
+            .json()["status"],
+        "replayed"
+    );
+    edited["operation_id"] = json!(Uuid::new_v4().to_string());
+    edited["expected_head"] = head.clone();
+    edited["title"] = json!("Retained input while locked");
+    let denied = editorial_action(app, B, member, "content-save", edited.clone()).await;
+    denied.assert_ok();
+    assert_eq!(denied.json(), json!({"status":"locked"}));
+    let wrong = json!({"content_id":id,"lock_id":Uuid::new_v4().to_string(),"acquire":false});
+    assert_eq!(
+        editorial_action(app, &target, control, "content-lock", wrong)
+            .await
+            .json()["status"],
+        "conflict"
+    );
+    let release = json!({"content_id":id,"lock_id":lock,"acquire":false});
+    assert_eq!(
+        editorial_action(app, &target, control, "content-lock", release.clone())
+            .await
+            .json()["status"],
+        "released"
+    );
+    let second = Uuid::new_v4().to_string();
+    assert_eq!(
+        editorial_action(
+            app,
+            &target,
+            control,
+            "content-lock",
+            json!({"content_id":id,"lock_id":second,"acquire":true})
+        )
+        .await
+        .json()["status"],
+        "acquired"
+    );
+    let stale = editorial_action(app, &target, control, "content-lock", release).await;
+    assert_eq!(stale.json()["status"], "conflict");
+    assert_eq!(stale.json()["edit_lock"]["id"], second);
+    assert_eq!(
+        editorial_action(app, &target, control, "content-lock", change)
+            .await
+            .json()["status"],
+        "conflict"
+    );
+    assert_eq!(
+        editorial_action(
+            app,
+            &target,
+            control,
+            "content-lock",
+            json!({"content_id":id,"lock_id":second,"acquire":false})
+        )
+        .await
+        .json()["status"],
+        "released"
+    );
+    let committed = editorial_action(app, B, member, "content-save", edited.clone()).await;
+    assert_eq!(committed.json()["status"], "saved");
+    let head = committed.json()["receipt"]["revision_id"].clone();
+    let restore = json!({"operation_id":Uuid::new_v4().to_string(),"content_id":id,"revision_id":revision,"expected_head":head});
+    editorial_action(app, B, member, "content-restore", restore.clone())
+        .await
+        .assert_status(403);
+    let mut stale = restore.clone();
+    stale["expected_head"] = json!(revision);
+    assert_eq!(
+        editorial_action(app, &target, control, "content-restore", stale)
+            .await
+            .json()["status"],
+        "head_conflict"
+    );
+    let restored =
+        editorial_action(app, &target, control, "content-restore", restore.clone()).await;
+    restored.assert_ok();
+    assert_eq!(restored.json()["status"], "saved");
+    let new_revision = restored.json()["receipt"]["revision_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    assert_ne!(new_revision, revision);
+    assert_eq!(
+        editorial_action(app, &target, control, "content-restore", restore.clone())
+            .await
+            .json()["receipt"],
+        restored.json()["receipt"]
+    );
+    let mut changed = restore;
+    changed["revision_id"] = head.clone();
+    assert_eq!(
+        editorial_action(app, &target, control, "content-restore", changed)
+            .await
+            .json()["status"],
+        "operation_conflict"
+    );
+    let current = app
+        .get(format!("{target}&action=content-revision&content={id}"))
+        .with_cookies_from(control)
+        .await;
+    current.assert_ok();
+    assert_eq!(current.json()["revision_id"], new_revision);
+    assert_eq!(current.json()["parent_revision"], head);
+    assert_eq!(current.json()["title"], "Draft-only fixture");
+    assert!(current.json()["edit_lock"].is_null());
+    let old = app
+        .get(format!(
+            "{target}&action=content-revision&content={id}&revision={revision}"
+        ))
+        .with_cookies_from(control)
+        .await;
+    assert_eq!(old.json()["document"], current.json()["document"]);
+    let history = app
+        .get(format!("{target}&action=content-history&content={id}"))
+        .with_cookies_from(control)
+        .await;
+    assert!(
+        history.json()["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|r| r["id"] == head)
+    );
+    println!(
+        "PASS: draft-only grants, exact own receipt, retained Media, explicit lock/stale token/replay, restored historical draft through owning save, exact history and no implicit publication"
+    );
+    Ok(id.to_owned())
 }
