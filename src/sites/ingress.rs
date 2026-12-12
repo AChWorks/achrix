@@ -33,68 +33,131 @@ struct Claim {
     enabled: bool,
 }
 
+/// A single observed origin inventory for a bounded operation. Never cache
+/// this across requests. Ordinary ingress and publication share resolution.
+pub(crate) struct OriginClaims {
+    origin: String,
+    claims: Vec<Claim>,
+}
+
+impl OriginClaims {
+    pub(crate) async fn load(topology: &Topology, origin: &str) -> Result<Self> {
+        let origin = request_origin(origin).map_err(|_| laravel::abort(400))?;
+        let mut claims = Vec::new();
+        if let Some(binding) = topology
+            .control_management()
+            .filter(|b| b.origin() == origin)
+        {
+            claims.push(Claim {
+                scope: Scope::Control,
+                binding: binding.clone(),
+                channel: Channel::Management,
+                enabled: true,
+            });
+        }
+        for site in catalog::at_origin(&origin).await? {
+            let scope = Scope::Site(parse_id(&site.id)?);
+            for (binding, channel) in [
+                (site.public_binding()?, Channel::Public),
+                (site.management_binding()?, Channel::Management),
+            ] {
+                if binding.origin() == origin {
+                    claims.push(Claim {
+                        scope,
+                        binding,
+                        channel,
+                        enabled: site.enabled,
+                    });
+                }
+            }
+        }
+        Ok(Self { origin, claims })
+    }
+
+    pub(crate) fn identity(&self) -> Result<String> {
+        let mut fields = self
+            .claims
+            .iter()
+            .map(|c| {
+                (
+                    c.scope.connection_name(),
+                    c.binding.base_path(),
+                    c.channel == Channel::Management,
+                    c.enabled,
+                )
+            })
+            .collect::<Vec<_>>();
+        fields.sort_unstable();
+        Ok(crate::digest::bytes(&serde_json::to_vec(&(
+            &self.origin,
+            fields,
+        ))?))
+    }
+
+    // A path-bound or shared origin cannot independently publish the
+    // origin-level robots resource. Include disabled and management claims.
+    pub(crate) fn dedicated_robots_owner(&self, site: uuid::Uuid) -> bool {
+        self.claims.len() == 1
+            && self.claims[0].scope == Scope::Site(site)
+            && self.claims[0].channel == Channel::Public
+            && self.claims[0].binding.base_path() == "/"
+            && self.claims[0].enabled
+    }
+    pub(crate) fn other_paths(&self, site: uuid::Uuid, binding: &Binding) -> Vec<String> {
+        let mut paths = self
+            .claims
+            .iter()
+            .filter(|c| {
+                !(c.scope == Scope::Site(site) && c.channel == Channel::Public)
+                    && binding.owns(c.binding.base_path())
+            })
+            .map(|c| c.binding.base_path().to_owned())
+            .collect::<Vec<_>>();
+        paths.sort();
+        paths.dedup();
+        paths
+    }
+
+    pub(crate) fn resolve(&self, path: &str, channel: Channel) -> Result<Option<ResolvedBinding>> {
+        let path = normalize_path(path).map_err(|_| laravel::abort(400))?;
+        let candidates = self.claims.iter().filter(|c| c.binding.owns(&path));
+        let Some(depth) = candidates
+            .clone()
+            .map(|c| c.binding.base_path().len())
+            .max()
+        else {
+            return Ok(None);
+        };
+        let mut deepest = candidates.filter(|c| c.binding.base_path().len() == depth);
+        let first = deepest.next().expect("observed deepest claim");
+        let mut selected = (first.channel == channel && first.enabled).then_some(first);
+        for candidate in deepest {
+            if candidate.scope != first.scope {
+                return Err(Error::msg("Ambiguous configured route ownership"));
+            }
+            if candidate.channel == channel && candidate.enabled {
+                selected = Some(candidate);
+            }
+        }
+        // A deeper disabled or differently purposed binding must not fall
+        // back to a parent site's management or publication context.
+        Ok(selected.map(|c| ResolvedBinding {
+            scope: c.scope,
+            binding: c.binding.clone(),
+        }))
+    }
+}
+
 pub async fn resolve(
     topology: &Topology,
     origin: &str,
     path: &str,
     channel: Channel,
 ) -> Result<Option<ResolvedBinding>> {
-    let origin = request_origin(origin).map_err(|_| laravel::abort(400))?;
-    let path = normalize_path(path).map_err(|_| laravel::abort(400))?;
-    let mut claims = Vec::new();
-    if let Some(binding) = topology.control_management() {
-        claims.push(Claim {
-            scope: Scope::Control,
-            binding: binding.clone(),
-            channel: Channel::Management,
-            enabled: true,
-        });
-    }
-    for site in catalog::at_origin(&origin).await? {
-        let scope = Scope::Site(parse_id(&site.id)?);
-        claims.push(Claim {
-            scope,
-            binding: site.public_binding()?,
-            channel: Channel::Public,
-            enabled: site.enabled,
-        });
-        claims.push(Claim {
-            scope,
-            binding: site.management_binding()?,
-            channel: Channel::Management,
-            enabled: site.enabled,
-        });
-    }
-    select(claims, &origin, &path, channel)
-}
-
-fn select(
-    claims: Vec<Claim>,
-    origin: &str,
-    path: &str,
-    channel: Channel,
-) -> Result<Option<ResolvedBinding>> {
-    let mut candidates: Vec<_> = claims
-        .into_iter()
-        .filter(|c| c.binding.origin() == origin && c.binding.owns(path))
-        .collect();
-    let Some(depth) = candidates.iter().map(|c| c.binding.base_path().len()).max() else {
-        return Ok(None);
-    };
-    candidates.retain(|c| c.binding.base_path().len() == depth);
-    let scope = candidates[0].scope;
-    if candidates.iter().any(|c| c.scope != scope) {
-        return Err(Error::msg("Ambiguous configured route ownership"));
-    }
-    // A deeper disabled or differently purposed binding must not fall back
-    // to a parent site's management or publication context.
-    Ok(candidates
-        .into_iter()
-        .find(|c| c.channel == channel && c.enabled)
-        .map(|c| ResolvedBinding {
-            scope: c.scope,
-            binding: c.binding,
-        }))
+    normalize_path(path).map_err(|_| laravel::abort(400))?;
+    OriginClaims::load(topology, origin)
+        .await?
+        .resolve(path, channel)
 }
 
 const MANAGEMENT_BINDING: &str = "achrix.management.binding";
@@ -195,4 +258,59 @@ pub async fn verified_management(request: Request, next: Next) -> Result<Respons
         ),
     );
     Ok(next.run(request).await)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn origin_inventory_identity_and_ownership() -> Result<()> {
+        let origin = "https://example.test";
+        let root = Scope::Site(parse_id("10000000-0000-4000-8000-000000000001")?);
+        let nested = Scope::Site(parse_id("10000000-0000-4000-8000-000000000002")?);
+        let mut inventory = OriginClaims {
+            origin: origin.into(),
+            claims: vec![
+                Claim {
+                    scope: root,
+                    binding: Binding::from_parts(origin, "/")?,
+                    channel: Channel::Public,
+                    enabled: true,
+                },
+                Claim {
+                    scope: nested,
+                    binding: Binding::from_parts(origin, "/news")?,
+                    channel: Channel::Public,
+                    enabled: true,
+                },
+            ],
+        };
+        let initial = inventory.identity()?;
+        inventory.claims.reverse();
+        assert_eq!(inventory.identity()?, initial);
+        assert_eq!(
+            inventory
+                .resolve("/news/story", Channel::Public)?
+                .unwrap()
+                .scope,
+            nested
+        );
+        assert_eq!(
+            inventory
+                .resolve("/newspaper", Channel::Public)?
+                .unwrap()
+                .scope,
+            root
+        );
+        inventory.claims[0].enabled = false;
+        assert_ne!(inventory.identity()?, initial);
+        assert!(inventory.resolve("/news/story", Channel::Public)?.is_none());
+        inventory.claims[0].enabled = true;
+        assert_eq!(inventory.identity()?, initial);
+        inventory.claims[0].channel = Channel::Management;
+        assert_ne!(inventory.identity()?, initial);
+        assert!(inventory.resolve("/news/story", Channel::Public)?.is_none());
+        Ok(())
+    }
 }

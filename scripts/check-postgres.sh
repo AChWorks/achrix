@@ -44,7 +44,7 @@ GRANT CONNECT ON DATABASE :"db" TO :"role";
 SQL
     dbs+=("$db")
 done
-mkdir "$work/a" "$work/b" "$work/guided-site" "$work/guided-resume"
+mkdir "$work/a" "$work/b" "$work/guided-site" "$work/guided-resume" "$work/publication-a" "$work/publication-b"
 export APP_ENV=local APP_DEBUG=false APP_NAME=AChrix APP_BASE_PATH="$work"
 export APP_KEY="base64:$(python3 -c 'import base64,secrets;print(base64.b64encode(secrets.token_bytes(32)).decode())')"
 export ACHRIX_TOPOLOGY_FILE="$work/topology.json"
@@ -54,8 +54,8 @@ import os,json,pathlib
 e=os.environ; root=pathlib.Path(e['FIXTURE_DIR'])
 def url(scope): return f"postgres://{e['FIXTURE_PREFIX']}_{scope}:{e['FIXTURE_PW']}@{e['FIXTURE_HOST']}:{e['PGPORT']}/{e['FIXTURE_PREFIX']}_{scope}"
 data={'installation_id':e['CONTROL_ID'],'control_database_url':url('control'),'control_management_url':'https://control.other.test:8443/control','trusted_proxies':['127.0.0.1'],'trusted_hosts':['127.0.0.1','a.example.test','manage-a.example.test','control.other.test'],'sites':[
-    {'id':e['SITE_A'],'database_url':url('a'),'private_root':str(root/'a')},
-    {'id':e['SITE_B'],'database_url':url('b'),'private_root':str(root/'b')}]}
+    {'id':e['SITE_A'],'database_url':url('a'),'private_root':str(root/'a'),'publication_root':str(root/'publication-a')},
+    {'id':e['SITE_B'],'database_url':url('b'),'private_root':str(root/'b'),'publication_root':str(root/'publication-b')}]}
 (root/'topology.json').write_text(json.dumps(data))
 wrong=json.loads(json.dumps(data)); wrong['sites'][0]['database_url']=url('b')
 (root/'wrong.json').write_text(json.dumps(wrong))
@@ -87,6 +87,12 @@ expect_failure() {
 ' "$scenario"
 }
 migrate() { ACHRIX_MIGRATION_TARGET="$1" "$app" migrate --force; }
+# Distinct-build compatibility is an independent fixture, not simulated
+# migration-history editing and not a deployment/update operation.
+if [[ -n "${ACHRIX_TEST_UPGRADE_FROM:-}" ]]; then
+    bash scripts/check-package-a-upgrade.sh "$app" "$ACHRIX_TEST_UPGRADE_FROM"
+    exit
+fi
 # The guided journey owns its separate disposable topology; the original
 # migration and management regressions below keep their independent state.
 export GUIDED_TOPOLOGY_FILE="$work/guided.json"
@@ -154,7 +160,7 @@ test "$(admin -At -d "${prefix}_a" -c 'SELECT count(*) FROM migrations')" = 0
 migrate "site:$a"
 migrate "site:$b"
 for scope in control a b; do
-    expected=2; target="site:$a"
+    expected=7; target="site:$a"
     if [[ "$scope" = control ]]; then expected=6; target=control; elif [[ "$scope" = b ]]; then target="site:$b"; fi
     migrate "$target"
     test "$(admin -At -d "${prefix}_$scope" -c 'SELECT count(*) FROM migrations')" = "$expected"
@@ -189,7 +195,7 @@ migrate control
 test "$(admin -At -d "${prefix}_control" -c "SELECT public_base_path='/' AND management_base_path='/' FROM sites WHERE id='$a'")" = t
 test "$(admin -At -d "${prefix}_control" -c 'SELECT idle_minutes FROM interactive_session_defaults')" = 129600
 # Reenter the previous common migration prefix before initial site setup.
-admin -d "${prefix}_a" -c "DROP TABLE accounts, credentials; DELETE FROM migrations WHERE migration='0003_accounts'" >/dev/null
+admin -d "${prefix}_a" -c "DROP TABLE public_settings_state, public_settings_revisions, editorial_edit_locks, publication_operations, publication_collections, publication_routes, publication_content, publication_state, publication_generations, publication_edges, publication_nodes, editorial_revision_media, media_representations, media_sources, media_assets, editorial_receipts, editorial_revisions, editorial_content CASCADE; DROP TABLE accounts, credentials; DELETE FROM migrations WHERE migration IN ('0003_accounts','0007_editorial','0008_publication','0009_editorial_locks','0010_media_version_lookup','0011_public_settings')" >/dev/null
 migrate "site:$a"
 # Exercise the actual one-site configuration before registration of B or
 # creation of a Control administrator. The CLI is registered in the installed
@@ -248,7 +254,7 @@ test "$(admin -At -d "${prefix}_b" -c 'SELECT identity FROM achrix_ownership')" 
 admin -d "${prefix}_a" -c 'ALTER TABLE migrations RENAME TO migrations_saved' >/dev/null
 expect_failure missing-native-history "incompatible migration history" "$app" achrix:ready --site "$a"
 test "$(admin -At -d "${prefix}_a" -c "SELECT to_regclass('public.migrations') IS NULL")" = t
-test "$(admin -At -d "${prefix}_a" -c 'SELECT count(*) FROM migrations_saved')" = 2
+test "$(admin -At -d "${prefix}_a" -c 'SELECT count(*) FROM migrations_saved')" = 7
 expect_failure owned-missing-history-migration "incompatible migration history" env ACHRIX_MIGRATION_TARGET="site:$a" "$app" migrate --force
 admin -d "${prefix}_a" -c 'ALTER TABLE migrations_saved RENAME TO migrations' >/dev/null
 admin -d "${prefix}_b" -c "UPDATE migrations SET migration='retained_unknown_history' WHERE migration='0001_database_ownership'" >/dev/null
@@ -258,7 +264,7 @@ admin -d "${prefix}_b" -c "UPDATE migrations SET migration='0001_database_owners
 "$app" achrix:ready
 # The Control and A prefixes were exercised before initial setup. Reenter
 # B's previous common prefix without touching the retained A administrator.
-admin -d "${prefix}_b" -c "DROP TABLE accounts, credentials; DELETE FROM migrations WHERE migration='0003_accounts'" >/dev/null
+admin -d "${prefix}_b" -c "DROP TABLE public_settings_state, public_settings_revisions, editorial_edit_locks, publication_operations, publication_collections, publication_routes, publication_content, publication_state, publication_generations, publication_edges, publication_nodes, editorial_revision_media, media_representations, media_sources, media_assets, editorial_receipts, editorial_revisions, editorial_content CASCADE; DROP TABLE accounts, credentials; DELETE FROM migrations WHERE migration IN ('0003_accounts','0007_editorial','0008_publication','0009_editorial_locks','0010_media_version_lookup','0011_public_settings')" >/dev/null
 migrate "site:$b"
 test "$(admin -At -d "${prefix}_control" -c 'SELECT count(*) FROM sites')" = 2
 test "$(admin -At -d "${prefix}_a" -c 'SELECT identity FROM achrix_ownership')" = "$a"
@@ -271,6 +277,12 @@ test "$(admin -At -d "${prefix}_control" -c "SELECT count(*) FROM credentials WH
 test "$(admin -At -d "${prefix}_a" -c "SELECT count(*) FROM credentials WHERE login='owner-shared'")" = 1
 test "$(admin -At -d "${prefix}_b" -c "SELECT count(*) FROM credentials WHERE login='owner-shared'")" = 0
 # Qualify the actual management handlers, not just representative operations.
+cargo test --locked --test web_management postgres_editorial_publication -- --ignored --nocapture
+"$app" achrix:reclaim-media --site "$a"
+cargo test --locked --test web_management postgres_archive_dependencies -- --ignored --nocapture
+if [[ "${ACHRIX_TEST_PUBLICATION_GROWTH:-}" = 1 ]]; then
+    cargo test --locked --test web_management postgres_publication_growth -- --ignored --nocapture
+fi
 cargo test --locked --test web_management postgres_web_management -- --ignored --nocapture
 # Model the absence of the derived locator after a forward migration;
 # no authoritative membership or credential is removed.

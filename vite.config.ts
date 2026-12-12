@@ -10,6 +10,9 @@ export default defineConfig({
     outDir: 'public/build',
     emptyOutDir: true,
     manifest: true,
+    license: { fileName: '.vite/licenses.json' },
+    cssCodeSplit: false,
+    modulePreload: false,
     rollupOptions: { input: 'resources/js/app.tsx' },
   },
 })

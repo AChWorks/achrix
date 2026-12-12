@@ -11,3 +11,23 @@ body { margin: 0; min-width: 0; }
 button, input, select { font: inherit; }
 :focus-visible { outline: 3px solid #537cae; outline-offset: 3px; }
 button:disabled { cursor: wait; opacity: .65; }
+
+/* Editorial content is a document, not a collection of form fields. */
+.editorial-document { min-height: 22rem; padding: clamp(1rem, 3vw, 2rem); outline: none; line-height: 1.8; overflow-wrap: anywhere; }
+.editorial-document:focus-visible { outline: 2px solid #94a3b8; outline-offset: -2px; }
+.editorial-document p { margin-block: .65rem; }
+.editorial-document h1 { font-size: 1.9rem; font-weight: 650; }
+.editorial-document h2 { font-size: 1.5rem; font-weight: 650; }
+.editorial-document h3 { font-size: 1.25rem; font-weight: 600; }
+.editorial-document h4, .editorial-document h5, .editorial-document h6 { font-weight: 600; }
+.editorial-document h1,.editorial-document h2,.editorial-document h3,.editorial-document h4 { margin-block: 1.25rem .5rem; }
+.editorial-document ul { list-style: disc; padding-inline-start: 1.5rem; }
+.editorial-document ol { list-style: decimal; padding-inline-start: 1.5rem; }
+.editorial-document blockquote { border-inline-start: 3px solid #cbd5e1; padding-inline-start: 1rem; color: #475569; }
+.editorial-document a { color: #1d4ed8; text-decoration: underline; }
+.editorial-document figure { margin-block: 1rem; border: 1px solid #e2e8f0; border-radius: .5rem; padding: .75rem; }
+.editorial-document img { display: block; max-width: 100%; max-height: 24rem; margin-inline: auto; object-fit: contain; }
+.editorial-document figcaption { text-align: center; color: #64748b; font-size: .85rem; }
+.editorial-document .ProseMirror-selectednode { outline: 2px solid #64748b; }
+.editorial-tool { min-height: 2rem; border-radius: .375rem; padding: .3rem .55rem; font-size: .8rem; border: 1px solid transparent; }
+.editorial-tool:hover, .editorial-tool-active { background: white; border-color: #cbd5e1; }

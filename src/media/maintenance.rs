@@ -1,0 +1,218 @@
+// SPDX-License-Identifier: MPL-2.0
+//! Reclaim only unrecorded product-owned private files. No retention policy
+//! or deletion of committed Media identities/versions is implied.
+use super::{REPRESENTATION_PROFILE, codec::Format, store};
+use crate::{
+    config::topology::{Scope, Topology},
+    sites::{catalog, ownership},
+};
+use laravel::{Error, Result, db, task};
+use std::{
+    collections::BTreeSet,
+    fs,
+    path::{Path, PathBuf},
+};
+use uuid::Uuid;
+
+#[derive(Debug)]
+pub struct Reclaimed {
+    pub retained_files: usize,
+    pub removed_files: usize,
+    pub removed_stages: usize,
+}
+#[derive(db::FromRow)]
+struct Retained {
+    source_id: String,
+    format: String,
+    digest: String,
+    profile: Option<String>,
+}
+
+// Use exact product directory and file shapes; unknown entries, other
+// profiles and symlinks are not owned candidates. Do not recursively delete.
+fn owned_dir(path: &Path) -> Result<Option<Vec<fs::DirEntry>>> {
+    match fs::symlink_metadata(path) {
+        Ok(meta) if meta.file_type().is_dir() && path.canonicalize()? == path => {
+            Ok(Some(fs::read_dir(path)?.collect::<std::io::Result<_>>()?))
+        }
+        Ok(_) => Ok(None),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e.into()),
+    }
+}
+fn uuid_dir(entry: &fs::DirEntry) -> Result<bool> {
+    let name = entry.file_name();
+    Ok(entry.file_type()?.is_dir()
+        && name
+            .to_str()
+            .is_some_and(|s| Uuid::parse_str(s).is_ok_and(|id| id.to_string() == s)))
+}
+fn exact_filename(entry: &fs::DirEntry) -> Result<bool> {
+    let name = entry.file_name();
+    Ok(entry.file_type()?.is_file()
+        && name
+            .to_str()
+            .and_then(|s| s.rsplit_once('.'))
+            .is_some_and(|(digest, format)| {
+                store::valid_digest(digest).is_ok() && Format::from_name(format).is_some()
+            }))
+}
+fn list_files(
+    root: &Path,
+    retained: &BTreeSet<PathBuf>,
+    representations: bool,
+) -> Result<Vec<PathBuf>> {
+    let base = root.join(if representations {
+        "media/representations"
+    } else {
+        "media/originals"
+    });
+    let mut files = Vec::new();
+    for source in owned_dir(&base)?.unwrap_or_default() {
+        if !uuid_dir(&source)? {
+            continue;
+        }
+        let path = if representations {
+            source.path().join(REPRESENTATION_PROFILE)
+        } else {
+            source.path()
+        };
+        for entry in owned_dir(&path)?.unwrap_or_default() {
+            if exact_filename(&entry)? {
+                let path = entry.path();
+                let key = path
+                    .strip_prefix(root)
+                    .map_err(|_| Error::msg("Media reclamation path leaves its owner"))?;
+                if !retained.contains(key) {
+                    files.push(path);
+                }
+            }
+        }
+    }
+    Ok(files)
+}
+fn staging_file(name: &str) -> bool {
+    if matches!(name, "original" | "clean") {
+        return true;
+    }
+    // Pinned native Laravel local-disk temporary file shape. A crash
+    // before rename may leave this ULID-named file. Unrecognized future
+    // native shapes and unrelated files stay untouched.
+    name.strip_prefix(".laravel-storage-")
+        .is_some_and(|suffix| {
+            suffix.len() == 26
+                && suffix.as_bytes()[0] <= b'7'
+                && suffix
+                    .bytes()
+                    .all(|c| b"0123456789ABCDEFGHJKMNPQRSTVWXYZ".contains(&c))
+        })
+}
+fn list_stages(root: &Path) -> Result<Vec<(PathBuf, Vec<PathBuf>)>> {
+    let mut stages = Vec::new();
+    for entry in owned_dir(&root.join("media/staging"))?.unwrap_or_default() {
+        if !entry.file_type()?.is_dir()
+            || !entry
+                .file_name()
+                .to_str()
+                .and_then(|s| s.strip_prefix("stage-"))
+                .is_some_and(|suffix| {
+                    !suffix.is_empty() && suffix.bytes().all(|b| b.is_ascii_alphanumeric())
+                })
+        {
+            continue;
+        }
+        let path = entry.path();
+        let Some(entries) = owned_dir(&path)? else {
+            continue;
+        };
+        let mut files = Vec::new();
+        let mut unknown = false;
+        for child in entries {
+            if !child.file_type()?.is_file()
+                || !child.file_name().to_str().is_some_and(staging_file)
+            {
+                unknown = true;
+                break;
+            }
+            files.push(child.path());
+        }
+        if !unknown {
+            stages.push((path, files));
+        }
+    }
+    Ok(stages)
+}
+fn remove_file(root: &Path, path: &Path) -> Result<()> {
+    fs::remove_file(path)?;
+    store::sync_ancestors(root, path)
+}
+
+/// Requires an exclusive site-local writer lease. All writers of this
+/// private root must use the current lease protocol. Retained rows are
+/// resolved before any removal; no database rows, public roots or unknown
+/// entries are mutated. A retry after interruption is safe.
+pub async fn reclaim(site: Uuid) -> Result<Reclaimed> {
+    let config = laravel::config();
+    let topology = config.section::<Topology>();
+    if catalog::find(&site.to_string()).await?.is_none() {
+        return Err(Error::msg("Site is not registered"));
+    }
+    let scope = Scope::Site(site);
+    ownership::verify_ready(topology, scope).await?;
+    let root = store::root(site)?;
+    let lease_root = root.clone();
+    let lease = task::spawn_blocking(move || store::maintenance_lease(&lease_root)).await??;
+    let conn = db::connection(&scope.connection_name())?;
+    let rows:Vec<Retained>=conn.query("SELECT id::text AS source_id,format,digest,NULL::text AS profile FROM media_sources UNION ALL SELECT r.source_id::text AS source_id,s.format,r.digest,r.profile FROM media_representations r JOIN media_sources s ON s.id=r.source_id").select_as().await?;
+    let mut retained = BTreeSet::new();
+    for row in rows {
+        let key = match row.profile.as_deref() {
+            None => store::original_key_parts(&row.source_id, &row.format, &row.digest)?,
+            Some(REPRESENTATION_PROFILE) => {
+                store::representation_key(&row.source_id, &row.format, &row.digest)?
+            }
+            Some(_) => continue, // preserve unrecognized future profiles
+        };
+        retained.insert(key);
+    }
+    task::spawn_blocking(move || {
+        let _lease = lease;
+        // Missing/foreign retained bytes are an operator problem, not
+        // evidence that other files are safe to delete.
+        for key in &retained {
+            store::verified_file(&root, key)?;
+        }
+        let mut files = list_files(&root, &retained, false)?;
+        files.extend(list_files(&root, &retained, true)?);
+        let stages = list_stages(&root)?;
+        let mut removed_files = 0;
+        for path in files {
+            remove_file(&root, &path)?;
+            removed_files += 1;
+            // Remove only empty, exact owned leaf directories. The
+            // parent of a profile can contain other retained profiles.
+            if let Some(dir) = path.parent() {
+                match fs::remove_dir(dir) {
+                    Ok(()) => store::sync_ancestors(&root, dir)?,
+                    Err(e) if e.kind() == std::io::ErrorKind::DirectoryNotEmpty => {}
+                    Err(e) => return Err(e.into()),
+                }
+            }
+        }
+        let removed_stages = stages.len();
+        for (dir, files) in stages {
+            for path in files {
+                remove_file(&root, &path)?;
+                removed_files += 1;
+            }
+            fs::remove_dir(&dir)?;
+            store::sync_ancestors(&root, &dir)?;
+        }
+        Ok(Reclaimed {
+            retained_files: retained.len(),
+            removed_files,
+            removed_stages,
+        })
+    })
+    .await?
+}

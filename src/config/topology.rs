@@ -9,7 +9,6 @@ use laravel::{
     },
 };
 use serde::Deserialize;
-use sha2::{Digest, Sha256};
 use std::{
     collections::{BTreeMap, BTreeSet},
     fs,
@@ -24,6 +23,8 @@ pub struct SiteBinding {
     id: String,
     database_url: String,
     pub private_root: PathBuf,
+    #[serde(default)]
+    pub publication_root: Option<PathBuf>,
 }
 
 #[derive(Clone, Deserialize)]
@@ -138,28 +139,36 @@ impl Topology {
                     "Site {id}: private root must be absolute"
                 )));
             }
+            if binding
+                .publication_root
+                .as_ref()
+                .is_some_and(|root| !root.is_absolute())
+            {
+                return Err(Error::msg(format!(
+                    "Site {id}: publication root must be absolute"
+                )));
+            }
             if sites.insert(id, binding).is_some() {
                 return Err(Error::msg(format!("Duplicate site identity {id}")));
             }
         }
         let mut roots: Vec<_> = sites
             .iter()
-            .map(|(id, binding)| (&binding.private_root, id))
+            .flat_map(|(id, binding)| {
+                std::iter::once((&binding.private_root, id))
+                    .chain(binding.publication_root.iter().map(move |root| (root, id)))
+            })
             .collect();
         roots.sort_unstable();
         for pair in roots.windows(2) {
             if pair[1].0.starts_with(pair[0].0) {
                 return Err(Error::msg(format!(
-                    "Site {}: private roots overlap",
+                    "Site {}: private roots overlap or a publication root overlaps another configured root",
                     pair[1].1
                 )));
             }
         }
-        use std::fmt::Write as _;
-        let mut revision = String::with_capacity(64);
-        for byte in Sha256::digest(bytes) {
-            write!(&mut revision, "{byte:02x}").expect("write to String");
-        }
+        let revision = crate::digest::bytes(bytes);
         Ok(Self {
             revision,
             installation_id,
@@ -238,9 +247,24 @@ impl Topology {
     pub fn validate_serving_layout(&self, topology_path: &Path, config: &Config) -> Result<()> {
         let topology_path = resolve_path(topology_path)?;
         let mut protected = vec![topology_path.clone()];
+        let mut site_roots = BTreeSet::new();
         for binding in self.sites.values() {
-            protected.push(resolve_path(&binding.private_root)?);
+            for path in
+                std::iter::once(&binding.private_root).chain(binding.publication_root.iter())
+            {
+                let resolved = resolve_path(path)?;
+                if site_roots.iter().any(|other: &PathBuf| {
+                    resolved.starts_with(other) || other.starts_with(&resolved)
+                }) {
+                    return Err(Error::msg("Private or publication site roots overlap"));
+                }
+                if resolved.starts_with(&topology_path) || topology_path.starts_with(&resolved) {
+                    return Err(Error::msg("Site root overlaps protected topology file"));
+                }
+                site_roots.insert(resolved);
+            }
         }
+        protected.extend(site_roots);
         let mut serving = BTreeSet::new();
         serving.insert(resolve_path(&config.app.public_path(""))?);
         for disk in config.filesystems.disks.values() {
@@ -262,32 +286,58 @@ impl Topology {
     }
 
     pub fn private_root(&self, id: Uuid, public_root: &Path) -> Result<PathBuf> {
-        let root = self
-            .site(id)?
-            .private_root
+        self.owned_root(id, false, public_root)
+    }
+
+    pub fn publication_root(&self, id: Uuid, public_root: &Path) -> Result<Option<PathBuf>> {
+        if self.site(id)?.publication_root.is_none() {
+            return Ok(None);
+        }
+        self.owned_root(id, true, public_root).map(Some)
+    }
+
+    fn owned_root(&self, id: Uuid, publication: bool, public_root: &Path) -> Result<PathBuf> {
+        let binding = self.site(id)?;
+        let (configured, kind) = if publication {
+            (
+                binding
+                    .publication_root
+                    .as_ref()
+                    .ok_or_else(|| Error::msg("Publication root is not configured"))?,
+                "publication",
+            )
+        } else {
+            (&binding.private_root, "private")
+        };
+        let root = configured
             .canonicalize()
-            .map_err(|e| Error::msg(format!("Site {id}: cannot resolve private root: {e}")))?;
+            .map_err(|e| Error::msg(format!("Site {id}: cannot resolve {kind} root: {e}")))?;
         if !root.is_dir() {
             return Err(Error::msg(format!(
-                "Site {id}: private root is not a directory"
+                "Site {id}: {kind} root is not a directory"
             )));
         }
         let public = resolve_path(public_root)?;
         if root.starts_with(&public) || public.starts_with(&root) {
             return Err(Error::msg(format!(
-                "Site {id}: private and public roots overlap"
+                "Site {id}: {kind} and public roots overlap"
             )));
         }
         for (other, binding) in &self.sites {
-            if *other == id {
-                continue;
-            }
-            // An unmounted or unavailable unrelated site must not make
-            // Control inventory unavailable. Its own readiness will fail.
-            if let Ok(other_root) = binding.private_root.canonicalize()
-                && (root.starts_with(&other_root) || other_root.starts_with(&root))
+            for (other_publication, path) in std::iter::once((false, &binding.private_root))
+                .chain(binding.publication_root.iter().map(|p| (true, p)))
             {
-                return Err(Error::msg(format!("Site {id}: private roots overlap")));
+                if *other == id && other_publication == publication {
+                    continue;
+                }
+                // Missing unrelated resources remain independently unavailable.
+                if let Ok(other_root) = path.canonicalize()
+                    && (root.starts_with(&other_root) || other_root.starts_with(&root))
+                {
+                    return Err(Error::msg(format!(
+                        "Site {id}: private roots overlap or publication root overlaps another site root"
+                    )));
+                }
             }
         }
         Ok(root)

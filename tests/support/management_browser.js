@@ -124,6 +124,8 @@ async function checkManagementBrowser(page, context, { management, control, publ
     await page.locator("#interface-language").selectOption("en");
     await page.waitForFunction(() => document.documentElement.dir === "ltr");
     console.log("PASS: actual root login, native Inertia no-document-reload navigation, Persian RTL/mobile and desktop");
+    const editorial = await checkEditorialBrowser(page, context);
+    await checkPublicSettingsBrowser(page);
 
     await page.getByRole("link",{name:"Accounts",exact:true}).click();
     const local=accountForm("local-create");
@@ -193,6 +195,19 @@ async function checkManagementBrowser(page, context, { management, control, publ
     await local.getByRole("button",{name:"Create account",exact:true}).waitFor();
     check(await pendingCount()===0&&await page.locator("#local-create-login").inputValue()==="","Explicit new operation clears only pending intent");
     console.log("PASS: browser local create known failure, interrupted committed/unreceived requests, remount/RTL, exact retries, drift reconciliation and explicit new operation");
+
+    // Ordinary UI-created accounts exercise the already-approved distinct
+    // grants in fresh browser contexts. The parent administrator remains
+    // logged in and no grant is broadened for a test.
+    const draftName="browser-draft-only";
+    await page.locator("#local-create-login").fill(draftName);
+    await fillPassword("local-create",localPassword);
+    await local.getByLabel("Read content",{exact:true}).uncheck();
+    await local.getByLabel("Edit drafts",{exact:true}).check();
+    await local.getByRole("button",{name:"Create account",exact:true}).click();
+    await page.getByRole("status").filter({hasText:"Account or identity created."}).waitFor();
+    await checkEditorialRoles(context,a,editorial,{reader:localName,drafter:draftName,password:localPassword});
+    await checkWorkspaceRecovery(page,context,a,draftName,localPassword);
 
     await login(b, "synthetic-local-b-password");
     check(await page.getByRole("link", {name:"Accounts",exact:true}).count() === 0,
@@ -341,6 +356,471 @@ async function checkLinkedBrowser(page, context, a, b, control) {
     await page.getByRole("status").filter({hasText:"The existing account is connected to the shared identity."}).waitFor();
     check(await page.getByRole("button",{name:"Recover account",exact:true}).count()===0,"Recovered exact unlinked account");
     console.log("PASS: actual Chromium explicit account association, cross-origin shared switch in both directions, matching destination, different-identity refusal and selected-site recovery");
+}
+
+// The actual product editor and publication UI, not a standalone Tiptap
+// prototype. Interruption affects only the synthetic browser visit.
+async function checkPublicSettingsBrowser(page) {
+    const check=(condition,label)=>{if(!condition)throw new Error(label)};
+    const link=name=>page.getByRole("link",{name,exact:true});
+    const button=name=>page.getByRole("button",{name,exact:true});
+    const status=text=>page.getByRole("status").filter({hasText:text}).waitFor();
+    const state=()=>page.evaluate(async()=>{
+        const url=new URL(location.href);
+        url.searchParams.set("action","public-settings");
+        const response=await fetch(url,{headers:{Accept:"application/json"}});
+        if(!response.ok)throw new Error("Settings state HTTP "+response.status);
+        return response.json();
+    });
+    await link("Settings").click();
+    await page.getByRole("heading",{name:"Public site settings",exact:true}).waitFor();
+    const before=await state();
+    await page.getByLabel("Site title",{exact:true}).fill("Browser public settings");
+    // The textarea's retained default text can participate in the label
+    // text read by getByLabel. Locate the associated accessible textbox.
+    await page.getByRole("textbox",{name:/^Site description/}).fill("Versioned public description");
+    await page.getByLabel("Opt out of GPTBot training crawling",{exact:true}).check();
+    await button("Add link").click();
+    await page.getByLabel("Link label",{exact:true}).last().fill("Sample navigation");
+    await page.getByLabel("Link address",{exact:true}).last().fill("/fixture-publication");
+    await button("Save settings draft").click();
+    await status("Settings draft saved.");
+    const saved=await state();
+    check(saved.head_revision!==before.head_revision&&saved.active_revision===before.active_revision&&saved.intended_revision===before.intended_revision,"Save must only create an immutable settings draft");
+    check(saved.settings.title==="Browser public settings"&&saved.settings.discovery.openai_training_opt_out,"Exact saved settings");
+    await button("Select saved revision").click();
+    await status("Publication intent saved.");
+    const selected=await state();
+    check(selected.intended_revision===saved.head_revision&&selected.active_revision===before.active_revision,"Selection must not activate settings");
+    await link("Review publication").click();
+    await page.getByRole("heading",{name:"Public settings and dependency changes",exact:true}).waitFor();
+    check(await page.getByText("Browser public settings",{exact:true}).count()>0,"Review presents the selected settings difference");
+    page.once("dialog",dialog=>dialog.accept());
+    await button("Apply publication").click();
+    await status("Generation activation confirmed.");
+    await link("Settings").click();
+    await page.getByRole("heading",{name:"Public site settings",exact:true}).waitFor();
+    check((await state()).active_revision===saved.head_revision,"Applied generation owns exact settings revision");
+    await button("Select built-in defaults").click();
+    await status("Publication intent saved.");
+    await link("Review publication").click();
+    page.once("dialog",dialog=>dialog.accept());
+    await button("Apply publication").click();
+    await status("Generation activation confirmed.");
+    await link("Settings").click();
+    await page.getByRole("heading",{name:"Public site settings",exact:true}).waitFor();
+    const restored=await state();
+    check(restored.active_revision===null&&restored.head_revision===saved.head_revision,"Built-in selection is reversible without rewriting saved history");
+    console.log("PASS: actual browser versioned public settings, draft/selection/activation distinction, exact review, provider opt-out and reversible defaults");
+}
+
+// Native sign-out/sign-in in a second tab must leave the original editor
+// mounted. Only the intended workspace actor may consume retained input.
+async function signInInTab(tab,address,name,password){
+    await tab.goto(address);
+    const logout=tab.getByRole("button",{name:"Sign out",exact:true});
+    if(await logout.count()){
+        await logout.click();
+        await tab.locator("#login-username").waitFor();
+    }
+    await tab.locator("#login-username").fill(name);
+    await tab.locator("#login-password").fill(password);
+    const namespace=tab.locator("#login-type");
+    if(await namespace.count())await namespace.selectOption("local");
+    await tab.getByRole("button",{name:"Sign in",exact:true}).click();
+    await logout.waitFor();
+}
+async function checkWorkspaceRecovery(page,context,address,replacement,password){
+    const check=(value,label)=>{if(!value)throw new Error(label)};
+    const button=name=>page.getByRole("button",{name,exact:true});
+    const status=text=>page.getByRole("status").filter({hasText:text}).waitFor();
+    const base=new URL(address);
+    base.searchParams.set("view","posts");
+    base.searchParams.set("new","1");
+    await page.goto(base.toString());
+    const doc=page.getByRole("textbox",{name:"Document",exact:true});
+    await doc.waitFor();
+    const title=page.getByLabel("Title",{exact:true});
+    await title.fill("Workspace recovery fixture");
+    await page.getByLabel("Public route",{exact:true}).fill("/workspace-recovery-fixture");
+    await doc.fill("Retained input متن فارسی");
+    const tab=await context.newPage();
+    try{
+        await signInInTab(tab,address,replacement,password);
+        const save=button("Save draft");
+        let posts=0;
+        const track=request=>{if(request.method()==="POST"&&new URL(request.url()).searchParams.get("action")==="content-save")posts++};
+        page.on("request",track);
+        await save.click();
+        await status("A different account cannot submit this workspace.");
+        await page.getByRole("button",{name:"Retry exact request",exact:true}).waitFor();
+        const pending=await page.locator("p").filter({hasText:/^[0-9a-f]{8}-[0-9a-f-]{27}$/}).allTextContents();
+        check(pending.length===1,"Retained exact pending operation identity");
+        check(posts===0,"Replacement actor must not consume retained workspace input");
+        check(await title.inputValue()==="Workspace recovery fixture"&&(await doc.innerText()).includes("متن فارسی"),"Different actor retained input");
+        await button("Inspect receipt").click();
+        await status("A different account cannot submit this workspace.");
+        check(await tab.getByRole("link",{name:"Media",exact:true}).count()===0,"Current draft-only account has no Media access");
+        await signInInTab(tab,address,"owner","synthetic-local-a-password");
+        const request=page.waitForRequest(r=>r.method()==="POST"&&new URL(r.url()).searchParams.get("action")==="content-save");
+        const session=page.waitForResponse(r=>new URL(r.url()).searchParams.get("action")==="workspace-session"&&r.status()===200);
+        await button("Retry exact request").click();
+        const fresh=await (await session).json();
+        const sent=await request;
+        const exact=JSON.parse(sent.postDataJSON().draft_json);
+        check(exact.operation_id===pending[0]&&exact.title==="Workspace recovery fixture","Retry retains exact operation and input");
+        check((await sent.allHeaders())["x-csrf-token"]===fresh.csrf,"Retry uses fresh native session token");
+        await status("Draft revision saved.");
+        page.off("request",track);
+        const revisionUrl=new URL(address);revisionUrl.searchParams.set("action","content-revision");revisionUrl.searchParams.set("content",exact.content_id);
+        const saved=await page.evaluate(async url=>{const r=await fetch(url);return r.json()},revisionUrl.toString());
+        check(saved.actor_key===(await sent.allHeaders())["x-achrix-workspace-actor"],"Revision attribution is the original workspace actor");
+        check(saved.title===exact.title,"Recovered revision retains submitted input");
+        await page.getByRole("link",{name:"Back to content",exact:true}).click();
+        await page.getByText("Workspace recovery fixture",{exact:true}).waitFor();
+        console.log("PASS: actual Chromium different-account session replacement refuses retained mutation, preserves exact input and identity, native same-actor sign-in refreshes CSRF and saves with correct attribution");
+    }finally{await tab.close();}
+}
+
+async function checkEditorialBrowser(page, context) {
+    const check=(condition,label)=>{if(!condition)throw new Error(label)};
+    const status=text=>page.getByRole("status").filter({hasText:text}).waitFor();
+    const link=name=>page.getByRole("link",{name,exact:true});
+    const button=name=>page.getByRole("button",{name,exact:true});
+    const interrupted=async(action,trigger)=>{
+        const session=await context.newCDPSession(page);
+        let exact,ack,failure;
+        const track=request=>{
+            if(request.method()==="POST"&&new URL(request.url()).searchParams.get("action")===action)
+                exact=JSON.parse(request.postDataJSON().draft_json);
+        };
+        const paused=async event=>{
+            try {
+                if(event.request.method==="POST"){
+                    ack=event.responseStatusCode;
+                    await session.send("Fetch.failRequest",{requestId:event.requestId,errorReason:"Failed"});
+                }else await session.send("Fetch.continueRequest",{requestId:event.requestId});
+            }catch(error){failure=String(error.message)}
+        };
+        page.on("request",track);
+        session.on("Fetch.requestPaused",paused);
+        await session.send("Fetch.enable",{patterns:[{urlPattern:"*action="+action+"*",requestStage:"Response"}]});
+        try{
+            await trigger();
+            await button("Retry exact request").waitFor();
+            await page.waitForFunction(()=>Array.from(document.querySelectorAll("button")).some(b=>b.textContent==="Retry exact request"&&!b.disabled));
+            check(!failure&&ack===200&&exact?.operation_id,"Actual committed operation acknowledgement interruption: "+action+" "+ack+" "+failure);
+            return exact;
+        }finally{
+            await session.send("Fetch.disable");
+            page.off("request",track);
+            session.off("Fetch.requestPaused",paused);
+            await session.detach();
+        }
+    };
+    await link("Media").click();
+    const image=await page.evaluate(()=>{
+        const c=document.createElement("canvas");c.width=4;c.height=3;
+        const ctx=c.getContext("2d");ctx.fillStyle="#234567";ctx.fillRect(0,0,4,3);
+        return c.toDataURL("image/png").split(",")[1];
+    });
+    await page.locator('input[type="file"]').setInputFiles({name:"editorial-browser-fixture.png",mimeType:"image/png",buffer:Buffer.from(image,"base64")});
+    await button("Upload image").click();
+    await status("Image ready. Private original retained.");
+    await link("Posts").click();
+    await link("New draft").click();
+    const doc=page.getByRole("textbox",{name:"Document",exact:true});
+    await doc.waitFor();
+    await page.getByLabel("Title",{exact:true}).fill("Browser editorial fixture");
+    await page.getByLabel("Public route",{exact:true}).fill("/browser-editorial-fixture");
+    await page.getByLabel("Content language",{exact:true}).fill("fa");
+    await page.getByLabel("Content direction",{exact:true}).selectOption("rtl");
+    await doc.fill("متن فارسی with English");
+    await page.setViewportSize({width:390,height:844});
+    check(await page.evaluate(()=>document.documentElement.scrollWidth<=window.innerWidth),"Editorial RTL content mobile overflow");
+    check(await doc.getAttribute("aria-multiline")==="true","Editor accessible multiline semantics");
+    const details=page.locator("details").filter({has:page.getByLabel("Public route",{exact:true})});
+    const summary=details.locator("summary");
+    await summary.focus();
+    await summary.press("Enter");
+    check(!await details.evaluate(el=>el.open),"Keyboard collapse of mobile inspector");
+    await summary.press("Enter");
+    check(await details.evaluate(el=>el.open),"Keyboard restore of mobile inspector");
+    await page.setViewportSize({width:1280,height:844});
+    const bold=page.getByRole("group",{name:"Document formatting",exact:true}).getByRole("button",{name:"Bold",exact:true});
+    await doc.press("Control+a");
+    await bold.focus();
+    await bold.press("Space");
+    check(await doc.locator("strong").count()===1,"Keyboard formatting preserves selected text");
+    check(await bold.getAttribute("aria-pressed")==="true","Formatting exposes current pressed state");
+    // An insertion replaces the current selection by design. Collapse the
+    // formatting selection before inserting a separate Media block.
+    await doc.press("End");
+    check(await page.evaluate(()=>window.getSelection().isCollapsed),"Keyboard caret after formatting");
+
+
+    await button("Insert image").click();
+    const picker=page.getByRole("region",{name:"Choose image",exact:true});
+    const card=picker.locator("div.rounded-lg").filter({has:page.getByText("editorial-browser-fixture.png",{exact:true})});
+    await card.getByRole("button",{name:"Choose image",exact:true}).click();
+    await picker.getByLabel("Alternative text").fill("تصویر نمونه");
+    await picker.getByRole("button",{name:"Insert image",exact:true}).click();
+    await doc.locator('img[alt="تصویر نمونه"]').waitFor();
+    const exactSave=await interrupted("content-save",()=>button("Save draft").click());
+    check(exactSave.document.content.some(n=>n.type==="mediaReference"),"Exact media reference retained in submitted document");
+    const authTab=await context.newPage();
+    try{
+        const management=new URL(page.url());management.search="";
+        await authTab.goto(management.toString());
+        await authTab.getByRole("button",{name:"Sign out",exact:true}).click();
+        await authTab.locator("#login-username").waitFor();
+        await button("Inspect receipt").click();
+        await status("Keep this tab open, then retry the retained request.");
+        check(await page.getByLabel("Title",{exact:true}).inputValue()==="Browser editorial fixture","Session loss retains draft input");
+        await signInInTab(authTab,management.toString(),"owner","synthetic-local-a-password");
+        await button("Inspect receipt").click();
+        await status("Draft revision saved.");
+        console.log("PASS: actual native session termination and same-actor reentry reconcile exact committed save without remount");
+    }finally{await authTab.close();}
+    const preview=await link("Preview saved revision").getAttribute("href");
+    const response=await page.evaluate(async url=>{const r=await fetch(url);return {status:r.status,text:await r.text(),robots:r.headers.get("x-robots-tag")}},preview);
+    check(response.status===200&&response.text.includes("متن فارسی")&&response.robots?.includes("noindex"),"Exact private preview: status="+response.status+" contains-text="+response.text.includes("متن فارسی")+" noindex="+!!response.robots?.includes("noindex"));
+    await button("Select saved revision").click();
+    await status("Publication intent saved.");
+    // Enabling the editor after a save must not mark unchanged input dirty.
+    check(await page.getByText("Unsaved changes",{exact:false}).count()===0,"Save acknowledgement must leave editor clean");
+    const unexpectedDialogs=[];
+    const unexpectedDialog=async dialog=>{unexpectedDialogs.push(dialog.type());await dialog.dismiss()};
+    page.on("dialog",unexpectedDialog);
+    try {
+        await link("Review publication").click();
+        await page.getByRole("heading",{name:"Publication",exact:true}).waitFor({timeout:10000});
+        check(unexpectedDialogs.length===0,"Confirmed draft navigation must not require a discard dialog");
+    } finally { page.off("dialog",unexpectedDialog); }
+    page.once("dialog",dialog=>dialog.accept());
+    const exactApply=await interrupted("publication-apply",()=>button("Apply publication").click());
+    page.once("dialog",dialog=>dialog.accept());
+    await page.reload();
+    await button("Retry exact request").waitFor();
+    const retry=page.waitForRequest(request=>request.method()==="POST"&&new URL(request.url()).searchParams.get("action")==="publication-apply");
+    await button("Retry exact request").click();
+    check(JSON.stringify(JSON.parse((await retry).postDataJSON().draft_json))===JSON.stringify(exactApply),"Publication remount must retry the exact request");
+    await status("Generation activation confirmed.");
+    check(await page.evaluate(()=>!Object.keys(sessionStorage).some(k=>k.startsWith('["achrix.publication",'))),"Terminal receipt cleared only the scoped publication intent");
+    await link("Posts").click();
+    await page.getByText("Browser editorial fixture",{exact:true}).waitFor();
+    console.log("PASS: actual Chromium editorial and Media journey, mixed-direction mobile content, exact receipt recovery and private preview, explicit publication with lost acknowledgement and reload");
+    // Exercise the installed editor rather than a standalone Tiptap model.
+    await link("New draft").click();
+    await doc.waitFor();
+    await page.getByLabel("Title",{exact:true}).fill("Browser large document");
+    await page.getByLabel("Public route",{exact:true}).fill("/browser-large-document");
+    await doc.fill("Keyboard prefix");
+    await doc.press("End");
+    await doc.press("Enter");
+    await page.keyboard.type("undo marker");
+    await doc.press("Control+z");
+    check(!(await doc.innerText()).includes("undo marker"),"Keyboard undo on actual document");
+    await doc.press("Control+y");
+    check((await doc.innerText()).includes("undo marker"),"Keyboard redo on actual document");
+    // Paste as a whole document, not an open slice into the existing
+    // keyboard paragraph (which intentionally inherits that block type).
+    await doc.press("Control+a");
+    const started=Date.now();
+    await doc.evaluate(element=>{
+        const data=new DataTransfer();
+        const paragraphs=Array.from({length:1000},(_,i)=>'<p>Paragraph '+i+' — متن فارسی <strong>bold</strong></p>').join("");
+        data.setData("text/html",'<h2>Paste heading</h2><ol start="3"><li><p>Ordered entry</p></li></ol>'+paragraphs);
+        data.setData("text/plain","Paste heading");
+        element.dispatchEvent(new ClipboardEvent("paste",{bubbles:true,cancelable:true,clipboardData:data}));
+    });
+    await doc.getByText("Paragraph 999 — متن فارسی",{exact:false}).waitFor();
+    check(await doc.locator('ol[start="3"]').count()===1,"Paste ordered-list start");
+    check(await doc.locator('h2').count()===1,"Paste heading semantics: "+await doc.evaluate(el=>Array.from(el.children).slice(0,4).map(n=>n.tagName+":"+n.textContent).join("|")));
+    check(await doc.locator('strong').count()>=1000,"Paste inline formatting");
+    const pasteMs=Date.now()-started;
+    const capture=page.waitForRequest(request=>request.method()==="POST"&&new URL(request.url()).searchParams.get("action")==="content-save");
+    const saveAt=Date.now();
+    await button("Save draft").click();
+    const exactLarge=JSON.parse((await capture).postDataJSON().draft_json);
+    await status("Draft revision saved.");
+    const saveMs=Date.now()-saveAt;
+    check(exactLarge.document.content.length>=1002,"Large document semantic block count");
+    const savedPreview=await link("Preview saved revision").getAttribute("href");
+    const savedAddress=new URL(page.url());savedAddress.searchParams.delete("new");savedAddress.searchParams.set("content",exactLarge.content_id);
+    await link("Back to content").click();
+    await page.getByText("Browser large document",{exact:true}).waitFor();
+    await page.goto(savedAddress.toString());
+    await doc.getByText("Paragraph 999 — متن فارسی",{exact:false}).waitFor();
+    check(await doc.locator('ol[start="3"]').count()===1&&await doc.locator('strong').count()>=1000,"Saved and reopened document preserves pasted semantics");
+    check(await page.evaluate(()=>document.documentElement.scrollWidth<=window.innerWidth),"Large document desktop overflow");
+    await page.setViewportSize({width:390,height:844});
+    check(await page.evaluate(()=>document.documentElement.scrollWidth<=window.innerWidth),"Large document mobile overflow");
+    await page.setViewportSize({width:1280,height:844});
+    const previewLarge=await page.evaluate(async url=>{const r=await fetch(url);return {status:r.status,text:await r.text()}},savedPreview);
+    check(previewLarge.status===200&&previewLarge.text.includes("Paragraph 999")&&previewLarge.text.includes('start="3"'),"Native preview preserves large document semantics");
+    // Independent tab advances the saved head while this tab keeps input.
+    const other=await context.newPage();
+    try{
+        await other.goto(savedAddress.toString());
+        await other.getByRole("textbox",{name:"Document",exact:true}).waitFor();
+        await page.getByLabel("Title",{exact:true}).fill("Uncommitted local title");
+        await other.getByLabel("Title",{exact:true}).fill("Concurrent saved title");
+        await other.getByRole("button",{name:"Save draft",exact:true}).click();
+        await other.getByRole("status").filter({hasText:"Draft revision saved."}).waitFor();
+        await button("Save draft").click();
+        await status("The saved head changed.");
+        check(await page.getByLabel("Title",{exact:true}).inputValue()==="Uncommitted local title","Head conflict retains local title");
+        check(await doc.getByText("Paragraph 999 — متن فارسی",{exact:false}).count()===1,"Head conflict retains large document");
+        page.once("dialog",dialog=>dialog.dismiss());
+        await link("Back to content").click();
+        check(await page.getByLabel("Title",{exact:true}).inputValue()==="Uncommitted local title","Declined discard preserves input");
+        page.once("dialog",dialog=>dialog.accept());
+        await link("Back to content").click();
+        await page.getByText("Concurrent saved title",{exact:true}).waitFor();
+        await page.goto(savedAddress.toString());
+        await doc.waitFor();
+        await button("Lock editing").click();
+        await status("Editing lock state updated.");
+        check(await page.getByText("You hold the editing lock.",{exact:false}).count()===1,"Explicit lock ownership");
+        await button("Unlock editing").click();
+        await status("Editing lock state updated.");
+        await page.getByText("Unlocked. Editors",{exact:false}).waitFor();
+        const historical=new URL(savedAddress);historical.searchParams.set("revision",new URL(savedPreview).searchParams.get("revision"));
+        await page.goto(historical.toString());
+        await doc.waitFor();
+        await button("Compare with current revision").click();
+        await page.getByRole("heading",{name:"Compare with current revision",exact:true}).waitFor();
+        check(await page.getByText("Current saved revision",{exact:true}).count()===1,"Comparison current snapshot");
+        page.once("dialog",dialog=>dialog.accept());
+        await button("Restore as new draft").click();
+        await status("Draft revision saved.");
+        check(await page.getByLabel("Title",{exact:true}).inputValue()==="Browser large document","Restore exact historical draft");
+        check(new URL(await link("Preview saved revision").getAttribute("href")).searchParams.get("revision")!==historical.searchParams.get("revision"),"Restore creates new immutable revision");
+        await other.goto(savedAddress.toString());
+        await other.getByRole("textbox",{name:"Document",exact:true}).waitFor();
+        await page.getByLabel("Title",{exact:true}).fill("Reconciled local title");
+        await other.getByLabel("Title",{exact:true}).fill("Later concurrent title");
+        await other.getByRole("button",{name:"Save draft",exact:true}).click();
+        await other.getByRole("status").filter({hasText:"Draft revision saved."}).waitFor();
+        await button("Save draft").click();
+        await status("The saved head changed.");
+        await button("Reconcile manually").waitFor();
+        page.once("dialog",dialog=>dialog.accept());
+        await button("Reconcile manually").click();
+        check(await page.getByLabel("Title",{exact:true}).inputValue()==="Reconciled local title","Explicit manual reconciliation retains input");
+        await button("Save draft").click();
+        await status("Draft revision saved.");
+        await link("Back to content").click();
+        await page.getByText("Reconciled local title",{exact:true}).waitFor();
+    }finally{await other.close();}
+    console.log("PASS: installed large-document paste, keyboard undo/redo, saved/reopened semantics, responsive document and two-tab head-conflict input preservation; blocks="+exactLarge.document.content.length+" JSON bytes="+Buffer.byteLength(JSON.stringify(exactLarge.document))+" paste_ms="+pasteMs+" save_ms="+saveMs);
+    await link("Media").click();
+    const initialCard=page.locator("div.space-y-2").filter({has:page.getByText("editorial-browser-fixture.png",{exact:true})}).filter({has:button("Versions")}).last();
+    await initialCard.getByRole("button",{name:"Versions",exact:true}).click();
+    const createVersion=page.getByRole("radio",{name:/Create new version/});
+    await createVersion.waitFor();
+    check(await createVersion.isChecked(),"Existing asset defaults to independent exact version creation");
+    await page.getByRole("radio",{name:/Update existing usages/}).check();
+    await page.locator('input[type="file"]').setInputFiles({name:"browser-replacement.png",mimeType:"image/png",buffer:Buffer.from(image,"base64")});
+    // Upload and history readback succeed, then the usage read fails.
+    // Retrying must review the original source, not the newly refreshed head.
+    const usageRead=url=>url.searchParams.get("action")==="media-usages";
+    await page.route(usageRead,route=>route.abort());
+    await button("Upload image").click();
+    await status("Upload outcome unknown. Retry the exact retained file and identity.");
+    await page.unroute(usageRead);
+    await button("Retry exact request").click();
+    await status("Image ready. Private original retained.");
+    const use=page.getByRole("checkbox",{name:/Browser editorial fixture/});
+    await use.waitFor();
+    check(!(await use.isChecked()),"Bulk usage update requires explicit reviewed selection");
+    await use.check();
+    page.once("dialog",dialog=>dialog.accept());
+    await page.getByRole("button",{name:/Update selected drafts/}).click();
+    await status("Review the outcome of each selected draft.");
+    await page.getByRole("link",{name:"Open",exact:true}).waitFor();
+    await createVersion.check();
+    await page.locator('input[type="file"]').setInputFiles({name:"browser-next-version.png",mimeType:"image/png",buffer:Buffer.from(image,"base64")});
+    await button("Upload image").click();
+    await status("Image ready. Private original retained.");
+    await page.getByRole("radio",{name:/Save as new file/}).check();
+    await page.locator('input[type="file"]').setInputFiles({name:"browser-copy.png",mimeType:"image/png",buffer:Buffer.from(image,"base64")});
+    const filename=page.getByLabel("Filename",{exact:true});
+    check(await filename.inputValue()==="browser-copy.png","Suggested independent filename");
+    await filename.fill("browser-custom-name.png");
+    await button("Upload image").click();
+    await status("Image ready. Private original retained.");
+    await page.getByText("browser-custom-name.png",{exact:true}).first().waitFor();
+    const oldPreview=await page.evaluate(async url=>{const response=await fetch(url);return {status:response.status,body:await response.text()}},preview);
+    check(oldPreview.status===200&&oldPreview.body.includes("تصویر نمونه"),"Exact historical preview remains available after all three Media choices");
+    console.log("PASS: actual Chromium three Media choices, exact upload recovery after lost usage read, explicit reviewed usage selection, editable independent filename and preserved exact old preview");
+    return {content:exactSave.content_id,preview};
+}
+
+async function checkEditorialRoles(context,address,editorial,users) {
+    const check=(condition,label)=>{if(!condition)throw new Error(label)};
+    async function withRole(name,run) {
+        const roleContext=await context.browser().newContext({viewport:{width:390,height:844}});
+        try {
+            const page=await roleContext.newPage();
+            await page.goto(address);
+            await page.locator("#login-username").fill(name);
+            await page.locator("#login-password").fill(users.password);
+            const namespace=page.locator("#login-type");
+            if(await namespace.count())await namespace.selectOption("local");
+            await page.getByRole("button",{name:"Sign in",exact:true}).click();
+            await page.getByRole("button",{name:"Sign out",exact:true}).waitFor();
+            const link=name=>page.getByRole("link",{name,exact:true});
+            await link("Posts").waitFor();
+            check(await link("Media").count()===0&&await link("Publication").count()===0,"Role must not expose unrelated Media/publish navigation");
+            await run(page,link);
+        }finally{await roleContext.close();}
+    }
+    await withRole(users.reader,async(page,link)=>{
+        await link("Posts").click();
+        await page.getByText("Browser editorial fixture",{exact:true}).waitFor();
+        check(await link("New draft").count()===0,"Reader must not gain draft creation");
+        const target=new URL(address);target.searchParams.set("view","posts");target.searchParams.set("content",editorial.content);
+        const response=await page.goto(target.toString());
+        check(response.status()===200,"Reader can open the saved document");
+        const doc=page.getByRole("textbox",{name:"Document",exact:true});
+        await doc.waitFor();
+        check(await doc.getAttribute("contenteditable")==="false","Reader document is not editable");
+        check(await page.getByRole("group",{name:"Document formatting",exact:true}).count()===0,"Reader has no editing toolbar");
+        check(await page.getByRole("button",{name:"Save draft",exact:true}).count()===0,"Reader has no Save control");
+        const img=doc.locator('img[alt="تصویر نمونه"]');
+        await img.waitFor();
+        await img.evaluate(el=>{el.loading="eager"});
+        await page.waitForFunction(()=>Array.from(document.images).some(i=>i.alt==="تصویر نمونه"&&i.complete&&i.naturalWidth>0));
+        check(new URL(await img.getAttribute("src")).searchParams.get("action")==="revision-image","Reader loads only the exact revision image");
+        const preview=await page.evaluate(async url=>{const r=await fetch(url);return {status:r.status,text:await r.text()}},editorial.preview);
+        check(preview.status===200&&preview.text.includes("متن فارسی"),"Reader exact private preview");
+    });
+    await withRole(users.drafter,async(page,link)=>{
+        await link("Posts").click();
+        await page.getByText("Your grant allows creating drafts, but does not grant browsing saved content.",{exact:true}).waitFor();
+        check(await page.getByText("Browser editorial fixture",{exact:true}).count()===0,"Draft-only member cannot browse saved content");
+        const create=link("New draft");
+        await create.focus();
+        await create.press("Enter");
+        const doc=page.getByRole("textbox",{name:"Document",exact:true});
+        await doc.waitFor();
+        check(await page.getByRole("button",{name:"Insert image",exact:true}).count()===0,"Draft-only member has no Media picker");
+        await page.getByLabel("Title",{exact:true}).fill("Browser draft-only fixture");
+        await page.getByLabel("Public route",{exact:true}).fill("/browser-draft-only-fixture");
+        await doc.fill("Draft-only keyboard workflow");
+        const save=page.getByRole("button",{name:"Save draft",exact:true});
+        await save.focus();
+        await save.press("Enter");
+        await page.getByRole("status").filter({hasText:"Draft revision saved."}).waitFor();
+        check(await link("Preview saved revision").count()===0,"Draft-only member has no read/preview grant");
+        check(await page.getByRole("button",{name:"Select saved revision",exact:true}).count()===0,"Draft-only member has no publication grant");
+        await link("Back to content").click();
+        await page.getByText("Your grant allows creating drafts, but does not grant browsing saved content.",{exact:true}).waitFor();
+        check(await page.getByText("Browser draft-only fixture",{exact:true}).count()===0,"Own saved receipt does not grant broad discovery");
+    });
+    console.log("PASS: actual browser read-only and draft-only workflows, exact revision image/preview, keyboard creation/save and distinct grants");
 }
 
 // Repository-owned executable test. The browser runtime is supplied by the

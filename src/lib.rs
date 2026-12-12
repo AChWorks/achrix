@@ -3,8 +3,15 @@ mod admin;
 pub mod app;
 pub mod config;
 mod console;
+mod digest;
 pub mod lifecycle;
 pub mod sessions;
 pub mod sites;
 
 pub mod accounts;
+
+pub mod editorial;
+
+pub mod media;
+
+pub mod publication;

@@ -12,6 +12,9 @@ app="$(realpath "${1:?Pass the built AChrix executable}")"
 test -x "$app"
 mode="${ACHRIX_TEST_HTTPS:-check}"
 case "$mode" in check|browser) ;; *) echo "Expected HTTPS fixture mode: check or browser" >&2; exit 2;; esac
+proxy_profile="${ACHRIX_TEST_HTTPS_PROXY:-caddy}"
+case "$proxy_profile" in caddy|nginx|nginx-aligned) ;; *) echo "Expected HTTPS fixture proxy: caddy, nginx or nginx-aligned" >&2; exit 2;; esac
+
 d="$FIXTURE_DIR/https"
 mkdir "$d" "$d/public-a" "$d/public-b"
 app_pid= proxy_pid=
@@ -27,9 +30,12 @@ SQL
 stop_app() {
     if [[ -n "$app_pid" ]]; then kill "$app_pid" 2>/dev/null || true; wait "$app_pid" || true; app_pid=; fi
 }
+stop_proxy() {
+    if [[ -n "$proxy_pid" ]]; then kill "$proxy_pid" 2>/dev/null || true; wait "$proxy_pid" || true; proxy_pid=; fi
+}
 cleanup() {
     stop_app
-    if [[ -n "$proxy_pid" ]]; then kill "$proxy_pid" 2>/dev/null || true; wait "$proxy_pid" || true; fi
+    stop_proxy
     restore_catalog
 }
 trap cleanup EXIT
@@ -98,17 +104,173 @@ start_app() {
     done
     cat "$d/app.log" >&2; return 1
 }
+next_app="$app"
+next_topology="$ACHRIX_TOPOLOGY_FILE"
+if [[ -n "${ACHRIX_TEST_UPGRADE_FROM:-}" ]]; then
+    python3 - <<'PYUPGRADE'
+import json,os,pathlib
+current=pathlib.Path(os.environ["ACHRIX_TOPOLOGY_FILE"])
+t=json.loads(current.read_text())
+for site in t["sites"]:
+    site.pop("publication_root",None)
+(current.parent/"prior-topology.json").write_text(json.dumps(t))
+PYUPGRADE
+    app="$ACHRIX_TEST_UPGRADE_FROM/target/debug/achrix"
+    export ACHRIX_TOPOLOGY_FILE="$d/prior-topology.json"
+fi
 start_app
-XDG_CONFIG_HOME="$d/caddy-config" XDG_DATA_HOME="$d/caddy-data" caddy run --config "$d/Caddyfile" --adapter caddyfile >"$d/proxy.log" 2>&1 & proxy_pid=$!
-for i in $(seq 1 30); do
-    if curl --noproxy '*' --cacert "$d/cert.pem" -fsS "$MANAGEMENT_URL/" >/dev/null 2>&1; then break; fi
-    if ! kill -0 "$proxy_pid" 2>/dev/null; then cat "$d/proxy.log" >&2; exit 1; fi
-    sleep 1
-done
+if [[ "$proxy_profile" != caddy ]]; then
+    # Optional independent ingress qualification using the existing extracted
+    # Nginx toolchain. Its own temporary paths stay in this fixture. The
+    # application's configured native budgets remain the owning limits.
+    nginx="${ACHRIX_TEST_NGINX:-nginx}"
+    command -v "$nginx" >/dev/null
+    mkdir "$d/client-body" "$d/proxy-body" "$d/fastcgi-body" "$d/uwsgi-body" "$d/scgi-body"
+    nginx_main= nginx_http= nginx_location=
+    if [[ "$proxy_profile" = nginx-aligned ]]; then
+        module="$(realpath "${ACHRIX_TEST_NJS_MODULE:?Pass the fixture njs module}")"
+        budget_js="$(realpath profiles/nginx/transport-budget.js)"
+        nginx_main="load_module $module; env ACHRIX_REQUEST_BODY_BYTES; env ACHRIX_UPLOAD_BODY_BYTES;"
+        nginx_http="js_import achrixBudget from $budget_js; js_set \$achrix_budget_rejected achrixBudget.rejected;"
+        nginx_location='if ($achrix_budget_rejected = 1) { return 413; }'
+    fi
+    cat >"$d/nginx.conf" <<NGINX
+$nginx_main
+daemon off;
+master_process off;
+worker_processes 1;
+pid "$d/nginx.pid";
+error_log stderr info;
+events { worker_connections 256; }
+http {
+    $nginx_http
+    access_log off;
+    client_body_temp_path "$d/client-body";
+    proxy_temp_path "$d/proxy-body";
+    fastcgi_temp_path "$d/fastcgi-body";
+    uwsgi_temp_path "$d/uwsgi-body";
+    scgi_temp_path "$d/scgi-body";
+    client_max_body_size 0;
+    ssl_certificate "$d/cert.pem";
+    ssl_certificate_key "$d/key.pem";
+    server {
+        listen 127.0.0.1:$tls_port ssl;
+        server_name localhost 127.0.0.1;
+        location / {
+            $nginx_location
+            proxy_pass http://127.0.0.1:$backend;
+            proxy_http_version 1.1;
+            proxy_set_header Connection "";
+            proxy_set_header Host \$http_host;
+            proxy_set_header X-Forwarded-Host \$http_host;
+            proxy_set_header X-Forwarded-Proto \$scheme;
+            proxy_set_header X-Forwarded-For \$remote_addr;
+            proxy_request_buffering on;
+        }
+    }
+    server {
+        listen 127.0.0.2:$tls_port ssl;
+        server_name 127.0.0.2;
+        types { text/html html; text/plain txt; }
+        location /news/ { alias "$d/public-b/"; }
+        location / { root "$d/public-a"; }
+    }
+}
+NGINX
+fi
+start_proxy() {
+    if [[ "$proxy_profile" = caddy ]]; then
+        XDG_CONFIG_HOME="$d/caddy-config" XDG_DATA_HOME="$d/caddy-data" caddy run --config "$d/Caddyfile" --adapter caddyfile >"$d/proxy.log" 2>&1 & proxy_pid=$!
+    else
+        "$nginx" -p "$d/" -c "$d/nginx.conf" >"$d/proxy.log" 2>&1 & proxy_pid=$!
+    fi
+    for i in $(seq 1 30); do
+        if curl --noproxy '*' --cacert "$d/cert.pem" -fsS "$MANAGEMENT_URL/" >/dev/null 2>&1; then return; fi
+        if ! kill -0 "$proxy_pid" 2>/dev/null; then cat "$d/proxy.log" >&2; return 1; fi
+        sleep 1
+    done
+    cat "$d/proxy.log" >&2; return 1
+}
+start_proxy
+echo "HTTPS management fixture proxy: $proxy_profile"
 python3 tests/support/management_https.py before
+if [[ -n "${ACHRIX_TEST_UPGRADE_FROM:-}" ]]; then
+    python3 tests/support/management_https.py shared-before
+fi
 stop_app
+if [[ -n "${ACHRIX_TEST_UPGRADE_FROM:-}" ]]; then
+    # No live previous process. Hash only retained state, not raw credentials
+    # or session payloads. Compare before any new-version HTTP request.
+    snapshot() {
+        for scope in control a b; do
+            for table in achrix_ownership accounts credentials; do
+                psql -X -At -v ON_ERROR_STOP=1 -d "${FIXTURE_PREFIX}_$scope" -c "SELECT md5(COALESCE(string_agg(row_to_json(t)::text, ',' ORDER BY row_to_json(t)::text),'')) FROM $table t"
+            done
+        done
+        for table in sites interactive_sessions interactive_session_defaults; do
+            psql -X -At -v ON_ERROR_STOP=1 -d "${FIXTURE_PREFIX}_control" -c "SELECT md5(COALESCE(string_agg(row_to_json(t)::text, ',' ORDER BY row_to_json(t)::text),'')) FROM $table t"
+        done
+    }
+    snapshot >"$d/retained-before"
+    app="$next_app"
+    export ACHRIX_TOPOLOGY_FILE="$next_topology"
+    mkdir "$FIXTURE_DIR/prior-assets"
+    mv "$FIXTURE_DIR/public/build" "$FIXTURE_DIR/resources/views" "$FIXTURE_DIR/resources/lang" "$FIXTURE_DIR/prior-assets/"
+    mv "$FIXTURE_DIR/next-assets/build" "$FIXTURE_DIR/public/"
+    mv "$FIXTURE_DIR/next-assets/views" "$FIXTURE_DIR/next-assets/lang" "$FIXTURE_DIR/resources/"
+    for target in control "site:$SITE_A" "site:$SITE_B"; do
+        ACHRIX_MIGRATION_TARGET="$target" "$app" migrate --force
+    done
+    "$app" achrix:register-site "$SITE_A" --public-origin "$PUBLIC_URL" --management-origin "$MANAGEMENT_URL"
+    "$app" achrix:register-site "$SITE_B" --public-origin "$PUBLIC_URL" --management-origin "$MANAGEMENT_URL" --public-base-path /news --management-base-path /team
+    "$app" achrix:ready
+    for site in "$SITE_A" "$SITE_B"; do "$app" achrix:ready --site "$site"; done
+    snapshot >"$d/retained-after"
+    cmp "$d/retained-before" "$d/retained-after"
+    test "$(cat "$FIXTURE_DIR/a/retained.txt")" = retained-package-a-private-data
+    for scope in a b; do
+        test "$(psql -X -At -d "${FIXTURE_PREFIX}_$scope" -c 'SELECT count(*) FROM migrations')" = 7
+    done
+    echo 'PASS: distinct prior build, explicit forward site migration, exact registration and retained ownership/accounts/credentials/sessions/private data'
+fi
 start_app
 python3 tests/support/management_https.py after
+if [[ -n "${ACHRIX_TEST_UPGRADE_FROM:-}" ]]; then
+    python3 tests/support/management_https.py shared-after
+    python3 tests/support/management_https.py upgrade-editorial
+    echo 'PASS: distinct Package A to Package B executable and asset transition'
+    exit
+fi
+if [[ "${ACHRIX_TEST_PUBLICATION_CRASH:-}" = 1 ]]; then
+    for phase in stage prepared selected; do
+        ACHRIX_TEST_CRASH_PHASE="$phase" ACHRIX_TEST_CRASH_PID="$app_pid" ACHRIX_TEST_CRASH_EXE="$app" python3 tests/support/management_https.py publication-crash
+        stop_app
+        start_app
+        python3 tests/support/management_https.py publication-crash-resume
+    done
+fi
+if [[ "${ACHRIX_TEST_PUBLICATION_CONCURRENCY:-}" = 1 ]]; then
+    python3 tests/support/management_https.py publication-concurrency
+fi
+if [[ "${ACHRIX_TEST_TRANSPORT_BUDGETS:-}" = 1 ]]; then
+    stop_budget_transport() {
+        if [[ "$proxy_profile" = nginx-aligned ]]; then stop_proxy; fi
+        stop_app
+    }
+    start_budget_transport() {
+        start_app
+        if [[ "$proxy_profile" = nginx-aligned ]]; then start_proxy; fi
+    }
+    stop_budget_transport
+    ACHRIX_REQUEST_BODY_BYTES=65536 ACHRIX_UPLOAD_BODY_BYTES=1048576 start_budget_transport
+    ACHRIX_TEST_BUDGET_PHASE=small python3 tests/support/management_https.py transport-budgets
+    stop_budget_transport
+    ACHRIX_REQUEST_BODY_BYTES=1048576 ACHRIX_UPLOAD_BODY_BYTES=4194304 start_budget_transport
+    ACHRIX_TEST_BUDGET_PHASE=expanded python3 tests/support/management_https.py transport-budgets
+    printf 'Expanded-budget fixture application RSS (KiB): %s\n' "$(ps -o rss= -p "$app_pid" | tr -d ' ')"
+    stop_budget_transport
+    start_budget_transport
+fi
 printf 'Product application RSS (KiB): %s\n' "$(ps -o rss= -p "$app_pid" | tr -d ' ')"
 psql -X -At -v ON_ERROR_STOP=1 -d postgres -v prefix="$FIXTURE_PREFIX" <<'SQL'
 SELECT 'Fixture DB connections: ' || replace(datname, :'prefix', '') || '=' || count(*) FROM pg_stat_activity WHERE starts_with(datname, :'prefix' || '_') AND backend_type='client backend' GROUP BY datname ORDER BY datname;
@@ -142,4 +304,9 @@ SQL
 python3 tests/support/management_https.py catalog-outage
 restore_catalog
 python3 tests/support/management_https.py catalog-restored
+if [[ -s "$d/budget-proxy-failure" ]]; then
+    echo 'FAIL: reverse proxy did not preserve the native budget-rejection status' >&2
+    cat "$d/budget-proxy-failure" >&2
+    exit 1
+fi
 echo 'PASS: isolated HTTPS transport and native process restart qualification'

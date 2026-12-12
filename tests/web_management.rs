@@ -17,6 +17,17 @@ use std::{
     sync::atomic::{AtomicBool, Ordering},
 };
 
+#[path = "support/editorial_grants.rs"]
+mod editorial_grants;
+#[path = "support/media_maintenance.rs"]
+mod media_maintenance;
+#[path = "support/public_settings.rs"]
+mod public_settings;
+#[path = "support/publication_http.rs"]
+mod publication_http;
+#[path = "support/publication_recovery.rs"]
+mod publication_recovery;
+
 const A: &str = "https://manage-a.example.test/";
 const B: &str = "https://manage-a.example.test/team";
 const CONTROL: &str = "https://control.other.test:8443/control";
@@ -385,6 +396,7 @@ async fn postgres_web_management() -> Result<()> {
     println!(
         "PASS: actual selected-site local creation, exact retained retry, grants and whitespace-preserving member login"
     );
+    let locked_content = editorial_grants::run(&app, &member, &control).await?;
 
     let grant_props = props(&granted);
     let promoted = action(
@@ -398,6 +410,11 @@ async fn postgres_web_management() -> Result<()> {
     let self_admin = page(&app, &format!("{B}?view=accounts"), Some(&member)).await;
     let self_props = props(&self_admin);
     assert_eq!(self_props["actor"]["grants"]["administrator"], true);
+    let edit_lock = uuid::Uuid::new_v4().to_string();
+    let lock_request = json!({"content_id":locked_content,"lock_id":edit_lock,"acquire":true});
+    let acquire = editorial_action(&app, B, &member, "content-lock", lock_request).await;
+    acquire.assert_ok();
+    assert_eq!(acquire.json()["status"], "acquired");
     let demoted = action(
         &app,
         self_props["navigation"]["set_grants"].as_str().unwrap(),
@@ -408,6 +425,15 @@ async fn postgres_web_management() -> Result<()> {
     assert_eq!(props(&demoted)["screen"], "overview");
     assert_eq!(props(&demoted)["notice"], "grants_saved");
     assert_eq!(props(&demoted)["actor"]["grants"]["administrator"], false);
+    let release = json!({"content_id":locked_content,"lock_id":edit_lock,"acquire":false});
+    editorial_action(&app, B, &member, "content-lock", release.clone())
+        .await
+        .assert_status(403);
+    let target = format!("{CONTROL}?site={SITE_B}");
+    let recovered = editorial_action(&app, &target, &control, "content-lock", release).await;
+    recovered.assert_ok();
+    assert_eq!(recovered.json()["status"], "released");
+    assert!(recovered.json()["edit_lock"].is_null());
     println!(
         "PASS: current grant changes and deliberate self-demotion report success in the remaining view"
     );
@@ -1210,4 +1236,1395 @@ async fn qualify_classification(
         "PASS: controlled reassociation/logout overlap; committed account retained, losing native session explicitly unconfirmed, normal shared reentry preserves ID/grants"
     );
     Ok(())
+}
+
+// Bind fixture requests to the actual workspace of the signed-in account.
+fn workspace_identity(session: &TestResponse, address: &str) -> (String, String) {
+    let p = props(session);
+    if let Some(ctx) = p.get("editorial_context").filter(|v| !v.is_null()) {
+        return (
+            ctx["actor_key"].as_str().unwrap().into(),
+            ctx["site"].as_str().unwrap().into(),
+        );
+    }
+    assert_eq!(p["scope"], "control");
+    let site = url::Url::parse(address)
+        .unwrap()
+        .query_pairs()
+        .find(|(k, _)| k == "site")
+        .unwrap()
+        .1
+        .into_owned();
+    (
+        format!(
+            "control:{}:{}",
+            std::env::var("CONTROL_ID").unwrap(),
+            p["actor"]["id"].as_str().unwrap()
+        ),
+        site,
+    )
+}
+async fn with_review_dependencies(
+    app: &Application,
+    address: &str,
+    session: &TestResponse,
+    mut exact: Value,
+) -> Value {
+    let mut url = url::Url::parse(address).unwrap();
+    url.query_pairs_mut()
+        .append_pair("action", "publication-review");
+    let response = app.get(url.as_str()).with_cookies_from(session).await;
+    response.assert_ok();
+    let review = response.json();
+    assert_eq!(exact["expected_intent"], review["intent_version"]);
+    assert_eq!(exact["expected_generation"], review["active_generation"]);
+    exact["expected_dependencies"] = review["dependency_digest"].clone();
+    exact
+}
+
+async fn editorial_action(
+    app: &Application,
+    address: &str,
+    session: &TestResponse,
+    name: &str,
+    value: Value,
+) -> TestResponse {
+    let token = props(session)["csrf"].as_str().unwrap().to_owned();
+    let (actor, site) = workspace_identity(session, address);
+    let mut url = url::Url::parse(address).expect("fixture management address");
+    url.query_pairs_mut().append_pair("action", name);
+    app.post(url.as_str())
+        .header("accept", "application/json")
+        .header("x-csrf-token", token)
+        .header("x-achrix-workspace-actor", actor)
+        .header("x-achrix-workspace-site", site)
+        .with_cookies_from(session)
+        .json(json!({"draft_json":serde_json::to_string(&value).unwrap()}))
+        .await
+}
+
+#[laravel::test]
+#[ignore = "requires disposable PostgreSQL and built UI from scripts/check-postgres.sh"]
+async fn postgres_editorial_publication() -> Result<()> {
+    let app = application();
+    let a = login(&app, A, "owner", "synthetic-local-a-password", "local").await;
+    let b = login(&app, B, "owner", "synthetic-local-b-password", "local").await;
+    let control = login(
+        &app,
+        CONTROL,
+        "owner",
+        "synthetic-control-password",
+        "local",
+    )
+    .await;
+    let posts = page(&app, &format!("{A}?view=posts&new=1"), Some(&a)).await;
+    let p = props(&posts);
+    assert_eq!(
+        p["editorial_context"]["public_address"],
+        "https://a.example.test/"
+    );
+    let id = p["new_content_id"].as_str().unwrap();
+    let media = uuid::Uuid::new_v4().to_string();
+    let source = uuid::Uuid::new_v4().to_string();
+    let mut png = Vec::new();
+    {
+        let mut encoder = png::Encoder::new(&mut png, 2, 1);
+        encoder.set_color(png::ColorType::Rgba);
+        encoder.set_depth(png::BitDepth::Eight);
+        encoder
+            .add_text_chunk("Private".into(), "synthetic-private".into())
+            .unwrap();
+        let mut writer = encoder.write_header().unwrap();
+        writer
+            .write_image_data(&[255, 0, 0, 255, 0, 255, 0, 128])
+            .unwrap();
+    }
+    let uploaded = app
+        .post(format!("{A}?action=media-upload"))
+        .header("accept", "application/json")
+        .header("x-csrf-token", p["csrf"].as_str().unwrap())
+        .header(
+            "x-achrix-workspace-actor",
+            p["editorial_context"]["actor_key"].as_str().unwrap(),
+        )
+        .header(
+            "x-achrix-workspace-site",
+            p["editorial_context"]["site"].as_str().unwrap(),
+        )
+        .with_cookies_from(&posts)
+        .attach(
+            "file",
+            laravel::http::client::Attachment::from_data(png.clone(), "fixture.png"),
+        )
+        .form([("media_id", media.as_str()), ("source_id", source.as_str())])
+        .await;
+    uploaded.assert_ok();
+    assert_eq!(uploaded.json()["width"], 2);
+    assert_eq!(uploaded.json()["height"], 1);
+    let original_url = format!("{A}?action=media-original&media={media}&source={source}");
+    let original = app.get(&original_url).with_cookies_from(&a).await;
+    original.assert_ok();
+    assert!(
+        original
+            .header("content-disposition")
+            .unwrap()
+            .contains("attachment")
+    );
+    let draft = json!({"operation_id":uuid::Uuid::new_v4().to_string(),"content_id":id,"expected_head":null,"kind":"post","schema_version":1,"title":"Editorial <fixture>","description":"A saved description","route":"/fixture-publication","language":"fa","direction":"rtl","document":{"type":"doc","content":[{"type":"paragraph","content":[{"type":"text","text":"  متن فارسی & English  "}]},{"type":"mediaReference","attrs":{"mediaId":media,"sourceRevision":source,"alt":"تصویر"}}]}});
+    let saved = editorial_action(&app, A, &a, "content-save", draft.clone()).await;
+    saved.assert_ok();
+    let receipt = saved.json()["receipt"].clone();
+    assert_eq!(saved.json()["status"], "saved");
+    assert_eq!(receipt["content_id"], id);
+    let revision = receipt["revision_id"].as_str().unwrap();
+    let replay = editorial_action(&app, A, &a, "content-save", draft.clone()).await;
+    replay.assert_ok();
+    assert_eq!(replay.json()["status"], "replayed");
+    assert_eq!(replay.json()["receipt"], receipt);
+    let mut changed = draft.clone();
+    changed["title"] = json!("different operation");
+    assert_eq!(
+        editorial_action(&app, A, &a, "content-save", changed)
+            .await
+            .json()["status"],
+        "operation_conflict"
+    );
+    let mut stale = draft.clone();
+    stale["operation_id"] = json!(uuid::Uuid::new_v4().to_string());
+    assert_eq!(
+        editorial_action(&app, A, &a, "content-save", stale)
+            .await
+            .json()["status"],
+        "head_conflict"
+    );
+    let open = page(&app, &format!("{A}?view=posts&content={id}"), Some(&a)).await;
+    assert_eq!(props(&open)["open_revision"]["document"], draft["document"]);
+    let receipt_url = format!(
+        "{A}?action=content-receipt&op={}",
+        draft["operation_id"].as_str().unwrap()
+    );
+    assert_eq!(
+        app.get(&receipt_url).with_cookies_from(&a).await.json(),
+        receipt
+    );
+    let preview_url = format!("{A}?action=content-preview&content={id}&revision={revision}");
+    // The same address gate applies to reads and writes before dispatch.
+    app.get(format!(
+        "{A}unexpected?action=content-preview&content={id}&revision={revision}"
+    ))
+    .with_cookies_from(&a)
+    .await
+    .assert_status(404);
+    editorial_action(
+        &app,
+        &format!("{A}unexpected"),
+        &a,
+        "content-save",
+        draft.clone(),
+    )
+    .await
+    .assert_status(404);
+    let preview = app.get(&preview_url).with_cookies_from(&a).await;
+    preview
+        .assert_ok()
+        .assert_see("Private saved-revision preview")
+        .assert_see("متن فارسی");
+    assert!(preview.header("x-robots-tag").unwrap().contains("noindex"));
+    assert!(preview.text().contains("<p>") && !preview.text().contains("&lt;p&gt;"));
+    app.get(&preview_url).await.assert_status(401);
+    app.get(format!(
+        "{B}?action=content-preview&content={id}&revision={revision}"
+    ))
+    .with_cookies_from(&b)
+    .await
+    .assert_status(404);
+    let selected = page(
+        &app,
+        &format!("{CONTROL}?site={SITE_B}&view=posts"),
+        Some(&control),
+    )
+    .await;
+    assert_eq!(props(&selected)["content_rows"]["items"], json!([]));
+    let root = PathBuf::from(std::env::var("FIXTURE_DIR").unwrap()).join("publication-a");
+    let tree = app::publication::tree::Tree::new(root.clone())?;
+    assert!(tree.active()?.is_none());
+    let public_http = publication_http::PublicHttp::start(&root);
+    if let Some(http) = &public_http {
+        assert_eq!(http.request("/fixture-publication", &[]).status, 404);
+    }
+    let selection = json!({"content_id":id,"revision_id":revision,"expected_intent":"0","expected_generation":null});
+    let select = editorial_action(&app, A, &a, "publication-select", selection).await;
+    select.assert_ok();
+    assert_eq!(select.json()["intent_version"], "1");
+    assert!(tree.active()?.is_none());
+    let mismatch = app
+        .post(format!(
+            "{CONTROL}?site={}&action=publication-apply",
+            std::env::var("SITE_A").unwrap()
+        ))
+        .header("accept", "application/json")
+        .header("x-csrf-token", props(&control)["csrf"].as_str().unwrap())
+        .header(
+            "x-achrix-workspace-actor",
+            p["editorial_context"]["actor_key"].as_str().unwrap(),
+        )
+        .header(
+            "x-achrix-workspace-site",
+            p["editorial_context"]["site"].as_str().unwrap(),
+        )
+        .with_cookies_from(&control)
+        .json(json!({"draft_json":"{}"}))
+        .await;
+    mismatch.assert_status(412);
+    assert!(tree.active()?.is_none());
+    println!(
+        "PASS: owning editorial mutation refuses a mismatched retained workspace actor independently of client session refresh"
+    );
+    let unreviewed = json!({"operation_id":uuid::Uuid::new_v4().to_string(),"expected_intent":"1","expected_generation":null});
+    let missing = editorial_action(&app, A, &a, "publication-apply", unreviewed.clone()).await;
+    missing.assert_ok();
+    assert_eq!(missing.json()["state"], "not_started");
+    assert_eq!(
+        editorial_action(&app, A, &a, "publication-apply", unreviewed.clone())
+            .await
+            .json(),
+        missing.json()
+    );
+    assert!(tree.active()?.is_none());
+    let mut fresh_review = unreviewed;
+    fresh_review["operation_id"] = json!(uuid::Uuid::new_v4().to_string());
+    let intent = with_review_dependencies(&app, A, &a, fresh_review).await;
+    let mut stale_renderer = intent.clone();
+    stale_renderer["operation_id"] = json!(uuid::Uuid::new_v4().to_string());
+    stale_renderer["expected_dependencies"] = json!("0".repeat(64));
+    let declined = editorial_action(&app, A, &a, "publication-apply", stale_renderer.clone()).await;
+    declined.assert_ok();
+    assert_eq!(declined.json()["state"], "not_started");
+    assert_eq!(
+        editorial_action(&app, A, &a, "publication-apply", stale_renderer)
+            .await
+            .json(),
+        declined.json()
+    );
+    assert!(tree.active()?.is_none());
+    println!(
+        "PASS: new Apply requires reviewed dependencies; mismatched identity has exact terminal no-effect outcome"
+    );
+    let published = editorial_action(&app, A, &a, "publication-apply", intent.clone()).await;
+    published.assert_ok();
+    let result = published.json();
+    assert_eq!(result["state"], "confirmed");
+    let first = tree.active()?.unwrap();
+    let path = tree.artifact_path(first, "/fixture-publication", "html")?;
+    let html = std::fs::read_to_string(path)?;
+    assert!(html.contains("متن فارسی &amp; English"));
+    assert!(html.contains("https://a.example.test/fixture-publication"));
+    assert!(html.contains("BlogPosting"));
+    assert!(!html.contains("synthetic-private") && !html.contains("Private saved-revision"));
+    let media_url = html
+        .split("src=\"")
+        .nth(1)
+        .and_then(|x| x.split('"').next())
+        .unwrap();
+    let public_media = url::Url::parse(media_url).unwrap().path().to_owned();
+    if let Some(http) = &public_http {
+        let served = http.request("/fixture-publication", &[]);
+        assert_eq!(served.status, 200);
+        assert_eq!(served.body, html.as_bytes());
+        assert!(
+            served
+                .header("content-type")
+                .unwrap()
+                .starts_with("text/html")
+        );
+        assert_eq!(served.header("cache-control"), Some("no-cache"));
+        let image = http.request(&public_media, &[]);
+        assert_eq!(image.status, 200);
+        assert_eq!(image.header("content-type"), Some("image/png"));
+        assert!(image.body.starts_with(b"\x89PNG"));
+        assert_eq!(
+            http.request("/fixture-publication", &["--head"]).status,
+            200
+        );
+        assert_eq!(
+            http.request("/fixture-publication", &["--header", "Range: bytes=0-14"])
+                .body,
+            &html.as_bytes()[..15]
+        );
+        assert_eq!(http.request("/current", &[]).status, 404);
+        assert_eq!(http.request("/objects/", &[]).status, 404);
+        assert_eq!(
+            http.request("/fixture%2dpublication?query=1", &[]).body,
+            html.as_bytes()
+        );
+    }
+    // A new exact Media source never rewrites an existing saved or active
+    // reference. Upload admission compares the owning head, not file names.
+    let replacement = uuid::Uuid::new_v4().to_string();
+    let mut replacement_png = Vec::new();
+    {
+        let mut encoder = png::Encoder::new(&mut replacement_png, 1, 2);
+        encoder.set_color(png::ColorType::Rgba);
+        let mut writer = encoder.write_header().unwrap();
+        writer
+            .write_image_data(&[20, 40, 60, 255, 80, 100, 120, 128])
+            .unwrap();
+    }
+    let upload = |source_id: String, expected: Option<String>, bytes: Vec<u8>, filename: &str| {
+        let mut fields = vec![("media_id", media.clone()), ("source_id", source_id)];
+        if let Some(expected) = expected {
+            fields.push(("expected_head", expected));
+        }
+        app.post(format!("{A}?action=media-upload"))
+            .header("accept", "application/json")
+            .header("x-csrf-token", p["csrf"].as_str().unwrap())
+            .header(
+                "x-achrix-workspace-actor",
+                p["editorial_context"]["actor_key"].as_str().unwrap(),
+            )
+            .header(
+                "x-achrix-workspace-site",
+                p["editorial_context"]["site"].as_str().unwrap(),
+            )
+            .with_cookies_from(&posts)
+            .attach(
+                "file",
+                laravel::http::client::Attachment::from_data(bytes, filename),
+            )
+            .form(fields)
+    };
+    // The actual source transaction commits before representation preparation.
+    // Observe its native COMMIT in the disposable application and revoke the
+    // test owner's Media grant through the same owning database lock.
+    let checkpoint = std::sync::Arc::new(std::sync::atomic::AtomicU8::new(0));
+    let observer = checkpoint.clone();
+    let scope = format!("site:{}", std::env::var("SITE_A").unwrap());
+    let fixture_db = format!("{}_a", std::env::var("FIXTURE_PREFIX").unwrap());
+    assert!(fixture_db.starts_with("achrixt_"));
+    let owner_id = p["actor"]["id"].as_str().unwrap().parse::<i64>().unwrap();
+    app.scope(async || {
+        db::listen(move |query|{
+            if query.connection!=scope {return;}
+            if query.sql.starts_with("INSERT INTO media_sources(") {
+                let _=observer.compare_exchange(0,1,Ordering::AcqRel,Ordering::Acquire);
+            }
+            if query.sql=="COMMIT"&&observer.compare_exchange(1,2,Ordering::AcqRel,Ordering::Acquire).is_ok() {
+                let result=std::process::Command::new("psql")
+                    .args(["-X","-v","ON_ERROR_STOP=1","-d",&fixture_db,"-c",&format!("BEGIN; SELECT singleton FROM achrix_ownership WHERE singleton FOR UPDATE; UPDATE accounts SET administrator=false WHERE id={owner_id}; COMMIT;")])
+                    .output().expect("disposable grant change");
+                assert!(result.status.success(),"fixture grant transition failed");
+                observer.store(3,Ordering::Release);
+            }
+        });
+        Ok::<(),laravel::Error>(())
+    }).await?;
+    let uncertain = upload(
+        replacement.clone(),
+        Some(source.clone()),
+        replacement_png.clone(),
+        "replacement.png",
+    )
+    .await;
+    assert_eq!(
+        checkpoint.load(Ordering::Acquire),
+        3,
+        "native source commit checkpoint"
+    );
+    uncertain.assert_status(503);
+    assert!(!uncertain.text().contains("replacement.png"));
+    let committed=app.scope(async||{
+        let conn=db::connection(&format!("site:{}",std::env::var("SITE_A").unwrap()))?;
+        let row=db::query!(conn,"SELECT count(*) FROM media_sources WHERE id={replacement}::uuid AND media_id={media}::uuid").scalar::<i64>().await?;
+        let ready=db::query!(conn,"SELECT count(*) FROM media_representations WHERE source_id={replacement}::uuid").scalar::<i64>().await?;
+        let head=db::query!(conn,"SELECT head_revision::text FROM media_assets WHERE id={media}::uuid").scalar::<String>().await?;
+        Ok::<_,laravel::Error>((row,ready,head))
+    }).await?;
+    assert_eq!(committed, (Some(1), Some(0), Some(replacement.clone())));
+    let files = std::fs::read_dir(
+        PathBuf::from(std::env::var("FIXTURE_DIR").unwrap())
+            .join("a/media/originals")
+            .join(&replacement),
+    )?
+    .collect::<std::io::Result<Vec<_>>>()?;
+    assert_eq!(files.len(), 1);
+    assert_eq!(std::fs::read(files[0].path())?, replacement_png);
+    editorial_action(
+        &app,
+        A,
+        &a,
+        "media-prepare",
+        json!({"media_id":media,"source_id":replacement}),
+    )
+    .await
+    .assert_status(403);
+    assert_eq!(tree.active()?, Some(first));
+    assert_eq!(
+        std::fs::read_to_string(tree.artifact_path(first, "/fixture-publication", "html")?)?,
+        html
+    );
+    // Restore the exact original grant using the authorized Control admin.
+    let restored=action(&app,&format!("{CONTROL}?site={}&action=set-grants",std::env::var("SITE_A").unwrap()),&control,json!({"account_id":owner_id.to_string(),"administrator":true,"content_read":true,"draft_edit":true})).await;
+    assert_eq!(props(&restored)["notice"], "grants_saved");
+    let new = upload(
+        replacement.clone(),
+        Some(source.clone()),
+        replacement_png.clone(),
+        "replacement.png",
+    )
+    .await;
+    new.assert_ok();
+    assert_eq!(new.json()["source_id"], replacement);
+    assert_eq!(new.json()["width"], 1);
+    assert_eq!(new.json()["height"], 2);
+    let retry = upload(
+        replacement.clone(),
+        Some(source.clone()),
+        replacement_png.clone(),
+        "replacement.png",
+    )
+    .await;
+    retry.assert_ok();
+    assert_eq!(retry.json(), new.json());
+    assert_eq!(tree.active()?, Some(first));
+    assert_eq!(
+        std::fs::read_to_string(tree.artifact_path(first, "/fixture-publication", "html")?)?,
+        html
+    );
+    let retained = app
+        .scope(async || {
+            let conn = db::connection(&format!("site:{}", std::env::var("SITE_A").unwrap()))?;
+            let count = db::query!(
+                conn,
+                "SELECT count(*) FROM media_sources WHERE media_id={media}::uuid"
+            )
+            .scalar::<i64>()
+            .await?;
+            let head = db::query!(
+                conn,
+                "SELECT head_revision::text FROM editorial_content WHERE id={id}::uuid"
+            )
+            .scalar::<String>()
+            .await?;
+            Ok::<_, laravel::Error>((count, head))
+        })
+        .await?;
+    assert_eq!(retained, (Some(2), Some(revision.to_string())));
+    println!(
+        "PASS: actual original commit followed by Media grant revocation, unconfirmed outcome without metadata, retained exact original, authorized same-source retry, unchanged editorial and publication references"
+    );
+    // The old exact upload still replays without moving the current head.
+    let original_replay = upload(source.clone(), None, png.clone(), "fixture.png").await;
+    original_replay.assert_ok();
+    assert_eq!(original_replay.json()["source_id"], source);
+    upload(
+        replacement.clone(),
+        Some(replacement.clone()),
+        replacement_png.clone(),
+        "replacement.png",
+    )
+    .await
+    .assert_status(409);
+    upload(
+        uuid::Uuid::new_v4().to_string(),
+        Some(source.clone()),
+        replacement_png.clone(),
+        "stale.png",
+    )
+    .await
+    .assert_status(409);
+    let library = app
+        .get(format!("{A}?action=media-list"))
+        .with_cookies_from(&a)
+        .await;
+    library.assert_ok();
+    let rows = library.json();
+    let matching = rows["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|item| item["media_id"] == media)
+        .unwrap();
+    assert_eq!(matching["source_id"], replacement);
+    let old = app.get(&original_url).with_cookies_from(&a).await;
+    old.assert_ok();
+    let private = PathBuf::from(std::env::var("FIXTURE_DIR").unwrap())
+        .join("a/media/originals")
+        .join(&source);
+    let files = std::fs::read_dir(private)?.collect::<std::io::Result<Vec<_>>>()?;
+    assert_eq!(files.len(), 1);
+    assert_eq!(std::fs::read(files[0].path())?, png);
+    // Separate asset, same private bytes, independent metadata and history.
+    let independent = uuid::Uuid::new_v4().to_string();
+    let independent_source = uuid::Uuid::new_v4().to_string();
+    let duplicate = app
+        .post(format!("{A}?action=media-upload"))
+        .header("accept", "application/json")
+        .header("x-csrf-token", p["csrf"].as_str().unwrap())
+        .header(
+            "x-achrix-workspace-actor",
+            p["editorial_context"]["actor_key"].as_str().unwrap(),
+        )
+        .header(
+            "x-achrix-workspace-site",
+            p["editorial_context"]["site"].as_str().unwrap(),
+        )
+        .with_cookies_from(&posts)
+        .attach(
+            "file",
+            laravel::http::client::Attachment::from_data(png.clone(), "other.png"),
+        )
+        .form([
+            ("media_id", independent.as_str()),
+            ("source_id", independent_source.as_str()),
+            ("filename", "renamed.jpeg"),
+        ])
+        .await;
+    duplicate.assert_ok();
+    assert_eq!(duplicate.json()["filename"], "renamed.png");
+    assert_eq!(duplicate.json()["media_id"], independent);
+    assert_ne!(duplicate.json()["source_id"], source);
+    let private = PathBuf::from(std::env::var("FIXTURE_DIR").unwrap()).join("a/media");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let original_inode = |source: &str| -> Result<u64> {
+            Ok(std::fs::read_dir(private.join("originals").join(source))?
+                .next()
+                .unwrap()?
+                .metadata()?
+                .ino())
+        };
+        let representation_inode = |source: &str| -> Result<u64> {
+            let dir = std::fs::read_dir(private.join("representations").join(source))?
+                .next()
+                .unwrap()?
+                .path();
+            Ok(std::fs::read_dir(dir)?.next().unwrap()?.metadata()?.ino())
+        };
+        assert_eq!(
+            original_inode(&source)?,
+            original_inode(&independent_source)?
+        );
+        assert_eq!(
+            representation_inode(&source)?,
+            representation_inode(&independent_source)?
+        );
+    }
+    media_maintenance::qualify(&app, &source, &independent_source).await?;
+    let history = app
+        .get(format!("{A}?action=media-history&media={media}"))
+        .with_cookies_from(&a)
+        .await;
+    history.assert_ok();
+    assert_eq!(history.json()["head_revision"], replacement);
+    assert_eq!(
+        history.json()["versions"]["items"]
+            .as_array()
+            .unwrap()
+            .len(),
+        2
+    );
+    assert_eq!(history.json()["versions"]["items"][1]["source_id"], source);
+    let history = app
+        .get(format!("{A}?action=media-history&media={independent}"))
+        .with_cookies_from(&a)
+        .await;
+    assert_eq!(
+        history.json()["versions"]["items"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
+    // Reviewed current draft usages: a stale head and a different actor's
+    // explicit lock must not prevent a distinct reviewed draft's save.
+    let mut selections = Vec::new();
+    let mut usage_ids = Vec::new();
+    let mut reviewed_drafts = Vec::new();
+    for n in 0..3 {
+        let mut copy = draft.clone();
+        let usage_id = uuid::Uuid::new_v4().to_string();
+        copy["content_id"] = json!(usage_id);
+        copy["operation_id"] = json!(uuid::Uuid::new_v4().to_string());
+        copy["title"] = json!(format!("Media usage fixture {n}"));
+        copy["route"] = json!(format!("/usage-fixture-{n}"));
+        let saved = editorial_action(&app, A, &a, "content-save", copy.clone()).await;
+        saved.assert_ok();
+        let head = saved.json()["receipt"]["revision_id"].clone();
+        selections.push(json!({"content_id":usage_id,"expected_head":head,"operation_id":uuid::Uuid::new_v4().to_string()}));
+        usage_ids.push(usage_id);
+        reviewed_drafts.push(copy);
+    }
+    let usage_review = app
+        .get(format!(
+            "{A}?action=media-usages&media={media}&source={source}"
+        ))
+        .with_cookies_from(&a)
+        .await;
+    usage_review.assert_ok();
+    assert_eq!(usage_review.json()["items"].as_array().unwrap().len(), 4);
+    let mut stale = reviewed_drafts[1].clone();
+    stale["expected_head"] = selections[1]["expected_head"].clone();
+    stale["operation_id"] = json!(uuid::Uuid::new_v4().to_string());
+    stale["title"] = json!("Newer concurrent title");
+    editorial_action(&app, A, &a, "content-save", stale.clone())
+        .await
+        .assert_ok();
+    let selected_control = format!("{CONTROL}?site=10000000-0000-4000-8000-000000000002");
+    let lock = uuid::Uuid::new_v4().to_string();
+    let locked = editorial_action(
+        &app,
+        &selected_control,
+        &control,
+        "content-lock",
+        json!({"content_id":usage_ids[2],"lock_id":lock,"acquire":true}),
+    )
+    .await;
+    locked.assert_ok();
+    assert_eq!(locked.json()["status"], "acquired");
+    let batch = json!({"media_id":media,"from_source":source,"to_source":replacement,"selections":selections});
+    let updated = editorial_action(&app, A, &a, "media-update-usages", batch.clone()).await;
+    updated.assert_ok();
+    let updates = updated.json();
+    assert_eq!(updates[0]["outcome"]["status"], "saved");
+    assert_eq!(updates[1]["outcome"]["status"], "head_conflict");
+    assert_eq!(updates[2]["outcome"]["status"], "locked");
+    let known_failure=editorial_action(&app,A,&a,"media-update-usages",json!({"media_id":media,"from_source":source,"to_source":replacement,"selections":[{"content_id":usage_ids[0],"expected_head":uuid::Uuid::new_v4().to_string(),"operation_id":uuid::Uuid::new_v4().to_string()}]})).await;
+    known_failure.assert_ok();
+    assert_eq!(known_failure.json()[0]["status"], "failed");
+    assert!(known_failure.json()[0]["outcome"].is_null());
+    let saved_revision = updates[0]["outcome"]["receipt"]["revision_id"]
+        .as_str()
+        .unwrap();
+    let saved_usage = app
+        .get(format!(
+            "{A}?action=content-revision&content={}&revision={saved_revision}",
+            usage_ids[0]
+        ))
+        .with_cookies_from(&a)
+        .await;
+    saved_usage.assert_ok();
+    let mut expected = reviewed_drafts[0]["document"].clone();
+    expected["content"][1]["attrs"]["sourceRevision"] = json!(replacement);
+    assert_eq!(saved_usage.json()["document"], expected);
+    let replay = editorial_action(&app, A, &a, "media-update-usages", batch.clone()).await;
+    replay.assert_ok();
+    assert_eq!(replay.json()[0]["outcome"]["status"], "replayed");
+    assert_eq!(
+        replay.json()[0]["outcome"]["receipt"],
+        updates[0]["outcome"]["receipt"]
+    );
+    let still_stale = app
+        .get(format!(
+            "{A}?action=content-revision&content={}",
+            usage_ids[1]
+        ))
+        .with_cookies_from(&a)
+        .await;
+    assert_eq!(still_stale.json()["title"], "Newer concurrent title");
+    assert_eq!(still_stale.json()["document"], stale["document"]);
+    editorial_action(
+        &app,
+        &selected_control,
+        &control,
+        "content-lock",
+        json!({"content_id":usage_ids[2],"lock_id":lock,"acquire":false}),
+    )
+    .await
+    .assert_ok();
+    assert_eq!(
+        editorial_action(&app, A, &a, "media-update-usages", batch)
+            .await
+            .json()[2]["outcome"]["status"],
+        "saved"
+    );
+    println!(
+        "PASS: independent filename/identity, exact version history, same-site inode reuse, reviewed partial Media updates, lock/stale/replay and preserved unrelated document data"
+    );
+    let exact_old = page(&app, &format!("{A}?view=posts&content={id}"), Some(&a)).await;
+    assert_eq!(
+        props(&exact_old)["open_revision"]["document"],
+        draft["document"]
+    );
+    assert_eq!(tree.active()?, Some(first));
+    assert_eq!(
+        std::fs::read_to_string(tree.artifact_path(first, "/fixture-publication", "html")?)?,
+        html
+    );
+    if let Some(http) = &public_http {
+        assert_eq!(http.request(&public_media, &[]).status, 200);
+    }
+    let review = app
+        .get(format!("{A}?action=publication-review"))
+        .with_cookies_from(&a)
+        .await;
+    review.assert_ok();
+    assert_eq!(review.json()["pending_count"], 0);
+    assert_eq!(review.json()["active_generation"], result["generation"]);
+    println!(
+        "PASS: exact Media source replacement, parent admission, replay, stale conflict, retained original and unchanged active publication"
+    );
+
+    // The original remains recoverable for malformed raster data and
+    // a valid combined color signal whose narrow-range fallback is unqualified.
+    let mut combined = Vec::new();
+    {
+        let mut info = png::Info::with_size(2, 1);
+        info.color_type = png::ColorType::Rgba;
+        info.icc_profile = Some(
+            moxcms::ColorProfile::new_display_p3()
+                .encode()
+                .unwrap()
+                .into(),
+        );
+        let mut encoder = png::Encoder::with_info(&mut combined, info).unwrap();
+        encoder
+            .add_text_chunk("Private".into(), "specialty fixture".into())
+            .unwrap();
+        let mut writer = encoder.write_header().unwrap();
+        writer
+            .write_chunk(png::chunk::cICP, &[12, 13, 0, 0])
+            .unwrap();
+        writer
+            .write_image_data(&[12, 34, 56, 78, 90, 123, 145, 167])
+            .unwrap();
+        writer.finish().unwrap();
+    }
+    {
+        let mut reader = png::Decoder::new(std::io::Cursor::new(&combined))
+            .read_info()
+            .unwrap();
+        assert!(reader.info().icc_profile.is_some());
+        assert_eq!(
+            reader
+                .info()
+                .coding_independent_code_points
+                .unwrap()
+                .color_primaries,
+            12
+        );
+        let mut decoded = vec![0; reader.output_buffer_size().unwrap()];
+        reader.next_frame(&mut decoded).unwrap();
+        assert_eq!(decoded, [12, 34, 56, 78, 90, 123, 145, 167]);
+        reader.finish().unwrap();
+    }
+    let mut supported = Vec::new();
+    {
+        let mut info = png::Info::with_size(2, 1);
+        info.color_type = png::ColorType::Rgba;
+        info.icc_profile = Some(
+            moxcms::ColorProfile::new_display_p3()
+                .encode()
+                .unwrap()
+                .into(),
+        );
+        let mut writer = png::Encoder::with_info(&mut supported, info)
+            .unwrap()
+            .write_header()
+            .unwrap();
+        writer
+            .write_chunk(png::chunk::cICP, &[12, 13, 0, 1])
+            .unwrap();
+        writer
+            .write_image_data(&[12, 34, 56, 78, 90, 123, 145, 167])
+            .unwrap();
+        writer.finish().unwrap();
+    }
+    let combined_asset = uuid::Uuid::new_v4().to_string();
+    let combined_source = uuid::Uuid::new_v4().to_string();
+    let accepted = app
+        .post(format!("{A}?action=media-upload"))
+        .header("accept", "application/json")
+        .header("x-csrf-token", p["csrf"].as_str().unwrap())
+        .header(
+            "x-achrix-workspace-actor",
+            p["editorial_context"]["actor_key"].as_str().unwrap(),
+        )
+        .header(
+            "x-achrix-workspace-site",
+            p["editorial_context"]["site"].as_str().unwrap(),
+        )
+        .with_cookies_from(&posts)
+        .attach(
+            "file",
+            laravel::http::client::Attachment::from_data(supported.clone(), "combined-sdr.png"),
+        )
+        .form([
+            ("media_id", combined_asset.as_str()),
+            ("source_id", combined_source.as_str()),
+        ])
+        .await;
+    accepted.assert_ok();
+    assert_eq!(accepted.json()["width"], 2);
+    assert!(accepted.json()["processing_error"].is_null());
+    let retry = editorial_action(
+        &app,
+        A,
+        &a,
+        "media-prepare",
+        json!({"media_id":combined_asset,"source_id":combined_source}),
+    )
+    .await;
+    retry.assert_ok();
+    assert_eq!(retry.json(), accepted.json());
+    println!(
+        "PASS: combined standard full-range SDR PNG admission and exact clean representation retry"
+    );
+    for (filename, broken) in [
+        ("incomplete.png", png[..8].to_vec()),
+        ("combined-colors.png", combined),
+    ] {
+        let broken_media = uuid::Uuid::new_v4().to_string();
+        let broken_source = uuid::Uuid::new_v4().to_string();
+        let failed = app
+            .post(format!("{A}?action=media-upload"))
+            .header("accept", "application/json")
+            .header("x-csrf-token", p["csrf"].as_str().unwrap())
+            .header(
+                "x-achrix-workspace-actor",
+                p["editorial_context"]["actor_key"].as_str().unwrap(),
+            )
+            .header(
+                "x-achrix-workspace-site",
+                p["editorial_context"]["site"].as_str().unwrap(),
+            )
+            .with_cookies_from(&posts)
+            .attach(
+                "file",
+                laravel::http::client::Attachment::from_data(broken.clone(), filename),
+            )
+            .form([
+                ("media_id", broken_media.as_str()),
+                ("source_id", broken_source.as_str()),
+            ])
+            .await;
+        failed.assert_ok();
+        assert!(failed.json()["width"].is_null());
+        assert_eq!(failed.json()["processing_error"], "media_processing_failed");
+        let retried = editorial_action(
+            &app,
+            A,
+            &a,
+            "media-prepare",
+            json!({"media_id":broken_media,"source_id":broken_source}),
+        )
+        .await;
+        retried.assert_ok();
+        assert_eq!(retried.json(), failed.json());
+        let retained = PathBuf::from(std::env::var("FIXTURE_DIR").unwrap())
+            .join("a/media/originals")
+            .join(&broken_source);
+        let files = std::fs::read_dir(retained)?.collect::<std::io::Result<Vec<_>>>()?;
+        assert_eq!(files.len(), 1);
+        assert_eq!(std::fs::read(files[0].path())?, broken);
+    }
+    println!(
+        "PASS: malformed and specialty combined ICC/CICP clean preparation failures retain exact private originals and retry outcomes"
+    );
+    let same = editorial_action(&app, A, &a, "publication-apply", intent).await;
+    same.assert_ok();
+    assert_eq!(same.json(), result);
+    let mut edit = draft;
+    edit["operation_id"] = json!(uuid::Uuid::new_v4().to_string());
+    edit["expected_head"] = json!(revision);
+    const CORRECTED: &str =
+        "/fixture-corrected/%D9%85%D8%AA%D9%86%20%D9%81%D8%A7%D8%B1%D8%B3%DB%8C";
+    edit["route"] = json!("/fixture-corrected/متن فارسی");
+    edit["title"] = json!("Corrected");
+    edit["document"]["content"][1]["attrs"]["sourceRevision"] = json!(replacement);
+
+    let saved = editorial_action(&app, A, &a, "content-save", edit).await;
+    saved.assert_ok();
+    let rev = saved.json()["receipt"]["revision_id"].clone();
+    let select=editorial_action(&app,A,&a,"publication-select",json!({"content_id":id,"revision_id":rev,"expected_intent":"1","expected_generation":result["generation"]})).await;
+    select.assert_ok();
+    let next_request=with_review_dependencies(&app,A,&a,json!({"operation_id":uuid::Uuid::new_v4().to_string(),"expected_intent":"2","expected_generation":result["generation"]})).await;
+    let next = editorial_action(&app, A, &a, "publication-apply", next_request).await;
+    next.assert_ok();
+    let second = tree.active()?.unwrap();
+    assert_ne!(first, second);
+    assert_eq!(
+        std::fs::read_to_string(tree.artifact_path(second, "/fixture-publication", "redirect")?)?,
+        format!("https://a.example.test{CORRECTED}")
+    );
+    assert!(
+        std::fs::read_to_string(tree.artifact_path(second, CORRECTED, "html")?)?
+            .contains("Corrected")
+    );
+    let corrected_html = std::fs::read_to_string(tree.artifact_path(second, CORRECTED, "html")?)?;
+    let new_media = url::Url::parse(
+        corrected_html
+            .split("src=\"")
+            .nth(1)
+            .unwrap()
+            .split('"')
+            .next()
+            .unwrap(),
+    )
+    .unwrap()
+    .path()
+    .to_owned();
+    assert_ne!(new_media, public_media);
+    assert!(tree.artifact_path(second, &public_media, "gone")?.is_file());
+    assert!(tree.artifact_path(second, &new_media, "png")?.is_file());
+    if let Some(http) = &public_http {
+        assert_eq!(http.request(&public_media, &[]).status, 410);
+        assert_eq!(http.request(&new_media, &[]).status, 200);
+        let redirect = http.request(
+            "/fixture-publication",
+            &[
+                "--header",
+                "If-Modified-Since: Sat, 01 Jan 2100 00:00:00 GMT",
+            ],
+        );
+        assert_eq!(redirect.status, 308);
+        assert_eq!(
+            redirect.header("location"),
+            Some(format!("https://a.example.test{CORRECTED}").as_str())
+        );
+        let served = http.request(CORRECTED, &[]);
+        assert_eq!(served.status, 200);
+        assert!(
+            String::from_utf8(served.body)
+                .unwrap()
+                .contains("Corrected")
+        );
+    }
+    let select=editorial_action(&app,A,&a,"publication-select",json!({"content_id":id,"revision_id":null,"expected_intent":"2","expected_generation":next.json()["generation"]})).await;
+    select.assert_ok();
+    let withdrawal_request=with_review_dependencies(&app,A,&a,json!({"operation_id":uuid::Uuid::new_v4().to_string(),"expected_intent":"3","expected_generation":next.json()["generation"]})).await;
+    let withdrawn =
+        editorial_action(&app, A, &a, "publication-apply", withdrawal_request.clone()).await;
+    withdrawn.assert_ok();
+    let third = tree.active()?.unwrap();
+    let site_a = uuid::Uuid::parse_str(&std::env::var("SITE_A").unwrap()).unwrap();
+    assert!(tree.artifact_path(third, CORRECTED, "gone")?.is_file());
+    assert!(
+        tree.artifact_path(third, "/fixture-publication", "gone")?
+            .is_file()
+    );
+    if let Some(http) = public_http {
+        assert_eq!(http.request(CORRECTED, &[]).status, 410);
+        assert_eq!(http.request("/fixture-publication", &[]).status, 410);
+        assert_eq!(http.request(&public_media, &[]).status, 410);
+        assert_eq!(http.request(&new_media, &[]).status, 410);
+        let busy = app
+            .scope(async || app::publication::maintenance::reclaim(site_a).await)
+            .await;
+        assert!(busy.unwrap_err().to_string().contains("reader lease"));
+        assert!(root.join("objects").join(first.to_string()).is_dir());
+        drop(http);
+        let restarted = publication_http::PublicHttp::start(&root).unwrap();
+        assert_eq!(restarted.request(CORRECTED, &[]).status, 410);
+        assert_eq!(restarted.request("/sitemap.xml", &[]).status, 200);
+        assert_eq!(restarted.request("/missing", &[]).status, 404);
+        println!(
+            "PASS: actual Nginx+njs native HTTP, Unicode, MIME, HEAD/Range, correction, withdrawal and restart without public CMS HTTP"
+        );
+    }
+    // Recreate the durable pre-activation checkpoint of a no-op generation.
+    // A newly authenticated session must recover the exact actor-bound
+    // request, not invent a new operation or replace the selected root.
+    let previous = withdrawn.json()["generation"].as_str().unwrap().to_owned();
+    let old_op = withdrawn.json()["operation_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let (generation, op) =
+        publication_recovery::prepared_noop(&app, site_a, third, &previous, 3, &old_op).await?;
+    let fresh = login(&app, A, "owner", "synthetic-local-a-password", "local").await;
+    let review = app
+        .get(format!("{A}?action=publication-review"))
+        .with_cookies_from(&fresh)
+        .await;
+    review.assert_ok();
+    let exact = review.json()["resume_operation"].clone();
+    assert_eq!(
+        exact,
+        json!({"operation_id":op,"expected_intent":"3","expected_generation":previous})
+    );
+    let different_actor = app
+        .get(format!("{CONTROL}?site={site_a}&action=publication-review"))
+        .with_cookies_from(&control)
+        .await;
+    different_actor.assert_ok();
+    assert_eq!(different_actor.json()["prepared_operation"], op);
+    assert!(different_actor.json()["resume_operation"].is_null());
+    // A stage interrupted before SQL registration must not survive reclamation.
+    let unrecorded = tree.stage(
+        Some(third),
+        std::collections::BTreeMap::from([(
+            "/unrecorded-stage".to_string(),
+            app::publication::tree::Artifact::Html(b"unrecorded".to_vec()),
+        )]),
+    )?;
+    let reclaimed = app
+        .scope(async || app::publication::maintenance::reclaim(site_a).await)
+        .await?;
+    assert!(reclaimed.retained_nodes > 0);
+    assert!(reclaimed.removed_nodes > 0);
+    assert_eq!(tree.active()?, Some(third));
+    for dead in [first, second, unrecorded.root] {
+        assert!(!root.join("objects").join(dead.to_string()).exists());
+    }
+    let repeated = app
+        .scope(async || app::publication::maintenance::reclaim(site_a).await)
+        .await?;
+    assert_eq!(repeated.removed_nodes, 0);
+    if let Some(http) = publication_http::PublicHttp::start(&root) {
+        assert_eq!(http.request(CORRECTED, &[]).status, 410);
+        assert_eq!(http.request("/sitemap.xml", &[]).status, 200);
+    }
+    println!(
+        "PASS: reader-safe graph reclamation, interrupted unrecorded stage, prepared root and idempotent maintenance"
+    );
+    // An old terminal receipt is independent of the pending operation.
+    let old_retry = editorial_action(
+        &app,
+        A,
+        &fresh,
+        "publication-apply",
+        withdrawal_request.clone(),
+    )
+    .await;
+    old_retry.assert_ok();
+    assert_eq!(old_retry.json(), withdrawn.json());
+    let resumed = editorial_action(&app, A, &fresh, "publication-apply", exact.clone()).await;
+    resumed.assert_ok();
+    assert_eq!(resumed.json()["state"], "confirmed");
+    assert_eq!(resumed.json()["generation"], generation);
+    assert_eq!(tree.active()?, Some(third));
+    let replay = editorial_action(&app, A, &fresh, "publication-apply", exact).await;
+    replay.assert_ok();
+    assert_eq!(replay.json(), resumed.json());
+    println!(
+        "PASS: exact prepared operation recovery after new session, actor separation, terminal receipts and no-op root reuse"
+    );
+    // An unreceived request with a superseded review has a known no-effect
+    // outcome, distinct from a prepared generation or an unknown failure.
+    let stale = json!({"operation_id":uuid::Uuid::new_v4().to_string(),"expected_intent":"3","expected_generation":previous,"expected_dependencies":review.json()["dependency_digest"]});
+    let rejected = editorial_action(&app, A, &fresh, "publication-apply", stale.clone()).await;
+    rejected.assert_ok();
+    assert_eq!(rejected.json()["state"], "not_started");
+    assert!(rejected.json()["generation"].is_null());
+    assert_eq!(tree.active()?, Some(third));
+    let mut changed = stale.clone();
+    changed["expected_generation"] = json!(generation);
+    editorial_action(&app, A, &fresh, "publication-apply", changed)
+        .await
+        .assert_status(409);
+    editorial_action(
+        &app,
+        &format!("{CONTROL}?site={site_a}"),
+        &control,
+        "publication-apply",
+        stale.clone(),
+    )
+    .await
+    .assert_status(409);
+    app.scope(async || app::publication::maintenance::reclaim(site_a).await)
+        .await?;
+    let rejected_replay = editorial_action(&app, A, &fresh, "publication-apply", stale).await;
+    rejected_replay.assert_ok();
+    assert_eq!(rejected_replay.json(), rejected.json());
+    println!(
+        "PASS: terminal no-effect stale review receipt, exact replay, changed-request and actor conflict, reclamation independence"
+    );
+    // Normal authoring cannot reassign a retained Gone route or publish
+    // into the deeper public binding of the other owned fixture site.
+    for route in ["/fixture-publication", "/news/nested-owner"] {
+        let review = app
+            .get(format!("{A}?action=publication-review"))
+            .with_cookies_from(&fresh)
+            .await;
+        review.assert_ok();
+        let review = review.json();
+        let content = uuid::Uuid::new_v4().to_string();
+        let saved = editorial_action(&app,A,&fresh,"content-save",json!({
+            "operation_id":uuid::Uuid::new_v4().to_string(),"content_id":content,
+            "expected_head":null,"kind":"post","schema_version":1,
+            "title":"Conflicting editorial route","description":"","route":route,
+            "language":"en","direction":"ltr",
+            "document":{"type":"doc","content":[{"type":"paragraph","content":[{"type":"text","text":"Synthetic route ownership fixture"}]}]}
+        })).await;
+        saved.assert_ok();
+        let selected = editorial_action(&app,A,&fresh,"publication-select",json!({
+            "content_id":content,"revision_id":saved.json()["receipt"]["revision_id"],
+            "expected_intent":review["intent_version"],"expected_generation":review["active_generation"]
+        })).await;
+        selected.assert_ok();
+        editorial_action(&app,A,&fresh,"publication-apply",json!({
+            "operation_id":uuid::Uuid::new_v4().to_string(),"expected_intent":selected.json()["intent_version"],
+            "expected_generation":review["active_generation"],"expected_dependencies":review["dependency_digest"]
+        })).await.assert_status(409);
+        assert_eq!(tree.active()?, Some(third));
+        let after = app
+            .get(format!("{A}?action=publication-review"))
+            .with_cookies_from(&fresh)
+            .await;
+        after.assert_ok();
+        assert_eq!(
+            after.json()["active_generation"],
+            review["active_generation"]
+        );
+        assert!(after.json()["prepared_operation"].is_null());
+        let cleared = editorial_action(&app,A,&fresh,"publication-select",json!({
+            "content_id":content,"revision_id":null,"expected_intent":after.json()["intent_version"],
+            "expected_generation":after.json()["active_generation"]
+        })).await;
+        cleared.assert_ok();
+    }
+    println!(
+        "PASS: retained route ownership and deeper site binding conflicts preserve the active generation"
+    );
+    publication_recovery::run(
+        &app,
+        &fresh,
+        &control,
+        site_a,
+        &tree,
+        (id, revision),
+        &old_op,
+    )
+    .await?;
+
+    public_settings::root(&app, &fresh, &tree, id, revision).await?;
+    println!(
+        "PASS: native editorial, exact receipt and conflicts, private Media/preview, site ownership, explicit publication, coherent correction and withdrawal"
+    );
+    Ok(())
+}
+
+/// Use the second owned site and the actual editorial/publication handlers.
+/// A local title correction must not rewrite other numbered pages or home;
+/// a membership change must coherently reflow the affected month.
+#[laravel::test]
+#[ignore = "requires disposable PostgreSQL and built UI from scripts/check-postgres.sh"]
+async fn postgres_archive_dependencies() -> Result<()> {
+    use std::os::unix::fs::MetadataExt;
+    use std::time::Instant;
+
+    let app = application();
+    let b = login(&app, B, "owner", "synthetic-local-b-password", "local").await;
+    app.get(format!("{B}?action=publication-review"))
+        .with_cookies_from(&b)
+        .await
+        .assert_status(403);
+    let admin = login(
+        &app,
+        CONTROL,
+        "owner",
+        "synthetic-control-password",
+        "local",
+    )
+    .await;
+    let target = format!("{CONTROL}?site={SITE_B}");
+    let site = uuid::Uuid::parse_str(SITE_B).unwrap();
+    let root = PathBuf::from(std::env::var("FIXTURE_DIR").unwrap()).join("publication-b");
+    let tree = app::publication::tree::Tree::new(root.clone())?;
+    assert!(tree.active()?.is_none());
+    // Exercise exact counter transport above JavaScript's safe-integer range.
+    app.scope(async || {
+        let conn = db::connection(&app::config::topology::Scope::Site(site).connection_name())?;
+        conn.query("UPDATE publication_state SET intent_version=9007199254740993 WHERE singleton")
+            .statement()
+            .await?;
+        Ok::<(), laravel::Error>(())
+    })
+    .await?;
+    let mut intent = json!("9007199254740993");
+    let mut generation = Value::Null;
+    let mut drafts = Vec::new();
+    let start = Instant::now();
+    for n in 1..=41 {
+        let id = format!("{n:02x}000000-0000-4000-8000-000000000001");
+        let draft = json!({"operation_id":uuid::Uuid::new_v4().to_string(),"content_id":id,"expected_head":null,
+            "kind":"post","schema_version":1,"title":format!("Archive fixture {n:02}"),
+            "description":format!("Description {n:02}"),"route":format!("/archive-fixture-{n:02}"),
+            "language":"en","direction":"ltr","document":{"type":"doc","content":[{"type":"paragraph","content":[{"type":"text","text":format!("Body {n:02}")}]}]}});
+        let saved = editorial_action(&app, &target, &admin, "content-save", draft.clone()).await;
+        saved.assert_ok();
+        let revision = saved.json()["receipt"]["revision_id"].clone();
+        let selection=editorial_action(&app,&target,&admin,"publication-select",json!({"content_id":id,"revision_id":revision,"expected_intent":intent,"expected_generation":generation})).await;
+        selection.assert_ok();
+        intent = selection.json()["intent_version"].clone();
+        drafts.push((draft, revision));
+    }
+    assert_eq!(intent, "9007199254741034");
+    println!(
+        "Archive fixture: 41 actual draft saves and intent selections in {} ms",
+        start.elapsed().as_millis()
+    );
+    let apply = |intent: Value, generation: Value| json!({"operation_id":uuid::Uuid::new_v4().to_string(),"expected_intent":intent,"expected_generation":generation});
+    let request =
+        with_review_dependencies(&app, &target, &admin, apply(intent.clone(), generation)).await;
+    let start = Instant::now();
+    let first = editorial_action(&app, &target, &admin, "publication-apply", request).await;
+    first.assert_ok();
+    generation = first.json()["generation"].clone();
+    let initial = tree.active()?.unwrap();
+    let month = app
+        .scope(async || {
+            let conn = db::connection(&app::config::topology::Scope::Site(site).connection_name())?;
+            conn.query("SELECT bucket FROM publication_collections WHERE kind='archive'")
+                .scalar::<String>()
+                .await
+        })
+        .await?
+        .expect("archive month");
+    let archive = |n| format!("/news/_achrix/archives/{month}/{n}");
+    let html = |root, path: &str| -> Result<String> {
+        Ok(std::fs::read_to_string(
+            tree.artifact_path(root, path, "html")?,
+        )?)
+    };
+    let inode = |root, path: &str| -> Result<u64> {
+        Ok(std::fs::metadata(tree.artifact_path(root, path, "html")?)?.ino())
+    };
+    let page1 = html(initial, &archive(1))?;
+    let page2 = html(initial, &archive(2))?;
+    let page3 = html(initial, &archive(3))?;
+    assert!(
+        page1.contains("Archive fixture 41")
+            && page1.contains("Archive fixture 22")
+            && !page1.contains("Archive fixture 21")
+    );
+    assert!(
+        page2.contains("Archive fixture 21")
+            && page2.contains("Archive fixture 02")
+            && !page2.contains("Archive fixture 01")
+    );
+    assert!(page3.contains("Archive fixture 01") && !page3.contains("Archive fixture 02"));
+    assert!(page1.contains("Next page") && !page1.contains("Previous page"));
+    assert!(page3.contains("Previous page") && !page3.contains("Next page"));
+    assert!(html(initial, "/news/")?.contains(&archive(1)));
+    let collection_map = "/news/_achrix/sitemaps/collections/1.xml";
+    let collection_xml = |root| -> Result<String> {
+        Ok(std::fs::read_to_string(tree.artifact_path(
+            root,
+            collection_map,
+            "xml",
+        )?)?)
+    };
+    let map = collection_xml(initial)?;
+    assert!(map.contains("<loc>https://a.example.test/news/</loc>"));
+    for number in 1..=3 {
+        assert!(map.contains(&format!(
+            "<loc>https://a.example.test{}</loc>",
+            archive(number)
+        )));
+    }
+    assert!(!map.contains("<lastmod>"));
+    let map_inode = std::fs::metadata(tree.artifact_path(initial, collection_map, "xml")?)?.ino();
+
+    println!(
+        "Archive fixture: first 41-post publication and 3 archive pages in {} ms",
+        start.elapsed().as_millis()
+    );
+    let public = publication_http::PublicHttp::start(&root);
+    if let Some(http) = &public {
+        assert_eq!(http.request(&archive(1), &[]).body, page1.as_bytes());
+        assert_eq!(http.request(&archive(3), &[]).status, 200);
+    }
+    let (draft, revision) = &drafts[0];
+    let mut correction = draft.clone();
+    correction["operation_id"] = json!(uuid::Uuid::new_v4().to_string());
+    correction["expected_head"] = revision.clone();
+    correction["title"] = json!("Corrected archived post");
+    let saved = editorial_action(&app, &target, &admin, "content-save", correction.clone()).await;
+    saved.assert_ok();
+    let corrected_revision = saved.json()["receipt"]["revision_id"].clone();
+    let selection=editorial_action(&app,&target,&admin,"publication-select",json!({"content_id":draft["content_id"],"revision_id":corrected_revision,"expected_intent":intent,"expected_generation":generation})).await;
+    selection.assert_ok();
+    intent = selection.json()["intent_version"].clone();
+    let request =
+        with_review_dependencies(&app, &target, &admin, apply(intent.clone(), generation)).await;
+    let start = Instant::now();
+    let corrected = editorial_action(&app, &target, &admin, "publication-apply", request).await;
+    corrected.assert_ok();
+    generation = corrected.json()["generation"].clone();
+    let second = tree.active()?.unwrap();
+    assert_eq!(inode(initial, "/news/")?, inode(second, "/news/")?);
+    for n in [1, 2] {
+        assert_eq!(inode(initial, &archive(n))?, inode(second, &archive(n))?);
+    }
+    assert_ne!(inode(initial, &archive(3))?, inode(second, &archive(3))?);
+    assert!(html(second, &archive(3))?.contains("Corrected archived post"));
+    assert_eq!(
+        std::fs::metadata(tree.artifact_path(second, collection_map, "xml")?)?.ino(),
+        map_inode
+    );
+
+    println!(
+        "Archive fixture: non-home post correction, only page 3 changed, in {} ms",
+        start.elapsed().as_millis()
+    );
+    // A body-only edit does not affect collection presentation.
+    correction["operation_id"] = json!(uuid::Uuid::new_v4().to_string());
+    correction["expected_head"] = corrected_revision;
+    correction["document"]["content"][0]["content"][0]["text"] = json!("Body-only correction");
+    let saved = editorial_action(&app, &target, &admin, "content-save", correction).await;
+    saved.assert_ok();
+    let selection=editorial_action(&app,&target,&admin,"publication-select",json!({"content_id":draft["content_id"],"revision_id":saved.json()["receipt"]["revision_id"],"expected_intent":intent,"expected_generation":generation})).await;
+    selection.assert_ok();
+    intent = selection.json()["intent_version"].clone();
+    let request =
+        with_review_dependencies(&app, &target, &admin, apply(intent.clone(), generation)).await;
+    let body_edit = editorial_action(&app, &target, &admin, "publication-apply", request).await;
+    body_edit.assert_ok();
+    generation = body_edit.json()["generation"].clone();
+    let third = tree.active()?.unwrap();
+    assert_ne!(
+        inode(second, "/news/archive-fixture-01")?,
+        inode(third, "/news/archive-fixture-01")?
+    );
+    assert_eq!(inode(second, "/news/")?, inode(third, "/news/")?);
+    for n in [1, 2, 3] {
+        assert_eq!(inode(second, &archive(n))?, inode(third, &archive(n))?);
+    }
+    // Withdrawing the first member changes both remaining pages, and the
+    // now-empty final archive page becomes Gone rather than stale HTML.
+    let selection=editorial_action(&app,&target,&admin,"publication-select",json!({"content_id":drafts[40].0["content_id"],"revision_id":null,"expected_intent":intent,"expected_generation":generation})).await;
+    selection.assert_ok();
+    intent = selection.json()["intent_version"].clone();
+    let request = with_review_dependencies(&app, &target, &admin, apply(intent, generation)).await;
+    let start = Instant::now();
+    let withdrawn = editorial_action(&app, &target, &admin, "publication-apply", request).await;
+    withdrawn.assert_ok();
+    let fourth = tree.active()?.unwrap();
+    assert!(html(fourth, &archive(1))?.contains("Archive fixture 21"));
+    assert!(html(fourth, &archive(2))?.contains("Corrected archived post"));
+    assert!(!html(fourth, &archive(2))?.contains("Next page"));
+    assert!(tree.artifact_path(fourth, &archive(3), "gone")?.is_file());
+    let map = collection_xml(fourth)?;
+    assert!(map.contains(&archive(1)) && map.contains(&archive(2)) && !map.contains(&archive(3)));
+
+    if let Some(http) = &public {
+        assert_eq!(http.request(&archive(3), &[]).status, 410);
+        assert_eq!(http.request(&archive(2), &[]).status, 200);
+        assert_eq!(http.request("/news/archive-fixture-41", &[]).status, 410);
+    }
+    let membership=app.scope(async || {
+        let conn=db::connection(&app::config::topology::Scope::Site(site).connection_name())?;
+        #[derive(db::FromRow)]
+        struct Count { page:i32, count:i64 }
+        let rows:Vec<Count>=conn.query("SELECT archive_page AS page,count(*) AS count FROM publication_content WHERE active_revision IS NOT NULL GROUP BY archive_page ORDER BY archive_page").select_as().await?;
+        Ok::<_,laravel::Error>(rows.into_iter().map(|r|(r.page,r.count)).collect::<Vec<_>>())
+    }).await?;
+    assert_eq!(membership, vec![(1, 20), (2, 20)]);
+    public_settings::nested(&app, &admin, &target, &tree, &archive(1)).await?;
+    println!(
+        "PASS: actual nested-site archive pagination, immutable unaffected files, body-only edit, indexed page membership, reflow/Gone and exact bigint transport; withdrawal in {} ms",
+        start.elapsed().as_millis()
+    );
+    Ok(())
+}
+
+#[path = "support/publication_growth.rs"]
+mod publication_growth;
+
+#[laravel::test]
+#[ignore = "requires disposable PostgreSQL and the preceding archive fixture"]
+async fn postgres_publication_growth() -> Result<()> {
+    publication_growth::run().await
 }

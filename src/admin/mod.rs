@@ -2,6 +2,7 @@
 //! Native Inertia management surface at the verified binding address.
 //! Site context is never selected by a client-provided actor.
 mod assets;
+mod editorial;
 mod language;
 pub use assets::serve_asset;
 
@@ -28,7 +29,7 @@ use laravel::{
     Result,
     auth::Auth,
     hash::Password,
-    http::{Redirect, Request, Response},
+    http::{IntoResponse, Redirect, Request, Response},
     inertia::{self, Page, props},
     routing::Router,
     session::Session,
@@ -43,10 +44,10 @@ impl inertia::Middleware for AdminInertia {}
 pub(crate) fn routes(route: &mut Router) {
     let path = crate::sites::ingress::MANAGEMENT_ROUTE;
     route
-        .get(path, show)
+        .get(path, get_dispatch)
         .middleware(laravel::inertia::middleware(AdminInertia));
     route
-        .post(path, submit)
+        .post(path, post_dispatch)
         .middleware(laravel::inertia::middleware(AdminInertia));
 }
 
@@ -56,6 +57,14 @@ struct Selection {
     site: Option<String>,
     lang: Option<String>,
     action: Option<String>,
+    content: Option<String>,
+    revision: Option<String>,
+    history_after: Option<String>,
+    after: Option<String>,
+    new: Option<String>,
+    media: Option<String>,
+    source: Option<String>,
+    op: Option<String>,
 }
 
 fn link(
@@ -151,11 +160,43 @@ fn navigation(binding: &Binding, selected: Option<&str>) -> Navigation {
     }
 }
 
-async fn show(auth: Auth<Principal>, session: Session, request: Request) -> Result<Page> {
+async fn get_dispatch(
+    auth: Auth<Principal>,
+    session: Session,
+    request: Request,
+) -> Result<Response> {
     let resolved = current_management()?;
     if !resolved.binding.is_address_path(request.path())? {
         return Err(laravel::abort(404));
     }
+    let q: Selection = request.query().await?;
+    if q.action.as_deref().is_some_and(editorial::is_action) {
+        let actor = auth.user().await?.ok_or_else(|| laravel::abort(401))?;
+        return editorial::get(&actor, &resolved.binding, &q, &request, &session).await;
+    }
+    Ok(show(auth, session, request).await?.into_response())
+}
+async fn post_dispatch(
+    auth: Auth<Principal>,
+    session: Session,
+    request: Request,
+) -> Result<Response> {
+    let q: Selection = request.query().await?;
+    if q.action.as_deref().is_some_and(editorial::is_action) {
+        if !current_management()?
+            .binding
+            .is_address_path(request.path())?
+        {
+            return Err(laravel::abort(404));
+        }
+        let actor = auth.user().await?.ok_or_else(|| laravel::abort(401))?;
+        return editorial::post(&actor, &q, request).await;
+    }
+    Ok(submit(auth, session, request).await?.into_response())
+}
+
+async fn show(auth: Auth<Principal>, session: Session, request: Request) -> Result<Page> {
+    let resolved = current_management()?;
     let q: Selection = request.query().await?;
     let actor = auth.user().await?;
     let locale = q
@@ -184,6 +225,7 @@ async fn show(auth: Auth<Principal>, session: Session, request: Request) -> Resu
             "reassociation_result" => session.get::<serde_json::Value>("admin.reassociation_result"),
         },
     )
+    .with_view_data("import_map",assets.import_map(&resolved.binding)?)
     .with_view_data(
         "script",
         assets::Assets::url(&resolved.binding, &assets.script),
@@ -238,6 +280,12 @@ async fn show(auth: Auth<Principal>, session: Session, request: Request) -> Resu
         .with("selected_address", selected_address)
         .with("target_kind", target.kind())
         .with("actor", serde_json::json!({"id":actor.account_id().to_string(),"login":actor.login(),"grants":actor.grants(),"kind":if actor.is_shared_site() {"shared"} else {"local"}}));
+    if let Scope::Site(site) = target {
+        page = editorial::workspace(&actor, site, &resolved.binding, &q, page).await?;
+        if editorial::is_screen(screen) {
+            return editorial::show(&actor, &q, page, screen, site).await;
+        }
+    }
     match screen {
         "overview" => {
             page = page
@@ -281,6 +329,18 @@ async fn show(auth: Auth<Principal>, session: Session, request: Request) -> Resu
         }
         "settings" => {
             page = page.with("policy", sessions::idle_policy(&actor, target).await?);
+            if let Scope::Site(site) = target {
+                page = page.with(
+                    "public_settings",
+                    crate::publication::settings::view(
+                        &actor,
+                        site,
+                        q.after.as_deref(),
+                        q.revision.as_deref(),
+                    )
+                    .await?,
+                );
+            }
         }
         _ => return Err(laravel::abort(404)),
     }
@@ -421,15 +481,13 @@ pub(crate) fn session_transition_failure(status: u16) -> Result<Response> {
         .ok_or_else(|| laravel::Error::msg("Missing session transition message"))?;
     Ok(Response::new(message.clone())
         .with_status(status)
+        .with_header("x-achrix-session-transition", "unconfirmed")
         .with_header("cache-control", "private, no-store")
         .with_header("referrer-policy", "no-referrer"))
 }
 
 async fn submit(auth: Auth<Principal>, session: Session, request: Request) -> Result<Redirect> {
     let resolved = current_management()?;
-    if !resolved.binding.is_address_path(request.path())? {
-        return Err(laravel::abort(404));
-    }
     let q: Selection = request.query().await?;
     let locale = session
         .get::<String>("admin.locale")

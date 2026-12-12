@@ -89,6 +89,7 @@ pub async fn register(
     } else {
         super::private_root::initialize(topology, id)?;
     }
+    super::private_root::initialize_publication(topology, id)?;
     let pp = public.base_path();
     let mp = management.base_path();
     connection.transaction(async |tx| {

@@ -17,7 +17,7 @@ cargo test --locked
 cargo clippy --locked --all-targets -- -D warnings
 ```
 
-See the [initial development profile](docs/operations.md#initial-development-profile) for explicit configuration, migrations, site registration, initial administrator setup, readiness and real PostgreSQL integration checks. Internal account operations and scoped PostgreSQL sessions use native Laravel Rust mechanisms. The initial management surface supports verified binding-relative login, scoped logout, account and selected-site administration, idle-policy settings, explicit shared-site sign-on and existing-account association/recovery. The protected guided setup prepares a pre-provisioned site through the native lifecycle. The bounded retained-data development-build transition is qualified in [Package A](https://github.com/AChWorks/achrix/issues/151). Public publication, supported production hosting and a production installer/updater remain unfinished.
+See the [initial development profile](docs/operations.md#initial-development-profile) for explicit configuration, migrations, site registration, initial administrator setup, readiness and real PostgreSQL integration checks. Internal account operations and scoped PostgreSQL sessions use native Laravel Rust mechanisms. The initial management surface supports verified binding-relative login, scoped logout, account and selected-site administration, idle-policy settings, explicit shared-site sign-on and existing-account association/recovery. The protected guided setup prepares a pre-provisioned site through the native lifecycle. The bounded retained-data development-build transition is qualified in [Package A](https://github.com/AChWorks/achrix/issues/151). The [Package B development candidate](docs/operations.md#package-b-editorial-and-publication-development-candidate) includes native editorial/Media operations, immutable publication generations and an optional Nginx+njs static serving and maintenance profile. Package B acceptance remains open in [Issue #163](https://github.com/AChWorks/achrix/issues/163); supported production hosting and a production installer/updater remain unfinished.
 
 ## Project map
 
@@ -26,7 +26,7 @@ See the [initial development profile](docs/operations.md#initial-development-pro
 - [Installation and operations](docs/operations.md) — supported-experience goals, independent site transfer and lifecycle/recovery boundaries.
 - [Architecture](docs/architecture.md) — accepted stack, ownership, evolution, resource efficiency and qualification boundaries.
 - [Retained experience and compatibility](docs/legacy-experience.md) — historical Rixa/Go Foundation evidence, limitations and obligations, not current product support.
-- [Contributing](CONTRIBUTING.md), [governance](GOVERNANCE.md), [security reporting](SECURITY.md), [license](LICENSE) and [trademarks](TRADEMARKS.md).
+- [Contributing](CONTRIBUTING.md), [governance](GOVERNANCE.md), [security reporting](SECURITY.md), [license](LICENSE), [third-party notices](THIRD_PARTY_NOTICES.md) and [trademarks](TRADEMARKS.md).
 
 ## Former Go Foundation
 

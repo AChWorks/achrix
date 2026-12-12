@@ -10,6 +10,7 @@ fn main() {
     for (set, directory) in [
         ("common", "database/migrations/common"),
         ("control", "database/migrations/control"),
+        ("site", "database/migrations/site"),
     ] {
         let mut names = Vec::new();
         for entry in fs::read_dir(directory).expect("read migration directory") {

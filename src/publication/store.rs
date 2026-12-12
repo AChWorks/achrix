@@ -1,0 +1,1365 @@
+// SPDX-License-Identifier: MPL-2.0
+//! Site-owned publication intent, immutable stage and durable activation.
+//! No database or application service is required for public reads.
+use super::{
+    render::{self, Entry},
+    settings::{self, Settings},
+    tree::{Artifact, Stage, Tree},
+};
+use crate::{
+    accounts::{self, Principal, SiteCapability},
+    config::topology::{Scope, Topology, parse_id},
+    editorial::{
+        document::{Document, MediaRef, escape},
+        store::{self as editorial, Page, Revision},
+    },
+    media::store as media,
+    sites::{
+        binding::Binding,
+        catalog,
+        ingress::{Channel, OriginClaims},
+        private_root,
+    },
+};
+use laravel::{Error, Result, db, task};
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    fs::{File, OpenOptions},
+    path::PathBuf,
+};
+use uuid::Uuid;
+
+mod collections;
+use collections::{archive_navigation, archives, latest_entries, same_listing};
+
+fn identity(value: &str) -> Result<String> {
+    Ok(parse_id(value)
+        .map_err(|_| editorial::invalid("invalid_publication_identity"))?
+        .to_string())
+}
+fn conflict(reason: &str) -> Error {
+    laravel::abort_with(409, reason.to_owned())
+}
+fn intent_version(value: &str) -> Result<i64> {
+    value
+        .parse()
+        .map_err(|_| editorial::invalid("invalid_publication_intent_version"))
+}
+fn optional_id(value: Option<String>) -> Result<Option<Uuid>> {
+    value.map(|v| parse_id(&v)).transpose()
+}
+pub(super) fn root(site: Uuid) -> Result<Option<PathBuf>> {
+    let config = laravel::config();
+    private_root::verify_publication(config.section::<Topology>(), site)
+}
+fn tree_for(path: PathBuf) -> Result<Tree> {
+    Tree::new(path)
+}
+pub(super) async fn file_lock(path: PathBuf) -> Result<File> {
+    task::spawn_blocking(move || -> Result<File> {
+        let f = OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .write(true)
+            .read(true)
+            .open(path.join(".achrix-publication.lock"))?;
+        f.lock()?;
+        Ok(f)
+    })
+    .await?
+}
+
+#[derive(Debug, Clone, Serialize, db::FromRow)]
+pub(super) struct State {
+    pub(super) intent_version: i64,
+    pub(super) settings_revision: Option<String>,
+    renderer_digest: Option<String>,
+    claim_identity: Option<String>,
+    pub(super) active_generation: Option<String>,
+    pub(super) root_id: Option<String>,
+}
+pub(super) async fn state(conn: &db::Connection) -> Result<State> {
+    db::query!(conn,"SELECT s.intent_version,s.active_generation::text AS active_generation,g.root_id::text AS root_id,g.settings_revision::text AS settings_revision,g.renderer_digest,g.claim_identity FROM publication_state s LEFT JOIN publication_generations g ON g.id=s.active_generation WHERE s.singleton").select_one_as().await?.ok_or_else(||Error::msg("Missing site publication state"))
+}
+#[derive(Debug, Serialize, db::FromRow)]
+pub struct Pending {
+    pub content_id: String,
+    pub kind: String,
+    pub active_revision: Option<String>,
+    pub intended_revision: Option<String>,
+    pub active_route: Option<String>,
+    pub proposed_route: Option<String>,
+    pub title: Option<String>,
+}
+#[derive(Debug, Serialize)]
+pub struct Review {
+    pub intent_version: String,
+    pub active_generation: Option<String>,
+    pub serving_configured: bool,
+    pub pointer_matches: bool,
+    pub prepared_operation: Option<String>,
+    pub resume_operation: Option<Apply>,
+    pub pending_count: i64,
+    pub settings_pending: bool,
+    pub intended_settings: Option<String>,
+    pub active_settings: Option<String>,
+    pub renderer_pending: bool,
+    pub origin_pending: bool,
+    pub robots: settings::RobotsPlan,
+    pub dependency_digest: String,
+    pub proposed_settings: Settings,
+    pub previous_settings: Settings,
+    pub affected_articles: Option<i64>,
+    pub pending: Page<Pending>,
+}
+fn dependency_digest(claims: &str) -> String {
+    crate::digest::bytes(format!("{claims}:{}", render::identity()).as_bytes())
+}
+pub async fn review(
+    actor: &Principal,
+    site: Uuid,
+    after: Option<&str>,
+    size: i64,
+) -> Result<Review> {
+    accounts::authorize_site(actor, site, SiteCapability::Publish).await?;
+    let conn = accounts::site_connection(site).await?;
+    let s = state(&conn).await?;
+    let configured = root(site)?;
+    let pointer_matches = if let Some(path) = &configured {
+        Tree::open(path.clone())?.active()? == optional_id(s.root_id.clone())?
+    } else {
+        s.active_generation.is_none()
+    };
+    #[derive(db::FromRow)]
+    struct Prepared {
+        id: String,
+        actor_key: String,
+        expected_intent: i64,
+        expected_generation: Option<String>,
+        expected_dependencies: Option<String>,
+    }
+    let prepared: Option<Prepared> = conn.query(
+        "SELECT id::text AS id,actor_key,expected_intent,expected_generation::text AS expected_generation,delta->>'expected_dependencies' AS expected_dependencies FROM publication_operations WHERE state='prepared'"
+    ).select_one_as().await?;
+    let prepared_operation = prepared.as_ref().map(|p| p.id.clone());
+    let resume_operation = prepared
+        .filter(|p| p.actor_key == accounts::site_actor_key(actor))
+        .map(|p| Apply {
+            operation_id: p.id,
+            expected_intent: p.expected_intent.to_string(),
+            expected_generation: p.expected_generation,
+            expected_dependencies: p.expected_dependencies,
+        });
+    let pending_count = db::query!(conn, "SELECT count(*) FROM publication_content WHERE dirty")
+        .scalar::<i64>()
+        .await?
+        .unwrap_or(0);
+    let after = after.map(identity).transpose()?;
+    let fetch = editorial::page_fetch(size)?;
+    let rows:Vec<Pending>=db::query!(conn,"SELECT p.content_id::text AS content_id,p.kind,p.active_revision::text AS active_revision,p.intended_revision::text AS intended_revision,p.active_route,r.route AS proposed_route,r.title FROM publication_content p LEFT JOIN editorial_revisions r ON r.id=p.intended_revision WHERE p.dirty AND ({after}::uuid IS NULL OR p.content_id>{after}::uuid) ORDER BY p.content_id LIMIT {fetch}").select_as().await?;
+    let h = settings::heads(&conn).await?;
+    let binding = settings::binding(site).await?;
+    let claims =
+        OriginClaims::load(laravel::config().section::<Topology>(), binding.origin()).await?;
+    let current_settings = settings::value(&conn, h.intended_revision.as_deref()).await?;
+    let robots = settings::RobotsPlan::new(site, &binding, &claims, &current_settings);
+    let identity = claims.identity()?;
+    let origin_pending = s.claim_identity.as_deref() != Some(identity.as_str());
+    let renderer_pending = s.renderer_digest.as_deref() != Some(render::identity().as_str());
+    let previous_settings = settings::value(&conn, s.settings_revision.as_deref()).await?;
+    let affected_articles = if renderer_pending
+        || current_settings.articles_differ(&previous_settings)
+    {
+        conn.query("SELECT count(*) FROM publication_content WHERE intended_revision IS NOT NULL")
+            .scalar::<i64>()
+            .await?
+    } else {
+        None
+    };
+    Ok(Review {
+        dependency_digest: dependency_digest(&identity),
+        affected_articles,
+        proposed_settings: current_settings,
+        previous_settings,
+        settings_pending: s.settings_revision != h.intended_revision,
+        intended_settings: h.intended_revision,
+        active_settings: s.settings_revision,
+        renderer_pending,
+        origin_pending,
+        robots,
+        intent_version: s.intent_version.to_string(),
+        active_generation: s.active_generation,
+        serving_configured: configured.is_some(),
+        pointer_matches,
+        prepared_operation,
+        resume_operation,
+        pending_count,
+        pending: editorial::page(rows, size, |r| &r.content_id),
+    })
+}
+
+#[derive(Clone, Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Selection {
+    pub content_id: String,
+    pub revision_id: Option<String>,
+    pub expected_intent: String,
+    pub expected_generation: Option<String>,
+}
+pub async fn select(actor: &Principal, site: Uuid, selection: Selection) -> Result<i64> {
+    accounts::authorize_site(actor, site, SiteCapability::Publish).await?;
+    let expected_intent = intent_version(&selection.expected_intent)?;
+    let content = identity(&selection.content_id)?;
+    let revision = selection.revision_id.as_deref().map(identity).transpose()?;
+    let expected = selection
+        .expected_generation
+        .as_deref()
+        .map(identity)
+        .transpose()?;
+    let conn = accounts::site_connection(site).await?;
+    conn.transaction(async|tx|{
+        accounts::admit_site_mutation(tx,actor,site,SiteCapability::Publish).await?;
+        let s=state(&conn).await?;
+        if s.intent_version!=expected_intent||s.active_generation!=expected{return Err(conflict("publication_review_changed"));}
+        let kind=db::query!(tx,"SELECT kind FROM editorial_content WHERE id={content}::uuid").scalar::<String>().await?.ok_or_else(||laravel::abort(404))?;
+        if let Some(revision)=&revision{
+            let saved=editorial::exact_revision(&conn,&content,Some(revision)).await?;
+            Document::parse(saved.schema_version,&saved.document).map_err(|e|editorial::invalid(&e.to_string()))?;
+        }
+        let bucket=&content[..2];
+        db::query!(tx,"INSERT INTO publication_content(content_id,kind,bucket) VALUES({content}::uuid,{kind},{bucket}) ON CONFLICT(content_id) DO NOTHING").statement().await?;
+        let changed=db::query!(tx,"UPDATE publication_content SET intended_revision={revision}::uuid WHERE content_id={content}::uuid AND intended_revision IS DISTINCT FROM {revision}::uuid RETURNING content_id::text").scalar::<String>().await?;
+        if changed.is_none(){return Ok(s.intent_version);}
+        db::query!(tx,"UPDATE publication_state SET intent_version=intent_version+1 WHERE singleton RETURNING intent_version").scalar::<i64>().await?.ok_or_else(||Error::msg("Missing site publication state"))
+    }).await
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, db::FromRow)]
+struct Change {
+    content_id: String,
+    kind: String,
+    revision_id: Option<String>,
+    route: Option<String>,
+    published_at: String,
+    archive_month: String,
+    previous_page: Option<i32>,
+    #[serde(default)]
+    dirty: bool,
+}
+#[derive(Clone, Debug, Deserialize, Serialize, db::FromRow, PartialEq, Eq)]
+struct Route {
+    route: String,
+    owner_key: String,
+    status: String,
+    target: Option<String>,
+}
+#[derive(Clone, Debug, Deserialize, Serialize, db::FromRow)]
+struct Collection {
+    kind: String,
+    bucket: String,
+    pages: i32,
+}
+#[derive(Clone, Debug, Deserialize, Serialize)]
+struct Delta {
+    #[serde(default)]
+    settings_revision: Option<String>,
+    #[serde(default)]
+    expected_dependencies: Option<String>,
+    #[serde(default)]
+    renderer_digest: Option<String>,
+    origin: String,
+    claim_identity: String,
+    contents: Vec<Change>,
+    routes: Vec<Route>,
+    collections: Vec<Collection>,
+    archive_memberships: Vec<ArchiveMembership>,
+}
+#[derive(Clone, Debug, Deserialize, Serialize)]
+struct ArchiveMembership {
+    content_id: String,
+    page: i32,
+}
+#[derive(Debug, Default)]
+struct ProjectionWork {
+    articles: usize,
+    collections: usize,
+    latest_rows: usize,
+    archive_rows: usize,
+    sitemap_rows: usize,
+    route_checks: usize,
+    media_references: usize,
+    media_sources: usize,
+}
+#[derive(Debug, db::FromRow)]
+struct Operation {
+    id: String,
+    actor_key: String,
+    expected_intent: i64,
+    expected_generation: Option<String>,
+    expected_dependencies: Option<String>,
+    generation: Option<String>,
+    root_id: Option<String>,
+    state: String,
+    delta: Value,
+}
+async fn operation(conn: &db::Connection, id: &str) -> Result<Option<Operation>> {
+    db::query!(conn,"SELECT o.id::text AS id,o.actor_key,o.expected_intent,o.expected_generation::text AS expected_generation,o.delta->>'expected_dependencies' AS expected_dependencies,o.generation::text AS generation,g.root_id::text AS root_id,o.state,o.delta FROM publication_operations o LEFT JOIN publication_generations g ON g.id=o.generation WHERE o.id={id}::uuid").select_one_as().await
+}
+#[derive(Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct Apply {
+    pub operation_id: String,
+    pub expected_intent: String,
+    pub expected_generation: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expected_dependencies: Option<String>,
+}
+#[derive(Debug, Serialize)]
+pub struct Applied {
+    pub operation_id: String,
+    pub generation: Option<String>,
+    pub state: String,
+}
+fn outcome(op: &Operation) -> Applied {
+    Applied {
+        operation_id: op.id.clone(),
+        generation: op.generation.clone(),
+        state: op.state.clone(),
+    }
+}
+
+// Check the public claim at the exact effective route, including a deeper
+// site's binding or management address. Ownership isn't a guessed prefix.
+fn verify_route(site: Uuid, claims: &OriginClaims, path: &str) -> Result<()> {
+    let public = claims.resolve(path, Channel::Public)?;
+    let management = claims.resolve(path, Channel::Management)?;
+    if public.is_none_or(|r| r.scope != Scope::Site(site))
+        || management.is_some_and(|r| r.binding.is_address_path(path).unwrap_or(true))
+    {
+        return Err(conflict("publication_route_binding_conflict"));
+    }
+    Ok(())
+}
+fn path_at(binding: &Binding, local: &str) -> String {
+    if binding.base_path() == "/" {
+        local.to_owned()
+    } else {
+        format!("{}{local}", binding.base_path())
+    }
+}
+fn absolute(binding: &Binding, path: &str) -> String {
+    format!("{}{path}", binding.origin())
+}
+fn representation_route(
+    binding: &Binding,
+    reference: &MediaRef,
+    digest: &str,
+    format: &str,
+) -> String {
+    path_at(
+        binding,
+        &format!(
+            "/_achrix/media/{}/{}.{}",
+            reference.source_revision, digest, format
+        ),
+    )
+}
+fn entry(revision: &Revision, change: &Change) -> Entry {
+    Entry {
+        content_id: change.content_id.clone(),
+        revision_id: revision.revision_id.clone(),
+        title: revision.title.clone(),
+        description: revision.description.clone(),
+        route: change.route.clone().expect("selected route"),
+        kind: change.kind.clone(),
+        published_at: change.published_at.clone(),
+        modified_at: revision.created_at.clone(),
+    }
+}
+#[derive(db::FromRow)]
+struct RetainedEntry {
+    archive_page: Option<i32>,
+    content_id: String,
+    revision_id: String,
+    title: String,
+    description: String,
+    route: String,
+    kind: String,
+    published_at: String,
+    modified_at: String,
+}
+impl From<RetainedEntry> for Entry {
+    fn from(v: RetainedEntry) -> Self {
+        Self {
+            content_id: v.content_id,
+            revision_id: v.revision_id,
+            title: v.title,
+            description: v.description,
+            route: v.route,
+            kind: v.kind,
+            published_at: v.published_at,
+            modified_at: v.modified_at,
+        }
+    }
+}
+struct Plan<'a> {
+    conn: &'a db::Connection,
+    site: Uuid,
+    binding: Binding,
+    presentation: render::Presentation,
+    refresh_archives: bool,
+    refresh_home: bool,
+    claims: OriginClaims,
+    base: Option<Uuid>,
+    tree: &'a Tree,
+    artifacts: BTreeMap<String, Artifact>,
+    routes: BTreeMap<String, Route>,
+    work: ProjectionWork,
+}
+impl Plan<'_> {
+    fn retained_html(&self, path: &str) -> bool {
+        self.base
+            .and_then(|root| self.tree.artifact_path(root, path, "html").ok())
+            .is_some_and(|file| file.is_file())
+    }
+    async fn validate_routes(&mut self) -> Result<()> {
+        let requested = serde_json::to_value(self.routes.keys().collect::<Vec<_>>())?;
+        let existing:Vec<Route>=db::query!(self.conn,"SELECT r.route,r.owner_key,r.status,r.target FROM jsonb_array_elements_text({requested}::jsonb) AS paths(path) CROSS JOIN LATERAL (SELECT r.* FROM publication_routes r WHERE r.route=paths.path OFFSET 0) r").select_as().await?;
+        self.work.route_checks = self.routes.len();
+        for route in existing {
+            let proposed = self
+                .routes
+                .get(&route.route)
+                .ok_or_else(|| Error::msg("Unexpected retained route"))?;
+            if proposed.owner_key != route.owner_key {
+                return Err(conflict("publication_route_already_owned"));
+            }
+            if proposed == &route {
+                self.routes.remove(&route.route);
+            }
+        }
+        Ok(())
+    }
+    fn add(&mut self, path: String, owner: String, artifact: Artifact) -> Result<()> {
+        if path == "/robots.txt" && owner != "generated:robots" {
+            return Err(conflict("publication_origin_robots_owner"));
+        }
+        verify_route(self.site, &self.claims, &path)?;
+        if self.routes.get(&path).is_some_and(|r| r.owner_key != owner) {
+            return Err(conflict("publication_route_already_owned"));
+        }
+        let (status, target) = match &artifact {
+            Artifact::Gone => ("gone", None),
+            Artifact::Redirect(url) => ("redirect", Some(url.clone())),
+            _ => ("active", None),
+        };
+        let route = Route {
+            route: path.clone(),
+            owner_key: owner,
+            status: status.into(),
+            target,
+        };
+        // Avoid rewriting an unchanged projection or retained representation.
+        let unchanged = if let Some(base) = self.base {
+            let suffix = artifact.suffix()?;
+            if let Ok(file) = self.tree.artifact_path(base, &path, suffix) {
+                match &artifact {
+                    Artifact::Html(v) | Artifact::Xml(v) | Artifact::Text(v) | Artifact::Css(v) => {
+                        std::fs::read(file).is_ok_and(|b| b == *v)
+                    }
+                    Artifact::Gone => file.is_file(),
+                    Artifact::Redirect(target) => {
+                        std::fs::read(file).is_ok_and(|v| v == target.as_bytes())
+                    }
+                    Artifact::Image { .. } => file.is_file(), // exact digest-addressed immutable artifact
+                }
+            } else {
+                false
+            }
+        } else {
+            false
+        };
+        if !unchanged {
+            self.artifacts.insert(path.clone(), artifact);
+        }
+        self.routes.insert(path, route);
+        Ok(())
+    }
+}
+
+struct SettingsSelection {
+    revision: Option<String>,
+    prior: Settings,
+    refresh_renderer: bool,
+    expected_dependencies: Option<String>,
+}
+async fn plan(
+    conn: &db::Connection,
+    site: Uuid,
+    tree: &Tree,
+    base: Option<Uuid>,
+    mut changes: Vec<Change>,
+    selection: SettingsSelection,
+) -> Result<(Delta, BTreeMap<String, Artifact>, ProjectionWork)> {
+    let binding = catalog::find(&site.to_string())
+        .await?
+        .filter(|s| s.enabled)
+        .ok_or_else(|| laravel::abort(404))?
+        .public_binding()?;
+    let claims =
+        OriginClaims::load(laravel::config().section::<Topology>(), binding.origin()).await?;
+    let claim_identity = claims.identity()?;
+    let settings = settings::value(conn, selection.revision.as_deref()).await?;
+    let refresh_archives = selection.refresh_renderer || settings.archives_differ(&selection.prior);
+    let refresh_home = refresh_archives || settings.description != selection.prior.description;
+    let presentation = render::Presentation::new(&binding, &settings)?;
+    let robots = settings::RobotsPlan::new(site, &binding, &claims, &settings);
+    let mut plan = Plan {
+        conn,
+        site,
+        binding: binding.clone(),
+        presentation,
+        refresh_archives,
+        refresh_home,
+        claims,
+        base,
+        tree,
+        artifacts: BTreeMap::new(),
+        routes: BTreeMap::new(),
+        work: ProjectionWork::default(),
+    };
+    let dirty_ids = changes
+        .iter()
+        .filter(|c| c.dirty)
+        .map(|c| c.content_id.clone())
+        .collect::<BTreeSet<_>>();
+    let ids = serde_json::to_value(&dirty_ids)?;
+    let mut entries = Vec::new();
+    // Read the affected old reference/route ownership sets once. Keep
+    // immutable representations shared across every selected document.
+    // Lateral lookups preserve the exact indexed access paths for local
+    // changes despite PostgreSQL's fixed JSON-set cardinality estimate.
+    let old_media:Vec<MediaRefRow>=db::query!(conn,"SELECT DISTINCT m.media_id::text AS media_id,m.source_id::text AS source_revision FROM jsonb_array_elements_text({ids}::jsonb) AS changed(id) CROSS JOIN LATERAL (SELECT p.active_revision FROM publication_content p WHERE p.content_id=changed.id::uuid OFFSET 0) p CROSS JOIN LATERAL (SELECT m.media_id,m.source_id FROM editorial_revision_media m WHERE m.revision_id=p.active_revision OFFSET 0) m").select_as().await?;
+    let mut touched_media = old_media
+        .into_iter()
+        .map(MediaRef::from)
+        .collect::<BTreeSet<_>>();
+    let mut wanted_media = BTreeMap::<MediaRef, String>::new();
+    let old_routes:Vec<Route>=db::query!(conn,"SELECT r.route,r.owner_key,r.status,r.target FROM jsonb_array_elements_text({ids}::jsonb) AS changed(id) CROSS JOIN LATERAL (SELECT r.* FROM publication_routes r WHERE r.owner_key='content:'||changed.id OFFSET 0) r ORDER BY r.route").select_as().await?;
+    let mut by_owner = BTreeMap::<String, Vec<Route>>::new();
+    for route in old_routes {
+        by_owner
+            .entry(route.owner_key.clone())
+            .or_default()
+            .push(route);
+    }
+    let selected = serde_json::to_value(
+        changes
+            .iter()
+            .filter(|c| c.revision_id.is_some())
+            .map(|c| serde_json::json!({"content_id":c.content_id,"revision_id":c.revision_id}))
+            .collect::<Vec<_>>(),
+    )?;
+    // Read the exact selected reference index, resolve each immutable source
+    // in one owning metadata query, then stream the selected documents. No
+    // per-article database round trip or corpus-sized document JSON buffer.
+    #[derive(db::FromRow)]
+    struct IndexedReference {
+        revision_id: String,
+        media_id: String,
+        source_revision: String,
+    }
+    let indexed:Vec<IndexedReference>=db::query!(conn,"SELECT m.revision_id::text AS revision_id,m.media_id::text AS media_id,m.source_id::text AS source_revision
+        FROM jsonb_to_recordset({selected}::jsonb) AS wanted(content_id uuid,revision_id uuid)
+        CROSS JOIN LATERAL (SELECT m.* FROM editorial_revision_media m WHERE m.revision_id=wanted.revision_id OFFSET 0) m").select_as().await?;
+    let mut by_revision = BTreeMap::<String, BTreeSet<MediaRef>>::new();
+    let mut references = BTreeSet::new();
+    for row in indexed {
+        let reference = MediaRef {
+            media_id: row.media_id,
+            source_revision: row.source_revision,
+        };
+        references.insert(reference.clone());
+        by_revision
+            .entry(row.revision_id)
+            .or_default()
+            .insert(reference);
+    }
+    let mut representations = media::representations(conn, site, &references).await?;
+    let mut selected_changes = changes.iter_mut().filter(|c| c.revision_id.is_some());
+    editorial::revision_query(conn, &selected)
+        .each_as(|revision: Revision| {
+            let result = (|| -> Result<()> {
+                let change = selected_changes
+                    .next()
+                    .ok_or_else(|| Error::msg("Unexpected selected publication revision"))?;
+                if revision.content_id != change.content_id
+                    || Some(&revision.revision_id) != change.revision_id.as_ref()
+                    || revision.kind != change.kind
+                {
+                    return Err(Error::msg(
+                        "Selected publication revision set differs from intent",
+                    ));
+                }
+                let canonical = editorial::canonical_at(&binding, &revision.route)?;
+                change.route = Some(canonical.path().into());
+                let e = entry(&revision, change);
+                let document = Document::parse(revision.schema_version, &revision.document)
+                    .map_err(|err| editorial::invalid(&err.to_string()))?;
+                if document.references()
+                    != &by_revision
+                        .remove(&revision.revision_id)
+                        .unwrap_or_default()
+                {
+                    return Err(Error::msg(
+                        "Document Media references differ from retained revision index",
+                    ));
+                }
+                for reference in document.references() {
+                    plan.work.media_references += 1;
+                    touched_media.insert(reference.clone());
+                    if wanted_media.contains_key(reference) {
+                        continue;
+                    }
+                    let repr = representations.remove(reference).ok_or_else(|| {
+                        Error::msg("Document Media reference differs from retained index")
+                    })?;
+                    plan.work.media_sources += 1;
+                    if repr.width <= 0 || repr.height <= 0 {
+                        return Err(Error::msg("Invalid retained image dimensions"));
+                    }
+                    let path = representation_route(&binding, reference, &repr.digest, repr.format);
+                    wanted_media.insert(reference.clone(), absolute(&binding, &path));
+                    plan.add(
+                        path,
+                        format!("media:{}", reference.source_revision),
+                        Artifact::Image {
+                            path: repr.path,
+                            format: repr.format,
+                            digest: repr.digest,
+                            bytes: repr.byte_count,
+                        },
+                    )?;
+                }
+                let body = document
+                    .render(&canonical, |reference| wanted_media.get(reference).cloned())
+                    .map_err(|err| editorial::invalid(&err.to_string()))?;
+                plan.work.articles += 1;
+                let html = render::article(&revision, &e, &canonical, body, &plan.presentation)?;
+                plan.add(
+                    e.route.clone(),
+                    format!("content:{}", change.content_id),
+                    Artifact::Html(html),
+                )?;
+                entries.push(e);
+                Ok(())
+            })();
+            std::future::ready(result)
+        })
+        .await?;
+    if selected_changes.next().is_some() || !representations.is_empty() || !by_revision.is_empty() {
+        return Err(Error::msg(
+            "Incomplete selected publication revision or Media index set",
+        ));
+    }
+    let mut buckets = BTreeSet::new();
+    for change in changes.iter().filter(|c| c.dirty) {
+        let id = &change.content_id;
+        let owner = format!("content:{id}");
+        buckets.insert(id[..2].to_owned());
+        for route in by_owner.remove(&owner).unwrap_or_default() {
+            if change.route.as_ref() == Some(&route.route) {
+                continue;
+            }
+            let artifact = if let Some(path) = &change.route {
+                Artifact::Redirect(absolute(&binding, path))
+            } else {
+                Artifact::Gone
+            };
+            plan.add(route.route, owner.clone(), artifact)?;
+        }
+    }
+    // One reverse-dependency check for the entire removed-reference set.
+    // A source remains public while any unchanged active revision uses it.
+    let removed = touched_media
+        .iter()
+        .filter(|r| !wanted_media.contains_key(*r))
+        .collect::<Vec<_>>();
+    if !removed.is_empty() {
+        let removed = serde_json::to_value(removed)?;
+        let routes:Vec<Route>=db::query!(conn,r#"SELECT r.route,r.owner_key,r.status,r.target
+            FROM jsonb_to_recordset({removed}::jsonb) AS removed("mediaId" uuid,"sourceRevision" uuid)
+            JOIN publication_routes r ON r.owner_key='media:'||removed."sourceRevision"::text AND r.status='active'
+            WHERE NOT EXISTS(
+                SELECT 1 FROM editorial_revision_media m JOIN publication_content p ON p.active_revision=m.revision_id
+                WHERE m.media_id=removed."mediaId" AND m.source_id=removed."sourceRevision"
+                AND p.content_id NOT IN (SELECT value::uuid FROM jsonb_array_elements_text({ids}::jsonb))
+            )"#).select_as().await?;
+        for route in routes {
+            plan.add(route.route, route.owner_key, Artifact::Gone)?;
+        }
+    }
+    // Presentation-only regeneration is not a content mutation. Exclude
+    // unchanged selected revisions from membership/delta and sitemap work.
+    if settings.discovery.noindex != selection.prior.discovery.noindex {
+        buckets.extend(entries.iter().map(|e| e.content_id[..2].to_owned()));
+    }
+    changes.retain(|c| c.dirty);
+    entries.retain(|e| dirty_ids.contains(&e.content_id));
+    // Only collection membership potentially changed by this operation is
+    // queried. Latest-post projection uses the existing ordered partial index.
+    let previous_latest = latest_entries(conn, &serde_json::json!([])).await?;
+    let retained = if changes.iter().any(|change| change.kind == "post") {
+        let retained = latest_entries(conn, &ids).await?;
+        plan.work.latest_rows += retained.len();
+        retained
+    } else {
+        previous_latest.clone()
+    };
+    plan.work.latest_rows += previous_latest.len();
+    let mut latest = retained
+        .into_iter()
+        .chain(entries.iter().filter(|e| e.kind == "post").cloned())
+        .collect::<Vec<_>>();
+    latest.sort_by(|a, b| {
+        b.published_at
+            .cmp(&a.published_at)
+            .then_with(|| b.content_id.cmp(&a.content_id))
+    });
+    latest.truncate(10);
+    // Stable sitemap partitions avoid a scan of all published documents on
+    // an ordinary local edit. Each XML document honors sitemap protocol size
+    // and entry boundaries, not a product/content-count restriction.
+    let mut collections = BTreeMap::<(String, String), Collection>::new();
+    let retained_collections: Vec<Collection> = conn
+        .query("SELECT kind,bucket,pages FROM publication_collections ORDER BY kind,bucket")
+        .select_as()
+        .await?;
+    for c in retained_collections {
+        collections.insert((c.kind.clone(), c.bucket.clone()), c);
+    }
+    let previous_collections = collections.clone();
+    let mut updated = Vec::new();
+    let archive_memberships = archives(
+        &mut plan,
+        &changes,
+        &entries,
+        &mut collections,
+        &mut updated,
+    )
+    .await?;
+    // Resolve all affected sitemap partitions in a single set read. The
+    // active partial bucket index remains the selective local-edit path.
+    // A genuinely broad change can legitimately read most active entries.
+    let requested_buckets = serde_json::to_value(&buckets)?;
+    if settings.discovery.noindex && !selection.prior.discovery.noindex {
+        buckets.extend(
+            collections
+                .values()
+                .filter(|c| c.kind == "sitemap" && c.bucket != "collections")
+                .map(|c| c.bucket.clone()),
+        );
+    }
+    let rows: Vec<SitemapEntry> = if buckets.is_empty() || settings.discovery.noindex {
+        Vec::new()
+    } else {
+        db::query!(conn,"SELECT p.bucket,p.content_id::text AS content_id,p.active_route AS route,to_char(r.created_at AT TIME ZONE 'UTC','YYYY-MM-DD\"T\"HH24:MI:SS.US\"Z\"') AS modified_at FROM jsonb_array_elements_text({requested_buckets}::jsonb) AS wanted(bucket)
+            CROSS JOIN LATERAL (
+                SELECT p.bucket,p.content_id,p.active_route,p.active_revision FROM publication_content p
+                WHERE p.active_revision IS NOT NULL AND p.bucket=wanted.bucket
+                AND p.content_id NOT IN (SELECT value::uuid FROM jsonb_array_elements_text({ids}::jsonb))
+                OFFSET 0
+            ) p
+            CROSS JOIN LATERAL (SELECT r.created_at FROM editorial_revisions r WHERE r.id=p.active_revision OFFSET 0) r
+            ORDER BY p.bucket,p.content_id").select_as().await?
+    };
+    plan.work.sitemap_rows += rows.len();
+    let mut retained_buckets = BTreeMap::<String, Vec<SitemapEntry>>::new();
+    for row in rows {
+        retained_buckets
+            .entry(row.bucket.clone())
+            .or_default()
+            .push(row);
+    }
+    let mut selected_buckets = BTreeMap::<&str, Vec<&Entry>>::new();
+    for e in &entries {
+        selected_buckets
+            .entry(&e.content_id[..2])
+            .or_default()
+            .push(e);
+    }
+    for bucket in buckets {
+        let retained = retained_buckets.remove(&bucket).unwrap_or_default();
+        let selected = selected_buckets.remove(bucket.as_str()).unwrap_or_default();
+        let mut group = retained
+            .iter()
+            .map(|e| {
+                (
+                    e.content_id.as_str(),
+                    e.route.as_str(),
+                    Some(e.modified_at.as_str()),
+                )
+            })
+            .chain(selected.iter().map(|e| {
+                (
+                    e.content_id.as_str(),
+                    e.route.as_str(),
+                    Some(e.modified_at.as_str()),
+                )
+            }))
+            .collect::<Vec<_>>();
+        group.sort_unstable_by_key(|e| e.0);
+        let xml = if settings.discovery.noindex {
+            Vec::new()
+        } else {
+            sitemap_pages(
+                &binding,
+                group
+                    .into_iter()
+                    .map(|(_, route, modified)| (route, modified)),
+            )?
+        };
+        update_sitemap_partition(&mut plan, &mut collections, &mut updated, &bucket, xml)?;
+    }
+    // Home and numbered archive pages are canonical public documents too.
+    // Their membership changes only with archive page identities; do not
+    // invent article-like modification dates for collection pages.
+    let collection_bucket = "collections";
+    let old_archives = archive_page_counts(&previous_collections);
+    let new_archives = archive_page_counts(&collections);
+    if settings.discovery.noindex != selection.prior.discovery.noindex
+        || old_archives != new_archives
+        || !collections.contains_key(&("sitemap".into(), collection_bucket.into()))
+    {
+        let mut paths = vec![path_at(&binding, "/")];
+        for (month, pages) in new_archives {
+            for number in 1..=pages {
+                paths.push(collections::archive_path(&binding, month, number));
+            }
+        }
+        let xml = if settings.discovery.noindex {
+            Vec::new()
+        } else {
+            sitemap_pages(&binding, paths.iter().map(|p| (p.as_str(), None)))?
+        };
+        update_sitemap_partition(
+            &mut plan,
+            &mut collections,
+            &mut updated,
+            collection_bucket,
+            xml,
+        )?;
+    }
+    let mut index = String::from(
+        "<?xml version=\"1.0\" encoding=\"UTF-8\"?><sitemapindex xmlns=\"http://www.sitemaps.org/schemas/sitemap/0.9\">",
+    );
+    for collection in collections.values().filter(|c| c.kind == "sitemap") {
+        for i in 1..=collection.pages {
+            let url = absolute(
+                &binding,
+                &path_at(
+                    &binding,
+                    &format!("/_achrix/sitemaps/{}/{i}.xml", collection.bucket),
+                ),
+            );
+            index.push_str(&format!("<sitemap><loc>{}</loc></sitemap>", escape(&url)));
+        }
+    }
+    index.push_str("</sitemapindex>");
+    plan.add(
+        path_at(&binding, "/sitemap.xml"),
+        "generated:sitemap".into(),
+        if settings.discovery.noindex {
+            Artifact::Gone
+        } else {
+            Artifact::Xml(index.into_bytes())
+        },
+    )?;
+    let home_path = path_at(&binding, "/");
+    let navigation = archive_navigation(&binding, &collections);
+    if plan.refresh_home
+        || !same_listing(&previous_latest, &latest)
+        || archive_navigation(&binding, &previous_collections) != navigation
+        || !plan.retained_html(&home_path)
+    {
+        plan.work.collections += 1;
+        plan.add(
+            home_path,
+            "generated:home".into(),
+            Artifact::Html(render::collection(
+                "Home",
+                &absolute(&binding, &path_at(&binding, "/")),
+                &latest,
+                &navigation,
+                &plan.presentation,
+                true,
+            )?),
+        )?;
+    }
+    if let Some(text) = robots.dedicated_text() {
+        plan.add(
+            "/robots.txt".into(),
+            "generated:robots".into(),
+            Artifact::Text(text),
+        )?;
+    } else if plan.base.is_some_and(|root| {
+        plan.tree
+            .artifact_path(root, "/robots.txt", "txt")
+            .is_ok_and(|p| p.is_file())
+    }) && verify_route(site, &plan.claims, "/robots.txt").is_ok()
+    {
+        // Retire a previously generated site-owned robots resource. The
+        // shared host must serve its reviewed origin-level resource instead.
+        plan.add(
+            "/robots.txt".into(),
+            "generated:robots".into(),
+            Artifact::Gone,
+        )?;
+    }
+    plan.validate_routes().await?;
+    let delta = Delta {
+        settings_revision: selection.revision,
+        expected_dependencies: selection.expected_dependencies,
+        renderer_digest: Some(render::identity()),
+        origin: binding.origin().to_owned(),
+        claim_identity,
+        contents: changes,
+        routes: plan.routes.into_values().collect(),
+        collections: updated,
+        archive_memberships,
+    };
+    Ok((delta, plan.artifacts, plan.work))
+}
+
+#[derive(db::FromRow)]
+struct MediaRefRow {
+    media_id: String,
+    source_revision: String,
+}
+impl From<MediaRefRow> for MediaRef {
+    fn from(v: MediaRefRow) -> Self {
+        Self {
+            media_id: v.media_id,
+            source_revision: v.source_revision,
+        }
+    }
+}
+#[derive(db::FromRow)]
+struct SitemapEntry {
+    bucket: String,
+    content_id: String,
+    route: String,
+    modified_at: String,
+}
+
+fn archive_page_counts(collections: &BTreeMap<(String, String), Collection>) -> Vec<(&str, i32)> {
+    collections
+        .values()
+        .filter(|c| c.kind == "archive")
+        .map(|c| (c.bucket.as_str(), c.pages))
+        .collect()
+}
+
+fn update_sitemap_partition(
+    plan: &mut Plan<'_>,
+    collections: &mut BTreeMap<(String, String), Collection>,
+    updated: &mut Vec<Collection>,
+    bucket: &str,
+    xml: Vec<Vec<u8>>,
+) -> Result<()> {
+    let key = ("sitemap".to_owned(), bucket.to_owned());
+    let previous = collections.get(&key).map_or(0, |c| c.pages);
+    let pages = i32::try_from(xml.len())
+        .map_err(|_| Error::msg("Sitemap partition page count overflow"))?;
+    for (i, bytes) in xml.into_iter().enumerate() {
+        let path = path_at(
+            &plan.binding,
+            &format!("/_achrix/sitemaps/{bucket}/{}.xml", i + 1),
+        );
+        plan.add(path, format!("sitemap:{bucket}"), Artifact::Xml(bytes))?;
+    }
+    for i in pages + 1..=previous {
+        let path = path_at(
+            &plan.binding,
+            &format!("/_achrix/sitemaps/{bucket}/{i}.xml"),
+        );
+        plan.add(path, format!("sitemap:{bucket}"), Artifact::Gone)?;
+    }
+    if pages != previous {
+        let collection = Collection {
+            kind: "sitemap".into(),
+            bucket: bucket.into(),
+            pages,
+        };
+        if pages == 0 {
+            collections.remove(&key);
+        } else {
+            collections.insert(key, collection.clone());
+        }
+        updated.push(collection);
+    }
+    Ok(())
+}
+
+fn sitemap_pages<'a>(
+    binding: &Binding,
+    entries: impl IntoIterator<Item = (&'a str, Option<&'a str>)>,
+) -> Result<Vec<Vec<u8>>> {
+    const HEAD: &str = "<?xml version=\"1.0\" encoding=\"UTF-8\"?><urlset xmlns=\"http://www.sitemaps.org/schemas/sitemap/0.9\">";
+    const END: &str = "</urlset>";
+    let mut pages = Vec::new();
+    let mut page = String::from(HEAD);
+    let mut count = 0;
+    for (route, modified) in entries {
+        let mut item = format!("<url><loc>{}</loc>", escape(&absolute(binding, route)));
+        if let Some(modified) = modified {
+            item.push_str(&format!("<lastmod>{}</lastmod>", escape(modified)));
+        }
+        item.push_str("</url>");
+        if item.len() + HEAD.len() + END.len() > 52_428_800 {
+            return Err(editorial::invalid("sitemap_url_exceeds_protocol_size"));
+        }
+        if count == 50_000 || page.len() + item.len() + END.len() > 52_428_800 {
+            page.push_str(END);
+            pages.push(page.into_bytes());
+            page = String::from(HEAD);
+            count = 0;
+        }
+        page.push_str(&item);
+        count += 1;
+    }
+    if count > 0 {
+        page.push_str(END);
+        pages.push(page.into_bytes());
+    }
+    Ok(pages)
+}
+
+// Persist a complete new node graph and exact delta before pointer selection.
+async fn persist(
+    tx: &mut db::Transaction<'_>,
+    stage: &Stage,
+    op: &str,
+    key: &str,
+    s: &State,
+    generation: &str,
+    delta: &Delta,
+) -> Result<()> {
+    // Record the changed graph in sets, not one database round trip per
+    // node/edge. A genuine broad publication can create thousands of nodes.
+    if !stage.nodes.is_empty() {
+        let nodes = serde_json::to_value(stage.nodes.iter().map(|n| n.id).collect::<Vec<_>>())?;
+        db::query!(tx,"INSERT INTO publication_nodes(id) SELECT value::uuid FROM jsonb_array_elements_text({nodes}::jsonb)").statement().await?;
+        #[derive(Serialize)]
+        struct Edge<'a> {
+            parent: Uuid,
+            segment: &'a str,
+            child: Uuid,
+        }
+        let edges = serde_json::to_value(
+            stage
+                .nodes
+                .iter()
+                .flat_map(|n| {
+                    n.children.iter().map(move |(segment, child)| Edge {
+                        parent: n.id,
+                        segment,
+                        child: *child,
+                    })
+                })
+                .collect::<Vec<_>>(),
+        )?;
+        db::query!(tx,"INSERT INTO publication_edges(parent,segment,child) SELECT parent,segment,child FROM jsonb_to_recordset({edges}::jsonb) AS e(parent uuid,segment text,child uuid)").statement().await?;
+    }
+    let root = stage.root.to_string();
+    let intent = s.intent_version;
+    let previous = &s.active_generation;
+    let settings = &delta.settings_revision;
+    let renderer = &delta.renderer_digest;
+    let claims = &delta.claim_identity;
+    let delta = serde_json::to_value(delta)?;
+    db::query!(tx,"INSERT INTO publication_generations(id,root_id,intent_version,settings_revision,renderer_digest,claim_identity) VALUES({generation}::uuid,{root}::uuid,{intent},{settings}::uuid,{renderer},{claims})").statement().await?;
+    db::query!(tx,"INSERT INTO publication_operations(id,actor_key,expected_intent,expected_generation,generation,state,delta) VALUES({op}::uuid,{key},{intent},{previous}::uuid,{generation}::uuid,'prepared',{delta}::jsonb)").statement().await?;
+    Ok(())
+}
+/// Under the owning publication lock, an absent operation cannot have
+/// selected a root: every selection requires a committed prepared receipt.
+/// Persist the exact no-effect outcome so a lost acknowledgement is also
+/// replayable, without inventing a generation for an unstarted operation.
+async fn not_started(
+    tx: &mut db::Transaction<'_>,
+    op: &str,
+    key: &str,
+    expected_intent: i64,
+    expected: &Option<String>,
+    expected_dependencies: &Option<String>,
+) -> Result<Applied> {
+    if let Some(generation) = expected {
+        let known = db::query!(
+            tx,
+            "SELECT EXISTS(SELECT 1 FROM publication_generations WHERE id={generation}::uuid)"
+        )
+        .scalar::<bool>()
+        .await?
+        .unwrap_or(false);
+        if !known {
+            return Err(conflict("publication_review_changed"));
+        }
+    }
+    let delta = serde_json::json!({"expected_dependencies":expected_dependencies});
+    db::query!(tx,"INSERT INTO publication_operations(id,actor_key,expected_intent,expected_generation,state,delta) VALUES({op}::uuid,{key},{expected_intent},{expected}::uuid,'not_started',{delta}::jsonb)").statement().await?;
+    Ok(Applied {
+        operation_id: op.into(),
+        generation: None,
+        state: "not_started".into(),
+    })
+}
+
+async fn finish(tx: &mut db::Transaction<'_>, op: &Operation) -> Result<()> {
+    let delta: Delta = serde_json::from_value(op.delta.clone())?;
+    if !delta.contents.is_empty() {
+        let contents = serde_json::to_value(&delta.contents)?;
+        db::query!(tx,"UPDATE publication_content p SET active_revision=c.revision_id,active_route=c.route,first_published_at=COALESCE(p.first_published_at,c.published_at),archive_month=c.archive_month,archive_page=CASE WHEN c.revision_id IS NULL THEN NULL ELSE p.archive_page END FROM jsonb_to_recordset({contents}::jsonb) AS c(content_id uuid,revision_id uuid,route text,published_at timestamptz,archive_month text) WHERE p.content_id=c.content_id").statement().await?;
+    }
+    if !delta.archive_memberships.is_empty() {
+        let memberships = serde_json::to_value(&delta.archive_memberships)?;
+        db::query!(tx,"UPDATE publication_content p SET archive_page=m.page FROM jsonb_to_recordset({memberships}::jsonb) AS m(content_id uuid,page integer) WHERE p.content_id=m.content_id AND p.archive_page IS DISTINCT FROM m.page").statement().await?;
+    }
+    if !delta.routes.is_empty() {
+        let routes = serde_json::to_value(&delta.routes)?;
+        db::query!(tx,"INSERT INTO publication_routes(route,owner_key,status,target) SELECT route,owner_key,status,target FROM jsonb_to_recordset({routes}::jsonb) AS r(route text,owner_key text,status text,target text) ON CONFLICT(route) DO UPDATE SET status=excluded.status,target=excluded.target WHERE publication_routes.owner_key=excluded.owner_key").statement().await?;
+    }
+    if !delta.collections.is_empty() {
+        let collections = serde_json::to_value(&delta.collections)?;
+        db::query!(tx,"DELETE FROM publication_collections p USING jsonb_to_recordset({collections}::jsonb) AS c(kind text,bucket text,pages integer) WHERE c.pages=0 AND p.kind=c.kind AND p.bucket=c.bucket").statement().await?;
+        db::query!(tx,"INSERT INTO publication_collections(kind,bucket,pages) SELECT kind,bucket,pages FROM jsonb_to_recordset({collections}::jsonb) AS c(kind text,bucket text,pages integer) WHERE pages>0 ON CONFLICT(kind,bucket) DO UPDATE SET pages=excluded.pages").statement().await?;
+    }
+    let generation = op
+        .generation
+        .as_deref()
+        .ok_or_else(|| Error::msg("Missing prepared generation identity"))?;
+    let previous = &op.expected_generation;
+    let id = &op.id;
+    db::query!(tx,"UPDATE publication_generations SET retired_at=statement_timestamp() WHERE id={previous}::uuid").statement().await?;
+    db::query!(tx,"UPDATE publication_generations SET activated_at=statement_timestamp() WHERE id={generation}::uuid").statement().await?;
+    db::query!(
+        tx,
+        "UPDATE publication_state SET active_generation={generation}::uuid WHERE singleton"
+    )
+    .statement()
+    .await?;
+    db::query!(
+        tx,
+        "UPDATE publication_operations SET state='confirmed' WHERE id={id}::uuid"
+    )
+    .statement()
+    .await?;
+    Ok(())
+}
+async fn reconcile(
+    conn: &db::Connection,
+    actor: &Principal,
+    site: Uuid,
+    tree: &Tree,
+    requested: &str,
+) -> Result<()> {
+    conn.transaction(async |tx| {
+        accounts::admit_site_mutation(tx, actor, site, SiteCapability::Publish).await?;
+        let s = state(conn).await?;
+        let pending = db::query!(
+            tx,
+            "SELECT id::text FROM publication_operations WHERE state='prepared'"
+        )
+        .scalar::<String>()
+        .await?;
+        let actual = tree.active()?;
+        let expected = optional_id(s.root_id)?;
+        if let Some(id) = pending {
+            let op = operation(conn, &id)
+                .await?
+                .ok_or_else(|| Error::msg("Missing prepared publication"))?;
+            let candidate = parse_id(
+                op.root_id
+                    .as_deref()
+                    .ok_or_else(|| Error::msg("Missing prepared publication root"))?,
+            )?;
+            if actual == Some(candidate) && actual != expected {
+                if s.active_generation != op.expected_generation {
+                    return Err(conflict("publication_generation_unknown"));
+                }
+                tree.confirm_active(candidate)?;
+                finish(tx, &op).await?;
+            } else if actual == expected {
+                if s.active_generation != op.expected_generation
+                    || s.intent_version != op.expected_intent
+                {
+                    db::query!(
+                        tx,
+                        "UPDATE publication_operations SET state='stale' WHERE id={id}::uuid"
+                    )
+                    .statement()
+                    .await?;
+                } else {
+                    let delta:Delta=serde_json::from_value(op.delta.clone())?;
+                    let control=db::connection("control")?;
+                    control.transaction(async |ct| {
+                        ct.query("SELECT singleton FROM achrix_ownership WHERE singleton FOR SHARE")
+                            .scalar::<bool>().await?.ok_or_else(||Error::msg("Missing Control ownership"))?;
+                        // Observe current authorization and catalog after the
+                        // owning gate wait, not the inventory used at staging.
+                        accounts::authorize_site(actor, site, SiteCapability::Publish).await?;
+                        let config=laravel::config();
+                        let claims=OriginClaims::load(config.section::<Topology>(),&delta.origin).await?;
+                        if claims.identity()?!=delta.claim_identity || delta.renderer_digest.as_ref().is_some_and(|d|d!=&render::identity()) {
+                            db::query!(tx,"UPDATE publication_operations SET state='stale' WHERE id={id}::uuid").statement().await?;
+                            return Ok(());
+                        }
+                        if id != requested || op.actor_key != accounts::site_actor_key(actor) {
+                            return Err(conflict("publication_prepared_exists"));
+                        }
+                        if actual == Some(candidate) {
+                            tree.confirm_active(candidate)?;
+                        } else {
+                            tree.activate(expected, candidate)?;
+                        }
+                        finish(tx, &op).await
+                    }).await?;
+                }
+            } else {
+                return Err(conflict("publication_generation_unknown"));
+            }
+        } else if actual != expected {
+            return Err(conflict("publication_generation_unknown"));
+        }
+        Ok(())
+    })
+    .await
+}
+pub async fn apply(actor: &Principal, site: Uuid, request: Apply) -> Result<Applied> {
+    accounts::authorize_site(actor, site, SiteCapability::Publish).await?;
+    let op = identity(&request.operation_id)?;
+    let expected_intent = intent_version(&request.expected_intent)?;
+    let expected = request
+        .expected_generation
+        .as_deref()
+        .map(identity)
+        .transpose()?;
+    let key = accounts::site_actor_key(actor);
+    let path =
+        root(site)?.ok_or_else(|| editorial::invalid("publication_serving_not_configured"))?;
+    let _lock = file_lock(path.clone()).await?;
+    let tree = tree_for(path)?;
+    let conn = accounts::site_connection(site).await?;
+    // An operation ID cannot be reused for a different actor or review.
+    if let Some(retained) = operation(&conn, &op).await? {
+        if retained.actor_key != key
+            || retained.expected_intent != expected_intent
+            || retained.expected_generation != expected
+            || retained.expected_dependencies != request.expected_dependencies
+        {
+            return Err(conflict("publication_operation_conflict"));
+        }
+        // Terminal receipts are independent of later publication operations.
+        if retained.state != "prepared" {
+            return Ok(outcome(&retained));
+        }
+    }
+    reconcile(&conn, actor, site, &tree, &op).await?;
+    if let Some(retained) = operation(&conn, &op).await? {
+        return Ok(outcome(&retained));
+    }
+    enum Admission {
+        Ready(State, Vec<Change>, Box<SettingsSelection>),
+        Terminal(Applied),
+    }
+    let admitted=conn.transaction(async|tx|{
+        accounts::admit_site_mutation(tx,actor,site,SiteCapability::Publish).await?;
+        let s=state(&conn).await?;
+        if s.intent_version!=expected_intent||s.active_generation!=expected {
+            return Ok(Admission::Terminal(not_started(tx,&op,&key,expected_intent,&expected,&request.expected_dependencies).await?));
+        }
+        let h=settings::heads(&conn).await?;
+        let binding=settings::binding(site).await?;
+        let claims=OriginClaims::load(laravel::config().section::<Topology>(),binding.origin()).await?;
+        let reviewed=dependency_digest(&claims.identity()?);
+        // Missing and mismatched review identity are both terminal no-effect
+        // outcomes for new operations. Retained legacy receipts above
+        // reconcile the original request without retroactive requirements.
+        if request.expected_dependencies.as_deref()!=Some(reviewed.as_str()){
+            return Ok(Admission::Terminal(not_started(tx,&op,&key,expected_intent,&expected,&request.expected_dependencies).await?));
+        }
+        let prior=settings::value(&conn,s.settings_revision.as_deref()).await?;
+        let selected=settings::value(&conn,h.intended_revision.as_deref()).await?;
+        let refresh_renderer=s.renderer_digest.as_deref()!=Some(render::identity().as_str());
+        let refresh_articles=refresh_renderer||selected.articles_differ(&prior);
+        let changes:Vec<Change>=db::query!(tx,"SELECT p.content_id::text AS content_id,p.kind,p.intended_revision::text AS revision_id,NULL::text AS route,to_char(COALESCE(p.first_published_at,statement_timestamp()) AT TIME ZONE 'UTC','YYYY-MM-DD\"T\"HH24:MI:SS.US\"Z\"') AS published_at,to_char(COALESCE(p.first_published_at,statement_timestamp()) AT TIME ZONE 'UTC','YYYY-MM') AS archive_month,p.archive_page AS previous_page,p.dirty FROM publication_content p WHERE dirty OR ({refresh_articles} AND intended_revision IS NOT NULL) ORDER BY content_id").select_as().await?;
+        Ok(Admission::Ready(s,changes,Box::new(SettingsSelection{revision:h.intended_revision,prior,refresh_renderer,expected_dependencies:request.expected_dependencies.clone()})))
+    }).await?;
+    let (s, changes, selection) = match admitted {
+        Admission::Ready(s, changes, selection) => (s, changes, *selection),
+        Admission::Terminal(result) => return Ok(result),
+    };
+    let base = optional_id(s.root_id.clone())?;
+    let (delta, artifacts, projections) =
+        plan(&conn, site, &tree, base, changes, selection).await?;
+    // A disconnected HTTP caller must not release the publication lock while
+    // the blocking stage still writes its unregistered immutable nodes.
+    let (_lock, stage) =
+        task::spawn_blocking(move || -> Result<_> { Ok((_lock, tree.stage(base, artifacts)?)) })
+            .await??;
+    let generation = Uuid::new_v4().to_string();
+    let rejected = conn
+        .transaction(async |tx| {
+            accounts::admit_site_mutation(tx, actor, site, SiteCapability::Publish).await?;
+            let current = state(&conn).await?;
+            if current.intent_version != s.intent_version
+                || current.active_generation != s.active_generation
+                || request.expected_dependencies.as_deref()
+                    != Some(dependency_digest(&delta.claim_identity).as_str())
+            {
+                return Ok(Some(
+                    not_started(
+                        tx,
+                        &op,
+                        &key,
+                        expected_intent,
+                        &expected,
+                        &request.expected_dependencies,
+                    )
+                    .await?,
+                ));
+            }
+            persist(tx, &stage, &op, &key, &s, &generation, &delta).await?;
+            Ok(None)
+        })
+        .await?;
+    if let Some(result) = rejected {
+        return Ok(result);
+    }
+    eprintln!(
+        "Publication staged site={site} operation={op} generation={generation} dirs={} entries={} links={} files={} bytes={} articles={} collections={} latest_rows={} archive_rows={} sitemap_rows={} route_checks={} media_references={} media_sources={}",
+        stage.work.directories,
+        stage.work.entries_read,
+        stage.work.links,
+        stage.work.files,
+        stage.work.bytes,
+        projections.articles,
+        projections.collections,
+        projections.latest_rows,
+        projections.archive_rows,
+        projections.sitemap_rows,
+        projections.route_checks,
+        projections.media_references,
+        projections.media_sources
+    );
+    let tree = tree_for(
+        root(site)?.ok_or_else(|| editorial::invalid("publication_serving_not_configured"))?,
+    )?;
+    reconcile(&conn, actor, site, &tree, &op).await?;
+    let retained = operation(&conn, &op)
+        .await?
+        .ok_or_else(|| Error::msg("Missing persisted publication operation"))?;
+    Ok(outcome(&retained))
+}

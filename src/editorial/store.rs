@@ -1,0 +1,642 @@
+// SPDX-License-Identifier: MPL-2.0
+//! Site-owned immutable revisions and draft receipts. HTTP/UI are consumers
+//! of these operations, not a second authority or serialization model.
+use super::document::{Direction, Document, MediaRef, SCHEMA_VERSION};
+use crate::{
+    accounts::{self, Principal, SiteCapability},
+    config::topology::parse_id,
+    media::REPRESENTATION_PROFILE,
+    sites::{binding::normalize_path, catalog},
+};
+use laravel::{Error, Result, db};
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use uuid::Uuid;
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Deserialize, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Kind {
+    Post,
+    Page,
+}
+impl Kind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Post => "post",
+            Self::Page => "page",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct Draft {
+    pub operation_id: String,
+    pub content_id: String,
+    pub expected_head: Option<String>,
+    pub kind: Kind,
+    pub schema_version: i32,
+    pub title: String,
+    pub description: String,
+    pub route: String,
+    pub language: String,
+    pub direction: Direction,
+    pub document: Value,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, db::FromRow)]
+pub struct Receipt {
+    pub operation_id: String,
+    pub content_id: String,
+    pub revision_id: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(tag = "status", rename_all = "snake_case")]
+pub enum SaveOutcome {
+    Saved { receipt: Receipt },
+    Replayed { receipt: Receipt },
+    HeadConflict,
+    OperationConflict,
+    Locked,
+}
+
+#[derive(db::FromRow)]
+struct RetainedReceipt {
+    request_digest: String,
+    content_id: String,
+    revision_id: String,
+}
+
+#[derive(Debug, db::FromRow, Serialize)]
+pub struct Summary {
+    pub id: String,
+    pub kind: String,
+    pub head_revision: String,
+    pub title: String,
+    pub route: String,
+    pub created_at: String,
+    pub modified_at: String,
+    pub intended_revision: Option<String>,
+    pub active_revision: Option<String>,
+}
+
+#[derive(Debug, db::FromRow, Serialize)]
+pub struct RevisionInfo {
+    pub id: String,
+    pub parent_revision: Option<String>,
+    pub title: String,
+    pub route: String,
+    pub created_at: String,
+    pub actor_key: String,
+}
+
+#[derive(Debug, db::FromRow, Serialize)]
+pub struct Revision {
+    pub content_id: String,
+    pub kind: String,
+    pub head_revision: String,
+    pub revision_id: String,
+    pub parent_revision: Option<String>,
+    pub schema_version: i32,
+    pub title: String,
+    pub description: String,
+    pub route: String,
+    pub language: String,
+    pub direction: String,
+    pub document: Value,
+    pub actor_key: String,
+    pub created_at: String,
+}
+
+#[derive(Debug, Serialize)]
+pub struct OpenRevision {
+    #[serde(flatten)]
+    pub revision: Revision,
+    pub document_error: Option<String>,
+    pub edit_lock: Option<EditLock>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct Page<T> {
+    pub items: Vec<T>,
+    pub next: Option<String>,
+}
+
+pub fn invalid(reason: &str) -> Error {
+    laravel::abort_with(422, reason.to_owned())
+}
+fn uuid(value: &str) -> Result<String> {
+    Ok(parse_id(value)
+        .map_err(|_| invalid("invalid_identity"))?
+        .to_string())
+}
+pub(crate) fn page_fetch(size: i64) -> Result<i64> {
+    size.checked_add(1)
+        .filter(|_| size > 0)
+        .ok_or_else(|| invalid("invalid_page_size"))
+}
+pub(crate) fn page<T>(mut items: Vec<T>, size: i64, id: impl Fn(&T) -> &str) -> Page<T> {
+    let next = if items.len() as u64 > size as u64 {
+        items.pop();
+        items.last().map(|item| id(item).to_owned())
+    } else {
+        None
+    };
+    Page { items, next }
+}
+
+fn canonical_json(value: &Value) -> Value {
+    match value {
+        Value::Object(object) => {
+            let mut keys = object.keys().collect::<Vec<_>>();
+            keys.sort_unstable();
+            let mut result = serde_json::Map::new();
+            for k in keys {
+                result.insert(k.clone(), canonical_json(&object[k]));
+            }
+            Value::Object(result)
+        }
+        Value::Array(values) => Value::Array(values.iter().map(canonical_json).collect()),
+        value => value.clone(),
+    }
+}
+
+impl Draft {
+    fn prepare(mut self) -> Result<(Self, Document, String)> {
+        self.operation_id = uuid(&self.operation_id)?;
+        self.content_id = uuid(&self.content_id)?;
+        self.expected_head = self.expected_head.as_deref().map(uuid).transpose()?;
+        self.route = normalize_path(&self.route).map_err(|_| invalid("invalid_content_route"))?;
+        if self.title.trim().is_empty()
+            || self.title.contains('\0')
+            || self.description.contains('\0')
+        {
+            return Err(invalid("invalid_content_title_or_description"));
+        }
+        // BCP47-shaped language tags, without a hardcoded language registry.
+        // Do not reinterpret the interface locale as document language.
+        if self.language.is_empty()
+            || !self
+                .language
+                .split('-')
+                .all(|p| !p.is_empty() && p.bytes().all(|b| b.is_ascii_alphanumeric()))
+        {
+            return Err(invalid("invalid_content_language"));
+        }
+        let document = Document::parse(self.schema_version, &self.document)
+            .map_err(|e| invalid(&e.to_string()))?;
+        let canonical = canonical_json(&serde_json::to_value(&self)?);
+        let digest = crate::digest::bytes(&serde_json::to_vec(&canonical)?);
+        Ok((self, document, digest))
+    }
+}
+
+/// Current site actor and capability are checked before looking at any
+/// site-specific state, and again under the existing site mutation gate.
+pub async fn save(actor: &Principal, site: Uuid, draft: Draft) -> Result<SaveOutcome> {
+    save_inner(actor, site, draft, None).await
+}
+
+async fn save_inner(
+    actor: &Principal,
+    site: Uuid,
+    draft: Draft,
+    provenance: Option<MutationProvenance>,
+) -> Result<SaveOutcome> {
+    accounts::authorize_site(actor, site, SiteCapability::EditDraft).await?;
+    let (draft, document, digest) = draft.prepare()?;
+    let digest = match &provenance {
+        Some(MutationProvenance::Restore(source)) => {
+            crate::digest::bytes(format!("restore:{source}:{digest}").as_bytes())
+        }
+        Some(MutationProvenance::MediaUpdate(from, to)) => {
+            crate::digest::bytes(&serde_json::to_vec(&("media_update", from, to, &digest))?)
+        }
+        None => digest,
+    };
+    let conn = accounts::site_connection(site).await?;
+    let key = accounts::site_actor_key(actor);
+    conn.transaction(async |tx| {
+        accounts::admit_site_mutation(tx,actor,site,SiteCapability::EditDraft).await?;
+        if provenance.is_some() {
+            accounts::authorize_site(actor,site,SiteCapability::ReadContent).await?;
+        }
+        if matches!(&provenance,Some(MutationProvenance::MediaUpdate(..))) {
+            accounts::authorize_site(actor,site,SiteCapability::ManageMedia).await?;
+        }
+        let op=&draft.operation_id;
+        let id=&draft.content_id;
+        let retained:Option<RetainedReceipt>=db::query!(tx,"SELECT request_digest,content_id::text AS content_id,revision_id::text AS revision_id FROM editorial_receipts WHERE actor_key={key} AND operation_id={op}::uuid").select_one_as().await?;
+        if let Some(retained)=retained {
+            return Ok(if retained.request_digest==digest {
+                SaveOutcome::Replayed{receipt:Receipt{operation_id:op.clone(),content_id:retained.content_id,revision_id:retained.revision_id}}
+            } else {SaveOutcome::OperationConflict});
+        }
+        let current:Option<(String,String)>={
+            #[derive(db::FromRow)]
+            struct Head { kind:String, head:String }
+            let current:Option<Head>=db::query!(tx,"SELECT kind,head_revision::text AS head FROM editorial_content WHERE id={id}::uuid").select_one_as().await?;
+            current.map(|h|(h.kind,h.head))
+        };
+        match (&current,&draft.expected_head) {
+            (None,None)=>{},
+            (Some((kind,head)),Some(expected)) if kind==draft.kind.as_str() && head==expected=>{},
+            _=>return Ok(SaveOutcome::HeadConflict),
+        }
+        // Serialize with explicit lock acquisition/recovery through the same
+        // owning site gate. An exact committed receipt above remains replayable.
+        if let Some(owner)=db::query!(tx,"SELECT actor_key FROM editorial_edit_locks WHERE content_id={id}::uuid AND released_at IS NULL").scalar::<String>().await?
+            && owner != key {
+            return Ok(SaveOutcome::Locked);
+        }
+        // Draft-only access does not silently expand to Media selection.
+        // It can retain references already present in its exact expected
+        // head; a newly introduced reference requires current selection
+        // authority. Check both exact site-owned source and readiness.
+        let references=serde_json::to_value(document.references())?;
+        if !document.references().is_empty() {
+            #[derive(db::FromRow)]
+            struct ReferenceAdmission { all_retained:bool, all_ready:bool }
+            let head=&draft.expected_head;
+            let admission:ReferenceAdmission=db::query!(tx,r#"SELECT
+                bool_and(old.revision_id IS NOT NULL) AS all_retained,
+                bool_and(r.source_id IS NOT NULL) AS all_ready
+                FROM jsonb_to_recordset({references}::jsonb) AS wanted("mediaId" uuid,"sourceRevision" uuid)
+                LEFT JOIN editorial_revision_media old ON old.revision_id={head}::uuid AND old.media_id=wanted."mediaId" AND old.source_id=wanted."sourceRevision"
+                LEFT JOIN media_sources s ON s.media_id=wanted."mediaId" AND s.id=wanted."sourceRevision"
+                LEFT JOIN media_representations r ON r.source_id=s.id AND r.profile={REPRESENTATION_PROFILE}"#).select_one_as().await?.ok_or_else(||Error::msg("Missing Media reference admission"))?;
+            if !admission.all_retained {
+                accounts::authorize_site(actor,site,SiteCapability::ManageMedia).await?;
+            }
+            if !admission.all_ready {return Err(invalid("media_representation_unavailable"));}
+        }
+        let revision=Uuid::new_v4().to_string();
+        let kind=draft.kind.as_str();
+        if current.is_none(){
+            db::query!(tx,"INSERT INTO editorial_content(id,kind,head_revision) VALUES({id}::uuid,{kind},{revision}::uuid)").statement().await?;
+        }
+        let parent=&draft.expected_head;
+        let version=draft.schema_version;
+        let title=&draft.title;
+        let description=&draft.description;
+        let route=&draft.route;
+        let language=&draft.language;
+        let direction=draft.direction.as_str();
+        let json=&draft.document;
+        db::query!(tx,"INSERT INTO editorial_revisions(id,content_id,parent_revision,schema_version,title,description,route,language,direction,document,actor_key) VALUES({revision}::uuid,{id}::uuid,{parent}::uuid,{version},{title},{description},{route},{language},{direction},{json}::jsonb,{key})").statement().await?;
+        if !document.references().is_empty() {
+            db::query!(tx,r#"INSERT INTO editorial_revision_media(revision_id,media_id,source_id)
+                SELECT {revision}::uuid,wanted."mediaId",wanted."sourceRevision"
+                FROM jsonb_to_recordset({references}::jsonb) AS wanted("mediaId" uuid,"sourceRevision" uuid)"#).statement().await?;
+        }
+        db::query!(tx,"UPDATE editorial_content SET head_revision={revision}::uuid WHERE id={id}::uuid").statement().await?;
+        db::query!(tx,"INSERT INTO editorial_receipts(actor_key,operation_id,request_digest,content_id,revision_id) VALUES({key},{op}::uuid,{digest},{id}::uuid,{revision}::uuid)").statement().await?;
+        Ok(SaveOutcome::Saved{receipt:Receipt{operation_id:op.clone(),content_id:id.clone(),revision_id:revision}})
+    }).await
+}
+
+pub async fn receipt(actor: &Principal, site: Uuid, operation: &str) -> Result<Option<Receipt>> {
+    accounts::authorize_site(actor, site, SiteCapability::EditDraft).await?;
+    let conn = accounts::site_connection(site).await?;
+    let operation = uuid(operation)?;
+    let key = accounts::site_actor_key(actor);
+    db::query!(conn,"SELECT operation_id::text AS operation_id,content_id::text AS content_id,revision_id::text AS revision_id FROM editorial_receipts WHERE actor_key={key} AND operation_id={operation}::uuid").select_one_as().await
+}
+
+pub async fn list(
+    actor: &Principal,
+    site: Uuid,
+    kind: Kind,
+    after: Option<&str>,
+    size: i64,
+) -> Result<Page<Summary>> {
+    accounts::authorize_site(actor, site, SiteCapability::ReadContent).await?;
+    let conn = accounts::site_connection(site).await?;
+    let kind = kind.as_str();
+    let fetch = page_fetch(size)?;
+    let rows: Vec<Summary> = if let Some(after) = after {
+        let cursor = uuid(after)?;
+        if !db::query!(
+            conn,
+            "SELECT EXISTS(SELECT 1 FROM editorial_content WHERE id={cursor}::uuid AND kind={kind})"
+        )
+        .scalar::<bool>()
+        .await?
+        .unwrap_or(false)
+        {
+            return Err(invalid("invalid_content_cursor"));
+        }
+        db::query!(conn,"SELECT c.id::text AS id,c.kind,c.head_revision::text AS head_revision,r.title,r.route,c.created_at::text AS created_at,r.created_at::text AS modified_at,p.intended_revision::text AS intended_revision,p.active_revision::text AS active_revision FROM editorial_content c JOIN editorial_revisions r ON r.id=c.head_revision LEFT JOIN publication_content p ON p.content_id=c.id WHERE c.kind={kind} AND (c.created_at,c.id)<(SELECT created_at,id FROM editorial_content WHERE id={cursor}::uuid) ORDER BY c.created_at DESC,c.id DESC LIMIT {fetch}").select_as().await?
+    } else {
+        db::query!(conn,"SELECT c.id::text AS id,c.kind,c.head_revision::text AS head_revision,r.title,r.route,c.created_at::text AS created_at,r.created_at::text AS modified_at,p.intended_revision::text AS intended_revision,p.active_revision::text AS active_revision FROM editorial_content c JOIN editorial_revisions r ON r.id=c.head_revision LEFT JOIN publication_content p ON p.content_id=c.id WHERE c.kind={kind} ORDER BY c.created_at DESC,c.id DESC LIMIT {fetch}").select_as().await?
+    };
+    Ok(page(rows, size, |r| &r.id))
+}
+
+/// The exact owning revision projection is shared by ordinary single reads
+/// and publication's streamed set read. A null revision explicitly means head;
+/// publication always passes an immutable non-null revision identity.
+/// Keep both exact key lookups parameterized: PostgreSQL estimates JSON
+/// recordsets independently of their actual length, and a flattened join
+/// can otherwise scan the entire content/history table for a single edit.
+pub(crate) fn revision_query(conn: &db::Connection, selected: &Value) -> db::Query<'static> {
+    db::query!(conn,"SELECT c.id::text AS content_id,c.kind,c.head_revision::text AS head_revision,r.id::text AS revision_id,r.parent_revision::text AS parent_revision,r.schema_version,r.title,r.description,r.route,r.language,r.direction,r.document,r.actor_key,to_char(r.created_at AT TIME ZONE 'UTC','YYYY-MM-DD\"T\"HH24:MI:SS.US\"Z\"') AS created_at
+        FROM jsonb_to_recordset({selected}::jsonb) AS wanted(content_id uuid,revision_id uuid)
+        CROSS JOIN LATERAL (SELECT c.* FROM editorial_content c WHERE c.id=wanted.content_id OFFSET 0) c
+        CROSS JOIN LATERAL (SELECT r.* FROM editorial_revisions r WHERE r.content_id=c.id AND r.id=COALESCE(wanted.revision_id,c.head_revision) OFFSET 0) r
+        ORDER BY c.id")
+}
+
+pub(crate) async fn exact_revision(
+    conn: &db::Connection,
+    id: &str,
+    revision: Option<&str>,
+) -> Result<Revision> {
+    let id = uuid(id)?;
+    let revision = revision.map(uuid).transpose()?;
+    let selected = serde_json::json!([{"content_id":id,"revision_id":revision}]);
+    revision_query(conn, &selected)
+        .select_one_as()
+        .await?
+        .ok_or_else(|| laravel::abort(404))
+}
+
+pub async fn open(
+    actor: &Principal,
+    site: Uuid,
+    id: &str,
+    revision: Option<&str>,
+) -> Result<OpenRevision> {
+    accounts::authorize_site(actor, site, SiteCapability::ReadContent).await?;
+    let conn = accounts::site_connection(site).await?;
+    let revision = exact_revision(&conn, id, revision).await?;
+    let document_error = Document::parse(revision.schema_version, &revision.document)
+        .err()
+        .map(|e| e.to_string());
+    let id = &revision.content_id;
+    let edit_lock = db::query!(conn,"SELECT id::text AS id,actor_key,acquired_at::text AS acquired_at FROM editorial_edit_locks WHERE content_id={id}::uuid AND released_at IS NULL").select_one_as().await?;
+    Ok(OpenRevision {
+        revision,
+        document_error,
+        edit_lock,
+    })
+}
+
+pub async fn history(
+    actor: &Principal,
+    site: Uuid,
+    id: &str,
+    after: Option<&str>,
+    size: i64,
+) -> Result<Page<RevisionInfo>> {
+    accounts::authorize_site(actor, site, SiteCapability::ReadContent).await?;
+    let conn = accounts::site_connection(site).await?;
+    let id = uuid(id)?;
+    let fetch = page_fetch(size)?;
+    if !db::query!(
+        conn,
+        "SELECT EXISTS(SELECT 1 FROM editorial_content WHERE id={id}::uuid)"
+    )
+    .scalar::<bool>()
+    .await?
+    .unwrap_or(false)
+    {
+        return Err(laravel::abort(404));
+    }
+    let rows: Vec<RevisionInfo> = if let Some(after) = after {
+        let cursor = uuid(after)?;
+        if !db::query!(conn,"SELECT EXISTS(SELECT 1 FROM editorial_revisions WHERE content_id={id}::uuid AND id={cursor}::uuid)").scalar::<bool>().await?.unwrap_or(false) {
+            return Err(invalid("invalid_history_cursor"));
+        }
+        db::query!(conn,"SELECT id::text AS id,parent_revision::text AS parent_revision,title,route,created_at::text AS created_at,actor_key FROM editorial_revisions WHERE content_id={id}::uuid AND (created_at,id)<(SELECT created_at,id FROM editorial_revisions WHERE id={cursor}::uuid) ORDER BY created_at DESC,id DESC LIMIT {fetch}").select_as().await?
+    } else {
+        db::query!(conn,"SELECT id::text AS id,parent_revision::text AS parent_revision,title,route,created_at::text AS created_at,actor_key FROM editorial_revisions WHERE content_id={id}::uuid ORDER BY created_at DESC,id DESC LIMIT {fetch}").select_as().await?
+    };
+    Ok(page(rows, size, |r| &r.id))
+}
+
+/// A lock identity is never reused. Retained acquisition/release metadata
+/// records actual effects; a stale unlock cannot remove a newer lock.
+#[derive(Debug, Clone, Serialize, db::FromRow)]
+pub struct EditLock {
+    pub id: String,
+    pub actor_key: String,
+    pub acquired_at: String,
+}
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct LockChange {
+    pub content_id: String,
+    pub lock_id: String,
+    pub acquire: bool,
+}
+#[derive(Debug, Serialize)]
+pub struct LockOutcome {
+    pub status: &'static str,
+    pub edit_lock: Option<EditLock>,
+}
+pub async fn change_lock(actor: &Principal, site: Uuid, change: LockChange) -> Result<LockOutcome> {
+    accounts::authorize_site(actor, site, SiteCapability::ReadContent).await?;
+    accounts::authorize_site(actor, site, SiteCapability::EditDraft).await?;
+    let id = uuid(&change.content_id)?;
+    let lock_id = uuid(&change.lock_id)?;
+    let key = accounts::site_actor_key(actor);
+    let conn = accounts::site_connection(site).await?;
+    conn.transaction(async |tx| {
+        accounts::admit_site_mutation(tx, actor, site, SiteCapability::EditDraft).await?;
+        accounts::authorize_site(actor, site, SiteCapability::ReadContent).await?;
+        if !db::query!(tx,"SELECT EXISTS(SELECT 1 FROM editorial_content WHERE id={id}::uuid)").scalar::<bool>().await?.unwrap_or(false) {
+            return Err(laravel::abort(404));
+        }
+        let current: Option<EditLock> = db::query!(tx,"SELECT id::text AS id,actor_key,acquired_at::text AS acquired_at FROM editorial_edit_locks WHERE content_id={id}::uuid AND released_at IS NULL").select_one_as().await?;
+        let status = if change.acquire {
+            match &current {
+                Some(lock) if lock.id == lock_id && lock.actor_key == key => "unchanged",
+                Some(_) => "conflict",
+                None => {
+                    let inserted = db::query!(tx,"INSERT INTO editorial_edit_locks(id,content_id,actor_key) VALUES({lock_id}::uuid,{id}::uuid,{key}) ON CONFLICT(id) DO NOTHING RETURNING id::text").scalar::<String>().await?;
+                    if inserted.is_some() { "acquired" } else { "conflict" }
+                }
+            }
+        } else if let Some(lock) = &current {
+            if lock.id != lock_id {
+                "conflict"
+            } else {
+                if lock.actor_key != key {
+                    accounts::authorize_site(actor,site,SiteCapability::RecoverEditLock).await?;
+                }
+                db::query!(tx,"UPDATE editorial_edit_locks SET released_at=statement_timestamp(),released_by={key} WHERE id={lock_id}::uuid AND released_at IS NULL").statement().await?;
+                "released"
+            }
+        } else {
+            "unchanged"
+        };
+        let edit_lock = db::query!(tx,"SELECT id::text AS id,actor_key,acquired_at::text AS acquired_at FROM editorial_edit_locks WHERE content_id={id}::uuid AND released_at IS NULL").select_one_as().await?;
+        Ok(LockOutcome { status, edit_lock })
+    }).await
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Restore {
+    pub operation_id: String,
+    pub content_id: String,
+    pub revision_id: String,
+    pub expected_head: String,
+}
+/// Restore the authoritative retained source, not a browser reserialization.
+/// The normal save path admits its references, respects locks, and records
+/// a new immutable revision and exact receipt.
+pub async fn restore(actor: &Principal, site: Uuid, request: Restore) -> Result<SaveOutcome> {
+    accounts::authorize_site(actor, site, SiteCapability::ReadContent).await?;
+    accounts::authorize_site(actor, site, SiteCapability::EditDraft).await?;
+    let conn = accounts::site_connection(site).await?;
+    let revision = exact_revision(&conn, &request.content_id, Some(&request.revision_id)).await?;
+    let source = revision.revision_id.clone();
+    let draft = draft_from_revision(revision, request.operation_id, request.expected_head)?;
+    save_inner(
+        actor,
+        site,
+        draft,
+        Some(MutationProvenance::Restore(source)),
+    )
+    .await
+}
+
+enum MutationProvenance {
+    Restore(String),
+    MediaUpdate(MediaRef, MediaRef),
+}
+
+fn draft_from_revision(
+    revision: Revision,
+    operation_id: String,
+    expected_head: String,
+) -> Result<Draft> {
+    let kind = match revision.kind.as_str() {
+        "post" => Kind::Post,
+        "page" => Kind::Page,
+        _ => return Err(invalid("invalid_content_kind")),
+    };
+    let direction = match revision.direction.as_str() {
+        "ltr" => Direction::Ltr,
+        "rtl" => Direction::Rtl,
+        "auto" => Direction::Auto,
+        _ => return Err(invalid("invalid_content_direction")),
+    };
+    Ok(Draft {
+        operation_id,
+        content_id: revision.content_id,
+        expected_head: Some(expected_head),
+        kind,
+        schema_version: revision.schema_version,
+        title: revision.title,
+        description: revision.description,
+        route: revision.route,
+        language: revision.language,
+        direction,
+        document: revision.document,
+    })
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct UsageSelection {
+    pub operation_id: String,
+    pub content_id: String,
+    pub expected_head: String,
+}
+
+/// Edit only the exact reviewed source reference in the reviewed immutable
+/// document. Reuse the regular draft admission, locks and exact receipt;
+/// a concurrent edit cannot be overwritten by this operation.
+pub(crate) async fn replace_media_usage(
+    actor: &Principal,
+    site: Uuid,
+    selection: UsageSelection,
+    from: &MediaRef,
+    to: &MediaRef,
+) -> Result<Option<SaveOutcome>> {
+    accounts::authorize_site(actor, site, SiteCapability::ManageMedia).await?;
+    accounts::authorize_site(actor, site, SiteCapability::ReadContent).await?;
+    let conn = accounts::site_connection(site).await?;
+    let revision =
+        exact_revision(&conn, &selection.content_id, Some(&selection.expected_head)).await?;
+    let document = Document::parse(revision.schema_version, &revision.document)
+        .map_err(|e| invalid(&e.to_string()))?;
+    if !document.references().contains(from) {
+        return Ok(None);
+    }
+    let mut draft = draft_from_revision(revision, selection.operation_id, selection.expected_head)?;
+    fn replace(value: &mut Value, from: &MediaRef, to: &MediaRef) {
+        if value.get("type").and_then(Value::as_str) == Some("mediaReference")
+            && let Some(attrs) = value.get_mut("attrs").and_then(Value::as_object_mut)
+            && attrs
+                .get("mediaId")
+                .and_then(Value::as_str)
+                .and_then(|s| parse_id(s).ok())
+                .is_some_and(|u| u.to_string() == from.media_id)
+            && attrs
+                .get("sourceRevision")
+                .and_then(Value::as_str)
+                .and_then(|s| parse_id(s).ok())
+                .is_some_and(|u| u.to_string() == from.source_revision)
+        {
+            attrs.insert(
+                "sourceRevision".into(),
+                Value::String(to.source_revision.clone()),
+            );
+        }
+        if let Some(children) = value.get_mut("content").and_then(Value::as_array_mut) {
+            for child in children {
+                replace(child, from, to);
+            }
+        }
+    }
+    replace(&mut draft.document, from, to);
+    Ok(Some(
+        save_inner(
+            actor,
+            site,
+            draft,
+            Some(MutationProvenance::MediaUpdate(from.clone(), to.clone())),
+        )
+        .await?,
+    ))
+}
+
+/// Resolve the document's canonical public address from its owning site,
+/// independently of the management address and interface locale.
+pub(crate) async fn canonical(site: Uuid, route: &str) -> Result<url::Url> {
+    let binding = catalog::find(&site.to_string())
+        .await?
+        .filter(|s| s.enabled)
+        .ok_or_else(|| laravel::abort(404))?
+        .public_binding()?;
+    canonical_at(&binding, route)
+}
+
+pub(crate) fn canonical_at(
+    binding: &crate::sites::binding::Binding,
+    route: &str,
+) -> Result<url::Url> {
+    let path = normalize_path(route).map_err(|_| invalid("invalid_content_route"))?;
+    let full = if binding.base_path() == "/" {
+        path
+    } else if path == "/" {
+        format!("{}/", binding.base_path())
+    } else {
+        format!("{}{path}", binding.base_path())
+    };
+    url::Url::parse(&format!("{}{full}", binding.origin()))
+        .map_err(|_| invalid("invalid_content_route"))
+}
+
+pub fn new_document() -> Value {
+    serde_json::json!({"type":"doc","attrs":{"dir":"auto"},"content":[{"type":"paragraph","attrs":{"dir":"auto"}}]})
+}
+
+pub fn schema_version() -> i32 {
+    SCHEMA_VERSION
+}
