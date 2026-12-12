@@ -375,7 +375,9 @@ async function checkPublicSettingsBrowser(page) {
     await page.getByRole("heading",{name:"Public site settings",exact:true}).waitFor();
     const before=await state();
     await page.getByLabel("Site title",{exact:true}).fill("Browser public settings");
-    await page.getByLabel("Site description",{exact:true}).fill("Versioned public description");
+    // The textarea's retained default text can participate in the label
+    // text read by getByLabel. Locate the associated accessible textbox.
+    await page.getByRole("textbox",{name:/^Site description/}).fill("Versioned public description");
     await page.getByLabel("Opt out of GPTBot training crawling",{exact:true}).check();
     await button("Add link").click();
     await page.getByLabel("Link label",{exact:true}).last().fill("Sample navigation");
