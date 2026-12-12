@@ -12,6 +12,20 @@ fn missing() -> Error {
     Error::msg("Interactive session policy is missing")
 }
 
+/// Capture only the selected site's explicit policy, not the source
+/// installation default or any interactive session payload.
+pub(crate) async fn captured_override(site: uuid::Uuid) -> Result<Option<i32>> {
+    let id = site.to_string();
+    let policy: SitePolicy = db::query!(
+        db::connection("control")?,
+        "SELECT session_idle_minutes, enabled FROM sites WHERE id={id}::uuid"
+    )
+    .select_one_as()
+    .await?
+    .ok_or_else(missing)?;
+    Ok(policy.session_idle_minutes)
+}
+
 pub async fn effective_idle_minutes(scope: Scope) -> Result<i32> {
     let connection = db::connection("control")?;
     match scope {

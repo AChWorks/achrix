@@ -34,6 +34,7 @@ expect_failure() {
     fi
     printf 'PASS: %s\n' "$name"
 }
+cargo test --locked --test web_management postgres_transfer_source -- --ignored --nocapture
 # A real running native application holds the shared installation lease.
 port="$(python3 -c 'import socket; s=socket.socket(); s.bind(("127.0.0.1",0)); print(s.getsockname()[1])')"
 SERVER_HOST=127.0.0.1 SERVER_PORT="$port" "$app" >"$d/server.log" 2>&1 & backend=$!
@@ -66,7 +67,7 @@ with zipfile.ZipFile(d/'site.zip') as z:
     m=json.loads(z.read('manifest.json'))
     assert set(z.namelist())=={'manifest.json','site.dump','private.tar.gz','publication.tar.gz'}
     assert m['site']==os.environ['SITE_A'] and m['source_installation']==os.environ['CONTROL_ID']
-    assert m['format']=='achrix-site-capture-v1'
+    assert m['format']=='achrix-site-capture-v1' and m['session_idle_minutes']==480
     assert set(m['components'])=={'site.dump','private.tar.gz','publication.tar.gz'}
     assert 'database_url' not in json.dumps(m) and 'APP_KEY' not in json.dumps(m)
     with zipfile.ZipFile(d/'tampered.zip','w',allowZip64=True) as bad:
@@ -100,7 +101,7 @@ def url(name):return f"postgres://{name}:{e['CAPTURE_NEW_PASSWORD']}@{e['FIXTURE
 source=json.loads(pathlib.Path(e['ACHRIX_TOPOLOGY_FILE']).read_text())
 t={'installation_id':'40000000-0000-4000-8000-000000000001',
    'control_database_url':url(e['CAPTURE_NEW_CONTROL']),
-   'trusted_hosts':source['trusted_hosts'],
+   'trusted_hosts':source['trusted_hosts']+['transfer.example.test','manage-transfer.example.test'],
    'sites':[{'id':e['SITE_A'],'database_url':url(e['CAPTURE_NEW_SITE']),
              'private_root':str(d/'destination/private'),'publication_root':str(d/'destination/publication')}]}
 p=d/'destination/topology.json';p.write_text(json.dumps(t));p.chmod(0o600)
@@ -119,7 +120,7 @@ test "$(admin -At -d "$new_site" -c "SELECT to_regclass('achrix_ownership') IS N
 rm "$d/destination/private/unrelated.txt"
 restore
 test "$(admin -At -d "$new_control" -c 'SELECT count(*) FROM sites')" = 0
-test "$(admin -At -d "$new_site" -c "SELECT obj_description('public.achrix_ownership'::regclass,'pg_class')")" = "achrix-independent-restore-v1:40000000-0000-4000-8000-000000000001:$SITE_A:$sha:verified"
+test "$(admin -At -d "$new_site" -c "SELECT obj_description('public.achrix_ownership'::regclass,'pg_class')")" = "achrix-independent-restore-v1:40000000-0000-4000-8000-000000000001:$SITE_A:$sha:verified:480"
 restore
 # Model the durable boundary after database/private commit and before
 # publication-root installation. Move only our disposable restored fixture.
@@ -177,9 +178,7 @@ m=json.loads((pathlib.Path(os.environ['CAPTURE_PROOF'])/'manifest.json').read_te
 print(m['public_address']); print(m['management_address']);print(m['preview_address'] or '')
 PY
 )
-# Source A is a root-bound fixture; keeping its existing public binding
-# preserves the canonical addresses of the captured generation. Rebinding
-# is a separate not-yet-qualified product operation.
+# The original binding is used only for the returning-link guard below.
 args=()
 if [[ -n "${bindings[2]}" ]]; then args+=(--preview-origin "${bindings[2]%/}"); fi
 # Model a returning historical link using only the disposable restored
@@ -193,12 +192,51 @@ SQL
 expect_failure restore-returning-shared-link "Restored historical shared links refer to this destination" "$app" achrix:register-site "$SITE_A" --public-origin "${bindings[0]%/}" --management-origin "${bindings[1]%/}" "${args[@]}"
 test "$(admin -At -d "$new_control" -c 'SELECT count(*) FROM sites')" = 0
 test "$(admin -At -d "$new_site" -c "SELECT shared_installation_id FROM accounts WHERE id=$returning_account")" = 40000000-0000-4000-8000-000000000001
-# Revert our isolated test alteration before the ordinary foreign-link proof.
-admin -d "$new_site" -v account="$returning_account" -v source="$CONTROL_ID" <<'SQL' >/dev/null
-UPDATE accounts SET shared_installation_id=:'source'::uuid WHERE id=:'account'::bigint;
-SQL
-"$app" achrix:register-site "$SITE_A" --public-origin "${bindings[0]%/}" --management-origin "${bindings[1]%/}" "${args[@]}"
+# Reconcile through the reviewed protected product operation, preserving the
+# exact former identity without automatically admitting it to the destination.
+review="$("$app" achrix:reconcile-transferred-links --site "$SITE_A" 2>&1)"
+link_digest="$(printf '%s\n' "$review" | python3 -c 'import json,sys; print(json.loads(next(s.split("Returning-link review: ",1)[1] for s in sys.stdin if "Returning-link review: " in s))["digest"])')"
+expect_failure reconcile-stale-review "Returning-link review changed" "$app" achrix:reconcile-transferred-links --site "$SITE_A" --expected-links "$(printf '%064d' 0)"
+"$app" achrix:reconcile-transferred-links --site "$SITE_A" --expected-links "$link_digest"
+"$app" achrix:reconcile-transferred-links --site "$SITE_A" --expected-links "$link_digest"
+test "$(admin -At -d "$new_site" -c "SELECT count(*) FROM account_shared_link_history WHERE account_id=$returning_account AND transfer_review='$link_digest' AND reason='transfer_returning'")" = 1
+test "$(admin -At -d "$new_site" -c "SELECT count(*) FROM accounts WHERE id=$returning_account AND shared_installation_id IS NULL AND shared_credential_id IS NULL")" = 1
+cargo test --locked --test web_management postgres_transfer_access_preparation -- --ignored --nocapture
+target_args=(--public-origin https://transfer.example.test --public-base-path /relocated
+             --management-origin https://manage-transfer.example.test --management-base-path /ops)
+old_generation="$(admin -At -d "$new_site" -c 'SELECT active_generation FROM publication_state')"
+operation="$(python3 -c 'import uuid; print(uuid.uuid4())')"
+prepare() {
+    "$app" achrix:prepare-transferred-publication --site "$SITE_A" "${target_args[@]}"         --operation-id "$operation" --expected-generation "$old_generation"
+}
+expect_failure restore-stale-binding "requires active-only regeneration" "$app" achrix:register-site "$SITE_A" "${target_args[@]}"
+"$app" achrix:status --site "$SITE_A" >"$d/prepared-status.log" 2>&1
+grep -Fq "$old_generation" "$d/prepared-status.log"
+grep -Fq 'site session override: 480' "$d/prepared-status.log"
+prepare
+new_generation="$(admin -At -d "$new_site" -c 'SELECT active_generation FROM publication_state')"
+test "$new_generation" != "$old_generation"
+prepare
+test "$(admin -At -d "$new_site" -c 'SELECT active_generation FROM publication_state')" = "$new_generation"
+test "$(admin -At -d "$new_control" -c 'SELECT count(*) FROM sites')" = 0
+test "$(admin -At -d "${FIXTURE_PREFIX}_a" -c 'SELECT active_generation FROM publication_state')" = "$old_generation"
+python3 - <<'PY2'
+import os, subprocess
+def query(db, sql):
+    return subprocess.check_output(['psql','-X','-At','-v','ON_ERROR_STOP=1','-d',db,'-c',sql],text=True).strip()
+source=os.environ['FIXTURE_PREFIX']+'_a'
+target=os.environ['CAPTURE_NEW_SITE']
+for sql in [
+    'SELECT content_id,kind,bucket,intended_revision,active_revision,first_published_at,archive_month,archive_page,dirty FROM publication_content ORDER BY content_id',
+    'SELECT intent_version FROM publication_state',
+    'SELECT theme_revision,settings_revision FROM publication_generations WHERE id=(SELECT active_generation FROM publication_state)',
+]:
+    assert query(source,sql)==query(target,sql),sql
+print('PASS: active-only generation preserves intent, active revisions and selection history')
+PY2
+"$app" achrix:register-site "$SITE_A" "${target_args[@]}"
 "$app" achrix:ready --site "$SITE_A"
+test "$(admin -At -d "$new_control" -c "SELECT session_idle_minutes FROM sites WHERE id='$SITE_A'::uuid")" = 480
 test "$(admin -At -d "$new_control" -c 'SELECT count(*) FROM interactive_sessions')" = 0
 test "$(admin -At -d "$new_control" -c 'SELECT count(*) FROM shared_credentials')" = 0
 test "$(admin -At -d "$new_control" -c 'SELECT count(*) FROM shared_site_candidates')" = 0

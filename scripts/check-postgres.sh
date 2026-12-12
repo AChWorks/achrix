@@ -184,7 +184,7 @@ test "$(admin -At -d "${prefix}_a" -c 'SELECT count(*) FROM migrations')" = 0
 migrate "site:$a"
 migrate "site:$b"
 for scope in control a b; do
-    expected=9; target="site:$a"
+    expected=10; target="site:$a"
     if [[ "$scope" = control ]]; then expected=8; target=control; elif [[ "$scope" = b ]]; then target="site:$b"; fi
     migrate "$target"
     test "$(admin -At -d "${prefix}_$scope" -c 'SELECT count(*) FROM migrations')" = "$expected"
@@ -219,7 +219,7 @@ migrate control
 test "$(admin -At -d "${prefix}_control" -c "SELECT public_base_path='/' AND management_base_path='/' FROM sites WHERE id='$a'")" = t
 test "$(admin -At -d "${prefix}_control" -c 'SELECT idle_minutes FROM interactive_session_defaults')" = 129600
 # Reenter the previous common migration prefix before initial site setup.
-admin -d "${prefix}_a" -c "DROP TABLE theme_state, theme_revisions, themes, theme_assets, public_settings_state, public_settings_revisions, editorial_edit_locks, publication_operations, publication_collections, publication_routes, publication_content, publication_state, publication_generations, publication_edges, publication_nodes, editorial_revision_media, media_representations, media_sources, media_assets, editorial_receipts, editorial_revisions, editorial_content CASCADE; DROP TABLE accounts, credentials; DELETE FROM migrations WHERE migration IN ('0003_accounts','0007_editorial','0008_publication','0009_editorial_locks','0010_media_version_lookup','0011_public_settings','0012_theme_author','0013_themes')" >/dev/null
+admin -d "${prefix}_a" -c "DROP TABLE theme_state, theme_revisions, themes, theme_assets, public_settings_state, public_settings_revisions, editorial_edit_locks, publication_operations, publication_collections, publication_routes, publication_content, publication_state, publication_generations, publication_edges, publication_nodes, editorial_revision_media, media_representations, media_sources, media_assets, editorial_receipts, editorial_revisions, editorial_content CASCADE; DROP TABLE account_shared_link_history, accounts, credentials; DELETE FROM migrations WHERE migration IN ('0003_accounts','0007_editorial','0008_publication','0009_editorial_locks','0010_media_version_lookup','0011_public_settings','0012_theme_author','0013_themes','0015_shared_link_provenance')" >/dev/null
 migrate "site:$a"
 # Exercise the actual one-site configuration before registration of B or
 # creation of a Control administrator. The CLI is registered in the installed
@@ -278,7 +278,7 @@ test "$(admin -At -d "${prefix}_b" -c 'SELECT identity FROM achrix_ownership')" 
 admin -d "${prefix}_a" -c 'ALTER TABLE migrations RENAME TO migrations_saved' >/dev/null
 expect_failure missing-native-history "incompatible migration history" "$app" achrix:ready --site "$a"
 test "$(admin -At -d "${prefix}_a" -c "SELECT to_regclass('public.migrations') IS NULL")" = t
-test "$(admin -At -d "${prefix}_a" -c 'SELECT count(*) FROM migrations_saved')" = 9
+test "$(admin -At -d "${prefix}_a" -c 'SELECT count(*) FROM migrations_saved')" = 10
 expect_failure owned-missing-history-migration "incompatible migration history" env ACHRIX_MIGRATION_TARGET="site:$a" "$app" migrate --force
 admin -d "${prefix}_a" -c 'ALTER TABLE migrations_saved RENAME TO migrations' >/dev/null
 admin -d "${prefix}_b" -c "UPDATE migrations SET migration='retained_unknown_history' WHERE migration='0001_database_ownership'" >/dev/null
@@ -288,7 +288,7 @@ admin -d "${prefix}_b" -c "UPDATE migrations SET migration='0001_database_owners
 "$app" achrix:ready
 # The Control and A prefixes were exercised before initial setup. Reenter
 # B's previous common prefix without touching the retained A administrator.
-admin -d "${prefix}_b" -c "DROP TABLE theme_state, theme_revisions, themes, theme_assets, public_settings_state, public_settings_revisions, editorial_edit_locks, publication_operations, publication_collections, publication_routes, publication_content, publication_state, publication_generations, publication_edges, publication_nodes, editorial_revision_media, media_representations, media_sources, media_assets, editorial_receipts, editorial_revisions, editorial_content CASCADE; DROP TABLE accounts, credentials; DELETE FROM migrations WHERE migration IN ('0003_accounts','0007_editorial','0008_publication','0009_editorial_locks','0010_media_version_lookup','0011_public_settings','0012_theme_author','0013_themes')" >/dev/null
+admin -d "${prefix}_b" -c "DROP TABLE theme_state, theme_revisions, themes, theme_assets, public_settings_state, public_settings_revisions, editorial_edit_locks, publication_operations, publication_collections, publication_routes, publication_content, publication_state, publication_generations, publication_edges, publication_nodes, editorial_revision_media, media_representations, media_sources, media_assets, editorial_receipts, editorial_revisions, editorial_content CASCADE; DROP TABLE account_shared_link_history, accounts, credentials; DELETE FROM migrations WHERE migration IN ('0003_accounts','0007_editorial','0008_publication','0009_editorial_locks','0010_media_version_lookup','0011_public_settings','0012_theme_author','0013_themes','0015_shared_link_provenance')" >/dev/null
 migrate "site:$b"
 test "$(admin -At -d "${prefix}_control" -c 'SELECT count(*) FROM sites')" = 2
 test "$(admin -At -d "${prefix}_a" -c 'SELECT identity FROM achrix_ownership')" = "$a"

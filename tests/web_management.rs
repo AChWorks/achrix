@@ -8,7 +8,7 @@ use laravel::{
     db,
     http::{Middleware, Next, Request, Response},
     task,
-    testing::{MakesHttpRequests, TestResponse},
+    testing::{MakesConsoleRequests, MakesHttpRequests, TestResponse},
     time::ToSpan,
 };
 use serde_json::{Value, json};
@@ -2705,16 +2705,304 @@ async fn postgres_themes() -> Result<()> {
 }
 
 #[laravel::test]
+#[ignore = "requires the populated disposable source before capture"]
+async fn postgres_transfer_source() -> Result<()> {
+    use app::themes::model::Theme;
+    use uuid::Uuid;
+    let app = application();
+    let signed = login(&app, A, "owner", "synthetic-local-a-password", "local").await;
+    let settings = page(
+        &app,
+        props(&signed)["navigation"]["settings"].as_str().unwrap(),
+        Some(&signed),
+    )
+    .await;
+    let saved = action(
+        &app,
+        props(&settings)["navigation"]["save_settings"]
+            .as_str()
+            .unwrap(),
+        &settings,
+        json!({"minutes":480,"inherit":false}),
+    )
+    .await;
+    assert_eq!(props(&saved)["policy"]["override_minutes"], 480);
+    let review = || async {
+        let r = app
+            .get(format!("{A}?action=publication-review"))
+            .with_cookies_from(&signed)
+            .await;
+        r.assert_ok();
+        r.json()
+    };
+    #[derive(db::FromRow)]
+    struct FixtureMedia {
+        media_id: String,
+        source_id: String,
+    }
+    let media = app.scope(async || {
+        let c = db::connection("site:10000000-0000-4000-8000-000000000002")?;
+        c.query("SELECT s.media_id::text AS media_id,s.id::text AS source_id FROM media_sources s JOIN media_representations r ON r.source_id=s.id ORDER BY s.id LIMIT 1").select_one_as::<FixtureMedia>().await
+    }).await?.expect("source fixture has prepared Media");
+    let id = Uuid::new_v4();
+    let mut draft = json!({"operation_id":Uuid::new_v4(),"content_id":id,"expected_head":null,
+    "kind":"post","schema_version":1,"title":"Transfer active article",
+    "description":"Retained transfer projection","route":"/transfer-old",
+    "language":"en","direction":"ltr","document":{"type":"doc","content":[
+      {"type":"paragraph","content":[{"type":"text","text":"Transfer active body"}]},
+      {"type":"mediaReference","attrs":{"mediaId":media.media_id,"sourceRevision":media.source_id,"alt":"Retained Media"}}
+    ]}});
+    let mut saved = editorial_action(&app, A, &signed, "content-save", draft.clone()).await;
+    saved.assert_ok();
+    let mut revision = saved.json()["receipt"]["revision_id"].clone();
+    let select = async |content: Value, rev: Value| {
+        let r = review().await;
+        editorial_action(&app,A,&signed,"publication-select",json!({"content_id":content,"revision_id":rev,"expected_intent":r["intent_version"],"expected_generation":r["active_generation"]})).await.assert_ok();
+    };
+    select(json!(id), revision.clone()).await;
+    let apply = || async {
+        let r = review().await;
+        let result=editorial_action(&app,A,&signed,"publication-apply",json!({"operation_id":Uuid::new_v4(),"expected_intent":r["intent_version"],"expected_generation":r["active_generation"],"expected_dependencies":r["dependency_digest"]})).await;
+        result.assert_ok();
+        assert_eq!(result.json()["state"], "confirmed");
+    };
+    apply().await;
+    draft["operation_id"] = json!(Uuid::new_v4());
+    draft["expected_head"] = revision;
+    draft["route"] = json!("/transfer-active");
+    saved = editorial_action(&app, A, &signed, "content-save", draft.clone()).await;
+    saved.assert_ok();
+    revision = saved.json()["receipt"]["revision_id"].clone();
+    select(json!(id), revision.clone()).await;
+    let mut theme = Theme::builtin();
+    theme.name = "Transfer active theme".into();
+    theme
+        .sources
+        .css
+        .push_str("\n/* transfer-active-theme */\n");
+    let theme_id = Uuid::new_v4();
+    let active_theme = Uuid::new_v4();
+    editorial_action(
+        &app,
+        A,
+        &signed,
+        "theme-save",
+        json!({"theme_id":theme_id,"revision_id":active_theme,"expected_head":null,"source":theme}),
+    )
+    .await
+    .assert_ok();
+    let r = review().await;
+    editorial_action(&app,A,&signed,"theme-select",json!({"revision_id":active_theme,"expected_intent":r["intent_version"],"expected_generation":r["active_generation"]})).await.assert_ok();
+    let settings = app
+        .get(format!("{A}?action=public-settings"))
+        .with_cookies_from(&signed)
+        .await;
+    settings.assert_ok();
+    let settings = settings.json();
+    let mut value = settings["settings"].clone();
+    value["title"] = json!("Transfer active site");
+    value["discovery"]["noindex"] = json!(false);
+    let active_settings = Uuid::new_v4();
+    editorial_action(&app,A,&signed,"public-settings-save",json!({"revision_id":active_settings,"expected_head":settings["head_revision"],"settings":value})).await.assert_ok();
+    let r = review().await;
+    editorial_action(&app,A,&signed,"public-settings-select",json!({"revision_id":active_settings,"expected_intent":r["intent_version"],"expected_generation":r["active_generation"]})).await.assert_ok();
+    apply().await;
+
+    // Pending changes use the actual domain operations, not fixture SQL.
+    draft["operation_id"] = json!(Uuid::new_v4());
+    draft["expected_head"] = revision;
+    draft["title"] = json!("Transfer pending article");
+    draft["route"] = json!("/transfer-draft");
+    saved = editorial_action(&app, A, &signed, "content-save", draft.clone()).await;
+    saved.assert_ok();
+    select(json!(id), saved.json()["receipt"]["revision_id"].clone()).await;
+    draft["operation_id"] = json!(Uuid::new_v4());
+    draft["expected_head"] = Value::Null;
+    draft["content_id"] = json!(Uuid::new_v4());
+    draft["route"] = json!("/transfer-never-published");
+    saved = editorial_action(&app, A, &signed, "content-save", draft.clone()).await;
+    saved.assert_ok();
+    select(
+        draft["content_id"].clone(),
+        saved.json()["receipt"]["revision_id"].clone(),
+    )
+    .await;
+    theme.name = "Transfer pending theme".into();
+    theme
+        .sources
+        .css
+        .push_str("\n/* transfer-pending-theme */\n");
+    let pending_theme = Uuid::new_v4();
+    editorial_action(&app,A,&signed,"theme-save",json!({"theme_id":theme_id,"revision_id":pending_theme,"expected_head":active_theme,"source":theme})).await.assert_ok();
+    let r = review().await;
+    editorial_action(&app,A,&signed,"theme-select",json!({"revision_id":pending_theme,"expected_intent":r["intent_version"],"expected_generation":r["active_generation"]})).await.assert_ok();
+    value["title"] = json!("Transfer pending site");
+    value["discovery"]["noindex"] = json!(true);
+    let pending_settings = Uuid::new_v4();
+    editorial_action(
+        &app,
+        A,
+        &signed,
+        "public-settings-save",
+        json!({"revision_id":pending_settings,"expected_head":active_settings,"settings":value}),
+    )
+    .await
+    .assert_ok();
+    let r = review().await;
+    editorial_action(&app,A,&signed,"public-settings-select",json!({"revision_id":pending_settings,"expected_intent":r["intent_version"],"expected_generation":r["active_generation"]})).await.assert_ok();
+    let r = review().await;
+    assert_eq!(r["active_theme"], json!(active_theme));
+    assert_eq!(r["intended_theme"], json!(pending_theme));
+    assert_eq!(r["active_settings"], json!(active_settings));
+    assert_eq!(r["intended_settings"], json!(pending_settings));
+    assert!(r["pending_count"].as_i64().unwrap() >= 2);
+    println!(
+        "PASS: populated transfer source has active article, redirect, Media, Theme and Settings with separate pending content, Theme and Settings"
+    );
+    Ok(())
+}
+
+#[laravel::test]
+#[ignore = "requires independent unregistered restored destination from check-site-capture.sh"]
+async fn postgres_transfer_access_preparation() -> Result<()> {
+    let path = PathBuf::from(std::env::var("ACHRIX_TOPOLOGY_FILE").unwrap());
+    let app = app::app::configure_offline(Env::from_process(), Topology::load(&path)?, path)?
+        .with_env("BCRYPT_ROUNDS", "4")
+        .create();
+    let command = "achrix:recover-transferred-admin --site 10000000-0000-4000-8000-000000000002 --operation-id 40000000-0000-4000-8000-000000000009";
+    application().command(command).await.assert_failed();
+    let credentials = |password: &str, confirm: bool| {
+        app.command(command)
+            .expects_question("Administrator username", "transfer-recovery")
+            .expects_password("Administrator password", password)
+            .expects_password("Confirm password", password)
+            .expects_confirmation("Create this destination recovery administrator?", confirm)
+    };
+    credentials("synthetic-transfer-recovery-password", false)
+        .await
+        .assert_successful();
+    credentials("synthetic-transfer-recovery-password", true)
+        .await
+        .assert_successful();
+    credentials("synthetic-transfer-recovery-password", true)
+        .await
+        .assert_successful();
+    credentials("synthetic-different-recovery-password", true)
+        .await
+        .assert_failed();
+    app.scope(async || {
+        let site = db::connection("site:10000000-0000-4000-8000-000000000002")?;
+        assert_eq!(site.query("SELECT count(*) FROM accounts WHERE creation_id='40000000-0000-4000-8000-000000000009' AND administrator AND enabled").scalar::<i64>().await?, Some(1));
+        assert_eq!(db::connection("control")?.query("SELECT count(*) FROM sites").scalar::<i64>().await?, Some(0));
+        Ok::<(), laravel::Error>(())
+    }).await?;
+    println!(
+        "PASS: destination recovery administrator cancellation, create, exact retry, mismatched password refusal and no registration"
+    );
+    Ok(())
+}
+
+#[laravel::test]
 #[ignore = "requires independent restored destination from check-site-capture.sh"]
 async fn postgres_transferred_site() -> Result<()> {
     let app = application();
-    let signed = login(&app, A, "owner", "synthetic-local-a-password", "local").await;
+    let destination = "https://manage-transfer.example.test/ops";
+    let signed = login(
+        &app,
+        destination,
+        "owner",
+        "synthetic-local-a-password",
+        "local",
+    )
+    .await;
     assert_eq!(props(&signed)["actor"]["id"], "1");
-    let posts = page(&app, &format!("{A}?view=posts"), Some(&signed)).await;
+    let recovered = login(
+        &app,
+        destination,
+        "transfer-recovery",
+        "synthetic-transfer-recovery-password",
+        "local",
+    )
+    .await;
+    assert_ne!(props(&recovered)["actor"]["id"], "1");
+    let posts = page(&app, &format!("{destination}?view=posts"), Some(&signed)).await;
     assert_eq!(
         props(&posts)["editorial_context"]["public_address"],
-        "https://a.example.test/"
+        "https://transfer.example.test/relocated"
     );
+    let review = app
+        .get(format!("{destination}?action=publication-review"))
+        .with_cookies_from(&signed)
+        .await;
+    review.assert_ok();
+    let review = review.json();
+    assert!(review["pending_count"].as_i64().unwrap() >= 2);
+    assert!(review["settings_pending"].as_bool().unwrap());
+    assert!(review["theme_pending"].as_bool().unwrap());
+    let tree = app::publication::tree::Tree::new(
+        PathBuf::from(std::env::var("CAPTURE_PROOF").unwrap()).join("destination/publication"),
+    )?;
+    let generation = tree.active()?.expect("active destination generation");
+    let html = std::fs::read_to_string(tree.artifact_path(
+        generation,
+        "/relocated/transfer-active",
+        "html",
+    )?)?;
+    assert!(html.contains("Transfer active article") && html.contains("Transfer active site"));
+    assert!(html.contains("https://transfer.example.test/relocated/transfer-active"));
+    assert!(html.contains("https://transfer.example.test/relocated/_achrix/media/"));
+    assert!(html.contains("https://transfer.example.test/relocated/_achrix/theme/"));
+    assert!(!html.contains("Transfer pending"));
+    assert!(
+        tree.artifact_path(generation, "/transfer-active", "html")
+            .is_err()
+    );
+    assert!(
+        tree.artifact_path(generation, "/relocated/transfer-draft", "html")
+            .is_err()
+    );
+    assert!(
+        tree.artifact_path(generation, "/relocated/transfer-never-published", "html")
+            .is_err()
+    );
+    assert_eq!(
+        std::fs::read_to_string(tree.artifact_path(
+            generation,
+            "/relocated/transfer-old",
+            "redirect"
+        )?)?,
+        "https://transfer.example.test/relocated/transfer-active"
+    );
+    let sitemap = std::fs::read_to_string(tree.artifact_path(
+        generation,
+        "/relocated/sitemap.xml",
+        "xml",
+    )?)?;
+    assert!(sitemap.contains("https://transfer.example.test/relocated/_achrix/sitemaps/"));
+    assert!(!sitemap.contains("https://a.example.test"));
+    if let Some(public) = publication_http::PublicHttp::start(
+        &PathBuf::from(std::env::var("CAPTURE_PROOF").unwrap()).join("destination/publication"),
+    ) {
+        let active = public.request("/relocated/transfer-active", &[]);
+        assert_eq!(active.status, 200);
+        assert!(String::from_utf8_lossy(&active.body).contains("Transfer active article"));
+        let redirect = public.request("/relocated/transfer-old", &[]);
+        assert_eq!(redirect.status, 308);
+        assert_eq!(
+            redirect.header("Location"),
+            Some("https://transfer.example.test/relocated/transfer-active")
+        );
+        for route in [
+            "/transfer-active",
+            "/relocated/transfer-draft",
+            "/relocated/transfer-never-published",
+        ] {
+            assert_eq!(public.request(route, &[]).status, 404);
+        }
+        println!(
+            "PASS: transferred active output and canonical redirect through real Nginx/njs; old and draft paths absent"
+        );
+    }
     app.scope(async || {
         let config = laravel::config();
         let topology = config.section::<Topology>();

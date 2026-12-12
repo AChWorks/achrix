@@ -59,6 +59,7 @@ struct Manifest {
     management_address: String,
     preview_address: Option<String>,
     enabled: bool,
+    session_idle_minutes: Option<i32>,
     build: Build,
     postgres_version: String,
     migrations: Vec<String>,
@@ -365,6 +366,9 @@ fn open_capture<'a>(
         serde_json::from_reader(archive.by_name(MANIFEST).map_err(zip_error)?)?;
     if manifest.format != FORMAT
         || manifest.build.product != "achrix"
+        || manifest
+            .session_idle_minutes
+            .is_some_and(|minutes| minutes <= 0)
         || !manifest.components.contains_key(DATABASE)
         || !manifest.components.contains_key(PRIVATE)
         || manifest
@@ -461,6 +465,7 @@ pub(crate) async fn capture(site: Uuid, requested: PathBuf) -> Result<Capture> {
             .preview_binding()?
             .map(|binding| binding.address()),
         enabled: registered.enabled,
+        session_idle_minutes: crate::sessions::captured_override(site).await?,
         build,
         postgres_version,
         migrations: migrations::expected(scope)

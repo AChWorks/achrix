@@ -443,11 +443,13 @@ pub(crate) async fn restore(site: Uuid, bundle: PathBuf, expected: String) -> Re
         ownership::RESTORE_RECEIPT_PREFIX
     );
     let database_receipt = format!("{receipt}:database");
-    let verified_receipt = format!("{receipt}:verified");
+    let verified_prefix = format!("{receipt}:verified:");
     let connection = db::connection(&scope.connection_name())?;
     let current = ownership::restore_receipt(&connection).await?;
     let committed = current.as_deref() == Some(database_receipt.as_str())
-        || current.as_deref() == Some(verified_receipt.as_str());
+        || current
+            .as_deref()
+            .is_some_and(|value| value.starts_with(&verified_prefix));
     if committed {
         ownership::verify_ready(topology, scope).await?;
     } else {
@@ -460,9 +462,27 @@ pub(crate) async fn restore(site: Uuid, bundle: PathBuf, expected: String) -> Re
         .ok_or_else(|| Error::msg("Cannot observe destination PostgreSQL identity"))?;
     let pg = Postgres::new(topology.site_database_url(site)?)?;
     let expected_receipt = database_receipt.clone();
+    let retained_receipt = current.clone();
+    let completion_prefix = verified_prefix.clone();
     let (manifest, private, publication, pg, observed) =
         task::spawn_blocking(move || -> Result<_> {
             let mut staged = prepare(site, installation, bundle, expected, private, publication)?;
+            let verified_receipt = format!(
+                "{}{}",
+                completion_prefix,
+                staged
+                    .manifest
+                    .session_idle_minutes
+                    .map(|minutes| minutes.to_string())
+                    .unwrap_or_else(|| "inherit".into())
+            );
+            if retained_receipt.as_deref().is_some_and(|value| {
+                value.starts_with(&completion_prefix) && value != verified_receipt
+            }) {
+                return Err(Error::msg(
+                    "Destination restore configuration receipt differs from the trusted capture",
+                ));
+            }
             staged.private.inspect_target(committed)?;
             if let Some(publication) = &mut staged.publication {
                 publication.inspect_target(committed)?;
@@ -479,6 +499,14 @@ pub(crate) async fn restore(site: Uuid, bundle: PathBuf, expected: String) -> Re
             ))
         })
         .await??;
+    let verified_receipt = format!(
+        "{}{}",
+        verified_prefix,
+        manifest
+            .session_idle_minutes
+            .map(|minutes| minutes.to_string())
+            .unwrap_or_else(|| "inherit".into())
+    );
     // Re-observe native transaction and retained history before publishing
     // either root. On interruption, the same capture can resume; unrelated
     // target data never qualifies as a committed retry.

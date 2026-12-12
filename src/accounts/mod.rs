@@ -7,6 +7,7 @@ mod provider;
 mod reassociation;
 mod shared_sites;
 pub(crate) mod switching;
+pub(crate) mod transfer;
 
 pub use credentials::{LoginNamespace, validate_new_password, validate_password_input};
 pub use management::{
@@ -16,7 +17,7 @@ pub use management::{
 };
 pub(crate) use management::{
     InitialAccountState, authorize as authorize_management, bootstrap_initial,
-    inspect_initial_accounts,
+    inspect_initial_accounts, recover_transferred_administrator,
 };
 pub use provider::{Accounts, Principal, login_options, with_login_namespace, with_request_scope};
 pub use reassociation::{
@@ -146,7 +147,7 @@ async fn account_by_id(scope: Scope, id: i64) -> Result<Option<Account>> {
 // Reuse the existing per-owned-database creation gate for short account
 // mutation transactions. Reads and password hashing remain outside it.
 // This is not an installation-wide lock: each physical owner is independent.
-async fn lock_mutation(tx: &mut db::Transaction<'_>) -> Result<()> {
+pub(crate) async fn lock_mutation(tx: &mut db::Transaction<'_>) -> Result<()> {
     tx.query("SELECT singleton FROM achrix_ownership WHERE singleton FOR UPDATE")
         .scalar::<bool>()
         .await?

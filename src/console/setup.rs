@@ -278,6 +278,26 @@ async fn status(
             }
         } else {
             console.info("Site registration: missing");
+            if observed.site.ready() && observed.root_owned {
+                match ownership::verified_restore(topology, id).await {
+                    Ok(Some(metadata)) => {
+                        console.info(format!(
+                            "Independent restore verified; site session override: {}",
+                            metadata
+                                .session_idle_minutes
+                                .map(|minutes| minutes.to_string())
+                                .unwrap_or_else(|| "inherit".into())
+                        ));
+                        let publication = crate::publication::store::transfer_status(id).await?;
+                        console.info(format!(
+                            "Retained publication: {}",
+                            serde_json::to_string(&publication)?
+                        ));
+                    }
+                    Ok(None) => {}
+                    Err(error) => console.warn(error.to_string()),
+                }
+            }
         }
         show_administrator_state(console, observed.account_state);
     } else if configured.len() > 1 {

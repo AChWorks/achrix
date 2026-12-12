@@ -122,6 +122,36 @@ pub(crate) fn validate_profiles(topology: &Topology, sites: &[Site]) -> Result<(
     Ok(())
 }
 
+/// Review the exact proposed registration without changing the catalog.
+pub(crate) fn proposed_registration(
+    topology: &Topology,
+    id: &str,
+    public: &Binding,
+    management: &Binding,
+    preview: Option<&Binding>,
+    inventory: &[Site],
+) -> Result<Vec<Site>> {
+    if inventory.iter().any(|site| site.id == id) {
+        return Err(Error::msg("Transfer destination is already registered"));
+    }
+    if preview.is_some_and(|binding| binding.base_path() != "/") {
+        return Err(Error::msg("Preview binding must be a dedicated origin"));
+    }
+    validate_claim(topology, id, public, management, inventory)?;
+    let mut proposed = inventory.to_vec();
+    proposed.push(Site {
+        id: id.to_owned(),
+        public_origin: public.origin().into(),
+        public_base_path: public.base_path().into(),
+        management_origin: management.origin().into(),
+        management_base_path: management.base_path().into(),
+        preview_origin: preview.map(|binding| binding.origin().into()),
+        enabled: true,
+    });
+    validate_profiles(topology, &proposed)?;
+    Ok(proposed)
+}
+
 pub(crate) async fn all() -> Result<Vec<Site>> {
     db::connection("control")?.query("SELECT id::text AS id, public_origin, public_base_path, management_origin, management_base_path, enabled, preview_origin FROM sites ORDER BY id").select_as().await
 }
@@ -170,7 +200,12 @@ pub async fn register(
     let candidates = all().await?;
     validate_claim(topology, &key, public, management, &candidates)?;
     super::ownership::verify_ready(topology, Scope::Site(id)).await?;
-    if existing.is_none() && super::ownership::verify_restore_registration(topology, id).await? {
+    let restored = if existing.is_none() {
+        super::ownership::verify_restore_registration(topology, id).await?
+    } else {
+        None
+    };
+    if restored.is_some() {
         // The restored roots must exist. Never initialize a new empty root
         // in place of a previously verified retained restore.
         super::private_root::verify(topology, id)?;
@@ -189,7 +224,13 @@ pub async fn register(
             .scalar::<bool>().await?.ok_or_else(|| Error::msg("Missing Control ownership"))?;
         let candidates:Vec<Site>=tx.query("SELECT id::text AS id, public_origin, public_base_path, management_origin, management_base_path, enabled, preview_origin FROM sites ORDER BY id").select_as().await?;
         validate_claim(topology, &key, public, management, &candidates)?;
-        db::query!(tx, "INSERT INTO sites (id, public_origin, public_base_path, management_origin, management_base_path) VALUES ({key}::uuid, {p}, {pp}, {m}, {mp}) ON CONFLICT (id) DO NOTHING").insert().await?;
+        if restored.is_some() {
+            crate::publication::store::verify_transferred_projection(
+                topology, id, public, management, preview, &candidates
+            ).await?;
+        }
+        let idle = restored.and_then(|metadata| metadata.session_idle_minutes);
+        db::query!(tx, "INSERT INTO sites (id, public_origin, public_base_path, management_origin, management_base_path, session_idle_minutes) VALUES ({key}::uuid, {p}, {pp}, {m}, {mp}, {idle}) ON CONFLICT (id) DO NOTHING").insert().await?;
         if let Some(origin)=&requested_preview{
             db::query!(tx,"UPDATE sites SET preview_origin={origin} WHERE id={key}::uuid AND preview_origin IS NULL").statement().await?;
         }

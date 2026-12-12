@@ -92,6 +92,110 @@ async fn restore_site(
     Ok(())
 }
 
+/// Review or explicitly reconcile historical links returning to this installation.
+#[command("achrix:reconcile-transferred-links")]
+async fn reconcile_transferred_links(
+    #[arg(long)] site: String,
+    #[arg(long)] expected_links: Option<String>,
+    console: &mut Console,
+) -> laravel::Result<()> {
+    let site = parse_id(&site)?;
+    if let Some(expected) = expected_links {
+        let result = crate::accounts::transfer::reconcile_returning(site, &expected).await?;
+        console.success(format!(
+            "Returning-link reconciliation: {}",
+            serde_json::to_string(&result)?
+        ));
+    } else {
+        let review = crate::accounts::transfer::review_returning(site).await?;
+        console.info(format!(
+            "Returning-link review: {}",
+            serde_json::to_string(&review)?
+        ));
+        console.info("Review the account references; supply --expected-links with this digest to detach them while retaining provenance. No changes made.");
+    }
+    Ok(())
+}
+
+/// Create a separate local recovery administrator for a verified unregistered restore.
+#[command("achrix:recover-transferred-admin")]
+async fn recover_transferred_admin(
+    #[arg(long)] site: String,
+    #[arg(long)] operation_id: String,
+    console: &mut Console,
+) -> laravel::Result<()> {
+    use crate::accounts::CreationOutcome;
+    let site = parse_id(&site)?;
+    let operation_id = parse_id(&operation_id)?;
+    crate::accounts::transfer::review_returning(site).await?;
+    console.info(format!(
+        "Independent destination {site}, recovery operation {operation_id}"
+    ));
+    console.info("Creates a distinct local administrator or verifies an exact retained match. Existing accounts and credentials are not reset.");
+    let (login, password) = initial_credentials(console, false).await?;
+    if !console
+        .confirm("Create this destination recovery administrator?")
+        .default(false)
+        .await?
+    {
+        console.info("Cancelled; no account was changed.");
+        return Ok(());
+    }
+    match crate::accounts::recover_transferred_administrator(site, operation_id, &login, &password)
+        .await?
+    {
+        CreationOutcome::Created(id) => {
+            console.success(format!("Destination administrator created: account {id}"))
+        }
+        CreationOutcome::CurrentStateMatches(id) => console.success(format!(
+            "Destination administrator retained match: account {id}"
+        )),
+    }
+    Ok(())
+}
+
+/// Rebuild only the active publication for a verified unregistered restore.
+#[command("achrix:prepare-transferred-publication")]
+async fn prepare_transferred_publication(
+    #[arg(long)] site: String,
+    #[arg(long)] public_origin: String,
+    #[arg(long)] management_origin: String,
+    #[arg(long)] public_base_path: Option<String>,
+    #[arg(long)] management_base_path: Option<String>,
+    #[arg(long)] preview_origin: Option<String>,
+    #[arg(long)] operation_id: String,
+    #[arg(long)] expected_generation: String,
+    console: &mut Console,
+) -> laravel::Result<()> {
+    let public = Binding::from_parts(&public_origin, public_base_path.as_deref().unwrap_or("/"))?;
+    let management = Binding::from_parts(
+        &management_origin,
+        management_base_path.as_deref().unwrap_or("/"),
+    )?;
+    let preview = preview_origin
+        .as_deref()
+        .map(|value| Binding::from_parts(value, "/"))
+        .transpose()?;
+    console.info(format!("Destination site {site}: public={} management={}; reviewed active generation {expected_generation}", public.address(), management.address()));
+    let result = crate::publication::store::prepare_transferred_publication(
+        parse_id(&site)?,
+        public,
+        management,
+        preview,
+        operation_id,
+        expected_generation,
+    )
+    .await?;
+    console.success(format!(
+        "Destination publication operation {}: {} generation {}",
+        result.operation_id,
+        result.state,
+        result.generation.as_deref().unwrap_or("none")
+    ));
+    console.info("Only the retained active publication was regenerated. No registration, ingress activation, source retirement or draft publication was performed.");
+    Ok(())
+}
+
 /// Verify an exact portable capture without extracting or restoring it.
 #[command("achrix:verify-capture")]
 async fn verify_capture(

@@ -25,7 +25,16 @@ fn run() -> Result<ExitCode> {
         .iter()
         .find(|arg| !arg.starts_with('-'))
         .map(String::as_str);
-    let offline_site = matches!(command, Some("achrix:capture-site" | "achrix:restore-site"));
+    let offline_site = matches!(
+        command,
+        Some(
+            "achrix:capture-site"
+                | "achrix:restore-site"
+                | "achrix:prepare-transferred-publication"
+                | "achrix:reconcile-transferred-links"
+                | "achrix:recover-transferred-admin"
+        )
+    );
     // Host-managed migration must exclude enrolled runtime writers. The
     // existing native migration admission/ownership checks still apply.
     let offline_migration = command == Some("migrate")

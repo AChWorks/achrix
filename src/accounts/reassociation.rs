@@ -151,6 +151,7 @@ pub async fn recover_shared(
             && credentials::shared_by_id(parse_id(id)?).await?.is_some() {
             return Err(conflict());
         }
+        super::transfer::retain_link(tx, account_id, "explicit_recovery").await?;
         super::shared_sites::remember(site, shared_id).await?;
         let id = &shared.id;
         let changed = db::query!(tx, "UPDATE accounts SET shared_installation_id={own_installation}::uuid, shared_credential_id={id}::uuid, epoch=epoch+1 WHERE id={account_id} AND epoch={expected_epoch} AND local_credential_id IS NULL AND NOT EXISTS (SELECT 1 FROM accounts WHERE shared_installation_id={own_installation}::uuid AND shared_credential_id={id}::uuid)").update().await?;

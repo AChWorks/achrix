@@ -146,34 +146,41 @@ pub(crate) async fn restore_receipt(connection: &Connection) -> Result<Option<St
 /// Do not let ordinary initial registration claim an empty publication root
 /// after an interrupted independent restore. The exact verified restore
 /// must finish before registration can own ingress.
-pub(crate) async fn verify_restore_registration(
+#[derive(Clone, Copy)]
+pub(crate) struct VerifiedRestore {
+    pub session_idle_minutes: Option<i32>,
+}
+
+pub(crate) async fn verified_restore(
     topology: &Topology,
     id: uuid::Uuid,
-) -> Result<bool> {
+) -> Result<Option<VerifiedRestore>> {
     let scope = Scope::Site(id);
     let connection = db::connection(&scope.connection_name())?;
     let receipt = restore_receipt(&connection).await?;
     let Some(receipt) = receipt.filter(|value| value.starts_with(RESTORE_RECEIPT_PREFIX)) else {
-        return Ok(false);
+        return Ok(None);
     };
     let prefix = format!(
         "{RESTORE_RECEIPT_PREFIX}{}:{id}:",
         topology.identity(Scope::Control)
     );
-    if !receipt
-        .strip_prefix(&prefix)
-        .and_then(|value| value.strip_suffix(":verified"))
-        .is_some_and(|value| {
-            value.len() == 64
-                && value
-                    .bytes()
-                    .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
-        })
-    {
-        return Err(Error::msg(
-            "Independent restore is not verified for this installation; complete the exact restore before registering the site",
-        ));
-    }
+    let metadata = receipt.strip_prefix(&prefix).and_then(|value| value.split_once(":verified:")).and_then(|(digest, idle)| {
+        if digest.len() != 64 || !digest.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)) { return None; }
+        let session_idle_minutes = if idle == "inherit" { None } else { Some(idle.parse::<i32>().ok().filter(|minutes| *minutes > 0)?) };
+        Some(VerifiedRestore { session_idle_minutes })
+    }).ok_or_else(|| Error::msg("Independent restore is not verified for this installation; complete the exact restore before registering the site"))?;
+    Ok(Some(metadata))
+}
+
+pub(crate) async fn verify_restore_registration(
+    topology: &Topology,
+    id: uuid::Uuid,
+) -> Result<Option<VerifiedRestore>> {
+    let Some(restored) = verified_restore(topology, id).await? else {
+        return Ok(None);
+    };
+    let connection = db::connection(&Scope::Site(id).connection_name())?;
     // A round-trip transfer can retain a historical link to this very
     // installation. Ordinary admission would interpret it as current
     // authority. Keep provenance intact but do not admit such a link
@@ -191,7 +198,7 @@ pub(crate) async fn verify_restore_registration(
             "Restored historical shared links refer to this destination; explicit reconciliation is required before registration",
         ));
     }
-    Ok(true)
+    Ok(Some(restored))
 }
 
 /// An independent import must have a genuinely empty, independently owned
