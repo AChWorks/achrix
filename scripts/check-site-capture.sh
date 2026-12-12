@@ -182,6 +182,7 @@ source=json.loads(pathlib.Path(e['ACHRIX_TOPOLOGY_FILE']).read_text())
 t={'installation_id':'40000000-0000-4000-8000-000000000001',
    'control_database_url':url(e['CAPTURE_NEW_CONTROL']),
    'control_management_url':'https://control-transfer.example.test/',
+   'trusted_proxies':['127.0.0.1'],
    'trusted_hosts':source['trusted_hosts']+['transfer.example.test','manage-transfer.example.test','control-transfer.example.test','control-transfer-next.example.test','exec-transfer.example.test','exec-preview.example.test'],
    'sites':[{'id':e['SITE_A'],'database_url':url(e['CAPTURE_NEW_SITE']),
               'private_root':str(d/'destination/private'),'publication_root':str(d/'destination/publication')},
