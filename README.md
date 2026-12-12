@@ -17,7 +17,7 @@ cargo test --locked
 cargo clippy --locked --all-targets -- -D warnings
 ```
 
-See the [initial development profile](docs/operations.md#initial-development-profile) for explicit configuration, migrations, site registration, initial administrator setup, readiness and real PostgreSQL integration checks. Internal account operations and scoped PostgreSQL sessions use native Laravel Rust mechanisms. The initial management surface supports verified binding-relative login, scoped logout, account and selected-site administration, idle-policy settings, explicit shared-site sign-on and existing-account association/recovery. The protected guided setup prepares a pre-provisioned site through the native lifecycle. Public publication, distinct compatible-version qualification and supported production hosting remain unfinished.
+See the [initial development profile](docs/operations.md#initial-development-profile) for explicit configuration, migrations, site registration, initial administrator setup, readiness and real PostgreSQL integration checks. Internal account operations and scoped PostgreSQL sessions use native Laravel Rust mechanisms. The initial management surface supports verified binding-relative login, scoped logout, account and selected-site administration, idle-policy settings, explicit shared-site sign-on and existing-account association/recovery. The protected guided setup prepares a pre-provisioned site through the native lifecycle. The bounded retained-data development-build transition is qualified in [Package A](https://github.com/AChWorks/achrix/issues/151). Public publication, supported production hosting and a production installer/updater remain unfinished.
 
 ## Project map
 
