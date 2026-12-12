@@ -596,7 +596,7 @@ async function checkEditorialBrowser(page, context) {
     page.once("dialog",dialog=>dialog.accept());
     await page.getByRole("button",{name:/Update selected drafts/}).click();
     await status("Review the outcome of each selected draft.");
-    await page.getByRole("link",{name:"Open revision",exact:true}).waitFor();
+    await page.getByRole("link",{name:"Open",exact:true}).waitFor();
     await createVersion.check();
     await page.locator('input[type="file"]').setInputFiles({name:"browser-next-version.png",mimeType:"image/png",buffer:Buffer.from(image,"base64")});
     await button("Upload image").click();
