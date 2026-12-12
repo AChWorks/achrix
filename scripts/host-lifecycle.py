@@ -114,7 +114,7 @@ def systemctl(*args, capture=False, allow_failure=False):
 
 
 def unit_state(name):
-    result = systemctl("show", name, "--no-pager", "--property=LoadState,ActiveState,MainPID,FragmentPath,DropInPaths,UnitFileState",
+    result = systemctl("show", name, "--no-pager", "--property=LoadState,ActiveState,MainPID,FragmentPath,DropInPaths,UnitFileState,Result",
                        capture=True, allow_failure=True)
     fields = dict(line.split("=", 1) for line in result.stdout.splitlines() if "=" in line)
     require("LoadState" in fields and "ActiveState" in fields,
@@ -450,11 +450,32 @@ class Installation:
         except (OSError, KeyError, ValueError):
             return False
 
+    def activation_diagnostic(self, state):
+        if state.get("Result") == "start-limit-hit" and state.get("MainPID", "0") == "0":
+            raise HostError(f"Owned service start limit reached; inspect systemctl --user status {self.unit} and its journal, then explicitly retry the exact operation. Automatic restart protection remains enabled.")
+
+    def start_owned(self, digest, timeout, restart=False):
+        # Only a new explicitly authorized activation may clear this owned
+        # unit's already-observed start-limit failure. Never retry in a loop
+        # or weaken systemd's automatic crash-loop protection.
+        require(not self.pending.exists(), "Cannot activate while a transition still inhibits service start")
+        state = self.owned_unit()
+        if state.get("Result") == "start-limit-hit" and state.get("MainPID", "0") == "0":
+            print("Retrying the exact owned service after its retained start-limit failure", file=sys.stderr)
+            systemctl("reset-failed", self.unit)
+        try:
+            systemctl("restart" if restart else "start", self.unit)
+        except HostError:
+            self.activation_diagnostic(self.owned_unit())
+            raise
+        self.health(digest, timeout)
+
     def health(self, digest, timeout):
         until = time.monotonic() + timeout
         error = "No healthy response observed"
         while True:
             state = self.owned_unit()
+            self.activation_diagnostic(state)
             if state["ActiveState"] == "active" and self.listener_matches(state, digest):
                 conn = http.client.HTTPConnection("127.0.0.1", self.config["port"], timeout=2)
                 try:
@@ -530,8 +551,7 @@ class Installation:
                     and receipt["candidate"] == digest and receipt.get("configuration") == configuration
                     and not any(target["pending"] for target in plan["targets"])):
                 self.ensure_unit()
-                systemctl("start", self.unit)
-                self.health(digest, timeout)
+                self.start_owned(digest, timeout)
                 if receipt.get("kind", "apply") == "apply":
                     receipt["phase"] = "verified"
                     write_json(self.last, receipt)
@@ -594,8 +614,7 @@ class Installation:
         # reboot. A lost acknowledgement is recoverable from current/last.
         os.replace(self.pending, self.last)
         sync_dir(self.root)
-        systemctl("start", self.unit)
-        self.health(digest, timeout)
+        self.start_owned(digest, timeout)
         receipt["phase"] = "verified"
         write_json(self.last, receipt)
         print(f"Verified active artifact {digest}; registered database/root readiness and local service health passed. External ingress and administrator login require separate verification.")
@@ -619,7 +638,8 @@ class Installation:
         state = self.owned_unit() if stable else unit_state(self.unit)
         value = {"installation": self.config["installation"], "unit": self.unit, "artifact": digest,
                  "operation_lock": "idle" if stable else "busy",
-                 "service_state": state["ActiveState"], "enabled": state.get("UnitFileState"),
+                 "service_state": state["ActiveState"], "service_result": state.get("Result"),
+                 "enabled": state.get("UnitFileState"),
                  "running_exact_artifact": bool(digest and self.pid_matches(state, digest)) if stable else None,
                  "owned_loopback_listener": bool(digest and self.listener_matches(state, digest)) if stable else None}
         if digest:
@@ -667,8 +687,7 @@ class Installation:
             write_json(self.last, receipt)
         if receipt["resume_service"]:
             self.ensure_unit()
-            systemctl("start", self.unit)
-            self.health(receipt["candidate"], timeout)
+            self.start_owned(receipt["candidate"], timeout)
         receipt["phase"] = outcome
         write_json(self.last, receipt)
         print(json.dumps(self.transition_summary(receipt), indent=2))
@@ -782,8 +801,7 @@ class Installation:
         require(digest is not None, "No managed artifact is installed")
         self.release(digest)
         self.owned_unit()
-        systemctl("restart", self.unit)
-        self.health(digest, timeout)
+        self.start_owned(digest, timeout, restart=True)
         print("Verified restart and local service health")
 
     def remove(self, yes):

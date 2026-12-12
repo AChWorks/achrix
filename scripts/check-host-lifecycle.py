@@ -277,6 +277,25 @@ def qualify_managed_capture(helper, install, root, prefix, unit):
     def status():
         return json.loads(invoke(helper, install, "status", capture=True))
 
+    def activate(*args):
+        # Deliberately exercise actual default systemd rate limiting rather
+        # than weakening its unit settings or sleeping away the failure.
+        result = subprocess.run([str(x) for x in (sys.executable, helper, "--root", install, *args)],
+                                text=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+        print(result.stdout, end="")
+        if result.returncode:
+            check("Owned service start limit reached" in result.stdout,
+                  "Unexpected service activation failure")
+            observed = status()
+            check(observed["service_result"] == "start-limit-hit"
+                  and host.unit_state(unit)["MainPID"] == "0",
+                  "Exact observed start-limit failure")
+            if args[0] == "capture":
+                check(observed["last_transition"]["phase"] == "activation_pending",
+                      "Failed activation retains verified/cancelled capture intent")
+            invoke(helper, install, *args)
+            print("PASS: explicit retry recovers owned start-limit failure without changing systemd protection")
+
     output = root / "managed-capture.zip"
     operation = str(uuid.uuid4())
     args = capture_args(output, operation)
@@ -287,7 +306,7 @@ def qualify_managed_capture(helper, install, root, prefix, unit):
     check(not output.exists() and not pending_path.exists() and host.unit_state(unit)["MainPID"] == pid,
           "Capture review has no service or file effect")
     invoke(helper, install, *args, failure="Review the plan")
-    invoke(helper, install, *args, "--yes")
+    activate(*args, "--yes")
     observed = status()
     record = host.read_json(last_path)
     result = observed["last_transition"]["capture_result"]
@@ -297,7 +316,7 @@ def qualify_managed_capture(helper, install, root, prefix, unit):
           and observed["running_exact_artifact"] and observed["owned_loopback_listener"]
           and not pending_path.exists(), "Managed capture commit and restored service")
     pid = host.unit_state(unit)["MainPID"]
-    invoke(helper, install, *args, "--yes")
+    activate(*args, "--yes")
     check((digest(output), output.stat().st_ino) == identity and host.unit_state(unit)["MainPID"] == pid,
           "Verified replay must not recapture or restart")
     print("PASS: native managed capture, exact receipt, resume previously running service and replay")
@@ -344,7 +363,7 @@ def qualify_managed_capture(helper, install, root, prefix, unit):
         check(pending_path.exists() and host.read_json(pending_path)["operation_id"] == interrupted_op,
               "Controller disconnect retains exact pending intent")
         retained = (digest(interrupted), interrupted.stat().st_ino) if interrupted.exists() else None
-        invoke(helper, install, *interrupted_args, "--yes")
+        activate(*interrupted_args, "--yes")
         check(status()["last_transition"]["phase"] == "verified" and host.unit_state(unit)["MainPID"] != "0",
               "Exact interrupted capture recovery")
         if retained:
@@ -382,7 +401,7 @@ def qualify_managed_capture(helper, install, root, prefix, unit):
     finally:
         displaced.rename(interrupted)
     retained = (digest(interrupted), interrupted.stat().st_ino)
-    invoke(helper, install, *interrupted_args, "--yes")
+    activate(*interrupted_args, "--yes")
     check((digest(interrupted), interrupted.stat().st_ino) == retained,
           "Verified-boundary recovery preserves file")
     print("PASS: modeled committed receipt boundary refuses missing result and recovers original capture")
@@ -400,7 +419,7 @@ def qualify_managed_capture(helper, install, root, prefix, unit):
            failure="Capture service activation is pending")
     invoke(helper, install, *interrupted_args, failure="Review the retained operation")
     check(host.unit_state(unit)["MainPID"] == "0", "Review cannot activate the service")
-    invoke(helper, install, *interrupted_args, "--yes")
+    activate(*interrupted_args, "--yes")
     check(status()["last_transition"]["phase"] == "verified"
           and (digest(interrupted), interrupted.stat().st_ino) == retained
           and host.unit_state(unit)["MainPID"] != "0", "Exact activation acknowledgement recovery")
@@ -418,7 +437,7 @@ def qualify_managed_capture(helper, install, root, prefix, unit):
         owned.stop()
     invoke(helper, install, *capture_args(cancelled, str(uuid.uuid4())), "--cancel",
            failure="differs from the exact retained operation")
-    invoke(helper, install, *cancel_args, "--cancel")
+    activate(*cancel_args, "--cancel")
     check(not cancelled.exists() and status()["last_transition"]["outcome"] == "cancelled"
           and host.unit_state(unit)["MainPID"] != "0", "Exact cancel restores prior service without creating a bundle")
     invoke(helper, install, *cancel_args, "--yes", failure="operation was cancelled")
@@ -430,7 +449,7 @@ def qualify_managed_capture(helper, install, root, prefix, unit):
     invoke(helper, install, *capture_args(stopped, str(uuid.uuid4())), "--yes")
     check(stopped.is_file() and host.unit_state(unit)["MainPID"] == "0"
           and not status()["last_transition"]["resume_service"], "Previously stopped service remains stopped")
-    invoke(helper, install, "restart")
+    activate("restart")
     print("PASS: managed capture respects previously stopped service")
 
 
