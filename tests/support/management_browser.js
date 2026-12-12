@@ -124,7 +124,7 @@ async function checkManagementBrowser(page, context, { management, control, publ
     await page.locator("#interface-language").selectOption("en");
     await page.waitForFunction(() => document.documentElement.dir === "ltr");
     console.log("PASS: actual root login, native Inertia no-document-reload navigation, Persian RTL/mobile and desktop");
-    await checkEditorialBrowser(page, context);
+    const editorial = await checkEditorialBrowser(page, context);
 
     await page.getByRole("link",{name:"Accounts",exact:true}).click();
     const local=accountForm("local-create");
@@ -194,6 +194,18 @@ async function checkManagementBrowser(page, context, { management, control, publ
     await local.getByRole("button",{name:"Create account",exact:true}).waitFor();
     check(await pendingCount()===0&&await page.locator("#local-create-login").inputValue()==="","Explicit new operation clears only pending intent");
     console.log("PASS: browser local create known failure, interrupted committed/unreceived requests, remount/RTL, exact retries, drift reconciliation and explicit new operation");
+
+    // Ordinary UI-created accounts exercise the already-approved distinct
+    // grants in fresh browser contexts. The parent administrator remains
+    // logged in and no grant is broadened for a test.
+    const draftName="browser-draft-only";
+    await page.locator("#local-create-login").fill(draftName);
+    await fillPassword("local-create",localPassword);
+    await local.getByLabel("Read content",{exact:true}).uncheck();
+    await local.getByLabel("Edit drafts",{exact:true}).check();
+    await local.getByRole("button",{name:"Create account",exact:true}).click();
+    await page.getByRole("status").filter({hasText:"Account or identity created."}).waitFor();
+    await checkEditorialRoles(context,a,editorial,{reader:localName,drafter:draftName,password:localPassword});
 
     await login(b, "synthetic-local-b-password");
     check(await page.getByRole("link", {name:"Accounts",exact:true}).count() === 0,
@@ -402,7 +414,27 @@ async function checkEditorialBrowser(page, context) {
     await doc.fill("متن فارسی with English");
     await page.setViewportSize({width:390,height:844});
     check(await page.evaluate(()=>document.documentElement.scrollWidth<=window.innerWidth),"Editorial RTL content mobile overflow");
+    check(await doc.getAttribute("aria-multiline")==="true","Editor accessible multiline semantics");
+    const details=page.locator("details").filter({has:page.getByLabel("Public route",{exact:true})});
+    const summary=details.locator("summary");
+    await summary.focus();
+    await summary.press("Enter");
+    check(!await details.evaluate(el=>el.open),"Keyboard collapse of mobile inspector");
+    await summary.press("Enter");
+    check(await details.evaluate(el=>el.open),"Keyboard restore of mobile inspector");
     await page.setViewportSize({width:1280,height:844});
+    const bold=page.getByRole("group",{name:"Document formatting",exact:true}).getByRole("button",{name:"Bold",exact:true});
+    await doc.press("Control+a");
+    await bold.focus();
+    await bold.press("Space");
+    check(await doc.locator("strong").count()===1,"Keyboard formatting preserves selected text");
+    check(await bold.getAttribute("aria-pressed")==="true","Formatting exposes current pressed state");
+    // An insertion replaces the current selection by design. Collapse the
+    // formatting selection before inserting a separate Media block.
+    await doc.press("End");
+    check(await page.evaluate(()=>window.getSelection().isCollapsed),"Keyboard caret after formatting");
+
+
     await button("Insert image").click();
     const picker=page.getByRole("region",{name:"Choose image",exact:true});
     const card=picker.locator("div.rounded-lg").filter({has:page.getByText("editorial-browser-fixture.png",{exact:true})});
@@ -416,7 +448,7 @@ async function checkEditorialBrowser(page, context) {
     await status("Draft revision saved.");
     const preview=await link("Preview saved revision").getAttribute("href");
     const response=await page.evaluate(async url=>{const r=await fetch(url);return {status:r.status,text:await r.text(),robots:r.headers.get("x-robots-tag")}},preview);
-    check(response.status===200&&response.text.includes("متن فارسی")&&response.robots?.includes("noindex"),"Exact private preview");
+    check(response.status===200&&response.text.includes("متن فارسی")&&response.robots?.includes("noindex"),"Exact private preview: status="+response.status+" contains-text="+response.text.includes("متن فارسی")+" noindex="+!!response.robots?.includes("noindex"));
     await button("Select saved revision").click();
     await status("Publication intent saved.");
     // Enabling the editor after a save must not mark unchanged input dirty.
@@ -512,7 +544,72 @@ async function checkEditorialBrowser(page, context) {
         await page.getByText("Concurrent saved title",{exact:true}).waitFor();
     }finally{await other.close();}
     console.log("PASS: installed large-document paste, keyboard undo/redo, saved/reopened semantics, responsive document and two-tab head-conflict input preservation; blocks="+exactLarge.document.content.length+" JSON bytes="+Buffer.byteLength(JSON.stringify(exactLarge.document))+" paste_ms="+pasteMs+" save_ms="+saveMs);
+    return {content:exactSave.content_id,preview};
+}
 
+async function checkEditorialRoles(context,address,editorial,users) {
+    const check=(condition,label)=>{if(!condition)throw new Error(label)};
+    async function withRole(name,run) {
+        const roleContext=await context.browser().newContext({viewport:{width:390,height:844}});
+        try {
+            const page=await roleContext.newPage();
+            await page.goto(address);
+            await page.locator("#login-username").fill(name);
+            await page.locator("#login-password").fill(users.password);
+            const namespace=page.locator("#login-type");
+            if(await namespace.count())await namespace.selectOption("local");
+            await page.getByRole("button",{name:"Sign in",exact:true}).click();
+            await page.getByRole("button",{name:"Sign out",exact:true}).waitFor();
+            const link=name=>page.getByRole("link",{name,exact:true});
+            await link("Posts").waitFor();
+            check(await link("Media").count()===0&&await link("Publication").count()===0,"Role must not expose unrelated Media/publish navigation");
+            await run(page,link);
+        }finally{await roleContext.close();}
+    }
+    await withRole(users.reader,async(page,link)=>{
+        await link("Posts").click();
+        await page.getByText("Browser editorial fixture",{exact:true}).waitFor();
+        check(await link("New draft").count()===0,"Reader must not gain draft creation");
+        const target=new URL(address);target.searchParams.set("view","posts");target.searchParams.set("content",editorial.content);
+        const response=await page.goto(target.toString());
+        check(response.status()===200,"Reader can open the saved document");
+        const doc=page.getByRole("textbox",{name:"Document",exact:true});
+        await doc.waitFor();
+        check(await doc.getAttribute("contenteditable")==="false","Reader document is not editable");
+        check(await page.getByRole("group",{name:"Document formatting",exact:true}).count()===0,"Reader has no editing toolbar");
+        check(await page.getByRole("button",{name:"Save draft",exact:true}).count()===0,"Reader has no Save control");
+        const img=doc.locator('img[alt="تصویر نمونه"]');
+        await img.waitFor();
+        await img.evaluate(el=>{el.loading="eager"});
+        await page.waitForFunction(()=>Array.from(document.images).some(i=>i.alt==="تصویر نمونه"&&i.complete&&i.naturalWidth>0));
+        check(new URL(await img.getAttribute("src")).searchParams.get("action")==="revision-image","Reader loads only the exact revision image");
+        const preview=await page.evaluate(async url=>{const r=await fetch(url);return {status:r.status,text:await r.text()}},editorial.preview);
+        check(preview.status===200&&preview.text.includes("متن فارسی"),"Reader exact private preview");
+    });
+    await withRole(users.drafter,async(page,link)=>{
+        await link("Posts").click();
+        await page.getByText("Your grant allows creating drafts, but does not grant browsing saved content.",{exact:true}).waitFor();
+        check(await page.getByText("Browser editorial fixture",{exact:true}).count()===0,"Draft-only member cannot browse saved content");
+        const create=link("New draft");
+        await create.focus();
+        await create.press("Enter");
+        const doc=page.getByRole("textbox",{name:"Document",exact:true});
+        await doc.waitFor();
+        check(await page.getByRole("button",{name:"Insert image",exact:true}).count()===0,"Draft-only member has no Media picker");
+        await page.getByLabel("Title",{exact:true}).fill("Browser draft-only fixture");
+        await page.getByLabel("Public route",{exact:true}).fill("/browser-draft-only-fixture");
+        await doc.fill("Draft-only keyboard workflow");
+        const save=page.getByRole("button",{name:"Save draft",exact:true});
+        await save.focus();
+        await save.press("Enter");
+        await page.getByRole("status").filter({hasText:"Draft revision saved."}).waitFor();
+        check(await link("Preview saved revision").count()===0,"Draft-only member has no read/preview grant");
+        check(await page.getByRole("button",{name:"Select saved revision",exact:true}).count()===0,"Draft-only member has no publication grant");
+        await link("Back to content").click();
+        await page.getByText("Your grant allows creating drafts, but does not grant browsing saved content.",{exact:true}).waitFor();
+        check(await page.getByText("Browser draft-only fixture",{exact:true}).count()===0,"Own saved receipt does not grant broad discovery");
+    });
+    console.log("PASS: actual browser read-only and draft-only workflows, exact revision image/preview, keyboard creation/save and distinct grants");
 }
 
 // Repository-owned executable test. The browser runtime is supplied by the

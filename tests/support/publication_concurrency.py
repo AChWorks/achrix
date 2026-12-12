@@ -211,10 +211,13 @@ def transport_budgets(upload, save, reject_upload, reject_save):
         ready=upload(small,data)
         assert ready["width"]==64 and ready["height"]==64
         assert json.loads(save(draft("small","valid small draft")))["status"]=="saved"
-        reject_upload(fields,large)
-        reject_save(payload)
-        assert sql(f"SELECT count(*) FROM media_sources WHERE id='{fields['source_id']}'::uuid")=="0"
-        assert sql(f"SELECT count(*) FROM editorial_receipts WHERE operation_id='{payload['operation_id']}'::uuid")=="0"
+        # Repeat the same exact legitimate inputs; an intermittent proxy
+        # transport failure must not be treated as successful admission.
+        for _ in range(3):
+            reject_upload(fields,large)
+            reject_save(payload)
+            assert sql(f"SELECT count(*) FROM media_sources WHERE id='{fields['source_id']}'::uuid")=="0"
+            assert sql(f"SELECT count(*) FROM editorial_receipts WHERE operation_id='{payload['operation_id']}'::uuid")=="0"
         print("PASS: smaller native budgets reject larger inputs with 413 and leave no retained mutation; HTTPS rejection observed separately")
     else:
         ready=upload(fields,large)

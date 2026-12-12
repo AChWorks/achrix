@@ -220,3 +220,226 @@ fn jpeg_color_orientation_and_private_original() -> R<()> {
     }
     Ok(())
 }
+
+/// Run separately with /usr/bin/time -v (or the host's equivalent). The
+/// synthetic source and independent output verification both stream rows,
+/// so the measured peak reflects the production clean-image path.
+#[test]
+#[ignore = "optional representative large-image resource sample"]
+fn large_png_resource_sample() -> R<()> {
+    use std::io::Write;
+    use std::time::Instant;
+    let work = tempfile::tempdir()?;
+    let source = work.path().join("large.png");
+    let output = work.path().join("clean.png");
+    let (w, h) = (3072u32, 2048u32);
+    let samples = |y: u32| {
+        (0..w)
+            .flat_map(|x| {
+                let n = (x * 97 + y * 53) as u16;
+                [n, n.wrapping_mul(3), n.rotate_left(5), 65535 - n]
+                    .into_iter()
+                    .flat_map(u16::to_be_bytes)
+            })
+            .collect::<Vec<_>>()
+    };
+    let gamma = png::ScaledFloat::new(0.42);
+    let mut info = png::Info::with_size(w, h);
+    info.color_type = ColorType::Rgba;
+    info.bit_depth = BitDepth::Sixteen;
+    info.source_gamma = Some(gamma);
+    let mut encoder = png::Encoder::with_info(BufWriter::new(File::create(&source)?), info)?;
+    encoder.add_text_chunk("Description".into(), "private fixture".into())?;
+    let mut writer = encoder.write_header()?;
+    {
+        let mut stream = writer.stream_writer()?;
+        for y in 0..h {
+            stream.write_all(&samples(y))?;
+        }
+        stream.finish()?;
+    }
+    writer.finish()?;
+    let bytes_before = std::fs::read(&source)?;
+    let start = Instant::now();
+    let info = clean(&source, &output, Format::Png)?;
+    let elapsed = start.elapsed();
+    assert_eq!((info.width, info.height), (w, h));
+    assert_eq!(std::fs::read(&source)?, bytes_before);
+    let mut reader = png::Decoder::new(BufReader::new(File::open(&output)?)).read_info()?;
+    assert_eq!(reader.info().bit_depth, BitDepth::Sixteen);
+    assert_eq!(reader.info().color_type, ColorType::Rgba);
+    assert_eq!(reader.info().gamma(), Some(gamma));
+    for y in 0..h {
+        assert_eq!(reader.next_row()?.expect("retained row").data(), samples(y));
+    }
+    assert!(reader.next_row()?.is_none());
+    reader.finish()?;
+    assert!(reader.info().uncompressed_latin1_text.is_empty());
+    println!(
+        "large PNG: {w}x{h}, decoded_bytes={}, input_bytes={}, output_bytes={}, clean_ms={}",
+        u64::from(w) * u64::from(h) * 8,
+        bytes_before.len(),
+        std::fs::metadata(&output)?.len(),
+        elapsed.as_millis()
+    );
+    Ok(())
+}
+
+#[test]
+fn streamed_png_palette_alpha_and_truncated_source() -> R<()> {
+    let work = tempfile::tempdir()?;
+    let source = work.path().join("palette.png");
+    let output = work.path().join("clean.png");
+    let mut encoder = png::Encoder::new(File::create(&source)?, 4, 2);
+    encoder.set_color(ColorType::Indexed);
+    encoder.set_depth(BitDepth::Two);
+    encoder.set_palette(vec![12, 34, 56, 78, 90, 123, 144, 167, 190, 211, 222, 233]);
+    encoder.set_trns(vec![0, 64, 128, 255]);
+    let mut writer = encoder.write_header()?;
+    writer.write_image_data(&[0b00_01_10_11, 0b11_10_01_00])?;
+    writer.finish()?;
+    clean(&source, &output, Format::Png)?;
+    let mut reader = png::Decoder::new(BufReader::new(File::open(&output)?)).read_info()?;
+    assert_eq!(
+        reader.output_color_type(),
+        (ColorType::Rgba, BitDepth::Eight)
+    );
+    let expected = [
+        [12, 34, 56, 0],
+        [78, 90, 123, 64],
+        [144, 167, 190, 128],
+        [211, 222, 233, 255],
+    ];
+    assert_eq!(reader.next_row()?.unwrap().data(), expected.as_flattened());
+    let reversed = [expected[3], expected[2], expected[1], expected[0]];
+    assert_eq!(reader.next_row()?.unwrap().data(), reversed.as_flattened());
+    assert!(reader.next_row()?.is_none());
+    reader.finish()?;
+    let original = std::fs::read(&source)?;
+    // A truncated final IDAT must not produce a successful clean raster.
+    std::fs::write(&source, &original[..original.len() / 2])?;
+    assert!(clean(&source, &output, Format::Png).is_err());
+    Ok(())
+}
+
+#[test]
+fn streamed_and_rotated_png_icc_preserve_precision_and_alpha() -> R<()> {
+    for gray in [false, true] {
+        for depth in [BitDepth::Eight, BitDepth::Sixteen] {
+            let profile = if gray {
+                ColorProfile::new_gray_with_gamma(2.2)
+            } else {
+                ColorProfile::new_display_p3()
+            };
+            // The actual admitted ICC is its serialized profile, whose
+            // fixed-point encoding can round the generated floating values.
+            let encoded_profile = profile.encode()?;
+            let profile = ColorProfile::new_from_slice(&encoded_profile)?;
+            let src_layout = if gray {
+                Layout::GrayAlpha
+            } else {
+                Layout::Rgba
+            };
+            let samples = if gray {
+                vec![3000u16, 7000, 22000, 30000, 45000, 50000, 60000, 65535]
+            } else {
+                vec![
+                    12000, 26000, 50000, 7000, 40000, 24000, 12000, 30000, 18000, 48000, 27000,
+                    50000, 55000, 30000, 42000, 65535,
+                ]
+            };
+            let native = if depth == BitDepth::Sixteen {
+                samples
+                    .iter()
+                    .flat_map(|n| n.to_be_bytes())
+                    .collect::<Vec<_>>()
+            } else {
+                samples.iter().map(|n| (n / 257) as u8).collect::<Vec<_>>()
+            };
+            let expected = if depth == BitDepth::Sixteen {
+                let mut result = [0u16; 16];
+                profile
+                    .create_transform_16bit(
+                        src_layout,
+                        &ColorProfile::new_srgb(),
+                        Layout::Rgba,
+                        TransformOptions::default(),
+                    )?
+                    .transform(&samples, &mut result)?;
+                for (sample, out) in samples
+                    .chunks_exact(channels(src_layout))
+                    .zip(result.as_chunks::<4>().0)
+                {
+                    assert_eq!(sample.last(), out.last());
+                }
+                result
+                    .iter()
+                    .flat_map(|n| n.to_be_bytes())
+                    .collect::<Vec<_>>()
+            } else {
+                let mut result = [0u8; 16];
+                profile
+                    .create_transform_8bit(
+                        src_layout,
+                        &ColorProfile::new_srgb(),
+                        Layout::Rgba,
+                        TransformOptions::default(),
+                    )?
+                    .transform(&native, &mut result)?;
+                for (sample, out) in native
+                    .chunks_exact(channels(src_layout))
+                    .zip(result.as_chunks::<4>().0)
+                {
+                    assert_eq!(sample.last(), out.last());
+                }
+                result.to_vec()
+            };
+            let work = tempfile::tempdir()?;
+            for rotation in [1, 6] {
+                let source = work.path().join(format!("{rotation}-source.png"));
+                let output = work.path().join(format!("{rotation}-clean.png"));
+                let mut info = png::Info::with_size(2, 2);
+                info.color_type = if gray {
+                    ColorType::GrayscaleAlpha
+                } else {
+                    ColorType::Rgba
+                };
+                info.bit_depth = depth;
+                info.icc_profile = Some(encoded_profile.clone().into());
+                info.exif_metadata = Some(exif(rotation).into());
+                let mut encoder = png::Encoder::with_info(File::create(&source)?, info)?;
+                encoder.add_text_chunk("Description".into(), "private fixture".into())?;
+                let mut writer = encoder.write_header()?;
+                writer.write_image_data(&native)?;
+                writer.finish()?;
+                let original = std::fs::read(&source)?;
+                clean(&source, &output, Format::Png)?;
+                let bytes = std::fs::read(&output)?;
+                clean(&source, &output, Format::Png)?;
+                assert_eq!(std::fs::read(&output)?, bytes, "same source determinism");
+                assert_eq!(std::fs::read(&source)?, original);
+                let mut reader =
+                    png::Decoder::new(BufReader::new(File::open(&output)?)).read_info()?;
+                assert_eq!(reader.output_color_type(), (ColorType::Rgba, depth));
+                assert_eq!(
+                    reader.info().icc_profile.as_deref(),
+                    Some(ColorProfile::new_srgb().encode()?.as_slice())
+                );
+                assert!(reader.info().exif_metadata.is_none());
+                let mut decoded = vec![0; reader.output_buffer_size().unwrap()];
+                let frame = reader.next_frame(&mut decoded)?;
+                let stride = if depth == BitDepth::Sixteen { 8 } else { 4 };
+                let pixels = expected.chunks_exact(stride).collect::<Vec<_>>();
+                let wanted = if rotation == 1 {
+                    expected.clone()
+                } else {
+                    [pixels[2], pixels[0], pixels[3], pixels[1]].concat()
+                };
+                assert_eq!(&decoded[..frame.buffer_size()], wanted);
+                reader.finish()?;
+                assert!(reader.info().uncompressed_latin1_text.is_empty());
+            }
+        }
+    }
+    Ok(())
+}

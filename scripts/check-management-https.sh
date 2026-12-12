@@ -12,6 +12,9 @@ app="$(realpath "${1:?Pass the built AChrix executable}")"
 test -x "$app"
 mode="${ACHRIX_TEST_HTTPS:-check}"
 case "$mode" in check|browser) ;; *) echo "Expected HTTPS fixture mode: check or browser" >&2; exit 2;; esac
+proxy_profile="${ACHRIX_TEST_HTTPS_PROXY:-caddy}"
+case "$proxy_profile" in caddy|nginx) ;; *) echo "Expected HTTPS fixture proxy: caddy or nginx" >&2; exit 2;; esac
+
 d="$FIXTURE_DIR/https"
 mkdir "$d" "$d/public-a" "$d/public-b"
 app_pid= proxy_pid=
@@ -113,7 +116,59 @@ PYUPGRADE
     export ACHRIX_TOPOLOGY_FILE="$d/prior-topology.json"
 fi
 start_app
-XDG_CONFIG_HOME="$d/caddy-config" XDG_DATA_HOME="$d/caddy-data" caddy run --config "$d/Caddyfile" --adapter caddyfile >"$d/proxy.log" 2>&1 & proxy_pid=$!
+if [[ "$proxy_profile" = caddy ]]; then
+    XDG_CONFIG_HOME="$d/caddy-config" XDG_DATA_HOME="$d/caddy-data" caddy run --config "$d/Caddyfile" --adapter caddyfile >"$d/proxy.log" 2>&1 & proxy_pid=$!
+else
+    # Optional independent ingress qualification using the existing extracted
+    # Nginx toolchain. Its own temporary paths stay in this fixture. The
+    # application's configured native budgets remain the owning limits.
+    nginx="${ACHRIX_TEST_NGINX:-nginx}"
+    command -v "$nginx" >/dev/null
+    mkdir "$d/client-body" "$d/proxy-body" "$d/fastcgi-body" "$d/uwsgi-body" "$d/scgi-body"
+    cat >"$d/nginx.conf" <<NGINX
+daemon off;
+master_process off;
+worker_processes 1;
+pid "$d/nginx.pid";
+error_log stderr info;
+events { worker_connections 256; }
+http {
+    access_log off;
+    client_body_temp_path "$d/client-body";
+    proxy_temp_path "$d/proxy-body";
+    fastcgi_temp_path "$d/fastcgi-body";
+    uwsgi_temp_path "$d/uwsgi-body";
+    scgi_temp_path "$d/scgi-body";
+    client_max_body_size 0;
+    ssl_certificate "$d/cert.pem";
+    ssl_certificate_key "$d/key.pem";
+    server {
+        listen 127.0.0.1:$tls_port ssl;
+        server_name localhost 127.0.0.1;
+        location / {
+            proxy_pass http://127.0.0.1:$backend;
+            proxy_http_version 1.1;
+            proxy_set_header Connection "";
+            proxy_set_header Host \$http_host;
+            proxy_set_header X-Forwarded-Host \$http_host;
+            proxy_set_header X-Forwarded-Proto \$scheme;
+            proxy_set_header X-Forwarded-For \$remote_addr;
+            proxy_request_buffering on;
+        }
+    }
+    server {
+        listen 127.0.0.2:$tls_port ssl;
+        server_name 127.0.0.2;
+        types { text/html html; text/plain txt; }
+        location /news/ { alias "$d/public-b/"; }
+        location / { root "$d/public-a"; }
+    }
+}
+NGINX
+    "$nginx" -p "$d/" -c "$d/nginx.conf" >"$d/proxy.log" 2>&1 & proxy_pid=$!
+fi
+echo "HTTPS management fixture proxy: $proxy_profile"
+
 for i in $(seq 1 30); do
     if curl --noproxy '*' --cacert "$d/cert.pem" -fsS "$MANAGEMENT_URL/" >/dev/null 2>&1; then break; fi
     if ! kill -0 "$proxy_pid" 2>/dev/null; then cat "$d/proxy.log" >&2; exit 1; fi

@@ -126,10 +126,14 @@ def interrupt(root, phase, action, operation):
             # the next reconciliation transaction before pointer selection.
             gate = session("achrix-crash-gate")
             send(gate,"BEGIN; SELECT singleton FROM achrix_ownership WHERE singleton FOR UPDATE; SELECT pg_advisory_lock(163,165);")
-            wait_for(lambda:sql("""SELECT EXISTS(SELECT 1 FROM pg_stat_activity WHERE
-                application_name='achrix-crash-gate' AND wait_event_type='Lock')""")=="t","queued owning gate")
+            wait_for(lambda:sql("""SELECT EXISTS(SELECT 1 FROM pg_stat_activity a
+                JOIN pg_locks l ON l.pid=a.pid WHERE a.datname=current_database()
+                AND a.application_name='achrix-crash-gate' AND l.granted=false
+                AND l.locktype IN ('tuple','transactionid') AND a.wait_event_type='Lock')""")=="t","queued owning row gate")
             send(locker,"SELECT pg_advisory_unlock(163,164);")
-            wait_for(lambda:lock_wait(165,False),"committed stage before reconciliation")
+            wait_for(lambda:lock_wait(165,False) and
+                (observation(op) or [None])[0]=="prepared",
+                "durably committed stage before reconciliation")
         observed = observation(op)
         if phase == "stage":
             assert observed is None and pointer()==old_root

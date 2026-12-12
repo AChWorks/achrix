@@ -2,11 +2,16 @@
 //! Clean same-format image representations. The original is never changed.
 //! Keep meaningful numeric color signals, not arbitrary source metadata.
 use image::{DynamicImage, ImageDecoder, ImageEncoder, ImageReader, metadata::Orientation};
-use moxcms::{ColorProfile, DataColorSpace, Layout, TransformOptions};
+use moxcms::{
+    ColorProfile, DataColorSpace, Layout, Transform8BitExecutor, Transform16BitExecutor,
+    TransformOptions,
+};
 use std::{
+    borrow::Cow,
     fs::File,
-    io::{BufReader, BufWriter},
+    io::{BufReader, BufWriter, Write},
     path::Path,
+    sync::Arc,
 };
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -75,22 +80,29 @@ fn jpeg(source: &Path, destination: &Path) -> R<ImageInfo> {
         // Do not apply a CMYK ICC profile to already-converted RGB samples.
         // Preserve the source and report an unavailable representation if the
         // decoder cannot supply the required source layout.
-        let pixels = match profile.color_space {
-            DataColorSpace::Rgb => {
-                let source = image.to_rgb8();
-                transform8(&profile, Layout::Rgb, Layout::Rgb, source.as_raw(), w, h)?
-            }
-            DataColorSpace::Gray if matches!(image.color(), image::ColorType::L8) => {
-                let source = image.to_luma8();
-                transform8(&profile, Layout::Gray, Layout::Rgb, source.as_raw(), w, h)?
-            }
+        let source_layout = match profile.color_space {
+            DataColorSpace::Rgb => Layout::Rgb,
+            DataColorSpace::Gray if matches!(image.color(), image::ColorType::L8) => Layout::Gray,
             _ => return Err("JPEG ICC source layout is not available from the decoder".into()),
         };
+        let mut transform = PixelTransform::new(
+            Some(&profile),
+            source_layout,
+            Layout::Rgb,
+            png::BitDepth::Eight,
+        )?;
+        // Consume the decoder-owned buffer instead of cloning it in the
+        // common RGB case. Do not invent CMYK samples from converted RGB.
+        let source = match source_layout {
+            Layout::Gray => image.into_luma8().into_raw(),
+            _ => image.into_rgb8().into_raw(),
+        };
+        let pixels = transform.pixels(&source, w, h)?;
         encoder.set_icc_profile(rgb.encode()?)?;
-        encoder.write_image(&pixels, w, h, image::ExtendedColorType::Rgb8)?;
+        encoder.write_image(pixels, w, h, image::ExtendedColorType::Rgb8)?;
     } else {
         // Unprofiled JPEG follows its decoder's normal color interpretation.
-        let pixels = image.to_rgb8();
+        let pixels = image.into_rgb8();
         encoder.write_image(pixels.as_raw(), w, h, image::ExtendedColorType::Rgb8)?;
     }
     Ok(ImageInfo {
@@ -123,59 +135,120 @@ fn bytes_len(width: u32, height: u32, channels: usize) -> R<usize> {
         .and_then(|v| v.checked_mul(channels))
         .ok_or_else(|| "image size exceeds addressable memory".into())
 }
+fn resize<T: Clone>(data: &mut Vec<T>, length: usize, value: T) -> R<()> {
+    if length > data.len() {
+        data.try_reserve_exact(length - data.len())?;
+    }
+    data.resize(length, value);
+    Ok(())
+}
 fn alloc<T: Clone>(length: usize, value: T) -> R<Vec<T>> {
     let mut data = Vec::new();
-    data.try_reserve_exact(length)?;
-    data.resize(length, value);
+    resize(&mut data, length, value)?;
     Ok(data)
 }
-fn transform8(
-    profile: &ColorProfile,
-    source: Layout,
-    dest: Layout,
-    pixels: &[u8],
-    w: u32,
-    h: u32,
-) -> R<Vec<u8>> {
-    let rgb = ColorProfile::new_srgb();
-    let transform =
-        profile.create_transform_8bit(source, &rgb, dest, TransformOptions::default())?;
-    let mut out = alloc(bytes_len(w, h, channels(dest))?, 0u8)?;
-    for (src, dst) in pixels
-        .chunks_exact(w as usize * channels(source))
-        .zip(out.chunks_exact_mut(w as usize * channels(dest)))
-    {
-        transform.transform(src, dst)?;
-    }
-    Ok(out)
+
+enum Conversion {
+    Identity,
+    Eight(Arc<Transform8BitExecutor>),
+    Sixteen {
+        executor: Arc<Transform16BitExecutor>,
+        source_row: Vec<u16>,
+        result_row: Vec<u16>,
+    },
 }
-fn transform16(
-    profile: &ColorProfile,
-    source: Layout,
-    dest: Layout,
-    pixels: &[u8],
-    w: u32,
-    h: u32,
-) -> R<Vec<u8>> {
-    let rgb = ColorProfile::new_srgb();
-    let transform =
-        profile.create_transform_16bit(source, &rgb, dest, TransformOptions::default())?;
-    let mut out = alloc(bytes_len(w, h, channels(dest) * 2)?, 0u8)?;
-    let mut row = alloc(w as usize * channels(source), 0u16)?;
-    let mut result = alloc(w as usize * channels(dest), 0u16)?;
-    for (src, dst) in pixels
-        .chunks_exact(row.len() * 2)
-        .zip(out.chunks_exact_mut(result.len() * 2))
-    {
-        for (sample, bytes) in row.iter_mut().zip(src.as_chunks::<2>().0.iter()) {
-            *sample = u16::from_be_bytes([bytes[0], bytes[1]]);
-        }
-        transform.transform(&row, &mut result)?;
-        for (sample, bytes) in result.iter().zip(dst.as_chunks_mut::<2>().0.iter_mut()) {
-            bytes.copy_from_slice(&sample.to_be_bytes());
-        }
+
+/// Reuse the native color transform and its scratch buffers across rows
+/// and animation frames. Identity conversion borrows the decoded bytes.
+/// This is also the same conversion used by JPEG; the only difference is
+/// the PNG byte order for 16-bit samples.
+struct PixelTransform {
+    source_channels: usize,
+    dest_channels: usize,
+    conversion: Conversion,
+    output: Vec<u8>,
+}
+impl PixelTransform {
+    fn new(
+        profile: Option<&ColorProfile>,
+        source: Layout,
+        dest: Layout,
+        depth: png::BitDepth,
+    ) -> R<Self> {
+        let conversion = if let Some(profile) = profile {
+            let rgb = ColorProfile::new_srgb();
+            match depth {
+                png::BitDepth::Eight => Conversion::Eight(profile.create_transform_8bit(
+                    source,
+                    &rgb,
+                    dest,
+                    TransformOptions::default(),
+                )?),
+                png::BitDepth::Sixteen => Conversion::Sixteen {
+                    executor: profile.create_transform_16bit(
+                        source,
+                        &rgb,
+                        dest,
+                        TransformOptions::default(),
+                    )?,
+                    source_row: Vec::new(),
+                    result_row: Vec::new(),
+                },
+                _ => return Err("unsupported unexpanded PNG depth".into()),
+            }
+        } else {
+            Conversion::Identity
+        };
+        Ok(Self {
+            source_channels: channels(source),
+            dest_channels: channels(dest),
+            conversion,
+            output: Vec::new(),
+        })
     }
-    Ok(out)
+    fn pixels<'a>(&'a mut self, pixels: &'a [u8], w: u32, h: u32) -> R<&'a [u8]> {
+        let (source, dest) = (self.source_channels, self.dest_channels);
+        match &mut self.conversion {
+            Conversion::Identity => return Ok(pixels),
+            Conversion::Eight(executor) => {
+                if pixels.len() != bytes_len(w, h, source)? {
+                    return Err("invalid decoded image size".into());
+                }
+                resize(&mut self.output, bytes_len(w, h, dest)?, 0)?;
+                for (src, dst) in pixels
+                    .chunks_exact(w as usize * source)
+                    .zip(self.output.chunks_exact_mut(w as usize * dest))
+                {
+                    executor.transform(src, dst)?;
+                }
+            }
+            Conversion::Sixteen {
+                executor,
+                source_row,
+                result_row,
+            } => {
+                if pixels.len() != bytes_len(w, h, source * 2)? {
+                    return Err("invalid decoded image size".into());
+                }
+                resize(&mut self.output, bytes_len(w, h, dest * 2)?, 0)?;
+                resize(source_row, bytes_len(w, 1, source)?, 0)?;
+                resize(result_row, bytes_len(w, 1, dest)?, 0)?;
+                for (src, dst) in pixels
+                    .chunks_exact(source_row.len() * 2)
+                    .zip(self.output.chunks_exact_mut(result_row.len() * 2))
+                {
+                    for (sample, bytes) in source_row.iter_mut().zip(src.as_chunks::<2>().0) {
+                        *sample = u16::from_be_bytes(*bytes);
+                    }
+                    executor.transform(source_row, result_row)?;
+                    for (sample, bytes) in result_row.iter().zip(dst.as_chunks_mut::<2>().0) {
+                        *bytes = sample.to_be_bytes();
+                    }
+                }
+            }
+        }
+        Ok(&self.output)
+    }
 }
 
 /// Map coordinates and dimensions for the same EXIF orientation as JPEG.
@@ -202,9 +275,15 @@ fn point(x: u32, y: u32, w: u32, h: u32, o: Orientation) -> (u32, u32) {
         Orientation::Rotate270FlipH => (h - 1 - y, w - 1 - x),
     }
 }
-fn orient(pixels: Vec<u8>, w: u32, h: u32, bytes_per_pixel: usize, o: Orientation) -> R<Vec<u8>> {
+fn orient(
+    pixels: &[u8],
+    w: u32,
+    h: u32,
+    bytes_per_pixel: usize,
+    o: Orientation,
+) -> R<Cow<'_, [u8]>> {
     if o == Orientation::NoTransforms {
-        return Ok(pixels);
+        return Ok(Cow::Borrowed(pixels));
     }
     let (dw, dh) = oriented_size(w, h, o);
     let mut result = alloc(bytes_len(dw, dh, bytes_per_pixel)?, 0u8)?;
@@ -216,7 +295,7 @@ fn orient(pixels: Vec<u8>, w: u32, h: u32, bytes_per_pixel: usize, o: Orientatio
             result[to..to + bytes_per_pixel].copy_from_slice(&pixels[from..from + bytes_per_pixel]);
         }
     }
-    Ok(result)
+    Ok(Cow::Owned(result))
 }
 fn oriented_offset(frame: png::FrameControl, w: u32, h: u32, o: Orientation) -> (u32, u32) {
     let a = point(frame.x_offset, frame.y_offset, w, h, o);
@@ -235,13 +314,15 @@ fn png(source: &Path, destination: &Path) -> R<ImageInfo> {
     // Expand palette/transparency without stripping 16-bit precision.
     decoder.set_transformations(Transformations::EXPAND);
     let mut reader = decoder.read_info()?;
-    let info = reader.info().clone();
+    let info = reader.info();
+    let (canvas_w, canvas_h) = (info.width, info.height);
+    let interlaced = info.interlaced;
     let orientation = info
         .exif_metadata
         .as_deref()
         .and_then(Orientation::from_exif_chunk)
         .unwrap_or(Orientation::NoTransforms);
-    let (width, height) = oriented_size(info.width, info.height, orientation);
+    let (width, height) = oriented_size(canvas_w, canvas_h, orientation);
     let (source_color, depth) = reader.output_color_type();
     let source_layout = layout(source_color)?;
     let profile = info
@@ -266,6 +347,7 @@ fn png(source: &Path, destination: &Path) -> R<ImageInfo> {
         source_color
     };
     let dest_layout = layout(dest_color)?;
+    let mut transform = PixelTransform::new(profile.as_ref(), source_layout, dest_layout, depth)?;
     let mut output_info = png::Info::with_size(width, height);
     output_info.color_type = dest_color;
     output_info.bit_depth = depth;
@@ -325,6 +407,32 @@ fn png(source: &Path, destination: &Path) -> R<ImageInfo> {
     let frames = info
         .animation_control
         .map_or(1, |a| u64::from(a.num_frames) + u64::from(separate));
+    // Straight non-interlaced still images have no cross-row dependency
+    // in the public raster. Stream even color-managed 16-bit samples;
+    // retain the full-frame path only for actual reordering/animation.
+    if frames == 1
+        && info.animation_control.is_none()
+        && !interlaced
+        && orientation == Orientation::NoTransforms
+    {
+        let line_size = reader
+            .output_line_size(canvas_w)
+            .ok_or("unaddressable PNG row")?;
+        let mut row = alloc(line_size, 0u8)?;
+        let mut stream = writer.stream_writer()?;
+        let mut rows = 0;
+        while reader.read_row(&mut row)?.is_some() {
+            stream.write_all(transform.pixels(&row, canvas_w, 1)?)?;
+            rows += 1;
+        }
+        if rows != canvas_h {
+            return Err("incomplete PNG rows".into());
+        }
+        reader.finish()?;
+        stream.finish()?;
+        writer.finish()?;
+        return Ok(ImageInfo { width, height });
+    }
     let mut buffer = alloc(
         reader
             .output_buffer_size()
@@ -335,29 +443,7 @@ fn png(source: &Path, destination: &Path) -> R<ImageInfo> {
         let frame = reader.next_frame(&mut buffer)?;
         let control = reader.info().frame_control;
         let pixels = &buffer[..frame.buffer_size()];
-        let data = if let Some(profile) = &profile {
-            match depth {
-                BitDepth::Eight => transform8(
-                    profile,
-                    source_layout,
-                    dest_layout,
-                    pixels,
-                    frame.width,
-                    frame.height,
-                )?,
-                BitDepth::Sixteen => transform16(
-                    profile,
-                    source_layout,
-                    dest_layout,
-                    pixels,
-                    frame.width,
-                    frame.height,
-                )?,
-                _ => return Err("unsupported unexpanded PNG depth".into()),
-            }
-        } else {
-            pixels.to_vec()
-        };
+        let data = transform.pixels(pixels, frame.width, frame.height)?;
         let bytes_per_pixel =
             channels(dest_layout) * (if depth == BitDepth::Sixteen { 2 } else { 1 });
         let data = orient(
@@ -369,7 +455,7 @@ fn png(source: &Path, destination: &Path) -> R<ImageInfo> {
         )?;
         if let Some(c) = control {
             let (fw, fh) = oriented_size(c.width, c.height, orientation);
-            let (x, y) = oriented_offset(c, info.width, info.height, orientation);
+            let (x, y) = oriented_offset(c, canvas_w, canvas_h, orientation);
             writer.reset_frame_position()?;
             writer.set_frame_dimension(fw, fh)?;
             writer.set_frame_position(x, y)?;
