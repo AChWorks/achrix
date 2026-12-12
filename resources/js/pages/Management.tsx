@@ -2,12 +2,12 @@ import { Link, router, useForm } from '@inertiajs/react'
 import { useEffect, useRef, useState, type FormEvent, type ReactNode } from 'react'
 
 type Grants = { administrator: boolean; content_read: boolean; draft_edit: boolean }
-type Account = { id: string; creation_id: string; credential_id: string | null; login: string | null; kind: 'local' | 'shared' | 'unlinked'; enabled: boolean; credential_enabled: boolean; grants: Grants }
-type Actor = { id: string; login: string; grants: Grants }
+type Account = { id: string; creation_id: string; epoch: string; credential_id: string | null; login: string | null; kind: 'local' | 'shared' | 'unlinked'; enabled: boolean; credential_enabled: boolean; grants: Grants }
+type Actor = { id: string; login: string; grants: Grants; kind: 'local' | 'shared' }
 type Site = { id: string; public_address: string; management_address: string; enabled: boolean; manage_url: string }
 type Identity = { id: string; login: string; enabled: boolean }
 type Policy = { default_minutes: number; override_minutes: number | null; effective_minutes: number }
-type Navigation = { home: string; accounts: string; settings: string; sign_in: string; sign_out: string; save_settings: string; create_local: string; create_shared: string; create_linked: string; set_grants: string }
+type Navigation = { home: string; accounts: string; settings: string; sign_in: string; sign_out: string; save_settings: string; create_local: string; create_shared: string; create_linked: string; set_grants: string; associate:string; recover_shared:string; switch_begin:string }
 type Props = {
   locale: string; direction: 'ltr' | 'rtl'; languages: { code: string; name: string }[]; messages: Record<string, string>
   address: string; scope: 'control' | 'site'; screen: string; csrf: string
@@ -16,7 +16,9 @@ type Props = {
   accounts?: Account[]; sites?: Site[]; shared_identities?: Identity[]; creation_id?: string; shared_creation_id?: string; link_creation_id?: string
   creation_context?: { installation: string; actor_scope: string; target_scope: string }
   creation_result?: { action: string; id: string; message: string; success: boolean } | null
-  policy?: Policy; notice?: string | null; error?: string | null; errors?: Record<string, string | string[]>
+  reassociation_result?: {site:string;account_id:string;epoch:string;shared_id:string;success:boolean}|null
+  switch_destinations?: { id:string; address:string }[]; switch_action?:string;
+  can_associate?: boolean; policy?: Policy; notice?: string | null; error?: string | null; errors?: Record<string, string | string[]>
 }
 type Translate = (key: string) => string
 
@@ -103,8 +105,73 @@ function AccountEditor({ p, t, account, close }: { p: Props; t: Translate; accou
     <div className="flex flex-wrap gap-2"><button className={primary} disabled={form.processing}>{t('save')}</button><button className={secondary} type="button" onClick={close}>{t('close')}</button></div>
   </form>
 }
+function RecoverAccount({p,t,account,close}:{p:Props;t:Translate;account:Account;close:()=>void}) {
+  const identities=(p.shared_identities||[]).filter(i=>i.enabled&&!p.accounts?.some(a=>a.kind==='shared'&&a.credential_id===i.id))
+  const form=useForm({account_id:account.id,epoch:account.epoch,shared_id:'',confirmed:false})
+  const [uncertain,setUncertain]=useState(false)
+  return <form className="mt-4 rounded-lg border border-slate-200 bg-slate-50 p-4 space-y-4" onSubmit={e=>{
+    e.preventDefault()
+    if(uncertain||!form.data.confirmed)return
+    form.post(p.navigation.recover_shared,{
+      headers:headers(p),preserveScroll:true,
+      onSuccess:page=>{
+        const next=page.props as unknown as Props
+        const result=next.reassociation_result
+        if(result?.success&&result.account_id===account.id&&result.epoch===form.data.epoch&&result.shared_id===form.data.shared_id&&next.creation_context?.target_scope==='site:'+result.site&&next.accounts?.some(a=>a.id===account.id&&a.kind==='shared'&&a.credential_id===form.data.shared_id))close()
+        else setUncertain(true)
+      },
+      onHttpException:()=>{setUncertain(true);return false},
+      onNetworkError:()=>{setUncertain(true);return false},
+      onError:()=>setUncertain(true),onCancel:()=>setUncertain(true),
+    })
+  }}>
+    <h3 className="font-medium">{t('recover_account')} · {t('account_id')} <bdi>{account.id}</bdi></h3>
+    <p className="text-sm text-slate-600">{t('recovery_help')}</p>
+    {uncertain?<><p role="status" className="text-sm">{t('request_failed')}</p><button type="button" className={secondary} onClick={()=>router.get(p.navigation.accounts,{}, {preserveScroll:true,preserveState:false})}>{t('review_accounts')}</button></>:
+      identities.length?<><Field id={'recover-'+account.id} label={t('shared_identities')}><select id={'recover-'+account.id} className={inputClass} required value={form.data.shared_id} onChange={e=>form.setData({...form.data,shared_id:e.target.value,confirmed:false})}><option value="">{t('choose_identity')}</option>{identities.map(i=><option key={i.id} value={i.id}>{i.login}</option>)}</select></Field>
+      <label className="flex items-start gap-2 text-sm"><input className="mt-1 size-4 accent-slate-800" type="checkbox" checked={form.data.confirmed} onChange={e=>form.setData('confirmed',e.target.checked)} required/>{t('confirm_recovery')}</label>
+      <button type="submit" className={primary} disabled={form.processing||!form.data.confirmed||!form.data.shared_id}>{t('recover_account')}</button></>:<p className="text-sm">{t('no_identities')}</p>}
+    <button type="button" className={secondary} onClick={close} disabled={form.processing}>{t('close')}</button>
+  </form>
+}
+function AssociateAccount({p,t}:{p:Props;t:Translate}) {
+  const [open,setOpen]=useState(false)
+  const [uncertain,setUncertain]=useState(false)
+  const form=useForm({login:'',current_password:'',password:'',confirmed:false})
+  return <section className={panel+' space-y-4'}>
+    <h2 className="text-lg font-semibold">{t('associate_account')}</h2>
+    <p className="text-sm text-slate-600">{t('association_help')}</p>
+    {!open?<button type="button" className={secondary} onClick={()=>setOpen(true)}>{t('associate_account')}</button>:
+      <form className="space-y-4" onSubmit={e=>{
+        e.preventDefault()
+        if(uncertain||!form.data.confirmed)return
+        form.post(p.navigation.associate,{
+          headers:headers(p),preserveScroll:true,
+          onSuccess:page=>{
+            const next=page.props as unknown as Props
+            if(next.notice==='associated'&&next.actor?.id===p.actor?.id&&next.actor?.kind==='shared'&&next.actor?.login===form.data.login)setOpen(false)
+            else if(next.error!=='confirm_association'&&next.error!=='invalid_form')setUncertain(true)
+          },
+          onError:()=>setUncertain(true),onCancel:()=>setUncertain(true),
+          onHttpException:()=>{setUncertain(true);return false},
+          onNetworkError:()=>{setUncertain(true);return false},
+          onFinish:()=>form.reset('current_password','password','confirmed'),
+        })
+      }}>
+        {uncertain?<><p role="status" className="text-sm">{t('association_uncertain')}</p><button type="button" className={secondary} onClick={()=>router.get(p.navigation.home,{}, {preserveState:false})}>{t('review_account')}</button></>:
+        <><PasswordField id="associate-current" label={t('local_password')} value={form.data.current_password} change={s=>form.setData('current_password',s)} t={t} autoComplete="current-password"/>
+        <Field id="associate-login" label={t('shared_username')}><input id="associate-login" className={inputClass} dir="auto" required autoComplete="username" value={form.data.login} onChange={e=>form.setData({...form.data,login:e.target.value,confirmed:false})}/></Field>
+        <PasswordField id="associate-password" label={t('shared_password')} value={form.data.password} change={s=>form.setData('password',s)} t={t} autoComplete="current-password"/>
+        <label className="flex items-start gap-2 text-sm"><input type="checkbox" className="mt-1 size-4 accent-slate-800" required checked={form.data.confirmed} onChange={e=>form.setData('confirmed',e.target.checked)}/>{t('confirm_association')}</label>
+        <p className="text-xs text-slate-600">{t('association_uncertain')}</p>
+        <button type="submit" className={primary} disabled={form.processing||!form.data.confirmed}>{t('associate_account')}</button></>}
+        <button type="button" className={secondary} disabled={form.processing} onClick={()=>{form.reset();setOpen(false);setUncertain(false)}}>{t('close')}</button>
+      </form>}
+  </section>
+}
 function AccountList({ p, t }: { p: Props; t: Translate }) {
   const [editing,setEditing] = useState<string|null>(null)
+  const [recovering,setRecovering] = useState<string|null>(null)
   return <section className={panel}>
     <h2 className="mb-4 text-lg font-semibold">{t('accounts')}</h2>
     {!p.accounts?.length ? <p className="text-slate-500">{t('no_accounts')}</p> : <div className="divide-y divide-slate-200">
@@ -112,9 +179,13 @@ function AccountList({ p, t }: { p: Props; t: Translate }) {
         <div className="flex flex-wrap items-center justify-between gap-3">
           <div className="min-w-0"><p className="font-medium"><bdi className="whitespace-pre-wrap break-all">{account.login || t('unlinked')}</bdi></p><p className="text-sm text-slate-500">{t(account.kind)} · {t('account_id')} <bdi>{account.id}</bdi></p></div>
           <div className="text-sm text-slate-700"><p>{t(account.enabled ? 'active':'disabled')}{!account.credential_enabled && ' · '+t('credential_disabled')}</p><GrantSummary grants={account.grants} t={t} /></div>
-          <button type="button" className={secondary+' text-sm'} onClick={() => setEditing(editing===account.id?null:account.id)} aria-expanded={editing===account.id}>{t('edit_grants')}</button>
+          <div className="flex flex-wrap gap-2">
+            <button type="button" className={secondary+' text-sm'} onClick={() => {setRecovering(null);setEditing(editing===account.id?null:account.id)}} aria-expanded={editing===account.id}>{t('edit_grants')}</button>
+            {account.kind==='unlinked'&&p.scope==='control'&&p.target_kind==='site'&&<button type="button" className={secondary+' text-sm'} onClick={()=>{setEditing(null);setRecovering(recovering===account.id?null:account.id)}} aria-expanded={recovering===account.id}>{t('recover_account')}</button>}
+          </div>
         </div>
         {editing===account.id && <AccountEditor p={p} t={t} account={account} close={()=>setEditing(null)}/>}
+        {recovering===account.id&&account.kind==='unlinked'&&<RecoverAccount key={account.id+':'+account.epoch} p={p} t={t} account={account} close={()=>setRecovering(null)}/>}
       </div>)}
     </div>}
   </section>
@@ -372,6 +443,47 @@ function Sites({p,t}:{p:Props;t:Translate}) {
     </div>)}</div>}
   </section>
 }
+// Capture only the transient correlation value on a full-page handoff.
+// Never put it in Inertia state, persistent browser storage or a URL query.
+const switchLocator = (() => {
+  const url = new URL(window.location.href)
+  if (!['switch-prepare', 'switch-authorize', 'switch-complete'].includes(url.searchParams.get('action') || '')) return ''
+  const value = url.hash.slice(1)
+  window.history.replaceState(window.history.state, '', url.pathname + url.search)
+  return value
+})()
+
+function Switching({p,t}:{p:Props;t:Translate}) {
+  const form = useRef<HTMLFormElement>(null)
+  const sent = useRef(false)
+  useEffect(() => {
+    if (switchLocator && form.current && !sent.current) {
+      sent.current = true
+      form.current.requestSubmit()
+    }
+  }, [])
+  return <main className="flex min-h-dvh items-center justify-center p-4"><section className={panel+' w-full max-w-md space-y-4'}>
+    <h1 className="text-xl font-semibold">{t(switchLocator?'switching_site':'switch_unavailable')}</h1>
+    <p className="break-all text-sm text-slate-600"><bdi>{p.address}</bdi></p>
+    {switchLocator&&<form ref={form} method="post" action={p.switch_action}>
+      <input type="hidden" name="_token" value={p.csrf}/><input type="hidden" name="flow" value={switchLocator}/>
+      <button className={primary} type="submit">{t('continue_switch')}</button>
+    </form>}
+    <a className={secondary} href={p.navigation.home}>{t('overview')}</a>
+  </section></main>
+}
+function SwitchDestinations({p,t}:{p:Props;t:Translate}) {
+  if (!p.switch_destinations?.length) return null
+  return <section className={panel+' space-y-4'}>
+    <h2 className="text-lg font-semibold">{t('switch_site')}</h2>
+    <div className="divide-y divide-slate-200">{p.switch_destinations.map(site=>
+      <form className="flex flex-wrap items-center justify-between gap-3 py-3" key={site.id} method="post" action={p.navigation.switch_begin}>
+        <input type="hidden" name="_token" value={p.csrf}/><input type="hidden" name="site" value={site.id}/>
+        <span className="min-w-0 break-all text-sm"><bdi>{site.address}</bdi></span>
+        <button className={secondary} type="submit">{t('switch_site')}</button>
+      </form>)}</div>
+  </section>
+}
 function Shell({p,t}:{p:Props;t:Translate}) {
   const actor=p.actor!
   const target=p.selected_address||p.address
@@ -397,7 +509,9 @@ function Shell({p,t}:{p:Props;t:Translate}) {
         {p.selected_address&&<Link className="inline-flex text-sm font-medium text-slate-700 underline underline-offset-4" href={p.navigation.home}>{t('back_to_sites')}</Link>}
         <header><h1 className="text-2xl font-semibold tracking-tight">{t(p.screen)}</h1><p className="mt-1 break-all text-sm text-slate-500"><bdi>{target}</bdi></p></header>
         <Feedback p={p} t={t}/>
-        {p.screen==='overview'&&<section className={panel+' space-y-2'}><p className="text-sm text-slate-600">{t('signed_in_as')}</p><p className="text-xl font-semibold"><bdi className="whitespace-pre-wrap break-all">{actor.login}</bdi></p><GrantSummary grants={actor.grants} t={t}/></section>}
+        {p.screen==='overview'&&<section className={panel+' space-y-2'}><p className="text-sm text-slate-600">{t('signed_in_as')}</p><p className="text-xl font-semibold"><bdi className="whitespace-pre-wrap break-all">{actor.login}</bdi></p><p className="text-sm text-slate-600">{t('account_id')} <bdi>{actor.id}</bdi> · {t(actor.kind)}</p><GrantSummary grants={actor.grants} t={t}/></section>}
+        {p.screen==='overview'&&<SwitchDestinations p={p} t={t}/>}
+        {p.screen==='overview'&&p.can_associate&&<AssociateAccount p={p} t={t}/>}
         {p.screen==='sites'&&<Sites p={p} t={t}/>}
         {p.screen==='accounts'&&<Accounts key={creationKey(p,'local')??target} p={p} t={t}/>}
         {p.screen==='settings'&&p.policy&&<Settings key={target} p={p} t={t}/>}
@@ -408,5 +522,6 @@ function Shell({p,t}:{p:Props;t:Translate}) {
 export default function Management(p:Props) {
   const t:Translate=(key)=>p.messages[key]??key
   useEffect(()=>{document.documentElement.lang=p.locale;document.documentElement.dir=p.direction},[p.locale,p.direction])
+  if(p.screen==='switching')return <Switching p={p} t={t}/>
   return p.screen==='login'||!p.actor?<Login p={p} t={t}/>:<Shell p={p} t={t}/>
 }

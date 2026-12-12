@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MPL-2.0
-use super::store::COOKIE_WRITE;
+use super::store::{COOKIE_WRITE, ROTATION_REJECTED, reset_request_state};
 use crate::{
     config::topology::{Scope, Topology},
     sites::ingress::current_management,
@@ -63,8 +63,17 @@ impl Middleware for ScopedCookies {
                     .map_err(|_| Error::msg("Invalid native cookie header"))?,
             );
         }
-        context::forget_hidden(COOKIE_WRITE);
+        reset_request_state();
+        context::forget_hidden(super::ASSOCIATION_COMMITTED);
         let mut response = next.run(request).await;
+        if context::get_hidden::<bool>(ROTATION_REJECTED).unwrap_or(false) {
+            // Never forward the losing transition's success redirect, flash,
+            // or cookies. The winning response owns the current browser state.
+            return crate::admin::session_transition_failure(409);
+        }
+        if super::association_committed() && response.status().is_server_error() {
+            return crate::admin::session_transition_failure(response.status().as_u16());
+        }
         let result = context::get_hidden::<(i32, bool)>(COOKIE_WRITE);
         let values: Vec<_> = response
             .headers()

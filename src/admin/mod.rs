@@ -6,6 +6,7 @@ mod language;
 pub use assets::serve_asset;
 
 use crate::{
+    accounts::switching::{self, SwitchStep},
     accounts::{self, Accounts, CreateAccount, CreationOutcome, Grants, LoginNamespace, Principal},
     config::topology::{Scope, parse_id},
     sessions,
@@ -15,7 +16,7 @@ use laravel::{
     Result,
     auth::Auth,
     hash::Password,
-    http::{Redirect, Request},
+    http::{Redirect, Request, Response},
     inertia::{self, Page, props},
     routing::Router,
     session::Session,
@@ -114,6 +115,9 @@ struct Navigation {
     create_shared: String,
     create_linked: String,
     set_grants: String,
+    associate: String,
+    recover_shared: String,
+    switch_begin: String,
 }
 fn navigation(binding: &Binding, selected: Option<&str>) -> Navigation {
     let page = |view, site| link(binding, Some(view), site, None, None);
@@ -129,6 +133,9 @@ fn navigation(binding: &Binding, selected: Option<&str>) -> Navigation {
         create_shared: action("create-shared", selected),
         create_linked: action("create-linked", selected),
         set_grants: action("set-grants", selected),
+        associate: action("associate", None),
+        recover_shared: action("recover-shared", selected),
+        switch_begin: action("switch-begin", None),
     }
 }
 
@@ -162,6 +169,7 @@ async fn show(auth: Auth<Principal>, session: Session, request: Request) -> Resu
             "csrf" => session.token(),
             "notice" => session.get::<String>("admin.notice"),
             "error" => session.get::<String>("admin.error"),
+            "reassociation_result" => session.get::<serde_json::Value>("admin.reassociation_result"),
         },
     )
     .with_view_data(
@@ -177,7 +185,20 @@ async fn show(auth: Auth<Principal>, session: Session, request: Request) -> Resu
             .collect::<Vec<_>>(),
     )
     .with_header("cache-control", "private, no-store")
+    .with_header("referrer-policy", "no-referrer")
     .encrypt_history(true);
+    if let Some(step) = q.action.as_deref().and_then(SwitchStep::parse) {
+        if resolved.scope == Scope::Control {
+            return Err(laravel::abort(404));
+        }
+        return Ok(page
+            .with("screen", "switching")
+            .with("navigation", navigation(&resolved.binding, None))
+            .with(
+                "switch_action",
+                link(&resolved.binding, None, None, Some(step.action()), None),
+            ));
+    }
     let Some(actor) = actor else {
         return Ok(page
             .with("screen", "login")
@@ -204,9 +225,19 @@ async fn show(auth: Auth<Principal>, session: Session, request: Request) -> Resu
         .with("navigation", navigation(&resolved.binding, selected_id))
         .with("selected_address", selected_address)
         .with("target_kind", target.kind())
-        .with("actor", serde_json::json!({"id":actor.account_id().to_string(),"login":actor.login(),"grants":actor.grants()}));
+        .with("actor", serde_json::json!({"id":actor.account_id().to_string(),"login":actor.login(),"grants":actor.grants(),"kind":if actor.is_shared_site() {"shared"} else {"local"}}));
     match screen {
-        "overview" => {}
+        "overview" => {
+            page = page
+                .with(
+                    "can_associate",
+                    accounts::association_available(&actor).await?,
+                )
+                .with(
+                    "switch_destinations",
+                    accounts::switch_destinations(&actor).await?,
+                );
+        }
         "sites" if control => {
             let rows = catalog::inventory(&actor)
                 .await?
@@ -246,10 +277,36 @@ async fn show(auth: Auth<Principal>, session: Session, request: Request) -> Resu
 
 #[laravel::input]
 #[validate(anyone)]
+struct SwitchTarget {
+    site: String,
+}
+#[laravel::input]
+#[validate(anyone)]
+struct SwitchForm {
+    flow: String,
+}
+#[laravel::input]
+#[validate(anyone)]
 struct LoginForm {
     login: String,
     password: Password,
     namespace: Option<String>,
+}
+#[laravel::input]
+#[validate(anyone)]
+struct AssociateForm {
+    login: String,
+    current_password: Password,
+    password: Password,
+    confirmed: bool,
+}
+#[laravel::input]
+#[validate(anyone)]
+struct RecoveryForm {
+    account_id: String,
+    epoch: String,
+    shared_id: String,
+    confirmed: bool,
 }
 #[laravel::input]
 #[validate(anyone)]
@@ -334,6 +391,28 @@ fn invalid_input() -> laravel::Error {
     laravel::abort(422)
 }
 
+// A persistence conflict cannot flash to the retired session or redirect
+// through it. Report the actual outcome without sending replacement cookies.
+const RESPONSE_LOCALE: &str = "achrix.admin.response_locale";
+pub(crate) fn session_transition_failure(status: u16) -> Result<Response> {
+    let locale =
+        laravel::context::get_hidden::<String>(RESPONSE_LOCALE).unwrap_or_else(|| "en".into());
+    let language = language::Translation::load(&locale)?;
+    let key = if sessions::association_committed() {
+        "association_session_unconfirmed"
+    } else {
+        "session_transition_conflict"
+    };
+    let message = language
+        .messages
+        .get(key)
+        .ok_or_else(|| laravel::Error::msg("Missing session transition message"))?;
+    Ok(Response::new(message.clone())
+        .with_status(status)
+        .with_header("cache-control", "private, no-store")
+        .with_header("referrer-policy", "no-referrer"))
+}
+
 async fn submit(auth: Auth<Principal>, session: Session, request: Request) -> Result<Redirect> {
     let resolved = current_management()?;
     if !resolved.binding.is_address_path(request.path())? {
@@ -343,8 +422,58 @@ async fn submit(auth: Auth<Principal>, session: Session, request: Request) -> Re
     let locale = session
         .get::<String>("admin.locale")
         .unwrap_or_else(|| "en".into());
+    laravel::context::add_hidden(RESPONSE_LOCALE, locale.clone());
     let binding = &resolved.binding;
-    match q.action.as_deref() {
+    let action = q.action.as_deref();
+    if action == Some("switch-begin") || action.and_then(SwitchStep::parse).is_some() {
+        let result: Result<Option<switching::Transition>> = async {
+            if action == Some("switch-begin") {
+                let form: SwitchTarget = request.validate().await.map_err(|_| invalid_input())?;
+                return Ok(Some(
+                    switching::begin(
+                        &auth,
+                        &session,
+                        parse_id(&form.site).map_err(|_| invalid_input())?,
+                    )
+                    .await?,
+                ));
+            }
+            let form: SwitchForm = request.validate().await.map_err(|_| invalid_input())?;
+            let locator = parse_id(&form.flow).map_err(|_| invalid_input())?;
+            match action.and_then(SwitchStep::parse).expect("checked step") {
+                SwitchStep::Prepare => {
+                    Ok(Some(switching::prepare(&auth, &session, locator).await?))
+                }
+                SwitchStep::Authorize => {
+                    Ok(Some(switching::authorize(&auth, &session, locator).await?))
+                }
+                SwitchStep::Complete => {
+                    if switching::complete(&auth, &session, locator).await? {
+                        inertia::clear_history()?;
+                    }
+                    Ok(None)
+                }
+            }
+        }
+        .await;
+        return match result {
+            Ok(Some(next)) => Ok(Redirect::to(next.url())
+                .status(303)
+                .with_header("cache-control", "private, no-store")
+                .with_header("referrer-policy", "no-referrer")),
+            Ok(None) => Ok(
+                back(binding, None, None, &locale).with_header("referrer-policy", "no-referrer")
+            ),
+            Err(e) if e.status().as_u16() == 409 => {
+                Ok(back(binding, None, None, &locale).with("admin.error", "switch_other_identity"))
+            }
+            Err(e) if e.status().is_client_error() => {
+                Ok(back(binding, None, None, &locale).with("admin.error", "switch_unavailable"))
+            }
+            Err(e) => Err(e),
+        };
+    }
+    match action {
         Some("login") => {
             if auth.user().await?.is_some() {
                 return Ok(back(binding, None, None, &locale));
@@ -387,6 +516,43 @@ async fn submit(auth: Auth<Principal>, session: Session, request: Request) -> Re
                 Err(error) => Err(error),
             }
         }
+        Some("associate") => {
+            let redirect = back(binding, Some("overview"), None, &locale);
+            let form: AssociateForm = match request.validate().await {
+                Ok(value) => value,
+                Err(laravel::validation::ValidationError::Invalid(_)) => {
+                    return Ok(redirect.with("admin.error", "invalid_form"));
+                }
+                Err(error) => return Err(error.into()),
+            };
+            if !form.confirmed {
+                return Ok(redirect.with("admin.error", "confirm_association"));
+            }
+            match accounts::replace_local_with_shared(
+                &auth,
+                &form.current_password,
+                &form.login,
+                &form.password,
+            )
+            .await
+            {
+                Ok(()) => {
+                    inertia::clear_history()?;
+                    Ok(redirect.with("admin.notice", "associated"))
+                }
+                Err(error) if matches!(error.status().as_u16(), 401 | 403 | 409 | 422) => {
+                    Ok(redirect.with(
+                        "admin.error",
+                        if sessions::association_committed() {
+                            "association_session_unconfirmed"
+                        } else {
+                            "association_failed"
+                        },
+                    ))
+                }
+                Err(error) => Err(error),
+            }
+        }
         Some("logout") => {
             auth.logout().await?;
             inertia::clear_history()?;
@@ -394,7 +560,7 @@ async fn submit(auth: Auth<Principal>, session: Session, request: Request) -> Re
         }
         Some(
             action @ ("settings" | "create-local" | "create-shared" | "create-linked"
-            | "set-grants"),
+            | "set-grants" | "recover-shared"),
         ) => {
             let actor = auth.user().await?.ok_or_else(|| laravel::abort(401))?;
             let (target, selected) = selected_target(&actor, q.site.as_deref()).await?;
@@ -423,6 +589,35 @@ async fn submit(auth: Auth<Principal>, session: Session, request: Request) -> Re
                 sessions::set_idle_minutes(&actor, target, minutes).await?;
                 return Ok(back(binding, Some("settings"), selected_id, &locale)
                     .with("admin.notice", "saved"));
+            }
+            if action == "recover-shared" {
+                let Scope::Site(site) = target else {
+                    return Err(invalid_input());
+                };
+                let form: RecoveryForm = request.validate().await?;
+                let redirect = back(binding, Some("accounts"), selected_id, &locale);
+                if !form.confirmed {
+                    return Ok(redirect.with("admin.error", "confirm_association"));
+                }
+                let account_id = form.account_id.parse().map_err(|_| invalid_input())?;
+                let epoch = form.epoch.parse().map_err(|_| invalid_input())?;
+                let shared_id = parse_id(&form.shared_id).map_err(|_| invalid_input())?;
+                let result =
+                    accounts::recover_shared(&actor, site, account_id, epoch, shared_id).await;
+                let (message, success) = match result {
+                    Ok(accounts::ReassociationOutcome::Associated) => ("associated", true),
+                    Ok(accounts::ReassociationOutcome::CurrentStateMatches) => {
+                        ("association_retained", true)
+                    }
+                    Err(error) if matches!(error.status().as_u16(), 404 | 409 | 422) => {
+                        ("association_conflict", false)
+                    }
+                    Err(error) => return Err(error),
+                };
+                return Ok(redirect.with("admin.reassociation_result", serde_json::json!({
+                    "site": site, "account_id": account_id.to_string(), "epoch": epoch.to_string(),
+                    "shared_id": shared_id, "success": success,
+                })).with(if success {"admin.notice"} else {"admin.error"},message));
             }
             if action == "set-grants" {
                 let form: GrantForm = request.validate().await?;

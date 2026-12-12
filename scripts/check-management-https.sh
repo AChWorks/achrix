@@ -120,6 +120,16 @@ if [[ "$mode" = browser ]]; then
     ACHRIX_TEST_CERT_SPKI="$(openssl x509 -in "$d/cert.pem" -pubkey -noout | openssl pkey -pubin -outform DER | openssl dgst -sha256 -binary | base64 -w0)"
     node tests/support/management_browser.js
     echo 'PASS: repository-owned isolated Chromium management and recovery journeys'
+    # This change is limited to the synthetic retained fixture. Exercise
+    # the second site on a genuinely separate origin after same-host tests.
+    export LINKED_DESTINATION_URL="https://127.0.0.1:$tls_port/team"
+    psql -X -v ON_ERROR_STOP=1 -d "${FIXTURE_PREFIX}_control" -v origin="https://127.0.0.1:$tls_port" -v b="$SITE_B" <<'SQL' >/dev/null
+UPDATE sites SET management_origin=:'origin' WHERE id=:'b'::uuid;
+SQL
+    ACHRIX_TEST_LINKED_BROWSER=1 node tests/support/management_browser.js
+    psql -X -v ON_ERROR_STOP=1 -d "${FIXTURE_PREFIX}_control" -v origin="$MANAGEMENT_URL" -v b="$SITE_B" <<'SQL' >/dev/null
+UPDATE sites SET management_origin=:'origin' WHERE id=:'b'::uuid;
+SQL
 fi
 # Qualify the current catalog dependency, without changing valid binding
 # ownership. Only this generated disposable Control database is affected.

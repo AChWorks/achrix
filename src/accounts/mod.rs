@@ -4,6 +4,9 @@
 mod credentials;
 mod management;
 mod provider;
+mod reassociation;
+mod shared_sites;
+pub(crate) mod switching;
 
 pub use credentials::{LoginNamespace, validate_new_password, validate_password_input};
 pub use management::{
@@ -13,6 +16,11 @@ pub use management::{
 };
 pub(crate) use management::{authorize as authorize_management, bootstrap_initial};
 pub use provider::{Accounts, Principal, login_options, with_login_namespace, with_request_scope};
+pub use reassociation::{
+    ReassociationOutcome, association_available, recover_shared, replace_local_with_shared,
+};
+pub use shared_sites::destinations as switch_destinations;
+pub(crate) use shared_sites::reconcile_registered_site;
 
 use crate::{
     config::topology::{Scope, Topology, parse_id},

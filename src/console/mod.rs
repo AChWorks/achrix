@@ -50,6 +50,8 @@ async fn register_site(
         &management,
     )
     .await?;
+    crate::accounts::reconcile_registered_site(parse_id(&id)?).await.map_err(|e|
+        e.context("Site registration retained; shared membership discovery reconciliation incomplete. Retry the exact registered site"))?;
     console.success(format!("Site {id}: catalog registration verified"));
     Ok(())
 }

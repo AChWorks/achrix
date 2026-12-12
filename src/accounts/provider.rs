@@ -87,6 +87,42 @@ impl Principal {
         &self.credential.login
     }
 
+    pub(super) fn hash_revision(&self) -> i64 {
+        self.credential.hash_revision
+    }
+
+    pub fn is_shared_site(&self) -> bool {
+        matches!(self.scope, Scope::Site(_)) && self.credential_scope == Scope::Control
+    }
+
+    pub(super) fn same_shared_credential(&self, other: &Self) -> bool {
+        self.is_shared_site()
+            && other.is_shared_site()
+            && self.installation == other.installation
+            && self.credential.id == other.credential.id
+            && self.credential.epoch == other.credential.epoch
+            && self.credential.hash_revision == other.credential.hash_revision
+            && self.credential.password_hash == other.credential.password_hash
+    }
+
+    pub fn is_local_site(&self) -> bool {
+        matches!(self.scope, Scope::Site(_)) && self.credential_scope == self.scope
+    }
+
+    pub(super) fn matches_reassociation(
+        &self,
+        shared_id: Uuid,
+        previous_epoch: i64,
+        shared: &Credential,
+    ) -> Result<bool> {
+        Ok(self.credential_scope == Scope::Control
+            && previous_epoch.checked_add(1) == Some(self.account.epoch)
+            && self.credential_id()? == shared_id
+            && self.credential.epoch == shared.epoch
+            && self.credential.hash_revision == shared.hash_revision
+            && self.credential.password_hash == shared.password_hash)
+    }
+
     pub(super) async fn current(&self) -> Result<Option<Self>> {
         if self.installation != installation() {
             return Ok(None);
@@ -147,7 +183,7 @@ impl Authenticatable for Principal {
     }
 }
 
-async fn resolve(scope: Scope, id: i64) -> Result<Option<Principal>> {
+pub(super) async fn resolve(scope: Scope, id: i64) -> Result<Option<Principal>> {
     let Some(account) = account_by_id(scope, id).await?.filter(|a| a.enabled) else {
         return Ok(None);
     };
@@ -159,10 +195,12 @@ async fn principal(scope: Scope, account: Account) -> Result<Option<Principal>> 
     let Some((credential_scope, id)) = account.credential(scope, installation)? else {
         return Ok(None);
     };
-    let Some(credential) = credentials::by_id(credential_scope, id)
-        .await?
-        .filter(|c| c.enabled)
-    else {
+    let credential = if credential_scope == scope {
+        credentials::by_id(scope, id).await?
+    } else {
+        credentials::shared_by_id(id).await?
+    };
+    let Some(credential) = credential.filter(|c| c.enabled) else {
         return Ok(None);
     };
     Ok(Some(Principal {
@@ -174,6 +212,20 @@ async fn principal(scope: Scope, account: Account) -> Result<Option<Principal>> 
     }))
 }
 
+// Resolve only the exact installation-owned shared membership at the
+// verified owning site, using the same native principal as ordinary login.
+pub(super) async fn shared_principal(site: Uuid, credential: Uuid) -> Result<Option<Principal>> {
+    let scope = Scope::Site(site);
+    let conn = connection(scope).await?;
+    let install = installation().to_string();
+    let credential = credential.to_string();
+    let account: Option<Account> = db::query!(conn, "SELECT id, creation_id::text AS creation_id, local_credential_id::text AS local_credential_id, shared_installation_id::text AS shared_installation_id, shared_credential_id::text AS shared_credential_id, enabled, epoch, administrator, content_read, draft_edit FROM accounts WHERE shared_installation_id={install}::uuid AND shared_credential_id={credential}::uuid AND enabled").select_one_as().await?;
+    match account {
+        Some(account) => principal(scope, account).await,
+        None => Ok(None),
+    }
+}
+
 /// Coarse account types for the current site's login form, not a username lookup.
 pub async fn login_options(scope: Scope) -> Result<Vec<&'static str>> {
     if scope == Scope::Control {
@@ -182,7 +234,8 @@ pub async fn login_options(scope: Scope) -> Result<Vec<&'static str>> {
     let conn = connection(scope).await?;
     let installation = installation().to_string();
     let local = conn.query("SELECT EXISTS(SELECT 1 FROM accounts WHERE enabled AND local_credential_id IS NOT NULL)").scalar::<bool>().await?.unwrap_or(false);
-    let shared = db::query!(conn, "SELECT EXISTS(SELECT 1 FROM accounts WHERE enabled AND shared_installation_id={installation}::uuid AND shared_credential_id IS NOT NULL)").scalar::<bool>().await?.unwrap_or(false);
+    let ids: Vec<String> = db::query!(conn, "SELECT shared_credential_id::text FROM accounts WHERE enabled AND shared_installation_id={installation}::uuid").select_as().await?;
+    let shared = !ids.is_empty() && db::query!(connection(Scope::Control).await?, "SELECT EXISTS(SELECT 1 FROM shared_credentials WHERE id IN (SELECT value::uuid FROM jsonb_array_elements_text({ids}::jsonb)))").scalar::<bool>().await?.unwrap_or(false);
     let mut options = Vec::new();
     if local || !shared {
         options.push("local");
@@ -232,7 +285,10 @@ impl Accounts {
         Ok(())
     }
 
-    async fn confirm_current(auth: &Auth<Principal>, principal: Principal) -> Result<Principal> {
+    pub(super) async fn confirm_current(
+        auth: &Auth<Principal>,
+        principal: Principal,
+    ) -> Result<Principal> {
         match principal.current().await {
             Ok(Some(current)) => Ok(current),
             Ok(None) => {
@@ -274,9 +330,14 @@ impl UserProvider for Accounts {
         let source = match namespace {
             LoginNamespace::Local => scope,
             LoginNamespace::Shared if scope != Scope::Control => Scope::Control,
-            LoginNamespace::Shared => Scope::Control,
+            LoginNamespace::Shared => return Ok(None),
         };
-        let Some(credential) = credentials::by_login(source, login).await? else {
+        let credential = if source == scope {
+            credentials::by_login(scope, login).await?
+        } else {
+            credentials::shared_by_login(login).await?
+        };
+        let Some(credential) = credential else {
             return Ok(None);
         };
         let conn = connection(scope).await?;

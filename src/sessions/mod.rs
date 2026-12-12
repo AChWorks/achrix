@@ -8,6 +8,18 @@ mod store;
 pub use cookies::ScopedCookies;
 pub use policy::{effective_idle_minutes, idle_policy, set_idle_minutes};
 pub use store::ScopedStore;
+pub(crate) use store::require_retained_response;
+// The owning account operation and response persistence have distinct
+// commit boundaries. Preserve the known domain result in this request.
+const ASSOCIATION_COMMITTED: &str = "achrix.session.association_committed";
+
+pub(crate) fn mark_association_committed() {
+    laravel::context::add_hidden(ASSOCIATION_COMMITTED, true);
+}
+
+pub(crate) fn association_committed() -> bool {
+    laravel::context::get_hidden::<bool>(ASSOCIATION_COMMITTED).unwrap_or(false)
+}
 
 use crate::sites::ingress::verified_management;
 use laravel::{

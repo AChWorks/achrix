@@ -6,10 +6,16 @@ use laravel::{
     Application, Result,
     config::Env,
     db,
+    http::{Middleware, Next, Request, Response},
+    task,
     testing::{MakesHttpRequests, TestResponse},
+    time::ToSpan,
 };
 use serde_json::{Value, json};
-use std::path::PathBuf;
+use std::{
+    path::PathBuf,
+    sync::atomic::{AtomicBool, Ordering},
+};
 
 const A: &str = "https://manage-a.example.test/";
 const B: &str = "https://manage-a.example.test/team";
@@ -30,7 +36,94 @@ fn application() -> Application {
     .with_env("BCRYPT_ROUNDS", "4")
     .with_env("SESSION_COOKIE", "achrix_session")
     .with_env("SESSION_ENCRYPT", "true")
+    .with_middleware(|middleware, _| {
+        middleware.web(|web| {
+            web.append(HoldTransitionResponse);
+        });
+    })
     .create()
+}
+
+// The checkpoint exists only inside this disposable in-process test
+// application. It pauses a completed handler before native persistence.
+static TRANSITION_ENTERED: AtomicBool = AtomicBool::new(false);
+static TRANSITION_RELEASED: AtomicBool = AtomicBool::new(false);
+
+struct HoldTransitionResponse;
+impl Middleware for HoldTransitionResponse {
+    async fn handle(&self, request: Request, next: Next) -> Result<Response> {
+        let hold = request.headers().contains_key("x-fixture-hold-transition");
+        let response = next.run(request).await;
+        if hold {
+            TRANSITION_ENTERED.store(true, Ordering::Release);
+            task::timeout(8.seconds(), async {
+                while !TRANSITION_RELEASED.load(Ordering::Acquire) {
+                    task::sleep(10.milliseconds()).await;
+                }
+            })
+            .await?;
+        }
+        Ok(response)
+    }
+}
+fn reset_transition() {
+    TRANSITION_ENTERED.store(false, Ordering::Release);
+    TRANSITION_RELEASED.store(false, Ordering::Release);
+}
+async fn await_transition() -> Result<()> {
+    task::timeout(8.seconds(), async {
+        while !TRANSITION_ENTERED.load(Ordering::Acquire) {
+            task::sleep(10.milliseconds()).await;
+        }
+    })
+    .await
+}
+fn assert_transition_rejected(response: &TestResponse, associated: bool) {
+    response.assert_status(409);
+    response.assert_see(if associated {
+        "The account association was saved"
+    } else {
+        "The session changed or expired"
+    });
+    assert!(response.header("location").is_none());
+    assert_eq!(response.headers().get_all("set-cookie").iter().count(), 0);
+    assert!(
+        response
+            .header("cache-control")
+            .unwrap_or("")
+            .contains("no-store")
+    );
+}
+async fn live_ids(app: &Application, scope: &str) -> Result<Vec<String>> {
+    app.scope(async || {
+        db::query!(db::connection("control")?, "SELECT id FROM interactive_sessions WHERE scope={scope} AND expires_at>statement_timestamp() ORDER BY id").select_as().await
+    }).await
+}
+fn scoped_cookie_name(site: &str) -> String {
+    format!(
+        "achrix_session_10000000000040008000000000000001_site_{}",
+        site.replace('-', "")
+    )
+}
+async fn assert_only_successor(
+    app: &Application,
+    scope: &str,
+    before: &[String],
+    old: &str,
+    winner: &str,
+) -> Result<()> {
+    let after = live_ids(app, scope).await?;
+    assert!(!after.iter().any(|id| id == old));
+    assert_ne!(old, winner);
+    assert_eq!(
+        after
+            .iter()
+            .filter(|id| !before.contains(id))
+            .map(String::as_str)
+            .collect::<Vec<_>>(),
+        vec![winner]
+    );
+    Ok(())
 }
 
 fn props(response: &TestResponse) -> Value {
@@ -426,6 +519,8 @@ async fn postgres_web_management() -> Result<()> {
         "PASS: actual shared identity creation, independent site links/grants, ordinary separate shared login and scoped logout"
     );
 
+    qualify_switch(&app, &shared_a, &logout, &b).await?;
+
     // Native Inertia returns the requested client URL, not its internal route.
     let persian = page(&app, &format!("{B}?lang=fa&view=overview"), Some(&b)).await;
     let p = props(&persian);
@@ -494,5 +589,625 @@ async fn postgres_web_management() -> Result<()> {
         );
     }
     println!("PASS: actual product route sessions survive application recreation");
+    qualify_reassociation(&app, &control, &a, &selected_a, &chosen).await?;
+    qualify_classification(&app, &control, &selected_a, &chosen).await?;
+    qualify_native_rotation(&app).await?;
+    Ok(())
+}
+
+// Actual owning HTTP operations. Use only disposable fixture identities,
+// and model an imported foreign credential reference without changing
+// the account's stable identity or permissions.
+async fn qualify_reassociation(
+    app: &Application,
+    control: &TestResponse,
+    administrator: &TestResponse,
+    selected_a: &TestResponse,
+    selected_b: &TestResponse,
+) -> Result<()> {
+    use app::accounts::{self, Accounts, LoginNamespace};
+    use app::config::topology::Scope;
+    use laravel::auth::UserProvider;
+    use uuid::Uuid;
+    const LOCAL: &str = "  synthetic reassociation local  ";
+    const SHARED: &str = "  synthetic reassociation shared  ";
+    const NAME: &str = "web-reassociation-local";
+    const DEST: &str = "web-reassociation-shared";
+    let a_id = Uuid::parse_str("10000000-0000-4000-8000-000000000002").unwrap();
+    let b_id = Uuid::parse_str(SITE_B).unwrap();
+    let selected_a = page(
+        app,
+        props(selected_a)["navigation"]["accounts"]
+            .as_str()
+            .unwrap(),
+        Some(control),
+    )
+    .await;
+    let original = props(&selected_a);
+    let local_id = Uuid::new_v4().to_string();
+    let shared_id = Uuid::new_v4().to_string();
+    let created = action(
+        app,
+        original["navigation"]["create_local"].as_str().unwrap(),
+        &selected_a,
+        json!({"creation_id":local_id,"login":NAME,"password":LOCAL,"password_confirmation":LOCAL,
+            "administrator":false,"content_read":false,"draft_edit":true}),
+    )
+    .await;
+    assert_eq!(props(&created)["notice"], "created");
+    let identity = action(app,props(&created)["navigation"]["create_shared"].as_str().unwrap(),&created,
+        json!({"creation_id":shared_id,"login":DEST,"password":SHARED,"password_confirmation":SHARED,
+            "administrator":false,"content_read":false,"draft_edit":false})).await;
+    assert_eq!(props(&identity)["notice"], "created");
+    let original_account = props(&identity)["accounts"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|a| a["creation_id"] == local_id)
+        .unwrap()
+        .clone();
+    let local = login(app, A, NAME, LOCAL, "local").await;
+    let other_local = login(app, A, NAME, LOCAL, "local").await;
+    let lp = props(&local);
+    assert_eq!(lp["can_associate"], true);
+    assert_eq!(lp["actor"]["id"], original_account["id"]);
+    let associate = lp["navigation"]["associate"].as_str().unwrap();
+    let form = |local: &str, shared: &str, confirmed: bool, login: &str| {
+        json!({
+            "login":login,"current_password":local,"password":shared,"confirmed":confirmed
+        })
+    };
+    let mut current = local;
+    for (local, shared, confirmed, login, error) in [
+        (LOCAL, SHARED, false, DEST, "confirm_association"),
+        (LOCAL.trim(), SHARED, true, DEST, "association_failed"),
+        (LOCAL, SHARED.trim(), true, DEST, "association_failed"),
+        (
+            LOCAL,
+            "synthetic-control-password",
+            true,
+            "owner",
+            "association_failed",
+        ),
+    ] {
+        current = action(
+            app,
+            associate,
+            &current,
+            form(local, shared, confirmed, login),
+        )
+        .await;
+        let p = props(&current);
+        assert_eq!(p["error"], error);
+        assert_eq!(p["actor"]["id"], original_account["id"]);
+        assert_eq!(p["actor"]["kind"], "local");
+        assert!(!current.text().contains(LOCAL));
+        assert!(!current.text().contains(SHARED));
+    }
+    // The authorized identity already linked in this site cannot acquire
+    // a second account through association.
+    current = action(
+        app,
+        associate,
+        &current,
+        form(
+            LOCAL,
+            "synthetic UI shared password",
+            true,
+            "web-fixture-shared",
+        ),
+    )
+    .await;
+    assert_eq!(props(&current)["actor"]["kind"], "local");
+    let converted = action(app, associate, &current, form(LOCAL, SHARED, true, DEST)).await;
+    let p = props(&converted);
+    assert_eq!(p["notice"], "associated");
+    assert_eq!(p["actor"]["id"], original_account["id"]);
+    assert_eq!(p["actor"]["grants"], original_account["grants"]);
+    assert_eq!(p["actor"]["login"], DEST);
+    assert_eq!(p["actor"]["kind"], "shared");
+    assert_eq!(p["can_associate"], false);
+    assert!(!converted.text().contains(LOCAL) && !converted.text().contains(SHARED));
+    assert_eq!(
+        props(&page(app, A, Some(&other_local)).await)["screen"],
+        "login"
+    );
+    let guest = page(app, A, None).await;
+    let old = action(
+        app,
+        props(&guest)["navigation"]["sign_in"].as_str().unwrap(),
+        &guest,
+        json!({"login":NAME,"password":LOCAL,"namespace":"local"}),
+    )
+    .await;
+    assert_eq!(props(&old)["screen"], "login");
+    assert_eq!(
+        props(&login(app, A, DEST, SHARED, "shared").await)["actor"]["id"],
+        original_account["id"]
+    );
+    app.scope(async || {
+        let conn=db::connection(&Scope::Site(a_id).connection_name())?;
+        assert_eq!(db::query!(conn,"SELECT count(*) FROM accounts WHERE creation_id={local_id}::uuid AND local_credential_id IS NULL AND shared_credential_id={shared_id}::uuid AND draft_edit AND NOT content_read AND epoch=2").scalar::<i64>().await?,Some(1));
+        assert_eq!(db::query!(conn,"SELECT count(*) FROM credentials WHERE id={local_id}::uuid").scalar::<i64>().await?,Some(0));
+        Ok::<(),laravel::Error>(())
+    }).await?;
+    println!(
+        "PASS: explicit existing local account association, both exact credential proofs, consent, preserved account/grants, native regenerated session and independent old-local revocation"
+    );
+
+    let selected_b = page(
+        app,
+        props(selected_b)["navigation"]["accounts"]
+            .as_str()
+            .unwrap(),
+        Some(control),
+    )
+    .await;
+    let bp = props(&selected_b);
+    let member_key = Uuid::new_v4().to_string();
+    let member=action(app,bp["navigation"]["create_linked"].as_str().unwrap(),&selected_b,
+        json!({"creation_id":member_key,"shared_id":shared_id,"administrator":false,"content_read":true,"draft_edit":false})).await;
+    assert_eq!(props(&member)["notice"], "created");
+    let original_member = props(&member)["accounts"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|a| a["creation_id"] == member_key)
+        .unwrap()
+        .clone();
+    let member_id = original_member["id"]
+        .as_str()
+        .unwrap()
+        .parse::<i64>()
+        .unwrap();
+    let stale_session = login(app, B, DEST, SHARED, "shared").await;
+    // Model a retained transferred account using its original foreign
+    // reference. Same site account ID and grants remain authoritative.
+    app.scope(async || {
+        accounts::with_request_scope(Scope::Control);
+        accounts::with_login_namespace(LoginNamespace::Local);
+        let actor=Accounts.find_for_login("owner").await?.unwrap();
+        accounts::unlink_shared(&actor,b_id,member_id).await?;
+        let foreign=Uuid::new_v4().to_string();
+        db::query!(db::connection(&Scope::Site(b_id).connection_name())?,
+            "UPDATE accounts SET shared_installation_id={foreign}::uuid, shared_credential_id={shared_id}::uuid WHERE id={member_id}").update().await?;
+        Ok::<(),laravel::Error>(())
+    }).await?;
+    let unlinked = page(
+        app,
+        bp["navigation"]["accounts"].as_str().unwrap(),
+        Some(control),
+    )
+    .await;
+    let up = props(&unlinked);
+    let row = up["accounts"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|a| a["id"] == original_member["id"])
+        .unwrap()
+        .clone();
+    assert_eq!(row["kind"], "unlinked");
+    let recover = up["navigation"]["recover_shared"].as_str().unwrap();
+    let form =
+        json!({"account_id":row["id"],"epoch":row["epoch"],"shared_id":shared_id,"confirmed":true});
+    // Site-local administration cannot bind an installation credential
+    // through the Control-only selected-site operation.
+    let local_a = props(administrator);
+    app.post(local_a["navigation"]["recover_shared"].as_str().unwrap())
+        .with_cookies_from(administrator)
+        .header("x-csrf-token", local_a["csrf"].as_str().unwrap())
+        .json(form.clone())
+        .await
+        .assert_status(403);
+    let denied = action(
+        app,
+        recover,
+        &unlinked,
+        json!({"account_id":"1","epoch":"1","shared_id":shared_id,"confirmed":true}),
+    )
+    .await;
+    assert_eq!(props(&denied)["error"], "association_conflict");
+    let recovered = action(app, recover, &denied, form.clone()).await;
+    let rp = props(&recovered);
+    assert_eq!(rp["notice"], "associated");
+    assert_eq!(rp["reassociation_result"]["account_id"], row["id"]);
+    let linked = rp["accounts"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|a| a["id"] == row["id"])
+        .unwrap();
+    assert_eq!(linked["kind"], "shared");
+    assert_eq!(linked["credential_id"], shared_id);
+    assert_eq!(linked["grants"], row["grants"]);
+    assert_eq!(linked["creation_id"], row["creation_id"]);
+    let retried = action(app, recover, &recovered, form.clone()).await;
+    assert_eq!(props(&retried)["notice"], "association_retained");
+    assert_eq!(
+        props(&page(app, B, Some(&stale_session)).await)["screen"],
+        "login"
+    );
+    assert_eq!(
+        props(&login(app, B, DEST, SHARED, "shared").await)["actor"]["id"],
+        row["id"]
+    );
+    app.scope(async || {
+        accounts::with_request_scope(Scope::Control);
+        accounts::with_login_namespace(LoginNamespace::Local);
+        let actor = Accounts.find_for_login("owner").await?.unwrap();
+        accounts::unlink_shared(&actor, b_id, member_id).await?;
+        Ok::<(), laravel::Error>(())
+    })
+    .await?;
+    let drift = action(app, recover, &retried, form).await;
+    let dp = props(&drift);
+    assert_eq!(dp["error"], "association_conflict");
+    assert_eq!(
+        dp["accounts"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|a| a["id"] == row["id"])
+            .unwrap()["kind"],
+        "unlinked"
+    );
+    println!(
+        "PASS: selected-site transferred-account recovery, existing local credential refusal, exact current-state retry, old session revocation and retained linkage drift"
+    );
+    Ok(())
+}
+
+// A continuation is a native POST, not an Inertia XHR redirect. Simulate
+// navigation with the existing isolated request cookies in this fixture.
+async fn switch_post(
+    app: &Application,
+    url: &str,
+    session: &TestResponse,
+    data: Value,
+) -> TestResponse {
+    app.post(url)
+        .header("x-csrf-token", props(session)["csrf"].as_str().unwrap())
+        .with_cookies_from(session)
+        .json(data)
+        .await
+}
+fn transition(response: &TestResponse) -> (String, String) {
+    response.assert_status(303);
+    let mut url = url::Url::parse(response.header("location").unwrap()).unwrap();
+    let flow = url.fragment().unwrap().to_string();
+    url.set_fragment(None);
+    (url.to_string(), flow)
+}
+async fn qualify_switch(
+    app: &Application,
+    source: &TestResponse,
+    guest: &TestResponse,
+    other: &TestResponse,
+) -> Result<()> {
+    let source_props = props(source);
+    assert_eq!(
+        source_props["switch_destinations"],
+        json!([{"id":SITE_B,"address":B}])
+    );
+    let begin = source_props["navigation"]["switch_begin"].as_str().unwrap();
+    let started = switch_post(app, begin, source, json!({"site":SITE_B})).await;
+    let (prepare, flow) = transition(&started);
+    let target = page(app, &prepare, Some(guest)).await;
+    assert_eq!(props(&target)["screen"], "switching");
+    let prepared = switch_post(app, &prepare, &target, json!({"flow":flow})).await;
+    let (authorize, challenge) = transition(&prepared);
+    let source = page(app, &authorize, Some(source)).await;
+    let authorized = switch_post(app, &authorize, &source, json!({"flow":challenge})).await;
+    let (complete, challenge) = transition(&authorized);
+    let target = page(app, &complete, Some(&target)).await;
+    let completed = switch_post(app, &complete, &target, json!({"flow":challenge})).await;
+    completed.assert_status(303);
+    let logged = app.get(B).with_cookies_from(&completed).await;
+    assert_eq!(props(&logged)["actor"]["login"], "web-fixture-shared");
+    assert_eq!(
+        props(&logged)["actor"]["grants"],
+        json!({"administrator":false,"content_read":true,"draft_edit":false})
+    );
+    let session_cookie = format!(
+        "achrix_session_10000000000040008000000000000001_site_{}",
+        SITE_B.replace('-', "")
+    );
+    let old = logged
+        .cookie(&session_cookie)
+        .expect("target scoped session");
+    // A second explicit switch keeps the existing native destination ID.
+    let started = switch_post(app, begin, &source, json!({"site":SITE_B})).await;
+    let (prepare, flow) = transition(&started);
+    let target = page(app, &prepare, Some(&logged)).await;
+    let (authorize, challenge) =
+        transition(&switch_post(app, &prepare, &target, json!({"flow":flow})).await);
+    let source = page(app, &authorize, Some(&source)).await;
+    let (complete, challenge) =
+        transition(&switch_post(app, &authorize, &source, json!({"flow":challenge})).await);
+    let target = page(app, &complete, Some(&target)).await;
+    let completed = switch_post(app, &complete, &target, json!({"flow":challenge})).await;
+    let matching = app.get(B).with_cookies_from(&completed).await;
+    assert_eq!(
+        matching.cookie(&session_cookie).as_deref(),
+        Some(old.as_str())
+    );
+    // Expire only the destination fixture row. Ordinary source use must
+    // not renew it; a later explicit switch may create a fresh session.
+    app.scope(async || {
+        db::query!(db::connection("control")?, "UPDATE interactive_sessions SET last_activity=statement_timestamp()-interval '2 minutes', expires_at=statement_timestamp()-interval '1 minute' WHERE id={old}").update().await?;
+        Ok::<(),laravel::Error>(())
+    }).await?;
+    let source = page(app, A, Some(&source)).await;
+    assert_eq!(props(&source)["actor"]["login"], "web-fixture-shared");
+    let expired = page(app, B, Some(&matching)).await;
+    assert_eq!(props(&expired)["screen"], "login");
+    let (prepare, flow) =
+        transition(&switch_post(app, begin, &source, json!({"site":SITE_B})).await);
+    let target = page(app, &prepare, Some(&expired)).await;
+    let (authorize, challenge) =
+        transition(&switch_post(app, &prepare, &target, json!({"flow":flow})).await);
+    let source = page(app, &authorize, Some(&source)).await;
+    let (complete, challenge) =
+        transition(&switch_post(app, &authorize, &source, json!({"flow":challenge})).await);
+    let target = page(app, &complete, Some(&target)).await;
+    let completed = switch_post(app, &complete, &target, json!({"flow":challenge})).await;
+    let logged = app.get(B).with_cookies_from(&completed).await;
+    assert_eq!(props(&logged)["actor"]["login"], "web-fixture-shared");
+    let fresh = logged
+        .cookie(&session_cookie)
+        .expect("fresh target session");
+    assert_ne!(old, fresh);
+    app.scope(async || {
+        let scope=format!("site:{SITE_B}");
+        assert_eq!(db::query!(db::connection("control")?, "SELECT expires_at-last_activity=make_interval(mins=>COALESCE((SELECT session_idle_minutes FROM sites WHERE id={SITE_B}::uuid),(SELECT idle_minutes FROM interactive_session_defaults WHERE singleton))) FROM interactive_sessions WHERE id={fresh} AND scope={scope}").scalar::<bool>().await?,Some(true));
+        Ok::<(),laravel::Error>(())
+    }).await?;
+    println!(
+        "PASS: exact matching native destination session retained; destination expiry remains independent; explicit switch creates fresh session"
+    );
+    // Reusing a matching destination is allowed; another active local
+    // account must remain intact even after an explicit source switch.
+    let started = switch_post(app, begin, &source, json!({"site":SITE_B})).await;
+    let (prepare, flow) = transition(&started);
+    let target = page(app, &prepare, Some(other)).await;
+    let refusal = switch_post(app, &prepare, &target, json!({"flow":flow})).await;
+    refusal.assert_status(303);
+    let retained = app.get(B).with_cookies_from(&refusal).await;
+    assert_eq!(props(&retained)["actor"]["login"], "owner");
+    assert_eq!(props(&retained)["error"], "switch_other_identity");
+    println!(
+        "PASS: native management switch to a guest destination; target grants and refusal to replace another active identity"
+    );
+    qualify_handoff_rotation(app, &source).await?;
+    Ok(())
+}
+
+async fn qualify_native_rotation(app: &Application) -> Result<()> {
+    const SITE_A: &str = "10000000-0000-4000-8000-000000000002";
+    let guest = page(app, A, None).await;
+    let p = props(&guest);
+    let cookie = scoped_cookie_name(SITE_A);
+    let old = guest.cookie(&cookie).unwrap();
+    let scope = format!("site:{SITE_A}");
+    let before = live_ids(app, &scope).await?;
+    reset_transition();
+    let held = app
+        .post(p["navigation"]["sign_in"].as_str().unwrap())
+        .header("x-fixture-hold-transition", "1")
+        .header("x-csrf-token", p["csrf"].as_str().unwrap())
+        .with_cookies_from(&guest)
+        .json(json!({"login":"owner","password":"synthetic-local-a-password","namespace":"local"}));
+    let pending = app
+        .scope(async || task::spawn(async move { held.await }))
+        .await;
+    await_transition().await?;
+    let winner = switch_post(
+        app,
+        p["navigation"]["sign_out"].as_str().unwrap(),
+        &guest,
+        json!({}),
+    )
+    .await;
+    TRANSITION_RELEASED.store(true, Ordering::Release);
+    let rejected = task::timeout(8.seconds(), pending).await??;
+    assert_transition_rejected(&rejected, false);
+    winner.assert_status(303);
+    assert_only_successor(app, &scope, &before, &old, &winner.cookie(&cookie).unwrap()).await?;
+    assert_eq!(
+        props(&app.get(A).with_cookies_from(&winner).await)["screen"],
+        "login"
+    );
+    println!(
+        "PASS: controlled native login/logout overlap; one persisted successor, no stale cookies or success acknowledgement"
+    );
+    Ok(())
+}
+
+async fn qualify_handoff_rotation(app: &Application, source: &TestResponse) -> Result<()> {
+    let guest = page(app, B, None).await;
+    let scope = format!("site:{SITE_B}");
+    let cookie = scoped_cookie_name(SITE_B);
+    let old = guest.cookie(&cookie).unwrap();
+    let begin = format!("{A}?action=switch-begin");
+    let source = page(app, A, Some(source)).await;
+    let (prepare, flow) =
+        transition(&switch_post(app, &begin, &source, json!({"site":SITE_B})).await);
+    let target = page(app, &prepare, Some(&guest)).await;
+    let (authorize, challenge) =
+        transition(&switch_post(app, &prepare, &target, json!({"flow":flow})).await);
+    let source = page(app, &authorize, Some(&source)).await;
+    let (complete, challenge) =
+        transition(&switch_post(app, &authorize, &source, json!({"flow":challenge})).await);
+    let target = page(app, &complete, Some(&target)).await;
+    let before = live_ids(app, &scope).await?;
+    reset_transition();
+    let held = app
+        .post(&complete)
+        .header("x-fixture-hold-transition", "1")
+        .header("x-csrf-token", props(&target)["csrf"].as_str().unwrap())
+        .with_cookies_from(&target)
+        .json(json!({"flow":challenge}));
+    let pending = app
+        .scope(async || task::spawn(async move { held.await }))
+        .await;
+    await_transition().await?;
+    let winner = switch_post(
+        app,
+        props(&guest)["navigation"]["sign_in"].as_str().unwrap(),
+        &guest,
+        json!({"login":"owner","password":"synthetic-local-b-password","namespace":"local"}),
+    )
+    .await;
+    TRANSITION_RELEASED.store(true, Ordering::Release);
+    let rejected = task::timeout(8.seconds(), pending).await??;
+    assert_transition_rejected(&rejected, false);
+    winner.assert_status(303);
+    assert_only_successor(app, &scope, &before, &old, &winner.cookie(&cookie).unwrap()).await?;
+    assert_eq!(
+        props(&app.get(B).with_cookies_from(&winner).await)["actor"]["login"],
+        "owner"
+    );
+    assert_eq!(
+        props(&page(app, A, Some(&source)).await)["actor"]["login"],
+        "web-fixture-shared"
+    );
+    println!(
+        "PASS: controlled native destination transition overlap; current winner retained and handoff failure is explicit"
+    );
+    Ok(())
+}
+
+async fn qualify_classification(
+    app: &Application,
+    control: &TestResponse,
+    selected_a: &TestResponse,
+    selected_b: &TestResponse,
+) -> Result<()> {
+    use app::{
+        accounts::{self, Accounts, LoginNamespace},
+        config::topology::Scope,
+    };
+    use laravel::{auth::UserProvider, hash::Password};
+    use uuid::Uuid;
+    let site_b = Uuid::parse_str(SITE_B).unwrap();
+    let control_id = Uuid::parse_str("10000000-0000-4000-8000-000000000001").unwrap();
+    let retained_key = Uuid::new_v4().to_string();
+    let recovery_key = Uuid::new_v4();
+    // Model one inconsistent imported reference without modifying or
+    // reclassifying the owning Control credential. No real data is used.
+    let retained_id=app.scope(async || {
+        accounts::with_request_scope(Scope::Control);
+        accounts::with_login_namespace(LoginNamespace::Local);
+        let actor=Accounts.find_for_login("owner").await?.unwrap();
+        assert!(accounts::list_shared_identities(&actor).await?.iter().all(|i| i.id!=control_id.to_string()));
+        assert!(accounts::create_linked(&actor,site_b,Uuid::new_v4(),control_id,accounts::Grants::ADMINISTRATOR).await.is_err());
+        let install=control_id.to_string();
+        let conn=db::connection(&Scope::Site(site_b).connection_name())?;
+        let id:i64=db::query!(conn,"INSERT INTO accounts(creation_id,shared_installation_id,shared_credential_id,content_read) VALUES({retained_key}::uuid,{install}::uuid,{install}::uuid,true) RETURNING id").scalar().await?.unwrap();
+        let rows=accounts::list_accounts(&actor,Scope::Site(site_b)).await?;
+        let row=rows.iter().find(|r| r.id==id.to_string()).unwrap();
+        assert_eq!(row.kind,"unlinked");
+        assert!(row.login.is_none());
+        accounts::with_request_scope(Scope::Site(site_b));
+        accounts::with_login_namespace(LoginNamespace::Shared);
+        assert!(Accounts.find_for_login("owner").await?.is_none());
+        accounts::with_request_scope(Scope::Control);
+        accounts::with_login_namespace(LoginNamespace::Local);
+        assert!(Accounts.find_for_login("owner").await?.is_some());
+        accounts::create_shared_identity(&actor,recovery_key,"web-classified-recovery",&Password::from("synthetic classified recovery password".to_owned())).await?;
+        let recovered=accounts::recover_shared(&actor,site_b,id,1,recovery_key).await?;
+        assert_eq!(recovered,accounts::ReassociationOutcome::Associated);
+        let rows=accounts::list_accounts(&actor,Scope::Site(site_b)).await?;
+        let row=rows.iter().find(|r| r.id==id.to_string()).unwrap();
+        assert_eq!(row.kind,"shared");
+        assert_eq!(row.credential_id.as_deref(),Some(recovery_key.to_string().as_str()));
+        assert!(row.grants.content_read);
+        assert_eq!(row.creation_id,retained_key);
+        Ok::<i64,laravel::Error>(id)
+    }).await?;
+    let recovery = login(
+        app,
+        B,
+        "web-classified-recovery",
+        "synthetic classified recovery password",
+        "shared",
+    )
+    .await;
+    assert_eq!(props(&recovery)["actor"]["id"], retained_id.to_string());
+    assert_eq!(props(&recovery)["switch_destinations"], json!([]));
+    println!(
+        "PASS: shared ownership classification is consistent; retained inconsistent reference is reconciled only by explicit authorized recovery"
+    );
+
+    // A committed reassociation and the native successor session are
+    // different outcomes. Use a new disposable member and credential.
+    let selected_a = page(
+        app,
+        props(selected_a)["navigation"]["accounts"]
+            .as_str()
+            .unwrap(),
+        Some(control),
+    )
+    .await;
+    let local_key = Uuid::new_v4().to_string();
+    let shared_key = Uuid::new_v4().to_string();
+    let local_pw = "synthetic concurrent association local";
+    let shared_pw = "synthetic concurrent association shared";
+    let created=action(app,props(&selected_a)["navigation"]["create_local"].as_str().unwrap(),&selected_a,
+        json!({"creation_id":local_key,"login":"web-transition-local","password":local_pw,"password_confirmation":local_pw,"administrator":false,"content_read":true,"draft_edit":false})).await;
+    assert_eq!(props(&created)["notice"], "created");
+    let identity=action(app,props(&created)["navigation"]["create_shared"].as_str().unwrap(),&created,
+        json!({"creation_id":shared_key,"login":"web-transition-shared","password":shared_pw,"password_confirmation":shared_pw,"administrator":false,"content_read":false,"draft_edit":false})).await;
+    assert_eq!(props(&identity)["notice"], "created");
+    let member = login(app, A, "web-transition-local", local_pw, "local").await;
+    let mp = props(&member);
+    let id = mp["actor"]["id"].clone();
+    let site_a = "10000000-0000-4000-8000-000000000002";
+    let scope = format!("site:{site_a}");
+    let cookie = scoped_cookie_name(site_a);
+    let old = member.cookie(&cookie).unwrap();
+    let before = live_ids(app, &scope).await?;
+    reset_transition();
+    let held=app.post(mp["navigation"]["associate"].as_str().unwrap())
+        .header("x-fixture-hold-transition","1")
+        .header("x-csrf-token",mp["csrf"].as_str().unwrap())
+        .with_cookies_from(&member)
+        .json(json!({"login":"web-transition-shared","current_password":local_pw,"password":shared_pw,"confirmed":true}));
+    let pending = app
+        .scope(async || task::spawn(async move { held.await }))
+        .await;
+    await_transition().await?;
+    let winner = switch_post(
+        app,
+        mp["navigation"]["sign_out"].as_str().unwrap(),
+        &member,
+        json!({}),
+    )
+    .await;
+    TRANSITION_RELEASED.store(true, Ordering::Release);
+    let rejected = task::timeout(8.seconds(), pending).await??;
+    assert_transition_rejected(&rejected, true);
+    winner.assert_status(303);
+    assert_only_successor(app, &scope, &before, &old, &winner.cookie(&cookie).unwrap()).await?;
+    assert_eq!(
+        props(&app.get(A).with_cookies_from(&winner).await)["screen"],
+        "login"
+    );
+    let recovered = login(app, A, "web-transition-shared", shared_pw, "shared").await;
+    assert_eq!(props(&recovered)["actor"]["id"], id);
+    assert_eq!(props(&recovered)["actor"]["grants"], mp["actor"]["grants"]);
+    let b = page(
+        app,
+        props(selected_b)["navigation"]["accounts"]
+            .as_str()
+            .unwrap(),
+        Some(control),
+    )
+    .await;
+    assert_eq!(props(&b)["screen"], "accounts");
+    println!(
+        "PASS: controlled reassociation/logout overlap; committed account retained, losing native session explicitly unconfirmed, normal shared reentry preserves ID/grants"
+    );
     Ok(())
 }
