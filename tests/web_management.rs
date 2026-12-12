@@ -814,6 +814,63 @@ async fn qualify_switch(
         props(&logged)["actor"]["grants"],
         json!({"administrator":false,"content_read":true,"draft_edit":false})
     );
+    let session_cookie = format!(
+        "achrix_session_10000000000040008000000000000001_site_{}",
+        SITE_B.replace('-', "")
+    );
+    let old = logged
+        .cookie(&session_cookie)
+        .expect("target scoped session");
+    // A second explicit switch keeps the existing native destination ID.
+    let started = switch_post(app, begin, &source, json!({"site":SITE_B})).await;
+    let (prepare, flow) = transition(&started);
+    let target = page(app, &prepare, Some(&logged)).await;
+    let (authorize, challenge) =
+        transition(&switch_post(app, &prepare, &target, json!({"flow":flow})).await);
+    let source = page(app, &authorize, Some(&source)).await;
+    let (complete, challenge) =
+        transition(&switch_post(app, &authorize, &source, json!({"flow":challenge})).await);
+    let target = page(app, &complete, Some(&target)).await;
+    let completed = switch_post(app, &complete, &target, json!({"flow":challenge})).await;
+    let matching = app.get(B).with_cookies_from(&completed).await;
+    assert_eq!(
+        matching.cookie(&session_cookie).as_deref(),
+        Some(old.as_str())
+    );
+    // Expire only the destination fixture row. Ordinary source use must
+    // not renew it; a later explicit switch may create a fresh session.
+    app.scope(async || {
+        db::query!(db::connection("control")?, "UPDATE interactive_sessions SET last_activity=statement_timestamp()-interval '2 minutes', expires_at=statement_timestamp()-interval '1 minute' WHERE id={old}").update().await?;
+        Ok::<(),laravel::Error>(())
+    }).await?;
+    let source = page(app, A, Some(&source)).await;
+    assert_eq!(props(&source)["actor"]["login"], "web-fixture-shared");
+    let expired = page(app, B, Some(&matching)).await;
+    assert_eq!(props(&expired)["screen"], "login");
+    let (prepare, flow) =
+        transition(&switch_post(app, begin, &source, json!({"site":SITE_B})).await);
+    let target = page(app, &prepare, Some(&expired)).await;
+    let (authorize, challenge) =
+        transition(&switch_post(app, &prepare, &target, json!({"flow":flow})).await);
+    let source = page(app, &authorize, Some(&source)).await;
+    let (complete, challenge) =
+        transition(&switch_post(app, &authorize, &source, json!({"flow":challenge})).await);
+    let target = page(app, &complete, Some(&target)).await;
+    let completed = switch_post(app, &complete, &target, json!({"flow":challenge})).await;
+    let logged = app.get(B).with_cookies_from(&completed).await;
+    assert_eq!(props(&logged)["actor"]["login"], "web-fixture-shared");
+    let fresh = logged
+        .cookie(&session_cookie)
+        .expect("fresh target session");
+    assert_ne!(old, fresh);
+    app.scope(async || {
+        let scope=format!("site:{SITE_B}");
+        assert_eq!(db::query!(db::connection("control")?, "SELECT expires_at-last_activity=make_interval(mins=>COALESCE((SELECT session_idle_minutes FROM sites WHERE id={SITE_B}::uuid),(SELECT idle_minutes FROM interactive_session_defaults WHERE singleton))) FROM interactive_sessions WHERE id={fresh} AND scope={scope}").scalar::<bool>().await?,Some(true));
+        Ok::<(),laravel::Error>(())
+    }).await?;
+    println!(
+        "PASS: exact matching native destination session retained; destination expiry remains independent; explicit switch creates fresh session"
+    );
     // Reusing a matching destination is allowed; another active local
     // account must remain intact even after an explicit source switch.
     let started = switch_post(app, begin, &source, json!({"site":SITE_B})).await;
