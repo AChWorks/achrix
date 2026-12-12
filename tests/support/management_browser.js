@@ -405,7 +405,7 @@ async function checkEditorialBrowser(page, context) {
     await page.setViewportSize({width:1280,height:844});
     await button("Insert image").click();
     const picker=page.getByRole("region",{name:"Choose image",exact:true});
-    const card=picker.locator("div.rounded-lg").filter({has:picker.getByText("editorial-browser-fixture.png",{exact:true})});
+    const card=picker.locator("div.rounded-lg").filter({has:page.getByText("editorial-browser-fixture.png",{exact:true})});
     await card.getByRole("button",{name:"Choose image",exact:true}).click();
     await picker.getByLabel("Alternative text").fill("تصویر نمونه");
     await picker.getByRole("button",{name:"Insert image",exact:true}).click();
