@@ -159,7 +159,7 @@ pub(crate) async fn inspect(
     }
     let progress = migrations::progress(connection, scope).await?;
     if progress.ready() && scope == Scope::Control {
-        connection.query("SELECT id, public_origin, public_base_path, management_origin, management_base_path, enabled FROM public.sites WHERE false")
+        connection.query("SELECT id, public_origin, public_base_path, management_origin, management_base_path, enabled, preview_origin FROM public.sites WHERE false")
             .select().await.map_err(|e| e.context("Incompatible Control catalog"))?;
     }
     Ok(progress)

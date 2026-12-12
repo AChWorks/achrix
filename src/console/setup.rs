@@ -414,7 +414,7 @@ async fn setup(
         ));
     }
     console.step("Verifying site registration and owned private root");
-    lifecycle::register_site(topology, id, &public, &management).await
+    lifecycle::register_site(topology, id, &public, &management,None).await
         .map_err(|e| e.context("Native migrations retained; site registration not confirmed. Inspect the error and run setup again."))?;
     if let Some((login, password)) = credentials {
         console.step("Initializing the first site administrator");

@@ -8,7 +8,7 @@ use percent_encoding::percent_decode_str;
 use std::{
     collections::{BTreeMap, BTreeSet},
     fs,
-    io::{Read, Write},
+    io::Write,
     os::unix::fs::{PermissionsExt, symlink},
     path::{Path, PathBuf},
 };
@@ -20,6 +20,13 @@ pub enum Artifact {
     Xml(Vec<u8>),
     Text(Vec<u8>),
     Css(Vec<u8>),
+    Javascript(Vec<u8>),
+    ThemeAsset {
+        path: PathBuf,
+        kind: crate::themes::model::AssetKind,
+        digest: String,
+        bytes: i64,
+    },
     Image {
         path: PathBuf,
         format: &'static str,
@@ -36,6 +43,8 @@ impl Artifact {
             Self::Xml(_) => "xml",
             Self::Text(_) => "txt",
             Self::Css(_) => "css",
+            Self::Javascript(_) => "js",
+            Self::ThemeAsset { kind, .. } => kind.suffix(),
             Self::Gone => "gone",
             Self::Redirect(_) => "redirect",
             Self::Image { format: "png", .. } => "png",
@@ -319,6 +328,12 @@ impl Tree {
                                 | "xml"
                                 | "txt"
                                 | "css"
+                                | "js"
+                                | "svg"
+                                | "webp"
+                                | "woff"
+                                | "woff2"
+                                | "json"
                                 | "png"
                                 | "jpeg"
                                 | "gone"
@@ -353,9 +368,11 @@ impl Tree {
                 )?;
                 let dest = path.join(format!("{}.{}", change.hash, change.artifact.suffix()?));
                 match &change.artifact {
-                    Artifact::Html(v) | Artifact::Xml(v) | Artifact::Text(v) | Artifact::Css(v) => {
-                        write_bytes(&dest, v, work)?
-                    }
+                    Artifact::Html(v)
+                    | Artifact::Xml(v)
+                    | Artifact::Text(v)
+                    | Artifact::Css(v)
+                    | Artifact::Javascript(v) => write_bytes(&dest, v, work)?,
                     Artifact::Gone => write_bytes(&dest, &[], work)?,
                     Artifact::Redirect(target) => {
                         let url = url::Url::parse(target).map_err(|_| invalid())?;
@@ -369,7 +386,13 @@ impl Tree {
                         digest,
                         bytes,
                         ..
-                    } => copy_image(source, &dest, digest, *bytes, work)?,
+                    }
+                    | Artifact::ThemeAsset {
+                        path: source,
+                        digest,
+                        bytes,
+                        ..
+                    } => copy_verified_file(source, &dest, digest, *bytes, work)?,
                 }
             }
         } else {
@@ -468,42 +491,23 @@ fn write_bytes(path: &Path, data: &[u8], work: &mut Work) -> Result<()> {
     work.bytes += data.len() as u64;
     Ok(())
 }
-fn copy_image(
+fn copy_verified_file(
     source: &Path,
     destination: &Path,
     digest: &str,
     bytes: i64,
     work: &mut Work,
 ) -> Result<()> {
-    use sha2::{Digest, Sha256};
-    // Never hardlink from a private root. Public representations are
-    // independent copies with exact verified bytes and public permissions.
-    let mut input = fs::File::open(source)?;
+    // Never hardlink from private storage. Public files are independent
+    // verified copies with the serving tree's public permissions.
+    let input = fs::File::open(source)?;
     let mut output = fs::OpenOptions::new()
         .write(true)
         .create_new(true)
         .open(destination)?;
-    let mut hasher = Sha256::new();
-    let mut count = 0i64;
-    let mut buffer = [0u8; 64 * 1024];
-    loop {
-        let n = input.read(&mut buffer)?;
-        if n == 0 {
-            break;
-        }
-        hasher.update(&buffer[..n]);
-        output.write_all(&buffer[..n])?;
-        count = count.checked_add(n as i64).ok_or_else(invalid)?;
-    }
-    let actual = hasher
-        .finalize()
-        .iter()
-        .map(|b| format!("{b:02x}"))
-        .collect::<String>();
+    let (actual, count) = crate::digest::copy(input, &mut output)?;
     if actual != digest || count != bytes {
-        return Err(Error::msg(
-            "Publication image representation digest mismatch",
-        ));
+        return Err(Error::msg("Publication source file digest mismatch"));
     }
     output.set_permissions(fs::Permissions::from_mode(0o644))?;
     output.sync_all()?;

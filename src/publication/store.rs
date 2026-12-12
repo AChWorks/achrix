@@ -20,6 +20,10 @@ use crate::{
         ingress::{Channel, OriginClaims},
         private_root,
     },
+    themes::{
+        model::{self as theme_model, Theme},
+        profile as theme_profile, store as themes,
+    },
 };
 use laravel::{Error, Result, db, task};
 use serde::{Deserialize, Serialize};
@@ -75,13 +79,14 @@ pub(super) async fn file_lock(path: PathBuf) -> Result<File> {
 pub(super) struct State {
     pub(super) intent_version: i64,
     pub(super) settings_revision: Option<String>,
+    theme_revision: Option<String>,
     renderer_digest: Option<String>,
     claim_identity: Option<String>,
     pub(super) active_generation: Option<String>,
     pub(super) root_id: Option<String>,
 }
 pub(super) async fn state(conn: &db::Connection) -> Result<State> {
-    db::query!(conn,"SELECT s.intent_version,s.active_generation::text AS active_generation,g.root_id::text AS root_id,g.settings_revision::text AS settings_revision,g.renderer_digest,g.claim_identity FROM publication_state s LEFT JOIN publication_generations g ON g.id=s.active_generation WHERE s.singleton").select_one_as().await?.ok_or_else(||Error::msg("Missing site publication state"))
+    db::query!(conn,"SELECT s.intent_version,s.active_generation::text AS active_generation,g.root_id::text AS root_id,g.settings_revision::text AS settings_revision,g.theme_revision::text AS theme_revision,g.renderer_digest,g.claim_identity FROM publication_state s LEFT JOIN publication_generations g ON g.id=s.active_generation WHERE s.singleton").select_one_as().await?.ok_or_else(||Error::msg("Missing site publication state"))
 }
 #[derive(Debug, Serialize, db::FromRow)]
 pub struct Pending {
@@ -106,6 +111,12 @@ pub struct Review {
     pub intended_settings: Option<String>,
     pub active_settings: Option<String>,
     pub renderer_pending: bool,
+    pub theme_pending: bool,
+    pub intended_theme: Option<String>,
+    pub active_theme: Option<String>,
+    pub proposed_theme_name: String,
+    pub previous_theme_name: String,
+    pub theme_digest: String,
     pub origin_pending: bool,
     pub robots: settings::RobotsPlan,
     pub dependency_digest: String,
@@ -114,8 +125,49 @@ pub struct Review {
     pub affected_articles: Option<i64>,
     pub pending: Page<Pending>,
 }
-fn dependency_digest(claims: &str) -> String {
-    crate::digest::bytes(format!("{claims}:{}", render::identity()).as_bytes())
+struct ThemeChoice {
+    revision: Option<String>,
+    source: Theme,
+    digest: String,
+    profile: Option<String>,
+}
+impl ThemeChoice {
+    async fn load(conn: &db::Connection, site: Uuid) -> Result<Self> {
+        let revision = themes::intended(conn).await?;
+        let source = themes::value(conn, revision.as_deref()).await?;
+        let digest = source.identity()?;
+        let profile = theme_profile::identity(site, &source).await?;
+        Ok(Self {
+            revision,
+            source,
+            digest,
+            profile,
+        })
+    }
+    fn dependency(&self, claims: &str) -> String {
+        dependency_digest(
+            claims,
+            self.revision.as_deref(),
+            &self.digest,
+            self.profile.as_deref(),
+        )
+    }
+}
+fn dependency_digest(
+    claims: &str,
+    revision: Option<&str>,
+    digest: &str,
+    profile: Option<&str>,
+) -> String {
+    crate::digest::bytes(
+        format!(
+            "{claims}:{}:{}:{digest}:{}",
+            render::identity(),
+            revision.unwrap_or("builtin"),
+            profile.unwrap_or("code-free")
+        )
+        .as_bytes(),
+    )
 }
 pub async fn review(
     actor: &Principal,
@@ -169,8 +221,15 @@ pub async fn review(
     let origin_pending = s.claim_identity.as_deref() != Some(identity.as_str());
     let renderer_pending = s.renderer_digest.as_deref() != Some(render::identity().as_str());
     let previous_settings = settings::value(&conn, s.settings_revision.as_deref()).await?;
+    let selected_theme = ThemeChoice::load(&conn, site).await?;
+    let previous_theme = themes::value(&conn, s.theme_revision.as_deref()).await?;
+    let theme_changed =
+        selected_theme.source.render_identity()? != previous_theme.render_identity()?;
     let affected_articles = if renderer_pending
+        || theme_changed
         || current_settings.articles_differ(&previous_settings)
+        || (selected_theme.source.custom_markup()
+            && current_settings.public_context_differs(&previous_settings))
     {
         conn.query("SELECT count(*) FROM publication_content WHERE intended_revision IS NOT NULL")
             .scalar::<i64>()
@@ -179,7 +238,13 @@ pub async fn review(
         None
     };
     Ok(Review {
-        dependency_digest: dependency_digest(&identity),
+        dependency_digest: selected_theme.dependency(&identity),
+        theme_pending: s.theme_revision != selected_theme.revision,
+        intended_theme: selected_theme.revision,
+        active_theme: s.theme_revision,
+        proposed_theme_name: selected_theme.source.name,
+        previous_theme_name: previous_theme.name,
+        theme_digest: selected_theme.digest,
         affected_articles,
         proposed_settings: current_settings,
         previous_settings,
@@ -236,6 +301,44 @@ pub async fn select(actor: &Principal, site: Uuid, selection: Selection) -> Resu
     }).await
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ThemeSelect {
+    pub revision_id: Option<String>,
+    pub expected_intent: String,
+    pub expected_generation: Option<String>,
+}
+pub async fn select_theme(actor: &Principal, site: Uuid, request: ThemeSelect) -> Result<String> {
+    accounts::authorize_site(actor, site, SiteCapability::Publish).await?;
+    let revision = request.revision_id.as_deref().map(identity).transpose()?;
+    let conn = accounts::site_connection(site).await?;
+    let theme = themes::value(&conn, revision.as_deref()).await?;
+    let settings = settings::value(
+        &conn,
+        settings::heads(&conn).await?.intended_revision.as_deref(),
+    )
+    .await?;
+    let binding = settings::binding(site).await?;
+    let presentation = render::Presentation::new(
+        &binding,
+        &settings,
+        revision.as_ref().map(|_| theme.clone()),
+    )?;
+    render::sample(&presentation)?;
+    conn.transaction(async|tx|{
+        accounts::admit_site_mutation(tx,actor,site,SiteCapability::Publish).await?;
+        let current=state(&conn).await?;
+        if current.intent_version.to_string()!=request.expected_intent||current.active_generation!=request.expected_generation{
+            return Err(conflict("publication_review_changed"));
+        }
+        theme_profile::identity(site,&theme).await?;
+        let changed=db::query!(tx,"UPDATE theme_state SET intended_revision={revision}::uuid WHERE singleton AND intended_revision IS DISTINCT FROM {revision}::uuid RETURNING singleton").scalar::<bool>().await?;
+        if changed.is_none(){return Ok(current.intent_version.to_string());}
+        let next=db::query!(tx,"UPDATE publication_state SET intent_version=intent_version+1 WHERE singleton RETURNING intent_version").scalar::<i64>().await?.ok_or_else(||Error::msg("Missing publication intent"))?;
+        Ok(next.to_string())
+    }).await
+}
+
 #[derive(Clone, Debug, Deserialize, Serialize, db::FromRow)]
 struct Change {
     content_id: String,
@@ -269,6 +372,12 @@ struct Delta {
     expected_dependencies: Option<String>,
     #[serde(default)]
     renderer_digest: Option<String>,
+    #[serde(default)]
+    theme_revision: Option<String>,
+    #[serde(default)]
+    theme_digest: Option<String>,
+    #[serde(default)]
+    theme_profile: Option<String>,
     origin: String,
     claim_identity: String,
     contents: Vec<Change>,
@@ -466,14 +575,16 @@ impl Plan<'_> {
             let suffix = artifact.suffix()?;
             if let Ok(file) = self.tree.artifact_path(base, &path, suffix) {
                 match &artifact {
-                    Artifact::Html(v) | Artifact::Xml(v) | Artifact::Text(v) | Artifact::Css(v) => {
-                        std::fs::read(file).is_ok_and(|b| b == *v)
-                    }
+                    Artifact::Html(v)
+                    | Artifact::Xml(v)
+                    | Artifact::Text(v)
+                    | Artifact::Css(v)
+                    | Artifact::Javascript(v) => std::fs::read(file).is_ok_and(|b| b == *v),
                     Artifact::Gone => file.is_file(),
                     Artifact::Redirect(target) => {
                         std::fs::read(file).is_ok_and(|v| v == target.as_bytes())
                     }
-                    Artifact::Image { .. } => file.is_file(), // exact digest-addressed immutable artifact
+                    Artifact::Image { .. } | Artifact::ThemeAsset { .. } => file.is_file(), // exact digest-addressed immutable artifact
                 }
             } else {
                 false
@@ -489,10 +600,13 @@ impl Plan<'_> {
     }
 }
 
-struct SettingsSelection {
+struct PresentationSelection {
     revision: Option<String>,
     prior: Settings,
     refresh_renderer: bool,
+    refresh_assets: bool,
+    theme: ThemeChoice,
+    previous_theme: Theme,
     expected_dependencies: Option<String>,
 }
 async fn plan(
@@ -501,7 +615,7 @@ async fn plan(
     tree: &Tree,
     base: Option<Uuid>,
     mut changes: Vec<Change>,
-    selection: SettingsSelection,
+    selection: PresentationSelection,
 ) -> Result<(Delta, BTreeMap<String, Artifact>, ProjectionWork)> {
     let binding = catalog::find(&site.to_string())
         .await?
@@ -514,7 +628,15 @@ async fn plan(
     let settings = settings::value(conn, selection.revision.as_deref()).await?;
     let refresh_archives = selection.refresh_renderer || settings.archives_differ(&selection.prior);
     let refresh_home = refresh_archives || settings.description != selection.prior.description;
-    let presentation = render::Presentation::new(&binding, &settings)?;
+    let presentation = render::Presentation::new(
+        &binding,
+        &settings,
+        selection
+            .theme
+            .revision
+            .as_ref()
+            .map(|_| selection.theme.source.clone()),
+    )?;
     let robots = settings::RobotsPlan::new(site, &binding, &claims, &settings);
     let mut plan = Plan {
         conn,
@@ -530,6 +652,54 @@ async fn plan(
         routes: BTreeMap::new(),
         work: ProjectionWork::default(),
     };
+    if selection.refresh_assets || base.is_none() {
+        let theme = &selection.theme.source;
+        let namespace = theme.asset_identity()?;
+        let owner = format!("theme:{namespace}");
+        let asset_base = plan.presentation.asset_base.clone();
+        let mut paths = BTreeSet::new();
+        for (filename, source, artifact) in [
+            (
+                "site.css",
+                &theme.sources.css,
+                Artifact::Css(theme.sources.css.as_bytes().to_vec()),
+            ),
+            (
+                "site.js",
+                &theme.sources.javascript,
+                Artifact::Javascript(theme.sources.javascript.as_bytes().to_vec()),
+            ),
+        ] {
+            if !source.trim().is_empty() {
+                let path = asset_base.join(filename)?.path().to_owned();
+                paths.insert(path.clone());
+                plan.add(path, owner.clone(), artifact)?;
+            }
+        }
+        for (path, asset) in &theme.assets {
+            let path = url::Url::parse(&theme_model::asset_url(&asset_base, path)?)?
+                .path()
+                .to_owned();
+            paths.insert(path.clone());
+            plan.add(
+                path,
+                owner.clone(),
+                Artifact::ThemeAsset {
+                    path: themes::asset_file(site, asset)?,
+                    kind: asset.kind,
+                    digest: asset.digest.clone(),
+                    bytes: asset.byte_count,
+                },
+            )?;
+        }
+        let old_owner = format!("theme:{}", selection.previous_theme.asset_identity()?);
+        let previous:Vec<Route>=db::query!(conn,"SELECT route,owner_key,status,target FROM publication_routes WHERE owner_key={old_owner} AND status='active'").select_as().await?;
+        for route in previous {
+            if !paths.contains(&route.route) {
+                plan.add(route.route, route.owner_key, Artifact::Gone)?;
+            }
+        }
+    }
     let dirty_ids = changes
         .iter()
         .filter(|c| c.dirty)
@@ -923,6 +1093,9 @@ async fn plan(
         settings_revision: selection.revision,
         expected_dependencies: selection.expected_dependencies,
         renderer_digest: Some(render::identity()),
+        theme_revision: selection.theme.revision,
+        theme_digest: Some(selection.theme.digest),
+        theme_profile: selection.theme.profile,
         origin: binding.origin().to_owned(),
         claim_identity,
         contents: changes,
@@ -1078,9 +1251,10 @@ async fn persist(
     let previous = &s.active_generation;
     let settings = &delta.settings_revision;
     let renderer = &delta.renderer_digest;
+    let theme = &delta.theme_revision;
     let claims = &delta.claim_identity;
     let delta = serde_json::to_value(delta)?;
-    db::query!(tx,"INSERT INTO publication_generations(id,root_id,intent_version,settings_revision,renderer_digest,claim_identity) VALUES({generation}::uuid,{root}::uuid,{intent},{settings}::uuid,{renderer},{claims})").statement().await?;
+    db::query!(tx,"INSERT INTO publication_generations(id,root_id,intent_version,settings_revision,renderer_digest,claim_identity,theme_revision) VALUES({generation}::uuid,{root}::uuid,{intent},{settings}::uuid,{renderer},{claims},{theme}::uuid)").statement().await?;
     db::query!(tx,"INSERT INTO publication_operations(id,actor_key,expected_intent,expected_generation,generation,state,delta) VALUES({op}::uuid,{key},{intent},{previous}::uuid,{generation}::uuid,'prepared',{delta}::jsonb)").statement().await?;
     Ok(())
 }
@@ -1212,7 +1386,11 @@ async fn reconcile(
                         accounts::authorize_site(actor, site, SiteCapability::Publish).await?;
                         let config=laravel::config();
                         let claims=OriginClaims::load(config.section::<Topology>(),&delta.origin).await?;
-                        if claims.identity()?!=delta.claim_identity || delta.renderer_digest.as_ref().is_some_and(|d|d!=&render::identity()) {
+                        let theme=themes::value(conn,delta.theme_revision.as_deref()).await?;
+                        let profile=theme_profile::identity(site,&theme).await;
+                        if claims.identity()?!=delta.claim_identity || delta.renderer_digest.as_ref().is_some_and(|d|d!=&render::identity())
+                            ||delta.theme_digest.as_deref()!=Some(theme.identity()?.as_str())
+                            ||profile.as_ref().is_err()||profile?!=delta.theme_profile {
                             db::query!(tx,"UPDATE publication_operations SET state='stale' WHERE id={id}::uuid").statement().await?;
                             return Ok(());
                         }
@@ -1271,7 +1449,7 @@ pub async fn apply(actor: &Principal, site: Uuid, request: Apply) -> Result<Appl
         return Ok(outcome(&retained));
     }
     enum Admission {
-        Ready(State, Vec<Change>, Box<SettingsSelection>),
+        Ready(State, Vec<Change>, Box<PresentationSelection>),
         Terminal(Applied),
     }
     let admitted=conn.transaction(async|tx|{
@@ -1283,7 +1461,8 @@ pub async fn apply(actor: &Principal, site: Uuid, request: Apply) -> Result<Appl
         let h=settings::heads(&conn).await?;
         let binding=settings::binding(site).await?;
         let claims=OriginClaims::load(laravel::config().section::<Topology>(),binding.origin()).await?;
-        let reviewed=dependency_digest(&claims.identity()?);
+        let theme=ThemeChoice::load(&conn,site).await?;
+        let reviewed=theme.dependency(&claims.identity()?);
         // Missing and mismatched review identity are both terminal no-effect
         // outcomes for new operations. Retained legacy receipts above
         // reconcile the original request without retroactive requirements.
@@ -1292,10 +1471,14 @@ pub async fn apply(actor: &Principal, site: Uuid, request: Apply) -> Result<Appl
         }
         let prior=settings::value(&conn,s.settings_revision.as_deref()).await?;
         let selected=settings::value(&conn,h.intended_revision.as_deref()).await?;
-        let refresh_renderer=s.renderer_digest.as_deref()!=Some(render::identity().as_str());
+        let previous_theme=themes::value(&conn,s.theme_revision.as_deref()).await?;
+        let renderer_changed=s.renderer_digest.as_deref()!=Some(render::identity().as_str());
+        let refresh_assets=renderer_changed||s.root_id.is_none()||theme.source.asset_identity()?!=previous_theme.asset_identity()?;
+        let refresh_renderer=renderer_changed||theme.source.render_identity()?!=previous_theme.render_identity()?
+            ||(theme.source.custom_markup()&&selected.public_context_differs(&prior));
         let refresh_articles=refresh_renderer||selected.articles_differ(&prior);
         let changes:Vec<Change>=db::query!(tx,"SELECT p.content_id::text AS content_id,p.kind,p.intended_revision::text AS revision_id,NULL::text AS route,to_char(COALESCE(p.first_published_at,statement_timestamp()) AT TIME ZONE 'UTC','YYYY-MM-DD\"T\"HH24:MI:SS.US\"Z\"') AS published_at,to_char(COALESCE(p.first_published_at,statement_timestamp()) AT TIME ZONE 'UTC','YYYY-MM') AS archive_month,p.archive_page AS previous_page,p.dirty FROM publication_content p WHERE dirty OR ({refresh_articles} AND intended_revision IS NOT NULL) ORDER BY content_id").select_as().await?;
-        Ok(Admission::Ready(s,changes,Box::new(SettingsSelection{revision:h.intended_revision,prior,refresh_renderer,expected_dependencies:request.expected_dependencies.clone()})))
+        Ok(Admission::Ready(s,changes,Box::new(PresentationSelection{revision:h.intended_revision,prior,refresh_renderer,refresh_assets,theme,previous_theme,expected_dependencies:request.expected_dependencies.clone()})))
     }).await?;
     let (s, changes, selection) = match admitted {
         Admission::Ready(s, changes, selection) => (s, changes, *selection),
@@ -1317,7 +1500,15 @@ pub async fn apply(actor: &Principal, site: Uuid, request: Apply) -> Result<Appl
             if current.intent_version != s.intent_version
                 || current.active_generation != s.active_generation
                 || request.expected_dependencies.as_deref()
-                    != Some(dependency_digest(&delta.claim_identity).as_str())
+                    != Some(
+                        dependency_digest(
+                            &delta.claim_identity,
+                            delta.theme_revision.as_deref(),
+                            delta.theme_digest.as_deref().unwrap_or(""),
+                            delta.theme_profile.as_deref(),
+                        )
+                        .as_str(),
+                    )
             {
                 return Ok(Some(
                     not_started(

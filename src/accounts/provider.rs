@@ -219,7 +219,7 @@ pub(super) async fn shared_principal(site: Uuid, credential: Uuid) -> Result<Opt
     let conn = connection(scope).await?;
     let install = installation().to_string();
     let credential = credential.to_string();
-    let account: Option<Account> = db::query!(conn, "SELECT id, creation_id::text AS creation_id, local_credential_id::text AS local_credential_id, shared_installation_id::text AS shared_installation_id, shared_credential_id::text AS shared_credential_id, enabled, epoch, administrator, content_read, draft_edit FROM accounts WHERE shared_installation_id={install}::uuid AND shared_credential_id={credential}::uuid AND enabled").select_one_as().await?;
+    let account: Option<Account> = db::query!(conn, "SELECT id, creation_id::text AS creation_id, local_credential_id::text AS local_credential_id, shared_installation_id::text AS shared_installation_id, shared_credential_id::text AS shared_credential_id, enabled, epoch, administrator, content_read, draft_edit, theme_author FROM accounts WHERE shared_installation_id={install}::uuid AND shared_credential_id={credential}::uuid AND enabled").select_one_as().await?;
     match account {
         Some(account) => principal(scope, account).await,
         None => Ok(None),
@@ -343,10 +343,10 @@ impl UserProvider for Accounts {
         let conn = connection(scope).await?;
         let id = &credential.id;
         let account: Option<Account> = if source == scope {
-            db::query!(conn, "SELECT id, creation_id::text AS creation_id, local_credential_id::text AS local_credential_id, shared_installation_id::text AS shared_installation_id, shared_credential_id::text AS shared_credential_id, enabled, epoch, administrator, content_read, draft_edit FROM accounts WHERE local_credential_id={id}::uuid AND enabled").select_one_as().await?
+            db::query!(conn, "SELECT id, creation_id::text AS creation_id, local_credential_id::text AS local_credential_id, shared_installation_id::text AS shared_installation_id, shared_credential_id::text AS shared_credential_id, enabled, epoch, administrator, content_read, draft_edit, theme_author FROM accounts WHERE local_credential_id={id}::uuid AND enabled").select_one_as().await?
         } else {
             let source_installation = installation().to_string();
-            db::query!(conn, "SELECT id, creation_id::text AS creation_id, local_credential_id::text AS local_credential_id, shared_installation_id::text AS shared_installation_id, shared_credential_id::text AS shared_credential_id, enabled, epoch, administrator, content_read, draft_edit FROM accounts WHERE shared_installation_id={source_installation}::uuid AND shared_credential_id={id}::uuid AND enabled").select_one_as().await?
+            db::query!(conn, "SELECT id, creation_id::text AS creation_id, local_credential_id::text AS local_credential_id, shared_installation_id::text AS shared_installation_id, shared_credential_id::text AS shared_credential_id, enabled, epoch, administrator, content_read, draft_edit, theme_author FROM accounts WHERE shared_installation_id={source_installation}::uuid AND shared_credential_id={id}::uuid AND enabled").select_one_as().await?
         };
         let Some(account) = account else {
             return Ok(None);

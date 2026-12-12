@@ -1,0 +1,415 @@
+// SPDX-License-Identifier: MPL-2.0
+//! Theme revisions and typed asset admission are owned by the selected
+//! site's database and private root. An author never acquires Media or
+//! Publish authority merely by saving an executable Theme.
+use super::{
+    bundle,
+    model::{self, AssetKind, AssetRef, Theme},
+};
+use crate::{
+    accounts::{self, Principal, SiteCapability},
+    config::topology::{Topology, parse_id},
+    editorial::store::{self as editorial, Page},
+    sites::private_root,
+};
+use laravel::{Error, Result, db, http::UploadedFile, task};
+use serde::{Deserialize, Serialize};
+use std::{
+    collections::BTreeMap,
+    fs::{self, File},
+    path::{Path, PathBuf},
+};
+use uuid::Uuid;
+
+fn id(value: &str) -> Result<String> {
+    Ok(parse_id(value)
+        .map_err(|_| editorial::invalid("invalid_theme_identity"))?
+        .to_string())
+}
+fn root(site: Uuid, create: bool) -> Result<PathBuf> {
+    let config = laravel::config();
+    let topology = config.section::<Topology>();
+    private_root::verify(topology, site)?;
+    let root = topology.private_root(site, &config.app.public_path(""))?;
+    let base = root.join("themes");
+    let assets = base.join("assets");
+    for path in [&base, &assets] {
+        if create {
+            match fs::create_dir(path) {
+                Ok(()) => {
+                    File::open(path.parent().expect("owned directory"))?.sync_all()?;
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+                Err(e) => return Err(e.into()),
+            }
+        }
+        if path.canonicalize()? != *path || !fs::symlink_metadata(path)?.file_type().is_dir() {
+            return Err(Error::msg("Invalid Theme private storage identity"));
+        }
+    }
+    Ok(assets)
+}
+fn retained_file(root: &Path, reference: &AssetRef) -> Result<PathBuf> {
+    if !model::valid_digest(&reference.digest) || reference.byte_count < 0 {
+        return Err(editorial::invalid("invalid_theme_asset_identity"));
+    }
+    let file = root.join(&reference.digest);
+    let meta = fs::symlink_metadata(&file)
+        .map_err(|e| Error::msg(format!("Retained Theme asset unavailable: {e}")))?;
+    if !meta.file_type().is_file()
+        || file.canonicalize()? != file
+        || meta.len() != reference.byte_count as u64
+    {
+        return Err(Error::msg("Retained Theme asset identity differs"));
+    }
+    Ok(file)
+}
+pub(crate) fn asset_file(site: Uuid, reference: &AssetRef) -> Result<PathBuf> {
+    retained_file(&root(site, false)?, reference)
+}
+fn persist(root: &Path, asset: bundle::StagedAsset) -> Result<AssetRef> {
+    let reference = asset.reference;
+    let path = root.join(&reference.digest);
+    match asset.file.persist_noclobber(&path) {
+        Ok(file) => file.sync_all()?,
+        Err(error) if error.error.kind() == std::io::ErrorKind::AlreadyExists => {
+            let path = retained_file(root, &reference)?;
+            let (digest, size) = crate::digest::file(&path)?;
+            if digest != reference.digest || size != reference.byte_count {
+                return Err(Error::msg("Retained Theme asset digest mismatch"));
+            }
+        }
+        Err(error) => return Err(error.error.into()),
+    }
+    File::open(root)?.sync_all()?;
+    Ok(reference)
+}
+async fn register(tx: &mut db::Transaction<'_>, reference: &AssetRef) -> Result<()> {
+    let digest = &reference.digest;
+    let kind = reference.kind.suffix();
+    let count = reference.byte_count;
+    db::query!(tx,"INSERT INTO theme_assets(digest,kind,byte_count) VALUES({digest},{kind},{count}) ON CONFLICT DO NOTHING").statement().await?;
+    let actual = db::query!(
+        tx,
+        "SELECT byte_count FROM theme_assets WHERE digest={digest} AND kind={kind}"
+    )
+    .scalar::<i64>()
+    .await?;
+    if actual != Some(count) {
+        return Err(Error::msg("Retained Theme asset metadata differs"));
+    }
+    Ok(())
+}
+async fn verify_assets(tx: &mut db::Transaction<'_>, root: &Path, theme: &Theme) -> Result<()> {
+    let unique = theme
+        .assets
+        .values()
+        .map(|asset| ((asset.digest.as_str(), asset.kind.suffix()), asset))
+        .collect::<BTreeMap<_, _>>();
+    let selected = serde_json::to_value(
+        unique
+            .values()
+            .map(|asset| {
+                serde_json::json!({
+                    "digest":asset.digest,"kind":asset.kind.suffix(),"byte_count":asset.byte_count
+                })
+            })
+            .collect::<Vec<_>>(),
+    )?;
+    let count=db::query!(tx,"SELECT count(*) FROM jsonb_to_recordset({selected}::jsonb) AS wanted(digest text,kind text,byte_count bigint) JOIN theme_assets a USING(digest,kind,byte_count)").scalar::<i64>().await?;
+    if count != Some(unique.len() as i64) {
+        return Err(editorial::invalid("theme_asset_not_admitted"));
+    }
+    for asset in theme.assets.values() {
+        retained_file(root, asset)?;
+    }
+    Ok(())
+}
+
+#[derive(Debug, db::FromRow)]
+struct Row {
+    id: String,
+    theme_id: String,
+    parent_revision: Option<String>,
+    actor_key: String,
+    source: String,
+    digest: String,
+    created_at: String,
+}
+#[derive(Clone, Debug, Serialize)]
+pub struct Revision {
+    pub id: String,
+    pub theme_id: String,
+    pub parent_revision: Option<String>,
+    pub actor_key: String,
+    pub source: Theme,
+    pub digest: String,
+    pub created_at: String,
+}
+impl Row {
+    fn verified(self) -> Result<Revision> {
+        if crate::digest::bytes(self.source.as_bytes()) != self.digest {
+            return Err(Error::msg("Retained Theme revision digest mismatch"));
+        }
+        let source: Theme = serde_json::from_str(&self.source)?;
+        source.validate()?;
+        Ok(Revision {
+            id: self.id,
+            theme_id: self.theme_id,
+            parent_revision: self.parent_revision,
+            actor_key: self.actor_key,
+            source,
+            digest: self.digest,
+            created_at: self.created_at,
+        })
+    }
+}
+async fn row(conn: &db::Connection, revision: &str) -> Result<Option<Row>> {
+    db::query!(conn,"SELECT id::text AS id,theme_id::text AS theme_id,parent_revision::text AS parent_revision,actor_key,source,digest,created_at::text AS created_at FROM theme_revisions WHERE id={revision}::uuid").select_one_as().await
+}
+pub(crate) async fn value(conn: &db::Connection, revision: Option<&str>) -> Result<Theme> {
+    match revision {
+        Some(value) => Ok(row(conn, &id(value)?)
+            .await?
+            .ok_or_else(|| laravel::abort(404))?
+            .verified()?
+            .source),
+        None => Ok(Theme::builtin()),
+    }
+}
+pub(crate) async fn intended(conn: &db::Connection) -> Result<Option<String>> {
+    conn.query("SELECT intended_revision::text FROM theme_state WHERE singleton")
+        .scalar::<Option<String>>()
+        .await
+        .map(Option::flatten)
+}
+async fn head(conn: &db::Connection, theme: &str) -> Result<Option<String>> {
+    db::query!(
+        conn,
+        "SELECT head_revision::text FROM themes WHERE id={theme}::uuid"
+    )
+    .scalar::<Option<String>>()
+    .await
+    .map(Option::flatten)
+}
+#[derive(Debug, Serialize, db::FromRow)]
+pub struct Summary {
+    pub theme_id: String,
+    pub head_revision: String,
+    pub name: String,
+    pub created_at: String,
+}
+#[derive(Debug, Serialize, db::FromRow)]
+pub struct History {
+    pub id: String,
+    pub parent_revision: Option<String>,
+    pub name: String,
+    pub actor_key: String,
+    pub created_at: String,
+}
+#[derive(Debug, Serialize)]
+pub struct View {
+    pub themes: Page<Summary>,
+    pub head_revision: Option<String>,
+    pub revision: Option<Revision>,
+    pub builtin: Option<Theme>,
+    pub intended_revision: Option<String>,
+    pub active_revision: Option<String>,
+    pub preview_address: Option<String>,
+    pub history: Page<History>,
+}
+pub async fn view(
+    actor: &Principal,
+    site: Uuid,
+    theme: Option<&str>,
+    revision: Option<&str>,
+    after: Option<&str>,
+    history_after: Option<&str>,
+    size: i64,
+) -> Result<View> {
+    accounts::authorize_site(actor, site, SiteCapability::AuthorTheme).await?;
+    let conn = accounts::site_connection(site).await?;
+    let after = after.map(id).transpose()?;
+    let fetch = editorial::page_fetch(size)?;
+    let themes:Vec<Summary>=db::query!(conn,"SELECT t.id::text AS theme_id,t.head_revision::text AS head_revision,r.name,t.created_at::text AS created_at FROM themes t JOIN theme_revisions r ON r.id=t.head_revision WHERE ({after}::uuid IS NULL OR t.id>{after}::uuid) ORDER BY t.id LIMIT {fetch}").select_as().await?;
+    let (head_revision, selected, history) = if let Some(theme) = theme {
+        let theme = id(theme)?;
+        let head = head(&conn, &theme)
+            .await?
+            .ok_or_else(|| laravel::abort(404))?;
+        let selected = revision
+            .map(id)
+            .transpose()?
+            .unwrap_or_else(|| head.clone());
+        let selected = row(&conn, &selected)
+            .await?
+            .filter(|r| r.theme_id == theme)
+            .ok_or_else(|| laravel::abort(404))?
+            .verified()?;
+        let cursor = history_after.map(id).transpose()?;
+        if let Some(cursor) = &cursor
+            && !row(&conn, cursor)
+                .await?
+                .is_some_and(|r| r.theme_id == theme)
+        {
+            return Err(laravel::abort(404));
+        }
+        let history:Vec<History>=db::query!(conn,"SELECT id::text AS id,parent_revision::text AS parent_revision,name,actor_key,created_at::text AS created_at FROM theme_revisions WHERE theme_id={theme}::uuid AND ({cursor}::uuid IS NULL OR (created_at,id)<(SELECT created_at,id FROM theme_revisions WHERE id={cursor}::uuid)) ORDER BY created_at DESC,id DESC LIMIT {fetch}").select_as().await?;
+        (
+            Some(head),
+            Some(selected),
+            editorial::page(history, size, |r| &r.id),
+        )
+    } else {
+        if revision.is_some() {
+            return Err(editorial::invalid("theme_identity_required"));
+        }
+        (
+            None,
+            None,
+            Page {
+                items: vec![],
+                next: None,
+            },
+        )
+    };
+    let active_revision=conn.query("SELECT g.theme_revision::text FROM publication_state s JOIN publication_generations g ON g.id=s.active_generation WHERE s.singleton").scalar::<Option<String>>().await?.flatten();
+    Ok(View {
+        themes: editorial::page(themes, size, |r| &r.theme_id),
+        head_revision,
+        builtin: selected.is_none().then(Theme::builtin),
+        revision: selected,
+        intended_revision: intended(&conn).await?,
+        active_revision,
+        preview_address: crate::sites::catalog::find(&site.to_string())
+            .await?
+            .map(|s| s.preview_binding())
+            .transpose()?
+            .flatten()
+            .map(|b| b.address()),
+        history,
+    })
+}
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct Save {
+    pub theme_id: String,
+    pub revision_id: String,
+    pub expected_head: Option<String>,
+    pub source: Theme,
+}
+#[derive(Debug, Serialize)]
+pub struct Saved {
+    pub status: &'static str,
+    pub theme_id: String,
+    pub revision_id: String,
+}
+async fn save_inner(
+    actor: &Principal,
+    site: Uuid,
+    request: Save,
+    staged: Vec<bundle::StagedAsset>,
+) -> Result<Saved> {
+    accounts::authorize_site(actor, site, SiteCapability::AuthorTheme).await?;
+    let theme = id(&request.theme_id)?;
+    let revision = id(&request.revision_id)?;
+    let parent = request.expected_head.as_deref().map(id).transpose()?;
+    request.source.validate()?;
+    let source = serde_json::to_string(&request.source)?;
+    let digest = crate::digest::bytes(source.as_bytes());
+    let root = task::spawn_blocking(move || root(site, true)).await??;
+    let key = accounts::site_actor_key(actor);
+    let conn = accounts::site_connection(site).await?;
+    conn.transaction(async|tx|{
+        accounts::admit_site_mutation(tx,actor,site,SiteCapability::AuthorTheme).await?;
+        let outcome=|status|Saved{status,theme_id:theme.clone(),revision_id:revision.clone()};
+        if let Some(existing)=row(&conn,&revision).await?{
+            return Ok(outcome(if existing.theme_id==theme&&existing.parent_revision==parent&&
+                existing.actor_key==key&&existing.digest==digest&&existing.source==source{"replayed"}else{"operation_conflict"}));
+        }
+        let actual=head(&conn,&theme).await?;
+        if actual!=parent{return Ok(outcome("head_conflict"));}
+        for asset in staged{
+            let root=root.clone();
+            let retained=task::spawn_blocking(move||persist(&root,asset)).await??;
+            register(tx,&retained).await?;
+        }
+        verify_assets(tx,&root,&request.source).await?;
+        db::query!(tx,"INSERT INTO themes(id) VALUES({theme}::uuid) ON CONFLICT DO NOTHING").statement().await?;
+        db::query!(tx,"INSERT INTO theme_revisions(id,theme_id,parent_revision,actor_key,source,digest) VALUES({revision}::uuid,{theme}::uuid,{parent}::uuid,{key},{source},{digest})").statement().await?;
+        db::query!(tx,"UPDATE themes SET head_revision={revision}::uuid WHERE id={theme}::uuid").statement().await?;
+        Ok(outcome("saved"))
+    }).await
+}
+pub async fn save(actor: &Principal, site: Uuid, request: Save) -> Result<Saved> {
+    save_inner(actor, site, request, vec![]).await
+}
+pub async fn import(
+    actor: &Principal,
+    site: Uuid,
+    theme_id: String,
+    revision_id: String,
+    expected_head: Option<String>,
+    file: UploadedFile,
+) -> Result<Saved> {
+    accounts::authorize_site(actor, site, SiteCapability::AuthorTheme).await?;
+    let imported =
+        task::spawn_blocking(move || bundle::read(File::open(file.path())?, &root(site, true)?))
+            .await??;
+    save_inner(
+        actor,
+        site,
+        Save {
+            theme_id,
+            revision_id,
+            expected_head,
+            source: imported.theme,
+        },
+        imported.staged,
+    )
+    .await
+}
+pub async fn upload_asset(
+    actor: &Principal,
+    site: Uuid,
+    path: &str,
+    file: UploadedFile,
+) -> Result<AssetRef> {
+    accounts::authorize_site(actor, site, SiteCapability::AuthorTheme).await?;
+    model::asset_path(path)?;
+    let kind = AssetKind::from_path(path)
+        .ok_or_else(|| editorial::invalid("unsupported_theme_asset_type"))?;
+    let (root, asset) = task::spawn_blocking(move || -> Result<_> {
+        let root = root(site, true)?;
+        let asset = bundle::stage(&root, kind, File::open(file.path())?)?;
+        Ok((root, asset))
+    })
+    .await??;
+    let conn = accounts::site_connection(site).await?;
+    conn.transaction(async |tx| {
+        accounts::admit_site_mutation(tx, actor, site, SiteCapability::AuthorTheme).await?;
+        let reference = task::spawn_blocking(move || persist(&root, asset)).await??;
+        register(tx, &reference).await?;
+        Ok(reference)
+    })
+    .await
+}
+pub async fn export(
+    actor: &Principal,
+    site: Uuid,
+    revision: Option<&str>,
+) -> Result<tempfile::NamedTempFile> {
+    accounts::authorize_site(actor, site, SiteCapability::AuthorTheme).await?;
+    let conn = accounts::site_connection(site).await?;
+    let theme = value(&conn, revision).await?;
+    task::spawn_blocking(move || {
+        let root = root(site, true)?;
+        let mut file = tempfile::NamedTempFile::new_in(&root)?;
+        bundle::write(file.as_file_mut(), &theme, |reference| {
+            retained_file(&root, reference)
+        })?;
+        file.as_file().sync_all()?;
+        Ok(file)
+    })
+    .await?
+}

@@ -50,13 +50,14 @@ PY
 export MANAGEMENT_URL="https://localhost:$tls_port"
 export CONTROL_URL="https://127.0.0.1:$tls_port/control"
 export PUBLIC_URL="https://127.0.0.2:$tls_port"
+export PREVIEW_URL="https://127.0.0.3:$tls_port"
 export TLS_FIXTURE_DIR="$d"
 python3 - <<'PY'
 import json,os,pathlib
 d=pathlib.Path(os.environ["TLS_FIXTURE_DIR"])
 topology=json.loads(pathlib.Path(os.environ["ACHRIX_TOPOLOGY_FILE"]).read_text())
 topology["control_management_url"]=os.environ["CONTROL_URL"]
-topology["trusted_hosts"]=["127.0.0.1","localhost"]
+topology["trusted_hosts"]=["127.0.0.1","localhost","127.0.0.3"]
 (d/"topology.json").write_text(json.dumps(topology))
 PY
 export ACHRIX_TOPOLOGY_FILE="$d/topology.json"
@@ -69,7 +70,7 @@ printf '%s\n' '<!doctype html><html><body>public site A<script>document.body.dat
 printf '%s\n' '<!doctype html><html><body>public site B<script>document.body.dataset.fixture="b"</script></body></html>' >"$d/public-b/index.html"
 printf '%s\n' 'asset A' >"$d/public-a/asset.txt"
 printf '%s\n' 'asset B' >"$d/public-b/asset.txt"
-openssl req -x509 -newkey rsa:2048 -nodes -days 1 -subj /CN=localhost -addext 'subjectAltName=DNS:localhost,IP:127.0.0.1,IP:127.0.0.2' -keyout "$d/key.pem" -out "$d/cert.pem" >/dev/null 2>&1
+openssl req -x509 -newkey rsa:2048 -nodes -days 1 -subj /CN=localhost -addext 'subjectAltName=DNS:localhost,IP:127.0.0.1,IP:127.0.0.2,IP:127.0.0.3' -keyout "$d/key.pem" -out "$d/cert.pem" >/dev/null 2>&1
 cat >"$d/Caddyfile" <<CADDY
 {
     admin off
@@ -77,6 +78,11 @@ cat >"$d/Caddyfile" <<CADDY
 }
 https://localhost:$tls_port, https://127.0.0.1:$tls_port {
     bind 127.0.0.1
+    tls $d/cert.pem $d/key.pem
+    reverse_proxy 127.0.0.1:$backend
+}
+https://127.0.0.3:$tls_port {
+    bind 127.0.0.3
     tls $d/cert.pem $d/key.pem
     reverse_proxy 127.0.0.1:$backend
 }
@@ -111,8 +117,6 @@ if [[ -n "${ACHRIX_TEST_UPGRADE_FROM:-}" ]]; then
 import json,os,pathlib
 current=pathlib.Path(os.environ["ACHRIX_TOPOLOGY_FILE"])
 t=json.loads(current.read_text())
-for site in t["sites"]:
-    site.pop("publication_root",None)
 (current.parent/"prior-topology.json").write_text(json.dumps(t))
 PYUPGRADE
     app="$ACHRIX_TEST_UPGRADE_FROM/target/debug/achrix"
@@ -155,7 +159,8 @@ http {
     ssl_certificate_key "$d/key.pem";
     server {
         listen 127.0.0.1:$tls_port ssl;
-        server_name localhost 127.0.0.1;
+        listen 127.0.0.3:$tls_port ssl;
+        server_name localhost 127.0.0.1 127.0.0.3;
         location / {
             $nginx_location
             proxy_pass http://127.0.0.1:$backend;
@@ -193,9 +198,12 @@ start_proxy() {
 }
 start_proxy
 echo "HTTPS management fixture proxy: $proxy_profile"
-python3 tests/support/management_https.py before
 if [[ -n "${ACHRIX_TEST_UPGRADE_FROM:-}" ]]; then
-    python3 tests/support/management_https.py shared-before
+    ACHRIX_TEST_PRIOR_BUILD=1 python3 tests/support/management_https.py before
+    ACHRIX_TEST_PRIOR_BUILD=1 python3 tests/support/management_https.py shared-before
+    python3 tests/support/management_https.py upgrade-b-before
+else
+    python3 tests/support/management_https.py before
 fi
 stop_app
 if [[ -n "${ACHRIX_TEST_UPGRADE_FROM:-}" ]]; then
@@ -204,11 +212,16 @@ if [[ -n "${ACHRIX_TEST_UPGRADE_FROM:-}" ]]; then
     snapshot() {
         for scope in control a b; do
             for table in achrix_ownership accounts credentials; do
-                psql -X -At -v ON_ERROR_STOP=1 -d "${FIXTURE_PREFIX}_$scope" -c "SELECT md5(COALESCE(string_agg(row_to_json(t)::text, ',' ORDER BY row_to_json(t)::text),'')) FROM $table t"
+                psql -X -At -v ON_ERROR_STOP=1 -d "${FIXTURE_PREFIX}_$scope" -c "SELECT md5(COALESCE(string_agg((to_jsonb(t)-'theme_author'-'preview_origin'-'theme_revision')::text, ',' ORDER BY (to_jsonb(t)-'theme_author'-'preview_origin'-'theme_revision')::text),'')) FROM $table t"
+            done
+        done
+        for scope in a b; do
+            for table in editorial_content editorial_revisions editorial_receipts media_assets media_sources media_representations editorial_revision_media publication_nodes publication_edges publication_generations publication_state publication_content publication_routes publication_collections publication_operations public_settings_revisions public_settings_state; do
+                psql -X -At -v ON_ERROR_STOP=1 -d "${FIXTURE_PREFIX}_$scope" -c "SELECT md5(COALESCE(string_agg((to_jsonb(t)-'theme_revision')::text, ',' ORDER BY (to_jsonb(t)-'theme_revision')::text),'')) FROM $table t"
             done
         done
         for table in sites interactive_sessions interactive_session_defaults; do
-            psql -X -At -v ON_ERROR_STOP=1 -d "${FIXTURE_PREFIX}_control" -c "SELECT md5(COALESCE(string_agg(row_to_json(t)::text, ',' ORDER BY row_to_json(t)::text),'')) FROM $table t"
+            psql -X -At -v ON_ERROR_STOP=1 -d "${FIXTURE_PREFIX}_control" -c "SELECT md5(COALESCE(string_agg((to_jsonb(t)-'theme_author'-'preview_origin'-'theme_revision')::text, ',' ORDER BY (to_jsonb(t)-'theme_author'-'preview_origin'-'theme_revision')::text),'')) FROM $table t"
         done
     }
     snapshot >"$d/retained-before"
@@ -227,11 +240,14 @@ if [[ -n "${ACHRIX_TEST_UPGRADE_FROM:-}" ]]; then
     for site in "$SITE_A" "$SITE_B"; do "$app" achrix:ready --site "$site"; done
     snapshot >"$d/retained-after"
     cmp "$d/retained-before" "$d/retained-after"
-    test "$(cat "$FIXTURE_DIR/a/retained.txt")" = retained-package-a-private-data
+    test "$(cat "$FIXTURE_DIR/a/retained.txt")" = retained-package-b-private-data
     for scope in a b; do
-        test "$(psql -X -At -d "${FIXTURE_PREFIX}_$scope" -c 'SELECT count(*) FROM migrations')" = 7
+        test "$(psql -X -At -d "${FIXTURE_PREFIX}_$scope" -c 'SELECT count(*) FROM migrations')" = 9
     done
-    echo 'PASS: distinct prior build, explicit forward site migration, exact registration and retained ownership/accounts/credentials/sessions/private data'
+    for scope in control a b; do
+        test "$(psql -X -At -v ON_ERROR_STOP=1 -d "${FIXTURE_PREFIX}_$scope" -c 'SELECT bool_and(theme_author=administrator) FROM accounts')" = t
+    done
+    echo 'PASS: distinct prior build, forward migration, exact registration, retained authoritative rows and administrator-only Theme grant backfill'
 else
     # New optional installed language, deliberately added only after stopping
     # the first process. No Rust or browser build occurs during this transition.
@@ -247,8 +263,8 @@ start_app
 python3 tests/support/management_https.py after
 if [[ -n "${ACHRIX_TEST_UPGRADE_FROM:-}" ]]; then
     python3 tests/support/management_https.py shared-after
-    python3 tests/support/management_https.py upgrade-editorial
-    echo 'PASS: distinct Package A to Package B executable and asset transition'
+    python3 tests/support/management_https.py upgrade-b-after
+    echo 'PASS: distinct Package B to Package C executable and asset transition'
     exit
 fi
 if [[ "${ACHRIX_TEST_PUBLICATION_CRASH:-}" = 1 ]]; then
@@ -301,6 +317,17 @@ SQL
     ACHRIX_TEST_LINKED_BROWSER=1 node tests/support/management_browser.js
     psql -X -v ON_ERROR_STOP=1 -d "${FIXTURE_PREFIX}_control" -v origin="$MANAGEMENT_URL" -v b="$SITE_B" <<'SQL' >/dev/null
 UPDATE sites SET management_origin=:'origin' WHERE id=:'b'::uuid;
+SQL
+    # Only the disposable fixture changes its public binding for this final
+    # scenario. Management, public and preview now have dedicated hostnames.
+    psql -X -v ON_ERROR_STOP=1 -d "${FIXTURE_PREFIX}_control" -v origin="https://127.0.0.4:$tls_port" -v b="$SITE_B" <<'SQL' >/dev/null
+UPDATE sites SET public_origin=:'origin' WHERE id=:'b'::uuid;
+SQL
+    "$app" achrix:register-site "$SITE_A" --public-origin "$PUBLIC_URL" --management-origin "$MANAGEMENT_URL" --preview-origin "$PREVIEW_URL"
+    node tests/support/theme_browser.js
+    psql -X -v ON_ERROR_STOP=1 -d "${FIXTURE_PREFIX}_control" -v public="$PUBLIC_URL" -v a="$SITE_A" -v b="$SITE_B" <<'SQL' >/dev/null
+UPDATE sites SET preview_origin=NULL WHERE id=:'a'::uuid;
+UPDATE sites SET public_origin=:'public' WHERE id=:'b'::uuid;
 SQL
 fi
 # Qualify the current catalog dependency, without changing valid binding

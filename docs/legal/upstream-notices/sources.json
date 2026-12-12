@@ -34,5 +34,12 @@
       "source_url": "https://raw.githubusercontent.com/projectfluent/fluent.js/88582193c29a689241a4f7b2ca7086c802840264/NOTICE",
       "sha256": "edae6bb683e0187423baa8adeedd31ec3e5778aa56be1f4c1269663e260adbaf"
     }
+  ],
+  "cargo:selectors@0.41.0": [
+    {
+      "path": "MPL-2.0 (referenced by the exact upstream source header)",
+      "source_url": "https://www.mozilla.org/media/MPL/2.0/index.815ca599c9df.txt",
+      "sha256": "fab3dd6bdab226f1c08630b1dd917e11fcb4ec5e1e020e2c16f83a0a13863e85"
+    }
   ]
 }

@@ -548,11 +548,13 @@ async fn authenticated_journey(app: &Application) -> Result<()> {
         administrator: false,
         content_read: true,
         draft_edit: false,
+        theme_author: false,
     };
     let editor = Grants {
         administrator: false,
         content_read: false,
         draft_edit: true,
+        theme_author: false,
     };
     let shared_id = Uuid::from_u128(201);
     let (control, a_link, b_link) = app

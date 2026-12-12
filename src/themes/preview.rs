@@ -1,0 +1,267 @@
+// SPDX-License-Identifier: MPL-2.0
+//! A temporary, exact saved-revision preview on its reserved browser host.
+//! It never runs the management session middleware or serves private roots.
+use crate::{
+    accounts::{self, Principal, SiteCapability},
+    config::topology::{Scope, Topology, parse_id},
+    editorial::{
+        document::{Document, MediaRef},
+        store as content,
+    },
+    media::store as media,
+    publication::{render, settings},
+    sites::{
+        binding::{Binding, normalize_path},
+        catalog,
+    },
+    themes::{model, store},
+};
+use laravel::{
+    Result, db,
+    http::{File, IntoResponse, Method, Request, Response},
+    session::Session,
+};
+use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
+use uuid::Uuid;
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct Issue {
+    pub revision_id: Option<String>,
+    pub content_id: Option<String>,
+    pub content_revision: Option<String>,
+    pub allow_external: bool,
+}
+#[derive(Serialize)]
+pub(crate) struct Issued {
+    url: String,
+    theme_revision: Option<String>,
+    content_revision: Option<String>,
+    expires_at: String,
+}
+
+async fn reserved(site: Uuid) -> Result<(Binding, Binding)> {
+    let config = laravel::config();
+    let topology = config.section::<Topology>();
+    let inventory = catalog::all().await?;
+    catalog::validate_profiles(topology, &inventory)?;
+    let target = inventory
+        .iter()
+        .find(|s| s.id == site.to_string() && s.enabled)
+        .ok_or_else(|| laravel::abort(404))?;
+    Ok((
+        target.public_binding()?,
+        target
+            .preview_binding()?
+            .ok_or_else(|| content::invalid("theme_isolated_profile_required"))?,
+    ))
+}
+
+pub(crate) async fn issue(
+    actor: &Principal,
+    site: Uuid,
+    session: &Session,
+    request: Issue,
+) -> Result<Issued> {
+    accounts::authorize_site(actor, site, SiteCapability::AuthorTheme).await?;
+    let (_public, preview) = reserved(site).await?;
+    let conn = accounts::site_connection(site).await?;
+    let revision = request
+        .revision_id
+        .as_deref()
+        .map(parse_id)
+        .transpose()?
+        .map(|v| v.to_string());
+    let theme = store::value(&conn, revision.as_deref()).await?;
+    // Diagnose malformed saved source before admitting a preview.
+    render::Compiled::new(theme)?;
+    let settings_revision = settings::heads(&conn).await?.intended_revision;
+    let (content_id, content_revision) = match (&request.content_id, &request.content_revision) {
+        (None, None) => (None, None),
+        (Some(id), Some(rev)) => {
+            accounts::authorize_site(actor, site, SiteCapability::ReadContent).await?;
+            let saved = content::open(actor, site, id, Some(rev)).await?.revision;
+            (Some(saved.content_id), Some(saved.revision_id))
+        }
+        _ => return Err(content::invalid("missing_resource_identity")),
+    };
+    let control = db::connection("control")?;
+    let token = format!("{}{}", Uuid::new_v4().simple(), Uuid::new_v4().simple());
+    let digest = crate::digest::bytes(token.as_bytes());
+    let site_id = site.to_string();
+    let scope = actor.scope().connection_name();
+    let account = actor.account_id();
+    let (auth, hash_revision) = accounts::preview_identity(actor);
+    let source_session = session.id();
+    let allow_external = request.allow_external;
+    // A preview never extends the management session. Expired tickets are
+    // collected on issuance; session deletion cascades independently.
+    control
+        .query("DELETE FROM theme_previews WHERE expires_at<=statement_timestamp()")
+        .statement()
+        .await?;
+    let expires_at=db::query!(control,"INSERT INTO theme_previews(token_digest,site_id,source_session,source_scope,source_account,source_auth,source_revision,theme_revision,settings_revision,content_id,content_revision,allow_external,expires_at) SELECT {digest},{site_id}::uuid,s.id,{scope},{account},{auth},{hash_revision},{revision}::uuid,{settings_revision}::uuid,{content_id}::uuid,{content_revision}::uuid,{allow_external},s.expires_at FROM interactive_sessions s WHERE s.id={source_session} AND s.scope={scope} AND s.expires_at>statement_timestamp() RETURNING expires_at::text").scalar::<String>().await?.ok_or_else(||laravel::abort(410))?;
+    crate::sessions::require_retained_response();
+    Ok(Issued {
+        url: format!("{}/p/{token}/", preview.origin()),
+        theme_revision: revision,
+        content_revision,
+        expires_at,
+    })
+}
+
+#[derive(db::FromRow)]
+struct Ticket {
+    source_scope: String,
+    source_account: i64,
+    source_auth: String,
+    source_revision: i64,
+    theme_revision: Option<String>,
+    settings_revision: Option<String>,
+    content_id: Option<String>,
+    content_revision: Option<String>,
+    allow_external: bool,
+}
+
+fn private(response: Response) -> Response {
+    response
+        .with_header("cache-control", "private, no-store")
+        .with_header("referrer-policy", "no-referrer")
+        .with_header("x-robots-tag", "noindex, nofollow, noarchive")
+        .with_header("x-content-type-options", "nosniff")
+        .with_header("content-security-policy", "frame-ancestors 'none'")
+}
+fn bytes(data: impl Into<laravel::axum::body::Body>, mime: &str) -> Response {
+    private(
+        data.into()
+            .into_response()
+            .with_header("content-type", mime),
+    )
+}
+
+pub(crate) async fn serve(site: Uuid, origin: &Binding, request: &Request) -> Result<Response> {
+    if !matches!(*request.method(), Method::GET | Method::HEAD) {
+        return Err(laravel::abort(405));
+    }
+    let path = normalize_path(request.path()).map_err(|_| laravel::abort(404))?;
+    let path = path
+        .strip_prefix("/p/")
+        .ok_or_else(|| laravel::abort(404))?;
+    let (token, tail) = path.split_once('/').unwrap_or((path, ""));
+    if !model::valid_digest(token) {
+        return Err(laravel::abort(404));
+    }
+    let digest = crate::digest::bytes(token.as_bytes());
+    let site_id = site.to_string();
+    let ticket: Ticket=db::query!(db::connection("control")?,"SELECT p.source_scope,p.source_account,p.source_auth,p.source_revision,p.theme_revision::text AS theme_revision,p.settings_revision::text AS settings_revision,p.content_id::text AS content_id,p.content_revision::text AS content_revision,p.allow_external FROM theme_previews p JOIN interactive_sessions s ON s.id=p.source_session AND s.scope=p.source_scope WHERE p.token_digest={digest} AND p.site_id={site_id}::uuid AND p.expires_at>statement_timestamp() AND s.expires_at>statement_timestamp()").select_one_as().await?.ok_or_else(||laravel::abort(410))?;
+    let actor = accounts::preview_actor(
+        Scope::parse(&ticket.source_scope)?,
+        ticket.source_account,
+        &ticket.source_auth,
+        ticket.source_revision,
+    )
+    .await?;
+    accounts::authorize_site(&actor, site, SiteCapability::AuthorTheme).await?;
+    if ticket.content_id.is_some() {
+        accounts::authorize_site(&actor, site, SiteCapability::ReadContent).await?;
+    }
+    let (public, preview) = reserved(site).await?;
+    if preview != *origin {
+        return Err(laravel::abort(404));
+    }
+    let conn = accounts::site_connection(site).await?;
+    let theme = store::value(&conn, ticket.theme_revision.as_deref()).await?;
+    let base = url::Url::parse(&format!("{}/p/{token}/", origin.origin()))?;
+    if tail.is_empty() {
+        let settings = settings::value(&conn, ticket.settings_revision.as_deref()).await?;
+        let presentation = render::Presentation::isolated(
+            &public,
+            &settings,
+            theme,
+            base.clone(),
+            ticket.allow_external,
+        )?;
+        let markup = if let (Some(id), Some(rev)) = (&ticket.content_id, &ticket.content_revision) {
+            let saved = content::open(&actor, site, id, Some(rev)).await?.revision;
+            let doc = Document::parse(saved.schema_version, &saved.document)
+                .map_err(|e| content::invalid(&e.to_string()))?;
+            let canonical = content::canonical_at(&public, &saved.route)?;
+            let mut urls = BTreeMap::new();
+            for reference in doc.references() {
+                media::revision_image(&actor, site, id, rev, reference).await?;
+                urls.insert(
+                    reference.clone(),
+                    base.join(&format!(
+                        "media/{}/{}",
+                        reference.media_id, reference.source_revision
+                    ))?
+                    .to_string(),
+                );
+            }
+            let body = doc
+                .render(&canonical, |r| urls.get(r).cloned())
+                .map_err(|e| content::invalid(&e.to_string()))?;
+            render::preview_article(&saved, &canonical, body, &presentation)?.into_bytes()
+        } else {
+            render::sample(&presentation)?
+        };
+        return Ok(bytes(markup, "text/html; charset=utf-8"));
+    }
+    if tail == "site.css" {
+        return Ok(bytes(theme.sources.css, "text/css; charset=utf-8"));
+    }
+    if tail == "site.js" {
+        return Ok(bytes(
+            theme.sources.javascript,
+            "application/javascript; charset=utf-8",
+        ));
+    }
+    if let Some(media_path) = tail.strip_prefix("media/") {
+        let (id, revision) = ticket
+            .content_id
+            .as_deref()
+            .zip(ticket.content_revision.as_deref())
+            .ok_or_else(|| laravel::abort(404))?;
+        let (media_id, source_revision) = media_path
+            .split_once('/')
+            .ok_or_else(|| laravel::abort(404))?;
+        let reference = MediaRef {
+            media_id: parse_id(media_id)?.to_string(),
+            source_revision: parse_id(source_revision)?.to_string(),
+        };
+        let image = media::revision_image(&actor, site, id, revision, &reference).await?;
+        return Ok(private(
+            File::new(image.path)
+                .content_type(image.mime)
+                .into_response(),
+        ));
+    }
+    let logical = percent_encoding::percent_decode_str(tail)
+        .decode_utf8()
+        .map_err(|_| laravel::abort(404))?;
+    model::asset_path(&logical).map_err(|_| laravel::abort(404))?;
+    let asset = theme
+        .assets
+        .get(logical.as_ref())
+        .ok_or_else(|| laravel::abort(404))?;
+    if model::asset_url(&base, &logical)? != format!("{}{}", base, tail) {
+        return Err(laravel::abort(404));
+    }
+    let file = store::asset_file(site, asset)?;
+    let mime = asset.kind.mime();
+    // SVG may also be opened as a standalone document. Apply the same
+    // preview resource policy rather than relying on its parent HTML.
+    if matches!(asset.kind, model::AssetKind::Svg) {
+        let svg = std::fs::read_to_string(file)?;
+        let settings = settings::value(&conn, ticket.settings_revision.as_deref()).await?;
+        let presentation =
+            render::Presentation::isolated(&public, &settings, theme, base, ticket.allow_external)?;
+        let policy = render::policy(&svg, &presentation)?;
+        return Ok(bytes(svg, mime).with_header(
+            "content-security-policy",
+            format!("frame-ancestors 'none'; {policy}"),
+        ));
+    }
+    Ok(private(File::new(file).content_type(mime).into_response()))
+}

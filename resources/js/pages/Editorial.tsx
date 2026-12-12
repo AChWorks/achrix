@@ -5,7 +5,7 @@ import type {JSONContent} from '@tiptap/core'
 import type {Translate} from '../language'
 const RichDocument=lazy(()=>import('./RichDocument'))
 
-export type Workspace={site:string;actor_key:string;public_address:string;management_address:string;selected_site?:string|null;can_read:boolean;can_edit:boolean;can_media:boolean;can_publish:boolean}
+export type Workspace={site:string;actor_key:string;public_address:string;management_address:string;selected_site?:string|null;can_read:boolean;can_edit:boolean;can_media:boolean;can_publish:boolean;can_theme:boolean}
 type Page<T>={items:T[];next:string|null}
 type Summary={id:string;kind:'post'|'page';head_revision:string;title:string;route:string;created_at:string;modified_at:string;intended_revision?:string|null;active_revision?:string|null}
 type EditLock={id:string;actor_key:string;acquired_at:string}
@@ -23,8 +23,8 @@ type PublicSettingsValue={title:string;description:string;language:string;direct
 type SettingsHistory={id:string;parent_revision:string|null;actor_key:string;created_at:string}
 type RobotsPlan={origin:string;base_path:string;owner:'site'|'host';excluded_bindings:string[];opt_out_agents:string[];sitemap:string|null}
 type PublicSettingsView={head_revision:string|null;selected_revision:string|null;intended_revision:string|null;active_revision:string|null;settings:PublicSettingsValue;history:Page<SettingsHistory>;draft_robots:RobotsPlan;active_robots:RobotsPlan}
-type Review={settings_pending:boolean;intended_settings:string|null;active_settings:string|null;renderer_pending:boolean;origin_pending:boolean;robots:RobotsPlan;dependency_digest:string;proposed_settings:PublicSettingsValue;previous_settings:PublicSettingsValue;affected_articles:number|null;intent_version:string;active_generation:string|null;serving_configured:boolean;pointer_matches:boolean;prepared_operation:string|null;resume_operation:ApplyIntent|null;pending_count:number;pending:Page<Pending>}
-export type EditorialProps={public_settings?:PublicSettingsView;editorial_context?:Workspace;content_rows?:Page<Summary>;open_revision?:Revision;revision_history?:Page<History>;new_content_id?:string;new_document?:JSONContent;schema_version?:number;media_rows?:Page<MediaItem>;publication_review?:Review}
+export type Review={theme_pending:boolean;intended_theme:string|null;active_theme:string|null;proposed_theme_name:string;previous_theme_name:string;theme_digest:string;settings_pending:boolean;intended_settings:string|null;active_settings:string|null;renderer_pending:boolean;origin_pending:boolean;robots:RobotsPlan;dependency_digest:string;proposed_settings:PublicSettingsValue;previous_settings:PublicSettingsValue;affected_articles:number|null;intent_version:string;active_generation:string|null;serving_configured:boolean;pointer_matches:boolean;prepared_operation:string|null;resume_operation:ApplyIntent|null;pending_count:number;pending:Page<Pending>}
+export type EditorialProps={theme_view?:import("./Themes").ThemeView;public_settings?:PublicSettingsView;editorial_context?:Workspace;content_rows?:Page<Summary>;open_revision?:Revision;revision_history?:Page<History>;new_content_id?:string;new_document?:JSONContent;schema_version?:number;media_rows?:Page<MediaItem>;publication_review?:Review}
 type Props=EditorialProps&{screen:string;csrf:string;locale:string}
 type T=Translate
 type RequestProps={p:Props;t:T}
@@ -36,14 +36,14 @@ const primary='inline-flex min-h-11 items-center justify-center rounded-lg bg-sl
 const secondary='inline-flex min-h-10 items-center justify-center rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm font-medium text-slate-800 hover:bg-slate-100 disabled:opacity-50'
 const input='w-full rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm shadow-sm'
 const panel='rounded-xl border border-slate-200 bg-white p-5 shadow-sm'
-function address(ctx:Workspace,parameters:Record<string,string|null|undefined>){
+export function address(ctx:Workspace,parameters:Record<string,string|null|undefined>){
   const url=new URL(ctx.management_address);if(ctx.selected_site)url.searchParams.set('site',ctx.selected_site)
   for(const [k,v] of Object.entries(parameters))if(v!=null)url.searchParams.set(k,v)
   return url.toString()
 }
-function action(ctx:Workspace,name:string,parameters:Record<string,string|null|undefined>={}){return address(ctx,{action:name,...parameters})}
-class RequestFailure extends Error{constructor(public status:number,public sessionChanged=false){super('request_failed')}}
-async function request<T>(url:string,ctx:Workspace,body?:FormData|object):Promise<T>{
+export function action(ctx:Workspace,name:string,parameters:Record<string,string|null|undefined>={}){return address(ctx,{action:name,...parameters})}
+export class RequestFailure extends Error{constructor(public status:number,public sessionChanged=false,public diagnostic?:string){super('request_failed')}}
+export async function request<T>(url:string,ctx:Workspace,body?:FormData|object):Promise<T>{
   // Reuse the native session, obtain its fresh CSRF token without remounting
   // the retained workspace, and bind every subsequent mutation to the same
   // expected site/actor. The server independently checks both requests.
@@ -55,18 +55,22 @@ async function request<T>(url:string,ctx:Workspace,body?:FormData|object):Promis
     if(!(body instanceof FormData))headers['Content-Type']='application/json'
   }
   const response=await fetch(url,{method:body?'POST':'GET',credentials:'same-origin',redirect:'error',cache:'no-store',headers,body:body instanceof FormData?body:body?JSON.stringify({draft_json:JSON.stringify(body)}):undefined})
-  if(!response.ok)throw new RequestFailure(response.status,response.headers.get('x-achrix-session-transition')==='unconfirmed')
+  if(!response.ok){
+    let diagnostic:string|undefined
+    if(response.status===422){try{const value=await response.json();if(typeof value.message==='string')diagnostic=value.message}catch{/* No trusted structured diagnostic. */}}
+    throw new RequestFailure(response.status,response.headers.get('x-achrix-session-transition')==='unconfirmed',diagnostic)
+  }
   if(!response.headers.get('content-type')?.includes('application/json'))throw new Error('unexpected_response')
   return response.json() as Promise<T>
 }
 function sessionIssue(error:unknown){return error instanceof RequestFailure&&(error.sessionChanged||[401,412,419].includes(error.status))}
-function failureMessage(error:unknown,fallback:string){return sessionIssue(error)?'session_expired':fallback}
-function known(error:unknown){return error instanceof RequestFailure&&!sessionIssue(error)&&[400,403,404,409,413,422].includes(error.status)}
+export function failureMessage(error:unknown,fallback:string){return sessionIssue(error)?'session_expired':fallback}
+export function known(error:unknown){return error instanceof RequestFailure&&!sessionIssue(error)&&[400,403,404,409,413,422].includes(error.status)}
 function uploadRejected(error:unknown){return error instanceof RequestFailure&&!sessionIssue(error)&&[400,409,413,422].includes(error.status)}
-function useAlive(){
+export function useAlive(){
   const alive=useRef(false);useEffect(()=>{alive.current=true;return()=>{alive.current=false}},[]);return alive
 }
-function useLeaveGuard(active:boolean,t:T){
+export function useLeaveGuard(active:boolean,t:T){
   const guard=useRef(active);guard.current=active
   const text=useRef(t('discard_unsaved'));text.current=t('discard_unsaved')
   useEffect(()=>{const unload=(event:BeforeUnloadEvent)=>{if(guard.current){event.preventDefault();event.returnValue=''}};window.addEventListener('beforeunload',unload)
@@ -392,14 +396,14 @@ function Publication({p,t}:RequestProps){
     else setMessage('publication_uncertain')
   }catch(error){if(alive.current){if(known(error)&&!retrying){remember(null);setMessage('publication_review_required');await refresh(undefined,true)}else setMessage(failureMessage(error,'publication_uncertain'))}}finally{if(alive.current)setBusy(false)}}
   return <section className={panel+' space-y-4'}><p className="text-sm text-slate-600">{t('publication_help')}</p><dl className="grid gap-3 rounded-lg bg-slate-50 p-4 text-sm"><div><dt className="text-slate-500">{t('active_generation')}</dt><dd className="break-all"><bdi>{review.active_generation||t('not_published')}</bdi></dd></div><div><dt className="text-slate-500">{t('pending_changes')}</dt><dd className="font-semibold">{new Intl.NumberFormat(p.locale).format(review.pending_count)}</dd></div></dl>
-    {(review.settings_pending||review.renderer_pending||review.origin_pending)&&<section className="space-y-3 rounded-lg border border-slate-200 p-3"><h2 className="font-semibold">{t('settings_publication_changes')}</h2>{review.settings_pending&&<><p className="break-all text-xs"><bdi>{review.active_settings||t('settings_builtin')}</bdi> → <bdi>{review.intended_settings||t('settings_builtin')}</bdi></p><SettingsChanges before={review.previous_settings} after={review.proposed_settings} t={t}/></>}{review.renderer_pending&&<p className="text-sm">{t('renderer_pending')}</p>}{review.origin_pending&&<p className="text-sm">{t('origin_pending')}</p>}{review.affected_articles!==null&&<p className="text-sm">{t('publication_affected_count',{count:review.affected_articles})}</p>}<RobotsSummary value={review.robots} t={t}/></section>}
+    {(review.theme_pending||review.settings_pending||review.renderer_pending||review.origin_pending)&&<section className="space-y-3 rounded-lg border border-slate-200 p-3"><h2 className="font-semibold">{t('settings_publication_changes')}</h2>{review.settings_pending&&<><p className="break-all text-xs"><bdi>{review.active_settings||t('settings_builtin')}</bdi> → <bdi>{review.intended_settings||t('settings_builtin')}</bdi></p><SettingsChanges before={review.previous_settings} after={review.proposed_settings} t={t}/></>}{review.theme_pending&&<div className="space-y-1 rounded border border-slate-200 p-3"><h3 className="text-sm font-medium">{t('theme_change')}</h3><p dir="auto">{review.previous_theme_name} → {review.proposed_theme_name}</p><p dir="ltr" className="break-all text-xs">{review.active_theme||t('theme_builtin')} → {review.intended_theme||t('theme_builtin')}</p><p dir="ltr" className="break-all text-xs">{review.theme_digest}</p><Link className={secondary} href={address(ctx,{view:'themes'})}>{t('themes')}</Link></div>}{review.renderer_pending&&<p className="text-sm">{t('renderer_pending')}</p>}{review.origin_pending&&<p className="text-sm">{t('origin_pending')}</p>}{review.affected_articles!==null&&<p className="text-sm">{t('publication_affected_count',{count:review.affected_articles})}</p>}<RobotsSummary value={review.robots} t={t}/></section>}
     {!review.serving_configured&&<p role="alert" className="text-sm">{t('serving_not_configured')}</p>}
     {!review.pointer_matches&&<p role="alert" className="text-sm">{t('publication_uncertain')}</p>}
     {review.prepared_operation&&<p className="break-all text-sm">{t('prepared_operation')} · <bdi>{review.prepared_operation}</bdi></p>}
     <div className="divide-y divide-slate-200">{review.pending.items.map(item=><div key={item.content_id} className="space-y-1 py-3"><p className="font-medium" dir="auto">{item.title||t('withdraw_pending')}</p><p className="break-all text-sm" dir="ltr">{item.active_route||'—'} → {item.proposed_route||'—'}</p><p className="break-all text-xs text-slate-500"><bdi>{item.active_revision||'—'}</bdi> → <bdi>{item.intended_revision||'—'}</bdi></p></div>)}</div>
     {review.pending.next&&<button className={secondary} disabled={busy||!!pending} onClick={()=>void refresh(review.pending.next!)}>{t('next_page')}</button>}
     <Feedback message={message} t={t}/><div className="flex flex-wrap gap-2"><button className={secondary} disabled={busy} onClick={()=>void refresh()}>{t('refresh_review')}</button>
-      {pending?<button className={primary} disabled={busy} onClick={()=>void apply(pending)}>{t('retry_exact')}</button>:<button className={primary} disabled={busy||!review.serving_configured||(!review.pending_count&&!review.settings_pending&&!review.renderer_pending&&!review.origin_pending&&!!review.active_generation&&!review.prepared_operation)} onClick={()=>{if(window.confirm(t('apply_confirm')))void apply({operation_id:crypto.randomUUID(),expected_intent:review.intent_version,expected_generation:review.active_generation,expected_dependencies:review.dependency_digest})}}>{t('apply_publication')}</button>}</div>
+      {pending?<button className={primary} disabled={busy} onClick={()=>void apply(pending)}>{t('retry_exact')}</button>:<button className={primary} disabled={busy||!review.serving_configured||(!review.pending_count&&!review.theme_pending&&!review.settings_pending&&!review.renderer_pending&&!review.origin_pending&&!!review.active_generation&&!review.prepared_operation)} onClick={()=>{if(window.confirm(t('apply_confirm')))void apply({operation_id:crypto.randomUUID(),expected_intent:review.intent_version,expected_generation:review.active_generation,expected_dependencies:review.dependency_digest})}}>{t('apply_publication')}</button>}</div>
   </section>
 }
 export default function Editorial({p,t}:RequestProps){

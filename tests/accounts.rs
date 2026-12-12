@@ -36,11 +36,13 @@ const MEMBER: Grants = Grants {
     administrator: false,
     content_read: true,
     draft_edit: false,
+    theme_author: false,
 };
 const EDITOR: Grants = Grants {
     administrator: false,
     content_read: false,
     draft_edit: true,
+    theme_author: false,
 };
 
 fn id(n: u128) -> Uuid {

@@ -44,6 +44,16 @@ impl Binding {
         &self.origin
     }
 
+    /// Cookie hostname boundary is stricter than a browser origin: ports
+    /// and schemes cannot independently scope a host-only cookie.
+    pub(crate) fn hostname(&self) -> String {
+        Url::parse(&self.origin)
+            .expect("validated origin")
+            .host_str()
+            .expect("validated host")
+            .trim_end_matches('.')
+            .to_owned()
+    }
     pub fn base_path(&self) -> &str {
         &self.base_path
     }

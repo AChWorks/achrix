@@ -4,7 +4,8 @@ import { lazy, Suspense, useEffect, useMemo, useRef, useState, type FormEvent, t
 import type { EditorialProps } from './Editorial'
 import { translator, type Translate, type LanguageSource } from '../language'
 const Editorial = lazy(() => import('./Editorial'))
-type Grants = { administrator: boolean; content_read: boolean; draft_edit: boolean }
+const Themes = lazy(() => import('./Themes'))
+type Grants = { administrator: boolean; content_read: boolean; draft_edit: boolean; theme_author: boolean }
 type Account = { id: string; creation_id: string; epoch: string; credential_id: string | null; login: string | null; kind: 'local' | 'shared' | 'unlinked'; enabled: boolean; credential_enabled: boolean; grants: Grants }
 type Actor = { id: string; login: string; grants: Grants; kind: 'local' | 'shared' }
 type Site = { id: string; public_address: string; management_address: string; enabled: boolean; manage_url: string }
@@ -86,24 +87,24 @@ function Login({ p, t }: { p: Props; t: Translate }) {
     </div>
   </main>
 }
-function GrantFields({ prefix, value, change, t, disabled }: { prefix: string; value: Grants; change: (g: Grants) => void; t: Translate; disabled?: boolean }) {
+function GrantFields({ prefix, value, change, t, disabled, site }: { prefix: string; value: Grants; change: (g: Grants) => void; t: Translate; disabled?: boolean; site: boolean }) {
   return <fieldset className="space-y-2" disabled={disabled}>
     <legend className="mb-1 text-sm font-medium">{t('permissions')}</legend>
-    {(['administrator','content_read','draft_edit'] as const).map((key) => <label className="flex items-center gap-2 text-sm" key={key} htmlFor={prefix + '-' + key}><input type="checkbox" id={prefix + '-' + key} className="size-4 accent-slate-800" checked={key !== 'administrator' && value.administrator ? true : value[key]} disabled={key !== 'administrator' && value.administrator} onChange={(event) => change({...value, [key]:event.target.checked})} />{t(key === 'content_read' ? 'read_content' : key === 'draft_edit' ? 'edit_drafts' : key)}</label>)}
+    {(['administrator','content_read','draft_edit','theme_author'] as const).filter(key=>site||key!=='theme_author').map((key) => <label className="flex items-center gap-2 text-sm" key={key} htmlFor={prefix + '-' + key}><input type="checkbox" id={prefix + '-' + key} className="size-4 accent-slate-800" checked={key !== 'administrator' && value.administrator ? true : value[key]} disabled={key !== 'administrator' && value.administrator} onChange={(event) => change({...value, [key]:event.target.checked})} />{t(key === 'content_read' ? 'read_content' : key === 'draft_edit' ? 'edit_drafts' : key)}</label>)}
   </fieldset>
 }
 function GrantSummary({ grants, t }: { grants: Grants; t: Translate }) {
-  const values = grants.administrator ? [t('administrator')] : [grants.content_read && t('read_content'), grants.draft_edit && t('edit_drafts')].filter(Boolean)
+  const values = grants.administrator ? [t('administrator')] : [grants.content_read && t('read_content'), grants.draft_edit && t('edit_drafts'), grants.theme_author && t('theme_author')].filter(Boolean)
   return <span>{values.join(' · ') || t('member')}</span>
 }
-const member: Grants = {administrator:false,content_read:true,draft_edit:false}
+const member: Grants = {administrator:false,content_read:true,draft_edit:false,theme_author:false}
 function AccountEditor({ p, t, account, close }: { p: Props; t: Translate; account: Account; close: () => void }) {
   const form = useForm({account_id: account.id, ...account.grants})
   return <form className="mt-3 space-y-3 rounded-lg bg-slate-50 p-4" onSubmit={(e) => {
     e.preventDefault()
     form.post(p.navigation.set_grants, { headers: headers(p), preserveScroll:true, onSuccess: (page) => { if (page.props.notice === 'grants_saved') close() } })
   }}>
-    <GrantFields prefix={'grant-'+account.id} value={form.data} change={(g) => form.setData({...form.data,...g})} t={t} />
+    <GrantFields site={p.target_kind==='site'} prefix={'grant-'+account.id} value={form.data} change={(g) => form.setData({...form.data,...g})} t={t} />
     <div className="flex flex-wrap gap-2"><button className={primary} disabled={form.processing}>{t('save')}</button><button className={secondary} type="button" onClick={close}>{t('close')}</button></div>
   </form>
 }
@@ -201,6 +202,7 @@ const intent = (d:CreationIntent):CreationIntent => ({
   administrator:d.administrator,
   content_read:d.administrator || d.content_read,
   draft_edit:d.administrator || d.draft_edit,
+  theme_author:d.administrator || !!d.theme_author,
 })
 const draft = (d:CreationIntent):CreationDraft => ({...d,password:'',password_confirmation:''})
 const creationId = (p:Props,kind:CreationKind) =>
@@ -226,7 +228,7 @@ function readPending(key:string):CreationIntent|null {
     const value=JSON.parse(sessionStorage.getItem(key)||'null')
     if(value&&typeof value.creation_id==='string'&&typeof value.login==='string'&&
       typeof value.shared_id==='string'&&typeof value.administrator==='boolean'&&
-      typeof value.content_read==='boolean'&&typeof value.draft_edit==='boolean')return intent(value)
+      typeof value.content_read==='boolean'&&typeof value.draft_edit==='boolean'&&(value.theme_author===undefined||typeof value.theme_author==='boolean'))return intent(value)
   } catch { /* Browser storage is best effort; the mounted document also retains the intent. */ }
   return null
 }
@@ -248,7 +250,7 @@ function retainedConflict(p:Props,kind:CreationKind,d:CreationIntent) {
   if(!row)return false
   return !row.enabled||!row.credential_enabled||
     row.grants.administrator!==d.administrator||row.grants.content_read!==d.content_read||
-    row.grants.draft_edit!==d.draft_edit||
+    row.grants.draft_edit!==d.draft_edit||row.grants.theme_author!==d.theme_author||
     (kind==='linked'?(row.kind!=='shared'||row.credential_id!==d.shared_id):
       (row.kind!=='local'||row.credential_id!==d.creation_id||row.login!==d.login))
 }
@@ -288,8 +290,8 @@ function useCreation(p:Props,kind:CreationKind) {
       (kind==='local'||Array.isArray(next.shared_identities))?next:null
   }
   function post(next:Props,operation:CreationIntent,recovery:boolean,secrets:{password:string;password_confirmation:string}) {
-    const {creation_id,login,shared_id,administrator,content_read,draft_edit}=operation
-    const grants={administrator,content_read,draft_edit}
+    const {creation_id,login,shared_id,administrator,content_read,draft_edit,theme_author}=operation
+    const grants={administrator,content_read,draft_edit,theme_author}
     const body=kind==='linked'?{creation_id,shared_id,...grants}:
       {creation_id,login,...secrets,...grants}
     router.post(creationUrl(next,kind),body,{
@@ -390,7 +392,7 @@ function CreateAccount({ p,t,shared=false }: { p:Props;t:Translate;shared?:boole
       <PasswordField id={prefix+'-password'} label={t('password')} value={form.data.password} change={(s)=>form.change({password:s})} t={t} autoComplete="new-password"/>
       <p className="text-xs text-slate-600">{t('password_requirements')}</p>
       <PasswordField id={prefix+'-confirm'} label={t('confirm_password')} value={form.data.password_confirmation} change={(s)=>form.change({password_confirmation:s})} t={t} autoComplete="new-password"/>
-      {!shared&&<GrantFields prefix={prefix} value={form.data} change={form.change} t={t} disabled={form.processing||!!form.pending}/>}
+      {!shared&&<GrantFields site={p.target_kind==='site'} prefix={prefix} value={form.data} change={form.change} t={t} disabled={form.processing||!!form.pending}/>}
       <CreationButtons form={form} t={t} label={shared?'create_shared_identity':'create_account'}/>
     </form>
   </section>
@@ -404,7 +406,7 @@ function LinkIdentity({ p,t }: { p:Props;t:Translate }) {
     <CreationFeedback form={form} t={t} kind="linked"/>
     {!identities.length&&!form.pending?<p className="text-sm text-slate-600">{t('no_identities')}</p>:<form className="space-y-4" onSubmit={form.submit}>
       <Field id="link-identity" label={t('shared_identities')}><select id="link-identity" className={inputClass} required disabled={form.processing||!!form.pending} value={form.data.shared_id} onChange={(e)=>form.change({shared_id:e.target.value})}><option value="">{t('choose_identity')}</option>{unavailable&&<option value={form.pending?.shared_id}>{t('credential_disabled')}</option>}{identities.map((i)=><option key={i.id} value={i.id}>{i.login}</option>)}</select></Field>
-      <GrantFields prefix="link-grants" value={form.data} change={form.change} t={t} disabled={form.processing||!!form.pending}/>
+      <GrantFields site={p.target_kind==='site'} prefix="link-grants" value={form.data} change={form.change} t={t} disabled={form.processing||!!form.pending}/>
       <CreationButtons form={form} t={t} label="link_shared_identity"/>
     </form>}
   </section>
@@ -495,7 +497,7 @@ function Shell({p,t}:{p:Props;t:Translate}) {
   const homeScreen=control&&admin?'sites':'overview'
   const ctx=p.editorial_context
   const editorialUrl=(view:string)=>{const url=new URL(p.address);url.searchParams.set('view',view);if(ctx?.selected_site)url.searchParams.set('site',ctx.selected_site);return url.toString()}
-  const editorialItems=ctx?[...(ctx.can_read||ctx.can_edit?['posts','pages']:[]),...(ctx.can_media?['media']:[]),...(ctx.can_publish?['publication']:[])].map(name=>({name,href:editorialUrl(name)})):[]
+  const editorialItems=ctx?[...(ctx.can_read||ctx.can_edit?['posts','pages']:[]),...(ctx.can_media?['media']:[]),...(ctx.can_theme?['themes']:[]),...(ctx.can_publish?['publication']:[])].map(name=>({name,href:editorialUrl(name)})):[]
   const items=[{name:homeScreen,href:p.navigation.home},...editorialItems,...(admin?[{name:'accounts',href:p.navigation.accounts},{name:'settings',href:p.navigation.settings}]:[])]
   return <div className="min-h-dvh">
     <header className="border-b border-slate-200 bg-white px-4 py-4 sm:px-6">
@@ -521,6 +523,7 @@ function Shell({p,t}:{p:Props;t:Translate}) {
         {p.screen==='accounts'&&<Accounts key={creationKey(p,'local')??target} p={p} t={t}/>}
         {p.screen==='settings'&&p.policy&&<Settings key={target} p={p} t={t}/>}
         {p.screen==='settings'&&ctx&&p.public_settings&&<Suspense fallback={<p role="status">{t('loading_editorial')}</p>}><Editorial key={[ctx.site,ctx.actor_key,'settings'].join(':')} p={p} t={t}/></Suspense>}
+        {ctx&&p.screen==='themes'&&p.theme_view&&<Suspense fallback={<p role="status">{t('loading_editorial')}</p>}><Themes key={[ctx.site,ctx.actor_key].join(':')} p={p} t={t}/></Suspense>}
         {ctx&&['posts','pages','media','publication'].includes(p.screen)&&<Suspense fallback={<p role="status">{t('loading_editorial')}</p>}><Editorial key={[ctx.site,ctx.actor_key,p.screen,p.open_revision?.revision_id,p.new_content_id].join(':')} p={p} t={t}/></Suspense>}
       </main>
     </div>

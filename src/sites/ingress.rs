@@ -18,6 +18,7 @@ use laravel::{
 pub enum Channel {
     Public,
     Management,
+    Preview,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -57,10 +58,14 @@ impl OriginClaims {
         }
         for site in catalog::at_origin(&origin).await? {
             let scope = Scope::Site(parse_id(&site.id)?);
-            for (binding, channel) in [
+            let mut bindings = vec![
                 (site.public_binding()?, Channel::Public),
                 (site.management_binding()?, Channel::Management),
-            ] {
+            ];
+            if let Some(preview) = site.preview_binding()? {
+                bindings.push((preview, Channel::Preview));
+            }
+            for (binding, channel) in bindings {
                 if binding.origin() == origin {
                     claims.push(Claim {
                         scope,
@@ -82,7 +87,11 @@ impl OriginClaims {
                 (
                     c.scope.connection_name(),
                     c.binding.base_path(),
-                    c.channel == Channel::Management,
+                    match c.channel {
+                        Channel::Public => 0,
+                        Channel::Management => 1,
+                        Channel::Preview => 2,
+                    },
                     c.enabled,
                 )
             })
@@ -188,19 +197,22 @@ struct ManagementDispatch {
 /// routing/static serving. No catalog snapshot, host rewrite or new cookie.
 #[middleware]
 pub(crate) async fn dispatch_management(request: Request, next: Next) -> Result<Response> {
+    let config = laravel::config();
+    let topology = config.section::<Topology>();
+    let claims = OriginClaims::load(topology, &request.origin()).await?;
+    if claims.claims.iter().any(|c| c.channel == Channel::Preview) {
+        let resolved = claims
+            .resolve(request.path(), Channel::Preview)?
+            .ok_or_else(|| laravel::abort(404))?;
+        let Scope::Site(site) = resolved.scope else {
+            return Err(laravel::abort(404));
+        };
+        return crate::themes::preview::serve(site, &resolved.binding, &request).await;
+    }
     if !matches!(*request.method(), Method::GET | Method::HEAD | Method::POST) {
         return Ok(next.run(request).await);
     }
-    let config = laravel::config();
-    let topology = config.section::<Topology>();
-    let Some(resolved) = resolve(
-        topology,
-        &request.origin(),
-        request.path(),
-        Channel::Management,
-    )
-    .await?
-    else {
+    let Some(resolved) = claims.resolve(request.path(), Channel::Management)? else {
         return Ok(next.run(request).await);
     };
     if !resolved.binding.is_address_path(request.path())? {
