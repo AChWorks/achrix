@@ -13,6 +13,7 @@ use crate::{
 };
 use flate2::read::MultiGzDecoder;
 use laravel::{Error, Result, db, task};
+use serde::Serialize;
 use std::{
     collections::{BTreeMap, BTreeSet},
     fs::{self, File},
@@ -273,7 +274,6 @@ impl RootStage {
 }
 
 struct Staged {
-    manifest: Manifest,
     database: NamedTempFile,
     private: RootStage,
     publication: Option<RootStage>,
@@ -306,16 +306,12 @@ fn unpack_component(
     Ok(output)
 }
 
-fn prepare(
+fn validate_manifest(
+    manifest: &Manifest,
     site: Uuid,
     installation: Uuid,
-    bundle: PathBuf,
-    expected: String,
-    private: PathBuf,
-    publication: Option<PathBuf>,
-) -> Result<Staged> {
-    let mut file = File::open(bundle)?;
-    let (mut archive, manifest, _, _) = open_capture(&mut file, Some(&expected))?;
+    publication: bool,
+) -> Result<()> {
     if manifest.site != site || manifest.source_installation == installation {
         return Err(Error::msg(
             "Capture does not identify this site in an independent source installation",
@@ -326,11 +322,25 @@ fn prepare(
             "Capture native migration history differs from this build; select a compatible build",
         ));
     }
-    if manifest.components.contains_key(PUBLICATION) != publication.is_some() {
+    if manifest.components.contains_key(PUBLICATION) != publication {
         return Err(Error::msg(
             "Destination publication root must match the captured site profile",
         ));
     }
+    Ok(())
+}
+
+fn prepare(
+    site: Uuid,
+    mut file: File,
+    manifest: Manifest,
+    private: PathBuf,
+    publication: Option<PathBuf>,
+) -> Result<Staged> {
+    // Same admitted open file and manifest; component streaming verifies
+    // the exact trusted bytes without hashing the outer archive twice.
+    file.rewind()?;
+    let mut archive = ZipArchive::new(&mut file).map_err(zip_error)?;
     let input = tempfile::Builder::new()
         .prefix(".achrix-restore-input-")
         .tempdir_in(
@@ -355,7 +365,6 @@ fn prepare(
         None => None,
     };
     Ok(Staged {
-        manifest,
         database,
         private,
         publication,
@@ -413,7 +422,84 @@ fn apply_database(pg: &Postgres, database: &Path, observed: &str, receipt: &str)
     checked(pg, apply, "restore transaction")
 }
 
-pub(crate) async fn restore(site: Uuid, bundle: PathBuf, expected: String) -> Result<String> {
+/// The same verified target and archive envelope are used by review and
+/// execution. A review does not stage/extract or reserve the destination;
+/// actual execution reobserves it under the exclusive runtime lease.
+#[derive(Serialize)]
+pub(crate) struct RestorePlan {
+    site: Uuid,
+    installation: Uuid,
+    bundle: PathBuf,
+    sha256: String,
+    source_installation: Uuid,
+    source_public_address: String,
+    source_management_address: String,
+    source_preview_address: Option<String>,
+    private_root: PathBuf,
+    publication_root: Option<PathBuf>,
+    database_identity: String,
+    control_database_identity: String,
+    review_digest: String,
+    phase: &'static str,
+    #[serde(skip)]
+    input: File,
+    #[serde(skip)]
+    manifest: Manifest,
+    #[serde(skip)]
+    current: Option<String>,
+    #[serde(skip)]
+    database_receipt: String,
+    #[serde(skip)]
+    verified_receipt: String,
+}
+
+#[derive(Serialize)]
+pub(crate) struct Restored {
+    site: Uuid,
+    installation: Uuid,
+    source_installation: Uuid,
+    bundle: PathBuf,
+    sha256: String,
+    review_digest: String,
+    recovered_from: &'static str,
+    administrator: &'static str,
+    source_public_address: String,
+    source_management_address: String,
+}
+
+impl Restored {
+    pub(crate) fn description(&self) -> String {
+        format!(
+            "Independent site {} restored; original public address: {}; original management address: {}; administrator state: {}. No site registration, binding change, login proof or activation performed.",
+            self.site,
+            self.source_public_address,
+            self.source_management_address,
+            self.administrator
+        )
+    }
+}
+
+fn inspect_root(target: &Path, committed: bool) -> Result<()> {
+    if !committed && fs::read_dir(target)?.next().transpose()?.is_some() {
+        return Err(Error::msg(format!(
+            "Restore target root is not empty: {}",
+            target.display()
+        )));
+    }
+    Ok(())
+}
+
+fn publication_reader_lease(root: &Path) -> Result<File> {
+    let readers = File::open(root)?;
+    readers.try_lock().map_err(|e| {
+        Error::msg(format!(
+            "Drain destination publication readers before restore: {e}"
+        ))
+    })?;
+    Ok(readers)
+}
+
+pub(crate) async fn review(site: Uuid, bundle: PathBuf, expected: String) -> Result<RestorePlan> {
     if expected.len() != 64
         || !expected
             .bytes()
@@ -422,39 +508,157 @@ pub(crate) async fn restore(site: Uuid, bundle: PathBuf, expected: String) -> Re
         return Err(Error::msg("Expected the exact trusted capture SHA-256"));
     }
     let config = laravel::config();
-    if config.get::<OfflineMaintenance>().is_none() {
-        return Err(Error::msg(
-            "Run restore directly through the protected offline host command",
-        ));
-    }
     let topology = config.section::<Topology>();
     let installation = topology.identity(Scope::Control);
     let scope = Scope::Site(site);
-    // No existing registration or ingress is modified by this command.
+    ownership::verify_ready(topology, Scope::Control).await?;
     if catalog::find(&site.to_string()).await?.is_some() {
         return Err(Error::msg(
             "Restore target is already registered; retained site unchanged",
         ));
     }
-    let private = topology.private_root(site, &config.app.public_path(""))?;
-    let publication = topology.publication_root(site, &config.app.public_path(""))?;
+    let private_root = topology.private_root(site, &config.app.public_path(""))?;
+    let publication_root = topology.publication_root(site, &config.app.public_path(""))?;
+    // The exact input is an existing file, never a member of a replaced root.
+    let bundle = bundle.canonicalize()?;
+    if bundle.starts_with(&private_root)
+        || publication_root
+            .as_ref()
+            .is_some_and(|root| bundle.starts_with(root))
+    {
+        return Err(Error::msg(
+            "Restore input must be outside destination roots",
+        ));
+    }
     let receipt = format!(
         "{}{installation}:{site}:{expected}",
         ownership::RESTORE_RECEIPT_PREFIX
     );
     let database_receipt = format!("{receipt}:database");
-    let verified_prefix = format!("{receipt}:verified:");
     let connection = db::connection(&scope.connection_name())?;
     let current = ownership::restore_receipt(&connection).await?;
-    let committed = current.as_deref() == Some(database_receipt.as_str())
-        || current
-            .as_deref()
-            .is_some_and(|value| value.starts_with(&verified_prefix));
-    if committed {
-        ownership::verify_ready(topology, scope).await?;
+    let path = bundle.clone();
+    let sha = expected.clone();
+    let (input, manifest) = task::spawn_blocking(move || -> Result<_> {
+        let mut file = File::open(path)?;
+        let (_, manifest, _, _) = open_capture(&mut file, Some(&sha))?;
+        Ok((file, manifest))
+    })
+    .await??;
+    validate_manifest(&manifest, site, installation, publication_root.is_some())?;
+    let verified_receipt = format!(
+        "{receipt}:verified:{}",
+        manifest
+            .session_idle_minutes
+            .map(|n| n.to_string())
+            .unwrap_or_else(|| "inherit".into())
+    );
+    let phase = if current.as_deref() == Some(&database_receipt) {
+        "database_committed"
+    } else if current.as_deref() == Some(&verified_receipt) {
+        "verified"
     } else {
+        if current
+            .as_deref()
+            .is_some_and(|r| r.starts_with(ownership::RESTORE_RECEIPT_PREFIX))
+        {
+            return Err(Error::msg(
+                "Destination restore receipt differs from the exact capture",
+            ));
+        }
+        "empty"
+    };
+    if phase == "empty" {
         ownership::verify_empty_restore_target(&connection).await?;
+    } else {
+        ownership::verify_ready(topology, scope).await?;
     }
+    inspect_root(&private_root, phase != "empty")?;
+    if let Some(root) = &publication_root {
+        inspect_root(root, phase != "empty")?;
+        // Observe reader ownership without keeping a lease across review.
+        // Execution acquires and retains the lease before any restore effect.
+        drop(publication_reader_lease(root)?);
+    }
+    let database_identity = ownership::physical_identity(&connection).await?;
+    let control_database_identity =
+        ownership::physical_identity(&db::connection("control")?).await?;
+    let review_digest = digest::bytes(&serde_json::to_vec(&(
+        topology.revision(),
+        site,
+        installation,
+        &bundle,
+        &expected,
+        &database_identity,
+        &control_database_identity,
+        &private_root,
+        &publication_root,
+    ))?);
+    Ok(RestorePlan {
+        site,
+        installation,
+        bundle,
+        sha256: expected,
+        source_installation: manifest.source_installation,
+        source_public_address: manifest.public_address.clone(),
+        source_management_address: manifest.management_address.clone(),
+        source_preview_address: manifest.preview_address.clone(),
+        private_root,
+        publication_root,
+        database_identity,
+        control_database_identity,
+        review_digest,
+        phase,
+        input,
+        manifest,
+        current,
+        database_receipt,
+        verified_receipt,
+    })
+}
+
+pub(crate) async fn restore(
+    site: Uuid,
+    bundle: PathBuf,
+    expected: String,
+    expected_review: Option<&str>,
+) -> Result<Restored> {
+    let config = laravel::config();
+    if config.get::<OfflineMaintenance>().is_none() {
+        return Err(Error::msg(
+            "Run restore directly through the protected offline host command",
+        ));
+    }
+    let reviewed = review(site, bundle, expected).await?;
+    if expected_review.is_some_and(|expected| expected != reviewed.review_digest) {
+        return Err(Error::msg(
+            "Restore review changed; review the current selected destination again",
+        ));
+    }
+    let topology = config.section::<Topology>();
+    let scope = Scope::Site(site);
+    let connection = db::connection(&scope.connection_name())?;
+    if ownership::physical_identity(&connection).await? != reviewed.database_identity
+        || ownership::physical_identity(&db::connection("control")?).await?
+            != reviewed.control_database_identity
+        || ownership::restore_receipt(&connection).await? != reviewed.current
+    {
+        return Err(Error::msg("Restore PostgreSQL target changed since review"));
+    }
+    // Keep the original directory inode leased until root installation and
+    // verification finish. The unregistered replacement must not be served
+    // before deliberate binding/registration and ingress activation.
+    let _readers = reviewed
+        .publication_root
+        .as_deref()
+        .map(publication_reader_lease)
+        .transpose()?;
+    let committed = reviewed.phase != "empty";
+    let database_receipt = reviewed.database_receipt.clone();
+    let verified_receipt = reviewed.verified_receipt.clone();
+    let installation = reviewed.installation;
+    let private = reviewed.private_root.clone();
+    let publication = reviewed.publication_root.clone();
     let observed: String = connection
         .query(TARGET_SQL)
         .scalar()
@@ -462,51 +666,24 @@ pub(crate) async fn restore(site: Uuid, bundle: PathBuf, expected: String) -> Re
         .ok_or_else(|| Error::msg("Cannot observe destination PostgreSQL identity"))?;
     let pg = Postgres::new(topology.site_database_url(site)?)?;
     let expected_receipt = database_receipt.clone();
-    let retained_receipt = current.clone();
-    let completion_prefix = verified_prefix.clone();
-    let (manifest, private, publication, pg, observed) =
-        task::spawn_blocking(move || -> Result<_> {
-            let mut staged = prepare(site, installation, bundle, expected, private, publication)?;
-            let verified_receipt = format!(
-                "{}{}",
-                completion_prefix,
-                staged
-                    .manifest
-                    .session_idle_minutes
-                    .map(|minutes| minutes.to_string())
-                    .unwrap_or_else(|| "inherit".into())
-            );
-            if retained_receipt.as_deref().is_some_and(|value| {
-                value.starts_with(&completion_prefix) && value != verified_receipt
-            }) {
-                return Err(Error::msg(
-                    "Destination restore configuration receipt differs from the trusted capture",
-                ));
-            }
-            staged.private.inspect_target(committed)?;
-            if let Some(publication) = &mut staged.publication {
-                publication.inspect_target(committed)?;
-            }
-            if !committed {
-                apply_database(&pg, staged.database.path(), &observed, &database_receipt)?;
-            }
-            Ok((
-                staged.manifest,
-                staged.private,
-                staged.publication,
-                pg,
-                observed,
-            ))
-        })
-        .await??;
-    let verified_receipt = format!(
-        "{}{}",
-        verified_prefix,
-        manifest
-            .session_idle_minutes
-            .map(|minutes| minutes.to_string())
-            .unwrap_or_else(|| "inherit".into())
-    );
+    let (private, publication, pg, observed) = task::spawn_blocking(move || -> Result<_> {
+        let mut staged = prepare(
+            site,
+            reviewed.input,
+            reviewed.manifest,
+            private,
+            publication,
+        )?;
+        staged.private.inspect_target(committed)?;
+        if let Some(publication) = &mut staged.publication {
+            publication.inspect_target(committed)?;
+        }
+        if !committed {
+            apply_database(&pg, staged.database.path(), &observed, &database_receipt)?;
+        }
+        Ok((staged.private, staged.publication, pg, observed))
+    })
+    .await??;
     // Re-observe native transaction and retained history before publishing
     // either root. On interruption, the same capture can resume; unrelated
     // target data never qualifies as a committed retry.
@@ -559,8 +736,16 @@ pub(crate) async fn restore(site: Uuid, bundle: PathBuf, expected: String) -> Re
     } else {
         "independent destination administrator recovery required before activation"
     };
-    Ok(format!(
-        "Independent site {} restored; original public address: {}; original management address: {}; administrator state: {}. No site registration, binding change, login proof or activation performed.",
-        manifest.site, manifest.public_address, manifest.management_address, access
-    ))
+    Ok(Restored {
+        site,
+        installation,
+        source_installation: reviewed.source_installation,
+        bundle: reviewed.bundle,
+        sha256: reviewed.sha256,
+        review_digest: reviewed.review_digest,
+        recovered_from: reviewed.phase,
+        administrator: access,
+        source_public_address: reviewed.source_public_address,
+        source_management_address: reviewed.source_management_address,
+    })
 }

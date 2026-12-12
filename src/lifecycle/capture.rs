@@ -23,7 +23,7 @@ use uuid::Uuid;
 use zip::{CompressionMethod, ZipArchive, ZipWriter, write::SimpleFileOptions};
 
 mod restore;
-pub(crate) use restore::restore;
+pub(crate) use restore::{restore, review as review_restore};
 
 const FORMAT: &str = "achrix-site-capture-v1";
 const DATABASE: &str = "site.dump";

@@ -25,9 +25,9 @@ fn run() -> Result<ExitCode> {
         .iter()
         .find(|arg| !arg.starts_with('-'))
         .map(String::as_str);
-    let capture_plan =
-        command == Some("achrix:capture-site") && args.iter().any(|arg| arg == "--plan");
-    let offline_site = !capture_plan
+    let site_plan = matches!(command, Some("achrix:capture-site" | "achrix:restore-site"))
+        && args.iter().any(|arg| arg == "--plan");
+    let offline_site = !site_plan
         && matches!(
             command,
             Some(
@@ -84,7 +84,7 @@ fn run() -> Result<ExitCode> {
             )
         });
     let lifecycle = offline_site
-        || capture_plan
+        || site_plan
         || migration
         || args.iter().any(|arg| {
             matches!(

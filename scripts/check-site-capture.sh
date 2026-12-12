@@ -203,7 +203,23 @@ expect_failure restore-nonempty-root "Restore target root is not empty" restore
 test "$(cat "$d/destination/private/unrelated.txt")" = "unrelated destination fixture"
 test "$(admin -At -d "$new_site" -c "SELECT to_regclass('achrix_ownership') IS NULL")" = t
 rm "$d/destination/private/unrelated.txt"
-restore
+restore_plan="$("$app" achrix:restore-site --site "$SITE_A" --bundle "$d/site.zip" --sha256 "$sha" --plan)"
+restore_review="$(printf '%s' "$restore_plan" | python3 -c 'import json,sys; p=json.load(sys.stdin); assert p["phase"]=="empty"; assert p["source_installation"]!=p["installation"]; print(p["review_digest"])')"
+test "$(admin -At -d "$new_site" -c "SELECT to_regclass('achrix_ownership') IS NULL")" = t
+test -z "$(ls -A "$d/destination/private")"
+expect_failure restore-stale-review "Restore review changed" "$app" achrix:restore-site --site "$SITE_A" --bundle "$d/site.zip" --sha256 "$sha" --expected-review "$(printf '%064d' 0)"
+# An enrolled destination reader blocks restore before the database
+# transaction, using the same directory lease as the actual static adapter.
+expect_failure restore-reader-busy "Drain destination publication readers" flock --shared "$d/destination/publication" "$app" achrix:restore-site --site "$SITE_A" --bundle "$d/site.zip" --sha256 "$sha"
+test "$(admin -At -d "$new_site" -c "SELECT to_regclass('achrix_ownership') IS NULL")" = t
+"$app" achrix:restore-site --site "$SITE_A" --bundle "$d/site.zip" --sha256 "$sha" --expected-review "$restore_review" --json >"$d/restore-result.json"
+python3 - "$d/restore-result.json" "$sha" "$restore_review" <<'PYRESTORE'
+import json,sys
+p=json.load(open(sys.argv[1]))
+assert p["sha256"]==sys.argv[2] and p["review_digest"]==sys.argv[3]
+assert p["recovered_from"]=="empty" and p["source_installation"]!=p["installation"]
+PYRESTORE
+echo 'PASS: exact native restore review, stale review refusal, reader drain before database effect and structured completion'
 test "$(admin -At -d "$new_control" -c 'SELECT count(*) FROM sites')" = 0
 test "$(admin -At -d "$new_site" -c "SELECT obj_description('public.achrix_ownership'::regclass,'pg_class')")" = "achrix-independent-restore-v1:40000000-0000-4000-8000-000000000001:$SITE_A:$sha:verified:480"
 restore
@@ -402,7 +418,11 @@ echo 'PASS: selected local account signs in under new installation/key, foreign 
 
 # Independent executable-profile transfer. The code-free site and the
 # unpublished sibling are already registered and remain intact.
-"$app" achrix:restore-site --site "$executable_id" --bundle "$d/executable.zip" --sha256 "$exec_sha"
+if [[ -n "${ACHRIX_TEST_HOST_ARTIFACT:-}" ]]; then
+    python3 scripts/check-managed-transfer.py restore "$d/executable.zip" "$exec_sha" "$executable_id"
+else
+    "$app" achrix:restore-site --site "$executable_id" --bundle "$d/executable.zip" --sha256 "$exec_sha"
+fi
 exec_old_root="$(readlink "$d/destination/executable-publication/current")"
 exec_generation="$(admin -At -d "$new_executable" -c 'SELECT active_generation FROM publication_state')"
 test "$exec_generation" = "$exec_source_generation"
@@ -474,3 +494,7 @@ test "$(readlink "$d/executable-source/publication/current")" = "$exec_source_ro
 test "$(admin -At -d "$new_site" -c 'SELECT active_generation FROM publication_state')" = "$new_generation"
 test "$(admin -At -d "$new_unpublished" -c 'SELECT active_generation IS NULL FROM publication_state')" = t
 echo 'PASS: executable profile drift before and after selection; exact reconciliation, independently usable destination, unchanged source and other destination sites'
+
+if [[ -n "${ACHRIX_TEST_HOST_ARTIFACT:-}" && -n "${ACHRIX_TEST_NGINX:-}" ]]; then
+    python3 scripts/check-managed-transfer.py ingress "$d/executable.zip" "$exec_sha" "$executable_id"
+fi

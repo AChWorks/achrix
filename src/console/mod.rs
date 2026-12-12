@@ -110,10 +110,25 @@ async fn restore_site(
     #[arg(long)] site: String,
     #[arg(long)] bundle: std::path::PathBuf,
     #[arg(long)] sha256: String,
+    #[arg(long)] expected_review: Option<String>,
+    #[arg(long)] plan: bool,
+    #[arg(long)] json: bool,
     console: &mut Console,
 ) -> laravel::Result<()> {
-    let result = crate::lifecycle::capture::restore(parse_id(&site)?, bundle, sha256).await?;
-    console.success(result);
+    let site = parse_id(&site)?;
+    if plan {
+        let review = crate::lifecycle::capture::review_restore(site, bundle, sha256).await?;
+        println!("{}", serde_json::to_string_pretty(&review)?);
+        return Ok(());
+    }
+    let result =
+        crate::lifecycle::capture::restore(site, bundle, sha256, expected_review.as_deref())
+            .await?;
+    if json {
+        println!("{}", serde_json::to_string(&result)?);
+    } else {
+        console.success(result.description());
+    }
     Ok(())
 }
 
