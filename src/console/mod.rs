@@ -68,10 +68,35 @@ async fn register_site(
 async fn capture_site(
     #[arg(long)] site: String,
     #[arg(long)] output: std::path::PathBuf,
+    #[arg(long)] operation_id: Option<String>,
+    #[arg(long)] expected_review: Option<String>,
+    #[arg(long)] plan: bool,
+    #[arg(long)] json: bool,
     console: &mut Console,
 ) -> laravel::Result<()> {
-    let result = crate::lifecycle::capture::capture(parse_id(&site)?, output).await?;
-    console.success(format!("Site capture written: {}", result.path.display()));
+    let site = parse_id(&site)?;
+    let operation_id = operation_id.as_deref().map(parse_id).transpose()?;
+    if plan {
+        let reviewed = crate::lifecycle::capture::review(site, output, operation_id).await?;
+        println!("{}", serde_json::to_string_pretty(&reviewed)?);
+        return Ok(());
+    }
+    let result =
+        crate::lifecycle::capture::capture(site, output, operation_id, expected_review.as_deref())
+            .await?;
+    if json {
+        println!("{}", serde_json::to_string(&result)?);
+        return Ok(());
+    }
+    console.success(format!(
+        "Site capture {}: {}",
+        if result.retained_match {
+            "retained and verified"
+        } else {
+            "written"
+        },
+        result.path.display()
+    ));
     console.info(format!("SHA256: {}", result.sha256));
     console.info(format!("Bytes: {}", result.bytes));
     console.info("Capture integrity verified. Keep this private file and its digest protected; independent restoration and activation have not been performed.");
@@ -205,12 +230,18 @@ async fn prepare_transferred_publication(
 async fn verify_capture(
     #[arg(long)] bundle: std::path::PathBuf,
     #[arg(long)] sha256: String,
+    #[arg(long)] json: bool,
     console: &mut Console,
 ) -> laravel::Result<()> {
-    let observed =
-        laravel::task::spawn_blocking(move || crate::lifecycle::capture::verify(&bundle, &sha256))
-            .await??;
-    console.success(observed);
+    let observed = laravel::task::spawn_blocking(move || {
+        crate::lifecycle::capture::verify(&bundle, &sha256, json)
+    })
+    .await??;
+    if json {
+        println!("{observed}");
+    } else {
+        console.success(observed);
+    }
     Ok(())
 }
 

@@ -13,6 +13,8 @@ backend=
 new_control="${FIXTURE_PREFIX}_transfer_control"
 new_site="${FIXTURE_PREFIX}_transfer_site"
 new_unpublished="${FIXTURE_PREFIX}_transfer_unpublished"
+new_executable="${FIXTURE_PREFIX}_transfer_executable"
+executable_id=20000000-0000-4000-8000-000000000003
 unpublished_id=20000000-0000-4000-8000-000000000002
 new_password="$(python3 -c 'import secrets; print(secrets.token_hex(24))')"
 dbs=() roles=()
@@ -51,7 +53,19 @@ done
 test "$ok" = 1
 expect_failure capture-busy "Installation writers are active" "$app" achrix:capture-site --site "$SITE_A" --output "$d/busy.zip"
 test ! -e "$d/busy.zip"
+plan_op="$(python3 -c 'import uuid; print(uuid.uuid4())')"
+"$app" achrix:capture-site --site "$SITE_A" --output "$d/plan.zip" --operation-id "$plan_op" --plan >"$d/capture-plan.json"
+python3 - "$d/capture-plan.json" "$SITE_A" "$plan_op" <<'PYPLAN'
+import json,sys
+p=json.load(open(sys.argv[1]))
+assert p["site"]==sys.argv[2] and p["capture_operation"]==sys.argv[3]
+assert len(p["review_digest"])==64 and p["retained"] is None
+PYPLAN
+test ! -e "$d/plan.zip"
+echo 'PASS: read-only exact capture review while enrolled source writers are active'
 kill "$backend"; wait "$backend" || true; backend=
+expect_failure capture-stale-review "Capture review changed" "$app" achrix:capture-site --site "$SITE_A" --output "$d/plan.zip" --operation-id "$plan_op" --expected-review "$(printf '%064d' 0)"
+test ! -e "$d/plan.zip"
 expect_failure capture-public-output "outside site and public serving roots" "$app" achrix:capture-site --site "$SITE_A" --output "$FIXTURE_DIR/public/private.zip"
 expect_failure capture-private-output "outside site and public serving roots" "$app" achrix:capture-site --site "$SITE_A" --output "$FIXTURE_DIR/a/private.zip"
 "$app" achrix:capture-site --site "$SITE_A" --output "$d/site.zip"
@@ -92,9 +106,61 @@ with zipfile.ZipFile(sys.argv[1]) as z:
     assert set(z.namelist())=={'manifest.json','site.dump','private.tar.gz'}
     assert json.loads(z.read('manifest.json'))['session_idle_minutes'] is None
 PYUNPUBLISHED
+# Reuse the other independently owned guided fixture, not the primary
+# source or its sibling. Configure its deliberately different, dedicated
+# executable profile before the source publication is created.
+mkdir "$d/executable-source" "$d/executable-source/publication"
+python3 - <<'PYEXEC_SOURCE'
+import json, os, pathlib
+d=pathlib.Path(os.environ['CAPTURE_PROOF'])
+t=json.loads((pathlib.Path(os.environ['FIXTURE_DIR'])/'guided-expanded.json').read_text())
+t['trusted_hosts']+=['exec-source.example.test','preview-source.example.test']
+t['sites'][1]['publication_root']=str(d/'executable-source/publication')
+p=d/'executable-source/topology.json';p.write_text(json.dumps(t));p.chmod(0o600)
+PYEXEC_SOURCE
+# The earlier guided qualification deliberately disabled the second local
+# credential and used a retained shared identity. Restore only that
+# synthetic fixture credential for this separate source journey.
+admin -d "${FIXTURE_PREFIX}_guided_resume" -c 'UPDATE credentials SET enabled=true' >/dev/null
+admin -d "${FIXTURE_PREFIX}_guided_control" -c "UPDATE sites SET public_origin='https://exec-source.example.test' WHERE id='$executable_id'" >/dev/null
+env ACHRIX_TOPOLOGY_FILE="$d/executable-source/topology.json" "$app" achrix:register-site "$executable_id" --public-origin https://exec-source.example.test --public-base-path /second --management-origin https://manage.guided.example.test --management-base-path /second --preview-origin https://preview-source.example.test
+env ACHRIX_TOPOLOGY_FILE="$d/executable-source/topology.json" cargo test --locked --test web_management postgres_transfer_executable_source -- --ignored --nocapture
+exec_source_generation="$(admin -At -d "${FIXTURE_PREFIX}_guided_resume" -c 'SELECT active_generation FROM publication_state')"
+exec_source_root="$(readlink "$d/executable-source/publication/current")"
+exec_op="$(python3 -c 'import uuid; print(uuid.uuid4())')"
+exec_capture() {
+    env ACHRIX_TOPOLOGY_FILE="$d/executable-source/topology.json" "$app" achrix:capture-site --site "$executable_id" --output "$d/executable.zip" --operation-id "$exec_op" "$@"
+}
+exec_review="$(exec_capture --plan | python3 -c 'import json,sys; print(json.load(sys.stdin)["review_digest"])')"
+exec_capture --expected-review "$exec_review" --json >"$d/executable-capture.json"
+exec_sha="$(sha256sum "$d/executable.zip" | cut -d' ' -f1)"
+exec_inode="$(stat -c %i "$d/executable.zip")"
+exec_capture --expected-review "$exec_review" --json >"$d/executable-replay.json"
+test "$(sha256sum "$d/executable.zip" | cut -d' ' -f1)" = "$exec_sha"
+test "$(stat -c %i "$d/executable.zip")" = "$exec_inode"
+"$app" achrix:verify-capture --bundle "$d/executable.zip" --sha256 "$exec_sha" --json >"$d/executable-verify.json"
+python3 - "$d" "$exec_op" "$exec_sha" <<'PYEXEC_RECEIPT'
+import json,pathlib,sys
+d=pathlib.Path(sys.argv[1])
+a,b,c=(json.loads((d/n).read_text()) for n in ("executable-capture.json","executable-replay.json","executable-verify.json"))
+assert not a["retained_match"] and b["retained_match"] and c["retained_match"]
+for r in (a,b,c):
+    assert r["capture_operation"]==sys.argv[2] and r["sha256"]==sys.argv[3]
+PYEXEC_RECEIPT
+expect_failure capture-operation-conflict "does not match this exact" env ACHRIX_TOPOLOGY_FILE="$d/executable-source/topology.json" "$app" achrix:capture-site --site "$executable_id" --output "$d/executable.zip" --operation-id "$(python3 -c 'import uuid; print(uuid.uuid4())')"
+echo 'PASS: native exact capture receipt, integrity verification and replay preserve original file'
+python3 - "$d/executable.zip" "$exec_op" <<'PYEXEC_MANIFEST'
+import json,sys,zipfile
+with zipfile.ZipFile(sys.argv[1]) as z:
+    m=json.loads(z.read('manifest.json'))
+    assert m['capture_operation']==sys.argv[2]
+    assert m['preview_address']=='https://preview-source.example.test/'
+    assert m['public_address']=='https://exec-source.example.test/second'
+    assert set(z.namelist())=={'manifest.json','site.dump','private.tar.gz','publication.tar.gz'}
+PYEXEC_MANIFEST
 # New, independent, non-superuser database owners; no source Control DB,
 # configuration, key or sessions are restored.
-for name in "$new_control" "$new_site" "$new_unpublished"; do
+for name in "$new_control" "$new_site" "$new_unpublished" "$new_executable"; do
     admin -d postgres -v role="$name" -v password="$new_password" <<'SQL' >/dev/null
 CREATE ROLE :"role" LOGIN PASSWORD :'password';
 SQL
@@ -105,8 +171,8 @@ REVOKE CONNECT ON DATABASE :"db" FROM PUBLIC;
 SQL
     dbs+=("$name")
 done
-mkdir "$d/destination" "$d/destination/private" "$d/destination/publication" "$d/destination/unpublished"
-export CAPTURE_NEW_CONTROL="$new_control" CAPTURE_NEW_SITE="$new_site" CAPTURE_NEW_UNPUBLISHED="$new_unpublished" CAPTURE_UNPUBLISHED_ID="$unpublished_id" CAPTURE_NEW_PASSWORD="$new_password"
+mkdir "$d/destination" "$d/destination/private" "$d/destination/publication" "$d/destination/unpublished" "$d/destination/executable-private" "$d/destination/executable-publication"
+export CAPTURE_NEW_CONTROL="$new_control" CAPTURE_NEW_SITE="$new_site" CAPTURE_NEW_UNPUBLISHED="$new_unpublished" CAPTURE_UNPUBLISHED_ID="$unpublished_id" CAPTURE_NEW_EXECUTABLE="$new_executable" CAPTURE_EXECUTABLE_ID="$executable_id" CAPTURE_NEW_PASSWORD="$new_password"
 python3 - <<'PY'
 import os,json,pathlib
 d=pathlib.Path(os.environ['CAPTURE_PROOF'])
@@ -116,11 +182,13 @@ source=json.loads(pathlib.Path(e['ACHRIX_TOPOLOGY_FILE']).read_text())
 t={'installation_id':'40000000-0000-4000-8000-000000000001',
    'control_database_url':url(e['CAPTURE_NEW_CONTROL']),
    'control_management_url':'https://control-transfer.example.test/',
-   'trusted_hosts':source['trusted_hosts']+['transfer.example.test','manage-transfer.example.test','control-transfer.example.test'],
+   'trusted_hosts':source['trusted_hosts']+['transfer.example.test','manage-transfer.example.test','control-transfer.example.test','control-transfer-next.example.test','exec-transfer.example.test','exec-preview.example.test'],
    'sites':[{'id':e['SITE_A'],'database_url':url(e['CAPTURE_NEW_SITE']),
               'private_root':str(d/'destination/private'),'publication_root':str(d/'destination/publication')},
             {'id':e['CAPTURE_UNPUBLISHED_ID'],'database_url':url(e['CAPTURE_NEW_UNPUBLISHED']),
-             'private_root':str(d/'destination/unpublished')}] }
+             'private_root':str(d/'destination/unpublished')},
+            {'id':e['CAPTURE_EXECUTABLE_ID'],'database_url':url(e['CAPTURE_NEW_EXECUTABLE']),
+             'private_root':str(d/'destination/executable-private'),'publication_root':str(d/'destination/executable-publication')}] }
 p=d/'destination/topology.json';p.write_text(json.dumps(t));p.chmod(0o600)
 PY
 unset CAPTURE_NEW_PASSWORD
@@ -331,3 +399,78 @@ expect_failure restore-registered "Restore target is already registered" restore
 test "$(admin -At -d "$new_unpublished" -c 'SELECT active_generation IS NULL FROM publication_state')" = t
 test "$(admin -At -d "$new_unpublished" -c 'SELECT count(*) FROM publication_operations')" = 0
 echo 'PASS: selected local account signs in under new installation/key, foreign shared links are not automatically admitted; registration remains a distinct operation'
+
+# Independent executable-profile transfer. The code-free site and the
+# unpublished sibling are already registered and remain intact.
+"$app" achrix:restore-site --site "$executable_id" --bundle "$d/executable.zip" --sha256 "$exec_sha"
+exec_old_root="$(readlink "$d/destination/executable-publication/current")"
+exec_generation="$(admin -At -d "$new_executable" -c 'SELECT active_generation FROM publication_state')"
+test "$exec_generation" = "$exec_source_generation"
+export CAPTURE_APP="$app" CAPTURE_EXEC_GENERATION="$exec_generation"
+cargo test --locked --test web_management postgres_transfer_executable_reader -- --ignored --nocapture
+exec_args=(--public-origin https://exec-transfer.example.test --public-base-path /moved
+           --management-origin https://manage-transfer.example.test --management-base-path /exec
+           --preview-origin https://exec-preview.example.test)
+exec_operation="$(python3 -c 'import uuid; print(uuid.uuid4())')"
+exec_prepare() {
+    "$app" achrix:prepare-transferred-publication --site "$executable_id" "${exec_args[@]}" --operation-id "$exec_operation" --expected-generation "$exec_generation"
+}
+expect_failure transfer-exec-missing-preview "theme_isolated_profile_required" "$app" achrix:prepare-transferred-publication --site "$executable_id" "${exec_args[@]:0:8}" --operation-id "$exec_operation" --expected-generation "$exec_generation"
+expect_failure transfer-exec-shared-public "exclusively owned distinct public and preview hostnames" "$app" achrix:prepare-transferred-publication --site "$executable_id" --public-origin https://transfer.example.test --public-base-path /executable --management-origin https://manage-transfer.example.test --management-base-path /exec --preview-origin https://exec-preview.example.test --operation-id "$exec_operation" --expected-generation "$exec_generation"
+expect_failure transfer-exec-shared-preview "exclusively owned distinct public and preview hostnames" "$app" achrix:prepare-transferred-publication --site "$executable_id" "${exec_args[@]:0:8}" --preview-origin https://manage-transfer.example.test --operation-id "$exec_operation" --expected-generation "$exec_generation"
+test "$(readlink "$d/destination/executable-publication/current")" = "$exec_old_root"
+# Actual selected/acknowledgement failure, then a modeled unselected
+# boundary. The different protected Control management address changes
+# executable-profile identity, not the retained transfer addresses.
+admin -d "$new_executable" <<'SQL' >/dev/null
+CREATE FUNCTION fixture_stop_publication_confirmation() RETURNS trigger LANGUAGE plpgsql AS $$
+BEGIN RAISE EXCEPTION 'fixture executable acknowledgement interrupted'; END
+$$;
+CREATE TRIGGER fixture_stop_publication_confirmation BEFORE UPDATE OF active_generation ON publication_state
+FOR EACH ROW EXECUTE FUNCTION fixture_stop_publication_confirmation();
+SQL
+expect_failure transfer-exec-first-interruption "fixture executable acknowledgement interrupted" exec_prepare
+exec_selected="$(readlink "$d/destination/executable-publication/current")"
+test "$exec_selected" != "$exec_old_root"
+python3 - "$d/destination/executable-publication" "$exec_old_root" "$ACHRIX_TOPOLOGY_FILE" <<'PYEXEC_BOUNDARY'
+import json,os,pathlib,sys
+root=pathlib.Path(sys.argv[1])
+p=root/'fixture-pointer';p.symlink_to(sys.argv[2]);p.replace(root/'current')
+fd=os.open(root,os.O_DIRECTORY)
+try: os.fsync(fd)
+finally: os.close(fd)
+old=pathlib.Path(sys.argv[3])
+t=json.loads(old.read_text());t['control_management_url']='https://control-transfer-next.example.test/'
+next=old.with_name('profile-changed.json');next.write_text(json.dumps(t));next.chmod(0o600)
+PYEXEC_BOUNDARY
+original_topology="$ACHRIX_TOPOLOGY_FILE"
+export ACHRIX_TOPOLOGY_FILE="$d/destination/profile-changed.json"
+exec_prepare
+test "$(admin -At -d "$new_executable" -c "SELECT state FROM publication_operations WHERE id='$exec_operation'")" = stale
+test "$(readlink "$d/destination/executable-publication/current")" = "$exec_old_root"
+export ACHRIX_TOPOLOGY_FILE="$original_topology"
+exec_operation="$(python3 -c 'import uuid; print(uuid.uuid4())')"
+expect_failure transfer-exec-second-interruption "fixture executable acknowledgement interrupted" exec_prepare
+exec_selected="$(readlink "$d/destination/executable-publication/current")"
+test "$exec_selected" != "$exec_old_root"
+export ACHRIX_TOPOLOGY_FILE="$d/destination/profile-changed.json"
+admin -d "$new_executable" <<'SQL' >/dev/null
+DROP TRIGGER fixture_stop_publication_confirmation ON publication_state;
+DROP FUNCTION fixture_stop_publication_confirmation();
+SQL
+exec_prepare
+test "$(readlink "$d/destination/executable-publication/current")" = "$exec_selected"
+test "$(admin -At -d "$new_executable" -c "SELECT state FROM publication_operations WHERE id='$exec_operation'")" = confirmed
+expect_failure transfer-exec-profile-registration "requires active-only regeneration for the proposed Theme profile" "$app" achrix:register-site "$executable_id" "${exec_args[@]}"
+exec_generation="$(admin -At -d "$new_executable" -c 'SELECT active_generation FROM publication_state')"
+exec_operation="$(python3 -c 'import uuid; print(uuid.uuid4())')"
+exec_prepare
+"$app" achrix:register-site "$executable_id" "${exec_args[@]}"
+"$app" achrix:ready --site "$executable_id"
+test "$(admin -At -d "$new_control" -c "SELECT count(*) FROM theme_previews WHERE site_id='$executable_id'")" = 0
+cargo test --locked --test web_management postgres_transferred_executable_site -- --ignored --nocapture
+test "$(admin -At -d "${FIXTURE_PREFIX}_guided_resume" -c 'SELECT active_generation FROM publication_state')" = "$exec_source_generation"
+test "$(readlink "$d/executable-source/publication/current")" = "$exec_source_root"
+test "$(admin -At -d "$new_site" -c 'SELECT active_generation FROM publication_state')" = "$new_generation"
+test "$(admin -At -d "$new_unpublished" -c 'SELECT active_generation IS NULL FROM publication_state')" = t
+echo 'PASS: executable profile drift before and after selection; exact reconciliation, independently usable destination, unchanged source and other destination sites'

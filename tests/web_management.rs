@@ -29,6 +29,8 @@ mod publication_http;
 mod publication_recovery;
 #[path = "support/themes.rs"]
 mod themes;
+#[path = "support/transfer_executable.rs"]
+mod transfer_executable;
 
 const A: &str = "https://manage-a.example.test/";
 const B: &str = "https://manage-a.example.test/team";
@@ -3179,4 +3181,22 @@ async fn postgres_transferred_site() -> Result<()> {
         "PASS: real restored foreign identity recovery via destination Control administrator, exact retry, real Shared sign-in, preserved IDs/grants/provenance; independently restored sibling signs in without publication"
     );
     Ok(())
+}
+
+#[laravel::test]
+#[ignore = "requires the separate disposable executable source in check-site-capture.sh"]
+async fn postgres_transfer_executable_source() -> Result<()> {
+    transfer_executable::source(&application()).await
+}
+
+#[laravel::test]
+#[ignore = "requires the independently restored executable destination before regeneration"]
+async fn postgres_transfer_executable_reader() -> Result<()> {
+    transfer_executable::reader()
+}
+
+#[laravel::test]
+#[ignore = "requires the independently registered executable destination"]
+async fn postgres_transferred_executable_site() -> Result<()> {
+    transfer_executable::destination(&application()).await
 }

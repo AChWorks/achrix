@@ -14,6 +14,7 @@ import json
 import os
 from pathlib import Path
 import re
+import select
 import socket
 import subprocess
 import sys
@@ -254,6 +255,185 @@ def fresh_fixture(root, prefix, candidate, helper, environment, receipt):
             command("systemctl", "--user", "daemon-reload")
 
 
+def wait_until(predicate, label, timeout=30):
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        if predicate():
+            return
+        time.sleep(0.15)
+    raise AssertionError(label)
+
+
+def qualify_managed_capture(helper, install, root, prefix, unit):
+    """Actual installed adapter, native capture and systemd service recovery."""
+    site = os.environ["SITE_A"]
+    pending_path = install / "transition.json"
+    last_path = install / "last-transition.json"
+    maintenance = unit.removesuffix(".service") + "-maintenance.service"
+
+    def capture_args(output, operation):
+        return ("capture", "--site", site, "--output", output, "--operation-id", operation)
+
+    def status():
+        return json.loads(invoke(helper, install, "status", capture=True))
+
+    output = root / "managed-capture.zip"
+    operation = str(uuid.uuid4())
+    args = capture_args(output, operation)
+    pid = host.unit_state(unit)["MainPID"]
+    review = json.loads(invoke(helper, install, *args, "--plan", capture=True))
+    check(review["site"] == site and review["operation_id"] == operation and review["resume_service"],
+          "Review identifies exact site and installation-wide drain")
+    check(not output.exists() and not pending_path.exists() and host.unit_state(unit)["MainPID"] == pid,
+          "Capture review has no service or file effect")
+    invoke(helper, install, *args, failure="Review the plan")
+    invoke(helper, install, *args, "--yes")
+    observed = status()
+    record = host.read_json(last_path)
+    result = observed["last_transition"]["capture_result"]
+    identity = (digest(output), output.stat().st_ino)
+    check(result["sha256"] == identity[0] and result["bytes"] == output.stat().st_size
+          and result["capture_operation"] == operation and record["phase"] == "verified"
+          and observed["running_exact_artifact"] and observed["owned_loopback_listener"]
+          and not pending_path.exists(), "Managed capture commit and restored service")
+    pid = host.unit_state(unit)["MainPID"]
+    invoke(helper, install, *args, "--yes")
+    check((digest(output), output.stat().st_ino) == identity and host.unit_state(unit)["MainPID"] == pid,
+          "Verified replay must not recapture or restart")
+    print("PASS: native managed capture, exact receipt, resume previously running service and replay")
+
+    # Hold a fixture-owned table lock until the actual pg_dump is waiting.
+    # Terminate only the client controller, not the systemd maintenance
+    # unit. The actual native outcome may complete or be interrupted.
+    interrupted = root / "interrupted-capture.zip"
+    interrupted_op = str(uuid.uuid4())
+    interrupted_args = capture_args(interrupted, interrupted_op)
+    blocker = subprocess.Popen(["psql", "-X", "-qAt", "-v", "ON_ERROR_STOP=1", "-d", prefix + "_a"],
+                               stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
+    controller = None
+    try:
+        blocker.stdin.write("BEGIN; LOCK TABLE public.account_shared_link_history IN ACCESS EXCLUSIVE MODE; SELECT 'locked';\n")
+        blocker.stdin.flush()
+        check(bool(select.select([blocker.stdout], [], [], 10)[0])
+              and blocker.stdout.readline().strip() == "locked", "Fixture capture lock acquired")
+        with (root / "interrupted-controller.log").open("wb") as log:
+            controller = subprocess.Popen([str(x) for x in (sys.executable, helper, "--root", install,
+                                                           *interrupted_args, "--yes")],
+                                          stdout=log, stderr=log)
+            def dumping():
+                return (controller.poll() is None and pending_path.exists()
+                        and host.read_json(pending_path)["phase"] == "capturing"
+                        and query(prefix + "_a", "SELECT count(*) FROM pg_stat_activity WHERE datname=current_database() AND application_name='pg_dump' AND wait_event_type='Lock'") != "0")
+            wait_until(dumping, "Actual native pg_dump never reached the fixture lock")
+            busy = status()
+            check(busy["operation_lock"] == "busy" and busy["running_exact_artifact"] is None
+                  and busy["pending_transition"]["operation_id"] == interrupted_op
+                  and busy["pending_transition"]["phase"] == "capturing"
+                  and busy["maintenance_service_state"] == "active"
+                  and host.unit_state(unit)["MainPID"] == "0",
+                  "Busy status reports actual capture without claiming stable process")
+            controller.terminate()
+            controller.wait(timeout=10)
+            command("systemctl", "--user", "start", unit)
+            check(host.unit_state(unit)["MainPID"] == "0", "Pending capture prevents premature restart")
+        blocker.stdin.write("ROLLBACK;\n\\q\n")
+        blocker.stdin.flush()
+        blocker.wait(timeout=10)
+        wait_until(lambda: host.unit_state(maintenance)["MainPID"] == "0",
+                   "Fixture native maintenance did not finish")
+        check(pending_path.exists() and host.read_json(pending_path)["operation_id"] == interrupted_op,
+              "Controller disconnect retains exact pending intent")
+        retained = (digest(interrupted), interrupted.stat().st_ino) if interrupted.exists() else None
+        invoke(helper, install, *interrupted_args, "--yes")
+        check(status()["last_transition"]["phase"] == "verified" and host.unit_state(unit)["MainPID"] != "0",
+              "Exact interrupted capture recovery")
+        if retained:
+            check((digest(interrupted), interrupted.stat().st_ino) == retained,
+                  "Recovery after native commit preserves exact bytes and file")
+        print("PASS: actual controller disconnect during native pg_dump; observed pending state and recovered service"
+              + (" with retained committed bundle" if retained else " by completing uncommitted capture"))
+    finally:
+        if controller is not None and controller.poll() is None:
+            controller.terminate()
+            controller.wait(timeout=10)
+        if blocker.poll() is None:
+            blocker.terminate()
+            blocker.wait(timeout=10)
+        # A failure must not leave the exact fixture maintenance unit running.
+        state = host.unit_state(maintenance)
+        if state["MainPID"] != "0":
+            command("systemctl", "--user", "stop", maintenance)
+
+    # Model the durable boundary after capture verification using actual
+    # committed bytes. A missing recorded file must not be recreated.
+    record = host.read_json(last_path)
+    with host.Installation(install).locked():
+        owned = host.Installation(install).load()
+        record["phase"] = "capture_verified"
+        record.pop("outcome", None)
+        host.write_json(owned.pending, record)
+        owned.stop()
+    displaced = interrupted.with_suffix(".held")
+    interrupted.rename(displaced)
+    try:
+        invoke(helper, install, *interrupted_args, "--yes", failure="failed (exit")
+        check(not interrupted.exists() and host.unit_state(unit)["MainPID"] == "0",
+              "Missing known capture must not be silently recreated")
+    finally:
+        displaced.rename(interrupted)
+    retained = (digest(interrupted), interrupted.stat().st_ino)
+    invoke(helper, install, *interrupted_args, "--yes")
+    check((digest(interrupted), interrupted.stat().st_ino) == retained,
+          "Verified-boundary recovery preserves file")
+    print("PASS: modeled committed receipt boundary refuses missing result and recovers original capture")
+
+    # The receipt was committed before service activation acknowledgement.
+    # Another operation must not erase the unresolved exact transition.
+    with host.Installation(install).locked():
+        owned = host.Installation(install).load()
+        record = host.read_json(last_path)
+        record["phase"] = "activation_pending"
+        host.write_json(owned.last, record)
+        owned.stop()
+    invoke(helper, install, "restart", failure="A transition is pending")
+    invoke(helper, install, *capture_args(root / "other-capture.zip", str(uuid.uuid4())), "--yes",
+           failure="Capture service activation is pending")
+    invoke(helper, install, *interrupted_args, failure="Review the retained operation")
+    check(host.unit_state(unit)["MainPID"] == "0", "Review cannot activate the service")
+    invoke(helper, install, *interrupted_args, "--yes")
+    check(status()["last_transition"]["phase"] == "verified"
+          and (digest(interrupted), interrupted.stat().st_ino) == retained
+          and host.unit_state(unit)["MainPID"] != "0", "Exact activation acknowledgement recovery")
+    print("PASS: modeled activation acknowledgement boundary, competing operation and review refused")
+
+    cancelled = root / "cancelled-capture.zip"
+    cancel_op = str(uuid.uuid4())
+    cancel_args = capture_args(cancelled, cancel_op)
+    review = json.loads(invoke(helper, install, *cancel_args, "--plan", capture=True))
+    with host.Installation(install).locked():
+        owned = host.Installation(install).load()
+        record = {key: review[key] for key in ("operation_id", "site", "output", "resume_service", "review", "phase")}
+        record.update({"kind": "capture", "candidate": owned.active(), "configuration": owned.configuration_identity()})
+        host.write_json(owned.pending, record)
+        owned.stop()
+    invoke(helper, install, *capture_args(cancelled, str(uuid.uuid4())), "--cancel",
+           failure="differs from the exact retained operation")
+    invoke(helper, install, *cancel_args, "--cancel")
+    check(not cancelled.exists() and status()["last_transition"]["outcome"] == "cancelled"
+          and host.unit_state(unit)["MainPID"] != "0", "Exact cancel restores prior service without creating a bundle")
+    invoke(helper, install, *cancel_args, "--yes", failure="operation was cancelled")
+    print("PASS: modeled drained capture cancellation, mismatched operation refused and no file created")
+
+    # A capture of a deliberately stopped service must leave it stopped.
+    invoke(helper, install, "stop")
+    stopped = root / "stopped-capture.zip"
+    invoke(helper, install, *capture_args(stopped, str(uuid.uuid4())), "--yes")
+    check(stopped.is_file() and host.unit_state(unit)["MainPID"] == "0"
+          and not status()["last_transition"]["resume_service"], "Previously stopped service remains stopped")
+    invoke(helper, install, "restart")
+    print("PASS: managed capture respects previously stopped service")
+
+
 def fixture():
     check(os.environ.get("ACHRIX_TEST_POSTGRES") == "1", "Disposable PostgreSQL required")
     prefix = os.environ["FIXTURE_PREFIX"]
@@ -267,7 +447,10 @@ def fixture():
     environment = config / "runtime.env"
     # Use the exact fixture key/credential policy across both builds.
     values = {"APP_ENV": "local", "APP_DEBUG": "false", "APP_KEY": os.environ["APP_KEY"],
-              "BCRYPT_ROUNDS": "4", "SESSION_COOKIE": "achrix_session", "SESSION_ENCRYPT": "true"}
+              "BCRYPT_ROUNDS": "4", "SESSION_COOKIE": "achrix_session", "SESSION_ENCRYPT": "true",
+              "PATH": os.environ["PATH"]}
+    if os.environ.get("LD_LIBRARY_PATH"):
+        values["LD_LIBRARY_PATH"] = os.environ["LD_LIBRARY_PATH"]
     environment.write_text("".join(f"{key}={value}\n" for key, value in values.items()))
     topology.chmod(0o600); environment.chmod(0o600)
     configuration = (digest(topology), digest(environment))
@@ -369,6 +552,9 @@ def fixture():
         check(host.unit_state(unit)["MainPID"] == pid, "Exact reentry must not restart a healthy same build")
         invoke(helper, install, "restart")
         assert_actor(port, "/", cookies_a)
+        qualify_managed_capture(helper, install, root, prefix, unit)
+        assert_actor(port, "/", cookies_a)
+        assert_actor(port, "/team", cookies_b)
         # Refuse unknown release files before any service effect.
         unknown = install / "current" / "unrelated-fixture.txt"
         unknown.write_text("retained")

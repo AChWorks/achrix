@@ -55,6 +55,10 @@ struct Manifest {
     format: String,
     site: Uuid,
     source_installation: Uuid,
+    /// An optional exact operation identity permits acknowledgement recovery
+    /// of a locally retained capture. It is not a source trust credential.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    capture_operation: Option<Uuid>,
     public_address: String,
     management_address: String,
     preview_address: Option<String>,
@@ -66,10 +70,58 @@ struct Manifest {
     components: BTreeMap<String, Component>,
 }
 
+#[derive(Serialize)]
 pub(crate) struct Capture {
     pub path: PathBuf,
     pub sha256: String,
     pub bytes: i64,
+    pub retained_match: bool,
+    site: Uuid,
+    source_installation: Uuid,
+    capture_operation: Option<Uuid>,
+    build: Build,
+}
+
+impl Capture {
+    fn verified(
+        path: PathBuf,
+        manifest: Manifest,
+        sha256: String,
+        bytes: i64,
+        retained_match: bool,
+    ) -> Self {
+        Self {
+            path,
+            sha256,
+            bytes,
+            retained_match,
+            site: manifest.site,
+            source_installation: manifest.source_installation,
+            capture_operation: manifest.capture_operation,
+            build: manifest.build,
+        }
+    }
+}
+
+/// A protected, read-only review of the actual selected source and output.
+/// No snapshot or writer drain is implied by a plan.
+#[derive(Serialize)]
+pub(crate) struct CapturePlan {
+    site: Uuid,
+    source_installation: Uuid,
+    capture_operation: Option<Uuid>,
+    output: PathBuf,
+    public_address: String,
+    management_address: String,
+    preview_address: Option<String>,
+    enabled: bool,
+    database_identity: String,
+    review_digest: String,
+    retained: Option<Capture>,
+    #[serde(skip)]
+    private: PathBuf,
+    #[serde(skip)]
+    publication: Option<PathBuf>,
 }
 
 fn zip_error(error: impl std::fmt::Display) -> Error {
@@ -312,17 +364,13 @@ fn write_bundle(
     }
     pending.as_file().sync_all()?;
     // Verify exactly the staged bytes before making the selected output visible.
-    let (_, sha256, bytes) = verify_file(pending.path(), None)?;
+    let (manifest, sha256, bytes) = verify_file(pending.path(), None)?;
     pending
         .persist_noclobber(&output)
         .map_err(|error| Error::msg(format!("Capture output was not replaced: {}", error.error)))?
         .sync_all()?;
     File::open(parent)?.sync_all()?;
-    Ok(Capture {
-        path: output,
-        sha256,
-        bytes,
-    })
+    Ok(Capture::verified(output, manifest, sha256, bytes, false))
 }
 
 /// Verify outer archive integrity and exact component identity without
@@ -400,8 +448,17 @@ fn open_capture<'a>(
     Ok((archive, manifest, actual, size))
 }
 
-pub(crate) fn verify(path: &Path, expected: &str) -> Result<String> {
-    let (manifest, _, _) = verify_file(path, Some(expected))?;
+pub(crate) fn verify(path: &Path, expected: &str, json: bool) -> Result<String> {
+    let (manifest, actual, bytes) = verify_file(path, Some(expected))?;
+    if json {
+        return Ok(serde_json::to_string(&Capture::verified(
+            path.to_owned(),
+            manifest,
+            actual,
+            bytes,
+            true,
+        ))?);
+    }
     Ok(format!(
         "Site {} — {} — {} verified components; source trust and restore not verified",
         manifest.site,
@@ -410,16 +467,15 @@ pub(crate) fn verify(path: &Path, expected: &str) -> Result<String> {
     ))
 }
 
-/// Requires the exclusive installation runtime lease acquired by main.
-/// All participating writers are stopped for this native local profile;
-/// unregistered external/older writers must be stopped by the operator.
-pub(crate) async fn capture(site: Uuid, requested: PathBuf) -> Result<Capture> {
+/// Review with the same topology, ownership and path checks used by
+/// capture. Existing ordinary captures are never overwritten. An exact
+/// operation retry may observe its private, verified retained bundle.
+pub(crate) async fn review(
+    site: Uuid,
+    requested: PathBuf,
+    operation: Option<Uuid>,
+) -> Result<CapturePlan> {
     let config = laravel::config();
-    if config.get::<super::OfflineMaintenance>().is_none() {
-        return Err(Error::msg(
-            "Run capture directly through the protected offline host command",
-        ));
-    }
     let topology = config.section::<Topology>();
     let scope = Scope::Site(site);
     let registered = catalog::find(&site.to_string())
@@ -433,12 +489,109 @@ pub(crate) async fn capture(site: Uuid, requested: PathBuf) -> Result<Capture> {
         .file_name()
         .ok_or_else(|| Error::msg("Capture output must name a file"))?;
     let output = topology.capture_parent(&requested, &config)?.join(name);
-    if fs::symlink_metadata(&output).is_ok() {
+    let source_installation = topology.identity(Scope::Control);
+    let retained = match fs::symlink_metadata(&output) {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+        Err(error) => return Err(error.into()),
+        Ok(meta) => {
+            let id = operation.ok_or_else(|| {
+                Error::msg("Capture output exists; no retained file will be replaced")
+            })?;
+            if !meta.is_file() {
+                return Err(Error::msg(
+                    "Capture retry requires a retained regular file; no file will be replaced",
+                ));
+            }
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                if meta.permissions().mode() & 0o077 != 0 {
+                    return Err(Error::msg(
+                        "Capture retry requires the original protected file permissions",
+                    ));
+                }
+            }
+            let path = output.clone();
+            Some(task::spawn_blocking(move || -> Result<Capture> {
+                let mut file = File::open(&path)?;
+                let (manifest, actual, bytes) = verify_open(&mut file, None)?;
+                if manifest.site != site || manifest.source_installation != source_installation || manifest.capture_operation != Some(id) {
+                    return Err(Error::msg("Retained capture does not match this exact site/installation/operation; no file will be replaced"));
+                }
+                // Confirm durability even if the original invocation lost
+                // its acknowledgement immediately after the file commit.
+                file.sync_all()?;
+                File::open(path.parent().expect("absolute capture output"))?.sync_all()?;
+                Ok(Capture::verified(path, manifest, actual, bytes, true))
+            }).await??)
+        }
+    };
+    let database_identity =
+        ownership::physical_identity(&db::connection(&scope.connection_name())?).await?;
+    let public_address = registered.public_binding()?.address();
+    let management_address = registered.management_binding()?.address();
+    let preview_address = registered
+        .preview_binding()?
+        .map(|binding| binding.address());
+    let review_digest = crate::digest::bytes(&serde_json::to_vec(&(
+        topology.revision(),
+        site,
+        source_installation,
+        operation,
+        &output,
+        &public_address,
+        &management_address,
+        &preview_address,
+        registered.enabled,
+        &database_identity,
+    ))?);
+    Ok(CapturePlan {
+        site,
+        source_installation,
+        capture_operation: operation,
+        output,
+        public_address,
+        management_address,
+        preview_address,
+        enabled: registered.enabled,
+        database_identity,
+        review_digest,
+        retained,
+        private,
+        publication,
+    })
+}
+
+/// Requires the exclusive installation runtime lease acquired by main.
+/// All participating writers are stopped for this native local profile;
+/// unregistered external/older writers must be stopped by the operator.
+pub(crate) async fn capture(
+    site: Uuid,
+    requested: PathBuf,
+    operation: Option<Uuid>,
+    expected_review: Option<&str>,
+) -> Result<Capture> {
+    let config = laravel::config();
+    if config.get::<super::OfflineMaintenance>().is_none() {
         return Err(Error::msg(
-            "Capture output exists; no retained file will be replaced",
+            "Run capture directly through the protected offline host command",
         ));
     }
+    let topology = config.section::<Topology>();
+    let scope = Scope::Site(site);
+    let reviewed = review(site, requested, operation).await?;
+    if expected_review.is_some_and(|expected| expected != reviewed.review_digest) {
+        return Err(Error::msg(
+            "Capture review changed; review the current selected source and output again",
+        ));
+    }
+    if let Some(retained) = reviewed.retained {
+        return Ok(retained);
+    }
     let connection = db::connection(&scope.connection_name())?;
+    if ownership::physical_identity(&connection).await? != reviewed.database_identity {
+        return Err(Error::msg("Capture PostgreSQL target changed since review"));
+    }
     let observed: String = connection
         .query(IDENTITY_SQL)
         .scalar()
@@ -458,13 +611,12 @@ pub(crate) async fn capture(site: Uuid, requested: PathBuf) -> Result<Capture> {
     let manifest = Manifest {
         format: FORMAT.into(),
         site,
-        source_installation: topology.identity(Scope::Control),
-        public_address: registered.public_binding()?.address(),
-        management_address: registered.management_binding()?.address(),
-        preview_address: registered
-            .preview_binding()?
-            .map(|binding| binding.address()),
-        enabled: registered.enabled,
+        source_installation: reviewed.source_installation,
+        capture_operation: reviewed.capture_operation,
+        public_address: reviewed.public_address,
+        management_address: reviewed.management_address,
+        preview_address: reviewed.preview_address,
+        enabled: reviewed.enabled,
         session_idle_minutes: crate::sessions::captured_override(site).await?,
         build,
         postgres_version,
@@ -475,7 +627,14 @@ pub(crate) async fn capture(site: Uuid, requested: PathBuf) -> Result<Capture> {
         components: BTreeMap::new(),
     };
     task::spawn_blocking(move || {
-        write_bundle(manifest, output, private, publication, postgres, observed)
+        write_bundle(
+            manifest,
+            reviewed.output,
+            reviewed.private,
+            reviewed.publication,
+            postgres,
+            observed,
+        )
     })
     .await?
 }

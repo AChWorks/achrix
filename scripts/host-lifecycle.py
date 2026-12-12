@@ -157,6 +157,18 @@ class Installation:
             fcntl.flock(lock, fcntl.LOCK_EX)
             yield
 
+    @contextmanager
+    def observation_lock(self):
+        """Status must remain observable while an owned operation runs."""
+        owned_dir(self.root)
+        with (self.root / ".host.lock").open("a+b") as lock:
+            try:
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                yield False
+            else:
+                yield True
+
     def load(self):
         self.config = read_json(self.config_file)
         require(self.config["format"] == "achrix-systemd-user-v1", "Unsupported host configuration")
@@ -331,10 +343,14 @@ class Installation:
                 f"ACHRIX_TOPOLOGY_FILE={self.topology_path}", "SERVER_HOST=127.0.0.1",
                 f"SERVER_PORT={self.config['port']}"]
 
-    def native(self, tree, *args, migration=None, topology_revision=None, database_identity=None, capture=False, interactive=False):
+    def maintenance_idle(self):
         state = unit_state(self.maintenance_unit)
-        require(state["LoadState"] == "not-found" or state["ActiveState"] in ("inactive", "failed"),
+        require(state["LoadState"] == "not-found" or
+                (state["ActiveState"] in ("inactive", "failed") and state.get("MainPID", "0") == "0"),
                 f"Previous native operation still active: {self.maintenance_unit}; inspect before retry")
+
+    def native(self, tree, *args, migration=None, topology_revision=None, database_identity=None, capture=False, interactive=False):
+        self.maintenance_idle()
         argv = self.argv(tree)
         argv[1:1] = ["-u", "ACHRIX_EXPECT_DATABASE_IDENTITY"]
         if migration:
@@ -480,10 +496,20 @@ class Installation:
                 "native_plan": plan,
                 "effects": "Stage selected artifact; stop owned service; apply listed native migrations; activate and probe loopback. Retain external configuration and site data."}
 
+    def pending_capture_activation(self):
+        if not self.last.exists():
+            return None
+        receipt = read_json(self.last)
+        if receipt.get("kind") == "capture" and receipt["phase"] == "activation_pending":
+            return receipt
+        return None
+
     def apply(self, archive, digest, yes, timeout, plan_only=False, release=None):
+        require(not self.pending_capture_activation(),
+                "Capture service activation is pending; reconcile that capture first")
         if self.pending.exists():
             require(read_json(self.pending).get("kind", "apply") == "apply",
-                    "Ordinary removal is pending; reconcile it before staging an update")
+                    "A different lifecycle transition is pending; reconcile it before staging an update")
         tree, build = self.stage(archive, digest, release)
         self.owned_unit()
         configuration = self.configuration_identity()
@@ -499,13 +525,16 @@ class Installation:
         previous = self.active()
         if previous == digest and not self.pending.exists() and self.last.exists():
             receipt = read_json(self.last)
-            if (receipt["candidate"] == digest and receipt["configuration"] == configuration
+            if ((receipt.get("kind", "apply") == "apply"
+                 or (receipt.get("kind") == "capture" and receipt["phase"] in ("verified", "cancelled")))
+                    and receipt["candidate"] == digest and receipt.get("configuration") == configuration
                     and not any(target["pending"] for target in plan["targets"])):
                 self.ensure_unit()
                 systemctl("start", self.unit)
                 self.health(digest, timeout)
-                receipt["phase"] = "verified"
-                write_json(self.last, receipt)
+                if receipt.get("kind", "apply") == "apply":
+                    receipt["phase"] = "verified"
+                    write_json(self.last, receipt)
                 print("Exact active artifact and local service health reverified without another migration or restart")
                 return
         if self.pending.exists():
@@ -571,25 +600,184 @@ class Installation:
         write_json(self.last, receipt)
         print(f"Verified active artifact {digest}; registered database/root readiness and local service health passed. External ingress and administrator login require separate verification.")
 
-    def status(self):
-        digest = self.active()
-        state = self.owned_unit()
+    @staticmethod
+    def transition_summary(receipt):
+        value = {"kind": receipt.get("kind", "apply"), "artifact": receipt.get("candidate"),
+                 "phase": receipt["phase"]}
+        if value["kind"] == "capture":
+            value.update({key: receipt[key] for key in ("operation_id", "site", "output", "resume_service")})
+            if receipt.get("outcome"):
+                value["outcome"] = receipt["outcome"]
+            if receipt.get("result"):
+                value["capture_result"] = receipt["result"]
+        return value
+
+    def status(self, stable=True):
+        # A busy observation does not claim the current link and running
+        # executable are an atomic pair during a switch or removal.
+        digest = self.active() if stable else None
+        state = self.owned_unit() if stable else unit_state(self.unit)
         value = {"installation": self.config["installation"], "unit": self.unit, "artifact": digest,
+                 "operation_lock": "idle" if stable else "busy",
                  "service_state": state["ActiveState"], "enabled": state.get("UnitFileState"),
-                 "running_exact_artifact": bool(digest and self.pid_matches(state, digest)),
-                 "owned_loopback_listener": bool(digest and self.listener_matches(state, digest))}
+                 "running_exact_artifact": bool(digest and self.pid_matches(state, digest)) if stable else None,
+                 "owned_loopback_listener": bool(digest and self.listener_matches(state, digest)) if stable else None}
         if digest:
             value["build"] = self.release(digest, verify=False)[1]
-        if self.pending.exists():
-            receipt = read_json(self.pending)
-            value["pending_transition"] = {"kind": receipt.get("kind", "apply"), "artifact": receipt.get("candidate"), "phase": receipt["phase"]}
-        elif self.last.exists():
-            receipt = read_json(self.last)
-            value["last_transition"] = {"kind": receipt.get("kind", "apply"), "artifact": receipt.get("candidate"), "phase": receipt["phase"]}
+        value["maintenance_service_state"] = unit_state(self.maintenance_unit)["ActiveState"]
+        for path, field in ((self.pending, "pending_transition"), (self.last, "last_transition")):
+            if not path.exists():
+                continue
+            try:
+                value[field] = self.transition_summary(read_json(path))
+            except (FileNotFoundError, HostError):
+                # An atomic pending-to-last rename can race a busy read.
+                # Never suppress malformed or unexpected retained state.
+                if stable or path.exists() or path.is_symlink():
+                    raise
+                continue
+            break
         print(json.dumps(value, indent=2))
 
+    def check_capture_result(self, result, receipt, build, expected=None):
+        require(result["site"] == receipt["site"] and result["source_installation"] == self.config["installation"]
+                and result["capture_operation"] == receipt["operation_id"]
+                and result["path"] == receipt["output"] and result["build"] == build,
+                "Native capture result does not match the reviewed source/operation/output/build")
+        exact_digest(result["sha256"])
+        require(isinstance(result["bytes"], int) and result["bytes"] > 0, "Invalid native capture byte count")
+        if expected:
+            require(result["sha256"] == expected["sha256"] and result["bytes"] == expected["bytes"],
+                    "Retained capture bytes differ from the recorded result")
+        return result
+
+    def finish_capture(self, receipt, timeout, outcome):
+        # No writer restart until native maintenance is finished and the
+        # exact result (or explicit cancellation) has been durably recorded.
+        self.maintenance_idle()
+        require(self.active() == receipt["candidate"] and self.configuration_identity() == receipt["configuration"],
+                "Protected installation changed during capture recovery")
+        receipt["outcome"] = outcome
+        receipt["phase"] = "activation_pending" if receipt["resume_service"] else outcome
+        if self.pending.exists():
+            write_json(self.pending, receipt)
+            os.replace(self.pending, self.last)
+            sync_dir(self.root)
+        else:
+            write_json(self.last, receipt)
+        if receipt["resume_service"]:
+            self.ensure_unit()
+            systemctl("start", self.unit)
+            self.health(receipt["candidate"], timeout)
+        receipt["phase"] = outcome
+        write_json(self.last, receipt)
+        print(json.dumps(self.transition_summary(receipt), indent=2))
+
+    def capture_site(self, site, output, operation_id, mode, timeout):
+        site, operation_id = str(uuid.UUID(site)), str(uuid.UUID(operation_id))
+        output = output.absolute()
+        require(bool(output.name), "Select a private capture output file")
+        output = output.parent.resolve(strict=True) / output.name
+        require(not output.is_relative_to(self.releases) and output not in
+                (self.pending, self.last, self.config_file, self.current, self.unit_path, self.root / ".host.lock"),
+                "Capture output must not occupy owned host artifact or transition metadata")
+        digest = self.active()
+        require(digest is not None, "Install an exact artifact first")
+        tree, build = self.release(digest)
+        configuration = self.configuration_identity()
+        state = self.owned_unit()
+        receipt = None
+        pending = self.pending.exists()
+        activating = self.pending_capture_activation()
+        require(not activating or activating["operation_id"] == operation_id,
+                "Capture service activation is pending; reconcile that capture first")
+        if pending:
+            receipt = read_json(self.pending)
+            require(receipt.get("kind") == "capture", "A different lifecycle transition is pending")
+        elif self.last.exists():
+            last = read_json(self.last)
+            if last.get("kind") == "capture" and last["operation_id"] == operation_id:
+                receipt = last
+        if receipt is not None:
+            require(receipt["operation_id"] == operation_id and receipt["site"] == site
+                    and receipt["output"] == str(output) and receipt["candidate"] == digest
+                    and receipt["configuration"] == configuration,
+                    "Capture request differs from the exact retained operation; inspect status")
+            if mode in ("plan", "review"):
+                print(json.dumps(self.transition_summary(receipt), indent=2))
+                if mode == "review":
+                    raise HostError("Review the retained operation and repeat with --yes or --cancel")
+                return
+            if mode == "cancel":
+                require(pending or (receipt["phase"] == "activation_pending" and receipt.get("outcome") == "cancelled"),
+                        "No pending capture to cancel")
+                # Capture is read-only. Leave every existing file intact,
+                # including a result whose acknowledgement was lost.
+                self.finish_capture(receipt, timeout, "cancelled")
+                return
+            require(receipt.get("outcome") != "cancelled",
+                    "Capture operation was cancelled; use a new operation for a new capture")
+            if receipt.get("result") is not None:
+                # A known committed result is never recreated, even if its
+                # path disappears or is damaged before acknowledgement.
+                observed = json.loads(self.native(tree, "achrix:verify-capture", "--bundle", output,
+                    "--sha256", receipt["result"]["sha256"], "--json", capture=True).stdout)
+                self.check_capture_result(observed, receipt, build, receipt["result"])
+                if pending or receipt["phase"] == "activation_pending":
+                    self.finish_capture(receipt, timeout, "verified")
+                else:
+                    require(receipt.get("outcome") == "verified", "Retained capture result is not terminal")
+                    print(json.dumps(self.transition_summary(receipt), indent=2))
+                return
+            require(pending, "Retained capture has no verified result; inspect status")
+        require(mode != "cancel", "No exact pending capture to cancel")
+        args = ["achrix:capture-site", "--site", site, "--output", str(output), "--operation-id", operation_id]
+        review = json.loads(self.native(tree, *args, "--plan", capture=True).stdout)
+        require(review["site"] == site and review["source_installation"] == self.config["installation"]
+                and review["capture_operation"] == operation_id and review["output"] == str(output)
+                and configuration == self.configuration_identity(), "Capture source/output changed during review")
+        if receipt is None:
+            require(state["ActiveState"] in ("active", "inactive", "failed"),
+                    "Owned service is transitioning; inspect status and retry review")
+            resume_service = state["ActiveState"] == "active"
+            if resume_service:
+                require(self.pid_matches(state, digest), "Running service does not match the selected artifact")
+            receipt = {"kind": "capture", "operation_id": operation_id, "site": site,
+                       "output": str(output), "candidate": digest, "configuration": configuration,
+                       "review": {key: value for key, value in review.items() if key != "retained"},
+                       "resume_service": resume_service, "phase": "prepared"}
+        else:
+            require(receipt["review"]["review_digest"] == review["review_digest"],
+                    "Reviewed capture source changed; inspect or cancel the retained operation")
+        print(json.dumps({**self.transition_summary(receipt), "review": receipt["review"],
+                          "effects": "Capture only the selected site; drain all enrolled installation writers. Resume the previously running owned service. No source retirement or registration."}, indent=2), flush=True)
+        if mode == "plan":
+            return
+        require(mode == "apply", "Review the plan and repeat with --yes to authorize the local capture/drain")
+        if not pending and review.get("retained") is not None:
+            # Historical exact output may be verified without stopping the
+            # current service or falsely claiming a new snapshot.
+            observed = review["retained"]
+            require(observed["site"] == site and observed["source_installation"] == self.config["installation"]
+                    and observed["capture_operation"] == operation_id and observed["path"] == str(output),
+                    "Retained capture identity differs")
+            print(json.dumps({"capture_result": observed, "new_capture": False, "service_changed": False}, indent=2))
+            return
+        if not pending:
+            write_json(self.pending, receipt)
+        self.stop()
+        require(configuration == self.configuration_identity(), "Protected configuration changed while draining")
+        receipt["phase"] = "capturing"
+        write_json(self.pending, receipt)
+        result = json.loads(self.native(tree, *args, "--expected-review", review["review_digest"], "--json", capture=True).stdout)
+        receipt["result"] = self.check_capture_result(result, receipt, build, receipt.get("result"))
+        receipt["phase"] = "capture_verified"
+        write_json(self.pending, receipt)
+        self.finish_capture(receipt, timeout, "verified")
+
     def restart(self, timeout):
-        require(not self.pending.exists(), "A transition is pending; resume it instead of restarting")
+        require(not self.pending.exists() and not self.pending_capture_activation(),
+                "A transition is pending; resume it instead of restarting")
         digest = self.active()
         require(digest is not None, "No managed artifact is installed")
         self.release(digest)
@@ -600,10 +788,12 @@ class Installation:
 
     def remove(self, yes):
         require(yes, "Ordinary removal retains all configuration/data; repeat with --yes")
+        require(not self.pending_capture_activation(),
+                "Capture service activation is pending; reconcile that capture first")
         retired = self.root / ".removing-releases"
         if self.pending.exists():
             receipt = read_json(self.pending)
-            require(receipt.get("kind") == "remove", "An update is pending; reconcile its recovery state first")
+            require(receipt.get("kind") == "remove", "A different lifecycle transition is pending; reconcile its recovery state first")
         else:
             require(not retired.exists() and not retired.is_symlink(),
                     "Unrecognized retained removal stage; inspect it before removal")
@@ -732,6 +922,15 @@ def main():
             operation.add_argument("--yes", action="store_true")
             operation.add_argument("--health-timeout", type=float, default=30)
     sub.add_parser("status")
+    capture = sub.add_parser("capture")
+    capture.add_argument("--site", required=True)
+    capture.add_argument("--output", type=Path, required=True)
+    capture.add_argument("--operation-id", required=True)
+    capture_mode = capture.add_mutually_exclusive_group()
+    capture_mode.add_argument("--plan", action="store_true")
+    capture_mode.add_argument("--yes", action="store_true")
+    capture_mode.add_argument("--cancel", action="store_true")
+    capture.add_argument("--health-timeout", type=float, default=30)
     sub.add_parser("stop")
     restart = sub.add_parser("restart")
     restart.add_argument("--health-timeout", type=float, default=30)
@@ -752,6 +951,11 @@ def main():
             root.mkdir(mode=0o700, parents=True, exist_ok=True)
         root = root.resolve(strict=True)
         install = Installation(root)
+        if args.command == "status":
+            with install.observation_lock() as stable:
+                install.load()
+                install.status(stable)
+            return
         with install.locked():
             if args.command == "configure":
                 require(1 <= args.port <= 65535, "Choose a valid TCP listening port")
@@ -760,20 +964,22 @@ def main():
                 install.configure(args.topology.absolute(), args.environment.absolute(), args.port, args.health_host)
                 return
             install.load()
-            if args.command in ("apply", "restart"):
+            if args.command in ("apply", "restart", "capture"):
                 require(args.health_timeout > 0 and args.health_timeout < float("inf"), "Health observation timeout must be positive and finite")
             if args.command in ("plan", "apply"):
                 archive, digest, release = selected_artifact(args.artifact, args.sha256, args.release_receipt)
                 install.apply(archive, digest, getattr(args, "yes", False),
                               getattr(args, "health_timeout", 30), args.command == "plan", release)
             elif args.command == "setup":
-                require(not install.pending.exists(), "Resume the pending transition before setup")
+                require(not install.pending.exists() and not install.pending_capture_activation(),
+                        "Resume the pending transition before setup")
                 digest = install.active()
                 require(digest is not None, "Install an exact artifact first")
                 tree, _ = install.release(digest)
                 install.native(tree, "achrix:setup", *(["--site", args.site] if args.site else []), interactive=True)
-            elif args.command == "status":
-                install.status()
+            elif args.command == "capture":
+                mode = "plan" if args.plan else "cancel" if args.cancel else "apply" if args.yes else "review"
+                install.capture_site(args.site, args.output, args.operation_id, mode, args.health_timeout)
             elif args.command == "restart":
                 install.restart(args.health_timeout)
             elif args.command == "stop":
