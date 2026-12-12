@@ -5,7 +5,7 @@
 import fs from 'fs';
 import crypto from 'crypto';
 
-const bodyTypes = ['html', 'xml', 'txt', 'css', 'png', 'jpeg'];
+const bodyTypes = ['html', 'xml', 'txt', 'css', 'js', 'png', 'jpeg', 'svg', 'webp', 'woff', 'woff2', 'json'];
 const rootIdentity = /^objects\/[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
 
 function missing(error) {
@@ -87,6 +87,15 @@ function serve(r) {
         for (let i = 0; i < bodyTypes.length; i++) {
             const type = bodyTypes[i];
             if (fileExists(path + '.' + type)) {
+                // Active document policy is part of the same immutable route
+                // leaf, resolved from the already selected root.
+                if (type === 'svg') {
+                    const policy = fs.readFileSync(path + '.csp', 'utf8');
+                    if (!policy.startsWith("default-src 'none';") || /[\r\n]/.test(policy)) {
+                        throw new Error('Invalid retained SVG resource policy');
+                    }
+                    r.variables.achrix_csp = policy;
+                }
                 r.variables.achrix_file = relative + '.' + type;
                 return r.internalRedirect('@achrix_static');
             }

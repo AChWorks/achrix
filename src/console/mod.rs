@@ -38,6 +38,7 @@ async fn register_site(
     #[arg(long)] management_origin: String,
     #[arg(long)] public_base_path: Option<String>,
     #[arg(long)] management_base_path: Option<String>,
+    #[arg(long)] preview_origin: Option<String>,
     console: &mut Console,
 ) -> laravel::Result<()> {
     let public = Binding::from_parts(&public_origin, public_base_path.as_deref().unwrap_or("/"))?;
@@ -45,11 +46,16 @@ async fn register_site(
         &management_origin,
         management_base_path.as_deref().unwrap_or("/"),
     )?;
+    let preview = preview_origin
+        .as_deref()
+        .map(|value| Binding::from_parts(value, "/"))
+        .transpose()?;
     crate::lifecycle::register_site(
         laravel::config().section::<Topology>(),
         parse_id(&id)?,
         &public,
         &management,
+        preview.as_ref(),
     )
     .await?;
     console.success(format!("Site {id}: catalog registration verified"));
@@ -93,6 +99,9 @@ async fn site(id: String, console: &mut Console) -> laravel::Result<()> {
         site.public_binding()?.address(),
         site.management_binding()?.address()
     ));
+    if let Some(binding) = site.preview_binding()? {
+        console.info(format!("preview={}", binding.address()));
+    }
     Ok(())
 }
 

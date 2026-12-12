@@ -1,0 +1,359 @@
+// SPDX-License-Identifier: MPL-2.0
+use crate::editorial::store::invalid;
+use laravel::Result;
+use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
+use url::Url;
+
+pub const FORMAT_VERSION: u32 = 1;
+pub const SLOTS: [&str; 6] = [
+    "head.html",
+    "header.html",
+    "body.html",
+    "footer.html",
+    "site.css",
+    "site.js",
+];
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct Sources {
+    #[serde(rename = "head.html")]
+    pub head: String,
+    #[serde(rename = "header.html")]
+    pub header: String,
+    #[serde(rename = "body.html")]
+    pub body: String,
+    #[serde(rename = "footer.html")]
+    pub footer: String,
+    #[serde(rename = "site.css")]
+    pub css: String,
+    #[serde(rename = "site.js")]
+    pub javascript: String,
+}
+
+impl Sources {
+    pub fn files(&self) -> [(&'static str, &str); 6] {
+        [
+            (SLOTS[0], &self.head),
+            (SLOTS[1], &self.header),
+            (SLOTS[2], &self.body),
+            (SLOTS[3], &self.footer),
+            (SLOTS[4], &self.css),
+            (SLOTS[5], &self.javascript),
+        ]
+    }
+    pub fn builtin() -> Self {
+        Self {
+            head: include_str!("../../resources/themes/default/head.html").into(),
+            header: include_str!("../../resources/themes/default/header.html").into(),
+            body: include_str!("../../resources/themes/default/body.html").into(),
+            footer: include_str!("../../resources/themes/default/footer.html").into(),
+            css: include_str!("../../resources/themes/default/site.css").into(),
+            javascript: include_str!("../../resources/themes/default/site.js").into(),
+        }
+    }
+}
+
+/// JSON scalars retain their actual types in both portable source and public
+/// template data. Settings never become arbitrary executable server values.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(untagged)]
+pub enum Setting {
+    Boolean(bool),
+    Number(serde_json::Number),
+    Text(String),
+}
+
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq, PartialOrd, Ord)]
+#[serde(rename_all = "snake_case")]
+pub enum AssetKind {
+    Css,
+    Javascript,
+    Png,
+    Jpeg,
+    Svg,
+    Webp,
+    Woff,
+    Woff2,
+    Json,
+    Text,
+}
+impl AssetKind {
+    pub fn suffix(self) -> &'static str {
+        match self {
+            Self::Css => "css",
+            Self::Javascript => "js",
+            Self::Png => "png",
+            Self::Jpeg => "jpeg",
+            Self::Svg => "svg",
+            Self::Webp => "webp",
+            Self::Woff => "woff",
+            Self::Woff2 => "woff2",
+            Self::Json => "json",
+            Self::Text => "txt",
+        }
+    }
+    pub fn mime(self) -> &'static str {
+        match self {
+            Self::Css => "text/css",
+            Self::Javascript => "application/javascript",
+            Self::Png => "image/png",
+            Self::Jpeg => "image/jpeg",
+            Self::Svg => "image/svg+xml",
+            Self::Webp => "image/webp",
+            Self::Woff => "font/woff",
+            Self::Woff2 => "font/woff2",
+            Self::Json => "application/json",
+            Self::Text => "text/plain",
+        }
+    }
+    pub fn from_path(path: &str) -> Option<Self> {
+        Some(
+            match path.rsplit_once('.')?.1.to_ascii_lowercase().as_str() {
+                "css" => Self::Css,
+                "js" | "mjs" => Self::Javascript,
+                "png" => Self::Png,
+                "jpg" | "jpeg" => Self::Jpeg,
+                "svg" => Self::Svg,
+                "webp" => Self::Webp,
+                "woff" => Self::Woff,
+                "woff2" => Self::Woff2,
+                "json" => Self::Json,
+                "txt" => Self::Text,
+                _ => return None,
+            },
+        )
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct AssetRef {
+    pub kind: AssetKind,
+    pub digest: String,
+    pub byte_count: i64,
+}
+
+pub fn valid_digest(value: &str) -> bool {
+    value.len() == 64
+        && value
+            .bytes()
+            .all(|b| b.is_ascii_digit() || matches!(b, b'a'..=b'f'))
+}
+
+// Archive names are portable logical identifiers. Never turn them into
+// local filesystem paths. URL serialization encodes each segment once.
+pub fn asset_path(path: &str) -> Result<()> {
+    if !path.starts_with("assets/")
+        || path.split('/').any(|segment| {
+            segment.is_empty()
+                || matches!(segment, "." | "..")
+                || segment.contains(['\\', '?', '#'])
+                || segment.chars().any(char::is_control)
+        })
+    {
+        return Err(invalid("Invalid declared Theme asset path"));
+    }
+    Ok(())
+}
+
+pub fn asset_url(base: &Url, path: &str) -> Result<String> {
+    asset_path(path)?;
+    let mut url = base.clone();
+    {
+        let mut segments = url
+            .path_segments_mut()
+            .map_err(|_| invalid("Invalid Theme asset base"))?;
+        segments.pop_if_empty();
+        for segment in path.split('/') {
+            segments.push(segment);
+        }
+    }
+    Ok(url.to_string())
+}
+
+/// Deliberate resource origins per browser resource class. These are public
+/// presentation declarations, not permission for server-side requests.
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq, PartialOrd, Ord)]
+#[serde(rename_all = "snake_case")]
+pub enum ResourceKind {
+    Script,
+    Style,
+    Image,
+    Font,
+    Connect,
+    Media,
+    Frame,
+    Form,
+}
+impl ResourceKind {
+    pub fn directive(self) -> &'static str {
+        match self {
+            Self::Script => "script-src",
+            Self::Style => "style-src",
+            Self::Image => "img-src",
+            Self::Font => "font-src",
+            Self::Connect => "connect-src",
+            Self::Media => "media-src",
+            Self::Frame => "frame-src",
+            Self::Form => "form-action",
+        }
+    }
+}
+pub type ExternalResources = BTreeMap<ResourceKind, Vec<String>>;
+fn validate_resources(resources: &ExternalResources) -> Result<()> {
+    for origins in resources.values() {
+        for origin in origins {
+            let url = Url::parse(origin).map_err(|_| invalid("Invalid Theme resource origin"))?;
+            if !matches!(url.scheme(), "https" | "http")
+                || url.host().is_none()
+                || !url.username().is_empty()
+                || url.password().is_some()
+                || url.path() != "/"
+                || url.query().is_some()
+                || url.fragment().is_some()
+                || url.origin().ascii_serialization() != *origin
+            {
+                return Err(invalid(
+                    "Use a canonical HTTP(S) resource origin without path or credentials",
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct Theme {
+    pub name: String,
+    #[serde(default)]
+    pub description: String,
+    #[serde(default)]
+    pub settings: BTreeMap<String, Setting>,
+    #[serde(default)]
+    pub external_resources: ExternalResources,
+    pub sources: Sources,
+    #[serde(default)]
+    pub assets: BTreeMap<String, AssetRef>,
+}
+impl Theme {
+    pub fn builtin() -> Self {
+        Self {
+            name: "Default".into(),
+            description: "AChrix built-in theme".into(),
+            settings: BTreeMap::new(),
+            external_resources: BTreeMap::new(),
+            sources: Sources::builtin(),
+            assets: BTreeMap::new(),
+        }
+    }
+    pub fn validate(&self) -> Result<()> {
+        if self.name.trim().is_empty()
+            || self.name.contains('\0')
+            || self.description.contains('\0')
+            || self
+                .settings
+                .keys()
+                .any(|key| key.is_empty() || key.contains('\0'))
+            || self
+                .settings
+                .values()
+                .any(|value| matches!(value,Setting::Text(s) if s.contains('\0')))
+            || self
+                .sources
+                .files()
+                .iter()
+                .any(|(_, source)| source.contains('\0'))
+        {
+            return Err(invalid("Invalid Theme name, setting or source text"));
+        }
+        validate_resources(&self.external_resources)?;
+        for (path, asset) in &self.assets {
+            asset_path(path)?;
+            if AssetKind::from_path(path) != Some(asset.kind)
+                || !valid_digest(&asset.digest)
+                || asset.byte_count < 0
+            {
+                return Err(invalid(&format!("Invalid Theme asset identity: {path}")));
+            }
+            // A file cannot also be a directory for another declared asset.
+            let mut parent = path.as_str();
+            while let Some((prefix, _)) = parent.rsplit_once('/') {
+                if self.assets.contains_key(prefix) {
+                    return Err(invalid(&format!("Conflicting Theme asset path: {prefix}")));
+                }
+                parent = prefix;
+            }
+        }
+        Ok(())
+    }
+    pub fn identity(&self) -> Result<String> {
+        Ok(crate::digest::bytes(&serde_json::to_vec(self)?))
+    }
+    pub fn render_identity(&self) -> Result<String> {
+        Ok(crate::digest::bytes(&serde_json::to_vec(&(
+            &self.sources,
+            &self.settings,
+            &self.external_resources,
+            &self.assets,
+        ))?))
+    }
+    pub fn custom_markup(&self) -> bool {
+        let builtin = Sources::builtin();
+        self.sources.head != builtin.head
+            || self.sources.header != builtin.header
+            || self.sources.body != builtin.body
+            || self.sources.footer != builtin.footer
+    }
+    pub fn executable_capable(&self) -> bool {
+        self.custom_markup()
+            || !self.sources.javascript.trim().is_empty()
+            || self
+                .assets
+                .values()
+                .any(|a| matches!(a.kind, AssetKind::Javascript | AssetKind::Svg))
+            || self.external_resources.iter().any(|(k, v)| {
+                matches!(k, ResourceKind::Script | ResourceKind::Frame) && !v.is_empty()
+            })
+    }
+    /// HTML-only edits must not unnecessarily rename unchanged assets.
+    pub fn asset_identity(&self) -> Result<String> {
+        Ok(crate::digest::bytes(&serde_json::to_vec(&(
+            &self.sources.css,
+            &self.sources.javascript,
+            &self.assets,
+        ))?))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn typed_settings_assets_and_exact_source_identity() -> Result<()> {
+        let mut theme = Theme::builtin();
+        let old = theme.identity()?;
+        let assets = theme.asset_identity()?;
+        theme.sources.header.push_str("new");
+        assert_ne!(old, theme.identity()?);
+        assert_eq!(assets, theme.asset_identity()?);
+        theme.settings.insert("show".into(), Setting::Boolean(true));
+        theme
+            .settings
+            .insert("number".into(), Setting::Number(3.into()));
+        theme.validate()?;
+        let encoded = serde_json::to_value(&theme)?;
+        assert_eq!(encoded["settings"]["show"], true);
+        assert_eq!(encoded["settings"]["number"], 3);
+        let url = asset_url(
+            &Url::parse("https://example.test/theme/").unwrap(),
+            "assets/نمونه %25.css",
+        )?;
+        assert!(url.ends_with("/assets/%D9%86%D9%85%D9%88%D9%86%D9%87%20%2525.css"));
+        assert!(asset_path("assets/../test.css").is_err());
+        assert!(asset_path("assets/a\\test.css").is_err());
+        Ok(())
+    }
+}

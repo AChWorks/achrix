@@ -131,6 +131,9 @@ impl Settings {
             || self.navigation != other.navigation
             || self.discovery.meta() != other.discovery.meta()
     }
+    pub(crate) fn public_context_differs(&self, other: &Self) -> bool {
+        self.archives_differ(other) || self.description != other.description
+    }
     pub(crate) fn archives_differ(&self, other: &Self) -> bool {
         self.articles_differ(other)
             || self.language != other.language

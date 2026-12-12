@@ -37,6 +37,7 @@ pub struct Grants {
     pub administrator: bool,
     pub content_read: bool,
     pub draft_edit: bool,
+    pub theme_author: bool,
 }
 
 impl Grants {
@@ -44,9 +45,25 @@ impl Grants {
         administrator: true,
         content_read: true,
         draft_edit: true,
+        theme_author: true,
     };
     pub fn can_read(self) -> bool {
         self.administrator || self.content_read
+    }
+    pub fn can_author_theme(self) -> bool {
+        self.administrator || self.theme_author
+    }
+    pub(super) fn for_scope(self, scope: Scope) -> Self {
+        if self.administrator {
+            Self::ADMINISTRATOR
+        } else if scope == Scope::Control {
+            Self {
+                theme_author: false,
+                ..self
+            }
+        } else {
+            self
+        }
     }
     pub fn can_edit_draft(self) -> bool {
         self.administrator || self.draft_edit
@@ -65,6 +82,7 @@ struct Account {
     administrator: bool,
     content_read: bool,
     draft_edit: bool,
+    theme_author: bool,
 }
 
 impl Account {
@@ -73,6 +91,7 @@ impl Account {
             administrator: self.administrator,
             content_read: self.content_read,
             draft_edit: self.draft_edit,
+            theme_author: self.theme_author,
         }
     }
 
@@ -121,7 +140,7 @@ fn conflict() -> Error {
 
 async fn account_by_id(scope: Scope, id: i64) -> Result<Option<Account>> {
     let conn = connection(scope).await?;
-    db::query!(conn, "SELECT id, creation_id::text AS creation_id, local_credential_id::text AS local_credential_id, shared_installation_id::text AS shared_installation_id, shared_credential_id::text AS shared_credential_id, enabled, epoch, administrator, content_read, draft_edit FROM accounts WHERE id={id}").select_one_as().await
+    db::query!(conn, "SELECT id, creation_id::text AS creation_id, local_credential_id::text AS local_credential_id, shared_installation_id::text AS shared_installation_id, shared_credential_id::text AS shared_credential_id, enabled, epoch, administrator, content_read, draft_edit, theme_author FROM accounts WHERE id={id}").select_one_as().await
 }
 
 // Reuse the existing per-owned-database creation gate for short account
@@ -142,6 +161,7 @@ async fn lock_mutation(tx: &mut db::Transaction<'_>) -> Result<()> {
 pub(crate) enum SiteCapability {
     ReadContent,
     EditDraft,
+    AuthorTheme,
     RecoverEditLock,
     ManageMedia,
     Publish,
@@ -168,6 +188,7 @@ pub(crate) async fn authorize_site(
     let allowed = match capability {
         SiteCapability::ReadContent => grants.can_read(),
         SiteCapability::EditDraft => grants.can_edit_draft(),
+        SiteCapability::AuthorTheme => grants.can_author_theme(),
         SiteCapability::ManageMedia | SiteCapability::Publish | SiteCapability::RecoverEditLock => {
             grants.administrator
         }
@@ -202,4 +223,25 @@ pub(crate) fn site_actor_key(actor: &Principal) -> String {
         Scope::Site(id) => format!("site:{id}"),
     };
     format!("{owner}:{}", actor.account_id())
+}
+
+/// A temporary preview uses the existing authenticated incarnation and current
+/// owning grants, never an independent identity or persisted password.
+pub(crate) fn preview_identity(actor: &Principal) -> (String, i64) {
+    use laravel::auth::Authenticatable;
+    (actor.auth_id(), actor.hash_revision())
+}
+pub(crate) async fn preview_actor(
+    scope: Scope,
+    account: i64,
+    auth: &str,
+    revision: i64,
+) -> Result<Principal> {
+    let actor = provider::resolve(scope, account)
+        .await?
+        .ok_or_else(|| laravel::abort(410))?;
+    if preview_identity(&actor) != (auth.to_owned(), revision) {
+        return Err(laravel::abort(410));
+    }
+    Ok(actor)
 }

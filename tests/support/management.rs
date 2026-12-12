@@ -83,6 +83,7 @@ async fn selected(auth: Auth<Principal>) -> Result<String> {
                 administrator: false,
                 content_read: true,
                 draft_edit: false,
+                theme_author: false,
             },
         },
     )

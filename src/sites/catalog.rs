@@ -11,6 +11,7 @@ pub struct Site {
     pub management_origin: String,
     pub management_base_path: String,
     pub enabled: bool,
+    pub preview_origin: Option<String>,
 }
 
 impl Site {
@@ -21,6 +22,12 @@ impl Site {
         Binding::from_parts(&self.management_origin, &self.management_base_path)
     }
 
+    pub fn preview_binding(&self) -> Result<Option<Binding>> {
+        self.preview_origin
+            .as_deref()
+            .map(|origin| Binding::from_parts(origin, "/"))
+            .transpose()
+    }
     pub(crate) fn matches(&self, public: &Binding, management: &Binding) -> Result<bool> {
         Ok(self.public_binding()? == *public && self.management_binding()? == *management)
     }
@@ -55,7 +62,68 @@ pub(crate) fn validate_claim(
             return Err(conflict());
         }
     }
+    let mut claims = others
+        .iter()
+        .filter(|s| s.id != id)
+        .cloned()
+        .collect::<Vec<_>>();
+    claims.push(Site {
+        id: id.to_owned(),
+        public_origin: public.origin().into(),
+        public_base_path: public.base_path().into(),
+        management_origin: management.origin().into(),
+        management_base_path: management.base_path().into(),
+        enabled: true,
+        preview_origin: others
+            .iter()
+            .find(|s| s.id == id)
+            .and_then(|s| s.preview_origin.clone()),
+    });
+    validate_profiles(topology, &claims)
+}
+
+/// An isolated execution profile reserves the public and preview hostnames,
+/// including across ports, paths and disabled site claims. It does not
+/// impose dedicated hosts on ordinary code-free site registrations.
+pub(crate) fn validate_profiles(topology: &Topology, sites: &[Site]) -> Result<()> {
+    let mut claims = Vec::new();
+    if let Some(control) = topology.control_management() {
+        claims.push(("control".to_owned(), "management", control.hostname()));
+    }
+    for site in sites {
+        claims.push((site.id.clone(), "public", site.public_binding()?.hostname()));
+        claims.push((
+            site.id.clone(),
+            "management",
+            site.management_binding()?.hostname(),
+        ));
+        if let Some(preview) = site.preview_binding()? {
+            claims.push((site.id.clone(), "preview", preview.hostname()));
+        }
+    }
+    for site in sites.iter().filter(|site| site.preview_origin.is_some()) {
+        let public = site.public_binding()?.hostname();
+        let preview = site
+            .preview_binding()?
+            .expect("observed preview")
+            .hostname();
+        if claims.iter().filter(|(_, _, host)| host == &public).count() != 1
+            || claims
+                .iter()
+                .filter(|(_, _, host)| host == &preview)
+                .count()
+                != 1
+        {
+            return Err(Error::msg(
+                "Executable Theme profile requires exclusively owned distinct public and preview hostnames, separate from all management hosts",
+            ));
+        }
+    }
     Ok(())
+}
+
+pub(crate) async fn all() -> Result<Vec<Site>> {
+    db::connection("control")?.query("SELECT id::text AS id, public_origin, public_base_path, management_origin, management_base_path, enabled, preview_origin FROM sites ORDER BY id").select_as().await
 }
 
 // Host-lifecycle registration only; not a site-user authorization or login
@@ -66,6 +134,7 @@ pub async fn register(
     site_id: &str,
     public: &Binding,
     management: &Binding,
+    preview: Option<&Binding>,
 ) -> Result<()> {
     let id = parse_id(site_id)?;
     topology.site(id)?;
@@ -78,10 +147,27 @@ pub async fn register(
             "Site identity already registered with different origins or base paths; retained binding unchanged",
         ));
     }
+    let requested_preview = preview.map(|binding| binding.origin().to_owned());
+    if preview.is_some_and(|binding| binding.base_path() != "/") {
+        return Err(Error::msg("Preview binding must be a dedicated origin"));
+    }
+    if existing
+        .as_ref()
+        .and_then(|s| s.preview_origin.as_ref())
+        .is_some_and(|retained| {
+            requested_preview
+                .as_ref()
+                .is_some_and(|requested| requested != retained)
+        })
+    {
+        return Err(Error::msg(
+            "Retained preview origin differs; binding unchanged",
+        ));
+    }
     let p = public.origin();
     let m = management.origin();
     let connection = db::connection("control")?;
-    let candidates: Vec<Site> = db::query!(connection, "SELECT id::text AS id, public_origin, public_base_path, management_origin, management_base_path, enabled FROM sites WHERE public_origin IN ({p},{m}) OR management_origin IN ({p},{m})").select_as().await?;
+    let candidates = all().await?;
     validate_claim(topology, &key, public, management, &candidates)?;
     super::ownership::verify_ready(topology, Scope::Site(id)).await?;
     if existing.is_some() {
@@ -95,11 +181,16 @@ pub async fn register(
     connection.transaction(async |tx| {
         tx.query("SELECT singleton FROM achrix_ownership WHERE singleton FOR UPDATE")
             .scalar::<bool>().await?.ok_or_else(|| Error::msg("Missing Control ownership"))?;
-        let candidates: Vec<Site> = db::query!(tx, "SELECT id::text AS id, public_origin, public_base_path, management_origin, management_base_path, enabled FROM sites WHERE public_origin IN ({p},{m}) OR management_origin IN ({p},{m})").select_as().await?;
+        let candidates:Vec<Site>=tx.query("SELECT id::text AS id, public_origin, public_base_path, management_origin, management_base_path, enabled, preview_origin FROM sites ORDER BY id").select_as().await?;
         validate_claim(topology, &key, public, management, &candidates)?;
         db::query!(tx, "INSERT INTO sites (id, public_origin, public_base_path, management_origin, management_base_path) VALUES ({key}::uuid, {p}, {pp}, {m}, {mp}) ON CONFLICT (id) DO NOTHING").insert().await?;
-        let actual: Site = db::query!(tx, "SELECT id::text AS id, public_origin, public_base_path, management_origin, management_base_path, enabled FROM sites WHERE id = {key}::uuid").select_one_as().await?.ok_or_else(|| Error::msg("Site catalog record missing"))?;
-        if !actual.matches(public, management)? {
+        if let Some(origin)=&requested_preview{
+            db::query!(tx,"UPDATE sites SET preview_origin={origin} WHERE id={key}::uuid AND preview_origin IS NULL").statement().await?;
+        }
+        let observed:Vec<Site>=tx.query("SELECT id::text AS id, public_origin, public_base_path, management_origin, management_base_path, enabled, preview_origin FROM sites ORDER BY id").select_as().await?;
+        validate_profiles(topology,&observed)?;
+        let actual: Site = db::query!(tx, "SELECT id::text AS id, public_origin, public_base_path, management_origin, management_base_path, enabled, preview_origin FROM sites WHERE id = {key}::uuid").select_one_as().await?.ok_or_else(|| Error::msg("Site catalog record missing"))?;
+        if !actual.matches(public, management)? || requested_preview.as_ref().is_some_and(|origin|actual.preview_origin.as_ref()!=Some(origin)) {
             return Err(Error::msg("Site identity already registered with different origins or base paths; retained binding unchanged"));
         }
         Ok(())
@@ -113,21 +204,23 @@ pub(crate) async fn setup_inventory(progress: &super::migrations::Progress) -> R
         return Ok(Vec::new());
     }
     let conn = db::connection("control")?;
-    if progress.has("0004_site_bindings") {
-        conn.query("SELECT id::text AS id, public_origin, public_base_path, management_origin, management_base_path, enabled FROM sites ORDER BY id").select_as().await
+    if progress.has("0014_theme_preview_origin") {
+        conn.query("SELECT id::text AS id, public_origin, public_base_path, management_origin, management_base_path, enabled, preview_origin FROM sites ORDER BY id").select_as().await
+    } else if progress.has("0004_site_bindings") {
+        conn.query("SELECT id::text AS id, public_origin, public_base_path, management_origin, management_base_path, enabled, NULL::text AS preview_origin FROM sites ORDER BY id").select_as().await
     } else {
-        conn.query("SELECT id::text AS id, public_origin, '/' AS public_base_path, management_origin, '/' AS management_base_path, enabled FROM sites ORDER BY id").select_as().await
+        conn.query("SELECT id::text AS id, public_origin, '/' AS public_base_path, management_origin, '/' AS management_base_path, enabled, NULL::text AS preview_origin FROM sites ORDER BY id").select_as().await
     }
 }
 
 // Catalog lookups never open a site database.
 pub async fn find(site_id: &str) -> Result<Option<Site>> {
     let id = parse_id(site_id)?.to_string();
-    db::query!(db::connection("control")?, "SELECT id::text AS id, public_origin, public_base_path, management_origin, management_base_path, enabled FROM sites WHERE id = {id}::uuid").select_one_as().await
+    db::query!(db::connection("control")?, "SELECT id::text AS id, public_origin, public_base_path, management_origin, management_base_path, enabled, preview_origin FROM sites WHERE id = {id}::uuid").select_one_as().await
 }
 
 pub(super) async fn at_origin(origin: &str) -> Result<Vec<Site>> {
-    db::query!(db::connection("control")?, "SELECT id::text AS id, public_origin, public_base_path, management_origin, management_base_path, enabled FROM sites WHERE public_origin = {origin} OR management_origin = {origin}").select_as().await
+    db::query!(db::connection("control")?, "SELECT id::text AS id, public_origin, public_base_path, management_origin, management_base_path, enabled, preview_origin FROM sites WHERE public_origin = {origin} OR management_origin = {origin} OR preview_origin = {origin}").select_as().await
 }
 
 // A changed protected Control address may conflict with a retained site.
@@ -143,18 +236,15 @@ pub(crate) fn validate_control_binding(topology: &Topology, sites: &[Site]) -> R
             }
         }
     }
-    Ok(())
+    validate_profiles(topology, sites)
 }
 
 pub async fn verify_control_binding(topology: &Topology) -> Result<()> {
-    if let Some(control) = topology.control_management() {
-        validate_control_binding(topology, &at_origin(control.origin()).await?)?;
-    }
-    Ok(())
+    validate_control_binding(topology, &all().await?)
 }
 
 /// Authorized inventory; do not open every site's database to render it.
 pub async fn inventory(actor: &crate::accounts::Principal) -> Result<Vec<Site>> {
     crate::accounts::authorize_management(actor, Scope::Control).await?;
-    db::connection("control")?.query("SELECT id::text AS id, public_origin, public_base_path, management_origin, management_base_path, enabled FROM sites ORDER BY public_origin, public_base_path, id").select_as().await
+    db::connection("control")?.query("SELECT id::text AS id, public_origin, public_base_path, management_origin, management_base_path, enabled, preview_origin FROM sites ORDER BY public_origin, public_base_path, id").select_as().await
 }

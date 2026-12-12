@@ -63,23 +63,40 @@ def notices(directory, explicit=None, nested=True):
 records = []
 missing = []
 texts = {}
+upstream_dir = ROOT / "docs/legal/upstream-notices"
+upstream_sources = json.loads((upstream_dir / "sources.json").read_text())
+
 
 
 def record(ecosystem, name, version, license_id, directory, files, reason):
     key = f"{ecosystem}:{name}@{version}"
     entries = []
-    if not files or not license_id:
+    originals = [(file.relative_to(directory).as_posix(), file.read_bytes(), None) for file in files]
+    # Some released archives omit the original license/NOTICE files. A
+    # version-bound, pinned upstream copy is admissible only as documented
+    # fallback; never fetch mutable upstream content during a release build.
+    if not originals:
+        for source in upstream_sources.get(key, []):
+            digest = source["sha256"]
+            if not re.fullmatch(r"[0-9a-f]{64}", digest):
+                raise SystemExit(f"Invalid upstream notice digest for {key}")
+            raw = (upstream_dir / (digest + ".txt")).read_bytes()
+            if hashlib.sha256(raw).hexdigest() != digest:
+                raise SystemExit(f"Upstream notice digest mismatch for {key}")
+            originals.append((source["path"], raw, source["source_url"]))
+    if not originals or not license_id:
         missing.append(key)
-    for file in files:
-        raw = file.read_bytes()
-        rel = file.relative_to(directory).as_posix()
+    for rel, raw, url in originals:
         digest = hashlib.sha256(raw).hexdigest()
-        entries.append({"path": rel, "sha256": digest})
+        entry = {"path": rel, "sha256": digest}
+        if url:
+            entry["source_url"] = url
+        entries.append(entry)
         # Deduplicate identical file bytes, not package attribution.
         group = texts.setdefault(digest, {"raw": raw, "owners": []})
         if group["raw"] != raw:
             raise SystemExit("Notice digest identity mismatch")
-        group["owners"].append((key, rel))
+        group["owners"].append((key, rel if not url else f"{rel} ({url})"))
     records.append({"ecosystem": ecosystem, "name": name, "version": version, "license": license_id,
                     "reason": reason, "notices": entries})
 
@@ -143,7 +160,7 @@ manifest = {
 }
 (out / "inventory.json").write_text(json.dumps(manifest, indent=2, ensure_ascii=False) + "\n")
 with (out / "NOTICES.txt").open("wb") as stream:
-    stream.write(b"AChrix third-party notice collection\nOriginal packaged texts follow, with package and relative filename boundaries.\n\n")
+    stream.write(b"AChrix third-party notice collection\nOriginal packaged or pinned upstream texts follow, with package and relative filename boundaries.\n\n")
     for digest, group in sorted(texts.items()):
         stream.write(f"\n===== SHA256 {digest} =====\n".encode())
         for key, rel in sorted(group["owners"]):

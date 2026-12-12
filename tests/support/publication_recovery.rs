@@ -28,9 +28,9 @@ pub(super) async fn prepared_noop(
     let root = root.to_string();
     app.scope(async || {
         let conn=db::connection(&Scope::Site(site).connection_name())?;
-        db::query!(conn,"INSERT INTO publication_generations(id,root_id,intent_version) VALUES({generation}::uuid,{root}::uuid,{intent})").statement().await?;
+        db::query!(conn,"INSERT INTO publication_generations(id,root_id,intent_version,settings_revision,renderer_digest,claim_identity,theme_revision) SELECT {generation}::uuid,{root}::uuid,{intent},settings_revision,renderer_digest,claim_identity,theme_revision FROM publication_generations WHERE id={previous}::uuid").statement().await?;
         let delta=json!({"contents":[],"routes":[],"collections":[],"archive_memberships":[]});
-        db::query!(conn,"INSERT INTO publication_operations(id,actor_key,expected_intent,expected_generation,generation,state,delta) SELECT {operation}::uuid,actor_key,{intent},{previous}::uuid,{generation}::uuid,'prepared',{delta}::jsonb||jsonb_build_object('origin',delta->'origin','claim_identity',delta->'claim_identity') FROM publication_operations WHERE id={actor_operation}::uuid").statement().await?;
+        db::query!(conn,"INSERT INTO publication_operations(id,actor_key,expected_intent,expected_generation,generation,state,delta) SELECT {operation}::uuid,actor_key,{intent},{previous}::uuid,{generation}::uuid,'prepared',{delta}::jsonb||jsonb_build_object('origin',delta->'origin','claim_identity',delta->'claim_identity','settings_revision',delta->'settings_revision','renderer_digest',delta->'renderer_digest','theme_revision',delta->'theme_revision','theme_digest',delta->'theme_digest','theme_profile',delta->'theme_profile') FROM publication_operations WHERE id={actor_operation}::uuid").statement().await?;
         Ok::<(),laravel::Error>(())
     }).await?;
     Ok((generation, operation))

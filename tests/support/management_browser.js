@@ -123,6 +123,19 @@ async function checkManagementBrowser(page, context, { management, control, publ
     }
     await page.locator("#interface-language").selectOption("en");
     await page.waitForFunction(() => document.documentElement.dir === "ltr");
+    if (process.env.ACHRIX_TEST_INSTALLED_LANGUAGE === "de") {
+        const selector=page.locator("#interface-language");
+        check(await selector.locator('option[value="de"]').count()===1,"Installed locale available after restart");
+        check(await selector.locator('option[value="it"]').count()===0,"Malformed optional locale excluded");
+        await selector.selectOption("de");
+        await page.getByRole("heading",{name:"Einstellungen <Test>",exact:true}).first().waitFor();
+        check(await page.locator("html").getAttribute("lang")==="de","Installed locale is selected");
+        check(await page.getByRole("link",{name:"Accounts",exact:true}).count()===1,"Missing installed-locale message uses English fallback");
+        check(await page.locator("test").count()===0,"Translation markup remains text");
+        await selector.selectOption("en");
+        await page.getByRole("heading",{name:"Settings",exact:true}).first().waitFor();
+        console.log("PASS: new data-only locale after service restart, malformed optional locale isolation, fallback and escaped text");
+    }
     console.log("PASS: actual root login, native Inertia no-document-reload navigation, Persian RTL/mobile and desktop");
     const editorial = await checkEditorialBrowser(page, context);
     await checkPublicSettingsBrowser(page);

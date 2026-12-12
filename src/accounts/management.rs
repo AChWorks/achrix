@@ -72,7 +72,7 @@ async fn reconcile_password<T>(
 }
 
 async fn created_account(tx: &mut db::Transaction<'_>, key: &str) -> Result<Option<Account>> {
-    db::query!(tx, "SELECT id, creation_id::text AS creation_id, local_credential_id::text AS local_credential_id, shared_installation_id::text AS shared_installation_id, shared_credential_id::text AS shared_credential_id, enabled, epoch, administrator, content_read, draft_edit FROM accounts WHERE creation_id={key}::uuid").select_one_as().await
+    db::query!(tx, "SELECT id, creation_id::text AS creation_id, local_credential_id::text AS local_credential_id, shared_installation_id::text AS shared_installation_id, shared_credential_id::text AS shared_credential_id, enabled, epoch, administrator, content_read, draft_edit, theme_author FROM accounts WHERE creation_id={key}::uuid").select_one_as().await
 }
 
 /// Protected host setup observation, not a login or authorization decision.
@@ -189,10 +189,11 @@ async fn create_local_inner(
     if login.is_empty() {
         return Err(laravel::abort(422));
     }
-    let grants = creation.grants;
+    let grants = creation.grants.for_scope(target);
     let administrator = grants.administrator;
     let content_read = grants.content_read;
     let draft_edit = grants.draft_edit;
+    let theme_author = grants.theme_author;
     let password_hash = hash::make(creation.password).await?;
     let (identity, retained) = connection(target).await?.transaction(async |tx| {
         lock_mutation(tx).await?;
@@ -219,7 +220,7 @@ async fn create_local_inner(
         // establishes the requested creation's identity.
         let inserted = db::query!(tx, "INSERT INTO credentials(id, login, password_hash) VALUES({key}::uuid, {login}, {password_hash}) ON CONFLICT DO NOTHING RETURNING id::text AS id").select_one().await?;
         if inserted.is_none() { return Err(conflict()); }
-        let account: Option<i64> = db::query!(tx, "INSERT INTO accounts(creation_id, local_credential_id, administrator, content_read, draft_edit) VALUES({key}::uuid, {key}::uuid, {administrator}, {content_read}, {draft_edit}) RETURNING id").scalar().await?;
+        let account: Option<i64> = db::query!(tx, "INSERT INTO accounts(creation_id, local_credential_id, administrator, content_read, draft_edit, theme_author) VALUES({key}::uuid, {key}::uuid, {administrator}, {content_read}, {draft_edit}, {theme_author}) RETURNING id").scalar().await?;
         let identity = account.ok_or_else(|| laravel::Error::msg("Account creation did not return an identity"))?;
         Ok((identity, None))
     }).await?;
@@ -271,9 +272,11 @@ pub async fn create_linked(
     let credential_id = shared_id;
     let installation = installation().to_string();
     let key = valid_id(creation_id)?;
+    let grants = grants.for_scope(target);
     let administrator = grants.administrator;
     let content_read = grants.content_read;
     let draft_edit = grants.draft_edit;
+    let theme_author = grants.theme_author;
     connection(target).await?.transaction(async |tx| {
         lock_mutation(tx).await?;
         admit(actor, target, Scope::Control).await?;
@@ -293,7 +296,7 @@ pub async fn create_linked(
             }
             return Err(conflict());
         }
-        db::query!(tx, "INSERT INTO accounts(creation_id, shared_installation_id, shared_credential_id, administrator, content_read, draft_edit) VALUES({key}::uuid, {installation}::uuid, {shared_id}::uuid, {administrator}, {content_read}, {draft_edit}) ON CONFLICT DO NOTHING RETURNING id").scalar::<i64>().await?.map(CreationOutcome::Created).ok_or_else(conflict)
+        db::query!(tx, "INSERT INTO accounts(creation_id, shared_installation_id, shared_credential_id, administrator, content_read, draft_edit, theme_author) VALUES({key}::uuid, {installation}::uuid, {shared_id}::uuid, {administrator}, {content_read}, {draft_edit}, {theme_author}) ON CONFLICT DO NOTHING RETURNING id").scalar::<i64>().await?.map(CreationOutcome::Created).ok_or_else(conflict)
     }).await
 }
 
@@ -305,13 +308,15 @@ pub async fn set_grants(
 ) -> Result<()> {
     authorize(actor, target).await?;
     let conn = connection(target).await?;
+    let grants = grants.for_scope(target);
     let administrator = grants.administrator;
     let content_read = grants.content_read;
     let draft_edit = grants.draft_edit;
+    let theme_author = grants.theme_author;
     conn.transaction(async |tx| {
         lock_mutation(tx).await?;
         admit(actor, target, target).await?;
-        let updated = db::query!(tx, "UPDATE accounts SET administrator={administrator}, content_read={content_read}, draft_edit={draft_edit} WHERE id={account}").update().await?;
+        let updated = db::query!(tx, "UPDATE accounts SET administrator={administrator}, content_read={content_read}, draft_edit={draft_edit}, theme_author={theme_author} WHERE id={account}").update().await?;
         if updated != 1 {
             return Err(laravel::abort(404));
         }
@@ -403,6 +408,7 @@ struct ListedAccount {
     administrator: bool,
     content_read: bool,
     draft_edit: bool,
+    theme_author: bool,
 }
 
 #[derive(db::FromRow, serde::Serialize)]
@@ -415,7 +421,7 @@ pub struct SharedIdentitySummary {
 pub async fn list_accounts(actor: &Principal, target: Scope) -> Result<Vec<AccountSummary>> {
     authorize(actor, target).await?;
     let conn = connection(target).await?;
-    let rows: Vec<ListedAccount> = conn.query("SELECT a.id::text AS id, a.creation_id::text AS creation_id, a.epoch::text AS epoch, a.local_credential_id::text AS local_credential_id, a.shared_installation_id::text AS shared_installation_id, a.shared_credential_id::text AS shared_credential_id, c.login, c.enabled AS credential_enabled, a.enabled, a.administrator, a.content_read, a.draft_edit FROM accounts a LEFT JOIN credentials c ON c.id=a.local_credential_id ORDER BY a.id").select_as().await?;
+    let rows: Vec<ListedAccount> = conn.query("SELECT a.id::text AS id, a.creation_id::text AS creation_id, a.epoch::text AS epoch, a.local_credential_id::text AS local_credential_id, a.shared_installation_id::text AS shared_installation_id, a.shared_credential_id::text AS shared_credential_id, c.login, c.enabled AS credential_enabled, a.enabled, a.administrator, a.content_read, a.draft_edit, a.theme_author FROM accounts a LEFT JOIN credentials c ON c.id=a.local_credential_id ORDER BY a.id").select_as().await?;
     let installation = installation().to_string();
     let ids: Vec<String> = rows
         .iter()
@@ -470,6 +476,7 @@ pub async fn list_accounts(actor: &Principal, target: Scope) -> Result<Vec<Accou
                     administrator: row.administrator,
                     content_read: row.content_read,
                     draft_edit: row.draft_edit,
+                    theme_author: row.theme_author,
                 },
             }
         })

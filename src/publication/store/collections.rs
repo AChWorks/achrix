@@ -41,7 +41,12 @@ async fn archive_entries(
     ORDER BY p.first_published_at DESC,p.content_id DESC").select_as().await
 }
 
-pub(super) fn same_listing(a: &[Entry], b: &[Entry]) -> bool {
+pub(super) fn same_listing(a: &[Entry], b: &[Entry], custom_markup: bool) -> bool {
+    // Custom slots consume the complete typed Entry projection. Keep the
+    // built-in path selective; byte comparison still decides actual writes.
+    if custom_markup {
+        return a == b;
+    }
     a.len() == b.len()
         && a.iter().zip(b).all(|(a, b)| {
             a.content_id == b.content_id
@@ -107,7 +112,11 @@ fn render_page(plan: &mut Plan<'_>, page: ArchivePage<'_>) -> Result<()> {
     }
     let navigation = page_navigation(binding, page.month, page.number, page.count);
     if !plan.refresh_archives
-        && same_listing(page.previous, page.current)
+        && same_listing(
+            page.previous,
+            page.current,
+            plan.presentation.custom_markup(),
+        )
         && navigation == page_navigation(binding, page.month, page.number, page.previous_count)
         && plan.retained_html(&path)
     {

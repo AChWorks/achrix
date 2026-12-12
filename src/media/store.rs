@@ -25,11 +25,9 @@ use laravel::{
     time::ToSpan,
 };
 use serde::{Deserialize, Serialize};
-use sha2::{Digest, Sha256};
 use std::{
     collections::{BTreeMap, BTreeSet},
     fs::{self, File, OpenOptions, TryLockError},
-    io::{BufReader, Read},
     path::{Path, PathBuf},
 };
 use uuid::Uuid;
@@ -131,23 +129,7 @@ pub(super) fn verified_file(root: &Path, key: &Path) -> Result<PathBuf> {
     }
     Ok(path)
 }
-fn digest_file(path: &Path) -> std::io::Result<(String, i64)> {
-    let mut reader = BufReader::new(fs::File::open(path)?);
-    let mut digest = Sha256::new();
-    let mut bytes = 0i64;
-    let mut buffer = [0u8; 64 * 1024];
-    loop {
-        let n = reader.read(&mut buffer)?;
-        if n == 0 {
-            break;
-        }
-        bytes = bytes
-            .checked_add(n as i64)
-            .ok_or_else(|| std::io::Error::other("Media size exceeds addressable storage"))?;
-        digest.update(&buffer[..n]);
-    }
-    Ok((crate::digest::hex(&digest.finalize()), bytes))
-}
+use crate::digest::file as digest_file;
 pub(super) fn sync_ancestors(root: &Path, path: &Path) -> Result<()> {
     let mut dir = path
         .parent()
