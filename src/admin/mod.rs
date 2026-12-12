@@ -58,6 +58,7 @@ struct Selection {
     lang: Option<String>,
     action: Option<String>,
     content: Option<String>,
+    theme: Option<String>,
     revision: Option<String>,
     history_after: Option<String>,
     after: Option<String>,
@@ -190,7 +191,7 @@ async fn post_dispatch(
             return Err(laravel::abort(404));
         }
         let actor = auth.user().await?.ok_or_else(|| laravel::abort(401))?;
-        return editorial::post(&actor, &q, request).await;
+        return editorial::post(&actor, &q, request, &session).await;
     }
     Ok(submit(auth, session, request).await?.into_response())
 }
@@ -215,8 +216,8 @@ async fn show(auth: Auth<Principal>, session: Session, request: Request) -> Resu
         props! {
             "locale" => &lang.locale,
             "direction" => &lang.direction,
-            "languages" => lang.options,
-            "messages" => lang.messages,
+            "languages" => &lang.options,
+            "language_sources" => lang.sources(),
             "address" => resolved.binding.address(),
             "scope" => resolved.scope.kind(),
             "csrf" => session.token(),
@@ -396,6 +397,7 @@ struct LocalForm {
     administrator: bool,
     content_read: bool,
     draft_edit: bool,
+    theme_author: bool,
 }
 #[laravel::input]
 #[validate(anyone)]
@@ -405,6 +407,7 @@ struct LinkForm {
     administrator: bool,
     content_read: bool,
     draft_edit: bool,
+    theme_author: bool,
 }
 
 #[laravel::input]
@@ -414,9 +417,10 @@ struct GrantForm {
     administrator: bool,
     content_read: bool,
     draft_edit: bool,
+    theme_author: bool,
 }
 
-fn grants(administrator: bool, content_read: bool, draft_edit: bool) -> Grants {
+fn grants(administrator: bool, content_read: bool, draft_edit: bool, theme_author: bool) -> Grants {
     if administrator {
         Grants::ADMINISTRATOR
     } else {
@@ -424,6 +428,7 @@ fn grants(administrator: bool, content_read: bool, draft_edit: bool) -> Grants {
             administrator,
             content_read,
             draft_edit,
+            theme_author,
         }
     }
 }
@@ -476,10 +481,9 @@ pub(crate) fn session_transition_failure(status: u16) -> Result<Response> {
         "session_transition_conflict"
     };
     let message = language
-        .messages
-        .get(key)
+        .format(key, None)
         .ok_or_else(|| laravel::Error::msg("Missing session transition message"))?;
-    Ok(Response::new(message.clone())
+    Ok(Response::new(message)
         .with_status(status)
         .with_header("x-achrix-session-transition", "unconfirmed")
         .with_header("cache-control", "private, no-store")
@@ -695,7 +699,12 @@ async fn submit(auth: Auth<Principal>, session: Session, request: Request) -> Re
                     .account_id
                     .parse::<i64>()
                     .map_err(|_| invalid_input())?;
-                let next_grants = grants(form.administrator, form.content_read, form.draft_edit);
+                let next_grants = grants(
+                    form.administrator,
+                    form.content_read,
+                    form.draft_edit,
+                    form.theme_author,
+                );
                 accounts::set_grants(&actor, target, id, next_grants).await?;
                 // A deliberate change to one's own grants can remove the
                 // Accounts capability. Report success in the remaining scope.
@@ -746,6 +755,7 @@ async fn submit(auth: Auth<Principal>, session: Session, request: Request) -> Re
                                     form.administrator,
                                     form.content_read,
                                     form.draft_edit,
+                                    form.theme_author,
                                 ),
                             },
                         )
@@ -768,7 +778,12 @@ async fn submit(auth: Auth<Principal>, session: Session, request: Request) -> Re
                         site,
                         creation_id,
                         parse_id(&form.shared_id).map_err(|_| invalid_input())?,
-                        grants(form.administrator, form.content_read, form.draft_edit),
+                        grants(
+                            form.administrator,
+                            form.content_read,
+                            form.draft_edit,
+                            form.theme_author,
+                        ),
                     )
                     .await
                     .map(|outcome| match outcome {

@@ -53,7 +53,7 @@ python3 - <<'PY'
 import os,json,pathlib
 e=os.environ; root=pathlib.Path(e['FIXTURE_DIR'])
 def url(scope): return f"postgres://{e['FIXTURE_PREFIX']}_{scope}:{e['FIXTURE_PW']}@{e['FIXTURE_HOST']}:{e['PGPORT']}/{e['FIXTURE_PREFIX']}_{scope}"
-data={'installation_id':e['CONTROL_ID'],'control_database_url':url('control'),'control_management_url':'https://control.other.test:8443/control','trusted_proxies':['127.0.0.1'],'trusted_hosts':['127.0.0.1','a.example.test','manage-a.example.test','control.other.test'],'sites':[
+data={'installation_id':e['CONTROL_ID'],'control_database_url':url('control'),'control_management_url':'https://control.other.test:8443/control','trusted_proxies':['127.0.0.1'],'trusted_hosts':['127.0.0.1','a.example.test','manage-a.example.test','control.other.test','b.example.test','preview-a.example.test'],'sites':[
     {'id':e['SITE_A'],'database_url':url('a'),'private_root':str(root/'a'),'publication_root':str(root/'publication-a')},
     {'id':e['SITE_B'],'database_url':url('b'),'private_root':str(root/'b'),'publication_root':str(root/'publication-b')}]}
 (root/'topology.json').write_text(json.dumps(data))
@@ -90,7 +90,7 @@ migrate() { ACHRIX_MIGRATION_TARGET="$1" "$app" migrate --force; }
 # Distinct-build compatibility is an independent fixture, not simulated
 # migration-history editing and not a deployment/update operation.
 if [[ -n "${ACHRIX_TEST_UPGRADE_FROM:-}" ]]; then
-    bash scripts/check-package-a-upgrade.sh "$app" "$ACHRIX_TEST_UPGRADE_FROM"
+    bash scripts/check-package-b-upgrade.sh "$app" "$ACHRIX_TEST_UPGRADE_FROM"
     exit
 fi
 # The guided journey owns its separate disposable topology; the original
@@ -130,13 +130,13 @@ expect_failure wrong-migration-connection "database connection \`site:$a\` isn't
 test "$(admin -At -d "${prefix}_a" -c "SELECT to_regclass('public.migrations') IS NULL")" = t
 # Model the native committed first migration with the second still pending.
 # This is an empty, disposable Control catalog, before any registration.
-admin -d "${prefix}_control" -c "DROP VIEW shared_credentials; DROP TABLE shared_site_switches, shared_site_candidates, interactive_sessions, interactive_session_defaults, accounts, credentials, sites; DELETE FROM migrations WHERE migration <> '0001_database_ownership'" >/dev/null
+admin -d "${prefix}_control" -c "DROP VIEW shared_credentials; DROP TABLE theme_previews, shared_site_switches, shared_site_candidates, interactive_sessions, interactive_session_defaults, accounts, credentials, sites; DELETE FROM migrations WHERE migration <> '0001_database_ownership'" >/dev/null
 expect_failure incomplete-native-history "incomplete migration state" "$app" achrix:ready
 test "$(admin -At -d "${prefix}_control" -c 'SELECT count(*) FROM migrations')" = 1
 test "$(admin -At -d "${prefix}_control" -c "SELECT to_regclass('public.sites') IS NULL")" = t
 migrate control
 test "$(admin -At -d "${prefix}_control" -c 'SELECT identity FROM achrix_ownership')" = "$control"
-test "$(admin -At -d "${prefix}_control" -c 'SELECT count(*) FROM migrations')" = 6
+test "$(admin -At -d "${prefix}_control" -c 'SELECT count(*) FROM migrations')" = 8
 # Unowned retained data is never adopted as a blank site.
 admin -d "${prefix}_a" -c "CREATE TABLE foreign_state (value text); INSERT INTO foreign_state VALUES ('retained')" >/dev/null
 expect_failure unowned-retained-table "unowned nonempty database" env ACHRIX_MIGRATION_TARGET="site:$a" "$app" migrate --force
@@ -160,8 +160,8 @@ test "$(admin -At -d "${prefix}_a" -c 'SELECT count(*) FROM migrations')" = 0
 migrate "site:$a"
 migrate "site:$b"
 for scope in control a b; do
-    expected=7; target="site:$a"
-    if [[ "$scope" = control ]]; then expected=6; target=control; elif [[ "$scope" = b ]]; then target="site:$b"; fi
+    expected=9; target="site:$a"
+    if [[ "$scope" = control ]]; then expected=8; target=control; elif [[ "$scope" = b ]]; then target="site:$b"; fi
     migrate "$target"
     test "$(admin -At -d "${prefix}_$scope" -c 'SELECT count(*) FROM migrations')" = "$expected"
 done
@@ -180,7 +180,7 @@ register "$a" https://a.example.test https://manage-a.example.test
 printf 'site-data' >"$work/a/retained.txt"
 # The previous Control prefix already has its site/account schema.
 # Reenter forward migration with the existing root binding and private data.
-admin -d "${prefix}_control" -c "DROP VIEW shared_credentials; DROP TABLE shared_site_switches, shared_site_candidates, interactive_sessions, interactive_session_defaults; ALTER TABLE sites DROP COLUMN session_idle_minutes, DROP COLUMN public_base_path, DROP COLUMN management_base_path; DROP INDEX sites_public_origin_idx, sites_management_origin_idx; DELETE FROM migrations WHERE migration IN ('0004_site_bindings','0005_scoped_sessions','0006_shared_site_switching')" >/dev/null
+admin -d "${prefix}_control" -c "DROP VIEW shared_credentials; DROP TABLE theme_previews, shared_site_switches, shared_site_candidates, interactive_sessions, interactive_session_defaults; ALTER TABLE accounts DROP COLUMN theme_author; ALTER TABLE sites DROP COLUMN preview_origin; ALTER TABLE sites DROP COLUMN session_idle_minutes, DROP COLUMN public_base_path, DROP COLUMN management_base_path; DROP INDEX sites_public_origin_idx, sites_management_origin_idx; DELETE FROM migrations WHERE migration IN ('0004_site_bindings','0005_scoped_sessions','0006_shared_site_switching','0012_theme_author','0014_theme_preview_origin')" >/dev/null
 # The old registration path canonicalized origins but did not reject
 # two distinct site owners at the same address. Retain that representable
 # old state and prove atomic refusal; never guess which owner should win.
@@ -188,14 +188,14 @@ admin -d "${prefix}_control" -c "INSERT INTO sites (id,public_origin,management_
 expect_failure ambiguous-retained-bindings "Ambiguous retained site bindings" migrate control
 test "$(admin -At -d "${prefix}_control" -c "SELECT count(*) FROM sites")" = 2
 test "$(admin -At -d "${prefix}_control" -c "SELECT count(*) FROM information_schema.columns WHERE table_name='sites' AND column_name IN ('public_base_path','management_base_path')")" = 0
-test "$(admin -At -d "${prefix}_control" -c "SELECT count(*) FROM migrations WHERE migration IN ('0004_site_bindings','0005_scoped_sessions','0006_shared_site_switching')")" = 0
+test "$(admin -At -d "${prefix}_control" -c "SELECT count(*) FROM migrations WHERE migration IN ('0004_site_bindings','0005_scoped_sessions','0006_shared_site_switching','0012_theme_author','0014_theme_preview_origin')")" = 0
 # Reconcile only the synthetic conflicting catalog record, then reenter.
 admin -d "${prefix}_control" -c "DELETE FROM sites WHERE id='$b'" >/dev/null
 migrate control
 test "$(admin -At -d "${prefix}_control" -c "SELECT public_base_path='/' AND management_base_path='/' FROM sites WHERE id='$a'")" = t
 test "$(admin -At -d "${prefix}_control" -c 'SELECT idle_minutes FROM interactive_session_defaults')" = 129600
 # Reenter the previous common migration prefix before initial site setup.
-admin -d "${prefix}_a" -c "DROP TABLE public_settings_state, public_settings_revisions, editorial_edit_locks, publication_operations, publication_collections, publication_routes, publication_content, publication_state, publication_generations, publication_edges, publication_nodes, editorial_revision_media, media_representations, media_sources, media_assets, editorial_receipts, editorial_revisions, editorial_content CASCADE; DROP TABLE accounts, credentials; DELETE FROM migrations WHERE migration IN ('0003_accounts','0007_editorial','0008_publication','0009_editorial_locks','0010_media_version_lookup','0011_public_settings')" >/dev/null
+admin -d "${prefix}_a" -c "DROP TABLE theme_state, theme_revisions, themes, theme_assets, public_settings_state, public_settings_revisions, editorial_edit_locks, publication_operations, publication_collections, publication_routes, publication_content, publication_state, publication_generations, publication_edges, publication_nodes, editorial_revision_media, media_representations, media_sources, media_assets, editorial_receipts, editorial_revisions, editorial_content CASCADE; DROP TABLE accounts, credentials; DELETE FROM migrations WHERE migration IN ('0003_accounts','0007_editorial','0008_publication','0009_editorial_locks','0010_media_version_lookup','0011_public_settings','0012_theme_author','0013_themes')" >/dev/null
 migrate "site:$a"
 # Exercise the actual one-site configuration before registration of B or
 # creation of a Control administrator. The CLI is registered in the installed
@@ -254,7 +254,7 @@ test "$(admin -At -d "${prefix}_b" -c 'SELECT identity FROM achrix_ownership')" 
 admin -d "${prefix}_a" -c 'ALTER TABLE migrations RENAME TO migrations_saved' >/dev/null
 expect_failure missing-native-history "incompatible migration history" "$app" achrix:ready --site "$a"
 test "$(admin -At -d "${prefix}_a" -c "SELECT to_regclass('public.migrations') IS NULL")" = t
-test "$(admin -At -d "${prefix}_a" -c 'SELECT count(*) FROM migrations_saved')" = 7
+test "$(admin -At -d "${prefix}_a" -c 'SELECT count(*) FROM migrations_saved')" = 9
 expect_failure owned-missing-history-migration "incompatible migration history" env ACHRIX_MIGRATION_TARGET="site:$a" "$app" migrate --force
 admin -d "${prefix}_a" -c 'ALTER TABLE migrations_saved RENAME TO migrations' >/dev/null
 admin -d "${prefix}_b" -c "UPDATE migrations SET migration='retained_unknown_history' WHERE migration='0001_database_ownership'" >/dev/null
@@ -264,7 +264,7 @@ admin -d "${prefix}_b" -c "UPDATE migrations SET migration='0001_database_owners
 "$app" achrix:ready
 # The Control and A prefixes were exercised before initial setup. Reenter
 # B's previous common prefix without touching the retained A administrator.
-admin -d "${prefix}_b" -c "DROP TABLE public_settings_state, public_settings_revisions, editorial_edit_locks, publication_operations, publication_collections, publication_routes, publication_content, publication_state, publication_generations, publication_edges, publication_nodes, editorial_revision_media, media_representations, media_sources, media_assets, editorial_receipts, editorial_revisions, editorial_content CASCADE; DROP TABLE accounts, credentials; DELETE FROM migrations WHERE migration IN ('0003_accounts','0007_editorial','0008_publication','0009_editorial_locks','0010_media_version_lookup','0011_public_settings')" >/dev/null
+admin -d "${prefix}_b" -c "DROP TABLE theme_state, theme_revisions, themes, theme_assets, public_settings_state, public_settings_revisions, editorial_edit_locks, publication_operations, publication_collections, publication_routes, publication_content, publication_state, publication_generations, publication_edges, publication_nodes, editorial_revision_media, media_representations, media_sources, media_assets, editorial_receipts, editorial_revisions, editorial_content CASCADE; DROP TABLE accounts, credentials; DELETE FROM migrations WHERE migration IN ('0003_accounts','0007_editorial','0008_publication','0009_editorial_locks','0010_media_version_lookup','0011_public_settings','0012_theme_author','0013_themes')" >/dev/null
 migrate "site:$b"
 test "$(admin -At -d "${prefix}_control" -c 'SELECT count(*) FROM sites')" = 2
 test "$(admin -At -d "${prefix}_a" -c 'SELECT identity FROM achrix_ownership')" = "$a"
@@ -284,6 +284,7 @@ if [[ "${ACHRIX_TEST_PUBLICATION_GROWTH:-}" = 1 ]]; then
     cargo test --locked --test web_management postgres_publication_growth -- --ignored --nocapture
 fi
 cargo test --locked --test web_management postgres_web_management -- --ignored --nocapture
+cargo test --locked --test web_management postgres_themes -- --ignored --nocapture
 # Model the absence of the derived locator after a forward migration;
 # no authoritative membership or credential is removed.
 admin -d "${prefix}_control" -c 'DELETE FROM shared_site_candidates' >/dev/null

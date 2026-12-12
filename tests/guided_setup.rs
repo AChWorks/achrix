@@ -376,11 +376,13 @@ async fn postgres_guided_setup() -> Result<()> {
         .scope(async || {
             db::connection("control")?
                 .transaction(async |tx| {
-                    tx.query("DROP TABLE shared_site_switches, shared_site_candidates")
+                    tx.query("DROP TABLE theme_previews, shared_site_switches, shared_site_candidates")
                         .statement()
                         .await?;
                     tx.query("DROP VIEW shared_credentials").statement().await?;
-                    tx.query("DELETE FROM migrations WHERE migration='0006_shared_site_switching'")
+                    tx.query("ALTER TABLE accounts DROP COLUMN theme_author").statement().await?;
+                    tx.query("ALTER TABLE sites DROP COLUMN preview_origin").statement().await?;
+                    tx.query("DELETE FROM migrations WHERE migration IN ('0006_shared_site_switching','0012_theme_author','0014_theme_preview_origin')")
                         .statement()
                         .await?;
                     Ok::<_, laravel::Error>(())

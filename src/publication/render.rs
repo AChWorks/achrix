@@ -1,60 +1,80 @@
 // SPDX-License-Identifier: MPL-2.0
-//! Public presentation over typed, already-resolved semantic content.
-//! The default template uses its own MiniJinja environment, not privileged
-//! application views or a browser-generated HTML representation.
+//! A single native Theme renderer for built-in and custom public presentation.
+//! The application owns the semantic projection, canonical metadata and
+//! resource policy; the four HTML slots only receive typed public values.
 use super::settings::{NavLink, Settings};
-use crate::editorial::{document::escape, store::Revision};
-use crate::sites::binding::Binding;
+use crate::{
+    editorial::{document::escape, store::Revision},
+    sites::binding::Binding,
+    themes::model::{self, ResourceKind, Theme},
+};
+use base64::{Engine, engine::general_purpose::STANDARD};
 use laravel::{Error, Result};
+use minijinja::{Environment, Value};
+use scraper::{Html, Selector};
 use serde::Serialize;
+use sha2::{Digest, Sha256};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    sync::{Arc, LazyLock},
+};
 use url::Url;
 
-// Exact source dependency, not a manually maintained release counter.
-// Settings snapshots are recorded separately on each logical generation.
 pub(crate) fn identity() -> String {
-    static ID: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| {
+    static ID: LazyLock<String> = LazyLock::new(|| {
         crate::digest::bytes(
             concat!(
                 include_str!("render.rs"),
                 include_str!("settings.rs"),
                 include_str!("store/collections.rs"),
                 include_str!("store.rs"),
-                include_str!("../../Cargo.lock"),
-                include_str!("../editorial/document.rs")
+                include_str!("../themes/model.rs"),
+                include_str!("../editorial/document.rs"),
+                include_str!("../../resources/themes/default/head.html"),
+                include_str!("../../resources/themes/default/header.html"),
+                include_str!("../../resources/themes/default/body.html"),
+                include_str!("../../resources/themes/default/footer.html"),
+                include_str!("../../resources/themes/default/site.css"),
+                include_str!("../../resources/themes/default/site.js"),
+                include_str!("../../Cargo.lock")
             )
             .as_bytes(),
         )
     });
     ID.clone()
 }
-#[derive(Default)]
-pub(crate) struct Presentation {
-    settings: Settings,
-    links: Vec<NavLink>,
-    robots: String,
-    home: String,
-    sitemap: String,
-    origin: String,
+pub(crate) struct Compiled {
+    pub theme: Theme,
+    env: Environment<'static>,
+    custom_markup: bool,
+    executable: bool,
 }
-impl Presentation {
-    pub(crate) fn new(binding: &Binding, settings: &Settings) -> Result<Self> {
+impl Compiled {
+    pub fn new(theme: Theme) -> Result<Self> {
+        theme.validate()?;
+        let mut env = Environment::new();
+        env.set_auto_escape_callback(|_| minijinja::AutoEscape::Html);
+        env.set_undefined_behavior(minijinja::UndefinedBehavior::Strict);
+        for (name, source) in theme.sources.files().into_iter().take(4) {
+            env.add_template_owned(name.to_owned(), source.to_owned())
+                .map_err(|e| crate::editorial::store::invalid(&format!("{name}: {e}")))?;
+        }
         Ok(Self {
-            settings: settings.clone(),
-            links: settings.links(binding)?,
-            robots: settings.discovery.meta(),
-            home: format!("{}/", binding.address().trim_end_matches('/')),
-            sitemap: format!("{}/sitemap.xml", binding.address().trim_end_matches('/')),
-            origin: binding.origin().into(),
+            custom_markup: theme.custom_markup(),
+            executable: theme.executable_capable(),
+            theme,
+            env,
         })
     }
-    fn home_label(&self) -> &str {
-        if self.settings.title.is_empty() {
-            "Home"
-        } else {
-            &self.settings.title
-        }
+    fn slot(&self, name: &str, data: &Value) -> Result<String> {
+        self.env
+            .get_template(name)
+            .and_then(|t| t.render(data.clone()))
+            .map_err(|e| crate::editorial::store::invalid(&format!("{name}: {e}")))
     }
 }
+static DEFAULT: LazyLock<Arc<Compiled>> =
+    LazyLock::new(|| Arc::new(Compiled::new(Theme::builtin()).expect("valid built-in Theme")));
 
 #[derive(Clone, Debug, Serialize, PartialEq, Eq)]
 pub(crate) struct Entry {
@@ -67,64 +87,429 @@ pub(crate) struct Entry {
     pub published_at: String,
     pub modified_at: String,
 }
-
-const DEFAULT: &str = r#"<!doctype html>
-<html lang="{{ language }}" dir="{{ direction }}">
-<head>
-<meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
-<title>{{ title }}</title><meta name="description" content="{{ description }}">
-<link rel="canonical" href="{{ canonical }}">
-{% if robots %}<meta name="robots" content="{{ robots }}">{% endif %}
-{% if structured %}<script type="application/ld+json">{{ structured }}</script>{% endif %}
-<style>body{max-width:72ch;margin:0 auto;padding:1.5rem;font:1.05rem/1.7 system-ui,sans-serif;overflow-wrap:anywhere}header,footer{margin-block:1rem}main img{max-width:100%;height:auto}a{color:#174b87}blockquote{border-inline-start:.2rem solid #cbd5e1;padding-inline-start:1rem}nav ul{padding-inline-start:1.25rem}time{color:#526070;font-size:.9rem}</style>
-</head>
-<body><header><nav aria-label="{{ home_label }}"><a href="{{ home }}">{{ home_label }}</a>{% if navigation %}<ul>{% for link in navigation %}<li><a href="{{ link.href }}">{{ link.label }}</a></li>{% endfor %}</ul>{% endif %}</nav></header>
-<main>{% if article %}<article><h1>{{ title }}</h1>{% if published_at %}<p><time datetime="{{ published_at }}">{{ published_at[:10] }}</time></p>{% endif %}{{ body }}</article>{% else %}<h1>{{ title }}</h1>{{ body }}{% endif %}</main>
-<footer>{% if sitemap %}<a href="{{ sitemap }}">Sitemap</a>{% endif %}</footer></body></html>"#;
-
 #[derive(Serialize)]
-struct Context<'a> {
+struct Listed<'a> {
+    #[serde(flatten)]
+    entry: &'a Entry,
+    url: String,
+}
+#[derive(Serialize)]
+struct Page<'a> {
+    kind: &'a str,
     title: &'a str,
     description: &'a str,
     language: &'a str,
     direction: &'a str,
     canonical: &'a str,
-    home: &'a str,
-    sitemap: &'a str,
-    home_label: &'a str,
-    robots: &'a str,
-    navigation: &'a [NavLink],
-    article: bool,
+    content_id: Option<&'a str>,
+    revision_id: Option<&'a str>,
     published_at: Option<&'a str>,
-    body: minijinja::Value,
-    structured: Option<minijinja::Value>,
+    modified_at: Option<&'a str>,
 }
-// This compiled immutable default source is shared by public render and
-// private preview. Do not parse the same template once per article.
-static DEFAULT_ENVIRONMENT: std::sync::LazyLock<
-    std::result::Result<minijinja::Environment<'static>, minijinja::Error>,
-> = std::sync::LazyLock::new(|| {
-    let mut environment = minijinja::Environment::new();
-    environment.set_auto_escape_callback(|_| minijinja::AutoEscape::Html);
-    environment.add_template("default.html", DEFAULT)?;
-    Ok(environment)
-});
-fn render(context: Context<'_>) -> Result<Vec<u8>> {
-    let environment = DEFAULT_ENVIRONMENT
-        .as_ref()
-        .map_err(|e| Error::msg(format!("Default template: {e}")))?;
-    Ok(environment
-        .get_template("default.html")
-        .and_then(|t| t.render(context))
-        .map_err(|e| Error::msg(format!("Default rendering: {e}")))?
-        .into_bytes())
+#[derive(Serialize)]
+struct Site<'a> {
+    title: &'a str,
+    description: &'a str,
+    language: &'a str,
+    direction: &'a str,
+    base_address: &'a str,
+    home: &'a str,
+    home_label: &'a str,
+    sitemap: &'a str,
+    navigation: &'a [NavLink],
 }
-fn structured(value: serde_json::Value) -> Result<minijinja::Value> {
-    let text = serde_json::to_string(&value)?
+pub(crate) struct Presentation {
+    settings: Settings,
+    links: Vec<NavLink>,
+    robots: String,
+    home: String,
+    sitemap: String,
+    origin: String,
+    pub theme: Arc<Compiled>,
+    pub asset_base: Url,
+    assets: BTreeMap<String, String>,
+    css_url: Option<String>,
+    js_url: Option<String>,
+    inline_css: bool,
+    private: bool,
+    allow_external: bool,
+}
+pub(crate) fn asset_base(binding: &Binding, theme: &Theme) -> Result<Url> {
+    Ok(Url::parse(&format!(
+        "{}/_achrix/theme/{}/",
+        binding.address().trim_end_matches('/'),
+        theme.asset_identity()?
+    ))?)
+}
+impl Presentation {
+    pub(crate) fn new(
+        binding: &Binding,
+        settings: &Settings,
+        theme: Option<Theme>,
+    ) -> Result<Self> {
+        let theme = match theme {
+            Some(theme) => Arc::new(Compiled::new(theme)?),
+            None => Arc::clone(&DEFAULT),
+        };
+        let base = asset_base(binding, &theme.theme)?;
+        Self::with_theme(binding, settings, theme, base, false, false, true)
+    }
+    fn with_theme(
+        binding: &Binding,
+        settings: &Settings,
+        theme: Arc<Compiled>,
+        asset_base: Url,
+        inline_css: bool,
+        private: bool,
+        allow_external: bool,
+    ) -> Result<Self> {
+        let assets = theme
+            .theme
+            .assets
+            .keys()
+            .map(|path| Ok((path.clone(), model::asset_url(&asset_base, path)?)))
+            .collect::<Result<_>>()?;
+        let css_url = (!inline_css && !theme.theme.sources.css.trim().is_empty())
+            .then(|| asset_base.join("site.css").map(|v| v.to_string()))
+            .transpose()?;
+        let js_url = (!theme.theme.sources.javascript.trim().is_empty())
+            .then(|| asset_base.join("site.js").map(|v| v.to_string()))
+            .transpose()?;
+        Ok(Self {
+            settings: settings.clone(),
+            links: settings.links(binding)?,
+            robots: if private {
+                "noindex, nofollow, noarchive".into()
+            } else {
+                settings.discovery.meta()
+            },
+            home: format!("{}/", binding.address().trim_end_matches('/')),
+            sitemap: if private || settings.discovery.noindex {
+                String::new()
+            } else {
+                format!("{}/sitemap.xml", binding.address().trim_end_matches('/'))
+            },
+            origin: binding.origin().into(),
+            theme,
+            asset_base,
+            assets,
+            css_url,
+            js_url,
+            inline_css,
+            private,
+            allow_external,
+        })
+    }
+    pub(crate) fn isolated(
+        binding: &Binding,
+        settings: &Settings,
+        theme: Theme,
+        asset_base: Url,
+        allow_external: bool,
+    ) -> Result<Self> {
+        Self::with_theme(
+            binding,
+            settings,
+            Arc::new(Compiled::new(theme)?),
+            asset_base,
+            false,
+            true,
+            allow_external,
+        )
+    }
+    fn home_label(&self) -> &str {
+        if self.settings.title.is_empty() {
+            "Home"
+        } else {
+            &self.settings.title
+        }
+    }
+    fn site(&self) -> Site<'_> {
+        Site {
+            title: &self.settings.title,
+            description: &self.settings.description,
+            language: &self.settings.language,
+            direction: self.settings.direction.as_str(),
+            base_address: &self.home,
+            home: &self.home,
+            home_label: self.home_label(),
+            sitemap: &self.sitemap,
+            navigation: &self.links,
+        }
+    }
+    fn data(&self, page: &Page<'_>, body: &str, entries: &[Entry]) -> Value {
+        minijinja::context! {
+            site=>self.site(),page=>page,
+            entries=>entries.iter().map(|entry|Listed{entry,url:format!("{}{}",self.origin,entry.route)}).collect::<Vec<_>>(),
+            body=>Value::from_safe_string(body.to_owned()),
+            settings=>&self.theme.theme.settings,assets=>&self.assets
+        }
+    }
+}
+fn structured(value: serde_json::Value) -> Result<String> {
+    Ok(serde_json::to_string(&value)?
         .replace('<', "\\u003c")
         .replace('>', "\\u003e")
-        .replace('&', "\\u0026");
-    Ok(minijinja::Value::from_safe_string(text))
+        .replace('&', "\\u0026"))
+}
+fn selector(value: &str) -> Selector {
+    Selector::parse(value).expect("constant HTML selector")
+}
+fn html_error(message: &str) -> Error {
+    crate::editorial::store::invalid(message)
+}
+fn inline_hash(value: &str) -> String {
+    format!(
+        "'sha256-{}'",
+        STANDARD.encode(Sha256::digest(value.as_bytes()))
+    )
+}
+
+// Validate the actual rendered DOM for custom markup. In particular a body
+// hidden in a comment/script or replaced by unrelated markup is not a
+// successful semantic projection. Built-in markup is tested once, rather
+// than parsing every known built-in page again.
+fn validate_markup(
+    html: &str,
+    page: &Page<'_>,
+    body: &str,
+    robots: &str,
+    structured: Option<&str>,
+) -> Result<()> {
+    let document = Html::parse_document(html);
+    let expected = Html::parse_fragment(body);
+    let required = selector("[data-achrix-content]");
+    let target: Vec<_> = document.select(&required).collect();
+    let source = expected
+        .select(&required)
+        .next()
+        .ok_or_else(|| Error::msg("Missing semantic projection"))?;
+    if target.len() != 1
+        || target[0].html() != source.html()
+        || !target[0].ancestors().any(|node| {
+            node.value()
+                .as_element()
+                .is_some_and(|e| e.name() == "body")
+        })
+    {
+        return Err(html_error(
+            "body.html must render the required body exactly once as document content",
+        ));
+    }
+    let root = document.root_element();
+    if root.value().attr("lang") != Some(page.language)
+        || root.value().attr("dir") != Some(page.direction)
+    {
+        return Err(html_error(
+            "Theme markup changed the required document language or direction",
+        ));
+    }
+    for (query, attr, value) in [
+        ("link[rel~='canonical' i]", "href", page.canonical),
+        ("meta[name='description' i]", "content", page.description),
+    ] {
+        let nodes: Vec<_> = document.select(&selector(query)).collect();
+        if nodes.len() != 1 || nodes[0].value().attr(attr) != Some(value) {
+            return Err(html_error(
+                "Theme markup changed required canonical or description metadata",
+            ));
+        }
+    }
+    let titles: Vec<_> = document.select(&selector("title")).collect();
+    if titles.len() != 1 || titles[0].text().collect::<String>() != page.title {
+        return Err(html_error(
+            "Theme markup changed the required document title",
+        ));
+    }
+    let robot_nodes: Vec<_> = document
+        .select(&selector("meta[name='robots' i]"))
+        .collect();
+    if robot_nodes.len() != usize::from(!robots.is_empty())
+        || robot_nodes
+            .first()
+            .is_some_and(|node| node.value().attr("content") != Some(robots))
+    {
+        return Err(html_error(
+            "Theme markup changed required discovery metadata",
+        ));
+    }
+    let structured_nodes: Vec<_> = document
+        .select(&selector("[data-achrix-structured]"))
+        .collect();
+    if structured_nodes.len() != usize::from(structured.is_some())
+        || structured_nodes.first().is_some_and(|node| {
+            node.value().name() != "script"
+                || node.value().attr("type") != Some("application/ld+json")
+                || node.text().collect::<String>() != structured.unwrap_or_default()
+        })
+        || document
+            .select(&selector(
+                "base,meta[http-equiv='content-security-policy' i],meta[http-equiv='refresh' i]",
+            ))
+            .next()
+            .is_some()
+    {
+        return Err(html_error(
+            "Theme markup conflicts with application-owned metadata or resource policy",
+        ));
+    }
+    Ok(())
+}
+pub(crate) fn policy(html: &str, presentation: &Presentation) -> Result<String> {
+    let document = Html::parse_document(html);
+    let mut directives: BTreeMap<&str, BTreeSet<String>> = BTreeMap::new();
+    for kind in [
+        ResourceKind::Script,
+        ResourceKind::Style,
+        ResourceKind::Image,
+        ResourceKind::Font,
+        ResourceKind::Connect,
+        ResourceKind::Media,
+        ResourceKind::Frame,
+        ResourceKind::Form,
+    ] {
+        let mut values = BTreeSet::from(["'self'".to_owned()]);
+        if matches!(
+            kind,
+            ResourceKind::Image | ResourceKind::Font | ResourceKind::Media
+        ) {
+            values.insert("data:".into());
+        }
+        if presentation.allow_external
+            && let Some(origins) = presentation.theme.theme.external_resources.get(&kind)
+        {
+            values.extend(origins.iter().cloned());
+        }
+        if presentation.private && !presentation.allow_external && kind == ResourceKind::Form {
+            values = BTreeSet::from(["'none'".into()]);
+        }
+        directives.insert(kind.directive(), values);
+    }
+    for script in document.select(&selector("script:not([src])")) {
+        // Data scripts (including canonical JSON-LD) do not execute.
+        let ty = script
+            .value()
+            .attr("type")
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        if ty.is_empty()
+            || matches!(
+                ty.as_str(),
+                "module" | "text/javascript" | "application/javascript" | "importmap"
+            )
+        {
+            directives
+                .get_mut("script-src")
+                .unwrap()
+                .insert(inline_hash(&script.text().collect::<String>()));
+        }
+    }
+    for style in document.select(&selector("style")) {
+        directives
+            .get_mut("style-src")
+            .unwrap()
+            .insert(inline_hash(&style.text().collect::<String>()));
+    }
+    // Exact inline style declarations and event-handler source, where
+    // deliberately authored, use CSP hashes rather than blanket unsafe-inline.
+    for node in document.select(&selector("*")) {
+        for (name, value) in node.value().attrs() {
+            let directive = if name == "style" {
+                Some("style-src-attr")
+            } else if name.starts_with("on") {
+                Some("script-src-attr")
+            } else {
+                None
+            };
+            if let Some(directive) = directive {
+                let values = directives
+                    .entry(directive)
+                    .or_insert_with(|| BTreeSet::from(["'unsafe-hashes'".into()]));
+                values.insert(inline_hash(value));
+            }
+        }
+    }
+    let mut result = "default-src 'none'; base-uri 'none'; object-src 'none'".to_owned();
+    for (name, values) in directives {
+        result.push_str(&format!(
+            "; {name} {}",
+            values.into_iter().collect::<Vec<_>>().join(" ")
+        ));
+    }
+    Ok(result)
+}
+fn render(
+    page: Page<'_>,
+    body: String,
+    entries: &[Entry],
+    structured: Option<String>,
+    presentation: &Presentation,
+) -> Result<Vec<u8>> {
+    let data = presentation.data(&page, &body, entries);
+    let compiled = &presentation.theme;
+    let mut head = String::from(
+        "<meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">",
+    );
+    head.push_str(&format!("<title>{}</title><meta name=\"description\" content=\"{}\"><link rel=\"canonical\" href=\"{}\">",escape(page.title),escape(page.description),escape(page.canonical)));
+    if !presentation.robots.is_empty() {
+        head.push_str(&format!(
+            "<meta name=\"robots\" content=\"{}\">",
+            escape(&presentation.robots)
+        ));
+    }
+    if let Some(value) = &structured {
+        head.push_str(&format!(
+            "<script data-achrix-structured type=\"application/ld+json\">{value}</script>"
+        ));
+    }
+    if let Some(css) = &presentation.css_url {
+        head.push_str(&format!(
+            "<link rel=\"stylesheet\" href=\"{}\">",
+            escape(css)
+        ));
+    }
+    if presentation.inline_css {
+        head.push_str(&format!("<style>{}</style>", compiled.theme.sources.css));
+    }
+    head.push_str(&compiled.slot("head.html", &data)?);
+    let mut markup = format!(
+        "<!doctype html>\n<html lang=\"{}\" dir=\"{}\"><head>{head}</head>\n<body>{}{}{}",
+        escape(page.language),
+        escape(page.direction),
+        compiled.slot("header.html", &data)?,
+        compiled.slot("body.html", &data)?,
+        compiled.slot("footer.html", &data)?
+    );
+    if let Some(js) = &presentation.js_url {
+        markup.push_str(&format!(
+            "<script type=\"module\" src=\"{}\"></script>",
+            escape(js)
+        ));
+    }
+    markup.push_str("</body></html>");
+    if compiled.custom_markup {
+        validate_markup(
+            &markup,
+            &page,
+            &body,
+            &presentation.robots,
+            structured.as_deref(),
+        )?;
+    }
+    if compiled.executable || presentation.private && !presentation.inline_css {
+        let csp = policy(&markup, presentation)?;
+        // First insertion is in the application-owned head, before any
+        // author-controlled markup or executable resource is encountered.
+        let at = markup.find("<head>").expect("application head") + "<head>".len();
+        markup.insert_str(
+            at,
+            &format!(
+                "<meta http-equiv=\"Content-Security-Policy\" content=\"{}\">",
+                escape(&csp)
+            ),
+        );
+    }
+    Ok(markup.into_bytes())
 }
 pub(crate) fn article(
     revision: &Revision,
@@ -141,26 +526,30 @@ pub(crate) fn article(
     let json = serde_json::json!({"@context":"https://schema.org","@type":ty,"headline":revision.title,
         "description":revision.description,"url":canonical.as_str(),"inLanguage":revision.language,
         "datePublished":entry.published_at,"dateModified":entry.modified_at});
-    render(Context {
-        title: &revision.title,
-        description: &revision.description,
-        language: &revision.language,
-        direction: &revision.direction,
-        canonical: canonical.as_str(),
-        home: &presentation.home,
-        sitemap: if presentation.settings.discovery.noindex {
-            ""
-        } else {
-            &presentation.sitemap
+    let body = format!(
+        "<article data-achrix-content><h1>{}</h1><p><time datetime=\"{}\">{}</time></p>{body}</article>",
+        escape(&revision.title),
+        escape(&entry.published_at),
+        escape(entry.published_at.get(..10).unwrap_or(&entry.published_at))
+    );
+    render(
+        Page {
+            kind: &revision.kind,
+            title: &revision.title,
+            description: &revision.description,
+            language: &revision.language,
+            direction: &revision.direction,
+            canonical: canonical.as_str(),
+            content_id: Some(&entry.content_id),
+            revision_id: Some(&entry.revision_id),
+            published_at: Some(&entry.published_at),
+            modified_at: Some(&entry.modified_at),
         },
-        home_label: presentation.home_label(),
-        robots: &presentation.robots,
-        navigation: &presentation.links,
-        article: true,
-        published_at: Some(&entry.published_at),
-        body: minijinja::Value::from_safe_string(body),
-        structured: Some(structured(json)?),
-    })
+        body,
+        &[],
+        Some(structured(json)?),
+        presentation,
+    )
 }
 pub(crate) fn collection(
     title: &str,
@@ -170,16 +559,24 @@ pub(crate) fn collection(
     presentation: &Presentation,
     is_home: bool,
 ) -> Result<Vec<u8>> {
-    let mut body = String::from("<ul>");
-    for e in entries {
+    let title = if is_home {
+        presentation.home_label()
+    } else {
+        title
+    };
+    let mut body = format!(
+        "<section data-achrix-content><h1>{}</h1><ul>",
+        escape(title)
+    );
+    for entry in entries {
         body.push_str(&format!(
             "<li><a href=\"{}\">{}</a>{}</li>",
-            escape(&format!("{}{}", presentation.origin, e.route)),
-            escape(&e.title),
-            if e.description.is_empty() {
+            escape(&format!("{}{}", presentation.origin, entry.route)),
+            escape(&entry.title),
+            if entry.description.is_empty() {
                 String::new()
             } else {
-                format!("<p>{}</p>", escape(&e.description))
+                format!("<p>{}</p>", escape(&entry.description))
             }
         ));
     }
@@ -191,60 +588,135 @@ pub(crate) fn collection(
             escape(label)
         ));
     }
-    body.push_str("</ul></nav>");
-    render(Context {
-        title: if is_home {
-            presentation.home_label()
-        } else {
-            title
+    body.push_str("</ul></nav></section>");
+    render(
+        Page {
+            kind: if is_home { "home" } else { "archive" },
+            title,
+            description: if is_home {
+                &presentation.settings.description
+            } else {
+                ""
+            },
+            language: &presentation.settings.language,
+            direction: presentation.settings.direction.as_str(),
+            canonical,
+            content_id: None,
+            revision_id: None,
+            published_at: None,
+            modified_at: None,
         },
-        description: if is_home {
-            &presentation.settings.description
-        } else {
-            ""
+        body,
+        entries,
+        None,
+        presentation,
+    )
+}
+pub(crate) fn preview(revision: &Revision, canonical: &Url, body: String) -> Result<String> {
+    // The retained content-only preview uses the same default renderer,
+    // remains code-free and never acquires an executable Theme.
+    let binding = Binding::parse(canonical.as_str())?;
+    let presentation = Presentation::with_theme(
+        &binding,
+        &Settings::default(),
+        Arc::clone(&DEFAULT),
+        canonical.clone(),
+        true,
+        true,
+        false,
+    )?;
+    preview_article(revision, canonical, body, &presentation)
+}
+pub(crate) fn preview_article(
+    revision: &Revision,
+    canonical: &Url,
+    body: String,
+    presentation: &Presentation,
+) -> Result<String> {
+    let body = format!(
+        "<article data-achrix-content><h1>{}</h1><p><strong>Private saved-revision preview</strong> · {}</p>{body}</article>",
+        escape(&revision.title),
+        escape(&revision.revision_id)
+    );
+    let bytes = render(
+        Page {
+            kind: &revision.kind,
+            title: &revision.title,
+            description: &revision.description,
+            language: &revision.language,
+            direction: &revision.direction,
+            canonical: canonical.as_str(),
+            content_id: Some(&revision.content_id),
+            revision_id: Some(&revision.revision_id),
+            published_at: None,
+            modified_at: None,
         },
-        language: &presentation.settings.language,
-        direction: presentation.settings.direction.as_str(),
-        canonical,
-        home: &presentation.home,
-        sitemap: if presentation.settings.discovery.noindex {
-            ""
-        } else {
-            &presentation.sitemap
-        },
-        home_label: presentation.home_label(),
-        robots: &presentation.robots,
-        navigation: &presentation.links,
-        article: false,
-        published_at: None,
-        body: minijinja::Value::from_safe_string(body),
-        structured: None,
-    })
+        body,
+        &[],
+        None,
+        presentation,
+    )?;
+    String::from_utf8(bytes).map_err(|e| Error::msg(format!("Preview encoding: {e}")))
+}
+pub(crate) fn sample(presentation: &Presentation) -> Result<Vec<u8>> {
+    let entries = [Entry {
+        content_id: "sample".into(),
+        revision_id: "sample".into(),
+        title: "Example post".into(),
+        description: "Sample content".into(),
+        route: "/example".into(),
+        kind: "post".into(),
+        published_at: "2026-01-01".into(),
+        modified_at: "2026-01-01".into(),
+    }];
+    collection(
+        "Home",
+        &presentation.home,
+        &entries,
+        &[],
+        presentation,
+        true,
+    )
 }
 
-/// Private presentation reuses the same environment and sanitized body,
-/// without asserting that the revision is publicly active.
-pub(crate) fn preview(revision: &Revision, canonical: &Url, body: String) -> Result<String> {
-    let markup = format!(
-        "<p><strong>Private saved-revision preview</strong> · {}</p>{}",
-        escape(&revision.revision_id),
-        body
-    );
-    let bytes = render(Context {
-        title: &revision.title,
-        description: &revision.description,
-        language: &revision.language,
-        direction: &revision.direction,
-        canonical: canonical.as_str(),
-        home: canonical.as_str(),
-        sitemap: canonical.as_str(),
-        home_label: "Home",
-        robots: "noindex",
-        navigation: &[],
-        article: true,
-        published_at: None,
-        body: minijinja::Value::from_safe_string(markup),
-        structured: None,
-    })?;
-    String::from_utf8(bytes).map_err(|e| Error::msg(format!("Preview encoding: {e}")))
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn custom_render_uses_typed_public_bindings_and_requires_body() -> Result<()> {
+        let binding = Binding::parse("https://example.test/")?;
+        let settings = Settings {
+            title: "A & B".into(),
+            ..Default::default()
+        };
+        let mut theme = Theme::builtin();
+        theme.sources.header = "<header>{{ site.title }} / {{ settings.enabled }}</header>".into();
+        theme
+            .settings
+            .insert("enabled".into(), model::Setting::Boolean(true));
+        theme.sources.body = "<main>{{ body }}</main>".into();
+        theme.sources.javascript = "document.body.dataset.demo = 'true';".into();
+        let presentation = Presentation::new(&binding, &settings, Some(theme.clone()))?;
+        let html = String::from_utf8(sample(&presentation)?).unwrap();
+        assert!(
+            html.contains("A &amp; B / True")
+                && html.contains("Example post")
+                && html.contains("Content-Security-Policy")
+                && html.contains("site.js"),
+            "{html}"
+        );
+        for invalid in [
+            "<!-- {{ body }} -->",
+            "<div>Other</div>",
+            "{{ body }}{{ body }}",
+        ] {
+            theme.sources.body = invalid.into();
+            let presentation = Presentation::new(&binding, &settings, Some(theme.clone()))?;
+            assert!(sample(&presentation).is_err(), "{invalid}");
+        }
+        theme.sources.body = "{{ body }}".into();
+        theme.sources.head = "<link rel=\"canonical\" href=\"https://other.test/\">".into();
+        assert!(sample(&Presentation::new(&binding, &settings, Some(theme))?).is_err());
+        Ok(())
+    }
 }

@@ -15,3 +15,5 @@ pub mod editorial;
 pub mod media;
 
 pub mod publication;
+
+pub mod themes;

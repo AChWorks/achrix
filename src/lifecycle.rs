@@ -36,8 +36,9 @@ pub(crate) async fn register_site(
     id: Uuid,
     public: &Binding,
     management: &Binding,
+    preview: Option<&Binding>,
 ) -> Result<()> {
-    catalog::register(topology, &id.to_string(), public, management).await?;
+    catalog::register(topology, &id.to_string(), public, management, preview).await?;
     crate::accounts::reconcile_registered_site(id).await.map_err(|e|
         e.context("Site registration retained; shared membership discovery reconciliation incomplete. Retry the exact registered site"))
 }

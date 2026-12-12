@@ -12,10 +12,11 @@ use crate::{
     media::store as media,
     publication::{settings, store as publication},
     sites::{binding::Binding, catalog},
+    themes::store as themes,
 };
 use laravel::{
     Result,
-    http::{File, IntoResponse, Json, Request, Response, UploadedFile},
+    http::{Download, File, IntoResponse, Json, Request, Response, UploadedFile},
     inertia::Page,
     session::Session,
 };
@@ -23,7 +24,7 @@ use serde::{Serialize, de::DeserializeOwned};
 use uuid::Uuid;
 
 pub(super) fn is_screen(view: &str) -> bool {
-    matches!(view, "posts" | "pages" | "media" | "publication")
+    matches!(view, "posts" | "pages" | "media" | "publication" | "themes")
 }
 pub(super) fn is_action(action: &str) -> bool {
     matches!(
@@ -52,6 +53,14 @@ pub(super) fn is_action(action: &str) -> bool {
             | "public-settings"
             | "public-settings-save"
             | "public-settings-select"
+            | "theme-view"
+            | "theme-save"
+            | "theme-import"
+            | "theme-export"
+            | "theme-asset-upload"
+            | "theme-select"
+            | "theme-preview"
+            | "theme-preview-content"
     )
 }
 async fn context(actor: &Principal, q: &Selection) -> Result<Uuid> {
@@ -113,6 +122,7 @@ struct Workspace {
     can_edit: bool,
     can_media: bool,
     can_publish: bool,
+    can_theme: bool,
 }
 pub(super) async fn workspace(
     actor: &Principal,
@@ -138,6 +148,7 @@ pub(super) async fn workspace(
         can_edit: permissions.can_edit_draft(),
         can_media: permissions.administrator,
         can_publish: permissions.administrator,
+        can_theme: permissions.can_author_theme(),
     };
     Ok(page.with("editorial_context", workspace))
 }
@@ -187,6 +198,21 @@ pub(super) async fn show(
                 media::list(actor, site, q.after.as_deref(), 30).await?,
             );
         }
+        "themes" => {
+            page = page.with(
+                "theme_view",
+                themes::view(
+                    actor,
+                    site,
+                    q.theme.as_deref(),
+                    q.revision.as_deref(),
+                    q.after.as_deref(),
+                    q.history_after.as_deref(),
+                    30,
+                )
+                .await?,
+            );
+        }
         "publication" => {
             page = page.with(
                 "publication_review",
@@ -222,6 +248,54 @@ pub(super) async fn get(
     workspace_matches(actor, site, request, action == "workspace-session")?;
     match action {
         "workspace-session" => Ok(json(serde_json::json!({"csrf":session.token()}))),
+        "theme-preview-content" => {
+            accounts::authorize_site(actor, site, SiteCapability::AuthorTheme).await?;
+            let kind = match q.view.as_deref() {
+                Some("posts") => content::Kind::Post,
+                Some("pages") => content::Kind::Page,
+                _ => return Err(content::invalid("invalid_content_kind")),
+            };
+            Ok(json(
+                content::list(actor, site, kind, q.after.as_deref(), 30).await?,
+            ))
+        }
+        "theme-view" => Ok(json(
+            themes::view(
+                actor,
+                site,
+                q.theme.as_deref(),
+                q.revision.as_deref(),
+                q.after.as_deref(),
+                q.history_after.as_deref(),
+                30,
+            )
+            .await?,
+        )),
+        "theme-export" => {
+            let mut file = themes::export(actor, site, q.revision.as_deref()).await?;
+            use std::io::{Read, Seek};
+            file.as_file_mut().rewind()?;
+            let chunks: laravel::stream::BoxStream<'static, laravel::Result<Vec<u8>>> = Box::pin(
+                laravel::stream::try_stream! {
+                    loop {
+                        let (next, bytes) = laravel::task::spawn_blocking(move || -> laravel::Result<_> {
+                            let mut bytes = vec![0;64*1024];
+                            let n = file.as_file_mut().read(&mut bytes)?;
+                            bytes.truncate(n);
+                            Ok((file, bytes))
+                        }).await??;
+                        file = next;
+                        if bytes.is_empty() { break; }
+                        yield bytes;
+                    }
+                },
+            );
+            Ok(Download::try_stream("theme.zip", chunks)
+                .content_type("application/zip")
+                .with_header("cache-control", "private, no-store")
+                .with_header("x-content-type-options", "nosniff")
+                .into_response())
+        }
         "content-history" => Ok(json(
             content::history(actor, site, require(&q.content)?, q.after.as_deref(), 30).await?,
         )),
@@ -326,6 +400,20 @@ struct Upload {
     filename: Option<String>,
     file: UploadedFile,
 }
+#[laravel::input]
+#[validate(anyone)]
+struct ThemeImport {
+    theme_id: String,
+    revision_id: String,
+    expected_head: Option<String>,
+    file: UploadedFile,
+}
+#[laravel::input]
+#[validate(anyone)]
+struct ThemeAssetUpload {
+    path: String,
+    file: UploadedFile,
+}
 #[derive(serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Prepare {
@@ -337,10 +425,44 @@ async fn payload<T: DeserializeOwned>(request: &Request) -> Result<T> {
     serde_json::from_str(&form.draft_json)
         .map_err(|_| content::invalid("invalid_editorial_payload"))
 }
-pub(super) async fn post(actor: &Principal, q: &Selection, request: Request) -> Result<Response> {
+pub(super) async fn post(
+    actor: &Principal,
+    q: &Selection,
+    request: Request,
+    session: &Session,
+) -> Result<Response> {
     let site = context(actor, q).await?;
     workspace_matches(actor, site, &request, true)?;
     match require(&q.action)? {
+        "theme-save" => Ok(json(
+            themes::save(actor, site, payload(&request).await?).await?,
+        )),
+        "theme-import" => {
+            let form: ThemeImport = request.validate().await?;
+            Ok(json(
+                themes::import(
+                    actor,
+                    site,
+                    form.theme_id,
+                    form.revision_id,
+                    form.expected_head,
+                    form.file,
+                )
+                .await?,
+            ))
+        }
+        "theme-asset-upload" => {
+            let form: ThemeAssetUpload = request.validate().await?;
+            Ok(json(
+                themes::upload_asset(actor, site, &form.path, form.file).await?,
+            ))
+        }
+        "theme-select" => Ok(json(
+            serde_json::json!({"intent_version":publication::select_theme(actor,site,payload(&request).await?).await?.to_string()}),
+        )),
+        "theme-preview" => Ok(json(
+            crate::themes::preview::issue(actor, site, session, payload(&request).await?).await?,
+        )),
         "content-save" => Ok(json(
             content::save(actor, site, payload(&request).await?).await?,
         )),

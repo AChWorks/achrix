@@ -7,7 +7,7 @@ Record the actual terms/notices of any new distributed dependency or asset when 
 
 ## Current native and management development candidate
 
-Direct and transitive dependency identities are owned by the committed Cargo and npm lockfiles. Do not maintain a second handwritten version/license inventory. The Vite build emits `public/build/.vite/licenses.json` from actual bundled JS modules. The repository-owned notice collector uses the resolved target-specific native normal dependency graph and that frontend inventory, including Tailwind CSS and generated Vite helpers, to collect original packaged license/notice texts and source-file digests:
+Direct and transitive dependency identities are owned by the committed Cargo and npm lockfiles. Do not maintain a second handwritten version/license inventory. The Vite build emits `public/build/.vite/licenses.json` from actual bundled JS modules. The repository-owned notice collector uses the resolved target-specific native normal dependency graph and that frontend inventory, including Tailwind CSS and generated Vite helpers, to collect original packaged license/notice texts and source-file digests. When an exact published archive omits required texts, [pinned upstream originals](docs/legal/upstream-notices/sources.json) supply version-specific, digest-verified fallback evidence. These files are deduplicated by actual bytes, retain attribution and source commit URLs, and are never fetched from mutable branches at build time. A new package version needs its own verified evidence if the archive still omits notices:
 
 ```sh
 npm ci --ignore-scripts --no-audit --no-fund

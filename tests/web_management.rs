@@ -27,6 +27,8 @@ mod public_settings;
 mod publication_http;
 #[path = "support/publication_recovery.rs"]
 mod publication_recovery;
+#[path = "support/themes.rs"]
+mod themes;
 
 const A: &str = "https://manage-a.example.test/";
 const B: &str = "https://manage-a.example.test/team";
@@ -299,7 +301,7 @@ async fn postgres_web_management() -> Result<()> {
     let local_form = json!({
         "creation_id":initial["creation_id"],"login":login_name,
         "password":password,"password_confirmation":password,
-        "administrator":false,"content_read":true,"draft_edit":false
+        "administrator":false,"content_read":true,"draft_edit":false,"theme_author":false
     });
     let mut mismatch = local_form.clone();
     mismatch["password_confirmation"] = json!("different synthetic confirmation");
@@ -383,14 +385,14 @@ async fn postgres_web_management() -> Result<()> {
         &app,
         retained_props["navigation"]["set_grants"].as_str().unwrap(),
         &retained,
-        json!({"account_id":local_id,"administrator":false,"content_read":false,"draft_edit":true}),
+        json!({"account_id":local_id,"administrator":false,"content_read":false,"draft_edit":true,"theme_author":false}),
     )
     .await;
     assert_eq!(props(&granted)["notice"], "grants_saved");
     let member = login(&app, B, login_name, password, "local").await;
     assert_eq!(
         props(&member)["actor"]["grants"],
-        json!({"administrator":false,"content_read":false,"draft_edit":true})
+        json!({"administrator":false,"content_read":false,"draft_edit":true,"theme_author":false})
     );
     assert_eq!(props(&member)["screen"], "overview");
     println!(
@@ -403,7 +405,7 @@ async fn postgres_web_management() -> Result<()> {
         &app,
         grant_props["navigation"]["set_grants"].as_str().unwrap(),
         &granted,
-        json!({"account_id":local_id,"administrator":true,"content_read":true,"draft_edit":true}),
+        json!({"account_id":local_id,"administrator":true,"content_read":true,"draft_edit":true,"theme_author":true}),
     )
     .await;
     assert_eq!(props(&promoted)["notice"], "grants_saved");
@@ -419,7 +421,7 @@ async fn postgres_web_management() -> Result<()> {
         &app,
         self_props["navigation"]["set_grants"].as_str().unwrap(),
         &self_admin,
-        json!({"account_id":local_id,"administrator":false,"content_read":false,"draft_edit":true}),
+        json!({"account_id":local_id,"administrator":false,"content_read":false,"draft_edit":true,"theme_author":false}),
     )
     .await;
     assert_eq!(props(&demoted)["screen"], "overview");
@@ -447,7 +449,7 @@ async fn postgres_web_management() -> Result<()> {
         &granted,
         json!({"creation_id":grant_props["shared_creation_id"],"login":"web-fixture-shared",
         "password":shared_password,"password_confirmation":shared_password,
-        "administrator":false,"content_read":false,"draft_edit":false}),
+        "administrator":false,"content_read":false,"draft_edit":false,"theme_author":false}),
     )
     .await;
     let identity_props = props(&identity);
@@ -472,7 +474,7 @@ async fn postgres_web_management() -> Result<()> {
             .unwrap(),
         &identity,
         json!({"creation_id":identity_props["link_creation_id"],"shared_id":shared_id,
-        "administrator":false,"content_read":true,"draft_edit":false}),
+        "administrator":false,"content_read":true,"draft_edit":false,"theme_author":false}),
     )
     .await;
     let linked_props = props(&linked);
@@ -515,7 +517,7 @@ async fn postgres_web_management() -> Result<()> {
             .unwrap(),
         &selected_a,
         json!({"creation_id":selected_a_props["link_creation_id"],"shared_id":shared_id,
-        "administrator":false,"content_read":false,"draft_edit":true}),
+        "administrator":false,"content_read":false,"draft_edit":true,"theme_author":false}),
     )
     .await;
     assert_eq!(props(&linked_a)["notice"], "created");
@@ -523,11 +525,11 @@ async fn postgres_web_management() -> Result<()> {
     let shared_a = login(&app, A, "web-fixture-shared", shared_password, "shared").await;
     assert_eq!(
         props(&shared_b)["actor"]["grants"],
-        json!({"administrator":false,"content_read":true,"draft_edit":false})
+        json!({"administrator":false,"content_read":true,"draft_edit":false,"theme_author":false})
     );
     assert_eq!(
         props(&shared_a)["actor"]["grants"],
-        json!({"administrator":false,"content_read":false,"draft_edit":true})
+        json!({"administrator":false,"content_read":false,"draft_edit":true,"theme_author":false})
     );
     let logout = action(
         &app,
@@ -657,13 +659,13 @@ async fn qualify_reassociation(
         original["navigation"]["create_local"].as_str().unwrap(),
         &selected_a,
         json!({"creation_id":local_id,"login":NAME,"password":LOCAL,"password_confirmation":LOCAL,
-            "administrator":false,"content_read":false,"draft_edit":true}),
+            "administrator":false,"content_read":false,"draft_edit":true,"theme_author":false}),
     )
     .await;
     assert_eq!(props(&created)["notice"], "created");
     let identity = action(app,props(&created)["navigation"]["create_shared"].as_str().unwrap(),&created,
         json!({"creation_id":shared_id,"login":DEST,"password":SHARED,"password_confirmation":SHARED,
-            "administrator":false,"content_read":false,"draft_edit":false})).await;
+            "administrator":false,"content_read":false,"draft_edit":false,"theme_author":false})).await;
     assert_eq!(props(&identity)["notice"], "created");
     let original_account = props(&identity)["accounts"]
         .as_array()
@@ -772,7 +774,7 @@ async fn qualify_reassociation(
     let bp = props(&selected_b);
     let member_key = Uuid::new_v4().to_string();
     let member=action(app,bp["navigation"]["create_linked"].as_str().unwrap(),&selected_b,
-        json!({"creation_id":member_key,"shared_id":shared_id,"administrator":false,"content_read":true,"draft_edit":false})).await;
+        json!({"creation_id":member_key,"shared_id":shared_id,"administrator":false,"content_read":true,"draft_edit":false,"theme_author":false})).await;
     assert_eq!(props(&member)["notice"], "created");
     let original_member = props(&member)["accounts"]
         .as_array()
@@ -933,7 +935,7 @@ async fn qualify_switch(
     assert_eq!(props(&logged)["actor"]["login"], "web-fixture-shared");
     assert_eq!(
         props(&logged)["actor"]["grants"],
-        json!({"administrator":false,"content_read":true,"draft_edit":false})
+        json!({"administrator":false,"content_read":true,"draft_edit":false,"theme_author":false})
     );
     let session_cookie = format!(
         "achrix_session_10000000000040008000000000000001_site_{}",
@@ -1181,10 +1183,10 @@ async fn qualify_classification(
     let local_pw = "synthetic concurrent association local";
     let shared_pw = "synthetic concurrent association shared";
     let created=action(app,props(&selected_a)["navigation"]["create_local"].as_str().unwrap(),&selected_a,
-        json!({"creation_id":local_key,"login":"web-transition-local","password":local_pw,"password_confirmation":local_pw,"administrator":false,"content_read":true,"draft_edit":false})).await;
+        json!({"creation_id":local_key,"login":"web-transition-local","password":local_pw,"password_confirmation":local_pw,"administrator":false,"content_read":true,"draft_edit":false,"theme_author":false})).await;
     assert_eq!(props(&created)["notice"], "created");
     let identity=action(app,props(&created)["navigation"]["create_shared"].as_str().unwrap(),&created,
-        json!({"creation_id":shared_key,"login":"web-transition-shared","password":shared_pw,"password_confirmation":shared_pw,"administrator":false,"content_read":false,"draft_edit":false})).await;
+        json!({"creation_id":shared_key,"login":"web-transition-shared","password":shared_pw,"password_confirmation":shared_pw,"administrator":false,"content_read":false,"draft_edit":false,"theme_author":false})).await;
     assert_eq!(props(&identity)["notice"], "created");
     let member = login(app, A, "web-transition-local", local_pw, "local").await;
     let mp = props(&member);
@@ -1663,7 +1665,7 @@ async fn postgres_editorial_publication() -> Result<()> {
         html
     );
     // Restore the exact original grant using the authorized Control admin.
-    let restored=action(&app,&format!("{CONTROL}?site={}&action=set-grants",std::env::var("SITE_A").unwrap()),&control,json!({"account_id":owner_id.to_string(),"administrator":true,"content_read":true,"draft_edit":true})).await;
+    let restored=action(&app,&format!("{CONTROL}?site={}&action=set-grants",std::env::var("SITE_A").unwrap()),&control,json!({"account_id":owner_id.to_string(),"administrator":true,"content_read":true,"draft_edit":true,"theme_author":true})).await;
     assert_eq!(props(&restored)["notice"], "grants_saved");
     let new = upload(
         replacement.clone(),
@@ -2627,4 +2629,10 @@ mod publication_growth;
 #[ignore = "requires disposable PostgreSQL and the preceding archive fixture"]
 async fn postgres_publication_growth() -> Result<()> {
     publication_growth::run().await
+}
+
+#[laravel::test]
+#[ignore = "requires disposable PostgreSQL and built UI from scripts/check-postgres.sh"]
+async fn postgres_themes() -> Result<()> {
+    themes::run(&application()).await
 }
