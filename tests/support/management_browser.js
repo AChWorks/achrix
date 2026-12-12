@@ -201,8 +201,18 @@ async function checkManagementBrowser(page, context, { management, control, publ
     await page.getByRole("heading", {name:"Sites",exact:true}).first().waitFor();
     const manage = page.getByRole("link", {name:"Manage",exact:true});
     check(await manage.count() === 2, "Control inventory");
-    await manage.nth(1).click();
-    await page.getByRole("heading", {name:"Accounts",exact:true}).first().waitFor();
+    const selectSite = async index => {
+        const target = await manage.nth(index).getAttribute("href");
+        check(!!target, "Selected-site destination");
+        await manage.nth(index).click();
+        await page.waitForURL(new URL(target,page.url()).href);
+        await page.getByRole("heading", {name:"Accounts",exact:true}).first().waitFor();
+    };
+    const backToSites = async () => {
+        await page.getByRole("link",{name:"Back to sites",exact:true}).click();
+        await page.getByRole("heading",{name:"Sites",exact:true}).first().waitFor();
+    };
+    await selectSite(1);
     check((await page.locator("main").innerText()).includes(b), "Selected-site address");
     console.log("PASS: actual nested login, member navigation, separate Control login and one selected-site view");
 
@@ -214,12 +224,12 @@ async function checkManagementBrowser(page, context, { management, control, publ
     const sharedId=await interrupted("create-shared",shared,"Create shared identity");
     // Installation-owned shared identity intent survives selected-site
     // navigation; site-local creation intent is scoped separately.
-    await page.getByRole("link",{name:"Back to sites",exact:true}).click();
-    await page.getByRole("link",{name:"Manage",exact:true}).nth(0).click();
+    await backToSites();
+    await selectSite(0);
     await shared.getByRole("button",{name:"Retry creation",exact:true}).waitFor();
     check(await page.locator("#shared-create-login").inputValue()===sharedName,"Shared creation remains installation-owned");
-    await page.getByRole("link",{name:"Back to sites",exact:true}).click();
-    await page.getByRole("link",{name:"Manage",exact:true}).nth(1).click();
+    await backToSites();
+    await selectSite(1);
     await remount(shared);
     check(await page.locator("#shared-create-login").inputValue()===sharedName&&await page.locator("#shared-create-password").inputValue()==="","Shared intent without password restored");
     check(await page.locator("#link-identity option").filter({hasText:sharedName}).count()===1,"One committed shared identity");
@@ -233,11 +243,11 @@ async function checkManagementBrowser(page, context, { management, control, publ
     const linkId=await interrupted("create-linked",linked,"Link a shared identity to this site");
     await remount(linked);
     check(await page.locator("#link-identity").inputValue()===sharedId&&await countAccount(sharedName)===1,"Retained membership and exact selected identity");
-    await page.getByRole("link",{name:"Back to sites",exact:true}).click();
-    await page.getByRole("link",{name:"Manage",exact:true}).nth(0).click();
+    await backToSites();
+    await selectSite(0);
     check(await linked.getByRole("button",{name:"Retry creation",exact:true}).count()===0,"Membership recovery must not cross site targets");
-    await page.getByRole("link",{name:"Back to sites",exact:true}).click();
-    await page.getByRole("link",{name:"Manage",exact:true}).nth(1).click();
+    await backToSites();
+    await selectSite(1);
     await linked.getByRole("button",{name:"Retry creation",exact:true}).waitFor();
     await retry("create-linked",linked,linkId,"The existing account or identity matches this request.");
     check(await countAccount(sharedName)===1,"No duplicate membership");
