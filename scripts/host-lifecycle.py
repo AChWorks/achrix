@@ -522,31 +522,110 @@ class Installation:
                 "native_plan": plan,
                 "effects": "Stage selected artifact; stop owned service; apply listed native migrations; activate and probe loopback. Retain external configuration and site data."}
 
-    def pending_site_activation(self):
+    def pending_activation(self):
+        """A selected native effect still awaits owned service verification."""
         if not self.last.exists():
             return None
         receipt = read_json(self.last)
-        if receipt.get("kind") in ("capture", "restore") and receipt["phase"] == "activation_pending":
-            return receipt
-        return None
+        return receipt if receipt["phase"] == "activation_pending" else None
+
+    @staticmethod
+    def activation_message(receipt):
+        kind = receipt.get("kind", "apply")
+        label = "Update" if kind == "apply" else kind.capitalize()
+        return f"{label} service activation is pending; reconcile that operation first"
+
+    def validate_update_plan(self, receipt, plan, complete=False):
+        prior = receipt["plan"]
+        require(prior["installation"] == plan["installation"] and prior["build"] == plan["build"]
+                and prior["registered_sites"] == plan["registered_sites"]
+                and prior["configured_sites"] == plan["configured_sites"],
+                "Retained build or site inventory changed since the transition was reviewed")
+        previous_targets = {target["scope"]: target for target in prior["targets"]}
+        require(set(previous_targets) == {target["scope"] for target in plan["targets"]},
+                "Retained migration targets changed since review")
+        for target in plan["targets"]:
+            prior_target = previous_targets[target["scope"]]
+            require(prior_target["database_identity"] == target["database_identity"],
+                    "Physical PostgreSQL target changed since the transition was reviewed")
+            pending, remaining = prior_target["pending"], target["pending"]
+            require(len(remaining) <= len(pending) and pending[len(pending) - len(remaining):] == remaining,
+                    "Native migration history no longer matches the reviewed forward plan")
+            if complete:
+                require(not remaining, "Selected update still has pending native migrations")
+
+    def activate_update(self, receipt, timeout):
+        # The same exact receipt survives the pending-to-last rename and
+        # any interruption of service activation, including a healthy
+        # process whose acknowledgement was lost. Never reselect a build.
+        digest = receipt["candidate"]
+        self.maintenance_idle()
+        require(self.active() == digest and self.configuration_identity() == receipt["configuration"],
+                "Protected installation changed during update activation")
+        self.ensure_unit()
+        receipt["phase"] = "activation_pending"
+        if self.pending.exists():
+            write_json(self.pending, receipt)
+            os.replace(self.pending, self.last)
+            sync_dir(self.root)
+        else:
+            require(self.pending_activation() == receipt,
+                    "Exact retained update activation receipt changed")
+        self.start_owned(digest, timeout)
+        require(self.active() == digest and self.configuration_identity() == receipt["configuration"],
+                "Protected installation changed during update activation")
+        receipt["phase"] = "verified"
+        write_json(self.last, receipt)
+        print(f"Verified active artifact {digest}; registered database/root readiness and local service health passed. External ingress and administrator login require separate verification.")
 
     def apply(self, archive, digest, yes, timeout, plan_only=False, release=None, expected_review=None, prepare_web=None):
-        activation = self.pending_site_activation()
-        require(not activation,
-                f"{activation['kind'].capitalize()} service activation is pending; reconcile that operation first" if activation else "")
-        if self.pending.exists():
-            require(read_json(self.pending).get("kind", "apply") == "apply",
-                    "A different lifecycle transition is pending; reconcile it before staging an update")
-        tree, build = self.stage(archive, digest, release)
-        self.owned_unit()
+        digest = exact_digest(digest)
+        activation = self.pending_activation()
+        pending = self.pending.exists()
+        if activation:
+            require(not pending and activation.get("kind", "apply") == "apply"
+                    and activation["candidate"] == digest, self.activation_message(activation))
+        retained = activation or (read_json(self.pending) if pending else None)
         configuration = self.configuration_identity()
+        previous = self.active()
+        if retained is not None:
+            require(retained.get("kind", "apply") == "apply",
+                    "A different lifecycle transition is pending; reconcile it before staging an update")
+            require(retained["candidate"] == digest and retained["configuration"] == configuration
+                    and previous in (retained["previous"], digest),
+                    "A different or drifted transition is pending; reconcile its exact retained identity first")
+            if retained["phase"] == "activation_pending":
+                require(previous == digest, "Retained selected update differs from the active artifact")
+            if release is not None and retained.get("selected_release") is not None:
+                require(release.record() == retained["selected_release"],
+                        "Trusted release selection differs from the exact retained update")
+            if prepare_web is not None:
+                require(retained.get("web") == prepare_web, "Retained web admission differs")
+            # The durable receipt proves staging already happened. Do not
+            # restage from another archive or depend on the original download.
+            tree, build = self.release(digest)
+        else:
+            tree, build = self.stage(archive, digest, release)
+        self.owned_unit()
         plan = self.native_plan(tree, build)
         require(configuration == self.configuration_identity(), "Protected configuration changed while planning; review again")
+        if retained is not None:
+            self.validate_update_plan(retained, plan, complete=retained["phase"] == "activation_pending")
         preview = self.preview(digest, plan)
-        if release is not None:
-            preview["selected_release"] = release.record()
+        selection = release.record() if release is not None else None
+        if retained is not None:
+            selection = retained.get("selected_release")
+        if selection is not None:
+            preview["selected_release"] = selection
+        if retained is not None:
+            preview["retained_transition"] = self.transition_summary(retained)
+            if retained["phase"] == "activation_pending":
+                preview["effects"] = "Verify the selected artifact and native readiness; resume only the exact owned service activation. No new update or migration."
+        review = {"preview": preview, "configuration": configuration}
+        if retained is not None:
+            review["retained"] = retained
         preview["review_digest"] = hashlib.sha256(json.dumps(
-            {"preview": preview, "configuration": configuration},
+            review,
             sort_keys=True, separators=(",", ":")).encode()).hexdigest()
         print(json.dumps(preview, indent=2), flush=True)
         if plan_only:
@@ -554,10 +633,14 @@ class Installation:
         require(yes, "Review the plan and repeat with --yes to authorize these local effects")
         require(expected_review is None or exact_digest(expected_review) == preview["review_digest"],
                 "Update review changed; inspect the current plan before applying")
-        previous = self.active()
-        if previous == digest and not self.pending.exists() and self.last.exists():
+        if retained is not None and retained["phase"] == "activation_pending":
+            if prepare_web is not None:
+                return {"phase": retained["phase"], "artifact": digest}
+            self.activate_update(retained, timeout)
+            return
+        if retained is None and previous == digest and self.last.exists():
             receipt = read_json(self.last)
-            if ((receipt.get("kind", "apply") == "apply"
+            if (((receipt.get("kind", "apply") == "apply" and receipt["phase"] == "verified")
                  or (receipt.get("kind") in ("capture", "restore") and receipt["phase"] in ("verified", "cancelled")))
                     and receipt["candidate"] == digest and receipt.get("configuration") == configuration
                     and not any(target["pending"] for target in plan["targets"])):
@@ -583,25 +666,8 @@ class Installation:
                         write_json(self.last, receipt)
                     print("Exact active artifact and local service health reverified without another migration or restart")
                     return
-        if self.pending.exists():
-            receipt = read_json(self.pending)
-            require(receipt["candidate"] == digest and receipt["configuration"] == configuration
-                    and previous in (receipt["previous"], digest),
-                    "A different or drifted transition is pending; reconcile its exact retained identity first")
-            require(receipt["plan"]["registered_sites"] == plan["registered_sites"]
-                    and receipt["plan"]["configured_sites"] == plan["configured_sites"],
-                    "Retained site inventory changed since the transition was reviewed")
-            previous_targets = {target["scope"]: target for target in receipt["plan"]["targets"]}
-            require(set(previous_targets) == {target["scope"] for target in plan["targets"]},
-                    "Retained migration targets changed since review")
-            for target in plan["targets"]:
-                prior_target = previous_targets[target["scope"]]
-                require(prior_target["database_identity"] == target["database_identity"],
-                        "Physical PostgreSQL target changed since the transition was reviewed")
-                prior = prior_target["pending"]
-                remaining = target["pending"]
-                require(len(remaining) <= len(prior) and prior[len(prior) - len(remaining):] == remaining,
-                        "Native migration history no longer matches the reviewed forward plan")
+        if retained is not None:
+            receipt = retained
         else:
             receipt = {"kind": "apply", "candidate": digest, "previous": previous, "configuration": configuration,
                        "plan": plan, "phase": "prepared"}
@@ -629,31 +695,22 @@ class Installation:
                 self.native(tree, "migrate", "--force", migration=target["scope"],
                             topology_revision=configuration["topology"], database_identity=target["database_identity"])
         ready = self.native_plan(tree, build)
-        require(not any(t["pending"] for t in ready["targets"])
-                and {t["scope"]: t["database_identity"] for t in ready["targets"]}
-                    == {t["scope"]: t["database_identity"] for t in plan["targets"]}
-                and ready["registered_sites"] == plan["registered_sites"]
-                and self.configuration_identity() == configuration,
-                "Native migration/readiness or retained inventory is not verified")
+        self.validate_update_plan(receipt, ready, complete=True)
+        require(self.configuration_identity() == configuration,
+                "Protected configuration changed before update selection")
         receipt["phase"] = "switching"
         write_json(self.pending, receipt)
         self.switch(digest)
-        self.ensure_unit()
-        receipt["phase"] = "activation_pending"
-        write_json(self.pending, receipt)
-        # Only now may systemd start the selected build, including after a
-        # reboot. A lost acknowledgement is recoverable from current/last.
-        os.replace(self.pending, self.last)
-        sync_dir(self.root)
-        self.start_owned(digest, timeout)
-        receipt["phase"] = "verified"
-        write_json(self.last, receipt)
-        print(f"Verified active artifact {digest}; registered database/root readiness and local service health passed. External ingress and administrator login require separate verification.")
+        self.activate_update(receipt, timeout)
 
     @staticmethod
     def transition_summary(receipt):
         value = {"kind": receipt.get("kind", "apply"), "artifact": receipt.get("candidate"),
                  "phase": receipt["phase"]}
+        if value["kind"] == "apply":
+            value["previous_artifact"] = receipt["previous"]
+            if receipt.get("web"):
+                value["operation_id"] = receipt["web"]["operation_id"]
         if value["kind"] in ("capture", "restore"):
             keys = ("operation_id", "site", "resume_service")
             keys += ("output",) if value["kind"] == "capture" else ("bundle", "sha256")
@@ -752,9 +809,9 @@ class Installation:
         state = self.owned_unit()
         receipt = None
         pending = self.pending.exists()
-        activating = self.pending_site_activation()
-        require(not activating or (activating["kind"] == kind and activating["operation_id"] == operation_id),
-                f"{activating['kind'].capitalize()} service activation is pending; reconcile that operation first" if activating else "")
+        activating = self.pending_activation()
+        require(not activating or (activating.get("kind", "apply") == kind and activating["operation_id"] == operation_id),
+                self.activation_message(activating) if activating else "")
         if pending:
             receipt = read_json(self.pending)
             require(receipt.get("kind") == kind, "A different lifecycle transition is pending")
@@ -889,7 +946,7 @@ class Installation:
         return result
 
     def setup(self, site=None):
-        require(not self.pending.exists() and not self.pending_site_activation(),
+        require(not self.pending.exists() and not self.pending_activation(),
                 "Resume the pending transition before setup")
         digest = self.active()
         require(digest is not None, "Install an exact artifact first")
@@ -910,7 +967,7 @@ class Installation:
         return result
 
     def restart(self, timeout):
-        require(not self.pending.exists() and not self.pending_site_activation(),
+        require(not self.pending.exists() and not self.pending_activation(),
                 "A transition is pending; resume it instead of restarting")
         digest = self.active()
         require(digest is not None, "No managed artifact is installed")
@@ -920,9 +977,8 @@ class Installation:
         print("Verified restart and local service health")
 
     def removal_receipt(self):
-        activation = self.pending_site_activation()
-        require(not activation,
-                f"{activation['kind'].capitalize()} service activation is pending; reconcile that operation first" if activation else "")
+        activation = self.pending_activation()
+        require(not activation, self.activation_message(activation) if activation else "")
         retired = self.root / ".removing-releases"
         if self.pending.exists():
             receipt = read_json(self.pending)
@@ -1217,8 +1273,7 @@ class WebOperations:
     def review(self, principal, context_site, task_id, operation):
         task = self.selected(principal, context_site, task_id)
         receipt = self.latest()
-        recovering = bool(self.install.pending.exists() or self.install.pending_site_activation()
-                          or (receipt and receipt.get("phase") == "activation_pending"))
+        recovering = bool(self.install.pending.exists() or self.install.pending_activation())
         require(not self.worker_active(), "Installation operation is already running; refresh status")
         if recovering:
             require(self.matches(receipt, principal, task, operation),

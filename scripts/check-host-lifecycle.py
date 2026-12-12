@@ -5,6 +5,7 @@
 Called only by check-postgres.sh, with its independently owned test DBs.
 Optional prior artifacts are exact retained development builds, not releases.
 """
+from concurrent.futures import ThreadPoolExecutor
 import errno
 import fcntl
 import hashlib
@@ -243,7 +244,7 @@ def setup_first_site(helper, install, password):
           "Menu reports observed local health and registered management address")
     print("PASS: actual PTY menu setup, confirmed native registration, observed local health and site address")
 
-def terminal_journey(helper, install, prompts, secret=None, site=None):
+def terminal_journey(helper, install, prompts, secret=None, site=None, resizes=None):
     argv = [sys.executable, str(helper), "--root", str(install), "menu"]
     if site:
         argv += ["--site", site]
@@ -252,6 +253,8 @@ def terminal_journey(helper, install, prompts, secret=None, site=None):
         os.environ.setdefault("TERM", "xterm-256color")
         os.execv(sys.executable, argv)
     transcript, buffer, index = b"", b"", 0
+    resizes = resizes or {}
+    resized = {}
     try:
         fcntl.ioctl(fd, termios.TIOCSWINSZ, struct.pack("HHHH", 35, 120, 0, 0))
         deadline = time.monotonic() + 180
@@ -271,7 +274,22 @@ def terminal_journey(helper, install, prompts, secret=None, site=None):
                     buffer += chunk
                     if index < len(prompts) and prompts[index][0] in buffer:
                         time.sleep(0.12)
-                        os.write(fd, prompts[index][1] + b"\r")
+                        answer = prompts[index][1]
+                        if index in resizes:
+                            # Resize a live foreground PTY after partially
+                            # entering an answer, not only before launch.
+                            split = len(answer) // 2
+                            if split:
+                                os.write(fd, answer[:split])
+                            before = struct.unpack("HHHH", fcntl.ioctl(fd, termios.TIOCGWINSZ, b"\0" * 8))[:2]
+                            rows, columns = resizes[index]
+                            check(before != (rows, columns), "Actual terminal size must change")
+                            fcntl.ioctl(fd, termios.TIOCSWINSZ, struct.pack("HHHH", rows, columns, 0, 0))
+                            after = struct.unpack("HHHH", fcntl.ioctl(fd, termios.TIOCGWINSZ, b"\0" * 8))[:2]
+                            check(after == (rows, columns), "Live PTY reports the requested size")
+                            resized[index] = (before, after)
+                            answer = answer[split:]
+                        os.write(fd, answer + b"\r")
                         index += 1
                         buffer = b""
             if eof:
@@ -286,6 +304,9 @@ def terminal_journey(helper, install, prompts, secret=None, site=None):
                       "Managed terminal journey failed: " + diagnostic[-1800:])
                 if secret:
                     check(secret.encode() not in transcript, "Native setup echoed the password")
+                check(set(resized) == set(resizes), "Every requested live PTY resize was observed")
+                if resized:
+                    print("PASS: actual live PTY size changes " + json.dumps(list(resized.values())))
                 return transcript
         diagnostic = transcript.decode(errors="replace")
         if secret:
@@ -397,14 +418,20 @@ def fresh_fixture(root, prefix, candidate, helper, environment, receipt):
         else:
             args += [(b"Enter to return): ", b"2"), (b"Trusted local artifact", str(candidate).encode()),
                      (b"Expected SHA256", digest(candidate).encode())]
+        review_index = len(args)
         args += [(b"Apply this exact update plan", b"n"), (b"Choose task: ", b"4")]
-        if receipt:
-            args += [(b"Enter to return): ", b"1"), (b"Trusted release receipt", b"")]
-        else:
-            args += [(b"Enter to return): ", b"2"), (b"Trusted local artifact", b""), (b"Expected SHA256", b"")]
+        field = b"Trusted release receipt" if receipt else b"Trusted local artifact"
+        choice = b"1" if receipt else b"2"
+        # Back out of the retained field, then use its still-retained value.
+        args += [(b"Enter to return): ", choice), (field, b":back"), (b"Choose task: ", b"4"),
+                 (b"Enter to return): ", choice), (field, b"")]
+        if not receipt:
+            args += [(b"Expected SHA256", b"")]
         args += [(b"Apply this exact update plan", b"y"), (b"Choose task: ", b"7"),
                  (b"Remove the reviewed owned artifacts", b"n"), (b"Choose task: ", b"0")]
-        transcript = terminal_journey(helper, install, args)
+        # First shrink during entry of the selected artifact/receipt path;
+        # then expand during the active review before cancellation/reentry.
+        transcript = terminal_journey(helper, install, args, resizes={3: (24, 64), review_index: (40, 132)})
         check(b"Choose one of the listed tasks." in transcript
               and b"Apply not requested" in transcript
               and b"Exact active artifact and local service health reverified" in transcript
@@ -413,7 +440,7 @@ def fresh_fixture(root, prefix, candidate, helper, environment, receipt):
         check(host.unit_state(unit)["MainPID"] == pid and not (install / "transition.json").exists(),
               "Review cancellation and exact same-build replay keep running service")
         assert_actor(port, "/", cookies)
-        print("PASS: actual PTY invalid input, review cancellation, retained inputs, exact update/reentry and removal cancellation")
+        print("PASS: actual PTY resize during partial input and active review, back, invalid input, retained inputs, exact update/reentry and removal cancellation")
         sample_managed(unit, port, [("/", cookies)], [database, site_database], "single-site fresh")
         # Explicit activation via the enabled unit is a real manager-start
         # observation, not an operating-system boot or reboot claim.
@@ -695,7 +722,141 @@ def wait_web_receipt(install, operation, timeout=90, capture_recovery=None):
     raise AssertionError(f"Web operation did not verify; retained phase: {host.read_json(pending).get('phase') if pending.exists() else 'none'}")
 
 
-def qualify_distinct_web_update(install, prefix, unit, port, cookies_a, cookies_b, receipt, candidate):
+def occupy_update_port(blocker, install, operation, candidate, port):
+    """Disposable external listener, after the owning adapter drains and checks its port."""
+    end = time.monotonic() + 30
+    pending = install / "transition.json"
+    while time.monotonic() < end:
+        try:
+            record = host.read_json(pending)
+        except (FileNotFoundError, host.HostError):
+            if pending.exists():
+                raise
+            time.sleep(.002)
+            continue
+        if (record.get("web", {}).get("operation_id") == operation and
+                record["candidate"] == candidate and record["phase"] == "migrating"):
+            # 'migrating' is durably written only after available_port()
+            # and the post-drain native plan. No product failure hooks.
+            blocker.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            blocker.bind(("127.0.0.1", port))
+            blocker.listen(1)
+            return
+        time.sleep(.002)
+    raise AssertionError("Did not observe the exact drained update boundary")
+
+
+def recover_failed_update(helper, install, unit, port, principal, site, task, operation, old, candidate, receipt, cookies):
+    last = install / "last-transition.json"
+    pending = install / "transition.json"
+    retained_bytes = last.read_bytes()
+    retained = json.loads(retained_bytes)
+    expected = digest(candidate)
+    check(retained["kind"] == "apply" and retained["phase"] == "activation_pending"
+          and retained["previous"] == old and retained["candidate"] == expected
+          and retained["web"]["operation_id"] == operation
+          and retained["selected_release"] == host.release_module().read_receipt(receipt).record()
+          and not pending.exists(), "Exact accepted post-switch update and provenance retained")
+    check((install / "current").resolve() == install / "releases" / expected / "tree",
+          "Distinct build actually selected before failed activation")
+    state = host.unit_state(unit)
+    check(state["MainPID"] == "0" and state["Result"] == "start-limit-hit",
+          "Observed actual systemd start-limit failure of the owned app")
+    print("PASS: actual distinct-build web update selected its candidate but failed owned service activation because of a fixture loopback collision")
+
+    def unchanged():
+        check(last.read_bytes() == retained_bytes and not pending.exists()
+              and (install / "current").resolve() == install / "releases" / expected / "tree"
+              and host.unit_state(unit)["MainPID"] == "0",
+              "Competing/reviewed operation must preserve exact unresolved receipt, selection and service")
+
+    observed = json.loads(invoke(helper, install, "status", capture=True))
+    check(observed["last_transition"]["phase"] == "activation_pending"
+          and observed["last_transition"]["operation_id"] == operation
+          and observed["last_transition"]["previous_artifact"] == old
+          and not observed["running_exact_artifact"], "Protected status exposes the exact unresolved update")
+    message = "Update service activation is pending"
+    competing = ["--artifact", install.parent / "not-admitted.tar.gz", "--sha256", old]
+    for mode in ("plan", "apply"):
+        invoke(helper, install, mode, *competing, *(["--yes"] if mode == "apply" else []), failure=message)
+        unchanged()
+    for kind, resource in (("capture", ["--output", install.parent / "competing.zip"]),
+                           ("restore", ["--bundle", install.parent / "competing.zip", "--sha256", "0"*64])):
+        for mode in ("--plan", "--yes"):
+            invoke(helper, install, kind, "--site", site, "--operation-id", str(uuid.uuid4()), *resource, mode, failure=message)
+            unchanged()
+    invoke(helper, install, "setup", "--site", site, failure="Resume the pending transition before setup")
+    unchanged()
+    invoke(helper, install, "restart", failure="A transition is pending")
+    unchanged()
+    invoke(helper, install, "remove", "--yes", failure=message)
+    unchanged()
+    web_args = ["--scope", principal["scope"], "--account", principal["account"],
+                "--credential", principal["credential"], "--site", site, "--task", task]
+    invoke(helper, install, "web-review", *web_args, "--operation-id", str(uuid.uuid4()),
+           failure="A different retained operation requires protected recovery")
+    unchanged()
+    web_review = json.loads(invoke(helper, install, "web-review", *web_args, "--operation-id", operation, capture=True))
+    check(web_review["phase"] == "activation_pending" and web_review["artifact"] == expected
+          and web_review["previous_artifact"] == old and web_review["operation_id"] == operation,
+          "Web and terminal observe the same unresolved update")
+    unchanged()
+
+    # Exact protected recovery also refuses protected configuration drift,
+    # before service or receipt changes. Only fixture configuration bytes
+    # are temporarily changed; restore them before any real activation.
+    topology = Path(host.read_json(install / "host.json")["topology"])
+    original = topology.read_bytes()
+    try:
+        topology.write_bytes(original + b"\n")
+        invoke(helper, install, "plan", *artifact_args(candidate, receipt),
+               failure="different or drifted transition")
+        unchanged()
+    finally:
+        topology.write_bytes(original)
+
+    # Exact staged identity is sufficient; the original archive need not
+    # be present for post-switch activation. Preserve the trusted selection
+    # and exact native plan rather than replacing the receipt with a new one.
+    staged = ["--artifact", install.parent / "not-admitted.tar.gz", "--sha256", expected]
+    review = json.loads(invoke(helper, install, "plan", *staged, capture=True))
+    check(review["retained_transition"]["phase"] == "activation_pending"
+          and review["retained_transition"]["operation_id"] == operation
+          and review["selected_release"] == retained["selected_release"]
+          and not any(target["pending"] for target in review["native_plan"]["targets"]),
+          "Review exact staged update, original release and completed native migrations")
+    unchanged()
+    invoke(helper, install, "apply", *staged, "--yes", "--expected-review", "0"*64,
+           failure="Update review changed")
+    unchanged()
+    invoke(helper, install, "apply", *staged, "--yes", "--expected-review", review["review_digest"])
+    verified = {**retained, "phase": "verified"}
+    check(host.read_json(last) == verified and not pending.exists(), "Only the exact retained activation phase changed")
+    observed = json.loads(invoke(helper, install, "status", capture=True))
+    check(observed["running_exact_artifact"] and observed["owned_loopback_listener"] and http_ready(port),
+          "Actual selected service and local health verified after exact terminal recovery")
+    print("PASS: unresolved update blocks competing CLI/web operations and drift, exact terminal recovery preserves original native plan, release, web principal and operation identity")
+
+    # Model only the later acknowledgement boundary on the actual healthy
+    # selected build. The current native helper must reconcile through real
+    # HTTP review/dispatch without restarting or selecting another artifact.
+    pid = host.unit_state(unit)["MainPID"]
+    with host.Installation(install).locked():
+        host.write_json(last, retained)
+    intent = {"task": task, "operation_id": operation}
+    status, web_review = web_post(port, "review", intent, cookies)
+    check(status == 200 and web_review["phase"] == "activation_pending", "Actual web recovery review")
+    status, _ = web_post(port, "apply", {**intent, "review_digest": web_review["review_digest"]}, cookies)
+    check(status == 200, "Actual web recovery dispatch of the exact retained intent")
+    check(wait_web_receipt(install, operation) == verified and host.unit_state(unit)["MainPID"] == pid,
+          "Exact healthy update acknowledgement recovery does not restart or replace the receipt")
+    worker = unit.removesuffix(".service") + "-web-operation.service"
+    wait_until(lambda: host.unit_state(worker)["ActiveState"] in ("inactive", "failed"),
+               "Exact update coordinator did not finish")
+    print("PASS: modeled lost update activation acknowledgement on real healthy build; actual web recovery preserves receipt and PID")
+
+
+def qualify_distinct_web_update(helper, install, prefix, unit, port, cookies_a, cookies_b, receipt, candidate):
     """Real previous managed build -> trusted distinct candidate through web."""
     check(receipt is not None, "Exact trusted candidate release receipt required")
     site = os.environ["SITE_A"]
@@ -719,8 +880,27 @@ def qualify_distinct_web_update(install, prefix, unit, port, cookies_a, cookies_
         status, review = web_post(port, "review", intent, cookies_a)
         check(status == 200 and review["artifact"] == expected and review["phase"] == "review_required",
               f"Exact trusted distinct-build review: {status}, {review}")
-        status, _ = web_post(port, "apply", {**intent, "review_digest": review["review_digest"]}, cookies_a, disconnect=True)
-        check(status in (None, 200), f"Actual distinct update dispatch: {status}")
+        payload = {**intent, "review_digest": review["review_digest"]}
+        if os.environ.get("ACHRIX_TEST_UPDATE_ACTIVATION_FAILURE") == "1":
+            with socket.socket() as blocker, ThreadPoolExecutor(max_workers=1) as pool:
+                waiting = pool.submit(occupy_update_port, blocker, install, op, expected, port)
+                status, _ = web_post(port, "apply", payload, cookies_a, disconnect=True)
+                check(status in (None, 200), f"Actual distinct update dispatch: {status}")
+                waiting.result()
+                def failed():
+                    if not (install / "last-transition.json").exists():
+                        return False
+                    record = host.read_json(install / "last-transition.json")
+                    state = host.unit_state(unit)
+                    return (record.get("web", {}).get("operation_id") == op
+                            and record["phase"] == "activation_pending"
+                            and state["Result"] == "start-limit-hit" and state["MainPID"] == "0"
+                            and host.unit_state(worker)["ActiveState"] in ("inactive", "failed"))
+                wait_until(failed, "Actual post-switch activation failure was not observed", timeout=60)
+            recover_failed_update(helper, install, unit, port, principal, site, task, op, old, candidate, receipt, cookies_a)
+        else:
+            status, _ = web_post(port, "apply", payload, cookies_a, disconnect=True)
+            check(status in (None, 200), f"Actual distinct update dispatch: {status}")
         result = wait_web_receipt(install, op)
         check(result["previous"] == old and result["candidate"] == expected, "Retained previous and candidate identity")
         check(result["selected_release"] == host.release_module().read_receipt(receipt).record(), "Trusted release identity retained")
@@ -901,7 +1081,7 @@ def fixture():
             cookies_b = login(port, "/team", "synthetic-local-b-password")
             before = {scope: snapshot_database(prefix + "_" + scope) for scope in ("a", "b")}
         if previous_path and os.environ.get("ACHRIX_TEST_WEB_UPGRADE") == "1":
-            qualify_distinct_web_update(install, prefix, unit, port, cookies_a, cookies_b, receipt, candidate)
+            qualify_distinct_web_update(helper, install, prefix, unit, port, cookies_a, cookies_b, receipt, candidate)
         elif previous_path:
             # Create only a disposable modeled durable boundary using the
             # same actual candidate stage/native plan. No product failpoint.
