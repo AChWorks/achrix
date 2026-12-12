@@ -232,6 +232,16 @@ if [[ -n "${ACHRIX_TEST_UPGRADE_FROM:-}" ]]; then
         test "$(psql -X -At -d "${FIXTURE_PREFIX}_$scope" -c 'SELECT count(*) FROM migrations')" = 7
     done
     echo 'PASS: distinct prior build, explicit forward site migration, exact registration and retained ownership/accounts/credentials/sessions/private data'
+else
+    # New optional installed language, deliberately added only after stopping
+    # the first process. No Rust or browser build occurs during this transition.
+    cat >"$FIXTURE_DIR/resources/lang/de.ftl" <<'FTL'
+language-name = Deutsch
+language-direction = ltr
+settings = Einstellungen <Test>
+FTL
+    printf 'invalid Fluent catalog\n' >"$FIXTURE_DIR/resources/lang/it.ftl"
+    export ACHRIX_TEST_INSTALLED_LANGUAGE=de
 fi
 start_app
 python3 tests/support/management_https.py after

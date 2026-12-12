@@ -2,6 +2,7 @@
 import {Link,router} from '@inertiajs/react'
 import {Fragment,lazy,Suspense,useEffect,useRef,useState,type FormEvent} from 'react'
 import type {JSONContent} from '@tiptap/core'
+import type {Translate} from '../language'
 const RichDocument=lazy(()=>import('./RichDocument'))
 
 export type Workspace={site:string;actor_key:string;public_address:string;management_address:string;selected_site?:string|null;can_read:boolean;can_edit:boolean;can_media:boolean;can_publish:boolean}
@@ -25,7 +26,7 @@ type PublicSettingsView={head_revision:string|null;selected_revision:string|null
 type Review={settings_pending:boolean;intended_settings:string|null;active_settings:string|null;renderer_pending:boolean;origin_pending:boolean;robots:RobotsPlan;dependency_digest:string;proposed_settings:PublicSettingsValue;previous_settings:PublicSettingsValue;affected_articles:number|null;intent_version:string;active_generation:string|null;serving_configured:boolean;pointer_matches:boolean;prepared_operation:string|null;resume_operation:ApplyIntent|null;pending_count:number;pending:Page<Pending>}
 export type EditorialProps={public_settings?:PublicSettingsView;editorial_context?:Workspace;content_rows?:Page<Summary>;open_revision?:Revision;revision_history?:Page<History>;new_content_id?:string;new_document?:JSONContent;schema_version?:number;media_rows?:Page<MediaItem>;publication_review?:Review}
 type Props=EditorialProps&{screen:string;csrf:string;locale:string}
-type T=(key:string)=>string
+type T=Translate
 type RequestProps={p:Props;t:T}
 type Draft={operation_id:string;content_id:string;expected_head:string|null;kind:'post'|'page';schema_version:number;title:string;description:string;route:string;language:string;direction:'ltr'|'rtl'|'auto';document:JSONContent}
 type Receipt={operation_id:string;content_id:string;revision_id:string}
@@ -391,7 +392,7 @@ function Publication({p,t}:RequestProps){
     else setMessage('publication_uncertain')
   }catch(error){if(alive.current){if(known(error)&&!retrying){remember(null);setMessage('publication_review_required');await refresh(undefined,true)}else setMessage(failureMessage(error,'publication_uncertain'))}}finally{if(alive.current)setBusy(false)}}
   return <section className={panel+' space-y-4'}><p className="text-sm text-slate-600">{t('publication_help')}</p><dl className="grid gap-3 rounded-lg bg-slate-50 p-4 text-sm"><div><dt className="text-slate-500">{t('active_generation')}</dt><dd className="break-all"><bdi>{review.active_generation||t('not_published')}</bdi></dd></div><div><dt className="text-slate-500">{t('pending_changes')}</dt><dd className="font-semibold">{new Intl.NumberFormat(p.locale).format(review.pending_count)}</dd></div></dl>
-    {(review.settings_pending||review.renderer_pending||review.origin_pending)&&<section className="space-y-3 rounded-lg border border-slate-200 p-3"><h2 className="font-semibold">{t('settings_publication_changes')}</h2>{review.settings_pending&&<><p className="break-all text-xs"><bdi>{review.active_settings||t('settings_builtin')}</bdi> → <bdi>{review.intended_settings||t('settings_builtin')}</bdi></p><SettingsChanges before={review.previous_settings} after={review.proposed_settings} t={t}/></>}{review.renderer_pending&&<p className="text-sm">{t('renderer_pending')}</p>}{review.origin_pending&&<p className="text-sm">{t('origin_pending')}</p>}{review.affected_articles!==null&&<p className="text-sm">{t('affected_articles')}: {new Intl.NumberFormat(p.locale).format(review.affected_articles)}</p>}<RobotsSummary value={review.robots} t={t}/></section>}
+    {(review.settings_pending||review.renderer_pending||review.origin_pending)&&<section className="space-y-3 rounded-lg border border-slate-200 p-3"><h2 className="font-semibold">{t('settings_publication_changes')}</h2>{review.settings_pending&&<><p className="break-all text-xs"><bdi>{review.active_settings||t('settings_builtin')}</bdi> → <bdi>{review.intended_settings||t('settings_builtin')}</bdi></p><SettingsChanges before={review.previous_settings} after={review.proposed_settings} t={t}/></>}{review.renderer_pending&&<p className="text-sm">{t('renderer_pending')}</p>}{review.origin_pending&&<p className="text-sm">{t('origin_pending')}</p>}{review.affected_articles!==null&&<p className="text-sm">{t('publication_affected_count',{count:review.affected_articles})}</p>}<RobotsSummary value={review.robots} t={t}/></section>}
     {!review.serving_configured&&<p role="alert" className="text-sm">{t('serving_not_configured')}</p>}
     {!review.pointer_matches&&<p role="alert" className="text-sm">{t('publication_uncertain')}</p>}
     {review.prepared_operation&&<p className="break-all text-sm">{t('prepared_operation')} · <bdi>{review.prepared_operation}</bdi></p>}

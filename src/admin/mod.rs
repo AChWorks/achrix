@@ -215,8 +215,8 @@ async fn show(auth: Auth<Principal>, session: Session, request: Request) -> Resu
         props! {
             "locale" => &lang.locale,
             "direction" => &lang.direction,
-            "languages" => lang.options,
-            "messages" => lang.messages,
+            "languages" => &lang.options,
+            "language_sources" => lang.sources(),
             "address" => resolved.binding.address(),
             "scope" => resolved.scope.kind(),
             "csrf" => session.token(),
@@ -476,10 +476,9 @@ pub(crate) fn session_transition_failure(status: u16) -> Result<Response> {
         "session_transition_conflict"
     };
     let message = language
-        .messages
-        .get(key)
+        .format(key, None)
         .ok_or_else(|| laravel::Error::msg("Missing session transition message"))?;
-    Ok(Response::new(message.clone())
+    Ok(Response::new(message)
         .with_status(status)
         .with_header("x-achrix-session-transition", "unconfirmed")
         .with_header("cache-control", "private, no-store")

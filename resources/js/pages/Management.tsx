@@ -1,7 +1,8 @@
 import { Link, router, useForm } from '@inertiajs/react'
-import { lazy, Suspense, useEffect, useRef, useState, type FormEvent, type ReactNode } from 'react'
+import { lazy, Suspense, useEffect, useMemo, useRef, useState, type FormEvent, type ReactNode } from 'react'
 
 import type { EditorialProps } from './Editorial'
+import { translator, type Translate, type LanguageSource } from '../language'
 const Editorial = lazy(() => import('./Editorial'))
 type Grants = { administrator: boolean; content_read: boolean; draft_edit: boolean }
 type Account = { id: string; creation_id: string; epoch: string; credential_id: string | null; login: string | null; kind: 'local' | 'shared' | 'unlinked'; enabled: boolean; credential_enabled: boolean; grants: Grants }
@@ -11,7 +12,7 @@ type Identity = { id: string; login: string; enabled: boolean }
 type Policy = { default_minutes: number; override_minutes: number | null; effective_minutes: number }
 type Navigation = { home: string; accounts: string; settings: string; sign_in: string; sign_out: string; save_settings: string; create_local: string; create_shared: string; create_linked: string; set_grants: string; associate:string; recover_shared:string; switch_begin:string }
 type Props = EditorialProps & {
-  locale: string; direction: 'ltr' | 'rtl'; languages: { code: string; name: string }[]; messages: Record<string, string>
+  locale: string; direction: 'ltr' | 'rtl'; languages: { code: string; name: string }[]; language_sources: LanguageSource[]
   address: string; scope: 'control' | 'site'; screen: string; csrf: string
   actor?: Actor; selected_address?: string | null; target_kind?: 'control' | 'site'
   navigation: Navigation; login_options?: ('local' | 'shared')[]
@@ -22,7 +23,6 @@ type Props = EditorialProps & {
   switch_destinations?: { id:string; address:string }[]; switch_action?:string;
   can_associate?: boolean; policy?: Policy; notice?: string | null; error?: string | null; errors?: Record<string, string | string[]>
 }
-type Translate = (key: string) => string
 
 const inputClass = 'block w-full rounded-lg border border-slate-300 bg-white px-3 py-2.5 text-slate-900 shadow-sm'
 const primary = 'inline-flex min-h-11 items-center justify-center rounded-lg bg-slate-800 px-4 py-2 font-medium text-white hover:bg-slate-700'
@@ -527,7 +527,7 @@ function Shell({p,t}:{p:Props;t:Translate}) {
   </div>
 }
 export default function Management(p:Props) {
-  const t:Translate=(key)=>p.messages[key]??key
+  const t=useMemo(()=>translator(p.language_sources),[p.language_sources])
   useEffect(()=>{document.documentElement.lang=p.locale;document.documentElement.dir=p.direction},[p.locale,p.direction])
   if(p.screen==='switching')return <Switching p={p} t={t}/>
   return p.screen==='login'||!p.actor?<Login p={p} t={t}/>:<Shell p={p} t={t}/>
