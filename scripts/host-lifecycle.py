@@ -14,6 +14,7 @@ import http.client
 import importlib.util
 import json
 import os
+import platform
 from pathlib import Path
 import re
 import shutil
@@ -291,16 +292,21 @@ class Installation:
         self.release(digest, verify=False)
         return digest
 
-    def stage(self, archive, digest):
+    def stage(self, archive, digest, release=None):
         digest = exact_digest(digest)
         destination = self.releases / digest
         if destination.exists() or destination.is_symlink():
-            return self.release(digest)
+            tree, build = self.release(digest)
+            if release is not None:
+                release_module().verify_build(build, release)
+            return tree, build
         with tempfile.TemporaryDirectory(prefix=".achrix-stage-", dir=self.releases) as tmp:
             slot = Path(tmp) / "slot"
             slot.mkdir(mode=0o700)
             tree = slot / "tree"
             build = artifact_check.verify(archive, digest, tree)
+            if release is not None:
+                release_module().verify_build(build, release)
             # Only execute the selected artifact after exact trusted digest
             # and inventory verification; check actual native compatibility.
             info = json.loads(run([tree / "achrix", "--build-info"], capture=True).stdout)
@@ -474,16 +480,19 @@ class Installation:
                 "native_plan": plan,
                 "effects": "Stage selected artifact; stop owned service; apply listed native migrations; activate and probe loopback. Retain external configuration and site data."}
 
-    def apply(self, archive, digest, yes, timeout, plan_only=False):
+    def apply(self, archive, digest, yes, timeout, plan_only=False, release=None):
         if self.pending.exists():
             require(read_json(self.pending).get("kind", "apply") == "apply",
                     "Ordinary removal is pending; reconcile it before staging an update")
-        tree, build = self.stage(archive, digest)
+        tree, build = self.stage(archive, digest, release)
         self.owned_unit()
         configuration = self.configuration_identity()
         plan = self.native_plan(tree, build)
         require(configuration == self.configuration_identity(), "Protected configuration changed while planning; review again")
-        print(json.dumps(self.preview(digest, plan), indent=2), flush=True)
+        preview = self.preview(digest, plan)
+        if release is not None:
+            preview["selected_release"] = release.record()
+        print(json.dumps(preview, indent=2), flush=True)
         if plan_only:
             return
         require(yes, "Review the plan and repeat with --yes to authorize these local effects")
@@ -521,6 +530,8 @@ class Installation:
         else:
             receipt = {"kind": "apply", "candidate": digest, "previous": previous, "configuration": configuration,
                        "plan": plan, "phase": "prepared"}
+            if release is not None:
+                receipt["selected_release"] = release.record()
             write_json(self.pending, receipt)
         self.stop()
         self.available_port()
@@ -650,11 +661,61 @@ class Installation:
         print("Removed verified executable releases and owned service; retained host configuration, storage, topology, keys, databases and site roots")
 
 
+def release_module():
+    spec = importlib.util.spec_from_file_location("release_source", Path(__file__).with_name("release-source.py"))
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def selected_artifact(archive, digest, receipt):
+    if receipt is None:
+        require(archive is not None and digest is not None,
+                "Choose --artifact and --sha256, or a trusted local --release-receipt")
+        return archive, exact_digest(digest), None
+    require(digest is None, "Choose either --sha256 or --release-receipt")
+    selection = release_module().read_receipt(receipt)
+    return archive if archive is not None else receipt.parent / selection.name, selection.sha256, selection
+
+
+def probe_host(timeout):
+    """Observe local capabilities only; never install, start or alter them."""
+    def observe(args):
+        executable = shutil.which(args[0])
+        if executable is None:
+            return {"state": "missing"}
+        try:
+            completed = subprocess.run([executable, *args[1:]], text=True, capture_output=True,
+                                       timeout=timeout, check=False)
+        except (OSError, subprocess.TimeoutExpired) as exc:
+            return {"state": "unknown", "path": executable, "diagnostic": type(exc).__name__}
+        return {"state": "observed" if completed.returncode == 0 else "nonzero",
+                "path": executable, "exit_code": completed.returncode,
+                "output": (completed.stdout + completed.stderr).strip()}
+    try:
+        libc = os.confstr("CS_GNU_LIBC_VERSION")
+    except (OSError, ValueError, AttributeError):
+        libc = None
+    tools = {name: observe([name, "--version"]) for name in ("psql", "pg_dump", "pg_restore", "tar", "systemd-run")}
+    tools["nginx"] = observe(["nginx", "-v"])
+    manager = observe(["systemctl", "--user", "show", "--property=Version", "--value"])
+    manager["state_observation"] = observe(["systemctl", "--user", "is-system-running"])
+    linger = observe(["loginctl", "show-user", str(os.getuid()), "--property=Linger", "--value"])
+    return {
+        "platform": {"system": platform.system(), "architecture": platform.machine(), "libc": libc,
+                     "python": platform.python_version()},
+        "user_manager": manager, "linger": linger, "tools": tools,
+        "qualification": "Read-only host discovery. A visible executable or running manager does not prove database ownership, native compatibility, boot persistence, ingress, panel support or authority.",
+    }
+
+
 def main():
     os.umask(0o077)
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--root", type=Path, required=True, help="dedicated protected artifact/state directory")
+    parser.add_argument("--root", type=Path, help="dedicated protected artifact/state directory (not needed for probe)")
     sub = parser.add_subparsers(dest="command", required=True)
+    probe = sub.add_parser("probe")
+    probe.add_argument("--timeout", type=float, default=10, help="per-command observation timeout in seconds")
     configure = sub.add_parser("configure")
     configure.add_argument("--topology", type=Path, required=True)
     configure.add_argument("--environment", type=Path, required=True)
@@ -662,8 +723,11 @@ def main():
     configure.add_argument("--health-host", default="127.0.0.1")
     for name in ("plan", "apply"):
         operation = sub.add_parser(name)
-        operation.add_argument("--artifact", type=Path, required=True)
-        operation.add_argument("--sha256", required=True)
+        operation.add_argument("--artifact", type=Path)
+        identity = operation.add_mutually_exclusive_group(required=True)
+        identity.add_argument("--sha256")
+        identity.add_argument("--release-receipt", type=Path,
+                              help="operator-trusted receipt from official release-source fetch")
         if name == "apply":
             operation.add_argument("--yes", action="store_true")
             operation.add_argument("--health-timeout", type=float, default=30)
@@ -677,6 +741,11 @@ def main():
     remove.add_argument("--yes", action="store_true")
     args = parser.parse_args()
     try:
+        if args.command == "probe":
+            require(0 < args.timeout < float("inf"), "Choose a positive finite observation timeout")
+            print(json.dumps(probe_host(args.timeout), indent=2))
+            return
+        require(args.root is not None, "Select the dedicated protected installation --root")
         root = args.root.absolute()
         require(not root.is_symlink(), "Host root must not be a symbolic link")
         if args.command == "configure":
@@ -694,8 +763,9 @@ def main():
             if args.command in ("apply", "restart"):
                 require(args.health_timeout > 0 and args.health_timeout < float("inf"), "Health observation timeout must be positive and finite")
             if args.command in ("plan", "apply"):
-                install.apply(args.artifact, args.sha256, getattr(args, "yes", False),
-                              getattr(args, "health_timeout", 30), args.command == "plan")
+                archive, digest, release = selected_artifact(args.artifact, args.sha256, args.release_receipt)
+                install.apply(archive, digest, getattr(args, "yes", False),
+                              getattr(args, "health_timeout", 30), args.command == "plan", release)
             elif args.command == "setup":
                 require(not install.pending.exists(), "Resume the pending transition before setup")
                 digest = install.active()

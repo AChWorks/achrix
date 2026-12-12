@@ -62,7 +62,8 @@ def native_build(profile, env):
 def collect_files(binary, notices):
     files = {"achrix": binary,
              "scripts/host-lifecycle.py": ROOT / "scripts/host-lifecycle.py",
-             "scripts/check-artifact.py": ROOT / "scripts/check-artifact.py"}
+             "scripts/check-artifact.py": ROOT / "scripts/check-artifact.py",
+             "scripts/release-source.py": ROOT / "scripts/release-source.py"}
     for name in ("LICENSE", "THIRD_PARTY_NOTICES.md", "TRADEMARKS.md"):
         files[name] = ROOT / name
     for name in ("inventory.json", "NOTICES.txt"):

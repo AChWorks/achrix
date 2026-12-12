@@ -142,8 +142,56 @@ def snapshot_files(roots):
     return result
 
 
-def artifact_args(path):
+def artifact_args(path, receipt=None):
+    if receipt is not None:
+        return ["--release-receipt", receipt]
     return ["--artifact", path, "--sha256", digest(path)]
+
+
+def prepare_release_fixture(candidate, admitted, root):
+    # A published release does not exist before its separate Owner gate.
+    # For an actual optimized local build, exercise the entire metadata ->
+    # fetch -> receipt -> native host lifecycle path using only a labeled,
+    # disposable fixture transport. The real bytes are not synthetic.
+    build = json.loads((admitted / "artifact.json").read_text())["build"]
+    if build["profile"] != "release":
+        return None
+    source = host.release_module()
+    tag = "fixture-development-" + build["source_commit"][:12]
+    release_id, asset_id = 1, 2
+    artifact_sha = digest(candidate)
+
+    class LocalRelease:
+        def releases(self, channel, exact_tag):
+            check(channel == "development" and exact_tag == tag, "Exact fixture release selection")
+            return [{"id": release_id, "tag_name": tag, "draft": False,
+                     "prerelease": True, "published_at": "2026-12-12T00:00:00Z"}]
+
+        def commit(self, exact_tag):
+            check(exact_tag == tag, "Exact fixture release tag")
+            return build["source_commit"]
+
+        def assets(self, selected_release):
+            check(selected_release == release_id, "Exact fixture release identity")
+            return [{"id": asset_id, "name": candidate.name, "state": "uploaded",
+                     "size": candidate.stat().st_size, "digest": "sha256:" + artifact_sha}]
+
+        def download(self, selected_asset):
+            check(selected_asset == asset_id, "Exact fixture asset identity")
+            return candidate.open("rb")
+
+    api = LocalRelease()
+    selection = source.resolve(api, "development", tag, build["target"])
+    output = source.fetch(api, selection, root / "release-fixture")
+    print("PASS: exact optimized native artifact admitted through synthetic official metadata transport (not a published Release)")
+    return Path(output["receipt"])
+
+
+def assert_release_transition(install, receipt):
+    if receipt is not None:
+        state = json.loads((install / "last-transition.json").read_text())
+        expected = host.release_module().read_receipt(receipt).record()
+        check(state["selected_release"] == expected, "Verified transition retains exact local release receipt")
 
 
 def invoke(helper, root, *args, **options):
@@ -164,7 +212,7 @@ def wait_prior(port, unit, executable):
     raise AssertionError("Exact prior service did not reach health")
 
 
-def fresh_fixture(root, prefix, candidate, helper, environment):
+def fresh_fixture(root, prefix, candidate, helper, environment, receipt):
     fresh = root / "fresh"
     fresh.mkdir(mode=0o700)
     config = fresh / "config"
@@ -178,21 +226,22 @@ def fresh_fixture(root, prefix, candidate, helper, environment):
     check(host.unit_state(unit)["LoadState"] == "not-found", "Fresh fixture unit already owned")
     try:
         invoke(helper, install, "configure", "--topology", topology, "--environment", environment, "--port", free_port())
-        invoke(helper, install, "plan", *artifact_args(candidate))
+        invoke(helper, install, "plan", *artifact_args(candidate, receipt))
         check(query(database, "SELECT to_regclass('public.migrations') IS NULL") == "t", "Plan does not migrate")
         fd = os.open(config, os.O_RDONLY | os.O_DIRECTORY)
         try:
             fcntl.flock(fd, fcntl.LOCK_SH)
-            invoke(helper, install, "apply", *artifact_args(candidate), "--yes", failure="Installation writers are active")
+            invoke(helper, install, "apply", *artifact_args(candidate, receipt), "--yes", failure="Installation writers are active")
             check(query(database, "SELECT to_regclass('public.migrations') IS NULL") == "t", "Busy migration must leave DB empty")
             check((install / "transition.json").is_file(), "Durable pending transition")
         finally:
             os.close(fd)
-        invoke(helper, install, "apply", *artifact_args(candidate), "--yes")
+        invoke(helper, install, "apply", *artifact_args(candidate, receipt), "--yes")
         state = json.loads(invoke(helper, install, "status", capture=True))
         check(state["running_exact_artifact"] and state["owned_loopback_listener"] and state["enabled"] == "enabled",
               "Fresh exact service and listener")
         check(query(database, "SELECT count(*) FROM migrations") == "8", "Actual initial native migrations")
+        assert_release_transition(install, receipt)
         invoke(helper, install, "remove", "--yes")
         check(host.unit_state(unit)["LoadState"] == "not-found", "Fresh owned unit removed")
         check(query(database, "SELECT count(*) FROM migrations") == "8", "Ordinary removal keeps migrated DB")
@@ -227,13 +276,15 @@ def fixture():
     check(host.unit_state(unit)["LoadState"] == "not-found", "Fixture unit name already owned")
     port = free_port()
     candidate = Path(os.environ["ACHRIX_TEST_HOST_ARTIFACT"]).resolve(strict=True)
-    helper = Path(os.environ["ACHRIX_TEST_ARTIFACT_ROOT"]).resolve(strict=True) / "scripts/host-lifecycle.py"
+    admitted = Path(os.environ["ACHRIX_TEST_ARTIFACT_ROOT"]).resolve(strict=True)
+    helper = admitted / "scripts/host-lifecycle.py"
+    receipt = prepare_release_fixture(candidate, admitted, root)
     previous_path = os.environ.get("ACHRIX_TEST_HOST_PRIOR_ARTIFACT")
     prior_c = os.environ.get("ACHRIX_TEST_HOST_PRIOR_C")
     prior_unit = None
     prior_executable = None
     cookies_a = cookies_b = None
-    fresh_fixture(root, prefix, candidate, helper, environment)
+    fresh_fixture(root, prefix, candidate, helper, environment, receipt)
     try:
         if prior_c:
             prior = Path(prior_c).resolve(strict=True)
@@ -274,7 +325,7 @@ def fixture():
                 assert_actor(port, "/team", cookies_b)
                 print("PASS: exact C sessions survive first managed D installation")
         else:
-            invoke(helper, install, "apply", *artifact_args(candidate), "--yes")
+            invoke(helper, install, "apply", *artifact_args(candidate, receipt), "--yes")
         if cookies_a is None:
             cookies_a = login(port, "/", "synthetic-local-a-password")
             cookies_b = login(port, "/team", "synthetic-local-b-password")
@@ -285,16 +336,21 @@ def fixture():
             with host.Installation(install).locked():
                 owned = host.Installation(install).load()
                 new_digest = digest(candidate)
-                tree, build = owned.stage(candidate, new_digest)
+                selected = host.release_module().read_receipt(receipt) if receipt is not None else None
+                tree, build = owned.stage(candidate, new_digest, selected)
                 plan = owned.native_plan(tree, build)
-                host.write_json(owned.pending, {"kind": "apply", "candidate": new_digest,
+                pending = {"kind": "apply", "candidate": new_digest,
                     "previous": owned.active(), "configuration": owned.configuration_identity(),
-                    "plan": plan, "phase": "prepared"})
+                    "plan": plan, "phase": "prepared"}
+                if selected is not None:
+                    pending["selected_release"] = selected.record()
+                host.write_json(owned.pending, pending)
                 owned.stop()
                 command("systemctl", "--user", "start", unit)
                 check(host.unit_state(unit)["MainPID"] == "0", "Pending transition must inhibit service restart")
             print("PASS: actual persistent systemd condition blocks restart at modeled drained transition boundary")
-        invoke(helper, install, "apply", *artifact_args(candidate), "--yes")
+        invoke(helper, install, "apply", *artifact_args(candidate, receipt), "--yes")
+        assert_release_transition(install, receipt)
         observed = json.loads(invoke(helper, install, "status", capture=True))
         check(observed["artifact"] == digest(candidate) and observed["running_exact_artifact"]
               and observed["owned_loopback_listener"] and observed["enabled"] == "enabled",
@@ -309,7 +365,7 @@ def fixture():
         check(configuration == (digest(topology), digest(environment)), "Protected configuration unchanged")
         (install / "storage/retained.txt").write_text("retained native storage")
         pid = host.unit_state(unit)["MainPID"]
-        invoke(helper, install, "apply", *artifact_args(candidate), "--yes")
+        invoke(helper, install, "apply", *artifact_args(candidate, receipt), "--yes")
         check(host.unit_state(unit)["MainPID"] == pid, "Exact reentry must not restart a healthy same build")
         invoke(helper, install, "restart")
         assert_actor(port, "/", cookies_a)
@@ -326,7 +382,8 @@ def fixture():
               "Actual service and executable removal")
         check((install / "storage/retained.txt").read_text() == "retained native storage",
               "Ordinary removal retains native storage")
-        invoke(helper, install, "apply", *artifact_args(candidate), "--yes")
+        invoke(helper, install, "apply", *artifact_args(candidate, receipt), "--yes")
+        assert_release_transition(install, receipt)
         assert_actor(port, "/", cookies_a)
         assert_actor(port, "/team", cookies_b)
         check(configuration == (digest(topology), digest(environment)), "Retained environment and topology")

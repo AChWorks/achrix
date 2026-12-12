@@ -1,0 +1,267 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: MPL-2.0
+"""Deterministic official-source protocol and exact local admission checks."""
+import hashlib
+import importlib.util
+import io
+import json
+from pathlib import Path
+import tarfile
+import tempfile
+import unittest
+from unittest.mock import patch
+
+spec = importlib.util.spec_from_file_location("release_source", Path(__file__).with_name("release-source.py"))
+release_source = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(release_source)
+host_spec = importlib.util.spec_from_file_location("host", Path(__file__).with_name("host-lifecycle.py"))
+host = importlib.util.module_from_spec(host_spec)
+host_spec.loader.exec_module(host)
+
+SOURCE = "a" * 40
+TARGET = "x86_64-unknown-linux-gnu"
+VERSION = "0.1.0"
+NAME = f"achrix-{VERSION}-{SOURCE[:12]}-{TARGET}-release.tar.gz"
+FILES = {name: name.encode() for name in (
+    "achrix", "LICENSE", "notices/inventory.json", "notices/NOTICES.txt",
+    "public/build/.vite/manifest.json", "resources/views/app.html",
+    "resources/lang/en.ftl", "profiles/nginx/publication.js",
+    "scripts/check-artifact.py", "scripts/host-lifecycle.py", "scripts/release-source.py",
+)}
+
+
+def archive_bytes(**changes):
+    build = {"product": "achrix", "source_commit": SOURCE, "profile": "release",
+             "target": TARGET, "version": VERSION, **changes}
+    manifest = {"format": "achrix-install-artifact-v1", "build": build,
+                "files": {name: {"sha256": hashlib.sha256(data).hexdigest(), "bytes": len(data)}
+                          for name, data in FILES.items()}}
+    stream = io.BytesIO()
+    with tarfile.open(fileobj=stream, mode="w:gz") as archive:
+        for name, data in {"artifact.json": json.dumps(manifest).encode(), **FILES}.items():
+            info = tarfile.TarInfo(name)
+            info.mode = 0o755 if name == "achrix" else 0o644
+            info.size = len(data)
+            archive.addfile(info, io.BytesIO(data))
+    return stream.getvalue()
+
+
+class FixtureGitHub:
+    def __init__(self, data=None):
+        self.data = archive_bytes() if data is None else data
+        self.items = [
+            {"draft": False, "prerelease": False, "tag_name": "v0.1.0",
+             "id": 1, "published_at": "2026-12-01T00:00:00Z"},
+            {"draft": False, "prerelease": True, "tag_name": "development-old",
+             "id": 2, "published_at": "2026-12-03T00:00:00Z"},
+            {"draft": True, "prerelease": True, "tag_name": "draft",
+             "id": 3, "published_at": "2026-12-05T00:00:00Z"},
+            {"draft": False, "prerelease": True, "tag_name": "development-current",
+             "id": 4, "published_at": "2026-12-04T00:00:00Z"},
+        ]
+        self.source = SOURCE
+        self.downloads = 0
+        self.resolve_count = 0
+        self.asset = {"id": 81, "name": NAME, "state": "uploaded", "size": len(self.data),
+                      "digest": "sha256:" + hashlib.sha256(self.data).hexdigest()}
+        self.asset_list = [self.asset]
+
+    def releases(self, channel, tag):
+        self.resolve_count += 1
+        return [item for item in self.items if tag is None or item["tag_name"] == tag]
+
+    def commit(self, tag):
+        return self.source
+
+    def assets(self, release_id):
+        return iter(self.asset_list)
+
+    def download(self, asset_id):
+        assert asset_id == self.asset["id"]
+        self.downloads += 1
+        return io.BytesIO(self.data)
+
+
+class ReleaseTests(unittest.TestCase):
+    def test_stable_development_and_explicit_tag(self):
+        api = FixtureGitHub()
+        stable = release_source.resolve(api, "stable", None, TARGET)
+        self.assertEqual((stable.tag, stable.source_commit, stable.target), ("v0.1.0", SOURCE, TARGET))
+        self.assertEqual(release_source.resolve(api, "development", None, TARGET).tag, "development-current")
+        self.assertEqual(release_source.resolve(api, "development", "development-old", TARGET).release_id, 2)
+        for channel, tag in (("stable", "development-old"), ("development", "v0.1.0"), ("development", "draft")):
+            with self.assertRaisesRegex(ValueError, "No published"):
+                release_source.resolve(api, channel, tag, TARGET)
+
+    def test_no_fallback_on_missing_or_ambiguous_exact_candidate(self):
+        api = FixtureGitHub()
+        for target in ("aarch64-unknown-linux-gnu", TARGET):
+            with self.subTest(target=target):
+                api.asset_list = [] if target == TARGET else [api.asset]
+                with self.assertRaisesRegex(ValueError, "found 0"):
+                    release_source.resolve(api, "stable", None, target)
+        api.asset_list = [api.asset, {**api.asset, "id": 82}]
+        with self.assertRaisesRegex(ValueError, "found 2"):
+            release_source.resolve(api, "stable", None, TARGET)
+        api.asset_list = [api.asset]
+        api.source = "b" * 40
+        with self.assertRaisesRegex(ValueError, "found 0"):
+            release_source.resolve(api, "stable", None, TARGET)
+
+    def test_missing_digest_and_debug_build(self):
+        api = FixtureGitHub()
+        api.asset["digest"] = None
+        with self.assertRaisesRegex(ValueError, "SHA-256"):
+            release_source.resolve(api, "stable", None, TARGET)
+        api = FixtureGitHub(archive_bytes(profile="debug"))
+        choice = release_source.resolve(api, "stable", None, TARGET)
+        with tempfile.TemporaryDirectory() as d:
+            with self.assertRaisesRegex(ValueError, "profile differs"):
+                release_source.fetch(api, choice, Path(d))
+            self.assertFalse((Path(d) / NAME).exists())
+
+    def test_exact_download_and_idempotent_receipt(self):
+        api = FixtureGitHub()
+        choice = release_source.resolve(api, "stable", None, TARGET)
+        with tempfile.TemporaryDirectory() as d:
+            path = Path(d)
+            result = release_source.fetch(api, choice, path)
+            self.assertEqual(Path(result["artifact"]).read_bytes(), api.data)
+            self.assertEqual(json.loads(Path(result["receipt"]).read_text()), choice.record())
+            self.assertEqual(api.downloads, 1)
+            Path(result["receipt"]).unlink()
+            self.assertEqual(release_source.fetch(api, choice, path), result)
+            self.assertEqual(api.downloads, 1)
+            self.assertEqual(release_source.fetch(api, choice, path), result)
+            self.assertEqual(api.downloads, 1)
+            Path(result["artifact"]).write_bytes(b"other")
+            with self.assertRaisesRegex(ValueError, "byte count"):
+                release_source.fetch(api, choice, path)
+            self.assertEqual(Path(result["artifact"]).read_bytes(), b"other")
+
+    def test_failed_transport_never_admits_file(self):
+        api = FixtureGitHub()
+        choice = release_source.resolve(api, "stable", None, TARGET)
+        for payload in (api.data[:-1], api.data + b"x", b"x" * len(api.data)):
+            api.data = payload
+            with tempfile.TemporaryDirectory() as d:
+                path = Path(d)
+                with self.assertRaisesRegex(ValueError, "official asset"):
+                    release_source.fetch(api, choice, path)
+                self.assertFalse((path / NAME).exists())
+                self.assertEqual(list(path.iterdir()), [])
+
+    def test_manifest_identity_not_just_filename(self):
+        for field, value in (("source_commit", SOURCE[:12] + "b" * 28), ("target", "other"), ("version", "0.2.0")):
+            api = FixtureGitHub(archive_bytes(**{field: value}))
+            choice = release_source.resolve(api, "stable", None, TARGET)
+            with self.subTest(field=field), tempfile.TemporaryDirectory() as d:
+                with self.assertRaisesRegex(ValueError, "manifest"):
+                    release_source.fetch(api, choice, Path(d))
+                self.assertFalse((Path(d) / NAME).exists())
+
+    def test_reobserve_exact_release_after_download(self):
+        api = FixtureGitHub()
+        choice = release_source.resolve(api, "stable", None, TARGET)
+        original = api.download
+
+        def changed(asset_id):
+            stream = original(asset_id)
+            api.asset["id"] = 82
+            return stream
+
+        api.download = changed
+        with tempfile.TemporaryDirectory() as d:
+            path = Path(d)
+            with self.assertRaisesRegex(ValueError, "identity changed"):
+                release_source.fetch(api, choice, path)
+            self.assertFalse((path / (NAME + ".release.json")).exists())
+            self.assertFalse((path / NAME).exists())
+
+    def test_pagination_and_tag_resolution_transport(self):
+        api = release_source.GitHub(1)
+        with patch.object(api, "metadata", side_effect=[list(range(100)), [100]]) as metadata:
+            self.assertEqual(list(api.assets(1)), list(range(101)))
+            self.assertEqual(metadata.call_args_list[-1].args[0], "/releases/1/assets?per_page=100&page=2")
+        tag_object = "b" * 40
+        with patch.object(api, "metadata", side_effect=[
+            {"ref": "refs/tags/development/test", "object": {"sha": tag_object, "type": "tag"}},
+            {"sha": tag_object, "object": {"sha": SOURCE, "type": "commit"}}
+        ]) as metadata:
+            self.assertEqual(api.commit("development/test"), SOURCE)
+            self.assertEqual(metadata.call_args_list[0].args[0], "/git/ref/tags/development/test")
+            self.assertEqual(metadata.call_args_list[1].args[0], "/git/tags/" + tag_object)
+        with patch.object(api, "metadata", return_value={
+            "ref": "refs/heads/development/test", "object": {"sha": SOURCE, "type": "commit"}
+        }):
+            with self.assertRaisesRegex(ValueError, "tag reference differs"):
+                api.commit("development/test")
+        with patch.object(api, "metadata", return_value={
+            "ref": "refs/tags/v0.1.0", "object": {"sha": SOURCE, "type": "commit"}
+        }):
+            self.assertEqual(api.commit("v0.1.0"), SOURCE)
+        with patch.object(api, "metadata", side_effect=[
+            [{"prerelease": False}] * 100,
+            [{"prerelease": True, "draft": False}]
+        ]) as metadata:
+            self.assertEqual(len(api.releases("development", None)), 1)
+            self.assertEqual(metadata.call_count, 2)
+
+    def test_local_receipt_handoff_and_existing_local_workflow(self):
+        api = FixtureGitHub()
+        choice = release_source.resolve(api, "stable", None, TARGET)
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d)
+            result = release_source.fetch(api, choice, root)
+            receipt = Path(result["receipt"])
+            archive, sha, selected = host.selected_artifact(None, None, receipt)
+            self.assertEqual(archive, Path(result["artifact"]))
+            self.assertEqual(sha, choice.sha256)
+            self.assertEqual(selected.record(), choice.record())
+            self.assertEqual(host.selected_artifact(archive, sha, None), (archive, sha, None))
+            self.assertEqual(host.selected_artifact(root / "moved.tar.gz", None, receipt)[0],
+                             root / "moved.tar.gz")
+            with self.assertRaisesRegex(host.HostError, "Choose either"):
+                host.selected_artifact(archive, sha, receipt)
+            with self.assertRaisesRegex(host.HostError, "Choose --artifact"):
+                host.selected_artifact(None, sha, None)
+            record = choice.record()
+            receipt.write_text(json.dumps({**record, "repository": "other/repo"}))
+            with self.assertRaisesRegex(ValueError, "Unrecognized"):
+                host.selected_artifact(None, None, receipt)
+            receipt.write_text(json.dumps({**record, "name": "../other.tar.gz"}))
+            with self.assertRaisesRegex(ValueError, "inconsistent"):
+                host.selected_artifact(None, None, receipt)
+
+    def test_receipt_build_mismatch_before_native_execution(self):
+        api = FixtureGitHub(archive_bytes(profile="debug"))
+        choice = release_source.resolve(api, "stable", None, TARGET)
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d)
+            archive = root / NAME
+            archive.write_bytes(api.data)
+            install = host.Installation(root)
+            install.releases.mkdir()
+            install.storage.mkdir()
+            with patch.object(host, "run") as run:
+                with self.assertRaisesRegex(ValueError, "profile differs"):
+                    install.stage(archive, choice.sha256, choice)
+                run.assert_not_called()
+            self.assertEqual(list(install.releases.iterdir()), [])
+
+    def test_probe_reports_absent_tools_without_mutation(self):
+        with patch.object(host.shutil, "which", return_value=None), patch.object(host.subprocess, "run") as run:
+            result = host.probe_host(1)
+            self.assertTrue(all(item["state"] == "missing" for item in result["tools"].values()))
+            self.assertEqual(result["user_manager"]["state"], "missing")
+            self.assertEqual(result["linger"]["state"], "missing")
+            run.assert_not_called()
+
+    def test_https_redirect_policy(self):
+        handler = release_source.HttpsRedirect()
+        with self.assertRaisesRegex(ValueError, "outside HTTPS"):
+            handler.redirect_request(None, None, 302, "", {}, "http://example.test/")
+
+
+if __name__ == "__main__":
+    unittest.main()
