@@ -158,4 +158,39 @@ Site-specific forward migrations add editorial, Media and publication tables onl
 
 The browser uses the existing scoped native management routes. Draft revisions and operation receipts are immutable; publication requires selecting revisions and explicitly applying a reviewed site-wide intent. On lost acknowledgement, reconcile the recorded operation and active root before creating another operation. Originals are private; clean Media representations are independent exact references. Codec failure retains the original. Optional `ACHRIX_REQUEST_BODY_BYTES` and `ACHRIX_UPLOAD_BODY_BYTES` configure native transport budgets; if omitted, native framework defaults apply. These are operator-variable transport budgets, not a fixed content/document or Media capacity contract. Storage streaming does not imply bounded memory for every codec.
 
-The candidate uses a durable prepared generation and an atomic root pointer on the qualified filesystem class. Do not manually switch pointers, delete nodes, publish raw internal files, or claim production readiness from staging success. Actual product Nginx+njs adapter, dependency-complete collection output, reader-safe reclamation and interrupted-operation/runtime evidence are tracked under [Package B](https://github.com/AChWorks/achrix/issues/163). Until those gates pass, the implementation is a development candidate, not a supported production deployment profile.
+The candidate uses a durable prepared generation and an atomic root pointer on the qualified filesystem class. An authorized actor can resume their exact prepared publication through the publication review, including after a fresh session. Terminal operation receipts do not depend on the continued retention of their historical physical root. Do not manually switch pointers, delete nodes, or serve raw internal files. Dependency-complete collection output, interrupted-operation/runtime evidence and overall acceptance remain tracked under [Package B](https://github.com/AChWorks/achrix/issues/163). This remains a development candidate, not a supported production deployment profile.
+
+#### Optional Nginx+njs static serving
+
+The repository's [public adapter](../profiles/nginx/publication.js) and [native static location](../profiles/nginx/static-location.conf) implement the compact immutable tree for a compatible Linux filesystem and Nginx+njs installation. A verified virtual host/location chooses the dedicated owned publication root. Configure exact public and management bindings and their precedence at the host, rather than exposing the publication directory with a general file server. The adapter pins one root per request, verifies the exact decoded route key, and delegates response bytes to native static serving. Public GET/HEAD, ranges, MIME, redirects and Gone do not use the CMS process or PostgreSQL. The mutable route profile uses revalidation and disables stale conditional-file responses; upstream caches must preserve those semantics.
+
+Example for a dedicated public origin (substitute actual absolute paths; load the compatible HTTP njs module in the host configuration):
+
+~~~nginx
+# http context
+js_import achrix from /opt/achrix/profiles/nginx/publication.js;
+# inside the verified public server
+location / {
+    set $achrix_publication_root /srv/achrix/site-publication;
+    add_header Cache-Control "no-cache" always;
+    add_header X-Content-Type-Options nosniff always;
+    js_content achrix.serve;
+}
+include /opt/achrix/profiles/nginx/static-location.conf;
+~~~
+
+This is an illustrative dedicated-origin configuration, not a complete TLS, reverse-proxy, multi-site or deployment recipe. Do not route management requests through the public adapter. The generated tree needs write access only for the owning publication process; the serving process needs read/traverse access. Activating a generation does not require a server reload.
+
+#### Reclaim retired publication nodes
+
+For the initial Linux/Nginx profile, every process capable of reading this root must participate in the shared directory lease, for the entire lifetime of its readers. Keep the owned root directory identity stable. For example, launch the foreground Nginx master with `flock --shared --no-fork /srv/achrix/site-publication nginx -g 'daemon off;'` and the verified configuration. If a process serves several owned roots, hold the corresponding shared lease for each one; inherited worker descriptors must remain open through graceful drain. An unenrolled external reader is not covered by this mechanism.
+
+Gracefully drain all serving readers of the selected root before running the protected maintenance command:
+
+~~~sh
+achrix achrix:reclaim-publication --site SITE_UUID
+~~~
+
+The operation serializes with publication, refuses a busy reader lease or inconsistent actual/retained graph, preserves active and prepared roots, detaches retired physical roots while retaining logical generation and exact operation identities, and removes only unreachable owned nodes. Files left behind by an interrupted unregistered stage can be collected. Interruption after reference retirement leaves unreachable files eligible for the next run. Restart the verified serving processes with their shared leases after maintenance. This initial profile does not promise zero-downtime reclamation; ordinary publication does not drain readers. Do not use this command with unenrolled readers or assume a different storage/serving profile has the same lock semantics.
+
+To exercise the actual optional HTTP profile alongside the disposable PostgreSQL test, set both `ACHRIX_TEST_NGINX` (the compatible executable) and `ACHRIX_TEST_NJS_MODULE` (the absolute path to the compatible HTTP module). The fixture launches and drains its own loopback Nginx processes; no installation or production configuration is changed.

@@ -70,6 +70,7 @@ fn action_url(binding: &Binding, q: &Selection, action: &str, fields: &[(&str, &
 #[derive(Serialize)]
 struct Workspace {
     site: String,
+    actor_key: String,
     public_address: String,
     management_address: String,
     selected_site: Option<String>,
@@ -94,6 +95,7 @@ pub(super) async fn workspace(
     let permissions = actor.grants();
     let workspace = Workspace {
         site: site.to_string(),
+        actor_key: accounts::site_actor_key(actor),
         public_address,
         management_address: binding.address(),
         selected_site: q.site.clone(),

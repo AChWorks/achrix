@@ -56,6 +56,21 @@ async fn register_site(
     Ok(())
 }
 
+/// Reclaim only unreachable publication artifacts after the serving profile
+/// has drained its shared reader leases. Retain exact operation receipts.
+#[command("achrix:reclaim-publication")]
+async fn reclaim_publication(
+    #[arg(long)] site: String,
+    console: &mut Console,
+) -> laravel::Result<()> {
+    let result = crate::publication::maintenance::reclaim(parse_id(&site)?).await?;
+    console.success(format!(
+        "Site {site}: retained {} publication nodes; reclaimed {}",
+        result.retained_nodes, result.removed_nodes
+    ));
+    Ok(())
+}
+
 /// Inspect the declared site without opening the site's database.
 #[command("achrix:site")]
 async fn site(id: String, console: &mut Console) -> laravel::Result<()> {

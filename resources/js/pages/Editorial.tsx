@@ -4,14 +4,14 @@ import {lazy,Suspense,useEffect,useRef,useState,type FormEvent} from 'react'
 import type {JSONContent} from '@tiptap/core'
 const RichDocument=lazy(()=>import('./RichDocument'))
 
-export type Workspace={site:string;public_address:string;management_address:string;selected_site?:string|null;can_read:boolean;can_edit:boolean;can_media:boolean;can_publish:boolean}
+export type Workspace={site:string;actor_key:string;public_address:string;management_address:string;selected_site?:string|null;can_read:boolean;can_edit:boolean;can_media:boolean;can_publish:boolean}
 type Page<T>={items:T[];next:string|null}
 type Summary={id:string;kind:'post'|'page';head_revision:string;title:string;route:string;created_at:string;modified_at:string;intended_revision?:string|null;active_revision?:string|null}
 type Revision={content_id:string;kind:'post'|'page';head_revision:string;revision_id:string;parent_revision:string|null;schema_version:number;title:string;description:string;route:string;language:string;direction:'ltr'|'rtl'|'auto';document:JSONContent;actor_key:string;created_at:string;document_error:string|null}
 type History={id:string;parent_revision:string|null;title:string;route:string;created_at:string;actor_key:string}
 export type MediaItem={media_id:string;source_id:string;filename:string;format:string;byte_count:number;created_at:string;processing_error:string|null;width:number|null;height:number|null}
 type Pending={content_id:string;kind:string;active_revision:string|null;intended_revision:string|null;active_route:string|null;proposed_route:string|null;title:string|null}
-type Review={intent_version:number;active_generation:string|null;serving_configured:boolean;pointer_matches:boolean;prepared_operation:string|null;pending_count:number;pending:Page<Pending>}
+type Review={intent_version:number;active_generation:string|null;serving_configured:boolean;pointer_matches:boolean;prepared_operation:string|null;resume_operation:ApplyIntent|null;pending_count:number;pending:Page<Pending>}
 export type EditorialProps={editorial_context?:Workspace;content_rows?:Page<Summary>;open_revision?:Revision;revision_history?:Page<History>;new_content_id?:string;new_document?:JSONContent;schema_version?:number;media_rows?:Page<MediaItem>;publication_review?:Review}
 type Props=EditorialProps&{screen:string;csrf:string;locale:string}
 type T=(key:string)=>string
@@ -100,12 +100,13 @@ function Editor({p,t}:RequestProps){
     setConfirmed(receipt.revision_id);setDraft({...exact,operation_id:'',expected_head:receipt.revision_id});setDirty(false);setPending(null);setMessage('draft_saved')
   }
   async function send(exact:Draft){
+    const retrying=!!pending
     setPending(exact);setBusy(true);setMessage('')
     try{const result=await request<SaveResult>(action(ctx,'content-save'),p.csrf,exact);if(!alive.current)return
       if(result.receipt&&(result.status==='saved'||result.status==='replayed'))acknowledge(result.receipt,exact)
       else if(result.status==='head_conflict'||result.status==='operation_conflict'){setPending(null);setMessage(result.status)}
       else setMessage('save_uncertain')
-    }catch(error){if(alive.current){if(known(error)){setPending(null);setMessage(error instanceof RequestFailure&&[401,419].includes(error.status)?'session_expired':'save_rejected')}else setMessage('save_uncertain')}}finally{if(alive.current)setBusy(false)}
+    }catch(error){if(alive.current){if(known(error)&&!retrying){setPending(null);setMessage(error instanceof RequestFailure&&[401,419].includes(error.status)?'session_expired':'save_rejected')}else setMessage('save_uncertain')}}finally{if(alive.current)setBusy(false)}
   }
   async function reconcile(){if(!pending)return;setBusy(true);try{const receipt=await request<Receipt|null>(action(ctx,'content-receipt',{op:pending.operation_id}),p.csrf);if(!alive.current)return;if(receipt)acknowledge(receipt,pending);else setMessage('save_uncertain')}catch{if(alive.current)setMessage('save_uncertain')}finally{if(alive.current)setBusy(false)}}
   const history=p.revision_history
@@ -130,7 +131,7 @@ function Editor({p,t}:RequestProps){
         <label className="block space-y-1 text-sm">{t('public_route')}<input className={input} dir="ltr" value={draft.route} disabled={!editable} placeholder="/article" onChange={e=>change('route',e.target.value)}/></label>
         <label className="block space-y-1 text-sm">{t('description')}<textarea className={input} rows={4} dir="auto" value={draft.description} disabled={!editable} onChange={e=>change('description',e.target.value)}/></label>
         <label className="block space-y-1 text-sm">{t('content_language')}<input className={input} dir="ltr" value={draft.language} disabled={!editable} onChange={e=>change('language',e.target.value)}/></label>
-        <label className="block space-y-1 text-sm">{t('content_direction')}<select className={input} value={draft.direction} disabled={!editable} onChange={e=>change('direction',e.target.value as Draft['direction'])}><option value="auto">{t('direction_auto')}</option><option value="ltr">LTR</option><option value="rtl">RTL</option></select></label>
+        <div className="space-y-1 text-sm"><label htmlFor="editorial-content-direction">{t('content_direction')}</label><select id="editorial-content-direction" className={input} value={draft.direction} disabled={!editable} onChange={e=>change('direction',e.target.value as Draft['direction'])}><option value="auto">{t('direction_auto')}</option><option value="ltr">LTR</option><option value="rtl">RTL</option></select></div>
       </details>
     </div>}
     {ctx.can_publish&&confirmed&&!invalid&&<Intent p={p} t={t} content={draft.content_id} revision={confirmed}/>}
@@ -152,11 +153,12 @@ function Media({p,t}:RequestProps){
   const [added,setAdded]=useState<MediaItem[]>([])
   useLeaveGuard(!!pending,t)
   async function upload(exact:NonNullable<typeof pending>){
+    const retrying=!!pending
     setPending(exact);setBusy(true);setMessage('')
     try{const data=new FormData();data.append('media_id',exact.media_id);data.append('source_id',exact.source_id);data.append('file',exact.file);const item=await request<MediaItem>(action(ctx,'media-upload'),p.csrf,data);if(!alive.current)return
       if(item.media_id!==exact.media_id||item.source_id!==exact.source_id)throw new Error('unknown_upload')
       setAdded(rows=>[item,...rows.filter(row=>row.media_id!==item.media_id)]);setPending(null);setFile(null);setMessage(item.width!==null?'media_ready':'media_processing_failed')
-    }catch(error){if(alive.current){if(known(error)){setPending(null);setMessage('upload_rejected')}else setMessage('upload_uncertain')}}finally{if(alive.current)setBusy(false)}
+    }catch(error){if(alive.current){if(known(error)&&!retrying){setPending(null);setMessage('upload_rejected')}else setMessage('upload_uncertain')}}finally{if(alive.current)setBusy(false)}
   }
   async function retry(item:MediaItem){setBusy(true);try{const ready=await request<MediaItem>(action(ctx,'media-prepare'),p.csrf,{media_id:item.media_id,source_id:item.source_id});if(alive.current)setAdded(rows=>[ready,...rows.filter(row=>row.media_id!==ready.media_id)])}catch{if(alive.current)setMessage('request_failed')}finally{if(alive.current)setBusy(false)}}
   const rows=[...added,...(p.media_rows?.items||[]).filter(row=>!added.some(item=>item.media_id===row.media_id))]
@@ -165,16 +167,30 @@ function Media({p,t}:RequestProps){
     {pending&&<button className={secondary} disabled={busy} onClick={()=>void upload(pending)}>{t('retry_exact')}</button>}<Feedback message={message} t={t}/></section>
     <section className={panel+' space-y-3'}><h2 className="font-semibold">{t('media')}</h2>{!rows.length&&<p className="text-sm">{t('no_ready_media')}</p>}<div className="grid grid-cols-1 gap-3 sm:grid-cols-2 xl:grid-cols-3">{rows.map(item=><div key={item.media_id} className="space-y-2"><MediaCard item={item} ctx={ctx} t={t}/>{item.width===null&&<button className={secondary} disabled={busy} onClick={()=>void retry(item)}>{t('prepare_media')}</button>}</div>)}</div>{p.media_rows&&<More p={p} t={t} next={p.media_rows.next}/>}</section></div>
 }
+// Only exact, non-secret request identity is retained across browser reloads.
+// This is not an acknowledgement, authorization or stored content.
+function publicationRecoveryKey(ctx:Workspace){return JSON.stringify(['achrix.publication',ctx.site,ctx.actor_key])}
+function readPublicationRecovery(key:string):ApplyIntent|null{
+  try{const value=JSON.parse(sessionStorage.getItem(key)||'null')
+    if(value&&typeof value.operation_id==='string'&&Number.isSafeInteger(value.expected_intent)&&(value.expected_generation===null||typeof value.expected_generation==='string'))
+      return {operation_id:value.operation_id,expected_intent:value.expected_intent,expected_generation:value.expected_generation}
+  }catch{/* Browser storage is best effort. */}
+  return null
+}
 function Publication({p,t}:RequestProps){
-  const ctx=p.editorial_context!,alive=useAlive(),[review,setReview]=useState(p.publication_review!),[pending,setPending]=useState<ApplyIntent|null>(null),[busy,setBusy]=useState(false),[message,setMessage]=useState('')
+  const ctx=p.editorial_context!,key=publicationRecoveryKey(ctx),alive=useAlive(),[review,setReview]=useState(p.publication_review!),[pending,setPending]=useState<ApplyIntent|null>(()=>readPublicationRecovery(key)||p.publication_review!.resume_operation),[busy,setBusy]=useState(false),[message,setMessage]=useState('')
+  function remember(exact:ApplyIntent|null){
+    setPending(exact)
+    try{if(exact)sessionStorage.setItem(key,JSON.stringify(exact));else sessionStorage.removeItem(key)}catch{/* The current workspace retains the request. */}
+  }
   useLeaveGuard(!!pending,t)
-  async function refresh(after?:string){setBusy(true);try{const next=await request<Review>(action(ctx,'publication-review',{after}),p.csrf);if(alive.current)setReview(next)}catch{if(alive.current)setMessage('request_failed')}finally{if(alive.current)setBusy(false)}}
-  async function apply(exact:ApplyIntent){setPending(exact);setBusy(true);try{const result=await request<{operation_id:string;generation:string;state:string}>(action(ctx,'publication-apply'),p.csrf,exact)
+  async function refresh(after?:string,settled=false){setBusy(true);try{const next=await request<Review>(action(ctx,'publication-review',{after}),p.csrf);if(alive.current){setReview(next);if((settled||!pending)&&next.resume_operation)remember(next.resume_operation)}}catch{if(alive.current)setMessage('request_failed')}finally{if(alive.current)setBusy(false)}}
+  async function apply(exact:ApplyIntent){const retrying=!!pending;remember(exact);setBusy(true);try{const result=await request<{operation_id:string;generation:string;state:string}>(action(ctx,'publication-apply'),p.csrf,exact)
     if(!alive.current)return
     if(result.operation_id!==exact.operation_id)throw new Error('unknown_publication')
-    if(result.state==='confirmed'||result.state==='stale'){setPending(null);setMessage(result.state==='confirmed'?'publication_confirmed':'publication_review_required');await refresh()}
+    if(result.state==='confirmed'||result.state==='stale'){remember(null);setMessage(result.state==='confirmed'?'publication_confirmed':'publication_review_required');await refresh(undefined,true)}
     else setMessage('publication_uncertain')
-  }catch(error){if(alive.current){if(known(error)){setPending(null);setMessage('publication_review_required')}else setMessage('publication_uncertain')}}finally{if(alive.current)setBusy(false)}}
+  }catch(error){if(alive.current){if(known(error)&&!retrying){remember(null);setMessage('publication_review_required');await refresh(undefined,true)}else setMessage('publication_uncertain')}}finally{if(alive.current)setBusy(false)}}
   return <section className={panel+' space-y-4'}><p className="text-sm text-slate-600">{t('publication_help')}</p><dl className="grid gap-3 rounded-lg bg-slate-50 p-4 text-sm"><div><dt className="text-slate-500">{t('active_generation')}</dt><dd className="break-all"><bdi>{review.active_generation||t('not_published')}</bdi></dd></div><div><dt className="text-slate-500">{t('pending_changes')}</dt><dd className="font-semibold">{new Intl.NumberFormat(p.locale).format(review.pending_count)}</dd></div></dl>
     {!review.serving_configured&&<p role="alert" className="text-sm">{t('serving_not_configured')}</p>}
     {!review.pointer_matches&&<p role="alert" className="text-sm">{t('publication_uncertain')}</p>}

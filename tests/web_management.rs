@@ -17,6 +17,9 @@ use std::{
     sync::atomic::{AtomicBool, Ordering},
 };
 
+#[path = "support/publication_http.rs"]
+mod publication_http;
+
 const A: &str = "https://manage-a.example.test/";
 const B: &str = "https://manage-a.example.test/team";
 const CONTROL: &str = "https://control.other.test:8443/control";
@@ -1325,6 +1328,22 @@ async fn postgres_editorial_publication() -> Result<()> {
         receipt
     );
     let preview_url = format!("{A}?action=content-preview&content={id}&revision={revision}");
+    // The same address gate applies to reads and writes before dispatch.
+    app.get(format!(
+        "{A}unexpected?action=content-preview&content={id}&revision={revision}"
+    ))
+    .with_cookies_from(&a)
+    .await
+    .assert_status(404);
+    editorial_action(
+        &app,
+        &format!("{A}unexpected"),
+        &a,
+        "content-save",
+        draft.clone(),
+    )
+    .await
+    .assert_status(404);
     let preview = app.get(&preview_url).with_cookies_from(&a).await;
     preview
         .assert_ok()
@@ -1349,6 +1368,10 @@ async fn postgres_editorial_publication() -> Result<()> {
     let root = PathBuf::from(std::env::var("FIXTURE_DIR").unwrap()).join("publication-a");
     let tree = app::publication::tree::Tree::new(root.clone())?;
     assert!(tree.active()?.is_none());
+    let public_http = publication_http::PublicHttp::start(&root);
+    if let Some(http) = &public_http {
+        assert_eq!(http.request("/fixture-publication", &[]).status, 404);
+    }
     let selection = json!({"content_id":id,"revision_id":revision,"expected_intent":0,"expected_generation":null});
     let select = editorial_action(&app, A, &a, "publication-select", selection).await;
     select.assert_ok();
@@ -1366,13 +1389,52 @@ async fn postgres_editorial_publication() -> Result<()> {
     assert!(html.contains("https://a.example.test/fixture-publication"));
     assert!(html.contains("BlogPosting"));
     assert!(!html.contains("synthetic-private") && !html.contains("Private saved-revision"));
+    let media_url = html
+        .split("src=\"")
+        .nth(1)
+        .and_then(|x| x.split('"').next())
+        .unwrap();
+    let public_media = url::Url::parse(media_url).unwrap().path().to_owned();
+    if let Some(http) = &public_http {
+        let served = http.request("/fixture-publication", &[]);
+        assert_eq!(served.status, 200);
+        assert_eq!(served.body, html.as_bytes());
+        assert!(
+            served
+                .header("content-type")
+                .unwrap()
+                .starts_with("text/html")
+        );
+        assert_eq!(served.header("cache-control"), Some("no-cache"));
+        let image = http.request(&public_media, &[]);
+        assert_eq!(image.status, 200);
+        assert_eq!(image.header("content-type"), Some("image/png"));
+        assert!(image.body.starts_with(b"\x89PNG"));
+        assert_eq!(
+            http.request("/fixture-publication", &["--head"]).status,
+            200
+        );
+        assert_eq!(
+            http.request("/fixture-publication", &["--header", "Range: bytes=0-14"])
+                .body,
+            &html.as_bytes()[..15]
+        );
+        assert_eq!(http.request("/current", &[]).status, 404);
+        assert_eq!(http.request("/objects/", &[]).status, 404);
+        assert_eq!(
+            http.request("/fixture%2dpublication?query=1", &[]).body,
+            html.as_bytes()
+        );
+    }
     let same = editorial_action(&app, A, &a, "publication-apply", intent).await;
     same.assert_ok();
     assert_eq!(same.json(), result);
     let mut edit = draft;
     edit["operation_id"] = json!(uuid::Uuid::new_v4().to_string());
     edit["expected_head"] = json!(revision);
-    edit["route"] = json!("/fixture-corrected");
+    const CORRECTED: &str =
+        "/fixture-corrected/%D9%85%D8%AA%D9%86%20%D9%81%D8%A7%D8%B1%D8%B3%DB%8C";
+    edit["route"] = json!("/fixture-corrected/متن فارسی");
     edit["title"] = json!("Corrected");
     let saved = editorial_action(&app, A, &a, "content-save", edit).await;
     saved.assert_ok();
@@ -1385,24 +1447,140 @@ async fn postgres_editorial_publication() -> Result<()> {
     assert_ne!(first, second);
     assert_eq!(
         std::fs::read_to_string(tree.artifact_path(second, "/fixture-publication", "redirect")?)?,
-        "https://a.example.test/fixture-corrected"
+        format!("https://a.example.test{CORRECTED}")
     );
     assert!(
-        std::fs::read_to_string(tree.artifact_path(second, "/fixture-corrected", "html")?)?
+        std::fs::read_to_string(tree.artifact_path(second, CORRECTED, "html")?)?
             .contains("Corrected")
     );
+    if let Some(http) = &public_http {
+        let redirect = http.request(
+            "/fixture-publication",
+            &[
+                "--header",
+                "If-Modified-Since: Sat, 01 Jan 2100 00:00:00 GMT",
+            ],
+        );
+        assert_eq!(redirect.status, 308);
+        assert_eq!(
+            redirect.header("location"),
+            Some(format!("https://a.example.test{CORRECTED}").as_str())
+        );
+        let served = http.request(CORRECTED, &[]);
+        assert_eq!(served.status, 200);
+        assert!(
+            String::from_utf8(served.body)
+                .unwrap()
+                .contains("Corrected")
+        );
+    }
     let select=editorial_action(&app,A,&a,"publication-select",json!({"content_id":id,"revision_id":null,"expected_intent":2,"expected_generation":next.json()["generation"]})).await;
     select.assert_ok();
     let withdrawn=editorial_action(&app,A,&a,"publication-apply",json!({"operation_id":uuid::Uuid::new_v4().to_string(),"expected_intent":3,"expected_generation":next.json()["generation"]})).await;
     withdrawn.assert_ok();
     let third = tree.active()?.unwrap();
-    assert!(
-        tree.artifact_path(third, "/fixture-corrected", "gone")?
-            .is_file()
-    );
+    let site_a = uuid::Uuid::parse_str(&std::env::var("SITE_A").unwrap()).unwrap();
+    assert!(tree.artifact_path(third, CORRECTED, "gone")?.is_file());
     assert!(
         tree.artifact_path(third, "/fixture-publication", "gone")?
             .is_file()
+    );
+    if let Some(http) = public_http {
+        assert_eq!(http.request(CORRECTED, &[]).status, 410);
+        assert_eq!(http.request("/fixture-publication", &[]).status, 410);
+        assert_eq!(http.request(&public_media, &[]).status, 410);
+        let busy = app
+            .scope(async || app::publication::maintenance::reclaim(site_a).await)
+            .await;
+        assert!(busy.unwrap_err().to_string().contains("reader lease"));
+        assert!(root.join("objects").join(first.to_string()).is_dir());
+        drop(http);
+        let restarted = publication_http::PublicHttp::start(&root).unwrap();
+        assert_eq!(restarted.request(CORRECTED, &[]).status, 410);
+        assert_eq!(restarted.request("/sitemap.xml", &[]).status, 200);
+        assert_eq!(restarted.request("/missing", &[]).status, 404);
+        println!(
+            "PASS: actual Nginx+njs native HTTP, Unicode, MIME, HEAD/Range, correction, withdrawal and restart without public CMS HTTP"
+        );
+    }
+    // Recreate the durable pre-activation checkpoint of a no-op generation.
+    // A newly authenticated session must recover the exact actor-bound
+    // request, not invent a new operation or replace the selected root.
+    let generation = uuid::Uuid::new_v4().to_string();
+    let op = uuid::Uuid::new_v4().to_string();
+    let previous = withdrawn.json()["generation"].as_str().unwrap().to_owned();
+    let root_id = third.to_string();
+    let old_op = withdrawn.json()["operation_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    app.scope(async || {
+        let conn = db::connection(&app::config::topology::Scope::Site(site_a).connection_name())?;
+        db::query!(conn,"INSERT INTO publication_generations(id,root_id,intent_version) VALUES({generation}::uuid,{root_id}::uuid,3)").statement().await?;
+        let delta = json!({"contents":[],"routes":[],"collections":[]});
+        db::query!(conn,"INSERT INTO publication_operations(id,actor_key,expected_intent,expected_generation,generation,state,delta) SELECT {op}::uuid,actor_key,3,{previous}::uuid,{generation}::uuid,'prepared',{delta}::jsonb FROM publication_operations WHERE id={old_op}::uuid").statement().await?;
+        Ok::<(),laravel::Error>(())
+    }).await?;
+    let fresh = login(&app, A, "owner", "synthetic-local-a-password", "local").await;
+    let review = app
+        .get(format!("{A}?action=publication-review"))
+        .with_cookies_from(&fresh)
+        .await;
+    review.assert_ok();
+    let exact = review.json()["resume_operation"].clone();
+    assert_eq!(
+        exact,
+        json!({"operation_id":op,"expected_intent":3,"expected_generation":previous})
+    );
+    let different_actor = app
+        .get(format!("{CONTROL}?site={site_a}&action=publication-review"))
+        .with_cookies_from(&control)
+        .await;
+    different_actor.assert_ok();
+    assert_eq!(different_actor.json()["prepared_operation"], op);
+    assert!(different_actor.json()["resume_operation"].is_null());
+    // A stage interrupted before SQL registration must not survive reclamation.
+    let unrecorded = tree.stage(
+        Some(third),
+        std::collections::BTreeMap::from([(
+            "/unrecorded-stage".to_string(),
+            app::publication::tree::Artifact::Html(b"unrecorded".to_vec()),
+        )]),
+    )?;
+    let reclaimed = app
+        .scope(async || app::publication::maintenance::reclaim(site_a).await)
+        .await?;
+    assert!(reclaimed.retained_nodes > 0);
+    assert!(reclaimed.removed_nodes > 0);
+    assert_eq!(tree.active()?, Some(third));
+    for dead in [first, second, unrecorded.root] {
+        assert!(!root.join("objects").join(dead.to_string()).exists());
+    }
+    let repeated = app
+        .scope(async || app::publication::maintenance::reclaim(site_a).await)
+        .await?;
+    assert_eq!(repeated.removed_nodes, 0);
+    if let Some(http) = publication_http::PublicHttp::start(&root) {
+        assert_eq!(http.request(CORRECTED, &[]).status, 410);
+        assert_eq!(http.request("/sitemap.xml", &[]).status, 200);
+    }
+    println!(
+        "PASS: reader-safe graph reclamation, interrupted unrecorded stage, prepared root and idempotent maintenance"
+    );
+    // An old terminal receipt is independent of the pending operation.
+    let old_retry = editorial_action(&app,A,&fresh,"publication-apply",json!({"operation_id":old_op,"expected_intent":3,"expected_generation":next.json()["generation"]})).await;
+    old_retry.assert_ok();
+    assert_eq!(old_retry.json(), withdrawn.json());
+    let resumed = editorial_action(&app, A, &fresh, "publication-apply", exact.clone()).await;
+    resumed.assert_ok();
+    assert_eq!(resumed.json()["state"], "confirmed");
+    assert_eq!(resumed.json()["generation"], generation);
+    assert_eq!(tree.active()?, Some(third));
+    let replay = editorial_action(&app, A, &fresh, "publication-apply", exact).await;
+    replay.assert_ok();
+    assert_eq!(replay.json(), resumed.json());
+    println!(
+        "PASS: exact prepared operation recovery after new session, actor separation, terminal receipts and no-op root reuse"
     );
     println!(
         "PASS: native editorial, exact receipt and conflicts, private Media/preview, site ownership, explicit publication, coherent correction and withdrawal"

@@ -41,14 +41,14 @@ fn conflict(reason: &str) -> Error {
 fn optional_id(value: Option<String>) -> Result<Option<Uuid>> {
     value.map(|v| parse_id(&v)).transpose()
 }
-fn root(site: Uuid) -> Result<Option<PathBuf>> {
+pub(super) fn root(site: Uuid) -> Result<Option<PathBuf>> {
     let config = laravel::config();
     private_root::verify_publication(config.section::<Topology>(), site)
 }
 fn tree_for(path: PathBuf) -> Result<Tree> {
     Tree::new(path)
 }
-async fn file_lock(path: PathBuf) -> Result<File> {
+pub(super) async fn file_lock(path: PathBuf) -> Result<File> {
     task::spawn_blocking(move || -> Result<File> {
         let f = OpenOptions::new()
             .create(true)
@@ -63,12 +63,12 @@ async fn file_lock(path: PathBuf) -> Result<File> {
 }
 
 #[derive(Debug, Clone, Serialize, db::FromRow)]
-struct State {
+pub(super) struct State {
     intent_version: i64,
-    active_generation: Option<String>,
-    root_id: Option<String>,
+    pub(super) active_generation: Option<String>,
+    pub(super) root_id: Option<String>,
 }
-async fn state(conn: &db::Connection) -> Result<State> {
+pub(super) async fn state(conn: &db::Connection) -> Result<State> {
     db::query!(conn,"SELECT s.intent_version,s.active_generation::text AS active_generation,g.root_id::text AS root_id FROM publication_state s LEFT JOIN publication_generations g ON g.id=s.active_generation WHERE s.singleton").select_one_as().await?.ok_or_else(||Error::msg("Missing site publication state"))
 }
 #[derive(Debug, Serialize, db::FromRow)]
@@ -88,6 +88,7 @@ pub struct Review {
     pub serving_configured: bool,
     pub pointer_matches: bool,
     pub prepared_operation: Option<String>,
+    pub resume_operation: Option<Apply>,
     pub pending_count: i64,
     pub pending: Page<Pending>,
 }
@@ -106,12 +107,24 @@ pub async fn review(
     } else {
         s.active_generation.is_none()
     };
-    let prepared_operation = db::query!(
-        conn,
-        "SELECT id::text FROM publication_operations WHERE state='prepared'"
-    )
-    .scalar::<String>()
-    .await?;
+    #[derive(db::FromRow)]
+    struct Prepared {
+        id: String,
+        actor_key: String,
+        expected_intent: i64,
+        expected_generation: Option<String>,
+    }
+    let prepared: Option<Prepared> = conn.query(
+        "SELECT id::text AS id,actor_key,expected_intent,expected_generation::text AS expected_generation FROM publication_operations WHERE state='prepared'"
+    ).select_one_as().await?;
+    let prepared_operation = prepared.as_ref().map(|p| p.id.clone());
+    let resume_operation = prepared
+        .filter(|p| p.actor_key == accounts::site_actor_key(actor))
+        .map(|p| Apply {
+            operation_id: p.id,
+            expected_intent: p.expected_intent,
+            expected_generation: p.expected_generation,
+        });
     let pending_count = db::query!(conn, "SELECT count(*) FROM publication_content WHERE dirty")
         .scalar::<i64>()
         .await?
@@ -125,6 +138,7 @@ pub async fn review(
         serving_configured: configured.is_some(),
         pointer_matches,
         prepared_operation,
+        resume_operation,
         pending_count,
         pending: editorial::page(rows, size, |r| &r.content_id),
     })
@@ -200,14 +214,14 @@ struct Operation {
     expected_intent: i64,
     expected_generation: Option<String>,
     generation: String,
-    root_id: String,
+    root_id: Option<String>,
     state: String,
     delta: Value,
 }
 async fn operation(conn: &db::Connection, id: &str) -> Result<Option<Operation>> {
     db::query!(conn,"SELECT o.id::text AS id,o.actor_key,o.expected_intent,o.expected_generation::text AS expected_generation,o.generation::text AS generation,g.root_id::text AS root_id,o.state,o.delta FROM publication_operations o JOIN publication_generations g ON g.id=o.generation WHERE o.id={id}::uuid").select_one_as().await
 }
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct Apply {
     pub operation_id: String,
@@ -630,18 +644,31 @@ async fn persist(
     generation: &str,
     delta: &Delta,
 ) -> Result<()> {
-    for node in &stage.nodes {
-        let id = node.id.to_string();
-        db::query!(tx, "INSERT INTO publication_nodes(id) VALUES({id}::uuid)")
-            .statement()
-            .await?;
-    }
-    for node in &stage.nodes {
-        let parent = node.id.to_string();
-        for (segment, child) in &node.children {
-            let child = child.to_string();
-            db::query!(tx,"INSERT INTO publication_edges(parent,segment,child) VALUES({parent}::uuid,{segment},{child}::uuid)").statement().await?;
+    // Record the changed graph in sets, not one database round trip per
+    // node/edge. A genuine broad publication can create thousands of nodes.
+    if !stage.nodes.is_empty() {
+        let nodes = serde_json::to_value(stage.nodes.iter().map(|n| n.id).collect::<Vec<_>>())?;
+        db::query!(tx,"INSERT INTO publication_nodes(id) SELECT value::uuid FROM jsonb_array_elements_text({nodes}::jsonb)").statement().await?;
+        #[derive(Serialize)]
+        struct Edge<'a> {
+            parent: Uuid,
+            segment: &'a str,
+            child: Uuid,
         }
+        let edges = serde_json::to_value(
+            stage
+                .nodes
+                .iter()
+                .flat_map(|n| {
+                    n.children.iter().map(move |(segment, child)| Edge {
+                        parent: n.id,
+                        segment,
+                        child: *child,
+                    })
+                })
+                .collect::<Vec<_>>(),
+        )?;
+        db::query!(tx,"INSERT INTO publication_edges(parent,segment,child) SELECT parent,segment,child FROM jsonb_to_recordset({edges}::jsonb) AS e(parent uuid,segment text,child uuid)").statement().await?;
     }
     let root = stage.root.to_string();
     let intent = s.intent_version;
@@ -653,35 +680,18 @@ async fn persist(
 }
 async fn finish(tx: &mut db::Transaction<'_>, op: &Operation) -> Result<()> {
     let delta: Delta = serde_json::from_value(op.delta.clone())?;
-    for c in delta.contents {
-        let id = c.content_id;
-        let revision = c.revision_id;
-        let route = c.route;
-        let published = c.published_at;
-        let month = c.archive_month;
-        db::query!(tx,"UPDATE publication_content SET active_revision={revision}::uuid,active_route={route},first_published_at=COALESCE(first_published_at,{published}::timestamptz),archive_month={month} WHERE content_id={id}::uuid").statement().await?;
+    if !delta.contents.is_empty() {
+        let contents = serde_json::to_value(&delta.contents)?;
+        db::query!(tx,"UPDATE publication_content p SET active_revision=c.revision_id,active_route=c.route,first_published_at=COALESCE(p.first_published_at,c.published_at),archive_month=c.archive_month FROM jsonb_to_recordset({contents}::jsonb) AS c(content_id uuid,revision_id uuid,route text,published_at timestamptz,archive_month text) WHERE p.content_id=c.content_id").statement().await?;
     }
-    for route in delta.routes {
-        let path = route.route;
-        let owner = route.owner_key;
-        let status = route.status;
-        let target = route.target;
-        db::query!(tx,"INSERT INTO publication_routes(route,owner_key,status,target) VALUES({path},{owner},{status},{target}) ON CONFLICT(route) DO UPDATE SET status=excluded.status,target=excluded.target WHERE publication_routes.owner_key=excluded.owner_key").statement().await?;
+    if !delta.routes.is_empty() {
+        let routes = serde_json::to_value(&delta.routes)?;
+        db::query!(tx,"INSERT INTO publication_routes(route,owner_key,status,target) SELECT route,owner_key,status,target FROM jsonb_to_recordset({routes}::jsonb) AS r(route text,owner_key text,status text,target text) ON CONFLICT(route) DO UPDATE SET status=excluded.status,target=excluded.target WHERE publication_routes.owner_key=excluded.owner_key").statement().await?;
     }
-    for collection in delta.collections {
-        let kind = collection.kind;
-        let bucket = collection.bucket;
-        let pages = collection.pages;
-        if pages == 0 {
-            db::query!(
-                tx,
-                "DELETE FROM publication_collections WHERE kind={kind} AND bucket={bucket}"
-            )
-            .statement()
-            .await?;
-        } else {
-            db::query!(tx,"INSERT INTO publication_collections(kind,bucket,pages) VALUES({kind},{bucket},{pages}) ON CONFLICT(kind,bucket) DO UPDATE SET pages=excluded.pages").statement().await?;
-        }
+    if !delta.collections.is_empty() {
+        let collections = serde_json::to_value(&delta.collections)?;
+        db::query!(tx,"DELETE FROM publication_collections p USING jsonb_to_recordset({collections}::jsonb) AS c(kind text,bucket text,pages integer) WHERE c.pages=0 AND p.kind=c.kind AND p.bucket=c.bucket").statement().await?;
+        db::query!(tx,"INSERT INTO publication_collections(kind,bucket,pages) SELECT kind,bucket,pages FROM jsonb_to_recordset({collections}::jsonb) AS c(kind text,bucket text,pages integer) WHERE pages>0 ON CONFLICT(kind,bucket) DO UPDATE SET pages=excluded.pages").statement().await?;
     }
     let generation = &op.generation;
     let previous = &op.expected_generation;
@@ -724,7 +734,11 @@ async fn reconcile(
             let op = operation(conn, &id)
                 .await?
                 .ok_or_else(|| Error::msg("Missing prepared publication"))?;
-            let candidate = parse_id(&op.root_id)?;
+            let candidate = parse_id(
+                op.root_id
+                    .as_deref()
+                    .ok_or_else(|| Error::msg("Missing prepared publication root"))?,
+            )?;
             if actual == Some(candidate) && actual != expected {
                 if s.active_generation != op.expected_generation {
                     return Err(conflict("publication_generation_unknown"));
@@ -742,7 +756,11 @@ async fn reconcile(
                     .statement()
                     .await?;
                 } else if id == requested && op.actor_key == accounts::site_actor_key(actor) {
-                    tree.activate(expected, candidate)?;
+                    if actual == Some(candidate) {
+                        tree.confirm_active(candidate)?;
+                    } else {
+                        tree.activate(expected, candidate)?;
+                    }
                     finish(tx, &op).await?;
                 } else {
                     return Err(conflict("publication_prepared_exists"));
@@ -772,12 +790,17 @@ pub async fn apply(actor: &Principal, site: Uuid, request: Apply) -> Result<Appl
     let tree = tree_for(path)?;
     let conn = accounts::site_connection(site).await?;
     // An operation ID cannot be reused for a different actor or review.
-    if let Some(retained) = operation(&conn, &op).await?
-        && (retained.actor_key != key
+    if let Some(retained) = operation(&conn, &op).await? {
+        if retained.actor_key != key
             || retained.expected_intent != request.expected_intent
-            || retained.expected_generation != expected)
-    {
-        return Err(conflict("publication_operation_conflict"));
+            || retained.expected_generation != expected
+        {
+            return Err(conflict("publication_operation_conflict"));
+        }
+        // Terminal receipts are independent of later publication operations.
+        if retained.state != "prepared" {
+            return Ok(outcome(&retained));
+        }
     }
     reconcile(&conn, actor, site, &tree, &op).await?;
     if let Some(retained) = operation(&conn, &op).await? {
@@ -792,7 +815,11 @@ pub async fn apply(actor: &Principal, site: Uuid, request: Apply) -> Result<Appl
     }).await?;
     let base = optional_id(s.root_id.clone())?;
     let (delta, artifacts) = plan(&conn, site, &tree, base, changes).await?;
-    let stage = task::spawn_blocking(move || tree.stage(base, artifacts)).await??;
+    // A disconnected HTTP caller must not release the publication lock while
+    // the blocking stage still writes its unregistered immutable nodes.
+    let (_lock, stage) =
+        task::spawn_blocking(move || -> Result<_> { Ok((_lock, tree.stage(base, artifacts)?)) })
+            .await??;
     let generation = Uuid::new_v4().to_string();
     conn.transaction(async |tx| {
         accounts::admit_site_mutation(tx, actor, site, SiteCapability::Publish).await?;

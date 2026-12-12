@@ -124,6 +124,7 @@ async function checkManagementBrowser(page, context, { management, control, publ
     await page.locator("#interface-language").selectOption("en");
     await page.waitForFunction(() => document.documentElement.dir === "ltr");
     console.log("PASS: actual root login, native Inertia no-document-reload navigation, Persian RTL/mobile and desktop");
+    await checkEditorialBrowser(page, context);
 
     await page.getByRole("link",{name:"Accounts",exact:true}).click();
     const local=accountForm("local-create");
@@ -341,6 +342,97 @@ async function checkLinkedBrowser(page, context, a, b, control) {
     await page.getByRole("status").filter({hasText:"The existing account is connected to the shared identity."}).waitFor();
     check(await page.getByRole("button",{name:"Recover account",exact:true}).count()===0,"Recovered exact unlinked account");
     console.log("PASS: actual Chromium explicit account association, cross-origin shared switch in both directions, matching destination, different-identity refusal and selected-site recovery");
+}
+
+// The actual product editor and publication UI, not a standalone Tiptap
+// prototype. Interruption affects only the synthetic browser visit.
+async function checkEditorialBrowser(page, context) {
+    const check=(condition,label)=>{if(!condition)throw new Error(label)};
+    const status=text=>page.getByRole("status").filter({hasText:text}).waitFor();
+    const link=name=>page.getByRole("link",{name,exact:true});
+    const button=name=>page.getByRole("button",{name,exact:true});
+    const interrupted=async(action,trigger)=>{
+        const session=await context.newCDPSession(page);
+        let exact,ack,failure;
+        const track=request=>{
+            if(request.method()==="POST"&&new URL(request.url()).searchParams.get("action")===action)
+                exact=JSON.parse(request.postDataJSON().draft_json);
+        };
+        const paused=async event=>{
+            try {
+                if(event.request.method==="POST"){
+                    ack=event.responseStatusCode;
+                    await session.send("Fetch.failRequest",{requestId:event.requestId,errorReason:"Failed"});
+                }else await session.send("Fetch.continueRequest",{requestId:event.requestId});
+            }catch(error){failure=String(error.message)}
+        };
+        page.on("request",track);
+        session.on("Fetch.requestPaused",paused);
+        await session.send("Fetch.enable",{patterns:[{urlPattern:"*action="+action+"*",requestStage:"Response"}]});
+        try{
+            await trigger();
+            await button("Retry exact request").waitFor();
+            await page.waitForFunction(()=>Array.from(document.querySelectorAll("button")).some(b=>b.textContent==="Retry exact request"&&!b.disabled));
+            check(!failure&&ack===200&&exact?.operation_id,"Actual committed operation acknowledgement interruption: "+action+" "+ack+" "+failure);
+            return exact;
+        }finally{
+            await session.send("Fetch.disable");
+            page.off("request",track);
+            session.off("Fetch.requestPaused",paused);
+            await session.detach();
+        }
+    };
+    await link("Media").click();
+    const image=await page.evaluate(()=>{
+        const c=document.createElement("canvas");c.width=4;c.height=3;
+        const ctx=c.getContext("2d");ctx.fillStyle="#234567";ctx.fillRect(0,0,4,3);
+        return c.toDataURL("image/png").split(",")[1];
+    });
+    await page.locator('input[type="file"]').setInputFiles({name:"editorial-browser-fixture.png",mimeType:"image/png",buffer:Buffer.from(image,"base64")});
+    await button("Upload image").click();
+    await status("Image ready. Private original retained.");
+    await link("Posts").click();
+    await link("New draft").click();
+    const doc=page.getByRole("textbox",{name:"Document",exact:true});
+    await doc.waitFor();
+    await page.getByLabel("Title",{exact:true}).fill("Browser editorial fixture");
+    await page.getByLabel("Public route",{exact:true}).fill("/browser-editorial-fixture");
+    await page.getByLabel("Content language",{exact:true}).fill("fa");
+    await page.getByLabel("Content direction",{exact:true}).selectOption("rtl");
+    await doc.fill("متن فارسی with English");
+    await page.setViewportSize({width:390,height:844});
+    check(await page.evaluate(()=>document.documentElement.scrollWidth<=window.innerWidth),"Editorial RTL content mobile overflow");
+    await page.setViewportSize({width:1280,height:844});
+    await button("Insert image").click();
+    const picker=page.getByRole("region",{name:"Choose image",exact:true});
+    const card=picker.locator("div.rounded-lg").filter({has:picker.getByText("editorial-browser-fixture.png",{exact:true})});
+    await card.getByRole("button",{name:"Choose image",exact:true}).click();
+    await picker.getByLabel("Alternative text").fill("تصویر نمونه");
+    await picker.getByRole("button",{name:"Insert image",exact:true}).click();
+    await doc.locator('img[alt="تصویر نمونه"]').waitFor();
+    const exactSave=await interrupted("content-save",()=>button("Save draft").click());
+    check(exactSave.document.content.some(n=>n.type==="mediaReference"),"Exact media reference retained in submitted document");
+    await button("Inspect receipt").click();
+    await status("Draft revision saved.");
+    const preview=await link("Preview saved revision").getAttribute("href");
+    const response=await page.evaluate(async url=>{const r=await fetch(url);return {status:r.status,text:await r.text(),robots:r.headers.get("x-robots-tag")}},preview);
+    check(response.status===200&&response.text.includes("متن فارسی")&&response.robots?.includes("noindex"),"Exact private preview");
+    await button("Select saved revision").click();
+    await status("Publication intent saved.");
+    await link("Review publication").click();
+    page.once("dialog",dialog=>dialog.accept());
+    const exactApply=await interrupted("publication-apply",()=>button("Apply publication").click());
+    page.once("dialog",dialog=>dialog.accept());
+    await page.reload();
+    await button("Retry exact request").waitFor();
+    const retry=page.waitForRequest(request=>request.method()==="POST"&&new URL(request.url()).searchParams.get("action")==="publication-apply");
+    await button("Retry exact request").click();
+    check(JSON.stringify(JSON.parse((await retry).postDataJSON().draft_json))===JSON.stringify(exactApply),"Publication remount must retry the exact request");
+    await status("Generation activation confirmed.");
+    check(await page.evaluate(()=>!Object.keys(sessionStorage).some(k=>k.startsWith('["achrix.publication",'))),"Terminal receipt cleared only the scoped publication intent");
+    await link("Posts").click();
+    await page.getByText("Browser editorial fixture",{exact:true}).waitFor();
+    console.log("PASS: actual Chromium editorial and Media journey, mixed-direction mobile content, exact receipt recovery and private preview, explicit publication with lost acknowledgement and reload");
 }
 
 // Repository-owned executable test. The browser runtime is supplied by the

@@ -166,6 +166,9 @@ async fn get_dispatch(
     request: Request,
 ) -> Result<Response> {
     let resolved = current_management()?;
+    if !resolved.binding.is_address_path(request.path())? {
+        return Err(laravel::abort(404));
+    }
     let q: Selection = request.query().await?;
     if q.action.as_deref().is_some_and(editorial::is_action) {
         let actor = auth.user().await?.ok_or_else(|| laravel::abort(401))?;
@@ -180,6 +183,12 @@ async fn post_dispatch(
 ) -> Result<Response> {
     let q: Selection = request.query().await?;
     if q.action.as_deref().is_some_and(editorial::is_action) {
+        if !current_management()?
+            .binding
+            .is_address_path(request.path())?
+        {
+            return Err(laravel::abort(404));
+        }
         let actor = auth.user().await?.ok_or_else(|| laravel::abort(401))?;
         return editorial::post(&actor, &q, request).await;
     }
@@ -188,9 +197,6 @@ async fn post_dispatch(
 
 async fn show(auth: Auth<Principal>, session: Session, request: Request) -> Result<Page> {
     let resolved = current_management()?;
-    if !resolved.binding.is_address_path(request.path())? {
-        return Err(laravel::abort(404));
-    }
     let q: Selection = request.query().await?;
     let actor = auth.user().await?;
     let locale = q
@@ -469,9 +475,6 @@ pub(crate) fn session_transition_failure(status: u16) -> Result<Response> {
 
 async fn submit(auth: Auth<Principal>, session: Session, request: Request) -> Result<Redirect> {
     let resolved = current_management()?;
-    if !resolved.binding.is_address_path(request.path())? {
-        return Err(laravel::abort(404));
-    }
     let q: Selection = request.query().await?;
     let locale = session
         .get::<String>("admin.locale")

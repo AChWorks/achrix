@@ -146,6 +146,69 @@ impl Tree {
         Ok(path)
     }
 
+    fn children(&self, id: Uuid) -> Result<BTreeMap<String, Uuid>> {
+        let mut children = BTreeMap::new();
+        for entry in fs::read_dir(self.checked_node(id)?)? {
+            let entry = entry?;
+            let key = entry.file_name().into_string().map_err(|_| invalid())?;
+            if !hex_segment(&key) || !entry.file_type()?.is_symlink() {
+                return Err(invalid());
+            }
+            let target = fs::read_link(entry.path())?;
+            let name = target
+                .strip_prefix("..")
+                .map_err(|_| invalid())?
+                .to_str()
+                .ok_or_else(invalid)?;
+            children.insert(key, node_id(name)?);
+        }
+        Ok(children)
+    }
+
+    // Maintenance alone walks the retained graph. The ordinary publish path
+    // must not traverse unchanged descendants.
+    pub(crate) fn reachable(
+        &self,
+        roots: impl IntoIterator<Item = Uuid>,
+    ) -> Result<BTreeSet<Uuid>> {
+        let mut depths = BTreeMap::new();
+        let mut pending = roots.into_iter().map(|id| (id, 0)).collect::<Vec<_>>();
+        while let Some((id, depth)) = pending.pop() {
+            if let Some(previous) = depths.insert(id, depth) {
+                if previous != depth {
+                    return Err(invalid());
+                }
+                continue;
+            }
+            if depth < 2 {
+                pending.extend(
+                    self.children(id)?
+                        .into_values()
+                        .map(|child| (child, depth + 1)),
+                );
+            } else {
+                for entry in fs::read_dir(self.checked_node(id)?)? {
+                    if !entry?.file_type()?.is_file() {
+                        return Err(invalid());
+                    }
+                }
+            }
+        }
+        Ok(depths.into_keys().collect())
+    }
+
+    pub(crate) fn owned_nodes(&self) -> Result<Vec<Uuid>> {
+        let mut nodes = Vec::new();
+        for entry in fs::read_dir(self.objects())? {
+            let entry = entry?;
+            if !entry.file_type()?.is_dir() {
+                return Err(invalid());
+            }
+            nodes.push(node_id(entry.file_name().to_str().ok_or_else(invalid)?)?);
+        }
+        Ok(nodes)
+    }
+
     pub fn active(&self) -> Result<Option<Uuid>> {
         let path = self.root.join("current");
         match fs::symlink_metadata(&path) {
@@ -311,23 +374,8 @@ impl Tree {
         } else {
             let mut children = BTreeMap::new();
             if let Some(old) = old {
-                for entry in fs::read_dir(self.checked_node(old)?)? {
-                    let entry = entry?;
-                    work.entries_read += 1;
-                    let key = entry.file_name().into_string().map_err(|_| invalid())?;
-                    if !hex_segment(&key) || !entry.file_type()?.is_symlink() {
-                        return Err(invalid());
-                    }
-                    let target = fs::read_link(entry.path())?;
-                    let name = target
-                        .strip_prefix("..")
-                        .map_err(|_| invalid())?
-                        .to_str()
-                        .ok_or_else(invalid)?;
-                    let child = node_id(name)?;
-                    // Do not traverse unchanged descendants.
-                    children.insert(key, child);
-                }
+                children = self.children(old)?;
+                work.entries_read += children.len() as u64;
             }
             let mut groups: BTreeMap<String, Vec<&Change>> = BTreeMap::new();
             for change in changes {
