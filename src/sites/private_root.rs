@@ -66,23 +66,41 @@ pub fn verify(topology: &Topology, id: Uuid) -> Result<()> {
     verify_marker(&root, id)
 }
 
-// Initial registration may claim only an empty, pre-provisioned root, or
-// reconcile a previously committed marker for the exact identity.
-pub fn initialize(topology: &Topology, id: Uuid) -> Result<()> {
+/// Read-only preflight shares the existing initial registration ownership rule.
+pub(crate) fn inspect(topology: &Topology, id: Uuid) -> Result<bool> {
     let root = topology.private_root(id, &laravel::config().app.public_path(""))?;
+    inspect_root(&root, id)
+}
+
+fn inspect_root(root: &Path, id: Uuid) -> Result<bool> {
     match fs::symlink_metadata(root.join(MARKER)) {
-        Ok(_) => return reconcile_marker(&root, id),
+        Ok(_) => {
+            verify_marker(root, id)?;
+            return Ok(true);
+        }
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
         Err(e) => return Err(failure(id, "inspect private-root ownership", e)),
     }
-    if fs::read_dir(&root)
+    if fs::read_dir(root)
         .map_err(|e| failure(id, "inspect private root", e))?
         .next()
+        .transpose()
+        .map_err(|e| failure(id, "inspect private root entry", e))?
         .is_some()
     {
         return Err(Error::msg(format!(
             "Site {id}: unowned nonempty private root; inspect retained files before adoption"
         )));
+    }
+    Ok(false)
+}
+
+// Initial registration may claim only an empty, pre-provisioned root, or
+// reconcile a previously committed marker for the exact identity.
+pub fn initialize(topology: &Topology, id: Uuid) -> Result<()> {
+    let root = topology.private_root(id, &laravel::config().app.public_path(""))?;
+    if inspect_root(&root, id)? {
+        return reconcile_marker(&root, id);
     }
     let mut pending = tempfile::Builder::new()
         .prefix(".achrix-owner-pending-")

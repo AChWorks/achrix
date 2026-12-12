@@ -9,6 +9,7 @@ use laravel::{
     },
 };
 use serde::Deserialize;
+use sha2::{Digest, Sha256};
 use std::{
     collections::{BTreeMap, BTreeSet},
     fs,
@@ -44,6 +45,7 @@ struct RawTopology {
 // Control catalog, not this file, owns site inventory and ingress declarations.
 #[derive(Clone)]
 pub struct Topology {
+    revision: String,
     installation_id: Uuid,
     control_database_url: String,
     control_management: Option<Binding>,
@@ -153,7 +155,13 @@ impl Topology {
                 )));
             }
         }
+        use std::fmt::Write as _;
+        let mut revision = String::with_capacity(64);
+        for byte in Sha256::digest(bytes) {
+            write!(&mut revision, "{byte:02x}").expect("write to String");
+        }
         Ok(Self {
+            revision,
             installation_id,
             control_database_url: raw.control_database_url,
             control_management,
@@ -161,6 +169,12 @@ impl Topology {
             trusted_hosts: raw.trusted_hosts,
             sites,
         })
+    }
+
+    /// Internal optimistic precondition for the exact protected configuration.
+    /// Do not print the digest or the configuration it binds.
+    pub fn revision(&self) -> &str {
+        &self.revision
     }
 
     pub fn identity(&self, scope: Scope) -> Uuid {
@@ -187,6 +201,10 @@ impl Topology {
         self.sites
             .get(&id)
             .ok_or_else(|| Error::msg(format!("Site {id}: no configured physical binding")))
+    }
+
+    pub(crate) fn site_ids(&self) -> impl Iterator<Item = Uuid> + '_ {
+        self.sites.keys().copied()
     }
 
     pub fn database(&self, migration_target: Option<Scope>) -> Result<Database> {

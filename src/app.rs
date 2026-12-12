@@ -4,6 +4,7 @@ use crate::{
     sites::{migrations, ownership},
 };
 use laravel::{Application, config::Env, db, foundation::ApplicationBuilder};
+use std::path::{Path, PathBuf};
 use uuid::Uuid;
 
 #[derive(Clone, Copy)]
@@ -17,8 +18,45 @@ pub fn configure(
     topology: Topology,
     target: Option<Scope>,
     allow_initial: bool,
-    topology_path: std::path::PathBuf,
+    topology_path: PathBuf,
 ) -> laravel::Result<ApplicationBuilder> {
+    configure_inner(env, topology, target, allow_initial, topology_path, None)
+}
+
+pub fn configure_setup(
+    env: Env,
+    topology: Topology,
+    topology_path: PathBuf,
+    executable: PathBuf,
+) -> laravel::Result<ApplicationBuilder> {
+    let setup = crate::lifecycle::SetupContext {
+        topology_path: topology_path.clone(),
+        executable,
+    };
+    configure_inner(env, topology, None, false, topology_path, Some(setup))
+}
+
+pub(crate) fn verify_migration_artifact(scope: Scope, base_path: &Path) -> laravel::Result<()> {
+    if laravel::db::SchemaDumps::default()
+        .for_connection(&scope.connection_name(), base_path)?
+        .is_some()
+    {
+        return Err(laravel::Error::msg(
+            "Unsupported schema artifact in forward migration profile",
+        ));
+    }
+    Ok(())
+}
+
+fn configure_inner(
+    env: Env,
+    topology: Topology,
+    target: Option<Scope>,
+    allow_initial: bool,
+    topology_path: PathBuf,
+    setup: Option<crate::lifecycle::SetupContext>,
+) -> laravel::Result<ApplicationBuilder> {
+    let guided = setup.is_some();
     let database = topology.database(target)?;
     let boot_topology = topology.clone();
     let migration_target = target.map(|scope| MigrationTarget {
@@ -39,6 +77,9 @@ pub fn configure(
         .with_config(move |config, _| {
             config.set(database);
             config.set(topology);
+            if let Some(setup) = setup {
+                config.set(setup);
+            }
         })
         .with_services(|services| {
             services.singleton(|_| async { Ok(crate::accounts::Accounts) });
@@ -59,26 +100,18 @@ pub fn configure(
             crate::sessions::configure_web(middleware);
             middleware.append(crate::sites::ingress::dispatch_management);
         })
-        .with_routing(|routing, _| {
-            routing.health("/up");
-            routing.web(crate::admin::routes);
+        .with_routing(move |routing, _| {
+            if !guided {
+                routing.health("/up");
+                routing.web(crate::admin::routes);
+            }
         })
         .booted(move |app| async move {
             let config = app.config();
             boot_topology.validate_serving_layout(&topology_path, config)?;
             let scope = target.unwrap_or(Scope::Control);
             if target.is_some() {
-                // The native CLI discovers connection-specific schema dumps even
-                // without an explicit import argument. No dump is registered in
-                // AChrix; reject its native disk fallback before any DB writes.
-                if laravel::db::SchemaDumps::default()
-                    .for_connection(&scope.connection_name(), &config.app.base_path)?
-                    .is_some()
-                {
-                    return Err(laravel::Error::msg(
-                        "Unsupported schema artifact in forward migration profile",
-                    ));
-                }
+                verify_migration_artifact(scope, &config.app.base_path)?;
                 ownership::verify(
                     &db::connection(&scope.connection_name())?,
                     &boot_topology,
@@ -87,6 +120,10 @@ pub fn configure(
                 )
                 .await
                 .map(|_| ())
+            } else if guided {
+                // Only the explicitly selected host setup command may inspect
+                // an uninitialized Control database. No HTTP entry uses this mode.
+                Ok(())
             } else {
                 ownership::verify_ready(&boot_topology, scope).await?;
                 crate::sites::catalog::verify_control_binding(&boot_topology).await

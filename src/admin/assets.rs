@@ -89,6 +89,21 @@ impl Assets {
     }
 }
 
+pub(super) fn verify_setup_resources() -> Result<()> {
+    let assets = Assets::load()?;
+    for file in std::iter::once(&assets.script).chain(assets.css.iter()) {
+        let path = laravel::config().app.public_path("build").join(file);
+        if !path.is_file() {
+            return Err(Error::msg(format!(
+                "Management build asset unavailable: {file}"
+            )));
+        }
+        std::fs::File::open(path)
+            .map_err(|e| Error::msg(format!("Cannot open management build asset {file}: {e}")))?;
+    }
+    Ok(())
+}
+
 #[middleware]
 pub async fn serve_asset(request: Request, next: Next) -> Result<Response> {
     if matches!(*request.method(), Method::GET | Method::HEAD) {

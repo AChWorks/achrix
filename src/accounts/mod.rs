@@ -14,7 +14,10 @@ pub use management::{
     create_shared_identity, list_accounts, list_shared_identities, set_account_enabled,
     set_credential_enabled, set_grants, unlink_shared,
 };
-pub(crate) use management::{authorize as authorize_management, bootstrap_initial};
+pub(crate) use management::{
+    InitialAccountState, authorize as authorize_management, bootstrap_initial,
+    inspect_initial_accounts,
+};
 pub use provider::{Accounts, Principal, login_options, with_login_namespace, with_request_scope};
 pub use reassociation::{
     ReassociationOutcome, association_available, recover_shared, replace_local_with_shared,

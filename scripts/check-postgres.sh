@@ -31,7 +31,7 @@ SQL
     rm -rf -- "$work"
 }
 trap cleanup EXIT
-for scope in control a b; do
+for scope in control a b guided_control guided_site guided_resume; do
     role="${prefix}_$scope"; db="$role"
     admin -d postgres -v role="$role" -v password="$pw" <<'SQL' >/dev/null
 CREATE ROLE :"role" LOGIN PASSWORD :'password';
@@ -44,7 +44,7 @@ GRANT CONNECT ON DATABASE :"db" TO :"role";
 SQL
     dbs+=("$db")
 done
-mkdir "$work/a" "$work/b"
+mkdir "$work/a" "$work/b" "$work/guided-site" "$work/guided-resume"
 export APP_ENV=local APP_DEBUG=false APP_NAME=AChrix APP_BASE_PATH="$work"
 export APP_KEY="base64:$(python3 -c 'import base64,secrets;print(base64.b64encode(secrets.token_bytes(32)).decode())')"
 export ACHRIX_TOPOLOGY_FILE="$work/topology.json"
@@ -62,6 +62,10 @@ wrong=json.loads(json.dumps(data)); wrong['sites'][0]['database_url']=url('b')
 offline=json.loads(json.dumps(data)); offline['sites'][1]['database_url']=url('b')+'_missing'
 offline['sites'][1]['private_root']=str(root/'not-mounted')
 (root/'offline.json').write_text(json.dumps(offline))
+guided={'installation_id':'20000000-0000-4000-8000-000000000001','control_database_url':url('guided_control'),'trusted_hosts':['guided.example.test','manage.guided.example.test'],'sites':[{'id':'20000000-0000-4000-8000-000000000002','database_url':url('guided_site'),'private_root':str(root/'guided-site')}]}
+(root/'guided.json').write_text(json.dumps(guided))
+guided['sites'].append({'id':'20000000-0000-4000-8000-000000000003','database_url':url('guided_resume'),'private_root':str(root/'guided-resume')})
+(root/'guided-expanded.json').write_text(json.dumps(guided))
 PY
 unset FIXTURE_PW
 # The actual product UI participates in both one-site and expanded checks.
@@ -83,6 +87,17 @@ expect_failure() {
 ' "$scenario"
 }
 migrate() { ACHRIX_MIGRATION_TARGET="$1" "$app" migrate --force; }
+# The guided journey owns its separate disposable topology; the original
+# migration and management regressions below keep their independent state.
+export GUIDED_TOPOLOGY_FILE="$work/guided.json"
+export GUIDED_EXPANDED_TOPOLOGY_FILE="$work/guided-expanded.json"
+expect_failure guided-no-interaction "without an interactive terminal" env ACHRIX_TOPOLOGY_FILE="$GUIDED_TOPOLOGY_FILE" "$app" achrix:setup --no-interaction </dev/null
+expect_failure guided-stale-plan "Protected topology changed" env ACHRIX_TOPOLOGY_FILE="$GUIDED_TOPOLOGY_FILE" ACHRIX_MIGRATION_TARGET=control ACHRIX_EXPECT_TOPOLOGY_REVISION=stale "$app" migrate --force
+BCRYPT_ROUNDS=4 cargo test --locked --test guided_setup postgres_guided_setup -- --ignored --nocapture
+env ACHRIX_TOPOLOGY_FILE="$GUIDED_TOPOLOGY_FILE" "$app" achrix:ready --site 20000000-0000-4000-8000-000000000002
+env ACHRIX_TOPOLOGY_FILE="$GUIDED_TOPOLOGY_FILE" "$app" achrix:setup --no-interaction
+unset GUIDED_TOPOLOGY_FILE GUIDED_EXPANDED_TOPOLOGY_FILE
+
 expect_failure empty-control-readiness "database is not initialized" "$app" achrix:ready
 expect_failure missing-migration-target "Set ACHRIX_MIGRATION_TARGET" "$app" migrate --force
 # Verify that the native fallback cannot import an implicit schema artifact.

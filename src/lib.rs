@@ -3,6 +3,7 @@ mod admin;
 pub mod app;
 pub mod config;
 mod console;
+pub mod lifecycle;
 pub mod sessions;
 pub mod sites;
 

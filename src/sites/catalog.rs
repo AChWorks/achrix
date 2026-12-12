@@ -3,7 +3,7 @@ use super::binding::Binding;
 use crate::config::topology::{Scope, Topology, parse_id};
 use laravel::{Error, Result, db};
 
-#[derive(db::FromRow)]
+#[derive(Clone, PartialEq, Eq, db::FromRow)]
 pub struct Site {
     pub id: String,
     pub public_origin: String,
@@ -21,7 +21,7 @@ impl Site {
         Binding::from_parts(&self.management_origin, &self.management_base_path)
     }
 
-    fn matches(&self, public: &Binding, management: &Binding) -> Result<bool> {
+    pub(crate) fn matches(&self, public: &Binding, management: &Binding) -> Result<bool> {
         Ok(self.public_binding()? == *public && self.management_binding()? == *management)
     }
 }
@@ -30,7 +30,7 @@ fn conflict() -> Error {
     Error::msg("Conflicting site binding ownership; retained binding unchanged")
 }
 
-fn validate_claim(
+pub(crate) fn validate_claim(
     topology: &Topology,
     id: &str,
     public: &Binding,
@@ -43,7 +43,12 @@ fn validate_claim(
     {
         return Err(conflict());
     }
-    for site in others.iter().filter(|s| s.id != id) {
+    for site in others.iter().filter(|s| {
+        s.id != id
+            && [public.origin(), management.origin()]
+                .into_iter()
+                .any(|origin| origin == s.public_origin || origin == s.management_origin)
+    }) {
         let p = site.public_binding()?;
         let m = site.management_binding()?;
         if [public, management].into_iter().any(|b| *b == p || *b == m) {
@@ -100,6 +105,20 @@ pub async fn register(
     }).await
 }
 
+// Only the host setup flow observes the retained catalog before the
+// current binding migration. The recorded native prefix defines its shape.
+pub(crate) async fn setup_inventory(progress: &super::migrations::Progress) -> Result<Vec<Site>> {
+    if !progress.has("0002_control_catalog") {
+        return Ok(Vec::new());
+    }
+    let conn = db::connection("control")?;
+    if progress.has("0004_site_bindings") {
+        conn.query("SELECT id::text AS id, public_origin, public_base_path, management_origin, management_base_path, enabled FROM sites ORDER BY id").select_as().await
+    } else {
+        conn.query("SELECT id::text AS id, public_origin, '/' AS public_base_path, management_origin, '/' AS management_base_path, enabled FROM sites ORDER BY id").select_as().await
+    }
+}
+
 // Catalog lookups never open a site database.
 pub async fn find(site_id: &str) -> Result<Option<Site>> {
     let id = parse_id(site_id)?.to_string();
@@ -113,13 +132,22 @@ pub(super) async fn at_origin(origin: &str) -> Result<Vec<Site>> {
 // A changed protected Control address may conflict with a retained site.
 // Validate at startup as well as at registration; never resolve an exact
 // collision by configuration order.
-pub async fn verify_control_binding(topology: &Topology) -> Result<()> {
+pub(crate) fn validate_control_binding(topology: &Topology, sites: &[Site]) -> Result<()> {
     if let Some(control) = topology.control_management() {
-        for site in at_origin(control.origin()).await? {
+        for site in sites.iter().filter(|site| {
+            site.public_origin == control.origin() || site.management_origin == control.origin()
+        }) {
             if site.public_binding()? == *control || site.management_binding()? == *control {
                 return Err(conflict());
             }
         }
+    }
+    Ok(())
+}
+
+pub async fn verify_control_binding(topology: &Topology) -> Result<()> {
+    if let Some(control) = topology.control_management() {
+        validate_control_binding(topology, &at_origin(control.origin()).await?)?;
     }
     Ok(())
 }
