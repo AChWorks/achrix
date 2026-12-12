@@ -1284,10 +1284,12 @@ pub async fn apply(actor: &Principal, site: Uuid, request: Apply) -> Result<Appl
         let binding=settings::binding(site).await?;
         let claims=OriginClaims::load(laravel::config().section::<Topology>(),binding.origin()).await?;
         let reviewed=dependency_digest(&claims.identity()?);
-        if request.expected_dependencies.as_ref().is_some_and(|d|d!=&reviewed){
+        // Missing and mismatched review identity are both terminal no-effect
+        // outcomes for new operations. Retained legacy receipts above
+        // reconcile the original request without retroactive requirements.
+        if request.expected_dependencies.as_deref()!=Some(reviewed.as_str()){
             return Ok(Admission::Terminal(not_started(tx,&op,&key,expected_intent,&expected,&request.expected_dependencies).await?));
         }
-        if h.intended_revision!=s.settings_revision&&request.expected_dependencies.is_none(){return Err(conflict("publication_review_changed"));}
         let prior=settings::value(&conn,s.settings_revision.as_deref()).await?;
         let selected=settings::value(&conn,h.intended_revision.as_deref()).await?;
         let refresh_renderer=s.renderer_digest.as_deref()!=Some(render::identity().as_str());
@@ -1314,10 +1316,8 @@ pub async fn apply(actor: &Principal, site: Uuid, request: Apply) -> Result<Appl
             let current = state(&conn).await?;
             if current.intent_version != s.intent_version
                 || current.active_generation != s.active_generation
-                || request
-                    .expected_dependencies
-                    .as_ref()
-                    .is_some_and(|d| d != &dependency_digest(&delta.claim_identity))
+                || request.expected_dependencies.as_deref()
+                    != Some(dependency_digest(&delta.claim_identity).as_str())
             {
                 return Ok(Some(
                     not_started(

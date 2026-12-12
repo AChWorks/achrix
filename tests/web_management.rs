@@ -1238,6 +1238,50 @@ async fn qualify_classification(
     Ok(())
 }
 
+// Bind fixture requests to the actual workspace of the signed-in account.
+fn workspace_identity(session: &TestResponse, address: &str) -> (String, String) {
+    let p = props(session);
+    if let Some(ctx) = p.get("editorial_context").filter(|v| !v.is_null()) {
+        return (
+            ctx["actor_key"].as_str().unwrap().into(),
+            ctx["site"].as_str().unwrap().into(),
+        );
+    }
+    assert_eq!(p["scope"], "control");
+    let site = url::Url::parse(address)
+        .unwrap()
+        .query_pairs()
+        .find(|(k, _)| k == "site")
+        .unwrap()
+        .1
+        .into_owned();
+    (
+        format!(
+            "control:{}:{}",
+            std::env::var("CONTROL_ID").unwrap(),
+            p["actor"]["id"].as_str().unwrap()
+        ),
+        site,
+    )
+}
+async fn with_review_dependencies(
+    app: &Application,
+    address: &str,
+    session: &TestResponse,
+    mut exact: Value,
+) -> Value {
+    let mut url = url::Url::parse(address).unwrap();
+    url.query_pairs_mut()
+        .append_pair("action", "publication-review");
+    let response = app.get(url.as_str()).with_cookies_from(session).await;
+    response.assert_ok();
+    let review = response.json();
+    assert_eq!(exact["expected_intent"], review["intent_version"]);
+    assert_eq!(exact["expected_generation"], review["active_generation"]);
+    exact["expected_dependencies"] = review["dependency_digest"].clone();
+    exact
+}
+
 async fn editorial_action(
     app: &Application,
     address: &str,
@@ -1246,11 +1290,14 @@ async fn editorial_action(
     value: Value,
 ) -> TestResponse {
     let token = props(session)["csrf"].as_str().unwrap().to_owned();
+    let (actor, site) = workspace_identity(session, address);
     let mut url = url::Url::parse(address).expect("fixture management address");
     url.query_pairs_mut().append_pair("action", name);
     app.post(url.as_str())
         .header("accept", "application/json")
         .header("x-csrf-token", token)
+        .header("x-achrix-workspace-actor", actor)
+        .header("x-achrix-workspace-site", site)
         .with_cookies_from(session)
         .json(json!({"draft_json":serde_json::to_string(&value).unwrap()}))
         .await
@@ -1296,6 +1343,14 @@ async fn postgres_editorial_publication() -> Result<()> {
         .post(format!("{A}?action=media-upload"))
         .header("accept", "application/json")
         .header("x-csrf-token", p["csrf"].as_str().unwrap())
+        .header(
+            "x-achrix-workspace-actor",
+            p["editorial_context"]["actor_key"].as_str().unwrap(),
+        )
+        .header(
+            "x-achrix-workspace-site",
+            p["editorial_context"]["site"].as_str().unwrap(),
+        )
         .with_cookies_from(&posts)
         .attach(
             "file",
@@ -1402,7 +1457,59 @@ async fn postgres_editorial_publication() -> Result<()> {
     select.assert_ok();
     assert_eq!(select.json()["intent_version"], "1");
     assert!(tree.active()?.is_none());
-    let intent = json!({"operation_id":uuid::Uuid::new_v4().to_string(),"expected_intent":"1","expected_generation":null});
+    let mismatch = app
+        .post(format!(
+            "{CONTROL}?site={}&action=publication-apply",
+            std::env::var("SITE_A").unwrap()
+        ))
+        .header("accept", "application/json")
+        .header("x-csrf-token", props(&control)["csrf"].as_str().unwrap())
+        .header(
+            "x-achrix-workspace-actor",
+            p["editorial_context"]["actor_key"].as_str().unwrap(),
+        )
+        .header(
+            "x-achrix-workspace-site",
+            p["editorial_context"]["site"].as_str().unwrap(),
+        )
+        .with_cookies_from(&control)
+        .json(json!({"draft_json":"{}"}))
+        .await;
+    mismatch.assert_status(412);
+    assert!(tree.active()?.is_none());
+    println!(
+        "PASS: owning editorial mutation refuses a mismatched retained workspace actor independently of client session refresh"
+    );
+    let unreviewed = json!({"operation_id":uuid::Uuid::new_v4().to_string(),"expected_intent":"1","expected_generation":null});
+    let missing = editorial_action(&app, A, &a, "publication-apply", unreviewed.clone()).await;
+    missing.assert_ok();
+    assert_eq!(missing.json()["state"], "not_started");
+    assert_eq!(
+        editorial_action(&app, A, &a, "publication-apply", unreviewed.clone())
+            .await
+            .json(),
+        missing.json()
+    );
+    assert!(tree.active()?.is_none());
+    let mut fresh_review = unreviewed;
+    fresh_review["operation_id"] = json!(uuid::Uuid::new_v4().to_string());
+    let intent = with_review_dependencies(&app, A, &a, fresh_review).await;
+    let mut stale_renderer = intent.clone();
+    stale_renderer["operation_id"] = json!(uuid::Uuid::new_v4().to_string());
+    stale_renderer["expected_dependencies"] = json!("0".repeat(64));
+    let declined = editorial_action(&app, A, &a, "publication-apply", stale_renderer.clone()).await;
+    declined.assert_ok();
+    assert_eq!(declined.json()["state"], "not_started");
+    assert_eq!(
+        editorial_action(&app, A, &a, "publication-apply", stale_renderer)
+            .await
+            .json(),
+        declined.json()
+    );
+    assert!(tree.active()?.is_none());
+    println!(
+        "PASS: new Apply requires reviewed dependencies; mismatched identity has exact terminal no-effect outcome"
+    );
     let published = editorial_action(&app, A, &a, "publication-apply", intent.clone()).await;
     published.assert_ok();
     let result = published.json();
@@ -1471,6 +1578,14 @@ async fn postgres_editorial_publication() -> Result<()> {
         app.post(format!("{A}?action=media-upload"))
             .header("accept", "application/json")
             .header("x-csrf-token", p["csrf"].as_str().unwrap())
+            .header(
+                "x-achrix-workspace-actor",
+                p["editorial_context"]["actor_key"].as_str().unwrap(),
+            )
+            .header(
+                "x-achrix-workspace-site",
+                p["editorial_context"]["site"].as_str().unwrap(),
+            )
             .with_cookies_from(&posts)
             .attach(
                 "file",
@@ -1478,6 +1593,78 @@ async fn postgres_editorial_publication() -> Result<()> {
             )
             .form(fields)
     };
+    // The actual source transaction commits before representation preparation.
+    // Observe its native COMMIT in the disposable application and revoke the
+    // test owner's Media grant through the same owning database lock.
+    let checkpoint = std::sync::Arc::new(std::sync::atomic::AtomicU8::new(0));
+    let observer = checkpoint.clone();
+    let scope = format!("site:{}", std::env::var("SITE_A").unwrap());
+    let fixture_db = format!("{}_a", std::env::var("FIXTURE_PREFIX").unwrap());
+    assert!(fixture_db.starts_with("achrixt_"));
+    let owner_id = p["actor"]["id"].as_str().unwrap().parse::<i64>().unwrap();
+    app.scope(async || {
+        db::listen(move |query|{
+            if query.connection!=scope {return;}
+            if query.sql.starts_with("INSERT INTO media_sources(") {
+                let _=observer.compare_exchange(0,1,Ordering::AcqRel,Ordering::Acquire);
+            }
+            if query.sql=="COMMIT"&&observer.compare_exchange(1,2,Ordering::AcqRel,Ordering::Acquire).is_ok() {
+                let result=std::process::Command::new("psql")
+                    .args(["-X","-v","ON_ERROR_STOP=1","-d",&fixture_db,"-c",&format!("BEGIN; SELECT singleton FROM achrix_ownership WHERE singleton FOR UPDATE; UPDATE accounts SET administrator=false WHERE id={owner_id}; COMMIT;")])
+                    .output().expect("disposable grant change");
+                assert!(result.status.success(),"fixture grant transition failed");
+                observer.store(3,Ordering::Release);
+            }
+        });
+        Ok::<(),laravel::Error>(())
+    }).await?;
+    let uncertain = upload(
+        replacement.clone(),
+        Some(source.clone()),
+        replacement_png.clone(),
+        "replacement.png",
+    )
+    .await;
+    assert_eq!(
+        checkpoint.load(Ordering::Acquire),
+        3,
+        "native source commit checkpoint"
+    );
+    uncertain.assert_status(503);
+    assert!(!uncertain.text().contains("replacement.png"));
+    let committed=app.scope(async||{
+        let conn=db::connection(&format!("site:{}",std::env::var("SITE_A").unwrap()))?;
+        let row=db::query!(conn,"SELECT count(*) FROM media_sources WHERE id={replacement}::uuid AND media_id={media}::uuid").scalar::<i64>().await?;
+        let ready=db::query!(conn,"SELECT count(*) FROM media_representations WHERE source_id={replacement}::uuid").scalar::<i64>().await?;
+        let head=db::query!(conn,"SELECT head_revision::text FROM media_assets WHERE id={media}::uuid").scalar::<String>().await?;
+        Ok::<_,laravel::Error>((row,ready,head))
+    }).await?;
+    assert_eq!(committed, (Some(1), Some(0), Some(replacement.clone())));
+    let files = std::fs::read_dir(
+        PathBuf::from(std::env::var("FIXTURE_DIR").unwrap())
+            .join("a/media/originals")
+            .join(&replacement),
+    )?
+    .collect::<std::io::Result<Vec<_>>>()?;
+    assert_eq!(files.len(), 1);
+    assert_eq!(std::fs::read(files[0].path())?, replacement_png);
+    editorial_action(
+        &app,
+        A,
+        &a,
+        "media-prepare",
+        json!({"media_id":media,"source_id":replacement}),
+    )
+    .await
+    .assert_status(403);
+    assert_eq!(tree.active()?, Some(first));
+    assert_eq!(
+        std::fs::read_to_string(tree.artifact_path(first, "/fixture-publication", "html")?)?,
+        html
+    );
+    // Restore the exact original grant using the authorized Control admin.
+    let restored=action(&app,&format!("{CONTROL}?site={}&action=set-grants",std::env::var("SITE_A").unwrap()),&control,json!({"account_id":owner_id.to_string(),"administrator":true,"content_read":true,"draft_edit":true})).await;
+    assert_eq!(props(&restored)["notice"], "grants_saved");
     let new = upload(
         replacement.clone(),
         Some(source.clone()),
@@ -1498,6 +1685,33 @@ async fn postgres_editorial_publication() -> Result<()> {
     .await;
     retry.assert_ok();
     assert_eq!(retry.json(), new.json());
+    assert_eq!(tree.active()?, Some(first));
+    assert_eq!(
+        std::fs::read_to_string(tree.artifact_path(first, "/fixture-publication", "html")?)?,
+        html
+    );
+    let retained = app
+        .scope(async || {
+            let conn = db::connection(&format!("site:{}", std::env::var("SITE_A").unwrap()))?;
+            let count = db::query!(
+                conn,
+                "SELECT count(*) FROM media_sources WHERE media_id={media}::uuid"
+            )
+            .scalar::<i64>()
+            .await?;
+            let head = db::query!(
+                conn,
+                "SELECT head_revision::text FROM editorial_content WHERE id={id}::uuid"
+            )
+            .scalar::<String>()
+            .await?;
+            Ok::<_, laravel::Error>((count, head))
+        })
+        .await?;
+    assert_eq!(retained, (Some(2), Some(revision.to_string())));
+    println!(
+        "PASS: actual original commit followed by Media grant revocation, unconfirmed outcome without metadata, retained exact original, authorized same-source retry, unchanged editorial and publication references"
+    );
     // The old exact upload still replays without moving the current head.
     let original_replay = upload(source.clone(), None, png.clone(), "fixture.png").await;
     original_replay.assert_ok();
@@ -1546,6 +1760,14 @@ async fn postgres_editorial_publication() -> Result<()> {
         .post(format!("{A}?action=media-upload"))
         .header("accept", "application/json")
         .header("x-csrf-token", p["csrf"].as_str().unwrap())
+        .header(
+            "x-achrix-workspace-actor",
+            p["editorial_context"]["actor_key"].as_str().unwrap(),
+        )
+        .header(
+            "x-achrix-workspace-site",
+            p["editorial_context"]["site"].as_str().unwrap(),
+        )
         .with_cookies_from(&posts)
         .attach(
             "file",
@@ -1814,6 +2036,14 @@ async fn postgres_editorial_publication() -> Result<()> {
         .post(format!("{A}?action=media-upload"))
         .header("accept", "application/json")
         .header("x-csrf-token", p["csrf"].as_str().unwrap())
+        .header(
+            "x-achrix-workspace-actor",
+            p["editorial_context"]["actor_key"].as_str().unwrap(),
+        )
+        .header(
+            "x-achrix-workspace-site",
+            p["editorial_context"]["site"].as_str().unwrap(),
+        )
         .with_cookies_from(&posts)
         .attach(
             "file",
@@ -1850,6 +2080,14 @@ async fn postgres_editorial_publication() -> Result<()> {
             .post(format!("{A}?action=media-upload"))
             .header("accept", "application/json")
             .header("x-csrf-token", p["csrf"].as_str().unwrap())
+            .header(
+                "x-achrix-workspace-actor",
+                p["editorial_context"]["actor_key"].as_str().unwrap(),
+            )
+            .header(
+                "x-achrix-workspace-site",
+                p["editorial_context"]["site"].as_str().unwrap(),
+            )
             .with_cookies_from(&posts)
             .attach(
                 "file",
@@ -1900,7 +2138,8 @@ async fn postgres_editorial_publication() -> Result<()> {
     let rev = saved.json()["receipt"]["revision_id"].clone();
     let select=editorial_action(&app,A,&a,"publication-select",json!({"content_id":id,"revision_id":rev,"expected_intent":"1","expected_generation":result["generation"]})).await;
     select.assert_ok();
-    let next=editorial_action(&app,A,&a,"publication-apply",json!({"operation_id":uuid::Uuid::new_v4().to_string(),"expected_intent":"2","expected_generation":result["generation"]})).await;
+    let next_request=with_review_dependencies(&app,A,&a,json!({"operation_id":uuid::Uuid::new_v4().to_string(),"expected_intent":"2","expected_generation":result["generation"]})).await;
+    let next = editorial_action(&app, A, &a, "publication-apply", next_request).await;
     next.assert_ok();
     let second = tree.active()?.unwrap();
     assert_ne!(first, second);
@@ -1953,7 +2192,9 @@ async fn postgres_editorial_publication() -> Result<()> {
     }
     let select=editorial_action(&app,A,&a,"publication-select",json!({"content_id":id,"revision_id":null,"expected_intent":"2","expected_generation":next.json()["generation"]})).await;
     select.assert_ok();
-    let withdrawn=editorial_action(&app,A,&a,"publication-apply",json!({"operation_id":uuid::Uuid::new_v4().to_string(),"expected_intent":"3","expected_generation":next.json()["generation"]})).await;
+    let withdrawal_request=with_review_dependencies(&app,A,&a,json!({"operation_id":uuid::Uuid::new_v4().to_string(),"expected_intent":"3","expected_generation":next.json()["generation"]})).await;
+    let withdrawn =
+        editorial_action(&app, A, &a, "publication-apply", withdrawal_request.clone()).await;
     withdrawn.assert_ok();
     let third = tree.active()?.unwrap();
     let site_a = uuid::Uuid::parse_str(&std::env::var("SITE_A").unwrap()).unwrap();
@@ -2038,7 +2279,14 @@ async fn postgres_editorial_publication() -> Result<()> {
         "PASS: reader-safe graph reclamation, interrupted unrecorded stage, prepared root and idempotent maintenance"
     );
     // An old terminal receipt is independent of the pending operation.
-    let old_retry = editorial_action(&app,A,&fresh,"publication-apply",json!({"operation_id":old_op,"expected_intent":"3","expected_generation":next.json()["generation"]})).await;
+    let old_retry = editorial_action(
+        &app,
+        A,
+        &fresh,
+        "publication-apply",
+        withdrawal_request.clone(),
+    )
+    .await;
     old_retry.assert_ok();
     assert_eq!(old_retry.json(), withdrawn.json());
     let resumed = editorial_action(&app, A, &fresh, "publication-apply", exact.clone()).await;
@@ -2054,7 +2302,7 @@ async fn postgres_editorial_publication() -> Result<()> {
     );
     // An unreceived request with a superseded review has a known no-effect
     // outcome, distinct from a prepared generation or an unknown failure.
-    let stale = json!({"operation_id":uuid::Uuid::new_v4().to_string(),"expected_intent":"3","expected_generation":previous});
+    let stale = json!({"operation_id":uuid::Uuid::new_v4().to_string(),"expected_intent":"3","expected_generation":previous,"expected_dependencies":review.json()["dependency_digest"]});
     let rejected = editorial_action(&app, A, &fresh, "publication-apply", stale.clone()).await;
     rejected.assert_ok();
     assert_eq!(rejected.json()["state"], "not_started");
@@ -2107,7 +2355,7 @@ async fn postgres_editorial_publication() -> Result<()> {
         selected.assert_ok();
         editorial_action(&app,A,&fresh,"publication-apply",json!({
             "operation_id":uuid::Uuid::new_v4().to_string(),"expected_intent":selected.json()["intent_version"],
-            "expected_generation":review["active_generation"]
+            "expected_generation":review["active_generation"],"expected_dependencies":review["dependency_digest"]
         })).await.assert_status(409);
         assert_eq!(tree.active()?, Some(third));
         let after = app
@@ -2208,15 +2456,10 @@ async fn postgres_archive_dependencies() -> Result<()> {
         start.elapsed().as_millis()
     );
     let apply = |intent: Value, generation: Value| json!({"operation_id":uuid::Uuid::new_v4().to_string(),"expected_intent":intent,"expected_generation":generation});
+    let request =
+        with_review_dependencies(&app, &target, &admin, apply(intent.clone(), generation)).await;
     let start = Instant::now();
-    let first = editorial_action(
-        &app,
-        &target,
-        &admin,
-        "publication-apply",
-        apply(intent.clone(), generation),
-    )
-    .await;
+    let first = editorial_action(&app, &target, &admin, "publication-apply", request).await;
     first.assert_ok();
     generation = first.json()["generation"].clone();
     let initial = tree.active()?.unwrap();
@@ -2294,15 +2537,10 @@ async fn postgres_archive_dependencies() -> Result<()> {
     let selection=editorial_action(&app,&target,&admin,"publication-select",json!({"content_id":draft["content_id"],"revision_id":corrected_revision,"expected_intent":intent,"expected_generation":generation})).await;
     selection.assert_ok();
     intent = selection.json()["intent_version"].clone();
+    let request =
+        with_review_dependencies(&app, &target, &admin, apply(intent.clone(), generation)).await;
     let start = Instant::now();
-    let corrected = editorial_action(
-        &app,
-        &target,
-        &admin,
-        "publication-apply",
-        apply(intent.clone(), generation),
-    )
-    .await;
+    let corrected = editorial_action(&app, &target, &admin, "publication-apply", request).await;
     corrected.assert_ok();
     generation = corrected.json()["generation"].clone();
     let second = tree.active()?.unwrap();
@@ -2330,14 +2568,9 @@ async fn postgres_archive_dependencies() -> Result<()> {
     let selection=editorial_action(&app,&target,&admin,"publication-select",json!({"content_id":draft["content_id"],"revision_id":saved.json()["receipt"]["revision_id"],"expected_intent":intent,"expected_generation":generation})).await;
     selection.assert_ok();
     intent = selection.json()["intent_version"].clone();
-    let body_edit = editorial_action(
-        &app,
-        &target,
-        &admin,
-        "publication-apply",
-        apply(intent.clone(), generation),
-    )
-    .await;
+    let request =
+        with_review_dependencies(&app, &target, &admin, apply(intent.clone(), generation)).await;
+    let body_edit = editorial_action(&app, &target, &admin, "publication-apply", request).await;
     body_edit.assert_ok();
     generation = body_edit.json()["generation"].clone();
     let third = tree.active()?.unwrap();
@@ -2354,15 +2587,9 @@ async fn postgres_archive_dependencies() -> Result<()> {
     let selection=editorial_action(&app,&target,&admin,"publication-select",json!({"content_id":drafts[40].0["content_id"],"revision_id":null,"expected_intent":intent,"expected_generation":generation})).await;
     selection.assert_ok();
     intent = selection.json()["intent_version"].clone();
+    let request = with_review_dependencies(&app, &target, &admin, apply(intent, generation)).await;
     let start = Instant::now();
-    let withdrawn = editorial_action(
-        &app,
-        &target,
-        &admin,
-        "publication-apply",
-        apply(intent, generation),
-    )
-    .await;
+    let withdrawn = editorial_action(&app, &target, &admin, "publication-apply", request).await;
     withdrawn.assert_ok();
     let fourth = tree.active()?.unwrap();
     assert!(html(fourth, &archive(1))?.contains("Archive fixture 21"));

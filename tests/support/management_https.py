@@ -32,10 +32,12 @@ client = urllib.request.build_opener(
 )
 
 
-def response_status(url, data=None, token=None, content_type=None):
+def response_status(url, data=None, token=None, content_type=None, workspace=None):
     headers = {"Accept": "text/html, application/xhtml+xml"}
     if token is not None:
         headers["X-CSRF-TOKEN"] = token
+    if workspace is not None:
+        headers.update({"X-AChrix-Workspace-Actor":workspace["actor_key"],"X-AChrix-Workspace-Site":workspace["site"]})
     payload = None
     if data is not None:
         payload = data if isinstance(data, bytes) else json.dumps(data).encode()
@@ -49,8 +51,8 @@ def response_status(url, data=None, token=None, content_type=None):
     return status, body, headers
 
 
-def call(url, expected=200, data=None, token=None, content_type=None):
-    status, body, headers = response_status(url, data, token, content_type)
+def call(url, expected=200, data=None, token=None, content_type=None, workspace=None):
+    status, body, headers = response_status(url, data, token, content_type, workspace)
     assert status == expected, f"Unexpected HTTP status {status}, expected {expected} at {url}"
     return body, headers
 
@@ -101,11 +103,12 @@ def signed_in(base, grants):
     return doc
 
 
-def editorial_actions(token):
+def editorial_actions(props):
+    token,workspace=props["csrf"],props["editorial_context"]
     def action(name, payload=None, **params):
         url = a + "?" + urllib.parse.urlencode({"action":name, **params})
         data = None if payload is None else {"draft_json":json.dumps(payload)}
-        body, _ = call(url,data=data,token=token if data is not None else None)
+        body, _ = call(url,data=data,token=token if data is not None else None,workspace=workspace)
         return json.loads(body)
     return action
 
@@ -120,13 +123,14 @@ def multipart_upload(fields, png):
     return b"".join(parts), "multipart/form-data; boundary="+boundary
 
 
-def upload_media(token, fields, png):
+def upload_media(props, fields, png):
     payload, kind = multipart_upload(fields, png)
-    body,_=call(a+"?action=media-upload",200,payload,token,kind)
+    body,_=call(a+"?action=media-upload",200,payload,props["csrf"],kind,props["editorial_context"])
     return json.loads(body)
 
 
-def reject_budget(action, payload, kind, token):
+def reject_budget(action, payload, kind, props):
+    token,workspace=props["csrf"],props["editorial_context"]
     # Independently observe the native response to the same complete
     # payload through the owned loopback listener.
     url=a+"?action="+action
@@ -143,6 +147,8 @@ def reject_budget(action, payload, kind, token):
         connection.putheader("Content-Type",kind)
         connection.putheader("Content-Length",str(len(payload)))
         connection.putheader("X-CSRF-TOKEN",token)
+        connection.putheader("X-AChrix-Workspace-Actor",workspace["actor_key"])
+        connection.putheader("X-AChrix-Workspace-Site",workspace["site"])
         if request.has_header("Cookie"):
             connection.putheader("Cookie",request.get_header("Cookie"))
         connection.endheaders(payload)
@@ -156,7 +162,7 @@ def reject_budget(action, payload, kind, token):
     # correct, and continue to verify the expanded budget and browser.
     print(f"Budget rejection {action}: native=413",flush=True)
     try:
-        status,_,_=response_status(url,payload,token,kind)
+        status,_,_=response_status(url,payload,token,kind,workspace)
     except urllib.error.URLError as error:
         if not isinstance(error.reason, ConnectionResetError):
             raise
@@ -183,7 +189,7 @@ def prepare_publication(route, title, document=None):
     props = management(a + "?view=posts&new=1").page["props"]
     assert props["actor"]["id"] == "1"
     content = props["new_content_id"]
-    action = editorial_actions(props["csrf"])
+    action = editorial_actions(props)
     draft = {"operation_id":str(uuid.uuid4()),"content_id":content,
         "expected_head":None,"kind":"post","schema_version":props["schema_version"],
         "title":title,"description":"Disposable HTTPS fixture",
@@ -199,7 +205,9 @@ def prepare_publication(route, title, document=None):
     assert review["serving_configured"] and review["pointer_matches"]
     selected=action("publication-select",{"content_id":content,"revision_id":revision,
         "expected_intent":review["intent_version"],"expected_generation":review["active_generation"]})
-    operation={"operation_id":str(uuid.uuid4()),"expected_intent":selected["intent_version"],"expected_generation":review["active_generation"]}
+    review=action("publication-review")
+    assert review["intent_version"]==selected["intent_version"]
+    operation={"operation_id":str(uuid.uuid4()),"expected_intent":review["intent_version"],"expected_generation":review["active_generation"],"expected_dependencies":review["dependency_digest"]}
     return action, operation, draft, revision
 
 
@@ -279,22 +287,22 @@ elif mode == "publication-crash-resume":
     from publication_crash import resume
     props = management(a).page["props"]
     assert props["actor"]["id"] == "1"
-    resume(root, editorial_actions(props["csrf"]))
+    resume(root, editorial_actions(props))
 elif mode == "publication-concurrency":
     from publication_concurrency import run
     props = management(a).page["props"]
-    run(editorial_actions(props["csrf"]), prepare_publication, lambda fields,png: upload_media(props["csrf"],fields,png))
+    run(editorial_actions(props), prepare_publication, lambda fields,png: upload_media(props,fields,png))
 elif mode == "transport-budgets":
     from publication_concurrency import transport_budgets
     props = management(a).page["props"]
     token=props["csrf"]
     def reject_upload(fields,png):
         payload,kind=multipart_upload(fields,png)
-        reject_budget("media-upload",payload,kind,token)
-    transport_budgets(lambda fields,png: upload_media(token,fields,png),
-        lambda payload: call(a+"?action=content-save",200,{"draft_json":json.dumps(payload)},token)[0],
+        reject_budget("media-upload",payload,kind,props)
+    transport_budgets(lambda fields,png: upload_media(props,fields,png),
+        lambda payload: call(a+"?action=content-save",200,{"draft_json":json.dumps(payload)},token,workspace=props["editorial_context"])[0],
         reject_upload,
-        lambda payload: reject_budget("content-save",json.dumps({"draft_json":json.dumps(payload)}).encode(),"application/json",token))
+        lambda payload: reject_budget("content-save",json.dumps({"draft_json":json.dumps(payload)}).encode(),"application/json",props))
 elif mode == "catalog-outage":
     from concurrent.futures import ThreadPoolExecutor
 

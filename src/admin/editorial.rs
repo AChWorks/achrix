@@ -17,6 +17,7 @@ use laravel::{
     Result,
     http::{File, IntoResponse, Json, Request, Response, UploadedFile},
     inertia::Page,
+    session::Session,
 };
 use serde::{Serialize, de::DeserializeOwned};
 use uuid::Uuid;
@@ -27,7 +28,8 @@ pub(super) fn is_screen(view: &str) -> bool {
 pub(super) fn is_action(action: &str) -> bool {
     matches!(
         action,
-        "content-save"
+        "workspace-session"
+            | "content-save"
             | "content-receipt"
             | "content-revision"
             | "content-history"
@@ -58,6 +60,28 @@ async fn context(actor: &Principal, q: &Selection) -> Result<Uuid> {
         Scope::Site(site) => Ok(site),
         _ => Err(laravel::abort(404)),
     }
+}
+/// The rendered workspace identity is a consistency precondition, never
+/// a credential or a replacement for native current-user authorization.
+const WORKSPACE_ACTOR: &str = "x-achrix-workspace-actor";
+const WORKSPACE_SITE: &str = "x-achrix-workspace-site";
+fn workspace_matches(
+    actor: &Principal,
+    site: Uuid,
+    request: &Request,
+    required: bool,
+) -> Result<()> {
+    let expected_actor = request.header(WORKSPACE_ACTOR);
+    let expected_site = request.header(WORKSPACE_SITE);
+    if !required && expected_actor.is_none() && expected_site.is_none() {
+        return Ok(());
+    }
+    if expected_actor != Some(accounts::site_actor_key(actor).as_str())
+        || expected_site != Some(site.to_string().as_str())
+    {
+        return Err(laravel::abort_with(412, "editorial_workspace_changed"));
+    }
+    Ok(())
 }
 fn require(value: &Option<String>) -> Result<&str> {
     value
@@ -186,10 +210,18 @@ fn private_image(value: media::Representation) -> Response {
         .with_header("referrer-policy", "no-referrer")
         .into_response()
 }
-pub(super) async fn get(actor: &Principal, binding: &Binding, q: &Selection) -> Result<Response> {
+pub(super) async fn get(
+    actor: &Principal,
+    binding: &Binding,
+    q: &Selection,
+    request: &Request,
+    session: &Session,
+) -> Result<Response> {
     let site = context(actor, q).await?;
     let action = require(&q.action)?;
+    workspace_matches(actor, site, request, action == "workspace-session")?;
     match action {
+        "workspace-session" => Ok(json(serde_json::json!({"csrf":session.token()}))),
         "content-history" => Ok(json(
             content::history(actor, site, require(&q.content)?, q.after.as_deref(), 30).await?,
         )),
@@ -307,6 +339,7 @@ async fn payload<T: DeserializeOwned>(request: &Request) -> Result<T> {
 }
 pub(super) async fn post(actor: &Principal, q: &Selection, request: Request) -> Result<Response> {
     let site = context(actor, q).await?;
+    workspace_matches(actor, site, &request, true)?;
     match require(&q.action)? {
         "content-save" => Ok(json(
             content::save(actor, site, payload(&request).await?).await?,

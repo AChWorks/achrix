@@ -3,7 +3,7 @@
 //! through the existing real management routes, with a disposable member.
 use super::{
     Application, B, CONTROL, MakesHttpRequests, Result, SITE_B, TestResponse, editorial_action,
-    page, props,
+    page, props, workspace_identity,
 };
 use serde_json::json;
 use uuid::Uuid;
@@ -95,10 +95,13 @@ pub(super) async fn run(
         let mut writer = encoder.write_header().unwrap();
         writer.write_image_data(&[10, 20, 30, 255]).unwrap();
     }
+    let (workspace_actor, workspace_site) = workspace_identity(control, &target);
     let uploaded = app
         .post(format!("{target}&action=media-upload"))
         .header("accept", "application/json")
         .header("x-csrf-token", props(control)["csrf"].as_str().unwrap())
+        .header("x-achrix-workspace-actor", workspace_actor)
+        .header("x-achrix-workspace-site", workspace_site)
         .with_cookies_from(control)
         .attach(
             "file",

@@ -44,8 +44,10 @@ def selected(action, content, revision):
     assert review["pointer_matches"]
     result=action("publication-select",{"content_id":content,"revision_id":revision,
         "expected_intent":review["intent_version"],"expected_generation":review["active_generation"]})
-    return {"operation_id":identity(),"expected_intent":result["intent_version"],
-            "expected_generation":review["active_generation"]}
+    review=action("publication-review")
+    assert review["intent_version"]==result["intent_version"]
+    return {"operation_id":identity(),"expected_intent":review["intent_version"],
+            "expected_generation":review["active_generation"],"expected_dependencies":review["dependency_digest"]}
 
 
 def during_route_read(action, operation, change):

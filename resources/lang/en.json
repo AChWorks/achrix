@@ -140,7 +140,7 @@
     "draft_saved": "Draft revision saved.",
     "head_conflict": "The saved head changed. Your input is retained; inspect the current saved revision before attempting another save.",
     "operation_conflict": "This operation identity was already used with different input. Your draft is retained.",
-    "session_expired": "Sign in again and refresh your session without discarding this input.",
+    "session_expired": "Open this management address in another tab and sign in as the original workspace account. Keep this tab open, then retry the retained request. A different account cannot submit this workspace.",
     "save_rejected": "Save was rejected; your input is retained. Check the document, route, permissions and transport size.",
     "back_to_content": "Back to content",
     "preview_saved": "Preview saved revision",

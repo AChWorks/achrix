@@ -66,7 +66,7 @@ pub(super) async fn run(
     let (candidate, op) =
         prepared_noop(app, site, active, generation, intent, actor_operation).await?;
     let exact = json!({"operation_id":op,"expected_intent":intent.to_string(),"expected_generation":generation});
-    let unrelated = json!({"operation_id":Uuid::new_v4().to_string(),"expected_intent":intent.to_string(),"expected_generation":generation});
+    let unrelated = json!({"operation_id":Uuid::new_v4().to_string(),"expected_intent":intent.to_string(),"expected_generation":generation,"expected_dependencies":before["dependency_digest"]});
     editorial_action(
         app,
         &format!("{CONTROL}?site={site}"),
@@ -148,6 +148,26 @@ pub(super) async fn run(
     println!(
         "PASS: unrelated prepared request refusal, newer intended revision retained, stale catalog preparation and exact terminal replay"
     );
+    // Ordinary new Apply with unchanged settings: stale origin review must
+    // be rejected at admission, not merely during prepared reconciliation.
+    let reviewed = review(app, session).await;
+    let stale = json!({"operation_id":Uuid::new_v4().to_string(),"expected_intent":reviewed["intent_version"],"expected_generation":reviewed["active_generation"],"expected_dependencies":reviewed["dependency_digest"]});
+    change(false).await?;
+    let changed = review(app, session).await;
+    assert_ne!(changed["dependency_digest"], reviewed["dependency_digest"]);
+    assert_eq!(changed["settings_pending"], false);
+    let rejected = editorial_action(app, A, session, "publication-apply", stale.clone()).await;
+    change(true).await?;
+    rejected.assert_ok();
+    assert_eq!(rejected.json()["state"], "not_started");
+    assert_eq!(tree.active()?, Some(active));
+    assert_eq!(
+        editorial_action(app, A, session, "publication-apply", stale)
+            .await
+            .json(),
+        rejected.json()
+    );
+    println!("PASS: stale origin review without settings change has no new publication effect");
 
     // A separate, unrecorded tree is not a known logical generation. The
     // fixture selects it only to model inconsistent retained storage.
@@ -161,7 +181,7 @@ pub(super) async fn run(
     tree.activate(Some(active), unknown.root)?;
     let observed = review(app, session).await;
     assert_eq!(observed["pointer_matches"], false);
-    editorial_action(app,A,session,"publication-apply",json!({"operation_id":Uuid::new_v4().to_string(),"expected_intent":intent.to_string(),"expected_generation":generation})).await.assert_status(409);
+    editorial_action(app,A,session,"publication-apply",json!({"operation_id":Uuid::new_v4().to_string(),"expected_intent":intent.to_string(),"expected_generation":generation,"expected_dependencies":observed["dependency_digest"]})).await.assert_status(409);
     assert_eq!(tree.active()?, Some(unknown.root));
     let refused = app.scope(async || maintenance::reclaim(site).await).await;
     assert!(

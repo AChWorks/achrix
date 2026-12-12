@@ -172,7 +172,7 @@ async fn get_dispatch(
     let q: Selection = request.query().await?;
     if q.action.as_deref().is_some_and(editorial::is_action) {
         let actor = auth.user().await?.ok_or_else(|| laravel::abort(401))?;
-        return editorial::get(&actor, &resolved.binding, &q).await;
+        return editorial::get(&actor, &resolved.binding, &q, &request, &session).await;
     }
     Ok(show(auth, session, request).await?.into_response())
 }
@@ -481,6 +481,7 @@ pub(crate) fn session_transition_failure(status: u16) -> Result<Response> {
         .ok_or_else(|| laravel::Error::msg("Missing session transition message"))?;
     Ok(Response::new(message.clone())
         .with_status(status)
+        .with_header("x-achrix-session-transition", "unconfirmed")
         .with_header("cache-control", "private, no-store")
         .with_header("referrer-policy", "no-referrer"))
 }

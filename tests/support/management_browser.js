@@ -207,6 +207,7 @@ async function checkManagementBrowser(page, context, { management, control, publ
     await local.getByRole("button",{name:"Create account",exact:true}).click();
     await page.getByRole("status").filter({hasText:"Account or identity created."}).waitFor();
     await checkEditorialRoles(context,a,editorial,{reader:localName,drafter:draftName,password:localPassword});
+    await checkWorkspaceRecovery(page,context,a,draftName,localPassword);
 
     await login(b, "synthetic-local-b-password");
     check(await page.getByRole("link", {name:"Accounts",exact:true}).count() === 0,
@@ -413,6 +414,74 @@ async function checkPublicSettingsBrowser(page) {
     console.log("PASS: actual browser versioned public settings, draft/selection/activation distinction, exact review, provider opt-out and reversible defaults");
 }
 
+// Native sign-out/sign-in in a second tab must leave the original editor
+// mounted. Only the intended workspace actor may consume retained input.
+async function signInInTab(tab,address,name,password){
+    await tab.goto(address);
+    const logout=tab.getByRole("button",{name:"Sign out",exact:true});
+    if(await logout.count()){
+        await logout.click();
+        await tab.locator("#login-username").waitFor();
+    }
+    await tab.locator("#login-username").fill(name);
+    await tab.locator("#login-password").fill(password);
+    const namespace=tab.locator("#login-type");
+    if(await namespace.count())await namespace.selectOption("local");
+    await tab.getByRole("button",{name:"Sign in",exact:true}).click();
+    await logout.waitFor();
+}
+async function checkWorkspaceRecovery(page,context,address,replacement,password){
+    const check=(value,label)=>{if(!value)throw new Error(label)};
+    const button=name=>page.getByRole("button",{name,exact:true});
+    const status=text=>page.getByRole("status").filter({hasText:text}).waitFor();
+    const base=new URL(address);
+    base.searchParams.set("view","posts");
+    base.searchParams.set("new","1");
+    await page.goto(base.toString());
+    const doc=page.getByRole("textbox",{name:"Document",exact:true});
+    await doc.waitFor();
+    const title=page.getByLabel("Title",{exact:true});
+    await title.fill("Workspace recovery fixture");
+    await page.getByLabel("Public route",{exact:true}).fill("/workspace-recovery-fixture");
+    await doc.fill("Retained input متن فارسی");
+    const tab=await context.newPage();
+    try{
+        await signInInTab(tab,address,replacement,password);
+        const save=button("Save draft");
+        let posts=0;
+        const track=request=>{if(request.method()==="POST"&&new URL(request.url()).searchParams.get("action")==="content-save")posts++};
+        page.on("request",track);
+        await save.click();
+        await status("A different account cannot submit this workspace.");
+        await page.getByRole("button",{name:"Retry exact request",exact:true}).waitFor();
+        const pending=await page.locator("p").filter({hasText:/^[0-9a-f]{8}-[0-9a-f-]{27}$/}).allTextContents();
+        check(pending.length===1,"Retained exact pending operation identity");
+        check(posts===0,"Replacement actor must not consume retained workspace input");
+        check(await title.inputValue()==="Workspace recovery fixture"&&(await doc.innerText()).includes("متن فارسی"),"Different actor retained input");
+        await button("Inspect receipt").click();
+        await status("A different account cannot submit this workspace.");
+        check(await tab.getByRole("link",{name:"Media",exact:true}).count()===0,"Current draft-only account has no Media access");
+        await signInInTab(tab,address,"owner","synthetic-local-a-password");
+        const request=page.waitForRequest(r=>r.method()==="POST"&&new URL(r.url()).searchParams.get("action")==="content-save");
+        const session=page.waitForResponse(r=>new URL(r.url()).searchParams.get("action")==="workspace-session"&&r.status()===200);
+        await button("Retry exact request").click();
+        const fresh=await (await session).json();
+        const sent=await request;
+        const exact=JSON.parse(sent.postDataJSON().draft_json);
+        check(exact.operation_id===pending[0]&&exact.title==="Workspace recovery fixture","Retry retains exact operation and input");
+        check((await sent.allHeaders())["x-csrf-token"]===fresh.csrf,"Retry uses fresh native session token");
+        await status("Draft revision saved.");
+        page.off("request",track);
+        const revisionUrl=new URL(address);revisionUrl.searchParams.set("action","content-revision");revisionUrl.searchParams.set("content",exact.content_id);
+        const saved=await page.evaluate(async url=>{const r=await fetch(url);return r.json()},revisionUrl.toString());
+        check(saved.actor_key===(await sent.allHeaders())["x-achrix-workspace-actor"],"Revision attribution is the original workspace actor");
+        check(saved.title===exact.title,"Recovered revision retains submitted input");
+        await page.getByRole("link",{name:"Back to content",exact:true}).click();
+        await page.getByText("Workspace recovery fixture",{exact:true}).waitFor();
+        console.log("PASS: actual Chromium different-account session replacement refuses retained mutation, preserves exact input and identity, native same-actor sign-in refreshes CSRF and saves with correct attribution");
+    }finally{await tab.close();}
+}
+
 async function checkEditorialBrowser(page, context) {
     const check=(condition,label)=>{if(!condition)throw new Error(label)};
     const status=text=>page.getByRole("status").filter({hasText:text}).waitFor();
@@ -499,8 +568,20 @@ async function checkEditorialBrowser(page, context) {
     await doc.locator('img[alt="تصویر نمونه"]').waitFor();
     const exactSave=await interrupted("content-save",()=>button("Save draft").click());
     check(exactSave.document.content.some(n=>n.type==="mediaReference"),"Exact media reference retained in submitted document");
-    await button("Inspect receipt").click();
-    await status("Draft revision saved.");
+    const authTab=await context.newPage();
+    try{
+        const management=new URL(page.url());management.search="";
+        await authTab.goto(management.toString());
+        await authTab.getByRole("button",{name:"Sign out",exact:true}).click();
+        await authTab.locator("#login-username").waitFor();
+        await button("Inspect receipt").click();
+        await status("Keep this tab open, then retry the retained request.");
+        check(await page.getByLabel("Title",{exact:true}).inputValue()==="Browser editorial fixture","Session loss retains draft input");
+        await signInInTab(authTab,management.toString(),"owner","synthetic-local-a-password");
+        await button("Inspect receipt").click();
+        await status("Draft revision saved.");
+        console.log("PASS: actual native session termination and same-actor reentry reconcile exact committed save without remount");
+    }finally{await authTab.close();}
     const preview=await link("Preview saved revision").getAttribute("href");
     const response=await page.evaluate(async url=>{const r=await fetch(url);return {status:r.status,text:await r.text(),robots:r.headers.get("x-robots-tag")}},preview);
     check(response.status===200&&response.text.includes("متن فارسی")&&response.robots?.includes("noindex"),"Exact private preview: status="+response.status+" contains-text="+response.text.includes("متن فارسی")+" noindex="+!!response.robots?.includes("noindex"));

@@ -13,7 +13,7 @@ use crate::{
         document::MediaRef,
         store::{self as editorial, Page},
     },
-    sites::private_root,
+    sites::{catalog, private_root},
 };
 use laravel::{
     Error, Result,
@@ -411,7 +411,29 @@ pub async fn upload(
         Ok(())
     }).await?;
     drop(incoming);
-    prepare(actor, site, &media, &revision).await
+    // The original transaction is committed. No later preparation/readback
+    // error (including revoked authority) may look like initial rejection.
+    // Do not expose source metadata if current access has been lost.
+    match prepare(actor, site, &media, &revision).await {
+        Ok(value) => Ok(value),
+        Err(error) => {
+            eprintln!(
+                "Media upload preparation unconfirmed: site={site} source={revision} error={error}"
+            );
+            Err(laravel::abort_with(503, "media_preparation_unconfirmed"))
+        }
+    }
+}
+
+async fn authorize_preparation(actor: &Principal, site: Uuid) -> Result<()> {
+    accounts::authorize_site(actor, site, SiteCapability::ManageMedia).await?;
+    if !catalog::find(&site.to_string())
+        .await?
+        .is_some_and(|s| s.enabled)
+    {
+        return Err(laravel::abort(404));
+    }
+    Ok(())
 }
 
 /// Generate a clean representation only from the retained exact source.
@@ -423,7 +445,7 @@ pub async fn prepare(
     media: &str,
     revision: &str,
 ) -> Result<MediaItem> {
-    accounts::authorize_site(actor, site, SiteCapability::ManageMedia).await?;
+    authorize_preparation(actor, site).await?;
     let conn = accounts::site_connection(site).await?;
     let original = source(&conn, media, revision).await?;
     let media = original.media_id.clone();
@@ -435,6 +457,7 @@ pub async fn prepare(
             &root,
             &representation_key(&original.source_id, &original.format, &existing.digest)?,
         )?;
+        authorize_preparation(actor, site).await?;
         return item(&conn, &media, &revision).await;
     }
     let stage = stage_dir(&root).await?;
@@ -522,6 +545,7 @@ pub async fn prepare(
         }
         Ok(())
     }).await?;
+    authorize_preparation(actor, site).await?;
     item(&conn, &media, &revision).await
 }
 

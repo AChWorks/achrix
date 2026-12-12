@@ -3,7 +3,7 @@
 //! product handlers. No bulk SQL seeding or privileged product test route.
 use super::{
     Application, CONTROL, SITE_B, TestResponse, application, editorial_action, login, page, props,
-    publication_http,
+    publication_http, with_review_dependencies, workspace_identity,
 };
 use app::publication::tree::Tree;
 use laravel::{Result, testing::MakesHttpRequests};
@@ -142,10 +142,13 @@ async fn upload_image(
     if let Some(head) = head {
         fields.push(("expected_head", head));
     }
+    let (workspace_actor, workspace_site) = workspace_identity(admin, address);
     let uploaded = app
         .post(format!("{address}&action=media-upload"))
         .header("accept", "application/json")
         .header("x-csrf-token", props(admin)["csrf"].as_str().unwrap())
+        .header("x-achrix-workspace-actor", workspace_actor)
+        .header("x-achrix-workspace-site", workspace_site)
         .with_cookies_from(admin)
         .attach(
             "file",
@@ -252,7 +255,7 @@ pub(super) async fn run() -> Result<()> {
         response.assert_ok();
         assert_eq!(response.json()["pending_count"], total - previous);
         assert_eq!(response.json()["intent_version"], intent);
-        let operation = json!({"operation_id":Uuid::new_v4().to_string(),"expected_intent":intent,"expected_generation":generation});
+        let operation = json!({"operation_id":Uuid::new_v4().to_string(),"expected_intent":intent,"expected_generation":generation,"expected_dependencies":response.json()["dependency_digest"]});
         let stats = PgStats::snapshot()?;
         *queries.lock().unwrap() = Queries::default();
         let start = Instant::now();
@@ -305,7 +308,7 @@ pub(super) async fn run() -> Result<()> {
         let generation = applied.json()["generation"].clone();
         let selected=editorial_action(&app,&address,&admin,"publication-select",json!({"content_id":old_id,"revision_id":saved.json()["receipt"]["revision_id"],"expected_intent":intent,"expected_generation":generation})).await;
         selected.assert_ok();
-        let operation = json!({"operation_id":Uuid::new_v4().to_string(),"expected_intent":selected.json()["intent_version"],"expected_generation":generation});
+        let operation = with_review_dependencies(&app,&address,&admin,json!({"operation_id":Uuid::new_v4().to_string(),"expected_intent":selected.json()["intent_version"],"expected_generation":generation})).await;
         let stats = PgStats::snapshot()?;
         *queries.lock().unwrap() = Queries::default();
         let start = Instant::now();
@@ -413,10 +416,12 @@ pub(super) async fn run() -> Result<()> {
             subset.len(),
             start.elapsed().as_millis()
         );
+        let operation=with_review_dependencies(&app,&address,&admin,json!({"operation_id":Uuid::new_v4().to_string(),"expected_intent":intent,"expected_generation":generation})).await;
         let stats = PgStats::snapshot()?;
         *queries.lock().unwrap() = Queries::default();
         let start = Instant::now();
-        let applied=editorial_action(&app,&address,&admin,"publication-apply",json!({"operation_id":Uuid::new_v4().to_string(),"expected_intent":intent,"expected_generation":generation})).await;
+        let applied =
+            editorial_action(&app, &address, &admin, "publication-apply", operation).await;
         applied.assert_ok();
         assert_eq!(applied.json()["state"], "confirmed");
         queries.lock().unwrap().report(label, 1064, subset.len());

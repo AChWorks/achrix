@@ -41,14 +41,27 @@ function address(ctx:Workspace,parameters:Record<string,string|null|undefined>){
   return url.toString()
 }
 function action(ctx:Workspace,name:string,parameters:Record<string,string|null|undefined>={}){return address(ctx,{action:name,...parameters})}
-class RequestFailure extends Error{constructor(public status:number){super('request_failed')}}
-async function request<T>(url:string,csrf:string,body?:FormData|object):Promise<T>{
-  const response=await fetch(url,{method:body?'POST':'GET',credentials:'same-origin',redirect:'error',cache:'no-store',headers:{Accept:'application/json','X-CSRF-TOKEN':csrf,...(body&&!(body instanceof FormData)?{'Content-Type':'application/json'}:{})},body:body instanceof FormData?body:body?JSON.stringify({draft_json:JSON.stringify(body)}):undefined})
-  if(!response.ok)throw new RequestFailure(response.status)
+class RequestFailure extends Error{constructor(public status:number,public sessionChanged=false){super('request_failed')}}
+async function request<T>(url:string,ctx:Workspace,body?:FormData|object):Promise<T>{
+  // Reuse the native session, obtain its fresh CSRF token without remounting
+  // the retained workspace, and bind every subsequent mutation to the same
+  // expected site/actor. The server independently checks both requests.
+  const headers:Record<string,string>={Accept:'application/json','X-AChrix-Workspace-Actor':ctx.actor_key,'X-AChrix-Workspace-Site':ctx.site}
+  if(body){
+    const session=await request<{csrf:string}>(action(ctx,'workspace-session'),ctx)
+    if(typeof session.csrf!=='string'||!session.csrf)throw new Error('unexpected_session')
+    headers['X-CSRF-TOKEN']=session.csrf
+    if(!(body instanceof FormData))headers['Content-Type']='application/json'
+  }
+  const response=await fetch(url,{method:body?'POST':'GET',credentials:'same-origin',redirect:'error',cache:'no-store',headers,body:body instanceof FormData?body:body?JSON.stringify({draft_json:JSON.stringify(body)}):undefined})
+  if(!response.ok)throw new RequestFailure(response.status,response.headers.get('x-achrix-session-transition')==='unconfirmed')
   if(!response.headers.get('content-type')?.includes('application/json'))throw new Error('unexpected_response')
   return response.json() as Promise<T>
 }
-function known(error:unknown){return error instanceof RequestFailure&&[400,401,403,404,409,413,419,422].includes(error.status)}
+function sessionIssue(error:unknown){return error instanceof RequestFailure&&(error.sessionChanged||[401,412,419].includes(error.status))}
+function failureMessage(error:unknown,fallback:string){return sessionIssue(error)?'session_expired':fallback}
+function known(error:unknown){return error instanceof RequestFailure&&!sessionIssue(error)&&[400,403,404,409,413,422].includes(error.status)}
+function uploadRejected(error:unknown){return error instanceof RequestFailure&&!sessionIssue(error)&&[400,409,413,422].includes(error.status)}
 function useAlive(){
   const alive=useRef(false);useEffect(()=>{alive.current=true;return()=>{alive.current=false}},[]);return alive
 }
@@ -76,8 +89,8 @@ function Picker({p,t,onSelect,close}:RequestProps&{onSelect:(item:MediaItem,alt:
   const ctx=p.editorial_context!,alive=useAlive()
   const [rows,setRows]=useState<Page<MediaItem>|null>(null),[selected,setSelected]=useState<MediaItem|null>(null),[alt,setAlt]=useState(''),[error,setError]=useState('')
   const [busy,setBusy]=useState(false),[versions,setVersions]=useState<MediaHistory|null>(null),[asset,setAsset]=useState<string|null>(null)
-  async function load(after?:string){setBusy(true);try{const page=await request<Page<MediaItem>>(action(ctx,'media-ready-list',{after}),p.csrf);if(alive.current)setRows(old=>({items:after?[...(old?.items||[]),...page.items]:page.items,next:page.next}))}catch{if(alive.current)setError('request_failed')}finally{if(alive.current)setBusy(false)}}
-  async function loadVersions(media:string,after?:string){setBusy(true);try{const value=await request<MediaHistory>(action(ctx,'media-history',{media,after}),p.csrf);if(alive.current){setAsset(media);setVersions(old=>({...value,versions:{items:after?[...(old?.versions.items||[]),...value.versions.items]:value.versions.items,next:value.versions.next}}))}}catch{if(alive.current)setError('request_failed')}finally{if(alive.current)setBusy(false)}}
+  async function load(after?:string){setBusy(true);try{const page=await request<Page<MediaItem>>(action(ctx,'media-ready-list',{after}),ctx);if(alive.current)setRows(old=>({items:after?[...(old?.items||[]),...page.items]:page.items,next:page.next}))}catch(error){if(alive.current)setError(failureMessage(error,'request_failed'))}finally{if(alive.current)setBusy(false)}}
+  async function loadVersions(media:string,after?:string){setBusy(true);try{const value=await request<MediaHistory>(action(ctx,'media-history',{media,after}),ctx);if(alive.current){setAsset(media);setVersions(old=>({...value,versions:{items:after?[...(old?.versions.items||[]),...value.versions.items]:value.versions.items,next:value.versions.next}}))}}catch(error){if(alive.current)setError(failureMessage(error,'request_failed'))}finally{if(alive.current)setBusy(false)}}
   useEffect(()=>{void load()},[])
   return <section className={panel+' space-y-3'} aria-label={t('select_media')}>
     <div className="flex flex-wrap items-center justify-between gap-2"><h2 className="font-semibold">{t('select_media')}</h2><button className={secondary} type="button" onClick={close}>{t('close')}</button></div>
@@ -92,11 +105,11 @@ function Picker({p,t,onSelect,close}:RequestProps&{onSelect:(item:MediaItem,alt:
 function Intent({p,t,content,revision}:RequestProps&{content:string;revision:string}){
   const ctx=p.editorial_context!,alive=useAlive(),[message,setMessage]=useState(''),[busy,setBusy]=useState(false)
   async function choose(value:string|null){setBusy(true);try{
-    const review=await request<Review>(action(ctx,'publication-review'),p.csrf)
+    const review=await request<Review>(action(ctx,'publication-review'),ctx)
     if(!alive.current)return
-    await request(action(ctx,'publication-select'),p.csrf,{content_id:content,revision_id:value,expected_intent:review.intent_version,expected_generation:review.active_generation})
+    await request(action(ctx,'publication-select'),ctx,{content_id:content,revision_id:value,expected_intent:review.intent_version,expected_generation:review.active_generation})
     if(alive.current)setMessage('publication_intent_saved')
-  }catch{if(alive.current)setMessage('publication_review_required')}finally{if(alive.current)setBusy(false)}}
+  }catch(error){if(alive.current)setMessage(failureMessage(error,'publication_review_required'))}finally{if(alive.current)setBusy(false)}}
   return <section className={panel+' space-y-3'}><h2 className="font-semibold">{t('publication')}</h2><p className="text-sm text-slate-600">{t('intent_help')}</p><div className="flex flex-wrap gap-2"><button type="button" className={secondary} disabled={busy} onClick={()=>void choose(revision)}>{t('select_revision')}</button><button type="button" className={secondary} disabled={busy} onClick={()=>void choose(null)}>{t('withdraw_intent')}</button><Link className={secondary} href={address(ctx,{view:'publication'})}>{t('review_publication')}</Link></div><Feedback message={message} t={t}/></section>
 }
 // Comparison is read-only and works with the exact structured snapshots.
@@ -133,17 +146,17 @@ function Editor({p,t}:RequestProps){
   const editable=ctx.can_edit&&!old&&!invalid&&!pending&&!busy&&!locked
   async function refreshHistory(after?:string){
     if(!ctx.can_read)return
-    try{const result=await request<Page<History>>(action(ctx,'content-history',{content:draft.content_id,after}),p.csrf);if(alive.current)setHistory(result)}catch{if(alive.current)setMessage('history_unavailable')}
+    try{const result=await request<Page<History>>(action(ctx,'content-history',{content:draft.content_id,after}),ctx);if(alive.current)setHistory(result)}catch(error){if(alive.current)setMessage(failureMessage(error,'history_unavailable'))}
   }
   async function inspectCurrent(){
     setBusy(true)
-    try{const value=await request<Revision>(action(ctx,'content-revision',{content:draft.content_id}),p.csrf);if(alive.current){setCurrent(value);setLock(value.edit_lock)}}catch{if(alive.current)setMessage('history_unavailable')}finally{if(alive.current)setBusy(false)}
+    try{const value=await request<Revision>(action(ctx,'content-revision',{content:draft.content_id}),ctx);if(alive.current){setCurrent(value);setLock(value.edit_lock)}}catch(error){if(alive.current)setMessage(failureMessage(error,'history_unavailable'))}finally{if(alive.current)setBusy(false)}
   }
   async function changeLock(acquire:boolean){
     const id=acquire?crypto.randomUUID():lock?.id
     if(!id)return
     setBusy(true);setMessage('')
-    try{const result=await request<{status:string;edit_lock:EditLock|null}>(action(ctx,'content-lock'),p.csrf,{content_id:draft.content_id,lock_id:id,acquire});if(alive.current){setLock(result.edit_lock);setMessage(result.status==='conflict'?'lock_conflict':'lock_state_updated')}}catch{if(alive.current)setMessage('lock_uncertain')}finally{if(alive.current)setBusy(false)}
+    try{const result=await request<{status:string;edit_lock:EditLock|null}>(action(ctx,'content-lock'),ctx,{content_id:draft.content_id,lock_id:id,acquire});if(alive.current){setLock(result.edit_lock);setMessage(result.status==='conflict'?'lock_conflict':'lock_state_updated')}}catch(error){if(alive.current)setMessage(failureMessage(error,'lock_uncertain'))}finally{if(alive.current)setBusy(false)}
   }
   function useCurrent(keepInput:boolean){
     if(!current||!window.confirm(t(keepInput?'reconcile_confirm':'use_current_confirm')))return
@@ -160,13 +173,13 @@ function Editor({p,t}:RequestProps){
   async function send(exact:Draft,source:string|null=restoreSource){
     const retrying=!!pending
     setPending(exact);setRestoreSource(source);setBusy(true);setMessage('')
-    try{const result=await request<SaveResult>(action(ctx,source?'content-restore':'content-save'),p.csrf,source?{operation_id:exact.operation_id,content_id:exact.content_id,revision_id:source,expected_head:exact.expected_head}:exact);if(!alive.current)return
+    try{const result=await request<SaveResult>(action(ctx,source?'content-restore':'content-save'),ctx,source?{operation_id:exact.operation_id,content_id:exact.content_id,revision_id:source,expected_head:exact.expected_head}:exact);if(!alive.current)return
       if(result.receipt&&(result.status==='saved'||result.status==='replayed'))acknowledge(result.receipt,exact)
       else if(result.status==='head_conflict'||result.status==='operation_conflict'||result.status==='locked'){setPending(null);setRestoreSource(null);setConflicted(result.status==='head_conflict'&&ctx.can_read);setMessage(result.status==='locked'?'document_locked':result.status);if(ctx.can_read&&(result.status==='head_conflict'||result.status==='locked'))await inspectCurrent()}
       else setMessage('save_uncertain')
-    }catch(error){if(alive.current){if(known(error)&&!retrying){setPending(null);setRestoreSource(null);setMessage(error instanceof RequestFailure&&[401,419].includes(error.status)?'session_expired':'save_rejected')}else setMessage('save_uncertain')}}finally{if(alive.current)setBusy(false)}
+    }catch(error){if(alive.current){if(known(error)&&!retrying){setPending(null);setRestoreSource(null);setMessage('save_rejected')}else setMessage(failureMessage(error,'save_uncertain'))}}finally{if(alive.current)setBusy(false)}
   }
-  async function reconcile(){if(!pending)return;setBusy(true);try{const receipt=await request<Receipt|null>(action(ctx,'content-receipt',{op:pending.operation_id}),p.csrf);if(!alive.current)return;if(receipt)acknowledge(receipt,pending);else setMessage('save_uncertain')}catch{if(alive.current)setMessage('save_uncertain')}finally{if(alive.current)setBusy(false)}}
+  async function reconcile(){if(!pending)return;setBusy(true);try{const receipt=await request<Receipt|null>(action(ctx,'content-receipt',{op:pending.operation_id}),ctx);if(!alive.current)return;if(receipt)acknowledge(receipt,pending);else setMessage('save_uncertain')}catch(error){if(alive.current)setMessage(failureMessage(error,'save_uncertain'))}finally{if(alive.current)setBusy(false)}}
   return <div className="space-y-4">
     <div className="flex flex-wrap items-center justify-between gap-2"><Link className={secondary} href={address(ctx,{view:p.screen})}>{t('back_to_content')}</Link><div className="flex flex-wrap gap-2">
       {confirmed&&ctx.can_read&&<a className={secondary} target="_blank" rel="noopener" href={action(ctx,'content-preview',{content:draft.content_id,revision:confirmed})}>{t('preview_saved')}</a>}
@@ -215,24 +228,24 @@ function Media({p,t}:RequestProps){
   const [review,setReview]=useState<{from:MediaItem;to:MediaItem;rows:Page<Usage>}|null>(null),[selected,setSelected]=useState<UsageSelection[]>([]),[batch,setBatch]=useState<UsageRequest|null>(null),[results,setResults]=useState<UsageResult[]>([])
   useLeaveGuard(!!pending||!!batch,t)
   async function loadHistory(media:string,after?:string){
-    const value=await request<MediaHistory>(action(ctx,'media-history',{media,after}),p.csrf)
+    const value=await request<MediaHistory>(action(ctx,'media-history',{media,after}),ctx)
     if(!alive.current)return
     setAsset(media);setHistory(old=>({...value,versions:{items:after?[...(old?.versions.items||[]),...value.versions.items]:value.versions.items,next:value.versions.next}}))
     const head=value.versions.items.find(item=>item.source_id===value.head_revision)
     if(head)setAdded(rows=>[head,...rows.filter(row=>row.media_id!==head.media_id)])
     return value
   }
-  async function manage(item:MediaItem){setBusy(true);setMessage('');setReview(null);setResults([]);setSelected([]);try{await loadHistory(item.media_id);if(alive.current)setMode('version')}catch{if(alive.current)setMessage('request_failed')}finally{if(alive.current)setBusy(false)}}
+  async function manage(item:MediaItem){setBusy(true);setMessage('');setReview(null);setResults([]);setSelected([]);try{await loadHistory(item.media_id);if(alive.current)setMode('version')}catch(error){if(alive.current)setMessage(failureMessage(error,'request_failed'))}finally{if(alive.current)setBusy(false)}}
   async function loadUsages(from:MediaItem,to:MediaItem,after?:string){
-    const value=await request<Page<Usage>>(action(ctx,'media-usages',{media:from.media_id,source:from.source_id,after}),p.csrf)
+    const value=await request<Page<Usage>>(action(ctx,'media-usages',{media:from.media_id,source:from.source_id,after}),ctx)
     if(alive.current)setReview(old=>({from,to,rows:{items:after?[...(old?.rows.items||[]),...value.items]:value.items,next:value.next}}))
   }
-  async function inspectUsages(from:MediaItem,to:MediaItem){setBusy(true);setMessage('');setSelected([]);setResults([]);try{await loadUsages(from,to)}catch{if(alive.current)setMessage('request_failed')}finally{if(alive.current)setBusy(false)}}
+  async function inspectUsages(from:MediaItem,to:MediaItem){setBusy(true);setMessage('');setSelected([]);setResults([]);try{await loadUsages(from,to)}catch(error){if(alive.current)setMessage(failureMessage(error,'request_failed'))}finally{if(alive.current)setBusy(false)}}
   async function upload(exact:UploadRequest){
     const retrying=!!pending
     let confirmed=false
     setPending(exact);setBusy(true);setMessage('')
-    try{const data=new FormData();data.append('media_id',exact.media_id);data.append('source_id',exact.source_id);data.append('file',exact.file);data.append('filename',exact.filename);if(exact.expected_head)data.append('expected_head',exact.expected_head);const item=await request<MediaItem>(action(ctx,'media-upload'),p.csrf,data);if(!alive.current)return
+    try{const data=new FormData();data.append('media_id',exact.media_id);data.append('source_id',exact.source_id);data.append('file',exact.file);data.append('filename',exact.filename);if(exact.expected_head)data.append('expected_head',exact.expected_head);const item=await request<MediaItem>(action(ctx,'media-upload'),ctx,data);if(!alive.current)return
       if(item.media_id!==exact.media_id||item.source_id!==exact.source_id)throw new Error('unknown_upload')
       confirmed=true
       const previous=exact.previous
@@ -242,15 +255,15 @@ function Media({p,t}:RequestProps){
       if(exact.mode==='usages'&&previous&&item.width!==null)await loadUsages(previous,item)
       if(!alive.current)return
       setPending(null);setFile(null);setFilename('');setMode('version');setMessage(item.width!==null?'media_ready':'media_processing_failed')
-    }catch(error){if(alive.current){if(known(error)&&!retrying&&!confirmed){setPending(null);setMessage('upload_rejected')}else setMessage('upload_uncertain')}}finally{if(alive.current)setBusy(false)}
+    }catch(error){if(alive.current){if(uploadRejected(error)&&!retrying&&!confirmed){setPending(null);setMessage('upload_rejected')}else setMessage(failureMessage(error,'upload_uncertain'))}}finally{if(alive.current)setBusy(false)}
   }
-  async function retry(item:MediaItem){setBusy(true);setMessage('');try{await request<MediaItem>(action(ctx,'media-prepare'),p.csrf,{media_id:item.media_id,source_id:item.source_id});await loadHistory(item.media_id)}catch{if(alive.current)setMessage('request_failed')}finally{if(alive.current)setBusy(false)}}
+  async function retry(item:MediaItem){setBusy(true);setMessage('');try{await request<MediaItem>(action(ctx,'media-prepare'),ctx,{media_id:item.media_id,source_id:item.source_id});await loadHistory(item.media_id)}catch(error){if(alive.current)setMessage(failureMessage(error,'request_failed'))}finally{if(alive.current)setBusy(false)}}
   async function update(exact:UsageRequest){setBatch(exact);setBusy(true);setMessage('');try{
-    const response=await request<UsageResult[]>(action(ctx,'media-update-usages'),p.csrf,exact)
+    const response=await request<UsageResult[]>(action(ctx,'media-update-usages'),ctx,exact)
     if(!alive.current)return
     if(!Array.isArray(response)||response.length!==exact.selections.length||response.some((row,index)=>row.content_id!==exact.selections[index].content_id||(row.outcome?.receipt&&(row.outcome.receipt.content_id!==row.content_id||row.outcome.receipt.operation_id!==exact.selections[index].operation_id))))throw new Error('uncertain_batch')
     setResults(response);if(response.every(row=>row.status!=='unconfirmed')){setBatch(null);setSelected([])}setMessage('media_usage_results')
-  }catch{if(alive.current)setMessage('media_usage_uncertain')}finally{if(alive.current)setBusy(false)}}
+  }catch(error){if(alive.current)setMessage(failureMessage(error,'media_usage_uncertain'))}finally{if(alive.current)setBusy(false)}}
   const rows=[...added,...(p.media_rows?.items||[]).filter(row=>!added.some(item=>item.media_id===row.media_id))]
   const head=history?.versions.items.find(item=>item.source_id===history.head_revision)
   const blocked=busy||!!pending||!!batch
@@ -259,10 +272,10 @@ function Media({p,t}:RequestProps){
     {asset&&<fieldset className="space-y-2" disabled={blocked}><legend className="font-medium text-sm">{t('media_upload_choice')}</legend>{(['version','usages','independent'] as const).map(value=><label key={value} className="flex items-start gap-2 text-sm"><input type="radio" name="media-mode" checked={mode===value} onChange={()=>setMode(value)}/><span>{t('media_mode_'+value)}<span className="block text-xs text-slate-600">{t('media_mode_'+value+'_help')}</span></span></label>)}</fieldset>}
     <form className="space-y-3" onSubmit={(e:FormEvent)=>{e.preventDefault();if(file&&(mode==='independent'||(asset&&history)))void upload({media_id:mode==='independent'?crypto.randomUUID():asset!,source_id:crypto.randomUUID(),expected_head:mode==='independent'?null:history!.head_revision,file,filename:mode==='independent'?filename:file.name,mode,previous:mode==='usages'?(head||null):null})}}><label className="block space-y-1 text-sm">{t('choose_image')}<input type="file" accept="image/png,image/jpeg" disabled={blocked} className={input} onChange={e=>{const next=e.target.files?.[0]||null;setFile(next);setFilename(next?.name||'')}}/></label>{mode==='independent'&&file&&<label className="block space-y-1 text-sm">{t('media_filename')}<input className={input} dir="auto" required disabled={blocked} value={filename} onChange={e=>setFilename(e.target.value)}/></label>}<button className={primary} disabled={!file||blocked||(mode==='independent'&&!filename.trim())}>{t('upload_media')}</button></form>
     {pending&&<button className={secondary} disabled={busy} onClick={()=>void upload(pending)}>{t('retry_exact')}</button>}<Feedback message={message} t={t}/></section>
-    {history&&asset&&<section className={panel+' space-y-3'}><h2 className="font-semibold">{t('media_versions')}</h2><div className="grid grid-cols-1 gap-3 sm:grid-cols-2 xl:grid-cols-3">{history.versions.items.map(item=><div key={item.source_id} className="space-y-2"><MediaCard item={item} ctx={ctx} t={t} version/>{item.source_id===history.head_revision&&<p className="text-xs font-medium">{t('current_media_head')}</p>}{item.width===null&&<button className={secondary} disabled={blocked} onClick={()=>void retry(item)}>{t('prepare_media')}</button>}{head&&head.width!==null&&item.source_id!==head.source_id&&<button className={secondary} disabled={blocked} onClick={()=>void inspectUsages(item,head)}>{t('review_media_usages')}</button>}</div>)}</div>{history.versions.next&&<button className={secondary} disabled={blocked} onClick={()=>{setBusy(true);void loadHistory(asset,history.versions.next!).catch(()=>setMessage('request_failed')).finally(()=>setBusy(false))}}>{t('next_page')}</button>}</section>}
+    {history&&asset&&<section className={panel+' space-y-3'}><h2 className="font-semibold">{t('media_versions')}</h2><div className="grid grid-cols-1 gap-3 sm:grid-cols-2 xl:grid-cols-3">{history.versions.items.map(item=><div key={item.source_id} className="space-y-2"><MediaCard item={item} ctx={ctx} t={t} version/>{item.source_id===history.head_revision&&<p className="text-xs font-medium">{t('current_media_head')}</p>}{item.width===null&&<button className={secondary} disabled={blocked} onClick={()=>void retry(item)}>{t('prepare_media')}</button>}{head&&head.width!==null&&item.source_id!==head.source_id&&<button className={secondary} disabled={blocked} onClick={()=>void inspectUsages(item,head)}>{t('review_media_usages')}</button>}</div>)}</div>{history.versions.next&&<button className={secondary} disabled={blocked} onClick={()=>{setBusy(true);void loadHistory(asset,history.versions.next!).catch(error=>setMessage(failureMessage(error,'request_failed'))).finally(()=>setBusy(false))}}>{t('next_page')}</button>}</section>}
     {review&&<section className={panel+' space-y-3'}><h2 className="font-semibold">{t('review_media_usages')}</h2><p className="text-sm">{t('media_usage_help')}</p><div className="grid gap-2 sm:grid-cols-2"><MediaCard item={review.from} ctx={ctx} t={t} version/><MediaCard item={review.to} ctx={ctx} t={t} version/></div>
       {review.rows.items.map(row=><label key={row.content_id} className="flex items-start gap-2 border-b border-slate-200 py-2"><input type="checkbox" disabled={blocked} checked={selected.some(s=>s.content_id===row.content_id)} onChange={e=>setSelected(old=>e.target.checked?[...old,{content_id:row.content_id,expected_head:row.expected_head,operation_id:crypto.randomUUID()}]:old.filter(s=>s.content_id!==row.content_id))}/><span className="min-w-0 break-words text-sm">{row.title}<span className="block text-xs text-slate-500"><bdi>{row.route}</bdi> · <bdi>{row.expected_head}</bdi>{row.active_revision?' · '+t('published'):''}{row.lock_owner?' · '+t('editing_lock')+' '+row.lock_owner:''}</span></span></label>)}
-      {!review.rows.items.length&&<p className="text-sm">{t('no_media_usages')}</p>}{review.rows.next&&<button className={secondary} disabled={blocked} onClick={()=>{setBusy(true);void loadUsages(review.from,review.to,review.rows.next!).catch(()=>setMessage('request_failed')).finally(()=>setBusy(false))}}>{t('next_page')}</button>}
+      {!review.rows.items.length&&<p className="text-sm">{t('no_media_usages')}</p>}{review.rows.next&&<button className={secondary} disabled={blocked} onClick={()=>{setBusy(true);void loadUsages(review.from,review.to,review.rows.next!).catch(error=>setMessage(failureMessage(error,'request_failed'))).finally(()=>setBusy(false))}}>{t('next_page')}</button>}
       <div className="flex flex-wrap gap-2"><button className={primary} disabled={blocked||!selected.length} onClick={()=>{if(window.confirm(t('media_usage_confirm')))void update({media_id:review.from.media_id,from_source:review.from.source_id,to_source:review.to.source_id,selections:selected})}}>{t('update_selected_usages')} ({selected.length})</button><button className={secondary} disabled={blocked} onClick={()=>void inspectUsages(review.from,review.to)}>{t('refresh_review')}</button>{batch&&<button className={secondary} disabled={busy} onClick={()=>void update(batch)}>{t('retry_exact')}</button>}</div>
       {results.map(row=><p key={row.content_id} className="break-all text-sm"><bdi>{row.content_id}</bdi> · {t(row.outcome?.status==='saved'?'draft_saved':row.outcome?.status||row.status)} {row.outcome?.receipt&&<Link className="underline" href={address(ctx,{view:review.rows.items.find(item=>item.content_id===row.content_id)?.kind==='page'?'pages':'posts',content:row.content_id,revision:row.outcome.receipt.revision_id})}>{t('open_revision')}</Link>}</p>)}{results.length>0&&<Link className={secondary} href={address(ctx,{view:'publication'})}>{t('review_publication')}</Link>}</section>}
     <section className={panel+' space-y-3'}><h2 className="font-semibold">{t('media')}</h2>{!rows.length&&<p className="text-sm">{t('no_ready_media')}</p>}<div className="grid grid-cols-1 gap-3 sm:grid-cols-2 xl:grid-cols-3">{rows.map(item=><div key={item.media_id} className="space-y-2"><MediaCard item={item} ctx={ctx} t={t}/><button className={secondary} disabled={blocked} onClick={()=>void manage(item)}>{t('media_versions')}</button>{item.width===null&&<button className={secondary} disabled={blocked} onClick={()=>void retry(item)}>{t('prepare_media')}</button>}</div>)}</div>{p.media_rows&&<More p={p} t={t} next={p.media_rows.next}/>}</section></div>
@@ -299,17 +312,17 @@ function PublicSettings({p,t}:RequestProps){
   const historical=view.selected_revision!==view.head_revision
   const editable=!historical&&!busy&&!pending&&!conflict
   useLeaveGuard(dirty||!!pending,t)
-  async function fetchView(revision?:string|null,after?:string){return request<PublicSettingsView>(action(ctx,'public-settings',{revision,after}),p.csrf)}
+  async function fetchView(revision?:string|null,after?:string){return request<PublicSettingsView>(action(ctx,'public-settings',{revision,after}),ctx)}
   async function open(revision?:string|null,after?:string){
     if(dirty&&!window.confirm(t('discard_unsaved')))return
     setBusy(true);setMessage('')
-    try{const next=await fetchView(revision,after);if(alive.current){setView(next);setDraft(next.settings);setConflict(null)}}catch{if(alive.current)setMessage('request_failed')}finally{if(alive.current)setBusy(false)}
+    try{const next=await fetchView(revision,after);if(alive.current){setView(next);setDraft(next.settings);setConflict(null)}}catch(error){if(alive.current)setMessage(failureMessage(error,'request_failed'))}finally{if(alive.current)setBusy(false)}
   }
   async function save(exact:SettingsSave){
     const retrying=!!pending
     let confirmed=false
     setPending(exact);setBusy(true);setMessage('')
-    try{const result=await request<{status:string;revision_id:string}>(action(ctx,'public-settings-save'),p.csrf,exact)
+    try{const result=await request<{status:string;revision_id:string}>(action(ctx,'public-settings-save'),ctx,exact)
       if(!alive.current)return
       if(result.revision_id!==exact.revision_id)throw new Error('unknown_save')
       if(result.status==='saved'||result.status==='replayed'){
@@ -320,14 +333,14 @@ function PublicSettings({p,t}:RequestProps){
         setPending(null);setMessage(result.status)
         if(result.status==='head_conflict'){const latest=await fetchView();if(alive.current)setConflict(latest)}
       }else throw new Error('unknown_save')
-    }catch(error){if(alive.current){if(known(error)&&!retrying&&!confirmed){setPending(null);setMessage('public_settings_rejected')}else setMessage('public_settings_uncertain')}}finally{if(alive.current)setBusy(false)}
+    }catch(error){if(alive.current){if(known(error)&&!retrying&&!confirmed){setPending(null);setMessage('public_settings_rejected')}else setMessage(failureMessage(error,'public_settings_uncertain'))}}finally{if(alive.current)setBusy(false)}
   }
   async function select(revision:string|null){
     setBusy(true);setMessage('')
-    try{const review=await request<Review>(action(ctx,'publication-review'),p.csrf)
-      await request(action(ctx,'public-settings-select'),p.csrf,{revision_id:revision,expected_intent:review.intent_version,expected_generation:review.active_generation})
+    try{const review=await request<Review>(action(ctx,'publication-review'),ctx)
+      await request(action(ctx,'public-settings-select'),ctx,{revision_id:revision,expected_intent:review.intent_version,expected_generation:review.active_generation})
       const next=await fetchView(view.selected_revision);if(alive.current){setView(next);setDraft(next.settings);setMessage('publication_intent_saved')}
-    }catch{if(alive.current)setMessage('publication_review_required')}finally{if(alive.current)setBusy(false)}
+    }catch(error){if(alive.current)setMessage(failureMessage(error,'publication_review_required'))}finally{if(alive.current)setBusy(false)}
   }
   const blocked=busy||!!pending
   function setField<K extends keyof PublicSettingsValue>(key:K,value:PublicSettingsValue[K]){setDraft(old=>({...old,[key]:value}))}
@@ -370,13 +383,13 @@ function Publication({p,t}:RequestProps){
     try{if(exact)sessionStorage.setItem(key,JSON.stringify(exact));else sessionStorage.removeItem(key)}catch{/* The current workspace retains the request. */}
   }
   useLeaveGuard(!!pending,t)
-  async function refresh(after?:string,settled=false){setBusy(true);try{const next=await request<Review>(action(ctx,'publication-review',{after}),p.csrf);if(alive.current){setReview(next);if((settled||!pending)&&next.resume_operation)remember(next.resume_operation)}}catch{if(alive.current)setMessage('request_failed')}finally{if(alive.current)setBusy(false)}}
-  async function apply(exact:ApplyIntent){const retrying=!!pending;remember(exact);setBusy(true);try{const result=await request<{operation_id:string;generation:string|null;state:string}>(action(ctx,'publication-apply'),p.csrf,exact)
+  async function refresh(after?:string,settled=false){setBusy(true);try{const next=await request<Review>(action(ctx,'publication-review',{after}),ctx);if(alive.current){setReview(next);if((settled||!pending)&&next.resume_operation)remember(next.resume_operation)}}catch(error){if(alive.current)setMessage(failureMessage(error,'request_failed'))}finally{if(alive.current)setBusy(false)}}
+  async function apply(exact:ApplyIntent){const retrying=!!pending;remember(exact);setBusy(true);try{const result=await request<{operation_id:string;generation:string|null;state:string}>(action(ctx,'publication-apply'),ctx,exact)
     if(!alive.current)return
     if(result.operation_id!==exact.operation_id)throw new Error('unknown_publication')
     if(result.state==='confirmed'||result.state==='stale'||result.state==='not_started'){remember(null);setMessage(result.state==='confirmed'?'publication_confirmed':'publication_review_required');await refresh(undefined,true)}
     else setMessage('publication_uncertain')
-  }catch(error){if(alive.current){if(known(error)&&!retrying){remember(null);setMessage('publication_review_required');await refresh(undefined,true)}else setMessage('publication_uncertain')}}finally{if(alive.current)setBusy(false)}}
+  }catch(error){if(alive.current){if(known(error)&&!retrying){remember(null);setMessage('publication_review_required');await refresh(undefined,true)}else setMessage(failureMessage(error,'publication_uncertain'))}}finally{if(alive.current)setBusy(false)}}
   return <section className={panel+' space-y-4'}><p className="text-sm text-slate-600">{t('publication_help')}</p><dl className="grid gap-3 rounded-lg bg-slate-50 p-4 text-sm"><div><dt className="text-slate-500">{t('active_generation')}</dt><dd className="break-all"><bdi>{review.active_generation||t('not_published')}</bdi></dd></div><div><dt className="text-slate-500">{t('pending_changes')}</dt><dd className="font-semibold">{new Intl.NumberFormat(p.locale).format(review.pending_count)}</dd></div></dl>
     {(review.settings_pending||review.renderer_pending||review.origin_pending)&&<section className="space-y-3 rounded-lg border border-slate-200 p-3"><h2 className="font-semibold">{t('settings_publication_changes')}</h2>{review.settings_pending&&<><p className="break-all text-xs"><bdi>{review.active_settings||t('settings_builtin')}</bdi> → <bdi>{review.intended_settings||t('settings_builtin')}</bdi></p><SettingsChanges before={review.previous_settings} after={review.proposed_settings} t={t}/></>}{review.renderer_pending&&<p className="text-sm">{t('renderer_pending')}</p>}{review.origin_pending&&<p className="text-sm">{t('origin_pending')}</p>}{review.affected_articles!==null&&<p className="text-sm">{t('affected_articles')}: {new Intl.NumberFormat(p.locale).format(review.affected_articles)}</p>}<RobotsSummary value={review.robots} t={t}/></section>}
     {!review.serving_configured&&<p role="alert" className="text-sm">{t('serving_not_configured')}</p>}
