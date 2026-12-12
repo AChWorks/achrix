@@ -16,7 +16,7 @@ use crate::{
     sites::{
         binding::Binding,
         catalog,
-        ingress::{self, Channel},
+        ingress::{Channel, OriginClaims},
         private_root,
     },
 };
@@ -198,7 +198,7 @@ struct Change {
     archive_month: String,
     previous_page: Option<i32>,
 }
-#[derive(Clone, Debug, Deserialize, Serialize, db::FromRow)]
+#[derive(Clone, Debug, Deserialize, Serialize, db::FromRow, PartialEq, Eq)]
 struct Route {
     route: String,
     owner_key: String,
@@ -213,6 +213,8 @@ struct Collection {
 }
 #[derive(Clone, Debug, Deserialize, Serialize)]
 struct Delta {
+    origin: String,
+    claim_identity: String,
     contents: Vec<Change>,
     routes: Vec<Route>,
     collections: Vec<Collection>,
@@ -230,6 +232,9 @@ struct ProjectionWork {
     latest_rows: usize,
     archive_rows: usize,
     sitemap_rows: usize,
+    route_checks: usize,
+    media_references: usize,
+    media_sources: usize,
 }
 #[derive(Debug, db::FromRow)]
 struct Operation {
@@ -268,12 +273,9 @@ fn outcome(op: &Operation) -> Applied {
 
 // Check the public claim at the exact effective route, including a deeper
 // site's binding or management address. Ownership isn't a guessed prefix.
-async fn verify_route(site: Uuid, binding: &Binding, path: &str) -> Result<()> {
-    let config = laravel::config();
-    let topology = config.section::<Topology>();
-    let public = ingress::resolve(topology, binding.origin(), path, Channel::Public).await?;
-    let management =
-        ingress::resolve(topology, binding.origin(), path, Channel::Management).await?;
+fn verify_route(site: Uuid, claims: &OriginClaims, path: &str) -> Result<()> {
+    let public = claims.resolve(path, Channel::Public)?;
+    let management = claims.resolve(path, Channel::Management)?;
     if public.is_none_or(|r| r.scope != Scope::Site(site))
         || management.is_some_and(|r| r.binding.is_address_path(path).unwrap_or(true))
     {
@@ -346,6 +348,7 @@ struct Plan<'a> {
     conn: &'a db::Connection,
     site: Uuid,
     binding: Binding,
+    claims: OriginClaims,
     base: Option<Uuid>,
     tree: &'a Tree,
     artifacts: BTreeMap<String, Artifact>,
@@ -358,17 +361,27 @@ impl Plan<'_> {
             .and_then(|root| self.tree.artifact_path(root, path, "html").ok())
             .is_some_and(|file| file.is_file())
     }
-    async fn add(&mut self, path: String, owner: String, artifact: Artifact) -> Result<()> {
-        verify_route(self.site, &self.binding, &path).await?;
-        let existing: Option<Route> = db::query!(
-            self.conn,
-            "SELECT route,owner_key,status,target FROM publication_routes WHERE route={path}"
-        )
-        .select_one_as()
-        .await?;
-        if existing.as_ref().is_some_and(|r| r.owner_key != owner)
-            || self.routes.get(&path).is_some_and(|r| r.owner_key != owner)
-        {
+    async fn validate_routes(&mut self) -> Result<()> {
+        let requested = serde_json::to_value(self.routes.keys().collect::<Vec<_>>())?;
+        let existing:Vec<Route>=db::query!(self.conn,"SELECT r.route,r.owner_key,r.status,r.target FROM jsonb_array_elements_text({requested}::jsonb) AS paths(path) JOIN publication_routes r ON r.route=paths.path").select_as().await?;
+        self.work.route_checks = self.routes.len();
+        for route in existing {
+            let proposed = self
+                .routes
+                .get(&route.route)
+                .ok_or_else(|| Error::msg("Unexpected retained route"))?;
+            if proposed.owner_key != route.owner_key {
+                return Err(conflict("publication_route_already_owned"));
+            }
+            if proposed == &route {
+                self.routes.remove(&route.route);
+            }
+        }
+        Ok(())
+    }
+    fn add(&mut self, path: String, owner: String, artifact: Artifact) -> Result<()> {
+        verify_route(self.site, &self.claims, &path)?;
+        if self.routes.get(&path).is_some_and(|r| r.owner_key != owner) {
             return Err(conflict("publication_route_already_owned"));
         }
         let (status, target) = match &artifact {
@@ -422,12 +435,16 @@ async fn plan(
         .filter(|s| s.enabled)
         .ok_or_else(|| laravel::abort(404))?
         .public_binding()?;
+    let claims =
+        OriginClaims::load(laravel::config().section::<Topology>(), binding.origin()).await?;
+    let claim_identity = claims.identity()?;
     let home = absolute(&binding, &path_at(&binding, "/"));
     let sitemap = absolute(&binding, &path_at(&binding, "/sitemap.xml"));
     let mut plan = Plan {
         conn,
         site,
         binding: binding.clone(),
+        claims,
         base,
         tree,
         artifacts: BTreeMap::new(),
@@ -436,33 +453,47 @@ async fn plan(
     };
     let ids = serde_json::to_value(changes.iter().map(|c| &c.content_id).collect::<Vec<_>>())?;
     let mut entries = Vec::new();
-    let mut touched_media = BTreeSet::new();
-    let mut wanted_media = BTreeSet::new();
+    // Read the affected old reference/route ownership sets once. Keep
+    // immutable representations shared across every selected document.
+    let old_media:Vec<MediaRefRow>=db::query!(conn,"SELECT DISTINCT m.media_id::text AS media_id,m.source_id::text AS source_revision FROM jsonb_array_elements_text({ids}::jsonb) AS changed(id) JOIN publication_content p ON p.content_id=changed.id::uuid JOIN editorial_revision_media m ON m.revision_id=p.active_revision").select_as().await?;
+    let mut touched_media = old_media
+        .into_iter()
+        .map(MediaRef::from)
+        .collect::<BTreeSet<_>>();
+    let mut wanted_media = BTreeMap::<MediaRef, String>::new();
+    let old_routes:Vec<Route>=db::query!(conn,"SELECT r.route,r.owner_key,r.status,r.target FROM jsonb_array_elements_text({ids}::jsonb) AS changed(id) JOIN publication_routes r ON r.owner_key='content:'||changed.id ORDER BY r.route").select_as().await?;
+    let mut by_owner = BTreeMap::<String, Vec<Route>>::new();
+    for route in old_routes {
+        by_owner
+            .entry(route.owner_key.clone())
+            .or_default()
+            .push(route);
+    }
     let mut buckets = BTreeSet::new();
     for change in &mut changes {
         let id = &change.content_id;
         let owner = format!("content:{id}");
         buckets.insert(id[..2].to_owned());
-        let old:Vec<MediaRefRow>=db::query!(conn,"SELECT m.media_id::text AS media_id,m.source_id::text AS source_revision FROM publication_content p JOIN editorial_revision_media m ON m.revision_id=p.active_revision WHERE p.content_id={id}::uuid").select_as().await?;
-        touched_media.extend(old.into_iter().map(MediaRef::from));
         if let Some(revision_id) = &change.revision_id {
             let revision = editorial::exact_revision(conn, id, Some(revision_id)).await?;
-            let canonical = editorial::canonical(site, &revision.route).await?;
+            let canonical = editorial::canonical_at(&binding, &revision.route)?;
             change.route = Some(canonical.path().into());
-            let mut e = entry(&revision, change);
-            e.modified_at=db::query!(conn,"SELECT to_char(created_at AT TIME ZONE 'UTC','YYYY-MM-DD\"T\"HH24:MI:SS.US\"Z\"') FROM editorial_revisions WHERE id={revision_id}::uuid").scalar::<String>().await?.ok_or_else(||Error::msg("Missing revision timestamp"))?;
+            let e = entry(&revision, change);
             let document = Document::parse(revision.schema_version, &revision.document)
                 .map_err(|err| editorial::invalid(&err.to_string()))?;
-            let mut urls = BTreeMap::new();
             for reference in document.references() {
+                plan.work.media_references += 1;
                 touched_media.insert(reference.clone());
-                wanted_media.insert(reference.clone());
+                if wanted_media.contains_key(reference) {
+                    continue;
+                }
+                plan.work.media_sources += 1;
                 let repr = media::representation(conn, site, reference).await?;
                 if repr.width <= 0 || repr.height <= 0 {
                     return Err(Error::msg("Invalid retained image dimensions"));
                 }
                 let path = representation_route(&binding, reference, &repr.digest, repr.format);
-                urls.insert(reference.clone(), absolute(&binding, &path));
+                wanted_media.insert(reference.clone(), absolute(&binding, &path));
                 plan.add(
                     path,
                     format!("media:{}", reference.source_revision),
@@ -472,20 +503,17 @@ async fn plan(
                         digest: repr.digest,
                         bytes: repr.byte_count,
                     },
-                )
-                .await?;
+                )?;
             }
             let body = document
-                .render(&canonical, |reference| urls.get(reference).cloned())
+                .render(&canonical, |reference| wanted_media.get(reference).cloned())
                 .map_err(|err| editorial::invalid(&err.to_string()))?;
             plan.work.articles += 1;
             let html = render::article(&revision, &e, &canonical, &home, &sitemap, body)?;
-            plan.add(e.route.clone(), owner.clone(), Artifact::Html(html))
-                .await?;
+            plan.add(e.route.clone(), owner.clone(), Artifact::Html(html))?;
             entries.push(e);
         }
-        let retained:Vec<Route>=db::query!(conn,"SELECT route,owner_key,status,target FROM publication_routes WHERE owner_key={owner} ORDER BY route").select_as().await?;
-        for route in retained {
+        for route in by_owner.remove(&owner).unwrap_or_default() {
             if change.route.as_ref() == Some(&route.route) {
                 continue;
             }
@@ -494,10 +522,13 @@ async fn plan(
             } else {
                 Artifact::Gone
             };
-            plan.add(route.route, owner.clone(), artifact).await?;
+            plan.add(route.route, owner.clone(), artifact)?;
         }
     }
-    for reference in touched_media.difference(&wanted_media) {
+    for reference in touched_media
+        .iter()
+        .filter(|r| !wanted_media.contains_key(*r))
+    {
         let media = &reference.media_id;
         let source = &reference.source_revision;
         let retained=db::query!(conn,"SELECT EXISTS(SELECT 1 FROM editorial_revision_media m JOIN publication_content p ON p.active_revision=m.revision_id WHERE m.media_id={media}::uuid AND m.source_id={source}::uuid AND p.content_id NOT IN (SELECT value::uuid FROM jsonb_array_elements_text({ids}::jsonb)))").scalar::<bool>().await?.unwrap_or(false);
@@ -505,7 +536,7 @@ async fn plan(
             let owner = format!("media:{source}");
             let routes:Vec<Route>=db::query!(conn,"SELECT route,owner_key,status,target FROM publication_routes WHERE owner_key={owner} AND status='active'").select_as().await?;
             for route in routes {
-                plan.add(route.route, owner.clone(), Artifact::Gone).await?;
+                plan.add(route.route, owner.clone(), Artifact::Gone)?;
             }
         }
     }
@@ -552,48 +583,62 @@ async fn plan(
     )
     .await?;
     for bucket in buckets {
-        let retained:Vec<RetainedEntry>=db::query!(conn,"SELECT p.content_id::text AS content_id,p.active_revision::text AS revision_id,r.title,r.description,p.active_route AS route,p.kind,to_char(p.first_published_at AT TIME ZONE 'UTC','YYYY-MM-DD\"T\"HH24:MI:SS.US\"Z\"') AS published_at,to_char(r.created_at AT TIME ZONE 'UTC','YYYY-MM-DD\"T\"HH24:MI:SS.US\"Z\"') AS modified_at FROM publication_content p JOIN editorial_revisions r ON r.id=p.active_revision WHERE p.active_revision IS NOT NULL AND p.bucket={bucket} AND p.content_id NOT IN (SELECT value::uuid FROM jsonb_array_elements_text({ids}::jsonb)) ORDER BY p.content_id").select_as().await?;
+        let retained:Vec<SitemapEntry>=db::query!(conn,"SELECT p.content_id::text AS content_id,p.active_route AS route,to_char(r.created_at AT TIME ZONE 'UTC','YYYY-MM-DD\"T\"HH24:MI:SS.US\"Z\"') AS modified_at FROM publication_content p JOIN editorial_revisions r ON r.id=p.active_revision WHERE p.active_revision IS NOT NULL AND p.bucket={bucket} AND p.content_id NOT IN (SELECT value::uuid FROM jsonb_array_elements_text({ids}::jsonb)) ORDER BY p.content_id").select_as().await?;
         plan.work.sitemap_rows += retained.len();
         let mut group = retained
-            .into_iter()
-            .map(Entry::from)
+            .iter()
+            .map(|e| {
+                (
+                    e.content_id.as_str(),
+                    e.route.as_str(),
+                    Some(e.modified_at.as_str()),
+                )
+            })
             .chain(
                 entries
                     .iter()
                     .filter(|e| e.content_id.starts_with(&bucket))
-                    .cloned(),
+                    .map(|e| {
+                        (
+                            e.content_id.as_str(),
+                            e.route.as_str(),
+                            Some(e.modified_at.as_str()),
+                        )
+                    }),
             )
             .collect::<Vec<_>>();
-        group.sort_by(|a, b| a.content_id.cmp(&b.content_id));
-        let xml = sitemap_pages(&binding, &group)?;
-        let key = ("sitemap".to_owned(), bucket.clone());
-        let previous = collections.get(&key).map_or(0, |c| c.pages);
-        let pages = i32::try_from(xml.len())
-            .map_err(|_| Error::msg("Sitemap partition page count overflow"))?;
-        for (i, bytes) in xml.into_iter().enumerate() {
-            let path = path_at(
-                &binding,
-                &format!("/_achrix/sitemaps/{bucket}/{}.xml", i + 1),
-            );
-            plan.add(path, format!("sitemap:{bucket}"), Artifact::Xml(bytes))
-                .await?;
+        group.sort_unstable_by_key(|e| e.0);
+        let xml = sitemap_pages(
+            &binding,
+            group
+                .into_iter()
+                .map(|(_, route, modified)| (route, modified)),
+        )?;
+        update_sitemap_partition(&mut plan, &mut collections, &mut updated, &bucket, xml)?;
+    }
+    // Home and numbered archive pages are canonical public documents too.
+    // Their membership changes only with archive page identities; do not
+    // invent article-like modification dates for collection pages.
+    let collection_bucket = "collections";
+    let old_archives = archive_page_counts(&previous_collections);
+    let new_archives = archive_page_counts(&collections);
+    if old_archives != new_archives
+        || !collections.contains_key(&("sitemap".into(), collection_bucket.into()))
+    {
+        let mut paths = vec![path_at(&binding, "/")];
+        for (month, pages) in new_archives {
+            for number in 1..=pages {
+                paths.push(collections::archive_path(&binding, month, number));
+            }
         }
-        for i in pages + 1..=previous {
-            let path = path_at(&binding, &format!("/_achrix/sitemaps/{bucket}/{i}.xml"));
-            plan.add(path, format!("sitemap:{bucket}"), Artifact::Gone)
-                .await?;
-        }
-        let collection = Collection {
-            kind: "sitemap".into(),
-            bucket,
-            pages,
-        };
-        if pages == 0 {
-            collections.remove(&key);
-        } else {
-            collections.insert(key, collection.clone());
-        }
-        updated.push(collection);
+        let xml = sitemap_pages(&binding, paths.iter().map(|p| (p.as_str(), None)))?;
+        update_sitemap_partition(
+            &mut plan,
+            &mut collections,
+            &mut updated,
+            collection_bucket,
+            xml,
+        )?;
     }
     let mut index = String::from(
         "<?xml version=\"1.0\" encoding=\"UTF-8\"?><sitemapindex xmlns=\"http://www.sitemaps.org/schemas/sitemap/0.9\">",
@@ -615,8 +660,7 @@ async fn plan(
         path_at(&binding, "/sitemap.xml"),
         "generated:sitemap".into(),
         Artifact::Xml(index.into_bytes()),
-    )
-    .await?;
+    )?;
     let home_path = path_at(&binding, "/");
     let navigation = archive_navigation(&binding, &collections);
     if !same_listing(&previous_latest, &latest)
@@ -636,10 +680,12 @@ async fn plan(
                 &latest,
                 &navigation,
             )?),
-        )
-        .await?;
+        )?;
     }
+    plan.validate_routes().await?;
     let delta = Delta {
+        origin: binding.origin().to_owned(),
+        claim_identity,
         contents: changes,
         routes: plan.routes.into_values().collect(),
         collections: updated,
@@ -661,18 +707,77 @@ impl From<MediaRefRow> for MediaRef {
         }
     }
 }
-fn sitemap_pages(binding: &Binding, entries: &[Entry]) -> Result<Vec<Vec<u8>>> {
+#[derive(db::FromRow)]
+struct SitemapEntry {
+    content_id: String,
+    route: String,
+    modified_at: String,
+}
+
+fn archive_page_counts(collections: &BTreeMap<(String, String), Collection>) -> Vec<(&str, i32)> {
+    collections
+        .values()
+        .filter(|c| c.kind == "archive")
+        .map(|c| (c.bucket.as_str(), c.pages))
+        .collect()
+}
+
+fn update_sitemap_partition(
+    plan: &mut Plan<'_>,
+    collections: &mut BTreeMap<(String, String), Collection>,
+    updated: &mut Vec<Collection>,
+    bucket: &str,
+    xml: Vec<Vec<u8>>,
+) -> Result<()> {
+    let key = ("sitemap".to_owned(), bucket.to_owned());
+    let previous = collections.get(&key).map_or(0, |c| c.pages);
+    let pages = i32::try_from(xml.len())
+        .map_err(|_| Error::msg("Sitemap partition page count overflow"))?;
+    for (i, bytes) in xml.into_iter().enumerate() {
+        let path = path_at(
+            &plan.binding,
+            &format!("/_achrix/sitemaps/{bucket}/{}.xml", i + 1),
+        );
+        plan.add(path, format!("sitemap:{bucket}"), Artifact::Xml(bytes))?;
+    }
+    for i in pages + 1..=previous {
+        let path = path_at(
+            &plan.binding,
+            &format!("/_achrix/sitemaps/{bucket}/{i}.xml"),
+        );
+        plan.add(path, format!("sitemap:{bucket}"), Artifact::Gone)?;
+    }
+    if pages != previous {
+        let collection = Collection {
+            kind: "sitemap".into(),
+            bucket: bucket.into(),
+            pages,
+        };
+        if pages == 0 {
+            collections.remove(&key);
+        } else {
+            collections.insert(key, collection.clone());
+        }
+        updated.push(collection);
+    }
+    Ok(())
+}
+
+fn sitemap_pages<'a>(
+    binding: &Binding,
+    entries: impl IntoIterator<Item = (&'a str, Option<&'a str>)>,
+) -> Result<Vec<Vec<u8>>> {
     const HEAD: &str = "<?xml version=\"1.0\" encoding=\"UTF-8\"?><urlset xmlns=\"http://www.sitemaps.org/schemas/sitemap/0.9\">";
     const END: &str = "</urlset>";
     let mut pages = Vec::new();
     let mut page = String::from(HEAD);
     let mut count = 0;
-    for entry in entries {
-        let item = format!(
-            "<url><loc>{}</loc><lastmod>{}</lastmod></url>",
-            escape(&absolute(binding, &entry.route)),
-            escape(&entry.modified_at)
-        );
+    for (route, modified) in entries {
+        let mut item = format!("<url><loc>{}</loc>", escape(&absolute(binding, route)));
+        if let Some(modified) = modified {
+            item.push_str(&format!("<lastmod>{}</lastmod>", escape(modified)));
+        }
+        item.push_str("</url>");
         if item.len() + HEAD.len() + END.len() > 52_428_800 {
             return Err(editorial::invalid("sitemap_url_exceeds_protocol_size"));
         }
@@ -852,15 +957,31 @@ async fn reconcile(
                     )
                     .statement()
                     .await?;
-                } else if id == requested && op.actor_key == accounts::site_actor_key(actor) {
-                    if actual == Some(candidate) {
-                        tree.confirm_active(candidate)?;
-                    } else {
-                        tree.activate(expected, candidate)?;
-                    }
-                    finish(tx, &op).await?;
                 } else {
-                    return Err(conflict("publication_prepared_exists"));
+                    let delta:Delta=serde_json::from_value(op.delta.clone())?;
+                    let control=db::connection("control")?;
+                    control.transaction(async |ct| {
+                        ct.query("SELECT singleton FROM achrix_ownership WHERE singleton FOR SHARE")
+                            .scalar::<bool>().await?.ok_or_else(||Error::msg("Missing Control ownership"))?;
+                        // Observe current authorization and catalog after the
+                        // owning gate wait, not the inventory used at staging.
+                        accounts::authorize_site(actor, site, SiteCapability::Publish).await?;
+                        let config=laravel::config();
+                        let claims=OriginClaims::load(config.section::<Topology>(),&delta.origin).await?;
+                        if claims.identity()?!=delta.claim_identity {
+                            db::query!(tx,"UPDATE publication_operations SET state='stale' WHERE id={id}::uuid").statement().await?;
+                            return Ok(());
+                        }
+                        if id != requested || op.actor_key != accounts::site_actor_key(actor) {
+                            return Err(conflict("publication_prepared_exists"));
+                        }
+                        if actual == Some(candidate) {
+                            tree.confirm_active(candidate)?;
+                        } else {
+                            tree.activate(expected, candidate)?;
+                        }
+                        finish(tx, &op).await
+                    }).await?;
                 }
             } else {
                 return Err(conflict("publication_generation_unknown"));
@@ -948,7 +1069,7 @@ pub async fn apply(actor: &Principal, site: Uuid, request: Apply) -> Result<Appl
         return Ok(result);
     }
     eprintln!(
-        "Publication staged site={site} operation={op} generation={generation} dirs={} entries={} links={} files={} bytes={} articles={} collections={} latest_rows={} archive_rows={} sitemap_rows={}",
+        "Publication staged site={site} operation={op} generation={generation} dirs={} entries={} links={} files={} bytes={} articles={} collections={} latest_rows={} archive_rows={} sitemap_rows={} route_checks={} media_references={} media_sources={}",
         stage.work.directories,
         stage.work.entries_read,
         stage.work.links,
@@ -958,7 +1079,10 @@ pub async fn apply(actor: &Principal, site: Uuid, request: Apply) -> Result<Appl
         projections.collections,
         projections.latest_rows,
         projections.archive_rows,
-        projections.sitemap_rows
+        projections.sitemap_rows,
+        projections.route_checks,
+        projections.media_references,
+        projections.media_sources
     );
     let tree = tree_for(
         root(site)?.ok_or_else(|| editorial::invalid("publication_serving_not_configured"))?,

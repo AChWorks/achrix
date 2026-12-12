@@ -140,14 +140,7 @@ fn digest_file(path: &Path) -> std::io::Result<(String, i64)> {
             .ok_or_else(|| std::io::Error::other("Media size exceeds addressable storage"))?;
         digest.update(&buffer[..n]);
     }
-    Ok((
-        digest
-            .finalize()
-            .iter()
-            .map(|b| format!("{b:02x}"))
-            .collect(),
-        bytes,
-    ))
+    Ok((crate::digest::hex(&digest.finalize()), bytes))
 }
 fn sync_ancestors(root: &Path, path: &Path) -> Result<()> {
     let mut dir = path

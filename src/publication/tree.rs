@@ -2,7 +2,7 @@
 //! Sparse immutable filesystem generations. Only touched hash-prefix nodes
 //! are copied; untouched subtrees and files retain their identity. The caller
 //! owns SQL intent/activation/reclamation and the verified public root.
-use crate::editorial::store::digest_bytes;
+use crate::digest::bytes as digest_bytes;
 use laravel::{Error, Result};
 use percent_encoding::percent_decode_str;
 use std::{

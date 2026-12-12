@@ -279,6 +279,9 @@ test "$(admin -At -d "${prefix}_b" -c "SELECT count(*) FROM credentials WHERE lo
 # Qualify the actual management handlers, not just representative operations.
 cargo test --locked --test web_management postgres_editorial_publication -- --ignored --nocapture
 cargo test --locked --test web_management postgres_archive_dependencies -- --ignored --nocapture
+if [[ "${ACHRIX_TEST_PUBLICATION_GROWTH:-}" = 1 ]]; then
+    cargo test --locked --test web_management postgres_publication_growth -- --ignored --nocapture
+fi
 cargo test --locked --test web_management postgres_web_management -- --ignored --nocapture
 # Model the absence of the derived locator after a forward migration;
 # no authoritative membership or credential is removed.

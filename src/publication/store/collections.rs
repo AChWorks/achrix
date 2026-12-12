@@ -38,7 +38,7 @@ pub(super) fn same_listing(a: &[Entry], b: &[Entry]) -> bool {
         })
 }
 
-fn archive_path(binding: &Binding, month: &str, page: i32) -> String {
+pub(super) fn archive_path(binding: &Binding, month: &str, page: i32) -> String {
     path_at(binding, &format!("/_achrix/archives/{month}/{page}"))
 }
 
@@ -85,12 +85,12 @@ struct ArchivePage<'a> {
     current: &'a [Entry],
 }
 
-async fn render_page(plan: &mut Plan<'_>, page: ArchivePage<'_>) -> Result<()> {
+fn render_page(plan: &mut Plan<'_>, page: ArchivePage<'_>) -> Result<()> {
     let binding = &plan.binding;
     let path = archive_path(binding, page.month, page.number);
     let owner = format!("archive:{}", page.month);
     if page.current.is_empty() {
-        return plan.add(path, owner, super::Artifact::Gone).await;
+        return plan.add(path, owner, super::Artifact::Gone);
     }
     let navigation = page_navigation(binding, page.month, page.number, page.count);
     if same_listing(page.previous, page.current)
@@ -113,7 +113,7 @@ async fn render_page(plan: &mut Plan<'_>, page: ArchivePage<'_>) -> Result<()> {
         &navigation,
     )?;
     plan.work.collections += 1;
-    plan.add(path, owner, super::Artifact::Html(body)).await
+    plan.add(path, owner, super::Artifact::Html(body))
 }
 
 fn merged(
@@ -205,8 +205,7 @@ pub(super) async fn archives(
                         previous: &previous,
                         current: &current,
                     },
-                )
-                .await?;
+                )?;
             }
             continue;
         }
@@ -249,8 +248,7 @@ pub(super) async fn archives(
                     previous: &old[..old.len().min(ARCHIVE_PAGE_SIZE)],
                     current: &new[..new.len().min(ARCHIVE_PAGE_SIZE)],
                 },
-            )
-            .await?;
+            )?;
         }
         if count != previous_count {
             let collection = Collection {

@@ -46,11 +46,19 @@ struct Context<'a> {
     body: minijinja::Value,
     structured: Option<minijinja::Value>,
 }
-fn render(context: Context<'_>) -> Result<Vec<u8>> {
+// This compiled immutable default source is shared by public render and
+// private preview. Do not parse the same template once per article.
+static DEFAULT_ENVIRONMENT: std::sync::LazyLock<
+    std::result::Result<minijinja::Environment<'static>, minijinja::Error>,
+> = std::sync::LazyLock::new(|| {
     let mut environment = minijinja::Environment::new();
     environment.set_auto_escape_callback(|_| minijinja::AutoEscape::Html);
-    environment
-        .add_template("default.html", DEFAULT)
+    environment.add_template("default.html", DEFAULT)?;
+    Ok(environment)
+});
+fn render(context: Context<'_>) -> Result<Vec<u8>> {
+    let environment = DEFAULT_ENVIRONMENT
+        .as_ref()
         .map_err(|e| Error::msg(format!("Default template: {e}")))?;
     Ok(environment
         .get_template("default.html")

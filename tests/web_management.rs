@@ -1519,8 +1519,8 @@ async fn postgres_editorial_publication() -> Result<()> {
     app.scope(async || {
         let conn = db::connection(&app::config::topology::Scope::Site(site_a).connection_name())?;
         db::query!(conn,"INSERT INTO publication_generations(id,root_id,intent_version) VALUES({generation}::uuid,{root_id}::uuid,3)").statement().await?;
-        let delta = json!({"contents":[],"routes":[],"collections":[],"archive_memberships":[]});
-        db::query!(conn,"INSERT INTO publication_operations(id,actor_key,expected_intent,expected_generation,generation,state,delta) SELECT {op}::uuid,actor_key,3,{previous}::uuid,{generation}::uuid,'prepared',{delta}::jsonb FROM publication_operations WHERE id={old_op}::uuid").statement().await?;
+        let empty_delta = json!({"contents":[],"routes":[],"collections":[],"archive_memberships":[]});
+        db::query!(conn,"INSERT INTO publication_operations(id,actor_key,expected_intent,expected_generation,generation,state,delta) SELECT {op}::uuid,actor_key,3,{previous}::uuid,{generation}::uuid,'prepared',{empty_delta}::jsonb||jsonb_build_object('origin',delta->'origin','claim_identity',delta->'claim_identity') FROM publication_operations WHERE id={old_op}::uuid").statement().await?;
         Ok::<(),laravel::Error>(())
     }).await?;
     let fresh = login(&app, A, "owner", "synthetic-local-a-password", "local").await;
@@ -1613,6 +1613,53 @@ async fn postgres_editorial_publication() -> Result<()> {
     assert_eq!(rejected_replay.json(), rejected.json());
     println!(
         "PASS: terminal no-effect stale review receipt, exact replay, changed-request and actor conflict, reclamation independence"
+    );
+    // Normal authoring cannot reassign a retained Gone route or publish
+    // into the deeper public binding of the other owned fixture site.
+    for route in ["/fixture-publication", "/news/nested-owner"] {
+        let review = app
+            .get(format!("{A}?action=publication-review"))
+            .with_cookies_from(&fresh)
+            .await;
+        review.assert_ok();
+        let review = review.json();
+        let content = uuid::Uuid::new_v4().to_string();
+        let saved = editorial_action(&app,A,&fresh,"content-save",json!({
+            "operation_id":uuid::Uuid::new_v4().to_string(),"content_id":content,
+            "expected_head":null,"kind":"post","schema_version":1,
+            "title":"Conflicting editorial route","description":"","route":route,
+            "language":"en","direction":"ltr",
+            "document":{"type":"doc","content":[{"type":"paragraph","content":[{"type":"text","text":"Synthetic route ownership fixture"}]}]}
+        })).await;
+        saved.assert_ok();
+        let selected = editorial_action(&app,A,&fresh,"publication-select",json!({
+            "content_id":content,"revision_id":saved.json()["receipt"]["revision_id"],
+            "expected_intent":review["intent_version"],"expected_generation":review["active_generation"]
+        })).await;
+        selected.assert_ok();
+        editorial_action(&app,A,&fresh,"publication-apply",json!({
+            "operation_id":uuid::Uuid::new_v4().to_string(),"expected_intent":selected.json()["intent_version"],
+            "expected_generation":review["active_generation"]
+        })).await.assert_status(409);
+        assert_eq!(tree.active()?, Some(third));
+        let after = app
+            .get(format!("{A}?action=publication-review"))
+            .with_cookies_from(&fresh)
+            .await;
+        after.assert_ok();
+        assert_eq!(
+            after.json()["active_generation"],
+            review["active_generation"]
+        );
+        assert!(after.json()["prepared_operation"].is_null());
+        let cleared = editorial_action(&app,A,&fresh,"publication-select",json!({
+            "content_id":content,"revision_id":null,"expected_intent":after.json()["intent_version"],
+            "expected_generation":after.json()["active_generation"]
+        })).await;
+        cleared.assert_ok();
+    }
+    println!(
+        "PASS: retained route ownership and deeper site binding conflicts preserve the active generation"
     );
     println!(
         "PASS: native editorial, exact receipt and conflicts, private Media/preview, site ownership, explicit publication, coherent correction and withdrawal"
@@ -1728,6 +1775,25 @@ async fn postgres_archive_dependencies() -> Result<()> {
     assert!(page1.contains("Next page") && !page1.contains("Previous page"));
     assert!(page3.contains("Previous page") && !page3.contains("Next page"));
     assert!(html(initial, "/news/")?.contains(&archive(1)));
+    let collection_map = "/news/_achrix/sitemaps/collections/1.xml";
+    let collection_xml = |root| -> Result<String> {
+        Ok(std::fs::read_to_string(tree.artifact_path(
+            root,
+            collection_map,
+            "xml",
+        )?)?)
+    };
+    let map = collection_xml(initial)?;
+    assert!(map.contains("<loc>https://a.example.test/news/</loc>"));
+    for number in 1..=3 {
+        assert!(map.contains(&format!(
+            "<loc>https://a.example.test{}</loc>",
+            archive(number)
+        )));
+    }
+    assert!(!map.contains("<lastmod>"));
+    let map_inode = std::fs::metadata(tree.artifact_path(initial, collection_map, "xml")?)?.ino();
+
     println!(
         "Archive fixture: first 41-post publication and 3 archive pages in {} ms",
         start.elapsed().as_millis()
@@ -1766,6 +1832,11 @@ async fn postgres_archive_dependencies() -> Result<()> {
     }
     assert_ne!(inode(initial, &archive(3))?, inode(second, &archive(3))?);
     assert!(html(second, &archive(3))?.contains("Corrected archived post"));
+    assert_eq!(
+        std::fs::metadata(tree.artifact_path(second, collection_map, "xml")?)?.ino(),
+        map_inode
+    );
+
     println!(
         "Archive fixture: non-home post correction, only page 3 changed, in {} ms",
         start.elapsed().as_millis()
@@ -1818,6 +1889,9 @@ async fn postgres_archive_dependencies() -> Result<()> {
     assert!(html(fourth, &archive(2))?.contains("Corrected archived post"));
     assert!(!html(fourth, &archive(2))?.contains("Next page"));
     assert!(tree.artifact_path(fourth, &archive(3), "gone")?.is_file());
+    let map = collection_xml(fourth)?;
+    assert!(map.contains(&archive(1)) && map.contains(&archive(2)) && !map.contains(&archive(3)));
+
     if let Some(http) = &public {
         assert_eq!(http.request(&archive(3), &[]).status, 410);
         assert_eq!(http.request(&archive(2), &[]).status, 200);
@@ -1836,4 +1910,13 @@ async fn postgres_archive_dependencies() -> Result<()> {
         start.elapsed().as_millis()
     );
     Ok(())
+}
+
+#[path = "support/publication_growth.rs"]
+mod publication_growth;
+
+#[laravel::test]
+#[ignore = "requires disposable PostgreSQL and the preceding archive fixture"]
+async fn postgres_publication_growth() -> Result<()> {
+    publication_growth::run().await
 }

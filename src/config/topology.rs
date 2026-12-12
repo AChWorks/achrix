@@ -9,7 +9,6 @@ use laravel::{
     },
 };
 use serde::Deserialize;
-use sha2::{Digest, Sha256};
 use std::{
     collections::{BTreeMap, BTreeSet},
     fs,
@@ -169,11 +168,7 @@ impl Topology {
                 )));
             }
         }
-        use std::fmt::Write as _;
-        let mut revision = String::with_capacity(64);
-        for byte in Sha256::digest(bytes) {
-            write!(&mut revision, "{byte:02x}").expect("write to String");
-        }
+        let revision = crate::digest::bytes(bytes);
         Ok(Self {
             revision,
             installation_id,

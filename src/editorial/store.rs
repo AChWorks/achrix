@@ -11,7 +11,6 @@ use crate::{
 use laravel::{Error, Result, db};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use sha2::{Digest, Sha256};
 use uuid::Uuid;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Deserialize, Serialize)]
@@ -161,13 +160,6 @@ fn canonical_json(value: &Value) -> Value {
     }
 }
 
-pub(crate) fn digest_bytes(bytes: &[u8]) -> String {
-    Sha256::digest(bytes)
-        .iter()
-        .map(|b| format!("{b:02x}"))
-        .collect()
-}
-
 impl Draft {
     fn prepare(mut self) -> Result<(Self, Document, String)> {
         self.operation_id = uuid(&self.operation_id)?;
@@ -193,7 +185,7 @@ impl Draft {
         let document = Document::parse(self.schema_version, &self.document)
             .map_err(|e| invalid(&e.to_string()))?;
         let canonical = canonical_json(&serde_json::to_value(&self)?);
-        let digest = digest_bytes(&serde_json::to_vec(&canonical)?);
+        let digest = crate::digest::bytes(&serde_json::to_vec(&canonical)?);
         Ok((self, document, digest))
     }
 }
@@ -311,7 +303,7 @@ pub(crate) async fn exact_revision(
 ) -> Result<Revision> {
     let id = uuid(id)?;
     let revision = revision.map(uuid).transpose()?;
-    db::query!(conn,"SELECT c.id::text AS content_id,c.kind,c.head_revision::text AS head_revision,r.id::text AS revision_id,r.parent_revision::text AS parent_revision,r.schema_version,r.title,r.description,r.route,r.language,r.direction,r.document,r.actor_key,r.created_at::text AS created_at FROM editorial_content c JOIN editorial_revisions r ON r.content_id=c.id AND r.id=COALESCE({revision}::uuid,c.head_revision) WHERE c.id={id}::uuid").select_one_as().await?.ok_or_else(||laravel::abort(404))
+    db::query!(conn,"SELECT c.id::text AS content_id,c.kind,c.head_revision::text AS head_revision,r.id::text AS revision_id,r.parent_revision::text AS parent_revision,r.schema_version,r.title,r.description,r.route,r.language,r.direction,r.document,r.actor_key,to_char(r.created_at AT TIME ZONE 'UTC','YYYY-MM-DD\"T\"HH24:MI:SS.US\"Z\"') AS created_at FROM editorial_content c JOIN editorial_revisions r ON r.content_id=c.id AND r.id=COALESCE({revision}::uuid,c.head_revision) WHERE c.id={id}::uuid").select_one_as().await?.ok_or_else(||laravel::abort(404))
 }
 
 pub async fn open(
@@ -373,6 +365,13 @@ pub(crate) async fn canonical(site: Uuid, route: &str) -> Result<url::Url> {
         .filter(|s| s.enabled)
         .ok_or_else(|| laravel::abort(404))?
         .public_binding()?;
+    canonical_at(&binding, route)
+}
+
+pub(crate) fn canonical_at(
+    binding: &crate::sites::binding::Binding,
+    route: &str,
+) -> Result<url::Url> {
     let path = normalize_path(route).map_err(|_| invalid("invalid_content_route"))?;
     let full = if binding.base_path() == "/" {
         path
