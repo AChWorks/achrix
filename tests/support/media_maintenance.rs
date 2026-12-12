@@ -49,6 +49,10 @@ pub(super) async fn qualify(app: &Application, source: &str, independent: &str) 
     let abandoned = media.join("staging/stage-abandonedfixture");
     fs::create_dir_all(&abandoned)?;
     fs::write(abandoned.join("clean"), b"uncommitted test bytes")?;
+    fs::write(
+        abandoned.join(".laravel-storage-01J00000000000000000000000"),
+        b"native incomplete copy",
+    )?;
     let unknown = media.join("staging/stage-unrelatedfixture");
     fs::create_dir_all(&unknown)?;
     fs::write(unknown.join("operator-file"), b"not a product stage")?;
@@ -86,7 +90,7 @@ pub(super) async fn qualify(app: &Application, source: &str, independent: &str) 
     let result = app
         .scope(async || app::media::maintenance::reclaim(site).await)
         .await?;
-    assert_eq!(result.removed_files, 3);
+    assert_eq!(result.removed_files, 4);
     assert_eq!(result.removed_stages, 1);
     assert!(!abandoned.exists() && !orphan_original.exists() && !orphan_clean.exists());
     assert_eq!(fs::read(&original)?, original_bytes);

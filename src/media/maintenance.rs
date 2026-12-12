@@ -91,6 +91,22 @@ fn list_files(
     }
     Ok(files)
 }
+fn staging_file(name: &str) -> bool {
+    if matches!(name, "original" | "clean") {
+        return true;
+    }
+    // Pinned native Laravel local-disk temporary file shape. A crash
+    // before rename may leave this ULID-named file. Unrecognized future
+    // native shapes and unrelated files stay untouched.
+    name.strip_prefix(".laravel-storage-")
+        .is_some_and(|suffix| {
+            suffix.len() == 26
+                && suffix.as_bytes()[0] <= b'7'
+                && suffix
+                    .bytes()
+                    .all(|c| b"0123456789ABCDEFGHJKMNPQRSTVWXYZ".contains(&c))
+        })
+}
 fn list_stages(root: &Path) -> Result<Vec<(PathBuf, Vec<PathBuf>)>> {
     let mut stages = Vec::new();
     for entry in owned_dir(&root.join("media/staging"))?.unwrap_or_default() {
@@ -113,7 +129,7 @@ fn list_stages(root: &Path) -> Result<Vec<(PathBuf, Vec<PathBuf>)>> {
         let mut unknown = false;
         for child in entries {
             if !child.file_type()?.is_file()
-                || !matches!(child.file_name().to_str(), Some("original" | "clean"))
+                || !child.file_name().to_str().is_some_and(staging_file)
             {
                 unknown = true;
                 break;
@@ -145,7 +161,7 @@ pub async fn reclaim(site: Uuid) -> Result<Reclaimed> {
     ownership::verify_ready(topology, scope).await?;
     let root = store::root(site)?;
     let lease_root = root.clone();
-    let lease = task::spawn_blocking(move || store::media_lease(&lease_root, true)).await??;
+    let lease = task::spawn_blocking(move || store::maintenance_lease(&lease_root)).await??;
     let conn = db::connection(&scope.connection_name())?;
     let rows:Vec<Retained>=conn.query("SELECT id::text AS source_id,format,digest,NULL::text AS profile FROM media_sources UNION ALL SELECT r.source_id::text AS source_id,s.format,r.digest,r.profile FROM media_representations r JOIN media_sources s ON s.id=r.source_id").select_as().await?;
     let mut retained = BTreeSet::new();

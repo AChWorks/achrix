@@ -22,12 +22,13 @@ use laravel::{
     http::UploadedFile,
     storage::{self, Disk},
     task,
+    time::ToSpan,
 };
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{
     collections::{BTreeMap, BTreeSet},
-    fs::{self, File, OpenOptions},
+    fs::{self, File, OpenOptions, TryLockError},
     io::{BufReader, Read},
     path::{Path, PathBuf},
 };
@@ -167,7 +168,7 @@ pub(super) fn sync_ancestors(root: &Path, path: &Path) -> Result<()> {
 // filesystem effects are reconciled. Maintenance uses the exclusive lease;
 // normal writers do not serialize against one another. Keep this guard in
 // the blocking task's owning value, including after request cancellation.
-pub(super) fn media_lease(root: &Path, exclusive: bool) -> Result<File> {
+fn open_media_lease(root: &Path) -> Result<File> {
     let path = root.join(".achrix-media.lock");
     let lock = OpenOptions::new()
         .create(true)
@@ -178,13 +179,15 @@ pub(super) fn media_lease(root: &Path, exclusive: bool) -> Result<File> {
     if path.canonicalize()? != path || !fs::symlink_metadata(&path)?.file_type().is_file() {
         return Err(Error::msg("Invalid Media maintenance lease identity"));
     }
-    if exclusive {
-        lock.try_lock()
-            .map_err(|e| Error::msg(format!("Media maintenance lease is busy: {e}")))?;
-    } else {
-        lock.lock_shared()?;
-    }
     Ok(lock)
+}
+pub(super) fn maintenance_lease(root: &Path) -> Result<File> {
+    let lock = open_media_lease(root)?;
+    match lock.try_lock() {
+        Ok(()) => Ok(lock),
+        Err(TryLockError::WouldBlock) => Err(Error::msg("Media maintenance lease is busy")),
+        Err(TryLockError::Error(e)) => Err(e.into()),
+    }
 }
 struct Stage {
     directory: tempfile::TempDir,
@@ -197,8 +200,22 @@ impl Stage {
 }
 async fn stage_dir(root: &Path) -> Result<Stage> {
     let root = root.to_owned();
+    let (root, lease) = task::spawn_blocking(move || -> Result<_> {
+        let lease = open_media_lease(&root)?;
+        Ok((root, lease))
+    })
+    .await??;
+    // Do not occupy the blocking pool while deliberate maintenance owns
+    // the exclusive lease. Ordinary request cancellation stops this wait.
+    // The poll interval is not an operation timeout or admission ceiling.
+    loop {
+        match lease.try_lock_shared() {
+            Ok(()) => break,
+            Err(TryLockError::WouldBlock) => task::sleep(25.milliseconds()).await,
+            Err(TryLockError::Error(e)) => return Err(e.into()),
+        }
+    }
     task::spawn_blocking(move || {
-        let lease = media_lease(&root, false)?;
         let staging = root.join("media/staging");
         fs::create_dir_all(&staging)?;
         if staging.canonicalize()? != staging {
@@ -321,15 +338,24 @@ pub async fn upload(
     let owner = accounts::site_actor_key(actor);
     let root = root(site)?;
     let incoming = stage_dir(&root).await?;
-    let relative = incoming
-        .path()
-        .strip_prefix(&root)
-        .map_err(|_| Error::msg("Invalid Media staging ownership"))?
-        .to_str()
-        .ok_or_else(|| Error::msg("Invalid Media staging path"))?;
-    disk(&root)?
-        .put_file_as(relative, &file, "original")
-        .await?;
+    let write_root = root.clone();
+    // Native local-disk write internally runs blocking copy/commit tasks.
+    // Retain the stage and lease in the async owner until the native write
+    // completes, even if the HTTP caller disconnects and drops this handle.
+    // This task writes only private staging; admission remains below.
+    let incoming = task::spawn(async move {
+        let relative = incoming
+            .path()
+            .strip_prefix(&write_root)
+            .map_err(|_| Error::msg("Invalid Media staging ownership"))?
+            .to_str()
+            .ok_or_else(|| Error::msg("Invalid Media staging path"))?;
+        disk(&write_root)?
+            .put_file_as(relative, &file, "original")
+            .await?;
+        Ok::<_, Error>(incoming)
+    })
+    .await??;
     let staged = incoming.path().join("original");
     let path = staged.clone();
     let (incoming, recognized, digest, byte_count) = task::spawn_blocking(move || -> Result<_> {

@@ -61,6 +61,26 @@ pub fn clean(source: &Path, destination: &Path, format: Format) -> R<ImageInfo> 
     }
 }
 
+// The selected ICC encoder writes wall-clock creation time regardless of
+// the profile's creation_date_time field. Canonicalize only newly generated
+// standard profiles, never input profiles. ICC header bytes 24..36 encode
+// six big-endian u16 date/time fields. A fixed valid synthetic profile date
+// is not the image/content date. The encoder leaves the profile ID zero.
+fn clean_profile(mut profile: ColorProfile) -> R<Vec<u8>> {
+    // The generated RGB matrix/TRCs carry the signal. Do not attach the
+    // library's conflicting default limited-range/nonidentity CICP tag.
+    profile.cicp = None;
+    let mut bytes = profile.encode()?;
+    if bytes.get(36..40) != Some(b"acsp") || bytes.get(84..100) != Some(&[0u8; 16]) {
+        return Err("Unexpected generated ICC header".into());
+    }
+    let date = bytes
+        .get_mut(24..36)
+        .ok_or("Incomplete generated ICC header")?;
+    date.copy_from_slice(&[0x07, 0xD0, 0, 1, 0, 1, 0, 0, 0, 0, 0, 0]);
+    Ok(bytes)
+}
+
 fn jpeg(source: &Path, destination: &Path) -> R<ImageInfo> {
     let mut reader = ImageReader::open(source)?.with_guessed_format()?;
     reader.limits(image::Limits::default());
@@ -98,7 +118,7 @@ fn jpeg(source: &Path, destination: &Path) -> R<ImageInfo> {
             _ => image.into_rgb8().into_raw(),
         };
         let pixels = transform.pixels(&source, w, h)?;
-        encoder.set_icc_profile(rgb.encode()?)?;
+        encoder.set_icc_profile(clean_profile(rgb)?)?;
         encoder.write_image(pixels, w, h, image::ExtendedColorType::Rgb8)?;
     } else {
         // Unprofiled JPEG follows its decoder's normal color interpretation.
@@ -312,7 +332,7 @@ fn oriented_offset(frame: png::FrameControl, w: u32, h: u32, o: Orientation) -> 
 /// Display P3 signals. Do not guess a fallback for other transfer/range
 /// combinations, grayscale layouts or HDR. Original ICC bytes stay private.
 fn cicp_fallback(c: png::CodingIndependentCodePoints, color: png::ColorType) -> R<ColorProfile> {
-    let mut profile = match (
+    let profile = match (
         c.color_primaries,
         c.transfer_function,
         c.matrix_coefficients,
@@ -329,10 +349,6 @@ fn cicp_fallback(c: png::CodingIndependentCodePoints, color: png::ColorType) -> 
             );
         }
     };
-    // The pinned library's default ICC CICP tag does not consistently
-    // describe these full-range RGB samples. The PNG cICP chunk owns that
-    // signal; the fallback ICC carries its matching matrix/TRC only.
-    profile.cicp = None;
     Ok(profile)
 }
 
@@ -386,9 +402,9 @@ fn png(source: &Path, destination: &Path) -> R<ImageInfo> {
     output_info.color_type = dest_color;
     output_info.bit_depth = depth;
     if let Some(fallback) = fallback {
-        output_info.icc_profile = Some(fallback.encode()?.into());
+        output_info.icc_profile = Some(clean_profile(fallback)?.into());
     } else if profile.is_some() {
-        output_info.icc_profile = Some(ColorProfile::new_srgb().encode()?.into());
+        output_info.icc_profile = Some(clean_profile(ColorProfile::new_srgb())?.into());
     } else {
         output_info.source_gamma = info.gamma();
         output_info.source_chromaticities = info.chromaticities();

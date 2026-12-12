@@ -198,7 +198,7 @@ fn jpeg_color_orientation_and_private_original() -> R<()> {
     assert!(decoder.exif_metadata()?.is_none());
     assert_eq!(
         decoder.icc_profile()?.unwrap(),
-        ColorProfile::new_srgb().encode()?
+        clean_profile(ColorProfile::new_srgb())?
     );
     let image = DynamicImage::from_decoder(decoder)?.to_rgb8();
     // Compare representative interior pixels after wide-gamut conversion.
@@ -423,7 +423,7 @@ fn streamed_and_rotated_png_icc_preserve_precision_and_alpha() -> R<()> {
                 assert_eq!(reader.output_color_type(), (ColorType::Rgba, depth));
                 assert_eq!(
                     reader.info().icc_profile.as_deref(),
-                    Some(ColorProfile::new_srgb().encode()?.as_slice())
+                    Some(clean_profile(ColorProfile::new_srgb())?.as_slice())
                 );
                 assert!(reader.info().exif_metadata.is_none());
                 let mut decoded = vec![0; reader.output_buffer_size().unwrap()];
@@ -528,5 +528,27 @@ fn combined_png_cicp_preserves_sdr_samples_and_rebuilds_fallback() -> R<()> {
             assert!(reader.info().uncompressed_latin1_text.is_empty());
         }
     }
+    Ok(())
+}
+
+#[test]
+fn generated_icc_profile_is_independent_of_wall_clock() -> R<()> {
+    let first = clean_profile(ColorProfile::new_srgb())?;
+    std::thread::sleep(std::time::Duration::from_millis(1100));
+    let second = clean_profile(ColorProfile::new_srgb())?;
+    assert_eq!(first, second);
+    let parsed = ColorProfile::new_from_slice(&second)?;
+    assert_eq!(
+        parsed.creation_date_time,
+        moxcms::ColorDateTime {
+            year: 2000,
+            month: 1,
+            day_of_the_month: 1,
+            hours: 0,
+            minutes: 0,
+            seconds: 0,
+        }
+    );
+    assert!(parsed.cicp.is_none());
     Ok(())
 }
