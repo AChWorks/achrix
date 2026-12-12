@@ -187,7 +187,7 @@ def run(action, prepare, upload):
     print("PASS: real overlapping Control inventory commit between stage and activation stales prepared output; exact retry and reviewed reapply")
 
 
-def transport_budgets(upload, save):
+def transport_budgets(upload, save, reject_upload, reject_save):
     """Same legitimate inputs across two explicitly configured fixture budgets."""
     phase=os.environ["ACHRIX_TEST_BUDGET_PHASE"]
     assert phase in ("small","expanded")
@@ -210,16 +210,16 @@ def transport_budgets(upload, save):
         small,data=image("small",64,64)
         ready=upload(small,data)
         assert ready["width"]==64 and ready["height"]==64
-        assert json.loads(save(draft("small","valid small draft"),200))["status"]=="saved"
-        upload(fields,large,413)
-        save(payload,413)
+        assert json.loads(save(draft("small","valid small draft")))["status"]=="saved"
+        reject_upload(fields,large)
+        reject_save(payload)
         assert sql(f"SELECT count(*) FROM media_sources WHERE id='{fields['source_id']}'::uuid")=="0"
         assert sql(f"SELECT count(*) FROM editorial_receipts WHERE operation_id='{payload['operation_id']}'::uuid")=="0"
-        print("PASS: configured smaller native budgets accept small inputs, reject larger with 413 and no retained mutation")
+        print("PASS: smaller native budgets reject larger inputs with 413 and leave no retained mutation; HTTPS rejection observed separately")
     else:
         ready=upload(fields,large)
         assert ready["width"]==768 and ready["height"]==768 and ready["byte_count"]==len(large)
-        assert json.loads(save(payload,200))["status"]=="saved"
+        assert json.loads(save(payload))["status"]=="saved"
         original=list((publication.parent/"a"/"media"/"originals"/fields["source_id"]).iterdir())
         assert len(original)==1 and original[0].read_bytes()==large
         print(f"PASS: expanded native budgets accept identical earlier-rejected original and draft; image bytes={len(large)} document JSON bytes={len(json.dumps(payload).encode())} elapsed_ms={(time.perf_counter()-start)*1000:.0f}")

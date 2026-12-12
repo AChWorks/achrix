@@ -222,4 +222,9 @@ SQL
 python3 tests/support/management_https.py catalog-outage
 restore_catalog
 python3 tests/support/management_https.py catalog-restored
+if [[ -s "$d/budget-proxy-failure" ]]; then
+    echo 'FAIL: reverse proxy did not preserve the native budget-rejection status' >&2
+    cat "$d/budget-proxy-failure" >&2
+    exit 1
+fi
 echo 'PASS: isolated HTTPS transport and native process restart qualification'

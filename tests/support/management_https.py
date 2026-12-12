@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: MPL-2.0
 """Ordinary actual-product TLS journey, only for the disposable shell fixture."""
+import http.client
 import http.cookiejar
 import json
 import os
@@ -31,7 +32,7 @@ client = urllib.request.build_opener(
 )
 
 
-def call(url, expected=200, data=None, token=None, content_type=None):
+def response_status(url, data=None, token=None, content_type=None):
     headers = {"Accept": "text/html, application/xhtml+xml"}
     if token is not None:
         headers["X-CSRF-TOKEN"] = token
@@ -45,6 +46,11 @@ def call(url, expected=200, data=None, token=None, content_type=None):
             status, body, headers = response.status, response.read().decode(), response.headers
     except urllib.error.HTTPError as response:
         status, body, headers = response.code, response.read().decode(), response.headers
+    return status, body, headers
+
+
+def call(url, expected=200, data=None, token=None, content_type=None):
+    status, body, headers = response_status(url, data, token, content_type)
     assert status == expected, f"Unexpected HTTP status {status}, expected {expected} at {url}"
     return body, headers
 
@@ -104,15 +110,73 @@ def editorial_actions(token):
     return action
 
 
-def upload_media(token, fields, png, expected=200):
+def multipart_upload(fields, png):
     boundary = "achrix-fixture-"+uuid.uuid4().hex
     parts = []
     for key,value in fields.items():
         parts.append((f"--{boundary}\r\nContent-Disposition: form-data; name=\"{key}\"\r\n\r\n{value}\r\n").encode())
     parts.append((f"--{boundary}\r\nContent-Disposition: form-data; name=\"file\"; filename=\"fixture.png\"\r\nContent-Type: image/png\r\n\r\n").encode())
     parts.extend((png, f"\r\n--{boundary}--\r\n".encode()))
-    body,_=call(a+"?action=media-upload",expected,b"".join(parts),token,"multipart/form-data; boundary="+boundary)
-    return json.loads(body) if expected==200 else body
+    return b"".join(parts), "multipart/form-data; boundary="+boundary
+
+
+def upload_media(token, fields, png):
+    payload, kind = multipart_upload(fields, png)
+    body,_=call(a+"?action=media-upload",200,payload,token,kind)
+    return json.loads(body)
+
+
+def reject_budget(action, payload, kind, token):
+    # Independently observe the native response to the same complete
+    # payload through the owned loopback listener.
+    url=a+"?action="+action
+    address=urllib.parse.urlsplit(url)
+    request=urllib.request.Request(url)
+    jar.add_cookie_header(request)
+    connection=http.client.HTTPConnection("127.0.0.1",int(os.environ["SERVER_PORT"]),timeout=15)
+    try:
+        connection.putrequest("POST",address.path+"?"+address.query,skip_host=True)
+        connection.putheader("Host",address.netloc)
+        connection.putheader("X-Forwarded-Host",address.netloc)
+        connection.putheader("X-Forwarded-Proto","https")
+        connection.putheader("X-Forwarded-For","127.0.0.1")
+        connection.putheader("Content-Type",kind)
+        connection.putheader("Content-Length",str(len(payload)))
+        connection.putheader("X-CSRF-TOKEN",token)
+        if request.has_header("Cookie"):
+            connection.putheader("Cookie",request.get_header("Cookie"))
+        connection.endheaders(payload)
+        response=connection.getresponse()
+        assert response.status==413, f"Native {action}: expected 413, got {response.status}"
+        response.read()
+    finally:
+        connection.close()
+    # Separately send the complete legitimate payload through the real
+    # reverse proxy. Keep a failure visible even if native enforcement is
+    # correct, and continue to verify the expanded budget and browser.
+    print(f"Budget rejection {action}: native=413",flush=True)
+    try:
+        status,_,_=response_status(url,payload,token,kind)
+    except urllib.error.URLError as error:
+        if not isinstance(error.reason, ConnectionResetError):
+            raise
+        status="connection-reset"
+    print(f"Budget rejection {action}: HTTPS={status}",flush=True)
+    assert status in (413,502,"connection-reset"), f"Unexpected HTTPS budget response: {status}"
+    if status!=413:
+        with (root/"budget-proxy-failure").open("a") as f:
+            f.write(f"{action}: HTTPS {status}, native 413\n")
+        # Never print request headers or arbitrary upstream log messages.
+        for line in (root/"proxy.log").read_text().splitlines():
+            try:
+                event=json.loads(line)
+            except ValueError:
+                continue
+            if event.get("status")==502:
+                msg=str(event.get("msg",""))
+                reason=next((r for r in ("connection reset by peer","broken pipe","unexpected EOF","EOF") if r in msg),"unclassified")
+                print("Proxy rejection diagnostic:",reason,flush=True)
+
 
 
 def prepare_publication(route, title, document=None):
@@ -223,8 +287,14 @@ elif mode == "publication-concurrency":
 elif mode == "transport-budgets":
     from publication_concurrency import transport_budgets
     props = management(a).page["props"]
-    transport_budgets(lambda fields,png,expected=200: upload_media(props["csrf"],fields,png,expected),
-        lambda payload,expected: call(a+"?action=content-save",expected,{"draft_json":json.dumps(payload)},props["csrf"])[0])
+    token=props["csrf"]
+    def reject_upload(fields,png):
+        payload,kind=multipart_upload(fields,png)
+        reject_budget("media-upload",payload,kind,token)
+    transport_budgets(lambda fields,png: upload_media(token,fields,png),
+        lambda payload: call(a+"?action=content-save",200,{"draft_json":json.dumps(payload)},token)[0],
+        reject_upload,
+        lambda payload: reject_budget("content-save",json.dumps({"draft_json":json.dumps(payload)}).encode(),"application/json",token))
 elif mode == "catalog-outage":
     from concurrent.futures import ThreadPoolExecutor
 
