@@ -267,6 +267,23 @@ async fn postgres_web_management() -> Result<()> {
     .await;
     let policy = props(&settings);
     assert_eq!(policy["selected_address"], B);
+    let ops = page(
+        &app,
+        &format!("{CONTROL}?view=operations&site={SITE_B}"),
+        Some(&control),
+    )
+    .await;
+    let operations = props(&ops)["operations"].clone();
+    assert_eq!(operations["site"], SITE_B);
+    assert_eq!(operations["management_address"], B);
+    assert_eq!(operations["database_ready"], true);
+    assert!(operations.get("host").is_none());
+    assert!(operations.get("configuration").is_none());
+    assert!(
+        props(&page(&app, &format!("{B}?view=operations"), None).await)
+            .get("operations")
+            .is_none()
+    );
     let original = policy["policy"]["override_minutes"].clone();
     let saved = action(
         &app,
@@ -397,6 +414,16 @@ async fn postgres_web_management() -> Result<()> {
         json!({"administrator":false,"content_read":false,"draft_edit":true,"theme_author":false})
     );
     assert_eq!(props(&member)["screen"], "overview");
+    page(&app, &format!("{B}?view=operations"), Some(&member))
+        .await
+        .assert_status(403);
+    page(
+        &app,
+        &format!("{B}?view=operations&site=10000000-0000-4000-8000-000000000002"),
+        Some(&member),
+    )
+    .await
+    .assert_status(403);
     println!(
         "PASS: actual selected-site local creation, exact retained retry, grants and whitespace-preserving member login"
     );
@@ -2393,6 +2420,15 @@ async fn postgres_editorial_publication() -> Result<()> {
     .await?;
 
     public_settings::root(&app, &fresh, &tree, id, revision).await?;
+    let status = page(&app, &format!("{A}?view=operations"), Some(&fresh)).await;
+    let status = props(&status)["operations"].clone();
+    assert_eq!(status["publication_state"], "confirmed");
+    let publication = page(&app, &format!("{A}?view=publication"), Some(&fresh)).await;
+    assert_eq!(
+        status["active_generation"],
+        props(&publication)["publication_review"]["active_generation"]
+    );
+
     println!(
         "PASS: native editorial, exact receipt and conflicts, private Media/preview, site ownership, explicit publication, coherent correction and withdrawal"
     );

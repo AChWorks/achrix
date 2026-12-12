@@ -1,0 +1,74 @@
+// SPDX-License-Identifier: MPL-2.0
+import {Link, router} from '@inertiajs/react'
+import {useState} from 'react'
+import type {Translate} from '../language'
+
+export type OperationsView = {
+  site: string; public_address: string; management_address: string
+  build: {version:string; source_commit:string|null; target:string; profile:string}
+  database_ready: boolean
+  publication_state: 'unknown'|'recovery'|'unpublished'|'confirmed'
+  active_generation: string|null; prepared_operation: string|null; diagnostic: string|null
+}
+
+const panel='rounded-xl border border-slate-200 bg-white p-5 shadow-sm sm:p-6'
+const secondary='inline-flex min-h-11 items-center justify-center rounded-lg border border-slate-300 bg-white px-4 py-2 text-sm font-medium text-slate-800 hover:bg-slate-100 disabled:opacity-50'
+function Fact({label,value,technical=false}:{label:string;value:string;technical?:boolean}){
+  return <div className="min-w-0 space-y-1"><dt className="text-sm text-slate-600">{label}</dt><dd className="break-words text-sm font-medium">{technical?<bdi className="break-all">{value}</bdi>:value}</dd></div>
+}
+
+export default function Operations({value:v,t,back,publication}:{value:OperationsView;t:Translate;back:string;publication:string}){
+  const [refreshing,setRefreshing]=useState(false)
+  const [failed,setFailed]=useState(false)
+  const refresh=()=>{
+    setRefreshing(true);setFailed(false)
+    const fail=()=>{setFailed(true);return false}
+    router.reload({onError:fail,onNetworkError:fail,onHttpException:fail,onFinish:()=>setRefreshing(false)})
+  }
+  return <div className="space-y-5">
+    <div className="flex flex-wrap items-center justify-between gap-3">
+      <Link href={back} className="text-sm font-medium text-slate-700 underline underline-offset-4">{t('operations_back')}</Link>
+      <button type="button" className={secondary} disabled={refreshing} onClick={refresh}>{t(refreshing?'operations_refreshing':'operations_refresh')}</button>
+    </div>
+    {failed&&<p role="alert" className="rounded-lg border border-slate-200 bg-white p-3 text-sm">{t('operations_refresh_failed')}</p>}
+    <section className={panel+' space-y-5'} aria-labelledby="operations-status" aria-busy={refreshing}>
+      <h2 id="operations-status" className="text-lg font-semibold">{t('operations_system_status')}</h2>
+      <dl className="grid gap-4 sm:grid-cols-2">
+        <Fact label={t('operations_version')} value={v.build.version} technical/>
+        <Fact label={t('operations_database')} value={t(v.database_ready?'operations_verified':'operations_unknown')}/>
+        <Fact label={t('public_address')} value={v.public_address} technical/>
+        <Fact label={t('management_address')} value={v.management_address} technical/>
+        <Fact label={t('operations_management')} value={t('operations_responding')}/>
+        <Fact label={t('operations_host_state')} value={t('operations_unknown')}/>
+      </dl>
+      <p className="text-sm text-slate-600">{t('operations_readiness_note')}</p>
+      <details className="rounded-lg bg-slate-50 p-3 text-sm">
+        <summary className="cursor-pointer font-medium">{t('details')}</summary>
+        <dl className="mt-3 grid gap-3 sm:grid-cols-2">
+          <Fact label={t('operations_site_id')} value={v.site} technical/>
+          <Fact label={t('operations_source')} value={v.build.source_commit??t('operations_unknown')} technical={!!v.build.source_commit}/>
+          <Fact label={t('operations_build_target')} value={v.build.target+' / '+v.build.profile} technical/>
+          {v.diagnostic&&<Fact label={t('operations_diagnostic')} value={v.diagnostic} technical/>}
+        </dl>
+      </details>
+    </section>
+    <section className={panel+' space-y-3'} aria-labelledby="operations-publication">
+      <div className="flex flex-wrap items-center justify-between gap-3"><h2 id="operations-publication" className="text-lg font-semibold">{t('publication')}</h2>
+        <Link href={publication} className={secondary}>{t('operations_publication_open')}</Link>
+      </div>
+      <p role="status" className="text-sm font-medium">{t('operations_publication_'+v.publication_state)}</p>
+      <dl className="grid gap-3 sm:grid-cols-2">
+        <Fact label={t('active_generation')} value={v.active_generation??t('operations_none')} technical={!!v.active_generation}/>
+        {v.prepared_operation&&<Fact label={t('operations_receipt')} value={v.prepared_operation} technical/>}
+      </dl>
+      {v.publication_state==='recovery'&&<p className="text-sm text-slate-600">{t('operations_recovery_note')}</p>}
+    </section>
+    <section className={panel+' space-y-3'} aria-labelledby="operations-host">
+      <h2 id="operations-host" className="text-lg font-semibold">{t('operations_host_tasks')}</h2>
+      <p className="text-sm text-slate-600">{t('operations_host_note')}</p>
+      <div className="divide-y divide-slate-200">
+        {['update','backup','transfer'].map(task=><div key={task} className="py-3"><h3 className="text-sm font-medium">{t('operations_'+task)}</h3><p className="mt-1 text-sm text-slate-600">{t('operations_'+task+'_help')}</p></div>)}
+      </div>
+    </section>
+  </div>
+}

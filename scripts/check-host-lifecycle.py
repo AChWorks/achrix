@@ -228,14 +228,25 @@ def wait_prior(port, unit, executable):
 
 
 def setup_first_site(helper, install, password):
-    """Exercise the owning interactive terminal, including actual native input."""
-    prompts = [(b"Website URL (HTTP or HTTPS)", b"https://a.example.test/"),
+    """Exercise the actual task menu and owning interactive native setup."""
+    prompts = [(b"Choose task: ", b"1"),
+               (b"Website URL (HTTP or HTTPS)", b"https://a.example.test/"),
                (b"Management URL (HTTP or HTTPS)", b"https://manage-a.example.test/"),
                (b"Administrator username", b"owner"),
                (b"Administrator password", password.encode()),
                (b"Confirm password", password.encode()),
-               (b"Apply this setup plan?", b"y")]
-    argv = [sys.executable, str(helper), "--root", str(install), "setup"]
+               (b"Apply this setup plan?", b"y"),
+               (b"Choose task: ", b"0")]
+    transcript = terminal_journey(helper, install, prompts, password)
+    check(b"Local health: verified (local only)" in transcript
+          and b"Management address: https://manage-a.example.test/" in transcript,
+          "Menu reports observed local health and registered management address")
+    print("PASS: actual PTY menu setup, confirmed native registration, observed local health and site address")
+
+def terminal_journey(helper, install, prompts, secret=None, site=None):
+    argv = [sys.executable, str(helper), "--root", str(install), "menu"]
+    if site:
+        argv += ["--site", site]
     pid, fd = pty.fork()
     if pid == 0:
         os.environ.setdefault("TERM", "xterm-256color")
@@ -243,7 +254,7 @@ def setup_first_site(helper, install, password):
     transcript, buffer, index = b"", b"", 0
     try:
         fcntl.ioctl(fd, termios.TIOCSWINSZ, struct.pack("HHHH", 35, 120, 0, 0))
-        deadline = time.monotonic() + 60
+        deadline = time.monotonic() + 180
         eof = False
         while time.monotonic() < deadline:
             if not eof and select.select([fd], [], [], 0.2)[0]:
@@ -268,12 +279,18 @@ def setup_first_site(helper, install, password):
             child, code = os.waitpid(pid, os.WNOHANG)
             if child:
                 pid = None
+                diagnostic = transcript.decode(errors="replace")
+                if secret:
+                    diagnostic = diagnostic.replace(secret, "[fixture password]")
                 check(os.waitstatus_to_exitcode(code) == 0 and index == len(prompts),
-                      "Native managed setup failed: " + transcript.decode(errors="replace").replace(password, "[fixture password]")[-1600:])
-                check(password.encode() not in transcript, "Native setup echoed the password")
-                return
-        raise AssertionError("Native managed setup did not complete; prompt " + str(index) + ": "
-                             + transcript.decode(errors="replace").replace(password, "[fixture password]")[-1200:])
+                      "Managed terminal journey failed: " + diagnostic[-1800:])
+                if secret:
+                    check(secret.encode() not in transcript, "Native setup echoed the password")
+                return transcript
+        diagnostic = transcript.decode(errors="replace")
+        if secret:
+            diagnostic = diagnostic.replace(secret, "[fixture password]")
+        raise AssertionError("Managed terminal journey did not complete; prompt " + str(index) + ": " + diagnostic[-1600:])
     finally:
         os.close(fd)
         if pid:
@@ -368,6 +385,35 @@ def fresh_fixture(root, prefix, candidate, helper, environment, receipt):
               and query(database, "SELECT count(*) FROM accounts") == "0",
               "Actual single-site setup requires no separate Control administrator")
         cookies = login(port, "/", password)
+        pid = host.unit_state(unit)["MainPID"]
+        plan = json.loads(invoke(helper, install, "plan", *artifact_args(candidate, receipt), capture=True))
+        invoke(helper, install, "apply", *artifact_args(candidate, receipt), "--yes", "--expected-review", "0"*64,
+               failure="Update review changed")
+        check(host.unit_state(unit)["MainPID"] == pid and not (install / "transition.json").exists(),
+              "Stale review refused before drain or pending receipt")
+        args = [(b"Choose task: ", b"99"), (b"Choose task: ", b"4")]
+        if receipt:
+            args += [(b"Enter to return): ", b"1"), (b"Trusted release receipt", str(receipt).encode())]
+        else:
+            args += [(b"Enter to return): ", b"2"), (b"Trusted local artifact", str(candidate).encode()),
+                     (b"Expected SHA256", digest(candidate).encode())]
+        args += [(b"Apply this exact update plan", b"n"), (b"Choose task: ", b"4")]
+        if receipt:
+            args += [(b"Enter to return): ", b"1"), (b"Trusted release receipt", b"")]
+        else:
+            args += [(b"Enter to return): ", b"2"), (b"Trusted local artifact", b""), (b"Expected SHA256", b"")]
+        args += [(b"Apply this exact update plan", b"y"), (b"Choose task: ", b"7"),
+                 (b"Remove the reviewed owned artifacts", b"n"), (b"Choose task: ", b"0")]
+        transcript = terminal_journey(helper, install, args)
+        check(b"Choose one of the listed tasks." in transcript
+              and b"Apply not requested" in transcript
+              and b"Exact active artifact and local service health reverified" in transcript
+              and plan["review_digest"].encode() in transcript,
+              "Actual keyboard validation, reviewed cancel, retained inputs, exact apply and removal review")
+        check(host.unit_state(unit)["MainPID"] == pid and not (install / "transition.json").exists(),
+              "Review cancellation and exact same-build replay keep running service")
+        assert_actor(port, "/", cookies)
+        print("PASS: actual PTY invalid input, review cancellation, retained inputs, exact update/reentry and removal cancellation")
         sample_managed(unit, port, [("/", cookies)], [database, site_database], "single-site fresh")
         # Explicit activation via the enabled unit is a real manager-start
         # observation, not an operating-system boot or reboot claim.

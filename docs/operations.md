@@ -6,7 +6,7 @@ The product owns its installation and operating experience, not a reusable Found
 
 A stable official one-line entry selects and authenticates a compatible prebuilt artifact for the chosen channel/platform before privileged execution. Stable and development channels are explicit; do not silently substitute prereleases or require normal operators to compile the product. A missing compatible artifact/prerequisite yields a useful next action. Use verified existing compatible tools and infrastructure instead of forcing upgrades or replacing unrelated services. Provision only genuinely supported dependencies with the actual authority. Do not infer capability from a panel name, detected binary or writable PHP/web root.
 
-Provide coherent direct server, full-screen terminal, direct CLI and web management over the same owning operation model. The intended first panel-assisted profile is aaPanel; further panels depend on actual execution, service, database, private storage, ingress/TLS and authority support rather than brand. On constrained/shared hosts report missing capabilities and what the operator/provider needs to enable, without bypassing authority. Host effects use narrow supported mechanisms, never a generic root/shell bridge.
+Provide coherent direct server, full-screen terminal, direct CLI and web management over the same owning operation model. The current target is direct Linux/systemd with compatible Nginx/njs and PostgreSQL. The Owner deferred aaPanel integration, compatibility and panel-specific qualification; panel support is not a current completion or release requirement. Future panels depend on actual execution, service, database, private storage, ingress/TLS and authority support rather than brand. On constrained/shared hosts report missing capabilities and what the operator/provider needs to enable, without bypassing authority. Host effects use narrow supported mechanisms, never a generic root/shell bridge.
 
 Guided setup inspects current installation and usable prerequisites, collects only necessary unresolved inputs (public/management bindings, deployment/data choices, initial administrator credentials as applicable), validates dependencies and preserves correct entries during error/back navigation. Follow the [single-site default and optional multi-site contract](product-contracts.md#site-control-and-account-ownership): no mandatory separate network manager or repeated credential entry for ordinary single-site setup. Qualify actual guided setup and resource cost, not a duplicate installer. Review real affected state and target before consequential effects. Persist protected operation progress; create missing owned data/service/bootstrap only through the supported profile. Initialization must not grant ownership to the first public visitor. Close protected temporary setup access after completion. Verify migrations, working persistent restartable service, readiness and real administration login/URL. Resume after interruption without creating duplicate database, account or service.
 
@@ -252,6 +252,20 @@ To exercise the actual optional HTTP profile alongside the disposable PostgreSQL
 ## Package D development lifecycle
 
 This is an in-development native slice of the operating contract. It includes local exact artifact admission, a standalone official GitHub release/bootstrap adapter and a direct Linux managed-service subset. It does not establish a published official install channel, public release, complete updater, actual aaPanel hosting, actual public DNS/TLS activation or production support.
+
+### Selected-site Operations and protected terminal
+
+From an authorized selected site's Settings, open **Operations**. The page reads current native site/database readiness, running build identity, configured public/management addresses and publication state. A verified selected publication root is not an external ingress probe; an HTTP management response is not verification of the systemd service or a fresh administrator login. Unknown or interrupted observations remain explicit; refresh after reconnecting. The publication recovery action leads to the existing Publication workflow.
+
+The host lifecycle helper also has a keyboard task menu over the same native owning commands:
+
+~~~sh
+python3 scripts/host-lifecycle.py --root /protected/achrix-runtime menu
+~~~
+
+Use Setup, Sites, Status & Diagnostics, Update / install, Capture / restore / transfer, Restart service, or Remove (retain data). For a configured single site it selects that site automatically; choose another from Sites. The terminal shows the exact installation, active build, independently observed local health (not public ingress) and the registered management address when available. The menu reuses input during the session; review and confirm before a consequential operation. Reopen the menu or use ordinary CLI status to inspect retained intent after interruption; no automatic replay is inferred from a lost response. The direct noninteractive CLI commands below remain available. When reviewing a local update, the optional `--expected-review` binds the `apply` invocation to the returned plan's `review_digest`; a changed review must be considered again.
+
+Host maintenance tasks in the web page currently provide contextual guidance only. Neither a local site administrator nor Control administrator has implicit installation-level effect authority. The separate explicitly enrolled host-operator web dispatch and its durable acknowledgement/reentry qualification remain open in [Package D](https://github.com/AChWorks/achrix/issues/167). Use the protected terminal for the actual effects meanwhile.
 
 ### Exact native build artifact
 

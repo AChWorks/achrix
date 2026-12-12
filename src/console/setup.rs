@@ -198,6 +198,7 @@ fn show_progress(console: &mut Console, label: &str, progress: &Progress) {
 #[command("achrix:status")]
 async fn status(
     #[arg(long)] site: Option<String>,
+    #[arg(long)] summary_json: bool,
     console: &mut Console,
     app: &Application,
 ) -> Result<()> {
@@ -209,6 +210,36 @@ async fn status(
     let _lock = lifecycle::lock(&context.topology_path)?;
     ensure_topology(context, topology)?;
     let build = lifecycle::build_info();
+    if summary_json {
+        let control =
+            ownership::inspect(&db::connection("control")?, topology, Scope::Control, true).await?;
+        let inventory = catalog::setup_inventory(&control).await?;
+        catalog::validate_control_binding(topology, &inventory)?;
+        let selected = site.as_deref().map(parse_id).transpose()?;
+        if let Some(id) = selected {
+            topology.site(id)?;
+        }
+        let sites = inventory
+            .iter()
+            .map(|site| {
+                Ok(serde_json::json!({
+                    "id": site.id,
+                    "enabled": site.enabled,
+                    "management_address": site.management_binding()?.address()
+                }))
+            })
+            .collect::<Result<Vec<_>>>()?;
+        println!(
+            "{}",
+            serde_json::json!({
+                "installation": topology.identity(Scope::Control),
+                "build": build,
+                "control_ready": control.ready(),
+                "sites": sites
+            })
+        );
+        return Ok(());
+    }
     console.info(format!(
         "AChrix {} ({}, {})",
         build.version, build.target, build.profile

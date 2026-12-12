@@ -525,7 +525,7 @@ class Installation:
             return receipt
         return None
 
-    def apply(self, archive, digest, yes, timeout, plan_only=False, release=None):
+    def apply(self, archive, digest, yes, timeout, plan_only=False, release=None, expected_review=None):
         activation = self.pending_site_activation()
         require(not activation,
                 f"{activation['kind'].capitalize()} service activation is pending; reconcile that operation first" if activation else "")
@@ -540,10 +540,15 @@ class Installation:
         preview = self.preview(digest, plan)
         if release is not None:
             preview["selected_release"] = release.record()
+        preview["review_digest"] = hashlib.sha256(json.dumps(
+            {"preview": preview, "configuration": configuration},
+            sort_keys=True, separators=(",", ":")).encode()).hexdigest()
         print(json.dumps(preview, indent=2), flush=True)
         if plan_only:
-            return
+            return preview
         require(yes, "Review the plan and repeat with --yes to authorize these local effects")
+        require(expected_review is None or exact_digest(expected_review) == preview["review_digest"],
+                "Update review changed; inspect the current plan before applying")
         previous = self.active()
         if previous == digest and not self.pending.exists() and self.last.exists():
             receipt = read_json(self.last)
@@ -634,7 +639,7 @@ class Installation:
                 value[value["kind"] + "_result"] = receipt["result"]
         return value
 
-    def status(self, stable=True):
+    def observe(self, stable=True):
         # A busy observation does not claim the current link and running
         # executable are an atomic pair during a switch or removal.
         digest = self.active() if stable else None
@@ -660,7 +665,10 @@ class Installation:
                     raise
                 continue
             break
-        print(json.dumps(value, indent=2))
+        return value
+
+    def status(self, stable=True):
+        print(json.dumps(self.observe(stable), indent=2))
 
     def check_capture_result(self, result, receipt, build, expected=None):
         require(result["site"] == receipt["site"] and result["source_installation"] == self.config["installation"]
@@ -737,10 +745,11 @@ class Installation:
             require(expected_review is None or receipt["review"]["review_digest"] == expected_review,
                     f"{kind.capitalize()} review changed; inspect the retained operation")
             if mode in ("plan", "review"):
-                print(json.dumps(self.transition_summary(receipt), indent=2))
+                preview = {**self.transition_summary(receipt), "review": receipt["review"]}
+                print(json.dumps(preview, indent=2))
                 if mode == "review":
                     raise HostError("Review the retained operation and repeat with --yes or --cancel")
-                return
+                return preview
             if mode == "cancel":
                 require(pending or (receipt["phase"] == "activation_pending" and receipt.get("outcome") == "cancelled"),
                         f"No pending {kind} to cancel")
@@ -806,10 +815,10 @@ class Installation:
         else:
             require(receipt["review"]["review_digest"] == review["review_digest"],
                     f"Reviewed {kind} source/target changed; inspect the retained operation")
-        print(json.dumps({**self.transition_summary(receipt), "review": receipt["review"],
-                          "effects": effects}, indent=2), flush=True)
+        preview = {**self.transition_summary(receipt), "review": receipt["review"], "effects": effects}
+        print(json.dumps(preview, indent=2), flush=True)
         if mode == "plan":
-            return
+            return preview
         require(mode == "apply", f"Review the plan and repeat with --yes to authorize the local {kind}/drain")
         if kind == "capture" and not pending and review.get("retained") is not None:
             observed = review["retained"]
@@ -841,6 +850,27 @@ class Installation:
                 "Native restore result does not match the reviewed source/target")
         return result
 
+    def setup(self, site=None):
+        require(not self.pending.exists() and not self.pending_site_activation(),
+                "Resume the pending transition before setup")
+        digest = self.active()
+        require(digest is not None, "Install an exact artifact first")
+        tree, _ = self.release(digest)
+        self.native(tree, "achrix:setup", *(["--site", site] if site else []), interactive=True)
+
+    def diagnostics(self, site=None, summary=False):
+        digest = self.active()
+        require(digest is not None, "Install an exact artifact first")
+        tree, build = self.release(digest)
+        args = ["achrix:status", *(["--site", site] if site else [])]
+        if not summary:
+            self.native(tree, *args)
+            return
+        result = json.loads(self.native(tree, *args, "--summary-json", capture=True).stdout)
+        require(result["installation"] == self.config["installation"] and result["build"] == build,
+                "Native status differs from selected installation/build")
+        return result
+
     def restart(self, timeout):
         require(not self.pending.exists() and not self.pending_site_activation(),
                 "A transition is pending; resume it instead of restarting")
@@ -851,8 +881,7 @@ class Installation:
         self.start_owned(digest, timeout, restart=True)
         print("Verified restart and local service health")
 
-    def remove(self, yes):
-        require(yes, "Ordinary removal retains all configuration/data; repeat with --yes")
+    def removal_receipt(self):
         activation = self.pending_site_activation()
         require(not activation,
                 f"{activation['kind'].capitalize()} service activation is pending; reconcile that operation first" if activation else "")
@@ -871,6 +900,28 @@ class Installation:
                 slots[slot.name] = [meta.st_dev, meta.st_ino]
             receipt = {"kind": "remove", "candidate": self.active(), "slots": slots,
                        "phase": "prepared"}
+        return receipt
+
+    def removal_plan(self):
+        self.owned_unit()
+        receipt = self.removal_receipt()
+        preview = {"installation": self.config["installation"], "unit": self.unit,
+                   "phase": receipt["phase"], "candidate": receipt["candidate"],
+                   "owned_artifacts": sorted(receipt["slots"]),
+                   "effects": "Remove owned executable releases and service; retain all configuration, keys, databases, storage and site roots. No purge."}
+        preview["review_digest"] = hashlib.sha256(json.dumps(
+            {"receipt": receipt, "configuration": self.configuration_identity()},
+            sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+        return preview
+
+    def remove(self, yes, expected_review=None):
+        require(yes, "Ordinary removal retains all configuration/data; repeat with --yes")
+        receipt = self.removal_receipt()
+        if expected_review is not None:
+            require(self.removal_plan()["review_digest"] == expected_review,
+                    "Removal review changed; inspect the current plan")
+        retired = self.root / ".removing-releases"
+        if not self.pending.exists():
             write_json(self.pending, receipt)
         # The same pending-operation condition prevents accidental restart.
         state = self.stop()
@@ -962,6 +1013,223 @@ def probe_host(timeout):
     }
 
 
+class OperatorMenu:
+    """Keyboard-first protected terminal over the same installation owner.
+
+    No new persistent state or execution path: review and apply acquire the
+    existing host lock independently; the owning operation rechecks the review.
+    """
+
+    def __init__(self, install, site=None):
+        self.install = install
+        self.site = str(uuid.UUID(site)) if site else None
+        self.inputs = {}
+        self.operation_ids = {}
+        self.observed = {}
+
+    def call(self, function):
+        with self.install.locked():
+            self.install.load()
+            return function()
+
+    def observation(self):
+        with self.install.observation_lock() as stable:
+            self.install.load()
+            self.observed = self.install.observe(stable)
+        return self.observed
+
+    def choose_site(self):
+        configured = self.call(lambda: [str(uuid.UUID(x["id"])) for x in self.install.topology().get("sites", [])])
+        if self.site not in configured:
+            self.site = configured[0] if len(configured) == 1 else None
+        if not configured:
+            print("No sites configured. Prepare the protected topology first.")
+            return
+        for index, site in enumerate(configured, 1):
+            print(f"  {index}. {site}" + (" (selected)" if site == self.site else ""))
+        answer = input("Site number (Enter to keep / back): ").strip()
+        if answer:
+            require(answer.isdecimal() and 1 <= int(answer) <= len(configured), "Choose a listed site number")
+            self.site = configured[int(answer) - 1]
+
+    def selected_site(self):
+        if self.site is None:
+            self.choose_site()
+        require(self.site is not None, "Select a configured site first")
+        return self.site
+
+    def field(self, name, label, default=None):
+        prior = self.inputs.get(name, default)
+        answer = input(label + (f" [{prior}]" if prior else "") + " (:back to return): ")
+        if answer == ":back":
+            return None
+        value = answer or prior
+        if not value:
+            print("No value selected; returning to menu.")
+            return None
+        self.inputs[name] = value
+        return value
+
+    def confirm(self, prompt):
+        return input(prompt + " [y/N]: ").strip().lower() in ("y", "yes")
+
+    def home(self):
+        print("\nAChrix | Installation operations")
+        try:
+            with self.install.observation_lock() as stable:
+                self.install.load()
+                observed = self.install.observe(stable)
+                self.observed = observed
+                build = observed.get("build", {})
+                print(f"Installation: {observed['installation']}")
+                print(f"Version: {build.get('version', 'not observed')}  |  Service: {observed['service_state']}")
+                health = "not verified"
+                if stable and observed.get("owned_loopback_listener"):
+                    try:
+                        self.install.health(observed["artifact"], 0)
+                        health = "verified (local only)"
+                    except HostError:
+                        pass
+                print(f"Local health: {health}")
+                transition = observed.get("pending_transition") or observed.get("last_transition")
+                if transition:
+                    print(f"Latest operation: {transition['kind']} / {transition['phase']}")
+                if not stable:
+                    print("Lifecycle busy; status is not an atomic observation of the active build.")
+                configured = [str(uuid.UUID(x["id"])) for x in self.install.topology().get("sites", [])]
+                if self.site not in configured:
+                    self.site = configured[0] if len(configured) == 1 else None
+                print(f"Selected site: {self.site or 'none'}")
+                address = "not observed"
+                if stable and observed.get("artifact") and self.site:
+                    try:
+                        summary = self.install.diagnostics(self.site, summary=True)
+                        selected = next((site for site in summary["sites"] if site["id"] == self.site), None)
+                        if selected:
+                            address = selected["management_address"] + ("" if selected["enabled"] else " (disabled)")
+                        else:
+                            address = "not registered"
+                    except (HostError, OSError, ValueError, KeyError, TypeError):
+                        pass
+                print(f"Management address: {address}")
+        except (HostError, OSError, ValueError, KeyError, TypeError) as exc:
+            self.observed = {}
+            print(f"Status unavailable: {exc}")
+        print("  1. Setup\n  2. Sites\n  3. Status & diagnostics\n  4. Update / install")
+        print("  5. Capture / restore / transfer\n  6. Restart service\n  7. Remove (retain data)\n  0. Exit")
+
+    def update(self):
+        choice = input("1. Trusted local release receipt  2. Local artifact and digest  (Enter to return): ").strip()
+        if choice not in ("1", "2"):
+            return
+        archive = digest = receipt = None
+        if choice == "1":
+            value = self.field("update_receipt", "Trusted release receipt")
+            if not value:
+                return
+            receipt = Path(value)
+        else:
+            value = self.field("update_artifact", "Trusted local artifact")
+            if not value:
+                return
+            archive = Path(value)
+            digest = self.field("update_digest", "Expected SHA256")
+            if not digest:
+                return
+        # Read the receipt once for the reviewed candidate. The native
+        # adapter checks its actual artifact and protected configuration.
+        archive, digest, release = selected_artifact(archive, digest, receipt)
+        preview = self.call(lambda: self.install.apply(archive, digest, False, 30, True, release))
+        if self.confirm("Apply this exact update plan (drains the installation)"):
+            self.call(lambda: self.install.apply(archive, digest, True, 30, False, release, preview["review_digest"]))
+        else:
+            print("Apply not requested. The admitted artifact may remain staged.")
+
+    def transfer(self):
+        choice = input("1. Capture site  2. Restore independent site  (Enter to return): ").strip()
+        if choice not in ("1", "2"):
+            return
+        kind = "capture" if choice == "1" else "restore"
+        observed = self.observation()
+        retained = observed.get("pending_transition") or observed.get("last_transition")
+        recovering = (retained and retained.get("kind") == kind and
+                      (observed.get("pending_transition") or retained["phase"] == "activation_pending"))
+        if recovering:
+            print("Retained operation: " + json.dumps(retained, indent=2))
+            if not self.confirm("Review the exact retained operation"):
+                return
+            site, operation = retained["site"], retained["operation_id"]
+            path = Path(retained["output" if kind == "capture" else "bundle"])
+            digest = retained.get("sha256") if kind == "restore" else None
+        else:
+            site = self.selected_site()
+            value = self.field(f"{kind}:{site}:path", "Private capture output" if kind == "capture" else "Trusted capture bundle")
+            if not value:
+                return
+            path = Path(value).absolute()
+            digest = self.field(f"{kind}:{site}:sha", "Expected bundle SHA256") if kind == "restore" else None
+            if kind == "restore" and not digest:
+                return
+            key = (kind, site, str(path), digest)
+            operation = self.operation_ids.setdefault(key, str(uuid.uuid4()))
+        self.site = site
+        preview = self.call(lambda: self.install.site_operation(kind, site, path, operation, "plan", 30, digest))
+        review = preview["review"]["review_digest"]
+        answer = input("Apply / resume [a]" + (" or cancel retained intent [c]" if recovering else "") + " (Enter to return): ").strip().lower()
+        if answer == "a" and self.confirm("Apply the exact reviewed site operation (drains the installation)"):
+            self.call(lambda: self.install.site_operation(kind, site, path, operation, "apply", 30, digest, review))
+            self.operation_ids.pop((kind, site, str(path), digest), None)
+        elif answer == "c" and recovering and self.confirm("Cancel only if the native retained state permits it"):
+            self.call(lambda: self.install.site_operation(kind, site, path, operation, "cancel", 30, digest, review))
+
+    def run(self):
+        print("Protected local operator. Direct CLI commands remain available. Enter 0 to exit.")
+        while True:
+            try:
+                self.home()
+                choice = input("Choose task: ").strip()
+                if choice == "0":
+                    return
+                if choice == "1":
+                    site = self.selected_site()
+                    self.call(lambda: self.install.setup(site))
+                elif choice == "2":
+                    self.choose_site()
+                elif choice == "3":
+                    print(json.dumps(self.observation(), indent=2))
+                    self.call(lambda: self.install.diagnostics(self.site))
+                elif choice == "4":
+                    self.update()
+                elif choice == "5":
+                    self.transfer()
+                elif choice == "6":
+                    def restart_review():
+                        self.install.owned_unit()
+                        return (self.install.active(), self.install.configuration_identity())
+                    identity = self.call(restart_review)
+                    require(identity[0] is not None, "No managed artifact is installed")
+                    print(f"Restart {self.install.unit} | artifact {identity[0]}")
+                    if self.confirm("Restart this exact owned service"):
+                        def restart():
+                            require(restart_review() == identity, "Active installation changed; review again")
+                            self.install.restart(30)
+                        self.call(restart)
+                elif choice == "7":
+                    preview = self.call(self.install.removal_plan)
+                    print(json.dumps(preview, indent=2))
+                    if self.confirm("Remove the reviewed owned artifacts from this installation"):
+                        self.call(lambda: self.install.remove(True, preview["review_digest"]))
+                elif choice:
+                    print("Choose one of the listed tasks.")
+            except EOFError:
+                print("\nTerminal input ended. Inspect retained status before retrying any unconfirmed operation.")
+                return
+            except KeyboardInterrupt:
+                print("\nInterrupted. Inspect the retained operation and actual service before retrying; no automatic retry.")
+            except (HostError, OSError, ValueError, KeyError, TypeError, tarfile.TarError) as exc:
+                print(f"Operation not confirmed: {exc}\nReview Status & diagnostics; previous inputs remain available for exact retry.")
+
+
 def main():
     os.umask(0o077)
     parser = argparse.ArgumentParser(description=__doc__)
@@ -983,8 +1251,11 @@ def main():
                               help="operator-trusted receipt from official release-source fetch")
         if name == "apply":
             operation.add_argument("--yes", action="store_true")
+            operation.add_argument("--expected-review", help="exact digest returned by the reviewed plan")
             operation.add_argument("--health-timeout", type=float, default=30)
     sub.add_parser("status")
+    menu = sub.add_parser("menu", help="protected task-oriented terminal")
+    menu.add_argument("--site")
     for kind in ("capture", "restore"):
         operation = sub.add_parser(kind)
         operation.add_argument("--site", required=True)
@@ -1020,6 +1291,9 @@ def main():
             root.mkdir(mode=0o700, parents=True, exist_ok=True)
         root = root.resolve(strict=True)
         install = Installation(root)
+        if args.command == "menu":
+            OperatorMenu(install, args.site).run()
+            return
         if args.command == "status":
             with install.observation_lock() as stable:
                 install.load()
@@ -1038,14 +1312,10 @@ def main():
             if args.command in ("plan", "apply"):
                 archive, digest, release = selected_artifact(args.artifact, args.sha256, args.release_receipt)
                 install.apply(archive, digest, getattr(args, "yes", False),
-                              getattr(args, "health_timeout", 30), args.command == "plan", release)
+                              getattr(args, "health_timeout", 30), args.command == "plan", release,
+                              getattr(args, "expected_review", None))
             elif args.command == "setup":
-                require(not install.pending.exists() and not install.pending_site_activation(),
-                        "Resume the pending transition before setup")
-                digest = install.active()
-                require(digest is not None, "Install an exact artifact first")
-                tree, _ = install.release(digest)
-                install.native(tree, "achrix:setup", *(["--site", args.site] if args.site else []), interactive=True)
+                install.setup(args.site)
             elif args.command in ("capture", "restore"):
                 mode = "plan" if args.plan else "cancel" if args.cancel else "apply" if args.yes else "review"
                 install.site_operation(args.command, args.site,
