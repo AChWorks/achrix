@@ -77,6 +77,7 @@ fn configure_inner(
         scope,
         identity: topology.identity(scope),
     });
+    let expected_database = env.get::<String>("ACHRIX_EXPECT_DATABASE_IDENTITY");
     let body_bytes = env.get::<usize>("ACHRIX_REQUEST_BODY_BYTES");
     let upload_bytes = env.get::<usize>("ACHRIX_UPLOAD_BODY_BYTES");
     let default_name = env.get::<String>("APP_NAME").is_none();
@@ -137,14 +138,13 @@ fn configure_inner(
             let scope = target.unwrap_or(Scope::Control);
             if target.is_some() {
                 verify_migration_artifact(scope, &config.app.base_path)?;
-                ownership::verify(
-                    &db::connection(&scope.connection_name())?,
-                    &boot_topology,
-                    scope,
-                    allow_initial,
-                )
-                .await
-                .map(|_| ())
+                let connection = db::connection(&scope.connection_name())?;
+                if let Some(expected) = expected_database
+                    && ownership::physical_identity(&connection).await? != expected
+                {
+                    return Err(laravel::Error::msg("Physical PostgreSQL identity changed since the host plan; review the actual target before migration"));
+                }
+                ownership::verify(&connection, &boot_topology, scope, allow_initial).await.map(|_| ())
             } else if guided {
                 // Only the explicitly selected host setup command may inspect
                 // an uninitialized Control database. No HTTP entry uses this mode.

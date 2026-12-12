@@ -325,16 +325,18 @@ class Installation:
                 f"ACHRIX_TOPOLOGY_FILE={self.topology_path}", "SERVER_HOST=127.0.0.1",
                 f"SERVER_PORT={self.config['port']}"]
 
-    def native(self, tree, *args, migration=None, topology_revision=None, capture=False, interactive=False):
+    def native(self, tree, *args, migration=None, topology_revision=None, database_identity=None, capture=False, interactive=False):
         state = unit_state(self.maintenance_unit)
         require(state["LoadState"] == "not-found" or state["ActiveState"] in ("inactive", "failed"),
                 f"Previous native operation still active: {self.maintenance_unit}; inspect before retry")
         argv = self.argv(tree)
+        argv[1:1] = ["-u", "ACHRIX_EXPECT_DATABASE_IDENTITY"]
         if migration:
             argv += [f"ACHRIX_MIGRATION_TARGET={migration}", "ACHRIX_OFFLINE_MIGRATION=1",
-                     f"ACHRIX_EXPECT_TOPOLOGY_REVISION={topology_revision}"]
+                     f"ACHRIX_EXPECT_TOPOLOGY_REVISION={topology_revision}",
+                     f"ACHRIX_EXPECT_DATABASE_IDENTITY={database_identity}"]
         argv += [str(tree / "achrix"), *args]
-        return run(["systemd-run", "--user", "--quiet", "--wait", "--collect",
+        return run(["systemd-run", "--user", "--quiet", "--wait", "--collect", "--expand-environment=no",
                     "--pty" if interactive else "--pipe", f"--unit={self.maintenance_unit}",
                     f"--property=EnvironmentFile={self.environment}",
                     f"--property=WorkingDirectory={tree}", *argv], capture=capture)
@@ -404,12 +406,34 @@ class Installation:
         except (OSError, ValueError):
             return False
 
+    def listener_matches(self, state, digest):
+        if not self.pid_matches(state, digest):
+            return False
+        # Local Linux proof of actual socket ownership, not merely an HTTP
+        # response from some process on the selected port.
+        try:
+            proc = Path("/proc") / state["MainPID"]
+            sockets = set()
+            for fd in (proc / "fd").iterdir():
+                try:
+                    target = os.readlink(fd)
+                except FileNotFoundError:
+                    continue
+                if target.startswith("socket:[") and target.endswith("]"):
+                    sockets.add(target[8:-1])
+            endpoint = f"0100007F:{self.config['port']:04X}"
+            return any(row[1] == endpoint and row[3] == "0A" and row[9] in sockets
+                       for row in (line.split() for line in (proc / "net/tcp").read_text().splitlines()[1:])
+                       if len(row) > 9)
+        except (OSError, KeyError, ValueError):
+            return False
+
     def health(self, digest, timeout):
         until = time.monotonic() + timeout
         error = "No healthy response observed"
         while True:
             state = self.owned_unit()
-            if state["ActiveState"] == "active" and self.pid_matches(state, digest):
+            if state["ActiveState"] == "active" and self.listener_matches(state, digest):
                 conn = http.client.HTTPConnection("127.0.0.1", self.config["port"], timeout=2)
                 try:
                     conn.request("GET", "/up", headers={"Host": self.config["health_host"]})
@@ -417,7 +441,7 @@ class Installation:
                     if response.status == 200:
                         # Confirm the same active process still owns this build.
                         again = self.owned_unit()
-                        if again["MainPID"] == state["MainPID"] and self.pid_matches(again, digest):
+                        if again["MainPID"] == state["MainPID"] and self.listener_matches(again, digest):
                             return
                     error = f"Loopback /up returned HTTP {response.status}"
                 except OSError as exc:
@@ -451,6 +475,9 @@ class Installation:
                 "effects": "Stage selected artifact; stop owned service; apply listed native migrations; activate and probe loopback. Retain external configuration and site data."}
 
     def apply(self, archive, digest, yes, timeout, plan_only=False):
+        if self.pending.exists():
+            require(read_json(self.pending).get("kind", "apply") == "apply",
+                    "Ordinary removal is pending; reconcile it before staging an update")
         tree, build = self.stage(archive, digest)
         self.owned_unit()
         configuration = self.configuration_identity()
@@ -480,16 +507,19 @@ class Installation:
             require(receipt["plan"]["registered_sites"] == plan["registered_sites"]
                     and receipt["plan"]["configured_sites"] == plan["configured_sites"],
                     "Retained site inventory changed since the transition was reviewed")
-            previous_targets = {target["scope"]: target["pending"] for target in receipt["plan"]["targets"]}
+            previous_targets = {target["scope"]: target for target in receipt["plan"]["targets"]}
             require(set(previous_targets) == {target["scope"] for target in plan["targets"]},
                     "Retained migration targets changed since review")
             for target in plan["targets"]:
-                prior = previous_targets[target["scope"]]
+                prior_target = previous_targets[target["scope"]]
+                require(prior_target["database_identity"] == target["database_identity"],
+                        "Physical PostgreSQL target changed since the transition was reviewed")
+                prior = prior_target["pending"]
                 remaining = target["pending"]
                 require(len(remaining) <= len(prior) and prior[len(prior) - len(remaining):] == remaining,
                         "Native migration history no longer matches the reviewed forward plan")
         else:
-            receipt = {"candidate": digest, "previous": previous, "configuration": configuration,
+            receipt = {"kind": "apply", "candidate": digest, "previous": previous, "configuration": configuration,
                        "plan": plan, "phase": "prepared"}
             write_json(self.pending, receipt)
         self.stop()
@@ -505,9 +535,12 @@ class Installation:
         for target in plan["targets"]:
             if target["pending"]:
                 require(self.configuration_identity() == configuration, "Protected configuration changed during migration")
-                self.native(tree, "migrate", "--force", migration=target["scope"], topology_revision=configuration["topology"])
+                self.native(tree, "migrate", "--force", migration=target["scope"],
+                            topology_revision=configuration["topology"], database_identity=target["database_identity"])
         ready = self.native_plan(tree, build)
         require(not any(t["pending"] for t in ready["targets"])
+                and {t["scope"]: t["database_identity"] for t in ready["targets"]}
+                    == {t["scope"]: t["database_identity"] for t in plan["targets"]}
                 and ready["registered_sites"] == plan["registered_sites"]
                 and self.configuration_identity() == configuration,
                 "Native migration/readiness or retained inventory is not verified")
@@ -532,15 +565,16 @@ class Installation:
         state = self.owned_unit()
         value = {"installation": self.config["installation"], "unit": self.unit, "artifact": digest,
                  "service_state": state["ActiveState"], "enabled": state.get("UnitFileState"),
-                 "running_exact_artifact": bool(digest and self.pid_matches(state, digest))}
+                 "running_exact_artifact": bool(digest and self.pid_matches(state, digest)),
+                 "owned_loopback_listener": bool(digest and self.listener_matches(state, digest))}
         if digest:
             value["build"] = self.release(digest, verify=False)[1]
         if self.pending.exists():
             receipt = read_json(self.pending)
-            value["pending_transition"] = {"artifact": receipt["candidate"], "phase": receipt["phase"]}
+            value["pending_transition"] = {"kind": receipt.get("kind", "apply"), "artifact": receipt.get("candidate"), "phase": receipt["phase"]}
         elif self.last.exists():
             receipt = read_json(self.last)
-            value["last_transition"] = {"artifact": receipt["candidate"], "phase": receipt["phase"]}
+            value["last_transition"] = {"kind": receipt.get("kind", "apply"), "artifact": receipt.get("candidate"), "phase": receipt["phase"]}
         print(json.dumps(value, indent=2))
 
     def restart(self, timeout):
@@ -555,26 +589,64 @@ class Installation:
 
     def remove(self, yes):
         require(yes, "Ordinary removal retains all configuration/data; repeat with --yes")
-        require(not self.pending.exists(), "A transition is pending; preserve its recovery artifacts and reconcile it first")
-        # Preflight all managed material before stopping any service.
-        slots = list(self.releases.iterdir())
-        for slot in slots:
-            self.release(slot.name)
-        digest = self.active()
+        retired = self.root / ".removing-releases"
+        if self.pending.exists():
+            receipt = read_json(self.pending)
+            require(receipt.get("kind") == "remove", "An update is pending; reconcile its recovery state first")
+        else:
+            require(not retired.exists() and not retired.is_symlink(),
+                    "Unrecognized retained removal stage; inspect it before removal")
+            slots = {}
+            # Preflight every owned release before stopping any service.
+            for slot in self.releases.iterdir():
+                self.release(slot.name)
+                meta = slot.stat()
+                slots[slot.name] = [meta.st_dev, meta.st_ino]
+            receipt = {"kind": "remove", "candidate": self.active(), "slots": slots,
+                       "phase": "prepared"}
+            write_json(self.pending, receipt)
+        # The same pending-operation condition prevents accidental restart.
         state = self.stop()
         if state["LoadState"] != "not-found":
             systemctl("disable", self.unit)
         self.unit_path.unlink(missing_ok=True)
         systemctl("daemon-reload")
         require(unit_state(self.unit)["LoadState"] == "not-found", "Service removal was not confirmed")
-        if digest:
+        if self.active():
             self.current.unlink()
             sync_dir(self.root)
-        for slot in slots:
-            # No unrecognized data is accepted by release(). The storage
-            # symlink is removed, never its external target.
-            shutil.rmtree(slot)
-        sync_dir(self.releases)
+        receipt["phase"] = "removing"
+        write_json(self.pending, receipt)
+        retired.mkdir(mode=0o700, exist_ok=True)
+        owned_dir(retired)
+        require(set(p.name for p in self.releases.iterdir()) <= set(receipt["slots"])
+                and set(p.name for p in retired.iterdir()) <= set(receipt["slots"]),
+                "Unknown material appeared during removal; retained unchanged")
+        for digest, identity in receipt["slots"].items():
+            exact_digest(digest)
+            slot, stage = self.releases / digest, retired / digest
+            if slot.exists() or slot.is_symlink():
+                self.release(digest)
+                meta = slot.stat()
+                require([meta.st_dev, meta.st_ino] == identity and not stage.exists() and not stage.is_symlink(),
+                        "Owned release identity changed during removal")
+                os.rename(slot, stage)
+                sync_dir(self.releases)
+                sync_dir(retired)
+            if stage.exists() or stage.is_symlink():
+                owned_dir(stage)
+                meta = stage.stat()
+                require([meta.st_dev, meta.st_ino] == identity, "Removal stage identity changed")
+                # The exact verified release was atomically detached before
+                # deletion; a partial deletion resumes only that same inode.
+                # Its external storage link is not traversed by rmtree.
+                shutil.rmtree(stage)
+                sync_dir(retired)
+        retired.rmdir()
+        receipt["phase"] = "removed"
+        write_json(self.pending, receipt)
+        os.replace(self.pending, self.last)
+        sync_dir(self.root)
         print("Removed verified executable releases and owned service; retained host configuration, storage, topology, keys, databases and site roots")
 
 

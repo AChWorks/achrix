@@ -318,13 +318,14 @@ async fn host_plan(app: &Application) -> Result<()> {
     ensure_topology(context, topology)?;
     app.encrypter()?;
     crate::admin::verify_setup_resources()?;
-    let control =
-        ownership::inspect(&db::connection("control")?, topology, Scope::Control, true).await?;
+    let control_connection = db::connection("control")?;
+    let control = ownership::inspect(&control_connection, topology, Scope::Control, true).await?;
     crate::app::verify_migration_artifact(Scope::Control, &config.app.base_path)?;
     let inventory = catalog::setup_inventory(&control).await?;
     catalog::validate_control_binding(topology, &inventory)?;
     let mut targets = vec![serde_json::json!({
-        "scope": "control", "pending": control.pending()
+        "scope": "control", "pending": control.pending(),
+        "database_identity": ownership::physical_identity(&control_connection).await?
     })];
     let mut sites = Vec::new();
     for site in inventory {
@@ -336,7 +337,8 @@ async fn host_plan(app: &Application) -> Result<()> {
         private_root::verify(topology, id)?;
         private_root::verify_publication(topology, id)?;
         targets.push(serde_json::json!({
-            "scope": scope.connection_name(), "pending": progress.pending()
+            "scope": scope.connection_name(), "pending": progress.pending(),
+            "database_identity": ownership::physical_identity(&connection).await?
         }));
         sites.push(serde_json::json!({
             "id": id, "enabled": site.enabled,

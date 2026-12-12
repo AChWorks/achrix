@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: MPL-2.0
-"""Check/extract an exact locally built qualification artifact into a fresh directory.
+"""Check/extract an exact AChrix artifact into a fresh directory.
 
-This build/test helper is not a network installer or release-authentication mechanism.
+This local artifact admission helper is not a network installer or release-authentication mechanism.
 The expected SHA-256 must come from the intended build record or another trusted source.
 """
 import argparse

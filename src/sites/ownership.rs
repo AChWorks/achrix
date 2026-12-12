@@ -14,6 +14,15 @@ struct Ownership {
     identity: String,
 }
 
+/// Non-secret physical identity observed by the native PostgreSQL
+/// connection. The direct-host profile permits a database restart, but a
+/// changed address, database OID, owner or server version must be reviewed.
+pub(crate) async fn physical_identity(connection: &Connection) -> Result<String> {
+    connection.query("SELECT json_build_object('database',current_database(),'database_oid',(SELECT oid FROM pg_database WHERE datname=current_database()),'role',current_user,'address',inet_server_addr()::text,'port',inet_server_port(),'server_version',current_setting('server_version_num'))::text")
+        .scalar::<String>().await?
+        .ok_or_else(|| Error::msg("Cannot observe physical PostgreSQL identity"))
+}
+
 async fn require_owned_role(connection: &Connection) -> Result<()> {
     let owned = connection.query("SELECT pg_get_userbyid(datdba) = current_user AND NOT (SELECT rolsuper FROM pg_roles WHERE rolname = current_user) FROM pg_database WHERE datname = current_database()")
         .scalar::<bool>().await?.unwrap_or(false);

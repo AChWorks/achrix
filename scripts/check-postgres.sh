@@ -31,7 +31,9 @@ SQL
     rm -rf -- "$work"
 }
 trap cleanup EXIT
-for scope in control a b guided_control guided_site guided_resume; do
+scopes=(control a b guided_control guided_site guided_resume)
+if [[ -n "${ACHRIX_TEST_HOST_ARTIFACT:-}" ]]; then scopes+=(host_control); fi
+for scope in "${scopes[@]}"; do
     role="${prefix}_$scope"; db="$role"
     admin -d postgres -v role="$role" -v password="$pw" <<'SQL' >/dev/null
 CREATE ROLE :"role" LOGIN PASSWORD :'password';
@@ -66,6 +68,8 @@ guided={'installation_id':'20000000-0000-4000-8000-000000000001','control_databa
 (root/'guided.json').write_text(json.dumps(guided))
 guided['sites'].append({'id':'20000000-0000-4000-8000-000000000003','database_url':url('guided_resume'),'private_root':str(root/'guided-resume')})
 (root/'guided-expanded.json').write_text(json.dumps(guided))
+if e.get('ACHRIX_TEST_HOST_ARTIFACT'):
+    (root/'host-empty.json').write_text(json.dumps({'installation_id':'30000000-0000-4000-8000-000000000001','control_database_url':url('host_control'),'trusted_hosts':['127.0.0.1'],'sites':[]}))
 PY
 unset FIXTURE_PW
 # The actual product UI participates in both one-site and expanded checks.
@@ -106,6 +110,20 @@ env ACHRIX_TOPOLOGY_FILE="$GUIDED_TOPOLOGY_FILE" "$app" achrix:setup --no-intera
 unset GUIDED_TOPOLOGY_FILE GUIDED_EXPANDED_TOPOLOGY_FILE
 
 "$app" --build-info
+# Native host planning must not initialize an unregistered site or Control.
+"$app" achrix:host-plan >"$work/initial-host-plan.json"
+python3 - "$work/initial-host-plan.json" <<'PYTHON'
+import json,sys
+p=json.load(open(sys.argv[1]))
+assert p["configured_sites"]==2 and p["registered_sites"]==[]
+assert len(p["targets"])==1 and p["targets"][0]["scope"]=="control"
+assert len(p["targets"][0]["pending"])==8
+assert json.loads(p["targets"][0]["database_identity"])["database"]
+PYTHON
+test "$(admin -At -d "${prefix}_control" -c "SELECT to_regclass('public.migrations') IS NULL")" = t
+echo 'PASS: native host plan observes empty Control without mutation'
+expect_failure host-physical-identity-drift "Physical PostgreSQL identity changed" env ACHRIX_EXPECT_DATABASE_IDENTITY=stale ACHRIX_OFFLINE_MIGRATION=1 ACHRIX_MIGRATION_TARGET=control "$app" migrate --force
+test "$(admin -At -d "${prefix}_control" -c "SELECT to_regclass('public.migrations') IS NULL")" = t
 "$app" achrix:status --site "$a" >"$work/initial-status.log" 2>&1
 grep -Fq 'native migration(s) pending' "$work/initial-status.log"
 grep -Fq 'Site registration: missing' "$work/initial-status.log"
@@ -339,6 +357,12 @@ for attempt in 1 2; do
     kill "$server"; wait "$server" || true; server=
 done
 echo 'PASS: PostgreSQL ownership, native migration targeting/reentry, retained-data refusal, independent grants, catalog retry, root identity, offline-site catalog, restart and HTTP health'
+
+# Optional actual user-service lifecycle; not simulated with an alternate
+# process manager on CI runners without a verified user manager.
+if [[ -n "${ACHRIX_TEST_HOST_ARTIFACT:-}" ]]; then
+    python3 scripts/check-host-lifecycle.py
+fi
 
 # Optional real TLS/browser qualification uses the same disposable accounts
 # and the actual built executable; normal CI needs no proxy/browser.
