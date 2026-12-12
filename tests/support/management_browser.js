@@ -41,33 +41,47 @@ async function checkManagementBrowser(page, context, { management, control, publ
         return count;
     });
     const interrupted = async (action,form,button,commit=true) => {
-        const matches=url=>url.searchParams.get("action")===action;
-        let id,ack;
-        const handler=async route=>{
-            check(route.request().method()==="POST","Expected browser creation POST");
-            id=route.request().postDataJSON().creation_id;
-            try {
-                if(commit){
-                    const response=await route.fetch({maxRedirects:0});
-                    ack=response.status();
-                }
-            } catch(error) {
-                // Playwright's complete diagnostic can include synthetic
-                // session headers. Keep only the error class/first line.
-                throw new Error("Fixture acknowledgement forwarding failed: "+String(error.message).split("\n")[0]);
-            } finally { await route.abort("failed"); }
+        // Chromium itself sends the real request. Pause the actual server
+        // response (or, for the unreceived case, the request before send)
+        // and fail just that visit; no second HTTP client or product hook.
+        const session=await context.newCDPSession(page);
+        let id,ack,failure;
+        const track=request=>{
+            if(request.method()==="POST"&&new URL(request.url()).searchParams.get("action")===action)
+                id=request.postDataJSON().creation_id;
         };
-        await page.route(matches,handler);
+        const handler=async event=>{
+            try {
+                if(event.request.method!=="POST"){
+                    await session.send("Fetch.continueRequest",{requestId:event.requestId});
+                    return;
+                }
+                ack=event.responseStatusCode;
+                await session.send("Fetch.failRequest",{requestId:event.requestId,errorReason:"Failed"});
+            } catch(error) {
+                failure=String(error.message).split("\n")[0];
+            }
+        };
+        page.on("request",track);
+        session.on("Fetch.requestPaused",handler);
+        await session.send("Fetch.enable",{patterns:[{
+            urlPattern:"*action="+action+"*",requestStage:commit?"Response":"Request"
+        }]});
         try {
             await form.getByRole("button",{name:button,exact:true}).click();
             await form.getByRole("button",{name:"Retry creation",exact:true}).waitFor();
-            // Wait for the failed visit to finish, not just the pending label.
             await page.waitForFunction(()=>Array.from(document.querySelectorAll("button")).some(b=>b.textContent==="Retry creation"&&!b.disabled));
+            check(!failure,"Chromium interruption failed: "+failure);
             check(typeof id==="string"&&id.length>0,"Original operation identity");
-            if(commit)check(ack===303,"Actual server acknowledgement was not successful");
+            if(commit)check(ack===303,"Actual server acknowledgement was not successful: "+ack);
             check(await pendingCount()===1,"One non-secret pending creation");
             return id;
-        } finally { await page.unroute(matches,handler); }
+        } finally {
+            await session.send("Fetch.disable");
+            session.off("Fetch.requestPaused",handler);
+            page.off("request",track);
+            await session.detach();
+        }
     };
     const remount = async (form) => {
         await page.reload();

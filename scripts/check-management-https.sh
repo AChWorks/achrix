@@ -118,8 +118,7 @@ if [[ "$mode" = browser ]]; then
     # Trust only the generated fixture certificate, not all HTTPS errors.
     export ACHRIX_TEST_CERT_SPKI
     ACHRIX_TEST_CERT_SPKI="$(openssl x509 -in "$d/cert.pem" -pubkey -noout | openssl pkey -pubin -outform DER | openssl dgst -sha256 -binary | base64 -w0)"
-    # route.fetch uses Node TLS rather than the Chromium certificate pin.
-    NODE_EXTRA_CA_CERTS="$d/cert.pem" node tests/support/management_browser.js
+    node tests/support/management_browser.js
     echo 'PASS: repository-owned isolated Chromium management and recovery journeys'
 fi
 # Qualify the current catalog dependency, without changing valid binding
