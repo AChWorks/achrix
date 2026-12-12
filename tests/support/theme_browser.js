@@ -15,10 +15,6 @@ try {
   const context=await browser.newContext({acceptDownloads:true});
   try{
     let externalRequests=0;
-    await context.route(externalOrigin+"/pixel.svg",async route=>{
-      externalRequests++;
-      await route.fulfill({status:200,contentType:"image/svg+xml",body:'<svg xmlns="http://www.w3.org/2000/svg" width="1" height="1"><rect width="1" height="1" fill="green"/></svg>'});
-    });
     const page=await context.newPage();
     page.on("dialog",dialog=>dialog.accept());
     const button=name=>page.getByRole("button",{name,exact:true});
@@ -90,19 +86,34 @@ try {
     // Reuse the actual native save and exact retry flow, not a mock
     // success response. The first save commits but its response is lost.
     await editor.fill(originalScript+" /* recovered */");
-    const lostRoute="**/*action=theme-save*";
-    let lost;
-    await page.route(lostRoute,async route=>{
-      if(route.request().method()!=="POST")return route.continue();
-      lost=JSON.parse(route.request().postDataJSON().draft_json);
-      const response=await route.fetch();
-      check(response.ok()&&(await response.json()).status==="saved","Fixture committed save");
-      await route.abort("failed");
-    });
-    await button("Save draft").click();
-    await page.getByRole("status").filter({hasText:"The result is unconfirmed. Retry the exact request to resolve it."}).waitFor();
-    check(!!lost,"First Theme save response was intercepted after commit");
-    await page.unroute(lostRoute);
+    const session=await context.newCDPSession(page);
+    let lost,ack,interceptionFailed=false;
+    const track=request=>{
+      if(request.method()==="POST"&&new URL(request.url()).searchParams.get("action")==="theme-save")
+        lost=JSON.parse(request.postDataJSON().draft_json);
+    };
+    const paused=async event=>{
+      try{
+        if(event.request.method==="POST"){
+          ack=event.responseStatusCode;
+          await session.send("Fetch.failRequest",{requestId:event.requestId,errorReason:"Failed"});
+        }else await session.send("Fetch.continueRequest",{requestId:event.requestId});
+      }catch{interceptionFailed=true}
+    };
+    page.on("request",track);
+    session.on("Fetch.requestPaused",paused);
+    await session.send("Fetch.enable",{patterns:[{urlPattern:"*action=theme-save*",requestStage:"Response"}]});
+    try{
+      await button("Save draft").click();
+      await page.getByRole("status").filter({hasText:"The result is unconfirmed. Retry the exact request to resolve it."}).waitFor();
+      await page.waitForFunction(()=>Array.from(document.querySelectorAll("button")).some(b=>b.textContent==="Retry exact request"&&!b.disabled));
+      check(!interceptionFailed&&ack===200&&!!lost,"Actual native Theme save acknowledgement interrupted");
+    }finally{
+      await session.send("Fetch.disable");
+      page.off("request",track);
+      session.off("Fetch.requestPaused",paused);
+      await session.detach();
+    }
     const retryResponse=page.waitForResponse(isSave);
     await button("Retry exact request").click();
     const retry=await retryResponse;
@@ -157,6 +168,10 @@ try {
     await link.waitFor();
     const url=await link.getAttribute("href");
     check(new URL(url).origin===process.env.PREVIEW_URL,"Dedicated preview origin");
+    await context.route(externalOrigin+"/pixel.svg",async route=>{
+      externalRequests++;
+      await route.fulfill({status:200,contentType:"image/svg+xml",body:'<svg xmlns="http://www.w3.org/2000/svg" width="1" height="1"><rect width="1" height="1" fill="green"/></svg>'});
+    });
     const preview=await context.newPage();
     let response;
     try {response=await preview.goto(url)}catch{throw new Error("Preview navigation failed")}
