@@ -217,6 +217,25 @@ pub(crate) async fn admit_site_mutation(
     authorize_site(actor, id, capability).await
 }
 
+pub(crate) async fn host_operator_identity(
+    scope: Scope,
+    account: i64,
+) -> Result<serde_json::Value> {
+    let actor = provider::resolve(scope, account)
+        .await?
+        .ok_or_else(|| Error::msg("No enabled principal for the selected account"))?;
+    if !actor.administrator_current().await? {
+        return Err(Error::msg(
+            "Selected principal is not a current administrator",
+        ));
+    }
+    Ok(serde_json::json!({
+        "scope": scope.connection_name(),
+        "account": actor.account_id(),
+        "credential": actor.credential_id()?
+    }))
+}
+
 pub(crate) fn site_actor_key(actor: &Principal) -> String {
     let scope = actor.scope();
     let owner = match scope {

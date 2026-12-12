@@ -1,14 +1,21 @@
 // SPDX-License-Identifier: MPL-2.0
 import {Link, router} from '@inertiajs/react'
 import {useState} from 'react'
+import type {Workspace} from './Editorial'
 import type {Translate} from '../language'
 
+type HostKind='update'|'capture'|'restore'
+type HostTask={id:string;kind:HostKind;target_site:string}
+type HostReceipt={kind:HostKind;phase:string;task:string;operation_id:string;site?:string|null;artifact?:string|null;outcome?:string|null}
+type HostView={installation:string;service_state:string;artifact:string|null;local_health_verified:boolean|null;busy:boolean;recovery_required:boolean;tasks:HostTask[];latest:HostReceipt|null}
+type HostReview=HostReceipt & {installation?:string|null;drains_installation?:boolean|null;review_digest?:string|null}
 export type OperationsView = {
   site: string; public_address: string; management_address: string
   build: {version:string; source_commit:string|null; target:string; profile:string}
   database_ready: boolean
   publication_state: 'unknown'|'recovery'|'unpublished'|'confirmed'
   active_generation: string|null; prepared_operation: string|null; diagnostic: string|null
+  host?:HostView; host_unavailable?:boolean
 }
 
 const panel='rounded-xl border border-slate-200 bg-white p-5 shadow-sm sm:p-6'
@@ -17,7 +24,71 @@ function Fact({label,value,technical=false}:{label:string;value:string;technical
   return <div className="min-w-0 space-y-1"><dt className="text-sm text-slate-600">{label}</dt><dd className="break-words text-sm font-medium">{technical?<bdi className="break-all">{value}</bdi>:value}</dd></div>
 }
 
-export default function Operations({value:v,t,back,publication}:{value:OperationsView;t:Translate;back:string;publication:string}){
+function HostMaintenance({host,ctx,t,refresh}:{host:HostView;ctx:Workspace;t:Translate;refresh:()=>void}){
+  const [review,setReview]=useState<HostReview|null>(null)
+  const [busy,setBusy]=useState(false)
+  const [uncertain,setUncertain]=useState(false)
+  const [result,setResult]=useState<HostReview|null>(null)
+  const latest=host.latest
+  const begin=async(task:string,operation_id:string=crypto.randomUUID())=>{
+    setBusy(true);setUncertain(false);setResult(null);setReview(null)
+    try{
+      const {action,request}=await import('./Editorial')
+      const response=await request<HostReview>(action(ctx,'host-operation-review'),ctx,{task,operation_id})
+      if(response.phase==='verified'||response.phase==='cancelled')setResult(response)
+      else setReview(response)
+    }catch{setUncertain(true)}
+    finally{setBusy(false)}
+  }
+  const apply=async()=>{
+    if(!review?.review_digest)return
+    setBusy(true);setUncertain(false)
+    try{
+      const {action,request}=await import('./Editorial')
+      const response=await request<HostReview>(action(ctx,'host-operation-apply'),ctx,{task:review.task,operation_id:review.operation_id,review_digest:review.review_digest})
+      setResult(response);setReview(null)
+    }catch{setUncertain(true)}
+    finally{setBusy(false);refresh()}
+  }
+  return <>
+    <p className="text-sm text-slate-600">{t('operations_host_enrolled')}</p>
+    <dl className="grid gap-3 sm:grid-cols-2">
+      <Fact label={t('operations_installation')} value={host.installation} technical/>
+      <Fact label={t('operations_local_health')} value={t(host.local_health_verified?'operations_verified':'operations_unknown')}/>
+    </dl>
+    {host.busy&&<p role="status" className="text-sm">{t('operations_host_busy')}</p>}
+    {host.recovery_required&&<p role="status" className="rounded-lg bg-amber-50 p-3 text-sm text-amber-950">{t('operations_host_recovery')}</p>}
+    {latest&&<div className="space-y-3 rounded-lg border border-slate-200 p-3">
+      <h3 className="font-medium">{t('operations_latest')}</h3>
+      <dl className="grid gap-3 sm:grid-cols-2"><Fact label={t('operations_task')} value={t('operations_kind_'+latest.kind)}/><Fact label={t('operations_stage')} value={t('operations_phase_'+latest.phase)}/><Fact label={t('operations_receipt')} value={latest.operation_id} technical/></dl>
+      {host.recovery_required&&!host.busy&&<button type="button" className={secondary} disabled={busy||!!review} onClick={()=>begin(latest.task,latest.operation_id)}>{t('operations_resume')}</button>}
+    </div>}
+    <div className="divide-y divide-slate-200">{host.tasks.map(task=><div key={task.id} className="flex flex-wrap items-center justify-between gap-3 py-3">
+      <div className="min-w-0"><h3 className="text-sm font-medium">{t('operations_kind_'+task.kind)}</h3><p className="break-all text-xs text-slate-600"><bdi>{task.target_site}</bdi></p></div>
+      <button type="button" className={secondary} disabled={busy||host.busy||host.recovery_required||!!review} onClick={()=>begin(task.id)}>{t('operations_review')}</button>
+    </div>)}</div>
+    {review&&<section aria-label={t('operations_review')} className="space-y-3 rounded-lg border border-slate-300 p-4">
+      <h3 className="font-semibold">{t('operations_review')}</h3>
+      <dl className="grid gap-3 sm:grid-cols-2">
+        <Fact label={t('operations_task')} value={t('operations_kind_'+review.kind)}/>
+        <Fact label={t('operations_installation')} value={review.installation??host.installation} technical/>
+        {review.site&&<Fact label={t('operations_target_site')} value={review.site} technical/>}
+        {review.artifact&&<Fact label={t('operations_artifact')} value={review.artifact} technical/>}
+        <Fact label={t('operations_receipt')} value={review.operation_id} technical/>
+      </dl>
+      <p className="text-sm text-slate-700">{t('operations_drain_warning')}</p>
+      <div className="flex flex-wrap gap-2">
+        <button type="button" className="inline-flex min-h-11 items-center justify-center rounded-lg bg-slate-800 px-4 py-2 text-sm font-medium text-white disabled:opacity-50" disabled={busy||!review.review_digest||uncertain} onClick={apply}>{t('operations_confirm')}</button>
+        {uncertain&&<button type="button" className={secondary} disabled={busy} onClick={()=>begin(review.task,review.operation_id)}>{t('operations_resume')}</button>}
+        <button type="button" className={secondary} disabled={busy} onClick={()=>{setReview(null);setUncertain(false)}}>{t('operations_close_review')}</button>
+      </div>
+    </section>}
+    {uncertain&&<p role="alert" className="rounded-lg bg-amber-50 p-3 text-sm text-amber-950">{t('operations_host_uncertain')}</p>}
+    {result&&<p role="status" className="rounded-lg bg-slate-50 p-3 text-sm">{t('operations_phase_'+result.phase)} · <bdi className="break-all">{result.operation_id}</bdi></p>}
+  </>
+}
+
+export default function Operations({value:v,t,back,publication,ctx}:{value:OperationsView;t:Translate;back:string;publication:string;ctx:Workspace}){
   const [refreshing,setRefreshing]=useState(false)
   const [failed,setFailed]=useState(false)
   const refresh=()=>{
@@ -39,7 +110,7 @@ export default function Operations({value:v,t,back,publication}:{value:Operation
         <Fact label={t('public_address')} value={v.public_address} technical/>
         <Fact label={t('management_address')} value={v.management_address} technical/>
         <Fact label={t('operations_management')} value={t('operations_responding')}/>
-        <Fact label={t('operations_host_state')} value={t('operations_unknown')}/>
+        <Fact label={t('operations_host_state')} value={v.host?t('operations_service_'+v.host.service_state):t('operations_unknown')}/>
       </dl>
       <p className="text-sm text-slate-600">{t('operations_readiness_note')}</p>
       <details className="rounded-lg bg-slate-50 p-3 text-sm">
@@ -65,10 +136,11 @@ export default function Operations({value:v,t,back,publication}:{value:Operation
     </section>
     <section className={panel+' space-y-3'} aria-labelledby="operations-host">
       <h2 id="operations-host" className="text-lg font-semibold">{t('operations_host_tasks')}</h2>
-      <p className="text-sm text-slate-600">{t('operations_host_note')}</p>
+      {v.host?<HostMaintenance host={v.host} ctx={ctx} t={t} refresh={refresh}/>:<>
+      <p className="text-sm text-slate-600">{t(v.host_unavailable?'operations_host_unavailable':'operations_host_note')}</p>
       <div className="divide-y divide-slate-200">
         {['update','backup','transfer'].map(task=><div key={task} className="py-3"><h3 className="text-sm font-medium">{t('operations_'+task)}</h3><p className="mt-1 text-sm text-slate-600">{t('operations_'+task+'_help')}</p></div>)}
-      </div>
+      </div></>}
     </section>
   </div>
 }

@@ -199,6 +199,7 @@ fn show_progress(console: &mut Console, label: &str, progress: &Progress) {
 async fn status(
     #[arg(long)] site: Option<String>,
     #[arg(long)] summary_json: bool,
+    #[arg(long)] operator_account: Option<i64>,
     console: &mut Console,
     app: &Application,
 ) -> Result<()> {
@@ -210,6 +211,17 @@ async fn status(
     let _lock = lifecycle::lock(&context.topology_path)?;
     ensure_topology(context, topology)?;
     let build = lifecycle::build_info();
+    if let Some(account) = operator_account {
+        let scope = match site.as_deref() {
+            Some(id) => Scope::Site(parse_id(id)?),
+            None => Scope::Control,
+        };
+        println!(
+            "{}",
+            accounts::host_operator_identity(scope, account).await?
+        );
+        return Ok(());
+    }
     if summary_json {
         let control =
             ownership::inspect(&db::connection("control")?, topology, Scope::Control, true).await?;

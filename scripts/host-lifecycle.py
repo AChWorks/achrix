@@ -7,11 +7,12 @@ owns artifact staging, the selected service, durable transition intent and
 activation. It never downloads or authenticates a release by itself.
 """
 import argparse
-from contextlib import contextmanager
+from contextlib import contextmanager, redirect_stdout
 import fcntl
 import hashlib
 import http.client
 import importlib.util
+import io
 import json
 import os
 import platform
@@ -34,6 +35,10 @@ spec.loader.exec_module(artifact_check)
 
 
 class HostError(Exception):
+    pass
+
+
+class WebDenied(HostError):
     pass
 
 
@@ -525,7 +530,7 @@ class Installation:
             return receipt
         return None
 
-    def apply(self, archive, digest, yes, timeout, plan_only=False, release=None, expected_review=None):
+    def apply(self, archive, digest, yes, timeout, plan_only=False, release=None, expected_review=None, prepare_web=None):
         activation = self.pending_site_activation()
         require(not activation,
                 f"{activation['kind'].capitalize()} service activation is pending; reconcile that operation first" if activation else "")
@@ -556,13 +561,28 @@ class Installation:
                  or (receipt.get("kind") in ("capture", "restore") and receipt["phase"] in ("verified", "cancelled")))
                     and receipt["candidate"] == digest and receipt.get("configuration") == configuration
                     and not any(target["pending"] for target in plan["targets"])):
-                self.ensure_unit()
-                self.start_owned(digest, timeout)
-                if receipt.get("kind", "apply") == "apply":
-                    receipt["phase"] = "verified"
-                    write_json(self.last, receipt)
-                print("Exact active artifact and local service health reverified without another migration or restart")
-                return
+                if prepare_web is not None:
+                    # A reviewed healthy same-build operation is a no-op.
+                    # Do not drain/restart from the admission request.
+                    try:
+                        self.health(digest, 0)
+                        verified = {"kind": "apply", "candidate": digest, "previous": digest,
+                                    "configuration": configuration, "plan": plan, "phase": "verified",
+                                    "web": prepare_web}
+                        if release is not None:
+                            verified["selected_release"] = release.record()
+                        write_json(self.last, verified)
+                        return {"phase": "verified", "artifact": digest}
+                    except HostError:
+                        pass
+                else:
+                    self.ensure_unit()
+                    self.start_owned(digest, timeout)
+                    if receipt.get("kind", "apply") == "apply":
+                        receipt["phase"] = "verified"
+                        write_json(self.last, receipt)
+                    print("Exact active artifact and local service health reverified without another migration or restart")
+                    return
         if self.pending.exists():
             receipt = read_json(self.pending)
             require(receipt["candidate"] == digest and receipt["configuration"] == configuration
@@ -587,7 +607,12 @@ class Installation:
                        "plan": plan, "phase": "prepared"}
             if release is not None:
                 receipt["selected_release"] = release.record()
+            if prepare_web is not None:
+                receipt["web"] = prepare_web
             write_json(self.pending, receipt)
+        if prepare_web is not None:
+            require(receipt.get("web") == prepare_web, "Retained web admission differs")
+            return {"phase": receipt["phase"], "artifact": digest}
         self.stop()
         self.available_port()
         # Reobserve after drain. The persistent unit condition prevents its
@@ -703,7 +728,7 @@ class Installation:
         write_json(self.last, receipt)
         print(json.dumps(self.transition_summary(receipt), indent=2))
 
-    def site_operation(self, kind, site, path, operation_id, mode, timeout, sha256=None, expected_review=None):
+    def site_operation(self, kind, site, path, operation_id, mode, timeout, sha256=None, expected_review=None, prepare_web=None):
         site, operation_id = str(uuid.UUID(site)), str(uuid.UUID(operation_id))
         path = path.absolute()
         require(bool(path.name), "Select a bundle file")
@@ -744,6 +769,9 @@ class Installation:
                     f"{kind.capitalize()} request differs from the exact retained operation; inspect status")
             require(expected_review is None or receipt["review"]["review_digest"] == expected_review,
                     f"{kind.capitalize()} review changed; inspect the retained operation")
+            if prepare_web is not None:
+                require(receipt.get("web") == prepare_web, "Retained web admission differs")
+                return self.transition_summary(receipt)
             if mode in ("plan", "review"):
                 preview = {**self.transition_summary(receipt), "review": receipt["review"]}
                 print(json.dumps(preview, indent=2))
@@ -826,7 +854,17 @@ class Installation:
                     and observed["capture_operation"] == operation_id and observed["path"] == str(path),
                     "Retained capture identity differs")
             print(json.dumps({"capture_result": observed, "new_capture": False, "service_changed": False}, indent=2))
-            return
+            if prepare_web is not None:
+                receipt.update({"web": prepare_web, "result": observed, "phase": "verified", "outcome": "verified"})
+                write_json(self.last, receipt)
+                return {"phase": "verified"}
+            return None
+        if prepare_web is not None:
+            # Reuse the exact native prepared receipt. No drain or native
+            # write occurs until the independently owned coordinator runs.
+            receipt["web"] = prepare_web
+            write_json(self.pending, receipt)
+            return self.transition_summary(receipt)
         if not pending:
             write_json(self.pending, receipt)
         self.stop()
@@ -1011,6 +1049,239 @@ def probe_host(timeout):
         "user_manager": manager, "linger": linger, "tools": tools,
         "qualification": "Read-only host discovery. A visible executable or running manager does not prove database ownership, native compatibility, boot persistence, ingress, panel support or authority.",
     }
+
+
+class WebOperations:
+    """Optional, locally enrolled typed tasks; never a browser command API.
+
+    The existing unprivileged installation owner supplies all resource paths
+    and exact principals. The browser supplies only task/operation UUIDs and
+    the reviewed digest. Accepted intent is the native lifecycle receipt.
+    """
+
+    def __init__(self, install):
+        self.install = install
+        self.file = install.root / "web-operations.json"
+        self.unit = install.unit.removesuffix(".service") + "-web-operation.service"
+
+    def tasks(self, principal, context_site):
+        if not self.file.exists():
+            return []
+        config = read_json(private_file(self.file))
+        require(set(config) == {"installation", "tasks"} and
+                config["installation"] == self.install.config["installation"],
+                "Invalid protected web operation configuration")
+        require(isinstance(config["tasks"], list), "Invalid protected task inventory")
+        result, seen = [], set()
+        configured = {str(uuid.UUID(site["id"])) for site in self.install.topology().get("sites", [])}
+        for task in config["tasks"]:
+            kind = task.get("kind")
+            fields = {"id", "kind", "principal", "context_site"}
+            fields |= {"receipt"} if kind == "update" else {"directory"} if kind == "capture" else {"target_site", "bundle", "sha256"} if kind == "restore" else set()
+            require(kind in ("update", "capture", "restore") and set(task) == fields,
+                    "Invalid protected typed task")
+            identity = str(uuid.UUID(task["id"]))
+            require(identity == task["id"] and identity not in seen, "Duplicate or invalid task UUID")
+            seen.add(identity)
+            owner = task["principal"]
+            require(set(owner) == {"scope", "account", "credential"} and
+                    isinstance(owner["account"], int) and owner["account"] > 0 and
+                    str(uuid.UUID(owner["credential"])) == owner["credential"],
+                    "Invalid exact principal in protected task")
+            scope = owner["scope"]
+            require(isinstance(scope, str), "Invalid principal scope")
+            require(scope == "control" or
+                    (scope.startswith("site:") and scope[5:] in configured),
+                    "Invalid principal scope in protected task")
+            require(task["context_site"] in configured, "Task context is not a configured site")
+            if kind == "restore":
+                require(task["target_site"] in configured and task["target_site"] != task["context_site"],
+                        "Restore target must be a different configured independent site")
+                exact_digest(task["sha256"])
+            if owner == principal and task["context_site"] == context_site:
+                result.append(task)
+        return result
+
+    def latest(self):
+        for path in (self.install.pending, self.install.last):
+            if path.exists():
+                try:
+                    return read_json(path)
+                except (FileNotFoundError, HostError):
+                    if path.exists() or path.is_symlink():
+                        raise
+        return None
+
+    def worker_active(self):
+        state = unit_state(self.unit)
+        return state["ActiveState"] in ("active", "activating", "reloading", "deactivating")
+
+    @staticmethod
+    def matches(receipt, principal, task, operation=None):
+        web = receipt.get("web", {}) if receipt else {}
+        return (web.get("principal") == principal and web.get("task") == task["id"]
+                and web.get("context_site") == task["context_site"]
+                and (operation is None or web.get("operation_id") == operation))
+
+    def project(self, receipt, principal, tasks):
+        if not receipt or not any(self.matches(receipt, principal, task) for task in tasks):
+            return None
+        result = self.install.transition_summary(receipt)
+        return {key: result[key] for key in ("artifact", "phase", "site", "outcome") if key in result} | {
+            "kind": "update" if result["kind"] == "apply" else result["kind"],
+            "installation": self.install.config["installation"],
+            "drains_installation": True,
+            "operation_id": receipt["web"]["operation_id"], "task": receipt["web"]["task"]}
+
+    def status(self, principal, context_site, stable):
+        tasks = self.tasks(principal, context_site)
+        if not tasks:
+            return None
+        observed = self.install.observe(stable)
+        receipt = self.latest()
+        busy = not stable or self.worker_active()
+        local_health = None
+        if not busy and observed["artifact"]:
+            try:
+                self.install.health(observed["artifact"], 0)
+                local_health = True
+            except HostError:
+                local_health = False
+        return {"installation": observed["installation"],
+                "service_state": observed["service_state"],
+                "artifact": observed["artifact"],
+                "running_exact_artifact": observed["running_exact_artifact"],
+                "owned_loopback_listener": observed["owned_loopback_listener"],
+                "local_health_verified": local_health,
+                "busy": busy,
+                "recovery_required": bool(self.install.pending.exists() or
+                                          (receipt and receipt.get("phase") == "activation_pending")),
+                "tasks": [{"id": task["id"], "kind": task["kind"],
+                           "target_site": task.get("target_site", task["context_site"])} for task in tasks],
+                "latest": self.project(receipt, principal, tasks)}
+
+    def selected(self, principal, context_site, task_id):
+        tasks = self.tasks(principal, context_site)
+        task = next((item for item in tasks if item["id"] == task_id), None)
+        if task is None:
+            raise WebDenied("Web operation not enrolled for the current principal/site")
+        return task
+
+    def arguments(self, task, operation):
+        kind = task["kind"]
+        if kind == "update":
+            receipt = Path(task["receipt"])
+            require(receipt.is_absolute(), "Configure an absolute trusted release receipt")
+            private_file(receipt)
+            archive, digest, release = selected_artifact(None, None, receipt)
+            return (archive, digest, release)
+        if kind == "capture":
+            directory = Path(task["directory"])
+            require(directory.is_absolute(), "Configure an absolute protected capture directory")
+            owned_dir(directory)
+            require(stat.S_IMODE(directory.stat().st_mode) & 0o077 == 0,
+                    "Capture directory must be private to the installation owner")
+            return (task["context_site"], directory.resolve() / (operation + ".zip"), None)
+        bundle = Path(task["bundle"])
+        require(bundle.is_absolute(), "Configure an absolute trusted restore bundle")
+        private_file(bundle)
+        return (task["target_site"], bundle, exact_digest(task["sha256"]))
+
+    def review(self, principal, context_site, task_id, operation):
+        task = self.selected(principal, context_site, task_id)
+        receipt = self.latest()
+        recovering = bool(self.install.pending.exists() or self.install.pending_site_activation()
+                          or (receipt and receipt.get("phase") == "activation_pending"))
+        require(not self.worker_active(), "Installation operation is already running; refresh status")
+        if recovering:
+            require(self.matches(receipt, principal, task, operation),
+                    "A different retained operation requires protected recovery")
+            preview = self.project(receipt, principal, [task])
+            preview["review_digest"] = self.review_digest(task, receipt)
+            return preview, None, None
+        if self.matches(receipt, principal, task, operation):
+            require(receipt["phase"] in ("verified", "cancelled"), "Inspect the exact retained outcome")
+            return self.project(receipt, principal, [task]), None, None
+        args = self.arguments(task, operation)
+        # Existing native previews contain private physical identities/paths.
+        # Keep the original protected diagnostics local; project only the
+        # exact reviewed identities and consequences needed by this operator.
+        with redirect_stdout(io.StringIO()):
+            if task["kind"] == "update":
+                archive, digest, release = args
+                native = self.install.apply(archive, digest, False, 30, True, release)
+                candidate = digest
+                target = context_site
+            else:
+                target, path, digest = args
+                native = self.install.site_operation(task["kind"], target, path, operation, "plan", 30, digest)
+                candidate = native["artifact"]
+        preview = {"kind": task["kind"], "phase": "review_required", "task": task["id"],
+                   "operation_id": operation, "site": target, "artifact": candidate,
+                   "installation": self.install.config["installation"],
+                   "drains_installation": True}
+        preview["review_digest"] = self.review_digest(task, {"native": native, "operation": operation})
+        return preview, native, args
+
+    def review_digest(self, task, reviewed):
+        return hashlib.sha256(json.dumps(
+            {"task": task, "review": reviewed, "configuration": self.install.configuration_identity()},
+            sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+
+    def dispatch(self, principal, context_site, task_id, operation, expected):
+        preview, native, args = self.review(principal, context_site, task_id, operation)
+        if preview["phase"] in ("verified", "cancelled"):
+            return preview
+        require(preview["review_digest"] == exact_digest(expected),
+                "Web operation review changed; review the current target again")
+        task = self.selected(principal, context_site, task_id)
+        if native is not None:
+            require(self.review_digest(task, {"native": native, "operation": operation}) == expected,
+                    "Protected task changed since review")
+            meta = {"principal": principal, "context_site": context_site,
+                    "task": task_id, "operation_id": operation}
+            with redirect_stdout(io.StringIO()):
+                if task["kind"] == "update":
+                    archive, digest, release = args
+                    # The admitted staged tree owns the exact retained build,
+                    # not a mutable browser path or network response.
+                    meta["archive"] = str(archive)
+                    state = self.install.apply(archive, digest, True, 30, False, release,
+                                               native["review_digest"], prepare_web=meta)
+                else:
+                    site, path, digest = args
+                    state = self.install.site_operation(task["kind"], site, path, operation, "apply", 30,
+                        digest, native["review"]["review_digest"], prepare_web=meta)
+            if state["phase"] == "verified":
+                return {**preview, "phase": "verified"}
+        # The exact accepted intent is durable before independent execution.
+        # A failed launch leaves the existing prepared receipt for reentry.
+        receipt = self.latest()
+        require(self.matches(receipt, principal, task, operation), "Web intent was not retained")
+        run(["systemd-run", "--user", "--quiet", "--no-block", "--collect", "--expand-environment=no",
+             f"--unit={self.unit}", "--property=Type=exec",
+             f"--property=EnvironmentFile={self.install.environment}",
+             sys.executable, str(Path(__file__).resolve()), "--root", self.install.root,
+             "web-run", "--operation-id", operation])
+        return {**preview, "phase": "in_progress"}
+
+    def resume(self, operation):
+        receipt = self.latest()
+        require(receipt and receipt.get("web", {}).get("operation_id") == operation,
+                "Exact accepted web intent is missing")
+        require(receipt["phase"] not in ("verified", "cancelled"),
+                "Retained web operation is already terminal")
+        require(receipt["configuration"] == self.install.configuration_identity(),
+                "Protected installation changed; use protected recovery")
+        kind = receipt["kind"]
+        if kind == "apply":
+            self.install.apply(Path(receipt["web"]["archive"]), receipt["candidate"], True, 30)
+        elif kind in ("capture", "restore"):
+            path = Path(receipt["output" if kind == "capture" else "bundle"])
+            self.install.site_operation(kind, receipt["site"], path, receipt["operation_id"], "apply", 30,
+                                        receipt.get("sha256"), receipt["review"]["review_digest"])
+        else:
+            raise HostError("Unsupported retained web operation")
 
 
 class OperatorMenu:
@@ -1254,6 +1525,19 @@ def main():
             operation.add_argument("--expected-review", help="exact digest returned by the reviewed plan")
             operation.add_argument("--health-timeout", type=float, default=30)
     sub.add_parser("status")
+    for name in ("web-status", "web-review", "web-dispatch"):
+        web = sub.add_parser(name)
+        web.add_argument("--scope", required=True)
+        web.add_argument("--account", type=int, required=True)
+        web.add_argument("--credential", required=True)
+        web.add_argument("--site", required=True)
+        if name != "web-status":
+            web.add_argument("--task", required=True)
+            web.add_argument("--operation-id", required=True)
+        if name == "web-dispatch":
+            web.add_argument("--expected-review", required=True)
+    worker = sub.add_parser("web-run")
+    worker.add_argument("--operation-id", required=True)
     menu = sub.add_parser("menu", help="protected task-oriented terminal")
     menu.add_argument("--site")
     for kind in ("capture", "restore"):
@@ -1294,12 +1578,20 @@ def main():
         if args.command == "menu":
             OperatorMenu(install, args.site).run()
             return
-        if args.command == "status":
+        if args.command in ("status", "web-status"):
             with install.observation_lock() as stable:
                 install.load()
-                install.status(stable)
+                if args.command == "status":
+                    install.status(stable)
+                else:
+                    principal = {"scope": args.scope, "account": args.account,
+                                 "credential": str(uuid.UUID(args.credential))}
+                    print(json.dumps(WebOperations(install).status(principal, str(uuid.UUID(args.site)), stable)))
             return
-        with install.locked():
+        lock = install.observation_lock() if args.command in ("web-review", "web-dispatch") else install.locked()
+        with lock as stable:
+            if args.command in ("web-review", "web-dispatch"):
+                require(stable, "Installation operation is busy; refresh status")
             if args.command == "configure":
                 require(1 <= args.port <= 65535, "Choose a valid TCP listening port")
                 require(args.health_host and not any(ord(c) <= 32 or ord(c) == 127 for c in args.health_host),
@@ -1309,7 +1601,19 @@ def main():
             install.load()
             if args.command in ("apply", "restart", "capture", "restore"):
                 require(args.health_timeout > 0 and args.health_timeout < float("inf"), "Health observation timeout must be positive and finite")
-            if args.command in ("plan", "apply"):
+            if args.command in ("web-review", "web-dispatch", "web-run"):
+                web = WebOperations(install)
+                operation = str(uuid.UUID(args.operation_id))
+                if args.command == "web-run":
+                    web.resume(operation)
+                else:
+                    principal = {"scope": args.scope, "account": args.account,
+                                 "credential": str(uuid.UUID(args.credential))}
+                    site, task = str(uuid.UUID(args.site)), str(uuid.UUID(args.task))
+                    result = web.review(principal, site, task, operation)[0] if args.command == "web-review" else web.dispatch(
+                        principal, site, task, operation, args.expected_review)
+                    print(json.dumps(result))
+            elif args.command in ("plan", "apply"):
                 archive, digest, release = selected_artifact(args.artifact, args.sha256, args.release_receipt)
                 install.apply(archive, digest, getattr(args, "yes", False),
                               getattr(args, "health_timeout", 30), args.command == "plan", release,
@@ -1329,6 +1633,9 @@ def main():
                 print("Owned service stopped")
             elif args.command == "remove":
                 install.remove(args.yes)
+    except WebDenied as exc:
+        print(f"AChrix: {exc}", file=sys.stderr)
+        raise SystemExit(3)
     except (HostError, OSError, ValueError, KeyError, TypeError, tarfile.TarError) as exc:
         raise SystemExit(f"Host lifecycle: {exc}") from None
 

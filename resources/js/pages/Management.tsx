@@ -527,7 +527,7 @@ function Shell({p,t}:{p:Props;t:Translate}) {
           <div className="min-w-0 space-y-1"><h2 className="font-semibold">{t('operations')}</h2><p className="text-sm text-slate-600">{t('operations_intro')}</p></div>
           <Link href={operationsUrl} className={secondary}>{t('operations_open')}</Link>
         </section>}
-        {p.screen==='operations'&&p.operations&&<Operations key={p.operations.site} value={p.operations} t={t} back={p.navigation.settings} publication={editorialUrl('publication')} />}
+        {p.screen==='operations'&&p.operations&&ctx&&<Operations key={[p.operations.site,ctx.actor_key].join(':')} ctx={ctx} value={p.operations} t={t} back={p.navigation.settings} publication={editorialUrl('publication')} />}
         {p.screen==='settings'&&p.policy&&<Settings key={target} p={p} t={t}/>}
         {p.screen==='settings'&&ctx&&p.public_settings&&<Suspense fallback={<p role="status">{t('loading_editorial')}</p>}><Editorial key={[ctx.site,ctx.actor_key,'settings'].join(':')} p={p} t={t}/></Suspense>}
         {ctx&&p.screen==='themes'&&p.theme_view&&<Suspense fallback={<p role="status">{t('loading_editorial')}</p>}><Themes key={JSON.stringify([ctx.site,ctx.actor_key,p.theme_view.revision?.theme_id,p.theme_view.revision?.id])} p={p} t={t}/></Suspense>}

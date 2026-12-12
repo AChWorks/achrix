@@ -61,6 +61,8 @@ pub(super) fn is_action(action: &str) -> bool {
             | "theme-select"
             | "theme-preview"
             | "theme-preview-content"
+            | "host-operation-review"
+            | "host-operation-apply"
     )
 }
 async fn context(actor: &Principal, q: &Selection) -> Result<Uuid> {
@@ -434,6 +436,15 @@ pub(super) async fn post(
     let site = context(actor, q).await?;
     workspace_matches(actor, site, &request, true)?;
     match require(&q.action)? {
+        action @ ("host-operation-review" | "host-operation-apply") => Ok(json(
+            super::operations::host_action(
+                actor,
+                site,
+                payload(&request).await?,
+                action == "host-operation-apply",
+            )
+            .await?,
+        )),
         "theme-save" => Ok(json(
             themes::save(actor, site, payload(&request).await?).await?,
         )),

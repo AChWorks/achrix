@@ -643,6 +643,107 @@ def qualify_managed_capture(helper, install, root, prefix, unit):
     print("PASS: managed capture respects previously stopped service")
 
 
+def qualify_web_operations(helper, install, root, prefix, unit, port, cookies_a, cookies_b, receipt):
+    """Actual management HTTP admission, independent systemd dispatch and retained result."""
+    site = os.environ["SITE_A"]
+    path = "/?view=operations"
+    initial = page(port, path, cookies_a)["props"]
+    check("host" not in initial["operations"], "Ordinary administrator has no implicit host authority")
+    actor = initial["actor"]["id"]
+    check(actor.isdecimal(), "Native principal account ID")
+    credential = query(prefix + "_a", f"SELECT local_credential_id FROM accounts WHERE id={actor}")
+    principal = {"scope": "site:" + site, "account": int(actor), "credential": str(uuid.UUID(credential))}
+    task = str(uuid.uuid4())
+    op = str(uuid.uuid4())
+    capture = root / "web-captures"
+    capture.mkdir(mode=0o700)
+    enrollment = install / "web-operations.json"
+
+    def post(action, intent, cookies=cookies_a, address="/", disconnect=False):
+        current = page(port, address, cookies)["props"]
+        ctx = current["editorial_context"]
+        headers = {"Content-Type": "application/json", "X-CSRF-TOKEN": current["csrf"],
+                   "Accept": "application/json", "Origin": "https://manage-a.example.test",
+                   "Referer": "https://manage-a.example.test" + address,
+                   "X-AChrix-Workspace-Actor": ctx["actor_key"], "X-AChrix-Workspace-Site": ctx["site"]}
+        payload = json.dumps({"draft_json": json.dumps(intent)})
+        try:
+            status, data = http_page(port, address + "?action=host-operation-" + action, cookies, "POST", payload, headers)
+        except (OSError, http.client.HTTPException):
+            if disconnect:
+                return None, None
+            raise
+        return status, json.loads(data) if status == 200 else None
+
+    intent = {"task": task, "operation_id": op}
+    status, _ = post("review", intent)
+    check(status == 403, f"No opt-in must refuse direct operation: HTTP {status}")
+    tasks = [{"id": task, "kind": "capture", "principal": principal, "context_site": site,
+              "directory": str(capture)}]
+    update_task = str(uuid.uuid4())
+    if receipt is not None:
+        tasks.append({"id": update_task, "kind": "update", "principal": principal, "context_site": site,
+                      "receipt": str(receipt)})
+    host.write_json(enrollment, {"installation": os.environ["CONTROL_ID"], "tasks": tasks})
+    enrollment.chmod(0o600)
+    try:
+        current = page(port, path, cookies_a)["props"]["operations"].get("host")
+        check(current and current["local_health_verified"] is True, "Enrolled operator and actual local health")
+        check({t["id"] for t in current["tasks"]} == {t["id"] for t in tasks}, "Only explicitly enrolled tasks")
+        other_status, _ = post("review", intent, cookies_b, "/team")
+        check(other_status == 403, f"Other site/member cannot admit enrolled operation: HTTP {other_status}")
+        status, review = post("review", intent)
+        check(status == 200 and review["site"] == site and review["phase"] == "review_required",
+              f"Exact capture review: HTTP {status}, {review}")
+        before = host.unit_state(unit)["MainPID"]
+        status, _ = post("apply", {**intent, "review_digest": "0"*64})
+        check(status == 409 and host.unit_state(unit)["MainPID"] == before
+              and not (install / "transition.json").exists(), "Stale reviewed digest refused before drain")
+        status, result = post("apply", {**intent, "review_digest": review["review_digest"]}, disconnect=True)
+        check(status in (200, None), f"Actual HTTP dispatch: {status}, {result}")
+        # The application may already be stopping before the HTTP reply.
+        # Independently observe the exact retained native receipt and service.
+        end = time.monotonic() + 90
+        while time.monotonic() < end:
+            if (install / "last-transition.json").exists():
+                last = host.read_json(install / "last-transition.json")
+                if last.get("web", {}).get("operation_id") == op and last.get("phase") == "verified":
+                    break
+            time.sleep(.25)
+        else:
+            pending = install / "transition.json"
+            raise AssertionError(f"Web capture did not verify; retained phase: {host.read_json(pending).get('phase') if pending.exists() else 'none'}")
+        check((capture / (op + ".zip")).is_file(), "Exact retained capture file")
+        check(host.unit_state(unit)["MainPID"] != before, "Actual managed application drained and restarted")
+        assert_actor(port, "/", cookies_a)
+        assert_actor(port, "/team", cookies_b)
+        current = page(port, path, cookies_a)["props"]["operations"]["host"]
+        check(current["latest"]["operation_id"] == op and current["latest"]["phase"] == "verified",
+              "Fresh management reentry observes verified exact native receipt")
+        status, replay = post("review", intent)
+        check(status == 200 and replay["phase"] == "verified", "Exact reviewed operation reentry is not a new capture")
+        check(len(list(capture.glob("*.zip"))) == 1, "No duplicate capture on reentry")
+        print("PASS: explicit exact web enrollment, denied cross-site/member, stale review refusal, actual detached native capture, restarted service and verified receipt reentry")
+        if receipt is not None:
+            update = {"task": update_task, "operation_id": str(uuid.uuid4())}
+            status, review = post("review", update)
+            check(status == 200, f"Enrolled trusted update review: {status}")
+            before = host.unit_state(unit)["MainPID"]
+            status, result = post("apply", {**update, "review_digest": review["review_digest"]})
+            check(status == 200 and result["phase"] == "verified"
+                  and host.unit_state(unit)["MainPID"] == before, f"Same exact build reverified without drain: {status}, {result}")
+            current = page(port, path, cookies_a)["props"]["operations"]["host"]
+            check(current["latest"]["operation_id"] == update["operation_id"] and current["latest"]["phase"] == "verified",
+                  "No-op update has durable exact receipt")
+            print("PASS: actual authorized web update review, exact no-op verification and durable receipt")
+    finally:
+        enrollment.unlink(missing_ok=True)
+        state = host.unit_state(unit.removesuffix(".service") + "-web-operation.service")
+        if state["ActiveState"] in ("active", "activating"):
+            # Only our dedicated disposable fixture coordinator.
+            command("systemctl", "--user", "stop", unit.removesuffix(".service") + "-web-operation.service")
+
+
 def fixture():
     check(os.environ.get("ACHRIX_TEST_POSTGRES") == "1", "Disposable PostgreSQL required")
     prefix = os.environ["FIXTURE_PREFIX"]
@@ -763,6 +864,7 @@ def fixture():
         invoke(helper, install, "restart")
         assert_actor(port, "/", cookies_a)
         qualify_managed_capture(helper, install, root, prefix, unit)
+        qualify_web_operations(helper, install, root, prefix, unit, port, cookies_a, cookies_b, receipt)
         assert_actor(port, "/", cookies_a)
         assert_actor(port, "/team", cookies_b)
         # Refuse unknown release files before any service effect.

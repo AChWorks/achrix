@@ -115,8 +115,8 @@ async function checkManagementBrowser(page, context, { management, control, publ
     await page.getByRole("link",{name:"Open operations",exact:true}).focus();
     await page.keyboard.press("Enter");
     await page.getByRole("heading",{name:"Operations",exact:true}).waitFor();
-    check(await page.getByText("Responded to this request",{exact:true}).count()===1,"Management response must not imply host service health");
-    check(await page.getByText("Host maintenance",{exact:true}).count()===1,"Host authority guidance visible");
+    await page.locator("#operations-status").locator("..").getByText("Responded to this request",{exact:true}).waitFor();
+    await page.getByRole("heading",{name:"Host maintenance",exact:true}).waitFor();
     await page.getByRole("button",{name:"Refresh status",exact:true}).click();
     await page.getByRole("button",{name:"Refresh status",exact:true}).waitFor();
     const operationsPattern = url => url.searchParams.get("view")==="operations";

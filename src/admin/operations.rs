@@ -3,13 +3,14 @@
 //! inferred from ordinary site or Control administration.
 use crate::{
     accounts::{self, Principal},
-    config::topology::Scope,
+    config::topology::{Scope, Topology},
     lifecycle,
     publication::store,
     sites::catalog,
 };
-use laravel::Result;
-use serde::Serialize;
+use laravel::{Result, process::Process};
+use serde::{Deserialize, Serialize};
+use std::{ffi::OsString, path::PathBuf};
 use uuid::Uuid;
 
 #[derive(Serialize)]
@@ -23,6 +24,9 @@ pub(super) struct OperationsView {
     active_generation: Option<String>,
     prepared_operation: Option<String>,
     diagnostic: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    host: Option<HostView>,
+    host_unavailable: bool,
 }
 
 pub(super) async fn view(actor: &Principal, site: Uuid) -> Result<OperationsView> {
@@ -41,6 +45,8 @@ pub(super) async fn view(actor: &Principal, site: Uuid) -> Result<OperationsView
         active_generation: None,
         prepared_operation: None,
         diagnostic: None,
+        host: None,
+        host_unavailable: false,
     };
     // Use the same retained generation/root/operation observation as the
     // protected transfer status. Never return paths, raw receipts or other
@@ -83,5 +89,212 @@ pub(super) async fn view(actor: &Principal, site: Uuid) -> Result<OperationsView
             result.diagnostic = Some(diagnostic.to_string());
         }
     }
+    if let Some(host) = HostContext::discover() {
+        match host.call(actor, site, "web-status", None).await {
+            Ok(value) => match serde_json::from_value(value) {
+                Ok(value) => result.host = value,
+                Err(_) => result.host_unavailable = true,
+            },
+            Err(_) => result.host_unavailable = true,
+        }
+    }
     Ok(result)
+}
+
+#[derive(Deserialize, Serialize)]
+struct HostTask {
+    id: Uuid,
+    kind: String,
+    target_site: Uuid,
+}
+
+#[derive(Deserialize, Serialize)]
+struct HostReceipt {
+    kind: String,
+    artifact: Option<String>,
+    phase: String,
+    site: Option<Uuid>,
+    outcome: Option<String>,
+    operation_id: Uuid,
+    task: Uuid,
+}
+
+#[derive(Deserialize, Serialize)]
+struct HostView {
+    installation: Uuid,
+    service_state: String,
+    artifact: Option<String>,
+    running_exact_artifact: Option<bool>,
+    owned_loopback_listener: Option<bool>,
+    local_health_verified: Option<bool>,
+    busy: bool,
+    recovery_required: bool,
+    tasks: Vec<HostTask>,
+    latest: Option<HostReceipt>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct HostRequest {
+    task: Uuid,
+    operation_id: Uuid,
+    review_digest: Option<String>,
+}
+
+#[derive(Deserialize, Serialize)]
+pub(super) struct HostReview {
+    kind: String,
+    phase: String,
+    task: Uuid,
+    operation_id: Uuid,
+    site: Option<Uuid>,
+    artifact: Option<String>,
+    installation: Option<Uuid>,
+    drains_installation: Option<bool>,
+    review_digest: Option<String>,
+    outcome: Option<String>,
+}
+
+struct HostContext {
+    root: PathBuf,
+    helper: PathBuf,
+}
+
+impl HostContext {
+    /// Discover only the actual managed artifact tree. No request can
+    /// nominate a host root, executable, local resource path or command.
+    fn discover() -> Option<Self> {
+        let base = laravel::config().app.base_path.canonicalize().ok()?;
+        if base.file_name()?.to_str()? != "tree" {
+            return None;
+        }
+        let slot = base.parent()?;
+        let digest = slot.file_name()?.to_str()?;
+        if !valid_digest(digest) {
+            return None;
+        }
+        let releases = slot.parent()?;
+        if releases.file_name()?.to_str()? != "releases" {
+            return None;
+        }
+        let root = releases.parent()?.to_path_buf();
+        if !root.join("web-operations.json").is_file()
+            || root.join("current").canonicalize().ok()? != base
+        {
+            return None;
+        }
+        let metadata: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(root.join("host.json")).ok()?).ok()?;
+        let config = laravel::config();
+        let topology = config.section::<Topology>();
+        if metadata["installation"].as_str()? != topology.identity(Scope::Control).to_string()
+            || PathBuf::from(metadata["topology"].as_str()?)
+                .canonicalize()
+                .ok()?
+                != PathBuf::from(std::env::var_os("ACHRIX_TOPOLOGY_FILE")?)
+                    .canonicalize()
+                    .ok()?
+        {
+            return None;
+        }
+        let helper = base.join("scripts/host-lifecycle.py");
+        if helper.canonicalize().ok()? != helper {
+            return None;
+        }
+        Some(Self { root, helper })
+    }
+
+    async fn call(
+        &self,
+        actor: &Principal,
+        site: Uuid,
+        action: &'static str,
+        intent: Option<&HostRequest>,
+    ) -> Result<serde_json::Value> {
+        // Native current grant, exact credential and verified ingress
+        // remain authoritative. A protected local enrollment is additional
+        // explicit host authority, never a new account or OS privilege.
+        accounts::authorize_management(actor, Scope::Site(site)).await?;
+        let mut args = vec![
+            OsString::from("python3"),
+            self.helper.as_os_str().to_owned(),
+            "--root".into(),
+            self.root.as_os_str().to_owned(),
+            action.into(),
+            "--scope".into(),
+            actor.scope().connection_name().into(),
+            "--account".into(),
+            actor.account_id().to_string().into(),
+            "--credential".into(),
+            actor.credential_id()?.to_string().into(),
+            "--site".into(),
+            site.to_string().into(),
+        ];
+        if let Some(intent) = intent {
+            args.extend([
+                "--task".into(),
+                intent.task.to_string().into(),
+                "--operation-id".into(),
+                intent.operation_id.to_string().into(),
+            ]);
+            if action == "web-dispatch" {
+                let digest = intent
+                    .review_digest
+                    .as_deref()
+                    .filter(|value| valid_digest(value))
+                    .ok_or_else(|| laravel::abort(422))?;
+                args.extend(["--expected-review".into(), digest.into()]);
+            }
+        }
+        let diagnostic = Uuid::new_v4();
+        let output = Process::new(args).forever().run().await.map_err(|_| {
+            eprintln!("Host operation observation unavailable: site={site} action={action} diagnostic={diagnostic}");
+            laravel::abort_with(503, "host_operation_unconfirmed")
+        })?;
+        if output.failed() {
+            // Detailed native error stays in the protected service journal.
+            // Never expose private path/configuration details to the browser.
+            eprintln!(
+                "Host operation not confirmed: site={site} action={action} diagnostic={diagnostic} exit={:?} error={}",
+                output.exit_code(),
+                output.error_output()
+            );
+            if output.exit_code() == Some(3) {
+                return Err(laravel::abort(403));
+            }
+            return Err(laravel::abort_with(409, "host_operation_review_required"));
+        }
+        serde_json::from_slice(output.output_bytes()).map_err(|_| {
+            eprintln!("Invalid host operation response: site={site} action={action} diagnostic={diagnostic}");
+            laravel::abort_with(503, "host_operation_unconfirmed")
+        })
+    }
+}
+
+fn valid_digest(value: &str) -> bool {
+    value.len() == 64
+        && value
+            .bytes()
+            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+}
+
+pub(super) async fn host_action(
+    actor: &Principal,
+    site: Uuid,
+    intent: HostRequest,
+    dispatch: bool,
+) -> Result<HostReview> {
+    accounts::authorize_management(actor, Scope::Site(site)).await?;
+    if intent.task.is_nil() || intent.operation_id.is_nil() {
+        return Err(laravel::abort(422));
+    }
+    let host = HostContext::discover().ok_or_else(|| laravel::abort(403))?;
+    let action = if dispatch {
+        "web-dispatch"
+    } else {
+        "web-review"
+    };
+    let result = host.call(actor, site, action, Some(&intent)).await?;
+    serde_json::from_value(result)
+        .map_err(|_| laravel::abort_with(503, "host_operation_unconfirmed"))
 }
