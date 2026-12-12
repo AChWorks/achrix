@@ -4,6 +4,7 @@
 mod assets;
 mod editorial;
 mod language;
+mod operations;
 pub use assets::serve_asset;
 
 pub(crate) fn verify_setup_resources() -> Result<()> {
@@ -327,6 +328,12 @@ async fn show(auth: Auth<Principal>, session: Session, request: Request) -> Resu
                     .with("shared_creation_id", Uuid::new_v4().to_string())
                     .with("link_creation_id", Uuid::new_v4().to_string());
             }
+        }
+        "operations" => {
+            let Scope::Site(site) = target else {
+                return Err(laravel::abort(404));
+            };
+            page = page.with("operations", operations::view(&actor, site).await?);
         }
         "settings" => {
             page = page.with("policy", sessions::idle_policy(&actor, target).await?);

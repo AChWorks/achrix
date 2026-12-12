@@ -112,6 +112,35 @@ async function checkManagementBrowser(page, context, { management, control, publ
     await page.getByRole("heading", {name:"Accounts",exact:true}).first().waitFor();
     await page.getByRole("link", {name:"Settings",exact:true}).click();
     await page.getByRole("heading", {name:"Settings",exact:true}).first().waitFor();
+    await page.getByRole("link",{name:"Open operations",exact:true}).focus();
+    await page.keyboard.press("Enter");
+    await page.getByRole("heading",{name:"Operations",exact:true}).waitFor();
+    await page.locator("#operations-status").locator("..").getByText("Responded to this request",{exact:true}).waitFor();
+    await page.getByRole("heading",{name:"Host maintenance",exact:true}).waitFor();
+    await page.getByRole("button",{name:"Refresh status",exact:true}).click();
+    await page.getByRole("button",{name:"Refresh status",exact:true}).waitFor();
+    const operationsPattern = url => url.searchParams.get("view")==="operations";
+    const abortObservation = route => route.abort("internetdisconnected");
+    await page.route(operationsPattern,abortObservation);
+    await page.getByRole("button",{name:"Refresh status",exact:true}).click();
+    await page.getByRole("alert").filter({hasText:"Refresh was not confirmed."}).waitFor();
+    await page.unroute(operationsPattern,abortObservation);
+    await page.getByRole("button",{name:"Refresh status",exact:true}).click();
+    await page.getByRole("button",{name:"Refresh status",exact:true}).waitFor();
+    check(await page.getByRole("alert").filter({hasText:"Refresh was not confirmed."}).count()===0,"Reconnection clears stale observation warning");
+    await page.locator("summary").filter({hasText:"Details"}).focus();
+    await page.keyboard.press("Enter");
+    check(await page.getByText("Site identity",{exact:true}).isVisible(),"Keyboard expands operation details");
+    await page.locator("#interface-language").selectOption("fa");
+    await page.waitForFunction(()=>document.documentElement.dir==="rtl");
+    for (const width of [390,1280]){
+        await page.setViewportSize({width,height:844});
+        check(await page.evaluate(()=>document.documentElement.scrollWidth<=window.innerWidth),"Operations RTL overflow");
+    }
+    await page.locator("#interface-language").selectOption("en");
+    await page.waitForFunction(()=>document.documentElement.dir==="ltr");
+    await page.getByRole("link",{name:"Back to settings",exact:true}).click();
+    await page.getByRole("heading",{name:"Settings",exact:true}).first().waitFor();
     check(await page.evaluate(() => window.achrixNavigationMarker === true),
         "Ordinary management navigation must not reload the document");
     await page.locator("#interface-language").selectOption("fa");

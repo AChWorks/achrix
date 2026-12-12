@@ -36,7 +36,11 @@ use std::{
 use uuid::Uuid;
 
 mod collections;
+mod transfer;
 use collections::{archive_navigation, archives, latest_entries, same_listing};
+pub(crate) use transfer::{
+    prepare_transferred_publication, transfer_status, verify_transferred_projection,
+};
 
 fn identity(value: &str) -> Result<String> {
     Ok(parse_id(value)
@@ -390,6 +394,14 @@ struct Delta {
     routes: Vec<Route>,
     collections: Vec<Collection>,
     archive_memberships: Vec<ArchiveMembership>,
+    /// A binding move replaces the live route index, not its history. Keep
+    /// the exact prior index in this generation's durable operation delta.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    replaced_routes: Option<Vec<Route>>,
+    /// The actual reviewed destination addresses travel with the existing
+    /// operation receipt, not a separate transfer-state journal.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    transfer_target: Option<transfer::TransferBindings>,
 }
 #[derive(Clone, Debug, Deserialize, Serialize)]
 struct ArchiveMembership {
@@ -625,6 +637,12 @@ struct PresentationSelection {
     previous_theme: Theme,
     expected_dependencies: Option<String>,
 }
+struct Reprojection {
+    previous: Binding,
+    binding: Binding,
+    claims: OriginClaims,
+}
+
 async fn plan(
     conn: &db::Connection,
     site: Uuid,
@@ -632,14 +650,23 @@ async fn plan(
     base: Option<Uuid>,
     mut changes: Vec<Change>,
     selection: PresentationSelection,
+    reprojection: Option<Reprojection>,
 ) -> Result<(Delta, BTreeMap<String, Artifact>, ProjectionWork)> {
-    let binding = catalog::find(&site.to_string())
-        .await?
-        .filter(|s| s.enabled)
-        .ok_or_else(|| laravel::abort(404))?
-        .public_binding()?;
-    let claims =
-        OriginClaims::load(laravel::config().section::<Topology>(), binding.origin()).await?;
+    let (binding, claims, previous_binding) = match reprojection {
+        Some(target) => (target.binding, target.claims, Some(target.previous)),
+        None => {
+            let binding = catalog::find(&site.to_string())
+                .await?
+                .filter(|s| s.enabled)
+                .ok_or_else(|| laravel::abort(404))?
+                .public_binding()?;
+            let claims =
+                OriginClaims::load(laravel::config().section::<Topology>(), binding.origin())
+                    .await?;
+            (binding, claims, None)
+        }
+    };
+    let rebuilding = previous_binding.is_some();
     let claim_identity = claims.identity()?;
     let settings = settings::value(conn, selection.revision.as_deref()).await?;
     let refresh_archives = selection.refresh_renderer || settings.archives_differ(&selection.prior);
@@ -716,11 +743,13 @@ async fn plan(
                 },
             )?;
         }
-        let old_owner = format!("theme:{}", selection.previous_theme.asset_identity()?);
-        let previous:Vec<Route>=db::query!(conn,"SELECT route,owner_key,status,target FROM publication_routes WHERE owner_key={old_owner} AND status='active'").select_as().await?;
-        for route in previous {
-            if !paths.contains(&route.route) {
-                plan.add(route.route, route.owner_key, Artifact::Gone)?;
+        if !rebuilding {
+            let old_owner = format!("theme:{}", selection.previous_theme.asset_identity()?);
+            let previous:Vec<Route>=db::query!(conn,"SELECT route,owner_key,status,target FROM publication_routes WHERE owner_key={old_owner} AND status='active'").select_as().await?;
+            for route in previous {
+                if !paths.contains(&route.route) {
+                    plan.add(route.route, route.owner_key, Artifact::Gone)?;
+                }
             }
         }
     }
@@ -863,7 +892,12 @@ async fn plan(
         let id = &change.content_id;
         let owner = format!("content:{id}");
         buckets.insert(id[..2].to_owned());
-        for route in by_owner.remove(&owner).unwrap_or_default() {
+        for route in by_owner
+            .remove(&owner)
+            .into_iter()
+            .flatten()
+            .filter(|_| !rebuilding)
+        {
             if change.route.as_ref() == Some(&route.route) {
                 continue;
             }
@@ -881,7 +915,7 @@ async fn plan(
         .iter()
         .filter(|r| !wanted_media.contains_key(*r))
         .collect::<Vec<_>>();
-    if !removed.is_empty() {
+    if !rebuilding && !removed.is_empty() {
         let removed = serde_json::to_value(removed)?;
         let routes:Vec<Route>=db::query!(conn,r#"SELECT r.route,r.owner_key,r.status,r.target
             FROM jsonb_to_recordset({removed}::jsonb) AS removed("mediaId" uuid,"sourceRevision" uuid)
@@ -1023,7 +1057,8 @@ async fn plan(
     let collection_bucket = "collections";
     let old_archives = archive_page_counts(&previous_collections);
     let new_archives = archive_page_counts(&collections);
-    if settings.discovery.noindex != selection.prior.discovery.noindex
+    if rebuilding
+        || settings.discovery.noindex != selection.prior.discovery.noindex
         || old_archives != new_archives
         || !collections.contains_key(&("sitemap".into(), collection_bucket.into()))
     {
@@ -1112,7 +1147,17 @@ async fn plan(
             Artifact::Gone,
         )?;
     }
-    plan.validate_routes().await?;
+    let replaced_routes = if let Some(previous) = &previous_binding {
+        let retained: Vec<Route> = conn
+            .query("SELECT route,owner_key,status,target FROM publication_routes ORDER BY route")
+            .select_as()
+            .await?;
+        transfer::retain_route_history(&mut plan, previous, &changes, &retained)?;
+        Some(retained)
+    } else {
+        plan.validate_routes().await?;
+        None
+    };
     let delta = Delta {
         settings_revision: selection.revision,
         expected_dependencies: selection.expected_dependencies,
@@ -1126,6 +1171,8 @@ async fn plan(
         routes: plan.routes.into_values().collect(),
         collections: updated,
         archive_memberships,
+        replaced_routes,
+        transfer_target: None,
     };
     Ok((delta, plan.artifacts, plan.work))
 }
@@ -1325,6 +1372,14 @@ async fn finish(tx: &mut db::Transaction<'_>, op: &Operation) -> Result<()> {
         let memberships = serde_json::to_value(&delta.archive_memberships)?;
         db::query!(tx,"UPDATE publication_content p SET archive_page=m.page FROM jsonb_to_recordset({memberships}::jsonb) AS m(content_id uuid,page integer) WHERE p.content_id=m.content_id AND p.archive_page IS DISTINCT FROM m.page").statement().await?;
     }
+    if delta.replaced_routes.is_some() {
+        // This transaction replaces only the derived live route index.
+        // Earlier generation roots, operations and the exact previous
+        // index in the current receipt remain retained.
+        tx.query("DELETE FROM publication_routes")
+            .statement()
+            .await?;
+    }
     if !delta.routes.is_empty() {
         let routes = serde_json::to_value(&delta.routes)?;
         db::query!(tx,"INSERT INTO publication_routes(route,owner_key,status,target) SELECT route,owner_key,status,target FROM jsonb_to_recordset({routes}::jsonb) AS r(route text,owner_key text,status text,target text) ON CONFLICT(route) DO UPDATE SET status=excluded.status,target=excluded.target WHERE publication_routes.owner_key=excluded.owner_key").statement().await?;
@@ -1512,7 +1567,7 @@ pub async fn apply(actor: &Principal, site: Uuid, request: Apply) -> Result<Appl
     };
     let base = optional_id(s.root_id.clone())?;
     let (delta, artifacts, projections) =
-        plan(&conn, site, &tree, base, changes, selection).await?;
+        plan(&conn, site, &tree, base, changes, selection, None).await?;
     // A disconnected HTTP caller must not release the publication lock while
     // the blocking stage still writes its unregistered immutable nodes.
     let (_lock, stage) =

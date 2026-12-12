@@ -8,7 +8,7 @@ use laravel::{
     db,
     http::{Middleware, Next, Request, Response},
     task,
-    testing::{MakesHttpRequests, TestResponse},
+    testing::{MakesConsoleRequests, MakesHttpRequests, TestResponse},
     time::ToSpan,
 };
 use serde_json::{Value, json};
@@ -29,6 +29,8 @@ mod publication_http;
 mod publication_recovery;
 #[path = "support/themes.rs"]
 mod themes;
+#[path = "support/transfer_executable.rs"]
+mod transfer_executable;
 
 const A: &str = "https://manage-a.example.test/";
 const B: &str = "https://manage-a.example.test/team";
@@ -265,6 +267,23 @@ async fn postgres_web_management() -> Result<()> {
     .await;
     let policy = props(&settings);
     assert_eq!(policy["selected_address"], B);
+    let ops = page(
+        &app,
+        &format!("{CONTROL}?view=operations&site={SITE_B}"),
+        Some(&control),
+    )
+    .await;
+    let operations = props(&ops)["operations"].clone();
+    assert_eq!(operations["site"], SITE_B);
+    assert_eq!(operations["management_address"], B);
+    assert_eq!(operations["database_ready"], true);
+    assert!(operations.get("host").is_none());
+    assert!(operations.get("configuration").is_none());
+    assert!(
+        props(&page(&app, &format!("{B}?view=operations"), None).await)
+            .get("operations")
+            .is_none()
+    );
     let original = policy["policy"]["override_minutes"].clone();
     let saved = action(
         &app,
@@ -395,6 +414,16 @@ async fn postgres_web_management() -> Result<()> {
         json!({"administrator":false,"content_read":false,"draft_edit":true,"theme_author":false})
     );
     assert_eq!(props(&member)["screen"], "overview");
+    page(&app, &format!("{B}?view=operations"), Some(&member))
+        .await
+        .assert_status(403);
+    page(
+        &app,
+        &format!("{B}?view=operations&site=10000000-0000-4000-8000-000000000002"),
+        Some(&member),
+    )
+    .await
+    .assert_status(403);
     println!(
         "PASS: actual selected-site local creation, exact retained retry, grants and whitespace-preserving member login"
     );
@@ -2391,6 +2420,15 @@ async fn postgres_editorial_publication() -> Result<()> {
     .await?;
 
     public_settings::root(&app, &fresh, &tree, id, revision).await?;
+    let status = page(&app, &format!("{A}?view=operations"), Some(&fresh)).await;
+    let status = props(&status)["operations"].clone();
+    assert_eq!(status["publication_state"], "confirmed");
+    let publication = page(&app, &format!("{A}?view=publication"), Some(&fresh)).await;
+    assert_eq!(
+        status["active_generation"],
+        props(&publication)["publication_review"]["active_generation"]
+    );
+
     println!(
         "PASS: native editorial, exact receipt and conflicts, private Media/preview, site ownership, explicit publication, coherent correction and withdrawal"
     );
@@ -2702,4 +2740,499 @@ async fn postgres_publication_growth() -> Result<()> {
 #[ignore = "requires disposable PostgreSQL and built UI from scripts/check-postgres.sh"]
 async fn postgres_themes() -> Result<()> {
     themes::run(&application()).await
+}
+
+#[laravel::test]
+#[ignore = "requires the populated disposable source before capture"]
+async fn postgres_transfer_source() -> Result<()> {
+    use app::themes::model::Theme;
+    use uuid::Uuid;
+    let app = application();
+    let signed = login(&app, A, "owner", "synthetic-local-a-password", "local").await;
+    let settings = page(
+        &app,
+        props(&signed)["navigation"]["settings"].as_str().unwrap(),
+        Some(&signed),
+    )
+    .await;
+    let saved = action(
+        &app,
+        props(&settings)["navigation"]["save_settings"]
+            .as_str()
+            .unwrap(),
+        &settings,
+        json!({"minutes":480,"inherit":false}),
+    )
+    .await;
+    assert_eq!(props(&saved)["policy"]["override_minutes"], 480);
+    let review = || async {
+        let r = app
+            .get(format!("{A}?action=publication-review"))
+            .with_cookies_from(&signed)
+            .await;
+        r.assert_ok();
+        r.json()
+    };
+    #[derive(db::FromRow)]
+    struct FixtureMedia {
+        media_id: String,
+        source_id: String,
+    }
+    let media = app.scope(async || {
+        let c = db::connection("site:10000000-0000-4000-8000-000000000002")?;
+        c.query("SELECT s.media_id::text AS media_id,s.id::text AS source_id FROM media_sources s JOIN media_representations r ON r.source_id=s.id ORDER BY s.id LIMIT 1").select_one_as::<FixtureMedia>().await
+    }).await?.expect("source fixture has prepared Media");
+    let id = Uuid::new_v4();
+    let mut draft = json!({"operation_id":Uuid::new_v4(),"content_id":id,"expected_head":null,
+    "kind":"post","schema_version":1,"title":"Transfer active article",
+    "description":"Retained transfer projection","route":"/transfer-old",
+    "language":"en","direction":"ltr","document":{"type":"doc","content":[
+      {"type":"paragraph","content":[{"type":"text","text":"Transfer active body"}]},
+      {"type":"mediaReference","attrs":{"mediaId":media.media_id,"sourceRevision":media.source_id,"alt":"Retained Media"}}
+    ]}});
+    let mut saved = editorial_action(&app, A, &signed, "content-save", draft.clone()).await;
+    saved.assert_ok();
+    let mut revision = saved.json()["receipt"]["revision_id"].clone();
+    let select = async |content: Value, rev: Value| {
+        let r = review().await;
+        editorial_action(&app,A,&signed,"publication-select",json!({"content_id":content,"revision_id":rev,"expected_intent":r["intent_version"],"expected_generation":r["active_generation"]})).await.assert_ok();
+    };
+    select(json!(id), revision.clone()).await;
+    let apply = || async {
+        let r = review().await;
+        let result=editorial_action(&app,A,&signed,"publication-apply",json!({"operation_id":Uuid::new_v4(),"expected_intent":r["intent_version"],"expected_generation":r["active_generation"],"expected_dependencies":r["dependency_digest"]})).await;
+        result.assert_ok();
+        assert_eq!(result.json()["state"], "confirmed");
+    };
+    apply().await;
+    draft["operation_id"] = json!(Uuid::new_v4());
+    draft["expected_head"] = revision;
+    draft["route"] = json!("/transfer-active");
+    saved = editorial_action(&app, A, &signed, "content-save", draft.clone()).await;
+    saved.assert_ok();
+    revision = saved.json()["receipt"]["revision_id"].clone();
+    select(json!(id), revision.clone()).await;
+    let mut theme = Theme::builtin();
+    theme.name = "Transfer active theme".into();
+    theme
+        .sources
+        .css
+        .push_str("\n/* transfer-active-theme */\n");
+    let theme_id = Uuid::new_v4();
+    let active_theme = Uuid::new_v4();
+    editorial_action(
+        &app,
+        A,
+        &signed,
+        "theme-save",
+        json!({"theme_id":theme_id,"revision_id":active_theme,"expected_head":null,"source":theme}),
+    )
+    .await
+    .assert_ok();
+    let r = review().await;
+    editorial_action(&app,A,&signed,"theme-select",json!({"revision_id":active_theme,"expected_intent":r["intent_version"],"expected_generation":r["active_generation"]})).await.assert_ok();
+    let settings = app
+        .get(format!("{A}?action=public-settings"))
+        .with_cookies_from(&signed)
+        .await;
+    settings.assert_ok();
+    let settings = settings.json();
+    let mut value = settings["settings"].clone();
+    value["title"] = json!("Transfer active site");
+    value["discovery"]["noindex"] = json!(false);
+    let active_settings = Uuid::new_v4();
+    editorial_action(&app,A,&signed,"public-settings-save",json!({"revision_id":active_settings,"expected_head":settings["head_revision"],"settings":value})).await.assert_ok();
+    let r = review().await;
+    editorial_action(&app,A,&signed,"public-settings-select",json!({"revision_id":active_settings,"expected_intent":r["intent_version"],"expected_generation":r["active_generation"]})).await.assert_ok();
+    apply().await;
+
+    // Pending changes use the actual domain operations, not fixture SQL.
+    draft["operation_id"] = json!(Uuid::new_v4());
+    draft["expected_head"] = revision;
+    draft["title"] = json!("Transfer pending article");
+    draft["route"] = json!("/transfer-draft");
+    saved = editorial_action(&app, A, &signed, "content-save", draft.clone()).await;
+    saved.assert_ok();
+    select(json!(id), saved.json()["receipt"]["revision_id"].clone()).await;
+    draft["operation_id"] = json!(Uuid::new_v4());
+    draft["expected_head"] = Value::Null;
+    draft["content_id"] = json!(Uuid::new_v4());
+    draft["route"] = json!("/transfer-never-published");
+    saved = editorial_action(&app, A, &signed, "content-save", draft.clone()).await;
+    saved.assert_ok();
+    select(
+        draft["content_id"].clone(),
+        saved.json()["receipt"]["revision_id"].clone(),
+    )
+    .await;
+    theme.name = "Transfer pending theme".into();
+    theme
+        .sources
+        .css
+        .push_str("\n/* transfer-pending-theme */\n");
+    let pending_theme = Uuid::new_v4();
+    editorial_action(&app,A,&signed,"theme-save",json!({"theme_id":theme_id,"revision_id":pending_theme,"expected_head":active_theme,"source":theme})).await.assert_ok();
+    let r = review().await;
+    editorial_action(&app,A,&signed,"theme-select",json!({"revision_id":pending_theme,"expected_intent":r["intent_version"],"expected_generation":r["active_generation"]})).await.assert_ok();
+    value["title"] = json!("Transfer pending site");
+    value["discovery"]["noindex"] = json!(true);
+    let pending_settings = Uuid::new_v4();
+    editorial_action(
+        &app,
+        A,
+        &signed,
+        "public-settings-save",
+        json!({"revision_id":pending_settings,"expected_head":active_settings,"settings":value}),
+    )
+    .await
+    .assert_ok();
+    let r = review().await;
+    editorial_action(&app,A,&signed,"public-settings-select",json!({"revision_id":pending_settings,"expected_intent":r["intent_version"],"expected_generation":r["active_generation"]})).await.assert_ok();
+    let r = review().await;
+    assert_eq!(r["active_theme"], json!(active_theme));
+    assert_eq!(r["intended_theme"], json!(pending_theme));
+    assert_eq!(r["active_settings"], json!(active_settings));
+    assert_eq!(r["intended_settings"], json!(pending_settings));
+    assert!(r["pending_count"].as_i64().unwrap() >= 2);
+    // Produce an actual native prepared source operation for the pending
+    // content/Theme/Settings. Fail only its acknowledgement, then recreate
+    // the earlier unselected boundary inside the disposable source fixture.
+    let tree = app::publication::tree::Tree::new(
+        PathBuf::from(std::env::var("FIXTURE_DIR").unwrap()).join("publication-a"),
+    )?;
+    let previous_root = tree.active()?.expect("confirmed source root");
+    app.scope(async || {
+        let conn = db::connection("site:10000000-0000-4000-8000-000000000002")?;
+        conn.query("CREATE FUNCTION fixture_stop_source_confirmation() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION 'fixture source acknowledgement interrupted'; END $$").statement().await?;
+        conn.query("CREATE TRIGGER fixture_stop_source_confirmation BEFORE UPDATE OF active_generation ON publication_state FOR EACH ROW EXECUTE FUNCTION fixture_stop_source_confirmation()").statement().await?;
+        Ok::<(), laravel::Error>(())
+    }).await?;
+    let pending_operation = Uuid::new_v4();
+    let interrupted = editorial_action(&app,A,&signed,"publication-apply",json!({
+        "operation_id":pending_operation,"expected_intent":r["intent_version"],
+        "expected_generation":r["active_generation"],"expected_dependencies":r["dependency_digest"]
+    })).await;
+    interrupted.assert_status(500);
+    let selected_root = tree.active()?.expect("selected prepared source root");
+    assert_ne!(selected_root, previous_root);
+    app.scope(async || {
+        let conn = db::connection("site:10000000-0000-4000-8000-000000000002")?;
+        conn.query("DROP TRIGGER fixture_stop_source_confirmation ON publication_state")
+            .statement()
+            .await?;
+        conn.query("DROP FUNCTION fixture_stop_source_confirmation()")
+            .statement()
+            .await?;
+        Ok::<(), laravel::Error>(())
+    })
+    .await?;
+    tree.activate(Some(selected_root), previous_root)?;
+    let after = review().await;
+    assert_eq!(after["active_generation"], r["active_generation"]);
+    assert_eq!(after["prepared_operation"], json!(pending_operation));
+    assert_eq!(after["pending_count"], r["pending_count"]);
+    assert_eq!(after["intended_theme"], r["intended_theme"]);
+    assert_eq!(after["intended_settings"], r["intended_settings"]);
+    println!(
+        "PASS: populated transfer source has active article, redirect, Media, Theme and Settings with actual unselected prepared publication and separate pending intent"
+    );
+    Ok(())
+}
+
+#[laravel::test]
+#[ignore = "requires independent unregistered restored destination from check-site-capture.sh"]
+async fn postgres_transfer_access_preparation() -> Result<()> {
+    let path = PathBuf::from(std::env::var("ACHRIX_TOPOLOGY_FILE").unwrap());
+    let app = app::app::configure_offline(Env::from_process(), Topology::load(&path)?, path)?
+        .with_env("BCRYPT_ROUNDS", "4")
+        .create();
+    let command = "achrix:recover-transferred-admin --site 10000000-0000-4000-8000-000000000002 --operation-id 40000000-0000-4000-8000-000000000009";
+    application().command(command).await.assert_failed();
+    let credentials = |password: &str, confirm: bool| {
+        app.command(command)
+            .expects_question("Administrator username", "transfer-recovery")
+            .expects_password("Administrator password", password)
+            .expects_password("Confirm password", password)
+            .expects_confirmation("Create this destination recovery administrator?", confirm)
+    };
+    credentials("synthetic-transfer-recovery-password", false)
+        .await
+        .assert_successful();
+    credentials("synthetic-transfer-recovery-password", true)
+        .await
+        .assert_successful();
+    credentials("synthetic-transfer-recovery-password", true)
+        .await
+        .assert_successful();
+    credentials("synthetic-different-recovery-password", true)
+        .await
+        .assert_failed();
+    app.scope(async || {
+        let site = db::connection("site:10000000-0000-4000-8000-000000000002")?;
+        assert_eq!(site.query("SELECT count(*) FROM accounts WHERE creation_id='40000000-0000-4000-8000-000000000009' AND administrator AND enabled").scalar::<i64>().await?, Some(1));
+        assert_eq!(db::connection("control")?.query("SELECT count(*) FROM sites").scalar::<i64>().await?, Some(0));
+        Ok::<(), laravel::Error>(())
+    }).await?;
+    println!(
+        "PASS: destination recovery administrator cancellation, create, exact retry, mismatched password refusal and no registration"
+    );
+    Ok(())
+}
+
+#[laravel::test]
+#[ignore = "requires independent restored destination from check-site-capture.sh"]
+async fn postgres_transferred_site() -> Result<()> {
+    let app = application();
+    let destination = "https://manage-transfer.example.test/ops";
+    let signed = login(
+        &app,
+        destination,
+        "owner",
+        "synthetic-local-a-password",
+        "local",
+    )
+    .await;
+    assert_eq!(props(&signed)["actor"]["id"], "1");
+    let recovered = login(
+        &app,
+        destination,
+        "transfer-recovery",
+        "synthetic-transfer-recovery-password",
+        "local",
+    )
+    .await;
+    assert_ne!(props(&recovered)["actor"]["id"], "1");
+    let posts = page(&app, &format!("{destination}?view=posts"), Some(&signed)).await;
+    assert_eq!(
+        props(&posts)["editorial_context"]["public_address"],
+        "https://transfer.example.test/relocated"
+    );
+    let review = app
+        .get(format!("{destination}?action=publication-review"))
+        .with_cookies_from(&signed)
+        .await;
+    review.assert_ok();
+    let review = review.json();
+    assert!(review["pending_count"].as_i64().unwrap() >= 2);
+    assert!(review["settings_pending"].as_bool().unwrap());
+    assert!(review["theme_pending"].as_bool().unwrap());
+    let tree = app::publication::tree::Tree::new(
+        PathBuf::from(std::env::var("CAPTURE_PROOF").unwrap()).join("destination/publication"),
+    )?;
+    let generation = tree.active()?.expect("active destination generation");
+    let html = std::fs::read_to_string(tree.artifact_path(
+        generation,
+        "/relocated/transfer-active",
+        "html",
+    )?)?;
+    assert!(html.contains("Transfer active article") && html.contains("Transfer active site"));
+    assert!(html.contains("https://transfer.example.test/relocated/transfer-active"));
+    assert!(html.contains("https://transfer.example.test/relocated/_achrix/media/"));
+    assert!(html.contains("https://transfer.example.test/relocated/_achrix/theme/"));
+    assert!(!html.contains("Transfer pending"));
+    assert!(
+        tree.artifact_path(generation, "/transfer-active", "html")
+            .is_err()
+    );
+    assert!(
+        tree.artifact_path(generation, "/relocated/transfer-draft", "html")
+            .is_err()
+    );
+    assert!(
+        tree.artifact_path(generation, "/relocated/transfer-never-published", "html")
+            .is_err()
+    );
+    assert_eq!(
+        std::fs::read_to_string(tree.artifact_path(
+            generation,
+            "/relocated/transfer-old",
+            "redirect"
+        )?)?,
+        "https://transfer.example.test/relocated/transfer-active"
+    );
+    let sitemap = std::fs::read_to_string(tree.artifact_path(
+        generation,
+        "/relocated/sitemap.xml",
+        "xml",
+    )?)?;
+    assert!(sitemap.contains("https://transfer.example.test/relocated/_achrix/sitemaps/"));
+    assert!(!sitemap.contains("https://a.example.test"));
+    if let Some(public) = publication_http::PublicHttp::start(
+        &PathBuf::from(std::env::var("CAPTURE_PROOF").unwrap()).join("destination/publication"),
+    ) {
+        let active = public.request("/relocated/transfer-active", &[]);
+        assert_eq!(active.status, 200);
+        assert!(String::from_utf8_lossy(&active.body).contains("Transfer active article"));
+        let redirect = public.request("/relocated/transfer-old", &[]);
+        assert_eq!(redirect.status, 308);
+        assert_eq!(
+            redirect.header("Location"),
+            Some("https://transfer.example.test/relocated/transfer-active")
+        );
+        for route in [
+            "/transfer-active",
+            "/relocated/transfer-draft",
+            "/relocated/transfer-never-published",
+        ] {
+            assert_eq!(public.request(route, &[]).status, 404);
+        }
+        println!(
+            "PASS: transferred active output and canonical redirect through real Nginx/njs; old and draft paths absent"
+        );
+    }
+    app.scope(async || {
+        let config = laravel::config();
+        let topology = config.section::<Topology>();
+        assert_eq!(
+            topology
+                .identity(app::config::topology::Scope::Control)
+                .to_string(),
+            "40000000-0000-4000-8000-000000000001"
+        );
+        let site = db::connection("site:10000000-0000-4000-8000-000000000002")?;
+        assert!(
+            site.query("SELECT count(*) FROM accounts WHERE shared_installation_id IS NOT NULL")
+                .scalar::<i64>()
+                .await?
+                .unwrap_or_default()
+                > 0
+        );
+        let control = db::connection("control")?;
+        assert_eq!(
+            control
+                .query("SELECT count(*) FROM shared_site_candidates")
+                .scalar::<i64>()
+                .await?,
+            Some(0)
+        );
+        Ok::<(), laravel::Error>(())
+    })
+    .await?;
+
+    // A genuinely restored second site retains its own local identity and
+    // inherited policy. Its independent unpublished state is not affected
+    // by the first site's regeneration.
+    let sibling = "https://manage-transfer.example.test/sibling";
+    let sibling_admin = login(
+        &app,
+        sibling,
+        "guided-owner",
+        "synthetic-guided-password",
+        "local",
+    )
+    .await;
+    assert_eq!(props(&sibling_admin)["actor"]["id"], "1");
+
+    // No source Shared credential may be admitted merely because an old
+    // site reference survives. Exercise real destination sign-in and the
+    // existing Control-authorized selected-site recovery, not a new path.
+    let guest = page(&app, destination, None).await;
+    let refused = action(&app, props(&guest)["navigation"]["sign_in"].as_str().unwrap(), &guest,
+        json!({"login":"web-fixture-shared","password":"synthetic UI shared password","namespace":"shared"})).await;
+    assert_eq!(props(&refused)["screen"], "login");
+    assert!(props(&refused).get("actor").is_none());
+    let control_address = "https://control-transfer.example.test/";
+    app.command("achrix:bootstrap-admin control")
+        .expects_question("Administrator username", "transfer-control-owner")
+        .expects_password(
+            "Administrator password",
+            "synthetic-transfer-control-password",
+        )
+        .expects_password("Confirm password", "synthetic-transfer-control-password")
+        .expects_confirmation("Initialize this administrator?", true)
+        .await
+        .assert_successful();
+    let control = login(
+        &app,
+        control_address,
+        "transfer-control-owner",
+        "synthetic-transfer-control-password",
+        "local",
+    )
+    .await;
+    let target = props(&control)["sites"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|site| site["management_address"] == destination)
+        .unwrap()["manage_url"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let selected = page(&app, &target, Some(&control)).await;
+    let original = app.scope(async || {
+        let conn=db::connection("site:10000000-0000-4000-8000-000000000002")?;
+        conn.query("SELECT jsonb_build_object('id',id::text,'epoch',epoch::text,'installation',shared_installation_id::text,'credential',shared_credential_id::text) FROM accounts WHERE enabled AND local_credential_id IS NULL AND shared_installation_id IS NOT NULL ORDER BY id LIMIT 1").scalar::<Value>().await?.ok_or_else(|| laravel::Error::msg("Missing retained foreign account fixture"))
+    }).await?;
+    let account = props(&selected)["accounts"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["id"] == original["id"])
+        .unwrap()
+        .clone();
+    assert_eq!(account["kind"], "unlinked");
+    let new_login = "restored-shared-member";
+    let password = "synthetic-restored-shared-password";
+    let identity = action(&app, props(&selected)["navigation"]["create_shared"].as_str().unwrap(), &selected,
+        json!({"creation_id":props(&selected)["shared_creation_id"],"login":new_login,"password":password,"password_confirmation":password,"administrator":false,"content_read":false,"draft_edit":false,"theme_author":false})).await;
+    assert_eq!(props(&identity)["notice"], "created");
+    let shared_id = props(&identity)["shared_identities"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["login"] == new_login)
+        .unwrap()["id"]
+        .clone();
+    let form = json!({"account_id":account["id"],"epoch":account["epoch"],"shared_id":shared_id,"confirmed":true});
+    let recovery_url = props(&identity)["navigation"]["recover_shared"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let associated = action(&app, &recovery_url, &identity, form.clone()).await;
+    assert_eq!(props(&associated)["notice"], "associated");
+    let associated_props = props(&associated);
+    let row = associated_props["accounts"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["id"] == account["id"])
+        .unwrap();
+    assert_eq!(row["creation_id"], account["creation_id"]);
+    assert_eq!(row["grants"], account["grants"]);
+    let retry = action(&app, &recovery_url, &associated, form).await;
+    assert_eq!(props(&retry)["notice"], "association_retained");
+    let member = login(&app, destination, new_login, password, "shared").await;
+    assert_eq!(props(&member)["actor"]["id"], account["id"]);
+    assert_eq!(props(&member)["actor"]["grants"], account["grants"]);
+    app.scope(async || {
+        let conn=db::connection("site:10000000-0000-4000-8000-000000000002")?;
+        let id=original["id"].as_str().unwrap();
+        let history: Value=db::query!(conn,"SELECT jsonb_build_object('id',account_id::text,'epoch',account_epoch::text,'installation',installation_id::text,'credential',credential_id::text) FROM account_shared_link_history WHERE account_id={id}::bigint AND reason='explicit_recovery' ORDER BY account_epoch DESC LIMIT 1").scalar().await?.expect("retained original shared reference");
+        assert_eq!(history,original);
+        Ok::<(),laravel::Error>(())
+    }).await?;
+    assert_eq!(tree.active()?, Some(generation));
+    println!(
+        "PASS: real restored foreign identity recovery via destination Control administrator, exact retry, real Shared sign-in, preserved IDs/grants/provenance; independently restored sibling signs in without publication"
+    );
+    Ok(())
+}
+
+#[laravel::test]
+#[ignore = "requires the separate disposable executable source in check-site-capture.sh"]
+async fn postgres_transfer_executable_source() -> Result<()> {
+    transfer_executable::source(&application()).await
+}
+
+#[laravel::test]
+#[ignore = "requires the independently restored executable destination before regeneration"]
+async fn postgres_transfer_executable_reader() -> Result<()> {
+    transfer_executable::reader()
+}
+
+#[laravel::test]
+#[ignore = "requires the independently registered executable destination"]
+async fn postgres_transferred_executable_site() -> Result<()> {
+    transfer_executable::destination(&application()).await
 }

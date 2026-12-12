@@ -26,6 +26,54 @@ struct Retained {
     format: String,
     digest: String,
     profile: Option<String>,
+    byte_count: i64,
+}
+
+async fn retained_entries(connection: &db::Connection) -> Result<Vec<Retained>> {
+    connection.query("SELECT id::text AS source_id,format,digest,NULL::text AS profile,byte_count FROM media_sources UNION ALL SELECT r.source_id::text AS source_id,s.format,r.digest,r.profile,r.byte_count FROM media_representations r JOIN media_sources s ON s.id=r.source_id").select_as().await
+}
+fn retained_key(row: &Retained) -> Result<Option<PathBuf>> {
+    Ok(match row.profile.as_deref() {
+        None => Some(store::original_key_parts(
+            &row.source_id,
+            &row.format,
+            &row.digest,
+        )?),
+        Some(REPRESENTATION_PROFILE) => Some(store::representation_key(
+            &row.source_id,
+            &row.format,
+            &row.digest,
+        )?),
+        Some(_) => None, // a future profile is not a reclamation candidate
+    })
+}
+
+/// Read-only integrity of every known authoritative Media reference at
+/// the quiesced installation capture point. Unknown retained profiles need
+/// a compatible reader; never silently omit their bytes or references.
+pub(crate) async fn verify_capture(site: Uuid) -> Result<()> {
+    let root = store::root(site)?;
+    let connection = db::connection(&Scope::Site(site).connection_name())?;
+    let rows = retained_entries(&connection).await?;
+    task::spawn_blocking(move || {
+        for row in rows {
+            let key = retained_key(&row)?.ok_or_else(|| {
+                Error::msg(
+                    "Cannot verify retained Media representation profile; use a compatible build",
+                )
+            })?;
+            let path = store::verified_file(&root, &key)?;
+            let (digest, bytes) = crate::digest::file(&path)?;
+            if digest != row.digest || bytes != row.byte_count {
+                return Err(Error::msg(format!(
+                    "Retained Media bytes differ: {}",
+                    key.display()
+                )));
+            }
+        }
+        Ok(())
+    })
+    .await?
 }
 
 // Use exact product directory and file shapes; unknown entries, other
@@ -163,17 +211,11 @@ pub async fn reclaim(site: Uuid) -> Result<Reclaimed> {
     let lease_root = root.clone();
     let lease = task::spawn_blocking(move || store::maintenance_lease(&lease_root)).await??;
     let conn = db::connection(&scope.connection_name())?;
-    let rows:Vec<Retained>=conn.query("SELECT id::text AS source_id,format,digest,NULL::text AS profile FROM media_sources UNION ALL SELECT r.source_id::text AS source_id,s.format,r.digest,r.profile FROM media_representations r JOIN media_sources s ON s.id=r.source_id").select_as().await?;
     let mut retained = BTreeSet::new();
-    for row in rows {
-        let key = match row.profile.as_deref() {
-            None => store::original_key_parts(&row.source_id, &row.format, &row.digest)?,
-            Some(REPRESENTATION_PROFILE) => {
-                store::representation_key(&row.source_id, &row.format, &row.digest)?
-            }
-            Some(_) => continue, // preserve unrecognized future profiles
-        };
-        retained.insert(key);
+    for row in retained_entries(&conn).await? {
+        if let Some(key) = retained_key(&row)? {
+            retained.insert(key);
+        }
     }
     task::spawn_blocking(move || {
         let _lease = lease;

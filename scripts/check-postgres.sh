@@ -31,7 +31,9 @@ SQL
     rm -rf -- "$work"
 }
 trap cleanup EXIT
-for scope in control a b guided_control guided_site guided_resume; do
+scopes=(control a b guided_control guided_site guided_resume)
+if [[ -n "${ACHRIX_TEST_HOST_ARTIFACT:-}" ]]; then scopes+=(host_control host_site); fi
+for scope in "${scopes[@]}"; do
     role="${prefix}_$scope"; db="$role"
     admin -d postgres -v role="$role" -v password="$pw" <<'SQL' >/dev/null
 CREATE ROLE :"role" LOGIN PASSWORD :'password';
@@ -66,13 +68,21 @@ guided={'installation_id':'20000000-0000-4000-8000-000000000001','control_databa
 (root/'guided.json').write_text(json.dumps(guided))
 guided['sites'].append({'id':'20000000-0000-4000-8000-000000000003','database_url':url('guided_resume'),'private_root':str(root/'guided-resume')})
 (root/'guided-expanded.json').write_text(json.dumps(guided))
+if e.get('ACHRIX_TEST_HOST_ARTIFACT'):
+    (root/'host-site').mkdir(mode=0o700)
+    (root/'host-empty.json').write_text(json.dumps({'installation_id':'30000000-0000-4000-8000-000000000001',
+        'control_database_url':url('host_control'),'trusted_proxies':['127.0.0.1'],
+        'trusted_hosts':['127.0.0.1','a.example.test','manage-a.example.test'],
+        'sites':[{'id':'30000000-0000-4000-8000-000000000002','database_url':url('host_site'),
+                  'private_root':str(root/'host-site')}]}))
 PY
 unset FIXTURE_PW
 # The actual product UI participates in both one-site and expanded checks.
-test -f public/build/.vite/manifest.json
+resources_root="${ACHRIX_TEST_ARTIFACT_ROOT:-.}"
+test -f "$resources_root/public/build/.vite/manifest.json"
 mkdir -p "$work/public" "$work/resources"
-cp -a public/build "$work/public/"
-cp -a resources/views resources/lang "$work/resources/"
+cp -a "$resources_root/public/build" "$work/public/"
+cp -a "$resources_root/resources/views" "$resources_root/resources/lang" "$work/resources/"
 expect_failure() {
     local scenario="$1" diagnostic="$2"; shift 2
     local log="$work/$scenario.log"
@@ -104,6 +114,25 @@ env ACHRIX_TOPOLOGY_FILE="$GUIDED_TOPOLOGY_FILE" "$app" achrix:ready --site 2000
 env ACHRIX_TOPOLOGY_FILE="$GUIDED_TOPOLOGY_FILE" "$app" achrix:setup --no-interaction
 unset GUIDED_TOPOLOGY_FILE GUIDED_EXPANDED_TOPOLOGY_FILE
 
+"$app" --build-info
+# Native host planning must not initialize an unregistered site or Control.
+"$app" achrix:host-plan >"$work/initial-host-plan.json"
+python3 - "$work/initial-host-plan.json" <<'PYTHON'
+import json,sys
+p=json.load(open(sys.argv[1]))
+assert p["configured_sites"]==2 and p["registered_sites"]==[]
+assert len(p["targets"])==1 and p["targets"][0]["scope"]=="control"
+assert len(p["targets"][0]["pending"])==8
+assert json.loads(p["targets"][0]["database_identity"])["database"]
+PYTHON
+test "$(admin -At -d "${prefix}_control" -c "SELECT to_regclass('public.migrations') IS NULL")" = t
+echo 'PASS: native host plan observes empty Control without mutation'
+expect_failure host-physical-identity-drift "Physical PostgreSQL identity changed" env ACHRIX_EXPECT_DATABASE_IDENTITY=stale ACHRIX_OFFLINE_MIGRATION=1 ACHRIX_MIGRATION_TARGET=control "$app" migrate --force
+test "$(admin -At -d "${prefix}_control" -c "SELECT to_regclass('public.migrations') IS NULL")" = t
+"$app" achrix:status --site "$a" >"$work/initial-status.log" 2>&1
+grep -Fq 'native migration(s) pending' "$work/initial-status.log"
+grep -Fq 'Site registration: missing' "$work/initial-status.log"
+grep -Fq 'Live service, ingress and administrator login are not verified' "$work/initial-status.log"
 expect_failure empty-control-readiness "database is not initialized" "$app" achrix:ready
 expect_failure missing-migration-target "Set ACHRIX_MIGRATION_TARGET" "$app" migrate --force
 # Verify that the native fallback cannot import an implicit schema artifact.
@@ -160,7 +189,7 @@ test "$(admin -At -d "${prefix}_a" -c 'SELECT count(*) FROM migrations')" = 0
 migrate "site:$a"
 migrate "site:$b"
 for scope in control a b; do
-    expected=9; target="site:$a"
+    expected=10; target="site:$a"
     if [[ "$scope" = control ]]; then expected=8; target=control; elif [[ "$scope" = b ]]; then target="site:$b"; fi
     migrate "$target"
     test "$(admin -At -d "${prefix}_$scope" -c 'SELECT count(*) FROM migrations')" = "$expected"
@@ -195,7 +224,7 @@ migrate control
 test "$(admin -At -d "${prefix}_control" -c "SELECT public_base_path='/' AND management_base_path='/' FROM sites WHERE id='$a'")" = t
 test "$(admin -At -d "${prefix}_control" -c 'SELECT idle_minutes FROM interactive_session_defaults')" = 129600
 # Reenter the previous common migration prefix before initial site setup.
-admin -d "${prefix}_a" -c "DROP TABLE theme_state, theme_revisions, themes, theme_assets, public_settings_state, public_settings_revisions, editorial_edit_locks, publication_operations, publication_collections, publication_routes, publication_content, publication_state, publication_generations, publication_edges, publication_nodes, editorial_revision_media, media_representations, media_sources, media_assets, editorial_receipts, editorial_revisions, editorial_content CASCADE; DROP TABLE accounts, credentials; DELETE FROM migrations WHERE migration IN ('0003_accounts','0007_editorial','0008_publication','0009_editorial_locks','0010_media_version_lookup','0011_public_settings','0012_theme_author','0013_themes')" >/dev/null
+admin -d "${prefix}_a" -c "DROP TABLE theme_state, theme_revisions, themes, theme_assets, public_settings_state, public_settings_revisions, editorial_edit_locks, publication_operations, publication_collections, publication_routes, publication_content, publication_state, publication_generations, publication_edges, publication_nodes, editorial_revision_media, media_representations, media_sources, media_assets, editorial_receipts, editorial_revisions, editorial_content CASCADE; DROP TABLE account_shared_link_history, accounts, credentials; DELETE FROM migrations WHERE migration IN ('0003_accounts','0007_editorial','0008_publication','0009_editorial_locks','0010_media_version_lookup','0011_public_settings','0012_theme_author','0013_themes','0015_shared_link_provenance')" >/dev/null
 migrate "site:$a"
 # Exercise the actual one-site configuration before registration of B or
 # creation of a Control administrator. The CLI is registered in the installed
@@ -254,7 +283,7 @@ test "$(admin -At -d "${prefix}_b" -c 'SELECT identity FROM achrix_ownership')" 
 admin -d "${prefix}_a" -c 'ALTER TABLE migrations RENAME TO migrations_saved' >/dev/null
 expect_failure missing-native-history "incompatible migration history" "$app" achrix:ready --site "$a"
 test "$(admin -At -d "${prefix}_a" -c "SELECT to_regclass('public.migrations') IS NULL")" = t
-test "$(admin -At -d "${prefix}_a" -c 'SELECT count(*) FROM migrations_saved')" = 9
+test "$(admin -At -d "${prefix}_a" -c 'SELECT count(*) FROM migrations_saved')" = 10
 expect_failure owned-missing-history-migration "incompatible migration history" env ACHRIX_MIGRATION_TARGET="site:$a" "$app" migrate --force
 admin -d "${prefix}_a" -c 'ALTER TABLE migrations_saved RENAME TO migrations' >/dev/null
 admin -d "${prefix}_b" -c "UPDATE migrations SET migration='retained_unknown_history' WHERE migration='0001_database_ownership'" >/dev/null
@@ -264,7 +293,7 @@ admin -d "${prefix}_b" -c "UPDATE migrations SET migration='0001_database_owners
 "$app" achrix:ready
 # The Control and A prefixes were exercised before initial setup. Reenter
 # B's previous common prefix without touching the retained A administrator.
-admin -d "${prefix}_b" -c "DROP TABLE theme_state, theme_revisions, themes, theme_assets, public_settings_state, public_settings_revisions, editorial_edit_locks, publication_operations, publication_collections, publication_routes, publication_content, publication_state, publication_generations, publication_edges, publication_nodes, editorial_revision_media, media_representations, media_sources, media_assets, editorial_receipts, editorial_revisions, editorial_content CASCADE; DROP TABLE accounts, credentials; DELETE FROM migrations WHERE migration IN ('0003_accounts','0007_editorial','0008_publication','0009_editorial_locks','0010_media_version_lookup','0011_public_settings','0012_theme_author','0013_themes')" >/dev/null
+admin -d "${prefix}_b" -c "DROP TABLE theme_state, theme_revisions, themes, theme_assets, public_settings_state, public_settings_revisions, editorial_edit_locks, publication_operations, publication_collections, publication_routes, publication_content, publication_state, publication_generations, publication_edges, publication_nodes, editorial_revision_media, media_representations, media_sources, media_assets, editorial_receipts, editorial_revisions, editorial_content CASCADE; DROP TABLE account_shared_link_history, accounts, credentials; DELETE FROM migrations WHERE migration IN ('0003_accounts','0007_editorial','0008_publication','0009_editorial_locks','0010_media_version_lookup','0011_public_settings','0012_theme_author','0013_themes','0015_shared_link_provenance')" >/dev/null
 migrate "site:$b"
 test "$(admin -At -d "${prefix}_control" -c 'SELECT count(*) FROM sites')" = 2
 test "$(admin -At -d "${prefix}_a" -c 'SELECT identity FROM achrix_ownership')" = "$a"
@@ -292,6 +321,13 @@ register "$a" https://a.example.test https://manage-a.example.test
 register "$b" https://a.example.test https://manage-a.example.test --public-base-path /news --management-base-path /team
 test "$(admin -At -d "${prefix}_control" -c "SELECT count(*) FROM shared_site_candidates h JOIN credentials c ON c.id=h.credential_id WHERE c.login='web-fixture-shared'")" = 2
 echo 'PASS: exact registration retry reconstructs retained shared membership discovery'
+if [[ "${ACHRIX_TEST_CAPTURE:-}" = 1 ]]; then
+    bash scripts/check-site-capture.sh "$app"
+fi
+"$app" achrix:status --site "$a" >"$work/retained-status.log" 2>&1
+grep -Fq 'Site registration: enabled' "$work/retained-status.log"
+grep -Fq 'Enabled administrator and credential observed' "$work/retained-status.log"
+grep -Fq 'Live service, ingress and administrator login are not verified' "$work/retained-status.log"
 # Native serving refuses conflicting configuration before startup. These
 # paths are disposable fixtures; no real protected installation is used.
 mkdir -p "$work/unsafe/public"
@@ -326,6 +362,12 @@ for attempt in 1 2; do
     kill "$server"; wait "$server" || true; server=
 done
 echo 'PASS: PostgreSQL ownership, native migration targeting/reentry, retained-data refusal, independent grants, catalog retry, root identity, offline-site catalog, restart and HTTP health'
+
+# Optional actual user-service lifecycle; not simulated with an alternate
+# process manager on CI runners without a verified user manager.
+if [[ -n "${ACHRIX_TEST_HOST_ARTIFACT:-}" && "${ACHRIX_TEST_HTTPS:-}" != host-browser ]]; then
+    python3 scripts/check-host-lifecycle.py
+fi
 
 # Optional real TLS/browser qualification uses the same disposable accounts
 # and the actual built executable; normal CI needs no proxy/browser.

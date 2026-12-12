@@ -44,6 +44,17 @@ pub(crate) struct OriginClaims {
 impl OriginClaims {
     pub(crate) async fn load(topology: &Topology, origin: &str) -> Result<Self> {
         let origin = request_origin(origin).map_err(|_| laravel::abort(400))?;
+        Self::from_inventory(topology, &origin, &catalog::at_origin(&origin).await?)
+    }
+
+    /// The exact same resolver also evaluates a reviewed proposed catalog
+    /// before an offline transfer registers its destination.
+    pub(crate) fn from_inventory(
+        topology: &Topology,
+        origin: &str,
+        inventory: &[catalog::Site],
+    ) -> Result<Self> {
+        let origin = request_origin(origin).map_err(|_| laravel::abort(400))?;
         let mut claims = Vec::new();
         if let Some(binding) = topology
             .control_management()
@@ -56,7 +67,7 @@ impl OriginClaims {
                 enabled: true,
             });
         }
-        for site in catalog::at_origin(&origin).await? {
+        for site in inventory {
             let scope = Scope::Site(parse_id(&site.id)?);
             let mut bindings = vec![
                 (site.public_binding()?, Channel::Public),

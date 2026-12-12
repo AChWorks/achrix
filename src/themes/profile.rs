@@ -12,7 +12,19 @@ pub(crate) async fn identity(site: Uuid, theme: &Theme) -> Result<Option<String>
     let config = laravel::config();
     let topology = config.section::<Topology>();
     let inventory = catalog::all().await?;
-    catalog::validate_profiles(topology, &inventory)?;
+    identity_for(topology, site, theme, &inventory)
+}
+
+pub(crate) fn identity_for(
+    topology: &Topology,
+    site: Uuid,
+    theme: &Theme,
+    inventory: &[catalog::Site],
+) -> Result<Option<String>> {
+    if !theme.executable_capable() {
+        return Ok(None);
+    }
+    catalog::validate_profiles(topology, inventory)?;
     let target = inventory
         .iter()
         .find(|s| s.id == site.to_string() && s.enabled)

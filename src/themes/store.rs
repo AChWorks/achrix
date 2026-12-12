@@ -67,6 +67,47 @@ fn retained_file(root: &Path, reference: &AssetRef) -> Result<PathBuf> {
 pub(crate) fn asset_file(site: Uuid, reference: &AssetRef) -> Result<PathBuf> {
     retained_file(&root(site, false)?, reference)
 }
+/// At the quiesced capture point, verify each retained Theme asset's
+/// actual bytes through the existing private-storage identity contract.
+pub(crate) async fn verify_capture(site: Uuid) -> Result<()> {
+    #[derive(db::FromRow)]
+    struct Retained {
+        digest: String,
+        kind: String,
+        byte_count: i64,
+    }
+    let connection = db::connection(&crate::config::topology::Scope::Site(site).connection_name())?;
+    let rows: Vec<Retained> = connection
+        .query("SELECT digest,kind,byte_count FROM theme_assets")
+        .select_as()
+        .await?;
+    if rows.is_empty() {
+        return Ok(());
+    }
+    let root = root(site, false)?;
+    task::spawn_blocking(move || {
+        for row in rows {
+            let kind = AssetKind::from_path(&format!("asset.{}", row.kind))
+                .filter(|kind| kind.suffix() == row.kind)
+                .ok_or_else(|| {
+                    Error::msg("Unknown retained Theme asset kind; use a compatible build")
+                })?;
+            let reference = AssetRef {
+                digest: row.digest,
+                kind,
+                byte_count: row.byte_count,
+            };
+            let path = retained_file(&root, &reference)?;
+            let (digest, bytes) = crate::digest::file(&path)?;
+            if digest != reference.digest || bytes != reference.byte_count {
+                return Err(Error::msg("Retained Theme asset digest differs"));
+            }
+        }
+        Ok(())
+    })
+    .await?
+}
+
 fn persist(root: &Path, asset: bundle::StagedAsset) -> Result<AssetRef> {
     let reference = asset.reference;
     let path = root.join(&reference.digest);

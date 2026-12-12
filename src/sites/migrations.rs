@@ -17,7 +17,7 @@ pub fn composition(scope: Scope) -> Migrations {
     migrations
 }
 
-fn expected(scope: Scope) -> Vec<&'static str> {
+pub(crate) fn expected(scope: Scope) -> Vec<&'static str> {
     let mut names = COMMON.to_vec();
     if scope == Scope::Control {
         names.extend_from_slice(CONTROL);

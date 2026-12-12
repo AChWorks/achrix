@@ -212,6 +212,42 @@ impl Topology {
             .ok_or_else(|| Error::msg(format!("Site {id}: no configured physical binding")))
     }
 
+    /// Native capture uses the same protected connection as the owning
+    /// site; this value must never enter output, receipts or command argv.
+    pub(crate) fn site_database_url(&self, id: Uuid) -> Result<&str> {
+        Ok(&self.site(id)?.database_url)
+    }
+
+    /// A portable capture contains credentials and private site data. Never
+    /// create it inside a configured site root or native public serving path.
+    pub(crate) fn capture_parent(&self, output: &Path, config: &Config) -> Result<PathBuf> {
+        let parent = output
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or(Path::new("."))
+            .canonicalize()?;
+        let mut roots = vec![resolve_path(&config.app.public_path(""))?];
+        for disk in config.filesystems.disks.values() {
+            if let DiskConfig::Local(disk) = disk
+                && disk.public
+                && disk.mount.is_some()
+            {
+                roots.push(resolve_path(&config.app.base_path.join(&disk.root))?);
+            }
+        }
+        for site in self.sites.values() {
+            for root in std::iter::once(&site.private_root).chain(site.publication_root.iter()) {
+                roots.push(resolve_path(root)?);
+            }
+        }
+        if roots.iter().any(|root| parent.starts_with(root)) {
+            return Err(Error::msg(
+                "Capture output must be outside site and public serving roots",
+            ));
+        }
+        Ok(parent)
+    }
+
     pub(crate) fn site_ids(&self) -> impl Iterator<Item = Uuid> + '_ {
         self.sites.keys().copied()
     }

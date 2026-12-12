@@ -77,6 +77,7 @@ jobs:
       PGUSER: postgres
       PGPASSWORD: achrix-disposable-ci
       ACHRIX_TEST_POSTGRES: 1
+      ACHRIX_BUILD_SOURCE: ${{ github.sha }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -85,21 +86,46 @@ jobs:
         with:
           node-version-file: .node-version
           package-manager-cache: false
-      - name: Build and check management UI
-        run: |
-          npm ci --ignore-scripts --no-audit --no-fund
-          npm run check
-          npm run build
       - name: Install pinned Rust toolchain
         run: rustup toolchain install 1.99.0 --profile minimal --component rustfmt --component clippy
-      - name: Format, lint, test and build
+      - name: Build and verify exact development artifact
+        run: |
+          set -euo pipefail
+          python3 scripts/build-artifact.py --profile debug --output-dir "$RUNNER_TEMP/achrix-artifacts"
+          archives=("$RUNNER_TEMP"/achrix-artifacts/*.tar.gz)
+          test "${#archives[@]}" = 1
+          archive="${archives[0]}"
+          sha="$(cut -d' ' -f1 "$archive.sha256")"
+          python3 scripts/check-artifact.py "$archive" --sha256 "$sha" --source "$GITHUB_SHA" --extract-to "$RUNNER_TEMP/achrix-installed"
+          "$RUNNER_TEMP/achrix-installed/achrix" --build-info
+      - name: Format, lint and test
         run: |
           cargo fmt --all -- --check
           cargo clippy --locked --all-targets -- -D warnings
           cargo test --locked
-          cargo build --locked
-          python3 scripts/collect-third-party-notices.py
-      - name: Verify native PostgreSQL and runtime behavior
+          python3 scripts/test-artifact.py
+          python3 scripts/test-release-source.py
+      - name: Use PostgreSQL client compatible with the disposable server
+        run: |
+          # ubuntu-24.04's built-in client may be older than postgres:17.
+          # Reuse the matching installed client or install only its tools.
+          if [[ ! -x /usr/lib/postgresql/17/bin/pg_dump ]]; then
+            # The stock noble repositories do not contain the 17 client.
+            # Scope the official PGDG key to this disposable runner source.
+            curl --fail --silent --show-error --location https://www.postgresql.org/media/keys/ACCC4CF8.asc -o "$RUNNER_TEMP/pgdg.asc"
+            fingerprint="$(gpg --batch --show-keys --with-colons "$RUNNER_TEMP/pgdg.asc" | awk -F: '$1=="fpr" { print $10; exit }')"
+            test "$fingerprint" = B97B0AFCAA1A47F044F244A07FCC7D46ACCC4CF8
+            sudo install -m 0644 "$RUNNER_TEMP/pgdg.asc" /usr/share/keyrings/achrix-pgdg.asc
+            . /etc/os-release
+            printf 'deb [signed-by=/usr/share/keyrings/achrix-pgdg.asc] https://apt.postgresql.org/pub/repos/apt %s-pgdg main\n' "$VERSION_CODENAME" | sudo tee /etc/apt/sources.list.d/achrix-pgdg.list >/dev/null
+            sudo apt-get update
+            sudo apt-get install -y --no-install-recommends postgresql-client-17
+          fi
+          echo /usr/lib/postgresql/17/bin >> "$GITHUB_PATH"
+      - name: Verify native PostgreSQL, packaged runtime and site capture
+        env:
+          ACHRIX_TEST_CAPTURE: 1
         run: |
           psql -X -At -d postgres -c 'SHOW server_version'
-          scripts/check-postgres.sh
+          pg_dump --version
+          ACHRIX_TEST_ARTIFACT_ROOT="$RUNNER_TEMP/achrix-installed" scripts/check-postgres.sh "$RUNNER_TEMP/achrix-installed/achrix"

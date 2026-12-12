@@ -164,7 +164,26 @@ pub(crate) async fn bootstrap_initial(
             password,
             grants: Grants::ADMINISTRATOR,
         },
-        None,
+        LocalAdmission::Initial,
+    )
+    .await
+}
+
+pub(crate) async fn recover_transferred_administrator(
+    site: Uuid,
+    creation_id: Uuid,
+    login: &str,
+    password: &Password,
+) -> Result<CreationOutcome<i64>> {
+    create_local_inner(
+        Scope::Site(site),
+        CreateAccount {
+            creation_id,
+            login,
+            password,
+            grants: Grants::ADMINISTRATOR,
+        },
+        LocalAdmission::Transferred(site),
     )
     .await
 }
@@ -175,13 +194,20 @@ pub async fn create_local(
     creation: CreateAccount<'_>,
 ) -> Result<CreationOutcome<i64>> {
     authorize(actor, target).await?;
-    create_local_inner(target, creation, Some(actor)).await
+    create_local_inner(target, creation, LocalAdmission::Current(actor)).await
+}
+
+#[derive(Clone, Copy)]
+enum LocalAdmission<'a> {
+    Initial,
+    Current(&'a Principal),
+    Transferred(Uuid),
 }
 
 async fn create_local_inner(
     target: Scope,
     creation: CreateAccount<'_>,
-    actor: Option<&Principal>,
+    admission: LocalAdmission<'_>,
 ) -> Result<CreationOutcome<i64>> {
     validate_new_password(creation.password)?;
     let key = valid_id(creation.creation_id)?;
@@ -195,9 +221,13 @@ async fn create_local_inner(
     let draft_edit = grants.draft_edit;
     let theme_author = grants.theme_author;
     let password_hash = hash::make(creation.password).await?;
-    let (identity, retained) = connection(target).await?.transaction(async |tx| {
+    let conn = match admission {
+        LocalAdmission::Transferred(site) => super::transfer::destination(site).await?,
+        _ => connection(target).await?,
+    };
+    let (identity, retained) = conn.transaction(async |tx| {
         lock_mutation(tx).await?;
-        if let Some(actor) = actor {
+        if let LocalAdmission::Current(actor) = admission {
             admit(actor, target, target).await?;
         }
         if let Some(account) = created_account(tx, &key).await? {
@@ -213,7 +243,7 @@ async fn create_local_inner(
             // mistaken for a new setup. The caller must reconcile its state.
             return Err(conflict());
         }
-        if actor.is_none() && tx.query("SELECT EXISTS(SELECT 1 FROM accounts)").scalar::<bool>().await? == Some(true) {
+        if matches!(admission, LocalAdmission::Initial) && tx.query("SELECT EXISTS(SELECT 1 FROM accounts)").scalar::<bool>().await? == Some(true) {
             return Err(conflict());
         }
         // Neither a matching username nor an existing credential UUID
@@ -352,6 +382,7 @@ pub async fn unlink_shared(actor: &Principal, site: Uuid, account: i64) -> Resul
     conn.transaction(async |tx| {
         lock_mutation(tx).await?;
         admit(actor, target, target).await?;
+        super::transfer::retain_link(tx, account, "explicit_unlink").await?;
         let updated = db::query!(tx, "UPDATE accounts SET epoch=epoch+1, shared_installation_id=NULL, shared_credential_id=NULL WHERE id={account} AND shared_credential_id IS NOT NULL").update().await?;
         if updated != 1 {
             return Err(conflict());
