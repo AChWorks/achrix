@@ -38,6 +38,17 @@ done
 "$old_app" achrix:register-site "$SITE_A" --public-origin https://a.example.test --management-origin https://manage-a.example.test
 printf 'retained-package-b-private-data\n' >"$FIXTURE_DIR/a/retained.txt"
 target_dir="$(realpath target)"
+# Reuse third-party compiled dependencies only. The package's generated
+# migration metadata is source-specific; a git archive preserves old mtimes
+# and must not reuse a newer package's build-script output.
+CARGO_TARGET_DIR="$target_dir" cargo clean -p achrix
+restore_candidate() {
+    cd "$(git rev-parse --show-toplevel)"
+    CARGO_TARGET_DIR="$target_dir" cargo clean -p achrix >/dev/null
+    mkdir -p "$(dirname "$app")"
+    cp "$FIXTURE_DIR/candidate" "$app"
+}
+trap restore_candidate EXIT
 (
     cd "$checkout"
     CARGO_TARGET_DIR="$target_dir" ACHRIX_TOPOLOGY_FILE="$FIXTURE_DIR/prior-single.json" cargo test --locked --offline --test ingress_sessions postgres_initial_site -- --ignored --nocapture
@@ -53,6 +64,4 @@ for scope in a b; do
 done
 printf 'public fixture\n' >"$FIXTURE_DIR/public/asset.txt"
 export ACHRIX_TEST_UPGRADE_FROM="$old"
-# Restore the ordinary checkout's exact binary before returning.
-cp "$FIXTURE_DIR/candidate" "$app"
 ACHRIX_TEST_HTTPS=check bash scripts/check-management-https.sh "$FIXTURE_DIR/candidate"
