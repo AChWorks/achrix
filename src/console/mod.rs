@@ -71,6 +71,15 @@ async fn reclaim_publication(
     Ok(())
 }
 
+/// Reclaim unrecorded private Media files and abandoned stages only.
+/// All committed source and representation versions remain retained.
+#[command("achrix:reclaim-media")]
+async fn reclaim_media(#[arg(long)] site: String, console: &mut Console) -> laravel::Result<()> {
+    let result = crate::media::maintenance::reclaim(parse_id(&site)?).await?;
+    console.success(format!("Site {site}: retained {} Media files; reclaimed {} unrecorded files and {} abandoned stages",result.retained_files,result.removed_files,result.removed_stages));
+    Ok(())
+}
+
 /// Inspect the declared site without opening the site's database.
 #[command("achrix:site")]
 async fn site(id: String, console: &mut Console) -> laravel::Result<()> {

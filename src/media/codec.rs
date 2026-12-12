@@ -308,6 +308,34 @@ fn oriented_offset(frame: png::FrameControl, w: u32, h: u32, o: Orientation) -> 
     );
     (a.0.min(b.0), a.1.min(b.1))
 }
+/// Canonical full-range SDR fallback for the PNG 3 standard sRGB and
+/// Display P3 signals. Do not guess a fallback for other transfer/range
+/// combinations, grayscale layouts or HDR. Original ICC bytes stay private.
+fn cicp_fallback(c: png::CodingIndependentCodePoints, color: png::ColorType) -> R<ColorProfile> {
+    let mut profile = match (
+        c.color_primaries,
+        c.transfer_function,
+        c.matrix_coefficients,
+        c.is_video_full_range_image,
+        color,
+    ) {
+        (1, 13, 0, true, png::ColorType::Rgb | png::ColorType::Rgba) => ColorProfile::new_srgb(),
+        (12, 13, 0, true, png::ColorType::Rgb | png::ColorType::Rgba) => {
+            ColorProfile::new_display_p3()
+        }
+        _ => {
+            return Err(
+                "combined PNG CICP and ICC fallback is not qualified for this color signal".into(),
+            );
+        }
+    };
+    // The pinned library's default ICC CICP tag does not consistently
+    // describe these full-range RGB samples. The PNG cICP chunk owns that
+    // signal; the fallback ICC carries its matching matrix/TRC only.
+    profile.cicp = None;
+    Ok(profile)
+}
+
 fn png(source: &Path, destination: &Path) -> R<ImageInfo> {
     use png::{BitDepth, ColorType, Transformations};
     let mut decoder = png::Decoder::new(BufReader::new(File::open(source)?));
@@ -325,19 +353,25 @@ fn png(source: &Path, destination: &Path) -> R<ImageInfo> {
     let (width, height) = oriented_size(canvas_w, canvas_h, orientation);
     let (source_color, depth) = reader.output_color_type();
     let source_layout = layout(source_color)?;
-    let profile = info
-        .icc_profile
-        .as_deref()
-        .map(ColorProfile::new_from_slice)
-        .transpose()?;
-    // An explicitly signaled CICP color space takes precedence over ICC/gAMA.
-    // The encoder supports writing a new numeric cICP chunk, but simultaneous
-    // arbitrary ICC/HDR transformation needs separate color qualification.
-    if info.coding_independent_code_points.is_some() && profile.is_some() {
-        return Err(
-            "combined PNG CICP and ICC color interpretation needs a qualified transform".into(),
-        );
-    }
+    // PNG 3 section 4.3 and 11.3.2: cICP is authoritative when
+    // understood. Preserve those samples and regenerate an equivalent
+    // standard fallback rather than transform under the lower-priority
+    // source ICC or copy its potentially private metadata.
+    let fallback = match (
+        info.coding_independent_code_points,
+        info.icc_profile.is_some(),
+    ) {
+        (Some(c), true) => Some(cicp_fallback(c, source_color)?),
+        _ => None,
+    };
+    let profile = if fallback.is_some() {
+        None
+    } else {
+        info.icc_profile
+            .as_deref()
+            .map(ColorProfile::new_from_slice)
+            .transpose()?
+    };
     let dest_color = if profile.is_some() {
         match source_color {
             ColorType::GrayscaleAlpha | ColorType::Rgba => ColorType::Rgba,
@@ -351,7 +385,9 @@ fn png(source: &Path, destination: &Path) -> R<ImageInfo> {
     let mut output_info = png::Info::with_size(width, height);
     output_info.color_type = dest_color;
     output_info.bit_depth = depth;
-    if profile.is_some() {
+    if let Some(fallback) = fallback {
+        output_info.icc_profile = Some(fallback.encode()?.into());
+    } else if profile.is_some() {
         output_info.icc_profile = Some(ColorProfile::new_srgb().encode()?.into());
     } else {
         output_info.source_gamma = info.gamma();

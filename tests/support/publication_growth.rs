@@ -484,5 +484,72 @@ pub(super) async fn run() -> Result<()> {
     println!(
         "PASS: actual shared Media replacement, subset preserves old public bytes, all 1024 explicitly updated dependents use new source and old public route is Gone; unchanged home/previously updated inode retained"
     );
+    // Unlike a local revision, a site-wide rendered title affects all
+    // selected articles. No content revisions or Media replacements follow.
+    let previous = app
+        .get(format!("{address}&action=public-settings"))
+        .with_cookies_from(&admin)
+        .await;
+    previous.assert_ok();
+    let previous = previous.json();
+    let mut settings = previous["settings"].clone();
+    settings["title"] = json!("Growth global site title");
+    let revision = Uuid::new_v4().to_string();
+    let saved = editorial_action(&app,&address,&admin,"public-settings-save",json!({"revision_id":revision,"expected_head":previous["head_revision"],"settings":settings})).await;
+    saved.assert_ok();
+    assert_eq!(saved.json()["status"], "saved");
+    editorial_action(&app,&address,&admin,"public-settings-select",json!({"revision_id":revision,"expected_intent":review["intent_version"],"expected_generation":review["active_generation"]})).await.assert_ok();
+    let reviewed = app
+        .get(format!("{address}&action=publication-review"))
+        .with_cookies_from(&admin)
+        .await;
+    reviewed.assert_ok();
+    let reviewed = reviewed.json();
+    assert_eq!(reviewed["affected_articles"], 1064);
+    let date = |html: &str| {
+        html.split("\"dateModified\":\"")
+            .nth(1)
+            .unwrap()
+            .split('"')
+            .next()
+            .unwrap()
+            .to_owned()
+    };
+    let prior_date = date(&read(prior, "/news/growth-1", "html")?);
+    let before_sitemap = read(prior, "/news/sitemap.xml", "xml")?;
+    *queries.lock().unwrap() = Queries::default();
+    let start = Instant::now();
+    let applied=editorial_action(&app,&address,&admin,"publication-apply",json!({"operation_id":Uuid::new_v4().to_string(),"expected_intent":reviewed["intent_version"],"expected_generation":reviewed["active_generation"],"expected_dependencies":reviewed["dependency_digest"]})).await;
+    applied.assert_ok();
+    assert_eq!(applied.json()["state"], "confirmed");
+    let elapsed = start.elapsed().as_millis();
+    let active = tree.active()?.unwrap();
+    let q = queries.lock().unwrap();
+    println!(
+        "Growth global settings: affected=1064 duration_ms={elapsed} all_calls={} exact_revision_reads={} representation_reads={} {}",
+        q.total,
+        q.count("WHERE r.content_id=c.id AND r.id=COALESCE"),
+        q.count("WHERE r.source_id=s.id AND r.profile="),
+        memory()
+    );
+    assert_eq!(q.count("WHERE r.content_id=c.id AND r.id=COALESCE"), 1);
+    assert!(q.count("WHERE r.source_id=s.id AND r.profile=") <= 1);
+    drop(q);
+    for (n, _, _) in &shared_posts {
+        assert!(
+            read(active, &format!("/news/growth-{n}"), "html")?
+                .contains("Growth global site title")
+        );
+    }
+    assert_eq!(date(&read(active, "/news/growth-1", "html")?), prior_date);
+    assert_eq!(read(active, "/news/sitemap.xml", "xml")?, before_sitemap);
+    assert_eq!(
+        Some(inode(active, &new_image_route, "png")?),
+        replacement_inode
+    );
+    assert_eq!(other.active()?, other_root);
+    println!(
+        "PASS: site-wide title update renders selected articles, preserves content date, sitemap, exact Media inode and other site"
+    );
     Ok(())
 }

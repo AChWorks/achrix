@@ -642,7 +642,14 @@ async function checkEditorialBrowser(page, context) {
     check(await createVersion.isChecked(),"Existing asset defaults to independent exact version creation");
     await page.getByRole("radio",{name:/Update existing usages/}).check();
     await page.locator('input[type="file"]').setInputFiles({name:"browser-replacement.png",mimeType:"image/png",buffer:Buffer.from(image,"base64")});
+    // Upload and history readback succeed, then the usage read fails.
+    // Retrying must review the original source, not the newly refreshed head.
+    const usageRead=url=>url.searchParams.get("action")==="media-usages";
+    await page.route(usageRead,route=>route.abort());
     await button("Upload image").click();
+    await status("Upload outcome unknown. Retry the exact retained file and identity.");
+    await page.unroute(usageRead);
+    await button("Retry exact request").click();
     await status("Image ready. Private original retained.");
     const use=page.getByRole("checkbox",{name:/Browser editorial fixture/});
     await use.waitFor();
@@ -666,7 +673,7 @@ async function checkEditorialBrowser(page, context) {
     await page.getByText("browser-custom-name.png",{exact:true}).first().waitFor();
     const oldPreview=await page.evaluate(async url=>{const response=await fetch(url);return {status:response.status,body:await response.text()}},preview);
     check(oldPreview.status===200&&oldPreview.body.includes("تصویر نمونه"),"Exact historical preview remains available after all three Media choices");
-    console.log("PASS: actual Chromium three Media choices, explicit reviewed usage selection, editable independent filename and preserved exact old preview");
+    console.log("PASS: actual Chromium three Media choices, exact upload recovery after lost usage read, explicit reviewed usage selection, editable independent filename and preserved exact old preview");
     return {content:exactSave.content_id,preview};
 }
 

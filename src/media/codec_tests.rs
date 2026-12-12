@@ -443,3 +443,90 @@ fn streamed_and_rotated_png_icc_preserve_precision_and_alpha() -> R<()> {
     }
     Ok(())
 }
+
+#[test]
+fn combined_png_cicp_preserves_sdr_samples_and_rebuilds_fallback() -> R<()> {
+    use moxcms::{LocalizableString, ProfileText};
+    for primaries in [1u8, 12] {
+        for depth in [BitDepth::Eight, BitDepth::Sixteen] {
+            let work = tempfile::tempdir()?;
+            let source = work.path().join("source.png");
+            let output = work.path().join("clean.png");
+            // Deliberately conflicting lower-priority fallback with private
+            // metadata. It must neither recolor cICP samples nor be copied.
+            let mut old = ColorProfile::new_adobe_rgb();
+            old.description = Some(ProfileText::Localizable(vec![LocalizableString::new(
+                "en".into(),
+                "US".into(),
+                "private source profile".into(),
+            )]));
+            let mut info = png::Info::with_size(2, 1);
+            info.color_type = ColorType::Rgba;
+            info.bit_depth = depth;
+            info.icc_profile = Some(old.encode()?.into());
+            let mut encoder = png::Encoder::with_info(File::create(&source)?, info)?;
+            encoder.add_text_chunk("Private".into(), "private original text".into())?;
+            let mut writer = encoder.write_header()?;
+            writer.write_chunk(png::chunk::cICP, &[primaries, 13, 0, 1])?;
+            let pixels = if depth == BitDepth::Eight {
+                vec![24, 51, 98, 128, 200, 120, 32, 255]
+            } else {
+                [24u16, 5100, 9800, 12800, 20000, 12000, 3200, 65535]
+                    .iter()
+                    .flat_map(|n| n.to_be_bytes())
+                    .collect()
+            };
+            writer.write_image_data(&pixels)?;
+            writer.finish()?;
+            let before = std::fs::read(&source)?;
+            let size = clean(&source, &output, Format::Png)?;
+            assert_eq!((size.width, size.height), (2, 1));
+            assert_eq!(std::fs::read(&source)?, before);
+            let mut reader = png::Decoder::new(BufReader::new(File::open(&output)?)).read_info()?;
+            assert_eq!(reader.info().bit_depth, depth);
+            let c = reader.info().coding_independent_code_points.unwrap();
+            assert_eq!(
+                (
+                    c.color_primaries,
+                    c.transfer_function,
+                    c.matrix_coefficients,
+                    c.is_video_full_range_image
+                ),
+                (primaries, 13, 0, true)
+            );
+            let expected = if primaries == 1 {
+                ColorProfile::new_srgb()
+            } else {
+                ColorProfile::new_display_p3()
+            };
+            let parsed =
+                ColorProfile::new_from_slice(reader.info().icc_profile.as_deref().unwrap())?;
+            assert!(parsed.cicp.is_none());
+            let transform = |profile: &ColorProfile| -> R<Vec<u8>> {
+                let mut result = vec![0u8; 12];
+                profile
+                    .create_transform_8bit(
+                        Layout::Rgb,
+                        &ColorProfile::new_srgb(),
+                        Layout::Rgb,
+                        TransformOptions::default(),
+                    )?
+                    .transform(
+                        &[25, 51, 98, 200, 120, 32, 128, 128, 128, 255, 0, 0],
+                        &mut result,
+                    )?;
+                Ok(result)
+            };
+            for (a, b) in transform(&parsed)?.iter().zip(transform(&expected)?) {
+                assert!(a.abs_diff(b) <= 1);
+            }
+            assert!(!format!("{:?}", parsed.description).contains("private source profile"));
+            let mut buffer = vec![0; reader.output_buffer_size().unwrap()];
+            reader.next_frame(&mut buffer)?;
+            assert_eq!(buffer, pixels);
+            reader.finish()?;
+            assert!(reader.info().uncompressed_latin1_text.is_empty());
+        }
+    }
+    Ok(())
+}

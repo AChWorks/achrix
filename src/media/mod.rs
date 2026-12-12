@@ -3,4 +3,5 @@
 pub const REPRESENTATION_PROFILE: &str = "clean-image-v1";
 
 mod codec;
+pub mod maintenance;
 pub mod store;

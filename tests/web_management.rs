@@ -19,6 +19,8 @@ use std::{
 
 #[path = "support/editorial_grants.rs"]
 mod editorial_grants;
+#[path = "support/media_maintenance.rs"]
+mod media_maintenance;
 #[path = "support/public_settings.rs"]
 mod public_settings;
 #[path = "support/publication_http.rs"]
@@ -1586,6 +1588,7 @@ async fn postgres_editorial_publication() -> Result<()> {
             representation_inode(&independent_source)?
         );
     }
+    media_maintenance::qualify(&app, &source, &independent_source).await?;
     let history = app
         .get(format!("{A}?action=media-history&media={media}"))
         .with_cookies_from(&a)
@@ -1664,6 +1667,10 @@ async fn postgres_editorial_publication() -> Result<()> {
     assert_eq!(updates[0]["outcome"]["status"], "saved");
     assert_eq!(updates[1]["outcome"]["status"], "head_conflict");
     assert_eq!(updates[2]["outcome"]["status"], "locked");
+    let known_failure=editorial_action(&app,A,&a,"media-update-usages",json!({"media_id":media,"from_source":source,"to_source":replacement,"selections":[{"content_id":usage_ids[0],"expected_head":uuid::Uuid::new_v4().to_string(),"operation_id":uuid::Uuid::new_v4().to_string()}]})).await;
+    known_failure.assert_ok();
+    assert_eq!(known_failure.json()[0]["status"], "failed");
+    assert!(known_failure.json()[0]["outcome"].is_null());
     let saved_revision = updates[0]["outcome"]["receipt"]["revision_id"]
         .as_str()
         .unwrap();
@@ -1736,8 +1743,8 @@ async fn postgres_editorial_publication() -> Result<()> {
         "PASS: exact Media source replacement, parent admission, replay, stale conflict, retained original and unchanged active publication"
     );
 
-    // The original remains recoverable for both malformed raster data and
-    // a valid PNG with two color interpretations not yet jointly qualified.
+    // The original remains recoverable for malformed raster data and
+    // a valid combined color signal whose narrow-range fallback is unqualified.
     let mut combined = Vec::new();
     {
         let mut info = png::Info::with_size(2, 1);
@@ -1754,7 +1761,7 @@ async fn postgres_editorial_publication() -> Result<()> {
             .unwrap();
         let mut writer = encoder.write_header().unwrap();
         writer
-            .write_chunk(png::chunk::cICP, &[12, 13, 0, 1])
+            .write_chunk(png::chunk::cICP, &[12, 13, 0, 0])
             .unwrap();
         writer
             .write_image_data(&[12, 34, 56, 78, 90, 123, 145, 167])
@@ -1779,6 +1786,60 @@ async fn postgres_editorial_publication() -> Result<()> {
         assert_eq!(decoded, [12, 34, 56, 78, 90, 123, 145, 167]);
         reader.finish().unwrap();
     }
+    let mut supported = Vec::new();
+    {
+        let mut info = png::Info::with_size(2, 1);
+        info.color_type = png::ColorType::Rgba;
+        info.icc_profile = Some(
+            moxcms::ColorProfile::new_display_p3()
+                .encode()
+                .unwrap()
+                .into(),
+        );
+        let mut writer = png::Encoder::with_info(&mut supported, info)
+            .unwrap()
+            .write_header()
+            .unwrap();
+        writer
+            .write_chunk(png::chunk::cICP, &[12, 13, 0, 1])
+            .unwrap();
+        writer
+            .write_image_data(&[12, 34, 56, 78, 90, 123, 145, 167])
+            .unwrap();
+        writer.finish().unwrap();
+    }
+    let combined_asset = uuid::Uuid::new_v4().to_string();
+    let combined_source = uuid::Uuid::new_v4().to_string();
+    let accepted = app
+        .post(format!("{A}?action=media-upload"))
+        .header("accept", "application/json")
+        .header("x-csrf-token", p["csrf"].as_str().unwrap())
+        .with_cookies_from(&posts)
+        .attach(
+            "file",
+            laravel::http::client::Attachment::from_data(supported.clone(), "combined-sdr.png"),
+        )
+        .form([
+            ("media_id", combined_asset.as_str()),
+            ("source_id", combined_source.as_str()),
+        ])
+        .await;
+    accepted.assert_ok();
+    assert_eq!(accepted.json()["width"], 2);
+    assert!(accepted.json()["processing_error"].is_null());
+    let retry = editorial_action(
+        &app,
+        A,
+        &a,
+        "media-prepare",
+        json!({"media_id":combined_asset,"source_id":combined_source}),
+    )
+    .await;
+    retry.assert_ok();
+    assert_eq!(retry.json(), accepted.json());
+    println!(
+        "PASS: combined standard full-range SDR PNG admission and exact clean representation retry"
+    );
     for (filename, broken) in [
         ("incomplete.png", png[..8].to_vec()),
         ("combined-colors.png", combined),

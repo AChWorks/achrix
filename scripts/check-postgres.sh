@@ -278,6 +278,7 @@ test "$(admin -At -d "${prefix}_a" -c "SELECT count(*) FROM credentials WHERE lo
 test "$(admin -At -d "${prefix}_b" -c "SELECT count(*) FROM credentials WHERE login='owner-shared'")" = 0
 # Qualify the actual management handlers, not just representative operations.
 cargo test --locked --test web_management postgres_editorial_publication -- --ignored --nocapture
+"$app" achrix:reclaim-media --site "$a"
 cargo test --locked --test web_management postgres_archive_dependencies -- --ignored --nocapture
 if [[ "${ACHRIX_TEST_PUBLICATION_GROWTH:-}" = 1 ]]; then
     cargo test --locked --test web_management postgres_publication_growth -- --ignored --nocapture

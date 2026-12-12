@@ -13,7 +13,7 @@ test -x "$app"
 mode="${ACHRIX_TEST_HTTPS:-check}"
 case "$mode" in check|browser) ;; *) echo "Expected HTTPS fixture mode: check or browser" >&2; exit 2;; esac
 proxy_profile="${ACHRIX_TEST_HTTPS_PROXY:-caddy}"
-case "$proxy_profile" in caddy|nginx) ;; *) echo "Expected HTTPS fixture proxy: caddy or nginx" >&2; exit 2;; esac
+case "$proxy_profile" in caddy|nginx|nginx-aligned) ;; *) echo "Expected HTTPS fixture proxy: caddy, nginx or nginx-aligned" >&2; exit 2;; esac
 
 d="$FIXTURE_DIR/https"
 mkdir "$d" "$d/public-a" "$d/public-b"
@@ -30,9 +30,12 @@ SQL
 stop_app() {
     if [[ -n "$app_pid" ]]; then kill "$app_pid" 2>/dev/null || true; wait "$app_pid" || true; app_pid=; fi
 }
+stop_proxy() {
+    if [[ -n "$proxy_pid" ]]; then kill "$proxy_pid" 2>/dev/null || true; wait "$proxy_pid" || true; proxy_pid=; fi
+}
 cleanup() {
     stop_app
-    if [[ -n "$proxy_pid" ]]; then kill "$proxy_pid" 2>/dev/null || true; wait "$proxy_pid" || true; fi
+    stop_proxy
     restore_catalog
 }
 trap cleanup EXIT
@@ -116,16 +119,23 @@ PYUPGRADE
     export ACHRIX_TOPOLOGY_FILE="$d/prior-topology.json"
 fi
 start_app
-if [[ "$proxy_profile" = caddy ]]; then
-    XDG_CONFIG_HOME="$d/caddy-config" XDG_DATA_HOME="$d/caddy-data" caddy run --config "$d/Caddyfile" --adapter caddyfile >"$d/proxy.log" 2>&1 & proxy_pid=$!
-else
+if [[ "$proxy_profile" != caddy ]]; then
     # Optional independent ingress qualification using the existing extracted
     # Nginx toolchain. Its own temporary paths stay in this fixture. The
     # application's configured native budgets remain the owning limits.
     nginx="${ACHRIX_TEST_NGINX:-nginx}"
     command -v "$nginx" >/dev/null
     mkdir "$d/client-body" "$d/proxy-body" "$d/fastcgi-body" "$d/uwsgi-body" "$d/scgi-body"
+    nginx_main= nginx_http= nginx_location=
+    if [[ "$proxy_profile" = nginx-aligned ]]; then
+        module="$(realpath "${ACHRIX_TEST_NJS_MODULE:?Pass the fixture njs module}")"
+        budget_js="$(realpath profiles/nginx/transport-budget.js)"
+        nginx_main="load_module $module; env ACHRIX_REQUEST_BODY_BYTES; env ACHRIX_UPLOAD_BODY_BYTES;"
+        nginx_http="js_import achrixBudget from $budget_js; js_set \$achrix_budget_rejected achrixBudget.rejected;"
+        nginx_location='if ($achrix_budget_rejected = 1) { return 413; }'
+    fi
     cat >"$d/nginx.conf" <<NGINX
+$nginx_main
 daemon off;
 master_process off;
 worker_processes 1;
@@ -133,6 +143,7 @@ pid "$d/nginx.pid";
 error_log stderr info;
 events { worker_connections 256; }
 http {
+    $nginx_http
     access_log off;
     client_body_temp_path "$d/client-body";
     proxy_temp_path "$d/proxy-body";
@@ -146,6 +157,7 @@ http {
         listen 127.0.0.1:$tls_port ssl;
         server_name localhost 127.0.0.1;
         location / {
+            $nginx_location
             proxy_pass http://127.0.0.1:$backend;
             proxy_http_version 1.1;
             proxy_set_header Connection "";
@@ -165,15 +177,22 @@ http {
     }
 }
 NGINX
-    "$nginx" -p "$d/" -c "$d/nginx.conf" >"$d/proxy.log" 2>&1 & proxy_pid=$!
 fi
+start_proxy() {
+    if [[ "$proxy_profile" = caddy ]]; then
+        XDG_CONFIG_HOME="$d/caddy-config" XDG_DATA_HOME="$d/caddy-data" caddy run --config "$d/Caddyfile" --adapter caddyfile >"$d/proxy.log" 2>&1 & proxy_pid=$!
+    else
+        "$nginx" -p "$d/" -c "$d/nginx.conf" >"$d/proxy.log" 2>&1 & proxy_pid=$!
+    fi
+    for i in $(seq 1 30); do
+        if curl --noproxy '*' --cacert "$d/cert.pem" -fsS "$MANAGEMENT_URL/" >/dev/null 2>&1; then return; fi
+        if ! kill -0 "$proxy_pid" 2>/dev/null; then cat "$d/proxy.log" >&2; return 1; fi
+        sleep 1
+    done
+    cat "$d/proxy.log" >&2; return 1
+}
+start_proxy
 echo "HTTPS management fixture proxy: $proxy_profile"
-
-for i in $(seq 1 30); do
-    if curl --noproxy '*' --cacert "$d/cert.pem" -fsS "$MANAGEMENT_URL/" >/dev/null 2>&1; then break; fi
-    if ! kill -0 "$proxy_pid" 2>/dev/null; then cat "$d/proxy.log" >&2; exit 1; fi
-    sleep 1
-done
 python3 tests/support/management_https.py before
 if [[ -n "${ACHRIX_TEST_UPGRADE_FROM:-}" ]]; then
     python3 tests/support/management_https.py shared-before
@@ -234,15 +253,23 @@ if [[ "${ACHRIX_TEST_PUBLICATION_CONCURRENCY:-}" = 1 ]]; then
     python3 tests/support/management_https.py publication-concurrency
 fi
 if [[ "${ACHRIX_TEST_TRANSPORT_BUDGETS:-}" = 1 ]]; then
-    stop_app
-    ACHRIX_REQUEST_BODY_BYTES=65536 ACHRIX_UPLOAD_BODY_BYTES=1048576 start_app
+    stop_budget_transport() {
+        if [[ "$proxy_profile" = nginx-aligned ]]; then stop_proxy; fi
+        stop_app
+    }
+    start_budget_transport() {
+        start_app
+        if [[ "$proxy_profile" = nginx-aligned ]]; then start_proxy; fi
+    }
+    stop_budget_transport
+    ACHRIX_REQUEST_BODY_BYTES=65536 ACHRIX_UPLOAD_BODY_BYTES=1048576 start_budget_transport
     ACHRIX_TEST_BUDGET_PHASE=small python3 tests/support/management_https.py transport-budgets
-    stop_app
-    ACHRIX_REQUEST_BODY_BYTES=1048576 ACHRIX_UPLOAD_BODY_BYTES=4194304 start_app
+    stop_budget_transport
+    ACHRIX_REQUEST_BODY_BYTES=1048576 ACHRIX_UPLOAD_BODY_BYTES=4194304 start_budget_transport
     ACHRIX_TEST_BUDGET_PHASE=expanded python3 tests/support/management_https.py transport-budgets
     printf 'Expanded-budget fixture application RSS (KiB): %s\n' "$(ps -o rss= -p "$app_pid" | tr -d ' ')"
-    stop_app
-    start_app
+    stop_budget_transport
+    start_budget_transport
 fi
 printf 'Product application RSS (KiB): %s\n' "$(ps -o rss= -p "$app_pid" | tr -d ' ')"
 psql -X -At -v ON_ERROR_STOP=1 -d postgres -v prefix="$FIXTURE_PREFIX" <<'SQL'

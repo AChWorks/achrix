@@ -27,7 +27,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{
     collections::{BTreeMap, BTreeSet},
-    fs,
+    fs::{self, File, OpenOptions},
     io::{BufReader, Read},
     path::{Path, PathBuf},
 };
@@ -82,7 +82,7 @@ fn id(value: &str) -> Result<String> {
 fn format(value: &str) -> Result<Format> {
     Format::from_name(value).ok_or_else(|| Error::msg("Unknown retained Media format"))
 }
-fn root(site: Uuid) -> Result<PathBuf> {
+pub(super) fn root(site: Uuid) -> Result<PathBuf> {
     let config = laravel::config();
     let topology = config.section::<Topology>();
     private_root::verify(topology, site)?;
@@ -91,7 +91,7 @@ fn root(site: Uuid) -> Result<PathBuf> {
 fn disk(root: &Path) -> Result<Disk> {
     storage::build(LocalDisk::new(root))
 }
-fn valid_digest(value: &str) -> Result<&str> {
+pub(super) fn valid_digest(value: &str) -> Result<&str> {
     if value.len() != 64
         || !value
             .bytes()
@@ -102,14 +102,17 @@ fn valid_digest(value: &str) -> Result<&str> {
     Ok(value)
 }
 fn original_key(source: &Source) -> Result<PathBuf> {
-    let id = id(&source.source_id)?;
-    let digest = valid_digest(&source.digest)?;
-    let format = format(&source.format)?.name();
+    original_key_parts(&source.source_id, &source.format, &source.digest)
+}
+pub(super) fn original_key_parts(source: &str, format_name: &str, digest: &str) -> Result<PathBuf> {
+    let id = id(source)?;
+    let digest = valid_digest(digest)?;
+    let format = format(format_name)?.name();
     Ok(PathBuf::from(format!(
         "media/originals/{id}/{digest}.{format}"
     )))
 }
-fn representation_key(source: &str, format_name: &str, digest: &str) -> Result<PathBuf> {
+pub(super) fn representation_key(source: &str, format_name: &str, digest: &str) -> Result<PathBuf> {
     let id = id(source)?;
     let digest = valid_digest(digest)?;
     let format = format(format_name)?.name();
@@ -117,7 +120,7 @@ fn representation_key(source: &str, format_name: &str, digest: &str) -> Result<P
         "media/representations/{id}/{REPRESENTATION_PROFILE}/{digest}.{format}"
     )))
 }
-fn verified_file(root: &Path, key: &Path) -> Result<PathBuf> {
+pub(super) fn verified_file(root: &Path, key: &Path) -> Result<PathBuf> {
     let path = root.join(key);
     let canonical = path
         .canonicalize()
@@ -144,7 +147,7 @@ fn digest_file(path: &Path) -> std::io::Result<(String, i64)> {
     }
     Ok((crate::digest::hex(&digest.finalize()), bytes))
 }
-fn sync_ancestors(root: &Path, path: &Path) -> Result<()> {
+pub(super) fn sync_ancestors(root: &Path, path: &Path) -> Result<()> {
     let mut dir = path
         .parent()
         .ok_or_else(|| Error::msg("Media path has no owner"))?;
@@ -160,15 +163,55 @@ fn sync_ancestors(root: &Path, path: &Path) -> Result<()> {
     }
     Ok(())
 }
-fn stage_dir(root: &Path) -> Result<tempfile::TempDir> {
-    let staging = root.join("media/staging");
-    fs::create_dir_all(&staging)?;
-    if staging.canonicalize()? != staging {
-        return Err(Error::msg("Invalid Media staging root"));
+// Every writer holds a shared lease until all its temporary and committed
+// filesystem effects are reconciled. Maintenance uses the exclusive lease;
+// normal writers do not serialize against one another. Keep this guard in
+// the blocking task's owning value, including after request cancellation.
+pub(super) fn media_lease(root: &Path, exclusive: bool) -> Result<File> {
+    let path = root.join(".achrix-media.lock");
+    let lock = OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .read(true)
+        .write(true)
+        .open(&path)?;
+    if path.canonicalize()? != path || !fs::symlink_metadata(&path)?.file_type().is_file() {
+        return Err(Error::msg("Invalid Media maintenance lease identity"));
     }
-    Ok(tempfile::Builder::new()
-        .prefix("stage-")
-        .tempdir_in(staging)?)
+    if exclusive {
+        lock.try_lock()
+            .map_err(|e| Error::msg(format!("Media maintenance lease is busy: {e}")))?;
+    } else {
+        lock.lock_shared()?;
+    }
+    Ok(lock)
+}
+struct Stage {
+    directory: tempfile::TempDir,
+    _lease: File,
+}
+impl Stage {
+    fn path(&self) -> &Path {
+        self.directory.path()
+    }
+}
+async fn stage_dir(root: &Path) -> Result<Stage> {
+    let root = root.to_owned();
+    task::spawn_blocking(move || {
+        let lease = media_lease(&root, false)?;
+        let staging = root.join("media/staging");
+        fs::create_dir_all(&staging)?;
+        if staging.canonicalize()? != staging {
+            return Err(Error::msg("Invalid Media staging root"));
+        }
+        Ok(Stage {
+            directory: tempfile::Builder::new()
+                .prefix("stage-")
+                .tempdir_in(staging)?,
+            _lease: lease,
+        })
+    })
+    .await?
 }
 /// The final name is immutable and includes the verified content digest.
 /// A previous uncertain filesystem effect is reconciled, never overwritten.
@@ -214,6 +257,19 @@ fn consistent_filename(name: &str, format: Format) -> String {
 /// A separately retained source owns its own immutable directory entry.
 /// Reuse a verified inode only inside the selected site's private storage
 /// and only between originals or between equivalent clean representations.
+fn reuse_existing(
+    root: &Path,
+    candidate: &Path,
+    key: &Path,
+    digest: &str,
+    size: i64,
+) -> Result<()> {
+    let path = verified_file(root, candidate)?;
+    if digest_file(&path)? != (digest.to_owned(), size) {
+        return Err(Error::msg("Retained Media reuse candidate digest mismatch"));
+    }
+    promote(root, &path, key, digest, size)
+}
 fn reuse_bytes(
     root: &Path,
     candidate: Option<PathBuf>,
@@ -223,11 +279,7 @@ fn reuse_bytes(
     size: i64,
 ) -> Result<()> {
     if let Some(candidate) = candidate {
-        let path = verified_file(root, &candidate)?;
-        if digest_file(&path)? != (digest.to_owned(), size) {
-            return Err(Error::msg("Retained Media reuse candidate digest mismatch"));
-        }
-        promote(root, &path, key, digest, size)
+        reuse_existing(root, &candidate, key, digest, size)
     } else {
         promote(root, staged, key, digest, size)
     }
@@ -268,7 +320,7 @@ pub async fn upload(
     }
     let owner = accounts::site_actor_key(actor);
     let root = root(site)?;
-    let incoming = stage_dir(&root)?;
+    let incoming = stage_dir(&root).await?;
     let relative = incoming
         .path()
         .strip_prefix(&root)
@@ -359,16 +411,42 @@ pub async fn prepare(
         )?;
         return item(&conn, &media, &revision).await;
     }
-    let stage = stage_dir(&root)?;
+    let stage = stage_dir(&root).await?;
+    // A ready representation of exactly the same original bytes in this
+    // site and profile is already qualified. Reuse it without re-decoding.
+    // Concurrent first preparations may both compute; the owning admission
+    // below still reconciles exact output and shares verified inodes.
+    #[derive(db::FromRow)]
+    struct Reusable {
+        source_id: String,
+        digest: String,
+        byte_count: i64,
+        width: i32,
+        height: i32,
+    }
+    let source_digest = &original.digest;
+    let source_bytes = original.byte_count;
+    let source_format = &original.format;
+    let reusable:Option<Reusable>=db::query!(conn,"SELECT r.source_id::text AS source_id,r.digest,r.byte_count,r.width,r.height FROM media_sources s JOIN media_representations r ON r.source_id=s.id AND r.profile={REPRESENTATION_PROFILE} WHERE s.format={source_format} AND s.digest={source_digest} AND s.byte_count={source_bytes} ORDER BY s.created_at,s.id LIMIT 1").select_one_as().await?;
     let output = stage.path().join("clean");
     let destination = output.clone();
     let format = format(&original.format)?;
     let expected = original.digest.clone();
     let bytes = original.byte_count;
     let (_stage, result) = task::spawn_blocking(move || {
-        let result = (|| -> Result<_> {
+        let result = (|| -> Result<(Prepared, Option<PathBuf>)> {
             if digest_file(&source_path)? != (expected, bytes) {
                 return Err(Error::msg("Retained original digest mismatch"));
+            }
+            if let Some(reusable) = reusable {
+                let key = representation_key(&reusable.source_id, format.name(), &reusable.digest)?;
+                let ready = Prepared {
+                    digest: reusable.digest,
+                    byte_count: reusable.byte_count,
+                    width: reusable.width,
+                    height: reusable.height,
+                };
+                return Ok((ready, Some(key)));
             }
             let info = codec::clean(&source_path, &destination, format)
                 .map_err(|e| Error::msg(format!("Image representation preparation: {e}")))?;
@@ -377,12 +455,15 @@ pub async fn prepare(
                 .map_err(|_| Error::msg("Image width cannot be stored"))?;
             let height = i32::try_from(info.height)
                 .map_err(|_| Error::msg("Image height cannot be stored"))?;
-            Ok(Prepared {
-                digest,
-                byte_count,
-                width,
-                height,
-            })
+            Ok((
+                Prepared {
+                    digest,
+                    byte_count,
+                    width,
+                    height,
+                },
+                None,
+            ))
         })();
         (stage, result)
     })
@@ -392,11 +473,16 @@ pub async fn prepare(
         // Another admitted request may have prepared the same profile.
         if prepared(&conn,&revision).await?.is_some(){return Ok(());}
         match result{
-            Ok(ref ready)=>{
+            Ok((ref ready,ref reusable))=>{
                 let digest=&ready.digest;let count=ready.byte_count;let format=&original.format;
-                let duplicate:Option<String>=db::query!(tx,"SELECT r.source_id::text FROM media_representations r JOIN media_sources s ON s.id=r.source_id WHERE r.profile={REPRESENTATION_PROFILE} AND r.digest={digest} AND r.byte_count={count} AND s.format={format} LIMIT 1").scalar().await?;
-                let candidate=duplicate.as_deref().map(|id| representation_key(id,format,digest)).transpose()?;
-                reuse_bytes(&root,candidate,&output,&representation_key(&original.source_id,format,digest)?,digest,count)?;
+                let key=representation_key(&original.source_id,format,digest)?;
+                if let Some(candidate)=reusable {
+                    reuse_existing(&root,candidate,&key,digest,count)?;
+                } else {
+                    let duplicate:Option<String>=db::query!(tx,"SELECT r.source_id::text FROM media_representations r JOIN media_sources s ON s.id=r.source_id WHERE r.profile={REPRESENTATION_PROFILE} AND r.digest={digest} AND r.byte_count={count} AND s.format={format} LIMIT 1").scalar().await?;
+                    let candidate=duplicate.as_deref().map(|id| representation_key(id,format,digest)).transpose()?;
+                    reuse_bytes(&root,candidate,&output,&key,digest,count)?;
+                }
                 let digest=&ready.digest;let count=ready.byte_count;let width=ready.width;let height=ready.height;
                 db::query!(tx,"INSERT INTO media_representations(source_id,profile,digest,byte_count,width,height) VALUES({revision}::uuid,{REPRESENTATION_PROFILE},{digest},{count},{width},{height})").statement().await?;
                 db::query!(tx,"UPDATE media_sources SET processing_error=NULL WHERE id={revision}::uuid").statement().await?;
@@ -568,7 +654,14 @@ pub async fn update_usages(
                     eprintln!(
                         "Media usage update failed: site={site} content={content_id} error={error}"
                     );
-                    (None, "unconfirmed")
+                    // The known domain rejections happen before the owning
+                    // mutation. Transport/database failures remain uncertain
+                    // and may require the exact receipt retry.
+                    let status = match error.status().as_u16() {
+                        400 | 401 | 403 | 404 | 409 | 422 => "failed",
+                        _ => "unconfirmed",
+                    };
+                    (None, status)
                 }
             };
         results.push(UsageResult {
