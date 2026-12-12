@@ -22,6 +22,9 @@ use url::{Host, Url};
 use uuid::Uuid;
 use zip::{CompressionMethod, ZipArchive, ZipWriter, write::SimpleFileOptions};
 
+mod restore;
+pub(crate) use restore::restore;
+
 const FORMAT: &str = "achrix-site-capture-v1";
 const DATABASE: &str = "site.dump";
 const PRIVATE: &str = "private.tar.gz";
@@ -182,17 +185,13 @@ impl Postgres {
     }
 
     fn verify(&self, observed: &str) -> Result<()> {
+        self.verify_query(IDENTITY_SQL, observed)
+    }
+
+    fn verify_query(&self, sql: &str, observed: &str) -> Result<()> {
         let output = self
             .command("psql")
-            .args([
-                "-X",
-                "-A",
-                "-t",
-                "-v",
-                "ON_ERROR_STOP=1",
-                "-c",
-                IDENTITY_SQL,
-            ])
+            .args(["-X", "-A", "-t", "-v", "ON_ERROR_STOP=1", "-c", sql])
             .output()
             .map_err(|e| Error::msg(format!("Cannot run native psql: {e}")))?;
         if !output.status.success() {
@@ -329,14 +328,37 @@ fn write_bundle(
 /// extracting or executing a database dump. A matching digest is not
 /// authentication of the source or authorization to restore it.
 fn verify_file(path: &Path, expected: Option<&str>) -> Result<(Manifest, String, i64)> {
-    let mut file = File::open(path)?;
-    let (actual, size) = digest::copy(&mut file, std::io::sink())?;
+    verify_open(&mut File::open(path)?, expected)
+}
+
+fn verify_open(file: &mut File, expected: Option<&str>) -> Result<(Manifest, String, i64)> {
+    let (mut archive, manifest, actual, size) = open_capture(file, expected)?;
+    for (name, expected) in &manifest.components {
+        let (sha256, bytes) =
+            digest::copy(archive.by_name(name).map_err(zip_error)?, std::io::sink())?;
+        if expected.sha256 != sha256 || expected.bytes != bytes {
+            return Err(Error::msg(format!(
+                "Site capture component identity differs: {name}"
+            )));
+        }
+    }
+    Ok((manifest, actual, size))
+}
+
+/// Check the envelope and exact entry inventory once; callers either verify
+/// constituent bytes directly or verify them while staging for restoration.
+fn open_capture<'a>(
+    file: &'a mut File,
+    expected: Option<&str>,
+) -> Result<(ZipArchive<&'a mut File>, Manifest, String, i64)> {
+    use std::io::Seek;
+    file.rewind()?;
+    let (actual, size) = digest::copy(&mut *file, std::io::sink())?;
     if expected.is_some_and(|expected| actual != expected) {
         return Err(Error::msg(
             "Site capture SHA-256 differs from the expected identity",
         ));
     }
-    use std::io::Seek;
     file.rewind()?;
     let mut archive = ZipArchive::new(file).map_err(zip_error)?;
     let manifest: Manifest =
@@ -357,7 +379,7 @@ fn verify_file(path: &Path, expected: Option<&str>) -> Result<(Manifest, String,
     }
     let mut names = std::collections::BTreeSet::new();
     for index in 0..archive.len() {
-        let mut entry = archive.by_index(index).map_err(zip_error)?;
+        let entry = archive.by_index(index).map_err(zip_error)?;
         let name = entry.name().map_err(zip_error)?.into_owned();
         if !entry.is_file() || !names.insert(name.clone()) {
             return Err(Error::msg(
@@ -367,18 +389,11 @@ fn verify_file(path: &Path, expected: Option<&str>) -> Result<(Manifest, String,
         if name == MANIFEST {
             continue;
         }
-        let expected = manifest
-            .components
-            .get(&name)
-            .ok_or_else(|| Error::msg("Unexpected site capture component"))?;
-        let (sha256, bytes) = digest::copy(&mut entry, std::io::sink())?;
-        if expected.sha256 != sha256 || expected.bytes != bytes {
-            return Err(Error::msg(format!(
-                "Site capture component identity differs: {name}"
-            )));
+        if !manifest.components.contains_key(&name) {
+            return Err(Error::msg("Unexpected site capture component"));
         }
     }
-    Ok((manifest, actual, size))
+    Ok((archive, manifest, actual, size))
 }
 
 pub(crate) fn verify(path: &Path, expected: &str) -> Result<String> {
@@ -396,7 +411,7 @@ pub(crate) fn verify(path: &Path, expected: &str) -> Result<String> {
 /// unregistered external/older writers must be stopped by the operator.
 pub(crate) async fn capture(site: Uuid, requested: PathBuf) -> Result<Capture> {
     let config = laravel::config();
-    if config.get::<super::OfflineCapture>().is_none() {
+    if config.get::<super::OfflineMaintenance>().is_none() {
         return Err(Error::msg(
             "Run capture directly through the protected offline host command",
         ));

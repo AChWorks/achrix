@@ -60,7 +60,7 @@ test "$(sha256sum "$d/site.zip" | cut -d' ' -f1)" = "$sha"
 # well. Only our generated, already verified fixture is extracted here.
 export CAPTURE_PROOF="$d"
 python3 - <<'PY'
-import hashlib,json,os,pathlib,shutil,zipfile
+import json,os,pathlib,shutil,zipfile
 d=pathlib.Path(os.environ['CAPTURE_PROOF'])
 with zipfile.ZipFile(d/'site.zip') as z:
     m=json.loads(z.read('manifest.json'))
@@ -69,8 +69,6 @@ with zipfile.ZipFile(d/'site.zip') as z:
     assert m['format']=='achrix-site-capture-v1'
     assert set(m['components'])=={'site.dump','private.tar.gz','publication.tar.gz'}
     assert 'database_url' not in json.dumps(m) and 'APP_KEY' not in json.dumps(m)
-    for name in m['components']:
-        with z.open(name) as src,(d/name).open('xb') as out: shutil.copyfileobj(src,out)
     with zipfile.ZipFile(d/'tampered.zip','w',allowZip64=True) as bad:
         for name in z.namelist():
             with z.open(name) as src,bad.open(name,'w',force_zip64=True) as out:
@@ -93,9 +91,6 @@ SQL
     dbs+=("$name")
 done
 mkdir "$d/destination" "$d/destination/private" "$d/destination/publication"
-tar --no-same-owner -xzf "$d/private.tar.gz" -C "$d/destination/private"
-tar --no-same-owner -xzf "$d/publication.tar.gz" -C "$d/destination/publication"
-PGHOST="$FIXTURE_HOST" PGUSER="$new_site" PGPASSWORD="$new_password" pg_restore --no-password --no-owner --no-acl --single-transaction --exit-on-error -d "$new_site" "$d/site.dump"
 export CAPTURE_NEW_CONTROL="$new_control" CAPTURE_NEW_SITE="$new_site" CAPTURE_NEW_PASSWORD="$new_password"
 python3 - <<'PY'
 import os,json,pathlib
@@ -111,6 +106,38 @@ t={'installation_id':'40000000-0000-4000-8000-000000000001',
 p=d/'destination/topology.json';p.write_text(json.dumps(t));p.chmod(0o600)
 PY
 unset CAPTURE_NEW_PASSWORD
+export ACHRIX_TOPOLOGY_FILE="$d/destination/topology.json"
+export APP_KEY="base64:$(python3 -c 'import base64,secrets;print(base64.b64encode(secrets.token_bytes(32)).decode())')"
+ACHRIX_MIGRATION_TARGET=control "$app" migrate --force
+restore() { "$app" achrix:restore-site --site "$SITE_A" --bundle "$d/site.zip" --sha256 "$sha"; }
+expect_failure restore-wrong-digest "SHA-256 differs" "$app" achrix:restore-site --site "$SITE_A" --bundle "$d/site.zip" --sha256 "$(printf '%064d' 0)"
+test "$(admin -At -d "$new_site" -c "SELECT to_regclass('achrix_ownership') IS NULL")" = t
+printf 'unrelated destination fixture\n' >"$d/destination/private/unrelated.txt"
+expect_failure restore-nonempty-root "Restore target root is not empty" restore
+test "$(cat "$d/destination/private/unrelated.txt")" = "unrelated destination fixture"
+test "$(admin -At -d "$new_site" -c "SELECT to_regclass('achrix_ownership') IS NULL")" = t
+rm "$d/destination/private/unrelated.txt"
+restore
+test "$(admin -At -d "$new_control" -c 'SELECT count(*) FROM sites')" = 0
+test "$(admin -At -d "$new_site" -c "SELECT obj_description('public.achrix_ownership'::regclass,'pg_class')")" = "achrix-independent-restore-v1:40000000-0000-4000-8000-000000000001:$SITE_A:$sha:verified"
+restore
+# Model the durable boundary after database/private commit and before
+# publication-root installation. Move only our disposable restored fixture.
+mv "$d/destination/publication" "$d/destination/interrupted-publication"
+mkdir "$d/destination/publication"
+admin -d "$new_site" -v receipt="achrix-independent-restore-v1:40000000-0000-4000-8000-000000000001:$SITE_A:$sha:database" <<'SQL' >/dev/null
+COMMENT ON TABLE public.achrix_ownership IS :'receipt';
+SQL
+expect_failure restore-incomplete-registration "Independent restore is not verified" "$app" achrix:register-site "$SITE_A" --public-origin https://a.example.test --management-origin https://manage-a.example.test
+test "$(admin -At -d "$new_control" -c 'SELECT count(*) FROM sites')" = 0
+test ! -e "$d/destination/publication/.achrix-publication-owner"
+restore
+test -e "$d/destination/publication/.achrix-publication-owner"
+printf 'retained unrelated retry fixture\n' >"$d/destination/private/unrelated.txt"
+expect_failure restore-drifted-root "differs from the exact committed capture" restore
+test "$(cat "$d/destination/private/unrelated.txt")" = "retained unrelated retry fixture"
+rm "$d/destination/private/unrelated.txt"
+echo 'PASS: native product restore transaction receipt, unregistered target, exact retry, resumed filesystem installation and refusal to overwrite drift'
 # The fixture verifies equality before new login creates any destination session.
 python3 - <<'PY'
 import collections,hashlib,os,pathlib,stat,subprocess
@@ -142,11 +169,8 @@ def inspect(root):
     return entries,sorted(sorted(paths) for paths in links.values() if len(paths)>1)
 for old,new in [('a','private'),('publication-a','publication')]:
     assert inspect(source/old)==inspect(d/'destination'/new),old
-print(f'PASS: native independent restore, {len(tables)} exact authoritative table snapshots, sequence state, owned file bytes, symbolic and hard-link relations')
+print(f'PASS: product independent restore, {len(tables)} exact authoritative table snapshots, sequence state, owned file bytes, symbolic and hard-link relations')
 PY
-export ACHRIX_TOPOLOGY_FILE="$d/destination/topology.json"
-export APP_KEY="base64:$(python3 -c 'import base64,secrets;print(base64.b64encode(secrets.token_bytes(32)).decode())')"
-ACHRIX_MIGRATION_TARGET=control "$app" migrate --force
 readarray -t bindings < <(python3 - <<'PY'
 import json,os,pathlib
 m=json.loads((pathlib.Path(os.environ['CAPTURE_PROOF'])/'manifest.json').read_text())
@@ -158,10 +182,26 @@ PY
 # is a separate not-yet-qualified product operation.
 args=()
 if [[ -n "${bindings[2]}" ]]; then args+=(--preview-origin "${bindings[2]%/}"); fi
+# Model a returning historical link using only the disposable restored
+# fixture. The capture stays intact; registration must not treat provenance
+# matching the destination installation as current authority.
+returning_account="$(admin -At -d "$new_site" -c "SELECT min(id) FROM accounts WHERE shared_installation_id='$CONTROL_ID'::uuid")"
+test -n "$returning_account"
+admin -d "$new_site" -v account="$returning_account" <<'SQL' >/dev/null
+UPDATE accounts SET shared_installation_id='40000000-0000-4000-8000-000000000001'::uuid WHERE id=:'account'::bigint;
+SQL
+expect_failure restore-returning-shared-link "Restored historical shared links refer to this destination" "$app" achrix:register-site "$SITE_A" --public-origin "${bindings[0]%/}" --management-origin "${bindings[1]%/}" "${args[@]}"
+test "$(admin -At -d "$new_control" -c 'SELECT count(*) FROM sites')" = 0
+test "$(admin -At -d "$new_site" -c "SELECT shared_installation_id FROM accounts WHERE id=$returning_account")" = 40000000-0000-4000-8000-000000000001
+# Revert our isolated test alteration before the ordinary foreign-link proof.
+admin -d "$new_site" -v account="$returning_account" -v source="$CONTROL_ID" <<'SQL' >/dev/null
+UPDATE accounts SET shared_installation_id=:'source'::uuid WHERE id=:'account'::bigint;
+SQL
 "$app" achrix:register-site "$SITE_A" --public-origin "${bindings[0]%/}" --management-origin "${bindings[1]%/}" "${args[@]}"
 "$app" achrix:ready --site "$SITE_A"
 test "$(admin -At -d "$new_control" -c 'SELECT count(*) FROM interactive_sessions')" = 0
 test "$(admin -At -d "$new_control" -c 'SELECT count(*) FROM shared_credentials')" = 0
 test "$(admin -At -d "$new_control" -c 'SELECT count(*) FROM shared_site_candidates')" = 0
 cargo test --locked --test web_management postgres_transferred_site -- --ignored --nocapture
-echo 'PASS: selected local account signs in under new installation/key, foreign shared links are not automatically admitted; fixture restore only, no product restore/rebind/activation claim'
+expect_failure restore-registered "Restore target is already registered" restore
+echo 'PASS: selected local account signs in under new installation/key, foreign shared links are not automatically admitted; registration remains a distinct operation'

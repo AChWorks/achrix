@@ -95,7 +95,7 @@ def assemble(path, files, manifest):
         info.mtime = 0
         archive.addfile(info, stream)
 
-    with path.open("wb") as raw, gzip.GzipFile(filename="", fileobj=raw, mtime=0) as compressed:
+    with path.open("wb") as raw, gzip.GzipFile(filename="", mode="wb", fileobj=raw, mtime=0) as compressed:
         with tarfile.open(fileobj=compressed, mode="w", format=tarfile.PAX_FORMAT) as archive:
             data = json_bytes(manifest)
             add(archive, "artifact.json", len(data), io.BytesIO(data), 0o644)

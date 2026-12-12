@@ -14,7 +14,7 @@ use uuid::Uuid;
 pub(crate) mod capture;
 
 #[derive(Clone, Copy)]
-pub(crate) struct OfflineCapture;
+pub(crate) struct OfflineMaintenance;
 
 /// Compiled identity is available even without installation configuration.
 /// Source is supplied by the exact-source packaging build, not guessed from
@@ -75,7 +75,7 @@ pub fn runtime_lease(topology_path: &Path, exclusive: bool) -> Result<File> {
     match acquired {
         Ok(()) => Ok(file),
         Err(std::fs::TryLockError::WouldBlock) if exclusive => Err(Error::msg(
-            "Installation writers are active; stop the owned application processes before offline capture",
+            "Installation writers are active; stop the owned application processes before offline capture or restore",
         )),
         Err(std::fs::TryLockError::WouldBlock) => Err(Error::msg(
             "Installation offline maintenance is active; retry after it completes",

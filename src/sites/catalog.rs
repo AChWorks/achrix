@@ -170,6 +170,12 @@ pub async fn register(
     let candidates = all().await?;
     validate_claim(topology, &key, public, management, &candidates)?;
     super::ownership::verify_ready(topology, Scope::Site(id)).await?;
+    if existing.is_none() && super::ownership::verify_restore_registration(topology, id).await? {
+        // The restored roots must exist. Never initialize a new empty root
+        // in place of a previously verified retained restore.
+        super::private_root::verify(topology, id)?;
+        super::private_root::verify_publication(topology, id)?;
+    }
     if existing.is_some() {
         super::private_root::reconcile(topology, id)?;
     } else {

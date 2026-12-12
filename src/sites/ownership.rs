@@ -125,6 +125,79 @@ async fn verify_initial_baseline(connection: &Connection) -> Result<()> {
     Ok(())
 }
 
+pub(crate) const RESTORE_RECEIPT_PREFIX: &str = "achrix-independent-restore-v1:";
+
+/// The owning metadata comment is written in the same native transaction
+/// as the restored database. Empty/uninitialized targets have no comment.
+pub(crate) async fn restore_receipt(connection: &Connection) -> Result<Option<String>> {
+    Ok(connection.query("SELECT coalesce(obj_description(to_regclass('public.achrix_ownership'),'pg_class'),'')::text")
+        .scalar::<String>().await?.filter(|value| !value.is_empty()))
+}
+
+/// Do not let ordinary initial registration claim an empty publication root
+/// after an interrupted independent restore. The exact verified restore
+/// must finish before registration can own ingress.
+pub(crate) async fn verify_restore_registration(
+    topology: &Topology,
+    id: uuid::Uuid,
+) -> Result<bool> {
+    let scope = Scope::Site(id);
+    let connection = db::connection(&scope.connection_name())?;
+    let receipt = restore_receipt(&connection).await?;
+    let Some(receipt) = receipt.filter(|value| value.starts_with(RESTORE_RECEIPT_PREFIX)) else {
+        return Ok(false);
+    };
+    let prefix = format!(
+        "{RESTORE_RECEIPT_PREFIX}{}:{id}:",
+        topology.identity(Scope::Control)
+    );
+    if !receipt
+        .strip_prefix(&prefix)
+        .and_then(|value| value.strip_suffix(":verified"))
+        .is_some_and(|value| {
+            value.len() == 64
+                && value
+                    .bytes()
+                    .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+        })
+    {
+        return Err(Error::msg(
+            "Independent restore is not verified for this installation; complete the exact restore before registering the site",
+        ));
+    }
+    // A round-trip transfer can retain a historical link to this very
+    // installation. Ordinary admission would interpret it as current
+    // authority. Keep provenance intact but do not admit such a link
+    // through initial registration without explicit reconciliation.
+    let installation = topology.identity(Scope::Control).to_string();
+    let returning: bool = db::query!(
+        connection,
+        "SELECT EXISTS(SELECT 1 FROM accounts WHERE shared_installation_id={installation}::uuid)"
+    )
+    .scalar()
+    .await?
+    .unwrap_or(false);
+    if returning {
+        return Err(Error::msg(
+            "Restored historical shared links refer to this destination; explicit reconciliation is required before registration",
+        ));
+    }
+    Ok(true)
+}
+
+/// An independent import must have a genuinely empty, independently owned
+/// target. Native initialization's empty history exception does not apply
+/// to an archive that creates its own history.
+pub(crate) async fn verify_empty_restore_target(connection: &Connection) -> Result<()> {
+    require_owned_role(connection).await?;
+    if connection.schema().has_table("migrations").await? {
+        return Err(Error::msg(
+            "Restore requires an empty target database, not an initialized migration history",
+        ));
+    }
+    verify_initial_baseline(connection).await
+}
+
 /// Inspect only the owning database and its native recorded migration progress.
 pub(crate) async fn inspect(
     connection: &Connection,

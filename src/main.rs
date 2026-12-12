@@ -25,10 +25,10 @@ fn run() -> Result<ExitCode> {
         .iter()
         .find(|arg| !arg.starts_with('-'))
         .map(String::as_str);
-    let offline_capture = command == Some("achrix:capture-site");
+    let offline = matches!(command, Some("achrix:capture-site" | "achrix:restore-site"));
     // Keep this guard until the entire application invocation exits. The
     // shorter host lifecycle lock still serializes migration/setup phases.
-    let _runtime = app::lifecycle::runtime_lease(&path, offline_capture)?;
+    let _runtime = app::lifecycle::runtime_lease(&path, offline)?;
     let migration = args
         .iter()
         .any(|arg| matches!(arg.as_str(), "migrate" | "migrate:status"));
@@ -62,7 +62,7 @@ fn run() -> Result<ExitCode> {
         .iter()
         .find(|arg| !arg.starts_with('-'))
         .is_some_and(|arg| matches!(arg.as_str(), "achrix:setup" | "achrix:status"));
-    let lifecycle = offline_capture
+    let lifecycle = offline
         || migration
         || args.iter().any(|arg| {
             matches!(
@@ -87,8 +87,8 @@ fn run() -> Result<ExitCode> {
             "Protected topology changed; run setup again to review the current targets",
         ));
     }
-    if offline_capture {
-        return Ok(app::app::configure_capture(env, topology, path)?.run());
+    if offline {
+        return Ok(app::app::configure_offline(env, topology, path)?.run());
     }
     if setup {
         let executable = std::env::current_exe()

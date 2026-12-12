@@ -78,6 +78,20 @@ async fn capture_site(
     Ok(())
 }
 
+/// Restore a trusted exact capture into an independent, empty owned target.
+/// This does not register or activate the destination.
+#[command("achrix:restore-site")]
+async fn restore_site(
+    #[arg(long)] site: String,
+    #[arg(long)] bundle: std::path::PathBuf,
+    #[arg(long)] sha256: String,
+    console: &mut Console,
+) -> laravel::Result<()> {
+    let result = crate::lifecycle::capture::restore(parse_id(&site)?, bundle, sha256).await?;
+    console.success(result);
+    Ok(())
+}
+
 /// Verify an exact portable capture without extracting or restoring it.
 #[command("achrix:verify-capture")]
 async fn verify_capture(

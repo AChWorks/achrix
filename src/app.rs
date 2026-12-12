@@ -23,7 +23,7 @@ pub fn configure(
     configure_inner(env, topology, target, allow_initial, topology_path, None)
 }
 
-pub fn configure_capture(
+pub fn configure_offline(
     env: Env,
     topology: Topology,
     topology_path: PathBuf,
@@ -31,7 +31,7 @@ pub fn configure_capture(
     Ok(
         configure_inner(env, topology, None, false, topology_path, None)?.with_config(
             |config, _| {
-                config.set(crate::lifecycle::OfflineCapture);
+                config.set(crate::lifecycle::OfflineMaintenance);
             },
         ),
     )
