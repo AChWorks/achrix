@@ -346,4 +346,51 @@ if [[ -s "$d/budget-proxy-failure" ]]; then
     cat "$d/budget-proxy-failure" >&2
     exit 1
 fi
+# Final actual browser host-effect journey: reuse the same TLS proxy and
+# populated disposable site, but let the exact installed host own the app.
+if [[ "$mode" = browser && -n "${ACHRIX_TEST_HOST_ARTIFACT:-}" ]]; then
+    stop_app
+    managed="$d/managed"
+    captures="$d/managed-captures"
+    mkdir -m 700 "$captures"
+    helper="$ACHRIX_TEST_ARTIFACT_ROOT/scripts/host-lifecycle.py"
+    export ACHRIX_TEST_WEB_HOST_ROOT="$managed" ACHRIX_TEST_WEB_CAPTURE_DIR="$captures"
+    export ACHRIX_TEST_WEB_ENV="$d/managed.env"
+    python3 - <<'PYWEB'
+import os,pathlib
+e=os.environ
+path=pathlib.Path(e["ACHRIX_TEST_WEB_ENV"])
+values={key:e[key] for key in ("APP_ENV","APP_DEBUG","APP_KEY","PATH","SESSION_COOKIE","SESSION_ENCRYPT")}
+values["BCRYPT_ROUNDS"]="4"
+if e.get("LD_LIBRARY_PATH"):values["LD_LIBRARY_PATH"]=e["LD_LIBRARY_PATH"]
+path.write_text("".join(f"{k}={v}\n" for k,v in values.items()))
+path.chmod(0o600)
+PYWEB
+    python3 "$helper" --root "$managed" configure --topology "$ACHRIX_TOPOLOGY_FILE" --environment "$ACHRIX_TEST_WEB_ENV" --port "$backend"
+    managed_unit="achrix-$CONTROL_ID.service"
+    # The exact test-owned unit was configured in this block. Preserve
+    # native data even if the browser assertion interrupts qualification.
+    cleanup_managed() {
+        python3 "$helper" --root "$managed" remove --yes || {
+            systemctl --user stop "$managed_unit" || true
+            systemctl --user disable "$managed_unit" || true
+        }
+        cleanup
+    }
+    trap cleanup_managed EXIT
+    python3 "$helper" --root "$managed" apply --artifact "$ACHRIX_TEST_HOST_ARTIFACT" --sha256 "$(sha256sum "$ACHRIX_TEST_HOST_ARTIFACT" | cut -d' ' -f1)" --yes
+    python3 - <<'PYWEB'
+import json,os,pathlib,subprocess,uuid
+e=os.environ
+credential,account=subprocess.check_output(["psql","-X","-At","-F",":","-d",e["FIXTURE_PREFIX"]+"_a","-c","SELECT c.id,a.id FROM accounts a JOIN credentials c ON c.id=a.local_credential_id WHERE c.login='owner' AND c.enabled AND a.enabled AND a.administrator"],text=True).strip().split(":")
+site=e["SITE_A"]
+data={"installation":e["CONTROL_ID"],"tasks":[{"id":str(uuid.uuid4()),"kind":"capture","principal":{"scope":"site:"+site,"account":int(account),"credential":credential},"context_site":site,"directory":e["ACHRIX_TEST_WEB_CAPTURE_DIR"]}]}
+path=pathlib.Path(e["ACHRIX_TEST_WEB_HOST_ROOT"])/"web-operations.json"
+path.write_text(json.dumps(data))
+path.chmod(0o600)
+PYWEB
+    node tests/support/host_operations_browser.js
+    python3 "$helper" --root "$managed" remove --yes
+    trap cleanup EXIT
+fi
 echo 'PASS: isolated HTTPS transport and native process restart qualification'
