@@ -237,13 +237,13 @@ struct Operation {
     actor_key: String,
     expected_intent: i64,
     expected_generation: Option<String>,
-    generation: String,
+    generation: Option<String>,
     root_id: Option<String>,
     state: String,
     delta: Value,
 }
 async fn operation(conn: &db::Connection, id: &str) -> Result<Option<Operation>> {
-    db::query!(conn,"SELECT o.id::text AS id,o.actor_key,o.expected_intent,o.expected_generation::text AS expected_generation,o.generation::text AS generation,g.root_id::text AS root_id,o.state,o.delta FROM publication_operations o JOIN publication_generations g ON g.id=o.generation WHERE o.id={id}::uuid").select_one_as().await
+    db::query!(conn,"SELECT o.id::text AS id,o.actor_key,o.expected_intent,o.expected_generation::text AS expected_generation,o.generation::text AS generation,g.root_id::text AS root_id,o.state,o.delta FROM publication_operations o LEFT JOIN publication_generations g ON g.id=o.generation WHERE o.id={id}::uuid").select_one_as().await
 }
 #[derive(Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -255,7 +255,7 @@ pub struct Apply {
 #[derive(Debug, Serialize)]
 pub struct Applied {
     pub operation_id: String,
-    pub generation: String,
+    pub generation: Option<String>,
     pub state: String,
 }
 fn outcome(op: &Operation) -> Applied {
@@ -736,6 +736,38 @@ async fn persist(
     db::query!(tx,"INSERT INTO publication_operations(id,actor_key,expected_intent,expected_generation,generation,state,delta) VALUES({op}::uuid,{key},{intent},{previous}::uuid,{generation}::uuid,'prepared',{delta}::jsonb)").statement().await?;
     Ok(())
 }
+/// Under the owning publication lock, an absent operation cannot have
+/// selected a root: every selection requires a committed prepared receipt.
+/// Persist the exact no-effect outcome so a lost acknowledgement is also
+/// replayable, without inventing a generation for an unstarted operation.
+async fn not_started(
+    tx: &mut db::Transaction<'_>,
+    op: &str,
+    key: &str,
+    expected_intent: i64,
+    expected: &Option<String>,
+) -> Result<Applied> {
+    if let Some(generation) = expected {
+        let known = db::query!(
+            tx,
+            "SELECT EXISTS(SELECT 1 FROM publication_generations WHERE id={generation}::uuid)"
+        )
+        .scalar::<bool>()
+        .await?
+        .unwrap_or(false);
+        if !known {
+            return Err(conflict("publication_review_changed"));
+        }
+    }
+    let delta = serde_json::json!({});
+    db::query!(tx,"INSERT INTO publication_operations(id,actor_key,expected_intent,expected_generation,state,delta) VALUES({op}::uuid,{key},{expected_intent},{expected}::uuid,'not_started',{delta}::jsonb)").statement().await?;
+    Ok(Applied {
+        operation_id: op.into(),
+        generation: None,
+        state: "not_started".into(),
+    })
+}
+
 async fn finish(tx: &mut db::Transaction<'_>, op: &Operation) -> Result<()> {
     let delta: Delta = serde_json::from_value(op.delta.clone())?;
     if !delta.contents.is_empty() {
@@ -755,7 +787,10 @@ async fn finish(tx: &mut db::Transaction<'_>, op: &Operation) -> Result<()> {
         db::query!(tx,"DELETE FROM publication_collections p USING jsonb_to_recordset({collections}::jsonb) AS c(kind text,bucket text,pages integer) WHERE c.pages=0 AND p.kind=c.kind AND p.bucket=c.bucket").statement().await?;
         db::query!(tx,"INSERT INTO publication_collections(kind,bucket,pages) SELECT kind,bucket,pages FROM jsonb_to_recordset({collections}::jsonb) AS c(kind text,bucket text,pages integer) WHERE pages>0 ON CONFLICT(kind,bucket) DO UPDATE SET pages=excluded.pages").statement().await?;
     }
-    let generation = &op.generation;
+    let generation = op
+        .generation
+        .as_deref()
+        .ok_or_else(|| Error::msg("Missing prepared generation identity"))?;
     let previous = &op.expected_generation;
     let id = &op.id;
     db::query!(tx,"UPDATE publication_generations SET retired_at=statement_timestamp() WHERE id={previous}::uuid").statement().await?;
@@ -869,13 +904,23 @@ pub async fn apply(actor: &Principal, site: Uuid, request: Apply) -> Result<Appl
     if let Some(retained) = operation(&conn, &op).await? {
         return Ok(outcome(&retained));
     }
-    let (s,changes)=conn.transaction(async|tx|{
+    enum Admission {
+        Ready(State, Vec<Change>),
+        Terminal(Applied),
+    }
+    let admitted=conn.transaction(async|tx|{
         accounts::admit_site_mutation(tx,actor,site,SiteCapability::Publish).await?;
         let s=state(&conn).await?;
-        if s.intent_version!=expected_intent||s.active_generation!=expected{return Err(conflict("publication_review_changed"));}
+        if s.intent_version!=expected_intent||s.active_generation!=expected {
+            return Ok(Admission::Terminal(not_started(tx,&op,&key,expected_intent,&expected).await?));
+        }
         let changes:Vec<Change>=tx.query("SELECT p.content_id::text AS content_id,p.kind,p.intended_revision::text AS revision_id,NULL::text AS route,to_char(COALESCE(p.first_published_at,statement_timestamp()) AT TIME ZONE 'UTC','YYYY-MM-DD\"T\"HH24:MI:SS.US\"Z\"') AS published_at,to_char(COALESCE(p.first_published_at,statement_timestamp()) AT TIME ZONE 'UTC','YYYY-MM') AS archive_month,p.archive_page AS previous_page FROM publication_content p WHERE dirty ORDER BY content_id").select_as().await?;
-        Ok((s,changes))
+        Ok(Admission::Ready(s,changes))
     }).await?;
+    let (s, changes) = match admitted {
+        Admission::Ready(s, changes) => (s, changes),
+        Admission::Terminal(result) => return Ok(result),
+    };
     let base = optional_id(s.root_id.clone())?;
     let (delta, artifacts, projections) = plan(&conn, site, &tree, base, changes).await?;
     // A disconnected HTTP caller must not release the publication lock while
@@ -884,17 +929,24 @@ pub async fn apply(actor: &Principal, site: Uuid, request: Apply) -> Result<Appl
         task::spawn_blocking(move || -> Result<_> { Ok((_lock, tree.stage(base, artifacts)?)) })
             .await??;
     let generation = Uuid::new_v4().to_string();
-    conn.transaction(async |tx| {
-        accounts::admit_site_mutation(tx, actor, site, SiteCapability::Publish).await?;
-        let current = state(&conn).await?;
-        if current.intent_version != s.intent_version
-            || current.active_generation != s.active_generation
-        {
-            return Err(conflict("publication_review_changed"));
-        }
-        persist(tx, &stage, &op, &key, &s, &generation, &delta).await
-    })
-    .await?;
+    let rejected = conn
+        .transaction(async |tx| {
+            accounts::admit_site_mutation(tx, actor, site, SiteCapability::Publish).await?;
+            let current = state(&conn).await?;
+            if current.intent_version != s.intent_version
+                || current.active_generation != s.active_generation
+            {
+                return Ok(Some(
+                    not_started(tx, &op, &key, expected_intent, &expected).await?,
+                ));
+            }
+            persist(tx, &stage, &op, &key, &s, &generation, &delta).await?;
+            Ok(None)
+        })
+        .await?;
+    if let Some(result) = rejected {
+        return Ok(result);
+    }
     eprintln!(
         "Publication staged site={site} operation={op} generation={generation} dirs={} entries={} links={} files={} bytes={} articles={} collections={} latest_rows={} archive_rows={} sitemap_rows={}",
         stage.work.directories,

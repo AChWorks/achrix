@@ -1584,6 +1584,36 @@ async fn postgres_editorial_publication() -> Result<()> {
     println!(
         "PASS: exact prepared operation recovery after new session, actor separation, terminal receipts and no-op root reuse"
     );
+    // An unreceived request with a superseded review has a known no-effect
+    // outcome, distinct from a prepared generation or an unknown failure.
+    let stale = json!({"operation_id":uuid::Uuid::new_v4().to_string(),"expected_intent":"3","expected_generation":previous});
+    let rejected = editorial_action(&app, A, &fresh, "publication-apply", stale.clone()).await;
+    rejected.assert_ok();
+    assert_eq!(rejected.json()["state"], "not_started");
+    assert!(rejected.json()["generation"].is_null());
+    assert_eq!(tree.active()?, Some(third));
+    let mut changed = stale.clone();
+    changed["expected_generation"] = json!(generation);
+    editorial_action(&app, A, &fresh, "publication-apply", changed)
+        .await
+        .assert_status(409);
+    editorial_action(
+        &app,
+        &format!("{CONTROL}?site={site_a}"),
+        &control,
+        "publication-apply",
+        stale.clone(),
+    )
+    .await
+    .assert_status(409);
+    app.scope(async || app::publication::maintenance::reclaim(site_a).await)
+        .await?;
+    let rejected_replay = editorial_action(&app, A, &fresh, "publication-apply", stale).await;
+    rejected_replay.assert_ok();
+    assert_eq!(rejected_replay.json(), rejected.json());
+    println!(
+        "PASS: terminal no-effect stale review receipt, exact replay, changed-request and actor conflict, reclamation independence"
+    );
     println!(
         "PASS: native editorial, exact receipt and conflicts, private Media/preview, site ownership, explicit publication, coherent correction and withdrawal"
     );

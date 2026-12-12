@@ -22,7 +22,7 @@ b = os.environ["MANAGEMENT_URL"] + "/team"
 control = os.environ["CONTROL_URL"]
 public = os.environ["PUBLIC_URL"]
 jar = http.cookiejar.MozillaCookieJar(root / ("shared.cookies" if mode.startswith("shared-") else "client.cookies"))
-if mode in ("after", "shared-after", "upgrade-editorial"):
+if mode in ("after", "shared-after", "upgrade-editorial", "publication-crash", "publication-crash-resume"):
     jar.load(ignore_discard=True)
 client = urllib.request.build_opener(
     urllib.request.ProxyHandler({}),
@@ -95,6 +95,39 @@ def signed_in(base, grants):
     return doc
 
 
+def editorial_actions(token):
+    def action(name, payload=None, **params):
+        url = a + "?" + urllib.parse.urlencode({"action":name, **params})
+        data = None if payload is None else {"draft_json":json.dumps(payload)}
+        body, _ = call(url,data=data,token=token if data is not None else None)
+        return json.loads(body)
+    return action
+
+
+def prepare_publication(route, title):
+    props = management(a + "?view=posts&new=1").page["props"]
+    assert props["actor"]["id"] == "1"
+    content = props["new_content_id"]
+    action = editorial_actions(props["csrf"])
+    draft = {"operation_id":str(uuid.uuid4()),"content_id":content,
+        "expected_head":None,"kind":"post","schema_version":props["schema_version"],
+        "title":title,"description":"Disposable HTTPS fixture",
+        "route":route,"language":"en","direction":"ltr",
+        "document":{"type":"doc","content":[{"type":"paragraph","content":[{"type":"text","text":title}]}]}}
+    saved=action("content-save",draft)
+    assert saved["status"]=="saved"
+    revision=saved["receipt"]["revision_id"]
+    assert action("content-save",draft)["receipt"]==saved["receipt"]
+    body,headers=call(a+"?"+urllib.parse.urlencode({"action":"content-preview","content":content,"revision":revision}))
+    assert title in body and "noindex" in headers["X-Robots-Tag"]
+    review=action("publication-review")
+    assert review["serving_configured"] and review["pointer_matches"]
+    selected=action("publication-select",{"content_id":content,"revision_id":revision,
+        "expected_intent":review["intent_version"],"expected_generation":review["active_generation"]})
+    operation={"operation_id":str(uuid.uuid4()),"expected_intent":selected["intent_version"],"expected_generation":review["active_generation"]}
+    return action, operation
+
+
 scopes = [
     (a, "/", "synthetic-local-a-password", {"administrator": True, "content_read": True, "draft_edit": True}),
     (b, "/team", "synthetic-local-b-password", {"administrator": False, "content_read": True, "draft_edit": False}),
@@ -154,37 +187,24 @@ elif mode == "shared-after":
     assert actor == json.loads((root/"shared-actor.json").read_text())
     print("PASS: independently retained shared session and exact account/grants")
 elif mode == "upgrade-editorial":
-    # The retained old-version local session must reach the new owning
-    # editorial handlers without a new login or replacement identity.
-    props = management(a + "?view=posts&new=1").page["props"]
-    assert props["actor"]["id"] == "1"
-    content = props["new_content_id"]
-    def action(name, payload=None, **params):
-        url = a + "?" + urllib.parse.urlencode({"action":name, **params})
-        data = None if payload is None else {"draft_json":json.dumps(payload)}
-        body, _ = call(url,data=data,token=props["csrf"] if data is not None else None)
-        return json.loads(body)
-    draft = {"operation_id":str(uuid.uuid4()),"content_id":content,
-        "expected_head":None,"kind":"post","schema_version":props["schema_version"],
-        "title":"Retained upgrade fixture","description":"Independent build migration",
-        "route":"/retained-upgrade","language":"en","direction":"ltr",
-        "document":{"type":"doc","content":[{"type":"paragraph","content":[{"type":"text","text":"Retained upgrade content"}]}]}}
-    saved=action("content-save",draft)
-    assert saved["status"]=="saved"
-    revision=saved["receipt"]["revision_id"]
-    assert action("content-save",draft)["receipt"]==saved["receipt"]
-    body,headers=call(a+"?"+urllib.parse.urlencode({"action":"content-preview","content":content,"revision":revision}))
-    assert "Retained upgrade content" in body and "noindex" in headers["X-Robots-Tag"]
-    review=action("publication-review")
-    assert review["serving_configured"] and review["active_generation"] is None
-    selected=action("publication-select",{"content_id":content,"revision_id":revision,
-        "expected_intent":review["intent_version"],"expected_generation":None})
-    operation={"operation_id":str(uuid.uuid4()),"expected_intent":selected["intent_version"],"expected_generation":None}
+    # Use the retained old-version local session without another login.
+    action, operation = prepare_publication("/retained-upgrade", "Retained upgrade content")
+    assert operation["expected_generation"] is None
     applied=action("publication-apply",operation)
     assert applied["state"]=="confirmed"
     assert action("publication-apply",operation)==applied
     assert action("publication-review")["active_generation"]==applied["generation"]
     print("PASS: retained local session can save, recover exact revision, preview and apply new publication")
+elif mode == "publication-crash":
+    from publication_crash import interrupt
+    phase = os.environ["ACHRIX_TEST_CRASH_PHASE"]
+    action, operation = prepare_publication("/crash-"+phase, "Process death "+phase)
+    interrupt(root, phase, action, operation)
+elif mode == "publication-crash-resume":
+    from publication_crash import resume
+    props = management(a).page["props"]
+    assert props["actor"]["id"] == "1"
+    resume(root, editorial_actions(props["csrf"]))
 elif mode == "catalog-outage":
     from concurrent.futures import ThreadPoolExecutor
 

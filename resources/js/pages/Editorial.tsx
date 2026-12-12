@@ -185,10 +185,10 @@ function Publication({p,t}:RequestProps){
   }
   useLeaveGuard(!!pending,t)
   async function refresh(after?:string,settled=false){setBusy(true);try{const next=await request<Review>(action(ctx,'publication-review',{after}),p.csrf);if(alive.current){setReview(next);if((settled||!pending)&&next.resume_operation)remember(next.resume_operation)}}catch{if(alive.current)setMessage('request_failed')}finally{if(alive.current)setBusy(false)}}
-  async function apply(exact:ApplyIntent){const retrying=!!pending;remember(exact);setBusy(true);try{const result=await request<{operation_id:string;generation:string;state:string}>(action(ctx,'publication-apply'),p.csrf,exact)
+  async function apply(exact:ApplyIntent){const retrying=!!pending;remember(exact);setBusy(true);try{const result=await request<{operation_id:string;generation:string|null;state:string}>(action(ctx,'publication-apply'),p.csrf,exact)
     if(!alive.current)return
     if(result.operation_id!==exact.operation_id)throw new Error('unknown_publication')
-    if(result.state==='confirmed'||result.state==='stale'){remember(null);setMessage(result.state==='confirmed'?'publication_confirmed':'publication_review_required');await refresh(undefined,true)}
+    if(result.state==='confirmed'||result.state==='stale'||result.state==='not_started'){remember(null);setMessage(result.state==='confirmed'?'publication_confirmed':'publication_review_required');await refresh(undefined,true)}
     else setMessage('publication_uncertain')
   }catch(error){if(alive.current){if(known(error)&&!retrying){remember(null);setMessage('publication_review_required');await refresh(undefined,true)}else setMessage('publication_uncertain')}}finally{if(alive.current)setBusy(false)}}
   return <section className={panel+' space-y-4'}><p className="text-sm text-slate-600">{t('publication_help')}</p><dl className="grid gap-3 rounded-lg bg-slate-50 p-4 text-sm"><div><dt className="text-slate-500">{t('active_generation')}</dt><dd className="break-all"><bdi>{review.active_generation||t('not_published')}</bdi></dd></div><div><dt className="text-slate-500">{t('pending_changes')}</dt><dd className="font-semibold">{new Intl.NumberFormat(p.locale).format(review.pending_count)}</dd></div></dl>

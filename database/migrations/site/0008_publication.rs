@@ -81,10 +81,11 @@ pub async fn migrate(tx:&mut Transaction<'_>)->laravel::Result<()>{
             actor_key text NOT NULL,
             expected_intent bigint NOT NULL,
             expected_generation uuid REFERENCES publication_generations(id),
-            generation uuid NOT NULL REFERENCES publication_generations(id),
-            state text NOT NULL CHECK(state IN ('prepared','confirmed','stale')),
+            generation uuid REFERENCES publication_generations(id),
+            state text NOT NULL CHECK(state IN ('prepared','confirmed','stale','not_started')),
             delta jsonb NOT NULL,
-            created_at timestamptz NOT NULL DEFAULT statement_timestamp()
+            created_at timestamptz NOT NULL DEFAULT statement_timestamp(),
+            CHECK ((generation IS NULL) = (state='not_started'))
         )
     ").statement().await?;
     tx.query("CREATE UNIQUE INDEX publication_one_prepared ON publication_operations((state)) WHERE state='prepared'").statement().await?;
