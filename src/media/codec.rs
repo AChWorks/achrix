@@ -383,3 +383,7 @@ fn png(source: &Path, destination: &Path) -> R<ImageInfo> {
     writer.finish()?;
     Ok(ImageInfo { width, height })
 }
+
+#[cfg(test)]
+#[path = "codec_tests.rs"]
+mod tests;

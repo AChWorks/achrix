@@ -17,8 +17,12 @@ use std::{
     sync::atomic::{AtomicBool, Ordering},
 };
 
+#[path = "support/editorial_grants.rs"]
+mod editorial_grants;
 #[path = "support/publication_http.rs"]
 mod publication_http;
+#[path = "support/publication_recovery.rs"]
+mod publication_recovery;
 
 const A: &str = "https://manage-a.example.test/";
 const B: &str = "https://manage-a.example.test/team";
@@ -388,6 +392,7 @@ async fn postgres_web_management() -> Result<()> {
     println!(
         "PASS: actual selected-site local creation, exact retained retry, grants and whitespace-preserving member login"
     );
+    editorial_grants::run(&app, &member, &control).await?;
 
     let grant_props = props(&granted);
     let promoted = action(
@@ -1428,6 +1433,159 @@ async fn postgres_editorial_publication() -> Result<()> {
             html.as_bytes()
         );
     }
+    // A new exact Media source never rewrites an existing saved or active
+    // reference. Upload admission compares the owning head, not file names.
+    let replacement = uuid::Uuid::new_v4().to_string();
+    let mut replacement_png = Vec::new();
+    {
+        let mut encoder = png::Encoder::new(&mut replacement_png, 1, 2);
+        encoder.set_color(png::ColorType::Rgba);
+        let mut writer = encoder.write_header().unwrap();
+        writer
+            .write_image_data(&[20, 40, 60, 255, 80, 100, 120, 128])
+            .unwrap();
+    }
+    let upload = |source_id: String, expected: Option<String>, bytes: Vec<u8>, filename: &str| {
+        let mut fields = vec![("media_id", media.clone()), ("source_id", source_id)];
+        if let Some(expected) = expected {
+            fields.push(("expected_head", expected));
+        }
+        app.post(format!("{A}?action=media-upload"))
+            .header("accept", "application/json")
+            .header("x-csrf-token", p["csrf"].as_str().unwrap())
+            .with_cookies_from(&posts)
+            .attach(
+                "file",
+                laravel::http::client::Attachment::from_data(bytes, filename),
+            )
+            .form(fields)
+    };
+    let new = upload(
+        replacement.clone(),
+        Some(source.clone()),
+        replacement_png.clone(),
+        "replacement.png",
+    )
+    .await;
+    new.assert_ok();
+    assert_eq!(new.json()["source_id"], replacement);
+    assert_eq!(new.json()["width"], 1);
+    assert_eq!(new.json()["height"], 2);
+    let retry = upload(
+        replacement.clone(),
+        Some(source.clone()),
+        replacement_png.clone(),
+        "replacement.png",
+    )
+    .await;
+    retry.assert_ok();
+    assert_eq!(retry.json(), new.json());
+    // The old exact upload still replays without moving the current head.
+    let original_replay = upload(source.clone(), None, png.clone(), "fixture.png").await;
+    original_replay.assert_ok();
+    assert_eq!(original_replay.json()["source_id"], source);
+    upload(
+        replacement.clone(),
+        Some(replacement.clone()),
+        replacement_png.clone(),
+        "replacement.png",
+    )
+    .await
+    .assert_status(409);
+    upload(
+        uuid::Uuid::new_v4().to_string(),
+        Some(source.clone()),
+        replacement_png.clone(),
+        "stale.png",
+    )
+    .await
+    .assert_status(409);
+    let library = app
+        .get(format!("{A}?action=media-list"))
+        .with_cookies_from(&a)
+        .await;
+    library.assert_ok();
+    let rows = library.json();
+    let matching = rows["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|item| item["media_id"] == media)
+        .unwrap();
+    assert_eq!(matching["source_id"], replacement);
+    let old = app.get(&original_url).with_cookies_from(&a).await;
+    old.assert_ok();
+    let private = PathBuf::from(std::env::var("FIXTURE_DIR").unwrap())
+        .join("a/media/originals")
+        .join(&source);
+    let files = std::fs::read_dir(private)?.collect::<std::io::Result<Vec<_>>>()?;
+    assert_eq!(files.len(), 1);
+    assert_eq!(std::fs::read(files[0].path())?, png);
+    let exact_old = page(&app, &format!("{A}?view=posts&content={id}"), Some(&a)).await;
+    assert_eq!(
+        props(&exact_old)["open_revision"]["document"],
+        draft["document"]
+    );
+    assert_eq!(tree.active()?, Some(first));
+    assert_eq!(
+        std::fs::read_to_string(tree.artifact_path(first, "/fixture-publication", "html")?)?,
+        html
+    );
+    if let Some(http) = &public_http {
+        assert_eq!(http.request(&public_media, &[]).status, 200);
+    }
+    let review = app
+        .get(format!("{A}?action=publication-review"))
+        .with_cookies_from(&a)
+        .await;
+    review.assert_ok();
+    assert_eq!(review.json()["pending_count"], 0);
+    assert_eq!(review.json()["active_generation"], result["generation"]);
+    println!(
+        "PASS: exact Media source replacement, parent admission, replay, stale conflict, retained original and unchanged active publication"
+    );
+
+    // Recognizable but incomplete image: retain the admitted original and
+    // make the clean representation failure observable and retryable.
+    let broken_media = uuid::Uuid::new_v4().to_string();
+    let broken_source = uuid::Uuid::new_v4().to_string();
+    let broken = png[..8].to_vec();
+    let failed = app
+        .post(format!("{A}?action=media-upload"))
+        .header("accept", "application/json")
+        .header("x-csrf-token", p["csrf"].as_str().unwrap())
+        .with_cookies_from(&posts)
+        .attach(
+            "file",
+            laravel::http::client::Attachment::from_data(broken.clone(), "incomplete.png"),
+        )
+        .form([
+            ("media_id", broken_media.as_str()),
+            ("source_id", broken_source.as_str()),
+        ])
+        .await;
+    failed.assert_ok();
+    assert!(failed.json()["width"].is_null());
+    assert_eq!(failed.json()["processing_error"], "media_processing_failed");
+    let retried = editorial_action(
+        &app,
+        A,
+        &a,
+        "media-prepare",
+        json!({"media_id":broken_media,"source_id":broken_source}),
+    )
+    .await;
+    retried.assert_ok();
+    assert_eq!(retried.json(), failed.json());
+    let retained = PathBuf::from(std::env::var("FIXTURE_DIR").unwrap())
+        .join("a/media/originals")
+        .join(&broken_source);
+    let files = std::fs::read_dir(retained)?.collect::<std::io::Result<Vec<_>>>()?;
+    assert_eq!(files.len(), 1);
+    assert_eq!(std::fs::read(files[0].path())?, broken);
+    println!(
+        "PASS: failed clean image preparation retains exact private original and retry outcome"
+    );
     let same = editorial_action(&app, A, &a, "publication-apply", intent).await;
     same.assert_ok();
     assert_eq!(same.json(), result);
@@ -1438,6 +1596,8 @@ async fn postgres_editorial_publication() -> Result<()> {
         "/fixture-corrected/%D9%85%D8%AA%D9%86%20%D9%81%D8%A7%D8%B1%D8%B3%DB%8C";
     edit["route"] = json!("/fixture-corrected/متن فارسی");
     edit["title"] = json!("Corrected");
+    edit["document"]["content"][1]["attrs"]["sourceRevision"] = json!(replacement);
+
     let saved = editorial_action(&app, A, &a, "content-save", edit).await;
     saved.assert_ok();
     let rev = saved.json()["receipt"]["revision_id"].clone();
@@ -1455,7 +1615,25 @@ async fn postgres_editorial_publication() -> Result<()> {
         std::fs::read_to_string(tree.artifact_path(second, CORRECTED, "html")?)?
             .contains("Corrected")
     );
+    let corrected_html = std::fs::read_to_string(tree.artifact_path(second, CORRECTED, "html")?)?;
+    let new_media = url::Url::parse(
+        corrected_html
+            .split("src=\"")
+            .nth(1)
+            .unwrap()
+            .split('"')
+            .next()
+            .unwrap(),
+    )
+    .unwrap()
+    .path()
+    .to_owned();
+    assert_ne!(new_media, public_media);
+    assert!(tree.artifact_path(second, &public_media, "gone")?.is_file());
+    assert!(tree.artifact_path(second, &new_media, "png")?.is_file());
     if let Some(http) = &public_http {
+        assert_eq!(http.request(&public_media, &[]).status, 410);
+        assert_eq!(http.request(&new_media, &[]).status, 200);
         let redirect = http.request(
             "/fixture-publication",
             &[
@@ -1491,6 +1669,7 @@ async fn postgres_editorial_publication() -> Result<()> {
         assert_eq!(http.request(CORRECTED, &[]).status, 410);
         assert_eq!(http.request("/fixture-publication", &[]).status, 410);
         assert_eq!(http.request(&public_media, &[]).status, 410);
+        assert_eq!(http.request(&new_media, &[]).status, 410);
         let busy = app
             .scope(async || app::publication::maintenance::reclaim(site_a).await)
             .await;
@@ -1508,21 +1687,13 @@ async fn postgres_editorial_publication() -> Result<()> {
     // Recreate the durable pre-activation checkpoint of a no-op generation.
     // A newly authenticated session must recover the exact actor-bound
     // request, not invent a new operation or replace the selected root.
-    let generation = uuid::Uuid::new_v4().to_string();
-    let op = uuid::Uuid::new_v4().to_string();
     let previous = withdrawn.json()["generation"].as_str().unwrap().to_owned();
-    let root_id = third.to_string();
     let old_op = withdrawn.json()["operation_id"]
         .as_str()
         .unwrap()
         .to_owned();
-    app.scope(async || {
-        let conn = db::connection(&app::config::topology::Scope::Site(site_a).connection_name())?;
-        db::query!(conn,"INSERT INTO publication_generations(id,root_id,intent_version) VALUES({generation}::uuid,{root_id}::uuid,3)").statement().await?;
-        let empty_delta = json!({"contents":[],"routes":[],"collections":[],"archive_memberships":[]});
-        db::query!(conn,"INSERT INTO publication_operations(id,actor_key,expected_intent,expected_generation,generation,state,delta) SELECT {op}::uuid,actor_key,3,{previous}::uuid,{generation}::uuid,'prepared',{empty_delta}::jsonb||jsonb_build_object('origin',delta->'origin','claim_identity',delta->'claim_identity') FROM publication_operations WHERE id={old_op}::uuid").statement().await?;
-        Ok::<(),laravel::Error>(())
-    }).await?;
+    let (generation, op) =
+        publication_recovery::prepared_noop(&app, site_a, third, &previous, 3, &old_op).await?;
     let fresh = login(&app, A, "owner", "synthetic-local-a-password", "local").await;
     let review = app
         .get(format!("{A}?action=publication-review"))
@@ -1661,6 +1832,17 @@ async fn postgres_editorial_publication() -> Result<()> {
     println!(
         "PASS: retained route ownership and deeper site binding conflicts preserve the active generation"
     );
+    publication_recovery::run(
+        &app,
+        &fresh,
+        &control,
+        site_a,
+        &tree,
+        (id, revision),
+        &old_op,
+    )
+    .await?;
+
     println!(
         "PASS: native editorial, exact receipt and conflicts, private Media/preview, site ownership, explicit publication, coherent correction and withdrawal"
     );

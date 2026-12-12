@@ -5,12 +5,15 @@ The former Go Foundation used its optional dependencies through normal Go module
 Record the actual terms/notices of any new distributed dependency or asset when selected under [licensing](docs/legal/licensing.md).
 
 
-## Initial native application
+## Current native and management development candidate
 
-The direct Rust dependencies are Laravel Rust (MIT), serde, serde_json, url, tempfile, cookie and percent-encoding (MIT OR Apache-2.0), and uuid (Apache-2.0 OR MIT). Exact dependency versions and registry checksums are owned by the committed Cargo lockfile. The resolved Linux dependency graph includes other permissive license expressions and their accompanying notices; dependency license metadata is not a substitute for the applicable license texts and distribution audit.
+Direct and transitive dependency identities are owned by the committed Cargo and npm lockfiles. Do not maintain a second handwritten version/license inventory. The Vite build emits `public/build/.vite/licenses.json` from actual bundled JS modules. The repository-owned notice collector uses the resolved target-specific native normal dependency graph and that frontend inventory, including Tailwind CSS and generated Vite helpers, to collect original packaged license/notice texts and source-file digests:
 
-Inspect the resolved target-specific graph with `cargo tree --locked --target x86_64-unknown-linux-gnu --prefix none --format '{p} | {l}'`. Before distributing an artifact, verify its actual dependency/asset set, required notices, source and license obligations, and include the appropriate texts with the artifact under the licensing contract. No production artifact is distributed by this development slice.
+```sh
+npm ci --ignore-scripts --no-audit --no-fund
+npm run build
+cargo build --locked
+python3 scripts/collect-third-party-notices.py
+```
 
-## Editorial and Media development dependencies
-
-The Package B candidate adds Tiptap (core, pm, react, starter-kit; MIT) through npm; exact packages and dependencies are recorded in `package-lock.json`. Its structured editing engine includes ProseMirror components. The Rust renderer uses MiniJinja (Apache-2.0); image and png are MIT OR Apache-2.0, and moxcms is BSD-3-Clause OR Apache-2.0. The Rust dependency graph and exact versions are recorded in `Cargo.lock`. Verify the actual frontend bundle and target-specific Rust dependency set, applicable license texts and notices before distribution; this development candidate does not establish distribution clearance.
+Specify `--target <Rust target triple>` when preparing a non-host artifact. The collector writes `inventory.json` and `NOTICES.txt` under the corresponding `target/third-party-notices-<target>` directory. The conservative native normal dependency graph includes build-time proc macros; it is not a proof of exact binary linkage. The Vite inventory describes emitted JS modules, not all possible assets or licenses; the collector includes the installed CSS/generator packages as explicit additional evidence. Preserve relevant original texts, verify final artifact/target, bundled native assets, source and distribution obligations under the [licensing contract](docs/legal/licensing.md), and include the applicable notices and corresponding-source information with the delivered artifact. No released CMS artifact or blanket distribution clearance is established by development collection.

@@ -253,6 +253,7 @@ struct Payload {
 struct Upload {
     media_id: String,
     source_id: String,
+    expected_head: Option<String>,
     file: UploadedFile,
 }
 #[derive(serde::Deserialize)]
@@ -276,7 +277,15 @@ pub(super) async fn post(actor: &Principal, q: &Selection, request: Request) -> 
             accounts::authorize_site(actor, site, SiteCapability::ManageMedia).await?;
             let f: Upload = request.validate().await?;
             Ok(json(
-                media::upload(actor, site, &f.media_id, &f.source_id, f.file).await?,
+                media::upload(
+                    actor,
+                    site,
+                    &f.media_id,
+                    &f.source_id,
+                    f.expected_head.as_deref(),
+                    f.file,
+                )
+                .await?,
             ))
         }
         "media-prepare" => {

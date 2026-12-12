@@ -170,7 +170,8 @@ impl Tree {
     pub(crate) fn reachable(
         &self,
         roots: impl IntoIterator<Item = Uuid>,
-    ) -> Result<BTreeSet<Uuid>> {
+    ) -> Result<BTreeMap<Uuid, BTreeMap<String, Uuid>>> {
+        let mut graph = BTreeMap::new();
         let mut depths = BTreeMap::new();
         let mut pending = roots.into_iter().map(|id| (id, 0)).collect::<Vec<_>>();
         while let Some((id, depth)) = pending.pop() {
@@ -180,21 +181,21 @@ impl Tree {
                 }
                 continue;
             }
-            if depth < 2 {
-                pending.extend(
-                    self.children(id)?
-                        .into_values()
-                        .map(|child| (child, depth + 1)),
-                );
+            let children = if depth < 2 {
+                let children = self.children(id)?;
+                pending.extend(children.values().map(|child| (*child, depth + 1)));
+                children
             } else {
                 for entry in fs::read_dir(self.checked_node(id)?)? {
                     if !entry?.file_type()?.is_file() {
                         return Err(invalid());
                     }
                 }
-            }
+                BTreeMap::new()
+            };
+            graph.insert(id, children);
         }
-        Ok(depths.into_keys().collect())
+        Ok(graph)
     }
 
     pub(crate) fn owned_nodes(&self) -> Result<Vec<Uuid>> {

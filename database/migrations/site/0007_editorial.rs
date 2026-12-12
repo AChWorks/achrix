@@ -61,6 +61,7 @@ pub async fn migrate(tx: &mut Transaction<'_>) -> laravel::Result<()> {
         CREATE TABLE media_sources (
             id uuid PRIMARY KEY,
             media_id uuid NOT NULL REFERENCES media_assets(id),
+            parent_revision uuid,
             filename text NOT NULL,
             format text NOT NULL,
             byte_count bigint NOT NULL CHECK(byte_count >= 0),
@@ -68,7 +69,8 @@ pub async fn migrate(tx: &mut Transaction<'_>) -> laravel::Result<()> {
             processing_error text,
             actor_key text NOT NULL,
             created_at timestamptz NOT NULL DEFAULT statement_timestamp(),
-            UNIQUE(media_id,id)
+            UNIQUE(media_id,id),
+            FOREIGN KEY(media_id,parent_revision) REFERENCES media_sources(media_id,id)
         )
     ").statement().await?;
     tx.query(r"

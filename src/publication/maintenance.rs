@@ -7,7 +7,7 @@ use crate::{
     sites::{catalog, ownership},
 };
 use laravel::{Error, Result, db, task};
-use std::{collections::BTreeSet, fs::File};
+use std::{collections::BTreeMap, fs::File};
 use uuid::Uuid;
 
 #[derive(Debug)]
@@ -62,13 +62,15 @@ pub async fn reclaim(site: Uuid) -> Result<Reclaimed> {
             "Publication pointer is not a known active or prepared root",
         ));
     }
-    // Cross-check real reachability against the authoritative retained graph
+    // Cross-check exact real nodes and segment-to-child edges against the retained graph
     // while the publication lock excludes staging, activation and reclamation.
     #[derive(db::FromRow)]
     struct Live {
         id: String,
+        segment: Option<String>,
+        child: Option<String>,
     }
-    let logical: Vec<Live> = conn
+    let rows: Vec<Live> = conn
         .query(
             "WITH RECURSIVE live(id) AS (
             SELECT root_id FROM publication_generations
@@ -76,14 +78,24 @@ pub async fn reclaim(site: Uuid) -> Result<Reclaimed> {
                 id=(SELECT active_generation FROM publication_state WHERE singleton)
                 OR id IN (SELECT generation FROM publication_operations WHERE state='prepared'))
             UNION SELECT e.child FROM publication_edges e JOIN live l ON l.id=e.parent
-        ) SELECT id::text AS id FROM live",
+        ) SELECT l.id::text AS id,e.segment,e.child::text AS child
+            FROM live l LEFT JOIN publication_edges e ON e.parent=l.id",
         )
         .select_as()
         .await?;
-    let logical = logical
-        .iter()
-        .map(|row| parse_id(&row.id))
-        .collect::<Result<BTreeSet<_>>>()?;
+    let mut logical = BTreeMap::<Uuid, BTreeMap<String, Uuid>>::new();
+    for row in rows {
+        let children = logical.entry(parse_id(&row.id)?).or_default();
+        match (row.segment, row.child) {
+            (Some(segment), Some(child)) => {
+                if children.insert(segment, parse_id(&child)?).is_some() {
+                    return Err(Error::msg("Duplicate retained publication graph edge"));
+                }
+            }
+            (None, None) => {}
+            _ => return Err(Error::msg("Incomplete retained publication graph edge")),
+        }
+    }
     let retained = tree.reachable(active.into_iter().chain(prepared))?;
     if retained != logical {
         return Err(Error::msg(
@@ -119,7 +131,7 @@ pub async fn reclaim(site: Uuid) -> Result<Reclaimed> {
         let _mutation = _mutation;
         let mut removed = 0;
         for id in nodes {
-            if !retained.contains(&id) {
+            if !retained.contains_key(&id) {
                 tree.remove_node(id)?;
                 removed += 1;
             }

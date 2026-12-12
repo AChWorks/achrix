@@ -442,6 +442,77 @@ async function checkEditorialBrowser(page, context) {
     await link("Posts").click();
     await page.getByText("Browser editorial fixture",{exact:true}).waitFor();
     console.log("PASS: actual Chromium editorial and Media journey, mixed-direction mobile content, exact receipt recovery and private preview, explicit publication with lost acknowledgement and reload");
+    // Exercise the installed editor rather than a standalone Tiptap model.
+    await link("New draft").click();
+    await doc.waitFor();
+    await page.getByLabel("Title",{exact:true}).fill("Browser large document");
+    await page.getByLabel("Public route",{exact:true}).fill("/browser-large-document");
+    await doc.fill("Keyboard prefix");
+    await doc.press("End");
+    await doc.press("Enter");
+    await page.keyboard.type("undo marker");
+    await doc.press("Control+z");
+    check(!(await doc.innerText()).includes("undo marker"),"Keyboard undo on actual document");
+    await doc.press("Control+y");
+    check((await doc.innerText()).includes("undo marker"),"Keyboard redo on actual document");
+    // Paste as a whole document, not an open slice into the existing
+    // keyboard paragraph (which intentionally inherits that block type).
+    await doc.press("Control+a");
+    const started=Date.now();
+    await doc.evaluate(element=>{
+        const data=new DataTransfer();
+        const paragraphs=Array.from({length:1000},(_,i)=>'<p>Paragraph '+i+' — متن فارسی <strong>bold</strong></p>').join("");
+        data.setData("text/html",'<h2>Paste heading</h2><ol start="3"><li><p>Ordered entry</p></li></ol>'+paragraphs);
+        data.setData("text/plain","Paste heading");
+        element.dispatchEvent(new ClipboardEvent("paste",{bubbles:true,cancelable:true,clipboardData:data}));
+    });
+    await doc.getByText("Paragraph 999 — متن فارسی",{exact:false}).waitFor();
+    check(await doc.locator('ol[start="3"]').count()===1,"Paste ordered-list start");
+    check(await doc.locator('h2').count()===1,"Paste heading semantics: "+await doc.evaluate(el=>Array.from(el.children).slice(0,4).map(n=>n.tagName+":"+n.textContent).join("|")));
+    check(await doc.locator('strong').count()>=1000,"Paste inline formatting");
+    const pasteMs=Date.now()-started;
+    const capture=page.waitForRequest(request=>request.method()==="POST"&&new URL(request.url()).searchParams.get("action")==="content-save");
+    const saveAt=Date.now();
+    await button("Save draft").click();
+    const exactLarge=JSON.parse((await capture).postDataJSON().draft_json);
+    await status("Draft revision saved.");
+    const saveMs=Date.now()-saveAt;
+    check(exactLarge.document.content.length>=1002,"Large document semantic block count");
+    const savedPreview=await link("Preview saved revision").getAttribute("href");
+    const savedAddress=new URL(page.url());savedAddress.searchParams.delete("new");savedAddress.searchParams.set("content",exactLarge.content_id);
+    await link("Back to content").click();
+    await page.getByText("Browser large document",{exact:true}).waitFor();
+    await page.goto(savedAddress.toString());
+    await doc.getByText("Paragraph 999 — متن فارسی",{exact:false}).waitFor();
+    check(await doc.locator('ol[start="3"]').count()===1&&await doc.locator('strong').count()>=1000,"Saved and reopened document preserves pasted semantics");
+    check(await page.evaluate(()=>document.documentElement.scrollWidth<=window.innerWidth),"Large document desktop overflow");
+    await page.setViewportSize({width:390,height:844});
+    check(await page.evaluate(()=>document.documentElement.scrollWidth<=window.innerWidth),"Large document mobile overflow");
+    await page.setViewportSize({width:1280,height:844});
+    const previewLarge=await page.evaluate(async url=>{const r=await fetch(url);return {status:r.status,text:await r.text()}},savedPreview);
+    check(previewLarge.status===200&&previewLarge.text.includes("Paragraph 999")&&previewLarge.text.includes('start="3"'),"Native preview preserves large document semantics");
+    // Independent tab advances the saved head while this tab keeps input.
+    const other=await context.newPage();
+    try{
+        await other.goto(savedAddress.toString());
+        await other.getByRole("textbox",{name:"Document",exact:true}).waitFor();
+        await page.getByLabel("Title",{exact:true}).fill("Uncommitted local title");
+        await other.getByLabel("Title",{exact:true}).fill("Concurrent saved title");
+        await other.getByRole("button",{name:"Save draft",exact:true}).click();
+        await other.getByRole("status").filter({hasText:"Draft revision saved."}).waitFor();
+        await button("Save draft").click();
+        await status("The saved head changed.");
+        check(await page.getByLabel("Title",{exact:true}).inputValue()==="Uncommitted local title","Head conflict retains local title");
+        check(await doc.getByText("Paragraph 999 — متن فارسی",{exact:false}).count()===1,"Head conflict retains large document");
+        page.once("dialog",dialog=>dialog.dismiss());
+        await link("Back to content").click();
+        check(await page.getByLabel("Title",{exact:true}).inputValue()==="Uncommitted local title","Declined discard preserves input");
+        page.once("dialog",dialog=>dialog.accept());
+        await link("Back to content").click();
+        await page.getByText("Concurrent saved title",{exact:true}).waitFor();
+    }finally{await other.close();}
+    console.log("PASS: installed large-document paste, keyboard undo/redo, saved/reopened semantics, responsive document and two-tab head-conflict input preservation; blocks="+exactLarge.document.content.length+" JSON bytes="+Buffer.byteLength(JSON.stringify(exactLarge.document))+" paste_ms="+pasteMs+" save_ms="+saveMs);
+
 }
 
 // Repository-owned executable test. The browser runtime is supplied by the

@@ -48,6 +48,7 @@ pub struct MediaItem {
 struct Source {
     media_id: String,
     source_id: String,
+    parent_revision: Option<String>,
     filename: String,
     format: String,
     byte_count: i64,
@@ -196,7 +197,7 @@ fn promote(root: &Path, staged: &Path, key: &Path, expected: &str, size: i64) ->
 async fn source(conn: &db::Connection, media: &str, revision: &str) -> Result<Source> {
     let media = id(media)?;
     let revision = id(revision)?;
-    db::query!(conn,"SELECT media_id::text AS media_id,id::text AS source_id,filename,format,byte_count,digest,actor_key FROM media_sources WHERE media_id={media}::uuid AND id={revision}::uuid").select_one_as().await?.ok_or_else(||laravel::abort(404))
+    db::query!(conn,"SELECT media_id::text AS media_id,id::text AS source_id,parent_revision::text AS parent_revision,filename,format,byte_count,digest,actor_key FROM media_sources WHERE media_id={media}::uuid AND id={revision}::uuid").select_one_as().await?.ok_or_else(||laravel::abort(404))
 }
 async fn prepared(conn: &db::Connection, source: &str) -> Result<Option<Prepared>> {
     db::query!(conn,"SELECT digest,byte_count,width,height FROM media_representations WHERE source_id={source}::uuid AND profile={REPRESENTATION_PROFILE}").select_one_as().await
@@ -213,11 +214,13 @@ pub async fn upload(
     site: Uuid,
     media: &str,
     revision: &str,
+    expected_head: Option<&str>,
     file: UploadedFile,
 ) -> Result<MediaItem> {
     accounts::authorize_site(actor, site, SiteCapability::ManageMedia).await?;
     let media = id(media)?;
     let revision = id(revision)?;
+    let parent_revision = expected_head.map(id).transpose()?;
     let filename = file.client_name().to_owned();
     if filename.contains('\0') {
         return Err(editorial::invalid("invalid_media_filename"));
@@ -236,16 +239,17 @@ pub async fn upload(
         .await?;
     let staged = incoming.path().join("original");
     let path = staged.clone();
-    let (recognized, digest, byte_count) = task::spawn_blocking(move || -> Result<_> {
+    let (incoming, recognized, digest, byte_count) = task::spawn_blocking(move || -> Result<_> {
         let format =
             codec::recognize(&path).map_err(|_| editorial::invalid("unsupported_media_format"))?;
         let (digest, bytes) = digest_file(&path)?;
-        Ok((format, digest, bytes))
+        Ok((incoming, format, digest, bytes))
     })
     .await??;
     let proposed = Source {
         media_id: media.clone(),
         source_id: revision.clone(),
+        parent_revision,
         filename,
         format: recognized.name().into(),
         byte_count,
@@ -255,22 +259,29 @@ pub async fn upload(
     let conn = accounts::site_connection(site).await?;
     conn.transaction(async|tx|{
         accounts::admit_site_mutation(tx,actor,site,SiteCapability::ManageMedia).await?;
-        let retained:Option<Source>=db::query!(tx,"SELECT media_id::text AS media_id,id::text AS source_id,filename,format,byte_count,digest,actor_key FROM media_sources WHERE id={revision}::uuid").select_one_as().await?;
+        let retained:Option<Source>=db::query!(tx,"SELECT media_id::text AS media_id,id::text AS source_id,parent_revision::text AS parent_revision,filename,format,byte_count,digest,actor_key FROM media_sources WHERE id={revision}::uuid").select_one_as().await?;
         if let Some(existing)=retained{
-            if existing.media_id!=proposed.media_id||existing.filename!=proposed.filename||existing.format!=proposed.format||existing.byte_count!=proposed.byte_count||existing.digest!=proposed.digest||existing.actor_key!=proposed.actor_key{
+            if existing.media_id!=proposed.media_id||existing.parent_revision!=proposed.parent_revision||existing.filename!=proposed.filename||existing.format!=proposed.format||existing.byte_count!=proposed.byte_count||existing.digest!=proposed.digest||existing.actor_key!=proposed.actor_key{
                 return Err(laravel::abort_with(409,"media_operation_conflict"));
             }
             // Exact retry can reconcile a previously committed original.
             promote(&root,&staged,&original_key(&existing)?,&existing.digest,existing.byte_count)?;
             return Ok(());
         }
-        if db::query!(tx,"SELECT EXISTS(SELECT 1 FROM media_assets WHERE id={media}::uuid)").scalar::<bool>().await?.unwrap_or(false){
-            return Err(laravel::abort_with(409,"media_identity_conflict"));
+        let current:Option<String>=db::query!(tx,"SELECT head_revision::text FROM media_assets WHERE id={media}::uuid").scalar().await?;
+        if current!=proposed.parent_revision {
+            return Err(laravel::abort_with(409,"media_head_conflict"));
         }
         promote(&root,&staged,&original_key(&proposed)?,&proposed.digest,proposed.byte_count)?;
         let filename=&proposed.filename;let format=&proposed.format;let digest=&proposed.digest;let bytes=proposed.byte_count;let key=&proposed.actor_key;
-        db::query!(tx,"INSERT INTO media_assets(id,head_revision) VALUES({media}::uuid,{revision}::uuid)").statement().await?;
-        db::query!(tx,"INSERT INTO media_sources(id,media_id,filename,format,byte_count,digest,actor_key) VALUES({revision}::uuid,{media}::uuid,{filename},{format},{bytes},{digest},{key})").statement().await?;
+        let parent=&proposed.parent_revision;
+        if current.is_none(){
+            db::query!(tx,"INSERT INTO media_assets(id,head_revision) VALUES({media}::uuid,{revision}::uuid)").statement().await?;
+        }
+        db::query!(tx,"INSERT INTO media_sources(id,media_id,parent_revision,filename,format,byte_count,digest,actor_key) VALUES({revision}::uuid,{media}::uuid,{parent}::uuid,{filename},{format},{bytes},{digest},{key})").statement().await?;
+        if current.is_some(){
+            db::query!(tx,"UPDATE media_assets SET head_revision={revision}::uuid WHERE id={media}::uuid").statement().await?;
+        }
         Ok(())
     }).await?;
     drop(incoming);
@@ -303,23 +314,26 @@ pub async fn prepare(
     let format = format(&original.format)?;
     let expected = original.digest.clone();
     let bytes = original.byte_count;
-    let result = task::spawn_blocking(move || -> Result<_> {
-        if digest_file(&source_path)? != (expected, bytes) {
-            return Err(Error::msg("Retained original digest mismatch"));
-        }
-        let info = codec::clean(&source_path, &destination, format)
-            .map_err(|e| Error::msg(format!("Image representation preparation: {e}")))?;
-        let (digest, byte_count) = digest_file(&destination)?;
-        let width =
-            i32::try_from(info.width).map_err(|_| Error::msg("Image width cannot be stored"))?;
-        let height =
-            i32::try_from(info.height).map_err(|_| Error::msg("Image height cannot be stored"))?;
-        Ok(Prepared {
-            digest,
-            byte_count,
-            width,
-            height,
-        })
+    let (_stage, result) = task::spawn_blocking(move || {
+        let result = (|| -> Result<_> {
+            if digest_file(&source_path)? != (expected, bytes) {
+                return Err(Error::msg("Retained original digest mismatch"));
+            }
+            let info = codec::clean(&source_path, &destination, format)
+                .map_err(|e| Error::msg(format!("Image representation preparation: {e}")))?;
+            let (digest, byte_count) = digest_file(&destination)?;
+            let width = i32::try_from(info.width)
+                .map_err(|_| Error::msg("Image width cannot be stored"))?;
+            let height = i32::try_from(info.height)
+                .map_err(|_| Error::msg("Image height cannot be stored"))?;
+            Ok(Prepared {
+                digest,
+                byte_count,
+                width,
+                height,
+            })
+        })();
+        (stage, result)
     })
     .await?;
     conn.transaction(async|tx|{

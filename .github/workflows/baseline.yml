@@ -98,6 +98,7 @@ jobs:
           cargo clippy --locked --all-targets -- -D warnings
           cargo test --locked
           cargo build --locked
+          python3 scripts/collect-third-party-notices.py
       - name: Verify native PostgreSQL and runtime behavior
         run: |
           psql -X -At -d postgres -c 'SHOW server_version'

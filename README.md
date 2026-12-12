@@ -26,7 +26,7 @@ See the [initial development profile](docs/operations.md#initial-development-pro
 - [Installation and operations](docs/operations.md) — supported-experience goals, independent site transfer and lifecycle/recovery boundaries.
 - [Architecture](docs/architecture.md) — accepted stack, ownership, evolution, resource efficiency and qualification boundaries.
 - [Retained experience and compatibility](docs/legacy-experience.md) — historical Rixa/Go Foundation evidence, limitations and obligations, not current product support.
-- [Contributing](CONTRIBUTING.md), [governance](GOVERNANCE.md), [security reporting](SECURITY.md), [license](LICENSE) and [trademarks](TRADEMARKS.md).
+- [Contributing](CONTRIBUTING.md), [governance](GOVERNANCE.md), [security reporting](SECURITY.md), [license](LICENSE), [third-party notices](THIRD_PARTY_NOTICES.md) and [trademarks](TRADEMARKS.md).
 
 ## Former Go Foundation
 
