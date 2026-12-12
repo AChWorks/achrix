@@ -64,6 +64,11 @@ offline['sites'][1]['private_root']=str(root/'not-mounted')
 (root/'offline.json').write_text(json.dumps(offline))
 PY
 unset FIXTURE_PW
+# The actual product UI participates in both one-site and expanded checks.
+test -f public/build/.vite/manifest.json
+mkdir -p "$work/public" "$work/resources"
+cp -a public/build "$work/public/"
+cp -a resources/views resources/lang "$work/resources/"
 expect_failure() {
     local scenario="$1" diagnostic="$2"; shift 2
     local log="$work/$scenario.log"
@@ -244,12 +249,14 @@ test "$(admin -At -d "${prefix}_control" -c 'SELECT count(*) FROM sites')" = 2
 test "$(admin -At -d "${prefix}_a" -c 'SELECT identity FROM achrix_ownership')" = "$a"
 test "$(cat "$work/a/retained.txt")" = site-data
 # Exercise product account operations and native guard against these actual
-# databases. Fixture-only HTTP routes are absent from the installed binary.
+# databases. Representative fixture-only routes are absent from the installed binary.
 BCRYPT_ROUNDS=4 cargo test --locked --test accounts postgres_accounts -- --ignored --nocapture
 cargo test --locked --test ingress_sessions postgres_ingress_sessions -- --ignored --nocapture
 test "$(admin -At -d "${prefix}_control" -c "SELECT count(*) FROM credentials WHERE login='owner-shared'")" = 1
 test "$(admin -At -d "${prefix}_a" -c "SELECT count(*) FROM credentials WHERE login='owner-shared'")" = 1
 test "$(admin -At -d "${prefix}_b" -c "SELECT count(*) FROM credentials WHERE login='owner-shared'")" = 0
+# Qualify the actual management handlers, not just representative operations.
+cargo test --locked --test web_management postgres_web_management -- --ignored --nocapture
 # Native serving refuses conflicting configuration before startup. These
 # paths are disposable fixtures; no real protected installation is used.
 mkdir -p "$work/unsafe/public"
@@ -286,7 +293,7 @@ done
 echo 'PASS: PostgreSQL ownership, native migration targeting/reentry, retained-data refusal, independent grants, catalog retry, root identity, offline-site catalog, restart and HTTP health'
 
 # Optional real TLS/browser qualification uses the same disposable accounts
-# and a test-only executable; the normal CI profile needs no proxy/browser.
+# and the actual built executable; normal CI needs no proxy/browser.
 if [[ -n "${ACHRIX_TEST_HTTPS:-}" ]]; then
-    bash scripts/check-management-https.sh
+    bash scripts/check-management-https.sh "$app"
 fi

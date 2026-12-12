@@ -6,7 +6,7 @@ mod policy;
 mod store;
 
 pub use cookies::ScopedCookies;
-pub use policy::{effective_idle_minutes, set_idle_minutes};
+pub use policy::{effective_idle_minutes, idle_policy, set_idle_minutes};
 pub use store::ScopedStore;
 
 use crate::sites::ingress::verified_management;
@@ -28,6 +28,7 @@ pub fn configure_web(middleware: &mut MiddlewareConfig) {
         web.prepend(
             MiddlewareGroup::new()
                 .with(verified_management)
+                .with(crate::admin::serve_asset)
                 .with(EncryptCookies::default())
                 .with(ScopedCookies)
                 .with(StartSession)

@@ -1,63 +1,302 @@
 // SPDX-License-Identifier: MPL-2.0
-// Run in an isolated Playwright context against the disposable HTTPS fixture.
-// A caller supplies the three READY URLs. No product UI is implied.
+// Run against the actual AChrix executable in the disposable HTTPS fixture.
 async function checkManagementBrowser(page, context, { management, control, publicOrigin }) {
-    const a = management, b = management + "/team";
-    const check = (condition, label) => {
-        if (!condition) throw new Error(label);
-    };
-    const get = async (url, expected, contains) => {
+    const a = management + "/", b = management + "/team";
+    const check = (condition, label) => { if (!condition) throw new Error(label); };
+    const errors = [];
+    page.on("pageerror", error => errors.push(error.message));
+    const visit = async (url) => {
         const response = await page.goto(url);
-        check(response.status() === expected, "Unexpected navigation status: " + url);
-        if (contains) check((await response.text()).includes(contains), "Wrong fixture result: " + url);
+        check(response?.status() === 200, "Management navigation failed");
     };
-    const post = async (path, payload) => {
-        return page.evaluate(async ({path, payload}) => {
-            const xsrf = document.cookie.split("; ").find(c => c.startsWith("XSRF-TOKEN="));
-            const headers = {"Content-Type": "application/json", "Accept": "application/json"};
-            if (xsrf) headers["X-XSRF-TOKEN"] = decodeURIComponent(xsrf.slice("XSRF-TOKEN=".length));
-            const response = await fetch(path, {method: "POST", headers, body: JSON.stringify(payload)});
-            return {status: response.status, body: await response.text()};
-        }, {path, payload});
+    const login = async (address, password) => {
+        await visit(address);
+        await page.locator("#login-username").fill("owner");
+        await page.locator("#login-password").fill(password);
+        const namespace = page.locator("#login-type");
+        if (await namespace.count()) await namespace.selectOption("local");
+        await page.getByRole("button", {name:"Sign in",exact:true}).click();
+        await page.getByRole("button", {name:"Sign out",exact:true}).waitFor();
+        check(new URL(page.url()).pathname === new URL(address).pathname,
+            "Login must retain the actual management address");
     };
-    const login = async (base, prefix, password, expected) => {
-        await get(base + "/probe", 200);
-        const result = await post(prefix + "/login/local", {login: "owner", password});
-        check(result.status === 200 && result.body === "1:owner", "Ordinary fixture login failed");
-        await get(base + "/who", 200, expected);
+
+    const accountForm = (prefix) => page.locator("form").filter({has:page.locator("#"+prefix+"-login")});
+    const linkForm = () => page.locator("form").filter({has:page.locator("#link-identity")});
+    const accountRows = () => page.locator("section").filter({has:page.getByRole("heading",{name:"Accounts",exact:true})});
+    const countAccount = name => accountRows().getByText(name,{exact:true}).count();
+    const fillPassword = async (prefix,password) => {
+        await page.locator("#"+prefix+"-password").fill(password);
+        await page.locator("#"+prefix+"-confirm").fill(password);
     };
-    const aScope = "site:10000000-0000-4000-8000-000000000002";
-    const bScope = "site:10000000-0000-4000-8000-000000000003";
-    await login(a, "", "synthetic-local-a-password", aScope + ":1:owner:true:true");
-    await login(b, "/team", "synthetic-local-b-password", bScope + ":1:owner:true:false");
-    const cookieAtTeam = (await context.cookies([b + "/who"])).filter(c => c.name === "XSRF-TOKEN");
-    const firstXsrf = await page.evaluate(() =>
-        document.cookie.split("; ").find(c => c.startsWith("XSRF-TOKEN="))?.slice("XSRF-TOKEN=".length));
-    check(cookieAtTeam.length === 2, "Expected root and nested native CSRF cookies");
-    check(firstXsrf === cookieAtTeam.find(c => c.path === "/team")?.value, "Nested page must observe its own token first");
-    await login(control, "/control", "synthetic-control-password", "control:1:owner:true:true");
-    const selected = await post("/control/selected", {});
-    check(selected.status === 200 && selected.body.startsWith("retained:"),
-        "Control must reconcile the retained selected-site account through actual ingress");
+    const pendingCount = () => page.evaluate(() => {
+        let count=0;
+        for(let i=0;i<sessionStorage.length;i++) {
+            const key=sessionStorage.key(i);
+            if(!key?.startsWith('["achrix.creation",'))continue;
+            const value=JSON.parse(sessionStorage.getItem(key));
+            if(Object.keys(value).some(k=>/password|secret|hash/i.test(k)))throw new Error("Secret in recovery storage");
+            count++;
+        }
+        return count;
+    });
+    const interrupted = async (action,form,button,commit=true) => {
+        // Chromium itself sends the real request. Pause the actual server
+        // response (or, for the unreceived case, the request before send)
+        // and fail just that visit; no second HTTP client or product hook.
+        const session=await context.newCDPSession(page);
+        let id,ack,failure;
+        const track=request=>{
+            if(request.method()==="POST"&&new URL(request.url()).searchParams.get("action")===action)
+                id=request.postDataJSON().creation_id;
+        };
+        const handler=async event=>{
+            try {
+                if(event.request.method!=="POST"){
+                    await session.send("Fetch.continueRequest",{requestId:event.requestId});
+                    return;
+                }
+                ack=event.responseStatusCode;
+                await session.send("Fetch.failRequest",{requestId:event.requestId,errorReason:"Failed"});
+            } catch(error) {
+                failure=String(error.message).split("\n")[0];
+            }
+        };
+        page.on("request",track);
+        session.on("Fetch.requestPaused",handler);
+        await session.send("Fetch.enable",{patterns:[{
+            urlPattern:"*action="+action+"*",requestStage:commit?"Response":"Request"
+        }]});
+        try {
+            await form.getByRole("button",{name:button,exact:true}).click();
+            await form.getByRole("button",{name:"Retry creation",exact:true}).waitFor();
+            await page.waitForFunction(()=>Array.from(document.querySelectorAll("button")).some(b=>b.textContent==="Retry creation"&&!b.disabled));
+            check(!failure,"Chromium interruption failed: "+failure);
+            check(typeof id==="string"&&id.length>0,"Original operation identity");
+            if(commit)check(ack===303,"Actual server acknowledgement was not successful: "+ack);
+            check(await pendingCount()===1,"One non-secret pending creation");
+            return id;
+        } finally {
+            await session.send("Fetch.disable");
+            session.off("Fetch.requestPaused",handler);
+            page.off("request",track);
+            await session.detach();
+        }
+    };
+    const remount = async (form) => {
+        await page.reload();
+        await form.getByRole("button",{name:"Retry creation",exact:true}).waitFor();
+        check(await pendingCount()===1,"Remount must retain pending identity");
+    };
+    const retry = async (action,form,id,outcome) => {
+        const sequence=[];
+        const listener=request=>{
+            const u=new URL(request.url());
+            if(request.method()==="GET"&&u.searchParams.get("view")==="accounts")sequence.push("read");
+            if(request.method()==="POST"&&u.searchParams.get("action")===action)sequence.push(request.postDataJSON().creation_id);
+        };
+        page.on("request",listener);
+        try {
+            await form.getByRole("button",{name:"Retry creation",exact:true}).click();
+            await page.getByRole("status").filter({hasText:outcome}).waitFor();
+            check(sequence.indexOf("read")!==-1&&sequence.indexOf("read")<sequence.indexOf(id),
+                "Authorized current Accounts read must precede exact POST retry");
+            check(sequence.filter(x=>x===id).length===1,"One exact operation retry");
+            check(await pendingCount()===0,"Confirmed operation must clear pending intent");
+        } finally { page.off("request",listener); }
+    };
+
+    await login(a, "synthetic-local-a-password");
+    await page.evaluate(() => { window.achrixNavigationMarker = true; });
+    await page.getByRole("link", {name:"Accounts",exact:true}).click();
+    await page.getByRole("heading", {name:"Accounts",exact:true}).first().waitFor();
+    await page.getByRole("link", {name:"Settings",exact:true}).click();
+    await page.getByRole("heading", {name:"Settings",exact:true}).first().waitFor();
+    check(await page.evaluate(() => window.achrixNavigationMarker === true),
+        "Ordinary management navigation must not reload the document");
+    await page.locator("#interface-language").selectOption("fa");
+    await page.waitForFunction(() => document.documentElement.dir === "rtl");
+    for (const width of [390, 1280]) {
+        await page.setViewportSize({width,height:844});
+        check(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth),
+            "RTL management layout overflows its viewport");
+    }
+    await page.locator("#interface-language").selectOption("en");
+    await page.waitForFunction(() => document.documentElement.dir === "ltr");
+    console.log("PASS: actual root login, native Inertia no-document-reload navigation, Persian RTL/mobile and desktop");
+
+    await page.getByRole("link",{name:"Accounts",exact:true}).click();
+    const local=accountForm("local-create");
+    const localPassword="  synthetic browser local password  ";
+    const localName="browser-recovery-local";
+    await page.locator("#local-create-login").fill(localName);
+    await fillPassword("local-create",localPassword);
+    await page.locator("#local-create-confirm").fill("synthetic mismatched password");
+    await local.getByRole("button",{name:"Create account",exact:true}).click();
+    await page.getByRole("alert").filter({hasText:"The passwords do not match."}).waitFor();
+    check(await pendingCount()===0&&await countAccount(localName)===0,"Known mismatch must not create or remain uncertain");
+    await fillPassword("local-create",localPassword);
+    const localId=await interrupted("create-local",local,"Create account");
+    await remount(local);
+    check(await page.locator("#local-create-login").inputValue()===localName,"Local intent restored");
+    check(await page.locator("#local-create-password").inputValue()===""&&await page.locator("#local-create-confirm").inputValue()==="","No recovered plaintext password");
+    check(await countAccount(localName)===1,"Committed local account visible after lost acknowledgement");
+    // Qualify recovery in both directions and an Inertia component remount.
+    await page.locator("#interface-language").selectOption("fa");
+    await page.waitForFunction(()=>document.documentElement.dir==="rtl");
+    await page.setViewportSize({width:390,height:844});
+    check(await page.evaluate(()=>document.documentElement.scrollWidth<=window.innerWidth),"RTL recovery layout overflow");
+    await page.locator("#interface-language").selectOption("en");
+    await page.waitForFunction(()=>document.documentElement.dir==="ltr");
+    await page.getByRole("link",{name:"Settings",exact:true}).click();
+    await page.getByRole("heading",{name:"Settings",exact:true}).first().waitFor();
+    await page.getByRole("link",{name:"Accounts",exact:true}).click();
+    await local.getByRole("button",{name:"Retry creation",exact:true}).waitFor();
+    await fillPassword("local-create",localPassword);
+    await retry("create-local",local,localId,"The existing account or identity matches this request.");
+    check(await countAccount(localName)===1,"No duplicate local account");
+
+    // A lost request before the server received it is also uncertain. It
+    // must retain the same key, not create a fresh key merely on remount.
+    const absentName="browser-recovery-not-received";
+    await page.locator("#local-create-login").fill(absentName);
+    await fillPassword("local-create",localPassword);
+    const absentId=await interrupted("create-local",local,"Create account",false);
+    await remount(local);
+    check(await countAccount(absentName)===0,"Unsent request must have no account");
+    await fillPassword("local-create",localPassword);
+    await retry("create-local",local,absentId,"Account or identity created.");
+    check(await countAccount(absentName)===1,"Absent operation created exactly once");
+
+    // Deliberate current grant change after an unacknowledged create:
+    // inspect the actual row and never replay the stale desired grants.
+    const driftName="browser-recovery-drift";
+    await page.locator("#local-create-login").fill(driftName);
+    await fillPassword("local-create",localPassword);
+    await interrupted("create-local",local,"Create account");
+    await remount(local);
+    const driftRow=accountRows().locator("div.py-3").filter({has:page.getByText(driftName,{exact:true})});
+    await driftRow.getByRole("button",{name:"Edit permissions",exact:true}).click();
+    await driftRow.getByLabel("Edit drafts",{exact:true}).check();
+    await driftRow.getByRole("button",{name:"Save",exact:true}).click();
+    await page.getByRole("status").filter({hasText:"Permissions saved."}).waitFor();
+    await fillPassword("local-create",localPassword);
+    let driftPosts=0;
+    const trackDrift=request=>{if(request.method()==="POST"&&new URL(request.url()).searchParams.get("action")==="create-local")driftPosts++};
+    page.on("request",trackDrift);
+    await local.getByRole("button",{name:"Retry creation",exact:true}).click();
+    await page.getByRole("alert").filter({hasText:"Existing account state differs."}).waitFor();
+    page.off("request",trackDrift);
+    check(driftPosts===0&&await countAccount(driftName)===1&&await driftRow.getByText("Read content · Edit drafts",{exact:true}).count()===1,
+        "Retained grants must not be overwritten or duplicated");
+    await local.getByRole("button",{name:"Start a new creation",exact:true}).click();
+    await local.getByRole("button",{name:"Create account",exact:true}).waitFor();
+    check(await pendingCount()===0&&await page.locator("#local-create-login").inputValue()==="","Explicit new operation clears only pending intent");
+    console.log("PASS: browser local create known failure, interrupted committed/unreceived requests, remount/RTL, exact retries, drift reconciliation and explicit new operation");
+
+    await login(b, "synthetic-local-b-password");
+    check(await page.getByRole("link", {name:"Accounts",exact:true}).count() === 0,
+        "Member navigation must not display administrator controls");
+    await login(control, "synthetic-control-password");
+    await page.getByRole("heading", {name:"Sites",exact:true}).first().waitFor();
+    const manage = page.getByRole("link", {name:"Manage",exact:true});
+    check(await manage.count() === 2, "Control inventory");
+    const selectSite = async index => {
+        const target = await manage.nth(index).getAttribute("href");
+        check(!!target, "Selected-site destination");
+        await manage.nth(index).click();
+        await page.waitForURL(new URL(target,page.url()).href);
+        await page.getByRole("heading", {name:"Accounts",exact:true}).first().waitFor();
+    };
+    const backToSites = async () => {
+        await page.getByRole("link",{name:"Back to sites",exact:true}).click();
+        await page.getByRole("heading",{name:"Sites",exact:true}).first().waitFor();
+    };
+    await selectSite(1);
+    check((await page.locator("main").innerText()).includes(b), "Selected-site address");
+    console.log("PASS: actual nested login, member navigation, separate Control login and one selected-site view");
+
+    const shared=accountForm("shared-create");
+    const sharedName="browser-recovery-shared";
+    const sharedPassword="synthetic browser shared password";
+    await page.locator("#shared-create-login").fill(sharedName);
+    await fillPassword("shared-create",sharedPassword);
+    const sharedId=await interrupted("create-shared",shared,"Create shared identity");
+    // Installation-owned shared identity intent survives selected-site
+    // navigation; site-local creation intent is scoped separately.
+    await backToSites();
+    await selectSite(0);
+    await shared.getByRole("button",{name:"Retry creation",exact:true}).waitFor();
+    check(await page.locator("#shared-create-login").inputValue()===sharedName,"Shared creation remains installation-owned");
+    await backToSites();
+    await selectSite(1);
+    await remount(shared);
+    check(await page.locator("#shared-create-login").inputValue()===sharedName&&await page.locator("#shared-create-password").inputValue()==="","Shared intent without password restored");
+    check(await page.locator("#link-identity option").filter({hasText:sharedName}).count()===1,"One committed shared identity");
+    await fillPassword("shared-create",sharedPassword);
+    await retry("create-shared",shared,sharedId,"The existing account or identity matches this request.");
+    check(await page.locator("#link-identity option").filter({hasText:sharedName}).count()===1,"No duplicate shared identity");
+    console.log("PASS: browser shared identity interrupted acknowledgement, installation scope, remount, exact password retry and retained identity");
+
+    const linked=linkForm();
+    await page.locator("#link-identity").selectOption(sharedId);
+    const linkId=await interrupted("create-linked",linked,"Link a shared identity to this site");
+    await remount(linked);
+    check(await page.locator("#link-identity").inputValue()===sharedId&&await countAccount(sharedName)===1,"Retained membership and exact selected identity");
+    await backToSites();
+    await selectSite(0);
+    check(await linked.getByRole("button",{name:"Retry creation",exact:true}).count()===0,"Membership recovery must not cross site targets");
+    await backToSites();
+    await selectSite(1);
+    await linked.getByRole("button",{name:"Retry creation",exact:true}).waitFor();
+    await retry("create-linked",linked,linkId,"The existing account or identity matches this request.");
+    check(await countAccount(sharedName)===1,"No duplicate membership");
+    await page.locator("#link-identity").selectOption(sharedId);
+    await linked.getByRole("button",{name:"Link a shared identity to this site",exact:true}).click();
+    await page.getByRole("alert").filter({hasText:"Existing account state differs."}).waitFor();
+    check(await pendingCount()===0&&await countAccount(sharedName)===1,"Known membership conflict must not create or remain uncertain");
+    console.log("PASS: browser membership interrupted acknowledgement, target isolation, remount, exact retry and known conflict");
+
     const scoped = (await context.cookies()).filter(c => c.name.startsWith("achrix_session_"));
-    check(scoped.length === 3 && scoped.every(c => c.secure && c.httpOnly), "Expected three secure HttpOnly sessions");
-    check(scoped.filter(c => c.domain === "localhost").map(c => c.path).sort().join(",") === "/,/team",
+    check(scoped.length === 3 && scoped.every(c => c.secure && c.httpOnly), "Expected three scoped sessions");
+    check(scoped.filter(c => c.domain === "localhost").map(c=>c.path).sort().join(",") === "/,/team",
         "Distinct same-host management paths");
-    check(scoped.some(c => c.domain === "127.0.0.1" && c.path === "/control"), "Distinct Control hostname");
-    await get(a + "/who", 200, aScope + ":1:owner:true:true");
-    await get(b + "/who", 200, bScope + ":1:owner:true:false");
-    const loggedOut = await post("/team/logout", {});
-    check(loggedOut.status === 200, "Nested logout failed");
-    await get(b + "/who", 401);
-    await get(a + "/who", 200, aScope + ":1:owner:true:true");
-    await get(control + "/who", 200, "control:1:owner:true:true");
-    await get(publicOrigin + "/", 200, "public site A");
-    check(await page.evaluate(() => document.body.dataset.fixture) === "a", "Public fixture script A");
-    check((await context.cookies([publicOrigin + "/"])).every(c => !c.name.startsWith("achrix_session_")),
-        "Management sessions must not belong to the distinct public hostname");
-    await get(publicOrigin + "/news/", 200, "public site B");
-    check(await page.evaluate(() => document.body.dataset.fixture) === "b", "Public fixture script B");
-    await get(publicOrigin + "/asset.txt", 200, "asset A");
-    await get(publicOrigin + "/news/asset.txt", 200, "asset B");
-    console.log("PASS: Chromium native HTTPS login, nested cookie selection, distinct Control hostname, selected-site reconciliation, ordinary scoped logout, and separate executable public fixture origin and assets");
+    check(scoped.some(c=>c.domain==="127.0.0.1" && c.path==="/control"),"Control hostname/path");
+
+    await visit(b);
+    await page.getByRole("button",{name:"Sign out",exact:true}).click();
+    await page.locator("#login-username").waitFor();
+    await visit(a);
+    await page.getByRole("button",{name:"Sign out",exact:true}).waitFor();
+    await visit(control);
+    await page.getByRole("button",{name:"Sign out",exact:true}).waitFor();
+    await visit(publicOrigin + "/");
+    check(await page.evaluate(() => document.body.dataset.fixture) === "a", "Public fixture A");
+    check((await context.cookies([publicOrigin + "/"])).every(c=>!c.name.startsWith("achrix_session_")),
+        "Distinct public hostname must not carry management sessions");
+    await visit(publicOrigin + "/news/");
+    check(await page.evaluate(() => document.body.dataset.fixture) === "b", "Public fixture B");
+    check(errors.length === 0, "Unexpected JavaScript errors");
+    console.log("PASS: actual Chromium scoped logout and isolated synthetic public origin; no page errors");
 }
+
+
+// Repository-owned executable test. The browser runtime is supplied by the
+// isolated development/test environment, not an application dependency.
+import { createRequire } from "node:module";
+const require=createRequire(import.meta.url);
+const { chromium }=require(process.env.ACHRIX_TEST_PLAYWRIGHT_MODULE||"playwright");
+const pin=process.env.ACHRIX_TEST_CERT_SPKI;
+if(!pin)throw new Error("The disposable HTTPS certificate pin is required");
+const browser=await chromium.launch({headless:true,args:["--ignore-certificate-errors-spki-list="+pin]});
+try {
+    const context=await browser.newContext();
+    try {
+        const page=await context.newPage();
+        await checkManagementBrowser(page,context,{
+            management:process.env.MANAGEMENT_URL,
+            control:process.env.CONTROL_URL,
+            publicOrigin:process.env.PUBLIC_URL,
+        });
+    } finally { await context.close(); }
+} finally { await browser.close(); }

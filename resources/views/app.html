@@ -1,0 +1,12 @@
+<!doctype html>
+<html lang="{{ page.props.locale }}" dir="{{ page.props.direction }}">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>AChrix</title>
+  {% for css in stylesheets %}<link rel="stylesheet" href="{{ css }}">{% endfor %}
+  <script type="module" src="{{ script }}"></script>
+  {{ inertia_head }}
+</head>
+<body>{{ inertia }}</body>
+</html>

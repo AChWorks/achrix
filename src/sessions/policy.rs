@@ -54,7 +54,7 @@ pub(super) async fn locked_minutes(tx: &mut db::Transaction<'_>, scope: Scope) -
         .ok_or_else(missing)
 }
 
-// Internal owning operation; no settings HTTP/UI contract is registered.
+// Owning operation used by the verified management settings surface.
 // None resets the Control default or removes a site's override. Site
 // overrides govern installation-owned interactive sessions, not site data.
 pub async fn set_idle_minutes(
@@ -103,4 +103,23 @@ pub async fn set_idle_minutes(
         }
         Ok(())
     }).await
+}
+
+#[derive(db::FromRow, serde::Serialize)]
+pub struct IdlePolicy {
+    pub default_minutes: i32,
+    pub override_minutes: Option<i32>,
+    pub effective_minutes: i32,
+}
+
+pub async fn idle_policy(actor: &Principal, target: Scope) -> Result<IdlePolicy> {
+    crate::accounts::authorize_management(actor, target).await?;
+    let conn = db::connection("control")?;
+    match target {
+        Scope::Control => conn.query("SELECT idle_minutes AS default_minutes, NULL::integer AS override_minutes, idle_minutes AS effective_minutes FROM interactive_session_defaults WHERE singleton").select_one_as().await?.ok_or_else(missing),
+        Scope::Site(id) => {
+            let id = id.to_string();
+            db::query!(conn, "SELECT d.idle_minutes AS default_minutes, s.session_idle_minutes AS override_minutes, COALESCE(s.session_idle_minutes,d.idle_minutes) AS effective_minutes FROM sites s CROSS JOIN interactive_session_defaults d WHERE s.id={id}::uuid AND s.enabled AND d.singleton").select_one_as().await?.ok_or_else(|| laravel::abort(404))
+        }
+    }
 }

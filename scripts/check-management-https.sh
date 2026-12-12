@@ -8,17 +8,29 @@ umask 077
 test "${ACHRIX_TEST_POSTGRES:-}" = 1
 : "${FIXTURE_DIR:?Requires check-postgres.sh}"
 : "${FIXTURE_PREFIX:?Requires check-postgres.sh}"
+app="$(realpath "${1:?Pass the built AChrix executable}")"
+test -x "$app"
 mode="${ACHRIX_TEST_HTTPS:-check}"
 case "$mode" in check|browser) ;; *) echo "Expected HTTPS fixture mode: check or browser" >&2; exit 2;; esac
 d="$FIXTURE_DIR/https"
 mkdir "$d" "$d/public-a" "$d/public-b"
 app_pid= proxy_pid=
+catalog_blocked=0
+restore_catalog() {
+    if [[ "$catalog_blocked" = 1 ]]; then
+        psql -X -v ON_ERROR_STOP=1 -d postgres -v db="${FIXTURE_PREFIX}_control" <<'SQL' >/dev/null
+ALTER DATABASE :"db" WITH ALLOW_CONNECTIONS true;
+SQL
+        catalog_blocked=0
+    fi
+}
 stop_app() {
     if [[ -n "$app_pid" ]]; then kill "$app_pid" 2>/dev/null || true; wait "$app_pid" || true; app_pid=; fi
 }
 cleanup() {
     stop_app
     if [[ -n "$proxy_pid" ]]; then kill "$proxy_pid" 2>/dev/null || true; wait "$proxy_pid" || true; fi
+    restore_catalog
 }
 trap cleanup EXIT
 trap 'exit 130' INT TERM
@@ -76,9 +88,9 @@ https://127.0.0.2:$tls_port {
 }
 CADDY
 export APP_URL="$MANAGEMENT_URL" SERVER_PORT="$backend" SERVER_HOST=127.0.0.1
-cargo build --locked --example management-fixture
+export SESSION_COOKIE=achrix_session SESSION_ENCRYPT=true
 start_app() {
-    target/debug/examples/management-fixture serve >"$d/app.log" 2>&1 & app_pid=$!
+    "$app" serve >"$d/app.log" 2>&1 & app_pid=$!
     for i in $(seq 1 30); do
         if curl --noproxy '*' -fsS "http://127.0.0.1:$backend/up" >/dev/null 2>&1; then return; fi
         if ! kill -0 "$app_pid" 2>/dev/null; then cat "$d/app.log" >&2; return 1; fi
@@ -89,7 +101,7 @@ start_app() {
 start_app
 XDG_CONFIG_HOME="$d/caddy-config" XDG_DATA_HOME="$d/caddy-data" caddy run --config "$d/Caddyfile" --adapter caddyfile >"$d/proxy.log" 2>&1 & proxy_pid=$!
 for i in $(seq 1 30); do
-    if curl --noproxy '*' --cacert "$d/cert.pem" -fsS "$MANAGEMENT_URL/probe" >/dev/null 2>&1; then break; fi
+    if curl --noproxy '*' --cacert "$d/cert.pem" -fsS "$MANAGEMENT_URL/" >/dev/null 2>&1; then break; fi
     if ! kill -0 "$proxy_pid" 2>/dev/null; then cat "$d/proxy.log" >&2; exit 1; fi
     sleep 1
 done
@@ -97,15 +109,27 @@ python3 tests/support/management_https.py before
 stop_app
 start_app
 python3 tests/support/management_https.py after
-printf 'Fixture application RSS (KiB): %s\n' "$(ps -o rss= -p "$app_pid" | tr -d ' ')"
+printf 'Product application RSS (KiB): %s\n' "$(ps -o rss= -p "$app_pid" | tr -d ' ')"
 psql -X -At -v ON_ERROR_STOP=1 -d postgres -v prefix="$FIXTURE_PREFIX" <<'SQL'
 SELECT 'Fixture DB connections: ' || replace(datname, :'prefix', '') || '=' || count(*) FROM pg_stat_activity WHERE starts_with(datname, :'prefix' || '_') AND backend_type='client backend' GROUP BY datname ORDER BY datname;
 SQL
 if [[ "$mode" = browser ]]; then
-    printf 'BROWSER_FIXTURE_READY management=%s control=%s public=%s completion=%s\n' "$MANAGEMENT_URL" "$CONTROL_URL" "$PUBLIC_URL" "$d/complete"
-    while [[ ! -e "$d/complete" ]]; do
-        kill -0 "$app_pid" "$proxy_pid" || exit 1
-        sleep 1
-    done
+    # Run the actual browser journey in this same owned, retained job.
+    # Trust only the generated fixture certificate, not all HTTPS errors.
+    export ACHRIX_TEST_CERT_SPKI
+    ACHRIX_TEST_CERT_SPKI="$(openssl x509 -in "$d/cert.pem" -pubkey -noout | openssl pkey -pubin -outform DER | openssl dgst -sha256 -binary | base64 -w0)"
+    node tests/support/management_browser.js
+    echo 'PASS: repository-owned isolated Chromium management and recovery journeys'
 fi
+# Qualify the current catalog dependency, without changing valid binding
+# ownership. Only this generated disposable Control database is affected.
+[[ "$FIXTURE_PREFIX" =~ ^achrixt_[0-9a-f]{12}$ ]]
+catalog_blocked=1
+psql -X -v ON_ERROR_STOP=1 -d postgres -v db="${FIXTURE_PREFIX}_control" <<'SQL' >/dev/null
+ALTER DATABASE :"db" WITH ALLOW_CONNECTIONS false;
+SELECT pg_terminate_backend(pid,5000) FROM pg_stat_activity WHERE datname=:'db';
+SQL
+python3 tests/support/management_https.py catalog-outage
+restore_catalog
+python3 tests/support/management_https.py catalog-restored
 echo 'PASS: isolated HTTPS transport and native process restart qualification'
