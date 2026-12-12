@@ -1,0 +1,192 @@
+// SPDX-License-Identifier: MPL-2.0
+import {Link,router} from '@inertiajs/react'
+import {lazy,Suspense,useEffect,useRef,useState,type FormEvent} from 'react'
+import type {JSONContent} from '@tiptap/core'
+const RichDocument=lazy(()=>import('./RichDocument'))
+
+export type Workspace={site:string;public_address:string;management_address:string;selected_site?:string|null;can_read:boolean;can_edit:boolean;can_media:boolean;can_publish:boolean}
+type Page<T>={items:T[];next:string|null}
+type Summary={id:string;kind:'post'|'page';head_revision:string;title:string;route:string;created_at:string;modified_at:string;intended_revision?:string|null;active_revision?:string|null}
+type Revision={content_id:string;kind:'post'|'page';head_revision:string;revision_id:string;parent_revision:string|null;schema_version:number;title:string;description:string;route:string;language:string;direction:'ltr'|'rtl'|'auto';document:JSONContent;actor_key:string;created_at:string;document_error:string|null}
+type History={id:string;parent_revision:string|null;title:string;route:string;created_at:string;actor_key:string}
+export type MediaItem={media_id:string;source_id:string;filename:string;format:string;byte_count:number;created_at:string;processing_error:string|null;width:number|null;height:number|null}
+type Pending={content_id:string;kind:string;active_revision:string|null;intended_revision:string|null;active_route:string|null;proposed_route:string|null;title:string|null}
+type Review={intent_version:number;active_generation:string|null;serving_configured:boolean;pointer_matches:boolean;prepared_operation:string|null;pending_count:number;pending:Page<Pending>}
+export type EditorialProps={editorial_context?:Workspace;content_rows?:Page<Summary>;open_revision?:Revision;revision_history?:Page<History>;new_content_id?:string;new_document?:JSONContent;schema_version?:number;media_rows?:Page<MediaItem>;publication_review?:Review}
+type Props=EditorialProps&{screen:string;csrf:string;locale:string}
+type T=(key:string)=>string
+type RequestProps={p:Props;t:T}
+type Draft={operation_id:string;content_id:string;expected_head:string|null;kind:'post'|'page';schema_version:number;title:string;description:string;route:string;language:string;direction:'ltr'|'rtl'|'auto';document:JSONContent}
+type Receipt={operation_id:string;content_id:string;revision_id:string}
+type SaveResult={status:'saved'|'replayed'|'head_conflict'|'operation_conflict';receipt?:Receipt}
+type ApplyIntent={operation_id:string;expected_intent:number;expected_generation:string|null}
+const primary='inline-flex min-h-11 items-center justify-center rounded-lg bg-slate-800 px-4 py-2 text-sm font-medium text-white hover:bg-slate-700 disabled:opacity-50'
+const secondary='inline-flex min-h-10 items-center justify-center rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm font-medium text-slate-800 hover:bg-slate-100 disabled:opacity-50'
+const input='w-full rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm shadow-sm'
+const panel='rounded-xl border border-slate-200 bg-white p-5 shadow-sm'
+function address(ctx:Workspace,parameters:Record<string,string|null|undefined>){
+  const url=new URL(ctx.management_address);if(ctx.selected_site)url.searchParams.set('site',ctx.selected_site)
+  for(const [k,v] of Object.entries(parameters))if(v!=null)url.searchParams.set(k,v)
+  return url.toString()
+}
+function action(ctx:Workspace,name:string,parameters:Record<string,string|null|undefined>={}){return address(ctx,{action:name,...parameters})}
+class RequestFailure extends Error{constructor(public status:number){super('request_failed')}}
+async function request<T>(url:string,csrf:string,body?:FormData|object):Promise<T>{
+  const response=await fetch(url,{method:body?'POST':'GET',credentials:'same-origin',redirect:'error',cache:'no-store',headers:{Accept:'application/json','X-CSRF-TOKEN':csrf,...(body&&!(body instanceof FormData)?{'Content-Type':'application/json'}:{})},body:body instanceof FormData?body:body?JSON.stringify({draft_json:JSON.stringify(body)}):undefined})
+  if(!response.ok)throw new RequestFailure(response.status)
+  if(!response.headers.get('content-type')?.includes('application/json'))throw new Error('unexpected_response')
+  return response.json() as Promise<T>
+}
+function known(error:unknown){return error instanceof RequestFailure&&[400,401,403,404,409,413,419,422].includes(error.status)}
+function useAlive(){
+  const alive=useRef(false);useEffect(()=>{alive.current=true;return()=>{alive.current=false}},[]);return alive
+}
+function useLeaveGuard(active:boolean,t:T){
+  const guard=useRef(active);guard.current=active
+  const text=useRef(t('discard_unsaved'));text.current=t('discard_unsaved')
+  useEffect(()=>{const unload=(event:BeforeUnloadEvent)=>{if(guard.current){event.preventDefault();event.returnValue=''}};window.addEventListener('beforeunload',unload)
+    const remove=router.on('before',event=>{if(!guard.current)return;const target=event.detail.visit.url.toString();if(target===window.location.href)return; if(!window.confirm(text.current))return false})
+    return()=>{window.removeEventListener('beforeunload',unload);remove()}
+  },[])
+}
+function Feedback({message,t}:{message:string;t:T}){return message?<p role="status" className="rounded-lg border border-slate-200 bg-slate-50 p-3 text-sm">{t(message)}</p>:null}
+function More({p,next,t,extra={}}:RequestProps&{next:string|null;extra?:Record<string,string>}){return next?<Link className={secondary} href={address(p.editorial_context!,{view:p.screen,after:next,...extra})}>{t('next_page')}</Link>:null}
+function mediaUrl(ctx:Workspace,item:MediaItem,kind='media-image'){return action(ctx,kind,{media:item.media_id,source:item.source_id})}
+function MediaCard({ctx,item,t,choose}:{ctx:Workspace;item:MediaItem;t:T;choose?:()=>void}){
+  return <div className="min-w-0 space-y-2 rounded-lg border border-slate-200 p-3">
+    {item.width!==null&&<img loading="lazy" alt="" src={mediaUrl(ctx,item)} className="h-32 w-full rounded-md bg-slate-100 object-contain"/>}
+    <p dir="auto" className="break-all text-sm font-medium">{item.filename}</p>
+    <p className="text-xs text-slate-500">{item.width!==null?item.width+' × '+item.height:t(item.processing_error||'media_pending')} · {new Intl.NumberFormat().format(item.byte_count)} B</p>
+    {choose?<button type="button" className={secondary} disabled={item.width===null} onClick={choose}>{t('select_media')}</button>:<a className={secondary} href={mediaUrl(ctx,item,'media-original')}>{t('download_original')}</a>}
+  </div>
+}
+function Picker({p,t,onSelect,close}:RequestProps&{onSelect:(item:MediaItem,alt:string)=>void;close:()=>void}){
+  const ctx=p.editorial_context!,alive=useAlive()
+  const [rows,setRows]=useState<Page<MediaItem>|null>(null),[selected,setSelected]=useState<MediaItem|null>(null),[alt,setAlt]=useState(''),[error,setError]=useState('')
+  const [busy,setBusy]=useState(false)
+  async function load(after?:string){setBusy(true);try{const page=await request<Page<MediaItem>>(action(ctx,'media-list',{after}),p.csrf);if(alive.current)setRows(old=>({items:after?[...(old?.items||[]),...page.items]:page.items,next:page.next}))}catch{if(alive.current)setError('request_failed')}finally{if(alive.current)setBusy(false)}}
+  useEffect(()=>{void load()},[])
+  return <section className={panel+' space-y-3'} aria-label={t('select_media')}>
+    <div className="flex flex-wrap items-center justify-between gap-2"><h2 className="font-semibold">{t('select_media')}</h2><button className={secondary} type="button" onClick={close}>{t('close')}</button></div>
+    <Feedback message={error} t={t}/>
+    {busy&&!rows&&<p role="status">{t('loading_editorial')}</p>}
+    <div className="grid grid-cols-2 gap-3 sm:grid-cols-3">{rows?.items.filter(item=>item.width!==null).map(item=><MediaCard key={item.source_id} ctx={ctx} item={item} t={t} choose={()=>setSelected(item)}/>)}</div>
+    {rows&&!rows.items.some(item=>item.width!==null)&&<p className="text-sm">{t('no_ready_media')}</p>}
+    {rows?.next&&<button type="button" disabled={busy} className={secondary} onClick={()=>void load(rows.next!)}>{t('next_page')}</button>}
+    {selected&&<form className="space-y-3 border-t border-slate-200 pt-3" onSubmit={e=>{e.preventDefault();onSelect(selected,alt)}}><p dir="auto" className="break-all font-medium">{selected.filename}</p><label className="block space-y-1 text-sm">{t('alt_text')}<input className={input} dir="auto" value={alt} onChange={e=>setAlt(e.target.value)}/></label><p className="text-xs text-slate-500">{t('alt_help')}</p><button className={primary}>{t('insert_media')}</button></form>}
+  </section>
+}
+function Intent({p,t,content,revision}:RequestProps&{content:string;revision:string}){
+  const ctx=p.editorial_context!,alive=useAlive(),[message,setMessage]=useState(''),[busy,setBusy]=useState(false)
+  async function choose(value:string|null){setBusy(true);try{
+    const review=await request<Review>(action(ctx,'publication-review'),p.csrf)
+    if(!alive.current)return
+    await request(action(ctx,'publication-select'),p.csrf,{content_id:content,revision_id:value,expected_intent:review.intent_version,expected_generation:review.active_generation})
+    if(alive.current)setMessage('publication_intent_saved')
+  }catch{if(alive.current)setMessage('publication_review_required')}finally{if(alive.current)setBusy(false)}}
+  return <section className={panel+' space-y-3'}><h2 className="font-semibold">{t('publication')}</h2><p className="text-sm text-slate-600">{t('intent_help')}</p><div className="flex flex-wrap gap-2"><button type="button" className={secondary} disabled={busy} onClick={()=>void choose(revision)}>{t('select_revision')}</button><button type="button" className={secondary} disabled={busy} onClick={()=>void choose(null)}>{t('withdraw_intent')}</button><Link className={secondary} href={address(ctx,{view:'publication'})}>{t('review_publication')}</Link></div><Feedback message={message} t={t}/></section>
+}
+function Editor({p,t}:RequestProps){
+  const ctx=p.editorial_context!,saved=p.open_revision,alive=useAlive()
+  const initial:Draft={operation_id:'',content_id:saved?.content_id||p.new_content_id!,expected_head:saved?.head_revision||null,kind:p.screen==='posts'?'post':'page',schema_version:saved?.schema_version||p.schema_version!,title:saved?.title||'',description:saved?.description||'',route:saved?.route||'',language:saved?.language||'en',direction:saved?.direction||'auto',document:saved?.document||p.new_document!}
+  const [draft,setDraft]=useState(initial),[confirmed,setConfirmed]=useState(saved?.revision_id||null),[pending,setPending]=useState<Draft|null>(null),[dirty,setDirty]=useState(false),[busy,setBusy]=useState(false),[message,setMessage]=useState(''),[invalid,setInvalid]=useState(!!saved?.document_error)
+  const [picker,setPicker]=useState(false),[selection,setSelection]=useState<{item:MediaItem;alt:string}|null>(null)
+  const old=!!saved&&saved.revision_id!==saved.head_revision
+  const editable=ctx.can_edit&&!old&&!invalid&&!pending&&!busy
+  useLeaveGuard(dirty||!!pending,t)
+  function change<K extends keyof Draft>(field:K,value:Draft[K]){setDraft(d=>({...d,[field]:value}));setDirty(true)}
+  function acknowledge(receipt:Receipt,exact:Draft){
+    if(receipt.operation_id!==exact.operation_id||receipt.content_id!==exact.content_id||!receipt.revision_id){setMessage('save_uncertain');return}
+    setConfirmed(receipt.revision_id);setDraft({...exact,operation_id:'',expected_head:receipt.revision_id});setDirty(false);setPending(null);setMessage('draft_saved')
+  }
+  async function send(exact:Draft){
+    setPending(exact);setBusy(true);setMessage('')
+    try{const result=await request<SaveResult>(action(ctx,'content-save'),p.csrf,exact);if(!alive.current)return
+      if(result.receipt&&(result.status==='saved'||result.status==='replayed'))acknowledge(result.receipt,exact)
+      else if(result.status==='head_conflict'||result.status==='operation_conflict'){setPending(null);setMessage(result.status)}
+      else setMessage('save_uncertain')
+    }catch(error){if(alive.current){if(known(error)){setPending(null);setMessage(error instanceof RequestFailure&&[401,419].includes(error.status)?'session_expired':'save_rejected')}else setMessage('save_uncertain')}}finally{if(alive.current)setBusy(false)}
+  }
+  async function reconcile(){if(!pending)return;setBusy(true);try{const receipt=await request<Receipt|null>(action(ctx,'content-receipt',{op:pending.operation_id}),p.csrf);if(!alive.current)return;if(receipt)acknowledge(receipt,pending);else setMessage('save_uncertain')}catch{if(alive.current)setMessage('save_uncertain')}finally{if(alive.current)setBusy(false)}}
+  const history=p.revision_history
+  return <div className="space-y-4">
+    <div className="flex flex-wrap items-center justify-between gap-2"><Link className={secondary} href={address(ctx,{view:p.screen})}>{t('back_to_content')}</Link><div className="flex flex-wrap gap-2">
+      {confirmed&&ctx.can_read&&<a className={secondary} target="_blank" rel="noopener" href={action(ctx,'content-preview',{content:draft.content_id,revision:confirmed})}>{t('preview_saved')}</a>}
+      {ctx.can_edit&&!old&&!invalid&&<button type="button" className={primary} disabled={busy||!!pending||!draft.title.trim()||!draft.route} onClick={()=>void send({...draft,operation_id:crypto.randomUUID()})}>{t('save_draft')}</button>}
+    </div></div>
+    <Feedback message={message} t={t}/>
+    {pending&&<div className={panel+' space-y-2'}><p className="text-sm">{t('uncertain_help')}</p><p className="break-all text-xs" dir="ltr">{pending.operation_id}</p><div className="flex flex-wrap gap-2"><button className={secondary} disabled={busy} onClick={()=>void reconcile()}>{t('inspect_receipt')}</button><button className={primary} disabled={busy} onClick={()=>void send(pending)}>{t('retry_exact')}</button></div></div>}
+    <p className="text-xs text-slate-500 break-all">{t('saved_revision')} · <bdi>{confirmed||t('not_saved')}</bdi>{dirty?' · '+t('unsaved'):''}</p>
+    {old&&<p className="rounded-lg bg-slate-100 p-3 text-sm">{t('historical_revision')}</p>}
+    {invalid?<section className={panel+' space-y-2'}><p role="alert">{t('unsupported_document')}</p><textarea className={input+' min-h-64 font-mono'} dir="ltr" readOnly value={JSON.stringify(draft.document,null,2)} aria-label={t('retained_document')}/></section>:
+    <div className="grid gap-4 xl:grid-cols-[minmax(0,1fr)_17rem]">
+      <div className="min-w-0 space-y-3">
+        <label className="block space-y-1 text-sm font-medium">{t('title')}<input className={input+' text-lg'} dir="auto" value={draft.title} disabled={!editable} onChange={e=>change('title',e.target.value)}/></label>
+        <Suspense fallback={<p role="status">{t('loading_editorial')}</p>}><RichDocument initial={draft.document} editable={editable} direction={draft.direction} context={ctx} revision={confirmed?{content_id:draft.content_id,revision_id:confirmed}:undefined} selected={selection?.item||null} selectedAlt={selection?.alt||''} clearSelection={()=>setSelection(null)} onUpdate={value=>change('document',value)} onInvalid={()=>setInvalid(true)} t={t}/></Suspense>
+        {editable&&ctx.can_media&&<button type="button" className={secondary} onClick={()=>setPicker(v=>!v)}>{t('insert_media')}</button>}
+        {picker&&editable&&<Picker p={p} t={t} close={()=>setPicker(false)} onSelect={(item,alt)=>{setSelection({item,alt});setPicker(false)}}/>}
+      </div>
+      <details open className={panel+' h-fit space-y-4'}><summary className="cursor-pointer font-semibold">{t('details')}</summary>
+        <label className="block space-y-1 text-sm">{t('public_route')}<input className={input} dir="ltr" value={draft.route} disabled={!editable} placeholder="/article" onChange={e=>change('route',e.target.value)}/></label>
+        <label className="block space-y-1 text-sm">{t('description')}<textarea className={input} rows={4} dir="auto" value={draft.description} disabled={!editable} onChange={e=>change('description',e.target.value)}/></label>
+        <label className="block space-y-1 text-sm">{t('content_language')}<input className={input} dir="ltr" value={draft.language} disabled={!editable} onChange={e=>change('language',e.target.value)}/></label>
+        <label className="block space-y-1 text-sm">{t('content_direction')}<select className={input} value={draft.direction} disabled={!editable} onChange={e=>change('direction',e.target.value as Draft['direction'])}><option value="auto">{t('direction_auto')}</option><option value="ltr">LTR</option><option value="rtl">RTL</option></select></label>
+      </details>
+    </div>}
+    {ctx.can_publish&&confirmed&&!invalid&&<Intent p={p} t={t} content={draft.content_id} revision={confirmed}/>}
+    {history&&<section className={panel+' space-y-3'}><h2 className="font-semibold">{t('history')}</h2><div className="divide-y divide-slate-200">{history.items.map(row=><div key={row.id} className="flex flex-wrap items-center justify-between gap-2 py-3"><div className="min-w-0"><p dir="auto" className="break-words text-sm font-medium">{row.title}</p><p className="break-all text-xs text-slate-500"><bdi>{row.id}</bdi> · {row.created_at}</p></div><Link className={secondary} href={address(ctx,{view:p.screen,content:draft.content_id,revision:row.id})}>{t('open_revision')}</Link></div>)}</div>{history.next&&<Link className={secondary} href={address(ctx,{view:p.screen,content:draft.content_id,revision:saved?.revision_id,history_after:history.next})}>{t('next_page')}</Link>}</section>}
+  </div>
+}
+function ContentList({p,t}:RequestProps){
+  const ctx=p.editorial_context!,rows=p.content_rows
+  return <section className={panel+' space-y-4'}><div className="flex flex-wrap justify-between gap-2"><h2 className="font-semibold">{t(p.screen)}</h2>{ctx.can_edit&&<Link className={primary} href={address(ctx,{view:p.screen,new:'1'})}>{t('new_draft')}</Link>}</div>
+    {ctx.can_read&&rows?.items.length===0&&<p className="text-sm text-slate-600">{t('no_content')}</p>}
+    {!ctx.can_read&&<p className="text-sm text-slate-600">{t('draft_only_help')}</p>}
+    <div className="divide-y divide-slate-200">{rows?.items.map(row=><div key={row.id} className="flex flex-wrap items-center justify-between gap-3 py-3"><div className="min-w-0"><p dir="auto" className="break-words font-medium">{row.title}</p><p dir="ltr" className="break-all text-xs text-slate-500">{row.route}</p><p className="break-all text-xs text-slate-500">{t('saved_revision')} · <bdi>{row.head_revision}</bdi></p><p className="text-xs">{t(row.active_revision?(row.intended_revision===null?'withdraw_pending':row.active_revision===row.intended_revision?'published':'publication_pending'):(row.intended_revision?'publication_pending':'draft'))}</p></div><Link className={secondary} href={address(ctx,{view:p.screen,content:row.id})}>{t('open_revision')}</Link></div>)}</div>
+    {rows&&<More p={p} t={t} next={rows.next}/>}
+  </section>
+}
+function Media({p,t}:RequestProps){
+  const ctx=p.editorial_context!,alive=useAlive()
+  const [file,setFile]=useState<File|null>(null),[pending,setPending]=useState<{media_id:string;source_id:string;file:File}|null>(null),[busy,setBusy]=useState(false),[message,setMessage]=useState('')
+  const [added,setAdded]=useState<MediaItem[]>([])
+  useLeaveGuard(!!pending,t)
+  async function upload(exact:NonNullable<typeof pending>){
+    setPending(exact);setBusy(true);setMessage('')
+    try{const data=new FormData();data.append('media_id',exact.media_id);data.append('source_id',exact.source_id);data.append('file',exact.file);const item=await request<MediaItem>(action(ctx,'media-upload'),p.csrf,data);if(!alive.current)return
+      if(item.media_id!==exact.media_id||item.source_id!==exact.source_id)throw new Error('unknown_upload')
+      setAdded(rows=>[item,...rows.filter(row=>row.media_id!==item.media_id)]);setPending(null);setFile(null);setMessage(item.width!==null?'media_ready':'media_processing_failed')
+    }catch(error){if(alive.current){if(known(error)){setPending(null);setMessage('upload_rejected')}else setMessage('upload_uncertain')}}finally{if(alive.current)setBusy(false)}
+  }
+  async function retry(item:MediaItem){setBusy(true);try{const ready=await request<MediaItem>(action(ctx,'media-prepare'),p.csrf,{media_id:item.media_id,source_id:item.source_id});if(alive.current)setAdded(rows=>[ready,...rows.filter(row=>row.media_id!==ready.media_id)])}catch{if(alive.current)setMessage('request_failed')}finally{if(alive.current)setBusy(false)}}
+  const rows=[...added,...(p.media_rows?.items||[]).filter(row=>!added.some(item=>item.media_id===row.media_id))]
+  return <div className="space-y-4"><section className={panel+' space-y-3'}><h2 className="font-semibold">{t('upload_media')}</h2><p className="text-sm text-slate-600">{t('media_help')}</p>
+    <form className="flex flex-wrap items-end gap-3" onSubmit={(e:FormEvent)=>{e.preventDefault();if(file)void upload({media_id:crypto.randomUUID(),source_id:crypto.randomUUID(),file})}}><label className="min-w-0 flex-1 space-y-1 text-sm">{t('choose_image')}<input type="file" accept="image/png,image/jpeg" disabled={busy||!!pending} className={input} onChange={e=>setFile(e.target.files?.[0]||null)}/></label><button className={primary} disabled={!file||busy||!!pending}>{t('upload_media')}</button></form>
+    {pending&&<button className={secondary} disabled={busy} onClick={()=>void upload(pending)}>{t('retry_exact')}</button>}<Feedback message={message} t={t}/></section>
+    <section className={panel+' space-y-3'}><h2 className="font-semibold">{t('media')}</h2>{!rows.length&&<p className="text-sm">{t('no_ready_media')}</p>}<div className="grid grid-cols-1 gap-3 sm:grid-cols-2 xl:grid-cols-3">{rows.map(item=><div key={item.media_id} className="space-y-2"><MediaCard item={item} ctx={ctx} t={t}/>{item.width===null&&<button className={secondary} disabled={busy} onClick={()=>void retry(item)}>{t('prepare_media')}</button>}</div>)}</div>{p.media_rows&&<More p={p} t={t} next={p.media_rows.next}/>}</section></div>
+}
+function Publication({p,t}:RequestProps){
+  const ctx=p.editorial_context!,alive=useAlive(),[review,setReview]=useState(p.publication_review!),[pending,setPending]=useState<ApplyIntent|null>(null),[busy,setBusy]=useState(false),[message,setMessage]=useState('')
+  useLeaveGuard(!!pending,t)
+  async function refresh(after?:string){setBusy(true);try{const next=await request<Review>(action(ctx,'publication-review',{after}),p.csrf);if(alive.current)setReview(next)}catch{if(alive.current)setMessage('request_failed')}finally{if(alive.current)setBusy(false)}}
+  async function apply(exact:ApplyIntent){setPending(exact);setBusy(true);try{const result=await request<{operation_id:string;generation:string;state:string}>(action(ctx,'publication-apply'),p.csrf,exact)
+    if(!alive.current)return
+    if(result.operation_id!==exact.operation_id)throw new Error('unknown_publication')
+    if(result.state==='confirmed'||result.state==='stale'){setPending(null);setMessage(result.state==='confirmed'?'publication_confirmed':'publication_review_required');await refresh()}
+    else setMessage('publication_uncertain')
+  }catch(error){if(alive.current){if(known(error)){setPending(null);setMessage('publication_review_required')}else setMessage('publication_uncertain')}}finally{if(alive.current)setBusy(false)}}
+  return <section className={panel+' space-y-4'}><p className="text-sm text-slate-600">{t('publication_help')}</p><dl className="grid gap-3 rounded-lg bg-slate-50 p-4 text-sm"><div><dt className="text-slate-500">{t('active_generation')}</dt><dd className="break-all"><bdi>{review.active_generation||t('not_published')}</bdi></dd></div><div><dt className="text-slate-500">{t('pending_changes')}</dt><dd className="font-semibold">{new Intl.NumberFormat(p.locale).format(review.pending_count)}</dd></div></dl>
+    {!review.serving_configured&&<p role="alert" className="text-sm">{t('serving_not_configured')}</p>}
+    {!review.pointer_matches&&<p role="alert" className="text-sm">{t('publication_uncertain')}</p>}
+    {review.prepared_operation&&<p className="break-all text-sm">{t('prepared_operation')} · <bdi>{review.prepared_operation}</bdi></p>}
+    <div className="divide-y divide-slate-200">{review.pending.items.map(item=><div key={item.content_id} className="space-y-1 py-3"><p className="font-medium" dir="auto">{item.title||t('withdraw_pending')}</p><p className="break-all text-sm" dir="ltr">{item.active_route||'—'} → {item.proposed_route||'—'}</p><p className="break-all text-xs text-slate-500"><bdi>{item.active_revision||'—'}</bdi> → <bdi>{item.intended_revision||'—'}</bdi></p></div>)}</div>
+    {review.pending.next&&<button className={secondary} disabled={busy||!!pending} onClick={()=>void refresh(review.pending.next!)}>{t('next_page')}</button>}
+    <Feedback message={message} t={t}/><div className="flex flex-wrap gap-2"><button className={secondary} disabled={busy} onClick={()=>void refresh()}>{t('refresh_review')}</button>
+      {pending?<button className={primary} disabled={busy} onClick={()=>void apply(pending)}>{t('retry_exact')}</button>:<button className={primary} disabled={busy||!review.serving_configured||(!review.pending_count&&!!review.active_generation&&!review.prepared_operation)} onClick={()=>{if(window.confirm(t('apply_confirm')))void apply({operation_id:crypto.randomUUID(),expected_intent:review.intent_version,expected_generation:review.active_generation})}}>{t('apply_publication')}</button>}</div>
+  </section>
+}
+export default function Editorial({p,t}:RequestProps){
+  if(p.screen==='media')return <Media p={p} t={t}/>
+  if(p.screen==='publication'&&p.publication_review)return <Publication p={p} t={t}/>
+  return p.open_revision||p.new_content_id?<Editor p={p} t={t}/>:<ContentList p={p} t={t}/>
+}

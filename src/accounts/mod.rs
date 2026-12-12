@@ -134,3 +134,69 @@ async fn lock_mutation(tx: &mut db::Transaction<'_>) -> Result<()> {
         .ok_or_else(|| Error::msg("Missing database ownership"))?;
     Ok(())
 }
+
+/// Site-owned capabilities use the current account and credential, not the
+/// grants captured when an HTTP request was first authenticated. A Control
+/// administrator acts as Control, not as a fabricated site-local account.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum SiteCapability {
+    ReadContent,
+    EditDraft,
+    ManageMedia,
+    Publish,
+}
+
+pub(crate) async fn site_connection(id: Uuid) -> Result<db::Connection> {
+    connection(Scope::Site(id)).await
+}
+
+pub(crate) async fn authorize_site(
+    actor: &Principal,
+    id: Uuid,
+    capability: SiteCapability,
+) -> Result<()> {
+    let target = Scope::Site(id);
+    if actor.scope() == Scope::Control {
+        return authorize_management(actor, target).await;
+    }
+    if actor.scope() != target {
+        return Err(laravel::abort(403));
+    }
+    let current = actor.current().await?.ok_or_else(|| laravel::abort(403))?;
+    let grants = current.grants();
+    let allowed = match capability {
+        SiteCapability::ReadContent => grants.can_read(),
+        SiteCapability::EditDraft => grants.can_edit_draft(),
+        SiteCapability::ManageMedia | SiteCapability::Publish => grants.administrator,
+    };
+    if allowed {
+        Ok(())
+    } else {
+        Err(laravel::abort(403))
+    }
+}
+
+pub(crate) async fn admit_site_mutation(
+    tx: &mut db::Transaction<'_>,
+    actor: &Principal,
+    id: Uuid,
+    capability: SiteCapability,
+) -> Result<()> {
+    lock_mutation(tx).await?;
+    if !catalog::find(&id.to_string())
+        .await?
+        .is_some_and(|site| site.enabled)
+    {
+        return Err(laravel::abort(404));
+    }
+    authorize_site(actor, id, capability).await
+}
+
+pub(crate) fn site_actor_key(actor: &Principal) -> String {
+    let scope = actor.scope();
+    let owner = match scope {
+        Scope::Control => format!("control:{}", installation()),
+        Scope::Site(id) => format!("site:{id}"),
+    };
+    format!("{owner}:{}", actor.account_id())
+}

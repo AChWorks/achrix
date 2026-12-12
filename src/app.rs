@@ -63,6 +63,8 @@ fn configure_inner(
         scope,
         identity: topology.identity(scope),
     });
+    let body_bytes = env.get::<usize>("ACHRIX_REQUEST_BODY_BYTES");
+    let upload_bytes = env.get::<usize>("ACHRIX_UPLOAD_BODY_BYTES");
     let default_name = env.get::<String>("APP_NAME").is_none();
     let default_cache = env.get::<String>("CACHE_STORE").is_none();
     let mut builder = Application::configure().replace_env(env);
@@ -92,11 +94,20 @@ fn configure_inner(
         .with_auth(|auth, _| {
             auth.session::<crate::accounts::Accounts>();
         })
-        .with_middleware(|middleware, config| {
+        .with_middleware(move |middleware, config| {
             config.section::<Topology>().configure_ingress(middleware);
             // The owning credential store compares login identifiers exactly.
             // Preserve already-valid CLI/domain identifiers in the web form.
-            middleware.replace(laravel::http::middleware::TrimStrings::except(["login"]));
+            middleware.replace(laravel::http::middleware::TrimStrings::except([
+                "login",
+                "draft_json",
+            ]));
+            if let Some(bytes) = body_bytes {
+                middleware.append(laravel::http::middleware::LimitBody::bytes(bytes));
+            }
+            if let Some(bytes) = upload_bytes {
+                middleware.append(laravel::http::middleware::LimitUploads::bytes(bytes));
+            }
             crate::sessions::configure_web(middleware);
             middleware.append(crate::sites::ingress::dispatch_management);
         })

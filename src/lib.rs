@@ -8,3 +8,9 @@ pub mod sessions;
 pub mod sites;
 
 pub mod accounts;
+
+pub mod editorial;
+
+pub mod media;
+
+pub mod publication;

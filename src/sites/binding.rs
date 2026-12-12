@@ -75,7 +75,7 @@ pub(super) fn request_origin(origin: &str) -> Result<String> {
 // require a different interpretation by another routing/serving layer are
 // outside this verified representation. A trailing slash denotes the same
 // binding; the original request remains available to native routing.
-pub(super) fn normalize_path(path: &str) -> Result<String> {
+pub(crate) fn normalize_path(path: &str) -> Result<String> {
     let invalid = || Error::msg("Invalid or ambiguous binding path");
     let Some(path) = path.strip_prefix('/') else {
         return Err(invalid());

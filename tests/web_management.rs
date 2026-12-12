@@ -1211,3 +1211,201 @@ async fn qualify_classification(
     );
     Ok(())
 }
+
+async fn editorial_action(
+    app: &Application,
+    address: &str,
+    session: &TestResponse,
+    name: &str,
+    value: Value,
+) -> TestResponse {
+    let token = props(session)["csrf"].as_str().unwrap().to_owned();
+    app.post(format!("{address}?action={name}"))
+        .header("accept", "application/json")
+        .header("x-csrf-token", token)
+        .with_cookies_from(session)
+        .json(json!({"draft_json":serde_json::to_string(&value).unwrap()}))
+        .await
+}
+
+#[laravel::test]
+#[ignore = "requires disposable PostgreSQL and built UI from scripts/check-postgres.sh"]
+async fn postgres_editorial_publication() -> Result<()> {
+    let app = application();
+    let a = login(&app, A, "owner", "synthetic-local-a-password", "local").await;
+    let b = login(&app, B, "owner", "synthetic-local-b-password", "local").await;
+    let control = login(
+        &app,
+        CONTROL,
+        "owner",
+        "synthetic-control-password",
+        "local",
+    )
+    .await;
+    let posts = page(&app, &format!("{A}?view=posts&new=1"), Some(&a)).await;
+    let p = props(&posts);
+    assert_eq!(
+        p["editorial_context"]["public_address"],
+        "https://a.example.test/"
+    );
+    let id = p["new_content_id"].as_str().unwrap();
+    let media = uuid::Uuid::new_v4().to_string();
+    let source = uuid::Uuid::new_v4().to_string();
+    let mut png = Vec::new();
+    {
+        let mut encoder = png::Encoder::new(&mut png, 2, 1);
+        encoder.set_color(png::ColorType::Rgba);
+        encoder.set_depth(png::BitDepth::Eight);
+        encoder
+            .add_text_chunk("Private".into(), "synthetic-private".into())
+            .unwrap();
+        let mut writer = encoder.write_header().unwrap();
+        writer
+            .write_image_data(&[255, 0, 0, 255, 0, 255, 0, 128])
+            .unwrap();
+    }
+    let uploaded = app
+        .post(format!("{A}?action=media-upload"))
+        .header("accept", "application/json")
+        .header("x-csrf-token", p["csrf"].as_str().unwrap())
+        .with_cookies_from(&posts)
+        .attach(
+            "file",
+            laravel::http::client::Attachment::from_data(png.clone(), "fixture.png"),
+        )
+        .form([("media_id", media.as_str()), ("source_id", source.as_str())])
+        .await;
+    uploaded.assert_ok();
+    assert_eq!(uploaded.json()["width"], 2);
+    assert_eq!(uploaded.json()["height"], 1);
+    let original_url = format!("{A}?action=media-original&media={media}&source={source}");
+    let original = app.get(&original_url).with_cookies_from(&a).await;
+    original.assert_ok();
+    assert!(
+        original
+            .header("content-disposition")
+            .unwrap()
+            .contains("attachment")
+    );
+    let draft = json!({"operation_id":uuid::Uuid::new_v4().to_string(),"content_id":id,"expected_head":null,"kind":"post","schema_version":1,"title":"Editorial <fixture>","description":"A saved description","route":"/fixture-publication","language":"fa","direction":"rtl","document":{"type":"doc","content":[{"type":"paragraph","content":[{"type":"text","text":"  متن فارسی & English  "}]},{"type":"mediaReference","attrs":{"mediaId":media,"sourceRevision":source,"alt":"تصویر"}}]}});
+    let saved = editorial_action(&app, A, &a, "content-save", draft.clone()).await;
+    saved.assert_ok();
+    let receipt = saved.json()["receipt"].clone();
+    assert_eq!(saved.json()["status"], "saved");
+    assert_eq!(receipt["content_id"], id);
+    let revision = receipt["revision_id"].as_str().unwrap();
+    let replay = editorial_action(&app, A, &a, "content-save", draft.clone()).await;
+    replay.assert_ok();
+    assert_eq!(replay.json()["status"], "replayed");
+    assert_eq!(replay.json()["receipt"], receipt);
+    let mut changed = draft.clone();
+    changed["title"] = json!("different operation");
+    assert_eq!(
+        editorial_action(&app, A, &a, "content-save", changed)
+            .await
+            .json()["status"],
+        "operation_conflict"
+    );
+    let mut stale = draft.clone();
+    stale["operation_id"] = json!(uuid::Uuid::new_v4().to_string());
+    assert_eq!(
+        editorial_action(&app, A, &a, "content-save", stale)
+            .await
+            .json()["status"],
+        "head_conflict"
+    );
+    let open = page(&app, &format!("{A}?view=posts&content={id}"), Some(&a)).await;
+    assert_eq!(props(&open)["open_revision"]["document"], draft["document"]);
+    let receipt_url = format!(
+        "{A}?action=content-receipt&op={}",
+        draft["operation_id"].as_str().unwrap()
+    );
+    assert_eq!(
+        app.get(&receipt_url).with_cookies_from(&a).await.json(),
+        receipt
+    );
+    let preview_url = format!("{A}?action=content-preview&content={id}&revision={revision}");
+    let preview = app.get(&preview_url).with_cookies_from(&a).await;
+    preview
+        .assert_ok()
+        .assert_see("Private saved-revision preview")
+        .assert_see("متن فارسی");
+    assert!(preview.header("x-robots-tag").unwrap().contains("noindex"));
+    assert!(preview.text().contains("<p>") && !preview.text().contains("&lt;p&gt;"));
+    app.get(&preview_url).await.assert_status(401);
+    app.get(format!(
+        "{B}?action=content-preview&content={id}&revision={revision}"
+    ))
+    .with_cookies_from(&b)
+    .await
+    .assert_status(404);
+    let selected = page(
+        &app,
+        &format!("{CONTROL}?site={SITE_B}&view=posts"),
+        Some(&control),
+    )
+    .await;
+    assert_eq!(props(&selected)["content_rows"]["items"], json!([]));
+    let root = PathBuf::from(std::env::var("FIXTURE_DIR").unwrap()).join("publication-a");
+    let tree = app::publication::tree::Tree::new(root.clone())?;
+    assert!(tree.active()?.is_none());
+    let selection = json!({"content_id":id,"revision_id":revision,"expected_intent":0,"expected_generation":null});
+    let select = editorial_action(&app, A, &a, "publication-select", selection).await;
+    select.assert_ok();
+    assert_eq!(select.json()["intent_version"], 1);
+    assert!(tree.active()?.is_none());
+    let intent = json!({"operation_id":uuid::Uuid::new_v4().to_string(),"expected_intent":1,"expected_generation":null});
+    let published = editorial_action(&app, A, &a, "publication-apply", intent.clone()).await;
+    published.assert_ok();
+    let result = published.json();
+    assert_eq!(result["state"], "confirmed");
+    let first = tree.active()?.unwrap();
+    let path = tree.artifact_path(first, "/fixture-publication", "html")?;
+    let html = std::fs::read_to_string(path)?;
+    assert!(html.contains("متن فارسی &amp; English"));
+    assert!(html.contains("https://a.example.test/fixture-publication"));
+    assert!(html.contains("BlogPosting"));
+    assert!(!html.contains("synthetic-private") && !html.contains("Private saved-revision"));
+    let same = editorial_action(&app, A, &a, "publication-apply", intent).await;
+    same.assert_ok();
+    assert_eq!(same.json(), result);
+    let mut edit = draft;
+    edit["operation_id"] = json!(uuid::Uuid::new_v4().to_string());
+    edit["expected_head"] = json!(revision);
+    edit["route"] = json!("/fixture-corrected");
+    edit["title"] = json!("Corrected");
+    let saved = editorial_action(&app, A, &a, "content-save", edit).await;
+    saved.assert_ok();
+    let rev = saved.json()["receipt"]["revision_id"].clone();
+    let select=editorial_action(&app,A,&a,"publication-select",json!({"content_id":id,"revision_id":rev,"expected_intent":1,"expected_generation":result["generation"]})).await;
+    select.assert_ok();
+    let next=editorial_action(&app,A,&a,"publication-apply",json!({"operation_id":uuid::Uuid::new_v4().to_string(),"expected_intent":2,"expected_generation":result["generation"]})).await;
+    next.assert_ok();
+    let second = tree.active()?.unwrap();
+    assert_ne!(first, second);
+    assert_eq!(
+        std::fs::read_to_string(tree.artifact_path(second, "/fixture-publication", "redirect")?)?,
+        "https://a.example.test/fixture-corrected"
+    );
+    assert!(
+        std::fs::read_to_string(tree.artifact_path(second, "/fixture-corrected", "html")?)?
+            .contains("Corrected")
+    );
+    let select=editorial_action(&app,A,&a,"publication-select",json!({"content_id":id,"revision_id":null,"expected_intent":2,"expected_generation":next.json()["generation"]})).await;
+    select.assert_ok();
+    let withdrawn=editorial_action(&app,A,&a,"publication-apply",json!({"operation_id":uuid::Uuid::new_v4().to_string(),"expected_intent":3,"expected_generation":next.json()["generation"]})).await;
+    withdrawn.assert_ok();
+    let third = tree.active()?.unwrap();
+    assert!(
+        tree.artifact_path(third, "/fixture-corrected", "gone")?
+            .is_file()
+    );
+    assert!(
+        tree.artifact_path(third, "/fixture-publication", "gone")?
+            .is_file()
+    );
+    println!(
+        "PASS: native editorial, exact receipt and conflicts, private Media/preview, site ownership, explicit publication, coherent correction and withdrawal"
+    );
+    Ok(())
+}

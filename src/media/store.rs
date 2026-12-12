@@ -1,0 +1,447 @@
+// SPDX-License-Identifier: MPL-2.0
+//! Originals and representations belong to the selected site's private disk.
+//! Ingestion and representation preparation are independent: a codec failure
+//! never removes or overwrites an admitted original.
+use super::{
+    REPRESENTATION_PROFILE,
+    codec::{self, Format},
+};
+use crate::{
+    accounts::{self, Principal, SiteCapability},
+    config::topology::{Topology, parse_id},
+    editorial::{
+        document::MediaRef,
+        store::{self as editorial, Page},
+    },
+    sites::private_root,
+};
+use laravel::{
+    Error, Result,
+    config::filesystems::LocalDisk,
+    db,
+    http::UploadedFile,
+    storage::{self, Disk},
+    task,
+};
+use serde::Serialize;
+use sha2::{Digest, Sha256};
+use std::{
+    fs,
+    io::{BufReader, Read},
+    path::{Path, PathBuf},
+};
+use uuid::Uuid;
+
+#[derive(Debug, db::FromRow, Serialize)]
+pub struct MediaItem {
+    pub media_id: String,
+    pub source_id: String,
+    pub filename: String,
+    pub format: String,
+    pub byte_count: i64,
+    pub created_at: String,
+    pub processing_error: Option<String>,
+    pub width: Option<i32>,
+    pub height: Option<i32>,
+}
+#[derive(db::FromRow)]
+struct Source {
+    media_id: String,
+    source_id: String,
+    filename: String,
+    format: String,
+    byte_count: i64,
+    digest: String,
+    actor_key: String,
+}
+#[derive(db::FromRow)]
+struct Prepared {
+    digest: String,
+    byte_count: i64,
+    width: i32,
+    height: i32,
+}
+#[derive(Debug)]
+pub(crate) struct Representation {
+    pub path: PathBuf,
+    pub mime: &'static str,
+    pub format: &'static str,
+    pub digest: String,
+    pub byte_count: i64,
+    pub width: i32,
+    pub height: i32,
+}
+
+fn id(value: &str) -> Result<String> {
+    Ok(parse_id(value)
+        .map_err(|_| editorial::invalid("invalid_media_identity"))?
+        .to_string())
+}
+fn format(value: &str) -> Result<Format> {
+    Format::from_name(value).ok_or_else(|| Error::msg("Unknown retained Media format"))
+}
+fn root(site: Uuid) -> Result<PathBuf> {
+    let config = laravel::config();
+    let topology = config.section::<Topology>();
+    private_root::verify(topology, site)?;
+    topology.private_root(site, &config.app.public_path(""))
+}
+fn disk(root: &Path) -> Result<Disk> {
+    storage::build(LocalDisk::new(root))
+}
+fn valid_digest(value: &str) -> Result<&str> {
+    if value.len() != 64
+        || !value
+            .bytes()
+            .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
+    {
+        return Err(Error::msg("Invalid retained Media digest"));
+    }
+    Ok(value)
+}
+fn original_key(source: &Source) -> Result<PathBuf> {
+    let id = id(&source.source_id)?;
+    let digest = valid_digest(&source.digest)?;
+    let format = format(&source.format)?.name();
+    Ok(PathBuf::from(format!(
+        "media/originals/{id}/{digest}.{format}"
+    )))
+}
+fn representation_key(source: &Source, prepared: &Prepared) -> Result<PathBuf> {
+    let id = id(&source.source_id)?;
+    let digest = valid_digest(&prepared.digest)?;
+    let format = format(&source.format)?.name();
+    Ok(PathBuf::from(format!(
+        "media/representations/{id}/{REPRESENTATION_PROFILE}/{digest}.{format}"
+    )))
+}
+fn verified_file(root: &Path, key: &Path) -> Result<PathBuf> {
+    let path = root.join(key);
+    let canonical = path
+        .canonicalize()
+        .map_err(|e| Error::msg(format!("Media file unavailable: {e}")))?;
+    if !canonical.starts_with(root) || !canonical.is_file() || canonical != path {
+        return Err(Error::msg("Invalid Media storage identity"));
+    }
+    Ok(path)
+}
+fn digest_file(path: &Path) -> std::io::Result<(String, i64)> {
+    let mut reader = BufReader::new(fs::File::open(path)?);
+    let mut digest = Sha256::new();
+    let mut bytes = 0i64;
+    let mut buffer = [0u8; 64 * 1024];
+    loop {
+        let n = reader.read(&mut buffer)?;
+        if n == 0 {
+            break;
+        }
+        bytes = bytes
+            .checked_add(n as i64)
+            .ok_or_else(|| std::io::Error::other("Media size exceeds addressable storage"))?;
+        digest.update(&buffer[..n]);
+    }
+    Ok((
+        digest
+            .finalize()
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect(),
+        bytes,
+    ))
+}
+fn sync_ancestors(root: &Path, path: &Path) -> Result<()> {
+    let mut dir = path
+        .parent()
+        .ok_or_else(|| Error::msg("Media path has no owner"))?;
+    loop {
+        fs::File::open(dir)?.sync_all()?;
+        if dir == root {
+            break;
+        }
+        dir = dir
+            .parent()
+            .filter(|d| d.starts_with(root))
+            .ok_or_else(|| Error::msg("Media path leaves its owner"))?;
+    }
+    Ok(())
+}
+fn stage_dir(root: &Path) -> Result<tempfile::TempDir> {
+    let staging = root.join("media/staging");
+    fs::create_dir_all(&staging)?;
+    if staging.canonicalize()? != staging {
+        return Err(Error::msg("Invalid Media staging root"));
+    }
+    Ok(tempfile::Builder::new()
+        .prefix("stage-")
+        .tempdir_in(staging)?)
+}
+/// The final name is immutable and includes the verified content digest.
+/// A previous uncertain filesystem effect is reconciled, never overwritten.
+fn promote(root: &Path, staged: &Path, key: &Path, expected: &str, size: i64) -> Result<()> {
+    let path = root.join(key);
+    let parent = path
+        .parent()
+        .ok_or_else(|| Error::msg("Missing Media owner directory"))?;
+    fs::create_dir_all(parent)?;
+    if parent.canonicalize()? != parent {
+        return Err(Error::msg("Invalid Media destination root"));
+    }
+    match fs::hard_link(staged, &path) {
+        Ok(()) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+            let actual = verified_file(root, key)?;
+            let (digest, count) = digest_file(&actual)?;
+            if digest != expected || count != size {
+                return Err(Error::msg("Retained Media bytes do not match exact source"));
+            }
+        }
+        Err(e) => return Err(e.into()),
+    }
+    fs::File::open(&path)?.sync_all()?;
+    sync_ancestors(root, &path)
+}
+async fn source(conn: &db::Connection, media: &str, revision: &str) -> Result<Source> {
+    let media = id(media)?;
+    let revision = id(revision)?;
+    db::query!(conn,"SELECT media_id::text AS media_id,id::text AS source_id,filename,format,byte_count,digest,actor_key FROM media_sources WHERE media_id={media}::uuid AND id={revision}::uuid").select_one_as().await?.ok_or_else(||laravel::abort(404))
+}
+async fn prepared(conn: &db::Connection, source: &str) -> Result<Option<Prepared>> {
+    db::query!(conn,"SELECT digest,byte_count,width,height FROM media_representations WHERE source_id={source}::uuid AND profile={REPRESENTATION_PROFILE}").select_one_as().await
+}
+async fn item(conn: &db::Connection, media: &str, source: &str) -> Result<MediaItem> {
+    db::query!(conn,"SELECT s.media_id::text AS media_id,s.id::text AS source_id,s.filename,s.format,s.byte_count,s.created_at::text AS created_at,s.processing_error,r.width,r.height FROM media_sources s LEFT JOIN media_representations r ON r.source_id=s.id AND r.profile={REPRESENTATION_PROFILE} WHERE s.media_id={media}::uuid AND s.id={source}::uuid").select_one_as().await?.ok_or_else(||laravel::abort(404))
+}
+
+/// Native multipart uploads already spool the incoming file. Copy it through
+/// the on-demand local disk outside the owning DB lock, then commit the exact
+/// immutable original and its identity under the short admission transaction.
+pub async fn upload(
+    actor: &Principal,
+    site: Uuid,
+    media: &str,
+    revision: &str,
+    file: UploadedFile,
+) -> Result<MediaItem> {
+    accounts::authorize_site(actor, site, SiteCapability::ManageMedia).await?;
+    let media = id(media)?;
+    let revision = id(revision)?;
+    let filename = file.client_name().to_owned();
+    if filename.contains('\0') {
+        return Err(editorial::invalid("invalid_media_filename"));
+    }
+    let owner = accounts::site_actor_key(actor);
+    let root = root(site)?;
+    let incoming = stage_dir(&root)?;
+    let relative = incoming
+        .path()
+        .strip_prefix(&root)
+        .map_err(|_| Error::msg("Invalid Media staging ownership"))?
+        .to_str()
+        .ok_or_else(|| Error::msg("Invalid Media staging path"))?;
+    disk(&root)?
+        .put_file_as(relative, &file, "original")
+        .await?;
+    let staged = incoming.path().join("original");
+    let path = staged.clone();
+    let (recognized, digest, byte_count) = task::spawn_blocking(move || -> Result<_> {
+        let format =
+            codec::recognize(&path).map_err(|_| editorial::invalid("unsupported_media_format"))?;
+        let (digest, bytes) = digest_file(&path)?;
+        Ok((format, digest, bytes))
+    })
+    .await??;
+    let proposed = Source {
+        media_id: media.clone(),
+        source_id: revision.clone(),
+        filename,
+        format: recognized.name().into(),
+        byte_count,
+        digest,
+        actor_key: owner,
+    };
+    let conn = accounts::site_connection(site).await?;
+    conn.transaction(async|tx|{
+        accounts::admit_site_mutation(tx,actor,site,SiteCapability::ManageMedia).await?;
+        let retained:Option<Source>=db::query!(tx,"SELECT media_id::text AS media_id,id::text AS source_id,filename,format,byte_count,digest,actor_key FROM media_sources WHERE id={revision}::uuid").select_one_as().await?;
+        if let Some(existing)=retained{
+            if existing.media_id!=proposed.media_id||existing.filename!=proposed.filename||existing.format!=proposed.format||existing.byte_count!=proposed.byte_count||existing.digest!=proposed.digest||existing.actor_key!=proposed.actor_key{
+                return Err(laravel::abort_with(409,"media_operation_conflict"));
+            }
+            // Exact retry can reconcile a previously committed original.
+            promote(&root,&staged,&original_key(&existing)?,&existing.digest,existing.byte_count)?;
+            return Ok(());
+        }
+        if db::query!(tx,"SELECT EXISTS(SELECT 1 FROM media_assets WHERE id={media}::uuid)").scalar::<bool>().await?.unwrap_or(false){
+            return Err(laravel::abort_with(409,"media_identity_conflict"));
+        }
+        promote(&root,&staged,&original_key(&proposed)?,&proposed.digest,proposed.byte_count)?;
+        let filename=&proposed.filename;let format=&proposed.format;let digest=&proposed.digest;let bytes=proposed.byte_count;let key=&proposed.actor_key;
+        db::query!(tx,"INSERT INTO media_assets(id,head_revision) VALUES({media}::uuid,{revision}::uuid)").statement().await?;
+        db::query!(tx,"INSERT INTO media_sources(id,media_id,filename,format,byte_count,digest,actor_key) VALUES({revision}::uuid,{media}::uuid,{filename},{format},{bytes},{digest},{key})").statement().await?;
+        Ok(())
+    }).await?;
+    drop(incoming);
+    prepare(actor, site, &media, &revision).await
+}
+
+/// Generate a clean representation only from the retained exact source.
+/// A repeat can reuse existing ready bytes; a failed codec remains recoverable
+/// without losing the original. No file size or pixel-count policy is added.
+pub async fn prepare(
+    actor: &Principal,
+    site: Uuid,
+    media: &str,
+    revision: &str,
+) -> Result<MediaItem> {
+    accounts::authorize_site(actor, site, SiteCapability::ManageMedia).await?;
+    let conn = accounts::site_connection(site).await?;
+    let original = source(&conn, media, revision).await?;
+    let media = original.media_id.clone();
+    let revision = original.source_id.clone();
+    let root = root(site)?;
+    let source_path = verified_file(&root, &original_key(&original)?)?;
+    if let Some(existing) = prepared(&conn, &revision).await? {
+        verified_file(&root, &representation_key(&original, &existing)?)?;
+        return item(&conn, &media, &revision).await;
+    }
+    let stage = stage_dir(&root)?;
+    let output = stage.path().join("clean");
+    let destination = output.clone();
+    let format = format(&original.format)?;
+    let expected = original.digest.clone();
+    let bytes = original.byte_count;
+    let result = task::spawn_blocking(move || -> Result<_> {
+        if digest_file(&source_path)? != (expected, bytes) {
+            return Err(Error::msg("Retained original digest mismatch"));
+        }
+        let info = codec::clean(&source_path, &destination, format)
+            .map_err(|e| Error::msg(format!("Image representation preparation: {e}")))?;
+        let (digest, byte_count) = digest_file(&destination)?;
+        let width =
+            i32::try_from(info.width).map_err(|_| Error::msg("Image width cannot be stored"))?;
+        let height =
+            i32::try_from(info.height).map_err(|_| Error::msg("Image height cannot be stored"))?;
+        Ok(Prepared {
+            digest,
+            byte_count,
+            width,
+            height,
+        })
+    })
+    .await?;
+    conn.transaction(async|tx|{
+        accounts::admit_site_mutation(tx,actor,site,SiteCapability::ManageMedia).await?;
+        // Another admitted request may have prepared the same profile.
+        if prepared(&conn,&revision).await?.is_some(){return Ok(());}
+        match result{
+            Ok(ref ready)=>{
+                promote(&root,&output,&representation_key(&original,ready)?,&ready.digest,ready.byte_count)?;
+                let digest=&ready.digest;let count=ready.byte_count;let width=ready.width;let height=ready.height;
+                db::query!(tx,"INSERT INTO media_representations(source_id,profile,digest,byte_count,width,height) VALUES({revision}::uuid,{REPRESENTATION_PROFILE},{digest},{count},{width},{height})").statement().await?;
+                db::query!(tx,"UPDATE media_sources SET processing_error=NULL WHERE id={revision}::uuid").statement().await?;
+            }
+            Err(ref e)=>{
+                // The source remains available for inspection/retry. Keep a
+                // useful protected diagnostic, never expose raw image metadata.
+                eprintln!("Media representation preparation failed: site={site} source={revision} error={e}");
+                db::query!(tx,"UPDATE media_sources SET processing_error='media_processing_failed' WHERE id={revision}::uuid").statement().await?;
+            }
+        }
+        Ok(())
+    }).await?;
+    item(&conn, &media, &revision).await
+}
+
+pub async fn list(
+    actor: &Principal,
+    site: Uuid,
+    after: Option<&str>,
+    size: i64,
+) -> Result<Page<MediaItem>> {
+    accounts::authorize_site(actor, site, SiteCapability::ManageMedia).await?;
+    let conn = accounts::site_connection(site).await?;
+    let fetch = editorial::page_fetch(size)?;
+    let rows: Vec<MediaItem> = if let Some(after) = after {
+        let cursor = id(after)?;
+        if !db::query!(
+            conn,
+            "SELECT EXISTS(SELECT 1 FROM media_assets WHERE id={cursor}::uuid)"
+        )
+        .scalar::<bool>()
+        .await?
+        .unwrap_or(false)
+        {
+            return Err(editorial::invalid("invalid_media_cursor"));
+        }
+        db::query!(conn,"SELECT a.id::text AS media_id,s.id::text AS source_id,s.filename,s.format,s.byte_count,s.created_at::text AS created_at,s.processing_error,r.width,r.height FROM media_assets a JOIN media_sources s ON s.id=a.head_revision LEFT JOIN media_representations r ON r.source_id=s.id AND r.profile={REPRESENTATION_PROFILE} WHERE (a.created_at,a.id)<(SELECT created_at,id FROM media_assets WHERE id={cursor}::uuid) ORDER BY a.created_at DESC,a.id DESC LIMIT {fetch}").select_as().await?
+    } else {
+        db::query!(conn,"SELECT a.id::text AS media_id,s.id::text AS source_id,s.filename,s.format,s.byte_count,s.created_at::text AS created_at,s.processing_error,r.width,r.height FROM media_assets a JOIN media_sources s ON s.id=a.head_revision LEFT JOIN media_representations r ON r.source_id=s.id AND r.profile={REPRESENTATION_PROFILE} ORDER BY a.created_at DESC,a.id DESC LIMIT {fetch}").select_as().await?
+    };
+    Ok(editorial::page(rows, size, |r| &r.media_id))
+}
+
+pub(crate) async fn representation(
+    conn: &db::Connection,
+    site: Uuid,
+    reference: &MediaRef,
+) -> Result<Representation> {
+    let original = source(conn, &reference.media_id, &reference.source_revision).await?;
+    let prepared = prepared(conn, &original.source_id)
+        .await?
+        .ok_or_else(|| editorial::invalid("media_representation_unavailable"))?;
+    let root = root(site)?;
+    let path = verified_file(&root, &representation_key(&original, &prepared)?)?;
+    let format = format(&original.format)?;
+    Ok(Representation {
+        path,
+        mime: format.mime(),
+        format: format.name(),
+        digest: prepared.digest,
+        byte_count: prepared.byte_count,
+        width: prepared.width,
+        height: prepared.height,
+    })
+}
+
+pub(crate) async fn library_image(
+    actor: &Principal,
+    site: Uuid,
+    reference: &MediaRef,
+) -> Result<Representation> {
+    accounts::authorize_site(actor, site, SiteCapability::ManageMedia).await?;
+    representation(&accounts::site_connection(site).await?, site, reference).await
+}
+
+/// Reading content permits the clean representation in that exact saved
+/// revision, not browsing the Media library or reading original bytes.
+pub(crate) async fn revision_image(
+    actor: &Principal,
+    site: Uuid,
+    content: &str,
+    revision: &str,
+    reference: &MediaRef,
+) -> Result<Representation> {
+    accounts::authorize_site(actor, site, SiteCapability::ReadContent).await?;
+    let conn = accounts::site_connection(site).await?;
+    let content = id(content)?;
+    let revision = id(revision)?;
+    let media = id(&reference.media_id)?;
+    let source = id(&reference.source_revision)?;
+    let present=db::query!(conn,"SELECT EXISTS(SELECT 1 FROM editorial_revision_media m JOIN editorial_revisions r ON r.id=m.revision_id WHERE r.content_id={content}::uuid AND m.revision_id={revision}::uuid AND m.media_id={media}::uuid AND m.source_id={source}::uuid)").scalar::<bool>().await?.unwrap_or(false);
+    if !present {
+        return Err(laravel::abort(404));
+    }
+    representation(&conn, site, reference).await
+}
+
+pub(crate) async fn original_file(
+    actor: &Principal,
+    site: Uuid,
+    reference: &MediaRef,
+) -> Result<(PathBuf, String, &'static str)> {
+    accounts::authorize_site(actor, site, SiteCapability::ManageMedia).await?;
+    let conn = accounts::site_connection(site).await?;
+    let original = source(&conn, &reference.media_id, &reference.source_revision).await?;
+    let path = verified_file(&root(site)?, &original_key(&original)?)?;
+    Ok((path, original.filename, format(&original.format)?.mime()))
+}

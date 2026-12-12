@@ -1,6 +1,8 @@
 import { Link, router, useForm } from '@inertiajs/react'
-import { useEffect, useRef, useState, type FormEvent, type ReactNode } from 'react'
+import { lazy, Suspense, useEffect, useRef, useState, type FormEvent, type ReactNode } from 'react'
 
+import type { EditorialProps } from './Editorial'
+const Editorial = lazy(() => import('./Editorial'))
 type Grants = { administrator: boolean; content_read: boolean; draft_edit: boolean }
 type Account = { id: string; creation_id: string; epoch: string; credential_id: string | null; login: string | null; kind: 'local' | 'shared' | 'unlinked'; enabled: boolean; credential_enabled: boolean; grants: Grants }
 type Actor = { id: string; login: string; grants: Grants; kind: 'local' | 'shared' }
@@ -8,7 +10,7 @@ type Site = { id: string; public_address: string; management_address: string; en
 type Identity = { id: string; login: string; enabled: boolean }
 type Policy = { default_minutes: number; override_minutes: number | null; effective_minutes: number }
 type Navigation = { home: string; accounts: string; settings: string; sign_in: string; sign_out: string; save_settings: string; create_local: string; create_shared: string; create_linked: string; set_grants: string; associate:string; recover_shared:string; switch_begin:string }
-type Props = {
+type Props = EditorialProps & {
   locale: string; direction: 'ltr' | 'rtl'; languages: { code: string; name: string }[]; messages: Record<string, string>
   address: string; scope: 'control' | 'site'; screen: string; csrf: string
   actor?: Actor; selected_address?: string | null; target_kind?: 'control' | 'site'
@@ -491,7 +493,10 @@ function Shell({p,t}:{p:Props;t:Translate}) {
   const control=p.scope==='control'
   const logout=useForm({})
   const homeScreen=control&&admin?'sites':'overview'
-  const items=[{name:homeScreen,href:p.navigation.home},...(admin?[{name:'accounts',href:p.navigation.accounts},{name:'settings',href:p.navigation.settings}]:[])]
+  const ctx=p.editorial_context
+  const editorialUrl=(view:string)=>{const url=new URL(p.address);url.searchParams.set('view',view);if(ctx?.selected_site)url.searchParams.set('site',ctx.selected_site);return url.toString()}
+  const editorialItems=ctx?[...(ctx.can_read||ctx.can_edit?['posts','pages']:[]),...(ctx.can_media?['media']:[]),...(ctx.can_publish?['publication']:[])].map(name=>({name,href:editorialUrl(name)})):[]
+  const items=[{name:homeScreen,href:p.navigation.home},...editorialItems,...(admin?[{name:'accounts',href:p.navigation.accounts},{name:'settings',href:p.navigation.settings}]:[])]
   return <div className="min-h-dvh">
     <header className="border-b border-slate-200 bg-white px-4 py-4 sm:px-6">
       <div className="mx-auto flex max-w-screen-2xl flex-wrap items-center justify-between gap-4">
@@ -500,7 +505,7 @@ function Shell({p,t}:{p:Props;t:Translate}) {
       </div>
     </header>
     <div className="mx-auto grid max-w-screen-2xl gap-5 p-4 sm:p-6 md:grid-cols-[minmax(12rem,16rem)_minmax(0,1fr)]">
-      <aside className="space-y-4"><div className={panel+' p-4'}><p className="text-xs font-medium text-slate-500">{t(control&&!p.selected_address?'control':'current_site')}</p><p className="mt-2 break-all text-sm font-medium" dir="ltr">{target}</p></div>
+      <aside className="space-y-4"><div className={panel+' p-4'}><p className="text-xs font-medium text-slate-500">{t(control&&!p.selected_address?'control':'current_site')}</p><p className="mt-2 break-all text-sm font-medium" dir="ltr">{ctx?.public_address||target}</p></div>
         <nav aria-label={t('management')} className="flex flex-wrap gap-1 md:flex-col">
           {items.map((item)=><Link key={item.name} href={item.href} aria-current={p.screen===item.name?'page':undefined} className={'rounded-lg px-3 py-2.5 text-sm font-medium '+(p.screen===item.name?'bg-slate-800 text-white':'text-slate-700 hover:bg-slate-200')}>{t(item.name)}</Link>)}
         </nav>
@@ -515,6 +520,7 @@ function Shell({p,t}:{p:Props;t:Translate}) {
         {p.screen==='sites'&&<Sites p={p} t={t}/>}
         {p.screen==='accounts'&&<Accounts key={creationKey(p,'local')??target} p={p} t={t}/>}
         {p.screen==='settings'&&p.policy&&<Settings key={target} p={p} t={t}/>}
+        {ctx&&['posts','pages','media','publication'].includes(p.screen)&&<Suspense fallback={<p role="status">{t('loading_editorial')}</p>}><Editorial key={[ctx.site,actor.id,p.screen,p.open_revision?.revision_id,p.new_content_id].join(':')} p={p} t={t}/></Suspense>}
       </main>
     </div>
   </div>

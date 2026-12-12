@@ -9,35 +9,36 @@ use std::{
 use uuid::Uuid;
 
 const MARKER: &str = ".achrix-site-owner";
+const PUBLICATION_MARKER: &str = ".achrix-publication-owner";
 
 fn failure(id: Uuid, phase: &str, error: impl std::fmt::Display) -> Error {
     Error::msg(format!("Site {id}: {phase}: {error}"))
 }
 
-fn matching_marker(root: &Path, id: Uuid) -> Result<fs::File> {
-    let path = root.join(MARKER);
-    let meta =
-        fs::symlink_metadata(&path).map_err(|e| failure(id, "read private-root ownership", e))?;
+fn matching_marker(root: &Path, id: Uuid, marker: &str, kind: &str) -> Result<fs::File> {
+    let path = root.join(marker);
+    let meta = fs::symlink_metadata(&path)
+        .map_err(|e| failure(id, &format!("read {kind}-root ownership"), e))?;
     if !meta.file_type().is_file() {
         return Err(Error::msg(format!(
-            "Site {id}: invalid private-root ownership marker"
+            "Site {id}: invalid {kind}-root ownership marker"
         )));
     }
     let mut file =
-        fs::File::open(path).map_err(|e| failure(id, "open private-root ownership", e))?;
+        fs::File::open(path).map_err(|e| failure(id, &format!("open {kind}-root ownership"), e))?;
     let mut actual = String::new();
     file.read_to_string(&mut actual)
-        .map_err(|e| failure(id, "read private-root ownership", e))?;
+        .map_err(|e| failure(id, &format!("read {kind}-root ownership"), e))?;
     if actual != format!("{id}\n") {
         return Err(Error::msg(format!(
-            "Site {id}: private root belongs to another identity"
+            "Site {id}: {kind} root belongs to another identity"
         )));
     }
     Ok(file)
 }
 
 fn verify_marker(root: &Path, id: Uuid) -> Result<()> {
-    matching_marker(root, id).map(drop)
+    matching_marker(root, id, MARKER, "private").map(drop)
 }
 
 fn reconcile_marker_with(
@@ -45,7 +46,7 @@ fn reconcile_marker_with(
     id: Uuid,
     synchronize: impl FnOnce(fs::File, &Path) -> std::io::Result<()>,
 ) -> Result<()> {
-    let file = matching_marker(root, id)?;
+    let file = matching_marker(root, id, MARKER, "private")?;
     synchronize(file, root).map_err(|e| failure(id, "confirm private-root ownership durability", e))
 }
 
@@ -69,27 +70,27 @@ pub fn verify(topology: &Topology, id: Uuid) -> Result<()> {
 /// Read-only preflight shares the existing initial registration ownership rule.
 pub(crate) fn inspect(topology: &Topology, id: Uuid) -> Result<bool> {
     let root = topology.private_root(id, &laravel::config().app.public_path(""))?;
-    inspect_root(&root, id)
+    inspect_root(&root, id, MARKER, "private")
 }
 
-fn inspect_root(root: &Path, id: Uuid) -> Result<bool> {
-    match fs::symlink_metadata(root.join(MARKER)) {
+fn inspect_root(root: &Path, id: Uuid, marker: &str, kind: &str) -> Result<bool> {
+    match fs::symlink_metadata(root.join(marker)) {
         Ok(_) => {
-            verify_marker(root, id)?;
+            matching_marker(root, id, marker, kind)?;
             return Ok(true);
         }
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
         Err(e) => return Err(failure(id, "inspect private-root ownership", e)),
     }
     if fs::read_dir(root)
-        .map_err(|e| failure(id, "inspect private root", e))?
+        .map_err(|e| failure(id, &format!("inspect {kind} root"), e))?
         .next()
         .transpose()
-        .map_err(|e| failure(id, "inspect private root entry", e))?
+        .map_err(|e| failure(id, &format!("inspect {kind} root entry"), e))?
         .is_some()
     {
         return Err(Error::msg(format!(
-            "Site {id}: unowned nonempty private root; inspect retained files before adoption"
+            "Site {id}: unowned nonempty {kind} root; inspect retained files before adoption"
         )));
     }
     Ok(false)
@@ -99,24 +100,55 @@ fn inspect_root(root: &Path, id: Uuid) -> Result<bool> {
 // reconcile a previously committed marker for the exact identity.
 pub fn initialize(topology: &Topology, id: Uuid) -> Result<()> {
     let root = topology.private_root(id, &laravel::config().app.public_path(""))?;
-    if inspect_root(&root, id)? {
-        return reconcile_marker(&root, id);
+    initialize_root(&root, id, MARKER, "private")
+}
+
+pub(crate) fn initialize_publication(topology: &Topology, id: Uuid) -> Result<()> {
+    if let Some(root) = topology.publication_root(id, &laravel::config().app.public_path(""))? {
+        initialize_root(&root, id, PUBLICATION_MARKER, "publication")?;
     }
-    let mut pending = tempfile::Builder::new()
-        .prefix(".achrix-owner-pending-")
-        .tempfile_in(&root)
-        .map_err(|e| failure(id, "stage private-root ownership", e))?;
-    writeln!(pending, "{id}").map_err(|e| failure(id, "write private-root ownership", e))?;
-    pending
-        .as_file()
-        .sync_all()
-        .map_err(|e| failure(id, "sync private-root ownership", e))?;
-    match pending.persist_noclobber(root.join(MARKER)) {
-        Ok(_) => {}
-        Err(e) if e.error.kind() == std::io::ErrorKind::AlreadyExists => {}
-        Err(e) => return Err(failure(id, "commit private-root ownership", e.error)),
+    Ok(())
+}
+
+pub(crate) fn verify_publication(
+    topology: &Topology,
+    id: Uuid,
+) -> Result<Option<std::path::PathBuf>> {
+    let root = topology.publication_root(id, &laravel::config().app.public_path(""))?;
+    if let Some(root) = &root {
+        matching_marker(root, id, PUBLICATION_MARKER, "publication")?;
     }
-    reconcile_marker(&root, id)
+    Ok(root)
+}
+
+fn initialize_root(root: &Path, id: Uuid, marker: &str, kind: &str) -> Result<()> {
+    if !inspect_root(root, id, marker, kind)? {
+        let mut pending = tempfile::Builder::new()
+            .prefix(".achrix-owner-pending-")
+            .tempfile_in(root)
+            .map_err(|e| failure(id, &format!("stage {kind}-root ownership"), e))?;
+        writeln!(pending, "{id}")
+            .map_err(|e| failure(id, &format!("write {kind}-root ownership"), e))?;
+        pending
+            .as_file()
+            .sync_all()
+            .map_err(|e| failure(id, &format!("sync {kind}-root ownership"), e))?;
+        match pending.persist_noclobber(root.join(marker)) {
+            Ok(_) => {}
+            Err(e) if e.error.kind() == std::io::ErrorKind::AlreadyExists => {}
+            Err(e) => {
+                return Err(failure(
+                    id,
+                    &format!("commit {kind}-root ownership"),
+                    e.error,
+                ));
+            }
+        }
+    }
+    let file = matching_marker(root, id, marker, kind)?;
+    file.sync_all()
+        .and_then(|_| fs::File::open(root)?.sync_all())
+        .map_err(|e| failure(id, &format!("confirm {kind}-root ownership durability"), e))
 }
 
 #[cfg(test)]

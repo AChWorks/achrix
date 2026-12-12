@@ -7,7 +7,10 @@ use laravel::{
     http::{File, IntoResponse, Method, Next, Request, Response, middleware},
 };
 use serde::Deserialize;
-use std::{collections::BTreeMap, path::PathBuf};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    path::PathBuf,
+};
 
 #[derive(Deserialize)]
 struct Entry {
@@ -23,6 +26,7 @@ struct Entry {
 pub(super) struct Assets {
     pub script: String,
     pub css: Vec<String>,
+    scripts: BTreeSet<String>,
 }
 
 impl Assets {
@@ -35,24 +39,16 @@ impl Assets {
                 "Management build manifest unavailable; run npm run build: {e}"
             ))
         })?;
-        let mut manifest: BTreeMap<String, Entry> = serde_json::from_slice(&bytes)
+        let manifest: BTreeMap<String, Entry> = serde_json::from_slice(&bytes)
             .map_err(|e| Error::msg(format!("Invalid management build manifest: {e}")))?;
+        let root = "resources/js/app.tsx";
         let entry = manifest
-            .remove("resources/js/app.tsx")
+            .get(root)
             .ok_or_else(|| Error::msg("Management entry is missing from the build manifest"))?;
-        // This initial shell uses one statically imported JS entry and CSS.
-        // Qualify chunk resolution when the UI introduces split bundles.
-        if !entry.imports.is_empty() || !entry.dynamic_imports.is_empty() {
-            return Err(Error::msg(
-                "Management build contains unqualified split bundles",
-            ));
-        }
         fn output(file: &str, extension: &str) -> Result<()> {
             let valid = file.strip_prefix("assets/").is_some_and(|name| {
                 !name.is_empty()
                     && name.ends_with(extension)
-                    && !name.contains('/')
-                    && !name.contains('\\')
                     && !name.starts_with('.')
                     && name
                         .bytes()
@@ -63,14 +59,56 @@ impl Assets {
             }
             Ok(())
         }
-        output(&entry.file, ".js")?;
-        for file in &entry.css {
-            output(file, ".css")?;
+        let mut scripts = BTreeSet::new();
+        let mut css = BTreeSet::new();
+        let mut seen = BTreeSet::new();
+        let mut pending = vec![root.to_owned()];
+        while let Some(key) = pending.pop() {
+            if !seen.insert(key.clone()) {
+                continue;
+            }
+            let item = manifest
+                .get(&key)
+                .ok_or_else(|| Error::msg("Missing reachable management chunk"))?;
+            output(&item.file, ".js")?;
+            scripts.insert(item.file.clone());
+            for file in &item.css {
+                output(file, ".css")?;
+                css.insert(file.clone());
+            }
+            pending.extend(item.imports.iter().chain(&item.dynamic_imports).cloned());
+        }
+        if let Some(style) = manifest.get("style.css") {
+            output(&style.file, ".css")?;
+            css.insert(style.file.clone());
         }
         Ok(Self {
-            script: entry.file,
-            css: entry.css,
+            script: entry.file.clone(),
+            css: css.into_iter().collect(),
+            scripts,
         })
+    }
+
+    /// Browser-native import resolution for the same exact management
+    /// address, including nested site bindings and dynamically loaded chunks.
+    pub(super) fn import_map(&self, binding: &Binding) -> Result<String> {
+        let base = url::Url::parse(&Self::url(binding, &self.script)).expect("validated binding");
+        let mut imports = BTreeMap::new();
+        for file in &self.scripts {
+            let name = file
+                .strip_prefix("assets/")
+                .expect("validated generated name");
+            let key = base
+                .join(name)
+                .map_err(|e| Error::msg(format!("Management chunk resolution: {e}")))?;
+            imports.insert(key.to_string(), Self::url(binding, file));
+        }
+        Ok(
+            serde_json::to_string(&serde_json::json!({"imports":imports}))?
+                .replace('<', "\\u003c")
+                .replace('>', "\\u003e")
+                .replace('&', "\\u0026"),
+        )
     }
 
     pub(super) fn url(binding: &Binding, file: &str) -> String {
@@ -82,7 +120,9 @@ impl Assets {
     fn file(&self, requested: &str) -> Option<PathBuf> {
         // Do not resolve a client-supplied filesystem path. Only select one
         // of the exact trusted Vite manifest values.
-        let file = std::iter::once(&self.script)
+        let file = self
+            .scripts
+            .iter()
             .chain(self.css.iter())
             .find(|file| file.as_str() == requested)?;
         Some(laravel::config().app.public_path("build").join(file))
@@ -91,7 +131,7 @@ impl Assets {
 
 pub(super) fn verify_setup_resources() -> Result<()> {
     let assets = Assets::load()?;
-    for file in std::iter::once(&assets.script).chain(assets.css.iter()) {
+    for file in assets.scripts.iter().chain(assets.css.iter()) {
         let path = laravel::config().app.public_path("build").join(file);
         if !path.is_file() {
             return Err(Error::msg(format!(

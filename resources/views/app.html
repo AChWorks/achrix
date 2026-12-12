@@ -5,6 +5,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>AChrix</title>
   {% for css in stylesheets %}<link rel="stylesheet" href="{{ css }}">{% endfor %}
+  <script type="importmap">{{ import_map|safe }}</script>
   <script type="module" src="{{ script }}"></script>
   {{ inertia_head }}
 </head>

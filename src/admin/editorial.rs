@@ -1,0 +1,294 @@
+// SPDX-License-Identifier: MPL-2.0
+//! Native management entrypoints. Authorization and mutation semantics live
+//! in the owning site operations, not in this browser transport.
+use super::{Selection, link, selected_target};
+use crate::{
+    accounts::{self, Principal, SiteCapability},
+    config::topology::Scope,
+    editorial::{
+        document::{Document, MediaRef},
+        store as content,
+    },
+    media::store as media,
+    publication::store as publication,
+    sites::{binding::Binding, catalog},
+};
+use laravel::{
+    Result,
+    http::{File, IntoResponse, Json, Request, Response, UploadedFile},
+    inertia::Page,
+};
+use serde::{Serialize, de::DeserializeOwned};
+use uuid::Uuid;
+
+pub(super) fn is_screen(view: &str) -> bool {
+    matches!(view, "posts" | "pages" | "media" | "publication")
+}
+pub(super) fn is_action(action: &str) -> bool {
+    matches!(
+        action,
+        "content-save"
+            | "content-receipt"
+            | "content-preview"
+            | "revision-image"
+            | "media-list"
+            | "media-upload"
+            | "media-prepare"
+            | "media-image"
+            | "media-original"
+            | "publication-select"
+            | "publication-apply"
+            | "publication-review"
+    )
+}
+async fn context(actor: &Principal, q: &Selection) -> Result<Uuid> {
+    let (target, _) = selected_target(actor, q.site.as_deref()).await?;
+    match target {
+        Scope::Site(site) => Ok(site),
+        _ => Err(laravel::abort(404)),
+    }
+}
+fn require(value: &Option<String>) -> Result<&str> {
+    value
+        .as_deref()
+        .ok_or_else(|| content::invalid("missing_resource_identity"))
+}
+fn reference(q: &Selection) -> Result<MediaRef> {
+    Ok(MediaRef {
+        media_id: require(&q.media)?.into(),
+        source_revision: require(&q.source)?.into(),
+    })
+}
+fn action_url(binding: &Binding, q: &Selection, action: &str, fields: &[(&str, &str)]) -> String {
+    let mut url = url::Url::parse(&link(binding, None, q.site.as_deref(), Some(action), None))
+        .expect("configured management address");
+    for (key, value) in fields {
+        url.query_pairs_mut().append_pair(key, value);
+    }
+    url.to_string()
+}
+#[derive(Serialize)]
+struct Workspace {
+    site: String,
+    public_address: String,
+    management_address: String,
+    selected_site: Option<String>,
+    can_read: bool,
+    can_edit: bool,
+    can_media: bool,
+    can_publish: bool,
+}
+pub(super) async fn workspace(
+    actor: &Principal,
+    site: Uuid,
+    binding: &Binding,
+    q: &Selection,
+    page: Page,
+) -> Result<Page> {
+    let public_address = catalog::find(&site.to_string())
+        .await?
+        .filter(|s| s.enabled)
+        .ok_or_else(|| laravel::abort(404))?
+        .public_binding()?
+        .address();
+    let permissions = actor.grants();
+    let workspace = Workspace {
+        site: site.to_string(),
+        public_address,
+        management_address: binding.address(),
+        selected_site: q.site.clone(),
+        can_read: permissions.can_read(),
+        can_edit: permissions.can_edit_draft(),
+        can_media: permissions.administrator,
+        can_publish: permissions.administrator,
+    };
+    Ok(page.with("editorial_context", workspace))
+}
+pub(super) async fn show(
+    actor: &Principal,
+    q: &Selection,
+    page: Page,
+    screen: &str,
+    site: Uuid,
+) -> Result<Page> {
+    let mut page = page;
+    match screen {
+        "posts" | "pages" => {
+            let kind = if screen == "posts" {
+                content::Kind::Post
+            } else {
+                content::Kind::Page
+            };
+            if let Some(id) = &q.content {
+                let saved = content::open(actor, site, id, q.revision.as_deref()).await?;
+                if saved.revision.kind != kind.as_str() {
+                    return Err(laravel::abort(404));
+                }
+                let history =
+                    content::history(actor, site, id, q.history_after.as_deref(), 30).await?;
+                page = page
+                    .with("open_revision", saved)
+                    .with("revision_history", history);
+            } else if q.new.as_deref() == Some("1") {
+                accounts::authorize_site(actor, site, SiteCapability::EditDraft).await?;
+                page = page
+                    .with("new_content_id", Uuid::new_v4().to_string())
+                    .with("new_document", content::new_document())
+                    .with("schema_version", content::schema_version());
+            } else if actor.grants().can_read() {
+                page = page.with(
+                    "content_rows",
+                    content::list(actor, site, kind, q.after.as_deref(), 30).await?,
+                );
+            } else {
+                accounts::authorize_site(actor, site, SiteCapability::EditDraft).await?;
+            }
+        }
+        "media" => {
+            page = page.with(
+                "media_rows",
+                media::list(actor, site, q.after.as_deref(), 30).await?,
+            );
+        }
+        "publication" => {
+            page = page.with(
+                "publication_review",
+                publication::review(actor, site, q.after.as_deref(), 30).await?,
+            );
+        }
+        _ => return Err(laravel::abort(404)),
+    }
+    Ok(page)
+}
+fn json<T: Serialize>(data: T) -> Response {
+    Json(data)
+        .with_header("cache-control", "private, no-store")
+        .with_header("referrer-policy", "no-referrer")
+}
+fn private_image(value: media::Representation) -> Response {
+    File::new(value.path)
+        .content_type(value.mime)
+        .with_header("cache-control", "private, no-store")
+        .with_header("x-content-type-options", "nosniff")
+        .with_header("referrer-policy", "no-referrer")
+        .into_response()
+}
+pub(super) async fn get(actor: &Principal, binding: &Binding, q: &Selection) -> Result<Response> {
+    let site = context(actor, q).await?;
+    let action = require(&q.action)?;
+    match action {
+        "content-receipt" => Ok(json(content::receipt(actor, site, require(&q.op)?).await?)),
+        "media-list" => Ok(json(
+            media::list(actor, site, q.after.as_deref(), 30).await?,
+        )),
+        "publication-review" => Ok(json(
+            publication::review(actor, site, q.after.as_deref(), 30).await?,
+        )),
+        "media-image" => Ok(private_image(
+            media::library_image(actor, site, &reference(q)?).await?,
+        )),
+        "revision-image" => Ok(private_image(
+            media::revision_image(
+                actor,
+                site,
+                require(&q.content)?,
+                require(&q.revision)?,
+                &reference(q)?,
+            )
+            .await?,
+        )),
+        "media-original" => {
+            let (path, name, _) = media::original_file(actor, site, &reference(q)?).await?;
+            Ok(File::download(path)
+                .name(name)
+                .content_type("application/octet-stream")
+                .with_header("cache-control", "private, no-store")
+                .with_header("x-content-type-options", "nosniff")
+                .into_response())
+        }
+        "content-preview" => {
+            let id = require(&q.content)?;
+            let revision = require(&q.revision)?;
+            let saved = content::open(actor, site, id, Some(revision))
+                .await?
+                .revision;
+            let doc = Document::parse(saved.schema_version, &saved.document)
+                .map_err(|e| content::invalid(&e.to_string()))?;
+            let canonical = content::canonical(site, &saved.route).await?;
+            let mut urls = std::collections::BTreeMap::new();
+            for reference in doc.references() {
+                media::revision_image(actor, site, id, revision, reference).await?;
+                let url = action_url(
+                    binding,
+                    q,
+                    "revision-image",
+                    &[
+                        ("content", id),
+                        ("revision", revision),
+                        ("media", &reference.media_id),
+                        ("source", &reference.source_revision),
+                    ],
+                );
+                urls.insert(reference.clone(), url);
+            }
+            let body = doc
+                .render(&canonical, |reference| urls.get(reference).cloned())
+                .map_err(|e| content::invalid(&e.to_string()))?;
+            let html = crate::publication::render::preview(&saved, &canonical, body)?;
+            Ok(laravel::axum::response::Html(html).with_header("cache-control","private, no-store").with_header("x-robots-tag","noindex, nofollow, noarchive")
+                .with_header("referrer-policy","no-referrer").with_header("content-security-policy","default-src 'none'; img-src 'self'; style-src 'unsafe-inline'; base-uri 'none'; form-action 'none'").with_header("x-content-type-options","nosniff"))
+        }
+        _ => Err(laravel::abort(404)),
+    }
+}
+#[laravel::input]
+#[validate(anyone)]
+struct Payload {
+    draft_json: String,
+}
+#[laravel::input]
+#[validate(anyone)]
+struct Upload {
+    media_id: String,
+    source_id: String,
+    file: UploadedFile,
+}
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Prepare {
+    media_id: String,
+    source_id: String,
+}
+async fn payload<T: DeserializeOwned>(request: &Request) -> Result<T> {
+    let form: Payload = request.validate().await?;
+    serde_json::from_str(&form.draft_json)
+        .map_err(|_| content::invalid("invalid_editorial_payload"))
+}
+pub(super) async fn post(actor: &Principal, q: &Selection, request: Request) -> Result<Response> {
+    let site = context(actor, q).await?;
+    match require(&q.action)? {
+        "content-save" => Ok(json(
+            content::save(actor, site, payload(&request).await?).await?,
+        )),
+        "media-upload" => {
+            accounts::authorize_site(actor, site, SiteCapability::ManageMedia).await?;
+            let f: Upload = request.validate().await?;
+            Ok(json(
+                media::upload(actor, site, &f.media_id, &f.source_id, f.file).await?,
+            ))
+        }
+        "media-prepare" => {
+            let f: Prepare = payload(&request).await?;
+            Ok(json(
+                media::prepare(actor, site, &f.media_id, &f.source_id).await?,
+            ))
+        }
+        "publication-select" => Ok(json(
+            serde_json::json!({"intent_version":publication::select(actor,site,payload(&request).await?).await?}),
+        )),
+        "publication-apply" => Ok(json(
+            publication::apply(actor, site, payload(&request).await?).await?,
+        )),
+        _ => Err(laravel::abort(404)),
+    }
+}

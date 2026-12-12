@@ -11,6 +11,8 @@ pub fn composition(scope: Scope) -> Migrations {
     let mut migrations = common();
     if scope == Scope::Control {
         migrations.add(control());
+    } else {
+        migrations.add(site());
     }
     migrations
 }
@@ -19,6 +21,8 @@ fn expected(scope: Scope) -> Vec<&'static str> {
     let mut names = COMMON.to_vec();
     if scope == Scope::Control {
         names.extend_from_slice(CONTROL);
+    } else {
+        names.extend_from_slice(SITE);
     }
     names.sort_unstable();
     names

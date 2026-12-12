@@ -10,6 +10,8 @@ export default defineConfig({
     outDir: 'public/build',
     emptyOutDir: true,
     manifest: true,
+    cssCodeSplit: false,
+    modulePreload: false,
     rollupOptions: { input: 'resources/js/app.tsx' },
   },
 })
