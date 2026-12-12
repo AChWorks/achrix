@@ -108,8 +108,12 @@ def login(port, path, password):
 
 def assert_actor(port, path, cookies):
     props = page(port, path, cookies)["props"]
+    # The ordinary management regression deliberately demotes the second
+    # site's owner before this fixture. Preserve its exact current grants.
+    expected = {"administrator": path == "/", "content_read": True,
+                "draft_edit": path == "/", "theme_author": path == "/"}
     check(props.get("actor", {}).get("login") == "owner"
-          and props["actor"]["grants"]["administrator"], "Retained actual administrator session")
+          and props["actor"]["grants"] == expected, "Retained actual account session and current grants")
 
 
 def snapshot_database(database):
@@ -254,7 +258,7 @@ def fixture():
             # fixture service before the first managed install over its data.
             command("systemctl", "--user", "stop", prior_unit)
             check(host.unit_state(prior_unit)["MainPID"] == "0", "Prior C service drain")
-            print("PASS: exact retained C process and both actual administrator sign-ins; prior service drained")
+            print("PASS: exact retained C process and both actual account sign-ins with current grants; prior service drained")
         before = {scope: snapshot_database(prefix + "_" + scope) for scope in ("a", "b")}
         files = snapshot_files([Path(os.environ["FIXTURE_DIR"]) / name for name in
                                 ("a", "b", "publication-a", "publication-b")])
@@ -297,7 +301,7 @@ def fixture():
               "Exact candidate process, listener and persistent unit")
         assert_actor(port, "/", cookies_a)
         assert_actor(port, "/team", cookies_b)
-        print("PASS: actual managed build transition retains both native administrator sessions")
+        print("PASS: actual managed build transition retains both native account sessions and current grants")
         check(before == {scope: snapshot_database(prefix + "_" + scope) for scope in ("a", "b")},
               "All authoritative site tables and sequences unchanged")
         check(files == snapshot_files([Path(os.environ["FIXTURE_DIR"]) / name for name in
