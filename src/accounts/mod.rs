@@ -15,7 +15,8 @@ pub use management::{
     set_credential_enabled, set_grants, unlink_shared,
 };
 pub(crate) use management::{
-    authorize as authorize_management, bootstrap_initial, has_initial_accounts,
+    InitialAccountState, authorize as authorize_management, bootstrap_initial,
+    inspect_initial_accounts,
 };
 pub use provider::{Accounts, Principal, login_options, with_login_namespace, with_request_scope};
 pub use reassociation::{

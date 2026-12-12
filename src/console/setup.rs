@@ -4,7 +4,7 @@
 //! account engine, password journal, or public setup endpoint.
 use super::{initial_credentials, initialize_admin};
 use crate::{
-    accounts,
+    accounts::{self, InitialAccountState},
     config::topology::{Scope, Topology, parse_id},
     lifecycle::{self, SetupContext},
     sites::{binding::Binding, catalog, migrations::Progress, ownership, private_root},
@@ -23,7 +23,7 @@ struct Observed {
     site: Progress,
     inventory: Vec<catalog::Site>,
     root_owned: bool,
-    accounts_present: bool,
+    account_state: InitialAccountState,
     control_database: String,
     site_database: String,
 }
@@ -49,8 +49,12 @@ impl Observed {
         let inventory = catalog::setup_inventory(&control).await?;
         catalog::validate_control_binding(topology, &inventory)?;
         let root_owned = private_root::inspect(topology, id)?;
-        let accounts_present =
-            site.has("0003_accounts") && accounts::has_initial_accounts(scope).await?;
+        let account_state = if site.has("0003_accounts") {
+            accounts::inspect_initial_accounts(id, control.has("0006_shared_site_switching"))
+                .await?
+        } else {
+            InitialAccountState::Empty
+        };
         // The actual connected database names, not a credential-bearing DSN,
         // identify the reviewed resources for the operator.
         let database_name = async |target: Scope| -> Result<String> {
@@ -67,7 +71,7 @@ impl Observed {
             site,
             inventory,
             root_owned,
-            accounts_present,
+            account_state,
         };
         if result.registered(id).is_some() && !root_owned {
             return Err(Error::msg(
@@ -154,6 +158,17 @@ async fn selected_site(
             let id = console.choice("Site", options).await?;
             parse_id(&id)
         }
+    }
+}
+
+fn show_administrator_state(console: &mut Console, state: InitialAccountState) {
+    use InitialAccountState::*;
+    match state {
+        Empty => console.info("Initial administrator: missing"),
+        NoEnabledAdministrator => console.warn("Administrator access unavailable: no enabled administrator account."),
+        NoEnabledCredential => console.warn("Administrator access unavailable: no enabled administrator has an enabled local or installation-owned shared credential."),
+        SharedUnverified => console.warn("Administrator access unverified: shared credential ownership must be checked after Control migration."),
+        AdministratorObserved => console.info("Enabled administrator and credential observed."),
     }
 }
 
@@ -318,11 +333,12 @@ async fn setup(
     let credentials = if !enabled {
         console.warn("Site is disabled; setup will preserve that state.");
         None
-    } else if observed.accounts_present {
-        console.success("Existing accounts retained; no administrator password requested or reset");
+    } else if !observed.account_state.bootstrap_eligible() {
+        console.info("Existing accounts retained; no administrator password requested or reset");
+        show_administrator_state(console, observed.account_state);
         None
     } else {
-        console.info("Initial administrator: missing");
+        show_administrator_state(console, observed.account_state);
         Some(initial_credentials(console, true).await?)
     };
 
@@ -390,7 +406,8 @@ async fn setup(
     if current
         .registered(id)
         .is_some_and(|site| site.enabled != enabled)
-        || (observed.accounts_present && !current.accounts_present)
+        || (!observed.account_state.bootstrap_eligible()
+            && current.account_state.bootstrap_eligible())
     {
         return Err(Error::msg(
             "Site or account state changed since review. Run setup again to inspect current state.",
@@ -419,14 +436,27 @@ async fn setup(
     crate::admin::verify_setup_resources()?;
     console.new_line();
     console.success("Database, registration, private root and management resources verified.");
-    if registered.enabled && accounts::has_initial_accounts(scope).await? {
-        console.info(format!(
-            "Configured management URL: {}",
-            management.address()
-        ));
-        console.info("Start or restart the configured service and verify administrator sign-in at this URL. Live service and login have not been verified by this command.");
+    console.info(format!(
+        "Configured management URL: {}",
+        management.address()
+    ));
+    if !registered.enabled {
+        console.warn("Site is disabled; administrator sign-in is unavailable. Use authorized Control management or recovery where available; retained state has not been reset or enabled.");
     } else {
-        console.warn("Site is not ready for administrator sign-in. Retained state has not been reset or enabled.");
+        let state = accounts::inspect_initial_accounts(id, true).await?;
+        show_administrator_state(console, state);
+        match state {
+            InitialAccountState::AdministratorObserved => console.info(
+                "Start or restart the configured service and verify administrator sign-in at this URL."
+            ),
+            InitialAccountState::Empty => console.warn(
+                "Initial administrator is missing. Run guided setup again to inspect and initialize the empty account scope."
+            ),
+            _ => console.warn(
+                "Use an authorized Control administrator, if available, to inspect this site's accounts and credentials; otherwise follow authorized recovery. Setup does not reset retained accounts or credentials."
+            ),
+        }
     }
+    console.info("Live service and login have not been verified by this command.");
     Ok(())
 }

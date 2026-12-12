@@ -75,15 +75,71 @@ async fn created_account(tx: &mut db::Transaction<'_>, key: &str) -> Result<Opti
     db::query!(tx, "SELECT id, creation_id::text AS creation_id, local_credential_id::text AS local_credential_id, shared_installation_id::text AS shared_installation_id, shared_credential_id::text AS shared_credential_id, enabled, epoch, administrator, content_read, draft_edit FROM accounts WHERE creation_id={key}::uuid").select_one_as().await
 }
 
-// Protected setup observes only the existence of accounts after the
-// owning database and account migration have been verified. No credential
-// material is retrieved and nonempty scopes use ordinary recovery.
-pub(crate) async fn has_initial_accounts(target: Scope) -> Result<bool> {
-    db::connection(&target.connection_name())?
-        .query("SELECT EXISTS(SELECT 1 FROM accounts)")
-        .scalar::<bool>()
-        .await?
-        .ok_or_else(|| laravel::Error::msg("Cannot determine retained account state"))
+/// Protected host setup observation, not a login or authorization decision.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum InitialAccountState {
+    Empty,
+    NoEnabledAdministrator,
+    NoEnabledCredential,
+    SharedUnverified,
+    AdministratorObserved,
+}
+
+impl InitialAccountState {
+    pub(crate) fn bootstrap_eligible(self) -> bool {
+        self == Self::Empty
+    }
+}
+
+#[derive(db::FromRow)]
+struct InitialAccountObservation {
+    accounts_present: bool,
+    enabled_administrator: bool,
+    enabled_local_administrator: bool,
+}
+
+/// The host caller has already verified the site's ownership and account
+/// migration. Inspect metadata only, including retained scopes before their
+/// registration. Use the existing shared ownership view when its migration
+/// is available; an older Control prefix cannot prove shared availability.
+/// No password material, session or new authentication path is involved.
+pub(crate) async fn inspect_initial_accounts(
+    site: Uuid,
+    shared_ready: bool,
+) -> Result<InitialAccountState> {
+    use InitialAccountState::*;
+    let conn = db::connection(&Scope::Site(site).connection_name())?;
+    let observed: InitialAccountObservation = conn.query(
+        "SELECT EXISTS(SELECT 1 FROM accounts) AS accounts_present,
+                EXISTS(SELECT 1 FROM accounts WHERE enabled AND administrator) AS enabled_administrator,
+                EXISTS(SELECT 1 FROM accounts a JOIN credentials c ON c.id=a.local_credential_id
+                    WHERE a.enabled AND a.administrator AND c.enabled) AS enabled_local_administrator"
+    ).select_one_as().await?
+        .ok_or_else(|| laravel::Error::msg("Cannot determine retained account state"))?;
+    if !observed.accounts_present {
+        return Ok(Empty);
+    }
+    if !observed.enabled_administrator {
+        return Ok(NoEnabledAdministrator);
+    }
+    if observed.enabled_local_administrator {
+        return Ok(AdministratorObserved);
+    }
+    let installation = installation().to_string();
+    let ids: Vec<String> = db::query!(conn, "SELECT shared_credential_id::text FROM accounts WHERE enabled AND administrator AND shared_installation_id={installation}::uuid AND shared_credential_id IS NOT NULL").select_as().await?;
+    if ids.is_empty() {
+        return Ok(NoEnabledCredential);
+    }
+    if !shared_ready {
+        return Ok(SharedUnverified);
+    }
+    let available = db::query!(db::connection("control")?, "SELECT EXISTS(SELECT 1 FROM shared_credentials WHERE enabled AND id IN (SELECT value::uuid FROM jsonb_array_elements_text({ids}::jsonb)))").scalar::<bool>().await?
+        .ok_or_else(|| laravel::Error::msg("Cannot determine shared administrator credential state"))?;
+    Ok(if available {
+        AdministratorObserved
+    } else {
+        NoEnabledCredential
+    })
 }
 
 /// Initial setup primitive for the protected host lifecycle caller only.
