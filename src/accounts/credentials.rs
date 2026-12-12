@@ -72,13 +72,13 @@ pub(super) async fn replace_hash(
         .scalar::<i64>().await?.ok_or_else(conflict)
 }
 
-// The installation's shared-identity inventory excludes credentials owned
-// by a distinct Control account. These lookups use the same distinction.
+// Shared ownership is defined by the Control view, not enablement or
+// an asserted site membership. Disabled shared identities remain owned.
 pub(super) async fn shared_by_login(login: &str) -> Result<Option<Credential>> {
-    db::query!(connection(Scope::Control).await?, "SELECT c.id::text AS id, c.login, c.password_hash, c.hash_revision, c.enabled, c.epoch FROM credentials c WHERE c.login={login} AND c.enabled AND NOT EXISTS (SELECT 1 FROM accounts a WHERE a.local_credential_id=c.id)").select_one_as().await
+    db::query!(connection(Scope::Control).await?, "SELECT id::text AS id, login, password_hash, hash_revision, enabled, epoch FROM shared_credentials WHERE login={login} AND enabled").select_one_as().await
 }
 
 pub(super) async fn shared_by_id(id: Uuid) -> Result<Option<Credential>> {
     let id = id.to_string();
-    db::query!(connection(Scope::Control).await?, "SELECT c.id::text AS id, c.login, c.password_hash, c.hash_revision, c.enabled, c.epoch FROM credentials c WHERE c.id={id}::uuid AND c.enabled AND NOT EXISTS (SELECT 1 FROM accounts a WHERE a.local_credential_id=c.id)").select_one_as().await
+    db::query!(connection(Scope::Control).await?, "SELECT id::text AS id, login, password_hash, hash_revision, enabled, epoch FROM shared_credentials WHERE id={id}::uuid").select_one_as().await
 }

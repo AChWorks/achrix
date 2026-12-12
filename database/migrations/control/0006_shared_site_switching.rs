@@ -2,6 +2,9 @@
 use laravel::db::Transaction;
 
 pub async fn migrate(tx: &mut Transaction<'_>) -> laravel::Result<()> {
+    // One ownership classification for shared identities, independently
+    // of enablement. This view owns no credential data.
+    tx.query("CREATE VIEW shared_credentials AS SELECT c.id,c.login,c.password_hash,c.hash_revision,c.enabled,c.epoch FROM credentials c WHERE NOT EXISTS (SELECT 1 FROM accounts a WHERE a.local_credential_id=c.id)").statement().await?;
     // Derived discovery only; authoritative membership stays in the site.
     tx.query("CREATE TABLE shared_site_candidates (credential_id uuid NOT NULL REFERENCES credentials(id) ON DELETE CASCADE, site_id uuid NOT NULL REFERENCES sites(id) ON DELETE CASCADE, PRIMARY KEY(credential_id, site_id))").statement().await?;
     tx.query("CREATE INDEX shared_site_candidates_site_idx ON shared_site_candidates(site_id)").statement().await?;

@@ -16,7 +16,7 @@ use laravel::{
     Result,
     auth::Auth,
     hash::Password,
-    http::{Redirect, Request},
+    http::{Redirect, Request, Response},
     inertia::{self, Page, props},
     routing::Router,
     session::Session,
@@ -391,6 +391,28 @@ fn invalid_input() -> laravel::Error {
     laravel::abort(422)
 }
 
+// A persistence conflict cannot flash to the retired session or redirect
+// through it. Report the actual outcome without sending replacement cookies.
+const RESPONSE_LOCALE: &str = "achrix.admin.response_locale";
+pub(crate) fn session_transition_failure(status: u16) -> Result<Response> {
+    let locale =
+        laravel::context::get_hidden::<String>(RESPONSE_LOCALE).unwrap_or_else(|| "en".into());
+    let language = language::Translation::load(&locale)?;
+    let key = if sessions::association_committed() {
+        "association_session_unconfirmed"
+    } else {
+        "session_transition_conflict"
+    };
+    let message = language
+        .messages
+        .get(key)
+        .ok_or_else(|| laravel::Error::msg("Missing session transition message"))?;
+    Ok(Response::new(message.clone())
+        .with_status(status)
+        .with_header("cache-control", "private, no-store")
+        .with_header("referrer-policy", "no-referrer"))
+}
+
 async fn submit(auth: Auth<Principal>, session: Session, request: Request) -> Result<Redirect> {
     let resolved = current_management()?;
     if !resolved.binding.is_address_path(request.path())? {
@@ -400,6 +422,7 @@ async fn submit(auth: Auth<Principal>, session: Session, request: Request) -> Re
     let locale = session
         .get::<String>("admin.locale")
         .unwrap_or_else(|| "en".into());
+    laravel::context::add_hidden(RESPONSE_LOCALE, locale.clone());
     let binding = &resolved.binding;
     let action = q.action.as_deref();
     if action == Some("switch-begin") || action.and_then(SwitchStep::parse).is_some() {
@@ -518,7 +541,14 @@ async fn submit(auth: Auth<Principal>, session: Session, request: Request) -> Re
                     Ok(redirect.with("admin.notice", "associated"))
                 }
                 Err(error) if matches!(error.status().as_u16(), 401 | 403 | 409 | 422) => {
-                    Ok(redirect.with("admin.error", "association_failed"))
+                    Ok(redirect.with(
+                        "admin.error",
+                        if sessions::association_committed() {
+                            "association_session_unconfirmed"
+                        } else {
+                            "association_failed"
+                        },
+                    ))
                 }
                 Err(error) => Err(error),
             }

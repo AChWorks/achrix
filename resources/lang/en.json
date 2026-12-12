@@ -97,6 +97,8 @@
     "switching_site": "Switching site…",
     "continue_switch": "Continue",
     "switch_unavailable": "This site switch is unavailable. Return to the site and start again.",
-    "switch_other_identity": "A different account is already signed in at this site. Sign out there before switching."
+    "switch_other_identity": "A different account is already signed in at this site. Sign out there before switching.",
+    "session_transition_conflict": "The session changed or expired before this request could establish its session. Return to the site and check the current sign-in before retrying.",
+    "association_session_unconfirmed": "The account association was saved, but this request could not confirm its new session. Check the retained account or sign in with the intended shared identity."
   }
 }

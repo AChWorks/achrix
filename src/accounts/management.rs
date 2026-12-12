@@ -180,11 +180,8 @@ pub async fn create_shared_identity(
         let id = &key;
         let inserted = db::query!(tx, "INSERT INTO credentials(id, login, password_hash) VALUES({id}::uuid, {login}, {password_hash}) ON CONFLICT DO NOTHING RETURNING id::text AS id").select_one().await?;
         if inserted.is_some() { return Ok(None); }
-        let existing: Option<credentials::Credential> = db::query!(tx, "SELECT id::text AS id, login, password_hash, hash_revision, enabled, epoch FROM credentials WHERE id={id}::uuid").select_one_as().await?;
-        // Do not adopt an existing Control account as a newly created
-        // shared identity even if the caller knows its current password.
-        let attached = db::query!(tx, "SELECT EXISTS(SELECT 1 FROM accounts WHERE local_credential_id={id}::uuid)").scalar::<bool>().await? == Some(true);
-        if !attached && let Some(existing) = existing
+        let existing: Option<credentials::Credential> = db::query!(tx, "SELECT id::text AS id, login, password_hash, hash_revision, enabled, epoch FROM shared_credentials WHERE id={id}::uuid").select_one_as().await?;
+        if let Some(existing) = existing
             && existing.enabled && existing.login == login {
             return Ok(Some(existing.password_hash));
         }
@@ -216,7 +213,7 @@ pub async fn create_linked(
         // Read the required credential after all target admission waits.
         // A later disablement prevents use of the linked account; it
         // cannot retroactively undo an already admitted creation.
-        let shared = credentials::by_id(Scope::Control, credential_id)
+        let shared = credentials::shared_by_id(credential_id)
             .await?.filter(|c| c.enabled).ok_or_else(|| laravel::abort(404))?;
         super::shared_sites::remember(site, credential_id).await?;
         let shared_id = shared.id;
@@ -361,7 +358,7 @@ pub async fn list_accounts(actor: &Principal, target: Scope) -> Result<Vec<Accou
     let shared: std::collections::BTreeMap<String, SharedIdentitySummary> = if ids.is_empty() {
         Default::default()
     } else {
-        let entries: Vec<SharedIdentitySummary> = db::query!(connection(Scope::Control).await?, "SELECT id::text AS id, login, enabled FROM credentials WHERE id IN (SELECT value::uuid FROM jsonb_array_elements_text({ids}::jsonb))").select_as().await?;
+        let entries: Vec<SharedIdentitySummary> = db::query!(connection(Scope::Control).await?, "SELECT id::text AS id, login, enabled FROM shared_credentials WHERE id IN (SELECT value::uuid FROM jsonb_array_elements_text({ids}::jsonb))").select_as().await?;
         entries
             .into_iter()
             .map(|entry| (entry.id.clone(), entry))
@@ -414,5 +411,9 @@ pub async fn list_accounts(actor: &Principal, target: Scope) -> Result<Vec<Accou
 
 pub async fn list_shared_identities(actor: &Principal) -> Result<Vec<SharedIdentitySummary>> {
     authorize(actor, Scope::Control).await?;
-    connection(Scope::Control).await?.query("SELECT c.id::text AS id, c.login, c.enabled FROM credentials c WHERE NOT EXISTS (SELECT 1 FROM accounts a WHERE a.local_credential_id=c.id) ORDER BY c.login, c.id").select_as().await
+    connection(Scope::Control)
+        .await?
+        .query("SELECT id::text AS id, login, enabled FROM shared_credentials ORDER BY login, id")
+        .select_as()
+        .await
 }

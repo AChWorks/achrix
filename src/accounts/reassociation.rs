@@ -26,7 +26,12 @@ pub async fn association_available(actor: &Principal) -> Result<bool> {
     if !actor.is_local_site() {
         return Ok(false);
     }
-    connection(Scope::Control).await?.query("SELECT EXISTS (SELECT 1 FROM credentials c WHERE c.enabled AND NOT EXISTS (SELECT 1 FROM accounts a WHERE a.local_credential_id=c.id))").scalar::<bool>().await.map(|v| v.unwrap_or(false))
+    connection(Scope::Control)
+        .await?
+        .query("SELECT EXISTS (SELECT 1 FROM shared_credentials WHERE enabled)")
+        .scalar::<bool>()
+        .await
+        .map(|v| v.unwrap_or(false))
 }
 
 /// Current authenticated site-local account, with explicit proof of both
@@ -83,7 +88,7 @@ pub async fn replace_local_with_shared(
         if actor.current().await?.is_none() {
             return Err(conflict());
         }
-        let retained = credentials::shared_by_id(shared_id).await?.ok_or_else(conflict)?;
+        let retained = credentials::shared_by_id(shared_id).await?.filter(|c| c.enabled).ok_or_else(conflict)?;
         if retained.epoch != shared.epoch || retained.hash_revision != shared.hash_revision
             || retained.password_hash != shared.password_hash || retained.login != shared.login {
             return Err(conflict());
@@ -101,6 +106,7 @@ pub async fn replace_local_with_shared(
         }
         Ok(())
     }).await?;
+    crate::sessions::mark_association_committed();
     // After commit, only the newly resolved exact shared principal may
     // receive a regenerated native session. If acknowledgement is lost or
     // authority changed, ordinary shared sign-in reconciles the same account.
@@ -132,7 +138,7 @@ pub async fn recover_shared(
     connection(scope).await?.transaction(async |tx| {
         lock_mutation(tx).await?;
         management::admit(actor, scope, Scope::Control).await?;
-        let shared = credentials::shared_by_id(shared_id).await?.ok_or_else(|| laravel::abort(404))?;
+        let shared = credentials::shared_by_id(shared_id).await?.filter(|c| c.enabled).ok_or_else(|| laravel::abort(404))?;
         let account = account_by_id(scope, account_id).await?.ok_or_else(|| laravel::abort(404))?;
         if account.local_credential_id.is_some() { return Err(conflict()); }
         let own = account.shared_installation_id.as_deref() == Some(own_installation.as_str());
@@ -142,7 +148,7 @@ pub async fn recover_shared(
         }
         if account.epoch != expected_epoch { return Err(conflict()); }
         if own && let Some(id) = account.shared_credential_id.as_deref()
-            && credentials::by_id(Scope::Control, parse_id(id)?).await?.is_some() {
+            && credentials::shared_by_id(parse_id(id)?).await?.is_some() {
             return Err(conflict());
         }
         super::shared_sites::remember(site, shared_id).await?;

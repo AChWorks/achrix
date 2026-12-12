@@ -195,10 +195,12 @@ async fn principal(scope: Scope, account: Account) -> Result<Option<Principal>> 
     let Some((credential_scope, id)) = account.credential(scope, installation)? else {
         return Ok(None);
     };
-    let Some(credential) = credentials::by_id(credential_scope, id)
-        .await?
-        .filter(|c| c.enabled)
-    else {
+    let credential = if credential_scope == scope {
+        credentials::by_id(scope, id).await?
+    } else {
+        credentials::shared_by_id(id).await?
+    };
+    let Some(credential) = credential.filter(|c| c.enabled) else {
         return Ok(None);
     };
     Ok(Some(Principal {
@@ -232,7 +234,8 @@ pub async fn login_options(scope: Scope) -> Result<Vec<&'static str>> {
     let conn = connection(scope).await?;
     let installation = installation().to_string();
     let local = conn.query("SELECT EXISTS(SELECT 1 FROM accounts WHERE enabled AND local_credential_id IS NOT NULL)").scalar::<bool>().await?.unwrap_or(false);
-    let shared = db::query!(conn, "SELECT EXISTS(SELECT 1 FROM accounts WHERE enabled AND shared_installation_id={installation}::uuid AND shared_credential_id IS NOT NULL)").scalar::<bool>().await?.unwrap_or(false);
+    let ids: Vec<String> = db::query!(conn, "SELECT shared_credential_id::text FROM accounts WHERE enabled AND shared_installation_id={installation}::uuid").select_as().await?;
+    let shared = !ids.is_empty() && db::query!(connection(Scope::Control).await?, "SELECT EXISTS(SELECT 1 FROM shared_credentials WHERE id IN (SELECT value::uuid FROM jsonb_array_elements_text({ids}::jsonb)))").scalar::<bool>().await?.unwrap_or(false);
     let mut options = Vec::new();
     if local || !shared {
         options.push("local");
@@ -327,9 +330,14 @@ impl UserProvider for Accounts {
         let source = match namespace {
             LoginNamespace::Local => scope,
             LoginNamespace::Shared if scope != Scope::Control => Scope::Control,
-            LoginNamespace::Shared => Scope::Control,
+            LoginNamespace::Shared => return Ok(None),
         };
-        let Some(credential) = credentials::by_login(source, login).await? else {
+        let credential = if source == scope {
+            credentials::by_login(scope, login).await?
+        } else {
+            credentials::shared_by_login(login).await?
+        };
+        let Some(credential) = credential else {
             return Ok(None);
         };
         let conn = connection(scope).await?;

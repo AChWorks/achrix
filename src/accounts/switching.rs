@@ -275,11 +275,10 @@ pub(crate) async fn complete(
     if consumed != 1 {
         return Err(unavailable());
     }
+    crate::sessions::require_retained_response();
     if current.is_none() {
-        // The original target row must still be live when the native guard
-        // rotates it. A concurrent completed login/logout must win over a
-        // stale handoff response rather than receiving a replacement cookie.
-        crate::sessions::require_current_rotation(&target_session);
+        // The scoped native store applies the same atomic successor rule
+        // to every authentication rotation, including this handoff.
         auth.login(&principal).await?;
         Accounts::confirm_current(auth, principal).await?;
     }

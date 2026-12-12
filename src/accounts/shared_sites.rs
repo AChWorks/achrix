@@ -25,7 +25,7 @@ pub struct Destination {
 pub(super) async fn remember(site: Uuid, credential: Uuid) -> Result<()> {
     let site = site.to_string();
     let credential = credential.to_string();
-    db::query!(connection(Scope::Control).await?, "INSERT INTO shared_site_candidates(credential_id,site_id) VALUES({credential}::uuid,{site}::uuid) ON CONFLICT DO NOTHING").insert().await?;
+    db::query!(connection(Scope::Control).await?, "INSERT INTO shared_site_candidates(credential_id,site_id) SELECT id,{site}::uuid FROM shared_credentials WHERE id={credential}::uuid ON CONFLICT DO NOTHING").insert().await?;
     Ok(())
 }
 
@@ -45,8 +45,8 @@ pub(crate) async fn reconcile_registered_site(site: Uuid) -> Result<()> {
         // The current installation's existing credentials alone may become
         // hints. A transferred foreign reference is not a local identity.
         control.transaction(async |ct| {
-            db::query!(ct, "INSERT INTO shared_site_candidates(credential_id,site_id) SELECT id,{site}::uuid FROM credentials WHERE id IN (SELECT value::uuid FROM jsonb_array_elements_text({ids}::jsonb)) ON CONFLICT DO NOTHING").insert().await?;
-            db::query!(ct, "DELETE FROM shared_site_candidates WHERE site_id={site}::uuid AND credential_id NOT IN (SELECT value::uuid FROM jsonb_array_elements_text({ids}::jsonb))").delete().await?;
+            db::query!(ct, "INSERT INTO shared_site_candidates(credential_id,site_id) SELECT id,{site}::uuid FROM shared_credentials WHERE id IN (SELECT value::uuid FROM jsonb_array_elements_text({ids}::jsonb)) ON CONFLICT DO NOTHING").insert().await?;
+            db::query!(ct, "DELETE FROM shared_site_candidates WHERE site_id={site}::uuid AND credential_id NOT IN (SELECT id FROM shared_credentials WHERE id IN (SELECT value::uuid FROM jsonb_array_elements_text({ids}::jsonb)))").delete().await?;
             Ok(())
         }).await
     }).await
