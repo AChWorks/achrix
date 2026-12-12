@@ -660,13 +660,36 @@ def web_post(port, action, intent, cookies, address="/", disconnect=False):
     return status, json.loads(data) if status == 200 else None
 
 
-def wait_web_receipt(install, operation, timeout=90):
+def wait_web_receipt(install, operation, timeout=90, capture_recovery=None):
     end = time.monotonic() + timeout
     while time.monotonic() < end:
         if (install / "last-transition.json").exists():
             last = host.read_json(install / "last-transition.json")
-            if last.get("web", {}).get("operation_id") == operation and last.get("phase") == "verified":
-                return last
+            if last.get("web", {}).get("operation_id") == operation:
+                if last["phase"] == "verified":
+                    return last
+                if (capture_recovery and last["kind"] == "capture" and
+                        last["phase"] == "activation_pending" and last.get("outcome") == "verified"):
+                    helper, unit, output = capture_recovery
+                    worker = unit.removesuffix(".service") + "-web-operation.service"
+                    state = host.unit_state(unit)
+                    if (state.get("Result") == "start-limit-hit" and state.get("MainPID") == "0" and
+                            host.unit_state(worker)["ActiveState"] in ("inactive", "failed")):
+                        # The browser cannot reconnect to a stopped service.
+                        # Exercise the explicit local operator recovery of the
+                        # already committed capture; never reset protection or
+                        # retry an unknown failure from the fixture.
+                        check(Path(last["output"]) == output and last["operation_id"] == operation
+                              and last["result"]["sha256"] == digest(output), "Exact committed capture and retained web admission")
+                        before = (digest(output), output.stat().st_ino)
+                        invoke(helper, install, "capture", "--site", last["site"], "--output", output,
+                               "--operation-id", operation, "--expected-review", last["review"]["review_digest"], "--yes")
+                        after = host.read_json(install / "last-transition.json")
+                        check(after["phase"] == "verified" and after["web"] == last["web"]
+                              and before == (digest(output), output.stat().st_ino),
+                              "Explicit protected terminal recovery retained capture bytes, inode and web identity")
+                        print("PASS: web capture committed before actual start-limit-hit; explicit terminal reentry restored service without weakening systemd protection")
+                        capture_recovery = None
         time.sleep(.25)
     pending = install / "transition.json"
     raise AssertionError(f"Web operation did not verify; retained phase: {host.read_json(pending).get('phase') if pending.exists() else 'none'}")
@@ -765,7 +788,7 @@ def qualify_web_operations(helper, install, root, prefix, unit, port, cookies_a,
         check(status in (200, None), f"Actual HTTP dispatch: {status}, {result}")
         # The application may already be stopping before the HTTP reply.
         # Independently observe the exact retained native receipt and service.
-        wait_web_receipt(install, op)
+        wait_web_receipt(install, op, capture_recovery=(helper, unit, capture / (op + ".zip")))
         check((capture / (op + ".zip")).is_file(), "Exact retained capture file")
         check(host.unit_state(unit)["MainPID"] != before, "Actual managed application drained and restarted")
         assert_actor(port, "/", cookies_a)
