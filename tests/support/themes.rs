@@ -164,8 +164,64 @@ pub(super) async fn run(app: &Application) -> Result<()> {
     let script = app.get(format!("{url}site.js")).await;
     assert_eq!(script.status().as_u16(), 200, "preview script unavailable");
     assert_eq!(script.text(), source.sources.javascript);
-    let denied=editorial_action(app,A,&author,"theme-preview",json!({"revision_id":executable,"content_id":Uuid::new_v4(),"content_revision":Uuid::new_v4(),"allow_external":false})).await;
-    denied.assert_status(403);
+    // Use the actual earlier editorial fixture, including a retained
+    // exact Media representation, rather than inventing a private row.
+    let (content_id, content_revision, media_id, source_id) = app.scope(async || {
+        let connection = db::connection(&format!("site:{site_id}"))?;
+        let row = connection.query("SELECT r.content_id::text AS content_id,r.id::text AS revision_id,m.media_id::text AS media_id,m.source_id::text AS source_id FROM editorial_revisions r JOIN editorial_revision_media m ON m.revision_id=r.id JOIN media_representations p ON p.source_id=m.source_id WHERE r.route='/fixture-publication' ORDER BY r.created_at,r.id LIMIT 1").select().await?.into_iter().next().expect("retained editorial fixture");
+        Ok::<_,laravel::Error>((row.try_get::<String>("content_id")?,row.try_get::<String>("revision_id")?,row.try_get::<String>("media_id")?,row.try_get::<String>("source_id")?))
+    }).await?;
+    let request = json!({"revision_id":executable,"content_id":content_id,"content_revision":content_revision,"allow_external":false});
+    editorial_action(app, A, &author, "theme-preview", request.clone())
+        .await
+        .assert_status(403);
+    let authorized = editorial_action(app, A, &a, "theme-preview", request).await;
+    assert_eq!(
+        authorized.status().as_u16(),
+        200,
+        "authorized preview issuance failed"
+    );
+    let data = authorized.json();
+    assert_eq!(data["content_revision"], json!(content_revision));
+    let private_url = data["url"].as_str().unwrap();
+    let media_route = format!("media/{media_id}/{source_id}");
+    let private_markup = app.get(private_url).await;
+    assert_eq!(
+        private_markup.status().as_u16(),
+        200,
+        "saved content preview failed"
+    );
+    assert!(private_markup.text().contains(&media_route));
+    assert!(private_markup.text().contains(&content_revision));
+    let private_image = app.get(format!("{private_url}{media_route}")).await;
+    assert_eq!(
+        private_image.status().as_u16(),
+        200,
+        "referenced preview image unavailable"
+    );
+    assert!(
+        private_image
+            .header("content-type")
+            .unwrap()
+            .starts_with("image/")
+    );
+    assert!(
+        private_image
+            .header("cache-control")
+            .unwrap()
+            .contains("no-store")
+    );
+    assert_eq!(
+        app.get(format!("{url}{media_route}"))
+            .await
+            .status()
+            .as_u16(),
+        404,
+        "sample preview must not authorize private Media"
+    );
+    println!(
+        "PASS: authorized exact saved content and Media in isolated Theme preview; author-only/sample scopes refuse private access"
+    );
     select(app, &a, json!(executable)).await.assert_ok();
     apply(app, &a).await;
     let js_route = format!("/_achrix/theme/{}/site.js", source.asset_identity()?);
