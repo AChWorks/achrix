@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MPL-2.0
 //! Site-owned immutable revisions and draft receipts. HTTP/UI are consumers
 //! of these operations, not a second authority or serialization model.
-use super::document::{Direction, Document, SCHEMA_VERSION};
+use super::document::{Direction, Document, MediaRef, SCHEMA_VERSION};
 use crate::{
     accounts::{self, Principal, SiteCapability},
     config::topology::parse_id,
@@ -202,20 +202,28 @@ async fn save_inner(
     actor: &Principal,
     site: Uuid,
     draft: Draft,
-    restore_source: Option<String>,
+    provenance: Option<MutationProvenance>,
 ) -> Result<SaveOutcome> {
     accounts::authorize_site(actor, site, SiteCapability::EditDraft).await?;
     let (draft, document, digest) = draft.prepare()?;
-    let digest = match &restore_source {
-        Some(source) => crate::digest::bytes(format!("restore:{source}:{digest}").as_bytes()),
+    let digest = match &provenance {
+        Some(MutationProvenance::Restore(source)) => {
+            crate::digest::bytes(format!("restore:{source}:{digest}").as_bytes())
+        }
+        Some(MutationProvenance::MediaUpdate(from, to)) => {
+            crate::digest::bytes(&serde_json::to_vec(&("media_update", from, to, &digest))?)
+        }
         None => digest,
     };
     let conn = accounts::site_connection(site).await?;
     let key = accounts::site_actor_key(actor);
     conn.transaction(async |tx| {
         accounts::admit_site_mutation(tx,actor,site,SiteCapability::EditDraft).await?;
-        if restore_source.is_some() {
+        if provenance.is_some() {
             accounts::authorize_site(actor,site,SiteCapability::ReadContent).await?;
+        }
+        if matches!(&provenance,Some(MutationProvenance::MediaUpdate(..))) {
+            accounts::authorize_site(actor,site,SiteCapability::ManageMedia).await?;
         }
         let op=&draft.operation_id;
         let id=&draft.content_id;
@@ -485,6 +493,27 @@ pub async fn restore(actor: &Principal, site: Uuid, request: Restore) -> Result<
     accounts::authorize_site(actor, site, SiteCapability::EditDraft).await?;
     let conn = accounts::site_connection(site).await?;
     let revision = exact_revision(&conn, &request.content_id, Some(&request.revision_id)).await?;
+    let source = revision.revision_id.clone();
+    let draft = draft_from_revision(revision, request.operation_id, request.expected_head)?;
+    save_inner(
+        actor,
+        site,
+        draft,
+        Some(MutationProvenance::Restore(source)),
+    )
+    .await
+}
+
+enum MutationProvenance {
+    Restore(String),
+    MediaUpdate(MediaRef, MediaRef),
+}
+
+fn draft_from_revision(
+    revision: Revision,
+    operation_id: String,
+    expected_head: String,
+) -> Result<Draft> {
     let kind = match revision.kind.as_str() {
         "post" => Kind::Post,
         "page" => Kind::Page,
@@ -496,25 +525,85 @@ pub async fn restore(actor: &Principal, site: Uuid, request: Restore) -> Result<
         "auto" => Direction::Auto,
         _ => return Err(invalid("invalid_content_direction")),
     };
-    save_inner(
-        actor,
-        site,
-        Draft {
-            operation_id: request.operation_id,
-            content_id: revision.content_id,
-            expected_head: Some(request.expected_head),
-            kind,
-            schema_version: revision.schema_version,
-            title: revision.title,
-            description: revision.description,
-            route: revision.route,
-            language: revision.language,
-            direction,
-            document: revision.document,
-        },
-        Some(revision.revision_id),
-    )
-    .await
+    Ok(Draft {
+        operation_id,
+        content_id: revision.content_id,
+        expected_head: Some(expected_head),
+        kind,
+        schema_version: revision.schema_version,
+        title: revision.title,
+        description: revision.description,
+        route: revision.route,
+        language: revision.language,
+        direction,
+        document: revision.document,
+    })
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct UsageSelection {
+    pub operation_id: String,
+    pub content_id: String,
+    pub expected_head: String,
+}
+
+/// Edit only the exact reviewed source reference in the reviewed immutable
+/// document. Reuse the regular draft admission, locks and exact receipt;
+/// a concurrent edit cannot be overwritten by this operation.
+pub(crate) async fn replace_media_usage(
+    actor: &Principal,
+    site: Uuid,
+    selection: UsageSelection,
+    from: &MediaRef,
+    to: &MediaRef,
+) -> Result<Option<SaveOutcome>> {
+    accounts::authorize_site(actor, site, SiteCapability::ManageMedia).await?;
+    accounts::authorize_site(actor, site, SiteCapability::ReadContent).await?;
+    let conn = accounts::site_connection(site).await?;
+    let revision =
+        exact_revision(&conn, &selection.content_id, Some(&selection.expected_head)).await?;
+    let document = Document::parse(revision.schema_version, &revision.document)
+        .map_err(|e| invalid(&e.to_string()))?;
+    if !document.references().contains(from) {
+        return Ok(None);
+    }
+    let mut draft = draft_from_revision(revision, selection.operation_id, selection.expected_head)?;
+    fn replace(value: &mut Value, from: &MediaRef, to: &MediaRef) {
+        if value.get("type").and_then(Value::as_str) == Some("mediaReference")
+            && let Some(attrs) = value.get_mut("attrs").and_then(Value::as_object_mut)
+            && attrs
+                .get("mediaId")
+                .and_then(Value::as_str)
+                .and_then(|s| parse_id(s).ok())
+                .is_some_and(|u| u.to_string() == from.media_id)
+            && attrs
+                .get("sourceRevision")
+                .and_then(Value::as_str)
+                .and_then(|s| parse_id(s).ok())
+                .is_some_and(|u| u.to_string() == from.source_revision)
+        {
+            attrs.insert(
+                "sourceRevision".into(),
+                Value::String(to.source_revision.clone()),
+            );
+        }
+        if let Some(children) = value.get_mut("content").and_then(Value::as_array_mut) {
+            for child in children {
+                replace(child, from, to);
+            }
+        }
+    }
+    replace(&mut draft.document, from, to);
+    Ok(Some(
+        save_inner(
+            actor,
+            site,
+            draft,
+            Some(MutationProvenance::MediaUpdate(from.clone(), to.clone())),
+        )
+        .await?,
+    ))
 }
 
 /// Resolve the document's canonical public address from its owning site,

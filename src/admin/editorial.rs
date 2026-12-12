@@ -36,6 +36,10 @@ pub(super) fn is_action(action: &str) -> bool {
             | "content-preview"
             | "revision-image"
             | "media-list"
+            | "media-history"
+            | "media-usages"
+            | "media-update-usages"
+            | "media-ready-list"
             | "media-upload"
             | "media-prepare"
             | "media-image"
@@ -193,6 +197,23 @@ pub(super) async fn get(actor: &Principal, binding: &Binding, q: &Selection) -> 
         "media-list" => Ok(json(
             media::list(actor, site, q.after.as_deref(), 30).await?,
         )),
+        "media-usages" => Ok(json(
+            media::usages(
+                actor,
+                site,
+                require(&q.media)?,
+                require(&q.source)?,
+                q.after.as_deref(),
+                30,
+            )
+            .await?,
+        )),
+        "media-history" => Ok(json(
+            media::history(actor, site, require(&q.media)?, q.after.as_deref(), 30).await?,
+        )),
+        "media-ready-list" => Ok(json(
+            media::ready_list(actor, site, q.after.as_deref(), 30).await?,
+        )),
         "publication-review" => Ok(json(
             publication::review(actor, site, q.after.as_deref(), 30).await?,
         )),
@@ -264,6 +285,7 @@ struct Upload {
     media_id: String,
     source_id: String,
     expected_head: Option<String>,
+    filename: Option<String>,
     file: UploadedFile,
 }
 #[derive(serde::Deserialize)]
@@ -299,11 +321,15 @@ pub(super) async fn post(actor: &Principal, q: &Selection, request: Request) -> 
                     &f.media_id,
                     &f.source_id,
                     f.expected_head.as_deref(),
+                    f.filename,
                     f.file,
                 )
                 .await?,
             ))
         }
+        "media-update-usages" => Ok(json(
+            media::update_usages(actor, site, payload(&request).await?).await?,
+        )),
         "media-prepare" => {
             let f: Prepare = payload(&request).await?;
             Ok(json(

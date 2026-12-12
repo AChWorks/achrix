@@ -1535,6 +1535,181 @@ async fn postgres_editorial_publication() -> Result<()> {
     let files = std::fs::read_dir(private)?.collect::<std::io::Result<Vec<_>>>()?;
     assert_eq!(files.len(), 1);
     assert_eq!(std::fs::read(files[0].path())?, png);
+    // Separate asset, same private bytes, independent metadata and history.
+    let independent = uuid::Uuid::new_v4().to_string();
+    let independent_source = uuid::Uuid::new_v4().to_string();
+    let duplicate = app
+        .post(format!("{A}?action=media-upload"))
+        .header("accept", "application/json")
+        .header("x-csrf-token", p["csrf"].as_str().unwrap())
+        .with_cookies_from(&posts)
+        .attach(
+            "file",
+            laravel::http::client::Attachment::from_data(png.clone(), "other.png"),
+        )
+        .form([
+            ("media_id", independent.as_str()),
+            ("source_id", independent_source.as_str()),
+            ("filename", "renamed.jpeg"),
+        ])
+        .await;
+    duplicate.assert_ok();
+    assert_eq!(duplicate.json()["filename"], "renamed.png");
+    assert_eq!(duplicate.json()["media_id"], independent);
+    assert_ne!(duplicate.json()["source_id"], source);
+    let private = PathBuf::from(std::env::var("FIXTURE_DIR").unwrap()).join("a/media");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let original_inode = |source: &str| -> Result<u64> {
+            Ok(std::fs::read_dir(private.join("originals").join(source))?
+                .next()
+                .unwrap()?
+                .metadata()?
+                .ino())
+        };
+        let representation_inode = |source: &str| -> Result<u64> {
+            let dir = std::fs::read_dir(private.join("representations").join(source))?
+                .next()
+                .unwrap()?
+                .path();
+            Ok(std::fs::read_dir(dir)?.next().unwrap()?.metadata()?.ino())
+        };
+        assert_eq!(
+            original_inode(&source)?,
+            original_inode(&independent_source)?
+        );
+        assert_eq!(
+            representation_inode(&source)?,
+            representation_inode(&independent_source)?
+        );
+    }
+    let history = app
+        .get(format!("{A}?action=media-history&media={media}"))
+        .with_cookies_from(&a)
+        .await;
+    history.assert_ok();
+    assert_eq!(history.json()["head_revision"], replacement);
+    assert_eq!(
+        history.json()["versions"]["items"]
+            .as_array()
+            .unwrap()
+            .len(),
+        2
+    );
+    assert_eq!(history.json()["versions"]["items"][1]["source_id"], source);
+    let history = app
+        .get(format!("{A}?action=media-history&media={independent}"))
+        .with_cookies_from(&a)
+        .await;
+    assert_eq!(
+        history.json()["versions"]["items"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
+    // Reviewed current draft usages: a stale head and a different actor's
+    // explicit lock must not prevent a distinct reviewed draft's save.
+    let mut selections = Vec::new();
+    let mut usage_ids = Vec::new();
+    let mut reviewed_drafts = Vec::new();
+    for n in 0..3 {
+        let mut copy = draft.clone();
+        let usage_id = uuid::Uuid::new_v4().to_string();
+        copy["content_id"] = json!(usage_id);
+        copy["operation_id"] = json!(uuid::Uuid::new_v4().to_string());
+        copy["title"] = json!(format!("Media usage fixture {n}"));
+        copy["route"] = json!(format!("/usage-fixture-{n}"));
+        let saved = editorial_action(&app, A, &a, "content-save", copy.clone()).await;
+        saved.assert_ok();
+        let head = saved.json()["receipt"]["revision_id"].clone();
+        selections.push(json!({"content_id":usage_id,"expected_head":head,"operation_id":uuid::Uuid::new_v4().to_string()}));
+        usage_ids.push(usage_id);
+        reviewed_drafts.push(copy);
+    }
+    let usage_review = app
+        .get(format!(
+            "{A}?action=media-usages&media={media}&source={source}"
+        ))
+        .with_cookies_from(&a)
+        .await;
+    usage_review.assert_ok();
+    assert_eq!(usage_review.json()["items"].as_array().unwrap().len(), 4);
+    let mut stale = reviewed_drafts[1].clone();
+    stale["expected_head"] = selections[1]["expected_head"].clone();
+    stale["operation_id"] = json!(uuid::Uuid::new_v4().to_string());
+    stale["title"] = json!("Newer concurrent title");
+    editorial_action(&app, A, &a, "content-save", stale.clone())
+        .await
+        .assert_ok();
+    let selected_control = format!("{CONTROL}?site=10000000-0000-4000-8000-000000000002");
+    let lock = uuid::Uuid::new_v4().to_string();
+    let locked = editorial_action(
+        &app,
+        &selected_control,
+        &control,
+        "content-lock",
+        json!({"content_id":usage_ids[2],"lock_id":lock,"acquire":true}),
+    )
+    .await;
+    locked.assert_ok();
+    assert_eq!(locked.json()["status"], "acquired");
+    let batch = json!({"media_id":media,"from_source":source,"to_source":replacement,"selections":selections});
+    let updated = editorial_action(&app, A, &a, "media-update-usages", batch.clone()).await;
+    updated.assert_ok();
+    let updates = updated.json();
+    assert_eq!(updates[0]["outcome"]["status"], "saved");
+    assert_eq!(updates[1]["outcome"]["status"], "head_conflict");
+    assert_eq!(updates[2]["outcome"]["status"], "locked");
+    let saved_revision = updates[0]["outcome"]["receipt"]["revision_id"]
+        .as_str()
+        .unwrap();
+    let saved_usage = app
+        .get(format!(
+            "{A}?action=content-revision&content={}&revision={saved_revision}",
+            usage_ids[0]
+        ))
+        .with_cookies_from(&a)
+        .await;
+    saved_usage.assert_ok();
+    let mut expected = reviewed_drafts[0]["document"].clone();
+    expected["content"][1]["attrs"]["sourceRevision"] = json!(replacement);
+    assert_eq!(saved_usage.json()["document"], expected);
+    let replay = editorial_action(&app, A, &a, "media-update-usages", batch.clone()).await;
+    replay.assert_ok();
+    assert_eq!(replay.json()[0]["outcome"]["status"], "replayed");
+    assert_eq!(
+        replay.json()[0]["outcome"]["receipt"],
+        updates[0]["outcome"]["receipt"]
+    );
+    let still_stale = app
+        .get(format!(
+            "{A}?action=content-revision&content={}",
+            usage_ids[1]
+        ))
+        .with_cookies_from(&a)
+        .await;
+    assert_eq!(still_stale.json()["title"], "Newer concurrent title");
+    assert_eq!(still_stale.json()["document"], stale["document"]);
+    editorial_action(
+        &app,
+        &selected_control,
+        &control,
+        "content-lock",
+        json!({"content_id":usage_ids[2],"lock_id":lock,"acquire":false}),
+    )
+    .await
+    .assert_ok();
+    assert_eq!(
+        editorial_action(&app, A, &a, "media-update-usages", batch)
+            .await
+            .json()[2]["outcome"]["status"],
+        "saved"
+    );
+    println!(
+        "PASS: independent filename/identity, exact version history, same-site inode reuse, reviewed partial Media updates, lock/stale/replay and preserved unrelated document data"
+    );
     let exact_old = page(&app, &format!("{A}?view=posts&content={id}"), Some(&a)).await;
     assert_eq!(
         props(&exact_old)["open_revision"]["document"],

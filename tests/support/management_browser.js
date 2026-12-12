@@ -549,7 +549,7 @@ async function checkEditorialBrowser(page, context) {
         check(await page.getByText("You hold the editing lock.",{exact:false}).count()===1,"Explicit lock ownership");
         await button("Unlock editing").click();
         await status("Editing lock state updated.");
-        check(await page.getByText("Unlocked. Editors",{exact:false}).count()===1,"Explicit lock release");
+        await page.getByText("Unlocked. Editors",{exact:false}).waitFor();
         const historical=new URL(savedAddress);historical.searchParams.set("revision",new URL(savedPreview).searchParams.get("revision"));
         await page.goto(historical.toString());
         await doc.waitFor();
@@ -579,6 +579,39 @@ async function checkEditorialBrowser(page, context) {
         await page.getByText("Reconciled local title",{exact:true}).waitFor();
     }finally{await other.close();}
     console.log("PASS: installed large-document paste, keyboard undo/redo, saved/reopened semantics, responsive document and two-tab head-conflict input preservation; blocks="+exactLarge.document.content.length+" JSON bytes="+Buffer.byteLength(JSON.stringify(exactLarge.document))+" paste_ms="+pasteMs+" save_ms="+saveMs);
+    await link("Media").click();
+    const initialCard=page.locator("div.space-y-2").filter({has:page.getByText("editorial-browser-fixture.png",{exact:true})}).filter({has:button("Versions")}).last();
+    await initialCard.getByRole("button",{name:"Versions",exact:true}).click();
+    const createVersion=page.getByRole("radio",{name:/Create new version/});
+    await createVersion.waitFor();
+    check(await createVersion.isChecked(),"Existing asset defaults to independent exact version creation");
+    await page.getByRole("radio",{name:/Update existing usages/}).check();
+    await page.locator('input[type="file"]').setInputFiles({name:"browser-replacement.png",mimeType:"image/png",buffer:Buffer.from(image,"base64")});
+    await button("Upload image").click();
+    await status("Image ready. Private original retained.");
+    const use=page.getByRole("checkbox",{name:/Browser editorial fixture/});
+    await use.waitFor();
+    check(!(await use.isChecked()),"Bulk usage update requires explicit reviewed selection");
+    await use.check();
+    page.once("dialog",dialog=>dialog.accept());
+    await page.getByRole("button",{name:/Update selected drafts/}).click();
+    await status("Review the outcome of each selected draft.");
+    await page.getByRole("link",{name:"Open revision",exact:true}).waitFor();
+    await createVersion.check();
+    await page.locator('input[type="file"]').setInputFiles({name:"browser-next-version.png",mimeType:"image/png",buffer:Buffer.from(image,"base64")});
+    await button("Upload image").click();
+    await status("Image ready. Private original retained.");
+    await page.getByRole("radio",{name:/Save as new file/}).check();
+    await page.locator('input[type="file"]').setInputFiles({name:"browser-copy.png",mimeType:"image/png",buffer:Buffer.from(image,"base64")});
+    const filename=page.getByLabel("Filename",{exact:true});
+    check(await filename.inputValue()==="browser-copy.png","Suggested independent filename");
+    await filename.fill("browser-custom-name.png");
+    await button("Upload image").click();
+    await status("Image ready. Private original retained.");
+    await page.getByText("browser-custom-name.png",{exact:true}).first().waitFor();
+    const oldPreview=await page.evaluate(async url=>{const response=await fetch(url);return {status:response.status,body:await response.text()}},preview);
+    check(oldPreview.status===200&&oldPreview.body.includes("تصویر نمونه"),"Exact historical preview remains available after all three Media choices");
+    console.log("PASS: actual Chromium three Media choices, explicit reviewed usage selection, editable independent filename and preserved exact old preview");
     return {content:exactSave.content_id,preview};
 }
 

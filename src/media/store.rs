@@ -23,7 +23,7 @@ use laravel::{
     storage::{self, Disk},
     task,
 };
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -195,6 +195,44 @@ fn promote(root: &Path, staged: &Path, key: &Path, expected: &str, size: i64) ->
     fs::File::open(&path)?.sync_all()?;
     sync_ancestors(root, &path)
 }
+// The filename is descriptive metadata, never a storage path or asset key.
+fn consistent_filename(name: &str, format: Format) -> String {
+    let suffix = match format {
+        Format::Png => "png",
+        Format::Jpeg => "jpg",
+    };
+    if name.rsplit_once('.').is_some_and(|(_, ext)| match format {
+        Format::Png => ext.eq_ignore_ascii_case("png"),
+        Format::Jpeg => ext.eq_ignore_ascii_case("jpg") || ext.eq_ignore_ascii_case("jpeg"),
+    }) {
+        return name.to_owned();
+    }
+    let stem = name.rsplit_once('.').map_or(name, |(stem, _)| stem);
+    format!("{}.{suffix}", if stem.is_empty() { "image" } else { stem })
+}
+
+/// A separately retained source owns its own immutable directory entry.
+/// Reuse a verified inode only inside the selected site's private storage
+/// and only between originals or between equivalent clean representations.
+fn reuse_bytes(
+    root: &Path,
+    candidate: Option<PathBuf>,
+    staged: &Path,
+    key: &Path,
+    digest: &str,
+    size: i64,
+) -> Result<()> {
+    if let Some(candidate) = candidate {
+        let path = verified_file(root, &candidate)?;
+        if digest_file(&path)? != (digest.to_owned(), size) {
+            return Err(Error::msg("Retained Media reuse candidate digest mismatch"));
+        }
+        promote(root, &path, key, digest, size)
+    } else {
+        promote(root, staged, key, digest, size)
+    }
+}
+
 async fn source(conn: &db::Connection, media: &str, revision: &str) -> Result<Source> {
     let media = id(media)?;
     let revision = id(revision)?;
@@ -216,13 +254,15 @@ pub async fn upload(
     media: &str,
     revision: &str,
     expected_head: Option<&str>,
+    filename: Option<String>,
     file: UploadedFile,
 ) -> Result<MediaItem> {
     accounts::authorize_site(actor, site, SiteCapability::ManageMedia).await?;
     let media = id(media)?;
     let revision = id(revision)?;
     let parent_revision = expected_head.map(id).transpose()?;
-    let filename = file.client_name().to_owned();
+    let explicit_name = filename.is_some();
+    let filename = filename.unwrap_or_else(|| file.client_name().to_owned());
     if filename.contains('\0') {
         return Err(editorial::invalid("invalid_media_filename"));
     }
@@ -247,6 +287,11 @@ pub async fn upload(
         Ok((incoming, format, digest, bytes))
     })
     .await??;
+    let filename = if explicit_name {
+        consistent_filename(&filename, recognized)
+    } else {
+        filename
+    };
     let proposed = Source {
         media_id: media.clone(),
         source_id: revision.clone(),
@@ -273,7 +318,9 @@ pub async fn upload(
         if current!=proposed.parent_revision {
             return Err(laravel::abort_with(409,"media_head_conflict"));
         }
-        promote(&root,&staged,&original_key(&proposed)?,&proposed.digest,proposed.byte_count)?;
+        let format=&proposed.format;let digest=&proposed.digest;let bytes=proposed.byte_count;
+        let duplicate:Option<Source>=db::query!(tx,"SELECT media_id::text AS media_id,id::text AS source_id,parent_revision::text AS parent_revision,filename,format,byte_count,digest,actor_key FROM media_sources WHERE format={format} AND digest={digest} AND byte_count={bytes} LIMIT 1").select_one_as().await?;
+        reuse_bytes(&root,duplicate.as_ref().map(original_key).transpose()?,&staged,&original_key(&proposed)?,digest,bytes)?;
         let filename=&proposed.filename;let format=&proposed.format;let digest=&proposed.digest;let bytes=proposed.byte_count;let key=&proposed.actor_key;
         let parent=&proposed.parent_revision;
         if current.is_none(){
@@ -346,7 +393,10 @@ pub async fn prepare(
         if prepared(&conn,&revision).await?.is_some(){return Ok(());}
         match result{
             Ok(ref ready)=>{
-                promote(&root,&output,&representation_key(&original.source_id,&original.format,&ready.digest)?,&ready.digest,ready.byte_count)?;
+                let digest=&ready.digest;let count=ready.byte_count;let format=&original.format;
+                let duplicate:Option<String>=db::query!(tx,"SELECT r.source_id::text FROM media_representations r JOIN media_sources s ON s.id=r.source_id WHERE r.profile={REPRESENTATION_PROFILE} AND r.digest={digest} AND r.byte_count={count} AND s.format={format} LIMIT 1").scalar().await?;
+                let candidate=duplicate.as_deref().map(|id| representation_key(id,format,digest)).transpose()?;
+                reuse_bytes(&root,candidate,&output,&representation_key(&original.source_id,format,digest)?,digest,count)?;
                 let digest=&ready.digest;let count=ready.byte_count;let width=ready.width;let height=ready.height;
                 db::query!(tx,"INSERT INTO media_representations(source_id,profile,digest,byte_count,width,height) VALUES({revision}::uuid,{REPRESENTATION_PROFILE},{digest},{count},{width},{height})").statement().await?;
                 db::query!(tx,"UPDATE media_sources SET processing_error=NULL WHERE id={revision}::uuid").statement().await?;
@@ -389,6 +439,145 @@ pub async fn list(
         db::query!(conn,"SELECT a.id::text AS media_id,s.id::text AS source_id,s.filename,s.format,s.byte_count,s.created_at::text AS created_at,s.processing_error,r.width,r.height FROM media_assets a JOIN media_sources s ON s.id=a.head_revision LEFT JOIN media_representations r ON r.source_id=s.id AND r.profile={REPRESENTATION_PROFILE} ORDER BY a.created_at DESC,a.id DESC LIMIT {fetch}").select_as().await?
     };
     Ok(editorial::page(rows, size, |r| &r.media_id))
+}
+
+#[derive(Debug, Serialize)]
+pub struct MediaHistory {
+    pub head_revision: String,
+    pub versions: Page<MediaItem>,
+}
+
+pub async fn history(
+    actor: &Principal,
+    site: Uuid,
+    media: &str,
+    after: Option<&str>,
+    size: i64,
+) -> Result<MediaHistory> {
+    accounts::authorize_site(actor, site, SiteCapability::ManageMedia).await?;
+    let conn = accounts::site_connection(site).await?;
+    let media = id(media)?;
+    let after = after.map(id).transpose()?;
+    let head_revision = db::query!(
+        conn,
+        "SELECT head_revision::text FROM media_assets WHERE id={media}::uuid"
+    )
+    .scalar::<String>()
+    .await?
+    .ok_or_else(|| laravel::abort(404))?;
+    if let Some(after) = &after {
+        source(&conn, &media, after).await?;
+    }
+    let fetch = editorial::page_fetch(size)?;
+    let rows:Vec<MediaItem>=db::query!(conn,"SELECT s.media_id::text AS media_id,s.id::text AS source_id,s.filename,s.format,s.byte_count,s.created_at::text AS created_at,s.processing_error,r.width,r.height FROM media_sources s LEFT JOIN media_representations r ON r.source_id=s.id AND r.profile={REPRESENTATION_PROFILE} WHERE s.media_id={media}::uuid AND ({after}::uuid IS NULL OR (s.created_at,s.id)<(SELECT created_at,id FROM media_sources WHERE id={after}::uuid)) ORDER BY s.created_at DESC,s.id DESC LIMIT {fetch}").select_as().await?;
+    Ok(MediaHistory {
+        head_revision,
+        versions: editorial::page(rows, size, |r| &r.source_id),
+    })
+}
+
+pub async fn ready_list(
+    actor: &Principal,
+    site: Uuid,
+    after: Option<&str>,
+    size: i64,
+) -> Result<Page<MediaItem>> {
+    accounts::authorize_site(actor, site, SiteCapability::ManageMedia).await?;
+    let conn = accounts::site_connection(site).await?;
+    let after = after.map(id).transpose()?;
+    let fetch = editorial::page_fetch(size)?;
+    let rows:Vec<MediaItem>=db::query!(conn,"SELECT s.media_id::text AS media_id,s.id::text AS source_id,s.filename,s.format,s.byte_count,s.created_at::text AS created_at,s.processing_error,s.width,s.height FROM media_assets a JOIN LATERAL (SELECT s.*,r.width,r.height FROM media_sources s JOIN media_representations r ON r.source_id=s.id AND r.profile={REPRESENTATION_PROFILE} WHERE s.media_id=a.id ORDER BY s.created_at DESC,s.id DESC LIMIT 1) s ON true WHERE ({after}::uuid IS NULL OR (a.created_at,a.id)<(SELECT created_at,id FROM media_assets WHERE id={after}::uuid)) ORDER BY a.created_at DESC,a.id DESC LIMIT {fetch}").select_as().await?;
+    Ok(editorial::page(rows, size, |r| &r.media_id))
+}
+
+#[derive(Debug, Serialize, db::FromRow)]
+pub struct Usage {
+    pub content_id: String,
+    pub expected_head: String,
+    pub title: String,
+    pub kind: String,
+    pub route: String,
+    pub active_revision: Option<String>,
+    pub lock_owner: Option<String>,
+}
+pub async fn usages(
+    actor: &Principal,
+    site: Uuid,
+    media: &str,
+    source_id: &str,
+    after: Option<&str>,
+    size: i64,
+) -> Result<Page<Usage>> {
+    accounts::authorize_site(actor, site, SiteCapability::ManageMedia).await?;
+    accounts::authorize_site(actor, site, SiteCapability::ReadContent).await?;
+    let conn = accounts::site_connection(site).await?;
+    let original = source(&conn, media, source_id).await?;
+    let media = &original.media_id;
+    let source = &original.source_id;
+    let after = after.map(id).transpose()?;
+    let fetch = editorial::page_fetch(size)?;
+    let rows:Vec<Usage>=db::query!(conn,"SELECT c.id::text AS content_id,c.head_revision::text AS expected_head,r.title,c.kind,r.route,p.active_revision::text AS active_revision,l.actor_key AS lock_owner FROM editorial_revision_media m JOIN editorial_revisions r ON r.id=m.revision_id JOIN editorial_content c ON c.id=r.content_id AND c.head_revision=r.id LEFT JOIN publication_content p ON p.content_id=c.id LEFT JOIN editorial_edit_locks l ON l.content_id=c.id AND l.released_at IS NULL WHERE m.media_id={media}::uuid AND m.source_id={source}::uuid AND ({after}::uuid IS NULL OR c.id>{after}::uuid) ORDER BY c.id LIMIT {fetch}").select_as().await?;
+    Ok(editorial::page(rows, size, |r| &r.content_id))
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct UpdateUsages {
+    pub media_id: String,
+    pub from_source: String,
+    pub to_source: String,
+    pub selections: Vec<editorial::UsageSelection>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct UsageResult {
+    pub content_id: String,
+    pub outcome: Option<editorial::SaveOutcome>,
+    pub status: &'static str,
+}
+pub async fn update_usages(
+    actor: &Principal,
+    site: Uuid,
+    request: UpdateUsages,
+) -> Result<Vec<UsageResult>> {
+    accounts::authorize_site(actor, site, SiteCapability::ManageMedia).await?;
+    accounts::authorize_site(actor, site, SiteCapability::ReadContent).await?;
+    let conn = accounts::site_connection(site).await?;
+    let from = source(&conn, &request.media_id, &request.from_source).await?;
+    let to = source(&conn, &request.media_id, &request.to_source).await?;
+    if from.source_id == to.source_id {
+        return Err(editorial::invalid("same_media_version"));
+    }
+    let from = MediaRef {
+        media_id: from.media_id,
+        source_revision: from.source_id,
+    };
+    let to = MediaRef {
+        media_id: to.media_id,
+        source_revision: to.source_id,
+    };
+    representation(&conn, site, &to).await?;
+    let mut results = Vec::with_capacity(request.selections.len());
+    for selection in request.selections {
+        let content_id = selection.content_id.clone();
+        let (outcome, status) =
+            match editorial::replace_media_usage(actor, site, selection, &from, &to).await {
+                Ok(Some(outcome)) => (Some(outcome), "completed"),
+                Ok(None) => (None, "skipped"),
+                Err(error) => {
+                    eprintln!(
+                        "Media usage update failed: site={site} content={content_id} error={error}"
+                    );
+                    (None, "unconfirmed")
+                }
+            };
+        results.push(UsageResult {
+            content_id,
+            outcome,
+            status,
+        });
+    }
+    Ok(results)
 }
 
 /// Resolve a set of exact, already-authorized source identities in one
