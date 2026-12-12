@@ -26,6 +26,7 @@ use laravel::{
 use serde::Serialize;
 use sha2::{Digest, Sha256};
 use std::{
+    collections::{BTreeMap, BTreeSet},
     fs,
     io::{BufReader, Read},
     path::{Path, PathBuf},
@@ -108,10 +109,10 @@ fn original_key(source: &Source) -> Result<PathBuf> {
         "media/originals/{id}/{digest}.{format}"
     )))
 }
-fn representation_key(source: &Source, prepared: &Prepared) -> Result<PathBuf> {
-    let id = id(&source.source_id)?;
-    let digest = valid_digest(&prepared.digest)?;
-    let format = format(&source.format)?.name();
+fn representation_key(source: &str, format_name: &str, digest: &str) -> Result<PathBuf> {
+    let id = id(source)?;
+    let digest = valid_digest(digest)?;
+    let format = format(format_name)?.name();
     Ok(PathBuf::from(format!(
         "media/representations/{id}/{REPRESENTATION_PROFILE}/{digest}.{format}"
     )))
@@ -305,7 +306,10 @@ pub async fn prepare(
     let root = root(site)?;
     let source_path = verified_file(&root, &original_key(&original)?)?;
     if let Some(existing) = prepared(&conn, &revision).await? {
-        verified_file(&root, &representation_key(&original, &existing)?)?;
+        verified_file(
+            &root,
+            &representation_key(&original.source_id, &original.format, &existing.digest)?,
+        )?;
         return item(&conn, &media, &revision).await;
     }
     let stage = stage_dir(&root)?;
@@ -342,7 +346,7 @@ pub async fn prepare(
         if prepared(&conn,&revision).await?.is_some(){return Ok(());}
         match result{
             Ok(ref ready)=>{
-                promote(&root,&output,&representation_key(&original,ready)?,&ready.digest,ready.byte_count)?;
+                promote(&root,&output,&representation_key(&original.source_id,&original.format,&ready.digest)?,&ready.digest,ready.byte_count)?;
                 let digest=&ready.digest;let count=ready.byte_count;let width=ready.width;let height=ready.height;
                 db::query!(tx,"INSERT INTO media_representations(source_id,profile,digest,byte_count,width,height) VALUES({revision}::uuid,{REPRESENTATION_PROFILE},{digest},{count},{width},{height})").statement().await?;
                 db::query!(tx,"UPDATE media_sources SET processing_error=NULL WHERE id={revision}::uuid").statement().await?;
@@ -387,27 +391,82 @@ pub async fn list(
     Ok(editorial::page(rows, size, |r| &r.media_id))
 }
 
+/// Resolve a set of exact, already-authorized source identities in one
+/// owning metadata read. Missing/unfinished sources are not substituted
+/// with a later Media head. Only paths and metadata, never image bytes,
+/// are retained by this projection.
+pub(crate) async fn representations(
+    conn: &db::Connection,
+    site: Uuid,
+    references: &BTreeSet<MediaRef>,
+) -> Result<BTreeMap<MediaRef, Representation>> {
+    if references.is_empty() {
+        return Ok(BTreeMap::new());
+    }
+    #[derive(db::FromRow)]
+    struct Row {
+        media_id: String,
+        source_revision: String,
+        format: String,
+        digest: Option<String>,
+        byte_count: Option<i64>,
+        width: Option<i32>,
+        height: Option<i32>,
+    }
+    let wanted = serde_json::to_value(references)?;
+    let rows:Vec<Row>=db::query!(conn,r#"SELECT s.media_id::text AS media_id,s.id::text AS source_revision,s.format,r.digest,r.byte_count,r.width,r.height
+        FROM jsonb_to_recordset({wanted}::jsonb) AS wanted("mediaId" uuid,"sourceRevision" uuid)
+        CROSS JOIN LATERAL (SELECT s.media_id,s.id,s.format FROM media_sources s WHERE s.media_id=wanted."mediaId" AND s.id=wanted."sourceRevision" OFFSET 0) s
+        LEFT JOIN LATERAL (SELECT r.digest,r.byte_count,r.width,r.height FROM media_representations r WHERE r.source_id=s.id AND r.profile={REPRESENTATION_PROFILE} OFFSET 0) r ON true"#).select_as().await?;
+    if rows.len() != references.len() {
+        return Err(laravel::abort(404));
+    }
+    let root = root(site)?;
+    let mut result = BTreeMap::new();
+    for row in rows {
+        let (Some(digest), Some(byte_count), Some(width), Some(height)) =
+            (row.digest, row.byte_count, row.width, row.height)
+        else {
+            return Err(editorial::invalid("media_representation_unavailable"));
+        };
+        let reference = MediaRef {
+            media_id: row.media_id,
+            source_revision: row.source_revision,
+        };
+        let path = verified_file(
+            &root,
+            &representation_key(&reference.source_revision, &row.format, &digest)?,
+        )?;
+        let format = format(&row.format)?;
+        let representation = Representation {
+            path,
+            mime: format.mime(),
+            format: format.name(),
+            digest,
+            byte_count,
+            width,
+            height,
+        };
+        if !references.contains(&reference) || result.insert(reference, representation).is_some() {
+            return Err(Error::msg("Inconsistent exact Media representation set"));
+        }
+    }
+    Ok(result)
+}
+
 pub(crate) async fn representation(
     conn: &db::Connection,
     site: Uuid,
     reference: &MediaRef,
 ) -> Result<Representation> {
-    let original = source(conn, &reference.media_id, &reference.source_revision).await?;
-    let prepared = prepared(conn, &original.source_id)
+    let reference = MediaRef {
+        media_id: id(&reference.media_id)?,
+        source_revision: id(&reference.source_revision)?,
+    };
+    representations(conn, site, &BTreeSet::from([reference.clone()]))
         .await?
-        .ok_or_else(|| editorial::invalid("media_representation_unavailable"))?;
-    let root = root(site)?;
-    let path = verified_file(&root, &representation_key(&original, &prepared)?)?;
-    let format = format(&original.format)?;
-    Ok(Representation {
-        path,
-        mime: format.mime(),
-        format: format.name(),
-        digest: prepared.digest,
-        byte_count: prepared.byte_count,
-        width: prepared.width,
-        height: prepared.height,
-    })
+        .remove(&reference)
+        .ok_or_else(|| laravel::abort(404))
 }
 
 pub(crate) async fn library_image(

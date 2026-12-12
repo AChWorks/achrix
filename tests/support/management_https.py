@@ -22,7 +22,7 @@ b = os.environ["MANAGEMENT_URL"] + "/team"
 control = os.environ["CONTROL_URL"]
 public = os.environ["PUBLIC_URL"]
 jar = http.cookiejar.MozillaCookieJar(root / ("shared.cookies" if mode.startswith("shared-") else "client.cookies"))
-if mode in ("after", "shared-after", "upgrade-editorial", "publication-crash", "publication-crash-resume"):
+if mode in ("after", "shared-after", "upgrade-editorial", "publication-crash", "publication-crash-resume", "publication-concurrency", "transport-budgets"):
     jar.load(ignore_discard=True)
 client = urllib.request.build_opener(
     urllib.request.ProxyHandler({}),
@@ -31,14 +31,14 @@ client = urllib.request.build_opener(
 )
 
 
-def call(url, expected=200, data=None, token=None):
+def call(url, expected=200, data=None, token=None, content_type=None):
     headers = {"Accept": "text/html, application/xhtml+xml"}
     if token is not None:
         headers["X-CSRF-TOKEN"] = token
     payload = None
     if data is not None:
-        payload = json.dumps(data).encode()
-        headers["Content-Type"] = "application/json"
+        payload = data if isinstance(data, bytes) else json.dumps(data).encode()
+        headers["Content-Type"] = content_type or "application/json"
     request = urllib.request.Request(url, data=payload, headers=headers)
     try:
         with client.open(request, timeout=15) as response:
@@ -104,7 +104,18 @@ def editorial_actions(token):
     return action
 
 
-def prepare_publication(route, title):
+def upload_media(token, fields, png, expected=200):
+    boundary = "achrix-fixture-"+uuid.uuid4().hex
+    parts = []
+    for key,value in fields.items():
+        parts.append((f"--{boundary}\r\nContent-Disposition: form-data; name=\"{key}\"\r\n\r\n{value}\r\n").encode())
+    parts.append((f"--{boundary}\r\nContent-Disposition: form-data; name=\"file\"; filename=\"fixture.png\"\r\nContent-Type: image/png\r\n\r\n").encode())
+    parts.extend((png, f"\r\n--{boundary}--\r\n".encode()))
+    body,_=call(a+"?action=media-upload",expected,b"".join(parts),token,"multipart/form-data; boundary="+boundary)
+    return json.loads(body) if expected==200 else body
+
+
+def prepare_publication(route, title, document=None):
     props = management(a + "?view=posts&new=1").page["props"]
     assert props["actor"]["id"] == "1"
     content = props["new_content_id"]
@@ -113,7 +124,7 @@ def prepare_publication(route, title):
         "expected_head":None,"kind":"post","schema_version":props["schema_version"],
         "title":title,"description":"Disposable HTTPS fixture",
         "route":route,"language":"en","direction":"ltr",
-        "document":{"type":"doc","content":[{"type":"paragraph","content":[{"type":"text","text":title}]}]}}
+        "document":document or {"type":"doc","content":[{"type":"paragraph","content":[{"type":"text","text":title}]}]}}
     saved=action("content-save",draft)
     assert saved["status"]=="saved"
     revision=saved["receipt"]["revision_id"]
@@ -125,7 +136,7 @@ def prepare_publication(route, title):
     selected=action("publication-select",{"content_id":content,"revision_id":revision,
         "expected_intent":review["intent_version"],"expected_generation":review["active_generation"]})
     operation={"operation_id":str(uuid.uuid4()),"expected_intent":selected["intent_version"],"expected_generation":review["active_generation"]}
-    return action, operation
+    return action, operation, draft, revision
 
 
 scopes = [
@@ -188,7 +199,7 @@ elif mode == "shared-after":
     print("PASS: independently retained shared session and exact account/grants")
 elif mode == "upgrade-editorial":
     # Use the retained old-version local session without another login.
-    action, operation = prepare_publication("/retained-upgrade", "Retained upgrade content")
+    action, operation, _, _ = prepare_publication("/retained-upgrade", "Retained upgrade content")
     assert operation["expected_generation"] is None
     applied=action("publication-apply",operation)
     assert applied["state"]=="confirmed"
@@ -198,13 +209,22 @@ elif mode == "upgrade-editorial":
 elif mode == "publication-crash":
     from publication_crash import interrupt
     phase = os.environ["ACHRIX_TEST_CRASH_PHASE"]
-    action, operation = prepare_publication("/crash-"+phase, "Process death "+phase)
+    action, operation, _, _ = prepare_publication("/crash-"+phase, "Process death "+phase)
     interrupt(root, phase, action, operation)
 elif mode == "publication-crash-resume":
     from publication_crash import resume
     props = management(a).page["props"]
     assert props["actor"]["id"] == "1"
     resume(root, editorial_actions(props["csrf"]))
+elif mode == "publication-concurrency":
+    from publication_concurrency import run
+    props = management(a).page["props"]
+    run(editorial_actions(props["csrf"]), prepare_publication, lambda fields,png: upload_media(props["csrf"],fields,png))
+elif mode == "transport-budgets":
+    from publication_concurrency import transport_budgets
+    props = management(a).page["props"]
+    transport_budgets(lambda fields,png,expected=200: upload_media(props["csrf"],fields,png,expected),
+        lambda payload,expected: call(a+"?action=content-save",expected,{"draft_json":json.dumps(payload)},props["csrf"])[0])
 elif mode == "catalog-outage":
     from concurrent.futures import ThreadPoolExecutor
 

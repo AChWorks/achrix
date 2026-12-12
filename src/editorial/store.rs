@@ -222,17 +222,22 @@ pub async fn save(actor: &Principal, site: Uuid, draft: Draft) -> Result<SaveOut
         // It can retain references already present in its exact expected
         // head; a newly introduced reference requires current selection
         // authority. Check both exact site-owned source and readiness.
-        for reference in document.references() {
-            let media=&reference.media_id;
-            let source=&reference.source_revision;
-            let retained=if let Some(head)=&draft.expected_head {
-                db::query!(tx,"SELECT EXISTS(SELECT 1 FROM editorial_revision_media WHERE revision_id={head}::uuid AND media_id={media}::uuid AND source_id={source}::uuid)").scalar::<bool>().await?.unwrap_or(false)
-            }else{false};
-            if !retained {
+        let references=serde_json::to_value(document.references())?;
+        if !document.references().is_empty() {
+            #[derive(db::FromRow)]
+            struct ReferenceAdmission { all_retained:bool, all_ready:bool }
+            let head=&draft.expected_head;
+            let admission:ReferenceAdmission=db::query!(tx,r#"SELECT
+                bool_and(old.revision_id IS NOT NULL) AS all_retained,
+                bool_and(r.source_id IS NOT NULL) AS all_ready
+                FROM jsonb_to_recordset({references}::jsonb) AS wanted("mediaId" uuid,"sourceRevision" uuid)
+                LEFT JOIN editorial_revision_media old ON old.revision_id={head}::uuid AND old.media_id=wanted."mediaId" AND old.source_id=wanted."sourceRevision"
+                LEFT JOIN media_sources s ON s.media_id=wanted."mediaId" AND s.id=wanted."sourceRevision"
+                LEFT JOIN media_representations r ON r.source_id=s.id AND r.profile={REPRESENTATION_PROFILE}"#).select_one_as().await?.ok_or_else(||Error::msg("Missing Media reference admission"))?;
+            if !admission.all_retained {
                 accounts::authorize_site(actor,site,SiteCapability::ManageMedia).await?;
             }
-            let ready=db::query!(tx,"SELECT EXISTS(SELECT 1 FROM media_sources s JOIN media_representations r ON r.source_id=s.id WHERE s.media_id={media}::uuid AND s.id={source}::uuid AND r.profile={REPRESENTATION_PROFILE})").scalar::<bool>().await?.unwrap_or(false);
-            if !ready {return Err(invalid("media_representation_unavailable"));}
+            if !admission.all_ready {return Err(invalid("media_representation_unavailable"));}
         }
         let revision=Uuid::new_v4().to_string();
         let kind=draft.kind.as_str();
@@ -248,9 +253,10 @@ pub async fn save(actor: &Principal, site: Uuid, draft: Draft) -> Result<SaveOut
         let direction=draft.direction.as_str();
         let json=&draft.document;
         db::query!(tx,"INSERT INTO editorial_revisions(id,content_id,parent_revision,schema_version,title,description,route,language,direction,document,actor_key) VALUES({revision}::uuid,{id}::uuid,{parent}::uuid,{version},{title},{description},{route},{language},{direction},{json}::jsonb,{key})").statement().await?;
-        for reference in document.references() {
-            let media=&reference.media_id;let source=&reference.source_revision;
-            db::query!(tx,"INSERT INTO editorial_revision_media(revision_id,media_id,source_id) VALUES({revision}::uuid,{media}::uuid,{source}::uuid)").statement().await?;
+        if !document.references().is_empty() {
+            db::query!(tx,r#"INSERT INTO editorial_revision_media(revision_id,media_id,source_id)
+                SELECT {revision}::uuid,wanted."mediaId",wanted."sourceRevision"
+                FROM jsonb_to_recordset({references}::jsonb) AS wanted("mediaId" uuid,"sourceRevision" uuid)"#).statement().await?;
         }
         db::query!(tx,"UPDATE editorial_content SET head_revision={revision}::uuid WHERE id={id}::uuid").statement().await?;
         db::query!(tx,"INSERT INTO editorial_receipts(actor_key,operation_id,request_digest,content_id,revision_id) VALUES({key},{op}::uuid,{digest},{id}::uuid,{revision}::uuid)").statement().await?;
@@ -296,6 +302,20 @@ pub async fn list(
     Ok(page(rows, size, |r| &r.id))
 }
 
+/// The exact owning revision projection is shared by ordinary single reads
+/// and publication's streamed set read. A null revision explicitly means head;
+/// publication always passes an immutable non-null revision identity.
+/// Keep both exact key lookups parameterized: PostgreSQL estimates JSON
+/// recordsets independently of their actual length, and a flattened join
+/// can otherwise scan the entire content/history table for a single edit.
+pub(crate) fn revision_query(conn: &db::Connection, selected: &Value) -> db::Query<'static> {
+    db::query!(conn,"SELECT c.id::text AS content_id,c.kind,c.head_revision::text AS head_revision,r.id::text AS revision_id,r.parent_revision::text AS parent_revision,r.schema_version,r.title,r.description,r.route,r.language,r.direction,r.document,r.actor_key,to_char(r.created_at AT TIME ZONE 'UTC','YYYY-MM-DD\"T\"HH24:MI:SS.US\"Z\"') AS created_at
+        FROM jsonb_to_recordset({selected}::jsonb) AS wanted(content_id uuid,revision_id uuid)
+        CROSS JOIN LATERAL (SELECT c.* FROM editorial_content c WHERE c.id=wanted.content_id OFFSET 0) c
+        CROSS JOIN LATERAL (SELECT r.* FROM editorial_revisions r WHERE r.content_id=c.id AND r.id=COALESCE(wanted.revision_id,c.head_revision) OFFSET 0) r
+        ORDER BY c.id")
+}
+
 pub(crate) async fn exact_revision(
     conn: &db::Connection,
     id: &str,
@@ -303,7 +323,11 @@ pub(crate) async fn exact_revision(
 ) -> Result<Revision> {
     let id = uuid(id)?;
     let revision = revision.map(uuid).transpose()?;
-    db::query!(conn,"SELECT c.id::text AS content_id,c.kind,c.head_revision::text AS head_revision,r.id::text AS revision_id,r.parent_revision::text AS parent_revision,r.schema_version,r.title,r.description,r.route,r.language,r.direction,r.document,r.actor_key,to_char(r.created_at AT TIME ZONE 'UTC','YYYY-MM-DD\"T\"HH24:MI:SS.US\"Z\"') AS created_at FROM editorial_content c JOIN editorial_revisions r ON r.content_id=c.id AND r.id=COALESCE({revision}::uuid,c.head_revision) WHERE c.id={id}::uuid").select_one_as().await?.ok_or_else(||laravel::abort(404))
+    let selected = serde_json::json!([{"content_id":id,"revision_id":revision}]);
+    revision_query(conn, &selected)
+        .select_one_as()
+        .await?
+        .ok_or_else(|| laravel::abort(404))
 }
 
 pub async fn open(

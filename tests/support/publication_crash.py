@@ -19,11 +19,13 @@ assert os.environ.get("ACHRIX_TEST_POSTGRES") == "1"
 prefix = os.environ["FIXTURE_PREFIX"]
 assert re.fullmatch(r"achrixt_[0-9a-f]{12}", prefix)
 publication = pathlib.Path(os.environ["FIXTURE_DIR"]) / "publication-a"
-command = ["psql", "-X", "-At", "-v", "ON_ERROR_STOP=1", "-d", prefix+"_a"]
+def command(scope="a"):
+    assert scope in ("a","control")
+    return ["psql", "-X", "-At", "-v", "ON_ERROR_STOP=1", "-d", prefix+"_"+scope]
 
 
-def sql(query):
-    return subprocess.check_output(command+["-c",query], text=True, timeout=15).strip()
+def sql(query, scope="a"):
+    return subprocess.check_output(command(scope)+["-c",query], text=True, timeout=15).strip()
 
 
 def wait_for(predicate, label):
@@ -42,7 +44,7 @@ def lock_wait(key, granted):
 
 
 def session(name):
-    return subprocess.Popen(command+["-q"], stdin=subprocess.PIPE, stdout=subprocess.DEVNULL,
+    return subprocess.Popen(command()+["-q"], stdin=subprocess.PIPE, stdout=subprocess.DEVNULL,
         text=True, env={**os.environ,"PGAPPNAME":name})
 
 
@@ -76,6 +78,23 @@ def active_generation():
     return sql("SELECT active_generation::text FROM publication_state WHERE singleton")
 
 
+def create_pause(op, phase):
+    op = str(uuid.UUID(op))
+    assert phase in ("stage","prepared","selected")
+    event = "INSERT" if phase != "selected" else "UPDATE"
+    condition = "" if event == "INSERT" else "AND NEW.state='confirmed'"
+    sql(f"""CREATE FUNCTION fixture_pause_publication() RETURNS trigger LANGUAGE plpgsql AS $$
+        BEGIN IF NEW.id='{op}'::uuid {condition} THEN
+            PERFORM pg_advisory_xact_lock(163,164);
+        END IF; RETURN NEW; END $$;
+        CREATE TRIGGER fixture_pause_publication BEFORE {event} ON publication_operations
+        FOR EACH ROW EXECUTE FUNCTION fixture_pause_publication()""")
+
+
+def drop_pause():
+    sql("DROP TRIGGER fixture_pause_publication ON publication_operations; DROP FUNCTION fixture_pause_publication()")
+
+
 def interrupt(root, phase, action, operation):
     assert phase in ("stage","prepared","selected")
     op = str(uuid.UUID(operation["operation_id"]))
@@ -87,14 +106,7 @@ def interrupt(root, phase, action, operation):
     pid = int(os.environ["ACHRIX_TEST_CRASH_PID"])
     executable = pathlib.Path(os.environ["ACHRIX_TEST_CRASH_EXE"]).resolve(strict=True)
     assert pathlib.Path(f"/proc/{pid}/exe").resolve(strict=True) == executable
-    event = "INSERT" if phase != "selected" else "UPDATE"
-    condition = "" if event == "INSERT" else "AND NEW.state='confirmed'"
-    sql(f"""CREATE FUNCTION fixture_pause_publication() RETURNS trigger LANGUAGE plpgsql AS $$
-        BEGIN IF NEW.id='{op}'::uuid {condition} THEN
-            PERFORM pg_advisory_xact_lock(163,164);
-        END IF; RETURN NEW; END $$;
-        CREATE TRIGGER fixture_pause_publication BEFORE {event} ON publication_operations
-        FOR EACH ROW EXECUTE FUNCTION fixture_pause_publication()""")
+    create_pause(op,phase)
     locker = gate = None
     pool = ThreadPoolExecutor(max_workers=1)
     future = None
@@ -145,7 +157,7 @@ def interrupt(root, phase, action, operation):
         close(locker)
         close(gate)
         pool.shutdown(wait=True)
-        sql("DROP TRIGGER fixture_pause_publication ON publication_operations; DROP FUNCTION fixture_pause_publication()")
+        drop_pause()
 
 
 def resume(root, action):

@@ -175,6 +175,20 @@ if [[ "${ACHRIX_TEST_PUBLICATION_CRASH:-}" = 1 ]]; then
         python3 tests/support/management_https.py publication-crash-resume
     done
 fi
+if [[ "${ACHRIX_TEST_PUBLICATION_CONCURRENCY:-}" = 1 ]]; then
+    python3 tests/support/management_https.py publication-concurrency
+fi
+if [[ "${ACHRIX_TEST_TRANSPORT_BUDGETS:-}" = 1 ]]; then
+    stop_app
+    ACHRIX_REQUEST_BODY_BYTES=65536 ACHRIX_UPLOAD_BODY_BYTES=1048576 start_app
+    ACHRIX_TEST_BUDGET_PHASE=small python3 tests/support/management_https.py transport-budgets
+    stop_app
+    ACHRIX_REQUEST_BODY_BYTES=1048576 ACHRIX_UPLOAD_BODY_BYTES=4194304 start_app
+    ACHRIX_TEST_BUDGET_PHASE=expanded python3 tests/support/management_https.py transport-budgets
+    printf 'Expanded-budget fixture application RSS (KiB): %s\n' "$(ps -o rss= -p "$app_pid" | tr -d ' ')"
+    stop_app
+    start_app
+fi
 printf 'Product application RSS (KiB): %s\n' "$(ps -o rss= -p "$app_pid" | tr -d ' ')"
 psql -X -At -v ON_ERROR_STOP=1 -d postgres -v prefix="$FIXTURE_PREFIX" <<'SQL'
 SELECT 'Fixture DB connections: ' || replace(datname, :'prefix', '') || '=' || count(*) FROM pg_stat_activity WHERE starts_with(datname, :'prefix' || '_') AND backend_type='client backend' GROUP BY datname ORDER BY datname;

@@ -13,19 +13,32 @@ const ARCHIVE_PAGE_SIZE: usize = 20;
 type Collections = BTreeMap<(String, String), Collection>;
 
 pub(super) async fn latest_entries(conn: &db::Connection, excluded: &Value) -> Result<Vec<Entry>> {
-    let rows:Vec<RetainedEntry>=db::query!(conn,"SELECT p.content_id::text AS content_id,p.active_revision::text AS revision_id,r.title,r.description,p.active_route AS route,p.kind,to_char(p.first_published_at AT TIME ZONE 'UTC','YYYY-MM-DD\"T\"HH24:MI:SS.US\"Z\"') AS published_at,to_char(r.created_at AT TIME ZONE 'UTC','YYYY-MM-DD\"T\"HH24:MI:SS.US\"Z\"') AS modified_at FROM publication_content p JOIN editorial_revisions r ON r.id=p.active_revision WHERE p.active_revision IS NOT NULL AND p.kind='post' AND p.content_id NOT IN (SELECT value::uuid FROM jsonb_array_elements_text({excluded}::jsonb)) ORDER BY p.first_published_at DESC,p.content_id DESC LIMIT 10").select_as().await?;
+    let rows:Vec<RetainedEntry>=db::query!(conn,"SELECT p.archive_page,p.content_id::text AS content_id,p.active_revision::text AS revision_id,r.title,r.description,p.active_route AS route,p.kind,to_char(p.first_published_at AT TIME ZONE 'UTC','YYYY-MM-DD\"T\"HH24:MI:SS.US\"Z\"') AS published_at,to_char(r.created_at AT TIME ZONE 'UTC','YYYY-MM-DD\"T\"HH24:MI:SS.US\"Z\"') AS modified_at
+        FROM (SELECT p.* FROM publication_content p WHERE p.active_revision IS NOT NULL AND p.kind='post' AND p.content_id NOT IN (SELECT value::uuid FROM jsonb_array_elements_text({excluded}::jsonb)) ORDER BY p.first_published_at DESC,p.content_id DESC LIMIT 10) p
+        CROSS JOIN LATERAL (SELECT r.title,r.description,r.created_at FROM editorial_revisions r WHERE r.id=p.active_revision OFFSET 0) r
+        ORDER BY p.first_published_at DESC,p.content_id DESC").select_as().await?;
     Ok(rows.into_iter().map(Entry::from).collect())
 }
 
 async fn archive_entries(
     conn: &db::Connection,
     month: &str,
-    page: Option<i32>,
-) -> Result<Vec<Entry>> {
-    // Stable-membership edits use the archive-page partial index. A change
-    // to membership may reorder the entire month, but not other months.
-    let rows:Vec<RetainedEntry>=db::query!(conn,"SELECT p.content_id::text AS content_id,p.active_revision::text AS revision_id,r.title,r.description,p.active_route AS route,p.kind,to_char(p.first_published_at AT TIME ZONE 'UTC','YYYY-MM-DD\"T\"HH24:MI:SS.US\"Z\"') AS published_at,to_char(r.created_at AT TIME ZONE 'UTC','YYYY-MM-DD\"T\"HH24:MI:SS.US\"Z\"') AS modified_at FROM publication_content p JOIN editorial_revisions r ON r.id=p.active_revision WHERE p.active_revision IS NOT NULL AND p.kind='post' AND p.archive_month={month} AND ({page}::integer IS NULL OR p.archive_page={page}) ORDER BY p.first_published_at DESC,p.content_id DESC").select_as().await?;
-    Ok(rows.into_iter().map(Entry::from).collect())
+    pages: &[i32],
+) -> Result<Vec<RetainedEntry>> {
+    // A stable-membership edit reads the requested indexed pages together,
+    // while a membership change reads its affected month. Separate branches
+    // avoid a nullable page predicate weakening the archive-page lookup.
+    let whole_month = pages.is_empty();
+    let pages = serde_json::to_value(pages)?;
+    db::query!(conn,"WITH members AS (
+        SELECT p.* FROM publication_content p WHERE {whole_month}::boolean AND p.active_revision IS NOT NULL AND p.kind='post' AND p.archive_month={month}
+        UNION ALL
+        SELECT p.* FROM jsonb_array_elements_text({pages}::jsonb) AS wanted(page)
+        CROSS JOIN LATERAL (SELECT p.* FROM publication_content p WHERE p.active_revision IS NOT NULL AND p.kind='post' AND p.archive_month={month} AND p.archive_page=wanted.page::integer OFFSET 0) p
+    )
+    SELECT p.archive_page,p.content_id::text AS content_id,p.active_revision::text AS revision_id,r.title,r.description,p.active_route AS route,p.kind,to_char(p.first_published_at AT TIME ZONE 'UTC','YYYY-MM-DD\"T\"HH24:MI:SS.US\"Z\"') AS published_at,to_char(r.created_at AT TIME ZONE 'UTC','YYYY-MM-DD\"T\"HH24:MI:SS.US\"Z\"') AS modified_at
+    FROM members p CROSS JOIN LATERAL (SELECT r.title,r.description,r.created_at FROM editorial_revisions r WHERE r.id=p.active_revision OFFSET 0) r
+    ORDER BY p.first_published_at DESC,p.content_id DESC").select_as().await
 }
 
 pub(super) fn same_listing(a: &[Entry], b: &[Entry]) -> bool {
@@ -182,9 +195,18 @@ pub(super) async fn archives(
                 let page = change.previous_page.expect("stable archive membership");
                 pages.entry(page).or_default().push(change);
             }
+            let requested = pages.keys().copied().collect::<Vec<_>>();
+            let rows = archive_entries(plan.conn, month, &requested).await?;
+            plan.work.archive_rows += rows.len();
+            let mut retained = BTreeMap::<i32, Vec<Entry>>::new();
+            for row in rows {
+                let page = row
+                    .archive_page
+                    .ok_or_else(|| Error::msg("Missing retained archive page"))?;
+                retained.entry(page).or_default().push(row.into());
+            }
             for (page, group) in pages {
-                let previous = archive_entries(plan.conn, month, Some(page)).await?;
-                plan.work.archive_rows += previous.len();
+                let previous = retained.remove(&page).unwrap_or_default();
                 if page > previous_count
                     || previous.is_empty()
                     || previous.len() > ARCHIVE_PAGE_SIZE
@@ -207,12 +229,19 @@ pub(super) async fn archives(
                     },
                 )?;
             }
+            if !retained.is_empty() {
+                return Err(Error::msg("Unexpected retained archive page"));
+            }
             continue;
         }
         // Insertions and withdrawals can shift subsequent numbered pages.
         // Recompute this affected month; compare projections before rendering
         // and write only changed membership identities.
-        let previous = archive_entries(plan.conn, month, None).await?;
+        let previous = archive_entries(plan.conn, month, &[])
+            .await?
+            .into_iter()
+            .map(Entry::from)
+            .collect::<Vec<_>>();
         plan.work.archive_rows += previous.len();
         if count_pages(previous.len())? != previous_count {
             return Err(Error::msg("Retained archive page count is inconsistent"));
