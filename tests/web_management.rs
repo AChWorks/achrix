@@ -808,7 +808,7 @@ async fn qualify_switch(
     let target = page(app, &complete, Some(&target)).await;
     let completed = switch_post(app, &complete, &target, json!({"flow":challenge})).await;
     completed.assert_status(303);
-    let logged = page(app, B, Some(&completed)).await;
+    let logged = app.get(B).with_cookies_from(&completed).await;
     assert_eq!(props(&logged)["actor"]["login"], "web-fixture-shared");
     assert_eq!(
         props(&logged)["actor"]["grants"],
@@ -821,7 +821,7 @@ async fn qualify_switch(
     let target = page(app, &prepare, Some(other)).await;
     let refusal = switch_post(app, &prepare, &target, json!({"flow":flow})).await;
     refusal.assert_status(303);
-    let retained = page(app, B, Some(&refusal)).await;
+    let retained = app.get(B).with_cookies_from(&refusal).await;
     assert_eq!(props(&retained)["actor"]["login"], "owner");
     assert_eq!(props(&retained)["error"], "switch_other_identity");
     println!(
