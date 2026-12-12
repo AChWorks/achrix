@@ -727,6 +727,9 @@ def occupy_update_port(blocker, install, operation, candidate, port):
     end = time.monotonic() + 30
     pending = install / "transition.json"
     while time.monotonic() < end:
+        if not pending.exists():
+            time.sleep(.002)
+            continue
         try:
             record = host.read_json(pending)
         except (FileNotFoundError, host.HostError):
@@ -746,6 +749,14 @@ def occupy_update_port(blocker, install, operation, candidate, port):
     raise AssertionError("Did not observe the exact drained update boundary")
 
 
+def failed_update_activation(state):
+    # The real service can terminate with exit-code or exhaust the
+    # manager's existing start limit. Both are failed activation evidence;
+    # neither should be manufactured by another start in the fixture.
+    return (state["ActiveState"] == "failed" and state["MainPID"] == "0"
+            and state.get("Result") in ("exit-code", "start-limit-hit"))
+
+
 def recover_failed_update(helper, install, unit, port, principal, site, task, operation, old, candidate, receipt, cookies):
     last = install / "last-transition.json"
     pending = install / "transition.json"
@@ -760,9 +771,8 @@ def recover_failed_update(helper, install, unit, port, principal, site, task, op
     check((install / "current").resolve() == install / "releases" / expected / "tree",
           "Distinct build actually selected before failed activation")
     state = host.unit_state(unit)
-    check(state["MainPID"] == "0" and state["Result"] == "start-limit-hit",
-          "Observed actual systemd start-limit failure of the owned app")
-    print("PASS: actual distinct-build web update selected its candidate but failed owned service activation because of a fixture loopback collision")
+    check(failed_update_activation(state), "Observed actual failed activation of the owned app")
+    print("PASS: actual distinct-build web update selected its candidate but failed owned service activation because of a fixture loopback collision; systemd Result=" + state["Result"])
 
     def unchanged():
         check(last.read_bytes() == retained_bytes and not pending.exists()
@@ -894,7 +904,7 @@ def qualify_distinct_web_update(helper, install, prefix, unit, port, cookies_a, 
                     state = host.unit_state(unit)
                     return (record.get("web", {}).get("operation_id") == op
                             and record["phase"] == "activation_pending"
-                            and state["Result"] == "start-limit-hit" and state["MainPID"] == "0"
+                            and failed_update_activation(state)
                             and host.unit_state(worker)["ActiveState"] in ("inactive", "failed"))
                 wait_until(failed, "Actual post-switch activation failure was not observed", timeout=60)
             recover_failed_update(helper, install, unit, port, principal, site, task, op, old, candidate, receipt, cookies_a)
