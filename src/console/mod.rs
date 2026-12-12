@@ -192,7 +192,11 @@ async fn prepare_transferred_publication(
         result.state,
         result.generation.as_deref().unwrap_or("none")
     ));
-    console.info("Only the retained active publication was regenerated. No registration, ingress activation, source retirement or draft publication was performed.");
+    if result.state == "confirmed" {
+        console.info("Only the retained active publication was regenerated. No registration, ingress activation, source retirement or draft publication was performed.");
+    } else {
+        console.warn("The unselected preparation is stale; no publication selection was made by this operation. Review the current destination before creating another operation.");
+    }
     Ok(())
 }
 

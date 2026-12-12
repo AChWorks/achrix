@@ -2856,8 +2856,47 @@ async fn postgres_transfer_source() -> Result<()> {
     assert_eq!(r["active_settings"], json!(active_settings));
     assert_eq!(r["intended_settings"], json!(pending_settings));
     assert!(r["pending_count"].as_i64().unwrap() >= 2);
+    // Produce an actual native prepared source operation for the pending
+    // content/Theme/Settings. Fail only its acknowledgement, then recreate
+    // the earlier unselected boundary inside the disposable source fixture.
+    let tree = app::publication::tree::Tree::new(
+        PathBuf::from(std::env::var("FIXTURE_DIR").unwrap()).join("publication-a"),
+    )?;
+    let previous_root = tree.active()?.expect("confirmed source root");
+    app.scope(async || {
+        let conn = db::connection("site:10000000-0000-4000-8000-000000000002")?;
+        conn.query("CREATE FUNCTION fixture_stop_source_confirmation() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION 'fixture source acknowledgement interrupted'; END $$").statement().await?;
+        conn.query("CREATE TRIGGER fixture_stop_source_confirmation BEFORE UPDATE OF active_generation ON publication_state FOR EACH ROW EXECUTE FUNCTION fixture_stop_source_confirmation()").statement().await?;
+        Ok::<(), laravel::Error>(())
+    }).await?;
+    let pending_operation = Uuid::new_v4();
+    let interrupted = editorial_action(&app,A,&signed,"publication-apply",json!({
+        "operation_id":pending_operation,"expected_intent":r["intent_version"],
+        "expected_generation":r["active_generation"],"expected_dependencies":r["dependency_digest"]
+    })).await;
+    interrupted.assert_status(500);
+    let selected_root = tree.active()?.expect("selected prepared source root");
+    assert_ne!(selected_root, previous_root);
+    app.scope(async || {
+        let conn = db::connection("site:10000000-0000-4000-8000-000000000002")?;
+        conn.query("DROP TRIGGER fixture_stop_source_confirmation ON publication_state")
+            .statement()
+            .await?;
+        conn.query("DROP FUNCTION fixture_stop_source_confirmation()")
+            .statement()
+            .await?;
+        Ok::<(), laravel::Error>(())
+    })
+    .await?;
+    tree.activate(Some(selected_root), previous_root)?;
+    let after = review().await;
+    assert_eq!(after["active_generation"], r["active_generation"]);
+    assert_eq!(after["prepared_operation"], json!(pending_operation));
+    assert_eq!(after["pending_count"], r["pending_count"]);
+    assert_eq!(after["intended_theme"], r["intended_theme"]);
+    assert_eq!(after["intended_settings"], r["intended_settings"]);
     println!(
-        "PASS: populated transfer source has active article, redirect, Media, Theme and Settings with separate pending content, Theme and Settings"
+        "PASS: populated transfer source has active article, redirect, Media, Theme and Settings with actual unselected prepared publication and separate pending intent"
     );
     Ok(())
 }
@@ -3031,5 +3070,113 @@ async fn postgres_transferred_site() -> Result<()> {
         Ok::<(), laravel::Error>(())
     })
     .await?;
+
+    // A genuinely restored second site retains its own local identity and
+    // inherited policy. Its independent unpublished state is not affected
+    // by the first site's regeneration.
+    let sibling = "https://manage-transfer.example.test/sibling";
+    let sibling_admin = login(
+        &app,
+        sibling,
+        "guided-owner",
+        "synthetic-guided-password",
+        "local",
+    )
+    .await;
+    assert_eq!(props(&sibling_admin)["actor"]["id"], "1");
+
+    // No source Shared credential may be admitted merely because an old
+    // site reference survives. Exercise real destination sign-in and the
+    // existing Control-authorized selected-site recovery, not a new path.
+    let guest = page(&app, destination, None).await;
+    let refused = action(&app, props(&guest)["navigation"]["sign_in"].as_str().unwrap(), &guest,
+        json!({"login":"web-fixture-shared","password":"synthetic UI shared password","namespace":"shared"})).await;
+    assert_eq!(props(&refused)["screen"], "login");
+    assert!(props(&refused).get("actor").is_none());
+    let control_address = "https://control-transfer.example.test/";
+    app.command("achrix:bootstrap-admin control")
+        .expects_question("Administrator username", "transfer-control-owner")
+        .expects_password(
+            "Administrator password",
+            "synthetic-transfer-control-password",
+        )
+        .expects_password("Confirm password", "synthetic-transfer-control-password")
+        .expects_confirmation("Initialize this administrator?", true)
+        .await
+        .assert_successful();
+    let control = login(
+        &app,
+        control_address,
+        "transfer-control-owner",
+        "synthetic-transfer-control-password",
+        "local",
+    )
+    .await;
+    let target = props(&control)["sites"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|site| site["management_address"] == destination)
+        .unwrap()["manage_url"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let selected = page(&app, &target, Some(&control)).await;
+    let original = app.scope(async || {
+        let conn=db::connection("site:10000000-0000-4000-8000-000000000002")?;
+        conn.query("SELECT jsonb_build_object('id',id::text,'epoch',epoch::text,'installation',shared_installation_id::text,'credential',shared_credential_id::text) FROM accounts WHERE enabled AND local_credential_id IS NULL AND shared_installation_id IS NOT NULL ORDER BY id LIMIT 1").scalar::<Value>().await?.ok_or_else(|| laravel::Error::msg("Missing retained foreign account fixture"))
+    }).await?;
+    let account = props(&selected)["accounts"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["id"] == original["id"])
+        .unwrap()
+        .clone();
+    assert_eq!(account["kind"], "unlinked");
+    let new_login = "restored-shared-member";
+    let password = "synthetic-restored-shared-password";
+    let identity = action(&app, props(&selected)["navigation"]["create_shared"].as_str().unwrap(), &selected,
+        json!({"creation_id":props(&selected)["shared_creation_id"],"login":new_login,"password":password,"password_confirmation":password,"administrator":false,"content_read":false,"draft_edit":false,"theme_author":false})).await;
+    assert_eq!(props(&identity)["notice"], "created");
+    let shared_id = props(&identity)["shared_identities"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["login"] == new_login)
+        .unwrap()["id"]
+        .clone();
+    let form = json!({"account_id":account["id"],"epoch":account["epoch"],"shared_id":shared_id,"confirmed":true});
+    let recovery_url = props(&identity)["navigation"]["recover_shared"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let associated = action(&app, &recovery_url, &identity, form.clone()).await;
+    assert_eq!(props(&associated)["notice"], "associated");
+    let associated_props = props(&associated);
+    let row = associated_props["accounts"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["id"] == account["id"])
+        .unwrap();
+    assert_eq!(row["creation_id"], account["creation_id"]);
+    assert_eq!(row["grants"], account["grants"]);
+    let retry = action(&app, &recovery_url, &associated, form).await;
+    assert_eq!(props(&retry)["notice"], "association_retained");
+    let member = login(&app, destination, new_login, password, "shared").await;
+    assert_eq!(props(&member)["actor"]["id"], account["id"]);
+    assert_eq!(props(&member)["actor"]["grants"], account["grants"]);
+    app.scope(async || {
+        let conn=db::connection("site:10000000-0000-4000-8000-000000000002")?;
+        let id=original["id"].as_str().unwrap();
+        let history: Value=db::query!(conn,"SELECT jsonb_build_object('id',account_id::text,'epoch',account_epoch::text,'installation',installation_id::text,'credential',credential_id::text) FROM account_shared_link_history WHERE account_id={id}::bigint AND reason='explicit_recovery' ORDER BY account_epoch DESC LIMIT 1").scalar().await?.expect("retained original shared reference");
+        assert_eq!(history,original);
+        Ok::<(),laravel::Error>(())
+    }).await?;
+    assert_eq!(tree.active()?, Some(generation));
+    println!(
+        "PASS: real restored foreign identity recovery via destination Control administrator, exact retry, real Shared sign-in, preserved IDs/grants/provenance; independently restored sibling signs in without publication"
+    );
     Ok(())
 }

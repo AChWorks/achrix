@@ -398,6 +398,10 @@ struct Delta {
     /// the exact prior index in this generation's durable operation delta.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     replaced_routes: Option<Vec<Route>>,
+    /// The actual reviewed destination addresses travel with the existing
+    /// operation receipt, not a separate transfer-state journal.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    transfer_target: Option<transfer::TransferBindings>,
 }
 #[derive(Clone, Debug, Deserialize, Serialize)]
 struct ArchiveMembership {
@@ -1168,6 +1172,7 @@ async fn plan(
         collections: updated,
         archive_memberships,
         replaced_routes,
+        transfer_target: None,
     };
     Ok((delta, plan.artifacts, plan.work))
 }

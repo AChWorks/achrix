@@ -95,7 +95,25 @@ async fn active_binding(conn: &db::Connection, generation: &str) -> Result<Bindi
     Ok(binding)
 }
 
+#[derive(Clone, Debug, Eq, PartialEq, Deserialize, Serialize)]
+pub(super) struct TransferBindings {
+    public: String,
+    management: String,
+    preview: Option<String>,
+}
+
+impl TransferBindings {
+    fn new(public: &Binding, management: &Binding, preview: Option<&Binding>) -> Self {
+        Self {
+            public: public.address(),
+            management: management.address(),
+            preview: preview.map(Binding::address),
+        }
+    }
+}
+
 struct Target {
+    bindings: TransferBindings,
     site: Uuid,
     public: Binding,
     claims: OriginClaims,
@@ -129,6 +147,7 @@ fn target(
         claims.identity()?,
     ))?);
     Ok(Target {
+        bindings: TransferBindings::new(public, management, preview),
         site,
         public: public.clone(),
         claims,
@@ -159,6 +178,7 @@ pub(crate) async fn transfer_status(site: Uuid) -> Result<Value> {
         Some(id) => operation(&conn, &id).await?.map(|op| serde_json::json!({
             "operation_id":op.id, "expected_generation":op.expected_generation,
             "generation":op.generation, "root_id":op.root_id,
+            "transfer_target":op.delta.get("transfer_target"),
             "selected":optional_id(op.root_id.clone()).ok().flatten() == actual && actual.is_some()
         })),
         None => None,
@@ -213,7 +233,25 @@ pub(crate) async fn verify_transferred_projection(
             ));
         }
         let theme = themes::value(&conn, state.theme_revision.as_deref()).await?;
-        theme_profile::identity_for(topology, site, &theme, &target.inventory)?;
+        let profile = theme_profile::identity_for(topology, site, &theme, &target.inventory)?;
+        let confirmed: Value = db::query!(conn,
+            "SELECT delta FROM publication_operations WHERE generation={generation}::uuid AND state='confirmed'"
+        ).scalar().await?.ok_or_else(|| Error::msg("Active publication has no confirmed receipt"))?;
+        let delta: Delta = serde_json::from_value(confirmed)?;
+        if delta.theme_profile != profile {
+            return Err(Error::msg(
+                "Restored publication requires active-only regeneration for the proposed Theme profile before registration",
+            ));
+        }
+        // A destination receipt can be reviewed again, but registration
+        // must not silently substitute a different management/preview target.
+        if let Some(bindings) = delta.transfer_target
+            && bindings != target.bindings
+        {
+            return Err(Error::msg(
+                "Restored publication requires active-only regeneration for the proposed transfer addresses before registration",
+            ));
+        }
     }
     Ok(())
 }
@@ -226,19 +264,31 @@ async fn resume(
     op: &Operation,
     key: &str,
     expected: &str,
-    target: &Target,
+    bindings: &TransferBindings,
+    target: Result<Target>,
 ) -> Result<Applied> {
-    let config = laravel::config();
-    let topology = config.section::<Topology>();
-    let site = target.site;
     if op.actor_key != key
         || op.expected_generation.as_deref() != Some(expected)
-        || op.expected_dependencies.as_deref() != Some(target.identity.as_str())
         || op.delta.get("replaced_routes").is_none()
     {
         return Err(conflict("publication_operation_conflict"));
     }
     let delta: Delta = serde_json::from_value(op.delta.clone())?;
+    // Older development receipts retained only the digest. Exact address
+    // readback permits reconciling a selected effect after catalog drift,
+    // but an older receipt must still prove its original dependency digest.
+    let exact = match &delta.transfer_target {
+        Some(retained) => retained == bindings,
+        None => target
+            .as_ref()
+            .is_ok_and(|t| op.expected_dependencies.as_deref() == Some(t.identity.as_str())),
+    };
+    if !exact {
+        return Err(conflict("publication_operation_conflict"));
+    }
+    if op.state == "stale" {
+        return Ok(outcome(op));
+    }
     let candidate =
         parse_id(op.root_id.as_deref().ok_or_else(|| {
             Error::msg("Destination publication has no retained candidate root")
@@ -259,29 +309,58 @@ async fn resume(
     conn.transaction(async |tx| {
         accounts::lock_mutation(tx).await?;
         let s = state(conn).await?;
-        if s.active_generation != op.expected_generation || s.intent_version != op.expected_intent {
+        if s.active_generation != op.expected_generation {
             return Err(conflict("publication_generation_unknown"));
         }
         let previous = optional_id(s.root_id)?;
-        if tree.active()? == Some(candidate) {
+        let actual = tree.active()?;
+        if actual == Some(candidate) {
+            // The filesystem selection already happened. Acknowledge that
+            // exact effect, even when the current catalog is no longer
+            // compatible. Registration independently reviews the result.
             tree.confirm_active(candidate)?;
-        } else {
-            let theme = themes::value(conn, delta.theme_revision.as_deref()).await?;
-            let profile = theme_profile::identity_for(topology, site, &theme, &target.inventory)?;
-            if delta.claim_identity != target.claims.identity()?
-                || delta.renderer_digest.as_deref() != Some(render::identity().as_str())
-                || delta.theme_digest.as_deref() != Some(theme.identity()?.as_str())
-                || delta.theme_profile != profile
-            {
-                return Err(Error::msg("Prepared destination projection dependencies changed; inspect the exact retained operation"));
+        } else if actual == previous {
+            let compatible = match &target {
+                Ok(target) => {
+                    let config = laravel::config();
+                    let topology = config.section::<Topology>();
+                    let theme = themes::value(conn, delta.theme_revision.as_deref()).await?;
+                    let profile = theme_profile::identity_for(
+                        topology,
+                        target.site,
+                        &theme,
+                        &target.inventory,
+                    )?;
+                    op.expected_dependencies.as_deref() == Some(target.identity.as_str())
+                        && delta.claim_identity == target.claims.identity()?
+                        && delta.renderer_digest.as_deref() == Some(render::identity().as_str())
+                        && delta.theme_digest.as_deref() == Some(theme.identity()?.as_str())
+                        && delta.theme_profile == profile
+                }
+                // The inventory was read successfully. Pure proposed
+                // catalog validation failed; no unselected effect is safe.
+                Err(_) => false,
+            };
+            if s.intent_version != op.expected_intent || !compatible {
+                let id = &op.id;
+                db::query!(
+                    tx,
+                    "UPDATE publication_operations SET state='stale' WHERE id={id}::uuid"
+                )
+                .statement()
+                .await?;
+                return Ok(());
             }
             tree.activate(previous, candidate)?;
+        } else {
+            return Err(conflict("publication_generation_unknown"));
         }
         finish(tx, op).await
-    }).await?;
+    })
+    .await?;
     let retained = operation(conn, &op.id)
         .await?
-        .ok_or_else(|| Error::msg("Missing confirmed destination publication receipt"))?;
+        .ok_or_else(|| Error::msg("Missing destination publication receipt"))?;
     Ok(outcome(&retained))
 }
 
@@ -310,14 +389,7 @@ pub(crate) async fn prepare_transferred_publication(
         ));
     }
     private_root::verify(topology, site)?;
-    let target = target(
-        topology,
-        site,
-        &public,
-        &management,
-        preview.as_ref(),
-        &catalog::all().await?,
-    )?;
+    let bindings = TransferBindings::new(&public, &management, preview.as_ref());
     let op = identity(&operation_id)?;
     let expected = identity(&expected_generation)?;
     let key = format!("host-transfer:{}", topology.identity(Scope::Control));
@@ -334,9 +406,36 @@ pub(crate) async fn prepare_transferred_publication(
     let tree = Tree::open(path.clone())?;
     let conn = db::connection(&Scope::Site(site).connection_name())?;
     super::super::maintenance::verify_capture(site).await?;
+    // Distinguish failure to observe the inventory from a known invalid
+    // proposal. A selected exact receipt can still be acknowledged after
+    // the latter, without authorizing a new effect or registration.
+    let inventory = catalog::all().await?;
+    let proposal = target(
+        topology,
+        site,
+        &public,
+        &management,
+        preview.as_ref(),
+        &inventory,
+    );
     if let Some(retained) = operation(&conn, &op).await? {
-        return resume(&conn, &tree, &retained, &key, &expected, &target).await;
+        return resume(
+            &conn, &tree, &retained, &key, &expected, &bindings, proposal,
+        )
+        .await;
     }
+    // A prepared destination operation is not a source preparation. Its
+    // selection/acknowledgement boundary must be reconciled by the same
+    // reviewed request, never silently superseded by a new operation.
+    let pending_destination = conn.query(
+        "SELECT EXISTS(SELECT 1 FROM publication_operations WHERE state='prepared' AND delta ? 'replaced_routes')"
+    ).scalar::<bool>().await?;
+    if pending_destination == Some(true) {
+        return Err(Error::msg(
+            "A destination publication operation is prepared; retry its exact reviewed operation before starting another",
+        ));
+    }
+    let admitted = proposal?;
     // An already selected source preparation is actual public state, not
     // an unselected draft. Confirm only that existing effect before the
     // operator's expected-generation comparison.
@@ -379,7 +478,7 @@ pub(crate) async fn prepare_transferred_publication(
         theme_id,
         revision: s.theme_revision.clone(),
         digest: source.identity()?,
-        profile: theme_profile::identity_for(topology, site, &source, &target.inventory)?,
+        profile: theme_profile::identity_for(topology, site, &source, &admitted.inventory)?,
         source: source.clone(),
     };
     let changes: Vec<Change> = conn.query(
@@ -392,10 +491,10 @@ pub(crate) async fn prepare_transferred_publication(
         refresh_assets: true,
         theme,
         previous_theme: source,
-        expected_dependencies: Some(target.identity.clone()),
+        expected_dependencies: Some(admitted.identity.clone()),
     };
     // Fresh tree: no stale old-binding leaves can remain reachable.
-    let (delta, artifacts, _) = plan(
+    let (mut delta, artifacts, _) = plan(
         &conn,
         site,
         &tree,
@@ -404,11 +503,12 @@ pub(crate) async fn prepare_transferred_publication(
         selection,
         Some(Reprojection {
             previous,
-            binding: target.public.clone(),
-            claims: target.claims,
+            binding: admitted.public.clone(),
+            claims: admitted.claims,
         }),
     )
     .await?;
+    delta.transfer_target = Some(admitted.bindings);
     let (_lock, _readers, stage) = task::spawn_blocking(move || -> Result<_> {
         Ok((_lock, readers, tree.stage(None, artifacts)?))
     })
@@ -433,26 +533,20 @@ pub(crate) async fn prepare_transferred_publication(
     let retained = operation(&conn, &op)
         .await?
         .ok_or_else(|| Error::msg("Missing prepared destination publication receipt"))?;
-    let target = target_for_retry(topology, site, &public, &management, preview.as_ref()).await?;
-    let tree = Tree::open(path)?;
-    resume(&conn, &tree, &retained, &key, &expected, &target).await
-}
-
-async fn target_for_retry(
-    topology: &Topology,
-    site: Uuid,
-    public: &Binding,
-    management: &Binding,
-    preview: Option<&Binding>,
-) -> Result<Target> {
-    target(
+    let inventory = catalog::all().await?;
+    let proposal = target(
         topology,
         site,
-        public,
-        management,
-        preview,
-        &catalog::all().await?,
+        &public,
+        &management,
+        preview.as_ref(),
+        &inventory,
+    );
+    let tree = Tree::open(path)?;
+    resume(
+        &conn, &tree, &retained, &key, &expected, &bindings, proposal,
     )
+    .await
 }
 
 #[cfg(test)]
