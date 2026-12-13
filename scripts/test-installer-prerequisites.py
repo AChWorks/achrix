@@ -3,6 +3,7 @@
 import importlib.util
 from pathlib import Path
 import unittest
+from unittest.mock import patch
 
 spec = importlib.util.spec_from_file_location("installer_prerequisites",
                                               Path(__file__).with_name("installer-prerequisites.py"))
@@ -86,6 +87,12 @@ class DiscoveryTests(unittest.TestCase):
         self.assertEqual(result["install"], ["postgresql"])
         self.assertEqual(result["upgrade"], ["libpq5"])
         self.assertEqual(result["remove"], ["old-package"])
+
+    def test_native_solver_uses_its_own_completion_not_probe_deadline(self):
+        with patch.object(prerequisites, "observe", return_value=("available", "Inst nginx (1 repository)\n")) as observe:
+            result = prerequisites.transaction(["nginx"])
+        observe.assert_called_once_with(["apt-get", "-s", "install", "--no-install-recommends", "nginx"], timeout=None)
+        self.assertEqual(result["install"], ["nginx"])
 
     def test_failed_simulation_is_not_empty_success(self):
         with self.assertRaises(prerequisites.PrerequisiteError):

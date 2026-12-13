@@ -28,9 +28,9 @@ class Capability:
     package: str | None = None
 
 
-def observe(argv):
+def observe(argv, *, timeout=10):
     try:
-        result = subprocess.run(argv, text=True, capture_output=True, timeout=10,
+        result = subprocess.run(argv, text=True, capture_output=True, timeout=timeout,
                                 check=False, env={**os.environ, "LC_ALL": "C"})
     except FileNotFoundError:
         return "missing", ""
@@ -130,7 +130,7 @@ def discover(database="local", ingress="external", *, observer=observe, manager=
             "note": "Package candidates are not an approved transaction; inspect real dependencies, test database/ingress and re-observe capabilities before use."}
 
 
-def transaction(packages, *, observer=observe):
+def transaction(packages, *, observer=None):
     packages = sorted(set(packages))
     if not packages:
         return {"packages": [], "install": [], "upgrade": [], "remove": [], "summary": ""}
@@ -138,7 +138,11 @@ def transaction(packages, *, observer=observe):
     # supplied by a browser or remote caller.
     if any(not re.fullmatch(r"[a-z0-9][a-z0-9+.-]*", p) for p in packages):
         raise PrerequisiteError("Invalid native package name")
-    state, text = observer(["apt-get", "-s", "install", "--no-install-recommends", *packages])
+    argv = ["apt-get", "-s", "install", "--no-install-recommends", *packages]
+    # Dependency solving is not a short capability probe. Let the native
+    # read-only simulation finish (or be interrupted by the operator) rather
+    # than interpreting a slow host as stale or unavailable package indexes.
+    state, text = observe(argv, timeout=None) if observer is None else observer(argv)
     if state != "available":
         raise PrerequisiteError("Native APT simulation failed; inspect package indexes/dependency availability")
     changes = {"packages": packages, "install": [], "upgrade": [], "remove": [], "summary": text}

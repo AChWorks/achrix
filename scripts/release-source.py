@@ -29,6 +29,7 @@ from urllib.request import HTTPRedirectHandler, Request, build_opener
 REPOSITORY = "AChWorks/achrix"
 API = f"https://api.github.com/repos/{REPOSITORY}"
 API_VERSION = "2022-11-28"
+DEFAULT_NETWORK_TIMEOUT = 30
 INSTALLER_STATE = Path("/var/lib/achrix-installer/installation.json")
 RUNTIME_HOME = Path("/var/lib/achrix")
 RUNTIME_USER = "achrix"
@@ -881,7 +882,8 @@ def run_verified_coordinator(github, selection, *options):
         protected_root_directory(Path(temporary))
         result = bootstrap(github, selection, Path(temporary), installer=True)
         completed = subprocess.run([sys.executable, "-I", result["installer_helper"],
-                                    "--receipt", result["receipt"], *options], check=False,
+                                    "--receipt", result["receipt"], "--timeout", str(github.timeout),
+                                    *options], check=False,
                                    env=host_environment())
         require(completed.returncode == 0,
                 f"Native host installer stopped (exit {completed.returncode}); inspect the reported stage and resume the exact selection")
@@ -931,7 +933,7 @@ def main():
         cmd.add_argument("--channel", choices=("stable", "development"), required=True)
         cmd.add_argument("--tag", help="exact published release tag; defaults to latest selected channel")
         cmd.add_argument("--target", help="exact download target; defaults to observed GNU/Linux host")
-        cmd.add_argument("--timeout", type=float, default=30, help="network inactivity timeout in seconds")
+        cmd.add_argument("--timeout", type=float, default=DEFAULT_NETWORK_TIMEOUT, help="network inactivity timeout in seconds")
         if operation in ("fetch", "bootstrap", "prepare-install"):
             cmd.add_argument("--output-dir", type=Path, required=True)
         if operation == "prepare-install":

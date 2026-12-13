@@ -157,6 +157,59 @@ class FirstUseTests(unittest.TestCase):
         self.assertEqual(state["public_url"], "https://site.test/")
         self.assertEqual(state["management_url"], "https://site.test/management")
 
+    def test_exact_receipt_revalidation_uses_selected_network_timeout(self):
+        selection = SimpleNamespace(channel="development", tag="fixture", name="artifact.tar.gz")
+        receipt = Path("/fixture/receipt.json")
+        archive = receipt.parent / selection.name
+        with patch.object(installer.source, "protected_root_directory"), \
+                patch.object(Path, "is_file", return_value=True), \
+                patch.object(Path, "is_symlink", return_value=False), \
+                patch.object(installer.source, "read_receipt", return_value=selection), \
+                patch.object(installer.source, "GitHub") as api, \
+                patch.object(installer.source, "host_target", return_value="fixture-target"), \
+                patch.object(installer.source, "resolve", return_value=selection) as resolve, \
+                patch.object(installer.source, "protected_root_artifact", return_value=archive), \
+                patch.object(installer.source, "verify_selection"):
+            self.assertEqual(installer.resolve_receipt(receipt, timeout=125.5), (archive, selection))
+        api.assert_called_once_with(125.5)
+        resolve.assert_called_once_with(api.return_value, "development", "fixture", "fixture-target")
+
+    def test_first_use_readiness_is_bound_to_observed_installation_build_and_site(self):
+        selection = SimpleNamespace(sha256="a" * 64, source_commit="b" * 40,
+                                    target="fixture-target", version="0.1.0")
+        build = {"product": "achrix", "profile": "release", "source_commit": selection.source_commit,
+                 "target": selection.target, "version": selection.version}
+        status = {"installation": self.state["installation"], "artifact": selection.sha256,
+                  "running_exact_artifact": True, "owned_loopback_listener": True, "enabled": "enabled",
+                  "build": build}
+        site = {"id": self.state["site"], "site_ready": True, "private_root_owned": True,
+                "registered": True, "enabled": True, "administrator_observed": True}
+        diagnostics = {"installation": self.state["installation"], "build": build,
+                       "control_ready": True, "selected_site": site}
+        installer.verify_native_preparation(self.state, selection, status, diagnostics)
+        for field, value in (("installation", "different"), ("artifact", "c" * 64),
+                             ("owned_loopback_listener", False), ("enabled", "disabled")):
+            with self.subTest(status=field), self.assertRaises(ValueError):
+                installer.verify_native_preparation(self.state, selection, {**status, field: value}, diagnostics)
+        for field, value in (("installation", "different"),
+                             ("build", {**build, "source_commit": "c" * 40}),
+                             ("selected_site", None),
+                             ("selected_site", {**site, "id": "different"}),
+                             ("selected_site", {**site, "registered": False}),
+                             ("control_ready", False)):
+            with self.subTest(diagnostics=field, value=value), self.assertRaises(ValueError):
+                installer.verify_native_preparation(self.state, selection, status, {**diagnostics, field: value})
+
+    def test_coordinator_cli_forwards_network_timeout_for_both_online_operations(self):
+        receipt = Path("/fixture/receipt.json")
+        for mode, action in (([], "install"), (["--refresh-ingress"], "refresh_direct_ingress")):
+            with self.subTest(action=action), \
+                    patch.object(installer.sys, "argv", ["install-host.py", "--receipt", str(receipt),
+                                                         "--timeout", "125.5", *mode]), \
+                    patch.object(installer.os, "umask"), patch.object(installer, action) as execute:
+                installer.main()
+            execute.assert_called_once_with(receipt, timeout=125.5)
+
     def test_direct_pending_resumes_without_native_reprovisioning(self):
         selection = SimpleNamespace(sha256="a" * 64, record=lambda: {"tag": "fixture"})
         archive = Path("/fixture/archive")

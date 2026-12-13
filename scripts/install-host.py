@@ -706,11 +706,11 @@ def native(account, helper, *args, capture=False):
     return user_run(account, [sys.executable, helper, "--root", HOME / "runtime", *args], capture=capture)
 
 
-def resolve_receipt(path):
+def resolve_receipt(path, *, timeout=source.DEFAULT_NETWORK_TIMEOUT):
     source.protected_root_directory(path.parent)
     require(path.is_file() and not path.is_symlink(), "Expected a local release receipt")
     record = source.read_receipt(path)
-    selection = source.resolve(source.GitHub(30), record.channel, record.tag, source.host_target())
+    selection = source.resolve(source.GitHub(timeout), record.channel, record.tag, source.host_target())
     require(record == selection, "The local receipt differs from the current exact published release")
     archive = source.protected_root_artifact(path.parent / selection.name)
     source.verify_selection(archive, selection)
@@ -1274,7 +1274,7 @@ def report_refreshed_ingress(state, selection):
         print("Protected native ingress was activated; current application reachability was not verified.")
 
 
-def refresh_direct_ingress(receipt=None):
+def refresh_direct_ingress(receipt=None, *, timeout=source.DEFAULT_NETWORK_TIMEOUT):
     """Explicit host-operator refresh; ordinary runtime updates remain independent."""
     require(os.geteuid() == 0, "Direct ingress refresh needs an authorized root operator")
     with state_lock() as state_path:
@@ -1315,7 +1315,7 @@ def refresh_direct_ingress(receipt=None):
                 retire_refresh_tools(state_path, selection, hashes)
             return
         require(receipt is not None, "No retained ingress refresh to resume")
-        archive, selection = resolve_receipt(receipt)
+        archive, selection = resolve_receipt(receipt, timeout=timeout)
         _, _, _, status = source.observe_runtime(state)
         observed = source.observe_direct_profile(state, status)
         if observed["state"] == "profile-bytes-match":
@@ -1381,14 +1381,32 @@ def refresh_direct_ingress(receipt=None):
             retire_refresh_tools(state_path, selection, hashes)
 
 
-def install(receipt):
+def verify_native_preparation(state, selection, status, diagnostics):
+    """Confirm the observed first-use result against the reviewed target."""
+    require(status.get("installation") == state["installation"] and
+            status.get("artifact") == selection.sha256,
+            "Observed native installation or artifact differs from the reviewed first-use target; inspect native status")
+    require(status["running_exact_artifact"] and status["owned_loopback_listener"]
+            and status["enabled"] == "enabled", "Native service or boot registration not verified")
+    source.verify_build(status["build"], selection)
+    site = diagnostics["selected_site"]
+    require(diagnostics["installation"] == state["installation"] and
+            diagnostics["build"] == status["build"] and isinstance(site, dict) and
+            site.get("id") == state["site"],
+            "Native diagnostics differ from the reviewed installation, build or site; inspect native status")
+    require(diagnostics["control_ready"] and all(site[key] for key in
+            ("site_ready", "private_root_owned", "registered", "enabled", "administrator_observed")),
+            "Native setup is incomplete; resume setup before claiming installation readiness")
+
+
+def install(receipt, *, timeout=source.DEFAULT_NETWORK_TIMEOUT):
     require(os.geteuid() == 0, "Host provisioning requires an authorized root operator; native runtime remains non-root")
     with state_lock() as state_path:
         state = read_state(state_path)
         if source.first_use_complete(state):
             source.existing_management(state)
             return
-        archive, selection = resolve_receipt(receipt)
+        archive, selection = resolve_receipt(receipt, timeout=timeout)
         if state is not None and state.get("native_prepared") is True:
             require(state["selection"] == selection.record() and state.get("ingress") == "direct",
                     "Retained direct preparation differs from the selected release")
@@ -1447,14 +1465,9 @@ def install(receipt):
         native(account, helper, "setup", "--site", state["site"], "--public-url", state["public_url"],
                "--management-url", state["management_url"])
         status = json.loads(native(account, helper, "status", capture=True))
-        require(status["running_exact_artifact"] and status["owned_loopback_listener"]
-                and status["enabled"] == "enabled", "Native service or boot registration not verified")
         diagnostics = json.loads(native(account, helper, "diagnostics", "--site", state["site"],
                                         "--summary-json", capture=True))
-        site = diagnostics["selected_site"]
-        require(diagnostics["control_ready"] and all(site[key] for key in
-                ("site_ready", "private_root_owned", "registered", "enabled", "administrator_observed")),
-                "Native setup is incomplete; resume setup before claiming installation readiness")
+        verify_native_preparation(state, selection, status, diagnostics)
         state["native_prepared"] = True
         atomic_json(state_path, state)
         print(f"Native service is running. Management: {state['management_url']}")
@@ -1479,6 +1492,8 @@ def main():
     os.umask(0o077)
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--receipt", type=Path)
+    parser.add_argument("--timeout", type=float, default=source.DEFAULT_NETWORK_TIMEOUT,
+                        help="official release network inactivity timeout in seconds")
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--refresh-ingress", action="store_true")
     mode.add_argument("--resume-ingress", action="store_true")
@@ -1488,10 +1503,11 @@ def main():
     if not args.resume_ingress and args.receipt is None:
         parser.error("--receipt is required")
     try:
+        require(0 < args.timeout < float("inf"), "Choose a positive finite network timeout")
         if args.resume_ingress or args.refresh_ingress:
-            refresh_direct_ingress(args.receipt.absolute() if args.receipt else None)
+            refresh_direct_ingress(args.receipt.absolute() if args.receipt else None, timeout=args.timeout)
         else:
-            install(args.receipt.absolute())
+            install(args.receipt.absolute(), timeout=args.timeout)
     except (InstallCancelled, PreviousInput) as exc:
         print("Cancelled" + (f": {exc}" if str(exc) else "") +
               "; retained preparation, if any, can be resumed.")

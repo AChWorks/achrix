@@ -52,6 +52,7 @@ def archive_bytes(**changes):
 
 class FixtureGitHub:
     def __init__(self, data=None):
+        self.timeout = release_source.DEFAULT_NETWORK_TIMEOUT
         self.data = archive_bytes() if data is None else data
         self.items = [
             {"draft": False, "prerelease": False, "tag_name": "v0.1.0",
@@ -365,6 +366,7 @@ class ReleaseTests(unittest.TestCase):
 
     def test_launcher_preserves_terminal_to_verified_coordinator(self):
         api = FixtureGitHub()
+        api.timeout = 125.5
         with patch.object(release_source.os, "geteuid", return_value=0), \
                 patch.dict(release_source.os.environ, {"TERM": "xterm-256color", "TERMINFO": "/fixture"}, clear=True), \
                 patch.object(release_source, "host_target", return_value=TARGET), \
@@ -376,6 +378,8 @@ class ReleaseTests(unittest.TestCase):
             release_source.launch_install(api, "development", None)
         self.assertEqual(run.call_args.kwargs["env"]["TERM"], "xterm-256color")
         self.assertNotIn("TERMINFO", run.call_args.kwargs["env"])
+        argv = run.call_args.args[0]
+        self.assertEqual(argv[argv.index("--timeout") + 1], "125.5")
 
     def test_partial_installation_still_requires_exact_official_selection(self):
         api = FixtureGitHub()
