@@ -360,6 +360,313 @@ class FirstUseTests(unittest.TestCase):
             self.assertFalse(installer.direct_publication_root(self.state).parent.parent.exists())
 
 
+class RefreshActivationTests(unittest.TestCase):
+    """Real temporary owned files, deterministic native service observations.
+
+    No privileged host operation occurs in this fixture. The separately
+    opted-in native service fixture exercises actual Nginx and systemd.
+    """
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.root = Path(temp.name)
+        self.path = self.root / "installation.json"
+        self.include = self.root / "conf.d" / "owned.conf"
+        self.dropin = self.root / "systemd" / "nginx.service.d" / "owned.conf"
+        self.sibling = self.include.with_name("unrelated.conf")
+        for path in (self.include, self.dropin):
+            path.parent.mkdir(parents=True)
+        self.sibling.write_text("unrelated")
+        self.previous = {"phase": "configured", "unit": "nginx.service",
+                         "original_argv": ["/usr/sbin/nginx"],
+                         "wrapped_argv": ["previous-argv"],
+                         "include": str(self.include), "configuration": "previous-config",
+                         "dropin": str(self.dropin), "override": "previous-override",
+                         "publication": str(self.root / "publication"),
+                         "prior_active": "active", "prior_enabled": "enabled",
+                         "profile_sha256": "a" * 64}
+        self.candidate = {**self.previous, "phase": "reviewed", "previous": copy.deepcopy(self.previous),
+                          "configuration": "candidate-config", "override": "candidate-override",
+                          "wrapped_argv": ["candidate-argv"], "profile_sha256": "b" * 64,
+                          "prior_invocation": "prior"}
+        self.state = {"direct_activation": copy.deepcopy(self.candidate)}
+        self.include.write_text(self.previous["configuration"])
+        self.dropin.write_text(self.previous["override"])
+        self.argv = self.previous["wrapped_argv"]
+        self.invocation = "prior"
+        self.active = "active"
+        self.restarts = 0
+        self.reloads = 0
+        self.invalid_candidate = False
+        self.fail_candidate_start = False
+
+        def execute(argv):
+            self.assertEqual(argv[0], "systemctl")
+            if argv[1] == "daemon-reload":
+                self.reloads += 1
+                if self.dropin.read_text() == self.candidate["override"]:
+                    self.argv = self.candidate["wrapped_argv"]
+                else:
+                    self.argv = self.previous["wrapped_argv"]
+            elif argv[1] in ("restart", "start"):
+                self.restarts += 1
+                if self.fail_candidate_start and self.argv == self.candidate["wrapped_argv"]:
+                    self.active = "failed"
+                    raise installer.InstallError("fixture candidate start failed")
+                self.active = "active"
+                self.invocation = "invocation-" + str(self.restarts)
+            elif argv[1] == "stop":
+                self.active = "inactive"
+            else:
+                self.fail(f"unexpected native effect {argv}")
+
+        def checked(argv, include):
+            return {"shared_configuration_verified": not (
+                self.invalid_candidate and self.include.read_text() == self.candidate["configuration"])}
+
+        def observe(record):
+            return {"state": "fixture-readers", "complete_inventory_verified": self.active == "active",
+                    "invocation": self.invocation}
+
+        for obj, name, callback in (
+                (installer.source, "protected_root_directory", lambda path: None),
+                (installer.source, "protected_root_artifact", lambda path: path),
+                (installer, "execute", execute),
+                (installer.ingress, "unit_start_observation", lambda unit: {"argv": self.argv}),
+                (installer.ingress, "native_service_state", lambda unit: {
+                    "unit": unit, "active": self.active, "enabled": "enabled"}),
+                (installer.ingress, "unit_process_snapshot", lambda unit: (
+                    {"invocation": self.invocation} if self.active == "active" else None)),
+                (installer.ingress, "checked_service_configuration", checked),
+                (installer, "direct_reader_observation", observe)):
+            mock = patch.object(obj, name, side_effect=callback)
+            mock.start()
+            self.addCleanup(mock.stop)
+        installer.atomic_json(self.path, self.state)
+
+    def apply(self):
+        return installer.apply_direct_activation(self.state, self.path)
+
+    def assert_previous(self):
+        self.assertEqual(self.include.read_text(), self.previous["configuration"])
+        self.assertEqual(self.dropin.read_text(), self.previous["override"])
+        self.assertEqual(self.argv, self.previous["wrapped_argv"])
+        self.assertEqual(self.active, "active")
+        self.assertEqual(self.state["direct_activation"], self.previous)
+        self.assertEqual(json.loads(self.path.read_text())["direct_activation"], self.previous)
+        self.assertEqual(self.sibling.read_text(), "unrelated")
+
+    def assert_candidate(self):
+        self.assertEqual(self.include.read_text(), self.candidate["configuration"])
+        self.assertEqual(self.dropin.read_text(), self.candidate["override"])
+        self.assertEqual(self.argv, self.candidate["wrapped_argv"])
+        self.assertEqual(self.state["direct_activation"]["profile_sha256"], self.candidate["profile_sha256"])
+        self.assertEqual(self.state["direct_activation"]["phase"], "configured")
+        self.assertNotIn("previous", self.state["direct_activation"])
+        self.assertEqual(json.loads(self.path.read_text()), self.state)
+        self.assertEqual(self.sibling.read_text(), "unrelated")
+
+    def test_refresh_activates_once_and_exact_reentry_does_not_restart(self):
+        self.assertTrue(self.apply()["complete_inventory_verified"])
+        self.assert_candidate()
+        self.assertEqual(self.restarts, 1)
+        self.assertTrue(self.apply()["complete_inventory_verified"])
+        self.assertEqual(self.restarts, 1)
+        self.assertEqual(self.reloads, 1)
+
+    def test_invalid_candidate_restores_predecessor_without_restart(self):
+        self.invalid_candidate = True
+        with self.assertRaisesRegex(installer.InstallError, "candidate"):
+            self.apply()
+        self.assert_previous()
+        self.assertEqual(self.restarts, 0)
+
+    def test_failed_candidate_start_restores_previous_files_and_service(self):
+        self.fail_candidate_start = True
+        with self.assertRaisesRegex(installer.InstallError, "fixture candidate start"):
+            self.apply()
+        self.assert_previous()
+        self.assertEqual(self.restarts, 2)
+
+    def test_lost_activation_acknowledgement_does_not_restart_again(self):
+        durable = installer.atomic_json
+        def interrupted(path, state):
+            if state["direct_activation"]["phase"] == "configured":
+                raise OSError("fixture lost acknowledgement")
+            durable(path, state)
+        with patch.object(installer, "atomic_json", side_effect=interrupted):
+            with self.assertRaisesRegex(OSError, "lost acknowledgement"):
+                self.apply()
+        self.assertEqual(self.restarts, 1)
+        self.state = json.loads(self.path.read_text())
+        self.assertEqual(self.state["direct_activation"]["phase"], "start-requested")
+        self.assertTrue(self.apply()["complete_inventory_verified"])
+        self.assert_candidate()
+        self.assertEqual(self.restarts, 1)
+        self.assertEqual(self.reloads, 1)
+
+    def test_start_requested_cannot_mistake_previous_enrolled_readers_for_new(self):
+        record = self.state["direct_activation"]
+        record.update(phase="start-requested", restart_from_invocation="prior")
+        self.include.write_text(record["configuration"])
+        self.dropin.write_text(record["override"])
+        self.argv = record["wrapped_argv"]
+        installer.atomic_json(self.path, self.state)
+        self.assertTrue(self.apply()["complete_inventory_verified"])
+        self.assert_candidate()
+        self.assertEqual(self.restarts, 1)
+        self.assertNotEqual(self.invocation, "prior")
+
+    def test_partial_owned_file_publication_can_resume(self):
+        self.include.write_text(self.candidate["configuration"])
+        self.assertTrue(self.apply()["complete_inventory_verified"])
+        self.assert_candidate()
+        self.assertEqual(self.restarts, 1)
+
+    def test_unknown_owned_file_drift_refuses_all_effects(self):
+        self.dropin.write_text("unreviewed external change")
+        with self.assertRaisesRegex(installer.InstallError, "configuration changed"):
+            self.apply()
+        self.assertEqual(self.include.read_text(), self.previous["configuration"])
+        self.assertEqual(self.dropin.read_text(), "unreviewed external change")
+        self.assertEqual(self.restarts, 0)
+        self.assertEqual(self.reloads, 0)
+
+    def test_rollback_reentry_preserves_previous_profile(self):
+        record = self.state["direct_activation"]
+        record.update(phase="rollback-required", rollback_restart_required=False)
+        self.include.write_text(record["configuration"])
+        installer.atomic_json(self.path, self.state)
+        result = self.apply()
+        self.assertEqual(result["state"], "previous-profile-restored")
+        self.assert_previous()
+        self.assertEqual(self.restarts, 0)
+
+    def test_external_restart_during_partial_publication_restores_previous_live_config(self):
+        self.include.write_text(self.candidate["configuration"])
+        self.invocation = "external"
+        installer.rollback_direct_activation(self.state, self.path)
+        self.assert_previous()
+        self.assertEqual(self.restarts, 1)
+
+
+class RefreshCoordinatorTests(unittest.TestCase):
+    """Exercise the orchestration boundary without any privileged host effects."""
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.root = Path(temp.name)
+        self.path = self.root / "installation.json"
+        def selection(digest, source):
+            return installer.source.Selection(
+                "development", "fixture-" + source[:12], 1, 2,
+                f"achrix-0.1.0-{source[:12]}-x86_64-unknown-linux-gnu-release.tar.gz",
+                "x86_64-unknown-linux-gnu", "0.1.0", source, digest, 100)
+        self.initial = selection("a" * 64, "1" * 40)
+        self.selected = selection("b" * 64, "2" * 40)
+        self.old_files = {name: "c" * 64 for name in installer.source.DIRECT_INGRESS_FILES}
+        self.new_files = {name: "d" * 64 for name in installer.source.DIRECT_INGRESS_FILES}
+        self.tools = {name: "e" * 64 for name in installer.source.INSTALLER_TOOLS}
+        self.previous = {"phase": "configured", "unit": "nginx.service",
+                         "include": str(self.root / "conf.d" / "owned.conf"),
+                         "dropin": str(self.root / "systemd" / "nginx.service.d" / "owned.conf"),
+                         "addresses": ["127.0.0.1"], "profile_sha256": self.initial.sha256,
+                         "profile_files": self.old_files}
+        self.review = {**self.previous, "phase": "reviewed", "previous": self.previous,
+                       "prior_active": "active", "profile_sha256": self.selected.sha256}
+        self.state = {"selection": self.initial.record(), "native_prepared": True, "ingress": "direct",
+                      "direct_ingress_verified": True, "direct_activation": self.previous,
+                      "direct_certificates": {"fixture.test": ["fixture-cert", "fixture-key"]}}
+        self.status = {"artifact": self.selected.sha256, "operation_lock": "idle",
+                       "direct_profile_files": self.new_files,
+                       "build": {"product": "achrix", "version": self.selected.version,
+                                 "source_commit": self.selected.source_commit, "target": self.selected.target,
+                                 "profile": "release"}}
+        self.profile = self.root / "profile"
+        self.tools_path = self.root / "tools"
+        self.receipt = self.root / "fixture.receipt"
+        def mock(obj, name, **options):
+            context = patch.object(obj, name, **options)
+            self.addCleanup(context.stop)
+            return context.start()
+        self.mock = mock
+        mock(installer.os, "geteuid", return_value=0)
+        lock = mock(installer, "state_lock")
+        lock.return_value.__enter__.return_value = self.path
+        mock(installer, "read_state", side_effect=lambda path: json.loads(path.read_text()))
+        self.resolve = mock(installer, "resolve_receipt", return_value=(self.root / "archive", self.selected))
+        self.observe = mock(installer.source, "observe_runtime", side_effect=lambda state: (None, None, None, self.status))
+        mock(installer.source, "observe_direct_profile", return_value={"state": "profile-refresh-needed"})
+        def retained(state, record):
+            return (record["profile_sha256"], self.profile, record["profile_files"])
+        mock(installer.source, "retained_profile", side_effect=retained)
+        mock(installer.source, "admit_ingress_profile", return_value=self.profile)
+        mock(installer.source, "refresh_tools_path", return_value=self.tools_path)
+        mock(installer.source, "protected_component_hashes",
+             side_effect=lambda path, inventory: self.tools if inventory == installer.source.INSTALLER_TOOLS else self.new_files)
+        self.plan = mock(installer, "direct_activation_plan", side_effect=lambda *args, **kwargs: copy.deepcopy(self.review))
+        self.confirm = mock(installer, "confirm", return_value=True)
+        self.materialize = mock(installer.source, "materialize_verified_files", return_value=self.tools_path)
+        self.report = mock(installer, "report_refreshed_ingress")
+        self.retire = mock(installer, "retire_refresh_tools")
+        self.apply = mock(installer, "apply_direct_activation")
+        self.rollback = mock(installer, "rollback_direct_activation")
+        installer.atomic_json(self.path, self.state)
+
+    def test_declined_host_review_never_publishes_pending_or_applies(self):
+        self.confirm.return_value = False
+        with redirect_stdout(StringIO()), self.assertRaises(installer.InstallCancelled):
+            installer.refresh_direct_ingress(self.receipt)
+        self.assertEqual(json.loads(self.path.read_text()), self.state)
+        self.materialize.assert_not_called()
+        self.apply.assert_not_called()
+
+    def test_changed_active_artifact_after_review_does_not_apply(self):
+        self.observe.side_effect = [(None, None, None, self.status),
+                                    (None, None, None, {**self.status, "artifact": "f" * 64})]
+        with redirect_stdout(StringIO()), self.assertRaisesRegex(installer.InstallError, "changed during review"):
+            installer.refresh_direct_ingress(self.receipt)
+        self.assertEqual(json.loads(self.path.read_text()), self.state)
+        self.materialize.assert_not_called()
+        self.apply.assert_not_called()
+
+    def test_exact_active_official_profile_must_match_independent_admission(self):
+        self.status["direct_profile_files"] = self.old_files
+        with self.assertRaisesRegex(installer.InstallError, "independently verified"):
+            installer.refresh_direct_ingress(self.receipt)
+        self.plan.assert_not_called()
+        self.confirm.assert_not_called()
+        self.apply.assert_not_called()
+
+    def test_reviewed_refresh_records_exact_official_identity_before_effects(self):
+        def apply(state, path):
+            record = json.loads(path.read_text())["direct_activation"]
+            self.assertEqual(record, state["direct_activation"])
+            self.assertEqual(record["previous"], self.previous)
+            self.assertEqual(record["profile_files"], self.new_files)
+            self.assertEqual(record["refresh_selection"], self.selected.record())
+            self.assertEqual(record["refresh_tools"], self.tools)
+            return {"complete_inventory_verified": True}
+        self.apply.side_effect = apply
+        with redirect_stdout(StringIO()):
+            installer.refresh_direct_ingress(self.receipt)
+        self.apply.assert_called_once()
+        self.report.assert_called_once()
+        self.retire.assert_called_once_with(self.path, self.selected, self.tools)
+
+    def test_offline_pending_recovery_restores_reviewed_predecessor_when_runtime_unavailable(self):
+        pending = {**self.review, "profile_files": self.new_files,
+                   "refresh_selection": self.selected.record(), "refresh_tools": self.tools}
+        installer.atomic_json(self.path, {**self.state, "direct_activation": pending})
+        self.observe.side_effect = OSError("fixture runtime unavailable")
+        with redirect_stdout(StringIO()):
+            installer.refresh_direct_ingress()
+        self.resolve.assert_not_called()
+        self.apply.assert_not_called()
+        self.rollback.assert_called_once()
+        self.retire.assert_called_once_with(self.path, self.selected, self.tools)
+
+
 @unittest.skipUnless(os.geteuid() == 0 and os.environ.get("ACHRIX_TEST_ROOT_LAYOUT") == "1",
                      "requires explicit disposable root fixture")
 class NativePublicationLayoutTests(unittest.TestCase):

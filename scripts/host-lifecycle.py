@@ -316,6 +316,15 @@ class Installation:
             tree, build = self.release(digest)
             if release is not None:
                 release_module().verify_build(build, release)
+                require(release.sha256 == digest, "Selected release differs from staged artifact")
+                # The slot, not the replaceable last-operation record, owns
+                # the exact release locator. It is a hint for an independently
+                # authenticated host-operator review, not privileged authority.
+                receipt_path = destination / "receipt.json"
+                receipt = read_json(receipt_path)
+                if receipt.get("selected_release") != release.record():
+                    receipt["selected_release"] = release.record()
+                    write_json(receipt_path, receipt)
             return tree, build
         with tempfile.TemporaryDirectory(prefix=".achrix-stage-", dir=self.releases) as tmp:
             slot = Path(tmp) / "slot"
@@ -324,6 +333,7 @@ class Installation:
             build = artifact_check.verify(archive, digest, tree)
             if release is not None:
                 release_module().verify_build(build, release)
+                require(release.sha256 == digest, "Selected release differs from staged artifact")
             # Only execute the selected artifact after exact trusted digest
             # and inventory verification; check actual native compatibility.
             release_module().native_build_info(tree / "achrix", build)
@@ -334,8 +344,11 @@ class Installation:
                     with (Path(folder) / name).open("rb") as stream:
                         os.fsync(stream.fileno())
                 sync_dir(Path(folder))
-            write_json(slot / "receipt.json", {"archive_sha256": digest, "manifest_sha256": sha(tree / "artifact.json"),
-                                               "build": build})
+            receipt = {"archive_sha256": digest, "manifest_sha256": sha(tree / "artifact.json"),
+                       "build": build}
+            if release is not None:
+                receipt["selected_release"] = release.record()
+            write_json(slot / "receipt.json", receipt)
             require(not destination.exists(), "Release appeared during staging; inspect the retained target")
             os.rename(slot, destination)
             sync_dir(self.releases)
@@ -720,6 +733,24 @@ class Installation:
                 value[value["kind"] + "_result"] = receipt["result"]
         return value
 
+    def active_release_locator(self, digest, build):
+        # A local archive remains a valid native update without an official
+        # release locator. Do not turn optional provenance into an update gate.
+        try:
+            receipt = read_json(self.releases / digest / "receipt.json")
+            record = receipt.get("selected_release")
+            if record is None and self.last.exists():
+                last = read_json(self.last)
+                if last.get("candidate") == digest and last.get("kind", "apply") == "apply":
+                    record = last.get("selected_release")
+            if record is None:
+                return None
+            selection = release_module().selection_record(record)
+            release_module().verify_build(build, selection)
+            return selection.record() if selection.sha256 == digest else None
+        except (OSError, KeyError, TypeError, ValueError, HostError):
+            return None
+
     def direct_profile_files(self, tree):
         """Return only observed exact public adapter hashes; no host authority."""
         try:
@@ -754,6 +785,7 @@ class Installation:
             tree, build = self.release(digest, verify=False)
             value["build"] = build
             value["direct_profile_files"] = self.direct_profile_files(tree)
+            value["active_release"] = self.active_release_locator(digest, build)
         value["maintenance_service_state"] = unit_state(self.maintenance_unit)["ActiveState"]
         for path, field in ((self.pending, "pending_transition"), (self.last, "last_transition")):
             if not path.exists():

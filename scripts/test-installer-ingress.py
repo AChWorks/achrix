@@ -732,6 +732,53 @@ location / {{ return 200 "sibling"; }} }}
                     installer.apply_direct_activation(state, state_path)
                     self.assertEqual(ingress.unit_process_snapshot(unit)["invocation"], active["invocation"])
                     self.assertEqual(json.loads(state_path.read_text())["direct_activation"]["phase"], "configured")
+                    # Refresh the actual configured native reader group, not
+                    # a second independent installation. These are explicitly
+                    # synthetic changed fixture bytes, not official releases.
+                    previous = copy.deepcopy(state["direct_activation"])
+                    next_profile = work / "next-profile"
+                    shutil.copytree(profile, next_profile)
+                    with (next_profile / "publication.js").open("a") as stream:
+                        stream.write("\n// Native refresh fixture identity.\n")
+                    def refresh_plan():
+                        return installer.direct_activation_plan(
+                            state, next_profile, {"127.0.0.1": (cert, key)}, ["127.0.0.1"],
+                            unit=unit, include_dir=includes, systemd_dir=unit_root, previous=previous)
+                    reviewed = refresh_plan()
+                    bad_refresh = copy.deepcopy(reviewed)
+                    bad_refresh["configuration"] += "\ninvalid_refresh_fixture_directive;\n"
+                    state["direct_activation"] = bad_refresh
+                    installer.atomic_json(state_path, state)
+                    with self.assertRaisesRegex(installer.InstallError, "candidate"):
+                        installer.apply_direct_activation(state, state_path)
+                    self.assertEqual(state["direct_activation"], previous)
+                    self.assertEqual(ingress.unit_process_snapshot(unit)["invocation"], active["invocation"])
+                    wait_sibling()
+                    self.assertEqual(Path(previous["include"]).read_text(), previous["configuration"])
+                    self.assertEqual(Path(previous["dropin"]).read_text(), previous["override"])
+                    state["direct_activation"] = refresh_plan()
+                    installer.atomic_json(state_path, state)
+                    durable = installer.atomic_json
+                    def interrupted(path, value):
+                        if value["direct_activation"]["phase"] == "configured":
+                            raise OSError("fixture lost activation acknowledgement")
+                        durable(path, value)
+                    with patch.object(installer, "atomic_json", side_effect=interrupted):
+                        with self.assertRaisesRegex(OSError, "lost activation acknowledgement"):
+                            installer.apply_direct_activation(state, state_path)
+                    refreshed = ingress.unit_process_snapshot(unit)
+                    self.assertNotEqual(refreshed["invocation"], active["invocation"])
+                    state = json.loads(state_path.read_text())
+                    self.assertEqual(state["direct_activation"]["phase"], "start-requested")
+                    self.assertTrue(installer.apply_direct_activation(state, state_path)["complete_inventory_verified"])
+                    self.assertEqual(ingress.unit_process_snapshot(unit)["invocation"], refreshed["invocation"])
+                    self.assertNotIn("previous", state["direct_activation"])
+                    self.assertIn(str(next_profile / "publication.js"), Path(previous["include"]).read_text())
+                    wait_sibling()
+                    public = ingress.probe_publication(state["native_binding_preview"]["public_url"], context=context)
+                    self.assertEqual(public["state"], "public-route-observed", public)
+                    self.assertTrue(public["tls_verified"])
+                    self.assertEqual(public["http_status"], 404)
                     installer.rollback_direct_activation(state, state_path)
                     wait_sibling()
                     self.assertEqual(ingress.unit_start_observation(unit)["argv"], plan["original_argv"])
@@ -849,8 +896,31 @@ class InstalledNativeIngressTests(unittest.TestCase):
                     self.assertEqual(sibling(), prior_response)
                     self.assertEqual(ingress.probe_publication(public_url, context=context)["state"],
                                      "public-route-observed")
+                    # Keep the exact initial artifact evidence separate from
+                    # the deliberately changed native refresh fixture profile.
+                    import shutil
+                    previous = dict(state["direct_activation"])
+                    next_profile = protected / "refresh-fixture-profile"
+                    shutil.copytree(profile, next_profile)
+                    with (next_profile / "publication.js").open("a") as stream:
+                        stream.write("\n// Native installed-unit refresh fixture.\n")
+                    state["direct_activation"] = installer.direct_activation_plan(
+                        state, next_profile, {"127.0.0.1": (cert, key)}, ["127.0.0.1"], previous=previous)
+                    installer.atomic_json(state_path, state)
+                    before_refresh = ingress.unit_process_snapshot(unit)
+                    self.assertTrue(installer.apply_direct_activation(state, state_path)["complete_inventory_verified"])
+                    refreshed = ingress.unit_process_snapshot(unit)
+                    self.assertNotEqual(refreshed["invocation"], before_refresh["invocation"])
+                    self.assertEqual(sibling(), prior_response)
+                    self.assertIn(str(next_profile / "publication.js"), Path(previous["include"]).read_text())
+                    self.assertEqual(ingress.probe_publication(public_url, context=context)["state"],
+                                     "public-route-observed")
+                    self.assertTrue(installer.apply_direct_activation(state, state_path)["complete_inventory_verified"])
+                    self.assertEqual(ingress.unit_process_snapshot(unit)["invocation"], refreshed["invocation"])
                 finally:
-                    if plan["phase"] not in ("reviewed", "rolled-back"):
+                    if state["direct_activation"].get("previous") is not None:
+                        installer.rollback_direct_activation(state, state_path)
+                    if state["direct_activation"]["phase"] not in ("reviewed", "rolled-back"):
                         installer.rollback_direct_activation(state, state_path)
                     if not had_dropin_parent and dropin_parent.is_dir() and not any(dropin_parent.iterdir()):
                         dropin_parent.rmdir()

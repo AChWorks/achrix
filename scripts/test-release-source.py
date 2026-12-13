@@ -238,6 +238,115 @@ class ReleaseTests(unittest.TestCase):
                 self.assertEqual(release_source.observe_direct_profile(state, status)["state"], "protected-profile-unverified")
                 run.assert_not_called()
 
+    def test_release_locator_survives_unrelated_native_operation(self):
+        api = FixtureGitHub()
+        selected = release_source.resolve(api, "development", None, TARGET)
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            archive = root / NAME
+            archive.write_bytes(api.data)
+            install = host.Installation(root)
+            install.releases.mkdir()
+            install.storage.mkdir()
+            with patch.object(host.release_module(), "native_build_info"):
+                # Local admission remains valid, then an exact official
+                # receipt can enrich the existing slot without restaging.
+                _, build = install.stage(archive, selected.sha256)
+                self.assertIsNone(install.active_release_locator(selected.sha256, build))
+                install.stage(archive, selected.sha256, selected)
+            host.write_json(install.last, {"kind": "capture", "candidate": selected.sha256})
+            self.assertEqual(install.active_release_locator(selected.sha256, build), selected.record())
+            self.assertIsNone(install.active_release_locator(selected.sha256, {**build, "version": "other"}))
+
+    def test_exact_active_release_is_independently_resolved_not_latest(self):
+        api = FixtureGitHub()
+        selected = release_source.resolve(api, "development", "development-old", TARGET)
+        state = {"selection": selected.record()}
+        status = {"artifact": selected.sha256, "operation_lock": "idle", "active_release": selected.record(),
+                  "build": {"product": "achrix", "version": VERSION, "profile": "release",
+                            "source_commit": SOURCE, "target": TARGET}}
+        with patch.object(release_source, "host_target", return_value=TARGET):
+            self.assertEqual(release_source.active_official_selection(api, state, status, "stable", None), selected)
+            with self.assertRaisesRegex(ValueError, "settled"):
+                release_source.active_official_selection(api, state, {**status, "operation_lock": "busy"}, "stable", None)
+            with self.assertRaisesRegex(ValueError, "settled"):
+                release_source.active_official_selection(api, state, {**status, "pending_transition": {"kind": "apply"}}, "stable", None)
+            with self.assertRaisesRegex(ValueError, "differs"):
+                release_source.active_official_selection(api, state, {**status, "artifact": "b" * 64}, "stable", None)
+            api.asset = {**api.asset, "id": 82}
+            api.asset_list = [api.asset]
+            with self.assertRaisesRegex(ValueError, "identity changed"):
+                release_source.active_official_selection(api, state, status, "stable", None)
+        self.assertEqual(api.downloads, 0)
+
+    def test_matching_direct_adapter_reopens_menu_without_network(self):
+        api = FixtureGitHub()
+        selected = release_source.resolve(api, "development", None, TARGET)
+        state = {"selection": selected.record(), "native_prepared": True, "ingress": "direct",
+                 "direct_ingress_verified": True, "installation": "fixture"}
+        account = SimpleNamespace(pw_name="achrix", pw_uid=1234, pw_dir="/var/lib/achrix")
+        observed = {"service_state": "active", "artifact": selected.sha256}
+        helper = Path("/fixture/helper")
+        with patch.object(release_source, "observe_runtime", return_value=(account, helper, helper, observed)), \
+                patch.object(release_source, "observe_direct_profile", return_value={"state": "profile-bytes-match",
+                                                                                     "profile_bytes_match": True}), \
+                patch.object(release_source, "run_verified_coordinator") as refresh, \
+                patch.object(release_source, "runtime_action") as menu, \
+                patch("builtins.input", return_value="yes") as prompt, redirect_stdout(io.StringIO()):
+            result = release_source.existing_management(state, api, "development", None)
+        prompt.assert_called_once()
+        refresh.assert_not_called()
+        menu.assert_called_once_with(account, helper, "menu")
+        self.assertTrue(result["menu_opened"])
+        self.assertFalse(result["release_downloaded"])
+
+    def test_pending_refresh_recovery_precedes_native_observation(self):
+        api = FixtureGitHub()
+        selected = release_source.resolve(api, "development", None, TARGET)
+        state = {"selection": selected.record(), "native_prepared": True, "ingress": "direct",
+                 "direct_ingress_verified": True, "installation": "fixture",
+                 "direct_activation": {"previous": {"phase": "configured"}}}
+        recovered = {**state, "direct_activation": {"phase": "configured"}}
+        account = SimpleNamespace(pw_name="achrix", pw_uid=1234, pw_dir="/var/lib/achrix")
+        helper = Path("/fixture/helper")
+        events = []
+        def resume(state):
+            events.append("recover")
+        def observe(state):
+            events.append("native")
+            self.assertEqual(state, recovered)
+            return account, helper, helper, {"service_state": "active", "artifact": selected.sha256}
+        with patch.object(release_source, "resume_ingress_refresh", side_effect=resume), \
+                patch.object(release_source, "read_installer_state", return_value=recovered), \
+                patch.object(release_source, "observe_runtime", side_effect=observe), \
+                patch.object(release_source, "observe_direct_profile", return_value={"state": "profile-refresh-needed",
+                                                                                     "profile_bytes_match": False}), \
+                patch.object(release_source, "run_verified_coordinator") as refresh, \
+                patch.object(release_source, "runtime_action"), \
+                patch("builtins.input", side_effect=["yes", "no"]), redirect_stdout(io.StringIO()):
+            result = release_source.existing_management(state, api, "development", None)
+        self.assertEqual(events, ["recover", "native"])
+        refresh.assert_not_called()
+        self.assertFalse(result["release_downloaded"])
+
+    def test_pending_resume_verifies_exact_root_tools_before_dispatch(self):
+        selected = release_source.resolve(FixtureGitHub(), "development", None, TARGET)
+        hashes = {name: "a" * 64 for name in release_source.INSTALLER_TOOLS}
+        state = {"direct_activation": {"previous": {"phase": "configured"},
+                                       "refresh_selection": selected.record(), "refresh_tools": hashes}}
+        tools = Path("/protected/installer-tools-" + selected.sha256)
+        with patch.object(release_source, "refresh_tools_path", return_value=tools), \
+                patch.object(release_source, "protected_component_hashes", return_value=hashes) as verify, \
+                patch.object(release_source.subprocess, "run", return_value=SimpleNamespace(returncode=0)) as run:
+            release_source.resume_ingress_refresh(state)
+            verify.assert_called_once_with(tools, release_source.INSTALLER_TOOLS)
+            self.assertEqual(run.call_args.args[0], [sys.executable, "-I", tools / "install-host.py", "--resume-ingress"])
+            verify.return_value = {**hashes, "scripts/install-host.py": "b" * 64}
+            run.reset_mock()
+            with self.assertRaisesRegex(ValueError, "tools changed"):
+                release_source.resume_ingress_refresh(state)
+            run.assert_not_called()
+
     def test_native_profile_observation_checks_actual_manifest_bytes(self):
         with tempfile.TemporaryDirectory() as tmp:
             tree = Path(tmp)

@@ -762,30 +762,63 @@ def observe_publication(account, helper, url):
         return {"state": "probe-unavailable", "http_status": None, "tls_verified": False}
 
 
-def root_owned_file(path, content, *, remove=False):
-    """Publish/retire only the exact reviewed installer-owned configuration."""
+def root_owned_file(path, content, *, remove=False, previous=None):
+    """Publish, replace or retire only the exact reviewed installer-owned file."""
     path = Path(path)
     source.protected_root_directory(path.parent)
-    if path.exists() or path.is_symlink():
+    exists = path.exists() or path.is_symlink()
+    if exists:
         source.protected_root_artifact(path)
-        require(path.read_bytes() == content,
+        current = path.read_bytes()
+        if current == content:
+            if remove:
+                path.unlink()
+                source.sync_dir(path.parent)
+            return
+        require(not remove and previous is not None and current == previous,
                 f"Retained ingress configuration changed: {path}; inspect ownership before retry")
+    else:
+        require(previous is None, f"Retained ingress configuration is missing: {path}")
         if remove:
-            path.unlink()
-            source.sync_dir(path.parent)
-        return
-    if remove:
-        return
+            return
     with tempfile.NamedTemporaryFile(dir=path.parent, prefix=".achrix-ingress-", delete=False) as stream:
         temp = Path(stream.name)
         try:
             stream.write(content)
             stream.flush()
             os.fsync(stream.fileno())
-            os.link(temp, path)
+            if exists:
+                source.protected_root_artifact(path)
+                require(path.read_bytes() == previous, f"Ingress configuration changed while replacing: {path}")
+                os.replace(temp, path)
+            else:
+                os.link(temp, path)
             source.sync_dir(path.parent)
         finally:
             temp.unlink(missing_ok=True)
+
+
+def activation_files(record):
+    previous = record.get("previous")
+    for path_key, content_key in (("include", "configuration"), ("dropin", "override")):
+        path = Path(record[path_key])
+        candidate = record[content_key].encode()
+        if previous is not None:
+            require(previous[path_key] == str(path), "Ingress refresh must retain the owned file identity")
+        prior = previous[content_key].encode() if previous is not None else None
+        yield path, candidate, prior
+
+
+def verify_activation_files(record, *, candidate_only=False):
+    # Validate both owned files before modifying either. During an exact
+    # interrupted refresh either reviewed version is a valid retained state.
+    for path, candidate, prior in activation_files(record):
+        if path.exists() or path.is_symlink():
+            source.protected_root_artifact(path)
+            expected = (candidate,) if candidate_only else (candidate, prior)
+            require(path.read_bytes() in expected, f"Ingress configuration changed: {path}")
+        else:
+            require(not candidate_only and prior is None, f"Owned ingress configuration is missing: {path}")
 
 
 def direct_reader_observation(record):
@@ -798,8 +831,10 @@ def direct_reader_observation(record):
             native = Path(record["original_argv"][0]).resolve(strict=True)
             processes = snapshot["processes"]
             master = snapshot["main_pid"]
-            observed = master == observation["main_pid"] and len(processes) >= 2 and all(
-                Path(f"/proc/{pid}/exe").resolve(strict=True) == native for pid in processes)
+            observed = (master == observation["main_pid"]
+                        and snapshot["invocation"] == observation["invocation"]
+                        and bool(snapshot["invocation"]) and len(processes) >= 2
+                        and all(Path(f"/proc/{pid}/exe").resolve(strict=True) == native for pid in processes))
         except (OSError, KeyError, TypeError, ValueError):
             observed = False
         if not observed:
@@ -807,14 +842,17 @@ def direct_reader_observation(record):
     return observation
 
 
-def service_readers(record):
+def service_readers(record, *, different_from=None):
     # A diagnostic observation window, not a serving or request limit.
     deadline = time.monotonic() + 10
     while True:
         observation = direct_reader_observation(record)
-        if observation["complete_inventory_verified"] or time.monotonic() >= deadline:
-            return observation
-        if ingress.native_service_state(record["unit"])["active"] in ("failed", "inactive"):
+        if observation["complete_inventory_verified"]:
+            if different_from is None or observation["invocation"] != different_from:
+                return observation
+            observation = {**observation, "state": "previous-native-invocation",
+                           "complete_inventory_verified": False}
+        if time.monotonic() >= deadline or ingress.native_service_state(record["unit"])["active"] in ("failed", "inactive"):
             return observation
         time.sleep(.1)
 
@@ -825,10 +863,17 @@ class MissingNjs(InstallError):
 
 def direct_activation_plan(state, profile, certificates, addresses, *, unit="nginx.service",
                            include_dir=Path("/etc/nginx/conf.d"),
-                           systemd_dir=Path("/etc/systemd/system")):
+                           systemd_dir=Path("/etc/systemd/system"), previous=None):
     """Build the exact candidate against the real native service, before effects."""
     start = ingress.unit_start_observation(unit)
-    native_start = ingress.native_nginx_argv(start["argv"])
+    if previous is None:
+        native_start = ingress.native_nginx_argv(start["argv"])
+    else:
+        require(previous["phase"] == "configured" and previous.get("previous") is None
+                and start["argv"] == previous["wrapped_argv"],
+                "Retained direct service differs from its configured start")
+        verify_activation_files(previous, candidate_only=True)
+        native_start = ingress.native_nginx_argv(previous["original_argv"])
     source.protected_root_directory(Path(native_start[0]).parent)
     source.protected_root_artifact(Path(native_start[0]).resolve(strict=True))
     status = ingress.native_service_state(unit)
@@ -837,7 +882,7 @@ def direct_activation_plan(state, profile, certificates, addresses, *, unit="ngi
             "Wait for the selected native service transition to settle before reviewing activation")
     require(re.fullmatch(r"[A-Za-z0-9_.@:-]+\.service", unit),
             "Cannot represent this native service's drop-in path; use operator-managed ingress")
-    original = ingress.checked_service_configuration(native_start)
+    original = ingress.checked_service_configuration(native_start, previous["include"] if previous else None)
     require(original["shared_configuration_verified"],
             "Existing native Nginx configuration is not verified; resolve its diagnostic before activation")
     source.protected_root_directory(include_dir)
@@ -848,17 +893,30 @@ def direct_activation_plan(state, profile, certificates, addresses, *, unit="ngi
     source.protected_root_artifact(launcher)
     include = include_dir / ("achrix-" + identity + ".conf")
     dropin = systemd_dir / (unit + ".d") / ("90-achrix-" + identity + ".conf")
-    for path in (include, dropin):
-        require(not path.exists() and not path.is_symlink(),
-                f"Unowned ingress configuration already exists: {path}")
+    if previous is None:
+        for path in (include, dropin):
+            require(not path.exists() and not path.is_symlink(),
+                    f"Unowned ingress configuration already exists: {path}")
+    else:
+        require(previous["unit"] == unit and previous["include"] == str(include)
+                and previous["dropin"] == str(dropin) and previous["publication"] == str(publication)
+                and previous["addresses"] == list(addresses),
+                "Ingress refresh must retain the reviewed native service, publication and listener identities")
     config = ingress.render(state["native_binding_preview"], state["port"], publication,
                             profile, certificates, addresses)
-    return {"unit": unit, "original_argv": native_start,
-            "wrapped_argv": ingress.systemd_reader_command(native_start, publication, launcher),
-            "include": str(include), "configuration": config, "dropin": str(dropin),
-            "override": ingress.systemd_reader_override(native_start, publication, launcher),
-            "publication": str(publication), "prior_active": status["active"],
-            "prior_enabled": status["enabled"], "addresses": list(addresses), "phase": "reviewed"}
+    record = {"unit": unit, "original_argv": native_start,
+              "wrapped_argv": ingress.systemd_reader_command(native_start, publication, launcher),
+              "include": str(include), "configuration": config, "dropin": str(dropin),
+              "override": ingress.systemd_reader_override(native_start, publication, launcher),
+              "publication": str(publication), "prior_active": status["active"],
+              "prior_enabled": status["enabled"], "addresses": list(addresses), "phase": "reviewed"}
+    if previous is not None:
+        record["previous"] = dict(previous)
+        snapshot = ingress.unit_process_snapshot(unit) if status["active"] == "active" else None
+        require(status["active"] != "active" or snapshot and snapshot.get("invocation"),
+                "The reviewed previous native invocation cannot be observed")
+        record["prior_invocation"] = snapshot["invocation"] if snapshot else None
+    return record
 
 
 def record_activation_phase(state, state_path, phase):
@@ -869,23 +927,40 @@ def record_activation_phase(state, state_path, phase):
 def rollback_direct_activation(state, state_path):
     """Restore only the reviewed native start/configuration; preserve other vhosts."""
     record = state["direct_activation"]
-    requested = record["phase"] in ("start-requested", "configured", "rollback-required")
-    include, dropin = Path(record["include"]), Path(record["dropin"])
+    previous = record.get("previous")
+    requested = record.get("rollback_restart_required",
+                           record["phase"] in ("start-requested", "configured", "rollback-required"))
+    prior_argv = previous["wrapped_argv"] if previous else record["original_argv"]
     current = ingress.unit_start_observation(record["unit"])["argv"]
-    require(current in (record["original_argv"], record["wrapped_argv"]),
+    require(current in (prior_argv, record["wrapped_argv"]),
             "Native service start changed outside the reviewed activation; inspect it before recovery")
-    # Observe all owned bytes before removing either file.
-    for path, content in ((include, record["configuration"]), (dropin, record["override"])):
-        if path.exists() or path.is_symlink():
-            source.protected_root_artifact(path)
-            require(path.read_bytes() == content.encode(), f"Ingress configuration changed: {path}")
+    verify_activation_files(record)
+    if previous is not None and not requested:
+        # An external restart during a partially published review could have
+        # read candidate files. Reconcile that actual invocation as well.
+        modified = any(path.read_bytes() == candidate and candidate != prior
+                       for path, candidate, prior in activation_files(record))
+        if modified:
+            status = ingress.native_service_state(record["unit"])
+            snapshot = ingress.unit_process_snapshot(record["unit"]) if status["active"] == "active" else None
+            invocation = snapshot.get("invocation") if snapshot else None
+            requested = (status["active"] != record["prior_active"]
+                         or invocation != record.get("prior_invocation")
+                         or status["active"] == "active" and not invocation)
+    record["rollback_restart_required"] = requested
     record_activation_phase(state, state_path, "rollback-required")
-    for path, content in ((include, record["configuration"]), (dropin, record["override"])):
-        if path.parent.exists():
-            root_owned_file(path, content.encode(), remove=True)
+    for path, content, prior in activation_files(record):
+        if prior is not None:
+            root_owned_file(path, prior, previous=content)
+        elif path.parent.exists():
+            root_owned_file(path, content, remove=True)
     execute(["systemctl", "daemon-reload"])
-    require(ingress.unit_start_observation(record["unit"])["argv"] == record["original_argv"],
-            "The original native service start was not restored")
+    require(ingress.unit_start_observation(record["unit"])["argv"] == prior_argv,
+            "The reviewed prior native service start was not restored")
+    if previous is not None:
+        verify_activation_files(previous, candidate_only=True)
+        require(ingress.checked_service_configuration(record["original_argv"], previous["include"])["shared_configuration_verified"],
+                "The reviewed prior Nginx configuration was not restored")
     if requested:
         if record["prior_active"] == "active":
             execute(["systemctl", "restart", record["unit"]])
@@ -893,28 +968,38 @@ def rollback_direct_activation(state, state_path):
                     "Prior active native service was not restored")
         else:
             execute(["systemctl", "stop", record["unit"]])
-    record_activation_phase(state, state_path, "rolled-back")
+    if previous is not None:
+        if record["prior_active"] == "active":
+            require(service_readers(previous)["complete_inventory_verified"],
+                    "Prior native reader group was not restored")
+        # Do not lose the predecessor on an uncertain durable commit.
+        atomic_json(state_path, {**state, "direct_activation": previous})
+        state["direct_activation"] = previous
+    else:
+        record.pop("rollback_restart_required", None)
+        record_activation_phase(state, state_path, "rolled-back")
 
 
 def apply_direct_activation(state, state_path):
-    """Activate the reviewed include and native start override with exact reentry.
+    """Activate the reviewed owned files; retain the exact predecessor for refresh.
 
-    The original service, other configuration and unit lifecycle stay native.
-    Only the two exact owned files are added. Native validation precedes any
-    restart; rollback restores the reviewed prior service on activation failure.
+    Native validation precedes restart. An interrupted refresh must prove a
+    new invocation, not mistake the old enrolled reader group for the new one.
     """
     record = state["direct_activation"]
+    previous = record.get("previous")
     unit = record["unit"]
     include, dropin = Path(record["include"]), Path(record["dropin"])
     if record["phase"] == "rollback-required":
         rollback_direct_activation(state, state_path)
+        if previous is not None:
+            return {"state": "previous-profile-restored", "complete_inventory_verified": False}
+    prior_argv = previous["wrapped_argv"] if previous else record["original_argv"]
     current = ingress.unit_start_observation(unit)["argv"]
-    require(current in (record["original_argv"], record["wrapped_argv"]),
+    require(current in (prior_argv, record["wrapped_argv"]),
             "Native service start changed since review; inspect before activation")
     if record["phase"] == "configured":
-        for path, content in ((include, record["configuration"]), (dropin, record["override"])):
-            source.protected_root_artifact(path)
-            require(path.read_bytes() == content.encode(), f"Configured ingress file changed: {path}")
+        verify_activation_files(record, candidate_only=True)
         require(current == record["wrapped_argv"] and
                 ingress.checked_service_configuration(record["original_argv"], include)["shared_configuration_verified"],
                 "Configured native ingress differs from its reviewed start/configuration")
@@ -928,8 +1013,12 @@ def apply_direct_activation(state, state_path):
         require(observation["complete_inventory_verified"],
                 "Configured native reader group is not verified; inspect the retained service")
         return observation
+    verify_activation_files(record)
+    owned = list(activation_files(record))
+    candidate_was_loaded = current == record["wrapped_argv"] and all(
+        path.exists() and path.read_bytes() == candidate for path, candidate, _ in owned)
     try:
-        root_owned_file(include, record["configuration"].encode())
+        root_owned_file(include, owned[0][1], previous=owned[0][2])
         checked = ingress.checked_service_configuration(record["original_argv"], include)
         if checked.get("njs_unavailable"):
             raise MissingNjs("Actual native configuration cannot load the HTTP njs adapter")
@@ -937,28 +1026,52 @@ def apply_direct_activation(state, state_path):
                 "Native Nginx candidate or exact include was not verified; no configuration will be activated")
         source.protected_root_directory(dropin.parent.parent)
         dropin.parent.mkdir(mode=0o755, exist_ok=True)
-        root_owned_file(dropin, record["override"].encode())
-        execute(["systemctl", "daemon-reload"])
+        root_owned_file(dropin, owned[1][1], previous=owned[1][2])
+        if not candidate_was_loaded:
+            execute(["systemctl", "daemon-reload"])
         require(ingress.unit_start_observation(unit)["argv"] == record["wrapped_argv"],
                 "The native service did not load the exact reviewed start override")
-        # A lost acknowledgement is reconciled by the current exact reader
-        # group; do not restart a successfully enrolled service unnecessarily.
+        verify_activation_files(record, candidate_only=True)
         observation = direct_reader_observation(record)
-        if record["phase"] != "start-requested" or not observation["complete_inventory_verified"]:
-            record_activation_phase(state, state_path, "start-requested")
+        acknowledged = (candidate_was_loaded and record["phase"] == "start-requested"
+                        and "restart_from_invocation" in record
+                        and observation["complete_inventory_verified"]
+                        and observation.get("invocation")
+                        and observation["invocation"] != record["restart_from_invocation"])
+        if not acknowledged:
             current = ingress.native_service_state(unit)
+            snapshot = ingress.unit_process_snapshot(unit) if current["active"] == "active" else None
+            require(current["active"] != "active" or snapshot and snapshot.get("invocation"),
+                    "The existing native invocation cannot be observed before activation")
+            record["restart_from_invocation"] = snapshot["invocation"] if snapshot else None
+            record_activation_phase(state, state_path, "start-requested")
             execute(["systemctl", "restart" if current["active"] == "active" else "start", unit])
-            observation = service_readers(record)
+            observation = service_readers(record, different_from=record["restart_from_invocation"])
         require(observation["complete_inventory_verified"],
-                "The actual native service reader group is not enrolled in the current publication inode")
-        record_activation_phase(state, state_path, "configured")
-        return observation
+                "The actual new native service reader group is not enrolled in the current publication inode")
+        require(ingress.unit_start_observation(unit)["argv"] == record["wrapped_argv"],
+                "Native service start changed during activation")
+        verify_activation_files(record, candidate_only=True)
     except (InstallError, OSError, ValueError, KeyError, TypeError) as exc:
         try:
             rollback_direct_activation(state, state_path)
         except (InstallError, OSError, ValueError, KeyError, TypeError) as rollback:
             raise InstallError(f"Direct activation failed: {exc}; recovery is unresolved: {rollback}") from None
         raise
+    # Activation already happened. If the durable acknowledgement is lost,
+    # the retained start-requested phase and invocation evidence can reconcile
+    # it without a second restart or an unnecessary rollback.
+    committed = {key: value for key, value in record.items()
+                 if key not in ("previous", "refresh_selection", "refresh_tools",
+                                "prior_invocation", "restart_from_invocation", "rollback_restart_required")}
+    committed["phase"] = "configured"
+    if previous is not None:
+        committed.update(prior_active=previous["prior_active"], prior_enabled=previous["prior_enabled"])
+    atomic_json(state_path, {**state, "direct_activation": committed})
+    # Preserve the existing in-memory record identity for first-use callers.
+    record.clear()
+    record.update(committed)
+    return observation
 
 
 def verified_direct_certificate(host, pair):
@@ -1083,6 +1196,8 @@ def finish_direct_ingress(state, state_path, account, helper, archive, selection
         print("The native service will be enabled for boot if needed.")
         if not confirm("Activate the reviewed direct HTTPS profile?"):
             raise InstallCancelled("Direct HTTPS activation declined; native preparation is retained")
+        record["profile_sha256"] = selection.sha256
+        record["profile_files"] = source.protected_component_hashes(profile, source.DIRECT_INGRESS_FILES)
         state["direct_activation"] = record
         atomic_json(state_path, state)
     try:
@@ -1111,6 +1226,159 @@ def finish_direct_ingress(state, state_path, account, helper, archive, selection
         print("Native ingress is retained; check DNS, public routing and certificate trust, then repeat the exact installation.")
     print("Administrator sign-in and actual published content require separate verification.")
     print("Management command (authorized host operator): " + management_command(account, helper))
+
+
+def active_profile_matches(status, selection, files):
+    """Require a settled native observation of the independently admitted bytes."""
+    if (status.get("artifact") != selection.sha256 or not source.settled_active(status)
+            or status.get("direct_profile_files") != files):
+        return False
+    try:
+        source.verify_build(status["build"], selection)
+        return True
+    except (ValueError, KeyError, TypeError):
+        return False
+
+
+def retire_refresh_tools(state_path, selection, hashes):
+    """Retire only the now-unneeded exact protected recovery tools."""
+    try:
+        retained = read_state(state_path)
+        if retained is None or source.pending_ingress_refresh(retained) is not None:
+            return
+        tools = source.refresh_tools_path(selection)
+        require(source.protected_component_hashes(tools, source.INSTALLER_TOOLS) == hashes,
+                "Recovery tool bytes changed")
+        for name in source.INSTALLER_TOOLS:
+            (tools / Path(name).name).unlink()
+        tools.rmdir()
+        source.sync_dir(tools.parent)
+    except (OSError, ValueError, KeyError, TypeError):
+        print("Unused protected refresh tools remain retained; inspect their exact ownership before cleanup.")
+
+
+def report_refreshed_ingress(state, selection):
+    # Report current native scope and reachability separately; these probes
+    # do not prove administrator login or actual published content identity.
+    try:
+        account, helper, _, status = source.observe_runtime(state)
+        if status.get("artifact") != selection.sha256:
+            print("Native application selection changed during the host refresh; reopen management to observe the current adapter.")
+            return
+        observation = observe_management(account, helper, state["management_url"])
+        public = observe_publication(account, helper, state["public_url"])
+        print("Direct HTTPS management: " + observation["state"])
+        print("Direct HTTPS publication: " + public["state"])
+        print("Administrator sign-in and published content require separate verification.")
+    except (OSError, ValueError, KeyError, TypeError):
+        print("Protected native ingress was activated; current application reachability was not verified.")
+
+
+def refresh_direct_ingress(receipt=None):
+    """Explicit host-operator refresh; ordinary runtime updates remain independent."""
+    require(os.geteuid() == 0, "Direct ingress refresh needs an authorized root operator")
+    with state_lock() as state_path:
+        state = read_state(state_path)
+        require(source.first_use_complete(state) and state.get("ingress") == "direct",
+                "No completed installer-owned direct ingress")
+        pending = source.pending_ingress_refresh(state)
+        if pending is not None:
+            require(receipt is None, "A different ingress review is retained; reopen to recover it first")
+            selection = source.selection_record(pending["refresh_selection"])
+            hashes = pending["refresh_tools"]
+            require(source.protected_component_hashes(source.refresh_tools_path(selection), source.INSTALLER_TOOLS) == hashes,
+                    "Retained refresh tools are not verified")
+            # Restoration never needs the network or an accessible runtime.
+            # Both the predecessor's protected bytes and its owned native
+            # configuration must still be exact before restoration.
+            source.retained_profile(state, pending["previous"])
+            try:
+                if pending["phase"] == "rollback-required":
+                    rollback_direct_activation(state, state_path)
+                    print("Reviewed previous ingress restored.")
+                    return
+                try:
+                    _, _, _, status = source.observe_runtime(state)
+                    _, _, files = source.retained_profile(state, pending)
+                    matches = active_profile_matches(status, selection, files)
+                except (OSError, ValueError, KeyError, TypeError):
+                    matches = False
+                if not matches:
+                    rollback_direct_activation(state, state_path)
+                    print("Exact active candidate is no longer verified; reviewed previous ingress restored.")
+                    return
+                result = apply_direct_activation(state, state_path)
+                require(result["complete_inventory_verified"], "Retained candidate activation was not confirmed")
+                print("Reviewed protected direct ingress refresh verified.")
+                report_refreshed_ingress(state, selection)
+            finally:
+                retire_refresh_tools(state_path, selection, hashes)
+            return
+        require(receipt is not None, "No retained ingress refresh to resume")
+        archive, selection = resolve_receipt(receipt)
+        _, _, _, status = source.observe_runtime(state)
+        observed = source.observe_direct_profile(state, status)
+        if observed["state"] == "profile-bytes-match":
+            print("Protected ingress adapter already matches the active artifact; no service change requested.")
+            return
+        require(observed["state"] == "profile-refresh-needed",
+                "Current protected and active adapter evidence must be verified before refresh")
+        previous = state["direct_activation"]
+        digest, _, files = source.retained_profile(state, previous)
+        previous = {**previous, "profile_sha256": digest, "profile_files": files}
+        profile = source.admit_ingress_profile(archive, selection, STATE)
+        candidate_files = source.protected_component_hashes(profile, source.DIRECT_INGRESS_FILES)
+        require(active_profile_matches(status, selection, candidate_files),
+                "The independently verified official adapter differs from the settled active artifact")
+        if files == candidate_files:
+            print("Protected ingress adapter already matches the selected bytes; no service change requested.")
+            return
+        certificates = state["direct_certificates"]
+        def plan():
+            return direct_activation_plan(state, profile, certificates, previous["addresses"],
+                                          unit=previous["unit"],
+                                          include_dir=Path(previous["include"]).parent,
+                                          systemd_dir=Path(previous["dropin"]).parent.parent,
+                                          previous=previous)
+        reviewed = plan()
+        print("\nReview protected direct ingress refresh")
+        print(f"Exact active release: {selection.tag} ({selection.sha256})")
+        print(f"Current protected adapter: {digest}")
+        print("Changed adapter components: " + ", ".join(
+            name for name in sorted(candidate_files) if candidate_files[name] != files[name]))
+        print(f"Native service: {reviewed['unit']} ({reviewed['prior_active']})")
+        print(f"Owned include: {reviewed['include']}")
+        print(f"Owned start override: {reviewed['dropin']}")
+        print("Only these reviewed installer-owned files change. The native service will restart or start; sibling virtual hosts may be briefly affected.")
+        print("On failure the exact previous files and native service state will be restored. No application update or database change is requested.")
+        if not confirm("Apply the reviewed protected ingress refresh?"):
+            raise InstallCancelled("Ingress refresh declined; current native ingress retained")
+        # The root installer lock does not block ordinary native updates.
+        # Reobserve immediately before the host effect, and diagnose drift
+        # rather than imposing a new update restriction.
+        _, _, _, current = source.observe_runtime(state)
+        require(active_profile_matches(current, selection, candidate_files) and plan() == reviewed,
+                "Active artifact or native ingress changed during review; reopen the installer")
+        require(source.retained_profile(state, previous)[2] == files,
+                "Previous protected adapter changed during review")
+        require(source.protected_component_hashes(profile, source.DIRECT_INGRESS_FILES) == candidate_files,
+                "Candidate protected adapter changed during review")
+        # Retain only the exact small verified coordinator inventory needed
+        # to reconcile an interruption offline. Never import runtime files.
+        tools = source.materialize_verified_files(archive, selection, source.refresh_tools_path(selection),
+                                                 source.INSTALLER_TOOLS, purpose="refresh tool")
+        hashes = source.protected_component_hashes(tools, source.INSTALLER_TOOLS)
+        reviewed.update(profile_sha256=selection.sha256, profile_files=candidate_files,
+                        refresh_selection=selection.record(), refresh_tools=hashes)
+        atomic_json(state_path, {**state, "direct_activation": reviewed})
+        state["direct_activation"] = reviewed
+        try:
+            result = apply_direct_activation(state, state_path)
+            require(result["complete_inventory_verified"], "Candidate activation was not confirmed")
+            print("Reviewed protected direct ingress refresh verified.")
+            report_refreshed_ingress(state, selection)
+        finally:
+            retire_refresh_tools(state_path, selection, hashes)
 
 
 def install(receipt):
@@ -1210,10 +1478,20 @@ def install(receipt):
 def main():
     os.umask(0o077)
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--receipt", type=Path, required=True)
+    parser.add_argument("--receipt", type=Path)
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--refresh-ingress", action="store_true")
+    mode.add_argument("--resume-ingress", action="store_true")
     args = parser.parse_args()
+    if args.resume_ingress and args.receipt is not None:
+        parser.error("A retained ingress recovery does not select another receipt")
+    if not args.resume_ingress and args.receipt is None:
+        parser.error("--receipt is required")
     try:
-        install(args.receipt.absolute())
+        if args.resume_ingress or args.refresh_ingress:
+            refresh_direct_ingress(args.receipt.absolute() if args.receipt else None)
+        else:
+            install(args.receipt.absolute())
     except (InstallCancelled, PreviousInput) as exc:
         print("Cancelled" + (f": {exc}" if str(exc) else "") +
               "; retained preparation, if any, can be resumed.")

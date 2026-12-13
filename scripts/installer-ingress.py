@@ -536,8 +536,8 @@ def service_reader_observation(publication, unit, *, snapshot=unit_process_snaps
         except OSError:
             verified = False
     return {**readers, "state": "unit-readers-observed" if verified else "reader-enrollment-unverified",
-            "unit": unit, "main_pid": before["main_pid"], "complete_inventory_verified": verified,
-            "inventory_scope": "selected-systemd-unit"}
+            "unit": unit, "main_pid": before["main_pid"], "invocation": before["invocation"],
+            "complete_inventory_verified": verified, "inventory_scope": "selected-systemd-unit"}
 
 
 def adapter_observation(profile, manifest=None):
