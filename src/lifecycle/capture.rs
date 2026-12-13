@@ -3,6 +3,7 @@
 //! database semantics, hard links and relative publication links. The outer
 //! archive contains only explicit logical components, never installation
 //! configuration, deployment credentials, Control DB or browser sessions.
+use super::postgres::Postgres;
 use crate::{
     config::topology::{Scope, Topology},
     digest,
@@ -13,12 +14,11 @@ use serde::{Deserialize, Serialize};
 use std::{
     collections::BTreeMap,
     fs::{self, File},
-    io::{Read, Write},
+    io::Read,
     path::{Path, PathBuf},
     process::{Command, Stdio},
 };
-use tempfile::{NamedTempFile, TempDir};
-use url::{Host, Url};
+use tempfile::NamedTempFile;
 use uuid::Uuid;
 use zip::{CompressionMethod, ZipArchive, ZipWriter, write::SimpleFileOptions};
 
@@ -128,144 +128,6 @@ fn zip_error(error: impl std::fmt::Display) -> Error {
     Error::msg(format!("Site capture ZIP: {error}"))
 }
 
-fn decoded(value: &str) -> Result<String> {
-    percent_encoding::percent_decode_str(value)
-        .decode_utf8()
-        .map(|value| value.into_owned())
-        .map_err(|_| Error::msg("PostgreSQL connection cannot be represented by native tools"))
-}
-
-/// libpq does not expand a URI placed in PGDATABASE. A private service
-/// file and explicit service name avoid exposing the protected DSN in argv
-/// or retaining it in the portable bundle. Preserve supplied options;
-/// native client verification diagnoses options it cannot support.
-struct Postgres {
-    _directory: TempDir,
-    service: PathBuf,
-    password: Option<String>,
-    protected_values: Vec<String>,
-}
-
-impl Postgres {
-    fn new(dsn: &str) -> Result<Self> {
-        let url =
-            Url::parse(dsn).map_err(|_| Error::msg("Invalid protected PostgreSQL connection"))?;
-        let mut options = BTreeMap::new();
-        if let Some(host) = url.host() {
-            let host = match host {
-                Host::Domain(value) => decoded(value)?,
-                Host::Ipv4(value) => value.to_string(),
-                Host::Ipv6(value) => value.to_string(),
-            };
-            options.insert("host".to_owned(), host);
-        }
-        if let Some(port) = url.port() {
-            options.insert("port".to_owned(), port.to_string());
-        }
-        if !url.username().is_empty() {
-            options.insert("user".to_owned(), decoded(url.username())?);
-        }
-        if let Some(password) = url.password() {
-            options.insert("password".to_owned(), decoded(password)?);
-        }
-        let database = decoded(url.path().strip_prefix('/').unwrap_or(url.path()))?;
-        if !database.is_empty() {
-            options.insert("dbname".to_owned(), database);
-        }
-        for (key, value) in url.query_pairs() {
-            options.insert(key.into_owned(), value.into_owned());
-        }
-        let password = options.remove("password");
-        let mut protected_values = vec![dsn.to_owned()];
-        if let Some(password) = &password {
-            protected_values.push(password.clone());
-        }
-        if let Some(password) = options.get("sslpassword") {
-            protected_values.push(password.clone());
-        }
-        let directory = tempfile::tempdir()?;
-        let service = directory.path().join("pg_service.conf");
-        let mut file = File::create_new(&service)?;
-        writeln!(file, "[achrix]")?;
-        for (key, value) in options {
-            if key.is_empty()
-                || !key.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'_')
-                || value.contains(['\r', '\n', '\0'])
-                || value.trim() != value
-            {
-                return Err(Error::msg(
-                    "PostgreSQL connection contains an option that cannot be represented by a native service file; use a compatible native connection configuration",
-                ));
-            }
-            writeln!(file, "{key}={value}")?;
-        }
-        file.sync_all()?;
-        Ok(Self {
-            _directory: directory,
-            service,
-            password,
-            protected_values,
-        })
-    }
-
-    fn command(&self, name: &str) -> Command {
-        let mut command = Command::new(name);
-        // Do not let an unrelated shell's libpq environment select another
-        // database or password. The protected selected connection owns it.
-        for (key, _) in std::env::vars_os() {
-            if key.to_string_lossy().starts_with("PG") {
-                command.env_remove(key);
-            }
-        }
-        command.env("PGSERVICEFILE", &self.service);
-        if let Some(password) = &self.password {
-            command.env("PGPASSWORD", password);
-        }
-        command.args(["--dbname=service=achrix", "--no-password"]);
-        command
-    }
-
-    fn diagnostic(&self, value: &[u8]) -> String {
-        let mut value = String::from_utf8_lossy(value).into_owned();
-        for secret in self
-            .protected_values
-            .iter()
-            .filter(|value| !value.is_empty())
-        {
-            value = value.replace(secret, "[redacted]");
-        }
-        value.trim().to_owned()
-    }
-
-    fn verify(&self, observed: &str) -> Result<()> {
-        self.verify_query(IDENTITY_SQL, observed)
-    }
-
-    fn verify_query(&self, sql: &str, observed: &str) -> Result<()> {
-        let output = self
-            .command("psql")
-            .args(["-X", "-A", "-t", "-v", "ON_ERROR_STOP=1", "-c", sql])
-            .output()
-            .map_err(|e| Error::msg(format!("Cannot run native psql: {e}")))?;
-        if !output.status.success() {
-            return Err(Error::msg(format!(
-                "Native PostgreSQL connection verification failed: {}",
-                self.diagnostic(&output.stderr)
-            )));
-        }
-        let actual = String::from_utf8(output.stdout)
-            .map_err(|_| Error::msg("Invalid native PostgreSQL identity output"))?;
-        let actual: serde_json::Value = serde_json::from_str(actual.trim())?;
-        let expected: serde_json::Value = serde_json::from_str(observed)?;
-        if actual != expected {
-            return Err(Error::msg(
-                "Native PostgreSQL tools resolved a different database/role/ownership than the selected site",
-            ));
-        }
-        Ok(())
-    }
-}
-
 fn options() -> SimpleFileOptions {
     SimpleFileOptions::default()
         .compression_method(CompressionMethod::Stored)
@@ -337,7 +199,7 @@ fn write_bundle(
     postgres: Postgres,
     observed: String,
 ) -> Result<Capture> {
-    postgres.verify(&observed)?;
+    postgres.verify_query(IDENTITY_SQL, &observed)?;
     let parent = output.parent().expect("absolute capture output");
     let mut pending = NamedTempFile::new_in(parent)?;
     {

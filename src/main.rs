@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MPL-2.0
 use app::config::topology::{Scope, Topology};
 use laravel::{Error, Result, config::Env};
-use std::{path::PathBuf, process::ExitCode};
+use std::{io::Read, path::PathBuf, process::ExitCode};
 
 fn run() -> Result<ExitCode> {
     let args: Vec<_> = std::env::args().skip(1).collect();
@@ -13,6 +13,22 @@ fn run() -> Result<ExitCode> {
     }
     if args.as_slice() == ["--version"] {
         println!("AChrix {}", env!("CARGO_PKG_VERSION"));
+        return Ok(ExitCode::SUCCESS);
+    }
+    if let [flag, public, management] = args.as_slice()
+        && flag == "--validate-install-bindings"
+    {
+        let preview = app::sites::binding::installation_preview(public, management)?;
+        println!("{}", serde_json::to_string(&preview)?);
+        return Ok(ExitCode::SUCCESS);
+    }
+    if args.as_slice() == ["--probe-install-database"] {
+        let mut dsn = String::new();
+        std::io::stdin().read_to_string(&mut dsn)?;
+        println!(
+            "{}",
+            serde_json::to_string(&app::lifecycle::installation_database_probe(&dsn)?)?
+        );
         return Ok(ExitCode::SUCCESS);
     }
     let env = Env::from_process();

@@ -27,7 +27,7 @@ class FirstUseTests(unittest.TestCase):
                       'public_url': 'http://127.0.0.1:8010/',
                       'management_url': 'http://127.0.0.1:8010/management'}
         self.cluster = {'port': 5432}
-        self.account = object()
+        self.account = SimpleNamespace(pw_uid=1000, pw_name="fixture", pw_dir="/fixture")
         self.path = Path('/fixture/topology.json')
         self.state_path = Path('/fixture/installation.json')
         self.files = {}
@@ -162,14 +162,65 @@ class FirstUseTests(unittest.TestCase):
 
     def test_database_probe_uses_runtime_identity_and_private_connection(self):
         dsn = 'postgres://test:fixture@localhost/test'
-        with patch.object(installer, 'user_run', return_value=b'true\n') as run, \
+        identity = {'owned': True, 'database_oid': 100, 'role': 'test', 'address': '127.0.0.1', 'port': 5432}
+        selection = SimpleNamespace(name='fixture.tar.gz', sha256='a'*64, source_commit='b'*40,
+                                    target='x86_64-unknown-linux-gnu', version='0.1.0')
+        build = {'source_commit': selection.source_commit, 'target': selection.target,
+                 'version': selection.version, 'profile': 'release'}
+        helper = Path('/fixture/tools/host-lifecycle.py')
+        receipt = Path('/fixture/fixture.tar.gz.release.json')
+        with patch.object(installer, 'user_run', return_value=json.dumps({'build': build, 'database': identity}).encode()) as run, \
                 patch.object(installer, 'execute') as root:
-            installer.test_db(self.account, dsn)
+            self.assertEqual(installer.test_db(self.account, helper, receipt, selection, dsn), identity)
             root.assert_not_called()
             self.assertIs(run.call_args.args[0], self.account)
             self.assertNotIn(dsn, run.call_args.args[1])
-            self.assertEqual(run.call_args.kwargs['extra_env'], {'PGDATABASE': dsn})
+            self.assertEqual(run.call_args.kwargs['data'], dsn.encode())
             self.assertTrue(run.call_args.kwargs['confidential'])
+
+    def test_same_observed_database_or_owner_is_not_independent(self):
+        control = {'database_oid': 100, 'role': 'control', 'address': '127.0.0.1', 'port': 5432}
+        site = {**control, 'database_oid': 101, 'role': 'site'}
+        installer.verify_independent_databases(control, site)
+        for invalid in (control, {**site, 'role': 'control'}, {**site, 'database_oid': 100}):
+            with self.assertRaisesRegex(installer.InstallError, 'independent'):
+                installer.verify_independent_databases(control, invalid)
+        installer.verify_independent_databases(control, {**control, 'address': '127.0.0.2'})
+
+    def test_back_and_cancel_preserve_inputs_and_identity(self):
+        selection = SimpleNamespace(tag='v-fixture', channel='development', record=lambda: {})
+        with patch('builtins.input', side_effect=['remote', 'external', 'https://first.test/',
+                                                ':back', '', 'https://first.test/admin']), \
+                patch.object(installer, 'choose_port', return_value=8010), redirect_stdout(StringIO()):
+            state = installer.collect(selection)
+        self.assertEqual(state['public_url'], 'https://first.test/')
+        self.assertEqual(state['management_url'], 'https://first.test/admin')
+        with patch('builtins.input', side_effect=['', '', '', ':cancel']), redirect_stdout(StringIO()):
+            with self.assertRaises(installer.InstallCancelled):
+                installer.collect(selection, state)
+        self.assertEqual(self.events, [])
+        with patch('builtins.input', side_effect=['', '', '', 'https://first.test/manage']), redirect_stdout(StringIO()):
+            changed = installer.collect(selection, state)
+        self.assertEqual(changed['installation'], state['installation'])
+        self.assertEqual(changed['site'], state['site'])
+        self.assertEqual(changed['management_url'], 'https://first.test/manage')
+
+    def test_native_preview_is_anchored_before_database_preparation(self):
+        selection = SimpleNamespace(name='fixture.tar.gz', sha256='a'*64, source_commit='b'*40,
+                                    target='x86_64-unknown-linux-gnu', version='0.1.0')
+        build = {'source_commit': selection.source_commit, 'target': selection.target,
+                 'version': selection.version, 'profile': 'release'}
+        binding = {'public_url': self.state['public_url'], 'management_url': self.state['management_url'], 'hosts': ['127.0.0.1']}
+        helper = Path('/fixture/tools/host-lifecycle.py')
+        receipt = Path('/fixture/fixture.tar.gz.release.json')
+        with patch.object(installer, 'user_run', return_value=json.dumps({'build': build, 'bindings': binding}).encode()):
+            self.assertEqual(installer.preview_installation(self.account, helper, receipt, selection, self.state, self.state_path), binding)
+            self.assertEqual(self.durable['native_binding_preview'], binding)
+            installer.preview_installation(self.account, helper, receipt, selection, self.state, self.state_path)
+            self.assertEqual(self.events, ['record'])
+        with patch.object(installer, 'user_run', return_value=json.dumps({'build': build, 'bindings': {**binding, 'management_url': 'http://127.0.0.1:8010/other'}}).encode()):
+            with self.assertRaisesRegex(installer.InstallError, 'preview changed'):
+                installer.preview_installation(self.account, helper, receipt, selection, self.state, self.state_path)
 
 
 if __name__ == '__main__':

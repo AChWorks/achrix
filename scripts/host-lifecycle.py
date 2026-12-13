@@ -326,8 +326,7 @@ class Installation:
                 release_module().verify_build(build, release)
             # Only execute the selected artifact after exact trusted digest
             # and inventory verification; check actual native compatibility.
-            info = json.loads(run([tree / "achrix", "--build-info"], capture=True).stdout)
-            require(info == build, "Compiled artifact identity differs from manifest")
+            release_module().native_build_info(tree / "achrix", build)
             require(not (tree / "storage").exists(), "Artifact must not contain mutable application storage")
             (tree / "storage").symlink_to(self.storage, target_is_directory=True)
             for folder, _, files in os.walk(tree, topdown=False, followlinks=False):

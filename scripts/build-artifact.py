@@ -65,7 +65,8 @@ def collect_files(binary, notices):
              "scripts/check-artifact.py": ROOT / "scripts/check-artifact.py",
              "scripts/release-source.py": ROOT / "scripts/release-source.py",
              "scripts/install-host.py": ROOT / "scripts/install-host.py",
-             "scripts/installer-prerequisites.py": ROOT / "scripts/installer-prerequisites.py"}
+             "scripts/installer-prerequisites.py": ROOT / "scripts/installer-prerequisites.py",
+             "scripts/installer-ingress.py": ROOT / "scripts/installer-ingress.py"}
     for name in ("LICENSE", "THIRD_PARTY_NOTICES.md", "TRADEMARKS.md"):
         files[name] = ROOT / name
     for name in ("inventory.json", "NOTICES.txt"):

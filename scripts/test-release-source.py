@@ -85,6 +85,39 @@ class FixtureGitHub:
 
 
 class ReleaseTests(unittest.TestCase):
+    def test_retained_install_selection_does_not_switch_to_new_latest(self):
+        api = FixtureGitHub()
+        old = release_source.resolve(api, "development", "development-old", TARGET)
+        state = {"selection": old.record()}
+        self.assertEqual(release_source.installer_selection(api, "development", None, TARGET, state), old)
+        with self.assertRaisesRegex(ValueError, "Retained installation uses"):
+            release_source.installer_selection(api, "development", "development-current", TARGET, state)
+        with self.assertRaisesRegex(ValueError, "Retained installation uses"):
+            release_source.installer_selection(api, "stable", None, TARGET, state)
+        api.asset = {**api.asset, "id": 82}
+        api.asset_list = [api.asset]
+        with self.assertRaisesRegex(ValueError, "identity has changed"):
+            release_source.installer_selection(api, "development", None, TARGET, state)
+
+    def test_installer_launcher_refuses_implicit_elevation_and_unadmitted_release(self):
+        api = FixtureGitHub()
+        with patch.object(release_source.os, "geteuid", return_value=1000), \
+                patch.object(release_source.subprocess, "run") as run:
+            with self.assertRaisesRegex(ValueError, "authorized root operator"):
+                release_source.launch_install(api, "development", None)
+            run.assert_not_called()
+        # Exercise only the launcher decision/dispatch contract using mock
+        # process execution; do not run any privileged coordinator.
+        with patch.object(release_source.os, "geteuid", return_value=0), \
+                patch.object(release_source, "host_target", return_value=TARGET), \
+                patch.object(release_source, "read_installer_state", return_value=None), \
+                patch.object(release_source, "protected_root_directory"), \
+                patch.object(release_source, "bootstrap", side_effect=ValueError("bad inventory")), \
+                patch.object(release_source.subprocess, "run") as run:
+            with self.assertRaisesRegex(ValueError, "bad inventory"):
+                release_source.launch_install(api, "development", None)
+            run.assert_not_called()
+
     def test_stable_development_and_explicit_tag(self):
         api = FixtureGitHub()
         stable = release_source.resolve(api, "stable", None, TARGET)

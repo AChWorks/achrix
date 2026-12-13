@@ -107,6 +107,36 @@ fi
 # migration and management regressions below keep their independent state.
 export GUIDED_TOPOLOGY_FILE="$work/guided.json"
 export GUIDED_EXPANDED_TOPOLOGY_FILE="$work/guided-expanded.json"
+# First-use uses the same protected libpq service-file path as native capture.
+# Exercise real server/client compatibility before any guided migration.
+python3 - "$app" "$GUIDED_TOPOLOGY_FILE" <<'PYPROBE'
+import json, subprocess, sys
+from urllib.parse import urlsplit, urlunsplit
+app, path = sys.argv[1:]
+topology = json.load(open(path))
+urls = [topology["control_database_url"], topology["sites"][0]["database_url"]]
+identities = []
+for url in urls:
+    result = subprocess.run([app, "--probe-install-database"], input=url,
+                            text=True, capture_output=True)
+    if result.returncode:
+        raise SystemExit("Native installer database probe failed: " + result.stderr)
+    identity = json.loads(result.stdout)
+    assert identity["owned"] is True and identity["database"] == urlsplit(url).path[1:]
+    assert identity["role"] == urlsplit(url).username and int(identity["database_oid"]) > 0
+    assert url not in result.stdout and urlsplit(url).password not in result.stdout
+    identities.append(identity)
+assert identities[0]["database_oid"] != identities[1]["database_oid"]
+parts = urlsplit(urls[0])
+bad_secret = "synthetic-invalid-install-password"
+wrong = urlunsplit((parts.scheme, f"{parts.username}:{bad_secret}@{parts.hostname}:{parts.port}", parts.path, parts.query, ""))
+failed = subprocess.run([app, "--probe-install-database"], input=wrong, text=True, capture_output=True)
+assert failed.returncode != 0 and not failed.stdout
+assert bad_secret not in failed.stderr and wrong not in failed.stderr
+print("PASS: native first-use PostgreSQL identity, actual pg_dump/pg_restore schema compatibility, and protected invalid credentials")
+PYPROBE
+test "$(admin -At -d "${prefix}_guided_control" -c "SELECT to_regclass('public.migrations') IS NULL")" = t
+test "$(admin -At -d "${prefix}_guided_site" -c "SELECT to_regclass('public.migrations') IS NULL")" = t
 expect_failure guided-no-interaction "without an interactive terminal" env ACHRIX_TOPOLOGY_FILE="$GUIDED_TOPOLOGY_FILE" "$app" achrix:setup --no-interaction </dev/null
 expect_failure guided-stale-plan "Protected topology changed" env ACHRIX_TOPOLOGY_FILE="$GUIDED_TOPOLOGY_FILE" ACHRIX_MIGRATION_TARGET=control ACHRIX_EXPECT_TOPOLOGY_REVISION=stale "$app" migrate --force
 BCRYPT_ROUNDS=4 cargo test --locked --test guided_setup postgres_guided_setup -- --ignored --nocapture

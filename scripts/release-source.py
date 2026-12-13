@@ -1,10 +1,11 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: MPL-2.0
-"""Standalone official AChrix release and bootstrap admission, without execution.
+"""Standalone official AChrix release admission and explicit installer entrypoint.
 
 This uses the official repository's HTTPS API, release asset digest and tag
 commit as its trust boundary. It is not an independent build attestation.
 The local host lifecycle remains the owner of installation and updates.
+Resolve/fetch/bootstrap/prepare-install do not provision a host.
 """
 import argparse
 from dataclasses import asdict, dataclass
@@ -15,6 +16,9 @@ from pathlib import Path, PurePosixPath
 import platform
 import re
 import shutil
+import stat
+import sys
+import subprocess
 import tarfile
 import tempfile
 from urllib.error import HTTPError, URLError
@@ -24,6 +28,7 @@ from urllib.request import HTTPRedirectHandler, Request, build_opener
 REPOSITORY = "AChWorks/achrix"
 API = f"https://api.github.com/repos/{REPOSITORY}"
 API_VERSION = "2022-11-28"
+INSTALLER_STATE = Path("/var/lib/achrix-installer/installation.json")
 DIGEST = r"[0-9a-f]{64}"
 COMMIT = r"[0-9a-f]{40}"
 # The existing builder owns this naming convention. Both published
@@ -243,13 +248,9 @@ class Selection:
                 **asdict(self)}
 
 
-def read_receipt(path):
-    """Read an operator-trusted local fetch receipt, not a signed document."""
-    require(path.is_file() and not path.is_symlink(), "Expected an ordinary local release receipt")
-    info = path.stat()
-    require(info.st_uid == os.getuid() and not info.st_mode & 0o022,
-            "Release receipt must be controlled by the current operator")
-    record = json.loads(path.read_text())
+def selection_record(record):
+    """Validate a recorded identity before using any of its paths or fields."""
+    require(isinstance(record, dict), "Expected a release selection record")
     selection = Selection(**{key: record[key] for key in Selection.__dataclass_fields__})
     require(record == selection.record(), "Unrecognized local release receipt")
     match = ASSET.fullmatch(selection.name)
@@ -263,6 +264,46 @@ def read_receipt(path):
             and match["target"] == selection.target and match["short"] == selection.source_commit[:12],
             "Local release receipt identity is inconsistent")
     return selection
+
+
+def read_receipt(path):
+    """Read an operator-trusted local fetch receipt, not a signed document."""
+    require(path.is_file() and not path.is_symlink(), "Expected an ordinary local release receipt")
+    info = path.stat()
+    require(info.st_uid == os.getuid() and not info.st_mode & 0o022,
+            "Release receipt must be controlled by the current operator")
+    return selection_record(json.loads(path.read_text()))
+
+
+def protected_root_directory(path):
+    """Root staging may have root-owned sticky ancestors, never a lower
+    privilege writable parent or a symbolic path component."""
+    path = path.absolute()
+    require(path == path.resolve(), "Use a canonical protected root staging directory")
+    for parent in (path, *path.parents):
+        info = parent.lstat()
+        require(stat.S_ISDIR(info.st_mode) and info.st_uid == 0 and
+                (not info.st_mode & 0o022 or (parent != path and info.st_mode & stat.S_ISVTX)),
+                "Root staging must remain under protected root-owned directories")
+
+
+def read_installer_state(path):
+    """One protected state reader for both selection and native coordinator."""
+    if not path.parent.exists() and not path.parent.is_symlink():
+        return None
+    directory = path.parent.lstat()
+    require(stat.S_ISDIR(directory.st_mode) and directory.st_uid == 0 and not directory.st_mode & 0o077,
+            "Installer state must be a protected root-owned directory")
+    if not path.exists() and not path.is_symlink():
+        return None
+    info = path.lstat()
+    require(stat.S_ISREG(info.st_mode) and info.st_uid == 0 and not info.st_mode & 0o077,
+            "Retained installer state is not a protected regular file")
+    state = json.loads(path.read_text())
+    require(isinstance(state, dict) and state.get("format") == "achrix-first-use-v1",
+            "Unknown retained installer state")
+    selection_record(state["selection"])
+    return state
 
 
 def verify_build(build, selection):
@@ -315,6 +356,63 @@ def verify_selection(path, selection, output=None, *, extract_files=None):
     build = verify(path, selection.sha256, output, source=selection.source_commit, extract_files=extract_files)
     verify_build(build, selection)
     return build
+
+
+def native_build_info(binary, expected):
+    """Check the real native loader and compiled identity, not a guessed ABI."""
+    try:
+        result = subprocess.run([str(binary), "--build-info"], text=True,
+                                capture_output=True, check=False)
+    except OSError as exc:
+        raise ValueError(f"Selected native executable cannot run on this host: {exc.strerror}") from None
+    require(result.returncode == 0,
+            f"Selected native executable failed its compatibility probe (exit {result.returncode}): {result.stderr.strip()}")
+    try:
+        actual = json.loads(result.stdout)
+    except (ValueError, TypeError):
+        raise ValueError("Selected executable did not return native build identity") from None
+    require(actual == expected, "Compiled artifact identity differs from manifest")
+    return actual
+
+
+def native_preflight(artifact, digest, source=None, selection=None, *, bindings=None, database_dsn=None):
+    """Exact, read-only compatibility preview under the current non-root user.
+
+    Build and address previews need no installation state. An optional DB
+    probe receives protected input on stdin and uses the existing native
+    connection and capture tools without provisioning.
+    """
+    require(os.geteuid() != 0, "Run native compatibility preview as an unprivileged operator")
+    # Preview from the selected download filesystem when writable, rather
+    # than misdiagnosing a separate noexec temporary mount as an ABI failure.
+    parent = artifact.parent if os.access(artifact.parent, os.W_OK) else None
+    with tempfile.TemporaryDirectory(prefix="achrix-native-preflight-", dir=parent) as tmp:
+        stage = Path(tmp) / "verified"
+        if selection is None:
+            expected = verify(artifact, digest, stage, source, extract_files={"achrix"})
+        else:
+            expected = verify_selection(artifact, selection, stage, extract_files={"achrix"})
+        binary = stage / "achrix"
+        result = {"build": native_build_info(binary, expected), "host_effects": False}
+        if bindings is not None:
+            completed = subprocess.run([str(binary), "--validate-install-bindings", *bindings],
+                                       text=True, capture_output=True, check=False)
+            require(completed.returncode == 0,
+                    "Native binding validation failed; review the website and management addresses")
+            try:
+                result["bindings"] = json.loads(completed.stdout)
+            except (ValueError, TypeError):
+                raise ValueError("Selected executable did not return a native binding preview") from None
+        if database_dsn is not None:
+            completed = subprocess.run([str(binary), "--probe-install-database"],
+                                       input=database_dsn, text=True, capture_output=True, check=False)
+            require(completed.returncode == 0,
+                    "Native PostgreSQL connection or client compatibility probe failed; inspect the selected database and installed tools")
+            try:
+                result["database"] = json.loads(completed.stdout)
+            except (ValueError, TypeError):
+                raise ValueError("Selected executable did not return a native database identity") from None
+        return result
 
 
 def sync_dir(path):
@@ -387,7 +485,7 @@ BOOTSTRAP_TOOLS = frozenset(("scripts/check-artifact.py", "scripts/release-sourc
                              "scripts/host-lifecycle.py"))
 
 
-INSTALLER_TOOLS = BOOTSTRAP_TOOLS | {"scripts/install-host.py", "scripts/installer-prerequisites.py"}
+INSTALLER_TOOLS = BOOTSTRAP_TOOLS | {"scripts/install-host.py", "scripts/installer-prerequisites.py", "scripts/installer-ingress.py"}
 
 
 def same_tool(path, expected):
@@ -448,11 +546,55 @@ def bootstrap(github, selection, directory, *, installer=False):
     return result
 
 
+def installer_selection(github, channel, tag, target, state):
+    if state is None:
+        return resolve(github, channel, tag, target)
+    retained = selection_record(state["selection"])
+    require(retained.target == target, "Retained installer target differs from this native host")
+    require(channel == retained.channel and (tag is None or tag == retained.tag),
+            f"Retained installation uses {retained.channel} / {retained.tag}; resume that selection or use native management")
+    selection = resolve(github, retained.channel, retained.tag, target)
+    require(selection == retained, "The retained exact release identity has changed; inspect the original installation")
+    return selection
+
+
+def launch_install(github, channel, tag, target=None):
+    """Explicit operator launch, not implicit elevation or a generic shell bridge.
+
+    The privileged coordinator is obtained exclusively from the exact admitted
+    official release. A fresh private directory prevents executing helpers or
+    reading archives from a lower-privilege user's mutable download path.
+    The coordinator still owns its reviewed host effects and non-root runtime.
+    """
+    require(os.geteuid() == 0, "Host installation needs an authorized root operator; prepare-install is available without elevation")
+    native_target = host_target()
+    require(target is None or target == native_target, "Installer target differs from this native host")
+    state = read_installer_state(INSTALLER_STATE)
+    selection = installer_selection(github, channel, tag, native_target, state)
+    # Use the host's protected sticky temporary directory, not an inherited
+    # caller-controlled TMPDIR, for this explicit root-operated entrypoint.
+    temporary_root = Path("/tmp")
+    info = temporary_root.lstat()
+    require(stat.S_ISDIR(info.st_mode) and info.st_uid == 0 and
+            (not info.st_mode & 0o022 or info.st_mode & stat.S_ISVTX),
+            "The host temporary directory is not protected for installer staging")
+    with tempfile.TemporaryDirectory(prefix="achrix-official-install-", dir=temporary_root) as temporary:
+        protected_root_directory(Path(temporary))
+        result = bootstrap(github, selection, Path(temporary), installer=True)
+        completed = subprocess.run([sys.executable, "-I", result["installer_helper"],
+                                    "--receipt", result["receipt"]], check=False,
+                                   env={"PATH": "/usr/sbin:/usr/bin:/sbin:/bin", "LC_ALL": "C.UTF-8"})
+        require(completed.returncode == 0,
+                f"Native host installer stopped (exit {completed.returncode}); inspect the reported stage and resume the exact selection")
+    return {"selection": selection.record(), "coordinator_exit": 0,
+            "note": "The coordinator reports the actual preparation or cancellation outcome; this return is not proof of login or public ingress."}
+
+
 def main():
     os.umask(0o077)
     parser = argparse.ArgumentParser(description=__doc__)
     sub = parser.add_subparsers(dest="operation", required=True)
-    for operation in ("resolve", "fetch", "bootstrap", "prepare-install"):
+    for operation in ("resolve", "fetch", "bootstrap", "prepare-install", "install"):
         cmd = sub.add_parser(operation)
         cmd.add_argument("--channel", choices=("stable", "development"), required=True)
         cmd.add_argument("--tag", help="exact published release tag; defaults to latest selected channel")
@@ -460,10 +602,21 @@ def main():
         cmd.add_argument("--timeout", type=float, default=30, help="network inactivity timeout in seconds")
         if operation in ("fetch", "bootstrap", "prepare-install"):
             cmd.add_argument("--output-dir", type=Path, required=True)
+        if operation == "prepare-install":
+            cmd.add_argument("--check-native", action="store_true", help="run the exact native compatibility preview as the current non-root user")
+            cmd.add_argument("--bindings", nargs=2, metavar=("WEBSITE", "MANAGEMENT"), help="validate both addresses using the selected native artifact")
     args = parser.parse_args()
     try:
         require(0 < args.timeout < float("inf"), "Choose a positive finite network timeout")
+        if args.operation == "prepare-install" and args.bindings:
+            require(args.check_native, "Use --check-native with --bindings")
+        if args.operation == "prepare-install" and args.check_native:
+            require(os.geteuid() != 0, "Run native compatibility preview as an unprivileged operator")
         github = GitHub(args.timeout)
+        if args.operation == "install":
+            result = launch_install(github, args.channel, args.tag, args.target)
+            print(json.dumps(result, sort_keys=True, indent=2))
+            return
         selection = resolve(github, args.channel, args.tag, args.target or host_target())
         if args.operation == "resolve":
             result = selection.record()
@@ -472,6 +625,9 @@ def main():
         else:
             result = bootstrap(github, selection, args.output_dir,
                                installer=args.operation == "prepare-install")
+            if args.operation == "prepare-install" and args.check_native:
+                result["native_preflight"] = native_preflight(Path(result["artifact"]),
+                    selection.sha256, selection=selection, bindings=args.bindings)
         print(json.dumps(result, sort_keys=True, indent=2))
     except (OSError, ValueError, KeyError, TypeError, tarfile.TarError) as exc:
         raise SystemExit(f"AChrix release source: {exc}") from None

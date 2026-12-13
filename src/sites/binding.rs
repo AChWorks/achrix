@@ -77,6 +77,20 @@ impl Binding {
     }
 }
 
+/// Read-only first-use binding preview, without a topology or database.
+/// The same parser owns the subsequent native registration. This preview
+/// does not grant ownership or replace the actual catalog review.
+pub fn installation_preview(public: &str, management: &str) -> Result<serde_json::Value> {
+    let public = Binding::parse(public)?;
+    let management = Binding::parse(management)?;
+    let hosts = std::collections::BTreeSet::from([public.hostname(), management.hostname()]);
+    Ok(serde_json::json!({
+        "public_url": public.address(),
+        "management_url": management.address(),
+        "hosts": hosts,
+    }))
+}
+
 pub(super) fn request_origin(origin: &str) -> Result<String> {
     Ok(Binding::from_parts(origin, "/")?.origin)
 }

@@ -3,8 +3,8 @@
 """First-use provisioning coordinator for the existing AChrix host lifecycle.
 
 Unqualified development candidate: local-evaluation / externally managed
-ingress only. Artifact preparation is wired; the official one-line execution
-journey and real host qualification are not complete. The native
+ingress only. Official launcher integration is under development; real host
+qualification is not complete. The native
 application owns migrations, registration, account setup and data. Host
 privilege is used for dedicated accounts, native packages and local DBs only.
 No binary, setup or maintenance command runs as root.
@@ -22,6 +22,7 @@ from pathlib import Path
 import pwd
 import re
 import secrets
+import shlex
 import socket
 import stat
 import subprocess
@@ -44,13 +45,21 @@ def sibling(name, file):
 prerequisites = sibling("installer_prerequisites", "installer-prerequisites.py")
 source = sibling("release_source", "release-source.py")
 
-STATE = Path("/var/lib/achrix-installer")
+STATE = source.INSTALLER_STATE.parent
 HOME = Path("/var/lib/achrix")
 USER = "achrix"
 ENV = {"PATH": "/usr/sbin:/usr/bin:/sbin:/bin", "LC_ALL": "C.UTF-8"}
 
 
 class InstallError(ValueError):
+    pass
+
+
+class InstallCancelled(Exception):
+    pass
+
+
+class PreviousInput(Exception):
     pass
 
 
@@ -118,14 +127,7 @@ def state_lock():
 
 
 def read_state(path):
-    if not path.exists() and not path.is_symlink():
-        return None
-    info = path.lstat()
-    require(stat.S_ISREG(info.st_mode) and info.st_uid == 0 and not info.st_mode & 0o077,
-            "Retained installer state is not a protected regular file")
-    state = json.loads(path.read_text())
-    require(state["format"] == "achrix-first-use-v1", "Unknown retained installer state")
-    return state
+    return source.read_installer_state(path)
 
 
 def service_account(state, *, create=True):
@@ -240,38 +242,75 @@ def address(value):
     return value
 
 
+def field_input(prompt):
+    value = input(prompt).strip()
+    if value == ":cancel":
+        raise InstallCancelled()
+    if value == ":back":
+        raise PreviousInput()
+    return value
+
+
 def ask_choice(prompt, choices, default=None):
     while True:
-        value = input(prompt).strip().lower() or default
+        value = field_input(prompt).lower() or default
         if value in choices:
             return value
         print("Choose " + " or ".join(choices) + ".")
 
 
-def ask_address(prompt):
+def ask_address(prompt, default=None):
     while True:
         try:
-            return address(input(prompt).strip())
+            return address(field_input(prompt) or default or "")
         except ValueError:
             print("Enter a valid HTTP(S) address without credentials, query or fragment.")
 
 
-def collect(selection):
+def collect(selection, retained=None):
     print("AChrix / First installation")
     print(f"Release: {selection.tag} ({selection.channel})")
-    db = ask_choice("Database [local / remote] (local): ", ("local", "remote"), "local")
-    profile = ask_choice("Ingress [local / external] (local): ", ("local", "external"), "local")
-    port = choose_port()
-    if profile == "local":
-        public = f"http://127.0.0.1:{port}/"
-        management = public + "management"
-    else:
-        public = ask_address("Website URL: ")
-        management = ask_address("Management URL: ")
-    return {"format": "achrix-first-use-v1", "installation": str(uuid.uuid4()),
-            "site": str(uuid.uuid4()), "selection": selection.record(), "database": db,
-            "ingress": profile, "port": port, "public_url": public,
-            "management_url": management}
+    print("Use :back to review the previous input or :cancel to stop.")
+    values = dict(retained or {})
+    values.setdefault("database", "local")
+    values.setdefault("ingress", "local")
+    if "port" not in values:
+        values["port"] = choose_port()
+    fields = ["database", "ingress", "public_url", "management_url"]
+    step = 0
+    while step < len(fields):
+        key = fields[step]
+        if step >= 2 and values["ingress"] == "local":
+            public = f"http://127.0.0.1:{values['port']}/"
+            values.update(public_url=public, management_url=public + "management")
+            break
+        default = values.get(key)
+        try:
+            if key == "database":
+                values[key] = ask_choice(f"Database [local / remote] ({default}): ", ("local", "remote"), default)
+            elif key == "ingress":
+                previous = default
+                values[key] = ask_choice(f"Ingress [local / external] ({default}): ", ("local", "external"), default)
+                if previous != values[key] and previous == "local":
+                    values.pop("public_url", None)
+                    values.pop("management_url", None)
+            else:
+                label = "Website URL" if key == "public_url" else "Management URL"
+                values[key] = ask_address(label + (f" ({default})" if default else "") + ": ", default)
+        except PreviousInput:
+            if step == 0:
+                raise InstallCancelled() from None
+            step -= 1
+            continue
+        step += 1
+    values.setdefault("format", "achrix-first-use-v1")
+    values.setdefault("installation", str(uuid.uuid4()))
+    values.setdefault("site", str(uuid.uuid4()))
+    values["selection"] = selection.record()
+    if values["database"] != "local":
+        values.pop("cluster", None)
+    values.pop("native_binding_preview", None)
+    return values
 
 
 def review(state, plan):
@@ -328,8 +367,11 @@ def cluster_for(state, observed):
         return online[0]
     for i, cluster in enumerate(online, 1):
         print(f"{i}. PostgreSQL {cluster['version']} / {cluster['name']} / port {cluster['port']}")
-    choice = ask_choice("Select the existing PostgreSQL cluster: ",
-                        tuple(str(i) for i in range(1, len(online) + 1)))
+    try:
+        choice = ask_choice("Select the existing PostgreSQL cluster: ",
+                            tuple(str(i) for i in range(1, len(online) + 1)))
+    except PreviousInput:
+        raise InstallCancelled() from None
     return online[int(choice) - 1]
 
 
@@ -340,7 +382,7 @@ def pg_admin(cluster, sql):
     return execute(argv, data=(sql + "\n").encode(), capture=True, confidential=True).decode().strip()
 
 
-def provision_database(state, account, cluster, label, dsn):
+def provision_database(state, cluster, label, dsn, probe):
     url = urlsplit(dsn)
     role = url.username
     password = url.password
@@ -380,31 +422,44 @@ def provision_database(state, account, cluster, label, dsn):
     pg_admin(cluster, f"REVOKE CONNECT ON DATABASE {name} FROM PUBLIC;")
     # Check actual authentication as the intended owner, not merely the
     # presence of the client binary. Native host-plan checks schema/identity.
-    test_db(account, dsn)
+    return probe(dsn)
 
 
-def test_db(account, dsn):
-    url = urlsplit(dsn)
-    require(url.scheme in ("postgres", "postgresql") and url.hostname,
-            "Expected a PostgreSQL connection URL")
-    # Match the native owner/public-schema contract for existing databases.
-    # Generated local roles are independently checked for their exact least-
-    # privilege shape; do not reject a compatible existing owner solely for
-    # additional role attributes that the native contract does not prohibit.
-    query = ("SELECT (d.datdba=r.oid AND r.rolcanlogin AND NOT r.rolsuper "
-             "AND current_schema()='public')::text FROM pg_database d JOIN pg_roles r "
-             "ON r.rolname=current_user WHERE d.datname=current_database()")
-    # The connection URL is operator input, not host authority. Connect only
-    # as the dedicated runtime account. Do not expose it in command arguments.
-    result = user_run(account, ["psql", "-X", "-qAt", "-w", "-c", query],
-                      extra_env={"PGDATABASE": dsn}, capture=True, confidential=True)
-    require(result.strip() == b"true", "Database connection must use its non-superuser owner and public schema")
+def test_db(account, helper, receipt, selection, dsn):
+    # The compiled native connection helper already owns libpq URI handling,
+    # private service files and redaction for capture/restore. A URI in
+    # PGDATABASE is not expanded by libpq, so do not duplicate that parser.
+    archive = receipt.parent / selection.name
+    try:
+        raw = user_run(account, [sys.executable, "-I", helper.with_name("check-artifact.py"),
+                                archive, "--sha256", selection.sha256, "--source", selection.source_commit,
+                                "--check-native", "--probe-database"],
+                       data=dsn.encode(), capture=True, confidential=True)
+        result = json.loads(raw)
+        source.verify_build(result["build"], selection)
+        identity = result["database"]
+        require(isinstance(identity, dict) and identity.get("owned") is True,
+                "Database connection must use its non-superuser owner and public schema")
+        return identity
+    except (InstallError, ValueError, KeyError, TypeError):
+        raise InstallError("Cannot verify the selected PostgreSQL database and native client tools; check endpoint, authentication, ownership and pg_dump/pg_restore compatibility") from None
+
+
+def verify_independent_databases(control, site):
+    # Equal observed server endpoints and database/role identities cannot
+    # satisfy the separate owner/resource contract. Native ownership admission
+    # still checks the actual targets and retained schema before migrations.
+    same_endpoint = (control["address"] is not None and control["port"] is not None
+                     and (control["address"], control["port"]) == (site["address"], site["port"]))
+    require(not same_endpoint or (control["database_oid"] != site["database_oid"] and
+                                  control["role"] != site["role"]),
+            "Control and site must have independent databases and owners")
 
 
 def initial_topology(state, urls):
     return {"installation_id": state["installation"], "control_database_url": urls["control"],
-            "trusted_hosts": sorted({"127.0.0.1", urlsplit(state["public_url"]).hostname,
-                                     urlsplit(state["management_url"]).hostname}),
+            "trusted_hosts": sorted({"127.0.0.1", *state.get("native_binding_preview", {}).get("hosts",
+                                     [urlsplit(state["public_url"]).hostname, urlsplit(state["management_url"]).hostname])}),
             "trusted_proxies": ["127.0.0.1"] if state["ingress"] == "external" else [],
             "sites": [{"id": state["site"], "database_url": urls["site"],
                        "private_root": str(HOME / "private"),
@@ -444,14 +499,14 @@ def anchored_config(state, account, state_path, path, key, generate):
     return raw
 
 
-def prepare_topology(state, account, cluster, state_path, topology_path):
+def prepare_topology(state, account, cluster, state_path, topology_path, probe=None):
     def generate():
         if state["database"] == "remote":
             urls = {"control": secret_input("Existing Control database URL (hidden): "),
                     "site": secret_input("Existing site database URL (hidden): ")}
             require(urls["control"] != urls["site"], "Control and site databases must be independent")
-            for dsn in urls.values():
-                test_db(account, dsn)
+            require(probe is not None, "Native database compatibility probe is required")
+            verify_independent_databases(probe(urls["control"]), probe(urls["site"]))
         else:
             urls = local_urls(state, cluster["port"])
         return topology_bytes(initial_topology(state, urls))
@@ -471,11 +526,11 @@ def prepare_environment(state, account, state_path, environment_path):
     anchored_config(state, account, state_path, environment_path, "environment", generate)
 
 
-def prepare_config(state, account, cluster, state_path):
+def prepare_config(state, account, cluster, state_path, probe):
     config = HOME / "config"
     topology_path = config / "topology.json"
     environment_path = config / "runtime.env"
-    topology = prepare_topology(state, account, cluster, state_path, topology_path)
+    topology = prepare_topology(state, account, cluster, state_path, topology_path, probe)
     prepare_environment(state, account, state_path, environment_path)
     user_run(account, [sys.executable, "-c",
                        "import os,pathlib,stat,sys; os.umask(0o077); "
@@ -484,9 +539,10 @@ def prepare_config(state, account, cluster, state_path):
                        "or sys.exit('Unowned site directory')) for p in map(pathlib.Path,sys.argv[1:])]",
                        HOME / "private", HOME / "publication"])
     if state["database"] == "local":
-        for label, dsn in (("control", topology["control_database_url"]),
-                           ("site", topology["sites"][0]["database_url"])):
-            provision_database(state, account, cluster, label, dsn)
+        identities = [provision_database(state, cluster, label, dsn, probe)
+                      for label, dsn in (("control", topology["control_database_url"]),
+                                         ("site", topology["sites"][0]["database_url"]))]
+        verify_independent_databases(*identities)
     return topology_path, environment_path
 
 
@@ -520,19 +576,60 @@ def admit_runtime(account, archive, selection):
     return tools / "host-lifecycle.py", receipt
 
 
+def preview_installation(account, helper, receipt, selection, state, state_path):
+    archive = receipt.parent / selection.name
+    try:
+        raw = user_run(account, [sys.executable, "-I", helper.with_name("check-artifact.py"),
+                                archive, "--sha256", selection.sha256, "--source", selection.source_commit,
+                                "--check-native", "--bindings", state["public_url"], state["management_url"]], capture=True)
+        result = json.loads(raw)
+        source.verify_build(result["build"], selection)
+        binding = result["bindings"]
+        require(isinstance(binding["hosts"], list) and all(isinstance(h, str) for h in binding["hosts"]),
+                "Native binding preview did not return hostnames")
+        for field in ("public_url", "management_url"):
+            address(binding[field])
+    except (InstallError, ValueError, KeyError, TypeError):
+        raise InstallError("Native executable or binding preview failed; inspect the exact artifact/addresses. No new database setup was started in this step.") from None
+    if "native_binding_preview" in state:
+        require(state["native_binding_preview"] == binding,
+                "Native binding preview changed; review retained configuration")
+    else:
+        require("topology_digest" not in state,
+                "Existing prepared topology needs its original native configuration review")
+        state["native_binding_preview"] = binding
+        state.update(public_url=binding["public_url"], management_url=binding["management_url"])
+        atomic_json(state_path, state)
+    return binding
+
+
 def native(account, helper, *args, capture=False):
     return user_run(account, [sys.executable, helper, "--root", HOME / "runtime", *args], capture=capture)
 
 
 def resolve_receipt(path):
+    source.protected_root_directory(path.parent)
     require(path.is_file() and not path.is_symlink(), "Expected a local release receipt")
-    record = json.loads(path.read_text())
-    selection = source.resolve(source.GitHub(30), record["channel"], record["tag"], source.host_target())
-    require(record == selection.record(), "The local receipt differs from the current exact published release")
+    record = source.read_receipt(path)
+    selection = source.resolve(source.GitHub(30), record.channel, record.tag, source.host_target())
+    require(record == selection, "The local receipt differs from the current exact published release")
     archive = path.parent / selection.name
     require(archive.is_file() and not archive.is_symlink(), "The exact selected release archive is missing")
+    parent = path.parent.lstat()
+    info = archive.lstat()
+    require(stat.S_ISDIR(parent.st_mode) and parent.st_uid == 0 and not parent.st_mode & 0o022
+            and info.st_uid == 0 and not info.st_mode & 0o022,
+            "Use the official root-operated launcher to prepare exact artifacts in a protected directory")
     source.verify_selection(archive, selection)
     return archive, selection
+
+
+def management_command(account, helper):
+    runtime = f"/run/user/{account.pw_uid}"
+    return shlex.join(["runuser", "-u", account.pw_name, "--", "env",
+                       f"HOME={account.pw_dir}", f"XDG_RUNTIME_DIR={runtime}",
+                       f"DBUS_SESSION_BUS_ADDRESS=unix:path={runtime}/bus",
+                       sys.executable, "-I", str(helper), "--root", str(HOME / "runtime"), "menu"])
 
 
 def existing_management(state):
@@ -549,6 +646,7 @@ def existing_management(state):
     print(f"Existing AChrix installation: {state['installation']}")
     print(f"Native service: {status['service_state']}")
     print("First-use provisioning is not repeated. Manage updates, recovery and retained-data reinstall in the native operations menu.")
+    print("Offline management command (authorized host operator): " + management_command(account, helper))
     if confirm("Open native installation operations?"):
         native(account, helper, "menu")
 
@@ -565,6 +663,8 @@ def install(receipt):
             require(state["selection"] == selection.record(),
                     f"Retained installation uses {state['selection']['tag']}; resume with that exact tag or use native management")
             print(f"Retained installation: {state['installation']}")
+            if "topology_digest" not in state and confirm("Edit retained first-use inputs?"):
+                state = collect(selection, state)
         else:
             state = collect(selection)
         plan = prerequisites.discover(state["database"], state["ingress"])
@@ -582,6 +682,9 @@ def install(receipt):
                 raise InstallError(f"Account {USER} already exists without this installation's ownership")
             # Protect exact identity/selection before creating any resources.
             atomic_json(state_path, state)
+        else:
+            # Persist reviewed edits only before any topology is anchored.
+            atomic_json(state_path, state)
         observed = provision_packages(state, plan)
         cluster = None
         if state["database"] == "local":
@@ -590,9 +693,12 @@ def install(receipt):
                 state["cluster"] = {key: cluster[key] for key in ("name", "version", "port", "owner")}
                 atomic_json(state_path, state)
         account = service_account(state)
-        runtime_manager(account)
-        topology, environment = prepare_config(state, account, cluster, state_path)
         helper, admitted_receipt = admit_runtime(account, archive, selection)
+        preview_installation(account, helper, admitted_receipt, selection, state, state_path)
+        runtime_manager(account)
+        def probe(dsn):
+            return test_db(account, helper, admitted_receipt, selection, dsn)
+        topology, environment = prepare_config(state, account, cluster, state_path, probe)
         native(account, helper, "configure", "--topology", topology, "--environment", environment,
                "--port", str(state["port"]))
         plan = json.loads(native(account, helper, "plan", "--release-receipt", admitted_receipt, capture=True))
@@ -615,7 +721,7 @@ def install(receipt):
         atomic_json(state_path, state)
         print(f"Native service is running. Management: {state['management_url']}")
         print("Verify the site and administrator sign-in. This candidate does not yet claim full installation acceptance.")
-        print("Reopen the installer to reach existing native installation operations.")
+        print("Management command (authorized host operator): " + management_command(account, helper))
 
 
 def main():
@@ -625,6 +731,8 @@ def main():
     args = parser.parse_args()
     try:
         install(args.receipt.absolute())
+    except (InstallCancelled, PreviousInput):
+        print("Cancelled; retained preparation, if any, can be resumed.")
     except (InstallError, OSError, ValueError, KeyError, TypeError, EOFError, KeyboardInterrupt) as exc:
         raise SystemExit(f"AChrix installer: {exc}") from None
 

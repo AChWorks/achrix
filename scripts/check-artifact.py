@@ -24,9 +24,21 @@ def main():
     parser.add_argument("--sha256", required=True)
     parser.add_argument("--source")
     parser.add_argument("--extract-to", type=Path)
+    parser.add_argument("--check-native", action="store_true", help="read-only exact native compatibility preview")
+    parser.add_argument("--bindings", nargs=2, metavar=("WEBSITE", "MANAGEMENT"))
+    parser.add_argument("--probe-database", action="store_true", help="read protected PostgreSQL URL from stdin and check actual native tools")
     args = parser.parse_args()
     try:
-        result = verify(args.artifact, args.sha256, args.extract_to, args.source)
+        if (args.bindings or args.probe_database) and not args.check_native:
+            raise ValueError("Use --check-native with --bindings or --probe-database")
+        if args.check_native:
+            if args.extract_to is not None:
+                raise ValueError("Choose either native preview or persistent extraction")
+            result = release_source.native_preflight(args.artifact, args.sha256, args.source,
+                                                     bindings=args.bindings,
+                                                     database_dsn=sys.stdin.read() if args.probe_database else None)
+        else:
+            result = verify(args.artifact, args.sha256, args.extract_to, args.source)
     except (OSError, ValueError, KeyError, TypeError, tarfile.TarError) as exc:
         raise SystemExit(f"Artifact verification failed: {exc}") from None
     print(json.dumps(result, sort_keys=True))
