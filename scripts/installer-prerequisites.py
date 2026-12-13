@@ -103,6 +103,9 @@ def discover(database="local", ingress="external", *, observer=observe, manager=
             caps.append(Capability("local PostgreSQL cluster discovery", "available",
                                    f"{len(clusters)} observed cluster(s); select and test the actual target"))
     if ingress == "direct":
+        check("TLS certificate verification", ["openssl", "version"], "openssl")
+        check("publication reader lease launcher", ["flock", "--help"], "util-linux",
+              "--no-fork")
         check("Nginx executable", ["nginx", "-v"], "nginx")
         if apt and caps[-1].state == "missing":
             # The clean native-package path needs both the server and its

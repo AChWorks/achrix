@@ -21,6 +21,8 @@ def fixture(*, missing=(), incompatible=(), failure=(), clusters="17 main 5432 o
             return "available", clusters
         if cmd == "systemd-run":
             return "available", "help" if cmd in incompatible else "--expand-environment=BOOL"
+        if cmd == "flock":
+            return "available", "help" if cmd in incompatible else "--no-fork"
         return "available", cmd + " working"
     return observe
 
@@ -42,6 +44,13 @@ class DiscoveryTests(unittest.TestCase):
     def test_existing_nginx_does_not_trigger_blind_module_install(self):
         result = prerequisites.discover("local", "direct", observer=fixture(), manager=True)
         self.assertEqual(result["install"], [])
+
+    def test_direct_certificate_and_reader_tools_are_profile_specific(self):
+        observed = fixture(missing=("openssl", "flock"))
+        direct = prerequisites.discover("remote", "direct", observer=observed, manager=True)
+        self.assertEqual(direct["install"], ["openssl", "util-linux"])
+        external = prerequisites.discover("remote", "external", observer=observed, manager=True)
+        self.assertEqual(external["install"], [])
 
     def test_missing_native_capture_tool_is_planned(self):
         result = prerequisites.discover(observer=fixture(missing=("tar",)), manager=True)

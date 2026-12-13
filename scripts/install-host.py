@@ -561,7 +561,8 @@ def admit_runtime(account, archive, selection):
     # tools; never execute a mutable service-owned file as root.
     with tempfile.TemporaryDirectory(prefix="achrix-installer-admission-") as temp:
         stage = Path(temp) / "tools"
-        source.verify_selection(archive, selection, stage, extract_files=source.BOOTSTRAP_TOOLS)
+        runtime_tools = source.BOOTSTRAP_TOOLS | {"scripts/installer-ingress.py"}
+        source.verify_selection(archive, selection, stage, extract_files=runtime_tools)
         root = HOME / "downloads"
         artifact = root / selection.name
         receipt = root / (selection.name + ".release.json")
@@ -571,7 +572,7 @@ def admit_runtime(account, archive, selection):
             user_file(account, artifact, stream=stream)
         user_file(account, receipt, (json.dumps(selection.record(), sort_keys=True, indent=2) + "\n").encode())
         tools = root / ("tools-" + selection.sha256)
-        for name in sorted(source.BOOTSTRAP_TOOLS):
+        for name in sorted(runtime_tools):
             user_file(account, tools / Path(name).name, (stage / name).read_bytes())
     return tools / "host-lifecycle.py", receipt
 
@@ -624,12 +625,40 @@ def resolve_receipt(path):
     return archive, selection
 
 
-def management_command(account, helper):
+def operator_command(account, script, *args):
     runtime = f"/run/user/{account.pw_uid}"
     return shlex.join(["runuser", "-u", account.pw_name, "--", "env",
                        f"HOME={account.pw_dir}", f"XDG_RUNTIME_DIR={runtime}",
                        f"DBUS_SESSION_BUS_ADDRESS=unix:path={runtime}/bus",
-                       sys.executable, "-I", str(helper), "--root", str(HOME / "runtime"), "menu"])
+                       sys.executable, "-I", str(script), *map(str, args)])
+
+
+def management_command(account, helper):
+    return operator_command(account, helper, "--root", HOME / "runtime", "menu")
+
+
+def observe_management(account, helper, url):
+    # Run the exact admitted network diagnostic as the dedicated runtime
+    # identity. The guest response may contain a session and CSRF token;
+    # only the diagnostic's small structured observation leaves that process.
+    try:
+        raw = user_run(account, [sys.executable, "-I", helper.with_name("installer-ingress.py"),
+                                "probe-management", url], capture=True, confidential=True)
+        result = json.loads(raw)
+        state = result.get("state")
+        if state not in ("guest-management-verified", "unexpected-http-status",
+                         "unexpected-management-page", "page-preview-incomplete",
+                         "tls-unverified", "unreachable") or result.get("administrator_login_verified") is not False:
+            raise ValueError("Invalid guest management observation")
+        status = result.get("http_status")
+        if status is not None and (type(status) is not int or not 100 <= status <= 599):
+            raise ValueError("Invalid HTTP status observation")
+        return {"state": state, "http_status": status,
+                "tls_verified": result.get("tls_verified") is True,
+                "administrator_login_verified": False}
+    except (InstallError, OSError, ValueError, KeyError, TypeError, AttributeError):
+        return {"state": "probe-unavailable", "http_status": None,
+                "tls_verified": False, "administrator_login_verified": False}
 
 
 def existing_management(state):
@@ -720,7 +749,17 @@ def install(receipt):
         state["native_prepared"] = True
         atomic_json(state_path, state)
         print(f"Native service is running. Management: {state['management_url']}")
-        print("Verify the site and administrator sign-in. This candidate does not yet claim full installation acceptance.")
+        observation = observe_management(account, helper, state["management_url"])
+        print("Management endpoint: " + observation["state"])
+        if observation["state"] != "guest-management-verified":
+            print("The management page could not be verified. Native service preparation is retained; check the selected ingress.")
+            print("Retry the guest endpoint check: " + operator_command(
+                account, helper.with_name("installer-ingress.py"), "probe-management", state["management_url"]))
+        elif observation["tls_verified"]:
+            print("The exact guest management page and HTTPS certificate were observed.")
+        else:
+            print("The exact guest management page was observed; public HTTPS is not verified.")
+        print("Administrator sign-in and public site serving require separate verification.")
         print("Management command (authorized host operator): " + management_command(account, helper))
 
 

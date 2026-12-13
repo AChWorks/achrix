@@ -199,6 +199,19 @@ start_proxy() {
 }
 start_proxy
 echo "HTTPS management fixture proxy: $proxy_profile"
+# Check the same first-use guest endpoint diagnostic against the real product,
+# not the synthetic test backend. Use the fixture CA and normal hostname
+# validation; do not report session, CSRF or administrator credentials.
+python3 - "$MANAGEMENT_URL/" "$d/cert.pem" <<'PYGUEST'
+import importlib.util, pathlib, ssl, sys
+spec=importlib.util.spec_from_file_location("installer_ingress", pathlib.Path("scripts/installer-ingress.py"))
+ingress=importlib.util.module_from_spec(spec); spec.loader.exec_module(ingress)
+result=ingress.probe_management(sys.argv[1], connect_address="127.0.0.1",
+                                context=ssl.create_default_context(cafile=sys.argv[2]))
+assert result["state"] == "guest-management-verified", result
+assert result["tls_verified"] and not result["administrator_login_verified"]
+print("PASS: first-use guest diagnostic verified actual native management over TLS without claiming login")
+PYGUEST
 if [[ -n "${ACHRIX_TEST_UPGRADE_FROM:-}" ]]; then
     ACHRIX_TEST_PRIOR_BUILD=1 python3 tests/support/management_https.py before
     ACHRIX_TEST_PRIOR_BUILD=1 python3 tests/support/management_https.py shared-before

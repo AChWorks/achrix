@@ -149,6 +149,23 @@ class FirstUseTests(unittest.TestCase):
             with self.assertRaisesRegex(installer.InstallError, 'protected interactive terminal'):
                 installer.secret_input('Database URL')
 
+    def test_management_observation_is_nonroot_and_does_not_claim_login(self):
+        helper = Path("/fixture/tools/host-lifecycle.py")
+        url = "https://site.test/admin"
+        guest = {"state": "guest-management-verified", "http_status": 200,
+                 "tls_verified": True, "administrator_login_verified": False}
+        with patch.object(installer, "user_run", return_value=json.dumps(guest).encode()) as run, \
+                patch.object(installer, "execute") as root:
+            self.assertEqual(installer.observe_management(self.account, helper, url), guest)
+            self.assertIs(run.call_args.args[0], self.account)
+            self.assertEqual(run.call_args.args[1][-2:], ["probe-management", url])
+            self.assertTrue(run.call_args.kwargs["confidential"])
+            root.assert_not_called()
+        with patch.object(installer, "user_run", side_effect=installer.InstallError("fixture unavailable")):
+            result = installer.observe_management(self.account, helper, url)
+            self.assertEqual(result["state"], "probe-unavailable")
+            self.assertFalse(result["administrator_login_verified"])
+
     def test_existing_installation_opens_native_operations_without_reprovisioning(self):
         self.state['native_prepared'] = True
         self.state['selection'] = {'sha256': 'a' * 64}
