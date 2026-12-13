@@ -2,11 +2,12 @@
 # SPDX-License-Identifier: MPL-2.0
 """First-use provisioning coordinator for the existing AChrix host lifecycle.
 
-Unqualified development candidate: local-evaluation / externally managed
-ingress only. Official launcher integration is under development; real host
+Unqualified development candidate: local-evaluation, externally managed and
+reviewed direct HTTPS ingress. Official launcher integration is under development; real host
 qualification is not complete. The native
 application owns migrations, registration, account setup and data. Host
-privilege is used for dedicated accounts, native packages and local DBs only.
+privilege is used for dedicated accounts, native packages, local DBs and
+reviewed native ingress effects only.
 No binary, setup or maintenance command runs as root.
 """
 import argparse
@@ -27,6 +28,7 @@ import stat
 import subprocess
 import sys
 import tempfile
+import time
 from urllib.parse import urlsplit
 import uuid
 import warnings
@@ -43,6 +45,7 @@ def sibling(name, file):
 
 prerequisites = sibling("installer_prerequisites", "installer-prerequisites.py")
 source = sibling("release_source", "release-source.py")
+ingress = sibling("installer_ingress", "installer-ingress.py")
 
 STATE = source.INSTALLER_STATE.parent
 HOME = source.RUNTIME_HOME
@@ -250,12 +253,16 @@ def ask_choice(prompt, choices, default=None):
         print("Choose " + " or ".join(choices) + ".")
 
 
-def ask_address(prompt, default=None):
+def ask_address(prompt, default=None, *, https=False):
     while True:
         try:
-            return address(field_input(prompt) or default or "")
+            value = address(field_input(prompt) or default or "")
+            require(not https or urlsplit(value).scheme == "https",
+                    "Direct public ingress needs HTTPS")
+            return value
         except ValueError:
-            print("Enter a valid HTTP(S) address without credentials, query or fragment.")
+            print("Enter a valid " + ("HTTPS" if https else "HTTP(S)") +
+                  " address without credentials, query or fragment.")
 
 
 def collect(selection, retained=None):
@@ -281,13 +288,18 @@ def collect(selection, retained=None):
                 values[key] = ask_choice(f"Database [local / remote] ({default}): ", ("local", "remote"), default)
             elif key == "ingress":
                 previous = default
-                values[key] = ask_choice(f"Ingress [local / external] ({default}): ", ("local", "external"), default)
+                values[key] = ask_choice(f"Ingress [local / direct / external] ({default}): ",
+                                         ("local", "direct", "external"), default)
                 if previous != values[key] and previous == "local":
                     values.pop("public_url", None)
                     values.pop("management_url", None)
             else:
                 label = "Website URL" if key == "public_url" else "Management URL"
-                values[key] = ask_address(label + (f" ({default})" if default else "") + ": ", default)
+                direct = values["ingress"] == "direct"
+                if direct and key == "management_url" and not default:
+                    default = values["public_url"].rstrip("/") + "/management"
+                values[key] = ask_address(label + (f" ({default})" if default else "") + ": ", default,
+                                          https=direct)
         except PreviousInput:
             if step == 0:
                 raise InstallCancelled() from None
@@ -312,6 +324,9 @@ def review(state, plan):
     print(f"Management: {state['management_url']}")
     if state["ingress"] == "external":
         print("External ingress/TLS remains operator-managed; it is not provisioned or claimed here.")
+    elif state["ingress"] == "direct":
+        print("Direct HTTPS: use the selected native Nginx service and matching publication adapter.")
+        print("Certificate and exact service/configuration effects are reviewed before activation.")
     else:
         print("Loopback evaluation only; public static serving is not configured.")
     print("No unrelated packages, roles, databases or services will be adopted.")
@@ -319,10 +334,9 @@ def review(state, plan):
     return confirm("Prepare this installation?")
 
 
-def provision_packages(state, plan):
+def apply_package_changes(packages):
     # This is the accepted native manager path, not a universal package
     # installer. Never silently substitute an OS upgrade.
-    packages = plan["install"] + plan["update_candidates"]
     if packages:
         try:
             transaction = prerequisites.transaction(packages)
@@ -340,6 +354,9 @@ def provision_packages(state, plan):
         # Keep APT's native confirmation and no-removal protection, including
         # its own current dependency resolution/locking. No -y/upgrade.
         execute(["apt-get", "install", "--no-install-recommends", "--no-remove", *transaction["packages"]])
+
+def provision_packages(state, plan):
+    apply_package_changes(plan["install"] + plan["update_candidates"])
     observed = prerequisites.discover(state["database"], state["ingress"])
     require(not observed["install"] and not observed["update_candidates"] and not observed["unresolved"],
             "Required capabilities are still unresolved: " +
@@ -448,15 +465,105 @@ def verify_independent_databases(control, site):
             "Control and site must have independent databases and owners")
 
 
+def direct_publication_root(state):
+    """Keep publication traversal separate from the protected runtime home.
+
+    The installation UUID names an owned namespace below the same native
+    state parent. The runtime owns the immediate parent of the root, so
+    native same-filesystem restore can stage and replace the root.
+    """
+    identity = str(uuid.UUID(state["installation"]))
+    require(identity == state["installation"], "Expected canonical installation identity")
+    return HOME.with_name(HOME.name + "-public-" + identity) / "site" / "publication"
+
+
+def publication_root(state):
+    return direct_publication_root(state) if state["ingress"] == "direct" else HOME / "publication"
+
+
+def prepare_direct_parent(state, account):
+    """Resume only the namespace already selected by protected topology.
+
+    The container and its parent stay root-controlled. Root never traverses
+    into the runtime-owned subtree to change its files.
+    """
+    root = direct_publication_root(state)
+    container = root.parent.parent
+    require("topology_digest" in state, "Review the protected topology before preparing publication storage")
+    source.protected_root_directory(container.parent)
+    container.mkdir(mode=0o700, exist_ok=True)
+    source.protected_root_directory(container)
+    require(set(os.listdir(container)) <= {"site"}, "Unowned entries in direct publication namespace")
+    container.chmod(0o711)
+    source.sync_dir(container.parent)
+    parent = root.parent
+    parent.mkdir(mode=0o700, exist_ok=True)
+    fd = os.open(parent, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        meta = os.fstat(fd)
+        require(meta.st_uid in (0, account.pw_uid) and not meta.st_mode & 0o022,
+                "Publication staging parent is not owned by this installation")
+        if meta.st_uid == 0:
+            # A crash between mkdir and handover leaves only an empty owned
+            # directory. Never adopt an existing populated root-owned tree.
+            require(not os.listdir(fd), "Unowned publication staging parent")
+            os.fchown(fd, account.pw_uid, account.pw_gid)
+        else:
+            require(meta.st_gid == account.pw_gid, "Publication staging parent group differs from the runtime account")
+        os.fchmod(fd, 0o711)
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+    source.sync_dir(container)
+    return root
+
+
+# Run as the dedicated runtime user, never as root in a user-writable tree.
+# The open descriptor protects the permission update against pathname swaps.
+USER_SITE_ROOTS = """import os, pathlib, stat, sys
+os.umask(0o077)
+private, publication = map(pathlib.Path, sys.argv[1:3])
+direct = sys.argv[3] == 'direct'
+for path, mode in ((private, 0o700), (publication, 0o755 if direct else 0o700)):
+    try:
+        path.mkdir(mode=0o700)
+        created = True
+    except FileExistsError:
+        created = False
+    fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        info = os.fstat(fd)
+        if info.st_uid != os.getuid() or info.st_mode & 0o022:
+            raise SystemExit('Unowned site directory')
+        # Preserve manually provisioned local/external root modes. Direct
+        # first use requires traversable publication and a private data root.
+        if created or direct:
+            os.fchmod(fd, mode)
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+"""
+
+
+def prepare_site_roots(state, account, topology):
+    root = publication_root(state)
+    require(topology["sites"][0]["private_root"] == str(HOME / "private")
+            and topology["sites"][0]["publication_root"] == str(root),
+            "Retained site roots differ from the selected first-use profile")
+    if state["ingress"] == "direct":
+        prepare_direct_parent(state, account)
+    user_run(account, [sys.executable, "-c", USER_SITE_ROOTS,
+                       HOME / "private", root, state["ingress"]])
+
+
 def initial_topology(state, urls):
     return {"installation_id": state["installation"], "control_database_url": urls["control"],
             "trusted_hosts": sorted({"127.0.0.1", *state.get("native_binding_preview", {}).get("hosts",
                                      [urlsplit(state["public_url"]).hostname, urlsplit(state["management_url"]).hostname])}),
-            "trusted_proxies": ["127.0.0.1"] if state["ingress"] == "external" else [],
+            "trusted_proxies": ["127.0.0.1"] if state["ingress"] in ("external", "direct") else [],
             "sites": [{"id": state["site"], "database_url": urls["site"],
                        "private_root": str(HOME / "private"),
-                       "publication_root": str(HOME / "publication")}]}
-
+                       "publication_root": str(publication_root(state))}]}
 
 def topology_bytes(topology):
     return (json.dumps(topology, indent=2, sort_keys=True) + "\n").encode()
@@ -493,6 +600,10 @@ def anchored_config(state, account, state_path, path, key, generate):
 
 def prepare_topology(state, account, cluster, state_path, topology_path, probe=None):
     def generate():
+        if state["ingress"] == "direct":
+            container = direct_publication_root(state).parent.parent
+            require(not container.exists() and not container.is_symlink(),
+                    "Unowned direct publication namespace; inspect before preparing topology")
         if state["database"] == "remote":
             urls = {"control": secret_input("Existing Control database URL (hidden): "),
                     "site": secret_input("Existing site database URL (hidden): ")}
@@ -524,12 +635,7 @@ def prepare_config(state, account, cluster, state_path, probe):
     environment_path = config / "runtime.env"
     topology = prepare_topology(state, account, cluster, state_path, topology_path, probe)
     prepare_environment(state, account, state_path, environment_path)
-    user_run(account, [sys.executable, "-c",
-                       "import os,pathlib,stat,sys; os.umask(0o077); "
-                       "[(p.mkdir(mode=0o700,exist_ok=True), "
-                       "stat.S_ISDIR(p.lstat().st_mode) and p.stat().st_uid==os.getuid() "
-                       "or sys.exit('Unowned site directory')) for p in map(pathlib.Path,sys.argv[1:])]",
-                       HOME / "private", HOME / "publication"])
+    prepare_site_roots(state, account, topology)
     if state["database"] == "local":
         identities = [provision_database(state, cluster, label, dsn, probe)
                       for label, dsn in (("control", topology["control_database_url"]),
@@ -642,14 +748,386 @@ def observe_management(account, helper, url):
                 "tls_verified": False, "administrator_login_verified": False}
 
 
+def observe_publication(account, helper, url):
+    try:
+        raw = user_run(account, [sys.executable, "-I", helper.with_name("installer-ingress.py"),
+                                "probe-publication", url], capture=True, confidential=True)
+        result = json.loads(raw)
+        require(result["state"] in ("public-route-observed", "unexpected-public-response",
+                                   "tls-unverified", "unreachable"), "Invalid public observation")
+        status = result["http_status"]
+        require(status is None or (type(status) is int and 100 <= status <= 599), "Invalid HTTP observation")
+        return {"state": result["state"], "http_status": status, "tls_verified": result["tls_verified"] is True}
+    except (InstallError, OSError, ValueError, KeyError, TypeError, AttributeError):
+        return {"state": "probe-unavailable", "http_status": None, "tls_verified": False}
+
+
+def root_owned_file(path, content, *, remove=False):
+    """Publish/retire only the exact reviewed installer-owned configuration."""
+    path = Path(path)
+    source.protected_root_directory(path.parent)
+    if path.exists() or path.is_symlink():
+        source.protected_root_artifact(path)
+        require(path.read_bytes() == content,
+                f"Retained ingress configuration changed: {path}; inspect ownership before retry")
+        if remove:
+            path.unlink()
+            source.sync_dir(path.parent)
+        return
+    if remove:
+        return
+    with tempfile.NamedTemporaryFile(dir=path.parent, prefix=".achrix-ingress-", delete=False) as stream:
+        temp = Path(stream.name)
+        try:
+            stream.write(content)
+            stream.flush()
+            os.fsync(stream.fileno())
+            os.link(temp, path)
+            source.sync_dir(path.parent)
+        finally:
+            temp.unlink(missing_ok=True)
+
+
+def direct_reader_observation(record):
+    observation = ingress.service_reader_observation(record["publication"], record["unit"])
+    if observation["complete_inventory_verified"]:
+        # A Type=exec service can report active while its launcher is still
+        # starting Nginx. Require the native master and at least one worker.
+        snapshot = ingress.unit_process_snapshot(record["unit"])
+        try:
+            native = Path(record["original_argv"][0]).resolve(strict=True)
+            processes = snapshot["processes"]
+            master = snapshot["main_pid"]
+            observed = master == observation["main_pid"] and len(processes) >= 2 and all(
+                Path(f"/proc/{pid}/exe").resolve(strict=True) == native for pid in processes)
+        except (OSError, KeyError, TypeError, ValueError):
+            observed = False
+        if not observed:
+            return {**observation, "state": "native-readers-not-yet-observed", "complete_inventory_verified": False}
+    return observation
+
+
+def service_readers(record):
+    # A diagnostic observation window, not a serving or request limit.
+    deadline = time.monotonic() + 10
+    while True:
+        observation = direct_reader_observation(record)
+        if observation["complete_inventory_verified"] or time.monotonic() >= deadline:
+            return observation
+        if ingress.native_service_state(record["unit"])["active"] in ("failed", "inactive"):
+            return observation
+        time.sleep(.1)
+
+
+class MissingNjs(InstallError):
+    pass
+
+
+def direct_activation_plan(state, profile, certificates, addresses, *, unit="nginx.service",
+                           include_dir=Path("/etc/nginx/conf.d"),
+                           systemd_dir=Path("/etc/systemd/system")):
+    """Build the exact candidate against the real native service, before effects."""
+    start = ingress.unit_start_observation(unit)
+    native_start = ingress.native_nginx_argv(start["argv"])
+    source.protected_root_directory(Path(native_start[0]).parent)
+    source.protected_root_artifact(Path(native_start[0]).resolve(strict=True))
+    status = ingress.native_service_state(unit)
+    unit = status["unit"]
+    require(status["active"] in ("active", "inactive", "failed"),
+            "Wait for the selected native service transition to settle before reviewing activation")
+    require(re.fullmatch(r"[A-Za-z0-9_.@:-]+\.service", unit),
+            "Cannot represent this native service's drop-in path; use operator-managed ingress")
+    original = ingress.checked_service_configuration(native_start)
+    require(original["shared_configuration_verified"],
+            "Existing native Nginx configuration is not verified; resolve its diagnostic before activation")
+    source.protected_root_directory(include_dir)
+    source.protected_root_directory(systemd_dir)
+    identity = state["installation"]
+    publication = publication_root(state)
+    launcher = profile / "installer-ingress.py"
+    source.protected_root_artifact(launcher)
+    include = include_dir / ("achrix-" + identity + ".conf")
+    dropin = systemd_dir / (unit + ".d") / ("90-achrix-" + identity + ".conf")
+    for path in (include, dropin):
+        require(not path.exists() and not path.is_symlink(),
+                f"Unowned ingress configuration already exists: {path}")
+    config = ingress.render(state["native_binding_preview"], state["port"], publication,
+                            profile, certificates, addresses)
+    return {"unit": unit, "original_argv": native_start,
+            "wrapped_argv": ingress.systemd_reader_command(native_start, publication, launcher),
+            "include": str(include), "configuration": config, "dropin": str(dropin),
+            "override": ingress.systemd_reader_override(native_start, publication, launcher),
+            "publication": str(publication), "prior_active": status["active"],
+            "prior_enabled": status["enabled"], "addresses": list(addresses), "phase": "reviewed"}
+
+
+def record_activation_phase(state, state_path, phase):
+    state["direct_activation"]["phase"] = phase
+    atomic_json(state_path, state)
+
+
+def rollback_direct_activation(state, state_path):
+    """Restore only the reviewed native start/configuration; preserve other vhosts."""
+    record = state["direct_activation"]
+    requested = record["phase"] in ("start-requested", "configured", "rollback-required")
+    include, dropin = Path(record["include"]), Path(record["dropin"])
+    current = ingress.unit_start_observation(record["unit"])["argv"]
+    require(current in (record["original_argv"], record["wrapped_argv"]),
+            "Native service start changed outside the reviewed activation; inspect it before recovery")
+    # Observe all owned bytes before removing either file.
+    for path, content in ((include, record["configuration"]), (dropin, record["override"])):
+        if path.exists() or path.is_symlink():
+            source.protected_root_artifact(path)
+            require(path.read_bytes() == content.encode(), f"Ingress configuration changed: {path}")
+    record_activation_phase(state, state_path, "rollback-required")
+    for path, content in ((include, record["configuration"]), (dropin, record["override"])):
+        if path.parent.exists():
+            root_owned_file(path, content.encode(), remove=True)
+    execute(["systemctl", "daemon-reload"])
+    require(ingress.unit_start_observation(record["unit"])["argv"] == record["original_argv"],
+            "The original native service start was not restored")
+    if requested:
+        if record["prior_active"] == "active":
+            execute(["systemctl", "restart", record["unit"]])
+            require(ingress.native_service_state(record["unit"])["active"] == "active",
+                    "Prior active native service was not restored")
+        else:
+            execute(["systemctl", "stop", record["unit"]])
+    record_activation_phase(state, state_path, "rolled-back")
+
+
+def apply_direct_activation(state, state_path):
+    """Activate the reviewed include and native start override with exact reentry.
+
+    The original service, other configuration and unit lifecycle stay native.
+    Only the two exact owned files are added. Native validation precedes any
+    restart; rollback restores the reviewed prior service on activation failure.
+    """
+    record = state["direct_activation"]
+    unit = record["unit"]
+    include, dropin = Path(record["include"]), Path(record["dropin"])
+    if record["phase"] == "rollback-required":
+        rollback_direct_activation(state, state_path)
+    current = ingress.unit_start_observation(unit)["argv"]
+    require(current in (record["original_argv"], record["wrapped_argv"]),
+            "Native service start changed since review; inspect before activation")
+    if record["phase"] == "configured":
+        for path, content in ((include, record["configuration"]), (dropin, record["override"])):
+            source.protected_root_artifact(path)
+            require(path.read_bytes() == content.encode(), f"Configured ingress file changed: {path}")
+        require(current == record["wrapped_argv"] and
+                ingress.checked_service_configuration(record["original_argv"], include)["shared_configuration_verified"],
+                "Configured native ingress differs from its reviewed start/configuration")
+        observation = direct_reader_observation(record)
+        if not observation["complete_inventory_verified"]:
+            print("The retained native service is not currently verified; restarting it may affect sibling virtual hosts.")
+            if not confirm("Restart the reviewed native service?"):
+                raise InstallCancelled("Native ingress restart declined")
+            execute(["systemctl", "restart", unit])
+            observation = service_readers(record)
+        require(observation["complete_inventory_verified"],
+                "Configured native reader group is not verified; inspect the retained service")
+        return observation
+    try:
+        root_owned_file(include, record["configuration"].encode())
+        checked = ingress.checked_service_configuration(record["original_argv"], include)
+        if checked.get("njs_unavailable"):
+            raise MissingNjs("Actual native configuration cannot load the HTTP njs adapter")
+        require(checked["shared_configuration_verified"],
+                "Native Nginx candidate or exact include was not verified; no configuration will be activated")
+        source.protected_root_directory(dropin.parent.parent)
+        dropin.parent.mkdir(mode=0o755, exist_ok=True)
+        root_owned_file(dropin, record["override"].encode())
+        execute(["systemctl", "daemon-reload"])
+        require(ingress.unit_start_observation(unit)["argv"] == record["wrapped_argv"],
+                "The native service did not load the exact reviewed start override")
+        # A lost acknowledgement is reconciled by the current exact reader
+        # group; do not restart a successfully enrolled service unnecessarily.
+        observation = direct_reader_observation(record)
+        if record["phase"] != "start-requested" or not observation["complete_inventory_verified"]:
+            record_activation_phase(state, state_path, "start-requested")
+            current = ingress.native_service_state(unit)
+            execute(["systemctl", "restart" if current["active"] == "active" else "start", unit])
+            observation = service_readers(record)
+        require(observation["complete_inventory_verified"],
+                "The actual native service reader group is not enrolled in the current publication inode")
+        record_activation_phase(state, state_path, "configured")
+        return observation
+    except (InstallError, OSError, ValueError, KeyError, TypeError) as exc:
+        try:
+            rollback_direct_activation(state, state_path)
+        except (InstallError, OSError, ValueError, KeyError, TypeError) as rollback:
+            raise InstallError(f"Direct activation failed: {exc}; recovery is unresolved: {rollback}") from None
+        raise
+
+
+def verified_direct_certificate(host, pair):
+    try:
+        for entry in pair:
+            path = Path(entry)
+            require(path.is_absolute(), "Use absolute certificate paths")
+            source.protected_root_directory(path.parent)
+            source.protected_root_artifact(path.resolve(strict=True))
+        return ingress.certificate_observation(host, *pair)["state"] == "verified"
+    except (InstallError, OSError, ValueError, TypeError):
+        return False
+
+
+def trusted_existing_certificates(hosts):
+    return {host: pair for host, pair in ingress.reusable_certificates(hosts).items()
+            if verified_direct_certificate(host, pair)}
+
+
+def obtain_direct_certificates(state, state_path):
+    """Reuse actual trusted certificates or delegate issuance to native Certbot."""
+    hosts = sorted({ingress.binding(state["native_binding_preview"][key])[0]
+                    for key in ("public_url", "management_url")})
+    retained = state.get("direct_certificates")
+    if retained is not None:
+        require(set(retained) == set(hosts) and all(
+            verified_direct_certificate(host, pair) for host, pair in retained.items()),
+            "Retained TLS material is not currently valid; renew or recover its original certificate paths")
+        return retained
+    pending = state.get("pending_certificates")
+    if pending is None:
+        certificates = trusted_existing_certificates(hosts)
+        obtain = []
+        for host in hosts:
+            if host in certificates:
+                continue
+            choice = ask_choice(f"Certificate for {host} [obtain / existing] (obtain): ",
+                                ("obtain", "existing"), "obtain")
+            if choice == "existing":
+                while True:
+                    pair = [field_input("Certificate fullchain path: "),
+                            field_input("Certificate private key path: ")]
+                    if verified_direct_certificate(host, pair):
+                        certificates[host] = pair
+                        break
+                    print("The selected root-controlled certificate/key, name or system trust is not verified.")
+            else:
+                obtain.append(host)
+    else:
+        certificates = dict(pending["existing"])
+        obtain = pending["obtain"]
+        require(set(certificates) | set(obtain) == set(hosts) and
+                all(verified_direct_certificate(host, pair) for host, pair in certificates.items()),
+                "Retained certificate review differs from the current origin or trust")
+    # Reobserve lineages before issuance, including after a lost acknowledgement.
+    observed = trusted_existing_certificates(obtain)
+    if set(observed) != set(obtain):
+        for host in obtain:
+            dns = ingress.resolve_origin(host, 80)
+            require(dns["state"] != "unresolved",
+                    f"DNS does not resolve for {host}; configure the public origin before issuance")
+            print(f"DNS {host}: " + ", ".join(dns["addresses"]))
+        start = ingress.native_nginx_argv(ingress.unit_start_observation("nginx.service")["argv"])
+        source.protected_root_artifact(Path(start[0]).resolve(strict=True))
+        config = ingress.checked_service_configuration(start)
+        require(config["shared_configuration_verified"] and config["main_config"],
+                "Verify the selected native Nginx configuration before certificate issuance")
+        config_root = Path(config["main_config"]).parent
+        source.protected_root_directory(config_root)
+        require(Path(config["main_config"]).name == "nginx.conf",
+                "This native Certbot Nginx authenticator expects nginx.conf; use an existing certificate for a custom entry file")
+        print("Native Certbot Nginx authentication may temporarily change and reload the selected native Nginx configuration.")
+        print("The certificate request is for: " + ", ".join(obtain))
+        if not confirm("Request these certificates using native Certbot?"):
+            raise InstallCancelled("Certificate request declined; native preparation is retained")
+        state["pending_certificates"] = {"existing": certificates, "obtain": obtain}
+        atomic_json(state_path, state)
+        status, plugins = prerequisites.observe(["certbot", "plugins"])
+        if status == "missing" or (status == "available" and not re.search(r"(?m)^\* nginx\b", plugins)):
+            require(prerequisites.apt_manager(), "Install the compatible native Certbot Nginx authenticator")
+            apply_package_changes(["python3-certbot-nginx"])
+            status, plugins = prerequisites.observe(["certbot", "plugins"])
+        require(status == "available" and re.search(r"(?m)^\* nginx\b", plugins),
+                "Native Certbot Nginx authenticator is not available")
+        name = "achrix-" + state["installation"]
+        # Keep Certbot's own account/terms prompts, challenge, renewal and storage.
+        execute(["certbot", "certonly", "--nginx", "--cert-name", name,
+                 "--nginx-server-root", config_root, "--nginx-ctl", start[0],
+                 *[value for host in obtain for value in ("-d", host)]])
+        observed = trusted_existing_certificates(obtain)
+    certificates.update(observed)
+    require(set(certificates) == set(hosts) and all(
+        verified_direct_certificate(host, pair) for host, pair in certificates.items()),
+        "Direct HTTPS certificate material was not verified; native preparation is retained")
+    state["direct_certificates"] = certificates
+    state.pop("pending_certificates", None)
+    atomic_json(state_path, state)
+    return certificates
+
+
+def finish_direct_ingress(state, state_path, account, helper, archive, selection):
+    profile = source.admit_ingress_profile(archive, selection, STATE)
+    certificates = obtain_direct_certificates(state, state_path)
+    if "direct_activation" not in state:
+        addresses = ["0.0.0.0"]
+        if socket.has_ipv6:
+            try:
+                with socket.socket(socket.AF_INET6) as test:
+                    test.bind(("::", 0))
+                addresses.append("::")
+            except OSError:
+                pass
+        record = direct_activation_plan(state, profile, certificates, addresses)
+        print("\nReview direct HTTPS activation")
+        print(f"Native service: {record['unit']} ({record['prior_active']}, {record['prior_enabled']})")
+        print(f"Owned include: {record['include']}")
+        print(f"Native start override: {record['dropin']}")
+        print("Listen addresses: " + ", ".join(addresses))
+        for host, pair in certificates.items():
+            print(f"TLS {host}: {pair[0]}")
+        print("A native service restart may briefly interrupt all its virtual hosts; the prior reviewed configuration will be restored on failure.")
+        print("The native service will be enabled for boot if needed.")
+        if not confirm("Activate the reviewed direct HTTPS profile?"):
+            raise InstallCancelled("Direct HTTPS activation declined; native preparation is retained")
+        state["direct_activation"] = record
+        atomic_json(state_path, state)
+    try:
+        apply_direct_activation(state, state_path)
+    except MissingNjs:
+        status, detail = prerequisites.observe(["dpkg-query", "-W", "-f=${db:Status-Abbrev}", "libnginx-mod-http-js"])
+        require(prerequisites.apt_manager() and status == "unusable",
+                "Native njs module is not loaded; resolve the selected service configuration before retry")
+        apply_package_changes(["libnginx-mod-http-js"])
+        apply_direct_activation(state, state_path)
+    unit = state["direct_activation"]["unit"]
+    if ingress.native_service_state(unit)["enabled"] != "enabled":
+        execute(["systemctl", "enable", unit])
+    require(ingress.native_service_state(unit)["enabled"] == "enabled",
+            "Direct Nginx service is configured but boot registration is not verified")
+    state["direct_configured"] = True
+    atomic_json(state_path, state)
+    observation = observe_management(account, helper, state["management_url"])
+    public = observe_publication(account, helper, state["public_url"])
+    state["direct_ingress_verified"] = (observation["state"] == "guest-management-verified" and observation["tls_verified"]
+                                        and public["state"] == "public-route-observed" and public["tls_verified"])
+    atomic_json(state_path, state)
+    print("Direct HTTPS management: " + observation["state"])
+    print("Direct HTTPS publication: " + public["state"])
+    if not state["direct_ingress_verified"]:
+        print("Native ingress is retained; check DNS, public routing and certificate trust, then repeat the exact installation.")
+    print("Administrator sign-in and actual published content require separate verification.")
+    print("Management command (authorized host operator): " + management_command(account, helper))
+
+
 def install(receipt):
     require(os.geteuid() == 0, "Host provisioning requires an authorized root operator; native runtime remains non-root")
     with state_lock() as state_path:
         state = read_state(state_path)
-        if state is not None and state.get("native_prepared") is True:
+        if source.first_use_complete(state):
             source.existing_management(state)
             return
         archive, selection = resolve_receipt(receipt)
+        if state is not None and state.get("native_prepared") is True:
+            require(state["selection"] == selection.record() and state.get("ingress") == "direct",
+                    "Retained direct preparation differs from the selected release")
+            account = service_account(state, create=False)
+            helper = HOME / "downloads" / ("tools-" + selection.sha256) / "host-lifecycle.py"
+            finish_direct_ingress(state, state_path, account, helper, archive, selection)
+            return
         if state is not None:
             require(state["selection"] == selection.record(),
                     f"Retained installation uses {state['selection']['tag']}; resume with that exact tag or use native management")
@@ -712,6 +1190,9 @@ def install(receipt):
         state["native_prepared"] = True
         atomic_json(state_path, state)
         print(f"Native service is running. Management: {state['management_url']}")
+        if state["ingress"] == "direct":
+            finish_direct_ingress(state, state_path, account, helper, archive, selection)
+            return
         observation = observe_management(account, helper, state["management_url"])
         print("Management endpoint: " + observation["state"])
         if observation["state"] != "guest-management-verified":

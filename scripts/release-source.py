@@ -556,11 +556,12 @@ def materialize_verified_files(archive, selection, target, inventory, *, purpose
 
 
 DIRECT_INGRESS_FILES = frozenset(("profiles/nginx/publication.js",
-                                 "profiles/nginx/static-location.conf"))
+                                 "profiles/nginx/static-location.conf",
+                                 "scripts/installer-ingress.py"))
 
 
 def admit_ingress_profile(archive, selection, protected_directory):
-    """Stage the matching adapter for a privileged Nginx master.
+    """Stage the matching adapter and reader launcher for a privileged Nginx master.
 
     The protected parent is chosen by the authorized installer/operator.
     Never copy from the service user's mutable runtime, adopt unknown files,
@@ -701,6 +702,11 @@ def existing_management(state):
             "release_downloaded": False}
 
 
+def first_use_complete(state):
+    return (state is not None and state.get("native_prepared") is True and
+            (state.get("ingress") != "direct" or state.get("direct_ingress_verified") is True))
+
+
 def launch_install(github, channel, tag, target=None):
     """Explicit operator launch, not implicit elevation or a generic shell bridge.
 
@@ -714,7 +720,7 @@ def launch_install(github, channel, tag, target=None):
     native_target = host_target()
     require(target is None or target == native_target, "Installer target differs from this native host")
     state = read_installer_state(INSTALLER_STATE)
-    if state is not None and state.get("native_prepared") is True:
+    if first_use_complete(state):
         retained_selection(channel, tag, native_target, state)
         return existing_management(state)
     selection = installer_selection(github, channel, tag, native_target, state)
@@ -738,7 +744,10 @@ def launch_install(github, channel, tag, target=None):
     if retained is not None:
         require(retained["selection"] == selection.record(),
                 "Observed retained preparation differs from the reviewed release; inspect native state")
-        observed = "native-prepared" if retained.get("native_prepared") is True else "preparation-incomplete"
+        if retained.get("native_prepared") is True and retained.get("ingress") == "direct":
+            observed = "direct-ingress-observed" if first_use_complete(retained) else "direct-ingress-pending"
+        else:
+            observed = "native-prepared" if retained.get("native_prepared") is True else "preparation-incomplete"
     return {"selection": selection.record(), "coordinator_exit": 0, "state": observed,
             "note": "Observed retained first-use state; not proof of live service, login or public ingress."}
 

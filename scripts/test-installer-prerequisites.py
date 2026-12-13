@@ -21,8 +21,6 @@ def fixture(*, missing=(), incompatible=(), failure=(), clusters="17 main 5432 o
             return "available", clusters
         if cmd == "systemd-run":
             return "available", "help" if cmd in incompatible else "--expand-environment=BOOL"
-        if cmd == "flock":
-            return "available", "help" if cmd in incompatible else "--no-fork"
         return "available", cmd + " working"
     return observe
 
@@ -45,10 +43,10 @@ class DiscoveryTests(unittest.TestCase):
         result = prerequisites.discover("local", "direct", observer=fixture(), manager=True)
         self.assertEqual(result["install"], [])
 
-    def test_direct_certificate_and_reader_tools_are_profile_specific(self):
+    def test_direct_certificate_tools_are_profile_specific_and_reader_needs_no_new_package(self):
         observed = fixture(missing=("openssl", "flock"))
         direct = prerequisites.discover("remote", "direct", observer=observed, manager=True)
-        self.assertEqual(direct["install"], ["openssl", "util-linux"])
+        self.assertEqual(direct["install"], ["openssl"])
         external = prerequisites.discover("remote", "external", observer=observed, manager=True)
         self.assertEqual(external["install"], [])
 

@@ -6,6 +6,12 @@ import copy
 import hashlib
 import importlib.util
 import json
+import os
+import pwd
+import stat
+import subprocess
+import sys
+import tempfile
 from pathlib import Path
 import unittest
 import warnings
@@ -141,6 +147,52 @@ class FirstUseTests(unittest.TestCase):
         self.assertEqual(state['public_url'], 'https://example.test/')
         self.assertEqual(state['management_url'], 'https://example.test/management')
 
+    def test_direct_https_uses_same_origin_management_default(self):
+        selection = SimpleNamespace(tag="v-fixture", channel="development", record=lambda: {})
+        with patch("builtins.input", side_effect=["local", "direct", "http://site.test/",
+                                                  "https://site.test/", ""]), \
+                patch.object(installer, "choose_port", return_value=8010), redirect_stdout(StringIO()):
+            state = installer.collect(selection)
+        self.assertEqual(state["ingress"], "direct")
+        self.assertEqual(state["public_url"], "https://site.test/")
+        self.assertEqual(state["management_url"], "https://site.test/management")
+
+    def test_direct_pending_resumes_without_native_reprovisioning(self):
+        selection = SimpleNamespace(sha256="a" * 64, record=lambda: {"tag": "fixture"})
+        archive = Path("/fixture/archive")
+        self.state.update(ingress="direct", native_prepared=True, selection=selection.record())
+        with patch.object(installer.os, "geteuid", return_value=0), \
+                patch.object(installer, "state_lock") as lock, \
+                patch.object(installer, "read_state", return_value=self.state), \
+                patch.object(installer, "resolve_receipt", return_value=(archive, selection)), \
+                patch.object(installer, "service_account", return_value=self.account) as account, \
+                patch.object(installer, "finish_direct_ingress") as finish, \
+                patch.object(installer, "provision_packages") as packages, \
+                patch.object(installer.source, "existing_management") as management:
+            lock.return_value.__enter__.return_value = self.state_path
+            installer.install(Path("/fixture/receipt"))
+        account.assert_called_once_with(self.state, create=False)
+        finish.assert_called_once()
+        self.assertEqual(finish.call_args.args[-2:], (archive, selection))
+        packages.assert_not_called()
+        management.assert_not_called()
+
+    def test_certificate_acknowledgement_reentry_reuses_observed_lineage(self):
+        pair = ["/fixture/cert.pem", "/fixture/key.pem"]
+        self.state.update(ingress="direct", native_binding_preview={
+            "public_url": "https://site.test/", "management_url": "https://site.test/management"},
+            pending_certificates={"existing": {}, "obtain": ["site.test"]})
+        with patch.object(installer, "trusted_existing_certificates", return_value={"site.test": pair}), \
+                patch.object(installer, "verified_direct_certificate", return_value=True), \
+                patch.object(installer, "execute") as execute, \
+                patch.object(installer, "ask_choice") as ask:
+            self.assertEqual(installer.obtain_direct_certificates(self.state, self.state_path), {"site.test": pair})
+            self.assertEqual(installer.obtain_direct_certificates(self.state, self.state_path), {"site.test": pair})
+        self.assertNotIn("pending_certificates", self.durable)
+        self.assertEqual(self.durable["direct_certificates"], {"site.test": pair})
+        execute.assert_not_called()
+        ask.assert_not_called()
+
     def test_secret_input_does_not_fall_back_to_echo(self):
         def fallback(prompt):
             warnings.warn('fallback', installer.getpass.GetPassWarning)
@@ -264,6 +316,120 @@ class FirstUseTests(unittest.TestCase):
         with patch.object(installer, 'user_run', return_value=json.dumps({'build': build, 'bindings': {**binding, 'management_url': 'http://127.0.0.1:8010/other'}}).encode()):
             with self.assertRaisesRegex(installer.InstallError, 'preview changed'):
                 installer.preview_installation(self.account, helper, receipt, selection, self.state, self.state_path)
+
+
+    def test_direct_topology_separates_publication_and_trusts_native_proxy(self):
+        self.state["ingress"] = "direct"
+        with tempfile.TemporaryDirectory() as tmp, patch.object(installer, "HOME", Path(tmp) / "achrix"):
+            topology = self.prepare()
+            root = Path(topology["sites"][0]["publication_root"])
+            private = Path(topology["sites"][0]["private_root"])
+            self.assertFalse(root.is_relative_to(installer.HOME))
+            self.assertEqual(private, installer.HOME / "private")
+            self.assertEqual(topology["trusted_proxies"], ["127.0.0.1"])
+            self.assertEqual(root.parent.parent.name, "achrix-public-" + self.state["installation"])
+            with patch.object(installer, "prepare_direct_parent") as parent, patch.object(installer, "user_run") as run:
+                installer.prepare_site_roots(self.state, self.account, topology)
+                parent.assert_called_once_with(self.state, self.account)
+                self.assertEqual(run.call_args.args[1][-3:], [private, root, "direct"])
+                topology["sites"][0]["publication_root"] = str(private)
+                with self.assertRaisesRegex(installer.InstallError, "Retained site roots"):
+                    installer.prepare_site_roots(self.state, self.account, topology)
+        self.state["ingress"] = "local"
+        topology = installer.initial_topology(self.state, installer.local_urls(self.state, 5432))
+        self.assertEqual(topology["sites"][0]["publication_root"], str(installer.HOME / "publication"))
+        self.assertEqual(topology["trusted_proxies"], [])
+
+    def test_direct_namespace_collision_precedes_topology_anchor(self):
+        self.state["ingress"] = "direct"
+        with tempfile.TemporaryDirectory() as tmp, patch.object(installer, "HOME", Path(tmp) / "achrix"):
+            container = installer.direct_publication_root(self.state).parent.parent
+            container.mkdir()
+            (container / "unrelated").write_text("retain")
+            with self.assertRaisesRegex(installer.InstallError, "Unowned direct publication"):
+                self.prepare()
+            self.assertEqual((container / "unrelated").read_text(), "retain")
+            self.assertEqual(self.events, [])
+            self.assertIsNone(self.durable)
+
+    def test_direct_parent_requires_reviewed_topology(self):
+        self.state["ingress"] = "direct"
+        with tempfile.TemporaryDirectory() as tmp, patch.object(installer, "HOME", Path(tmp) / "achrix"):
+            with self.assertRaisesRegex(installer.InstallError, "protected topology"):
+                installer.prepare_direct_parent(self.state, self.account)
+            self.assertFalse(installer.direct_publication_root(self.state).parent.parent.exists())
+
+
+@unittest.skipUnless(os.geteuid() == 0 and os.environ.get("ACHRIX_TEST_ROOT_LAYOUT") == "1",
+                     "requires explicit disposable root fixture")
+class NativePublicationLayoutTests(unittest.TestCase):
+    def test_real_separate_runtime_and_reader_permissions_and_restore_parent(self):
+        runtime = pwd.getpwnam("nobody")
+        reader = pwd.getpwnam("www-data")
+        self.assertNotEqual(runtime.pw_uid, reader.pw_uid)
+        self.assertNotEqual(runtime.pw_uid, 0)
+        self.assertNotEqual(reader.pw_uid, 0)
+        def run(account, *argv, check=True):
+            return subprocess.run(["runuser", "-u", account.pw_name, "--", *map(str, argv)],
+                                  capture_output=True, check=check)
+        with tempfile.TemporaryDirectory(prefix="achrix-public-layout-") as tmp:
+            base = Path(tmp)
+            base.chmod(0o711)
+            home = base / "runtime"
+            home.mkdir(mode=0o700)
+            os.chown(home, runtime.pw_uid, runtime.pw_gid)
+            state = {"installation": "10000000-0000-4000-8000-000000000001",
+                     "site": "10000000-0000-4000-8000-000000000002",
+                     "ingress": "direct", "public_url": "https://site.test/",
+                     "management_url": "https://site.test/management",
+                     "topology_digest": "fixture-reviewed"}
+            with patch.object(installer, "HOME", home), patch.object(
+                    installer, "user_run", side_effect=lambda account, argv: run(account, *argv)):
+                root = installer.direct_publication_root(state)
+                topology = installer.initial_topology(state, {"control": "fixture-control", "site": "fixture-site"})
+                # Simulate interruption just before the root-owned empty
+                # staging parent was handed to its runtime account.
+                root.parent.parent.mkdir(mode=0o700)
+                root.parent.mkdir(mode=0o700)
+                installer.prepare_site_roots(state, runtime, topology)
+                original = root.stat()
+                self.assertEqual(stat.S_IMODE(home.stat().st_mode), 0o700)
+                self.assertEqual(stat.S_IMODE(root.parent.parent.stat().st_mode), 0o711)
+                self.assertEqual(stat.S_IMODE(root.parent.stat().st_mode), 0o711)
+                self.assertEqual(root.parent.stat().st_uid, runtime.pw_uid)
+                self.assertEqual(stat.S_IMODE(original.st_mode), 0o755)
+                self.assertEqual(stat.S_IMODE((home / "private").stat().st_mode), 0o700)
+                run(runtime, sys.executable, "-c",
+                    "import pathlib,sys; p=pathlib.Path(sys.argv[1]); p.write_text('public fixture'); p.chmod(0o644)",
+                    root / "page.html")
+                run(runtime, sys.executable, "-c",
+                    "import pathlib,sys; pathlib.Path(sys.argv[1]).write_text('private fixture')",
+                    home / "private" / "record")
+                self.assertEqual(run(reader, "cat", root / "page.html").stdout, b"public fixture")
+                self.assertNotEqual(run(reader, "cat", home / "private" / "record", check=False).returncode, 0)
+                self.assertNotEqual(run(reader, "ls", root.parent, check=False).returncode, 0)
+                self.assertNotEqual(run(reader, "test", "-w", root, check=False).returncode, 0)
+                installer.prepare_site_roots(state, runtime, topology)
+                self.assertEqual(root.stat().st_ino, original.st_ino)
+                self.assertEqual((root / "page.html").read_text(), "public fixture")
+                # Model native same-filesystem staging/rename under the
+                # runtime identity; the replacement preserves target mode.
+                run(runtime, sys.executable, "-c",
+                    "import os,pathlib,stat,sys,tempfile; "
+                    "root=pathlib.Path(sys.argv[1]); (root/'page.html').unlink(); "
+                    "stage=tempfile.TemporaryDirectory(dir=root.parent); "
+                    "candidate=pathlib.Path(stage.name)/'root'; candidate.mkdir(); "
+                    "candidate.chmod(stat.S_IMODE(root.stat().st_mode)); "
+                    "page=candidate/'page.html'; page.write_text('restored fixture'); page.chmod(0o644); "
+                    "os.rename(candidate,root); stage.cleanup()", root)
+                self.assertNotEqual(root.stat().st_ino, original.st_ino)
+                self.assertEqual(run(reader, "cat", root / "page.html").stdout, b"restored fixture")
+                self.assertNotEqual(run(reader, "cat", home / "private" / "record", check=False).returncode, 0)
+                # Unknown namespace contents are never silently adopted.
+                (root.parent.parent / "unrelated").write_text("preserve")
+                with self.assertRaisesRegex(installer.InstallError, "Unowned entries"):
+                    installer.prepare_site_roots(state, runtime, topology)
+                self.assertEqual((root.parent.parent / "unrelated").read_text(), "preserve")
 
 
 if __name__ == '__main__':

@@ -8,6 +8,7 @@ master, provision certificates, or activate a shared host configuration.
 """
 import argparse
 import errno
+import fcntl
 from html.parser import HTMLParser
 import hashlib
 import http.client
@@ -20,6 +21,7 @@ import stat
 import ssl
 import subprocess
 import tempfile
+import sys
 from pathlib import Path
 from urllib.parse import unquote, urlsplit
 
@@ -206,6 +208,23 @@ def certificate_observation(host, certificate, key, *, ca_file=None):
             "trust": "explicit-ca" if ca_file is not None else "system-ca"}
 
 
+def reusable_certificates(hosts, directory=Path("/etc/letsencrypt/live")):
+    """Find existing trusted lineages without asking Certbot to renew them."""
+    found = {}
+    try:
+        candidates = sorted(Path(directory).iterdir())
+    except FileNotFoundError:
+        candidates = []
+    for candidate in candidates:
+        pair = (candidate / "fullchain.pem", candidate / "privkey.pem")
+        if not all(path.is_file() for path in pair):
+            continue
+        for host in hosts:
+            if host not in found and certificate_observation(host, *pair)["state"] == "verified":
+                found[host] = [str(path) for path in pair]
+    return found
+
+
 def reader_lease_observation(publication, readers):
     """Read-only snapshot of the exact root inode and selected reader PIDs.
 
@@ -273,6 +292,254 @@ def reader_lease_observation(publication, readers):
             "readers": observed, "complete_inventory_verified": False}
 
 
+def acquire_reader_lease(publication):
+    """Hold the actual directory inode before allowing a serving process.
+
+    A blocked opener must not wait on a directory that restore can replace.
+    Even a nonblocking acquisition can race replacement before flock().
+    Reobserve the pathname after acquiring the lock, while the native
+    exclusive maintenance lease is excluded on that exact inode.
+    """
+    root = Path(publication)
+    require(root.is_absolute(), "Use the selected absolute publication root")
+    fd = os.open(root, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_SH | fcntl.LOCK_NB)
+        except BlockingIOError:
+            raise IngressError("Publication maintenance owns the reader lease; retry after the reviewed operation") from None
+        opened = os.fstat(fd)
+        current = root.lstat()
+        require(stat.S_ISDIR(current.st_mode) and
+                (opened.st_dev, opened.st_ino) == (current.st_dev, current.st_ino),
+                "Publication root changed while acquiring its reader lease")
+        return fd
+    except BaseException:
+        os.close(fd)
+        raise
+
+
+def reader_start(publication, argv):
+    """Exec the native service with the shared lease inherited by its workers."""
+    require(argv and Path(argv[0]).is_absolute(), "Use the observed native executable")
+    fd = acquire_reader_lease(publication)
+    try:
+        os.set_inheritable(fd, True)
+        os.execv(argv[0], argv)
+    finally:
+        os.close(fd)
+
+
+def systemd_reader_command(argv, publication, launcher, python=None):
+    """Wrap the observed native service start, not a guessed unit command.
+
+    The launcher is the exact root-controlled ingress tool from the admitted
+    artifact. No extra service or dependency; exec preserves the original
+    native process/daemon semantics and the inherited directory lease.
+    """
+    python = python or sys.executable
+    require(isinstance(argv, (list, tuple)) and argv and
+            all(isinstance(value, str) and
+                not any(ord(c) < 32 or ord(c) == 127 for c in value) for value in argv),
+            "Cannot represent the observed native service command")
+    require(all(Path(value).is_absolute() for value in (argv[0], python, launcher, publication)),
+            "Use exact observed executable, launcher and publication paths")
+    return [str(python), "-I", str(launcher), "reader-start", str(publication), "--", *argv]
+
+
+def systemd_reader_override(argv, publication, launcher, python=None):
+    """Preserve argv boundaries and the original systemd expansion semantics.
+
+    Other native unit properties (Type, PIDFile, ExecStartPre, ExecReload,
+    ExecStop, dependencies and policy) remain with their original owner.
+    """
+    command = systemd_reader_command(argv, publication, launcher, python)
+    def word(value, literal_argument=False):
+        require(not any(ord(c) < 32 or ord(c) == 127 for c in value),
+                "Cannot represent the observed systemd argument")
+        if literal_argument:
+            value = value.replace('$', '$$')
+        return '"' + value.replace('\\', '\\\\').replace('"', '\\"').replace('%', '%%') + '"'
+    # ExecStartEx contains the original parsed argv, including any native
+    # environment expansion. Only new prefix arguments are literal data.
+    return "[Service]\nExecStart=\nExecStart=" + " ".join(
+        word(value, index < 6) for index, value in enumerate(command)) + "\n"
+
+
+def unit_start_observation(unit, *, runner=subprocess.run):
+    """Read the actual systemd D-Bus argv rather than parse shell-like output.
+
+    The first-use adapter can wrap an ordinary single native ExecStart. For
+    special execution flags/alternate argv[0], leave that unit untouched
+    and report the unsupported representation for explicit operator review.
+    Do not disclose arbitrary existing service arguments in diagnostics.
+    """
+    base = ["busctl", "--system", "--json=short"]
+    service = "org.freedesktop.systemd1"
+    def query(args):
+        result = runner([*base, *args], capture_output=True, check=False)
+        require(result.returncode == 0, "Cannot observe native systemd service command")
+        return json.loads(result.stdout)["data"]
+    try:
+        path = query(["call", service, "/org/freedesktop/systemd1",
+                      service + ".Manager", "LoadUnit", "s", unit])
+        if isinstance(path, list) and len(path) == 1:
+            path = path[0]
+        require(isinstance(path, str) and path.startswith("/org/freedesktop/systemd1/unit/"),
+                "Cannot resolve native systemd unit identity")
+        starts = query(["get-property", service, path, service + ".Service", "ExecStartEx"])
+        require(isinstance(starts, list) and len(starts) == 1,
+                "Native service does not expose one exact start command")
+        executable, argv, flags, *_ = starts[0]
+        require(isinstance(executable, str) and Path(executable).is_absolute()
+                and isinstance(argv, list) and argv and argv[0] == executable
+                and flags == [], "Native service uses execution semantics requiring explicit operator review")
+        require(all(isinstance(value, str) for value in argv),
+                "Cannot observe exact native command arguments")
+        return {"unit": unit, "executable": executable, "argv": argv}
+    except (OSError, KeyError, IndexError, TypeError, ValueError) as exc:
+        if isinstance(exc, IngressError):
+            raise
+        raise IngressError("Cannot observe exact native systemd start command") from None
+
+
+def native_nginx_argv(argv, publication=None, launcher=None):
+    """Recognize the native Nginx start representation before config checks.
+
+    A read-only review must never execute an unrelated service command with
+    an extra -T argument. Unwrap only our exact selected reader launcher.
+    Custom wrappers remain operator-managed until their behavior is reviewed.
+    """
+    args = list(argv)
+    if (launcher is not None and publication is not None and len(args) > 6
+            and args[1:6] == ["-I", str(launcher), "reader-start", str(publication), "--"]):
+        args = args[6:]
+    require(args and Path(args[0]).is_absolute() and Path(args[0]).name == "nginx",
+            "Selected service does not expose an ordinary native Nginx start command")
+    index = 1
+    while index < len(args):
+        arg = args[index]
+        if arg == "-q":
+            index += 1
+            continue
+        require(arg[:2] in ("-p", "-c", "-g", "-e"),
+                "Selected Nginx start arguments need explicit configuration review")
+        if len(arg) == 2:
+            index += 1
+            require(index < len(args), "Missing native Nginx start option value")
+        index += 1
+    return args
+
+
+def checked_service_configuration(argv, include=None, *, runner=subprocess.run):
+    """Check the full observed native configuration and the exact include.
+
+    The complete nginx -T output stays local; unrelated vhosts can contain
+    private values. Syntax success or an include on disk is not activation.
+    """
+    argv = native_nginx_argv(argv)
+    try:
+        result = runner([*argv, "-T"], capture_output=True, check=False)
+    except OSError:
+        return {"state": "check-unavailable", "include_loaded": False,
+                "shared_configuration_verified": False, "activation_verified": False}
+    observation = configuration_observation(result)
+    main = next((os.fsdecode(line[len(b"# configuration file "):-1])
+                 for line in (result.stdout or b"").splitlines()
+                 if line.startswith(b"# configuration file /") and line.endswith(b":")), None)
+    loaded = None
+    if include is not None:
+        expected = os.fsencode(str(Path(include).absolute()))
+        loaded = any(line == b"# configuration file " + expected + b":"
+                     for line in (result.stdout or b"").splitlines())
+        if not loaded and observation["state"] == "candidate-config-verified":
+            observation["state"] = "candidate-include-not-loaded"
+    verified = observation["state"] == "candidate-config-verified" and loaded is not False
+    return {**observation, "main_config": main, "include_loaded": loaded, "shared_configuration_verified": verified,
+            "activation_verified": False}
+
+
+def native_service_state(unit, *, runner=subprocess.run):
+    """Read the actual native unit identity and activation/boot state."""
+    result = runner(["systemctl", "show", unit, "-p", "Id", "-p", "LoadState",
+                     "-p", "ActiveState", "-p", "UnitFileState"],
+                    capture_output=True, check=False)
+    require(result.returncode == 0, "Cannot observe selected native service state")
+    values = dict(line.split("=", 1) for line in result.stdout.decode().splitlines() if "=" in line)
+    require(values.get("LoadState") == "loaded" and values.get("Id") and
+            values.get("ActiveState") and values.get("UnitFileState"),
+            "Selected native service is not loaded with observable lifecycle state")
+    return {"unit": values["Id"], "active": values["ActiveState"],
+            "enabled": values["UnitFileState"]}
+
+
+def unit_process_snapshot(unit, *, cgroups=Path("/sys/fs/cgroup"), proc=Path("/proc"),
+                          runner=subprocess.run):
+    """Observe all processes in the selected native service cgroup.
+
+    Include descendants and process start times, so a worker replacement
+    cannot be mistaken for a stable complete inventory. This does not infer
+    ownership of listeners outside the selected systemd unit.
+    """
+    args = ["systemctl", "show", unit, "-p", "MainPID", "-p", "ControlGroup",
+            "-p", "InvocationID", "-p", "ActiveState"]
+    try:
+        result = runner(args, capture_output=True, check=False)
+        if result.returncode:
+            return None
+        values = dict(line.split("=", 1) for line in result.stdout.decode().splitlines() if "=" in line)
+        main = int(values["MainPID"])
+        group = values["ControlGroup"]
+        relative = Path(group.lstrip("/"))
+        if (values["ActiveState"] != "active" or main <= 0 or
+                not group.startswith("/") or not relative.parts or ".." in relative.parts):
+            return None
+        directory = cgroups / relative
+        if not directory.is_dir() or directory.resolve() != directory:
+            return None
+        pids = set()
+        def failure(error):
+            raise error
+        for parent, _, files in os.walk(directory, onerror=failure):
+            if "cgroup.procs" not in files:
+                return None
+            pids.update(map(int, (Path(parent) / "cgroup.procs").read_text().split()))
+        if main not in pids:
+            return None
+        identities = {}
+        for pid in pids:
+            # /proc stat comm may itself contain spaces or parentheses.
+            record = (proc / str(pid) / "stat").read_text()
+            identities[pid] = int(record.rsplit(")", 1)[1].split()[19])
+        return {"main_pid": main, "cgroup": group, "invocation": values["InvocationID"],
+                "processes": identities}
+    except (OSError, ValueError, KeyError, IndexError, TypeError):
+        return None
+
+
+def service_reader_observation(publication, unit, *, snapshot=unit_process_snapshot,
+                               observe=reader_lease_observation):
+    before = snapshot(unit)
+    if before is None:
+        return {"state": "service-inventory-unverified", "unit": unit,
+                "complete_inventory_verified": False}
+    readers = observe(publication, before["processes"])
+    after = snapshot(unit)
+    if before != after:
+        return {**readers, "state": "service-inventory-changed", "unit": unit,
+                "complete_inventory_verified": False}
+    verified = readers["state"] == "selected-readers-observed"
+    if verified:
+        try:
+            root = Path(publication).stat()
+            verified = readers["root"] == {"device": root.st_dev, "inode": root.st_ino}
+        except OSError:
+            verified = False
+    return {**readers, "state": "unit-readers-observed" if verified else "reader-enrollment-unverified",
+            "unit": unit, "main_pid": before["main_pid"], "complete_inventory_verified": verified,
+            "inventory_scope": "selected-systemd-unit"}
+
+
 def adapter_observation(profile, manifest=None):
     """Compare the adapter with an already admitted artifact manifest.
 
@@ -282,9 +549,11 @@ def adapter_observation(profile, manifest=None):
     """
     profile = Path(profile).absolute()
     entries = []
-    for name in ("publication.js", "static-location.conf"):
+    for name, component in (("publication.js", "profiles/nginx/publication.js"),
+                            ("static-location.conf", "profiles/nginx/static-location.conf"),
+                            ("installer-ingress.py", "scripts/installer-ingress.py")):
         path = profile / name
-        expected = (manifest or {}).get("files", {}).get("profiles/nginx/" + name)
+        expected = (manifest or {}).get("files", {}).get(component)
         record = {"name": name, "content": "unverified", "owner_uid": None,
                   "root_controlled": False}
         try:
@@ -324,8 +593,12 @@ def configuration_observation(result):
     state = ("candidate-config-conflict" if ignored_server else
              "candidate-config-verified" if result.returncode == 0 else
              "candidate-config-unverified")
+    missing_njs = any(b'unknown directive "js_import"' in line or
+                      b'unknown directive "js_var"' in line or b'unknown directive "js_content"' in line
+                      for line in diagnostics)
     return {"state": state, "exit_code": result.returncode,
-            "ignored_server_name": ignored_server, "shared_configuration_verified": False}
+            "ignored_server_name": ignored_server, "njs_unavailable": missing_njs,
+            "shared_configuration_verified": False}
 
 
 def check_rendered_configuration(config, nginx, module=None):
@@ -365,7 +638,8 @@ http {{
 
 
 def plan(bindings, backend_port, publication, profile, certificates, listen_addresses,
-         *, expected_dns=(), ca_file=None, reader_pids=(), nginx=None, module=None, manifest=None):
+         *, expected_dns=(), ca_file=None, reader_pids=(), nginx=None, module=None, manifest=None,
+         service_unit=None, include=None):
     """Review direct ingress prerequisites without changing a host."""
     addresses = sorted({str(ipaddress.ip_address(value)) for value in listen_addresses})
     require(addresses, "Select observed ingress listen addresses")
@@ -385,11 +659,21 @@ def plan(bindings, backend_port, publication, profile, certificates, listen_addr
     if all(item["state"] == "verified" for item in certificates_review):
         config = render(bindings, backend_port, publication, profile, certificates, addresses)
     config_check = check_rendered_configuration(config, nginx, module) if config and nginx else {"state": "not-checked", "shared_configuration_verified": False}
+    service = None
+    if service_unit is not None:
+        # The complete command may contain operator-private configuration.
+        # Return native service identity and safe observations, not argv.
+        start = unit_start_observation(service_unit)
+        command = native_nginx_argv(start["argv"], publication, Path(profile) / "installer-ingress.py")
+        service = {"unit": service_unit, "executable": command[0],
+                   "configuration": checked_service_configuration(command, include),
+                   "reader_lease": service_reader_observation(publication, service_unit)}
     return {"host_effects": False, "dns": dns, "listeners": listeners,
             "certificates": certificates_review, "configuration": config,
             "reader_lease": reader_lease_observation(publication, reader_pids),
             "adapter": adapter_observation(profile, manifest),
             "candidate_configuration_check": config_check,
+            "native_service": service,
             "activation_verified": False,
             "remaining": ["verify actual loaded Nginx/njs configuration and listener ownership",
                           "verify matching operator-owned adapter and worker read/traverse access",
@@ -421,8 +705,8 @@ class ManagementPage(HTMLParser):
             self.active = False
 
 
-def probe_management(url, *, connect_address=None, context=None, timeout=10):
-    """Verify the actual unauthenticated management page at its exact address.
+def probe_connection(url, *, connect_address=None, context=None, timeout=10):
+    """Create a connection to the reviewed origin without redirects or credentials.
 
     No credentials, redirects, cookie reuse or login attempts. An explicitly
     selected connection address permits an isolated TLS fixture with real SNI
@@ -432,9 +716,9 @@ def probe_management(url, *, connect_address=None, context=None, timeout=10):
     require(parts.scheme in ("http", "https") and parts.hostname
             and parts.username is None and parts.password is None
             and not parts.query and not parts.fragment,
-            "Expected a canonical management HTTP(S) address")
+            "Expected a canonical HTTP(S) address")
     port = parts.port if parts.port is not None else (443 if parts.scheme == "https" else 80)
-    require(port > 0, "Select a usable management port")
+    require(port > 0, "Select a usable HTTP port")
     address = str(ipaddress.ip_address(connect_address)) if connect_address else parts.hostname
     if parts.scheme == "https":
         context = context or ssl.create_default_context()
@@ -449,6 +733,12 @@ def probe_management(url, *, connect_address=None, context=None, timeout=10):
         connection = RoutedHTTPS(parts.hostname, port, timeout=timeout, context=context)
     else:
         connection = http.client.HTTPConnection(address, port, timeout=timeout)
+    return parts, connection, context
+
+
+def probe_management(url, *, connect_address=None, context=None, timeout=10):
+    """Verify the actual unauthenticated management page, not login."""
+    parts, connection, context = probe_connection(url, connect_address=connect_address, context=context, timeout=timeout)
     result = {"state": "unverified", "http_status": None,
               "tls_verified": False, "administrator_login_verified": False}
     try:
@@ -485,6 +775,30 @@ def probe_management(url, *, connect_address=None, context=None, timeout=10):
         connection.close()
 
 
+def probe_publication(url, *, connect_address=None, context=None, timeout=10):
+    """Observe the public adapter at the exact URL, not published content identity."""
+    parts, connection, context = probe_connection(url, connect_address=connect_address,
+                                                   context=context, timeout=timeout)
+    result = {"state": "unverified", "http_status": None, "tls_verified": False}
+    try:
+        connection.request("GET", parts.path or "/", headers={"Host": parts.netloc, "Connection": "close"})
+        response = connection.getresponse()
+        result["http_status"] = response.status
+        result["tls_verified"] = (parts.scheme == "https" and context.verify_mode == ssl.CERT_REQUIRED
+                                  and context.check_hostname)
+        headers = (response.getheader("X-Content-Type-Options") == "nosniff" and
+                   response.getheader("Cache-Control") == "no-cache")
+        if headers and (200 <= response.status < 400 or response.status in (404, 410)):
+            return {**result, "state": "public-route-observed"}
+        return {**result, "state": "unexpected-public-response"}
+    except ssl.SSLError:
+        return {**result, "state": "tls-unverified"}
+    except (OSError, http.client.HTTPException):
+        return {**result, "state": "unreachable"}
+    finally:
+        connection.close()
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     commands = parser.add_subparsers(dest="command", required=True)
@@ -502,17 +816,31 @@ def main():
     preview.add_argument("--njs-module", type=Path, help="observed compatible dynamic HTTP njs module, if needed")
     preview.add_argument("--reader-pid", type=int, action="append", default=[],
                          help="inspect an explicitly identified serving reader")
+    preview.add_argument("--systemd-unit", help="observe the selected native Nginx service and its reader group")
+    preview.add_argument("--include", type=Path, help="exact include expected in the selected native configuration")
     probe = commands.add_parser("probe-management", help="observe the actual guest management page, not login")
     probe.add_argument("url")
+    public = commands.add_parser("probe-publication", help="observe the public adapter response, not content identity")
+    public.add_argument("url")
+    start = commands.add_parser("reader-start", help="start the selected native serving process with its shared directory lease")
+    start.add_argument("publication", type=Path)
+    start.add_argument("argv", nargs=argparse.REMAINDER)
     args = parser.parse_args()
     try:
+        if args.command == "reader-start":
+            argv = args.argv[1:] if args.argv[:1] == ["--"] else args.argv
+            reader_start(args.publication, argv)
+            return
         if args.command == "plan":
             result = plan(json.loads(args.bindings.read_text()), args.backend_port,
                           args.publication, args.profile,
                           {host: (cert, key) for host, cert, key in args.certificate},
                           args.listen, expected_dns=args.expected_dns, ca_file=args.ca_file,
                           reader_pids=args.reader_pid, nginx=args.nginx, module=args.njs_module,
-                          manifest=json.loads(args.manifest.read_text()) if args.manifest else None)
+                          manifest=json.loads(args.manifest.read_text()) if args.manifest else None,
+                          service_unit=args.systemd_unit, include=args.include)
+        elif args.command == "probe-publication":
+            result = probe_publication(args.url)
         else:
             result = probe_management(args.url)
         print(json.dumps(result, sort_keys=True, indent=2))

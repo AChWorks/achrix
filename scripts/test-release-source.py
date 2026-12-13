@@ -188,7 +188,10 @@ class ReleaseTests(unittest.TestCase):
         selection = release_source.resolve(api, "development", None, TARGET)
         for retained, expected in ((None, "no-retained-preparation"),
                 ({"selection": selection.record()}, "preparation-incomplete"),
-                ({"selection": selection.record(), "native_prepared": True}, "native-prepared")):
+                ({"selection": selection.record(), "native_prepared": True}, "native-prepared"),
+                ({"selection": selection.record(), "native_prepared": True, "ingress": "direct"}, "direct-ingress-pending"),
+                ({"selection": selection.record(), "native_prepared": True, "ingress": "direct",
+                  "direct_ingress_verified": True}, "direct-ingress-observed")):
             with self.subTest(expected=expected), \
                     patch.object(release_source.os, "geteuid", return_value=0), \
                     patch.object(release_source, "host_target", return_value=TARGET), \
