@@ -181,6 +181,37 @@ class ReleaseTests(unittest.TestCase):
             self.assertIn(helper, call.args[0])
             self.assertEqual(call.args[0][:4], ["runuser", "-u", "achrix", "--"])
 
+    def test_existing_preparation_rechecks_management_after_ingress_recovery(self):
+        api = FixtureGitHub()
+        selected = release_source.resolve(api, "development", None, TARGET)
+        state = {"selection": selected.record(), "native_prepared": True,
+                 "installation": "fixture-installation", "ingress": "external",
+                 "management_url": "https://site.test/management"}
+        account = SimpleNamespace(pw_name="achrix", pw_uid=1234, pw_dir="/var/lib/achrix")
+        status = {"installation": state["installation"], "service_state": "active",
+                  "artifact": "a" * 64, "running_exact_artifact": True,
+                  "owned_loopback_listener": True}
+        first = release_source.unobserved_management("unreachable")
+        second = {"state": "guest-management-verified", "http_status": 200,
+                  "tls_verified": True, "administrator_login_verified": False}
+        helper = Path("/fixture/active/host-lifecycle.py")
+        api.resolve_count = 0
+        with patch.object(release_source.os, "geteuid", return_value=0), \
+                patch.object(release_source, "host_target", return_value=TARGET), \
+                patch.object(release_source, "read_installer_state", return_value=state), \
+                patch.object(release_source, "observe_runtime", return_value=(account, helper, helper, status)), \
+                patch.object(release_source, "probe_runtime_management", side_effect=[first, second]) as probe, \
+                patch.object(release_source, "run_verified_coordinator") as coordinator, \
+                patch("builtins.input", return_value="no"), redirect_stdout(io.StringIO()):
+            result = release_source.launch_install(api, "development", None)
+            again = release_source.launch_install(api, "development", None)
+        self.assertEqual(result["management_endpoint"], first)
+        self.assertEqual(again["management_endpoint"], second)
+        self.assertEqual(again["state"], "existing-installation")
+        self.assertEqual(probe.call_count, 2)
+        self.assertEqual(api.resolve_count, 0)
+        coordinator.assert_not_called()
+
     def test_existing_management_reobserves_exact_active_identity(self):
         selection = release_source.resolve(FixtureGitHub(), "development", None, TARGET)
         state = {"selection": selection.record(), "native_prepared": True,

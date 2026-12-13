@@ -383,11 +383,11 @@ def verify_selection(path, selection, output=None, *, extract_files=None):
     return build
 
 
-def native_build_info(binary, expected):
+def native_build_info(binary, expected, *, runner=None):
     """Check the real native loader and compiled identity, not a guessed ABI."""
     try:
-        result = subprocess.run([str(binary), "--build-info"], text=True,
-                                capture_output=True, check=False)
+        result = (runner or subprocess.run)([str(binary), "--build-info"], text=True,
+                                             capture_output=True, check=False)
     except OSError as exc:
         raise ValueError(f"Selected native executable cannot run on this host: {exc.strerror}") from None
     require(result.returncode == 0,
@@ -398,6 +398,31 @@ def native_build_info(binary, expected):
         raise ValueError("Selected executable did not return native build identity") from None
     require(actual == expected, "Compiled artifact identity differs from manifest")
     return actual
+
+
+def native_preview(binary, expected, *, bindings=None, database_dsn=None, runner=None):
+    """Share the exact compiled compatibility/binding checks across preflight callers."""
+    run = runner or subprocess.run
+    result = {"build": native_build_info(binary, expected, runner=runner), "host_effects": False}
+    if bindings is not None:
+        completed = run([str(binary), "--validate-install-bindings", *bindings],
+                        text=True, capture_output=True, check=False)
+        require(completed.returncode == 0,
+                "Native binding validation failed; review the website and management addresses")
+        try:
+            result["bindings"] = json.loads(completed.stdout)
+        except (ValueError, TypeError):
+            raise ValueError("Selected executable did not return a native binding preview") from None
+    if database_dsn is not None:
+        completed = run([str(binary), "--probe-install-database"],
+                        input=database_dsn, text=True, capture_output=True, check=False)
+        require(completed.returncode == 0,
+                "Native PostgreSQL connection or client compatibility probe failed; inspect the selected database and installed tools")
+        try:
+            result["database"] = json.loads(completed.stdout)
+        except (ValueError, TypeError):
+            raise ValueError("Selected executable did not return a native database identity") from None
+    return result
 
 
 def native_preflight(artifact, digest, source=None, selection=None, *, bindings=None, database_dsn=None):
@@ -417,27 +442,9 @@ def native_preflight(artifact, digest, source=None, selection=None, *, bindings=
             expected = verify(artifact, digest, stage, source, extract_files={"achrix"})
         else:
             expected = verify_selection(artifact, selection, stage, extract_files={"achrix"})
-        binary = stage / "achrix"
-        result = {"build": native_build_info(binary, expected), "host_effects": False}
-        if bindings is not None:
-            completed = subprocess.run([str(binary), "--validate-install-bindings", *bindings],
-                                       text=True, capture_output=True, check=False)
-            require(completed.returncode == 0,
-                    "Native binding validation failed; review the website and management addresses")
-            try:
-                result["bindings"] = json.loads(completed.stdout)
-            except (ValueError, TypeError):
-                raise ValueError("Selected executable did not return a native binding preview") from None
-        if database_dsn is not None:
-            completed = subprocess.run([str(binary), "--probe-install-database"],
-                                       input=database_dsn, text=True, capture_output=True, check=False)
-            require(completed.returncode == 0,
-                    "Native PostgreSQL connection or client compatibility probe failed; inspect the selected database and installed tools")
-            try:
-                result["database"] = json.loads(completed.stdout)
-            except (ValueError, TypeError):
-                raise ValueError("Selected executable did not return a native database identity") from None
-        return result
+        return native_preview(stage / "achrix", expected, bindings=bindings,
+                              database_dsn=database_dsn)
+
 
 
 def sync_dir(path):
@@ -723,6 +730,43 @@ def observe_direct_profile(state, status):
             "profile_bytes_match": matching}
 
 
+def management_observation(raw):
+    """Admit the small guest-endpoint observation, never a login claim."""
+    result = json.loads(raw)
+    state = result.get("state")
+    require(state in ("guest-management-verified", "unexpected-http-status",
+                      "unexpected-management-page", "page-preview-incomplete",
+                      "tls-unverified", "unreachable")
+            and result.get("administrator_login_verified") is False,
+            "Invalid guest management observation")
+    status = result.get("http_status")
+    require(status is None or (type(status) is int and 100 <= status <= 599),
+            "Invalid HTTP status observation")
+    require(state != "guest-management-verified" or status == 200,
+            "Guest management verification requires HTTP 200")
+    return {"state": state, "http_status": status,
+            "tls_verified": result.get("tls_verified") is True,
+            "administrator_login_verified": False}
+
+
+def unobserved_management(state="not-observed"):
+    return {"state": state, "http_status": None, "tls_verified": False,
+            "administrator_login_verified": False}
+
+
+def probe_runtime_management(account, helper, url):
+    argv = [sys.executable, "-I", helper.with_name("installer-ingress.py"),
+            "probe-management", url]
+    try:
+        result = subprocess.run(runtime_argv(account, argv),
+                                env=runtime_environment(account), check=False,
+                                capture_output=True)
+        require(result.returncode == 0, "Guest management probe failed")
+        return management_observation(result.stdout)
+    except (OSError, ValueError, KeyError, TypeError, AttributeError):
+        return unobserved_management("probe-unavailable")
+
+
 def runtime_action(account, helper, action, capture=False):
     argv = [sys.executable, "-I", helper, "--root", RUNTIME_HOME / "runtime", action]
     result = subprocess.run(runtime_argv(account, argv),
@@ -847,6 +891,16 @@ def existing_management(state, github=None, channel=None, tag=None):
             account, helper, retained_helper, status = observe_runtime(state)
             direct = observe_direct_profile(state, status)
             print("Current protected ingress adapter: " + direct["state"])
+    # Native preparation and endpoint reachability are independent. Every
+    # reopen can reobserve the configured address without release downloads
+    # or repeated setup, including after an external proxy was corrected.
+    management = unobserved_management()
+    if status.get("running_exact_artifact") and status.get("owned_loopback_listener") and state.get("management_url"):
+        management = probe_runtime_management(account, helper, state["management_url"])
+    if state.get("management_url"):
+        print("Management address: " + state["management_url"])
+        print("Current management endpoint: " + management["state"])
+        print("Administrator sign-in requires separate verification.")
     print("First-use provisioning is not repeated. Manage updates, recovery and retained-data reinstall in the native operations menu.")
     print("Offline management command (authorized host operator): " +
           operator_command(account, helper, "--root", RUNTIME_HOME / "runtime", "menu"))
@@ -862,10 +916,11 @@ def existing_management(state, github=None, channel=None, tag=None):
         print("\nCancelled; the existing installation is retained.")
     return {"state": "existing-installation", "installation": state["installation"],
             "service_state": status["service_state"], "menu_opened": opened,
-            "release_downloaded": downloaded, **({"direct_profile": direct} if direct is not None else {})}
+            "management_endpoint": management, "release_downloaded": downloaded, **({"direct_profile": direct} if direct is not None else {})}
 
 
 def first_use_complete(state):
+    """Whether provisioning can be skipped, not proof of current ingress or sign-in."""
     return (state is not None and state.get("native_prepared") is True and
             (state.get("ingress") != "direct" or state.get("direct_ingress_verified") is True))
 
@@ -920,8 +975,18 @@ def launch_install(github, channel, tag, target=None):
             observed = "direct-ingress-observed" if first_use_complete(retained) else "direct-ingress-pending"
         else:
             observed = "native-prepared" if retained.get("native_prepared") is True else "preparation-incomplete"
+    endpoint = unobserved_management()
+    try:
+        last_endpoint = (retained or {}).get("last_management_observation")
+        if last_endpoint is not None:
+            endpoint = (unobserved_management("probe-unavailable")
+                        if last_endpoint.get("state") == "probe-unavailable"
+                        else management_observation(json.dumps(last_endpoint)))
+    except (ValueError, TypeError, KeyError, AttributeError):
+        endpoint = unobserved_management("probe-unavailable")
     return {"selection": selection.record(), "coordinator_exit": 0, "state": observed,
-            "note": "Observed retained first-use state; not proof of live service, login or public ingress."}
+            "last_management_observation": endpoint,
+            "note": "Observed retained first-use state and last guest endpoint check; not proof of live service, login or public ingress."}
 
 
 def main():

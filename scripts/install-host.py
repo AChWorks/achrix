@@ -12,6 +12,7 @@ No binary, setup or maintenance command runs as root.
 """
 import argparse
 import base64
+import errno
 from contextlib import contextmanager
 import fcntl
 import getpass
@@ -23,6 +24,7 @@ from pathlib import Path
 import pwd
 import re
 import secrets
+import shutil
 import socket
 import stat
 import subprocess
@@ -598,6 +600,42 @@ def anchored_config(state, account, state_path, path, key, generate):
     return raw
 
 
+def collect_remote_urls(probe):
+    """Keep accepted remote inputs private and reusable until both validate."""
+    require(probe is not None, "Native database compatibility probe is required")
+    urls, identities = {}, {}
+    fields = ("control", "site")
+    step = 0
+    while step < len(fields):
+        label = fields[step]
+        suffix = " (hidden; Enter retains accepted input)" if label in urls else " (hidden)"
+        candidate = secret_input(f"Existing {label.title()} database URL{suffix}: ")
+        if candidate == ":cancel":
+            raise InstallCancelled("Remote database selection cancelled")
+        if candidate == ":back":
+            if not step:
+                raise InstallCancelled("Remote database selection cancelled")
+            step -= 1
+            continue
+        candidate = candidate or urls.get(label)
+        if not candidate:
+            print("Enter the database URL, :back or :cancel.")
+            continue
+        try:
+            identity = probe(candidate)
+            if label == "site":
+                require(candidate != urls["control"], "Control and site databases must be independent")
+                verify_independent_databases(identities["control"], identity)
+        except (InstallError, ValueError, KeyError, TypeError):
+            # The native check may fail with private connection details.
+            # Only the unresolved field is retried; never print the input.
+            print(f"Cannot verify the {label} database as an independent compatible target. Correct that connection or use :back / :cancel.")
+            continue
+        urls[label], identities[label] = candidate, identity
+        step += 1
+    return urls
+
+
 def prepare_topology(state, account, cluster, state_path, topology_path, probe=None):
     def generate():
         if state["ingress"] == "direct":
@@ -605,11 +643,7 @@ def prepare_topology(state, account, cluster, state_path, topology_path, probe=N
             require(not container.exists() and not container.is_symlink(),
                     "Unowned direct publication namespace; inspect before preparing topology")
         if state["database"] == "remote":
-            urls = {"control": secret_input("Existing Control database URL (hidden): "),
-                    "site": secret_input("Existing site database URL (hidden): ")}
-            require(urls["control"] != urls["site"], "Control and site databases must be independent")
-            require(probe is not None, "Native database compatibility probe is required")
-            verify_independent_databases(probe(urls["control"]), probe(urls["site"]))
+            urls = collect_remote_urls(probe)
         else:
             urls = local_urls(state, cluster["port"])
         return topology_bytes(initial_topology(state, urls))
@@ -675,21 +709,72 @@ def admit_runtime(account, archive, selection):
     return tools / "host-lifecycle.py", receipt
 
 
-def preview_installation(account, helper, receipt, selection, state, state_path):
+def checked_binding_preview(result, selection):
+    source.verify_build(result["build"], selection)
+    binding = result["bindings"]
+    require(isinstance(binding["hosts"], list) and all(isinstance(h, str) for h in binding["hosts"]),
+            "Native binding preview did not return hostnames")
+    for field in ("public_url", "management_url"):
+        address(binding[field])
+    return binding
+
+
+def early_native_preview(archive, selection, state):
+    """Preview admitted public executable bytes before avoidable host effects.
+
+    No database inputs or installation data enter this read-only check.
+    If a normal non-root preview identity is unavailable, the existing
+    dedicated runtime preview remains required before database preparation.
+    """
+    try:
+        account = pwd.getpwnam("nobody")
+    except KeyError:
+        print("No unprivileged preview account is available; native preview will use the dedicated runtime before other avoidable provisioning.")
+        return None
+    if account.pw_uid == 0 or account.pw_gid == 0:
+        print("No suitable unprivileged preview identity; use the dedicated runtime preview.")
+        return None
+    temporary_root = Path("/tmp")
+    if os.statvfs(temporary_root).f_flag & getattr(os, "ST_NOEXEC", 0):
+        print("The temporary filesystem does not support execution; use the dedicated runtime preview.")
+        return None
+    info = temporary_root.lstat()
+    require(stat.S_ISDIR(info.st_mode) and info.st_uid == 0 and
+            (not info.st_mode & 0o022 or info.st_mode & stat.S_ISVTX),
+            "The host temporary directory is not protected for native preview")
+    with tempfile.TemporaryDirectory(prefix="achrix-compatibility-", dir=temporary_root) as temporary:
+        root = Path(temporary)
+        stage = root / "verified"
+        expected = source.verify_selection(archive, selection, stage, extract_files={"achrix"})
+        # Only the verified publicly distributed executable is traversable;
+        # the temporary directory and executable remain root-controlled.
+        stage.chmod(0o755)
+        root.chmod(0o755)
+        def run(argv, **options):
+            return subprocess.run(argv, **options, env={**ENV, "HOME": str(root)},
+                                  cwd=root, user=account.pw_uid, group=account.pw_gid,
+                                  extra_groups=[])
+        result = source.native_preview(stage / "achrix", expected,
+                                       bindings=[state["public_url"], state["management_url"]],
+                                       runner=run)
+        return checked_binding_preview(result, selection)
+
+
+def native_binding_preview(account, helper, receipt, selection, public_url, management_url):
     archive = receipt.parent / selection.name
     try:
         raw = user_run(account, [sys.executable, "-I", helper.with_name("check-artifact.py"),
                                 archive, "--sha256", selection.sha256, "--source", selection.source_commit,
-                                "--check-native", "--bindings", state["public_url"], state["management_url"]], capture=True)
+                                "--check-native", "--bindings", public_url, management_url], capture=True)
         result = json.loads(raw)
-        source.verify_build(result["build"], selection)
-        binding = result["bindings"]
-        require(isinstance(binding["hosts"], list) and all(isinstance(h, str) for h in binding["hosts"]),
-                "Native binding preview did not return hostnames")
-        for field in ("public_url", "management_url"):
-            address(binding[field])
+        return checked_binding_preview(result, selection)
     except (InstallError, ValueError, KeyError, TypeError):
         raise InstallError("Native executable or binding preview failed; inspect the exact artifact/addresses. No new database setup was started in this step.") from None
+
+
+def preview_installation(account, helper, receipt, selection, state, state_path):
+    binding = native_binding_preview(account, helper, receipt, selection,
+                                     state["public_url"], state["management_url"])
     if "native_binding_preview" in state:
         require(state["native_binding_preview"] == binding,
                 "Native binding preview changed; review retained configuration")
@@ -704,6 +789,122 @@ def preview_installation(account, helper, receipt, selection, state, state_path)
 
 def native(account, helper, *args, capture=False):
     return user_run(account, [sys.executable, helper, "--root", HOME / "runtime", *args], capture=capture)
+
+
+def port_busy(port):
+    with socket.socket() as listener:
+        listener.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        try:
+            listener.bind(("127.0.0.1", port))
+        except OSError as exc:
+            if exc.errno == errno.EADDRINUSE:
+                return True
+            raise
+    return False
+
+
+def first_port_args(selection, previous, port):
+    return ("first-port", "--sha256", selection.sha256,
+            "--previous-port", str(previous), "--port", str(port))
+
+
+def verify_port_result(result, state, selection, port, expected_state):
+    require(result.get("installation") == state["installation"]
+            and result.get("kind") == "first-port"
+            and result.get("candidate") == selection.sha256
+            and result.get("previous_port") == state["port"] and result.get("port") == port
+            and result.get("state") == expected_state,
+            "Native first-use port observation differs from the reviewed installation")
+
+
+def resume_first_port(state, state_path, account, helper, selection, *, fresh_review=False):
+    retained = state["pending_backend_port"]
+    require(retained["previous_port"] == state["port"]
+            and retained["binding"]["hosts"] == state["native_binding_preview"]["hosts"],
+            "Retained backend port review differs from the protected installation")
+    port = retained["port"]
+    args = first_port_args(selection, state["port"], port)
+    result = None
+    if not fresh_review:
+        status = json.loads(native(account, helper, "status", capture=True))
+        require(status.get("installation") == state["installation"],
+                "Native installation differs from the retained port review")
+        pending = status.get("pending_transition")
+        last = status.get("last_transition") or {}
+        # A first activation may have recovered on its original port while
+        # the coordinator's proposed change was not yet applied. Only
+        # discard the unapplied proposal on exact native evidence.
+        if (status.get("operation_lock") == "idle"
+                and status.get("backend_port") == state["port"]
+                and status.get("artifact") == selection.sha256 and not pending
+                and (status.get("owned_loopback_listener")
+                     or (last.get("kind") == "apply" and last.get("phase") == "verified"
+                         and last.get("artifact") == selection.sha256))):
+            del state["pending_backend_port"]
+            atomic_json(state_path, state)
+            print("The original backend activation recovered; the unapplied port proposal is retired.")
+            return
+        observed = json.loads(native(account, helper, *args, capture=True))
+        if observed.get("state") == "configured":
+            result = observed
+        else:
+            verify_port_result(observed, state, selection, port, "review")
+            digest = observed.get("review_digest", "")
+            require(re.fullmatch(r"[0-9a-f]{64}", digest), "Native first-use port review is unavailable")
+            if digest != retained["review_digest"]:
+                require(status.get("operation_lock") == "idle"
+                        and (pending or {}).get("kind") != "first-port",
+                        "The retained native port operation changed; reconcile its exact review")
+                print(f"Native state changed before the proposed port {port} was applied.")
+                if not confirm("Review and use this first-use backend port again?"):
+                    del state["pending_backend_port"]
+                    atomic_json(state_path, state)
+                    raise InstallCancelled("Updated port review declined; no native port change was requested")
+                retained["review_digest"] = digest
+                atomic_json(state_path, state)
+    if result is None:
+        result = json.loads(native(account, helper, *args, "--yes", "--expected-review",
+                                   retained["review_digest"], capture=True))
+    verify_port_result(result, state, selection, port, "configured")
+    state.update(port=port, native_binding_preview=retained["binding"],
+                 public_url=retained["binding"]["public_url"],
+                 management_url=retained["binding"]["management_url"])
+    del state["pending_backend_port"]
+    atomic_json(state_path, state)
+    print(f"Backend port {port} confirmed; original installation identity and data retained.")
+
+
+def recover_first_port(state, state_path, account, helper, receipt, selection):
+    if not port_busy(state["port"]):
+        return False
+    status = json.loads(native(account, helper, "status", capture=True))
+    require(status.get("installation") == state["installation"],
+            "Native installation differs from the retained first-use identity")
+    if status.get("owned_loopback_listener"):
+        return False
+    port = choose_port()
+    if port == state["port"]:
+        return False
+    binding = state["native_binding_preview"]
+    if state["ingress"] == "local":
+        public = f"http://127.0.0.1:{port}/"
+        binding = native_binding_preview(account, helper, receipt, selection, public, public + "management")
+        require(binding["hosts"] == state["native_binding_preview"]["hosts"],
+                "Port recovery cannot change the protected topology's trusted hosts")
+    review = json.loads(native(account, helper, *first_port_args(selection, state["port"], port), capture=True))
+    verify_port_result(review, state, selection, port, "review")
+    require(re.fullmatch(r"[0-9a-f]{64}", review.get("review_digest", "")),
+            "Native first-use port review is unavailable")
+    print(f"Backend port {state['port']} is occupied by another listener.")
+    print(f"Proposed backend port: {port}; management: {binding['management_url']}")
+    print("Retain the reviewed installation, configuration, databases and artifact. The unrelated listener is not changed.")
+    if not confirm("Review and use the new first-use backend port?"):
+        raise InstallCancelled("Backend port change declined; retained installation can be resumed")
+    state["pending_backend_port"] = {"previous_port": state["port"], "port": port,
+                                     "binding": binding, "review_digest": review["review_digest"]}
+    atomic_json(state_path, state)
+    resume_first_port(state, state_path, account, helper, selection, fresh_review=True)
+    return True
 
 
 def resolve_receipt(path, *, timeout=source.DEFAULT_NETWORK_TIMEOUT):
@@ -731,21 +932,9 @@ def observe_management(account, helper, url):
     try:
         raw = user_run(account, [sys.executable, "-I", helper.with_name("installer-ingress.py"),
                                 "probe-management", url], capture=True, confidential=True)
-        result = json.loads(raw)
-        state = result.get("state")
-        if state not in ("guest-management-verified", "unexpected-http-status",
-                         "unexpected-management-page", "page-preview-incomplete",
-                         "tls-unverified", "unreachable") or result.get("administrator_login_verified") is not False:
-            raise ValueError("Invalid guest management observation")
-        status = result.get("http_status")
-        if status is not None and (type(status) is not int or not 100 <= status <= 599):
-            raise ValueError("Invalid HTTP status observation")
-        return {"state": state, "http_status": status,
-                "tls_verified": result.get("tls_verified") is True,
-                "administrator_login_verified": False}
+        return source.management_observation(raw)
     except (InstallError, OSError, ValueError, KeyError, TypeError, AttributeError):
-        return {"state": "probe-unavailable", "http_status": None,
-                "tls_verified": False, "administrator_login_verified": False}
+        return source.unobserved_management("probe-unavailable")
 
 
 def observe_publication(account, helper, url):
@@ -1216,6 +1405,7 @@ def finish_direct_ingress(state, state_path, account, helper, archive, selection
     state["direct_configured"] = True
     atomic_json(state_path, state)
     observation = observe_management(account, helper, state["management_url"])
+    state["last_management_observation"] = observation
     public = observe_publication(account, helper, state["public_url"])
     state["direct_ingress_verified"] = (observation["state"] == "guest-management-verified" and observation["tls_verified"]
                                         and public["state"] == "public-route-observed" and public["tls_verified"])
@@ -1422,6 +1612,16 @@ def install(receipt, *, timeout=source.DEFAULT_NETWORK_TIMEOUT):
                 state = collect(selection, state)
         else:
             state = collect(selection)
+        early = early_native_preview(archive, selection, state)
+        if early is not None:
+            if "native_binding_preview" in state:
+                require(state["native_binding_preview"] == early,
+                        "Native binding preview changed; review retained configuration")
+            else:
+                require("topology_digest" not in state,
+                        "Existing prepared topology needs its original native configuration review")
+                state["native_binding_preview"] = early
+                state.update(public_url=early["public_url"], management_url=early["management_url"])
         plan = prerequisites.discover(state["database"], state["ingress"])
         if not review(state, plan):
             print("Cancelled; no package, account, database or service changes requested.")
@@ -1440,6 +1640,23 @@ def install(receipt, *, timeout=source.DEFAULT_NETWORK_TIMEOUT):
         else:
             # Persist reviewed edits only before any topology is anchored.
             atomic_json(state_path, state)
+        # When a transient unprivileged preview was unavailable, create only
+        # the reviewed dedicated account and admit its exact inputs before
+        # other package/database effects, if native account tools exist.
+        account = helper = admitted_receipt = None
+        if early is None:
+            account_tools = ("useradd", "runuser")
+            if not all(shutil.which(tool, path=ENV["PATH"]) for tool in account_tools):
+                required = sorted({cap["package"] for cap in plan["capabilities"]
+                                   if cap["name"] in ("runtime account creation", "runtime account execution")
+                                   and cap["state"] == "missing" and cap.get("package")})
+                apply_package_changes(required)
+                plan = prerequisites.discover(state["database"], state["ingress"])
+            require(all(shutil.which(tool, path=ENV["PATH"]) for tool in account_tools),
+                    "Native compatibility preview needs the available non-root runtime account tools; resolve those prerequisites first")
+            account = service_account(state)
+            helper, admitted_receipt = admit_runtime(account, archive, selection)
+            preview_installation(account, helper, admitted_receipt, selection, state, state_path)
         observed = provision_packages(state, plan)
         cluster = None
         if state["database"] == "local":
@@ -1447,21 +1664,32 @@ def install(receipt, *, timeout=source.DEFAULT_NETWORK_TIMEOUT):
             if "cluster" not in state:
                 state["cluster"] = {key: cluster[key] for key in ("name", "version", "port", "owner")}
                 atomic_json(state_path, state)
-        account = service_account(state)
-        helper, admitted_receipt = admit_runtime(account, archive, selection)
-        preview_installation(account, helper, admitted_receipt, selection, state, state_path)
+        if account is None:
+            account = service_account(state)
+            helper, admitted_receipt = admit_runtime(account, archive, selection)
+            preview_installation(account, helper, admitted_receipt, selection, state, state_path)
         runtime_manager(account)
         def probe(dsn):
             return test_db(account, helper, admitted_receipt, selection, dsn)
         topology, environment = prepare_config(state, account, cluster, state_path, probe)
+        if "pending_backend_port" in state:
+            resume_first_port(state, state_path, account, helper, selection)
         native(account, helper, "configure", "--topology", topology, "--environment", environment,
                "--port", str(state["port"]))
-        plan = json.loads(native(account, helper, "plan", "--release-receipt", admitted_receipt, capture=True))
-        print(json.dumps(plan, indent=2))
-        if not confirm("Apply this exact native lifecycle plan?"):
-            raise InstallCancelled("Native lifecycle plan declined; resume the retained setup")
-        native(account, helper, "apply", "--release-receipt", admitted_receipt, "--yes",
-               "--expected-review", plan["review_digest"])
+        while True:
+            plan = json.loads(native(account, helper, "plan", "--release-receipt", admitted_receipt, capture=True))
+            if recover_first_port(state, state_path, account, helper, admitted_receipt, selection):
+                continue
+            print(json.dumps(plan, indent=2))
+            if not confirm("Apply this exact native lifecycle plan?"):
+                raise InstallCancelled("Native lifecycle plan declined; resume the retained setup")
+            try:
+                native(account, helper, "apply", "--release-receipt", admitted_receipt, "--yes",
+                       "--expected-review", plan["review_digest"])
+                break
+            except InstallError:
+                if not recover_first_port(state, state_path, account, helper, admitted_receipt, selection):
+                    raise
         native(account, helper, "setup", "--site", state["site"], "--public-url", state["public_url"],
                "--management-url", state["management_url"])
         status = json.loads(native(account, helper, "status", capture=True))
@@ -1475,6 +1703,8 @@ def install(receipt, *, timeout=source.DEFAULT_NETWORK_TIMEOUT):
             finish_direct_ingress(state, state_path, account, helper, archive, selection)
             return
         observation = observe_management(account, helper, state["management_url"])
+        state["last_management_observation"] = observation
+        atomic_json(state_path, state)
         print("Management endpoint: " + observation["state"])
         if observation["state"] != "guest-management-verified":
             print("The management page could not be verified. Native service preparation is retained; check the selected ingress.")
