@@ -11,6 +11,8 @@ import sys
 import tarfile
 import tempfile
 import unittest
+from contextlib import redirect_stdout
+from types import SimpleNamespace
 from unittest.mock import patch
 
 spec = importlib.util.spec_from_file_location("release_source", Path(__file__).with_name("release-source.py"))
@@ -117,6 +119,69 @@ class ReleaseTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "bad inventory"):
                 release_source.launch_install(api, "development", None)
             run.assert_not_called()
+
+    def test_prepared_installation_is_managed_offline(self):
+        api = FixtureGitHub()
+        selected = release_source.resolve(api, "development", None, TARGET)
+        state = {"selection": selected.record(), "native_prepared": True,
+                 "installation": "fixture-installation"}
+        account = SimpleNamespace(pw_name="achrix", pw_uid=1234, pw_dir="/var/lib/achrix")
+        observed = {"installation": state["installation"], "service_state": "inactive"}
+        api.resolve_count = 0
+        with patch.object(release_source.os, "geteuid", return_value=0), \
+                patch.object(release_source, "host_target", return_value=TARGET), \
+                patch.object(release_source, "read_installer_state", return_value=state), \
+                patch.object(release_source, "existing_runtime_account", return_value=account), \
+                patch.object(release_source, "bootstrap") as bootstrap, \
+                patch.object(release_source.subprocess, "run", side_effect=[
+                    SimpleNamespace(returncode=0, stdout=json.dumps(observed).encode()),
+                    SimpleNamespace(returncode=0)]) as run, \
+                patch("builtins.input", return_value="yes"), redirect_stdout(io.StringIO()):
+            result = release_source.launch_install(api, "development", None)
+        self.assertEqual(result["state"], "existing-installation")
+        self.assertTrue(result["menu_opened"])
+        self.assertFalse(result["release_downloaded"])
+        self.assertEqual(api.resolve_count, 0)
+        self.assertEqual(api.downloads, 0)
+        bootstrap.assert_not_called()
+        self.assertEqual([call.args[0][-1] for call in run.call_args_list], ["status", "menu"])
+        for call in run.call_args_list:
+            self.assertEqual(call.args[0][:4], ["runuser", "-u", "achrix", "--"])
+            self.assertIn("-I", call.args[0])
+            self.assertEqual(call.kwargs["env"]["XDG_RUNTIME_DIR"], "/run/user/1234")
+
+    def test_partial_installation_still_requires_exact_official_selection(self):
+        api = FixtureGitHub()
+        selected = release_source.resolve(api, "development", None, TARGET)
+        state = {"selection": selected.record(), "native_prepared": False,
+                 "installation": "fixture-installation"}
+        api.resolve_count = 0
+        api.asset = {**api.asset, "id": 82}
+        api.asset_list = [api.asset]
+        with patch.object(release_source.os, "geteuid", return_value=0), \
+                patch.object(release_source, "host_target", return_value=TARGET), \
+                patch.object(release_source, "read_installer_state", return_value=state), \
+                patch.object(release_source, "existing_management") as management, \
+                patch.object(release_source, "bootstrap") as bootstrap:
+            with self.assertRaisesRegex(ValueError, "identity has changed"):
+                release_source.launch_install(api, "development", None)
+        self.assertEqual(api.resolve_count, 1)
+        management.assert_not_called()
+        bootstrap.assert_not_called()
+
+    def test_existing_management_refuses_different_native_identity(self):
+        selection = release_source.resolve(FixtureGitHub(), "development", None, TARGET)
+        state = {"selection": selection.record(), "native_prepared": True,
+                 "installation": "fixture-installation"}
+        account = SimpleNamespace(pw_name="achrix", pw_uid=1234, pw_dir="/var/lib/achrix")
+        with patch.object(release_source, "existing_runtime_account", return_value=account), \
+                patch.object(release_source.subprocess, "run", return_value=SimpleNamespace(
+                    returncode=0, stdout=b'{"installation":"different","service_state":"active"}')) as run, \
+                patch("builtins.input") as prompt:
+            with self.assertRaisesRegex(ValueError, "does not match"):
+                release_source.existing_management(state)
+        run.assert_called_once()
+        prompt.assert_not_called()
 
     def test_stable_development_and_explicit_tag(self):
         api = FixtureGitHub()

@@ -166,16 +166,19 @@ class FirstUseTests(unittest.TestCase):
             self.assertEqual(result["state"], "probe-unavailable")
             self.assertFalse(result["administrator_login_verified"])
 
-    def test_existing_installation_opens_native_operations_without_reprovisioning(self):
+    def test_existing_installation_delegates_without_reprovisioning(self):
         self.state['native_prepared'] = True
-        self.state['selection'] = {'sha256': 'a' * 64}
-        observed = {'installation': self.state['installation'], 'service_state': 'inactive'}
-        with patch.object(installer, 'service_account', return_value=self.account) as account, \
-                patch.object(installer, 'native', return_value=json.dumps(observed).encode()) as native, \
-                patch.object(installer, 'confirm', return_value=True), redirect_stdout(StringIO()):
-            installer.existing_management(self.state)
-        account.assert_called_once_with(self.state, create=False)
-        self.assertEqual([call.args[2] for call in native.call_args_list], ['status', 'menu'])
+        with patch.object(installer.os, 'geteuid', return_value=0), \
+                patch.object(installer, 'state_lock') as lock, \
+                patch.object(installer, 'read_state', return_value=self.state), \
+                patch.object(installer.source, 'existing_management') as management, \
+                patch.object(installer, 'resolve_receipt') as resolve, \
+                patch.object(installer, 'service_account') as account:
+            lock.return_value.__enter__.return_value = self.state_path
+            installer.install(Path('/fixture/unused-receipt'))
+        management.assert_called_once_with(self.state)
+        resolve.assert_not_called()
+        account.assert_not_called()
 
     def test_database_probe_uses_runtime_identity_and_private_connection(self):
         dsn = 'postgres://test:fixture@localhost/test'

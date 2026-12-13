@@ -22,7 +22,6 @@ from pathlib import Path
 import pwd
 import re
 import secrets
-import shlex
 import socket
 import stat
 import subprocess
@@ -46,9 +45,9 @@ prerequisites = sibling("installer_prerequisites", "installer-prerequisites.py")
 source = sibling("release_source", "release-source.py")
 
 STATE = source.INSTALLER_STATE.parent
-HOME = Path("/var/lib/achrix")
-USER = "achrix"
-ENV = {"PATH": "/usr/sbin:/usr/bin:/sbin:/bin", "LC_ALL": "C.UTF-8"}
+HOME = source.RUNTIME_HOME
+USER = source.RUNTIME_USER
+ENV = source.HOST_ENV
 
 
 class InstallError(ValueError):
@@ -141,21 +140,13 @@ def service_account(state, *, create=True):
         execute(["useradd", "--system", "--create-home", "--home-dir", HOME,
                  "--shell", "/usr/sbin/nologin", "--comment", marker, USER])
         account = pwd.getpwnam(USER)
-    require(account.pw_uid != 0 and account.pw_dir == str(HOME) and account.pw_gecos == marker,
-            f"Existing account {USER} is not owned by this installation")
-    info = HOME.lstat()
-    require(stat.S_ISDIR(info.st_mode) and info.st_uid == account.pw_uid
-            and not info.st_mode & 0o022, "Service home is not controlled by its dedicated user")
-    return account
+    return source.validate_runtime_account(state, account)
 
 
 def user_run(account, argv, *, extra_env=None, **options):
-    runtime = f"/run/user/{account.pw_uid}"
-    env = {**ENV, "HOME": account.pw_dir, "USER": account.pw_name,
-           "LOGNAME": account.pw_name, "XDG_RUNTIME_DIR": runtime,
-           "DBUS_SESSION_BUS_ADDRESS": f"unix:path={runtime}/bus", **(extra_env or {})}
+    env = {**source.runtime_environment(account), **(extra_env or {})}
     # runuser changes identity before any application/installer file is opened.
-    return execute(["runuser", "-u", account.pw_name, "--", *argv], env=env, **options)
+    return execute(source.runtime_argv(account, argv), env=env, **options)
 
 
 # This fixed helper runs ONLY as the dedicated non-root service user.
@@ -625,12 +616,7 @@ def resolve_receipt(path):
     return archive, selection
 
 
-def operator_command(account, script, *args):
-    runtime = f"/run/user/{account.pw_uid}"
-    return shlex.join(["runuser", "-u", account.pw_name, "--", "env",
-                       f"HOME={account.pw_dir}", f"XDG_RUNTIME_DIR={runtime}",
-                       f"DBUS_SESSION_BUS_ADDRESS=unix:path={runtime}/bus",
-                       sys.executable, "-I", str(script), *map(str, args)])
+operator_command = source.operator_command
 
 
 def management_command(account, helper):
@@ -661,31 +647,12 @@ def observe_management(account, helper, url):
                 "tls_verified": False, "administrator_login_verified": False}
 
 
-def existing_management(state):
-    # An installation that reached native readiness is no longer a first-use
-    # provisioning operation. Do not reconcile its initial topology, packages,
-    # database roles or APP_KEY over legitimate native management changes.
-    account = service_account(state, create=False)
-    digest = state["selection"]["sha256"]
-    require(re.fullmatch(source.DIGEST, digest), "Invalid retained release identity")
-    helper = HOME / "downloads" / ("tools-" + digest) / "host-lifecycle.py"
-    status = json.loads(native(account, helper, "status", capture=True))
-    require(status["installation"] == state["installation"],
-            "Native installation does not match retained first-use ownership")
-    print(f"Existing AChrix installation: {state['installation']}")
-    print(f"Native service: {status['service_state']}")
-    print("First-use provisioning is not repeated. Manage updates, recovery and retained-data reinstall in the native operations menu.")
-    print("Offline management command (authorized host operator): " + management_command(account, helper))
-    if confirm("Open native installation operations?"):
-        native(account, helper, "menu")
-
-
 def install(receipt):
     require(os.geteuid() == 0, "Host provisioning requires an authorized root operator; native runtime remains non-root")
     with state_lock() as state_path:
         state = read_state(state_path)
         if state is not None and state.get("native_prepared") is True:
-            existing_management(state)
+            source.existing_management(state)
             return
         archive, selection = resolve_receipt(receipt)
         if state is not None:

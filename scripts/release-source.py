@@ -15,6 +15,7 @@ import os
 from pathlib import Path, PurePosixPath
 import platform
 import re
+import shlex
 import shutil
 import stat
 import sys
@@ -29,6 +30,9 @@ REPOSITORY = "AChWorks/achrix"
 API = f"https://api.github.com/repos/{REPOSITORY}"
 API_VERSION = "2022-11-28"
 INSTALLER_STATE = Path("/var/lib/achrix-installer/installation.json")
+RUNTIME_HOME = Path("/var/lib/achrix")
+RUNTIME_USER = "achrix"
+HOST_ENV = {"PATH": "/usr/sbin:/usr/bin:/sbin:/bin", "LC_ALL": "C.UTF-8"}
 DIGEST = r"[0-9a-f]{64}"
 COMMIT = r"[0-9a-f]{40}"
 # The existing builder owns this naming convention. Both published
@@ -546,22 +550,109 @@ def bootstrap(github, selection, directory, *, installer=False):
     return result
 
 
-def installer_selection(github, channel, tag, target, state):
-    if state is None:
-        return resolve(github, channel, tag, target)
+def retained_selection(channel, tag, target, state):
     retained = selection_record(state["selection"])
     require(retained.target == target, "Retained installer target differs from this native host")
     require(channel == retained.channel and (tag is None or tag == retained.tag),
             f"Retained installation uses {retained.channel} / {retained.tag}; resume that selection or use native management")
+    return retained
+
+
+def installer_selection(github, channel, tag, target, state):
+    if state is None:
+        return resolve(github, channel, tag, target)
+    retained = retained_selection(channel, tag, target, state)
     selection = resolve(github, retained.channel, retained.tag, target)
     require(selection == retained, "The retained exact release identity has changed; inspect the original installation")
     return selection
 
 
+def validate_runtime_account(state, account):
+    marker = "AChrix installation " + state["installation"]
+    require(account.pw_uid != 0 and account.pw_dir == str(RUNTIME_HOME)
+            and account.pw_gecos == marker,
+            f"Existing account {RUNTIME_USER} is not owned by this installation")
+    info = RUNTIME_HOME.lstat()
+    require(stat.S_ISDIR(info.st_mode) and info.st_uid == account.pw_uid
+            and not info.st_mode & 0o022, "Service home is not controlled by its dedicated user")
+    return account
+
+
+def existing_runtime_account(state):
+    import pwd
+
+    try:
+        account = pwd.getpwnam(RUNTIME_USER)
+    except KeyError:
+        raise ValueError("The retained runtime account is missing; inspect the original installation") from None
+    return validate_runtime_account(state, account)
+
+
+def runtime_environment(account):
+    runtime = f"/run/user/{account.pw_uid}"
+    return {**HOST_ENV, "HOME": account.pw_dir, "USER": account.pw_name,
+            "LOGNAME": account.pw_name, "XDG_RUNTIME_DIR": runtime,
+            "DBUS_SESSION_BUS_ADDRESS": f"unix:path={runtime}/bus"}
+
+
+def runtime_argv(account, argv):
+    return ["runuser", "-u", account.pw_name, "--", *map(str, argv)]
+
+
+def operator_command(account, script, *args):
+    env = runtime_environment(account)
+    return shlex.join(runtime_argv(account, ["env",
+                     *[f"{key}={env[key]}" for key in ("HOME", "XDG_RUNTIME_DIR", "DBUS_SESSION_BUS_ADDRESS")],
+                     sys.executable, "-I", script, *args]))
+
+
+def existing_management(state):
+    """Use retained native operations without fetching an obsolete release.
+
+    Only the protected root-owned first-use identity determines the account
+    and original helper location. The helper and all application operations
+    run as that account; root never imports or executes its mutable files.
+    The native adapter owns concurrent operations and its current artifacts.
+    """
+    require(state.get("native_prepared") is True, "First-use installation is not prepared")
+    account = existing_runtime_account(state)
+    digest = selection_record(state["selection"]).sha256
+    helper = RUNTIME_HOME / "downloads" / ("tools-" + digest) / "host-lifecycle.py"
+    argv = [sys.executable, "-I", helper, "--root", RUNTIME_HOME / "runtime"]
+
+    def invoke(action, capture=False):
+        result = subprocess.run(runtime_argv(account, [*argv, action]),
+                                env=runtime_environment(account), check=False,
+                                capture_output=capture)
+        require(result.returncode == 0,
+                f"Native installation {action} failed (exit {result.returncode}); inspect the retained runtime")
+        return json.loads(result.stdout) if capture else None
+
+    status = invoke("status", capture=True)
+    require(status["installation"] == state["installation"],
+            "Native installation does not match retained first-use ownership")
+    print(f"Existing AChrix installation: {state['installation']}")
+    print(f"Native service: {status['service_state']}")
+    print("First-use provisioning is not repeated. Manage updates, recovery and retained-data reinstall in the native operations menu.")
+    print("Offline management command (authorized host operator): " +
+          operator_command(account, helper, "--root", RUNTIME_HOME / "runtime", "menu"))
+    opened = False
+    try:
+        if input("Open native installation operations? [y/N] ").strip().lower() in ("y", "yes"):
+            invoke("menu")
+            opened = True
+    except (EOFError, KeyboardInterrupt):
+        print("\nCancelled; the existing installation is retained.")
+    return {"state": "existing-installation", "installation": state["installation"],
+            "service_state": status["service_state"], "menu_opened": opened,
+            "release_downloaded": False}
+
+
 def launch_install(github, channel, tag, target=None):
     """Explicit operator launch, not implicit elevation or a generic shell bridge.
 
-    The privileged coordinator is obtained exclusively from the exact admitted
+    An already prepared installation uses its retained native operations offline.
+    Otherwise the privileged coordinator is obtained exclusively from the exact admitted
     official release. A fresh private directory prevents executing helpers or
     reading archives from a lower-privilege user's mutable download path.
     The coordinator still owns its reviewed host effects and non-root runtime.
@@ -570,6 +661,9 @@ def launch_install(github, channel, tag, target=None):
     native_target = host_target()
     require(target is None or target == native_target, "Installer target differs from this native host")
     state = read_installer_state(INSTALLER_STATE)
+    if state is not None and state.get("native_prepared") is True:
+        retained_selection(channel, tag, native_target, state)
+        return existing_management(state)
     selection = installer_selection(github, channel, tag, native_target, state)
     # Use the host's protected sticky temporary directory, not an inherited
     # caller-controlled TMPDIR, for this explicit root-operated entrypoint.
