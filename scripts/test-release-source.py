@@ -150,6 +150,124 @@ class ReleaseTests(unittest.TestCase):
             self.assertIn("-I", call.args[0])
             self.assertEqual(call.kwargs["env"]["XDG_RUNTIME_DIR"], "/run/user/1234")
 
+    def test_existing_management_selects_active_helper_after_update(self):
+        api = FixtureGitHub()
+        initial = release_source.resolve(api, "development", None, TARGET)
+        active = "b" * 64
+        state = {"selection": initial.record(), "native_prepared": True,
+                 "installation": "fixture-installation"}
+        account = SimpleNamespace(pw_name="achrix", pw_uid=1234, pw_dir="/var/lib/achrix")
+        observed = {"installation": state["installation"], "service_state": "active", "artifact": active}
+        api.resolve_count = 0
+        with patch.object(release_source.os, "geteuid", return_value=0), \
+                patch.object(release_source, "host_target", return_value=TARGET), \
+                patch.object(release_source, "read_installer_state", return_value=state), \
+                patch.object(release_source, "existing_runtime_account", return_value=account), \
+                patch.object(release_source, "bootstrap") as bootstrap, \
+                patch.object(release_source.subprocess, "run", side_effect=[
+                    SimpleNamespace(returncode=0, stdout=json.dumps(observed).encode()),
+                    SimpleNamespace(returncode=0, stdout=json.dumps(observed).encode()),
+                    SimpleNamespace(returncode=0)]) as run, \
+                patch("builtins.input", return_value="yes"), redirect_stdout(io.StringIO()):
+            result = release_source.launch_install(api, "stable", None)
+        self.assertTrue(result["menu_opened"])
+        self.assertFalse(result["release_downloaded"])
+        self.assertEqual(api.resolve_count, 0)
+        bootstrap.assert_not_called()
+        helper = str(release_source.RUNTIME_HOME / "runtime" / "releases" / active / "tree" / "scripts" / "host-lifecycle.py")
+        self.assertNotIn(helper, run.call_args_list[0].args[0])
+        for call in run.call_args_list[1:]:
+            self.assertIn(helper, call.args[0])
+            self.assertEqual(call.args[0][:4], ["runuser", "-u", "achrix", "--"])
+
+    def test_existing_management_reobserves_exact_active_identity(self):
+        selection = release_source.resolve(FixtureGitHub(), "development", None, TARGET)
+        state = {"selection": selection.record(), "native_prepared": True,
+                 "installation": "fixture-installation"}
+        account = SimpleNamespace(pw_name="achrix", pw_uid=1234, pw_dir="/var/lib/achrix")
+        observed = {"installation": state["installation"], "service_state": "active", "artifact": "b" * 64}
+        with patch.object(release_source, "existing_runtime_account", return_value=account), \
+                patch.object(release_source.subprocess, "run", side_effect=[
+                    SimpleNamespace(returncode=0, stdout=json.dumps(observed).encode()),
+                    SimpleNamespace(returncode=0, stdout=json.dumps({**observed, "artifact": "c" * 64}).encode())]), \
+                patch("builtins.input") as prompt:
+            with self.assertRaisesRegex(ValueError, "changed while selecting"):
+                release_source.existing_management(state)
+        prompt.assert_not_called()
+
+    def test_host_environment_retains_terminal_not_unrelated_caller_values(self):
+        account = SimpleNamespace(pw_name="achrix", pw_uid=1234, pw_dir="/var/lib/achrix")
+        with patch.dict(release_source.os.environ, {"TERM": "xterm-256color", "TERMINFO": "/fixture",
+                                                    "UNRELATED": "fixture"}, clear=True):
+            host = release_source.host_environment()
+            runtime = release_source.runtime_environment(account)
+        self.assertEqual(host["TERM"], "xterm-256color")
+        self.assertEqual(runtime["TERM"], host["TERM"])
+        self.assertNotIn("TERMINFO", host)
+        self.assertNotIn("UNRELATED", runtime)
+
+    def test_active_profile_hashes_are_diagnostic_only(self):
+        selected = release_source.resolve(FixtureGitHub(), "development", None, TARGET)
+        state = {"selection": selected.record(), "ingress": "direct"}
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            profile = root / "ingress-profiles" / selected.sha256
+            profile.mkdir(parents=True)
+            files = {}
+            for name in release_source.DIRECT_INGRESS_FILES:
+                raw = name.encode()
+                (profile / Path(name).name).write_bytes(raw)
+                files[name] = hashlib.sha256(raw).hexdigest()
+            # These unit tests do not provision or modify privileged host files.
+            status = {"artifact": selected.sha256, "direct_profile_files": files}
+            with patch.object(release_source, "INSTALLER_STATE", root / "installation.json"), \
+                    patch.object(release_source, "protected_root_directory"), \
+                    patch.object(release_source, "protected_root_artifact", side_effect=lambda path: path), \
+                    patch.object(release_source.subprocess, "run") as run:
+                self.assertEqual(release_source.observe_direct_profile(state, status)["state"], "profile-bytes-match")
+                self.assertEqual(release_source.observe_direct_profile(state, {**status, "artifact": "c" * 64})["state"],
+                                 "profile-bytes-match")
+                updated = {**status, "artifact": "c" * 64,
+                           "direct_profile_files": {name: "d" * 64 for name in files}}
+                self.assertEqual(release_source.observe_direct_profile(state, updated)["state"], "profile-refresh-needed")
+                self.assertEqual(release_source.observe_direct_profile(state, {"artifact": "c" * 64})["state"],
+                                 "active-profile-unverified")
+                self.assertEqual(release_source.observe_direct_profile(state, {"artifact": None})["state"],
+                                 "no-active-artifact")
+                (profile / "publication.js").unlink()
+                self.assertEqual(release_source.observe_direct_profile(state, status)["state"], "protected-profile-unverified")
+                run.assert_not_called()
+
+    def test_native_profile_observation_checks_actual_manifest_bytes(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            tree = Path(tmp)
+            records = {}
+            for name in release_source.DIRECT_INGRESS_FILES:
+                path = tree / name
+                path.parent.mkdir(parents=True, exist_ok=True)
+                data = name.encode()
+                path.write_bytes(data)
+                records[name] = {"bytes": len(data), "sha256": hashlib.sha256(data).hexdigest()}
+            (tree / "artifact.json").write_text(json.dumps({"files": records}))
+            observed = host.Installation(tree).direct_profile_files(tree)
+            self.assertEqual(observed, {name: record["sha256"] for name, record in records.items()})
+            (tree / "profiles/nginx/publication.js").write_bytes(b"different fixture bytes")
+            self.assertIsNone(host.Installation(tree).direct_profile_files(tree))
+
+    def test_launcher_preserves_terminal_to_verified_coordinator(self):
+        api = FixtureGitHub()
+        with patch.object(release_source.os, "geteuid", return_value=0), \
+                patch.dict(release_source.os.environ, {"TERM": "xterm-256color", "TERMINFO": "/fixture"}, clear=True), \
+                patch.object(release_source, "host_target", return_value=TARGET), \
+                patch.object(release_source, "read_installer_state", return_value=None), \
+                patch.object(release_source, "protected_root_directory"), \
+                patch.object(release_source, "bootstrap", return_value={
+                    "installer_helper": "/fixture/install-host.py", "receipt": "/fixture/receipt"}), \
+                patch.object(release_source.subprocess, "run", return_value=SimpleNamespace(returncode=0)) as run:
+            release_source.launch_install(api, "development", None)
+        self.assertEqual(run.call_args.kwargs["env"]["TERM"], "xterm-256color")
+        self.assertNotIn("TERMINFO", run.call_args.kwargs["env"])
+
     def test_partial_installation_still_requires_exact_official_selection(self):
         api = FixtureGitHub()
         selected = release_source.resolve(api, "development", None, TARGET)

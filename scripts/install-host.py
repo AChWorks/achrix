@@ -50,7 +50,7 @@ ingress = sibling("installer_ingress", "installer-ingress.py")
 STATE = source.INSTALLER_STATE.parent
 HOME = source.RUNTIME_HOME
 USER = source.RUNTIME_USER
-ENV = source.HOST_ENV
+ENV = source.host_environment()
 
 
 class InstallError(ValueError):

@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: MPL-2.0
-"""First-use coordinator state and trust-boundary tests; no host effects."""
+"""First-use coordinator checks and explicitly opted-in disposable host fixtures."""
 import base64
 import copy
 import hashlib
@@ -430,6 +430,158 @@ class NativePublicationLayoutTests(unittest.TestCase):
                 with self.assertRaisesRegex(installer.InstallError, "Unowned entries"):
                     installer.prepare_site_roots(state, runtime, topology)
                 self.assertEqual((root.parent.parent / "unrelated").read_text(), "preserve")
+
+
+@unittest.skipUnless(os.geteuid() == 0 and os.environ.get("ACHRIX_TEST_FIRST_USE_ARTIFACT"),
+                     "requires a disposable native host with no prior AChrix installation")
+class NativeFirstUsePreparationTests(unittest.TestCase):
+    def test_actual_preparation_and_retained_native_service(self):
+        """Use real optimized bytes and actual host lifecycle, stopping before account setup.
+
+        This is an explicit local qualification input, not a published release
+        or a bypass in the official install entrypoint. It retains only its
+        disposable installation for boot and subsequent operator qualification.
+        """
+        import uuid
+        artifact = Path(os.environ["ACHRIX_TEST_FIRST_USE_ARTIFACT"]).resolve(strict=True)
+        digest = os.environ["ACHRIX_TEST_FIRST_USE_SHA256"]
+        commit = os.environ["ACHRIX_TEST_FIRST_USE_SOURCE"]
+        build = installer.source.verify(artifact, digest, source=commit)
+        self.assertEqual(build["profile"], "release")
+        self.assertEqual(build["target"], installer.source.host_target())
+        selection = installer.source.Selection("development", "fixture-development-" + commit[:12],
+            1, 2, artifact.name, build["target"], build["version"], commit, digest, artifact.stat().st_size)
+        installer.source.verify_selection(installer.source.protected_root_artifact(artifact), selection)
+        self.assertFalse(installer.HOME.exists())
+        self.assertFalse(installer.STATE.exists())
+        with self.assertRaises(KeyError):
+            pwd.getpwnam(installer.USER)
+        state = {"format": "achrix-first-use-v1", "installation": str(uuid.uuid4()),
+                 "site": str(uuid.uuid4()), "database": "local", "ingress": "local",
+                 "selection": selection.record(), "port": installer.choose_port()}
+        state["public_url"] = f"http://127.0.0.1:{state['port']}/"
+        state["management_url"] = state["public_url"] + "management"
+        # The host must already have the native prerequisites for this fixture.
+        # Package provisioning/confirmation is qualified separately.
+        discovered = installer.prerequisites.discover("local", "local")
+        self.assertEqual(discovered["install"] + discovered["update_candidates"] + discovered["unresolved"], [])
+        cluster = installer.cluster_for(state, discovered)
+        state["cluster"] = {k: cluster[k] for k in ("name", "version", "port", "owner")}
+        def native_status(account, helper):
+            result = json.loads(installer.native(account, helper, "status", capture=True))
+            self.assertEqual(result["installation"], state["installation"])
+            self.assertEqual(result["artifact"], digest)
+            self.assertTrue(result["running_exact_artifact"])
+            self.assertTrue(result["owned_loopback_listener"])
+            self.assertEqual(result["enabled"], "enabled")
+            return result
+        def unrelated_snapshot():
+            packages = subprocess.check_output(["dpkg-query", "-W", "-f=${Package}=${Version}\n"])
+            config = Path("/etc/nginx/nginx.conf")
+            return (hashlib.sha256(packages).digest(),
+                    hashlib.sha256(config.read_bytes()).digest() if config.is_file() else None)
+        # Retain a real pre-existing independent database identity and verify
+        # its catalog is not touched by the first-use coordinator.
+        before = unrelated_snapshot()
+        sibling = installer.pg_admin(cluster, "SELECT oid::text || '|' || pg_get_userbyid(datdba) FROM pg_database WHERE datname='postgres';")
+        with installer.state_lock() as path:
+            installer.atomic_json(path, state)
+            account = installer.service_account(state)
+            self.assertNotEqual(account.pw_uid, 0)
+            helper, receipt = installer.admit_runtime(account, artifact, selection)
+            installer.preview_installation(account, helper, receipt, selection, state, path)
+            installer.runtime_manager(account)
+            def probe(dsn):
+                return installer.test_db(account, helper, receipt, selection, dsn)
+            topology, environment = installer.prepare_config(state, account, cluster, path, probe)
+            protected = (state["topology_digest"], state["environment_digest"])
+            installer.native(account, helper, "configure", "--topology", topology, "--environment", environment,
+                             "--port", str(state["port"]))
+            def apply():
+                plan = json.loads(installer.native(account, helper, "plan", "--release-receipt", receipt, capture=True))
+                # The fixture applies only its own reviewed, isolated host plan.
+                installer.native(account, helper, "apply", "--release-receipt", receipt, "--yes",
+                                 "--expected-review", plan["review_digest"])
+                return native_status(account, helper)
+            apply()
+            unit = "achrix-" + state["installation"] + ".service"
+            def invocation():
+                return installer.user_run(account, ["systemctl", "--user", "show", unit,
+                                                    "-p", "InvocationID", "--value"], capture=True)
+            first = invocation()
+            self.assertTrue(first.strip())
+            # The same prepared identity retains the original configuration
+            # and physical owners, rather than recreating either database.
+            self.assertEqual(installer.prepare_config(state, account, cluster, path, probe), (topology, environment))
+            self.assertEqual((state["topology_digest"], state["environment_digest"]), protected)
+            apply()
+            self.assertEqual(invocation(), first)
+            self.assertEqual(unrelated_snapshot(), before)
+            self.assertEqual(installer.pg_admin(cluster, "SELECT oid::text || '|' || pg_get_userbyid(datdba) FROM pg_database WHERE datname='postgres';"), sibling)
+            # This is only pre-setup provisioning. No native_prepared flag,
+            # administrator creation, authenticated test or public claim.
+            print("PASS: real first-use account, separate owned databases, protected configuration, exact native artifact/service, and no-effect reentry")
+            print("PREPARED_INSTALLATION=" + state["installation"])
+            print("PREPARED_SITE=" + state["site"])
+            print("LOCAL_PORT=" + str(state["port"]))
+
+
+@unittest.skipUnless(os.geteuid() == 0 and os.environ.get("ACHRIX_TEST_FIRST_USE_REENTRY") == "1",
+                     "requires the retained disposable first-use preparation fixture")
+class NativeFirstUseRetainedTests(unittest.TestCase):
+    def test_retained_preparation_boot_and_reinstall(self):
+        import urllib.request
+        with installer.state_lock() as path:
+            state = installer.read_state(path)
+            self.assertTrue(state and state["selection"]["tag"].startswith("fixture-development-"))
+            self.assertFalse(state.get("native_prepared"))
+            previous_boot = os.environ["ACHRIX_TEST_FIRST_USE_PREVIOUS_BOOT"]
+            self.assertNotEqual(Path("/proc/sys/kernel/random/boot_id").read_text().strip(), previous_boot)
+            account = installer.service_account(state, create=False)
+            selection = installer.source.selection_record(state["selection"])
+            self.assertEqual(selection.sha256, os.environ["ACHRIX_TEST_FIRST_USE_SHA256"])
+            helper = installer.HOME / "downloads" / ("tools-" + selection.sha256) / "host-lifecycle.py"
+            receipt = installer.HOME / "downloads" / (selection.name + ".release.json")
+            cluster = installer.cluster_for(state, installer.prerequisites.discover("local", "local"))
+            def status():
+                return json.loads(installer.native(account, helper, "status", capture=True))
+            def healthy():
+                observed = status()
+                self.assertEqual(observed["artifact"], selection.sha256)
+                self.assertEqual(observed["installation"], state["installation"])
+                self.assertTrue(observed["running_exact_artifact"])
+                self.assertTrue(observed["owned_loopback_listener"])
+                self.assertEqual(observed["enabled"], "enabled")
+                with urllib.request.urlopen(f"http://127.0.0.1:{state['port']}/up", timeout=5) as response:
+                    self.assertEqual(response.status, 200)
+            def retained():
+                names = ["achrix_" + state["installation"].replace("-", "")[:20] + "_" + label
+                         for label in ("control", "site")]
+                databases = installer.pg_admin(cluster,
+                    "SELECT oid::text || '|' || datname || '|' || pg_get_userbyid(datdba) "
+                    "FROM pg_database WHERE datname IN (" + ",".join("'" + name + "'" for name in names) + ") ORDER BY datname;")
+                self.assertEqual(len(databases.splitlines()), 2)
+                configs = tuple(hashlib.sha256(installer.user_read(account, installer.HOME / "config" / name)).digest()
+                                for name in ("topology.json", "runtime.env"))
+                roots = tuple((installer.HOME / name).stat().st_ino for name in ("private", "publication"))
+                return databases, configs, roots
+            def sibling():
+                return subprocess.check_output(["systemctl", "show", "nginx.service", "postgresql@"+cluster["version"]+"-"+cluster["name"]+".service",
+                                                "-p", "InvocationID", "-p", "ActiveState"])
+            healthy()
+            before, services = retained(), sibling()
+            # Ordinary removal is the owning native operation, not a purge.
+            installer.native(account, helper, "remove", "--yes")
+            self.assertIsNone(status()["artifact"])
+            self.assertEqual(retained(), before)
+            self.assertEqual(sibling(), services)
+            plan = json.loads(installer.native(account, helper, "plan", "--release-receipt", receipt, capture=True))
+            installer.native(account, helper, "apply", "--release-receipt", receipt, "--yes",
+                             "--expected-review", plan["review_digest"])
+            healthy()
+            self.assertEqual(retained(), before)
+            self.assertEqual(sibling(), services)
+            print("PASS: actual VM boot, ordinary native removal/reinstall, same database owners/identity, private configuration and roots; sibling services unchanged")
 
 
 if __name__ == '__main__':

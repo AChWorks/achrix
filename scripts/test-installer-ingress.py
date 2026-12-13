@@ -747,5 +747,121 @@ location / {{ return 200 "sibling"; }} }}
                     ctl("daemon-reload")
 
 
+@unittest.skipUnless(os.geteuid() == 0 and os.environ.get("ACHRIX_TEST_INSTALLED_NGINX") == "1"
+                     and os.environ.get("ACHRIX_TEST_FIRST_USE_ARTIFACT"),
+                     "requires explicit disposable installed-Nginx fixture")
+class InstalledNativeIngressTests(unittest.TestCase):
+    def test_installed_native_service_exact_artifact_activation_and_reentry(self):
+        """Use the actual package-owned Nginx unit, not a replacement service.
+
+        Exercise the verified protected artifact adapter with a locally
+        trusted TLS fixture and restore the original native configuration.
+        Never run this opt-in fixture on a shared or production server.
+        """
+        spec = importlib.util.spec_from_file_location("installed_ingress_installer",
+                                                        Path(__file__).with_name("install-host.py"))
+        installer = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(installer)
+        artifact = installer.source.protected_root_artifact(
+            Path(os.environ["ACHRIX_TEST_FIRST_USE_ARTIFACT"]))
+        digest = os.environ["ACHRIX_TEST_FIRST_USE_SHA256"]
+        commit = os.environ["ACHRIX_TEST_FIRST_USE_SOURCE"]
+        build = installer.source.verify(artifact, digest, source=commit)
+        self.assertEqual(build["profile"], "release")
+        selection = installer.source.Selection("development", "fixture-development-" + commit[:12],
+            1, 2, artifact.name, build["target"], build["version"], commit, digest, artifact.stat().st_size)
+        installer.source.verify_selection(artifact, selection)
+        unit = "nginx.service"
+        original = ingress.unit_start_observation(unit)["argv"]
+        self.assertEqual(ingress.native_nginx_argv(original), original)
+        before = ingress.native_service_state(unit)
+        self.assertEqual(before["active"], "active")
+        self.assertTrue(ingress.checked_service_configuration(original)["shared_configuration_verified"])
+        # The stock Debian site is the pre-existing independent vhost in this fixture.
+        def sibling():
+            connection = http.client.HTTPConnection("127.0.0.1", 80, timeout=5)
+            try:
+                connection.request("GET", "/", headers={"Host": "localhost"})
+                response = connection.getresponse()
+                return response.status, hashlib.sha256(response.read()).digest()
+            finally:
+                connection.close()
+        prior_response = sibling()
+        self.assertEqual(prior_response[0], 200)
+        def inventory():
+            # Exact prior vhost/config file contents, excluding only the
+            # temporary installation's owned include during its lifetime.
+            return {str(path): hashlib.sha256(path.read_bytes()).digest()
+                    for path in Path("/etc/nginx").rglob("*")
+                    if path.is_file() and not path.is_symlink()}
+        prior_inventory = inventory()
+        with tempfile.TemporaryDirectory(prefix="achrix-installed-ingress-") as temporary:
+            work = Path(temporary)
+            work.chmod(0o711)
+            protected = work / "installer"
+            protected.mkdir(mode=0o700)
+            profile = installer.source.admit_ingress_profile(artifact, selection, protected)
+            home = work / "runtime"
+            home.mkdir(mode=0o700)
+            account = pwd.getpwnam("nobody")
+            reader = pwd.getpwnam("www-data")
+            self.assertNotEqual(account.pw_uid, reader.pw_uid)
+            os.chown(home, account.pw_uid, account.pw_gid)
+            cert, key = work / "cert.pem", work / "key.pem"
+            subprocess.run(["openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-days", "1",
+                            "-subj", "/CN=127.0.0.1", "-addext", "subjectAltName=IP:127.0.0.1",
+                            "-keyout", str(key), "-out", str(cert)], check=True, capture_output=True)
+            context = ssl.create_default_context(cafile=str(cert))
+            tls, backend = port(), port()
+            public_url = f"https://127.0.0.1:{tls}/"
+            state = {"installation": str(uuid.uuid4()), "site": str(uuid.uuid4()), "ingress": "direct",
+                     "port": backend, "public_url": public_url, "management_url": public_url + "management",
+                     "native_binding_preview": {"public_url": public_url, "management_url": public_url + "management"},
+                     "topology_digest": "fixture-reviewed"}
+            state_path = protected / "installation.json"
+            def runtime_run(account, argv):
+                return subprocess.run(["runuser", "-u", account.pw_name, "--", *map(str, argv)],
+                                      capture_output=True, check=True)
+            with patch.object(installer, "HOME", home), patch.object(installer, "user_run", runtime_run):
+                topology = installer.initial_topology(state, {"control": "fixture", "site": "fixture"})
+                installer.prepare_site_roots(state, account, topology)
+                publication = installer.publication_root(state)
+                plan = installer.direct_activation_plan(state, profile, {"127.0.0.1": (cert, key)},
+                                                       ["127.0.0.1"])
+                dropin_parent = Path(plan["dropin"]).parent
+                had_dropin_parent = dropin_parent.exists()
+                state["direct_activation"] = plan
+                installer.atomic_json(state_path, state)
+                try:
+                    observation = installer.apply_direct_activation(state, state_path)
+                    self.assertTrue(observation["complete_inventory_verified"], observation)
+                    self.assertEqual(sibling(), prior_response)
+                    public = ingress.probe_publication(public_url, context=context)
+                    self.assertEqual(public["state"], "public-route-observed", public)
+                    self.assertTrue(public["tls_verified"])
+                    self.assertEqual(public["http_status"], 404)
+                    selected = ingress.unit_process_snapshot(unit)
+                    installer.apply_direct_activation(state, state_path)
+                    self.assertEqual(ingress.unit_process_snapshot(unit)["invocation"], selected["invocation"])
+                    subprocess.run(["systemctl", "restart", unit], check=True, capture_output=True)
+                    self.assertTrue(installer.service_readers(plan)["complete_inventory_verified"])
+                    self.assertNotEqual(ingress.unit_process_snapshot(unit)["invocation"], selected["invocation"])
+                    self.assertEqual(sibling(), prior_response)
+                    self.assertEqual(ingress.probe_publication(public_url, context=context)["state"],
+                                     "public-route-observed")
+                finally:
+                    if plan["phase"] not in ("reviewed", "rolled-back"):
+                        installer.rollback_direct_activation(state, state_path)
+                    if not had_dropin_parent and dropin_parent.is_dir() and not any(dropin_parent.iterdir()):
+                        dropin_parent.rmdir()
+                self.assertEqual(ingress.unit_start_observation(unit)["argv"], original)
+                self.assertEqual(ingress.native_service_state(unit), before)
+                self.assertEqual(sibling(), prior_response)
+                self.assertEqual(inventory(), prior_inventory)
+                self.assertFalse(Path(plan["include"]).exists())
+                self.assertFalse(Path(plan["dropin"]).exists())
+                print("PASS: actual installed Nginx native unit, protected exact adapter, TLS, all readers, restart and original vhost/configuration recovery")
+
+
 if __name__ == '__main__':
     unittest.main()

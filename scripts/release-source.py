@@ -40,6 +40,16 @@ COMMIT = r"[0-9a-f]{40}"
 ASSET = re.compile(r"achrix-(?P<version>[^/]+)-(?P<short>[0-9a-f]{12})-(?P<target>[A-Za-z0-9_-]+)-release\.tar\.gz\Z")
 
 
+def host_environment():
+    # Preserve only terminal presentation information in the otherwise
+    # minimal host environment. APT/debconf and the native systemd-run PTY
+    # use TERM; do not inherit arbitrary caller environment or terminfo paths.
+    result = dict(HOST_ENV)
+    if os.environ.get("TERM"):
+        result["TERM"] = os.environ["TERM"]
+    return result
+
+
 def require(condition, message):
     if not condition:
         raise ValueError(message)
@@ -644,7 +654,7 @@ def existing_runtime_account(state):
 
 def runtime_environment(account):
     runtime = f"/run/user/{account.pw_uid}"
-    return {**HOST_ENV, "HOME": account.pw_dir, "USER": account.pw_name,
+    return {**host_environment(), "HOME": account.pw_dir, "USER": account.pw_name,
             "LOGNAME": account.pw_name, "XDG_RUNTIME_DIR": runtime,
             "DBUS_SESSION_BUS_ADDRESS": f"unix:path={runtime}/bus"}
 
@@ -660,22 +670,54 @@ def operator_command(account, script, *args):
                      sys.executable, "-I", script, *args]))
 
 
+def observe_direct_profile(state, status):
+    """Compare current artifact profile evidence with the root-owned adapter.
+
+    Native status is produced under the runtime identity and is diagnostic
+    evidence only. It never authorizes an update of a privileged file.
+    """
+    active = status.get("artifact")
+    if active is None:
+        return {"state": "no-active-artifact", "profile_bytes_match": False}
+    expected = status.get("direct_profile_files")
+    if (not isinstance(expected, dict) or set(expected) != DIRECT_INGRESS_FILES
+            or not all(isinstance(value, str) and re.fullmatch(DIGEST, value) for value in expected.values())):
+        return {"state": "active-profile-unverified", "profile_bytes_match": False}
+    profile = INSTALLER_STATE.parent / "ingress-profiles" / selection_record(state["selection"]).sha256
+    try:
+        protected_root_directory(profile)
+        actual = {}
+        for name in DIRECT_INGRESS_FILES:
+            path = protected_root_artifact(profile / Path(name).name)
+            with path.open("rb") as stream:
+                actual[name] = hashlib.file_digest(stream, "sha256").hexdigest()
+    except (OSError, ValueError):
+        return {"state": "protected-profile-unverified", "profile_bytes_match": False}
+    matching = actual == expected
+    return {"state": "profile-bytes-match" if matching else "profile-refresh-needed",
+            "profile_bytes_match": matching}
+
+
 def existing_management(state):
     """Use retained native operations without fetching an obsolete release.
 
     Only the protected root-owned first-use identity determines the account
-    and original helper location. The helper and all application operations
-    run as that account; root never imports or executes its mutable files.
-    The native adapter owns concurrent operations and its current artifacts.
+    and original helper location. All native helpers run as that account;
+    root never imports or executes mutable runtime files with host privilege.
+    Reopen the active artifact's own native helper after a product update.
+    Keep the initial admitted helper as the retained-data recovery path when
+    the installation has no active executable.
     """
     require(state.get("native_prepared") is True, "First-use installation is not prepared")
     account = existing_runtime_account(state)
     digest = selection_record(state["selection"]).sha256
-    helper = RUNTIME_HOME / "downloads" / ("tools-" + digest) / "host-lifecycle.py"
-    argv = [sys.executable, "-I", helper, "--root", RUNTIME_HOME / "runtime"]
+    retained_helper = RUNTIME_HOME / "downloads" / ("tools-" + digest) / "host-lifecycle.py"
+    helper = retained_helper
+    root = RUNTIME_HOME / "runtime"
 
     def invoke(action, capture=False):
-        result = subprocess.run(runtime_argv(account, [*argv, action]),
+        argv = [sys.executable, "-I", helper, "--root", root, action]
+        result = subprocess.run(runtime_argv(account, argv),
                                 env=runtime_environment(account), check=False,
                                 capture_output=capture)
         require(result.returncode == 0,
@@ -685,11 +727,34 @@ def existing_management(state):
     status = invoke("status", capture=True)
     require(status["installation"] == state["installation"],
             "Native installation does not match retained first-use ownership")
+    active = status.get("artifact")
+    if active is not None:
+        require(isinstance(active, str) and re.fullmatch(DIGEST, active),
+                "Native service returned an invalid active artifact identity")
+        active_helper = root / "releases" / active / "tree" / "scripts" / "host-lifecycle.py"
+        # The first helper observes the selected slot using the existing
+        # native lifecycle. Re-observe using that exact slot before opening
+        # its menu, not a mutable current link or an obsolete helper.
+        helper = active_helper
+        current = invoke("status", capture=True)
+        require(current["installation"] == state["installation"] and current.get("artifact") == active,
+                "Native installation changed while selecting its operations helper; reopen the installer")
+        status = current
     print(f"Existing AChrix installation: {state['installation']}")
     print(f"Native service: {status['service_state']}")
+    if active is not None:
+        print(f"Active artifact: {active}")
+    direct = observe_direct_profile(state, status) if state.get("ingress") == "direct" else None
+    if direct is not None:
+        print("Protected direct ingress adapter: " + direct["state"])
+        if direct["state"] == "profile-refresh-needed":
+            print("The active artifact and privileged ingress adapter differ. Review the exact root-owned profile separately; native update does not replace privileged files.")
     print("First-use provisioning is not repeated. Manage updates, recovery and retained-data reinstall in the native operations menu.")
     print("Offline management command (authorized host operator): " +
           operator_command(account, helper, "--root", RUNTIME_HOME / "runtime", "menu"))
+    if helper != retained_helper:
+        print("Retained recovery command (after ordinary removal): " +
+              operator_command(account, retained_helper, "--root", root, "menu"))
     opened = False
     try:
         if input("Open native installation operations? [y/N] ").strip().lower() in ("y", "yes"):
@@ -699,7 +764,7 @@ def existing_management(state):
         print("\nCancelled; the existing installation is retained.")
     return {"state": "existing-installation", "installation": state["installation"],
             "service_state": status["service_state"], "menu_opened": opened,
-            "release_downloaded": False}
+            "release_downloaded": False, **({"direct_profile": direct} if direct is not None else {})}
 
 
 def first_use_complete(state):
@@ -721,7 +786,11 @@ def launch_install(github, channel, tag, target=None):
     require(target is None or target == native_target, "Installer target differs from this native host")
     state = read_installer_state(INSTALLER_STATE)
     if first_use_complete(state):
-        retained_selection(channel, tag, native_target, state)
+        # Channel/tag selects new or unfinished first-use provisioning.
+        # Existing management must work offline even when the operator
+        # invokes another channel's current documented install command.
+        require(selection_record(state["selection"]).target == native_target,
+                "Retained installation target differs from this native host")
         return existing_management(state)
     selection = installer_selection(github, channel, tag, native_target, state)
     # Use the host's protected sticky temporary directory, not an inherited
@@ -736,7 +805,7 @@ def launch_install(github, channel, tag, target=None):
         result = bootstrap(github, selection, Path(temporary), installer=True)
         completed = subprocess.run([sys.executable, "-I", result["installer_helper"],
                                     "--receipt", result["receipt"]], check=False,
-                                   env={"PATH": "/usr/sbin:/usr/bin:/sbin:/bin", "LC_ALL": "C.UTF-8"})
+                                   env=host_environment())
         require(completed.returncode == 0,
                 f"Native host installer stopped (exit {completed.returncode}); inspect the reported stage and resume the exact selection")
     retained = read_installer_state(INSTALLER_STATE)

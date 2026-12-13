@@ -720,6 +720,25 @@ class Installation:
                 value[value["kind"] + "_result"] = receipt["result"]
         return value
 
+    def direct_profile_files(self, tree):
+        """Return only observed exact public adapter hashes; no host authority."""
+        try:
+            expected = read_json(tree / "artifact.json")["files"]
+            actual = {}
+            for name in release_module().DIRECT_INGRESS_FILES:
+                path = tree / name
+                record = expected[name]
+                if path.is_symlink() or not path.is_file() or path.stat().st_size != record["bytes"]:
+                    return None
+                digest = sha(path)
+                if digest != record["sha256"]:
+                    return None
+                actual[name] = digest
+            return actual
+        except (OSError, KeyError, TypeError, ValueError, HostError):
+            return None
+
+
     def observe(self, stable=True):
         # A busy observation does not claim the current link and running
         # executable are an atomic pair during a switch or removal.
@@ -732,7 +751,9 @@ class Installation:
                  "running_exact_artifact": bool(digest and self.pid_matches(state, digest)) if stable else None,
                  "owned_loopback_listener": bool(digest and self.listener_matches(state, digest)) if stable else None}
         if digest:
-            value["build"] = self.release(digest, verify=False)[1]
+            tree, build = self.release(digest, verify=False)
+            value["build"] = build
+            value["direct_profile_files"] = self.direct_profile_files(tree)
         value["maintenance_service_state"] = unit_state(self.maintenance_unit)["ActiveState"]
         for path, field in ((self.pending, "pending_transition"), (self.last, "last_transition")):
             if not path.exists():
