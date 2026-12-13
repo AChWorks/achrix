@@ -80,6 +80,7 @@ def discover(database="local", ingress="external", *, observer=observe, manager=
     check("systemd service controls", ["systemctl", "--version"], "systemd")
     check("runtime account creation", ["useradd", "--help"], "passwd")
     check("runtime account execution", ["runuser", "--version"], "util-linux")
+    check("native capture archive tool", ["tar", "--version"], "tar")
     for tool in ("psql", "pg_dump", "pg_restore"):
         check(tool, [tool, "--version"], "postgresql-client")
     clusters = []
@@ -103,8 +104,15 @@ def discover(database="local", ingress="external", *, observer=observe, manager=
                                    f"{len(clusters)} observed cluster(s); select and test the actual target"))
     if ingress == "direct":
         check("Nginx executable", ["nginx", "-v"], "nginx")
-        # A package or .so on disk does not establish that the active Nginx
-        # configuration loads njs. An actual profile config test must follow.
+        if apt and caps[-1].state == "missing":
+            # The clean native-package path needs both the server and its
+            # public adapter module. For an existing server, do not infer
+            # missing njs from a package name or install a second server.
+            caps.append(Capability("native HTTP njs module", "missing",
+                                   "Needed with newly provisioned native Nginx; test actual module loading after install",
+                                   "libnginx-mod-http-js"))
+        # Existing modules still require an actual profile config test.
+        # Package/file presence alone is not proof of loaded compatibility.
     packages = sorted({c.package for c in caps if c.package and c.state == "missing"})
     # Debian's native server metapackage already depends on the matching
     # client tools. Avoid installing a redundant client metapackage.

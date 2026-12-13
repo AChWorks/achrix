@@ -387,6 +387,9 @@ BOOTSTRAP_TOOLS = frozenset(("scripts/check-artifact.py", "scripts/release-sourc
                              "scripts/host-lifecycle.py"))
 
 
+INSTALLER_TOOLS = BOOTSTRAP_TOOLS | {"scripts/install-host.py", "scripts/installer-prerequisites.py"}
+
+
 def same_tool(path, expected):
     # A retained exact partial bootstrap can be resumed, but an unknown
     # file, link or changed helper must never become executable authority.
@@ -399,7 +402,7 @@ def same_tool(path, expected):
                 f"Retained bootstrap tool differs: {path.name}")
 
 
-def bootstrap(github, selection, directory):
+def bootstrap(github, selection, directory, *, installer=False):
     """Admit the selected release and its exact matching operator tools.
 
     This is intentionally preparation, not host authority. Existing
@@ -407,11 +410,12 @@ def bootstrap(github, selection, directory):
     """
     result = fetch(github, selection, directory)
     directory = Path(result["artifact"]).parent
-    tools = directory / ("tools-" + selection.sha256)
+    inventory = INSTALLER_TOOLS if installer else BOOTSTRAP_TOOLS
+    tools = directory / (("installer-tools-" if installer else "tools-") + selection.sha256)
     with tempfile.TemporaryDirectory(prefix=".achrix-bootstrap-", dir=directory) as tmp:
         stage = Path(tmp) / "admitted"
-        verify_selection(Path(result["artifact"]), selection, stage, extract_files=BOOTSTRAP_TOOLS)
-        expected = {Path(name).name: stage / name for name in BOOTSTRAP_TOOLS}
+        verify_selection(Path(result["artifact"]), selection, stage, extract_files=inventory)
+        expected = {Path(name).name: stage / name for name in inventory}
         tools.mkdir(mode=0o700, exist_ok=True)
         require(tools.is_dir() and not tools.is_symlink()
                 and tools.stat().st_uid == os.getuid() and not tools.stat().st_mode & 0o022,
@@ -437,21 +441,24 @@ def bootstrap(github, selection, directory):
                 "Bootstrap tools inventory not confirmed")
         for name, source in expected.items():
             same_tool(tools / name, source)
-    return {**result, "host_helper": str(tools / "host-lifecycle.py"),
-            "tools": str(tools), "host_effects": False}
+    result = {**result, "host_helper": str(tools / "host-lifecycle.py"),
+              "tools": str(tools), "host_effects": False}
+    if installer:
+        result["installer_helper"] = str(tools / "install-host.py")
+    return result
 
 
 def main():
     os.umask(0o077)
     parser = argparse.ArgumentParser(description=__doc__)
     sub = parser.add_subparsers(dest="operation", required=True)
-    for operation in ("resolve", "fetch", "bootstrap"):
+    for operation in ("resolve", "fetch", "bootstrap", "prepare-install"):
         cmd = sub.add_parser(operation)
         cmd.add_argument("--channel", choices=("stable", "development"), required=True)
         cmd.add_argument("--tag", help="exact published release tag; defaults to latest selected channel")
         cmd.add_argument("--target", help="exact download target; defaults to observed GNU/Linux host")
         cmd.add_argument("--timeout", type=float, default=30, help="network inactivity timeout in seconds")
-        if operation in ("fetch", "bootstrap"):
+        if operation in ("fetch", "bootstrap", "prepare-install"):
             cmd.add_argument("--output-dir", type=Path, required=True)
     args = parser.parse_args()
     try:
@@ -463,7 +470,8 @@ def main():
         elif args.operation == "fetch":
             result = fetch(github, selection, args.output_dir)
         else:
-            result = bootstrap(github, selection, args.output_dir)
+            result = bootstrap(github, selection, args.output_dir,
+                               installer=args.operation == "prepare-install")
         print(json.dumps(result, sort_keys=True, indent=2))
     except (OSError, ValueError, KeyError, TypeError, tarfile.TarError) as exc:
         raise SystemExit(f"AChrix release source: {exc}") from None

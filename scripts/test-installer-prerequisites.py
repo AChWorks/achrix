@@ -36,8 +36,16 @@ class DiscoveryTests(unittest.TestCase):
     def test_clean_host_only_missing_prerequisites(self):
         result = prerequisites.discover("local", "direct", observer=fixture(
             missing=("psql", "pg_dump", "pg_restore", "pg_lsclusters", "nginx")), manager=True)
-        self.assertEqual(result["install"], ["nginx", "postgresql"])
+        self.assertEqual(result["install"], ["libnginx-mod-http-js", "nginx", "postgresql"])
         self.assertEqual(result["update_candidates"], [])
+
+    def test_existing_nginx_does_not_trigger_blind_module_install(self):
+        result = prerequisites.discover("local", "direct", observer=fixture(), manager=True)
+        self.assertEqual(result["install"], [])
+
+    def test_missing_native_capture_tool_is_planned(self):
+        result = prerequisites.discover(observer=fixture(missing=("tar",)), manager=True)
+        self.assertEqual(result["install"], ["tar"])
 
     def test_remote_does_not_require_local_database_or_proxy(self):
         result = prerequisites.discover("remote", "external", observer=fixture(

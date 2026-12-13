@@ -3,7 +3,8 @@
 """First-use provisioning coordinator for the existing AChrix host lifecycle.
 
 Unqualified development candidate: local-evaluation / externally managed
-ingress only. Not wired into official release distribution. The native
+ingress only. Artifact preparation is wired; the official one-line execution
+journey and real host qualification are not complete. The native
 application owns migrations, registration, account setup and data. Host
 privilege is used for dedicated accounts, native packages and local DBs only.
 No binary, setup or maintenance command runs as root.
@@ -28,6 +29,7 @@ import sys
 import tempfile
 from urllib.parse import urlsplit
 import uuid
+import warnings
 
 sys.dont_write_bytecode = True
 
@@ -80,6 +82,16 @@ def confirm(prompt):
     return input(prompt + " [y/N] ").strip().lower() in ("y", "yes")
 
 
+def secret_input(prompt):
+    # getpass can otherwise fall back to echoed stdin on an unsuitable TTY.
+    with warnings.catch_warnings():
+        warnings.simplefilter("error", getpass.GetPassWarning)
+        try:
+            return getpass.getpass(prompt)
+        except getpass.GetPassWarning:
+            raise InstallError("A protected interactive terminal is required for database credentials") from None
+
+
 def atomic_json(path, value):
     with tempfile.NamedTemporaryFile(dir=path.parent, prefix=".pending-", delete=False) as tmp:
         temp = Path(tmp.name)
@@ -116,11 +128,12 @@ def read_state(path):
     return state
 
 
-def service_account(state):
+def service_account(state, *, create=True):
     marker = "AChrix installation " + state["installation"]
     try:
         account = pwd.getpwnam(USER)
     except KeyError:
+        require(create, "The retained runtime account is missing; inspect the original installation")
         require(not HOME.exists() and not HOME.is_symlink(),
                 f"Unowned directory {HOME}; use the existing manual host profile or resolve the collision")
         execute(["useradd", "--system", "--create-home", "--home-dir", HOME,
@@ -134,11 +147,11 @@ def service_account(state):
     return account
 
 
-def user_run(account, argv, **options):
+def user_run(account, argv, *, extra_env=None, **options):
     runtime = f"/run/user/{account.pw_uid}"
     env = {**ENV, "HOME": account.pw_dir, "USER": account.pw_name,
            "LOGNAME": account.pw_name, "XDG_RUNTIME_DIR": runtime,
-           "DBUS_SESSION_BUS_ADDRESS": f"unix:path={runtime}/bus"}
+           "DBUS_SESSION_BUS_ADDRESS": f"unix:path={runtime}/bus", **(extra_env or {})}
     # runuser changes identity before any application/installer file is opened.
     return execute(["runuser", "-u", account.pw_name, "--", *argv], env=env, **options)
 
@@ -227,20 +240,34 @@ def address(value):
     return value
 
 
+def ask_choice(prompt, choices, default=None):
+    while True:
+        value = input(prompt).strip().lower() or default
+        if value in choices:
+            return value
+        print("Choose " + " or ".join(choices) + ".")
+
+
+def ask_address(prompt):
+    while True:
+        try:
+            return address(input(prompt).strip())
+        except ValueError:
+            print("Enter a valid HTTP(S) address without credentials, query or fragment.")
+
+
 def collect(selection):
     print("AChrix / First installation")
     print(f"Release: {selection.tag} ({selection.channel})")
-    db = input("Database [local / existing remote] (local): ").strip().lower() or "local"
-    require(db in ("local", "remote"), "Choose local or remote")
-    profile = input("Ingress [local evaluation / externally managed] (local): ").strip().lower() or "local"
-    require(profile in ("local", "external"), "Choose local or external")
+    db = ask_choice("Database [local / remote] (local): ", ("local", "remote"), "local")
+    profile = ask_choice("Ingress [local / external] (local): ", ("local", "external"), "local")
     port = choose_port()
     if profile == "local":
         public = f"http://127.0.0.1:{port}/"
         management = public + "management"
     else:
-        public = address(input("Website URL: ").strip())
-        management = address(input("Management URL: ").strip())
+        public = ask_address("Website URL: ")
+        management = ask_address("Management URL: ")
     return {"format": "achrix-first-use-v1", "installation": str(uuid.uuid4()),
             "site": str(uuid.uuid4()), "selection": selection.record(), "database": db,
             "ingress": profile, "port": port, "public_url": public,
@@ -301,8 +328,8 @@ def cluster_for(state, observed):
         return online[0]
     for i, cluster in enumerate(online, 1):
         print(f"{i}. PostgreSQL {cluster['version']} / {cluster['name']} / port {cluster['port']}")
-    choice = input("Select the existing PostgreSQL cluster: ").strip()
-    require(choice.isdigit() and 1 <= int(choice) <= len(online), "Select a listed cluster")
+    choice = ask_choice("Select the existing PostgreSQL cluster: ",
+                        tuple(str(i) for i in range(1, len(online) + 1)))
     return online[int(choice) - 1]
 
 
@@ -313,7 +340,7 @@ def pg_admin(cluster, sql):
     return execute(argv, data=(sql + "\n").encode(), capture=True, confidential=True).decode().strip()
 
 
-def provision_database(state, cluster, label, dsn):
+def provision_database(state, account, cluster, label, dsn):
     url = urlsplit(dsn)
     role = url.username
     password = url.password
@@ -353,63 +380,103 @@ def provision_database(state, cluster, label, dsn):
     pg_admin(cluster, f"REVOKE CONNECT ON DATABASE {name} FROM PUBLIC;")
     # Check actual authentication as the intended owner, not merely the
     # presence of the client binary. Native host-plan checks schema/identity.
-    test_db(dsn)
+    test_db(account, dsn)
 
 
-def test_db(dsn):
+def test_db(account, dsn):
     url = urlsplit(dsn)
     require(url.scheme in ("postgres", "postgresql") and url.hostname,
             "Expected a PostgreSQL connection URL")
+    # Match the native owner/public-schema contract for existing databases.
+    # Generated local roles are independently checked for their exact least-
+    # privilege shape; do not reject a compatible existing owner solely for
+    # additional role attributes that the native contract does not prohibit.
     query = ("SELECT (d.datdba=r.oid AND r.rolcanlogin AND NOT r.rolsuper "
-             "AND NOT r.rolcreaterole AND NOT r.rolcreatedb AND NOT r.rolreplication "
-             "AND NOT r.rolbypassrls)::text FROM pg_database d JOIN pg_roles r "
+             "AND current_schema()='public')::text FROM pg_database d JOIN pg_roles r "
              "ON r.rolname=current_user WHERE d.datname=current_database()")
-    result = execute(["psql", "-X", "-qAt", "-w", "-c", query],
-                     env={**ENV, "PGDATABASE": dsn}, capture=True, confidential=True)
-    require(result.strip() == b"true", "Database connection is not a dedicated non-superuser owner")
+    # The connection URL is operator input, not host authority. Connect only
+    # as the dedicated runtime account. Do not expose it in command arguments.
+    result = user_run(account, ["psql", "-X", "-qAt", "-w", "-c", query],
+                      extra_env={"PGDATABASE": dsn}, capture=True, confidential=True)
+    require(result.strip() == b"true", "Database connection must use its non-superuser owner and public schema")
+
+
+def initial_topology(state, urls):
+    return {"installation_id": state["installation"], "control_database_url": urls["control"],
+            "trusted_hosts": sorted({"127.0.0.1", urlsplit(state["public_url"]).hostname,
+                                     urlsplit(state["management_url"]).hostname}),
+            "trusted_proxies": ["127.0.0.1"] if state["ingress"] == "external" else [],
+            "sites": [{"id": state["site"], "database_url": urls["site"],
+                       "private_root": str(HOME / "private"),
+                       "publication_root": str(HOME / "publication")}]}
+
+
+def topology_bytes(topology):
+    return (json.dumps(topology, indent=2, sort_keys=True) + "\n").encode()
+
+
+def anchored_config(state, account, state_path, path, key, generate):
+    # Record exact generated bytes before publishing to a runtime-owned path.
+    # The pending copy survives interrupted publication, then is removed.
+    # Missing/changed established configuration must never silently rotate
+    # database credentials or the application encryption key.
+    digest_key, pending_key = key + "_digest", "pending_" + key
+    if digest_key not in state:
+        require(not user_exists(account, path),
+                f"Unowned first-use {key}; inspect retained configuration before proceeding")
+        raw = generate()
+        state[pending_key] = base64.b64encode(raw).decode("ascii")
+        state[digest_key] = hashlib.sha256(raw).hexdigest()
+        atomic_json(state_path, state)
+    if pending_key in state:
+        raw = base64.b64decode(state[pending_key], validate=True)
+        require(hashlib.sha256(raw).hexdigest() == state[digest_key],
+                f"Protected pending {key} differs from its installation identity")
+        user_file(account, path, raw)
+    require(user_exists(account, path),
+            f"Established {key} is missing; recover the original protected configuration")
+    raw = user_read(account, path)
+    require(hashlib.sha256(raw).hexdigest() == state[digest_key],
+            f"Retained first-use {key} changed; review the existing installation")
+    if pending_key in state:
+        del state[pending_key]
+        atomic_json(state_path, state)
+    return raw
+
+
+def prepare_topology(state, account, cluster, state_path, topology_path):
+    def generate():
+        if state["database"] == "remote":
+            urls = {"control": secret_input("Existing Control database URL (hidden): "),
+                    "site": secret_input("Existing site database URL (hidden): ")}
+            require(urls["control"] != urls["site"], "Control and site databases must be independent")
+            for dsn in urls.values():
+                test_db(account, dsn)
+        else:
+            urls = local_urls(state, cluster["port"])
+        return topology_bytes(initial_topology(state, urls))
+
+    raw = anchored_config(state, account, state_path, topology_path, "topology", generate)
+    topology = json.loads(raw)
+    require(topology["installation_id"] == state["installation"] and
+            len(topology["sites"]) == 1 and topology["sites"][0]["id"] == state["site"],
+            "Retained first-use topology differs from the installation identity")
+    return topology
+
+
+def prepare_environment(state, account, state_path, environment_path):
+    def generate():
+        key = base64.b64encode(secrets.token_bytes(32)).decode()
+        return f"APP_ENV=production\nAPP_DEBUG=false\nAPP_KEY=base64:{key}\nSESSION_COOKIE=achrix_session\nSESSION_ENCRYPT=true\n".encode()
+    anchored_config(state, account, state_path, environment_path, "environment", generate)
 
 
 def prepare_config(state, account, cluster, state_path):
     config = HOME / "config"
     topology_path = config / "topology.json"
     environment_path = config / "runtime.env"
-    if user_exists(account, topology_path):
-        raw_topology = user_read(account, topology_path)
-        topology = json.loads(raw_topology)
-        require(topology["installation_id"] == state["installation"] and
-                len(topology["sites"]) == 1 and topology["sites"][0]["id"] == state["site"],
-                "Retained first-use topology differs from the installation identity")
-    else:
-        if state["database"] == "remote":
-            urls = {"control": getpass.getpass("Existing Control database URL (hidden): "),
-                    "site": getpass.getpass("Existing site database URL (hidden): ")}
-            require(urls["control"] != urls["site"], "Control and site databases must be independent")
-            for dsn in urls.values():
-                test_db(dsn)
-        else:
-            urls = local_urls(state, cluster["port"])
-        topology = {"installation_id": state["installation"], "control_database_url": urls["control"],
-                    "trusted_hosts": sorted({"127.0.0.1", urlsplit(state["public_url"]).hostname,
-                                             urlsplit(state["management_url"]).hostname}),
-                    "trusted_proxies": ["127.0.0.1"] if state["ingress"] == "external" else [],
-                    "sites": [{"id": state["site"], "database_url": urls["site"],
-                               "private_root": str(HOME / "private"),
-                               "publication_root": str(HOME / "publication")}]}
-        raw_topology = (json.dumps(topology, indent=2) + "\n").encode()
-        user_file(account, topology_path, raw_topology)
-    topology_digest = hashlib.sha256(raw_topology).hexdigest()
-    if "topology_digest" in state:
-        require(state["topology_digest"] == topology_digest,
-                "Retained first-use topology changed; review the existing installation")
-    else:
-        state["topology_digest"] = topology_digest
-        atomic_json(state_path, state)
-    if not user_exists(account, environment_path):
-        key = base64.b64encode(secrets.token_bytes(32)).decode()
-        user_file(account, environment_path,
-                  f"APP_ENV=production\nAPP_DEBUG=false\nAPP_KEY=base64:{key}\nSESSION_COOKIE=achrix_session\nSESSION_ENCRYPT=true\n".encode())
-    else:
-        user_read(account, environment_path)
+    topology = prepare_topology(state, account, cluster, state_path, topology_path)
+    prepare_environment(state, account, state_path, environment_path)
     user_run(account, [sys.executable, "-c",
                        "import os,pathlib,stat,sys; os.umask(0o077); "
                        "[(p.mkdir(mode=0o700,exist_ok=True), "
@@ -419,7 +486,7 @@ def prepare_config(state, account, cluster, state_path):
     if state["database"] == "local":
         for label, dsn in (("control", topology["control_database_url"]),
                            ("site", topology["sites"][0]["database_url"])):
-            provision_database(state, cluster, label, dsn)
+            provision_database(state, account, cluster, label, dsn)
     return topology_path, environment_path
 
 
@@ -468,11 +535,32 @@ def resolve_receipt(path):
     return archive, selection
 
 
+def existing_management(state):
+    # An installation that reached native readiness is no longer a first-use
+    # provisioning operation. Do not reconcile its initial topology, packages,
+    # database roles or APP_KEY over legitimate native management changes.
+    account = service_account(state, create=False)
+    digest = state["selection"]["sha256"]
+    require(re.fullmatch(source.DIGEST, digest), "Invalid retained release identity")
+    helper = HOME / "downloads" / ("tools-" + digest) / "host-lifecycle.py"
+    status = json.loads(native(account, helper, "status", capture=True))
+    require(status["installation"] == state["installation"],
+            "Native installation does not match retained first-use ownership")
+    print(f"Existing AChrix installation: {state['installation']}")
+    print(f"Native service: {status['service_state']}")
+    print("First-use provisioning is not repeated. Manage updates, recovery and retained-data reinstall in the native operations menu.")
+    if confirm("Open native installation operations?"):
+        native(account, helper, "menu")
+
+
 def install(receipt):
     require(os.geteuid() == 0, "Host provisioning requires an authorized root operator; native runtime remains non-root")
-    archive, selection = resolve_receipt(receipt)
     with state_lock() as state_path:
         state = read_state(state_path)
+        if state is not None and state.get("native_prepared") is True:
+            existing_management(state)
+            return
+        archive, selection = resolve_receipt(receipt)
         if state is not None:
             require(state["selection"] == selection.record(),
                     f"Retained installation uses {state['selection']['tag']}; resume with that exact tag or use native management")
@@ -481,7 +569,7 @@ def install(receipt):
             state = collect(selection)
         plan = prerequisites.discover(state["database"], state["ingress"])
         if not review(state, plan):
-            print("Cancelled; no installation effects requested.")
+            print("Cancelled; no package, account, database or service changes requested.")
             return
         if not state_path.exists():
             require(not HOME.exists() and not HOME.is_symlink(),
@@ -523,9 +611,11 @@ def install(receipt):
         require(diagnostics["control_ready"] and all(site[key] for key in
                 ("site_ready", "private_root_owned", "registered", "enabled", "administrator_observed")),
                 "Native setup is incomplete; resume setup before claiming installation readiness")
+        state["native_prepared"] = True
+        atomic_json(state_path, state)
         print(f"Native service is running. Management: {state['management_url']}")
         print("Verify the site and administrator sign-in. This candidate does not yet claim full installation acceptance.")
-        print(f"Management command: runuser -u {USER} -- python3 {helper} --root {HOME / 'runtime'} menu")
+        print("Reopen the installer to reach existing native installation operations.")
 
 
 def main():

@@ -297,6 +297,39 @@ class ReleaseTests(unittest.TestCase):
                 if name != missing.name:
                     self.assertEqual((tools / name).stat().st_ino, inodes[name])
 
+    def test_installer_preparation_is_exact_and_nonexecuting(self):
+        extra = {name: name.encode() for name in release_source.INSTALLER_TOOLS - release_source.BOOTSTRAP_TOOLS}
+        with patch.dict(FILES, extra):
+            api = FixtureGitHub()
+            choice = release_source.resolve(api, "stable", None, TARGET)
+            with tempfile.TemporaryDirectory() as d:
+                root = Path(d)
+                with patch.object(subprocess, "run") as run:
+                    result = release_source.bootstrap(api, choice, root, installer=True)
+                    run.assert_not_called()
+                self.assertFalse(result["host_effects"])
+                tools = Path(result["tools"])
+                self.assertEqual(Path(result["installer_helper"]), tools / "install-host.py")
+                self.assertEqual({p.name: p.read_bytes() for p in tools.iterdir()},
+                                 {Path(name).name: FILES[name] for name in release_source.INSTALLER_TOOLS})
+                self.assertEqual(release_source.bootstrap(api, choice, root, installer=True), result)
+                plain = release_source.bootstrap(api, choice, root)
+                self.assertNotEqual(plain["tools"], result["tools"])
+                self.assertEqual(api.downloads, 1)
+                (tools / "install-host.py").write_bytes(b"changed")
+                with self.assertRaisesRegex(ValueError, "tool differs"):
+                    release_source.bootstrap(api, choice, root, installer=True)
+
+    def test_existing_release_bootstrap_remains_usable_without_installer(self):
+        api = FixtureGitHub()
+        choice = release_source.resolve(api, "stable", None, TARGET)
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d)
+            self.assertFalse(release_source.bootstrap(api, choice, root)["host_effects"])
+            with self.assertRaisesRegex(ValueError, "Required bootstrap tools missing"):
+                release_source.bootstrap(api, choice, root, installer=True)
+            self.assertFalse((root / ("installer-tools-" + choice.sha256)).exists())
+
     def test_bootstrap_retained_drift_and_unknown_inventory(self):
         api = FixtureGitHub()
         choice = release_source.resolve(api, "stable", None, TARGET)
