@@ -225,6 +225,29 @@ class FirstUseTests(unittest.TestCase):
         self.assertEqual(changed['site'], state['site'])
         self.assertEqual(changed['management_url'], 'https://first.test/manage')
 
+    def test_declined_package_review_is_cancellation_not_failed_install(self):
+        plan = {"install": ["postgresql"], "update_candidates": []}
+        transaction = {"packages": ["postgresql"], "install": ["postgresql"],
+                       "upgrade": [], "remove": []}
+        with patch.object(installer.prerequisites, "transaction", return_value=transaction), \
+                patch.object(installer, "confirm", return_value=False), \
+                patch.object(installer, "execute") as execute, \
+                patch.object(installer.prerequisites, "discover") as discover, redirect_stdout(StringIO()):
+            with self.assertRaisesRegex(installer.InstallCancelled, "transaction declined"):
+                installer.provision_packages(self.state, plan)
+        execute.assert_not_called()
+        discover.assert_not_called()
+
+    def test_declined_index_refresh_is_cancellation_without_host_effects(self):
+        plan = {"install": ["postgresql"], "update_candidates": []}
+        with patch.object(installer.prerequisites, "transaction",
+                          side_effect=installer.prerequisites.PrerequisiteError("index unavailable")), \
+                patch.object(installer, "confirm", return_value=False), \
+                patch.object(installer, "execute") as execute:
+            with self.assertRaisesRegex(installer.InstallCancelled, "refresh declined"):
+                installer.provision_packages(self.state, plan)
+        execute.assert_not_called()
+
     def test_native_preview_is_anchored_before_database_preparation(self):
         selection = SimpleNamespace(name='fixture.tar.gz', sha256='a'*64, source_commit='b'*40,
                                     target='x86_64-unknown-linux-gnu', version='0.1.0')

@@ -327,15 +327,16 @@ def provision_packages(state, plan):
         try:
             transaction = prerequisites.transaction(packages)
         except prerequisites.PrerequisiteError:
-            require(confirm("APT simulation could not resolve packages. Refresh package indexes and retry?"),
-                    "Package preparation cancelled")
+            if not confirm("APT simulation could not resolve packages. Refresh package indexes and retry?"):
+                raise InstallCancelled("Package index refresh declined")
             execute(["apt-get", "update"])
             transaction = prerequisites.transaction(packages)
         print("Native APT transaction:")
         for key in ("install", "upgrade", "remove"):
             print(f"  {key}: " + (", ".join(transaction[key]) or "none"))
         require(not transaction["remove"], "APT proposes removing installed packages; resolve this shared dependency transaction before retry")
-        require(confirm("Apply the reviewed native package changes?"), "Package preparation cancelled")
+        if not confirm("Apply the reviewed native package changes?"):
+            raise InstallCancelled("Native package transaction declined")
         # Keep APT's native confirmation and no-removal protection, including
         # its own current dependency resolution/locking. No -y/upgrade.
         execute(["apt-get", "install", "--no-install-recommends", "--no-remove", *transaction["packages"]])
@@ -605,13 +606,7 @@ def resolve_receipt(path):
     record = source.read_receipt(path)
     selection = source.resolve(source.GitHub(30), record.channel, record.tag, source.host_target())
     require(record == selection, "The local receipt differs from the current exact published release")
-    archive = path.parent / selection.name
-    require(archive.is_file() and not archive.is_symlink(), "The exact selected release archive is missing")
-    parent = path.parent.lstat()
-    info = archive.lstat()
-    require(stat.S_ISDIR(parent.st_mode) and parent.st_uid == 0 and not parent.st_mode & 0o022
-            and info.st_uid == 0 and not info.st_mode & 0o022,
-            "Use the official root-operated launcher to prepare exact artifacts in a protected directory")
+    archive = source.protected_root_artifact(path.parent / selection.name)
     source.verify_selection(archive, selection)
     return archive, selection
 
@@ -699,7 +694,8 @@ def install(receipt):
                "--port", str(state["port"]))
         plan = json.loads(native(account, helper, "plan", "--release-receipt", admitted_receipt, capture=True))
         print(json.dumps(plan, indent=2))
-        require(confirm("Apply this exact native lifecycle plan?"), "Native installation cancelled; resume the retained setup")
+        if not confirm("Apply this exact native lifecycle plan?"):
+            raise InstallCancelled("Native lifecycle plan declined; resume the retained setup")
         native(account, helper, "apply", "--release-receipt", admitted_receipt, "--yes",
                "--expected-review", plan["review_digest"])
         native(account, helper, "setup", "--site", state["site"], "--public-url", state["public_url"],
@@ -737,8 +733,9 @@ def main():
     args = parser.parse_args()
     try:
         install(args.receipt.absolute())
-    except (InstallCancelled, PreviousInput):
-        print("Cancelled; retained preparation, if any, can be resumed.")
+    except (InstallCancelled, PreviousInput) as exc:
+        print("Cancelled" + (f": {exc}" if str(exc) else "") +
+              "; retained preparation, if any, can be resumed.")
     except (InstallError, OSError, ValueError, KeyError, TypeError, EOFError, KeyboardInterrupt) as exc:
         raise SystemExit(f"AChrix installer: {exc}") from None
 

@@ -183,6 +183,104 @@ class ReleaseTests(unittest.TestCase):
         run.assert_called_once()
         prompt.assert_not_called()
 
+    def test_launch_reports_observed_preparation_not_process_success(self):
+        api = FixtureGitHub()
+        selection = release_source.resolve(api, "development", None, TARGET)
+        for retained, expected in ((None, "no-retained-preparation"),
+                ({"selection": selection.record()}, "preparation-incomplete"),
+                ({"selection": selection.record(), "native_prepared": True}, "native-prepared")):
+            with self.subTest(expected=expected), \
+                    patch.object(release_source.os, "geteuid", return_value=0), \
+                    patch.object(release_source, "host_target", return_value=TARGET), \
+                    patch.object(release_source, "read_installer_state", side_effect=[None, retained]), \
+                    patch.object(release_source, "protected_root_directory"), \
+                    patch.object(release_source, "bootstrap", return_value={
+                        "installer_helper": "/fixture/install-host.py", "receipt": "/fixture/receipt"}), \
+                    patch.object(release_source.subprocess, "run", return_value=SimpleNamespace(returncode=0)):
+                result = release_source.launch_install(api, "development", None)
+            self.assertEqual(result["state"], expected)
+            self.assertIn("not proof", result["note"])
+
+    def test_ingress_profile_exact_admission_and_retained_drift(self):
+        extra = {name: name.encode() for name in release_source.DIRECT_INGRESS_FILES - FILES.keys()}
+        with patch.dict(FILES, extra):
+            api = FixtureGitHub()
+            selection = release_source.resolve(api, "development", None, TARGET)
+            with tempfile.TemporaryDirectory() as d:
+                root = Path(d)
+                archive = root / selection.name
+                archive.write_bytes(api.data)
+                # Component integrity tests use the actual current test UID.
+                # The separate root-boundary test covers protected ancestors.
+                with patch.object(release_source.os, "geteuid", return_value=0), \
+                        patch.object(release_source, "protected_root_directory") as protected, \
+                        patch.object(release_source, "protected_root_artifact", return_value=archive):
+                    profile = release_source.admit_ingress_profile(archive, selection, root)
+                    self.assertEqual(profile, root / "ingress-profiles" / selection.sha256)
+                    expected = {Path(name).name: FILES[name] for name in release_source.DIRECT_INGRESS_FILES}
+                    self.assertEqual({p.name: p.read_bytes() for p in profile.iterdir()}, expected)
+                    inodes = {p.name: p.stat().st_ino for p in profile.iterdir()}
+                    self.assertEqual(release_source.admit_ingress_profile(archive, selection, root), profile)
+                    self.assertEqual({p.name: p.stat().st_ino for p in profile.iterdir()}, inodes)
+                    missing = profile / "static-location.conf"
+                    missing.unlink()
+                    adapter = profile / "publication.js"
+                    adapter.write_bytes(b"changed")
+                    with self.assertRaisesRegex(ValueError, "ingress adapter differs"):
+                        release_source.admit_ingress_profile(archive, selection, root)
+                    self.assertFalse(missing.exists())
+                    adapter.write_bytes(expected[adapter.name])
+                    release_source.admit_ingress_profile(archive, selection, root)
+                    self.assertEqual(missing.read_bytes(), expected[missing.name])
+                    self.assertEqual(adapter.stat().st_ino, inodes[adapter.name])
+                    protected.assert_any_call(root)
+                    protected.assert_any_call(profile)
+
+    def test_privileged_archive_cannot_be_a_link_or_writable(self):
+        import os
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d)
+            real = root / "archive"
+            real.write_bytes(b"fixture")
+            real.chmod(0o600)
+            alias = root / "alias"
+            alias.symlink_to(real)
+            with patch.object(release_source, "protected_root_directory"):
+                with self.assertRaisesRegex(ValueError, "root-owned regular file"):
+                    release_source.protected_root_artifact(alias)
+                real.chmod(0o666)
+                with self.assertRaisesRegex(ValueError, "root-owned regular file"):
+                    release_source.protected_root_artifact(real)
+                real.chmod(0o600)
+                if os.getuid() != 0:
+                    with self.assertRaisesRegex(ValueError, "root-owned regular file"):
+                        release_source.protected_root_artifact(real)
+                else:
+                    self.assertEqual(release_source.protected_root_artifact(real), real)
+
+    def test_ingress_profile_preserves_privileged_boundary(self):
+        api = FixtureGitHub()
+        selection = release_source.resolve(api, "development", None, TARGET)
+        with patch.object(release_source.os, "geteuid", return_value=1000), \
+                patch.object(release_source, "materialize_verified_files") as publish:
+            with self.assertRaisesRegex(ValueError, "authorized root operator"):
+                release_source.admit_ingress_profile(Path("/unused"), selection, Path("/unused"))
+            publish.assert_not_called()
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d)
+            # A symlinked protected parent is never followed; this condition
+            # is independent of the test process's UID.
+            alias = root / "alias"
+            target = root / "real"
+            target.mkdir()
+            alias.symlink_to(target)
+            with patch.object(release_source.os, "geteuid", return_value=0), \
+                    patch.object(release_source, "protected_root_artifact", return_value=Path("/unused")), \
+                    patch.object(release_source, "materialize_verified_files") as publish:
+                with self.assertRaisesRegex(ValueError, "canonical protected"):
+                    release_source.admit_ingress_profile(Path("/unused"), selection, alias)
+                publish.assert_not_called()
+
     def test_stable_development_and_explicit_tag(self):
         api = FixtureGitHub()
         stable = release_source.resolve(api, "stable", None, TARGET)

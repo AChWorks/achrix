@@ -94,6 +94,35 @@ class RendererTests(unittest.TestCase):
         self.assertEqual(report["certificates"][0]["state"], "not-provided")
         self.assertTrue(report["remaining"])
 
+    def test_nginx_ignored_server_is_not_a_verified_configuration(self):
+        conflict = subprocess.CompletedProcess(["nginx", "-t"], 0, b"",
+            b'nginx: [warn] conflicting server name "site.test" on 0.0.0.0:443, ignored\n'
+            b'nginx: configuration file test is successful\n')
+        result = ingress.configuration_observation(conflict)
+        self.assertTrue(result["ignored_server_name"])
+        self.assertFalse(result["shared_configuration_verified"])
+        self.assertEqual(result["state"], "candidate-config-conflict")
+        harmless = subprocess.CompletedProcess(["nginx", "-t"], 0, b"",
+            b"nginx: [warn] a separate non-conflicting native diagnostic")
+        result = ingress.configuration_observation(harmless)
+        self.assertEqual(result["state"], "candidate-config-verified")
+        self.assertFalse(result["shared_configuration_verified"])
+
+    @unittest.skipUnless(os.environ.get("ACHRIX_TEST_NGINX"),
+                         "requires an isolated native Nginx configuration check")
+    def test_real_nginx_duplicate_server_warning_is_not_acceptance(self):
+        selected = port()
+        config = (f"server {{ listen 127.0.0.1:{selected}; server_name conflict.example.test; "
+                  "location / { return 200; } }")
+        nginx = os.environ["ACHRIX_TEST_NGINX"]
+        single = ingress.check_rendered_configuration(config, nginx)
+        self.assertEqual(single["state"], "candidate-config-verified", single)
+        duplicate = ingress.check_rendered_configuration(config + "\n" + config, nginx)
+        self.assertEqual(duplicate["exit_code"], 0, duplicate)
+        self.assertEqual(duplicate["state"], "candidate-config-conflict", duplicate)
+        self.assertTrue(duplicate["ignored_server_name"])
+        self.assertFalse(duplicate["shared_configuration_verified"])
+
     def test_adapter_review_checks_exact_file_identity_without_claiming_release_trust(self):
         with tempfile.TemporaryDirectory() as tmp:
             profile = Path(tmp)

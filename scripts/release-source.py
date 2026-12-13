@@ -291,6 +291,16 @@ def protected_root_directory(path):
                 "Root staging must remain under protected root-owned directories")
 
 
+def protected_root_artifact(path):
+    """A privileged verifier must not consume a mutable lower-privilege archive."""
+    path = Path(path).absolute()
+    protected_root_directory(path.parent)
+    info = path.lstat()
+    require(stat.S_ISREG(info.st_mode) and info.st_uid == 0 and not info.st_mode & 0o022,
+            "Exact artifact must be a protected root-owned regular file")
+    return path
+
+
 def read_installer_state(path):
     """One protected state reader for both selection and native coordinator."""
     if not path.parent.exists() and not path.parent.is_symlink():
@@ -492,16 +502,87 @@ BOOTSTRAP_TOOLS = frozenset(("scripts/check-artifact.py", "scripts/release-sourc
 INSTALLER_TOOLS = BOOTSTRAP_TOOLS | {"scripts/install-host.py", "scripts/installer-prerequisites.py", "scripts/installer-ingress.py"}
 
 
-def same_tool(path, expected):
-    # A retained exact partial bootstrap can be resumed, but an unknown
-    # file, link or changed helper must never become executable authority.
-    require(path.is_file() and not path.is_symlink(), f"Unexpected retained bootstrap tool: {path.name}")
+def same_tool(path, expected, purpose="bootstrap tool"):
+    # A retained exact partial preparation can be resumed, but an unknown
+    # file, link or changed component must never become executable authority.
+    require(path.is_file() and not path.is_symlink(), f"Unexpected retained {purpose}: {path.name}")
     info = path.stat()
     require(info.st_uid == os.getuid() and not info.st_mode & 0o022,
-            f"Bootstrap tool must be operator-controlled: {path.name}")
+            f"{purpose.capitalize()} must be operator-controlled: {path.name}")
     with path.open("rb") as actual, expected.open("rb") as source:
         require(hashlib.file_digest(actual, "sha256").digest() == hashlib.file_digest(source, "sha256").digest(),
-                f"Retained bootstrap tool differs: {path.name}")
+                f"Retained {purpose} differs: {path.name}")
+
+
+def materialize_verified_files(archive, selection, target, inventory, *, purpose="bootstrap tool"):
+    """Publish an exact subset from an already selected and admitted artifact.
+
+    Retain exact files on interruption/reentry. The caller owns the parent
+    directory and its trust boundary; this does not accept a new release.
+    """
+    target = Path(target)
+    directory = target.parent
+    with tempfile.TemporaryDirectory(prefix=".achrix-components-", dir=directory) as tmp:
+        stage = Path(tmp) / "admitted"
+        verify_selection(Path(archive), selection, stage, extract_files=inventory)
+        expected = {Path(name).name: stage / name for name in inventory}
+        require(len(expected) == len(inventory), "Selected artifact components have conflicting names")
+        target.mkdir(mode=0o700, exist_ok=True)
+        require(target.is_dir() and not target.is_symlink()
+                and target.stat().st_uid == os.getuid() and not target.stat().st_mode & 0o022,
+                f"Select an operator-owned {purpose} directory")
+        require({p.name for p in target.iterdir()} <= expected.keys(),
+                f"Unexpected retained {purpose}s inventory; no files were replaced")
+        # Check all retained entries before publishing any missing file.
+        for name, original in expected.items():
+            path = target / name
+            if path.exists() or path.is_symlink():
+                same_tool(path, original, purpose)
+        for name, original in sorted(expected.items()):
+            path = target / name
+            with original.open("rb") as stream:
+                os.fsync(stream.fileno())
+            try:
+                os.link(original, path)
+            except FileExistsError:
+                same_tool(path, original, purpose)
+        sync_dir(target)
+        sync_dir(directory)
+        require({p.name for p in target.iterdir()} == expected.keys(),
+                f"{purpose.capitalize()} inventory not confirmed")
+        for name, original in expected.items():
+            same_tool(target / name, original, purpose)
+    return target
+
+
+DIRECT_INGRESS_FILES = frozenset(("profiles/nginx/publication.js",
+                                 "profiles/nginx/static-location.conf"))
+
+
+def admit_ingress_profile(archive, selection, protected_directory):
+    """Stage the matching adapter for a privileged Nginx master.
+
+    The protected parent is chosen by the authorized installer/operator.
+    Never copy from the service user's mutable runtime, adopt unknown files,
+    or expose a partially admitted adapter to a live configuration. Selecting
+    the returned immutable directory in a reviewed config is a separate step.
+    """
+    require(os.geteuid() == 0, "Direct ingress profile admission needs an authorized root operator")
+    root = Path(protected_directory).absolute()
+    require(re.fullmatch(DIGEST, selection.sha256), "Invalid selected artifact identity")
+    archive = protected_root_artifact(archive)
+    protected_root_directory(root)
+    directory = root / "ingress-profiles"
+    directory.mkdir(mode=0o700, exist_ok=True)
+    protected_root_directory(directory)
+    target = directory / selection.sha256
+    # Verify the exact bytes and full file inventory of the admitted artifact.
+    if target.exists() or target.is_symlink():
+        protected_root_directory(target)
+    profile = materialize_verified_files(archive, selection, target, DIRECT_INGRESS_FILES,
+                                         purpose="ingress adapter")
+    protected_root_directory(profile)
+    return profile
 
 
 def bootstrap(github, selection, directory, *, installer=False):
@@ -514,35 +595,7 @@ def bootstrap(github, selection, directory, *, installer=False):
     directory = Path(result["artifact"]).parent
     inventory = INSTALLER_TOOLS if installer else BOOTSTRAP_TOOLS
     tools = directory / (("installer-tools-" if installer else "tools-") + selection.sha256)
-    with tempfile.TemporaryDirectory(prefix=".achrix-bootstrap-", dir=directory) as tmp:
-        stage = Path(tmp) / "admitted"
-        verify_selection(Path(result["artifact"]), selection, stage, extract_files=inventory)
-        expected = {Path(name).name: stage / name for name in inventory}
-        tools.mkdir(mode=0o700, exist_ok=True)
-        require(tools.is_dir() and not tools.is_symlink()
-                and tools.stat().st_uid == os.getuid() and not tools.stat().st_mode & 0o022,
-                "Select an operator-owned bootstrap tools directory")
-        require({p.name for p in tools.iterdir()} <= expected.keys(),
-                "Unexpected retained bootstrap tools inventory; no files were replaced")
-        # Check all existing entries before publishing any missing one.
-        for name, source in expected.items():
-            path = tools / name
-            if path.exists() or path.is_symlink():
-                same_tool(path, source)
-        for name, source in sorted(expected.items()):
-            path = tools / name
-            with source.open("rb") as stream:
-                os.fsync(stream.fileno())
-            try:
-                os.link(source, path)
-            except FileExistsError:
-                same_tool(path, source)
-        sync_dir(tools)
-        sync_dir(directory)
-        require({p.name for p in tools.iterdir()} == expected.keys(),
-                "Bootstrap tools inventory not confirmed")
-        for name, source in expected.items():
-            same_tool(tools / name, source)
+    materialize_verified_files(Path(result["artifact"]), selection, tools, inventory)
     result = {**result, "host_helper": str(tools / "host-lifecycle.py"),
               "tools": str(tools), "host_effects": False}
     if installer:
@@ -680,8 +733,14 @@ def launch_install(github, channel, tag, target=None):
                                    env={"PATH": "/usr/sbin:/usr/bin:/sbin:/bin", "LC_ALL": "C.UTF-8"})
         require(completed.returncode == 0,
                 f"Native host installer stopped (exit {completed.returncode}); inspect the reported stage and resume the exact selection")
-    return {"selection": selection.record(), "coordinator_exit": 0,
-            "note": "The coordinator reports the actual preparation or cancellation outcome; this return is not proof of login or public ingress."}
+    retained = read_installer_state(INSTALLER_STATE)
+    observed = "no-retained-preparation"
+    if retained is not None:
+        require(retained["selection"] == selection.record(),
+                "Observed retained preparation differs from the reviewed release; inspect native state")
+        observed = "native-prepared" if retained.get("native_prepared") is True else "preparation-incomplete"
+    return {"selection": selection.record(), "coordinator_exit": 0, "state": observed,
+            "note": "Observed retained first-use state; not proof of live service, login or public ingress."}
 
 
 def main():

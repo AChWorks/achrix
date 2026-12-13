@@ -311,6 +311,23 @@ def adapter_observation(profile, manifest=None):
             "root_controlled": all(item["root_controlled"] for item in entries)}
 
 
+def configuration_observation(result):
+    """Nginx may exit zero while warning that a conflicting server is ignored.
+
+    Report this native signal, not a generic 'all warnings are errors' rule.
+    Do not export the full diagnostic/configuration: existing vhosts may
+    contain private configuration. No successful syntax check proves activation.
+    """
+    diagnostics = (result.stderr or b"").lower().splitlines()
+    ignored_server = any(b"conflicting server name" in line and b"ignored" in line
+                         for line in diagnostics)
+    state = ("candidate-config-conflict" if ignored_server else
+             "candidate-config-verified" if result.returncode == 0 else
+             "candidate-config-unverified")
+    return {"state": state, "exit_code": result.returncode,
+            "ignored_server_name": ignored_server, "shared_configuration_verified": False}
+
+
 def check_rendered_configuration(config, nginx, module=None):
     """Exercise the actual chosen executable/module in a disposable prefix.
 
@@ -344,9 +361,7 @@ http {{
                                     capture_output=True, check=False)
         except OSError:
             return {"state": "check-unavailable", "shared_configuration_verified": False}
-        return {"state": "candidate-config-verified" if result.returncode == 0
-                else "candidate-config-unverified", "exit_code": result.returncode,
-                "shared_configuration_verified": False}
+        return configuration_observation(result)
 
 
 def plan(bindings, backend_port, publication, profile, certificates, listen_addresses,
