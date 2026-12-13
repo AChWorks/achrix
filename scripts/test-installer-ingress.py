@@ -686,7 +686,10 @@ location / {{ return 200 "sibling"; }} }}
                 for folder in (publication.parent.parent, publication.parent, publication):
                     folder.chmod(0o755)
                 try:
-                    unit_path.write_text(f'[Service]\nType=exec\nExecStart={nginx} -p {work} -c {conf}\n')
+                    # Six deliberate starts (including the occupied-port failure and
+                    # recovery) may fit in the host's default rate-limit window.
+                    # Size only this disposable fixture's burst for the scenario.
+                    unit_path.write_text(f'[Unit]\nStartLimitBurst=8\n[Service]\nType=exec\nExecStart={nginx} -p {work} -c {conf}\n')
                     ctl("daemon-reload")
                     ctl("start", unit)
                     wait_sibling()
