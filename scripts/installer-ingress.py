@@ -62,6 +62,29 @@ def binding(url):
     return value.hostname, port, path
 
 
+class DirectBindingError(IngressError):
+    """Identify the unresolved input using the renderer's own validation."""
+    def __init__(self, field, message):
+        super().__init__(message)
+        self.field = field
+
+
+def binding_groups(bindings):
+    """Validate and group the canonical native HTTPS claims, without effects."""
+    groups = {}
+    for channel in ('public', 'management'):
+        field = channel + '_url'
+        try:
+            host, port, path = binding(bindings[field])
+        except ValueError as exc:
+            raise DirectBindingError(field, str(exc)) from None
+        group = groups.setdefault((host, port), {})
+        if path in group.values():
+            raise DirectBindingError(field, "Public and management direct routes need distinct claims")
+        group[channel] = path
+    return groups
+
+
 def location(path, content):
     if path == '/':
         return [f'    location / {{\n{content}\n    }}']
@@ -80,12 +103,7 @@ def render(bindings, backend_port, publication, profile, certificates, listen_ad
             "Select a valid native loopback service port")
     addresses = tuple(dict.fromkeys(str(ipaddress.ip_address(a)) for a in listen_addresses))
     require(addresses, "Select observed ingress listen addresses")
-    groups = {}
-    for channel in ('public', 'management'):
-        host, port, path = binding(bindings[channel + '_url'])
-        group = groups.setdefault((host, port), {})
-        require(path not in group.values(), "Public and management direct routes need distinct claims")
-        group[channel] = path
+    groups = binding_groups(bindings)
     public = f'''        set $achrix_publication_root {path_literal(publication)};
         add_header Cache-Control "no-cache" always;
         add_header X-Content-Type-Options nosniff always;

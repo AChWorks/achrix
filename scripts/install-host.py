@@ -323,6 +323,7 @@ def review(state, plan):
     print(f"Runtime: dedicated {USER} user, persistent systemd user manager; home {HOME}")
     print("Prerequisites: " + (", ".join(plan["install"] + plan["update_candidates"]) or "reuse available tools"))
     print(f"Database: {state['database']}; separate Control and first-site owners")
+    print(f"Website: {state['public_url']}")
     print(f"Management: {state['management_url']}")
     if state["ingress"] == "external":
         print("External ingress/TLS remains operator-managed; it is not provisioned or claimed here.")
@@ -772,9 +773,45 @@ def native_binding_preview(account, helper, receipt, selection, public_url, mana
         raise InstallError("Native executable or binding preview failed; inspect the exact artifact/addresses. No new database setup was started in this step.") from None
 
 
-def preview_installation(account, helper, receipt, selection, state, state_path):
-    binding = native_binding_preview(account, helper, receipt, selection,
-                                     state["public_url"], state["management_url"])
+def validated_binding_preview(state, preview, *, correct=False):
+    """Use the same canonical claim validation as the eventual renderer."""
+    while True:
+        binding = preview(state)
+        if binding is None or state["ingress"] != "direct":
+            return binding
+        try:
+            ingress.binding_groups(binding)
+            return binding
+        except ingress.DirectBindingError as exc:
+            if not correct or "topology_digest" in state:
+                raise InstallError(str(exc)) from None
+            print(f"Direct HTTPS binding: {exc}. Correct the unresolved address.")
+            field = exc.field
+        while True:
+            label = "Website URL" if field == "public_url" else "Management URL"
+            try:
+                state[field] = ask_address(f"{label} ({state[field]}): ", state[field], https=True)
+                break
+            except PreviousInput:
+                if field == "management_url":
+                    field = "public_url"
+                else:
+                    raise InstallCancelled("Address correction cancelled; review the retained inputs on reentry") from None
+        # The old preview is no longer the proposed binding. No topology is
+        # anchored and the corrected pair still needs exact native validation.
+        state.pop("native_binding_preview", None)
+
+
+def preview_installation(account, helper, receipt, selection, state, state_path, *, correct_direct=False):
+    previous = (state["public_url"], state["management_url"])
+    binding = validated_binding_preview(
+        state, lambda values: native_binding_preview(
+            account, helper, receipt, selection, values["public_url"], values["management_url"]),
+        correct=correct_direct)
+    if correct_direct and previous != (state["public_url"], state["management_url"]):
+        print(f"Website: {binding['public_url']}\nManagement: {binding['management_url']}")
+        if not confirm("Use these corrected direct HTTPS addresses?"):
+            raise InstallCancelled("Corrected addresses declined; retained preparation can be resumed")
     if "native_binding_preview" in state:
         require(state["native_binding_preview"] == binding,
                 "Native binding preview changed; review retained configuration")
@@ -1612,7 +1649,8 @@ def install(receipt, *, timeout=source.DEFAULT_NETWORK_TIMEOUT):
                 state = collect(selection, state)
         else:
             state = collect(selection)
-        early = early_native_preview(archive, selection, state)
+        early = validated_binding_preview(
+            state, lambda values: early_native_preview(archive, selection, values), correct=True)
         if early is not None:
             if "native_binding_preview" in state:
                 require(state["native_binding_preview"] == early,
@@ -1656,7 +1694,8 @@ def install(receipt, *, timeout=source.DEFAULT_NETWORK_TIMEOUT):
                     "Native compatibility preview needs the available non-root runtime account tools; resolve those prerequisites first")
             account = service_account(state)
             helper, admitted_receipt = admit_runtime(account, archive, selection)
-            preview_installation(account, helper, admitted_receipt, selection, state, state_path)
+            preview_installation(account, helper, admitted_receipt, selection, state, state_path,
+                                 correct_direct=True)
         observed = provision_packages(state, plan)
         cluster = None
         if state["database"] == "local":

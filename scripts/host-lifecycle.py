@@ -543,6 +543,23 @@ class Installation:
         pending = read_json(self.pending) if self.pending.exists() else None
         last = read_json(self.last) if self.last.exists() else None
         configuration = self.configuration_identity()
+        # The coordinator may have lost the acknowledgement after the port
+        # change committed, while an independent native activation finished.
+        # Recognize the settled exact configuration before testing whether
+        # a *new* first-use port change would be permitted. No native write,
+        # migration, start or database plan is necessary to acknowledge it.
+        if (self.config["port"] == port and pending is None and last is not None
+                and last.get("kind", "apply") == "apply" and last["phase"] == "verified"):
+            require(last["previous"] is None and last["candidate"] == digest
+                    and last["configuration"] == configuration and not last.get("web")
+                    and last["plan"]["installation"] == self.config["installation"]
+                    and last["plan"]["build"] == build and self.active() == digest,
+                    "Verified activation differs from the retained first-use port proposal")
+            self.owned_unit()
+            require(self.unit_path.is_file(), "Verified first-use service definition is missing")
+            print(json.dumps({**request, "installation": self.config["installation"],
+                              "state": "configured"}))
+            return
         plan = self.native_plan(tree, build)
         require(not plan["registered_sites"] and plan["configured_sites"] == 1
                 and plan["installation"] == self.config["installation"],
