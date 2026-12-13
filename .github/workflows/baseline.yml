@@ -105,6 +105,7 @@ jobs:
           cargo test --locked
           python3 scripts/test-artifact.py
           python3 scripts/test-release-source.py
+          python3 scripts/test-installer-prerequisites.py
       - name: Use PostgreSQL client compatible with the disposable server
         run: |
           # ubuntu-24.04's built-in client may be older than postgres:17.

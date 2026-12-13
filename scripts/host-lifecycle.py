@@ -945,13 +945,18 @@ class Installation:
                 "Native restore result does not match the reviewed source/target")
         return result
 
-    def setup(self, site=None):
+    def setup(self, site=None, public_url=None, management_url=None):
         require(not self.pending.exists() and not self.pending_activation(),
                 "Resume the pending transition before setup")
         digest = self.active()
         require(digest is not None, "Install an exact artifact first")
         tree, _ = self.release(digest)
-        self.native(tree, "achrix:setup", *(["--site", site] if site else []), interactive=True)
+        args = ["achrix:setup"]
+        for key, value in (("--site", site), ("--public-url", public_url),
+                           ("--management-url", management_url)):
+            if value is not None:
+                args.extend((key, value))
+        self.native(tree, *args, interactive=True)
 
     def diagnostics(self, site=None, summary=False):
         digest = self.active()
@@ -1642,6 +1647,11 @@ def main():
     restart.add_argument("--health-timeout", type=float, default=30)
     setup = sub.add_parser("setup")
     setup.add_argument("--site")
+    setup.add_argument("--public-url")
+    setup.add_argument("--management-url")
+    diagnostics = sub.add_parser("diagnostics")
+    diagnostics.add_argument("--site")
+    diagnostics.add_argument("--summary-json", action="store_true")
     remove = sub.add_parser("remove")
     remove.add_argument("--yes", action="store_true")
     args = parser.parse_args()
@@ -1701,7 +1711,11 @@ def main():
                               getattr(args, "health_timeout", 30), args.command == "plan", release,
                               getattr(args, "expected_review", None))
             elif args.command == "setup":
-                install.setup(args.site)
+                install.setup(args.site, args.public_url, args.management_url)
+            elif args.command == "diagnostics":
+                result = install.diagnostics(args.site, args.summary_json)
+                if args.summary_json:
+                    print(json.dumps(result))
             elif args.command in ("capture", "restore"):
                 mode = "plan" if args.plan else "cancel" if args.cancel else "apply" if args.yes else "review"
                 install.site_operation(args.command, args.site,

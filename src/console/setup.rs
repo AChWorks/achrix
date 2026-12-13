@@ -241,13 +241,28 @@ async fn status(
                 }))
             })
             .collect::<Result<Vec<_>>>()?;
+        let control_ready = control.ready();
+        let selected_site = if let Some(id) = selected {
+            let observed = Observed::read_with_control(topology, id, control, inventory).await?;
+            Some(serde_json::json!({
+                "id": id,
+                "site_ready": observed.site.ready(),
+                "private_root_owned": observed.root_owned,
+                "registered": observed.registered(id).is_some(),
+                "enabled": observed.registered(id).is_some_and(|site| site.enabled),
+                "administrator_observed": observed.account_state == InitialAccountState::AdministratorObserved
+            }))
+        } else {
+            None
+        };
         println!(
             "{}",
             serde_json::json!({
                 "installation": topology.identity(Scope::Control),
                 "build": build,
-                "control_ready": control.ready(),
-                "sites": sites
+                "control_ready": control_ready,
+                "sites": sites,
+                "selected_site": selected_site
             })
         );
         return Ok(());
@@ -492,6 +507,12 @@ async fn setup(
     /// Select an existing physical site binding by UUID (otherwise choose interactively).
     #[arg(long)]
     site: Option<String>,
+    /// Previously reviewed website address from the host installer.
+    #[arg(long)]
+    public_url: Option<String>,
+    /// Previously reviewed management address from the host installer.
+    #[arg(long)]
+    management_url: Option<String>,
     console: &mut Console,
     app: &Application,
 ) -> Result<()> {
@@ -550,24 +571,46 @@ async fn setup(
         )
     } else {
         console.info("Site registration: not yet created");
-        let public = ask_binding(
-            console,
-            "Website URL (HTTP or HTTPS)",
-            topology,
-            id,
-            &observed,
-        )
-        .await?;
-        let management = ask_binding(
-            console,
-            "Management URL (HTTP or HTTPS)",
-            topology,
-            id,
-            &observed,
-        )
-        .await?;
+        let public = if let Some(value) = public_url.as_deref() {
+            Binding::parse(value)?
+        } else {
+            ask_binding(
+                console,
+                "Website URL (HTTP or HTTPS)",
+                topology,
+                id,
+                &observed,
+            )
+            .await?
+        };
+        let management = if let Some(value) = management_url.as_deref() {
+            Binding::parse(value)?
+        } else {
+            ask_binding(
+                console,
+                "Management URL (HTTP or HTTPS)",
+                topology,
+                id,
+                &observed,
+            )
+            .await?
+        };
         (public, management, true)
     };
+    // A resumed host installer must never silently replace a retained binding
+    // or claim its old reviewed address is the currently registered one.
+    for (supplied, retained) in [
+        (public_url.as_deref(), &public),
+        (management_url.as_deref(), &management),
+    ] {
+        if let Some(value) = supplied
+            && Binding::parse(value)? != *retained
+        {
+            return Err(Error::msg(
+                "Retained site binding differs from the installer review",
+            ));
+        }
+    }
     observed.verify_claim(topology, id, &public, &management)?;
     let credentials = if !enabled {
         console.warn("Site is disabled; setup will preserve that state.");
