@@ -98,6 +98,7 @@ jobs:
           sha="$(cut -d' ' -f1 "$archive.sha256")"
           python3 scripts/check-artifact.py "$archive" --sha256 "$sha" --source "$GITHUB_SHA" --extract-to "$RUNNER_TEMP/achrix-installed"
           "$RUNNER_TEMP/achrix-installed/achrix" --build-info
+          python3 scripts/check-artifact.py "$archive" --sha256 "$sha" --source "$GITHUB_SHA" --check-native --bindings https://site.example.test/ https://site.example.test/management
       - name: Format, lint and test
         run: |
           cargo fmt --all -- --check
@@ -105,6 +106,9 @@ jobs:
           cargo test --locked
           python3 scripts/test-artifact.py
           python3 scripts/test-release-source.py
+          python3 scripts/test-installer-prerequisites.py
+          python3 scripts/test-install-host.py
+          python3 scripts/test-installer-ingress.py
       - name: Use PostgreSQL client compatible with the disposable server
         run: |
           # ubuntu-24.04's built-in client may be older than postgres:17.

@@ -181,6 +181,17 @@ async fn postgres_guided_setup() -> Result<()> {
         .assert_output_missing(PASSWORD)
         .assert_error_output_missing(PASSWORD);
     assert_empty(&app).await?;
+    app.command(&format!(
+        "achrix:setup --public-url {PUBLIC} --management-url {MANAGEMENT}"
+    ))
+    .expects_question("Administrator username", LOGIN)
+    .expects_password("Administrator password", PASSWORD)
+    .expects_password("Confirm password", PASSWORD)
+    .expects_confirmation("Apply this setup plan?", false)
+    .await
+    .assert_successful()
+    .assert_error_output_contains("Cancelled");
+    assert_empty(&app).await?;
     plan(true)
         .await
         .assert_successful()
@@ -223,6 +234,14 @@ async fn postgres_guided_setup() -> Result<()> {
         .await
         .assert_successful()
         .assert_error_output_contains("Existing accounts retained");
+    assert_eq!(retained(&regular(), 1).await?, original);
+    guided("GUIDED_TOPOLOGY_FILE")
+        .command(&format!(
+            "achrix:setup --public-url {PUBLIC} --management-url https://other.example.test/admin"
+        ))
+        .await
+        .assert_failed()
+        .assert_error_output_contains("Retained site binding differs");
     assert_eq!(retained(&regular(), 1).await?, original);
     println!(
         "PASS: guided setup from empty resources, cancellation, native migrations, retained reentry, and actual site management sign-in without Control administrator"

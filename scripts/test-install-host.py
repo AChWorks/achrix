@@ -1,0 +1,1516 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: MPL-2.0
+"""First-use coordinator checks and explicitly opted-in disposable host fixtures."""
+import base64
+import copy
+import hashlib
+import importlib.util
+import json
+import os
+import pwd
+import stat
+import subprocess
+import sys
+import tempfile
+from pathlib import Path
+import unittest
+import warnings
+from unittest.mock import patch
+from contextlib import redirect_stdout
+from io import StringIO
+from types import SimpleNamespace
+
+spec = importlib.util.spec_from_file_location('install_host', Path(__file__).with_name('install-host.py'))
+installer = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(installer)
+
+
+class FirstUseTests(unittest.TestCase):
+    def setUp(self):
+        self.state = {'installation': '10000000-0000-4000-8000-000000000001',
+                      'site': '10000000-0000-4000-8000-000000000002',
+                      'database': 'local', 'ingress': 'local',
+                      'public_url': 'http://127.0.0.1:8010/',
+                      'management_url': 'http://127.0.0.1:8010/management'}
+        self.cluster = {'port': 5432}
+        self.account = SimpleNamespace(pw_uid=1000, pw_name="fixture", pw_dir="/fixture")
+        self.path = Path('/fixture/topology.json')
+        self.state_path = Path('/fixture/installation.json')
+        self.files = {}
+        self.durable = None
+        self.events = []
+        self.fail_publish = False
+        self.fail_record = False
+        def record(path, state):
+            self.assertEqual(path, self.state_path)
+            self.events.append('record')
+            if self.fail_record:
+                raise OSError('interrupted record')
+            self.durable = copy.deepcopy(state)
+        def publish(account, path, data):
+            self.assertIs(account, self.account)
+            self.events.append('publish')
+            key = 'topology' if path == self.path else 'environment'
+            self.assertEqual(hashlib.sha256(data).hexdigest(), self.durable[key + '_digest'])
+            if self.fail_publish:
+                raise OSError('interrupted publication')
+            if path in self.files and self.files[path] != data:
+                raise installer.InstallError('Retained file differs')
+            self.files[path] = data
+        for name, callback in [('atomic_json', record), ('user_file', publish),
+                               ('user_exists', lambda account, path: path in self.files),
+                               ('user_read', lambda account, path: self.files[path])]:
+            mock = patch.object(installer, name, side_effect=callback)
+            mock.start()
+            self.addCleanup(mock.stop)
+
+    def prepare(self):
+        return installer.prepare_topology(self.state, self.account, self.cluster,
+                                          self.state_path, self.path)
+
+    def test_anchor_precedes_user_writable_file_and_exact_repeat(self):
+        topology = self.prepare()
+        original = self.files[self.path]
+        self.assertEqual(self.events, ['record', 'publish', 'record'])
+        self.assertNotIn('pending_topology', self.durable)
+        self.assertEqual(self.durable['topology_digest'], hashlib.sha256(original).hexdigest())
+        self.assertEqual(self.prepare(), topology)
+        self.assertEqual(self.files[self.path], original)
+        self.assertEqual(self.events, ['record', 'publish', 'record'])
+
+    def test_interrupted_publication_preserves_same_credentials(self):
+        self.fail_publish = True
+        with self.assertRaises(OSError):
+            self.prepare()
+        pending = json.loads(base64.b64decode(self.durable['pending_topology']))
+        self.assertNotIn(self.path, self.files)
+        self.state = copy.deepcopy(self.durable)
+        self.fail_publish = False
+        self.assertEqual(self.prepare(), pending)
+        self.assertNotIn('pending_topology', self.durable)
+
+    def test_interrupted_anchor_has_no_user_file(self):
+        self.fail_record = True
+        with self.assertRaises(OSError):
+            self.prepare()
+        self.assertEqual(self.events, ['record'])
+        self.assertEqual(self.files, {})
+
+    def test_unowned_topology_never_becomes_root_state(self):
+        self.files[self.path] = b'{}'
+        with self.assertRaisesRegex(installer.InstallError, 'Unowned'):
+            self.prepare()
+        self.assertIsNone(self.durable)
+        self.assertEqual(self.events, [])
+
+    def test_modified_retained_topology_never_reaches_provisioning(self):
+        topology = self.prepare()
+        topology['sites'][0]['private_root'] = '/other'
+        self.files[self.path] = json.dumps(topology).encode()
+        with self.assertRaisesRegex(installer.InstallError, 'changed'):
+            self.prepare()
+
+    def test_application_key_is_preserved_across_reentry(self):
+        env = Path('/fixture/runtime.env')
+        installer.prepare_environment(self.state, self.account, self.state_path, env)
+        original = self.files[env]
+        self.assertIn(b'APP_KEY=base64:', original)
+        installer.prepare_environment(self.state, self.account, self.state_path, env)
+        self.assertEqual(self.files[env], original)
+        self.assertNotIn('pending_environment', self.durable)
+        del self.files[env]
+        with self.assertRaisesRegex(installer.InstallError, 'recover the original'):
+            installer.prepare_environment(self.state, self.account, self.state_path, env)
+        self.assertNotIn(env, self.files)
+
+    def test_application_key_is_preserved_across_interrupted_publication(self):
+        env = Path('/fixture/runtime.env')
+        self.fail_publish = True
+        with self.assertRaises(OSError):
+            installer.prepare_environment(self.state, self.account, self.state_path, env)
+        original = base64.b64decode(self.durable['pending_environment'])
+        self.state = copy.deepcopy(self.durable)
+        self.fail_publish = False
+        installer.prepare_environment(self.state, self.account, self.state_path, env)
+        self.assertEqual(self.files[env], original)
+        self.assertNotIn('pending_environment', self.durable)
+
+    def test_input_retries_preserve_previously_accepted_choices(self):
+        selection = SimpleNamespace(tag='v-fixture', channel='development', record=lambda: {})
+        with patch('builtins.input', side_effect=['invalid', 'remote', 'external',
+                                                'invalid', 'https://example.test/',
+                                                'https://example.test:bad/',
+                                                'https://example.test/management']), \
+                patch.object(installer, 'choose_port', return_value=8010), redirect_stdout(StringIO()):
+            state = installer.collect(selection)
+        self.assertEqual(state['database'], 'remote')
+        self.assertEqual(state['public_url'], 'https://example.test/')
+        self.assertEqual(state['management_url'], 'https://example.test/management')
+
+    def test_direct_https_uses_same_origin_management_default(self):
+        selection = SimpleNamespace(tag="v-fixture", channel="development", record=lambda: {})
+        with patch("builtins.input", side_effect=["local", "direct", "http://site.test/",
+                                                  "https://site.test/", ""]), \
+                patch.object(installer, "choose_port", return_value=8010), redirect_stdout(StringIO()):
+            state = installer.collect(selection)
+        self.assertEqual(state["ingress"], "direct")
+        self.assertEqual(state["public_url"], "https://site.test/")
+        self.assertEqual(state["management_url"], "https://site.test/management")
+
+    def test_exact_receipt_revalidation_uses_selected_network_timeout(self):
+        selection = SimpleNamespace(channel="development", tag="fixture", name="artifact.tar.gz")
+        receipt = Path("/fixture/receipt.json")
+        archive = receipt.parent / selection.name
+        with patch.object(installer.source, "protected_root_directory"), \
+                patch.object(Path, "is_file", return_value=True), \
+                patch.object(Path, "is_symlink", return_value=False), \
+                patch.object(installer.source, "read_receipt", return_value=selection), \
+                patch.object(installer.source, "GitHub") as api, \
+                patch.object(installer.source, "host_target", return_value="fixture-target"), \
+                patch.object(installer.source, "resolve", return_value=selection) as resolve, \
+                patch.object(installer.source, "protected_root_artifact", return_value=archive), \
+                patch.object(installer.source, "verify_selection"):
+            self.assertEqual(installer.resolve_receipt(receipt, timeout=125.5), (archive, selection))
+        api.assert_called_once_with(125.5)
+        resolve.assert_called_once_with(api.return_value, "development", "fixture", "fixture-target")
+
+    def test_first_use_readiness_is_bound_to_observed_installation_build_and_site(self):
+        selection = SimpleNamespace(sha256="a" * 64, source_commit="b" * 40,
+                                    target="fixture-target", version="0.1.0")
+        build = {"product": "achrix", "profile": "release", "source_commit": selection.source_commit,
+                 "target": selection.target, "version": selection.version}
+        status = {"installation": self.state["installation"], "artifact": selection.sha256,
+                  "running_exact_artifact": True, "owned_loopback_listener": True, "enabled": "enabled",
+                  "build": build}
+        site = {"id": self.state["site"], "site_ready": True, "private_root_owned": True,
+                "registered": True, "enabled": True, "administrator_observed": True}
+        diagnostics = {"installation": self.state["installation"], "build": build,
+                       "control_ready": True, "selected_site": site}
+        installer.verify_native_preparation(self.state, selection, status, diagnostics)
+        for field, value in (("installation", "different"), ("artifact", "c" * 64),
+                             ("owned_loopback_listener", False), ("enabled", "disabled")):
+            with self.subTest(status=field), self.assertRaises(ValueError):
+                installer.verify_native_preparation(self.state, selection, {**status, field: value}, diagnostics)
+        for field, value in (("installation", "different"),
+                             ("build", {**build, "source_commit": "c" * 40}),
+                             ("selected_site", None),
+                             ("selected_site", {**site, "id": "different"}),
+                             ("selected_site", {**site, "registered": False}),
+                             ("control_ready", False)):
+            with self.subTest(diagnostics=field, value=value), self.assertRaises(ValueError):
+                installer.verify_native_preparation(self.state, selection, status, {**diagnostics, field: value})
+
+    def test_coordinator_cli_forwards_network_timeout_for_both_online_operations(self):
+        receipt = Path("/fixture/receipt.json")
+        for mode, action in (([], "install"), (["--refresh-ingress"], "refresh_direct_ingress")):
+            with self.subTest(action=action), \
+                    patch.object(installer.sys, "argv", ["install-host.py", "--receipt", str(receipt),
+                                                         "--timeout", "125.5", *mode]), \
+                    patch.object(installer.os, "umask"), patch.object(installer, action) as execute:
+                installer.main()
+            execute.assert_called_once_with(receipt, timeout=125.5)
+
+    def test_direct_pending_resumes_without_native_reprovisioning(self):
+        selection = SimpleNamespace(sha256="a" * 64, record=lambda: {"tag": "fixture"})
+        archive = Path("/fixture/archive")
+        self.state.update(ingress="direct", native_prepared=True, selection=selection.record())
+        with patch.object(installer.os, "geteuid", return_value=0), \
+                patch.object(installer, "state_lock") as lock, \
+                patch.object(installer, "read_state", return_value=self.state), \
+                patch.object(installer, "resolve_receipt", return_value=(archive, selection)), \
+                patch.object(installer, "service_account", return_value=self.account) as account, \
+                patch.object(installer, "finish_direct_ingress") as finish, \
+                patch.object(installer, "provision_packages") as packages, \
+                patch.object(installer.source, "existing_management") as management:
+            lock.return_value.__enter__.return_value = self.state_path
+            installer.install(Path("/fixture/receipt"))
+        account.assert_called_once_with(self.state, create=False)
+        finish.assert_called_once()
+        self.assertEqual(finish.call_args.args[-2:], (archive, selection))
+        packages.assert_not_called()
+        management.assert_not_called()
+
+    def test_certificate_acknowledgement_reentry_reuses_observed_lineage(self):
+        pair = ["/fixture/cert.pem", "/fixture/key.pem"]
+        self.state.update(ingress="direct", native_binding_preview={
+            "public_url": "https://site.test/", "management_url": "https://site.test/management"},
+            pending_certificates={"existing": {}, "obtain": ["site.test"]})
+        with patch.object(installer, "trusted_existing_certificates", return_value={"site.test": pair}), \
+                patch.object(installer, "verified_direct_certificate", return_value=True), \
+                patch.object(installer, "execute") as execute, \
+                patch.object(installer, "ask_choice") as ask:
+            self.assertEqual(installer.obtain_direct_certificates(self.state, self.state_path), {"site.test": pair})
+            self.assertEqual(installer.obtain_direct_certificates(self.state, self.state_path), {"site.test": pair})
+        self.assertNotIn("pending_certificates", self.durable)
+        self.assertEqual(self.durable["direct_certificates"], {"site.test": pair})
+        execute.assert_not_called()
+        ask.assert_not_called()
+
+    def test_secret_input_does_not_fall_back_to_echo(self):
+        def fallback(prompt):
+            warnings.warn('fallback', installer.getpass.GetPassWarning)
+            self.fail('echo fallback reached')
+        with patch.object(installer.getpass, 'getpass', side_effect=fallback):
+            with self.assertRaisesRegex(installer.InstallError, 'protected interactive terminal'):
+                installer.secret_input('Database URL')
+
+    def test_management_observation_is_nonroot_and_does_not_claim_login(self):
+        helper = Path("/fixture/tools/host-lifecycle.py")
+        url = "https://site.test/admin"
+        guest = {"state": "guest-management-verified", "http_status": 200,
+                 "tls_verified": True, "administrator_login_verified": False}
+        with patch.object(installer, "user_run", return_value=json.dumps(guest).encode()) as run, \
+                patch.object(installer, "execute") as root:
+            self.assertEqual(installer.observe_management(self.account, helper, url), guest)
+            self.assertIs(run.call_args.args[0], self.account)
+            self.assertEqual(run.call_args.args[1][-2:], ["probe-management", url])
+            self.assertTrue(run.call_args.kwargs["confidential"])
+            root.assert_not_called()
+        with patch.object(installer, "user_run", side_effect=installer.InstallError("fixture unavailable")):
+            result = installer.observe_management(self.account, helper, url)
+            self.assertEqual(result["state"], "probe-unavailable")
+            self.assertFalse(result["administrator_login_verified"])
+
+    def test_existing_installation_delegates_without_reprovisioning(self):
+        self.state['native_prepared'] = True
+        with patch.object(installer.os, 'geteuid', return_value=0), \
+                patch.object(installer, 'state_lock') as lock, \
+                patch.object(installer, 'read_state', return_value=self.state), \
+                patch.object(installer.source, 'existing_management') as management, \
+                patch.object(installer, 'resolve_receipt') as resolve, \
+                patch.object(installer, 'service_account') as account:
+            lock.return_value.__enter__.return_value = self.state_path
+            installer.install(Path('/fixture/unused-receipt'))
+        management.assert_called_once_with(self.state)
+        resolve.assert_not_called()
+        account.assert_not_called()
+
+    def test_database_probe_uses_runtime_identity_and_private_connection(self):
+        dsn = 'postgres://test:fixture@localhost/test'
+        identity = {'owned': True, 'database_oid': 100, 'role': 'test', 'address': '127.0.0.1', 'port': 5432}
+        selection = SimpleNamespace(name='fixture.tar.gz', sha256='a'*64, source_commit='b'*40,
+                                    target='x86_64-unknown-linux-gnu', version='0.1.0')
+        build = {'source_commit': selection.source_commit, 'target': selection.target,
+                 'version': selection.version, 'profile': 'release'}
+        helper = Path('/fixture/tools/host-lifecycle.py')
+        receipt = Path('/fixture/fixture.tar.gz.release.json')
+        with patch.object(installer, 'user_run', return_value=json.dumps({'build': build, 'database': identity}).encode()) as run, \
+                patch.object(installer, 'execute') as root:
+            self.assertEqual(installer.test_db(self.account, helper, receipt, selection, dsn), identity)
+            root.assert_not_called()
+            self.assertIs(run.call_args.args[0], self.account)
+            self.assertNotIn(dsn, run.call_args.args[1])
+            self.assertEqual(run.call_args.kwargs['data'], dsn.encode())
+            self.assertTrue(run.call_args.kwargs['confidential'])
+
+    def test_same_observed_database_or_owner_is_not_independent(self):
+        control = {'database_oid': 100, 'role': 'control', 'address': '127.0.0.1', 'port': 5432}
+        site = {**control, 'database_oid': 101, 'role': 'site'}
+        installer.verify_independent_databases(control, site)
+        for invalid in (control, {**site, 'role': 'control'}, {**site, 'database_oid': 100}):
+            with self.assertRaisesRegex(installer.InstallError, 'independent'):
+                installer.verify_independent_databases(control, invalid)
+        installer.verify_independent_databases(control, {**control, 'address': '127.0.0.2'})
+
+    def test_back_and_cancel_preserve_inputs_and_identity(self):
+        selection = SimpleNamespace(tag='v-fixture', channel='development', record=lambda: {})
+        with patch('builtins.input', side_effect=['remote', 'external', 'https://first.test/',
+                                                ':back', '', 'https://first.test/admin']), \
+                patch.object(installer, 'choose_port', return_value=8010), redirect_stdout(StringIO()):
+            state = installer.collect(selection)
+        self.assertEqual(state['public_url'], 'https://first.test/')
+        self.assertEqual(state['management_url'], 'https://first.test/admin')
+        with patch('builtins.input', side_effect=['', '', '', ':cancel']), redirect_stdout(StringIO()):
+            with self.assertRaises(installer.InstallCancelled):
+                installer.collect(selection, state)
+        self.assertEqual(self.events, [])
+        with patch('builtins.input', side_effect=['', '', '', 'https://first.test/manage']), redirect_stdout(StringIO()):
+            changed = installer.collect(selection, state)
+        self.assertEqual(changed['installation'], state['installation'])
+        self.assertEqual(changed['site'], state['site'])
+        self.assertEqual(changed['management_url'], 'https://first.test/manage')
+
+    def test_remote_input_retries_only_unresolved_connection(self):
+        control = {"database_oid": 100, "role": "control", "address": "127.0.0.1", "port": 5432}
+        site = {**control, "database_oid": 101, "role": "site"}
+        inputs = ["control-fixture", "unresolved-fixture", "same-owner-fixture", "site-fixture"]
+        with patch.object(installer, "secret_input", side_effect=inputs) as ask, \
+                redirect_stdout(StringIO()) as output:
+            from unittest.mock import Mock
+            probe = Mock(side_effect=[control, installer.InstallError("private fixture detail"), control, site])
+            result = installer.collect_remote_urls(probe)
+        self.assertEqual(result, {"control": inputs[0], "site": inputs[-1]})
+        self.assertEqual([x.args[0] for x in probe.call_args_list], inputs)
+        self.assertEqual(sum("Control" in x.args[0] for x in ask.call_args_list), 1)
+        self.assertNotIn("private fixture detail", output.getvalue())
+        for value in inputs:
+            self.assertNotIn(value, output.getvalue())
+
+    def test_remote_input_back_and_cancel_preserve_accepted_input_only_in_memory(self):
+        control = {"database_oid": 100, "role": "control", "address": "127.0.0.1", "port": 5432}
+        site = {**control, "database_oid": 101, "role": "site"}
+        from unittest.mock import Mock
+        with patch.object(installer, "secret_input", side_effect=["first-fixture", ":back", "", "second-fixture"]), \
+                redirect_stdout(StringIO()):
+            probe = Mock(side_effect=[control, control, site])
+            self.assertEqual(installer.collect_remote_urls(probe),
+                             {"control": "first-fixture", "site": "second-fixture"})
+            self.assertEqual([x.args[0] for x in probe.call_args_list],
+                             ["first-fixture", "first-fixture", "second-fixture"])
+        with patch.object(installer, "secret_input", side_effect=["first-fixture", ":cancel"]):
+            with self.assertRaises(installer.InstallCancelled):
+                installer.collect_remote_urls(lambda _: control)
+        self.assertEqual(self.events, [])
+        self.assertIsNone(self.durable)
+
+    def test_remote_pair_is_anchored_only_after_both_validate(self):
+        self.state["database"] = "remote"
+        control = {"database_oid": 100, "role": "control", "address": "127.0.0.1", "port": 5432}
+        site = {**control, "database_oid": 101, "role": "site"}
+        from unittest.mock import Mock
+        probe = Mock(side_effect=[control, installer.InstallError("unresolved"), site])
+        with patch.object(installer, "secret_input", side_effect=["control-fixture", "bad-fixture", "site-fixture"]), \
+                redirect_stdout(StringIO()):
+            result = installer.prepare_topology(self.state, self.account, None,
+                                                self.state_path, self.path, probe)
+        self.assertEqual(result["control_database_url"], "control-fixture")
+        self.assertEqual(result["sites"][0]["database_url"], "site-fixture")
+        self.assertEqual(self.events, ["record", "publish", "record"])
+        self.assertNotIn("pending_topology", self.durable)
+        self.assertEqual(self.durable["topology_digest"], hashlib.sha256(self.files[self.path]).hexdigest())
+
+    def test_early_preview_drops_identity_and_has_no_private_inputs(self):
+        selection = SimpleNamespace(source_commit="b" * 40, target="x86_64-unknown-linux-gnu",
+                                    version="0.1.0")
+        build = {"source_commit": selection.source_commit, "target": selection.target,
+                 "version": selection.version, "profile": "release"}
+        binding = {"public_url": self.state["public_url"], "management_url": self.state["management_url"],
+                   "hosts": ["127.0.0.1"]}
+        def admit(archive, selected, stage, extract_files):
+            self.assertEqual(extract_files, {"achrix"})
+            stage.mkdir()
+            (stage / "achrix").write_bytes(b"public fixture executable")
+            (stage / "achrix").chmod(0o755)
+            return build
+        def preview(binary, expected, *, bindings, runner):
+            self.assertEqual(expected, build)
+            self.assertEqual(bindings, [self.state["public_url"], self.state["management_url"]])
+            self.assertEqual(stat.S_IMODE(binary.parent.stat().st_mode), 0o755)
+            self.assertEqual(stat.S_IMODE(binary.parent.parent.stat().st_mode), 0o755)
+            runner([str(binary), "--build-info"], text=True, capture_output=True, check=False)
+            return {"build": build, "bindings": binding}
+        with patch.object(installer.pwd, "getpwnam", return_value=SimpleNamespace(pw_uid=65534, pw_gid=65534)), \
+                patch.object(installer.os, "statvfs", return_value=SimpleNamespace(f_flag=0)), \
+                patch.object(installer.source, "verify_selection", side_effect=admit), \
+                patch.object(installer.source, "native_preview", side_effect=preview), \
+                patch.object(installer.subprocess, "run") as run:
+            self.assertEqual(installer.early_native_preview(Path("/fixture/archive"), selection, self.state), binding)
+        self.assertEqual(run.call_args.kwargs["user"], 65534)
+        self.assertEqual(run.call_args.kwargs["group"], 65534)
+        self.assertEqual(run.call_args.kwargs["extra_groups"], [])
+        self.assertNotIn("input", run.call_args.kwargs)
+        self.assertFalse(Path(run.call_args.args[0][0]).exists())
+        self.assertEqual(self.events, [])
+
+    def test_failed_early_native_preview_precedes_provisioning(self):
+        selection = SimpleNamespace(record=lambda: {"tag": "fixture"})
+        with patch.object(installer.os, "geteuid", return_value=0), \
+                patch.object(installer, "state_lock") as lock, \
+                patch.object(installer, "read_state", return_value=None), \
+                patch.object(installer, "resolve_receipt", return_value=(Path("/fixture/archive"), selection)), \
+                patch.object(installer, "collect", return_value=self.state), \
+                patch.object(installer, "early_native_preview", side_effect=ValueError("Native binding validation failed")), \
+                patch.object(installer, "provision_packages") as packages, \
+                patch.object(installer, "service_account") as account, \
+                patch.object(installer, "admit_runtime") as admit:
+            lock.return_value.__enter__.return_value = self.state_path
+            with self.assertRaisesRegex(ValueError, "binding validation"):
+                installer.install(Path("/fixture/receipt"))
+        self.assertEqual(self.events, [])
+        packages.assert_not_called()
+        account.assert_not_called()
+        admit.assert_not_called()
+
+    def test_direct_binding_conflict_is_corrected_before_host_review(self):
+        selection = SimpleNamespace(record=lambda: {"tag": "fixture"})
+        self.state.update(ingress="direct", port=8010, database="remote",
+                          public_url="https://SITE.test/",
+                          management_url="https://site.test:443/")
+        corrected = "https://site.test/admin"
+        identity = self.state["installation"]
+        def preview(archive, selected, state):
+            return {"hosts": ["site.test"], "public_url": "https://site.test/",
+                    "management_url": (corrected if state["management_url"] == corrected
+                                       else "https://site.test/")}
+        def review(state, plan):
+            self.assertEqual(state["native_binding_preview"]["management_url"], corrected)
+            self.assertEqual(state["management_url"], corrected)
+            self.assertEqual(state["database"], "remote")
+            self.assertEqual(state["ingress"], "direct")
+            self.assertEqual(state["installation"], identity)
+            return False
+        with patch.object(installer.os, "geteuid", return_value=0), \
+                patch.object(installer, "state_lock") as lock, \
+                patch.object(installer, "read_state", return_value=None), \
+                patch.object(installer, "resolve_receipt", return_value=(Path("/fixture/archive"), selection)), \
+                patch.object(installer, "collect", return_value=self.state), \
+                patch.object(installer, "early_native_preview", side_effect=preview) as native, \
+                patch.object(installer.prerequisites, "discover", return_value={}), \
+                patch.object(installer, "review", side_effect=review), \
+                patch.object(installer, "provision_packages") as packages, \
+                patch.object(installer, "service_account") as account, \
+                patch("builtins.input", side_effect=[corrected]) as prompt, redirect_stdout(StringIO()):
+            lock.return_value.__enter__.return_value = self.state_path
+            installer.install(Path("/fixture/receipt"))
+        self.assertEqual(native.call_count, 2)
+        self.assertIn("Management URL", prompt.call_args.args[0])
+        packages.assert_not_called()
+        account.assert_not_called()
+        self.assertEqual(self.events, [])
+
+    def test_direct_binding_correction_supports_back_cancel_and_valid_profiles(self):
+        self.state.update(ingress="direct", public_url="https://site.test/",
+                          management_url="https://site.test/")
+        def preview(state):
+            return {**{key: state[key] for key in ("public_url", "management_url")},
+                    "hosts": ["site.test"]}
+        with patch("builtins.input", side_effect=[":back", "https://site.test/news"]) as prompt, \
+                redirect_stdout(StringIO()):
+            binding = installer.validated_binding_preview(self.state, preview, correct=True)
+        self.assertIn("Management URL", prompt.call_args_list[0].args[0])
+        self.assertIn("Website URL", prompt.call_args_list[1].args[0])
+        self.assertEqual(binding["public_url"], "https://site.test/news")
+        self.assertEqual(binding["management_url"], "https://site.test/")
+        for public, management in (
+                ("https://site.test/", "https://site.test/management"),
+                ("https://site.test/news", "https://site.test/admin"),
+                ("https://site.test/", "https://admin.test/"),
+                ("https://site.test/", "https://site.test:8443/")):
+            self.state.update(public_url=public, management_url=management)
+            with patch("builtins.input") as prompt:
+                binding = installer.validated_binding_preview(self.state, preview, correct=True)
+            self.assertEqual((binding["public_url"], binding["management_url"]), (public, management))
+            prompt.assert_not_called()
+        self.state.update(public_url="https://site.test/", management_url="https://site.test/")
+        with patch("builtins.input", return_value=":cancel"), redirect_stdout(StringIO()):
+            with self.assertRaises(installer.InstallCancelled):
+                installer.validated_binding_preview(self.state, preview, correct=True)
+        self.state["topology_digest"] = "fixture"
+        with patch("builtins.input") as prompt:
+            with self.assertRaisesRegex(installer.InstallError, "distinct claims"):
+                installer.validated_binding_preview(self.state, preview, correct=True)
+        prompt.assert_not_called()
+        self.assertEqual(self.events, [])
+
+    def test_direct_binding_fallback_corrects_before_anchoring_and_rechecks_review(self):
+        selection = SimpleNamespace(sha256="a" * 64)
+        self.state.update(ingress="direct", database="remote", port=8010,
+                          public_url="https://site.test/", management_url="https://site.test/")
+        original = {"hosts": ["site.test"], "public_url": self.state["public_url"],
+                    "management_url": self.state["management_url"]}
+        corrected = {**original, "management_url": "https://site.test/admin"}
+        def exercise(approve):
+            with patch.object(installer, "native_binding_preview", side_effect=[original, corrected]) as preview, \
+                    patch("builtins.input", return_value=corrected["management_url"]), \
+                    patch.object(installer, "confirm", return_value=approve) as confirm, redirect_stdout(StringIO()):
+                result = installer.preview_installation(
+                    self.account, Path("/fixture/helper"), Path("/fixture/receipt"),
+                    selection, self.state, self.state_path, correct_direct=True)
+            self.assertEqual(preview.call_count, 2)
+            confirm.assert_called_once()
+            return result
+        with self.assertRaises(installer.InstallCancelled):
+            exercise(False)
+        self.assertEqual(self.events, [])
+        self.state["management_url"] = original["management_url"]
+        self.assertEqual(exercise(True), corrected)
+        self.assertEqual(self.durable["native_binding_preview"], corrected)
+        self.assertEqual(self.durable["database"], "remote")
+        self.assertNotIn("topology_digest", self.durable)
+        self.assertEqual(self.events, ["record"])
+
+    def test_port_collision_is_reviewed_and_root_recovery_is_exact(self):
+        selection = SimpleNamespace(sha256="a" * 64)
+        helper = Path("/fixture/tools/host-lifecycle.py")
+        receipt = Path("/fixture/receipt")
+        original = {"hosts": ["127.0.0.1"], "public_url": self.state["public_url"],
+                    "management_url": self.state["management_url"]}
+        new = {"hosts": ["127.0.0.1"], "public_url": "http://127.0.0.1:8020/",
+               "management_url": "http://127.0.0.1:8020/management"}
+        self.state.update(port=8010, native_binding_preview=original)
+        identity = self.state["installation"]
+        result = {"installation": identity, "kind": "first-port", "candidate": selection.sha256,
+                  "previous_port": 8010, "port": 8020, "state": "review", "review_digest": "c" * 64}
+        configured = {**result, "state": "configured"}
+        with patch.object(installer, "port_busy", return_value=True), \
+                patch.object(installer, "choose_port", return_value=8020), \
+                patch.object(installer, "native_binding_preview", return_value=new), \
+                patch.object(installer, "confirm", return_value=True), \
+                patch.object(installer, "native", side_effect=[
+                    json.dumps({"installation": identity, "owned_loopback_listener": False}),
+                    json.dumps(result), installer.InstallError("fixture interruption")]), \
+                redirect_stdout(StringIO()):
+            with self.assertRaisesRegex(installer.InstallError, "fixture interruption"):
+                installer.recover_first_port(self.state, self.state_path, self.account, helper, receipt, selection)
+        self.assertEqual(self.durable["port"], 8010)
+        self.assertEqual(self.durable["pending_backend_port"]["binding"], new)
+        self.state = copy.deepcopy(self.durable)
+        with patch.object(installer, "native", side_effect=[
+                json.dumps({"installation": identity, "backend_port": 8010, "operation_lock": "idle",
+                            "pending_transition": {"kind": "first-port"}}),
+                json.dumps(result), json.dumps(configured)]) as native, \
+                redirect_stdout(StringIO()):
+            installer.resume_first_port(self.state, self.state_path, self.account, helper, selection)
+        self.assertEqual(self.durable["installation"], identity)
+        self.assertEqual(self.durable["port"], 8020)
+        self.assertEqual(self.durable["native_binding_preview"], new)
+        self.assertEqual(self.durable["management_url"], new["management_url"])
+        self.assertNotIn("pending_backend_port", self.durable)
+        self.assertEqual(native.call_args.args[-3:], ("--yes", "--expected-review", "c" * 64))
+
+    def test_unapplied_port_proposal_can_be_reviewed_again_after_native_state_changes(self):
+        selection = SimpleNamespace(sha256="a" * 64)
+        helper = Path("/fixture/tools/host-lifecycle.py")
+        identity = self.state["installation"]
+        original = {"hosts": ["127.0.0.1"], "public_url": self.state["public_url"],
+                    "management_url": self.state["management_url"]}
+        new = {"hosts": original["hosts"], "public_url": "http://127.0.0.1:8020/",
+               "management_url": "http://127.0.0.1:8020/management"}
+        self.state.update(port=8010, native_binding_preview=original,
+                          pending_backend_port={"previous_port": 8010, "port": 8020, "binding": new,
+                                                "review_digest": "b" * 64})
+        result = {"installation": identity, "kind": "first-port", "candidate": selection.sha256,
+                  "previous_port": 8010, "port": 8020, "state": "review", "review_digest": "c" * 64}
+        with patch.object(installer, "native", side_effect=[
+                json.dumps({"installation": identity, "backend_port": 8010, "operation_lock": "idle"}),
+                json.dumps(result), json.dumps({**result, "state": "configured"})]) as native, \
+                patch.object(installer, "confirm", return_value=True) as confirm, redirect_stdout(StringIO()):
+            installer.resume_first_port(self.state, self.state_path, self.account, helper, selection)
+        confirm.assert_called_once()
+        self.assertEqual(native.call_args.args[-3:], ("--yes", "--expected-review", "c" * 64))
+        self.assertEqual(self.durable["port"], 8020)
+        self.assertNotIn("pending_backend_port", self.durable)
+
+    def test_unapplied_port_proposal_retires_if_original_listener_recovered(self):
+        selection = SimpleNamespace(sha256="a" * 64)
+        original = {"hosts": ["127.0.0.1"], "public_url": self.state["public_url"],
+                    "management_url": self.state["management_url"]}
+        self.state.update(port=8010, native_binding_preview=original,
+                          pending_backend_port={"previous_port": 8010, "port": 8020,
+                             "binding": {**original, "management_url": "http://127.0.0.1:8020/management"},
+                             "review_digest": "b" * 64})
+        with patch.object(installer, "native", return_value=json.dumps({
+                "installation": self.state["installation"], "backend_port": 8010,
+                "operation_lock": "idle", "artifact": selection.sha256,
+                "owned_loopback_listener": True})) as native, redirect_stdout(StringIO()):
+            installer.resume_first_port(self.state, self.state_path, self.account, Path("/fixture/helper"), selection)
+        native.assert_called_once()
+        self.assertEqual(self.durable["port"], 8010)
+        self.assertEqual(self.durable["native_binding_preview"], original)
+        self.assertNotIn("pending_backend_port", self.durable)
+
+    def test_owned_listener_does_not_trigger_first_port_recovery(self):
+        selection = SimpleNamespace(sha256="a" * 64)
+        self.state["port"] = 8010
+        with patch.object(installer, "port_busy", return_value=True), \
+                patch.object(installer, "native", return_value=json.dumps({
+                    "installation": self.state["installation"], "owned_loopback_listener": True})), \
+                patch.object(installer, "choose_port") as choose, \
+                patch.object(installer, "confirm") as confirm:
+            self.assertFalse(installer.recover_first_port(self.state, self.state_path, self.account,
+                             Path("/fixture/helper"), Path("/fixture/receipt"), selection))
+        choose.assert_not_called()
+        confirm.assert_not_called()
+        self.assertEqual(self.events, [])
+
+    def test_port_observation_uses_actual_loopback_listener(self):
+        import socket
+        with socket.socket() as listener:
+            listener.bind(("127.0.0.1", 0))
+            listener.listen()
+            port = listener.getsockname()[1]
+            self.assertTrue(installer.port_busy(port))
+        self.assertFalse(installer.port_busy(port))
+
+    def test_declined_package_review_is_cancellation_not_failed_install(self):
+        plan = {"install": ["postgresql"], "update_candidates": []}
+        transaction = {"packages": ["postgresql"], "install": ["postgresql"],
+                       "upgrade": [], "remove": []}
+        with patch.object(installer.prerequisites, "transaction", return_value=transaction), \
+                patch.object(installer, "confirm", return_value=False), \
+                patch.object(installer, "execute") as execute, \
+                patch.object(installer.prerequisites, "discover") as discover, redirect_stdout(StringIO()):
+            with self.assertRaisesRegex(installer.InstallCancelled, "transaction declined"):
+                installer.provision_packages(self.state, plan)
+        execute.assert_not_called()
+        discover.assert_not_called()
+
+    def test_declined_index_refresh_is_cancellation_without_host_effects(self):
+        plan = {"install": ["postgresql"], "update_candidates": []}
+        with patch.object(installer.prerequisites, "transaction",
+                          side_effect=installer.prerequisites.PrerequisiteError("index unavailable")), \
+                patch.object(installer, "confirm", return_value=False), \
+                patch.object(installer, "execute") as execute:
+            with self.assertRaisesRegex(installer.InstallCancelled, "refresh declined"):
+                installer.provision_packages(self.state, plan)
+        execute.assert_not_called()
+
+    def test_native_preview_is_anchored_before_database_preparation(self):
+        selection = SimpleNamespace(name='fixture.tar.gz', sha256='a'*64, source_commit='b'*40,
+                                    target='x86_64-unknown-linux-gnu', version='0.1.0')
+        build = {'source_commit': selection.source_commit, 'target': selection.target,
+                 'version': selection.version, 'profile': 'release'}
+        binding = {'public_url': self.state['public_url'], 'management_url': self.state['management_url'], 'hosts': ['127.0.0.1']}
+        helper = Path('/fixture/tools/host-lifecycle.py')
+        receipt = Path('/fixture/fixture.tar.gz.release.json')
+        with patch.object(installer, 'user_run', return_value=json.dumps({'build': build, 'bindings': binding}).encode()):
+            self.assertEqual(installer.preview_installation(self.account, helper, receipt, selection, self.state, self.state_path), binding)
+            self.assertEqual(self.durable['native_binding_preview'], binding)
+            installer.preview_installation(self.account, helper, receipt, selection, self.state, self.state_path)
+            self.assertEqual(self.events, ['record'])
+        with patch.object(installer, 'user_run', return_value=json.dumps({'build': build, 'bindings': {**binding, 'management_url': 'http://127.0.0.1:8010/other'}}).encode()):
+            with self.assertRaisesRegex(installer.InstallError, 'preview changed'):
+                installer.preview_installation(self.account, helper, receipt, selection, self.state, self.state_path)
+
+
+    def test_direct_topology_separates_publication_and_trusts_native_proxy(self):
+        self.state["ingress"] = "direct"
+        with tempfile.TemporaryDirectory() as tmp, patch.object(installer, "HOME", Path(tmp) / "achrix"):
+            topology = self.prepare()
+            root = Path(topology["sites"][0]["publication_root"])
+            private = Path(topology["sites"][0]["private_root"])
+            self.assertFalse(root.is_relative_to(installer.HOME))
+            self.assertEqual(private, installer.HOME / "private")
+            self.assertEqual(topology["trusted_proxies"], ["127.0.0.1"])
+            self.assertEqual(root.parent.parent.name, "achrix-public-" + self.state["installation"])
+            with patch.object(installer, "prepare_direct_parent") as parent, patch.object(installer, "user_run") as run:
+                installer.prepare_site_roots(self.state, self.account, topology)
+                parent.assert_called_once_with(self.state, self.account)
+                self.assertEqual(run.call_args.args[1][-3:], [private, root, "direct"])
+                topology["sites"][0]["publication_root"] = str(private)
+                with self.assertRaisesRegex(installer.InstallError, "Retained site roots"):
+                    installer.prepare_site_roots(self.state, self.account, topology)
+        self.state["ingress"] = "local"
+        topology = installer.initial_topology(self.state, installer.local_urls(self.state, 5432))
+        self.assertEqual(topology["sites"][0]["publication_root"], str(installer.HOME / "publication"))
+        self.assertEqual(topology["trusted_proxies"], [])
+
+    def test_direct_namespace_collision_precedes_topology_anchor(self):
+        self.state["ingress"] = "direct"
+        with tempfile.TemporaryDirectory() as tmp, patch.object(installer, "HOME", Path(tmp) / "achrix"):
+            container = installer.direct_publication_root(self.state).parent.parent
+            container.mkdir()
+            (container / "unrelated").write_text("retain")
+            with self.assertRaisesRegex(installer.InstallError, "Unowned direct publication"):
+                self.prepare()
+            self.assertEqual((container / "unrelated").read_text(), "retain")
+            self.assertEqual(self.events, [])
+            self.assertIsNone(self.durable)
+
+    def test_direct_parent_requires_reviewed_topology(self):
+        self.state["ingress"] = "direct"
+        with tempfile.TemporaryDirectory() as tmp, patch.object(installer, "HOME", Path(tmp) / "achrix"):
+            with self.assertRaisesRegex(installer.InstallError, "protected topology"):
+                installer.prepare_direct_parent(self.state, self.account)
+            self.assertFalse(installer.direct_publication_root(self.state).parent.parent.exists())
+
+
+class FirstPortRecoveryTests(unittest.TestCase):
+    """Exercise the actual native journal/files with isolated systemd observations."""
+    def setUp(self):
+        host_spec = importlib.util.spec_from_file_location(
+            "host_lifecycle", Path(__file__).with_name("host-lifecycle.py"))
+        self.host = importlib.util.module_from_spec(host_spec)
+        host_spec.loader.exec_module(self.host)
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.home = Path(temp.name)
+        root = self.home / "runtime"
+        root.mkdir()
+        self.install = self.host.Installation(root)
+        self.install.releases.mkdir()
+        self.install.storage.mkdir()
+        self.digest = "a" * 64
+        self.tree = self.install.releases / self.digest / "tree"
+        self.tree.mkdir(parents=True)
+        self.topology = self.home / "topology.json"
+        self.environment = self.home / "runtime.env"
+        self.id = "10000000-0000-4000-8000-000000000001"
+        self.site = "10000000-0000-4000-8000-000000000002"
+        self.host.write_json(self.topology, {"installation_id": self.id, "sites": [{"id": self.site}]})
+        self.environment.write_text("FIXTURE_ENVIRONMENT=retained\n")
+        self.environment.chmod(0o600)
+        self.install.config = {"format": "achrix-systemd-user-v1", "installation": self.id,
+                               "topology": str(self.topology), "environment": str(self.environment),
+                               "port": 8010, "health_host": "127.0.0.1"}
+        self.host.write_json(self.install.config_file, self.install.config)
+        self.original_identity = self.install.configuration_identity()
+        self.build = {"source_commit": "b" * 40}
+        self.plan = {"installation": self.id, "build": self.build, "configured_sites": 1,
+                     "registered_sites": [], "targets": [{"scope": "control", "pending": ["initial"],
+                        "database_identity": {"fixture": "physical-control"}}]}
+        self.active = None
+        self.unit = {"LoadState": "not-found", "ActiveState": "inactive", "MainPID": "0",
+                     "UnitFileState": "disabled"}
+        for owner, name, callback in (
+                (self.install, "release", lambda *args, **kwargs: (self.tree, self.build)),
+                (self.install, "active", lambda: self.active),
+                (self.install, "native_plan", lambda *args: copy.deepcopy(self.plan)),
+                (self.install, "listener_matches", lambda *args: False),
+                (self.install, "maintenance_idle", lambda: None),
+                (self.host, "unit_state", lambda *args: dict(self.unit))):
+            mock = patch.object(owner, name, side_effect=callback)
+            mock.start()
+            self.addCleanup(mock.stop)
+        self.systemctl = patch.object(self.host, "systemctl")
+        self.native_systemctl = self.systemctl.start()
+        self.addCleanup(self.systemctl.stop)
+
+    def request(self, *, yes=False, review=None, port=8020):
+        with redirect_stdout(StringIO()) as output:
+            self.install.first_port(self.digest, 8010, port, yes=yes, expected_review=review)
+        return json.loads(output.getvalue())
+
+    def receipt(self, phase):
+        return {"kind": "apply", "candidate": self.digest, "previous": None,
+                "configuration": self.original_identity, "plan": copy.deepcopy(self.plan), "phase": phase}
+
+    def assert_new_port(self):
+        actual = self.host.read_json(self.install.config_file)
+        self.assertEqual(actual["port"], 8020)
+        self.assertEqual(self.install.configuration_identity()["topology"], self.original_identity["topology"])
+        self.assertEqual(self.install.configuration_identity()["environment"], self.original_identity["environment"])
+
+    def test_first_port_before_native_transition_is_reviewed_and_idempotent(self):
+        review = self.request()
+        self.assertEqual(review["state"], "review")
+        self.assertEqual(self.install.configuration_identity(), self.original_identity)
+        self.assertFalse(self.install.pending.exists())
+        with self.assertRaisesRegex(self.host.HostError, "review changed"):
+            self.request(yes=True, review="0" * 64)
+        self.assertFalse(self.install.pending.exists())
+        self.assertEqual(self.request(yes=True, review=review["review_digest"])["state"], "configured")
+        self.assert_new_port()
+        self.assertFalse(self.install.pending.exists())
+        before = self.install.config_file.stat().st_ino
+        self.assertEqual(self.request(yes=True, review=review["review_digest"])["state"], "configured")
+        self.assertEqual(self.install.config_file.stat().st_ino, before)
+        self.native_systemctl.assert_not_called()
+
+    def test_port_conflict_preserves_prepared_migration_receipt(self):
+        prior = self.receipt("prepared")
+        self.host.write_json(self.install.pending, prior)
+        review = self.request()
+        self.assertEqual(self.host.read_json(self.install.pending), prior)
+        self.request(yes=True, review=review["review_digest"])
+        self.assert_new_port()
+        self.assertEqual(self.host.read_json(self.install.pending),
+                         {**prior, "configuration": self.install.configuration_identity()})
+        self.assertFalse(self.install.last.exists())
+        self.native_systemctl.assert_not_called()
+
+    def test_first_activation_port_recovery_resumes_after_config_write(self):
+        prior = self.receipt("activation_pending")
+        self.host.write_json(self.install.last, prior)
+        self.plan["targets"][0]["pending"] = []
+        self.active = self.digest
+        self.unit.update(LoadState="loaded", ActiveState="failed", UnitFileState="enabled",
+                         FragmentPath=str(self.install.unit_path), DropInPaths="")
+        old_unit = self.install.unit_bytes()
+        self.host.write_atomic(self.install.unit_path, old_unit)
+        review = self.request()
+        original_write = self.host.write_atomic
+        def interrupted(path, data):
+            if path == self.install.unit_path:
+                raise OSError("fixture interrupted unit publication")
+            return original_write(path, data)
+        with patch.object(self.host, "write_atomic", side_effect=interrupted):
+            with self.assertRaisesRegex(OSError, "interrupted unit publication"):
+                self.request(yes=True, review=review["review_digest"])
+        self.assert_new_port()
+        self.assertEqual(self.install.unit_path.read_bytes(), old_unit)
+        self.assertEqual(self.host.read_json(self.install.last), prior)
+        self.assertEqual(self.host.read_json(self.install.pending)["kind"], "first-port")
+        observed = self.install.observe()
+        self.assertEqual(observed["pending_transition"]["kind"], "first-port")
+        self.assertIsNone(observed["running_exact_artifact"])
+        self.assertIsNone(observed["owned_loopback_listener"])
+        self.install.load()
+        self.assertEqual(self.request()["review_digest"], review["review_digest"])
+        with self.assertRaisesRegex(self.host.HostError, "exact retained"):
+            self.request(port=8030, yes=True, review=review["review_digest"])
+        self.request(yes=True, review=review["review_digest"])
+        self.assert_new_port()
+        self.assertIn(b"SERVER_PORT=8020", self.install.unit_path.read_bytes())
+        self.assertFalse(self.install.pending.exists())
+        self.assertEqual(self.host.read_json(self.install.last),
+                         {**prior, "configuration": self.install.configuration_identity()})
+        self.native_systemctl.assert_called_once_with("daemon-reload")
+        # An acknowledgement retry must not restart or rewrite the service.
+        self.request(yes=True, review=review["review_digest"])
+        self.native_systemctl.assert_called_once_with("daemon-reload")
+
+    def test_port_recovery_after_receipt_write_before_pending_removal(self):
+        prior = self.receipt("activation_pending")
+        self.host.write_json(self.install.last, prior)
+        self.plan["targets"][0]["pending"] = []
+        self.active = self.digest
+        self.unit.update(LoadState="loaded", ActiveState="failed", UnitFileState="enabled",
+                         FragmentPath=str(self.install.unit_path), DropInPaths="")
+        self.host.write_atomic(self.install.unit_path, self.install.unit_bytes())
+        review = self.request()
+        original_unlink = Path.unlink
+        def interrupted(path, *args, **kwargs):
+            if path == self.install.pending:
+                raise OSError("fixture interrupted acknowledgement")
+            return original_unlink(path, *args, **kwargs)
+        with patch.object(Path, "unlink", interrupted):
+            with self.assertRaisesRegex(OSError, "interrupted acknowledgement"):
+                self.request(yes=True, review=review["review_digest"])
+        self.assert_new_port()
+        self.assertEqual(self.host.read_json(self.install.last),
+                         {**prior, "configuration": self.install.configuration_identity()})
+        self.assertEqual(self.host.read_json(self.install.pending)["kind"], "first-port")
+        self.install.load()
+        self.request(yes=True, review=review["review_digest"])
+        self.assertFalse(self.install.pending.exists())
+        self.assertEqual(self.host.read_json(self.install.last),
+                         {**prior, "configuration": self.install.configuration_identity()})
+
+    def test_coordinator_acknowledges_new_port_after_independent_native_activation(self):
+        prior = self.receipt("activation_pending")
+        self.host.write_json(self.install.last, prior)
+        self.plan["targets"][0]["pending"] = []
+        self.active = self.digest
+        self.unit.update(LoadState="loaded", ActiveState="failed", UnitFileState="enabled",
+                         FragmentPath=str(self.install.unit_path), DropInPaths="")
+        self.host.write_atomic(self.install.unit_path, self.install.unit_bytes())
+        review = self.request()
+        original = {"hosts": ["127.0.0.1"], "public_url": "http://127.0.0.1:8010/",
+                    "management_url": "http://127.0.0.1:8010/management"}
+        updated = {"hosts": original["hosts"], "public_url": "http://127.0.0.1:8020/",
+                   "management_url": "http://127.0.0.1:8020/management"}
+        state = {"installation": self.id, "port": 8010, "native_binding_preview": original,
+                 "pending_backend_port": {"previous_port": 8010, "port": 8020,
+                                          "binding": updated, "review_digest": review["review_digest"]}}
+        # Native port commit succeeds, but the coordinator never records it.
+        self.request(yes=True, review=review["review_digest"])
+        self.assert_new_port()
+        self.assertFalse(self.install.pending.exists())
+        self.assertEqual(state["port"], 8010)
+        with patch.object(self.install, "ensure_unit"), patch.object(self.install, "start_owned"):
+            self.install.activate_update(self.host.read_json(self.install.last), 30)
+        self.assertEqual(self.host.read_json(self.install.last)["phase"], "verified")
+        self.unit.update(ActiveState="active", MainPID="42")
+        # Native setup may have progressed independently too. Acknowledging a
+        # committed port is an observation, not another first-use change.
+        self.plan["registered_sites"] = [{"id": self.site}]
+        watched = (self.install.config_file, self.install.unit_path, self.install.last,
+                   self.topology, self.environment)
+        before = [(path.stat().st_ino, path.read_bytes()) for path in watched]
+        self.native_systemctl.reset_mock()
+        def native(account, helper, *args, capture=False):
+            if args == ("status",):
+                return json.dumps(self.install.observe())
+            self.assertEqual(args, ("first-port", "--sha256", self.digest,
+                                    "--previous-port", "8010", "--port", "8020"))
+            return json.dumps(self.request())
+        state_path = self.home / "coordinator.json"
+        installer.atomic_json(state_path, state)
+        with patch.object(installer, "native", side_effect=native) as call, \
+                patch.object(installer, "confirm") as confirm, redirect_stdout(StringIO()):
+            installer.resume_first_port(state, state_path, None, None,
+                                        SimpleNamespace(sha256=self.digest))
+        self.assertEqual(call.call_count, 2)
+        confirm.assert_not_called()
+        self.assertEqual(state["port"], 8020)
+        self.assertEqual(state["native_binding_preview"], updated)
+        self.assertNotIn("pending_backend_port", state)
+        self.assertEqual(json.loads(state_path.read_text()), state)
+        self.assertEqual([(path.stat().st_ino, path.read_bytes()) for path in watched], before)
+        self.native_systemctl.assert_not_called()
+        self.assertFalse(self.install.pending.exists())
+        self.assert_new_port()
+
+    def test_verified_port_acknowledgement_requires_exact_settled_configuration(self):
+        prior = self.receipt("activation_pending")
+        self.host.write_json(self.install.last, prior)
+        self.plan["targets"][0]["pending"] = []
+        self.active = self.digest
+        self.unit.update(LoadState="loaded", ActiveState="failed", UnitFileState="enabled",
+                         FragmentPath=str(self.install.unit_path), DropInPaths="")
+        self.host.write_atomic(self.install.unit_path, self.install.unit_bytes())
+        review = self.request()
+        self.request(yes=True, review=review["review_digest"])
+        with patch.object(self.install, "ensure_unit"), patch.object(self.install, "start_owned"), \
+                redirect_stdout(StringIO()):
+            self.install.activate_update(self.host.read_json(self.install.last), 30)
+        verified = self.host.read_json(self.install.last)
+        self.native_systemctl.reset_mock()
+        with patch.object(self.install, "native_plan", side_effect=AssertionError("Acknowledgement must be read-only")):
+            self.assertEqual(self.request()["state"], "configured")
+            for drift in ({"configuration": self.original_identity}, {"candidate": "c" * 64},
+                          {"previous": self.digest}, {"plan": {**verified["plan"], "installation": self.site}}):
+                self.host.write_json(self.install.last, {**verified, **drift})
+                with self.assertRaisesRegex(self.host.HostError, "differs from the retained"):
+                    self.request()
+            self.host.write_json(self.install.last, verified)
+            self.active = "d" * 64
+            with self.assertRaisesRegex(self.host.HostError, "differs from the retained"):
+                self.request()
+        self.active = self.digest
+        # The acknowledgement must not enable changing an already verified port.
+        with self.assertRaisesRegex(self.host.HostError, "before a verified"):
+            self.request(port=8030)
+        self.native_systemctl.assert_not_called()
+        self.assertEqual(self.host.read_json(self.install.last), verified)
+        self.assert_new_port()
+
+    def test_registered_or_previously_verified_installation_is_unchanged(self):
+        self.plan["registered_sites"] = [{"id": self.site}]
+        with self.assertRaisesRegex(self.host.HostError, "unregistered"):
+            self.request()
+        self.plan["registered_sites"] = []
+        prior = self.receipt("verified")
+        self.host.write_json(self.install.last, prior)
+        with self.assertRaisesRegex(self.host.HostError, "before a verified"):
+            self.request()
+        self.assertEqual(self.install.configuration_identity(), self.original_identity)
+        self.assertEqual(self.host.read_json(self.install.last), prior)
+        self.assertFalse(self.install.pending.exists())
+        self.native_systemctl.assert_not_called()
+
+
+class RefreshActivationTests(unittest.TestCase):
+    """Real temporary owned files, deterministic native service observations.
+
+    No privileged host operation occurs in this fixture. The separately
+    opted-in native service fixture exercises actual Nginx and systemd.
+    """
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.root = Path(temp.name)
+        self.path = self.root / "installation.json"
+        self.include = self.root / "conf.d" / "owned.conf"
+        self.dropin = self.root / "systemd" / "nginx.service.d" / "owned.conf"
+        self.sibling = self.include.with_name("unrelated.conf")
+        for path in (self.include, self.dropin):
+            path.parent.mkdir(parents=True)
+        self.sibling.write_text("unrelated")
+        self.previous = {"phase": "configured", "unit": "nginx.service",
+                         "original_argv": ["/usr/sbin/nginx"],
+                         "wrapped_argv": ["previous-argv"],
+                         "include": str(self.include), "configuration": "previous-config",
+                         "dropin": str(self.dropin), "override": "previous-override",
+                         "publication": str(self.root / "publication"),
+                         "prior_active": "active", "prior_enabled": "enabled",
+                         "profile_sha256": "a" * 64}
+        self.candidate = {**self.previous, "phase": "reviewed", "previous": copy.deepcopy(self.previous),
+                          "configuration": "candidate-config", "override": "candidate-override",
+                          "wrapped_argv": ["candidate-argv"], "profile_sha256": "b" * 64,
+                          "prior_invocation": "prior"}
+        self.state = {"direct_activation": copy.deepcopy(self.candidate)}
+        self.include.write_text(self.previous["configuration"])
+        self.dropin.write_text(self.previous["override"])
+        self.argv = self.previous["wrapped_argv"]
+        self.invocation = "prior"
+        self.active = "active"
+        self.restarts = 0
+        self.reloads = 0
+        self.invalid_candidate = False
+        self.fail_candidate_start = False
+
+        def execute(argv):
+            self.assertEqual(argv[0], "systemctl")
+            if argv[1] == "daemon-reload":
+                self.reloads += 1
+                if self.dropin.read_text() == self.candidate["override"]:
+                    self.argv = self.candidate["wrapped_argv"]
+                else:
+                    self.argv = self.previous["wrapped_argv"]
+            elif argv[1] in ("restart", "start"):
+                self.restarts += 1
+                if self.fail_candidate_start and self.argv == self.candidate["wrapped_argv"]:
+                    self.active = "failed"
+                    raise installer.InstallError("fixture candidate start failed")
+                self.active = "active"
+                self.invocation = "invocation-" + str(self.restarts)
+            elif argv[1] == "stop":
+                self.active = "inactive"
+            else:
+                self.fail(f"unexpected native effect {argv}")
+
+        def checked(argv, include):
+            return {"shared_configuration_verified": not (
+                self.invalid_candidate and self.include.read_text() == self.candidate["configuration"])}
+
+        def observe(record):
+            return {"state": "fixture-readers", "complete_inventory_verified": self.active == "active",
+                    "invocation": self.invocation}
+
+        for obj, name, callback in (
+                (installer.source, "protected_root_directory", lambda path: None),
+                (installer.source, "protected_root_artifact", lambda path: path),
+                (installer, "execute", execute),
+                (installer.ingress, "unit_start_observation", lambda unit: {"argv": self.argv}),
+                (installer.ingress, "native_service_state", lambda unit: {
+                    "unit": unit, "active": self.active, "enabled": "enabled"}),
+                (installer.ingress, "unit_process_snapshot", lambda unit: (
+                    {"invocation": self.invocation} if self.active == "active" else None)),
+                (installer.ingress, "checked_service_configuration", checked),
+                (installer, "direct_reader_observation", observe)):
+            mock = patch.object(obj, name, side_effect=callback)
+            mock.start()
+            self.addCleanup(mock.stop)
+        installer.atomic_json(self.path, self.state)
+
+    def apply(self):
+        return installer.apply_direct_activation(self.state, self.path)
+
+    def assert_previous(self):
+        self.assertEqual(self.include.read_text(), self.previous["configuration"])
+        self.assertEqual(self.dropin.read_text(), self.previous["override"])
+        self.assertEqual(self.argv, self.previous["wrapped_argv"])
+        self.assertEqual(self.active, "active")
+        self.assertEqual(self.state["direct_activation"], self.previous)
+        self.assertEqual(json.loads(self.path.read_text())["direct_activation"], self.previous)
+        self.assertEqual(self.sibling.read_text(), "unrelated")
+
+    def assert_candidate(self):
+        self.assertEqual(self.include.read_text(), self.candidate["configuration"])
+        self.assertEqual(self.dropin.read_text(), self.candidate["override"])
+        self.assertEqual(self.argv, self.candidate["wrapped_argv"])
+        self.assertEqual(self.state["direct_activation"]["profile_sha256"], self.candidate["profile_sha256"])
+        self.assertEqual(self.state["direct_activation"]["phase"], "configured")
+        self.assertNotIn("previous", self.state["direct_activation"])
+        self.assertEqual(json.loads(self.path.read_text()), self.state)
+        self.assertEqual(self.sibling.read_text(), "unrelated")
+
+    def test_refresh_activates_once_and_exact_reentry_does_not_restart(self):
+        self.assertTrue(self.apply()["complete_inventory_verified"])
+        self.assert_candidate()
+        self.assertEqual(self.restarts, 1)
+        self.assertTrue(self.apply()["complete_inventory_verified"])
+        self.assertEqual(self.restarts, 1)
+        self.assertEqual(self.reloads, 1)
+
+    def test_invalid_candidate_restores_predecessor_without_restart(self):
+        self.invalid_candidate = True
+        with self.assertRaisesRegex(installer.InstallError, "candidate"):
+            self.apply()
+        self.assert_previous()
+        self.assertEqual(self.restarts, 0)
+
+    def test_failed_candidate_start_restores_previous_files_and_service(self):
+        self.fail_candidate_start = True
+        with self.assertRaisesRegex(installer.InstallError, "fixture candidate start"):
+            self.apply()
+        self.assert_previous()
+        self.assertEqual(self.restarts, 2)
+
+    def test_lost_activation_acknowledgement_does_not_restart_again(self):
+        durable = installer.atomic_json
+        def interrupted(path, state):
+            if state["direct_activation"]["phase"] == "configured":
+                raise OSError("fixture lost acknowledgement")
+            durable(path, state)
+        with patch.object(installer, "atomic_json", side_effect=interrupted):
+            with self.assertRaisesRegex(OSError, "lost acknowledgement"):
+                self.apply()
+        self.assertEqual(self.restarts, 1)
+        self.state = json.loads(self.path.read_text())
+        self.assertEqual(self.state["direct_activation"]["phase"], "start-requested")
+        self.assertTrue(self.apply()["complete_inventory_verified"])
+        self.assert_candidate()
+        self.assertEqual(self.restarts, 1)
+        self.assertEqual(self.reloads, 1)
+
+    def test_start_requested_cannot_mistake_previous_enrolled_readers_for_new(self):
+        record = self.state["direct_activation"]
+        record.update(phase="start-requested", restart_from_invocation="prior")
+        self.include.write_text(record["configuration"])
+        self.dropin.write_text(record["override"])
+        self.argv = record["wrapped_argv"]
+        installer.atomic_json(self.path, self.state)
+        self.assertTrue(self.apply()["complete_inventory_verified"])
+        self.assert_candidate()
+        self.assertEqual(self.restarts, 1)
+        self.assertNotEqual(self.invocation, "prior")
+
+    def test_partial_owned_file_publication_can_resume(self):
+        self.include.write_text(self.candidate["configuration"])
+        self.assertTrue(self.apply()["complete_inventory_verified"])
+        self.assert_candidate()
+        self.assertEqual(self.restarts, 1)
+
+    def test_unknown_owned_file_drift_refuses_all_effects(self):
+        self.dropin.write_text("unreviewed external change")
+        with self.assertRaisesRegex(installer.InstallError, "configuration changed"):
+            self.apply()
+        self.assertEqual(self.include.read_text(), self.previous["configuration"])
+        self.assertEqual(self.dropin.read_text(), "unreviewed external change")
+        self.assertEqual(self.restarts, 0)
+        self.assertEqual(self.reloads, 0)
+
+    def test_rollback_reentry_preserves_previous_profile(self):
+        record = self.state["direct_activation"]
+        record.update(phase="rollback-required", rollback_restart_required=False)
+        self.include.write_text(record["configuration"])
+        installer.atomic_json(self.path, self.state)
+        result = self.apply()
+        self.assertEqual(result["state"], "previous-profile-restored")
+        self.assert_previous()
+        self.assertEqual(self.restarts, 0)
+
+    def test_external_restart_during_partial_publication_restores_previous_live_config(self):
+        self.include.write_text(self.candidate["configuration"])
+        self.invocation = "external"
+        installer.rollback_direct_activation(self.state, self.path)
+        self.assert_previous()
+        self.assertEqual(self.restarts, 1)
+
+
+class RefreshCoordinatorTests(unittest.TestCase):
+    """Exercise the orchestration boundary without any privileged host effects."""
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.root = Path(temp.name)
+        self.path = self.root / "installation.json"
+        def selection(digest, source):
+            return installer.source.Selection(
+                "development", "fixture-" + source[:12], 1, 2,
+                f"achrix-0.1.0-{source[:12]}-x86_64-unknown-linux-gnu-release.tar.gz",
+                "x86_64-unknown-linux-gnu", "0.1.0", source, digest, 100)
+        self.initial = selection("a" * 64, "1" * 40)
+        self.selected = selection("b" * 64, "2" * 40)
+        self.old_files = {name: "c" * 64 for name in installer.source.DIRECT_INGRESS_FILES}
+        self.new_files = {name: "d" * 64 for name in installer.source.DIRECT_INGRESS_FILES}
+        self.tools = {name: "e" * 64 for name in installer.source.INSTALLER_TOOLS}
+        self.previous = {"phase": "configured", "unit": "nginx.service",
+                         "include": str(self.root / "conf.d" / "owned.conf"),
+                         "dropin": str(self.root / "systemd" / "nginx.service.d" / "owned.conf"),
+                         "addresses": ["127.0.0.1"], "profile_sha256": self.initial.sha256,
+                         "profile_files": self.old_files}
+        self.review = {**self.previous, "phase": "reviewed", "previous": self.previous,
+                       "prior_active": "active", "profile_sha256": self.selected.sha256}
+        self.state = {"selection": self.initial.record(), "native_prepared": True, "ingress": "direct",
+                      "direct_ingress_verified": True, "direct_activation": self.previous,
+                      "direct_certificates": {"fixture.test": ["fixture-cert", "fixture-key"]}}
+        self.status = {"artifact": self.selected.sha256, "operation_lock": "idle",
+                       "direct_profile_files": self.new_files,
+                       "build": {"product": "achrix", "version": self.selected.version,
+                                 "source_commit": self.selected.source_commit, "target": self.selected.target,
+                                 "profile": "release"}}
+        self.profile = self.root / "profile"
+        self.tools_path = self.root / "tools"
+        self.receipt = self.root / "fixture.receipt"
+        def mock(obj, name, **options):
+            context = patch.object(obj, name, **options)
+            self.addCleanup(context.stop)
+            return context.start()
+        self.mock = mock
+        mock(installer.os, "geteuid", return_value=0)
+        lock = mock(installer, "state_lock")
+        lock.return_value.__enter__.return_value = self.path
+        mock(installer, "read_state", side_effect=lambda path: json.loads(path.read_text()))
+        self.resolve = mock(installer, "resolve_receipt", return_value=(self.root / "archive", self.selected))
+        self.observe = mock(installer.source, "observe_runtime", side_effect=lambda state: (None, None, None, self.status))
+        mock(installer.source, "observe_direct_profile", return_value={"state": "profile-refresh-needed"})
+        def retained(state, record):
+            return (record["profile_sha256"], self.profile, record["profile_files"])
+        mock(installer.source, "retained_profile", side_effect=retained)
+        mock(installer.source, "admit_ingress_profile", return_value=self.profile)
+        mock(installer.source, "refresh_tools_path", return_value=self.tools_path)
+        mock(installer.source, "protected_component_hashes",
+             side_effect=lambda path, inventory: self.tools if inventory == installer.source.INSTALLER_TOOLS else self.new_files)
+        self.plan = mock(installer, "direct_activation_plan", side_effect=lambda *args, **kwargs: copy.deepcopy(self.review))
+        self.confirm = mock(installer, "confirm", return_value=True)
+        self.materialize = mock(installer.source, "materialize_verified_files", return_value=self.tools_path)
+        self.report = mock(installer, "report_refreshed_ingress")
+        self.retire = mock(installer, "retire_refresh_tools")
+        self.apply = mock(installer, "apply_direct_activation")
+        self.rollback = mock(installer, "rollback_direct_activation")
+        installer.atomic_json(self.path, self.state)
+
+    def test_declined_host_review_never_publishes_pending_or_applies(self):
+        self.confirm.return_value = False
+        with redirect_stdout(StringIO()), self.assertRaises(installer.InstallCancelled):
+            installer.refresh_direct_ingress(self.receipt)
+        self.assertEqual(json.loads(self.path.read_text()), self.state)
+        self.materialize.assert_not_called()
+        self.apply.assert_not_called()
+
+    def test_changed_active_artifact_after_review_does_not_apply(self):
+        self.observe.side_effect = [(None, None, None, self.status),
+                                    (None, None, None, {**self.status, "artifact": "f" * 64})]
+        with redirect_stdout(StringIO()), self.assertRaisesRegex(installer.InstallError, "changed during review"):
+            installer.refresh_direct_ingress(self.receipt)
+        self.assertEqual(json.loads(self.path.read_text()), self.state)
+        self.materialize.assert_not_called()
+        self.apply.assert_not_called()
+
+    def test_exact_active_official_profile_must_match_independent_admission(self):
+        self.status["direct_profile_files"] = self.old_files
+        with self.assertRaisesRegex(installer.InstallError, "independently verified"):
+            installer.refresh_direct_ingress(self.receipt)
+        self.plan.assert_not_called()
+        self.confirm.assert_not_called()
+        self.apply.assert_not_called()
+
+    def test_reviewed_refresh_records_exact_official_identity_before_effects(self):
+        def apply(state, path):
+            record = json.loads(path.read_text())["direct_activation"]
+            self.assertEqual(record, state["direct_activation"])
+            self.assertEqual(record["previous"], self.previous)
+            self.assertEqual(record["profile_files"], self.new_files)
+            self.assertEqual(record["refresh_selection"], self.selected.record())
+            self.assertEqual(record["refresh_tools"], self.tools)
+            return {"complete_inventory_verified": True}
+        self.apply.side_effect = apply
+        with redirect_stdout(StringIO()):
+            installer.refresh_direct_ingress(self.receipt)
+        self.apply.assert_called_once()
+        self.report.assert_called_once()
+        self.retire.assert_called_once_with(self.path, self.selected, self.tools)
+
+    def test_offline_pending_recovery_restores_reviewed_predecessor_when_runtime_unavailable(self):
+        pending = {**self.review, "profile_files": self.new_files,
+                   "refresh_selection": self.selected.record(), "refresh_tools": self.tools}
+        installer.atomic_json(self.path, {**self.state, "direct_activation": pending})
+        self.observe.side_effect = OSError("fixture runtime unavailable")
+        with redirect_stdout(StringIO()):
+            installer.refresh_direct_ingress()
+        self.resolve.assert_not_called()
+        self.apply.assert_not_called()
+        self.rollback.assert_called_once()
+        self.retire.assert_called_once_with(self.path, self.selected, self.tools)
+
+
+@unittest.skipUnless(os.geteuid() == 0 and os.environ.get("ACHRIX_TEST_ROOT_LAYOUT") == "1",
+                     "requires explicit disposable root fixture")
+class NativePublicationLayoutTests(unittest.TestCase):
+    def test_real_separate_runtime_and_reader_permissions_and_restore_parent(self):
+        runtime = pwd.getpwnam("nobody")
+        reader = pwd.getpwnam("www-data")
+        self.assertNotEqual(runtime.pw_uid, reader.pw_uid)
+        self.assertNotEqual(runtime.pw_uid, 0)
+        self.assertNotEqual(reader.pw_uid, 0)
+        def run(account, *argv, check=True):
+            return subprocess.run(["runuser", "-u", account.pw_name, "--", *map(str, argv)],
+                                  capture_output=True, check=check)
+        with tempfile.TemporaryDirectory(prefix="achrix-public-layout-") as tmp:
+            base = Path(tmp)
+            base.chmod(0o711)
+            home = base / "runtime"
+            home.mkdir(mode=0o700)
+            os.chown(home, runtime.pw_uid, runtime.pw_gid)
+            state = {"installation": "10000000-0000-4000-8000-000000000001",
+                     "site": "10000000-0000-4000-8000-000000000002",
+                     "ingress": "direct", "public_url": "https://site.test/",
+                     "management_url": "https://site.test/management",
+                     "topology_digest": "fixture-reviewed"}
+            with patch.object(installer, "HOME", home), patch.object(
+                    installer, "user_run", side_effect=lambda account, argv: run(account, *argv)):
+                root = installer.direct_publication_root(state)
+                topology = installer.initial_topology(state, {"control": "fixture-control", "site": "fixture-site"})
+                # Simulate interruption just before the root-owned empty
+                # staging parent was handed to its runtime account.
+                root.parent.parent.mkdir(mode=0o700)
+                root.parent.mkdir(mode=0o700)
+                installer.prepare_site_roots(state, runtime, topology)
+                original = root.stat()
+                self.assertEqual(stat.S_IMODE(home.stat().st_mode), 0o700)
+                self.assertEqual(stat.S_IMODE(root.parent.parent.stat().st_mode), 0o711)
+                self.assertEqual(stat.S_IMODE(root.parent.stat().st_mode), 0o711)
+                self.assertEqual(root.parent.stat().st_uid, runtime.pw_uid)
+                self.assertEqual(stat.S_IMODE(original.st_mode), 0o755)
+                self.assertEqual(stat.S_IMODE((home / "private").stat().st_mode), 0o700)
+                run(runtime, sys.executable, "-c",
+                    "import pathlib,sys; p=pathlib.Path(sys.argv[1]); p.write_text('public fixture'); p.chmod(0o644)",
+                    root / "page.html")
+                run(runtime, sys.executable, "-c",
+                    "import pathlib,sys; pathlib.Path(sys.argv[1]).write_text('private fixture')",
+                    home / "private" / "record")
+                self.assertEqual(run(reader, "cat", root / "page.html").stdout, b"public fixture")
+                self.assertNotEqual(run(reader, "cat", home / "private" / "record", check=False).returncode, 0)
+                self.assertNotEqual(run(reader, "ls", root.parent, check=False).returncode, 0)
+                self.assertNotEqual(run(reader, "test", "-w", root, check=False).returncode, 0)
+                installer.prepare_site_roots(state, runtime, topology)
+                self.assertEqual(root.stat().st_ino, original.st_ino)
+                self.assertEqual((root / "page.html").read_text(), "public fixture")
+                # Model native same-filesystem staging/rename under the
+                # runtime identity; the replacement preserves target mode.
+                run(runtime, sys.executable, "-c",
+                    "import os,pathlib,stat,sys,tempfile; "
+                    "root=pathlib.Path(sys.argv[1]); (root/'page.html').unlink(); "
+                    "stage=tempfile.TemporaryDirectory(dir=root.parent); "
+                    "candidate=pathlib.Path(stage.name)/'root'; candidate.mkdir(); "
+                    "candidate.chmod(stat.S_IMODE(root.stat().st_mode)); "
+                    "page=candidate/'page.html'; page.write_text('restored fixture'); page.chmod(0o644); "
+                    "os.rename(candidate,root); stage.cleanup()", root)
+                self.assertNotEqual(root.stat().st_ino, original.st_ino)
+                self.assertEqual(run(reader, "cat", root / "page.html").stdout, b"restored fixture")
+                self.assertNotEqual(run(reader, "cat", home / "private" / "record", check=False).returncode, 0)
+                # Unknown namespace contents are never silently adopted.
+                (root.parent.parent / "unrelated").write_text("preserve")
+                with self.assertRaisesRegex(installer.InstallError, "Unowned entries"):
+                    installer.prepare_site_roots(state, runtime, topology)
+                self.assertEqual((root.parent.parent / "unrelated").read_text(), "preserve")
+
+
+@unittest.skipUnless(os.geteuid() == 0 and os.environ.get("ACHRIX_TEST_FIRST_USE_ARTIFACT"),
+                     "requires a disposable native host with no prior AChrix installation")
+class NativeFirstUsePreparationTests(unittest.TestCase):
+    def test_actual_preparation_and_retained_native_service(self):
+        """Use real optimized bytes and actual host lifecycle, stopping before account setup.
+
+        This is an explicit local qualification input, not a published release
+        or a bypass in the official install entrypoint. It retains only its
+        disposable installation for boot and subsequent operator qualification.
+        """
+        import uuid
+        artifact = Path(os.environ["ACHRIX_TEST_FIRST_USE_ARTIFACT"]).resolve(strict=True)
+        digest = os.environ["ACHRIX_TEST_FIRST_USE_SHA256"]
+        commit = os.environ["ACHRIX_TEST_FIRST_USE_SOURCE"]
+        build = installer.source.verify(artifact, digest, source=commit)
+        self.assertEqual(build["profile"], "release")
+        self.assertEqual(build["target"], installer.source.host_target())
+        selection = installer.source.Selection("development", "fixture-development-" + commit[:12],
+            1, 2, artifact.name, build["target"], build["version"], commit, digest, artifact.stat().st_size)
+        installer.source.verify_selection(installer.source.protected_root_artifact(artifact), selection)
+        self.assertFalse(installer.HOME.exists())
+        self.assertFalse(installer.STATE.exists())
+        with self.assertRaises(KeyError):
+            pwd.getpwnam(installer.USER)
+        state = {"format": "achrix-first-use-v1", "installation": str(uuid.uuid4()),
+                 "site": str(uuid.uuid4()), "database": "local", "ingress": "local",
+                 "selection": selection.record(), "port": installer.choose_port()}
+        state["public_url"] = f"http://127.0.0.1:{state['port']}/"
+        state["management_url"] = state["public_url"] + "management"
+        # The host must already have the native prerequisites for this fixture.
+        # Package provisioning/confirmation is qualified separately.
+        discovered = installer.prerequisites.discover("local", "local")
+        self.assertEqual(discovered["install"] + discovered["update_candidates"] + discovered["unresolved"], [])
+        cluster = installer.cluster_for(state, discovered)
+        state["cluster"] = {k: cluster[k] for k in ("name", "version", "port", "owner")}
+        def native_status(account, helper):
+            result = json.loads(installer.native(account, helper, "status", capture=True))
+            self.assertEqual(result["installation"], state["installation"])
+            self.assertEqual(result["artifact"], digest)
+            self.assertTrue(result["running_exact_artifact"])
+            self.assertTrue(result["owned_loopback_listener"])
+            self.assertEqual(result["enabled"], "enabled")
+            return result
+        def unrelated_snapshot():
+            packages = subprocess.check_output(["dpkg-query", "-W", "-f=${Package}=${Version}\n"])
+            config = Path("/etc/nginx/nginx.conf")
+            return (hashlib.sha256(packages).digest(),
+                    hashlib.sha256(config.read_bytes()).digest() if config.is_file() else None)
+        # Retain a real pre-existing independent database identity and verify
+        # its catalog is not touched by the first-use coordinator.
+        before = unrelated_snapshot()
+        sibling = installer.pg_admin(cluster, "SELECT oid::text || '|' || pg_get_userbyid(datdba) FROM pg_database WHERE datname='postgres';")
+        with installer.state_lock() as path:
+            installer.atomic_json(path, state)
+            account = installer.service_account(state)
+            self.assertNotEqual(account.pw_uid, 0)
+            helper, receipt = installer.admit_runtime(account, artifact, selection)
+            installer.preview_installation(account, helper, receipt, selection, state, path)
+            installer.runtime_manager(account)
+            def probe(dsn):
+                return installer.test_db(account, helper, receipt, selection, dsn)
+            topology, environment = installer.prepare_config(state, account, cluster, path, probe)
+            protected = (state["topology_digest"], state["environment_digest"])
+            installer.native(account, helper, "configure", "--topology", topology, "--environment", environment,
+                             "--port", str(state["port"]))
+            def apply():
+                plan = json.loads(installer.native(account, helper, "plan", "--release-receipt", receipt, capture=True))
+                # The fixture applies only its own reviewed, isolated host plan.
+                installer.native(account, helper, "apply", "--release-receipt", receipt, "--yes",
+                                 "--expected-review", plan["review_digest"])
+                return native_status(account, helper)
+            apply()
+            unit = "achrix-" + state["installation"] + ".service"
+            def invocation():
+                return installer.user_run(account, ["systemctl", "--user", "show", unit,
+                                                    "-p", "InvocationID", "--value"], capture=True)
+            first = invocation()
+            self.assertTrue(first.strip())
+            # The same prepared identity retains the original configuration
+            # and physical owners, rather than recreating either database.
+            self.assertEqual(installer.prepare_config(state, account, cluster, path, probe), (topology, environment))
+            self.assertEqual((state["topology_digest"], state["environment_digest"]), protected)
+            apply()
+            self.assertEqual(invocation(), first)
+            self.assertEqual(unrelated_snapshot(), before)
+            self.assertEqual(installer.pg_admin(cluster, "SELECT oid::text || '|' || pg_get_userbyid(datdba) FROM pg_database WHERE datname='postgres';"), sibling)
+            # This is only pre-setup provisioning. No native_prepared flag,
+            # administrator creation, authenticated test or public claim.
+            print("PASS: real first-use account, separate owned databases, protected configuration, exact native artifact/service, and no-effect reentry")
+            print("PREPARED_INSTALLATION=" + state["installation"])
+            print("PREPARED_SITE=" + state["site"])
+            print("LOCAL_PORT=" + str(state["port"]))
+
+
+@unittest.skipUnless(os.geteuid() == 0 and os.environ.get("ACHRIX_TEST_FIRST_USE_REENTRY") == "1",
+                     "requires the retained disposable first-use preparation fixture")
+class NativeFirstUseRetainedTests(unittest.TestCase):
+    def test_retained_preparation_boot_and_reinstall(self):
+        import urllib.request
+        with installer.state_lock() as path:
+            state = installer.read_state(path)
+            self.assertTrue(state and state["selection"]["tag"].startswith("fixture-development-"))
+            self.assertFalse(state.get("native_prepared"))
+            previous_boot = os.environ["ACHRIX_TEST_FIRST_USE_PREVIOUS_BOOT"]
+            self.assertNotEqual(Path("/proc/sys/kernel/random/boot_id").read_text().strip(), previous_boot)
+            account = installer.service_account(state, create=False)
+            selection = installer.source.selection_record(state["selection"])
+            self.assertEqual(selection.sha256, os.environ["ACHRIX_TEST_FIRST_USE_SHA256"])
+            helper = installer.HOME / "downloads" / ("tools-" + selection.sha256) / "host-lifecycle.py"
+            receipt = installer.HOME / "downloads" / (selection.name + ".release.json")
+            cluster = installer.cluster_for(state, installer.prerequisites.discover("local", "local"))
+            def status():
+                return json.loads(installer.native(account, helper, "status", capture=True))
+            def healthy():
+                observed = status()
+                self.assertEqual(observed["artifact"], selection.sha256)
+                self.assertEqual(observed["installation"], state["installation"])
+                self.assertTrue(observed["running_exact_artifact"])
+                self.assertTrue(observed["owned_loopback_listener"])
+                self.assertEqual(observed["enabled"], "enabled")
+                with urllib.request.urlopen(f"http://127.0.0.1:{state['port']}/up", timeout=5) as response:
+                    self.assertEqual(response.status, 200)
+            def retained():
+                names = ["achrix_" + state["installation"].replace("-", "")[:20] + "_" + label
+                         for label in ("control", "site")]
+                databases = installer.pg_admin(cluster,
+                    "SELECT oid::text || '|' || datname || '|' || pg_get_userbyid(datdba) "
+                    "FROM pg_database WHERE datname IN (" + ",".join("'" + name + "'" for name in names) + ") ORDER BY datname;")
+                self.assertEqual(len(databases.splitlines()), 2)
+                configs = tuple(hashlib.sha256(installer.user_read(account, installer.HOME / "config" / name)).digest()
+                                for name in ("topology.json", "runtime.env"))
+                roots = tuple((installer.HOME / name).stat().st_ino for name in ("private", "publication"))
+                return databases, configs, roots
+            def sibling():
+                return subprocess.check_output(["systemctl", "show", "nginx.service", "postgresql@"+cluster["version"]+"-"+cluster["name"]+".service",
+                                                "-p", "InvocationID", "-p", "ActiveState"])
+            healthy()
+            before, services = retained(), sibling()
+            # Ordinary removal is the owning native operation, not a purge.
+            installer.native(account, helper, "remove", "--yes")
+            self.assertIsNone(status()["artifact"])
+            self.assertEqual(retained(), before)
+            self.assertEqual(sibling(), services)
+            plan = json.loads(installer.native(account, helper, "plan", "--release-receipt", receipt, capture=True))
+            installer.native(account, helper, "apply", "--release-receipt", receipt, "--yes",
+                             "--expected-review", plan["review_digest"])
+            healthy()
+            self.assertEqual(retained(), before)
+            self.assertEqual(sibling(), services)
+            print("PASS: actual VM boot, ordinary native removal/reinstall, same database owners/identity, private configuration and roots; sibling services unchanged")
+
+
+if __name__ == '__main__':
+    unittest.main()

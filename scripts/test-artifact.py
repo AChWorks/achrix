@@ -5,10 +5,12 @@ import hashlib
 import importlib.util
 import io
 import json
+import subprocess
 from pathlib import Path
 import tarfile
 import tempfile
 import unittest
+from unittest.mock import patch
 
 spec = importlib.util.spec_from_file_location("artifact_check", Path(__file__).with_name("check-artifact.py"))
 check = importlib.util.module_from_spec(spec)
@@ -56,6 +58,45 @@ class ArtifactTests(unittest.TestCase):
                 check.verify(archive, "0" * 64)
             with self.assertRaisesRegex(ValueError, "manifest identity"):
                 check.verify(archive, sha, source="b" * 40)
+
+    def test_native_preflight_runs_only_after_verified_artifact(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            archive = Path(tmp) / "a.tar.gz"
+            sha = make(archive)
+            build = check.verify(archive, sha)
+            source = check.release_source
+            with patch.object(source.os, "geteuid", return_value=1000), \
+                    patch.object(source.subprocess, "run") as run:
+                run.side_effect = [subprocess.CompletedProcess([], 0, json.dumps(build), ""),
+                                   subprocess.CompletedProcess([], 0, json.dumps({"public_url": "https://site.test/", "management_url": "https://site.test/admin", "hosts": ["site.test"]}), "")]
+                result = source.native_preflight(archive, sha, SOURCE,
+                                                bindings=("https://site.test/", "https://site.test/admin"))
+                self.assertEqual(result["build"], build)
+                self.assertFalse(result["host_effects"])
+                self.assertEqual(result["bindings"]["hosts"], ["site.test"])
+                self.assertEqual(run.call_args_list[0].args[0][1:], ["--build-info"])
+                self.assertEqual(run.call_args_list[1].args[0][1], "--validate-install-bindings")
+                run.reset_mock()
+                with self.assertRaisesRegex(ValueError, "SHA-256"):
+                    source.native_preflight(archive, "0" * 64, SOURCE)
+                run.assert_not_called()
+            with patch.object(source.os, "geteuid", return_value=0), \
+                    patch.object(source.subprocess, "run") as run:
+                with self.assertRaisesRegex(ValueError, "unprivileged"):
+                    source.native_preflight(archive, sha, SOURCE)
+                run.assert_not_called()
+
+    def test_native_loader_and_identity_failures_are_not_accepted(self):
+        source = check.release_source
+        with patch.object(source.subprocess, "run", side_effect=OSError(8, "Exec format error")):
+            with self.assertRaisesRegex(ValueError, "cannot run on this host"):
+                source.native_build_info(Path("/fixture/achrix"), {})
+        with patch.object(source.subprocess, "run", return_value=subprocess.CompletedProcess([], 1, "", "GLIBC version not found")):
+            with self.assertRaisesRegex(ValueError, "GLIBC version not found"):
+                source.native_build_info(Path("/fixture/achrix"), {})
+        with patch.object(source.subprocess, "run", return_value=subprocess.CompletedProcess([], 0, "{}", "")):
+            with self.assertRaisesRegex(ValueError, "identity differs"):
+                source.native_build_info(Path("/fixture/achrix"), {"product": "achrix"})
 
     def test_component_mismatch(self):
         with tempfile.TemporaryDirectory() as tmp:

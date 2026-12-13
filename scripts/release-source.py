@@ -1,10 +1,11 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: MPL-2.0
-"""Standalone official AChrix release and bootstrap admission, without execution.
+"""Standalone official AChrix release admission and explicit installer entrypoint.
 
 This uses the official repository's HTTPS API, release asset digest and tag
 commit as its trust boundary. It is not an independent build attestation.
 The local host lifecycle remains the owner of installation and updates.
+Resolve/fetch/bootstrap/prepare-install do not provision a host.
 """
 import argparse
 from dataclasses import asdict, dataclass
@@ -14,7 +15,11 @@ import os
 from pathlib import Path, PurePosixPath
 import platform
 import re
+import shlex
 import shutil
+import stat
+import sys
+import subprocess
 import tarfile
 import tempfile
 from urllib.error import HTTPError, URLError
@@ -24,11 +29,26 @@ from urllib.request import HTTPRedirectHandler, Request, build_opener
 REPOSITORY = "AChWorks/achrix"
 API = f"https://api.github.com/repos/{REPOSITORY}"
 API_VERSION = "2022-11-28"
+DEFAULT_NETWORK_TIMEOUT = 30
+INSTALLER_STATE = Path("/var/lib/achrix-installer/installation.json")
+RUNTIME_HOME = Path("/var/lib/achrix")
+RUNTIME_USER = "achrix"
+HOST_ENV = {"PATH": "/usr/sbin:/usr/bin:/sbin:/bin", "LC_ALL": "C.UTF-8"}
 DIGEST = r"[0-9a-f]{64}"
 COMMIT = r"[0-9a-f]{40}"
 # The existing builder owns this naming convention. Both published
 # channels carry optimized release builds, not debug qualification builds.
 ASSET = re.compile(r"achrix-(?P<version>[^/]+)-(?P<short>[0-9a-f]{12})-(?P<target>[A-Za-z0-9_-]+)-release\.tar\.gz\Z")
+
+
+def host_environment():
+    # Preserve only terminal presentation information in the otherwise
+    # minimal host environment. APT/debconf and the native systemd-run PTY
+    # use TERM; do not inherit arbitrary caller environment or terminfo paths.
+    result = dict(HOST_ENV)
+    if os.environ.get("TERM"):
+        result["TERM"] = os.environ["TERM"]
+    return result
 
 
 def require(condition, message):
@@ -243,13 +263,9 @@ class Selection:
                 **asdict(self)}
 
 
-def read_receipt(path):
-    """Read an operator-trusted local fetch receipt, not a signed document."""
-    require(path.is_file() and not path.is_symlink(), "Expected an ordinary local release receipt")
-    info = path.stat()
-    require(info.st_uid == os.getuid() and not info.st_mode & 0o022,
-            "Release receipt must be controlled by the current operator")
-    record = json.loads(path.read_text())
+def selection_record(record):
+    """Validate a recorded identity before using any of its paths or fields."""
+    require(isinstance(record, dict), "Expected a release selection record")
     selection = Selection(**{key: record[key] for key in Selection.__dataclass_fields__})
     require(record == selection.record(), "Unrecognized local release receipt")
     match = ASSET.fullmatch(selection.name)
@@ -263,6 +279,56 @@ def read_receipt(path):
             and match["target"] == selection.target and match["short"] == selection.source_commit[:12],
             "Local release receipt identity is inconsistent")
     return selection
+
+
+def read_receipt(path):
+    """Read an operator-trusted local fetch receipt, not a signed document."""
+    require(path.is_file() and not path.is_symlink(), "Expected an ordinary local release receipt")
+    info = path.stat()
+    require(info.st_uid == os.getuid() and not info.st_mode & 0o022,
+            "Release receipt must be controlled by the current operator")
+    return selection_record(json.loads(path.read_text()))
+
+
+def protected_root_directory(path):
+    """Root staging may have root-owned sticky ancestors, never a lower
+    privilege writable parent or a symbolic path component."""
+    path = path.absolute()
+    require(path == path.resolve(), "Use a canonical protected root staging directory")
+    for parent in (path, *path.parents):
+        info = parent.lstat()
+        require(stat.S_ISDIR(info.st_mode) and info.st_uid == 0 and
+                (not info.st_mode & 0o022 or (parent != path and info.st_mode & stat.S_ISVTX)),
+                "Root staging must remain under protected root-owned directories")
+
+
+def protected_root_artifact(path):
+    """A privileged verifier must not consume a mutable lower-privilege archive."""
+    path = Path(path).absolute()
+    protected_root_directory(path.parent)
+    info = path.lstat()
+    require(stat.S_ISREG(info.st_mode) and info.st_uid == 0 and not info.st_mode & 0o022,
+            "Exact artifact must be a protected root-owned regular file")
+    return path
+
+
+def read_installer_state(path):
+    """One protected state reader for both selection and native coordinator."""
+    if not path.parent.exists() and not path.parent.is_symlink():
+        return None
+    directory = path.parent.lstat()
+    require(stat.S_ISDIR(directory.st_mode) and directory.st_uid == 0 and not directory.st_mode & 0o077,
+            "Installer state must be a protected root-owned directory")
+    if not path.exists() and not path.is_symlink():
+        return None
+    info = path.lstat()
+    require(stat.S_ISREG(info.st_mode) and info.st_uid == 0 and not info.st_mode & 0o077,
+            "Retained installer state is not a protected regular file")
+    state = json.loads(path.read_text())
+    require(isinstance(state, dict) and state.get("format") == "achrix-first-use-v1",
+            "Unknown retained installer state")
+    selection_record(state["selection"])
+    return state
 
 
 def verify_build(build, selection):
@@ -315,6 +381,70 @@ def verify_selection(path, selection, output=None, *, extract_files=None):
     build = verify(path, selection.sha256, output, source=selection.source_commit, extract_files=extract_files)
     verify_build(build, selection)
     return build
+
+
+def native_build_info(binary, expected, *, runner=None):
+    """Check the real native loader and compiled identity, not a guessed ABI."""
+    try:
+        result = (runner or subprocess.run)([str(binary), "--build-info"], text=True,
+                                             capture_output=True, check=False)
+    except OSError as exc:
+        raise ValueError(f"Selected native executable cannot run on this host: {exc.strerror}") from None
+    require(result.returncode == 0,
+            f"Selected native executable failed its compatibility probe (exit {result.returncode}): {result.stderr.strip()}")
+    try:
+        actual = json.loads(result.stdout)
+    except (ValueError, TypeError):
+        raise ValueError("Selected executable did not return native build identity") from None
+    require(actual == expected, "Compiled artifact identity differs from manifest")
+    return actual
+
+
+def native_preview(binary, expected, *, bindings=None, database_dsn=None, runner=None):
+    """Share the exact compiled compatibility/binding checks across preflight callers."""
+    run = runner or subprocess.run
+    result = {"build": native_build_info(binary, expected, runner=runner), "host_effects": False}
+    if bindings is not None:
+        completed = run([str(binary), "--validate-install-bindings", *bindings],
+                        text=True, capture_output=True, check=False)
+        require(completed.returncode == 0,
+                "Native binding validation failed; review the website and management addresses")
+        try:
+            result["bindings"] = json.loads(completed.stdout)
+        except (ValueError, TypeError):
+            raise ValueError("Selected executable did not return a native binding preview") from None
+    if database_dsn is not None:
+        completed = run([str(binary), "--probe-install-database"],
+                        input=database_dsn, text=True, capture_output=True, check=False)
+        require(completed.returncode == 0,
+                "Native PostgreSQL connection or client compatibility probe failed; inspect the selected database and installed tools")
+        try:
+            result["database"] = json.loads(completed.stdout)
+        except (ValueError, TypeError):
+            raise ValueError("Selected executable did not return a native database identity") from None
+    return result
+
+
+def native_preflight(artifact, digest, source=None, selection=None, *, bindings=None, database_dsn=None):
+    """Exact, read-only compatibility preview under the current non-root user.
+
+    Build and address previews need no installation state. An optional DB
+    probe receives protected input on stdin and uses the existing native
+    connection and capture tools without provisioning.
+    """
+    require(os.geteuid() != 0, "Run native compatibility preview as an unprivileged operator")
+    # Preview from the selected download filesystem when writable, rather
+    # than misdiagnosing a separate noexec temporary mount as an ABI failure.
+    parent = artifact.parent if os.access(artifact.parent, os.W_OK) else None
+    with tempfile.TemporaryDirectory(prefix="achrix-native-preflight-", dir=parent) as tmp:
+        stage = Path(tmp) / "verified"
+        if selection is None:
+            expected = verify(artifact, digest, stage, source, extract_files={"achrix"})
+        else:
+            expected = verify_selection(artifact, selection, stage, extract_files={"achrix"})
+        return native_preview(stage / "achrix", expected, bindings=bindings,
+                              database_dsn=database_dsn)
+
 
 
 def sync_dir(path):
@@ -387,19 +517,94 @@ BOOTSTRAP_TOOLS = frozenset(("scripts/check-artifact.py", "scripts/release-sourc
                              "scripts/host-lifecycle.py"))
 
 
-def same_tool(path, expected):
-    # A retained exact partial bootstrap can be resumed, but an unknown
-    # file, link or changed helper must never become executable authority.
-    require(path.is_file() and not path.is_symlink(), f"Unexpected retained bootstrap tool: {path.name}")
+INSTALLER_TOOLS = BOOTSTRAP_TOOLS | {"scripts/install-host.py", "scripts/installer-prerequisites.py", "scripts/installer-ingress.py"}
+
+
+def same_tool(path, expected, purpose="bootstrap tool"):
+    # A retained exact partial preparation can be resumed, but an unknown
+    # file, link or changed component must never become executable authority.
+    require(path.is_file() and not path.is_symlink(), f"Unexpected retained {purpose}: {path.name}")
     info = path.stat()
     require(info.st_uid == os.getuid() and not info.st_mode & 0o022,
-            f"Bootstrap tool must be operator-controlled: {path.name}")
+            f"{purpose.capitalize()} must be operator-controlled: {path.name}")
     with path.open("rb") as actual, expected.open("rb") as source:
         require(hashlib.file_digest(actual, "sha256").digest() == hashlib.file_digest(source, "sha256").digest(),
-                f"Retained bootstrap tool differs: {path.name}")
+                f"Retained {purpose} differs: {path.name}")
 
 
-def bootstrap(github, selection, directory):
+def materialize_verified_files(archive, selection, target, inventory, *, purpose="bootstrap tool"):
+    """Publish an exact subset from an already selected and admitted artifact.
+
+    Retain exact files on interruption/reentry. The caller owns the parent
+    directory and its trust boundary; this does not accept a new release.
+    """
+    target = Path(target)
+    directory = target.parent
+    with tempfile.TemporaryDirectory(prefix=".achrix-components-", dir=directory) as tmp:
+        stage = Path(tmp) / "admitted"
+        verify_selection(Path(archive), selection, stage, extract_files=inventory)
+        expected = {Path(name).name: stage / name for name in inventory}
+        require(len(expected) == len(inventory), "Selected artifact components have conflicting names")
+        target.mkdir(mode=0o700, exist_ok=True)
+        require(target.is_dir() and not target.is_symlink()
+                and target.stat().st_uid == os.getuid() and not target.stat().st_mode & 0o022,
+                f"Select an operator-owned {purpose} directory")
+        require({p.name for p in target.iterdir()} <= expected.keys(),
+                f"Unexpected retained {purpose}s inventory; no files were replaced")
+        # Check all retained entries before publishing any missing file.
+        for name, original in expected.items():
+            path = target / name
+            if path.exists() or path.is_symlink():
+                same_tool(path, original, purpose)
+        for name, original in sorted(expected.items()):
+            path = target / name
+            with original.open("rb") as stream:
+                os.fsync(stream.fileno())
+            try:
+                os.link(original, path)
+            except FileExistsError:
+                same_tool(path, original, purpose)
+        sync_dir(target)
+        sync_dir(directory)
+        require({p.name for p in target.iterdir()} == expected.keys(),
+                f"{purpose.capitalize()} inventory not confirmed")
+        for name, original in expected.items():
+            same_tool(target / name, original, purpose)
+    return target
+
+
+DIRECT_INGRESS_FILES = frozenset(("profiles/nginx/publication.js",
+                                 "profiles/nginx/static-location.conf",
+                                 "scripts/installer-ingress.py"))
+
+
+def admit_ingress_profile(archive, selection, protected_directory):
+    """Stage the matching adapter and reader launcher for a privileged Nginx master.
+
+    The protected parent is chosen by the authorized installer/operator.
+    Never copy from the service user's mutable runtime, adopt unknown files,
+    or expose a partially admitted adapter to a live configuration. Selecting
+    the returned immutable directory in a reviewed config is a separate step.
+    """
+    require(os.geteuid() == 0, "Direct ingress profile admission needs an authorized root operator")
+    root = Path(protected_directory).absolute()
+    require(re.fullmatch(DIGEST, selection.sha256), "Invalid selected artifact identity")
+    archive = protected_root_artifact(archive)
+    protected_root_directory(root)
+    directory = root / "ingress-profiles"
+    directory.mkdir(mode=0o700, exist_ok=True)
+    protected_root_directory(directory)
+    target = directory / selection.sha256
+    # Verify the exact bytes and full file inventory of the admitted artifact.
+    if target.exists() or target.is_symlink():
+        protected_root_directory(target)
+    profile = materialize_verified_files(archive, selection, target, DIRECT_INGRESS_FILES,
+                                         purpose="ingress adapter")
+    protected_root_directory(profile)
+    return profile
+
+
+def bootstrap(github, selection, directory, *, installer=False):
     """Admit the selected release and its exact matching operator tools.
 
     This is intentionally preparation, not host authority. Existing
@@ -407,63 +612,421 @@ def bootstrap(github, selection, directory):
     """
     result = fetch(github, selection, directory)
     directory = Path(result["artifact"]).parent
-    tools = directory / ("tools-" + selection.sha256)
-    with tempfile.TemporaryDirectory(prefix=".achrix-bootstrap-", dir=directory) as tmp:
-        stage = Path(tmp) / "admitted"
-        verify_selection(Path(result["artifact"]), selection, stage, extract_files=BOOTSTRAP_TOOLS)
-        expected = {Path(name).name: stage / name for name in BOOTSTRAP_TOOLS}
-        tools.mkdir(mode=0o700, exist_ok=True)
-        require(tools.is_dir() and not tools.is_symlink()
-                and tools.stat().st_uid == os.getuid() and not tools.stat().st_mode & 0o022,
-                "Select an operator-owned bootstrap tools directory")
-        require({p.name for p in tools.iterdir()} <= expected.keys(),
-                "Unexpected retained bootstrap tools inventory; no files were replaced")
-        # Check all existing entries before publishing any missing one.
-        for name, source in expected.items():
-            path = tools / name
-            if path.exists() or path.is_symlink():
-                same_tool(path, source)
-        for name, source in sorted(expected.items()):
-            path = tools / name
-            with source.open("rb") as stream:
-                os.fsync(stream.fileno())
-            try:
-                os.link(source, path)
-            except FileExistsError:
-                same_tool(path, source)
-        sync_dir(tools)
-        sync_dir(directory)
-        require({p.name for p in tools.iterdir()} == expected.keys(),
-                "Bootstrap tools inventory not confirmed")
-        for name, source in expected.items():
-            same_tool(tools / name, source)
-    return {**result, "host_helper": str(tools / "host-lifecycle.py"),
-            "tools": str(tools), "host_effects": False}
+    inventory = INSTALLER_TOOLS if installer else BOOTSTRAP_TOOLS
+    tools = directory / (("installer-tools-" if installer else "tools-") + selection.sha256)
+    materialize_verified_files(Path(result["artifact"]), selection, tools, inventory)
+    result = {**result, "host_helper": str(tools / "host-lifecycle.py"),
+              "tools": str(tools), "host_effects": False}
+    if installer:
+        result["installer_helper"] = str(tools / "install-host.py")
+    return result
+
+
+def retained_selection(channel, tag, target, state):
+    retained = selection_record(state["selection"])
+    require(retained.target == target, "Retained installer target differs from this native host")
+    require(channel == retained.channel and (tag is None or tag == retained.tag),
+            f"Retained installation uses {retained.channel} / {retained.tag}; resume that selection or use native management")
+    return retained
+
+
+def installer_selection(github, channel, tag, target, state):
+    if state is None:
+        return resolve(github, channel, tag, target)
+    retained = retained_selection(channel, tag, target, state)
+    selection = resolve(github, retained.channel, retained.tag, target)
+    require(selection == retained, "The retained exact release identity has changed; inspect the original installation")
+    return selection
+
+
+def validate_runtime_account(state, account):
+    marker = "AChrix installation " + state["installation"]
+    require(account.pw_uid != 0 and account.pw_dir == str(RUNTIME_HOME)
+            and account.pw_gecos == marker,
+            f"Existing account {RUNTIME_USER} is not owned by this installation")
+    info = RUNTIME_HOME.lstat()
+    require(stat.S_ISDIR(info.st_mode) and info.st_uid == account.pw_uid
+            and not info.st_mode & 0o022, "Service home is not controlled by its dedicated user")
+    return account
+
+
+def existing_runtime_account(state):
+    import pwd
+
+    try:
+        account = pwd.getpwnam(RUNTIME_USER)
+    except KeyError:
+        raise ValueError("The retained runtime account is missing; inspect the original installation") from None
+    return validate_runtime_account(state, account)
+
+
+def runtime_environment(account):
+    runtime = f"/run/user/{account.pw_uid}"
+    return {**host_environment(), "HOME": account.pw_dir, "USER": account.pw_name,
+            "LOGNAME": account.pw_name, "XDG_RUNTIME_DIR": runtime,
+            "DBUS_SESSION_BUS_ADDRESS": f"unix:path={runtime}/bus"}
+
+
+def runtime_argv(account, argv):
+    return ["runuser", "-u", account.pw_name, "--", *map(str, argv)]
+
+
+def operator_command(account, script, *args):
+    env = runtime_environment(account)
+    return shlex.join(runtime_argv(account, ["env",
+                     *[f"{key}={env[key]}" for key in ("HOME", "XDG_RUNTIME_DIR", "DBUS_SESSION_BUS_ADDRESS")],
+                     sys.executable, "-I", script, *args]))
+
+
+def protected_component_hashes(directory, inventory):
+    """Observe exact root-owned component bytes without trusting runtime files."""
+    directory = Path(directory)
+    protected_root_directory(directory)
+    require({path.name for path in directory.iterdir()} == {Path(name).name for name in inventory},
+            "Protected component inventory differs")
+    actual = {}
+    for name in inventory:
+        path = protected_root_artifact(directory / Path(name).name)
+        with path.open("rb") as stream:
+            actual[name] = hashlib.file_digest(stream, "sha256").hexdigest()
+    return actual
+
+
+def pending_ingress_refresh(state):
+    record = state.get("direct_activation", {})
+    return record if record.get("previous") is not None else None
+
+
+def retained_profile(state, record):
+    digest = record.get("profile_sha256", selection_record(state["selection"]).sha256)
+    require(isinstance(digest, str) and re.fullmatch(DIGEST, digest), "Invalid protected profile identity")
+    profile = INSTALLER_STATE.parent / "ingress-profiles" / digest
+    actual = protected_component_hashes(profile, DIRECT_INGRESS_FILES)
+    require(record.get("profile_files", actual) == actual, "Protected profile bytes changed")
+    return digest, profile, actual
+
+
+def observe_direct_profile(state, status):
+    """Compare current artifact profile evidence with the root-owned adapter.
+
+    Native status is produced under the runtime identity and is diagnostic
+    evidence only. It never authorizes an update of a privileged file.
+    """
+    if pending_ingress_refresh(state) is not None:
+        return {"state": "profile-refresh-pending", "profile_bytes_match": False}
+    active = status.get("artifact")
+    if active is None:
+        return {"state": "no-active-artifact", "profile_bytes_match": False}
+    expected = status.get("direct_profile_files")
+    if (not isinstance(expected, dict) or set(expected) != DIRECT_INGRESS_FILES
+            or not all(isinstance(value, str) and re.fullmatch(DIGEST, value) for value in expected.values())):
+        return {"state": "active-profile-unverified", "profile_bytes_match": False}
+    try:
+        _, _, actual = retained_profile(state, state.get("direct_activation", {}))
+    except (OSError, ValueError, KeyError, TypeError):
+        return {"state": "protected-profile-unverified", "profile_bytes_match": False}
+    matching = actual == expected
+    return {"state": "profile-bytes-match" if matching else "profile-refresh-needed",
+            "profile_bytes_match": matching}
+
+
+def management_observation(raw):
+    """Admit the small guest-endpoint observation, never a login claim."""
+    result = json.loads(raw)
+    state = result.get("state")
+    require(state in ("guest-management-verified", "unexpected-http-status",
+                      "unexpected-management-page", "page-preview-incomplete",
+                      "tls-unverified", "unreachable")
+            and result.get("administrator_login_verified") is False,
+            "Invalid guest management observation")
+    status = result.get("http_status")
+    require(status is None or (type(status) is int and 100 <= status <= 599),
+            "Invalid HTTP status observation")
+    require(state != "guest-management-verified" or status == 200,
+            "Guest management verification requires HTTP 200")
+    return {"state": state, "http_status": status,
+            "tls_verified": result.get("tls_verified") is True,
+            "administrator_login_verified": False}
+
+
+def unobserved_management(state="not-observed"):
+    return {"state": state, "http_status": None, "tls_verified": False,
+            "administrator_login_verified": False}
+
+
+def probe_runtime_management(account, helper, url):
+    argv = [sys.executable, "-I", helper.with_name("installer-ingress.py"),
+            "probe-management", url]
+    try:
+        result = subprocess.run(runtime_argv(account, argv),
+                                env=runtime_environment(account), check=False,
+                                capture_output=True)
+        require(result.returncode == 0, "Guest management probe failed")
+        return management_observation(result.stdout)
+    except (OSError, ValueError, KeyError, TypeError, AttributeError):
+        return unobserved_management("probe-unavailable")
+
+
+def runtime_action(account, helper, action, capture=False):
+    argv = [sys.executable, "-I", helper, "--root", RUNTIME_HOME / "runtime", action]
+    result = subprocess.run(runtime_argv(account, argv),
+                            env=runtime_environment(account), check=False,
+                            capture_output=capture)
+    require(result.returncode == 0,
+            f"Native installation {action} failed (exit {result.returncode}); inspect the retained runtime")
+    return json.loads(result.stdout) if capture else None
+
+
+def observe_runtime(state):
+    require(state.get("native_prepared") is True, "First-use installation is not prepared")
+    account = existing_runtime_account(state)
+    digest = selection_record(state["selection"]).sha256
+    retained_helper = RUNTIME_HOME / "downloads" / ("tools-" + digest) / "host-lifecycle.py"
+    helper = retained_helper
+    status = runtime_action(account, helper, "status", capture=True)
+    require(status["installation"] == state["installation"],
+            "Native installation does not match retained first-use ownership")
+    active = status.get("artifact")
+    if active is not None:
+        require(isinstance(active, str) and re.fullmatch(DIGEST, active),
+                "Native service returned an invalid active artifact identity")
+        helper = RUNTIME_HOME / "runtime" / "releases" / active / "tree" / "scripts" / "host-lifecycle.py"
+        current = runtime_action(account, helper, "status", capture=True)
+        require(current["installation"] == state["installation"] and current.get("artifact") == active,
+                "Native installation changed while selecting its operations helper; reopen the installer")
+        status = current
+    return account, helper, retained_helper, status
+
+
+def settled_active(status):
+    last = status.get("last_transition") or {}
+    return (status.get("operation_lock") == "idle" and not status.get("pending_transition")
+            and not (last.get("kind") == "apply" and last.get("phase") == "activation_pending"))
+
+
+def active_official_selection(github, state, status, channel, tag):
+    """A runtime locator selects what to independently authenticate, never what to trust."""
+    active = status.get("artifact")
+    require(isinstance(active, str) and re.fullmatch(DIGEST, active)
+            and settled_active(status),
+            "Observe a settled exact active artifact before reviewing ingress")
+    initial = selection_record(state["selection"])
+    hint = status.get("active_release")
+    if hint is None and initial.sha256 == active:
+        hint = initial.record()
+    if hint is not None:
+        retained = selection_record(hint)
+        require(retained.sha256 == active and retained.target == host_target(),
+                "Native release locator differs from the exact active artifact")
+        selection = resolve(github, retained.channel, retained.tag, retained.target)
+        require(selection == retained, "Official active release identity changed")
+    else:
+        require(tag is not None,
+                "No official locator for this active artifact; reopen with its exact published --channel and --tag")
+        selection = resolve(github, channel, tag, host_target())
+    require(selection.sha256 == active, "Selected official release differs from the exact active artifact")
+    verify_build(status["build"], selection)
+    return selection
+
+
+def refresh_tools_path(selection):
+    return INSTALLER_STATE.parent / ("installer-tools-" + selection.sha256)
+
+
+def resume_ingress_refresh(state):
+    record = pending_ingress_refresh(state)
+    require(record is not None, "No retained ingress refresh to resume")
+    selection = selection_record(record["refresh_selection"])
+    tools = refresh_tools_path(selection)
+    require(protected_component_hashes(tools, INSTALLER_TOOLS) == record["refresh_tools"],
+            "Retained verified ingress refresh tools changed; inspect before recovery")
+    result = subprocess.run([sys.executable, "-I", tools / "install-host.py", "--resume-ingress"],
+                            check=False, env=host_environment())
+    require(result.returncode == 0, "Retained ingress refresh did not complete; inspect its exact state")
+
+
+def existing_management(state, github=None, channel=None, tag=None):
+    """Open the native menu offline; offer a separate reviewed host effect when needed.
+
+    Runtime code runs only as its dedicated account. Optional host review
+    selects official exact bytes independently, never a runtime-owned helper.
+    """
+    # A retained root operation can restore its reviewed predecessor even
+    # if the ordinary native runtime cannot currently be observed.
+    recovering = pending_ingress_refresh(state) is not None
+    if recovering and github is not None:
+        print("A reviewed ingress refresh is retained; recover its exact state before reviewing another.")
+        try:
+            if input("Resume retained ingress refresh? [y/N] ").strip().lower() in ("y", "yes"):
+                resume_ingress_refresh(state)
+        except (OSError, ValueError, KeyError, TypeError, tarfile.TarError) as exc:
+            print(f"Ingress refresh not confirmed: {exc}")
+        except (EOFError, KeyboardInterrupt):
+            print("\nIngress refresh interrupted; inspect retained state before retry.")
+        state = read_installer_state(INSTALLER_STATE)
+    account, helper, retained_helper, status = observe_runtime(state)
+    print(f"Existing AChrix installation: {state['installation']}")
+    print(f"Native service: {status['service_state']}")
+    if status.get("artifact") is not None:
+        print(f"Active artifact: {status['artifact']}")
+    direct = observe_direct_profile(state, status) if state.get("ingress") == "direct" else None
+    downloaded = False
+    if direct is not None:
+        print("Protected direct ingress adapter: " + direct["state"])
+        try:
+            if direct["state"] == "profile-refresh-needed" and not recovering:
+                print("Native update does not replace privileged files. The exact active official release can be reviewed separately.")
+                if github is not None and input("Review the protected ingress refresh? [y/N] ").strip().lower() in ("y", "yes"):
+                    selection = active_official_selection(github, state, status, channel, tag)
+                    run_verified_coordinator(github, selection, "--refresh-ingress")
+                    downloaded = True
+        except (OSError, ValueError, KeyError, TypeError, tarfile.TarError) as exc:
+            print(f"Ingress refresh not confirmed: {exc}")
+        except (EOFError, KeyboardInterrupt):
+            print("\nIngress refresh interrupted; inspect retained state before retry.")
+        # Reobserve after an attempted host review, including a failed or
+        # interrupted refresh. A different active build is not a success claim.
+        if github is not None and not recovering and direct["state"] == "profile-refresh-needed":
+            state = read_installer_state(INSTALLER_STATE)
+            account, helper, retained_helper, status = observe_runtime(state)
+            direct = observe_direct_profile(state, status)
+            print("Current protected ingress adapter: " + direct["state"])
+    # Native preparation and endpoint reachability are independent. Every
+    # reopen can reobserve the configured address without release downloads
+    # or repeated setup, including after an external proxy was corrected.
+    management = unobserved_management()
+    if status.get("running_exact_artifact") and status.get("owned_loopback_listener") and state.get("management_url"):
+        management = probe_runtime_management(account, helper, state["management_url"])
+    if state.get("management_url"):
+        print("Management address: " + state["management_url"])
+        print("Current management endpoint: " + management["state"])
+        print("Administrator sign-in requires separate verification.")
+    print("First-use provisioning is not repeated. Manage updates, recovery and retained-data reinstall in the native operations menu.")
+    print("Offline management command (authorized host operator): " +
+          operator_command(account, helper, "--root", RUNTIME_HOME / "runtime", "menu"))
+    if helper != retained_helper:
+        print("Retained recovery command (after ordinary removal): " +
+              operator_command(account, retained_helper, "--root", RUNTIME_HOME / "runtime", "menu"))
+    opened = False
+    try:
+        if input("Open native installation operations? [y/N] ").strip().lower() in ("y", "yes"):
+            runtime_action(account, helper, "menu")
+            opened = True
+    except (EOFError, KeyboardInterrupt):
+        print("\nCancelled; the existing installation is retained.")
+    return {"state": "existing-installation", "installation": state["installation"],
+            "service_state": status["service_state"], "menu_opened": opened,
+            "management_endpoint": management, "release_downloaded": downloaded, **({"direct_profile": direct} if direct is not None else {})}
+
+
+def first_use_complete(state):
+    """Whether provisioning can be skipped, not proof of current ingress or sign-in."""
+    return (state is not None and state.get("native_prepared") is True and
+            (state.get("ingress") != "direct" or state.get("direct_ingress_verified") is True))
+
+
+def run_verified_coordinator(github, selection, *options):
+    # Use the host's protected sticky temporary directory, not an inherited
+    # caller-controlled TMPDIR, for this explicit root-operated entrypoint.
+    temporary_root = Path("/tmp")
+    info = temporary_root.lstat()
+    require(stat.S_ISDIR(info.st_mode) and info.st_uid == 0 and
+            (not info.st_mode & 0o022 or info.st_mode & stat.S_ISVTX),
+            "The host temporary directory is not protected for installer staging")
+    with tempfile.TemporaryDirectory(prefix="achrix-official-install-", dir=temporary_root) as temporary:
+        protected_root_directory(Path(temporary))
+        result = bootstrap(github, selection, Path(temporary), installer=True)
+        completed = subprocess.run([sys.executable, "-I", result["installer_helper"],
+                                    "--receipt", result["receipt"], "--timeout", str(github.timeout),
+                                    *options], check=False,
+                                   env=host_environment())
+        require(completed.returncode == 0,
+                f"Native host installer stopped (exit {completed.returncode}); inspect the reported stage and resume the exact selection")
+
+
+def launch_install(github, channel, tag, target=None):
+    """Explicit operator launch, not implicit elevation or a generic shell bridge.
+
+    An already prepared installation uses its retained native operations offline.
+    Otherwise the privileged coordinator is obtained exclusively from the exact admitted
+    official release. A fresh private directory prevents executing helpers or
+    reading archives from a lower-privilege user's mutable download path.
+    The coordinator still owns its reviewed host effects and non-root runtime.
+    """
+    require(os.geteuid() == 0, "Host installation needs an authorized root operator; prepare-install is available without elevation")
+    native_target = host_target()
+    require(target is None or target == native_target, "Installer target differs from this native host")
+    state = read_installer_state(INSTALLER_STATE)
+    if first_use_complete(state):
+        # Channel/tag selects new or unfinished first-use provisioning.
+        # Existing management must work offline even when the operator
+        # invokes another channel's current documented install command.
+        require(selection_record(state["selection"]).target == native_target,
+                "Retained installation target differs from this native host")
+        return existing_management(state, github, channel, tag)
+    selection = installer_selection(github, channel, tag, native_target, state)
+    run_verified_coordinator(github, selection)
+    retained = read_installer_state(INSTALLER_STATE)
+    observed = "no-retained-preparation"
+    if retained is not None:
+        require(retained["selection"] == selection.record(),
+                "Observed retained preparation differs from the reviewed release; inspect native state")
+        if retained.get("native_prepared") is True and retained.get("ingress") == "direct":
+            observed = "direct-ingress-observed" if first_use_complete(retained) else "direct-ingress-pending"
+        else:
+            observed = "native-prepared" if retained.get("native_prepared") is True else "preparation-incomplete"
+    endpoint = unobserved_management()
+    try:
+        last_endpoint = (retained or {}).get("last_management_observation")
+        if last_endpoint is not None:
+            endpoint = (unobserved_management("probe-unavailable")
+                        if last_endpoint.get("state") == "probe-unavailable"
+                        else management_observation(json.dumps(last_endpoint)))
+    except (ValueError, TypeError, KeyError, AttributeError):
+        endpoint = unobserved_management("probe-unavailable")
+    return {"selection": selection.record(), "coordinator_exit": 0, "state": observed,
+            "last_management_observation": endpoint,
+            "note": "Observed retained first-use state and last guest endpoint check; not proof of live service, login or public ingress."}
 
 
 def main():
     os.umask(0o077)
     parser = argparse.ArgumentParser(description=__doc__)
     sub = parser.add_subparsers(dest="operation", required=True)
-    for operation in ("resolve", "fetch", "bootstrap"):
+    for operation in ("resolve", "fetch", "bootstrap", "prepare-install", "install"):
         cmd = sub.add_parser(operation)
         cmd.add_argument("--channel", choices=("stable", "development"), required=True)
         cmd.add_argument("--tag", help="exact published release tag; defaults to latest selected channel")
         cmd.add_argument("--target", help="exact download target; defaults to observed GNU/Linux host")
-        cmd.add_argument("--timeout", type=float, default=30, help="network inactivity timeout in seconds")
-        if operation in ("fetch", "bootstrap"):
+        cmd.add_argument("--timeout", type=float, default=DEFAULT_NETWORK_TIMEOUT, help="network inactivity timeout in seconds")
+        if operation in ("fetch", "bootstrap", "prepare-install"):
             cmd.add_argument("--output-dir", type=Path, required=True)
+        if operation == "prepare-install":
+            cmd.add_argument("--check-native", action="store_true", help="run the exact native compatibility preview as the current non-root user")
+            cmd.add_argument("--bindings", nargs=2, metavar=("WEBSITE", "MANAGEMENT"), help="validate both addresses using the selected native artifact")
     args = parser.parse_args()
     try:
         require(0 < args.timeout < float("inf"), "Choose a positive finite network timeout")
+        if args.operation == "prepare-install" and args.bindings:
+            require(args.check_native, "Use --check-native with --bindings")
+        if args.operation == "prepare-install" and args.check_native:
+            require(os.geteuid() != 0, "Run native compatibility preview as an unprivileged operator")
         github = GitHub(args.timeout)
+        if args.operation == "install":
+            result = launch_install(github, args.channel, args.tag, args.target)
+            print(json.dumps(result, sort_keys=True, indent=2))
+            return
         selection = resolve(github, args.channel, args.tag, args.target or host_target())
         if args.operation == "resolve":
             result = selection.record()
         elif args.operation == "fetch":
             result = fetch(github, selection, args.output_dir)
         else:
-            result = bootstrap(github, selection, args.output_dir)
+            result = bootstrap(github, selection, args.output_dir,
+                               installer=args.operation == "prepare-install")
+            if args.operation == "prepare-install" and args.check_native:
+                result["native_preflight"] = native_preflight(Path(result["artifact"]),
+                    selection.sha256, selection=selection, bindings=args.bindings)
         print(json.dumps(result, sort_keys=True, indent=2))
     except (OSError, ValueError, KeyError, TypeError, tarfile.TarError) as exc:
         raise SystemExit(f"AChrix release source: {exc}") from None

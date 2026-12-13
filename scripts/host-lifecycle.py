@@ -316,6 +316,15 @@ class Installation:
             tree, build = self.release(digest)
             if release is not None:
                 release_module().verify_build(build, release)
+                require(release.sha256 == digest, "Selected release differs from staged artifact")
+                # The slot, not the replaceable last-operation record, owns
+                # the exact release locator. It is a hint for an independently
+                # authenticated host-operator review, not privileged authority.
+                receipt_path = destination / "receipt.json"
+                receipt = read_json(receipt_path)
+                if receipt.get("selected_release") != release.record():
+                    receipt["selected_release"] = release.record()
+                    write_json(receipt_path, receipt)
             return tree, build
         with tempfile.TemporaryDirectory(prefix=".achrix-stage-", dir=self.releases) as tmp:
             slot = Path(tmp) / "slot"
@@ -324,10 +333,10 @@ class Installation:
             build = artifact_check.verify(archive, digest, tree)
             if release is not None:
                 release_module().verify_build(build, release)
+                require(release.sha256 == digest, "Selected release differs from staged artifact")
             # Only execute the selected artifact after exact trusted digest
             # and inventory verification; check actual native compatibility.
-            info = json.loads(run([tree / "achrix", "--build-info"], capture=True).stdout)
-            require(info == build, "Compiled artifact identity differs from manifest")
+            release_module().native_build_info(tree / "achrix", build)
             require(not (tree / "storage").exists(), "Artifact must not contain mutable application storage")
             (tree / "storage").symlink_to(self.storage, target_is_directory=True)
             for folder, _, files in os.walk(tree, topdown=False, followlinks=False):
@@ -335,18 +344,21 @@ class Installation:
                     with (Path(folder) / name).open("rb") as stream:
                         os.fsync(stream.fileno())
                 sync_dir(Path(folder))
-            write_json(slot / "receipt.json", {"archive_sha256": digest, "manifest_sha256": sha(tree / "artifact.json"),
-                                               "build": build})
+            receipt = {"archive_sha256": digest, "manifest_sha256": sha(tree / "artifact.json"),
+                       "build": build}
+            if release is not None:
+                receipt["selected_release"] = release.record()
+            write_json(slot / "receipt.json", receipt)
             require(not destination.exists(), "Release appeared during staging; inspect the retained target")
             os.rename(slot, destination)
             sync_dir(self.releases)
         return self.release(digest, verify=False)
 
-    def argv(self, tree):
+    def argv(self, tree, *, port=None):
         return ["/usr/bin/env", "-u", "ACHRIX_MIGRATION_TARGET", "-u", "ACHRIX_EXPECT_TOPOLOGY_REVISION",
                 "-u", "ACHRIX_OFFLINE_MIGRATION", f"APP_BASE_PATH={tree}",
                 f"ACHRIX_TOPOLOGY_FILE={self.topology_path}", "SERVER_HOST=127.0.0.1",
-                f"SERVER_PORT={self.config['port']}"]
+                f"SERVER_PORT={self.config['port'] if port is None else port}"]
 
     def maintenance_idle(self):
         state = unit_state(self.maintenance_unit)
@@ -374,9 +386,9 @@ class Installation:
                 "Native plan differs from selected installation/build")
         return result
 
-    def unit_bytes(self):
+    def unit_bytes(self, *, port=None):
         tree = self.current
-        argv = self.argv(tree) + [tree / "achrix"]
+        argv = self.argv(tree, port=port) + [tree / "achrix"]
         # ':' disables systemd environment substitution in this fixed argv.
         command = " ".join(systemd_string(a) for a in argv[1:])
         return ("[Unit]\n"
@@ -515,6 +527,140 @@ class Installation:
                 listener.bind(("127.0.0.1", self.config["port"]))
         except OSError as exc:
             raise HostError(f"Selected loopback port is still occupied after drain: {exc}") from None
+
+    def first_port(self, digest, previous_port, port, *, yes=False, expected_review=None):
+        """Review or resume a port change before the first verified activation.
+
+        The existing native transition file retains the original migration
+        receipt and exact config/unit change. No data or artifact is removed.
+        """
+        exact_digest(digest)
+        require(1 <= previous_port <= 65535 and 1 <= port <= 65535 and previous_port != port,
+                "Choose two distinct valid backend ports")
+        request = {"kind": "first-port", "candidate": digest,
+                   "previous_port": previous_port, "port": port}
+        tree, build = self.release(digest)
+        pending = read_json(self.pending) if self.pending.exists() else None
+        last = read_json(self.last) if self.last.exists() else None
+        configuration = self.configuration_identity()
+        # The coordinator may have lost the acknowledgement after the port
+        # change committed, while an independent native activation finished.
+        # Recognize the settled exact configuration before testing whether
+        # a *new* first-use port change would be permitted. No native write,
+        # migration, start or database plan is necessary to acknowledge it.
+        if (self.config["port"] == port and pending is None and last is not None
+                and last.get("kind", "apply") == "apply" and last["phase"] == "verified"):
+            require(last["previous"] is None and last["candidate"] == digest
+                    and last["configuration"] == configuration and not last.get("web")
+                    and last["plan"]["installation"] == self.config["installation"]
+                    and last["plan"]["build"] == build and self.active() == digest,
+                    "Verified activation differs from the retained first-use port proposal")
+            self.owned_unit()
+            require(self.unit_path.is_file(), "Verified first-use service definition is missing")
+            print(json.dumps({**request, "installation": self.config["installation"],
+                              "state": "configured"}))
+            return
+        plan = self.native_plan(tree, build)
+        require(not plan["registered_sites"] and plan["configured_sites"] == 1
+                and plan["installation"] == self.config["installation"],
+                "First-use port recovery requires the original unregistered single-site installation")
+        require(self.active() in (None, digest), "First-use artifact differs from the selected build")
+        if pending is not None and pending.get("kind") == "first-port":
+            record = pending
+            require(all(record[key] == value for key, value in request.items()),
+                    "Resume the exact retained first-use port change")
+        else:
+            require(not (pending is not None and last is not None),
+                    "Resolve the existing native transition before port recovery")
+            prior = pending if pending is not None else last
+            location = "pending" if pending is not None else "last" if last is not None else None
+            if prior is not None:
+                require(prior.get("kind", "apply") == "apply" and prior["previous"] is None
+                        and prior["candidate"] == digest and prior["configuration"] == configuration
+                        and not prior.get("web")
+                        and prior["phase"] in ("prepared", "migrating", "switching", "activation_pending")
+                        and (location != "last" or prior["phase"] == "activation_pending"),
+                        "Port recovery is available only before a verified first activation; retain the existing installation and resolve its port")
+                self.validate_update_plan(prior, plan, complete=prior["phase"] == "activation_pending")
+            else:
+                require(self.active() is None and not self.unit_path.exists(),
+                        "Existing native activation has no first-use recovery record")
+            unit = self.owned_unit()
+            if self.config["port"] == port:
+                # A completed native change can precede its coordinator's
+                # durable acknowledgement. Observe it without another write.
+                print(json.dumps({**request, "installation": self.config["installation"],
+                                  "state": "configured"}))
+                return
+            require(self.config["port"] == previous_port, "Retained backend port differs from the review")
+            require(not self.listener_matches(unit, digest),
+                    "The owned service already has its listener; finish the exact first activation")
+            record = {**request, "phase": "prepared", "configuration": configuration,
+                      "config": self.config, "native_plan": plan, "prior": prior,
+                      "prior_location": location, "unit_present": self.unit_path.exists()}
+        old_config = record["config"]
+        new_config = {**old_config, "port": port}
+        new_host = hashlib.sha256((json.dumps(new_config, sort_keys=True, indent=2) + "\n").encode()).hexdigest()
+        new_identity = {**record["configuration"], "host": new_host}
+        require(old_config["port"] == previous_port and self.config in (old_config, new_config)
+                and configuration in (record["configuration"], new_identity)
+                and plan == record["native_plan"],
+                "Protected first-use configuration or physical native plan changed during port recovery")
+        prior = record["prior"]
+        location = record["prior_location"]
+        updated = {**prior, "configuration": new_identity} if prior is not None else None
+        if location == "last":
+            require(last in (prior, updated), "Retained first activation receipt changed")
+        else:
+            require(last is None, "Unexpected native activation receipt during port recovery")
+        review = hashlib.sha256(json.dumps(record, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+        if not yes:
+            print(json.dumps({**request, "installation": self.config["installation"],
+                              "state": "review", "review_digest": review}))
+            return
+        require(expected_review == review, "First-use port review changed; inspect the exact plan")
+        if pending != record:
+            write_json(self.pending, record)
+        # The pending-file service condition inhibits starts across this
+        # change. Check both exact unit images on interrupted reentry.
+        self.maintenance_idle()
+        unit = unit_state(self.unit)
+        if record["unit_present"]:
+            require(not self.unit_path.is_symlink() and self.unit_path.is_file()
+                    and self.unit_path.read_bytes() in (self.unit_bytes(port=previous_port), self.unit_bytes(port=port)),
+                    "Retained first-use service definition changed during port recovery")
+        else:
+            require(not self.unit_path.exists() and not self.unit_path.is_symlink()
+                    and unit["LoadState"] == "not-found", "Unexpected first-use service definition")
+        if unit["LoadState"] != "not-found":
+            require(unit.get("FragmentPath") and Path(unit["FragmentPath"]).resolve() == self.unit_path
+                    and not unit.get("DropInPaths"), "A different service owns the selected unit")
+            if unit.get("MainPID", "0") != "0":
+                require(self.pid_matches(unit, digest), "Running service does not match the first-use artifact")
+            if unit["ActiveState"] not in ("inactive", "failed") or unit.get("MainPID", "0") != "0":
+                systemctl("stop", self.unit)
+            unit = unit_state(self.unit)
+            require(unit["ActiveState"] in ("inactive", "failed") and unit.get("MainPID", "0") == "0",
+                    "Owned first-use service has not drained")
+        if self.config != new_config:
+            write_json(self.config_file, new_config)
+            self.config = new_config
+        require(self.configuration_identity() == new_identity, "First-use port configuration was not confirmed")
+        if record["unit_present"]:
+            content = self.unit_bytes()
+            if self.unit_path.read_bytes() != content:
+                write_atomic(self.unit_path, content)
+            self.unit_path.chmod(0o644)
+            systemctl("daemon-reload")
+        self.owned_unit()
+        if location == "pending":
+            write_json(self.pending, updated)
+        else:
+            if location == "last":
+                write_json(self.last, updated)
+            self.pending.unlink()
+            sync_dir(self.root)
+        print(json.dumps({**request, "installation": self.config["installation"], "state": "configured"}))
 
     def preview(self, digest, plan):
         return {"installation": self.config["installation"], "service": self.unit,
@@ -707,6 +853,8 @@ class Installation:
     def transition_summary(receipt):
         value = {"kind": receipt.get("kind", "apply"), "artifact": receipt.get("candidate"),
                  "phase": receipt["phase"]}
+        if value["kind"] == "first-port":
+            value.update(previous_port=receipt["previous_port"], port=receipt["port"])
         if value["kind"] == "apply":
             value["previous_artifact"] = receipt["previous"]
             if receipt.get("web"):
@@ -721,19 +869,62 @@ class Installation:
                 value[value["kind"] + "_result"] = receipt["result"]
         return value
 
+    def active_release_locator(self, digest, build):
+        # A local archive remains a valid native update without an official
+        # release locator. Do not turn optional provenance into an update gate.
+        try:
+            receipt = read_json(self.releases / digest / "receipt.json")
+            record = receipt.get("selected_release")
+            if record is None and self.last.exists():
+                last = read_json(self.last)
+                if last.get("candidate") == digest and last.get("kind", "apply") == "apply":
+                    record = last.get("selected_release")
+            if record is None:
+                return None
+            selection = release_module().selection_record(record)
+            release_module().verify_build(build, selection)
+            return selection.record() if selection.sha256 == digest else None
+        except (OSError, KeyError, TypeError, ValueError, HostError):
+            return None
+
+    def direct_profile_files(self, tree):
+        """Return only observed exact public adapter hashes; no host authority."""
+        try:
+            expected = read_json(tree / "artifact.json")["files"]
+            actual = {}
+            for name in release_module().DIRECT_INGRESS_FILES:
+                path = tree / name
+                record = expected[name]
+                if path.is_symlink() or not path.is_file() or path.stat().st_size != record["bytes"]:
+                    return None
+                digest = sha(path)
+                if digest != record["sha256"]:
+                    return None
+                actual[name] = digest
+            return actual
+        except (OSError, KeyError, TypeError, ValueError, HostError):
+            return None
+
+
     def observe(self, stable=True):
         # A busy observation does not claim the current link and running
         # executable are an atomic pair during a switch or removal.
-        digest = self.active() if stable else None
-        state = self.owned_unit() if stable else unit_state(self.unit)
+        recovering_port = stable and self.pending.exists() and read_json(self.pending).get("kind") == "first-port"
+        verified = stable and not recovering_port
+        digest = self.active() if verified else None
+        state = self.owned_unit() if verified else unit_state(self.unit)
         value = {"installation": self.config["installation"], "unit": self.unit, "artifact": digest,
+                 "backend_port": self.config["port"] if verified else None,
                  "operation_lock": "idle" if stable else "busy",
                  "service_state": state["ActiveState"], "service_result": state.get("Result"),
                  "enabled": state.get("UnitFileState"),
-                 "running_exact_artifact": bool(digest and self.pid_matches(state, digest)) if stable else None,
-                 "owned_loopback_listener": bool(digest and self.listener_matches(state, digest)) if stable else None}
+                 "running_exact_artifact": bool(digest and self.pid_matches(state, digest)) if verified else None,
+                 "owned_loopback_listener": bool(digest and self.listener_matches(state, digest)) if verified else None}
         if digest:
-            value["build"] = self.release(digest, verify=False)[1]
+            tree, build = self.release(digest, verify=False)
+            value["build"] = build
+            value["direct_profile_files"] = self.direct_profile_files(tree)
+            value["active_release"] = self.active_release_locator(digest, build)
         value["maintenance_service_state"] = unit_state(self.maintenance_unit)["ActiveState"]
         for path, field in ((self.pending, "pending_transition"), (self.last, "last_transition")):
             if not path.exists():
@@ -945,13 +1136,18 @@ class Installation:
                 "Native restore result does not match the reviewed source/target")
         return result
 
-    def setup(self, site=None):
+    def setup(self, site=None, public_url=None, management_url=None):
         require(not self.pending.exists() and not self.pending_activation(),
                 "Resume the pending transition before setup")
         digest = self.active()
         require(digest is not None, "Install an exact artifact first")
         tree, _ = self.release(digest)
-        self.native(tree, "achrix:setup", *(["--site", site] if site else []), interactive=True)
+        args = ["achrix:setup"]
+        for key, value in (("--site", site), ("--public-url", public_url),
+                           ("--management-url", management_url)):
+            if value is not None:
+                args.extend((key, value))
+        self.native(tree, *args, interactive=True)
 
     def diagnostics(self, site=None, summary=False):
         digest = self.active()
@@ -1595,6 +1791,12 @@ def main():
     configure.add_argument("--environment", type=Path, required=True)
     configure.add_argument("--port", type=int, required=True)
     configure.add_argument("--health-host", default="127.0.0.1")
+    first_port = sub.add_parser("first-port", help="review or resume a first-use backend port change")
+    first_port.add_argument("--sha256", required=True)
+    first_port.add_argument("--previous-port", type=int, required=True)
+    first_port.add_argument("--port", type=int, required=True)
+    first_port.add_argument("--yes", action="store_true")
+    first_port.add_argument("--expected-review")
     for name in ("plan", "apply"):
         operation = sub.add_parser(name)
         operation.add_argument("--artifact", type=Path)
@@ -1642,6 +1844,11 @@ def main():
     restart.add_argument("--health-timeout", type=float, default=30)
     setup = sub.add_parser("setup")
     setup.add_argument("--site")
+    setup.add_argument("--public-url")
+    setup.add_argument("--management-url")
+    diagnostics = sub.add_parser("diagnostics")
+    diagnostics.add_argument("--site")
+    diagnostics.add_argument("--summary-json", action="store_true")
     remove = sub.add_parser("remove")
     remove.add_argument("--yes", action="store_true")
     args = parser.parse_args()
@@ -1695,13 +1902,20 @@ def main():
                     result = web.review(principal, site, task, operation)[0] if args.command == "web-review" else web.dispatch(
                         principal, site, task, operation, args.expected_review)
                     print(json.dumps(result))
+            elif args.command == "first-port":
+                install.first_port(args.sha256, args.previous_port, args.port,
+                                   yes=args.yes, expected_review=args.expected_review)
             elif args.command in ("plan", "apply"):
                 archive, digest, release = selected_artifact(args.artifact, args.sha256, args.release_receipt)
                 install.apply(archive, digest, getattr(args, "yes", False),
                               getattr(args, "health_timeout", 30), args.command == "plan", release,
                               getattr(args, "expected_review", None))
             elif args.command == "setup":
-                install.setup(args.site)
+                install.setup(args.site, args.public_url, args.management_url)
+            elif args.command == "diagnostics":
+                result = install.diagnostics(args.site, args.summary_json)
+                if args.summary_json:
+                    print(json.dumps(result))
             elif args.command in ("capture", "restore"):
                 mode = "plan" if args.plan else "cancel" if args.cancel else "apply" if args.yes else "review"
                 install.site_operation(args.command, args.site,

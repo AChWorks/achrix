@@ -12,6 +12,13 @@ use std::{
 use uuid::Uuid;
 
 pub(crate) mod capture;
+mod postgres;
+
+/// Inspect one explicitly supplied first-use database using the same protected
+/// native connection and archive tools as capture/restore. No data changes.
+pub fn installation_database_probe(dsn: &str) -> Result<serde_json::Value> {
+    postgres::probe(dsn)
+}
 
 #[derive(Clone, Copy)]
 pub(crate) struct OfflineMaintenance;

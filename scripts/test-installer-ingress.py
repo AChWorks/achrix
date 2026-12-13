@@ -1,0 +1,940 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: MPL-2.0
+"""Direct ingress rendering and optional real isolated TLS/reader fixture."""
+import fcntl
+import hashlib
+import http.client
+import http.server
+import importlib.util
+import json
+import os
+import pwd
+from pathlib import Path
+import socket
+import ssl
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+import unittest
+from unittest.mock import patch
+import uuid
+
+spec = importlib.util.spec_from_file_location('ingress', Path(__file__).with_name('installer-ingress.py'))
+ingress = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(ingress)
+PROFILE = Path(__file__).resolve().parent.parent / 'profiles/nginx'
+
+
+def port():
+    with socket.socket() as s:
+        s.bind(('127.0.0.1', 0))
+        return s.getsockname()[1]
+
+
+class RendererTests(unittest.TestCase):
+    def test_same_origin_segment_precedence(self):
+        value = ingress.render({'public_url': 'https://site.test/',
+                                'management_url': 'https://site.test/admin'},
+                               8010, '/fixture/publication', PROFILE,
+                               {'site.test': ('/fixture/cert', '/fixture/key')}, ['127.0.0.1'])
+        self.assertEqual(value.count('server {'), 1)
+        self.assertIn('location = "/admin"', value)
+        self.assertIn('location ^~ "/admin/"', value)
+        self.assertIn('location / {', value)
+        self.assertIn('client_max_body_size 0;', value)
+        self.assertNotIn('alias ', value)
+
+    def test_separate_origins_and_unclaimed_paths(self):
+        value = ingress.render({'public_url': 'https://site.test/news',
+                                'management_url': 'https://admin.test/ops'},
+                               8010, '/fixture/publication', PROFILE,
+                               {'site.test': ('/fixture/cert', '/fixture/key'),
+                                'admin.test': ('/fixture/cert2', '/fixture/key2')}, ['127.0.0.1', '::1'])
+        self.assertEqual(value.count('server {'), 2)
+        self.assertEqual(value.count('location / { return 404; }'), 2)
+        self.assertIn('listen [::1]:443 ssl;', value)
+
+    def test_ambiguous_or_unreviewed_ingress_not_rendered(self):
+        for bindings in ({'public_url':'https://site.test/', 'management_url':'https://site.test/'},
+                         {'public_url':'https://site.test/', 'management_url':'http://site.test/admin'}):
+            with self.assertRaises(ingress.IngressError):
+                ingress.render(bindings, 8010, '/fixture/pub', PROFILE,
+                               {'site.test': ('/fixture/cert', '/fixture/key')}, ['127.0.0.1'])
+        with self.assertRaisesRegex(ingress.IngressError, 'certificate'):
+            ingress.render({'public_url':'https://site.test/', 'management_url':'https://site.test/admin'},
+                           8010, '/fixture/pub', PROFILE, {}, ['127.0.0.1'])
+
+    def test_dns_and_port_observation_are_not_activation(self):
+        def resolve(host, port, **kwargs):
+            return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("192.0.2.8", port)),
+                    (socket.AF_INET6, socket.SOCK_STREAM, 6, "", ("2001:db8::8", port, 0, 0))]
+        self.assertEqual(ingress.resolve_origin("site.test", 443, ["192.0.2.8", "2001:db8::8"], resolver=resolve)["state"], "matches-expected")
+        self.assertEqual(ingress.resolve_origin("site.test", 443, ["192.0.2.8"], resolver=resolve)["state"], "differs-from-expected")
+        self.assertEqual(ingress.resolve_origin("site.test", 443, resolver=resolve)["state"], "observed")
+        def failure(*args, **kwargs):
+            raise socket.gaierror("fixture not resolved")
+        self.assertEqual(ingress.resolve_origin("site.test", 443, resolver=failure)["state"], "unresolved")
+        with socket.socket() as listener:
+            listener.bind(("127.0.0.1", 0)); listener.listen()
+            selected = listener.getsockname()[1]
+            self.assertEqual(ingress.listen_observation("127.0.0.1", selected)["state"], "occupied")
+        self.assertEqual(ingress.listen_observation("127.0.0.1", selected)["state"], "available-at-probe")
+
+    def test_plan_explains_missing_certificate_without_claiming_activation(self):
+        selected = port()
+        report = ingress.plan({"public_url": f"https://127.0.0.1:{selected}/",
+                               "management_url": f"https://127.0.0.1:{selected}/management"},
+                              8010, "/fixture/publication", PROFILE, {}, ["127.0.0.1"],
+                              expected_dns=["127.0.0.1"])
+        self.assertFalse(report["host_effects"])
+        self.assertFalse(report["activation_verified"])
+        self.assertIsNone(report["configuration"])
+        self.assertEqual(report["dns"][0]["state"], "matches-expected")
+        self.assertEqual(report["certificates"][0]["state"], "not-provided")
+        self.assertTrue(report["remaining"])
+
+    def test_nginx_ignored_server_is_not_a_verified_configuration(self):
+        conflict = subprocess.CompletedProcess(["nginx", "-t"], 0, b"",
+            b'nginx: [warn] conflicting server name "site.test" on 0.0.0.0:443, ignored\n'
+            b'nginx: configuration file test is successful\n')
+        result = ingress.configuration_observation(conflict)
+        self.assertTrue(result["ignored_server_name"])
+        self.assertFalse(result["shared_configuration_verified"])
+        self.assertEqual(result["state"], "candidate-config-conflict")
+        harmless = subprocess.CompletedProcess(["nginx", "-t"], 0, b"",
+            b"nginx: [warn] a separate non-conflicting native diagnostic")
+        result = ingress.configuration_observation(harmless)
+        self.assertEqual(result["state"], "candidate-config-verified")
+        self.assertFalse(result["shared_configuration_verified"])
+
+    @unittest.skipUnless(os.environ.get("ACHRIX_TEST_NGINX"),
+                         "requires an isolated native Nginx configuration check")
+    def test_real_nginx_duplicate_server_warning_is_not_acceptance(self):
+        selected = port()
+        config = (f"server {{ listen 127.0.0.1:{selected}; server_name conflict.example.test; "
+                  "location / { return 200; } }")
+        nginx = os.environ["ACHRIX_TEST_NGINX"]
+        single = ingress.check_rendered_configuration(config, nginx)
+        self.assertEqual(single["state"], "candidate-config-verified", single)
+        duplicate = ingress.check_rendered_configuration(config + "\n" + config, nginx)
+        self.assertEqual(duplicate["exit_code"], 0, duplicate)
+        self.assertEqual(duplicate["state"], "candidate-config-conflict", duplicate)
+        self.assertTrue(duplicate["ignored_server_name"])
+        self.assertFalse(duplicate["shared_configuration_verified"])
+
+    def test_exact_native_start_and_literal_new_paths(self):
+        argv = ["/usr/sbin/nginx", "-g", "daemon on; master_process on;", "-c", "/etc/nginx/my config"]
+        result = ingress.systemd_reader_command(argv, "/srv/site publication", "/opt/ingress.py", "/usr/bin/python3")
+        self.assertEqual(result, ["/usr/bin/python3", "-I", "/opt/ingress.py", "reader-start",
+                                  "/srv/site publication", "--", *argv])
+        override = ingress.systemd_reader_override(argv, "/srv/site publication", "/opt/ingress.py", "/usr/bin/python3")
+        self.assertEqual(override.count("ExecStart="), 2)
+        self.assertIn('"daemon on; master_process on;"', override)
+        self.assertIn('"/etc/nginx/my config"', override)
+        override = ingress.systemd_reader_override(
+            ["/usr/sbin/nginx", "-g", "value $FOO %literal"], "/srv/$site%", "/opt/ingress.py", "/usr/bin/python3")
+        self.assertIn('"/srv/$$site%%"', override)
+        self.assertIn('"value $FOO %%literal"', override)
+
+    def test_acquisition_refuses_busy_or_replaced_directory_inode(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "publication"
+            root.mkdir()
+            fd = os.open(root, os.O_RDONLY | os.O_DIRECTORY)
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                with self.assertRaisesRegex(ingress.IngressError, "maintenance owns"):
+                    ingress.acquire_reader_lease(root)
+            finally:
+                os.close(fd)
+            native_flock = fcntl.flock
+            def replace_before_lock(fd, flags):
+                root.rename(root.with_name("old-publication"))
+                root.mkdir()
+                return native_flock(fd, flags)
+            with patch.object(ingress.fcntl, "flock", side_effect=replace_before_lock):
+                with self.assertRaisesRegex(ingress.IngressError, "root changed"):
+                    ingress.acquire_reader_lease(root)
+            new = ingress.acquire_reader_lease(root)
+            try:
+                self.assertEqual(os.fstat(new).st_ino, root.stat().st_ino)
+            finally:
+                os.close(new)
+
+
+    def test_native_service_argv_is_observed_not_guessed(self):
+        args = ["/usr/sbin/nginx", "-g", "daemon on; master_process on;"]
+        replies = [{"data": ["/org/freedesktop/systemd1/unit/nginx_2eservice"]},
+                   {"data": [[args[0], args, [], 0, 0, 0, 0, 0, 0, 0]]}]
+        def completed(payload):
+            return subprocess.CompletedProcess([], 0, json.dumps(payload).encode(), b"")
+        runner = lambda argv, **kwargs: completed(replies.pop(0))
+        observed = ingress.unit_start_observation("nginx.service", runner=runner)
+        self.assertEqual(observed["argv"], args)
+        replies = [{"data": ["/org/freedesktop/systemd1/unit/nginx_2eservice"]},
+                   {"data": [[args[0], args, ["ignore-failure"], 0, 0, 0, 0, 0, 0, 0]]}]
+        with self.assertRaisesRegex(ingress.IngressError, "explicit operator review"):
+            ingress.unit_start_observation("nginx.service", runner=runner)
+
+    def test_read_only_configuration_never_executes_other_service_commands(self):
+        original = ["/usr/sbin/nginx", "-g", "daemon on; master_process on;"]
+        wrapped = ingress.systemd_reader_command(original, "/srv/publication", "/opt/ingress.py")
+        self.assertEqual(ingress.native_nginx_argv(wrapped, "/srv/publication", "/opt/ingress.py"), original)
+        for invalid in (["/bin/sh", "-c", "anything"], ["/usr/sbin/nginx", "-s", "reload"],
+                        ["/usr/sbin/nginx", "-g"], wrapped):
+            with patch.object(ingress.subprocess, "run") as run:
+                with self.assertRaises(ingress.IngressError):
+                    ingress.checked_service_configuration(invalid, "/fixture/include")
+                run.assert_not_called()
+
+    def test_full_config_needs_selected_include_and_native_success(self):
+        include = Path("/fixture/achrix.conf")
+        command = ["/usr/sbin/nginx", "-g", "daemon on; master_process on;"]
+        def native(stdout, stderr=b"", code=0):
+            def run(argv, **kwargs):
+                self.assertEqual(argv, [*command, "-T"])
+                return subprocess.CompletedProcess(argv, code, stdout, stderr)
+            return run
+        observation = ingress.checked_service_configuration(
+            command, include, runner=native(b"# configuration file /fixture/achrix.conf:\n"))
+        self.assertTrue(observation["shared_configuration_verified"])
+        self.assertFalse(observation["activation_verified"])
+        observation = ingress.checked_service_configuration(
+            command, include, runner=native(b"# configuration file /fixture/other.conf:\n"))
+        self.assertEqual(observation["state"], "candidate-include-not-loaded")
+        self.assertFalse(observation["shared_configuration_verified"])
+        observation = ingress.checked_service_configuration(
+            command, include, runner=native(b"# configuration file /fixture/achrix.conf:\n",
+                                            b"conflicting server name site.test ignored"))
+        self.assertFalse(observation["shared_configuration_verified"])
+
+    def test_service_reader_inventory_checks_all_pids_and_stable_invocation(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            info = root.stat()
+            before = {"main_pid": 100, "cgroup": "/system.slice/nginx.service",
+                      "invocation": "first", "processes": {100: 1000, 101: 1001}}
+            observed = {"state": "selected-readers-observed",
+                        "root": {"device": info.st_dev, "inode": info.st_ino}, "readers": []}
+            def observe(path, pids):
+                self.assertEqual(path, root)
+                self.assertEqual(set(pids), {100, 101})
+                return observed
+            result = ingress.service_reader_observation(
+                root, "nginx.service", snapshot=lambda unit: before, observe=observe)
+            self.assertTrue(result["complete_inventory_verified"])
+            self.assertEqual(result["inventory_scope"], "selected-systemd-unit")
+            snapshots = iter([before, {**before, "invocation": "second"}])
+            result = ingress.service_reader_observation(
+                root, "nginx.service", snapshot=lambda unit: next(snapshots), observe=observe)
+            self.assertEqual(result["state"], "service-inventory-changed")
+            self.assertFalse(result["complete_inventory_verified"])
+            result = ingress.service_reader_observation(
+                root, "nginx.service", snapshot=lambda unit: before,
+                observe=lambda path, pids: {**observed, "state": "reader-enrollment-unverified"})
+            self.assertFalse(result["complete_inventory_verified"])
+
+
+    def test_adapter_review_checks_exact_file_identity_without_claiming_release_trust(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            profile = Path(tmp)
+            files = {}
+            for name, path in (("publication.js", "profiles/nginx/publication.js"),
+                               ("static-location.conf", "profiles/nginx/static-location.conf"),
+                               ("installer-ingress.py", "scripts/installer-ingress.py")):
+                data = name.encode()
+                (profile / name).write_bytes(data)
+                files[path] = {"bytes": len(data), "sha256": hashlib.sha256(data).hexdigest()}
+            result = ingress.adapter_observation(profile, {"files": files})
+            self.assertTrue(result["matches_supplied_manifest"])
+            self.assertFalse(result["manifest_identity_verified"])
+            (profile / "publication.js").write_text("changed")
+            result = ingress.adapter_observation(profile, {"files": files})
+            self.assertFalse(result["matches_supplied_manifest"])
+            self.assertEqual(result["files"][0]["content"], "differs-from-manifest")
+
+    def test_reader_diagnostic_distinguishes_selected_process_and_inode(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "publication"; root.mkdir()
+            other = Path(tmp) / "other"; other.mkdir()
+            fd = os.open(root, os.O_RDONLY | os.O_DIRECTORY)
+            # A stable, owned disposable child avoids self-inspection's
+            # transient directory FD while enumerating /proc/self/fd.
+            child = subprocess.Popen([sys.executable, "-c",
+                                      "import sys; print('ready',flush=True); sys.stdin.read()"],
+                                     pass_fds=(fd,), stdin=subprocess.PIPE,
+                                     stdout=subprocess.PIPE, text=True)
+            try:
+                self.assertEqual(child.stdout.readline().strip(), "ready")
+                result = ingress.reader_lease_observation(root, [child.pid])
+                self.assertEqual(result["readers"][0]["state"], "no-shared-lease-observed")
+                fcntl.flock(fd, fcntl.LOCK_SH)
+                result = ingress.reader_lease_observation(root, [child.pid])
+                self.assertEqual(result["state"], "selected-readers-observed")
+                self.assertFalse(result["complete_inventory_verified"])
+                result = ingress.reader_lease_observation(other, [child.pid])
+                self.assertEqual(result["readers"][0]["state"], "no-shared-lease-observed")
+            finally:
+                child.communicate(timeout=5)
+                os.close(fd)
+
+    def test_guest_probe_rejects_redirects_wrong_route_and_false_success(self):
+        class Guest(http.server.BaseHTTPRequestHandler):
+            def do_GET(self):
+                if self.path == "/redirect":
+                    self.send_response(302)
+                    self.send_header("Location", "/management")
+                    self.end_headers()
+                    return
+                self.send_response(200); self.end_headers()
+                if self.path == "/wrong":
+                    self.wfile.write(b"<html>not management</html>")
+                    return
+                props = {"address": f"http://127.0.0.1:{self.server.server_port}/management",
+                         "screen": "login", "scope": "site", "csrf": "fixture-secret"}
+                self.wfile.write(('<script data-page="app" type="application/json">' +
+                                  json.dumps({"component": "Management", "props": props}) +
+                                  '</script>').encode())
+            def log_message(self, *args):
+                pass
+        with http.server.ThreadingHTTPServer(("127.0.0.1", 0), Guest) as server:
+            thread = threading.Thread(target=server.serve_forever, daemon=True); thread.start()
+            try:
+                url = f"http://127.0.0.1:{server.server_port}"
+                result = ingress.probe_management(url + "/management")
+                self.assertEqual(result["state"], "guest-management-verified")
+                self.assertFalse(result["administrator_login_verified"])
+                self.assertNotIn("fixture-secret", json.dumps(result))
+                for path in ("/wrong", "/other"):
+                    self.assertEqual(ingress.probe_management(url + path)["state"], "unexpected-management-page")
+                self.assertEqual(ingress.probe_management(url + "/redirect")["http_status"], 302)
+            finally:
+                server.shutdown(); thread.join(timeout=5)
+
+    @unittest.skipUnless(os.environ.get('ACHRIX_TEST_NGINX') and os.environ.get('ACHRIX_TEST_NJS_MODULE'),
+                         'requires the isolated Nginx/njs fixture tools')
+    def test_real_direct_tls_routes_and_inherited_reader_lease(self):
+        class Backend(http.server.BaseHTTPRequestHandler):
+            def do_GET(self):
+                self.send_response(200)
+                self.end_headers()
+                if self.path == "/management/guest":
+                    address = "https://" + self.headers["Host"] + self.path
+                    self.wfile.write(('<script data-page="app" type="application/json">' +
+                                      json.dumps({"component": "Management", "props": {"address": address, "scope": "site", "screen": "login"}}) +
+                                      '</script>').encode())
+                else:
+                    self.wfile.write(('management:' + self.path + ':' + self.headers['X-Forwarded-Proto']).encode())
+            def log_message(self, *args):
+                pass
+        nginx = Path(os.environ['ACHRIX_TEST_NGINX']).resolve(strict=True)
+        module = Path(os.environ['ACHRIX_TEST_NJS_MODULE']).resolve(strict=True)
+        with tempfile.TemporaryDirectory(prefix='achrix-ingress-fixture-') as tmp:
+            work = Path(tmp)
+            body = work / 'body'; body.mkdir()
+            root_fixture = os.geteuid() == 0
+            user_directive = ""
+            if root_fixture:
+                # The real root master must serve through a distinct non-root
+                # worker and the actual installer publication layout.
+                work.chmod(0o711)
+                runtime = pwd.getpwnam("nobody")
+                reader = pwd.getpwnam("www-data")
+                self.assertNotEqual(runtime.pw_uid, reader.pw_uid)
+                user_directive = "user " + reader.pw_name + ";"
+                home = work / "runtime"
+                home.mkdir(mode=0o700)
+                os.chown(home, runtime.pw_uid, runtime.pw_gid)
+                installer_spec = importlib.util.spec_from_file_location(
+                    "install_host_fixture", Path(__file__).with_name("install-host.py"))
+                installer = importlib.util.module_from_spec(installer_spec)
+                installer_spec.loader.exec_module(installer)
+                state = {"installation": str(uuid.uuid4()), "site": str(uuid.uuid4()),
+                         "ingress": "direct", "public_url": "https://site.test/",
+                         "management_url": "https://site.test/management", "topology_digest": "fixture-reviewed"}
+                def runtime_run(account, argv):
+                    return subprocess.run(["runuser", "-u", account.pw_name, "--", *map(str, argv)],
+                                          capture_output=True, check=True)
+                with patch.object(installer, "HOME", home), patch.object(installer, "user_run", runtime_run):
+                    topology = installer.initial_topology(state, {"control": "fixture", "site": "fixture"})
+                    installer.prepare_site_roots(state, runtime, topology)
+                    publication = installer.direct_publication_root(state)
+                runtime_run(runtime, [sys.executable, "-c",
+                    "import pathlib,sys; pathlib.Path(sys.argv[1]).write_text('private fixture')",
+                    home / "private" / "record"])
+                self.assertNotEqual(subprocess.run(["runuser", "-u", reader.pw_name, "--",
+                    "cat", str(home / "private" / "record")], capture_output=True).returncode, 0)
+            else:
+                publication = work / 'publication'
+                publication.mkdir()
+            make_tree = """import hashlib, os, pathlib, sys
+os.umask(0o022)
+publication = pathlib.Path(sys.argv[1])
+tree = publication / 'objects' / sys.argv[2]
+tree.mkdir(parents=True)
+(publication / 'current').symlink_to(tree.relative_to(publication))
+for route in ('/', '/management', '/management-other'):
+    digest = hashlib.sha256(route.encode()).hexdigest()
+    leaf = tree / digest[:2] / digest[2:4] / digest
+    leaf.parent.mkdir(parents=True, exist_ok=True)
+    leaf.with_suffix('.key').write_text(route)
+    leaf.with_suffix('.html').write_text('public:' + route)
+"""
+            argv = [sys.executable, "-c", make_tree, publication, str(uuid.uuid4())]
+            if root_fixture:
+                runtime_run(runtime, argv)
+            else:
+                subprocess.run(list(map(str, argv)), check=True)
+            cert, key = work / 'cert.pem', work / 'key.pem'
+            subprocess.run(['openssl', 'req', '-x509', '-newkey', 'rsa:2048', '-nodes', '-days', '1',
+                            '-subj', '/CN=site.test', '-addext', 'subjectAltName=DNS:site.test,IP:127.0.0.1',
+                            '-keyout', str(key), '-out', str(cert)], check=True, capture_output=True)
+            context = ssl.create_default_context(cafile=str(cert))
+            self.assertEqual(ingress.certificate_observation("site.test", cert, key, ca_file=cert)["state"], "verified")
+            self.assertEqual(ingress.certificate_observation("127.0.0.1", cert, key, ca_file=cert)["state"], "verified")
+            self.assertEqual(ingress.certificate_observation("other.test", cert, key, ca_file=cert)["state"], "chain-name-or-lifetime-unverified")
+            self.assertEqual(ingress.certificate_observation("site.test", cert, key)["state"], "chain-name-or-lifetime-unverified")
+            self.assertEqual(ingress.certificate_observation("site.test", cert, work / "missing-key", ca_file=cert)["state"], "unusable-certificate-or-key")
+            backend = http.server.ThreadingHTTPServer(('127.0.0.1', 0), Backend)
+            thread = threading.Thread(target=backend.serve_forever, daemon=True); thread.start()
+            tls = port()
+            bindings = {'public_url':f'https://site.test:{tls}/', 'management_url':f'https://site.test:{tls}/management'}
+            with patch.object(ingress, "resolve_origin", return_value={"state": "observed"}):
+                review = ingress.plan(bindings, backend.server_port, publication, PROFILE,
+                                      {"site.test": (cert, key)}, ["127.0.0.1"], ca_file=cert,
+                                      nginx=nginx, module=module)
+            self.assertFalse(review["activation_verified"])
+            self.assertEqual(review["candidate_configuration_check"]["state"], "candidate-config-verified")
+            self.assertFalse(review["candidate_configuration_check"]["shared_configuration_verified"])
+            self.assertEqual(review["certificates"][0]["state"], "verified")
+            self.assertEqual(review["listeners"][0]["state"], "available-at-probe")
+            include = review["configuration"]
+            self.assertEqual(ingress.check_rendered_configuration(include + "\ninvalid_fixture_directive;", nginx, module)["state"], "candidate-config-unverified")
+            conf = work / 'nginx.conf'
+            include_path = work / "achrix.conf"
+            include_path.write_text(include)
+            conf.write_text(f'''load_module "{module}";
+{user_directive}
+daemon off; master_process on; worker_processes 2;
+pid "{work / 'nginx.pid'}";
+error_log "{work / 'error.log'}" info;
+lock_file "{work / 'lock'}";
+events {{ worker_connections 128; }}
+http {{ access_log off;
+add_header X-Fixture-Revision first always;
+client_body_temp_path "{body}"; proxy_temp_path "{body}"; fastcgi_temp_path "{body}";
+uwsgi_temp_path "{body}"; scgi_temp_path "{body}";
+include "{include_path}";
+server {{ listen 127.0.0.1:{tls} ssl; server_name unrelated.test;
+ssl_certificate "{cert}"; ssl_certificate_key "{key}"; location / {{ return 200 "unrelated"; }} }}
+}}''')
+            args = [str(nginx), '-p', str(work), '-c', str(conf)]
+            child = None
+            def get(path, host='site.test', with_revision=False):
+                connection = http.client.HTTPSConnection('127.0.0.1', tls, context=context, timeout=2)
+                try:
+                    connection.request('GET', path, headers={'Host': f'{host}:{tls}'})
+                    result = connection.getresponse()
+                    value = (result.status, result.read())
+                    return (*value, result.getheader("X-Fixture-Revision")) if with_revision else value
+                finally:
+                    connection.close()
+            try:
+                subprocess.run([*args, '-t'], check=True, capture_output=True)
+                full = ingress.checked_service_configuration(args, include_path)
+                self.assertTrue(full["shared_configuration_verified"], full)
+                self.assertTrue(full["include_loaded"], full)
+                self.assertFalse(full["activation_verified"])
+                self.assertFalse(ingress.checked_service_configuration(
+                    args, work / "not-loaded.conf")["shared_configuration_verified"])
+                launcher = Path(__file__).with_name("installer-ingress.py").resolve()
+                command = ingress.systemd_reader_command(args, publication, launcher)
+                child = subprocess.Popen(command, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                for _ in range(100):
+                    try:
+                        if get('/') == (200,b'public:/'):
+                            break
+                    except OSError:
+                        pass
+                    self.assertIsNone(child.poll())
+                    time.sleep(.02)
+                else:
+                    self.fail('isolated Nginx did not serve the generated profile')
+                def reader_snapshot():
+                    children_file = Path(f"/proc/{child.pid}/task/{child.pid}/children")
+                    readers = [child.pid, *map(int, children_file.read_text().split())]
+                    self.assertGreaterEqual(len(readers), 2)
+                    if root_fixture:
+                        for pid in readers[1:]:
+                            uid_line = next(line for line in Path(f"/proc/{pid}/status").read_text().splitlines()
+                                            if line.startswith("Uid:"))
+                            self.assertEqual(int(uid_line.split()[2]), reader.pw_uid)
+                    observation = ingress.reader_lease_observation(publication, readers)
+                    self.assertEqual(observation["state"], "selected-readers-observed", observation)
+                    self.assertFalse(observation["complete_inventory_verified"])
+                reader_snapshot()
+                self.assertEqual(get('/management'), (200,b'management:/management:https'))
+                self.assertEqual(get('/management/assets'), (200,b'management:/management/assets:https'))
+                guest = ingress.probe_management(f"https://site.test:{tls}/management/guest",
+                                                  connect_address="127.0.0.1", context=context)
+                self.assertEqual(guest["state"], "guest-management-verified")
+                self.assertTrue(guest["tls_verified"])
+                self.assertFalse(guest["administrator_login_verified"])
+                wrong = ingress.probe_management(f"https://unrelated.test:{tls}/management/guest",
+                                                  connect_address="127.0.0.1", context=context)
+                self.assertEqual(wrong["state"], "tls-unverified")
+                self.assertEqual(get('/management-other'), (200,b'public:/management-other'))
+                self.assertEqual(get('/missing')[0], 404)
+                self.assertEqual(get('/', 'unrelated.test'), (200,b'unrelated'))
+                self.assertEqual(get('/', 'unclaimed.test')[0], 404)
+                probe = os.open(publication, os.O_RDONLY | os.O_DIRECTORY)
+                try:
+                    with self.assertRaises(BlockingIOError):
+                        fcntl.flock(probe, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                finally:
+                    os.close(probe)
+                candidate = work / 'candidate.conf'
+                candidate.write_text(conf.read_text().replace('X-Fixture-Revision first', 'X-Fixture-Revision second'))
+                subprocess.run([str(nginx), '-p', str(work), '-c', str(candidate), '-t'], check=True, capture_output=True)
+                os.replace(candidate, conf)
+                subprocess.run([*args, '-s', 'reload'], check=True, capture_output=True)
+                for _ in range(100):
+                    if get('/', 'unrelated.test', True) == (200,b'unrelated','second'):
+                        break
+                    time.sleep(.02)
+                else:
+                    self.fail('new Nginx configuration was not observed after reload')
+                self.assertEqual(get('/management'), (200,b'management:/management:https'))
+                reader_snapshot()
+                probe = os.open(publication, os.O_RDONLY | os.O_DIRECTORY)
+                try:
+                    with self.assertRaises(BlockingIOError):
+                        fcntl.flock(probe, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                finally:
+                    os.close(probe)
+            finally:
+                if child is not None and child.poll() is None:
+                    subprocess.run([*args, '-s', 'quit'], check=False, capture_output=True)
+                    try: child.wait(timeout=10)
+                    except subprocess.TimeoutExpired: child.terminate(); child.wait(timeout=10)
+                backend.shutdown(); backend.server_close(); thread.join(timeout=5)
+            probe = os.open(publication, os.O_RDONLY | os.O_DIRECTORY)
+            try: fcntl.flock(probe, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            finally: os.close(probe)
+
+
+@unittest.skipUnless(os.geteuid() == 0 and os.environ.get("ACHRIX_TEST_SYSTEMD_READER") == "1",
+                     "requires explicit disposable systemd fixture")
+class NativeServiceReaderTests(unittest.TestCase):
+    def test_actual_native_unit_dropin_reader_restart_and_drain(self):
+        # Use a new transient test-owned service only, not the host's Nginx.
+        # Native systemd parses the real generated drop-in; the child process
+        # models inheritance by the actual foreground/forked reader group.
+        unit = "achrix-reader-fixture-" + uuid.uuid4().hex + ".service"
+        unit_path = Path("/run/systemd/system") / unit
+        dropin = unit_path.with_name(unit + ".d")
+        override = dropin / "10-achrix-reader.conf"
+        launcher = Path(__file__).with_name("installer-ingress.py").resolve()
+        def ctl(*args):
+            return subprocess.run(["systemctl", *args], check=True, capture_output=True)
+        def observe(root, previous=None):
+            for _ in range(100):
+                snapshot = ingress.unit_process_snapshot(unit)
+                if snapshot and len(snapshot["processes"]) >= 2 and snapshot["invocation"] != previous:
+                    observation = ingress.service_reader_observation(root, unit)
+                    if observation["complete_inventory_verified"]:
+                        return snapshot, observation
+                time.sleep(.05)
+            self.fail("native unit did not yield a stable enrolled reader group")
+        with tempfile.TemporaryDirectory(prefix="achrix-systemd-reader-") as temporary:
+            root = Path(temporary) / "publication"
+            root.mkdir()
+            try:
+                with unit_path.open("x") as output:
+                    output.write('[Service]\nType=exec\nExecStart=/bin/sh -c "sleep 120 & wait"\n')
+                ctl("daemon-reload")
+                original = ingress.unit_start_observation(unit)["argv"]
+                self.assertEqual(original, ["/bin/sh", "-c", "sleep 120 & wait"])
+                dropin.mkdir()
+                with override.open("x") as output:
+                    output.write(ingress.systemd_reader_override(original, root, launcher))
+                ctl("daemon-reload")
+                self.assertEqual(ingress.unit_start_observation(unit)["argv"],
+                                 ingress.systemd_reader_command(original, root, launcher))
+                ctl("start", unit)
+                first, result = observe(root)
+                self.assertEqual(result["main_pid"], first["main_pid"])
+                fd = os.open(root, os.O_RDONLY | os.O_DIRECTORY)
+                try:
+                    with self.assertRaises(BlockingIOError):
+                        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                finally:
+                    os.close(fd)
+                ctl("restart", unit)
+                second, _ = observe(root, first["invocation"])
+                ctl("stop", unit)
+                fd = os.open(root, os.O_RDONLY | os.O_DIRECTORY)
+                try:
+                    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    attempt = subprocess.run(ingress.systemd_reader_command(
+                        ["/usr/bin/true"], root, launcher), capture_output=True, timeout=5)
+                    self.assertNotEqual(attempt.returncode, 0)
+                finally:
+                    os.close(fd)
+                # Recreate the publication inode after a verified drain.
+                old = root.stat().st_ino
+                root.rename(root.with_name("prior-publication"))
+                root.mkdir()
+                self.assertNotEqual(root.stat().st_ino, old)
+                ctl("start", unit)
+                _, new = observe(root, second["invocation"])
+                self.assertEqual(new["root"]["inode"], root.stat().st_ino)
+                self.assertFalse(ingress.service_reader_observation(root.with_name("prior-publication"),
+                                                                  unit)["complete_inventory_verified"])
+            finally:
+                subprocess.run(["systemctl", "stop", unit], check=False, capture_output=True)
+                override.unlink(missing_ok=True)
+                if dropin.exists():
+                    dropin.rmdir()
+                unit_path.unlink(missing_ok=True)
+                ctl("daemon-reload")
+
+
+@unittest.skipUnless(os.geteuid() == 0 and os.environ.get("ACHRIX_TEST_SYSTEMD_READER") == "1"
+                     and os.environ.get("ACHRIX_TEST_NGINX") and os.environ.get("ACHRIX_TEST_NJS_MODULE"),
+                     "requires disposable root systemd and native Nginx fixture")
+class NativeActivationTests(unittest.TestCase):
+    def test_native_activation_validation_rollback_and_exact_reentry(self):
+        import copy
+        import shutil
+        spec = importlib.util.spec_from_file_location("activation_installer",
+                                                        Path(__file__).with_name("install-host.py"))
+        installer = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(installer)
+        nginx = Path(os.environ["ACHRIX_TEST_NGINX"]).resolve()
+        module = Path(os.environ["ACHRIX_TEST_NJS_MODULE"]).resolve()
+        unit = "achrix-ingress-fixture-" + uuid.uuid4().hex + ".service"
+        unit_root = Path("/run/systemd/system")
+        unit_path = unit_root / unit
+        dropin = unit_root / (unit + ".d")
+        def ctl(*args):
+            return subprocess.run(["systemctl", *args], check=True, capture_output=True)
+        with tempfile.TemporaryDirectory(prefix="achrix-activation-") as temporary:
+            work = Path(temporary)
+            work.chmod(0o711)
+            home = work / "runtime"
+            profile = work / "profile"
+            profile.mkdir(mode=0o700)
+            for name in ("publication.js", "static-location.conf"):
+                shutil.copyfile(PROFILE / name, profile / name)
+            shutil.copyfile(Path(__file__).with_name("installer-ingress.py"), profile / "installer-ingress.py")
+            includes = work / "conf.d"
+            includes.mkdir()
+            cert, key = work / "cert.pem", work / "key.pem"
+            subprocess.run(["openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-days", "1",
+                            "-subj", "/CN=site.test", "-addext", "subjectAltName=DNS:site.test,IP:127.0.0.1",
+                            "-keyout", str(key), "-out", str(cert)], check=True, capture_output=True)
+            context = ssl.create_default_context(cafile=str(cert))
+            sibling = port()
+            tls = port()
+            backend = port()
+            state = {"installation": str(uuid.uuid4()), "site": str(uuid.uuid4()), "ingress": "direct",
+                     "port": backend, "native_binding_preview": {
+                         "public_url": f"https://127.0.0.1:{tls}/",
+                         "management_url": f"https://127.0.0.1:{tls}/management"}}
+            state_path = work / "installation.json"
+            conf = work / "nginx.conf"
+            body = work / "body"
+            body.mkdir()
+            conf.write_text(f"""load_module "{module}";
+user www-data;
+daemon off; master_process on; worker_processes 2;
+pid "{work / 'nginx.pid'}";
+error_log "{work / 'error.log'}" info;
+lock_file "{work / 'lock'}";
+events {{ worker_connections 64; }}
+http {{
+access_log off;
+client_body_temp_path "{body}"; proxy_temp_path "{body}"; fastcgi_temp_path "{body}";
+uwsgi_temp_path "{body}"; scgi_temp_path "{body}";
+include "{includes}/*.conf";
+server {{ listen 127.0.0.1:{sibling}; server_name sibling.test;
+location / {{ return 200 "sibling"; }} }}
+}}""")
+            def sibling_response():
+                conn = http.client.HTTPConnection("127.0.0.1", sibling, timeout=1)
+                try:
+                    conn.request("GET", "/", headers={"Host": "sibling.test"})
+                    response = conn.getresponse()
+                    return response.status, response.read()
+                finally:
+                    conn.close()
+            def wait_sibling():
+                for _ in range(100):
+                    try:
+                        if sibling_response() == (200, b"sibling"):
+                            return
+                    except OSError:
+                        pass
+                    time.sleep(.05)
+                self.fail("sibling response was not restored")
+            with patch.object(installer, "HOME", home):
+                publication = installer.publication_root(state)
+                publication.mkdir(parents=True)
+                for folder in (publication.parent.parent, publication.parent, publication):
+                    folder.chmod(0o755)
+                try:
+                    # Six deliberate starts (including the occupied-port failure and
+                    # recovery) may fit in the host's default rate-limit window.
+                    # Size only this disposable fixture's burst for the scenario.
+                    unit_path.write_text(f'[Unit]\nStartLimitBurst=8\n[Service]\nType=exec\nExecStart={nginx} -p {work} -c {conf}\n')
+                    ctl("daemon-reload")
+                    ctl("start", unit)
+                    wait_sibling()
+                    before = ingress.unit_process_snapshot(unit)
+                    plan = installer.direct_activation_plan(state, profile, {"127.0.0.1": (cert, key)},
+                                                           ["127.0.0.1"], unit=unit, include_dir=includes,
+                                                           systemd_dir=unit_root)
+                    bad = copy.deepcopy(plan)
+                    bad["configuration"] += "\ninvalid_fixture_directive;\n"
+                    state["direct_activation"] = bad
+                    with self.assertRaisesRegex(installer.InstallError, "candidate"):
+                        installer.apply_direct_activation(state, state_path)
+                    self.assertEqual(bad["phase"], "rolled-back")
+                    self.assertFalse(Path(bad["include"]).exists())
+                    self.assertFalse(Path(bad["dropin"]).exists())
+                    self.assertEqual(ingress.unit_process_snapshot(unit)["invocation"], before["invocation"])
+                    wait_sibling()
+                    # A real occupied listener makes start fail after native syntax validation.
+                    state["direct_activation"] = copy.deepcopy(plan)
+                    with socket.socket() as occupied:
+                        occupied.bind(("127.0.0.1", tls))
+                        occupied.listen()
+                        with self.assertRaises((installer.InstallError, OSError, ValueError)):
+                            installer.apply_direct_activation(state, state_path)
+                    self.assertEqual(state["direct_activation"]["phase"], "rolled-back")
+                    self.assertFalse(Path(plan["include"]).exists())
+                    self.assertFalse(Path(plan["dropin"]).exists())
+                    wait_sibling()
+                    # The exact retained candidate can now succeed without touching the sibling.
+                    observation = installer.apply_direct_activation(state, state_path)
+                    self.assertTrue(observation["complete_inventory_verified"], observation)
+                    wait_sibling()
+                    for _ in range(100):
+                        public = ingress.probe_publication(state["native_binding_preview"]["public_url"], context=context)
+                        if public["state"] == "public-route-observed":
+                            break
+                        time.sleep(.05)
+                    self.assertEqual(public["state"], "public-route-observed", public)
+                    self.assertTrue(public["tls_verified"])
+                    self.assertEqual(public["http_status"], 404)
+                    self.assertEqual(state["direct_activation"]["phase"], "configured")
+                    active = ingress.unit_process_snapshot(unit)
+                    installer.apply_direct_activation(state, state_path)
+                    self.assertEqual(ingress.unit_process_snapshot(unit)["invocation"], active["invocation"])
+                    self.assertEqual(json.loads(state_path.read_text())["direct_activation"]["phase"], "configured")
+                    # Refresh the actual configured native reader group, not
+                    # a second independent installation. These are explicitly
+                    # synthetic changed fixture bytes, not official releases.
+                    previous = copy.deepcopy(state["direct_activation"])
+                    next_profile = work / "next-profile"
+                    shutil.copytree(profile, next_profile)
+                    with (next_profile / "publication.js").open("a") as stream:
+                        stream.write("\n// Native refresh fixture identity.\n")
+                    def refresh_plan():
+                        return installer.direct_activation_plan(
+                            state, next_profile, {"127.0.0.1": (cert, key)}, ["127.0.0.1"],
+                            unit=unit, include_dir=includes, systemd_dir=unit_root, previous=previous)
+                    reviewed = refresh_plan()
+                    bad_refresh = copy.deepcopy(reviewed)
+                    bad_refresh["configuration"] += "\ninvalid_refresh_fixture_directive;\n"
+                    state["direct_activation"] = bad_refresh
+                    installer.atomic_json(state_path, state)
+                    with self.assertRaisesRegex(installer.InstallError, "candidate"):
+                        installer.apply_direct_activation(state, state_path)
+                    self.assertEqual(state["direct_activation"], previous)
+                    self.assertEqual(ingress.unit_process_snapshot(unit)["invocation"], active["invocation"])
+                    wait_sibling()
+                    self.assertEqual(Path(previous["include"]).read_text(), previous["configuration"])
+                    self.assertEqual(Path(previous["dropin"]).read_text(), previous["override"])
+                    state["direct_activation"] = refresh_plan()
+                    installer.atomic_json(state_path, state)
+                    durable = installer.atomic_json
+                    def interrupted(path, value):
+                        if value["direct_activation"]["phase"] == "configured":
+                            raise OSError("fixture lost activation acknowledgement")
+                        durable(path, value)
+                    with patch.object(installer, "atomic_json", side_effect=interrupted):
+                        with self.assertRaisesRegex(OSError, "lost activation acknowledgement"):
+                            installer.apply_direct_activation(state, state_path)
+                    refreshed = ingress.unit_process_snapshot(unit)
+                    self.assertNotEqual(refreshed["invocation"], active["invocation"])
+                    state = json.loads(state_path.read_text())
+                    self.assertEqual(state["direct_activation"]["phase"], "start-requested")
+                    self.assertTrue(installer.apply_direct_activation(state, state_path)["complete_inventory_verified"])
+                    self.assertEqual(ingress.unit_process_snapshot(unit)["invocation"], refreshed["invocation"])
+                    self.assertNotIn("previous", state["direct_activation"])
+                    self.assertIn(str(next_profile / "publication.js"), Path(previous["include"]).read_text())
+                    wait_sibling()
+                    public = ingress.probe_publication(state["native_binding_preview"]["public_url"], context=context)
+                    self.assertEqual(public["state"], "public-route-observed", public)
+                    self.assertTrue(public["tls_verified"])
+                    self.assertEqual(public["http_status"], 404)
+                    installer.rollback_direct_activation(state, state_path)
+                    wait_sibling()
+                    self.assertEqual(ingress.unit_start_observation(unit)["argv"], plan["original_argv"])
+                    self.assertFalse(Path(plan["include"]).exists())
+                    self.assertFalse(Path(plan["dropin"]).exists())
+                finally:
+                    subprocess.run(["systemctl", "stop", unit], check=False, capture_output=True)
+                    if dropin.exists():
+                        for path in dropin.iterdir():
+                            path.unlink()
+                        dropin.rmdir()
+                    unit_path.unlink(missing_ok=True)
+                    ctl("daemon-reload")
+
+
+@unittest.skipUnless(os.geteuid() == 0 and os.environ.get("ACHRIX_TEST_INSTALLED_NGINX") == "1"
+                     and os.environ.get("ACHRIX_TEST_FIRST_USE_ARTIFACT"),
+                     "requires explicit disposable installed-Nginx fixture")
+class InstalledNativeIngressTests(unittest.TestCase):
+    def test_installed_native_service_exact_artifact_activation_and_reentry(self):
+        """Use the actual package-owned Nginx unit, not a replacement service.
+
+        Exercise the verified protected artifact adapter with a locally
+        trusted TLS fixture and restore the original native configuration.
+        Never run this opt-in fixture on a shared or production server.
+        """
+        spec = importlib.util.spec_from_file_location("installed_ingress_installer",
+                                                        Path(__file__).with_name("install-host.py"))
+        installer = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(installer)
+        artifact = installer.source.protected_root_artifact(
+            Path(os.environ["ACHRIX_TEST_FIRST_USE_ARTIFACT"]))
+        digest = os.environ["ACHRIX_TEST_FIRST_USE_SHA256"]
+        commit = os.environ["ACHRIX_TEST_FIRST_USE_SOURCE"]
+        build = installer.source.verify(artifact, digest, source=commit)
+        self.assertEqual(build["profile"], "release")
+        selection = installer.source.Selection("development", "fixture-development-" + commit[:12],
+            1, 2, artifact.name, build["target"], build["version"], commit, digest, artifact.stat().st_size)
+        installer.source.verify_selection(artifact, selection)
+        unit = "nginx.service"
+        original = ingress.unit_start_observation(unit)["argv"]
+        self.assertEqual(ingress.native_nginx_argv(original), original)
+        before = ingress.native_service_state(unit)
+        self.assertEqual(before["active"], "active")
+        self.assertTrue(ingress.checked_service_configuration(original)["shared_configuration_verified"])
+        # The stock Debian site is the pre-existing independent vhost in this fixture.
+        def sibling():
+            connection = http.client.HTTPConnection("127.0.0.1", 80, timeout=5)
+            try:
+                connection.request("GET", "/", headers={"Host": "localhost"})
+                response = connection.getresponse()
+                return response.status, hashlib.sha256(response.read()).digest()
+            finally:
+                connection.close()
+        prior_response = sibling()
+        self.assertEqual(prior_response[0], 200)
+        def inventory():
+            # Exact prior vhost/config file contents, excluding only the
+            # temporary installation's owned include during its lifetime.
+            return {str(path): hashlib.sha256(path.read_bytes()).digest()
+                    for path in Path("/etc/nginx").rglob("*")
+                    if path.is_file() and not path.is_symlink()}
+        prior_inventory = inventory()
+        with tempfile.TemporaryDirectory(prefix="achrix-installed-ingress-") as temporary:
+            work = Path(temporary)
+            work.chmod(0o711)
+            protected = work / "installer"
+            protected.mkdir(mode=0o700)
+            profile = installer.source.admit_ingress_profile(artifact, selection, protected)
+            home = work / "runtime"
+            home.mkdir(mode=0o700)
+            account = pwd.getpwnam("nobody")
+            reader = pwd.getpwnam("www-data")
+            self.assertNotEqual(account.pw_uid, reader.pw_uid)
+            os.chown(home, account.pw_uid, account.pw_gid)
+            cert, key = work / "cert.pem", work / "key.pem"
+            subprocess.run(["openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-days", "1",
+                            "-subj", "/CN=127.0.0.1", "-addext", "subjectAltName=IP:127.0.0.1",
+                            "-keyout", str(key), "-out", str(cert)], check=True, capture_output=True)
+            context = ssl.create_default_context(cafile=str(cert))
+            tls, backend = port(), port()
+            public_url = f"https://127.0.0.1:{tls}/"
+            state = {"installation": str(uuid.uuid4()), "site": str(uuid.uuid4()), "ingress": "direct",
+                     "port": backend, "public_url": public_url, "management_url": public_url + "management",
+                     "native_binding_preview": {"public_url": public_url, "management_url": public_url + "management"},
+                     "topology_digest": "fixture-reviewed"}
+            state_path = protected / "installation.json"
+            def runtime_run(account, argv):
+                return subprocess.run(["runuser", "-u", account.pw_name, "--", *map(str, argv)],
+                                      capture_output=True, check=True)
+            with patch.object(installer, "HOME", home), patch.object(installer, "user_run", runtime_run):
+                topology = installer.initial_topology(state, {"control": "fixture", "site": "fixture"})
+                installer.prepare_site_roots(state, account, topology)
+                publication = installer.publication_root(state)
+                plan = installer.direct_activation_plan(state, profile, {"127.0.0.1": (cert, key)},
+                                                       ["127.0.0.1"])
+                dropin_parent = Path(plan["dropin"]).parent
+                had_dropin_parent = dropin_parent.exists()
+                state["direct_activation"] = plan
+                installer.atomic_json(state_path, state)
+                try:
+                    observation = installer.apply_direct_activation(state, state_path)
+                    self.assertTrue(observation["complete_inventory_verified"], observation)
+                    self.assertEqual(sibling(), prior_response)
+                    public = ingress.probe_publication(public_url, context=context)
+                    self.assertEqual(public["state"], "public-route-observed", public)
+                    self.assertTrue(public["tls_verified"])
+                    self.assertEqual(public["http_status"], 404)
+                    selected = ingress.unit_process_snapshot(unit)
+                    installer.apply_direct_activation(state, state_path)
+                    self.assertEqual(ingress.unit_process_snapshot(unit)["invocation"], selected["invocation"])
+                    subprocess.run(["systemctl", "restart", unit], check=True, capture_output=True)
+                    self.assertTrue(installer.service_readers(plan)["complete_inventory_verified"])
+                    self.assertNotEqual(ingress.unit_process_snapshot(unit)["invocation"], selected["invocation"])
+                    self.assertEqual(sibling(), prior_response)
+                    self.assertEqual(ingress.probe_publication(public_url, context=context)["state"],
+                                     "public-route-observed")
+                    # Keep the exact initial artifact evidence separate from
+                    # the deliberately changed native refresh fixture profile.
+                    import shutil
+                    previous = dict(state["direct_activation"])
+                    next_profile = protected / "refresh-fixture-profile"
+                    shutil.copytree(profile, next_profile)
+                    with (next_profile / "publication.js").open("a") as stream:
+                        stream.write("\n// Native installed-unit refresh fixture.\n")
+                    state["direct_activation"] = installer.direct_activation_plan(
+                        state, next_profile, {"127.0.0.1": (cert, key)}, ["127.0.0.1"], previous=previous)
+                    installer.atomic_json(state_path, state)
+                    before_refresh = ingress.unit_process_snapshot(unit)
+                    self.assertTrue(installer.apply_direct_activation(state, state_path)["complete_inventory_verified"])
+                    refreshed = ingress.unit_process_snapshot(unit)
+                    self.assertNotEqual(refreshed["invocation"], before_refresh["invocation"])
+                    self.assertEqual(sibling(), prior_response)
+                    self.assertIn(str(next_profile / "publication.js"), Path(previous["include"]).read_text())
+                    self.assertEqual(ingress.probe_publication(public_url, context=context)["state"],
+                                     "public-route-observed")
+                    self.assertTrue(installer.apply_direct_activation(state, state_path)["complete_inventory_verified"])
+                    self.assertEqual(ingress.unit_process_snapshot(unit)["invocation"], refreshed["invocation"])
+                finally:
+                    if state["direct_activation"].get("previous") is not None:
+                        installer.rollback_direct_activation(state, state_path)
+                    if state["direct_activation"]["phase"] not in ("reviewed", "rolled-back"):
+                        installer.rollback_direct_activation(state, state_path)
+                    if not had_dropin_parent and dropin_parent.is_dir() and not any(dropin_parent.iterdir()):
+                        dropin_parent.rmdir()
+                self.assertEqual(ingress.unit_start_observation(unit)["argv"], original)
+                self.assertEqual(ingress.native_service_state(unit), before)
+                self.assertEqual(sibling(), prior_response)
+                self.assertEqual(inventory(), prior_inventory)
+                self.assertFalse(Path(plan["include"]).exists())
+                self.assertFalse(Path(plan["dropin"]).exists())
+                print("PASS: actual installed Nginx native unit, protected exact adapter, TLS, all readers, restart and original vhost/configuration recovery")
+
+
+if __name__ == '__main__':
+    unittest.main()
