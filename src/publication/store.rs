@@ -151,6 +151,8 @@ pub struct Review {
     pub serving_configured: bool,
     pub pointer_matches: bool,
     pub generation_status: &'static str,
+    pub confirmed_public_address: Option<String>,
+    pub public_address: String,
     pub prepared_operation: Option<String>,
     pub resume_operation: Option<Apply>,
     pub pending_count: i64,
@@ -173,6 +175,7 @@ pub struct Review {
     pub previous_settings: Settings,
     pub affected_articles: Option<i64>,
     pub pending: Page<Pending>,
+    pub focused_content: Option<Pending>,
 }
 struct ThemeChoice {
     theme_id: Option<String>,
@@ -225,6 +228,7 @@ pub async fn review(
     site: Uuid,
     after: Option<&str>,
     size: i64,
+    focus: Option<&str>,
 ) -> Result<Review> {
     accounts::authorize_site(actor, site, SiteCapability::Publish).await?;
     let conn = accounts::site_connection(site).await?;
@@ -269,6 +273,14 @@ pub async fn review(
     let after = after.map(identity).transpose()?;
     let fetch = editorial::page_fetch(size)?;
     let rows:Vec<Pending>=db::query!(conn,"SELECT p.content_id::text AS content_id,p.kind,p.active_revision::text AS active_revision,p.intended_revision::text AS intended_revision,p.active_route,r.route AS proposed_route,r.title FROM publication_content p LEFT JOIN editorial_revisions r ON r.id=p.intended_revision WHERE p.dirty AND ({after}::uuid IS NULL OR p.content_id>{after}::uuid) ORDER BY p.content_id LIMIT {fetch}").select_as().await?;
+    // Optional navigation context for an explicit editor selection. This is
+    // the current recorded state, independent of the pending-list page.
+    let focused_content = if let Some(content) = focus {
+        let content = identity(content)?;
+        db::query!(conn,"SELECT p.content_id::text AS content_id,p.kind,p.active_revision::text AS active_revision,p.intended_revision::text AS intended_revision,p.active_route,r.route AS proposed_route,r.title FROM publication_content p LEFT JOIN editorial_revisions r ON r.id=p.intended_revision WHERE p.content_id={content}::uuid").select_one_as().await?
+    } else {
+        None
+    };
     let h = settings::heads(&conn).await?;
     let binding = settings::binding(site).await?;
     let confirmed_address = match s.active_generation.as_deref() {
@@ -342,10 +354,13 @@ pub async fn review(
         serving_configured: configured.is_some(),
         pointer_matches,
         generation_status,
+        confirmed_public_address: confirmed_address,
+        public_address: binding.address(),
         prepared_operation,
         resume_operation,
         pending_count,
         pending: editorial::page(rows, size, |r| &r.content_id),
+        focused_content,
     })
 }
 

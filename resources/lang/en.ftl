@@ -474,3 +474,44 @@ overview_all_pages = View pages
 overview_review_pending = Review selected changes
 overview_recorded_generation = Recorded generation
 overview_recorded_theme = Appearance in recorded generation
+
+## Editorial administration workflows
+editor_posts_intro = Manage saved posts and their publication state.
+editor_pages_intro = Manage saved pages and their publication state.
+editor_publish = Publish
+editor_update = Update
+editor_preparing_publication = Preparing publication…
+editor_preview_after_save = Save a draft to preview it.
+editor_preview_saved_help = Preview shows the last saved revision, not unsaved changes.
+editor_advanced = Advanced editing and publication
+editor_slug_help = Use an English/Latin slug. The leading slash is added automatically. Nested paths are supported.
+editor_suggest_slug = Use suggested slug:
+editor_review_selection = Review revision selection
+editor_select_explanation = Select this exact saved revision for publication. This does not change the public site. Review all selected site changes before publishing.
+editor_saved_at = Saved:
+editor_current_public_address = Recorded public address
+editor_proposed_public_address = Proposed public address
+editor_cancel = Cancel
+editor_select_for_review = Select and review
+editor_selected_pending = The selected revision is pending publication. Review the site-wide changes before publishing.
+editor_selection_unconfirmed = The selection result could not be confirmed. Inspect the current publication review before repeating the action.
+editor_focus_active = The requested revision is already recorded as active. Review any remaining site changes separately.
+editor_focus_changed = The requested revision is no longer selected. Review the actual current changes; they may differ from your earlier selection.
+editor_selected_changes = Selected content changes
+editor_publish_now = Publish now
+editor_update_now = Update now
+editor_publish_all = Publish all reviewed changes
+editor_confirm_publish = Publish “{ $title }” using the exact reviewed selection?
+editor_confirm_update = Update “{ $title }” using the exact reviewed selection?
+editor_confirm_all = Apply all reviewed changes for this site, including { $count } selected content changes and any listed dependency changes or withdrawals?
+editor_apply_single_help = Apply the single selected content change shown above.
+editor_apply_all_help = This action applies all selected content, withdrawals and dependency changes for this site, not only the visible page.
+editor_review_page_count = Showing { $shown } of { $total } selected content changes.
+editor_first_page = First page
+
+## Current editorial observation
+editor_observation_unknown = Current publication state not confirmed
+editor_observation_refreshing = Checking current publication state…
+editor_observation_unavailable = Current publication state could not be read. Your input and exact recovery options are retained.
+editor_refresh_status = Refresh publication status
+editor_newer_head = A different saved head now exists. Your current input and exact saved preview have not been replaced. Compare with the current saved version if needed.

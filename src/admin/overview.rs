@@ -63,7 +63,7 @@ pub(super) async fn view(actor: &Principal, site: Uuid) -> Result<Overview> {
         let review = observation(
             site,
             "publication",
-            publication::review(actor, site, None, 4).await,
+            publication::review(actor, site, None, 4, None).await,
         )?;
         Some(review.map(|r| {
             let status = if r.generation_status == "unpublished" && !r.serving_configured {

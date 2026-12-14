@@ -1335,6 +1335,46 @@ async fn editorial_action(
         .await
 }
 
+// Keep the observation assertions in their own future instead of retaining
+// more HTTP response state throughout the long publication integration test.
+async fn check_content_observation(
+    app: &Application,
+    a: &TestResponse,
+    b: &TestResponse,
+    id: &str,
+    revision: &str,
+    active: bool,
+) -> Result<()> {
+    let observed = app
+        .get(format!("{A}?action=content-observation&content={id}"))
+        .with_cookies_from(a)
+        .await;
+    observed.assert_ok();
+    let value = observed.json();
+    assert_eq!(value["head_revision"], revision);
+    assert!(value.get("document").is_none());
+    if active {
+        assert_eq!(value["publication"]["active_revision"], revision);
+        assert_eq!(value["publication"]["intended_revision"], revision);
+    } else {
+        assert_eq!(
+            value["publication"],
+            json!({"active_revision":null,"intended_revision":null,"active_route":null})
+        );
+    }
+    app.get(format!("{A}?action=content-observation&content={id}"))
+        .header("X-AChrix-Workspace-Actor", "different")
+        .header("X-AChrix-Workspace-Site", "different")
+        .with_cookies_from(a)
+        .await
+        .assert_status(412);
+    app.get(format!("{B}?action=content-observation&content={id}"))
+        .with_cookies_from(b)
+        .await
+        .assert_status(404);
+    Ok(())
+}
+
 #[laravel::test]
 #[ignore = "requires disposable PostgreSQL and built UI from scripts/check-postgres.sh"]
 async fn postgres_editorial_publication() -> Result<()> {
@@ -1417,6 +1457,7 @@ async fn postgres_editorial_publication() -> Result<()> {
     );
     assert_eq!(overview["content"]["recent"][0]["id"], id);
     assert_eq!(overview["publication"]["pending_count"], 0);
+    Box::pin(check_content_observation(&app, &a, &b, id, revision, false)).await?;
 
     let replay = editorial_action(&app, A, &a, "content-save", draft.clone()).await;
     replay.assert_ok();
@@ -1440,6 +1481,17 @@ async fn postgres_editorial_publication() -> Result<()> {
     );
     let open = page(&app, &format!("{A}?view=posts&content={id}"), Some(&a)).await;
     assert_eq!(props(&open)["open_revision"]["document"], draft["document"]);
+    assert_eq!(
+        props(&open)["open_revision"]["publication"],
+        json!({"intended_revision":null,"active_revision":null,"active_route":null})
+    );
+    let focused = app
+        .get(format!("{A}?action=publication-review&content={id}"))
+        .with_cookies_from(&a)
+        .await;
+    focused.assert_ok();
+    assert!(focused.json()["focused_content"].is_null());
+
     let receipt_url = format!(
         "{A}?action=content-receipt&op={}",
         draft["operation_id"].as_str().unwrap()
@@ -1588,6 +1640,40 @@ async fn postgres_editorial_publication() -> Result<()> {
     );
     assert_eq!(overview["publication"]["pending_count"], 0);
     assert_eq!(overview["publication"]["status"], "confirmed");
+    let focused = app
+        .get(format!("{A}?action=publication-review&content={id}"))
+        .with_cookies_from(&a)
+        .await;
+    focused.assert_ok();
+    let review = focused.json();
+    assert_eq!(review["public_address"], "https://a.example.test/");
+    assert_eq!(review["confirmed_public_address"], review["public_address"]);
+    assert_eq!(review["focused_content"]["content_id"], id);
+    assert_eq!(review["focused_content"]["active_revision"], revision);
+    assert_eq!(review["focused_content"]["intended_revision"], revision);
+    assert_eq!(
+        review["focused_content"]["active_route"],
+        "/fixture-publication"
+    );
+    assert_eq!(review["pending_count"], 0);
+    let open = page(&app, &format!("{A}?view=posts&content={id}"), Some(&a)).await;
+    assert_eq!(
+        props(&open)["open_revision"]["publication"]["active_revision"],
+        revision
+    );
+    let other_focus = app
+        .get(format!(
+            "{CONTROL}?site={}&action=publication-review&content={id}",
+            props(&page(&app, &format!("{B}?view=overview"), Some(&b)).await)["editorial_context"]
+                ["site"]
+                .as_str()
+                .unwrap()
+        ))
+        .with_cookies_from(&control)
+        .await;
+    other_focus.assert_ok();
+    assert!(other_focus.json()["focused_content"].is_null());
+    Box::pin(check_content_observation(&app, &a, &b, id, revision, true)).await?;
 
     let first = tree.active()?.unwrap();
     let path = tree.artifact_path(first, "/fixture-publication", "html")?;
@@ -2460,7 +2546,8 @@ async fn postgres_editorial_publication() -> Result<()> {
     println!(
         "PASS: retained route ownership and deeper site binding conflicts preserve the active generation"
     );
-    publication_recovery::run(
+    // Separate the large nested integration futures from this test frame.
+    Box::pin(publication_recovery::run(
         &app,
         &fresh,
         &control,
@@ -2468,10 +2555,10 @@ async fn postgres_editorial_publication() -> Result<()> {
         &tree,
         (id, revision),
         &old_op,
-    )
+    ))
     .await?;
 
-    public_settings::root(&app, &fresh, &tree, id, revision).await?;
+    Box::pin(public_settings::root(&app, &fresh, &tree, id, revision)).await?;
     let status = page(&app, &format!("{A}?view=operations"), Some(&fresh)).await;
     let status = props(&status)["operations"].clone();
     assert_eq!(status["publication_state"], "confirmed");

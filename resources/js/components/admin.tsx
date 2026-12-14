@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MPL-2.0
-import type { ReactNode } from 'react'
+import {useEffect,useRef,type ReactNode} from 'react'
 import { CircleCheck, CircleAlert, CircleMinus, CircleX } from 'lucide-react'
 import type { Translate } from '../language'
 import {contentState,type ContentStateInput} from './content-state'
@@ -30,6 +30,22 @@ export function Empty({children}:{children:ReactNode}) {
 
 export function Loading({t}:{t:Translate}) {
   return <p className="admin-card admin-card-pad text-sm text-slate-600" role="status">{t('loading_editorial')}</p>
+}
+
+
+// Native modal semantics: a review requires a deliberate action, not an
+// automatic mutation when opening, closing or visiting the next screen.
+export function ReviewDialog({title,children,close,busy=false}:{title:string;children:ReactNode;close:()=>void;busy?:boolean}) {
+  const ref=useRef<HTMLDialogElement>(null)
+  useEffect(()=>{
+    const dialog=ref.current
+    dialog?.showModal()
+    return ()=>{dialog?.close()}
+  },[])
+  return <dialog ref={ref} className="admin-review-dialog" aria-label={title} onCancel={e=>{e.preventDefault();if(!busy)close()}}>
+    <h2 className="text-lg font-semibold">{title}</h2>
+    {children}
+  </dialog>
 }
 
 export function ContentStatuses({value,t}:{value:ContentStateInput;t:Translate}) {
