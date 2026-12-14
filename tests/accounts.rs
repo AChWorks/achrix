@@ -4,7 +4,7 @@
 use CreationOutcome::{Created, CurrentStateMatches};
 use app::{
     accounts::{self, Accounts, CreateAccount, CreationOutcome, Grants, LoginNamespace, Principal},
-    config::topology::{Scope, Topology},
+    config::topology::{Scope, Topology, database_connection},
 };
 use laravel::{
     auth::{Auth, Authenticatable, UserProvider},
@@ -317,7 +317,7 @@ async fn gated_request(
     change: impl AsyncFnOnce() -> laravel::Result<()>,
 ) -> laravel::Result<TestResponse> {
     app.scope(async || {
-        let conn = db::connection(&target.connection_name())?;
+        let conn = database_connection(target)?;
         let mut tx = conn.begin().await?;
         tx.query("SELECT singleton FROM achrix_ownership WHERE singleton FOR UPDATE").scalar::<bool>().await?;
         let pending = task::spawn(async move { request.await });
@@ -337,7 +337,7 @@ async fn gated_request(
 
 async fn assert_absent(app: &Application, scope: Scope, keys: &[u128]) -> laravel::Result<()> {
     app.scope(async || {
-        let conn = db::connection(&scope.connection_name())?;
+        let conn = database_connection(scope)?;
         for key in keys {
             let key = id(*key).to_string();
             assert_eq!(
@@ -599,7 +599,7 @@ async fn credential_regression(app: &Application, control: &Principal) -> larave
         .await
         .assert_ok();
     app.scope(async || {
-        let conn = db::connection(&site(B).connection_name())?;
+        let conn = database_connection(site(B))?;
         for (key, revision) in [(130, 3), (131, 3), (132, 2)] {
             let key = id(key).to_string();
             assert_eq!(
@@ -658,9 +658,9 @@ async fn reconciliation_regression(app: &Application, control: &Principal) -> la
         // A removed membership stays removed; the original creation ID
         // cannot restore an obsolete link or its grants.
         assert!(accounts::create_linked(control,Uuid::parse_str(A).unwrap(),id(50),id(40),EDITOR).await.is_err());
-        let conn = db::connection(&site(B).connection_name())?;
+        let conn = database_connection(site(B))?;
         assert_eq!(conn.query("SELECT count(*) FROM credentials WHERE login='retry-local'").scalar::<i64>().await?,Some(1));
-        let conn = db::connection(&site(A).connection_name())?;
+        let conn = database_connection(site(A))?;
         let key = id(50).to_string();
         assert_eq!(db::query!(conn,"SELECT count(*) FROM accounts WHERE creation_id={key}::uuid AND shared_credential_id IS NULL").scalar::<i64>().await?,Some(1));
         Ok::<(), laravel::Error>(())
@@ -722,7 +722,7 @@ async fn postgres_accounts() -> laravel::Result<()> {
         .assert_failed()
         .assert_error_output_contains("Existing administrator state does not match");
     app.scope(async || {
-        let conn = db::connection(&site(A).connection_name())?;
+        let conn = database_connection(site(A))?;
         assert_eq!(db::query!(conn,"SELECT count(*) FROM accounts WHERE id=1 AND creation_id={A}::uuid AND local_credential_id={A}::uuid AND administrator AND content_read AND draft_edit AND enabled AND epoch=1").scalar::<i64>().await?, Some(1));
         assert_eq!(db::query!(conn,"SELECT hash_revision FROM credentials WHERE id={A}::uuid").scalar::<i64>().await?, Some(1));
         Ok::<(),laravel::Error>(())
@@ -1087,8 +1087,8 @@ async fn postgres_accounts() -> laravel::Result<()> {
         // Synthetic guest-session metadata exercises policy changes on
         // retained rows independently of any authentication credential.
         let conn=db::connection("control")?;
-        let scope_a=site(A).connection_name();
-        let scope_b=site(B).connection_name();
+        let scope_a=site(A).key();
+        let scope_b=site(B).key();
         for (id, scope) in [("fixture-policy-a", &scope_a),("fixture-policy-b",&scope_b)] {
             db::query!(conn,"INSERT INTO interactive_sessions (id,scope,payload,last_activity,expires_at) VALUES ({id},{scope},'{{}}',statement_timestamp()-interval '10 minutes',statement_timestamp()-interval '10 minutes'+interval '90 days')").insert().await?;
         }

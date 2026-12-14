@@ -3,7 +3,7 @@
 //! and readers use different locks: ordinary activation never stops readers.
 use super::{store, tree::Tree};
 use crate::{
-    config::topology::{Scope, Topology, parse_id},
+    config::topology::{Scope, Topology, database_connection, parse_id},
     sites::{catalog, ownership},
 };
 use laravel::{Error, Result, db, task};
@@ -101,7 +101,7 @@ async fn verify_graph(
 }
 
 pub(crate) async fn verify_capture(site: Uuid) -> Result<()> {
-    let conn = db::connection(&Scope::Site(site).connection_name())?;
+    let conn = database_connection(Scope::Site(site))?;
     match store::root(site)? {
         Some(root) => {
             let tree = Tree::open(root)?;
@@ -140,7 +140,7 @@ pub async fn reclaim(site: Uuid) -> Result<Reclaimed> {
         "Cannot acquire exclusive publication reader lease; drain serving processes before maintenance: {error}"
     )))?;
     let tree = Tree::new(path)?;
-    let conn = db::connection(&scope.connection_name())?;
+    let conn = database_connection(scope)?;
     let retained = verify_graph(&conn, &tree, false).await?;
     let nodes = tree.owned_nodes()?;
     // Retain generation/operation identities and receipts. A historical

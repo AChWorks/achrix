@@ -16,7 +16,7 @@ async fn counter(session: Session) -> Result<String> {
     let scope = ingress::current_management()?.scope;
     let count = session.get::<u64>("fixture.count").unwrap_or(0) + 1;
     session.put("fixture.count", count);
-    Ok(format!("{}:{count}", scope.connection_name()))
+    Ok(format!("{}:{count}", scope.key()))
 }
 
 #[laravel::input]
@@ -42,7 +42,7 @@ async fn who(auth: Auth<Principal>) -> Result<String> {
     let p = auth.user().await?.ok_or_else(|| laravel::abort(401))?;
     Ok(format!(
         "{}:{}:{}:{}:{}",
-        p.scope().connection_name(),
+        p.scope().key(),
         p.account_id(),
         p.login(),
         p.grants().can_read(),

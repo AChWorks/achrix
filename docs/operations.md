@@ -47,7 +47,7 @@ These procedures and subsequent Package B/C/D examples are tied to the existing 
 
 This is a non-production, single-host lifecycle slice, not the finished setup experience. Use a protected operator-owned directory for installation configuration and the same canonical configuration directory for all lifecycle commands. Provision separate PostgreSQL databases with separate non-superuser owner roles; revoke unrelated roles' access. Use a fresh database from the standard PostgreSQL baseline with the ordinary public schema in each database. An unowned target must contain no unrelated retained objects or large objects; the only recognized interrupted-initialization exception is the matching empty native migration history and its structural dependencies. Additional objects in an unowned database require inspection rather than automatic adoption. Supply dedicated, initially empty private-root directories outside the application's public directory, with permissions appropriate to the actual service identity. Do not share database or private-root ownership across sites. The initial application does not create database roles, provision TLS, or activate services. The protected guided setup, initial administrator command, internal account, binding and scoped-session implementation are described below. The initial web management routes use the built UI. The guided pre-provisioned profile does not itself establish a distinct-build transition, production installation, full-screen terminal management or service provisioning. See the separate [compatible development-build update](#compatible-development-build-update).
 
-Set `ACHRIX_TOPOLOGY_FILE` to a protected JSON file outside public paths. It binds durable installation and site UUIDs to physical databases and private roots; the Control catalog owns registered site origins and base paths, not this file. The optional Control management address and native trusted-ingress configuration belong to the protected installation configuration. Example structure (placeholder credentials, paths and identities):
+Set `ACHRIX_TOPOLOGY_FILE` to a protected JSON file outside public paths. It declares protected physical site-data pools with stable independent UUIDs, and configured site bindings to those pools and private roots; the Control catalog owns registered site origins and base paths, not this file. The physical registry alone does not establish tenant admission; this development profile still uses dedicated site ownership until the shared schema and transaction boundary are qualified. The optional Control management address and native trusted-ingress configuration belong to the protected installation configuration. Example structure (placeholder credentials, paths and identities):
 
 ```json
 {
@@ -56,10 +56,16 @@ Set `ACHRIX_TOPOLOGY_FILE` to a protected JSON file outside public paths. It bin
   "control_management_url": "https://control.example.test/management",
   "trusted_proxies": ["127.0.0.1"],
   "trusted_hosts": ["control.example.test", "manage.example.test"],
+  "site_data_pools": [
+    {
+      "id": "20000000-0000-4000-8000-000000000002",
+      "database_url": "postgres://site:REPLACE@localhost/site"
+    }
+  ],
   "sites": [
     {
       "id": "10000000-0000-4000-8000-000000000002",
-      "database_url": "postgres://site:REPLACE@localhost/site",
+      "data_pool_id": "20000000-0000-4000-8000-000000000002",
       "private_root": "/private/achrix/site"
     }
   ]
@@ -133,7 +139,7 @@ The disposable integration profile combines the actual verified management middl
 
 The exact retained-data transition between two independently built integrated development revisions is qualified in [Package A](https://github.com/AChWorks/achrix/issues/151). The evidence uses a stopped old process, disposable owned PostgreSQL databases and private roots, explicit forward native migration and exact site registration reconciliation, then the new executable and matching generated management assets/views/locales over actual HTTPS. Valid local and shared sessions, ownership, accounts, credentials, grants, configuration and private files are preserved; session revocation remains independent. The separately qualified guided command prepares/reenters a selected pre-provisioned site. This is not a released installer/updater, a distinct-build guided CLI journey, full installation-wide recovery of offline sites, or a guarantee of arbitrary version compatibility. This is historical transition evidence, not an obligation to retain that schema, command path or compatibility in the revised foundation.
 
-For a verified compatible transition in this development profile, stop the previous process, retain the protected topology and persistent application key/session configuration, and prepare the exact replacement executable with its corresponding generated assets, views and locale data. Build each source revision with matching generated migration metadata; do not reuse stale application-specific build outputs across revisions. Apply explicit forward native migrations to Control and each configured site, then reconcile each retained registration using its unchanged binding arguments. Verify actual readiness and the current owning state before starting the replacement process. Verify management login and still-valid sessions through their real configured addresses; do not treat a configured URL or native `/up` alone as proof. If a phase or site is unavailable, inspect retained native history and registration state before reentry; do not reset accounts or infer schema rollback from a binary replacement. Full hosting update, capture/recovery and additional compatibility profiles remain distinct qualifications.
+The new physical-pool configuration is intentionally incompatible with the historical site-DSN topology. Use the exact retained source/release and its historical qualification for any actual preservation obligation; do not run the new build as an automatic upgrade of those installations. The following applies only to a separately verified compatible transition of the current profile. For such a transition, stop the previous process, retain the protected topology and persistent application key/session configuration, and prepare the exact replacement executable with its corresponding generated assets, views and locale data. Build each source revision with matching generated migration metadata; do not reuse stale application-specific build outputs across revisions. Apply explicit forward native migrations to Control and each configured site, then reconcile each retained registration using its unchanged binding arguments. Verify actual readiness and the current owning state before starting the replacement process. Verify management login and still-valid sessions through their real configured addresses; do not treat a configured URL or native `/up` alone as proof. If a phase or site is unavailable, inspect retained native history and registration state before reentry; do not reset accounts or infer schema rollback from a binary replacement. Full hosting update, capture/recovery and additional compatibility profiles remain distinct qualifications.
 
 ### Disposable integration checks
 
@@ -181,16 +187,6 @@ On a dedicated origin, the site generates its root robots resource with its exac
 #### Representative publication growth fixture
 
 Set `ACHRIX_TEST_PUBLICATION_GROWTH=1` in the disposable PostgreSQL suite to extend the existing second-site archive fixture through 168, 552 and 1064 published posts. It uploads an exact shared image and uses ordinary authorized draft-save, selection, review and apply handlers for every added post. Each batch is followed by a correction of an old post; the test checks retained HTML/image inode identities, the changed artifact and independence of the other site's active root. It then uploads a newer immutable source for the shared image, explicitly selects two dependent revisions and subsequently the remaining 1022. The old public image must remain available during the partial replacement and become Gone only after all active references are replaced. With the optional Nginx profile it checks actual public responses as well. Stage counters distinguish local render/collection work from affected sitemap partitions and immutable tree metadata. A native query listener counts completed SQL calls without retaining bind values. For server-side measurements, set `ACHRIX_TEST_PUBLICATION_STATS=1` as well, with `pg_stat_statements` preloaded and its extension installed in the disposable cluster's `postgres` database. The fixture reports site-specific statement-call, result-row and shared-buffer hit/read deltas; result rows are not scanned rows, and a buffer hit is not physical disk I/O. No server statistics are reset. This extension is optional test instrumentation, not a product dependency. Timings and process RSS are representative development observations, not production throughput guarantees or proof of constant work at arbitrary corpus sizes. The optional fixture adds no production setting or content-count limit.
-
-#### Independent Package B upgrade fixture
-
-This optional historical transition fixture is for the current compatible implementation only; it is not a prerequisite for the pre-stable redesign. After building the current checkout, supply the independently built exact Package B revision `cf45667e5acf81723da7fe65640cba7520a8910c`, with its matching `source-commit` text marker, native executable, generated browser assets, views and locales:
-
-~~~sh
-ACHRIX_TEST_POSTGRES=1 ACHRIX_TEST_UPGRADE_FROM=/path/to/prior-built-source scripts/check-postgres.sh
-~~~
-
-The disposable fixture reconstructs the exact prior native test source from Git, uses the independently retained executable and assets, creates real prior content and Media and publishes a generation. It stops the old process before forward native migration and exact registration, compares retained authoritative rows and prior publication/Media bytes, checks administrator-only Theme grant backfill and reuses retained sessions in the new build. The new publication still requires explicit review and apply. This is a development-build transition, not a production installer/updater or arbitrary-version compatibility promise. Exact identities and results belong to the PR qualification record.
 
 ### Code-first Themes development profile
 

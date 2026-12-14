@@ -174,7 +174,7 @@ done
 mkdir "$d/destination" "$d/destination/private" "$d/destination/publication" "$d/destination/unpublished" "$d/destination/executable-private" "$d/destination/executable-publication"
 export CAPTURE_NEW_CONTROL="$new_control" CAPTURE_NEW_SITE="$new_site" CAPTURE_NEW_UNPUBLISHED="$new_unpublished" CAPTURE_UNPUBLISHED_ID="$unpublished_id" CAPTURE_NEW_EXECUTABLE="$new_executable" CAPTURE_EXECUTABLE_ID="$executable_id" CAPTURE_NEW_PASSWORD="$new_password"
 python3 - <<'PY'
-import os,json,pathlib
+import os,json,pathlib,uuid
 d=pathlib.Path(os.environ['CAPTURE_PROOF'])
 e=os.environ
 def url(name):return f"postgres://{name}:{e['CAPTURE_NEW_PASSWORD']}@{e['FIXTURE_HOST']}:{e['PGPORT']}/{name}"
@@ -184,12 +184,16 @@ t={'installation_id':'40000000-0000-4000-8000-000000000001',
    'control_management_url':'https://control-transfer.example.test/',
    'trusted_proxies':['127.0.0.1'],
    'trusted_hosts':source['trusted_hosts']+['transfer.example.test','manage-transfer.example.test','control-transfer.example.test','control-transfer-next.example.test','exec-transfer.example.test','exec-preview.example.test'],
-   'sites':[{'id':e['SITE_A'],'database_url':url(e['CAPTURE_NEW_SITE']),
-              'private_root':str(d/'destination/private'),'publication_root':str(d/'destination/publication')},
-            {'id':e['CAPTURE_UNPUBLISHED_ID'],'database_url':url(e['CAPTURE_NEW_UNPUBLISHED']),
-             'private_root':str(d/'destination/unpublished')},
-            {'id':e['CAPTURE_EXECUTABLE_ID'],'database_url':url(e['CAPTURE_NEW_EXECUTABLE']),
-             'private_root':str(d/'destination/executable-private'),'publication_root':str(d/'destination/executable-publication')}] }
+   'site_data_pools':[], 'sites':[]}
+def add_site(identity, db, private, publication=None):
+    pool=str(uuid.uuid4())
+    t['site_data_pools'].append({'id':pool,'database_url':url(db)})
+    binding={'id':identity,'data_pool_id':pool,'private_root':str(d/private)}
+    if publication is not None: binding['publication_root']=str(d/publication)
+    t['sites'].append(binding)
+add_site(e['SITE_A'],e['CAPTURE_NEW_SITE'],'destination/private','destination/publication')
+add_site(e['CAPTURE_UNPUBLISHED_ID'],e['CAPTURE_NEW_UNPUBLISHED'],'destination/unpublished')
+add_site(e['CAPTURE_EXECUTABLE_ID'],e['CAPTURE_NEW_EXECUTABLE'],'destination/executable-private','destination/executable-publication')
 p=d/'destination/topology.json';p.write_text(json.dumps(t));p.chmod(0o600)
 PY
 unset CAPTURE_NEW_PASSWORD

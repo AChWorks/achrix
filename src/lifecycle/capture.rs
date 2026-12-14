@@ -5,11 +5,11 @@
 //! configuration, deployment credentials, Control DB or browser sessions.
 use super::postgres::Postgres;
 use crate::{
-    config::topology::{Scope, Topology},
+    config::topology::{Scope, Topology, database_connection},
     digest,
     sites::{catalog, migrations, ownership, private_root},
 };
-use laravel::{Error, Result, db, task};
+use laravel::{Error, Result, task};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::BTreeMap,
@@ -388,8 +388,7 @@ pub(crate) async fn review(
             }).await??)
         }
     };
-    let database_identity =
-        ownership::physical_identity(&db::connection(&scope.connection_name())?).await?;
+    let database_identity = ownership::physical_identity(&database_connection(scope)?).await?;
     let public_address = registered.public_binding()?.address();
     let management_address = registered.management_binding()?.address();
     let preview_address = registered
@@ -450,7 +449,7 @@ pub(crate) async fn capture(
     if let Some(retained) = reviewed.retained {
         return Ok(retained);
     }
-    let connection = db::connection(&scope.connection_name())?;
+    let connection = database_connection(scope)?;
     if ownership::physical_identity(&connection).await? != reviewed.database_identity {
         return Err(Error::msg("Capture PostgreSQL target changed since review"));
     }

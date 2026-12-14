@@ -2,7 +2,7 @@
 //! Protected independent-restore access preparation. No ordinary account
 //! admission, existing local password reset or implicit Shared association.
 use crate::{
-    config::topology::{Scope, Topology},
+    config::topology::{Scope, Topology, database_connection},
     lifecycle::OfflineMaintenance,
     sites::{catalog, ownership, private_root},
 };
@@ -29,7 +29,7 @@ pub(super) async fn destination(site: Uuid) -> Result<db::Connection> {
         ));
     }
     private_root::verify(topology, site)?;
-    db::connection(&Scope::Site(site).connection_name())
+    database_connection(Scope::Site(site))
 }
 
 /// Preserve the exact previous shared identity when a deliberate owning

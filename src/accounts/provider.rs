@@ -34,7 +34,7 @@ fn take_refresh(id: &str) -> Option<i64> {
 // Call only after ingress is resolved by the owning application. These
 // context keys are private request values, never headers/client actor fields.
 pub fn with_request_scope(scope: Scope) {
-    context::add_hidden(REQUEST_SCOPE, scope.connection_name());
+    context::add_hidden(REQUEST_SCOPE, scope.key());
 }
 
 pub fn with_login_namespace(namespace: LoginNamespace) {
@@ -168,7 +168,7 @@ impl Authenticatable for Principal {
         format!(
             "{}|{}|{}|{}|{}|{}",
             self.installation,
-            self.scope.connection_name(),
+            self.scope.key(),
             self.account.id,
             self.account.epoch,
             self.credential.id,
@@ -310,7 +310,7 @@ impl UserProvider for Accounts {
         let scope = request_scope()?;
         let mut parts = id.split('|');
         if parts.next() != Some(installation().to_string().as_str())
-            || parts.next() != Some(scope.connection_name().as_str())
+            || parts.next() != Some(scope.key().as_str())
         {
             return Ok(None);
         }

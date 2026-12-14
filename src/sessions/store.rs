@@ -38,7 +38,7 @@ pub(crate) fn require_retained_response() {
 
 impl SessionStore for ScopedStore {
     async fn read(&self, id: &str, _lifetime: Duration) -> Result<Option<String>> {
-        let scope = current_management()?.scope.connection_name();
+        let scope = current_management()?.scope.key();
         let payload: Option<String> = db::query!(db::connection("control")?, "SELECT payload FROM interactive_sessions WHERE id={id} AND scope={scope} AND expires_at > statement_timestamp()").scalar().await?;
         if payload.is_some() {
             context::add_hidden(RETAINED_ID, id.to_owned());
@@ -55,7 +55,7 @@ impl SessionStore for ScopedStore {
         write: Write,
     ) -> Result<()> {
         let target = current_management()?.scope;
-        let scope = target.connection_name();
+        let scope = target.key();
         let connection = db::connection("control")?;
         let retained = context::get_hidden::<String>(RETAINED_ID);
         let rotation = context::get_hidden::<String>(ROTATION_ID);

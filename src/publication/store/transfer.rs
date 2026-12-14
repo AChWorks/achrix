@@ -2,6 +2,7 @@
 //! Offline reprojection of an already active generation, before independent
 //! destination registration. It deliberately never reads publication intent.
 use super::*;
+use crate::config::topology::database_connection;
 use crate::{lifecycle::OfflineMaintenance, sites::ownership};
 
 fn moved_path(previous: &Binding, target: &Binding, route: &str) -> Result<String> {
@@ -141,7 +142,7 @@ fn target(
 
 /// Observe exact generation and prepared operation before registration.
 pub(crate) async fn transfer_status(site: Uuid) -> Result<Value> {
-    let conn = db::connection(&Scope::Site(site).connection_name())?;
+    let conn = database_connection(Scope::Site(site))?;
     let current = state(&conn).await?;
     let actual = root(site)?
         .map(Tree::open)
@@ -185,7 +186,7 @@ pub(crate) async fn verify_transferred_projection(
     inventory: &[catalog::Site],
 ) -> Result<()> {
     let target = target(topology, site, public, management, preview, inventory)?;
-    let conn = db::connection(&Scope::Site(site).connection_name())?;
+    let conn = database_connection(Scope::Site(site))?;
     let state = state(&conn).await?;
     let pending_host = conn.query(
         "SELECT EXISTS(SELECT 1 FROM publication_operations WHERE state='prepared' AND delta ? 'replaced_routes')"
@@ -387,7 +388,7 @@ pub(crate) async fn prepare_transferred_publication(
         ))
     })?;
     let tree = Tree::open(path.clone())?;
-    let conn = db::connection(&Scope::Site(site).connection_name())?;
+    let conn = database_connection(Scope::Site(site))?;
     super::super::maintenance::verify_capture(site).await?;
     // Distinguish failure to observe the inventory from a known invalid
     // proposal. A selected exact receipt can still be acknowledged after

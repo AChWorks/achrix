@@ -82,7 +82,7 @@ fn current_site() -> Result<Uuid> {
 }
 
 async fn live_session(site: Uuid, session: &str) -> Result<bool> {
-    let scope = Scope::Site(site).connection_name();
+    let scope = Scope::Site(site).key();
     Ok(db::query!(connection(Scope::Control).await?, "SELECT EXISTS(SELECT 1 FROM interactive_sessions WHERE id={session} AND scope={scope} AND expires_at > statement_timestamp())").scalar::<bool>().await?.unwrap_or(false))
 }
 
@@ -155,7 +155,7 @@ pub(crate) async fn begin(
     let locator = Uuid::new_v4();
     let id = locator.to_string();
     let source_id = source.to_string();
-    let source_scope = actor.scope().connection_name();
+    let source_scope = actor.scope().key();
     let source_session = session.id();
     let source_account = actor.account_id();
     let source_auth = actor.auth_id();
@@ -197,7 +197,7 @@ pub(crate) async fn prepare(
     let challenge_id = challenge.to_string();
     let id = &flow.id;
     let session_id = session.id();
-    let scope = Scope::Site(target).connection_name();
+    let scope = Scope::Site(target).key();
     let changed = db::query!(connection(Scope::Control).await?, "UPDATE shared_site_switches f SET target_session=s.id, challenge={challenge_id}::uuid, expires_at=LEAST(f.expires_at,s.expires_at) FROM interactive_sessions s WHERE f.id={id}::uuid AND f.target_session IS NULL AND f.expires_at>statement_timestamp() AND s.id={session_id} AND s.scope={scope} AND s.expires_at>statement_timestamp()").update().await?;
     if changed != 1 {
         return Err(unavailable());
@@ -232,7 +232,7 @@ pub(crate) async fn authorize(
     let binding = shared_sites::address(target).await?;
     let id = &flow.id;
     let target_session = flow.target_session.as_deref().ok_or_else(unavailable)?;
-    let target_scope = Scope::Site(target).connection_name();
+    let target_scope = Scope::Site(target).key();
     let challenge = flow.challenge.as_deref().ok_or_else(unavailable)?;
     let changed = db::query!(connection(Scope::Control).await?, "UPDATE shared_site_switches f SET authorized=true WHERE id={id}::uuid AND challenge={challenge}::uuid AND expires_at>statement_timestamp() AND EXISTS(SELECT 1 FROM interactive_sessions WHERE id={target_session} AND scope={target_scope} AND expires_at>statement_timestamp())").update().await?;
     if changed != 1 {
@@ -267,8 +267,8 @@ pub(crate) async fn complete(
     let challenge = locator.to_string();
     let target_session = session.id();
     let source_session = &flow.source_session;
-    let source_scope = Scope::Site(parse_id(&flow.source_site)?).connection_name();
-    let target_scope = Scope::Site(target).connection_name();
+    let source_scope = Scope::Site(parse_id(&flow.source_site)?).key();
+    let target_scope = Scope::Site(target).key();
     // Single consumption, exact browser-session binding and server expiry.
     // The native guard still performs the only actual session login.
     let consumed = db::query!(connection(Scope::Control).await?, "DELETE FROM shared_site_switches f WHERE f.id={id}::uuid AND f.challenge={challenge}::uuid AND f.authorized AND f.target_session={target_session} AND f.expires_at>statement_timestamp() AND EXISTS(SELECT 1 FROM interactive_sessions WHERE id={source_session} AND scope={source_scope} AND expires_at>statement_timestamp()) AND EXISTS(SELECT 1 FROM interactive_sessions WHERE id={target_session} AND scope={target_scope} AND expires_at>statement_timestamp())").delete().await?;

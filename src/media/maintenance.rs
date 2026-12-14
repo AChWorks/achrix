@@ -3,7 +3,7 @@
 //! or deletion of committed Media identities/versions is implied.
 use super::{REPRESENTATION_PROFILE, codec::Format, store};
 use crate::{
-    config::topology::{Scope, Topology},
+    config::topology::{Scope, Topology, database_connection},
     sites::{catalog, ownership},
 };
 use laravel::{Error, Result, db, task};
@@ -53,7 +53,7 @@ fn retained_key(row: &Retained) -> Result<Option<PathBuf>> {
 /// a compatible reader; never silently omit their bytes or references.
 pub(crate) async fn verify_capture(site: Uuid) -> Result<()> {
     let root = store::root(site)?;
-    let connection = db::connection(&Scope::Site(site).connection_name())?;
+    let connection = database_connection(Scope::Site(site))?;
     let rows = retained_entries(&connection).await?;
     task::spawn_blocking(move || {
         for row in rows {
@@ -210,7 +210,7 @@ pub async fn reclaim(site: Uuid) -> Result<Reclaimed> {
     let root = store::root(site)?;
     let lease_root = root.clone();
     let lease = task::spawn_blocking(move || store::maintenance_lease(&lease_root)).await??;
-    let conn = db::connection(&scope.connection_name())?;
+    let conn = database_connection(scope)?;
     let mut retained = BTreeSet::new();
     for row in retained_entries(&conn).await? {
         if let Some(key) = retained_key(&row)? {

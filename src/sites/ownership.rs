@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MPL-2.0
 use crate::{
-    config::topology::{Scope, Topology},
+    config::topology::{Scope, Topology, database_connection},
     sites::migrations,
 };
 use laravel::{
@@ -156,7 +156,7 @@ pub(crate) async fn verified_restore(
     id: uuid::Uuid,
 ) -> Result<Option<VerifiedRestore>> {
     let scope = Scope::Site(id);
-    let connection = db::connection(&scope.connection_name())?;
+    let connection = database_connection(scope)?;
     let receipt = restore_receipt(&connection).await?;
     let Some(receipt) = receipt.filter(|value| value.starts_with(RESTORE_RECEIPT_PREFIX)) else {
         return Ok(None);
@@ -180,7 +180,7 @@ pub(crate) async fn verify_restore_registration(
     let Some(restored) = verified_restore(topology, id).await? else {
         return Ok(None);
     };
-    let connection = db::connection(&Scope::Site(id).connection_name())?;
+    let connection = database_connection(Scope::Site(id))?;
     // A round-trip transfer can retain a historical link to this very
     // installation. Ordinary admission would interpret it as current
     // authority. Keep provenance intact but do not admit such a link
@@ -267,7 +267,7 @@ pub async fn verify(
 }
 
 pub async fn verify_ready(topology: &Topology, scope: Scope) -> Result<()> {
-    let connection = db::connection(&scope.connection_name())?;
+    let connection = database_connection(scope)?;
     if !verify(&connection, topology, scope, false).await? {
         return Err(Error::msg(format!(
             "{}: incomplete migration state; explicit forward migration required",

@@ -3,7 +3,7 @@ use crate::{
     config::topology::{Scope, Topology},
     sites::{migrations, ownership},
 };
-use laravel::{Application, config::Env, db, foundation::ApplicationBuilder};
+use laravel::{Application, config::Env, foundation::ApplicationBuilder};
 use std::path::{Path, PathBuf};
 use uuid::Uuid;
 
@@ -50,9 +50,13 @@ pub fn configure_setup(
     configure_inner(env, topology, None, false, topology_path, Some(setup))
 }
 
-pub(crate) fn verify_migration_artifact(scope: Scope, base_path: &Path) -> laravel::Result<()> {
+pub(crate) fn verify_migration_artifact(
+    topology: &Topology,
+    scope: Scope,
+    base_path: &Path,
+) -> laravel::Result<()> {
     if laravel::db::SchemaDumps::default()
-        .for_connection(&scope.connection_name(), base_path)?
+        .for_connection(&topology.connection_name(scope)?, base_path)?
         .is_some()
     {
         return Err(laravel::Error::msg(
@@ -137,8 +141,8 @@ fn configure_inner(
             boot_topology.validate_serving_layout(&topology_path, config)?;
             let scope = target.unwrap_or(Scope::Control);
             if target.is_some() {
-                verify_migration_artifact(scope, &config.app.base_path)?;
-                let connection = db::connection(&scope.connection_name())?;
+                verify_migration_artifact(&boot_topology, scope, &config.app.base_path)?;
+                let connection = boot_topology.connection(scope)?;
                 if let Some(expected) = expected_database
                     && ownership::physical_identity(&connection).await? != expected
                 {
