@@ -640,14 +640,21 @@ async function checkExplicitRevisionEditing(page, context) {
     const status=text=>page.getByRole("status").filter({hasText:text}).waitFor();
     const title=page.getByLabel("Title",{exact:true}),description=page.getByLabel("Description",{exact:true});
     const doc=page.getByRole("textbox",{name:"Document",exact:true});
-    const preview=()=>link("Preview saved revision").getAttribute("href");
+    // Existing Tiptap text must be selected/replaced with a real keyboard
+    // interaction; locator.fill can insert before the existing paragraph.
+    const replaceBody=async(tab,value)=>{
+        const editor=tab.getByRole("textbox",{name:"Document",exact:true});
+        await editor.click();await editor.press("ControlOrMeta+a");await tab.keyboard.insertText(value);
+        check((await editor.innerText()).trim()===value,"Exact body replacement: "+await editor.innerText());
+    };
+    const preview=()=>page.locator(".admin-editor-actions").getByRole("link",{name:"Preview saved revision",exact:true}).getAttribute("href");
     const revision=async()=>new URL(await preview()).searchParams.get("revision");
     const saveRequest=tab=>tab.waitForRequest(r=>r.method()==="POST"&&new URL(r.url()).searchParams.get("action")==="content-save");
     const payload=async req=>JSON.parse((await req).postDataJSON().draft_json);
     const compare=()=>button("Compare with current revision");
     const verifyPreview=async(text,unexpected)=> {
         const html=await page.evaluate(async url=>{const r=await fetch(url);if(!r.ok)throw new Error("Preview "+r.status);return r.text()},await preview());
-        check(html.includes(text)&&!html.includes(unexpected),"Preview must render exact immutable saved content");
+        check(html.includes(text)&&!html.includes(unexpected),"Preview must render exact immutable saved content: expected="+text);
     };
     await link("Posts").click();
     await link("New post").click();
@@ -672,13 +679,15 @@ async function checkExplicitRevisionEditing(page, context) {
     await doc.waitFor();
     check(new URL(page.url()).searchParams.get("revision")===a,"Opening current revision must use explicit history URL");
     const explicit=new URL(page.url());
+    const evidence=process.env.ACHRIX_TEST_UI_EVIDENCE_DIR;
+    const captureState=async name=>{if(evidence)await page.screenshot({path:evidence+"/r17804-"+name+".jpg",fullPage:true})};
     const other=await context.newPage();
     try{
         await description.fill("Retained local description");
-        await doc.fill("Retained local body");
+        await replaceBody(page,"Retained local body");
         await other.goto(address.toString());
         await other.getByLabel("Description",{exact:true}).fill("External newer description");
-        await other.getByRole("textbox",{name:"Document",exact:true}).fill("External newer body");
+        await replaceBody(other,"External newer body");
         await other.getByRole("button",{name:"Save draft",exact:true}).click();
         await other.getByRole("status").filter({hasText:"Draft revision saved."}).waitFor();
         const b=new URL(await other.getByRole("link",{name:"Preview saved revision",exact:true}).getAttribute("href")).searchParams.get("revision");
@@ -689,6 +698,7 @@ async function checkExplicitRevisionEditing(page, context) {
         check(await description.isEnabled()&&await button("Save draft").isEnabled(),"Established explicit-revision workspace becomes read-only after head divergence");
         check(await description.inputValue()==="Retained local description"&&(await doc.innerText()).includes("Retained local body")&&await revision()===a,"Observation preserves unsaved draft and exact preview");
         await verifyPreview("Original immutable body","External newer body");
+        await captureState("diverged");
         // Native Back/Forward restores this exact history entry, not a new
         // historical viewing session, even while a newer head exists.
         await page.goBack();
@@ -699,9 +709,12 @@ async function checkExplicitRevisionEditing(page, context) {
         check(await description.isEnabled()&&await description.inputValue()==="Retained local description"&&(await doc.innerText()).includes("Retained local body")&&await revision()===a,"History restoration preserves intent, input and exact preview");
         const conflict=saveRequest(page);
         await button("Save draft").click();
-        check((await payload(conflict)).expected_head===a,"Original expected head must not advance silently");
+        const conflictedDraft=await payload(conflict);
+        check(conflictedDraft.expected_head===a,"Original expected head must not advance silently");
+        check(JSON.stringify(conflictedDraft.document).includes("Retained local body")&&!JSON.stringify(conflictedDraft.document).includes("Original immutable body"),"Conflict request must retain exact edited document: "+JSON.stringify(conflictedDraft.document));
         await status("The saved head changed.");
         await button("Reconcile manually").waitFor();
+        await captureState("conflict");
         page.once("dialog",dialog=>dialog.accept());
         await button("Reconcile manually").click();
         check(await description.inputValue()==="Retained local description","Manual reconciliation must retain input");
@@ -709,12 +722,13 @@ async function checkExplicitRevisionEditing(page, context) {
         await button("Save draft").click();
         const reconciledDraft=await payload(reconciled);
         check(reconciledDraft.expected_head===b&&reconciledDraft.description==="Retained local description","Explicit reconcile saves against observed head");
+        check(JSON.stringify(reconciledDraft.document)===JSON.stringify(conflictedDraft.document),"Reconciliation must retain exact document: "+JSON.stringify(reconciledDraft.document));
         await status("Draft revision saved.");
         const c=await revision();
         check(c!==a&&c!==b,"Reconciliation creates a fresh immutable revision");
         await verifyPreview("Retained local body","Original immutable body");
         await other.goto(address.toString());
-        check(await other.getByLabel("Description",{exact:true}).inputValue()==="Retained local description","Persisted reconciled input matches editor");
+        check(await other.getByLabel("Description",{exact:true}).inputValue()==="Retained local description"&&(await other.getByRole("textbox",{name:"Document",exact:true}).innerText()).trim()==="Retained local body","Persisted reconciled input matches editor");
         // A fresh opening of the very same explicit URL is now genuinely
         // historical: it cannot edit until an explicit Restore.
         await page.goto(explicit.toString());
@@ -724,6 +738,7 @@ async function checkExplicitRevisionEditing(page, context) {
         await page.getByText("Advanced editing and publication",{exact:true}).click();
         await compare().click();
         await button("Restore as new draft").waitFor();
+        await captureState("historical");
         // Lose the actual committed restore acknowledgement. Receipt
         // inspection must adopt the restored immutable content, not B/C.
         let restoreRequest,ack;
@@ -763,8 +778,9 @@ async function checkExplicitRevisionEditing(page, context) {
         const d=await revision();
         check(d===replayed.receipt.revision_id&&d!==a&&d!==b&&d!==c&&await description.isEnabled()&&await description.inputValue()==="Original immutable description"&&(await doc.innerText()).includes("Original immutable body"),"Restore receipt must display actual immutable restored revision as editable");
         await verifyPreview("Original immutable body","Retained local body");
+        await captureState("restored");
         await other.goto(address.toString());
-        check(await other.getByLabel("Description",{exact:true}).inputValue()==="Original immutable description","Persisted restore matches acknowledgement");
+        check(await other.getByLabel("Description",{exact:true}).inputValue()==="Original immutable description"&&(await other.getByRole("textbox",{name:"Document",exact:true}).innerText()).trim()==="Original immutable body","Persisted restore matches acknowledgement");
         await link("Back to content").click();
         await link("Explicit revision editing fixture").waitFor();
     }finally{await other.close()}
