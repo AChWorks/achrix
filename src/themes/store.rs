@@ -256,14 +256,26 @@ pub struct History {
     pub actor_key: String,
     pub created_at: String,
 }
+/// A lightweight selected-site appearance observation for Theme authors.
+/// These are recorded identities, not a public serving-health assertion.
+#[derive(Debug, Serialize, db::FromRow)]
+pub struct Appearance {
+    pub active_generation: Option<String>,
+    pub active_revision: Option<String>,
+    pub active_theme_id: Option<String>,
+    pub active_theme_name: Option<String>,
+    pub intended_revision: Option<String>,
+    pub intended_theme_id: Option<String>,
+    pub intended_theme_name: String,
+}
 #[derive(Debug, Serialize)]
 pub struct View {
     pub themes: Page<Summary>,
     pub head_revision: Option<String>,
     pub revision: Option<Revision>,
     pub builtin: Option<Theme>,
-    pub intended_revision: Option<String>,
-    pub active_revision: Option<String>,
+    #[serde(flatten)]
+    pub appearance: Appearance,
     pub preview_address: Option<String>,
     pub history: Page<History>,
 }
@@ -322,14 +334,18 @@ pub async fn view(
             },
         )
     };
-    let active_revision=conn.query("SELECT g.theme_revision::text FROM publication_state s JOIN publication_generations g ON g.id=s.active_generation WHERE s.singleton").scalar::<Option<String>>().await?.flatten();
+    let builtin = Theme::builtin();
+    let name = &builtin.name;
+    // Read both exact revision names in one statement, independent of the
+    // current page of saved heads. A null active revision is built-in only
+    // when an actual generation has been recorded.
+    let appearance:Appearance=db::query!(conn,"SELECT p.active_generation::text AS active_generation,g.theme_revision::text AS active_revision,a.theme_id::text AS active_theme_id,CASE WHEN p.active_generation IS NULL THEN NULL WHEN g.theme_revision IS NULL THEN {name} ELSE a.name END AS active_theme_name,t.intended_revision::text AS intended_revision,i.theme_id::text AS intended_theme_id,CASE WHEN t.intended_revision IS NULL THEN {name} ELSE i.name END AS intended_theme_name FROM publication_state p CROSS JOIN theme_state t LEFT JOIN publication_generations g ON g.id=p.active_generation LEFT JOIN theme_revisions a ON a.id=g.theme_revision LEFT JOIN theme_revisions i ON i.id=t.intended_revision WHERE p.singleton AND t.singleton").select_one_as().await?.ok_or_else(||Error::msg("Missing Theme appearance state"))?;
     Ok(View {
         themes: editorial::page(themes, size, |r| &r.theme_id),
         head_revision,
-        builtin: selected.is_none().then(Theme::builtin),
+        builtin: selected.is_none().then_some(builtin),
         revision: selected,
-        intended_revision: intended(&conn).await?,
-        active_revision,
+        appearance,
         preview_address: crate::sites::catalog::find(&site.to_string())
             .await?
             .map(|s| s.preview_binding())

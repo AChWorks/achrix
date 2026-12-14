@@ -16,6 +16,14 @@ async fn review(app: &Application, session: &TestResponse) -> Value {
     r.assert_ok();
     r.json()
 }
+async fn theme_view(app: &Application, session: &TestResponse) -> Value {
+    let r = app
+        .get(format!("{A}?action=theme-view"))
+        .with_cookies_from(session)
+        .await;
+    r.assert_ok();
+    r.json()
+}
 async fn select(app: &Application, session: &TestResponse, revision: Value) -> TestResponse {
     let r = review(app, session).await;
     editorial_action(app,A,session,"theme-select",json!({"revision_id":revision,"expected_intent":r["intent_version"],"expected_generation":r["active_generation"]})).await
@@ -48,6 +56,32 @@ pub(super) async fn run(app: &Application) -> Result<()> {
     assert!(p["theme_view"]["builtin"].is_object());
     assert_eq!(p["editorial_context"]["can_theme"], true);
     assert_eq!(p["editorial_context"]["can_publish"], false);
+    let initial_appearance = theme_view(app, &author).await;
+    let initial_review = review(app, &a).await;
+    assert_eq!(
+        initial_appearance["active_generation"],
+        initial_review["active_generation"]
+    );
+    assert_eq!(
+        initial_appearance["active_revision"],
+        initial_review["active_theme"]
+    );
+    assert_eq!(
+        initial_appearance["intended_revision"],
+        initial_review["intended_theme"]
+    );
+    assert_eq!(
+        initial_appearance["intended_theme_name"],
+        initial_review["proposed_theme_name"]
+    );
+    if initial_review["active_generation"].is_null() {
+        assert!(initial_appearance["active_theme_name"].is_null());
+    } else {
+        assert_eq!(
+            initial_appearance["active_theme_name"],
+            initial_review["previous_theme_name"]
+        );
+    }
     app.get(format!("{A}?action=theme-preview-content&view=posts"))
         .with_cookies_from(&author)
         .await
@@ -107,6 +141,18 @@ pub(super) async fn run(app: &Application) -> Result<()> {
     select(app, &a, json!(rev)).await.assert_ok();
     assert_eq!(tree.active()?, original);
     let proposed = review(app, &a).await;
+    let selection = theme_view(app, &author).await;
+    assert_eq!(
+        selection["active_generation"],
+        initial_appearance["active_generation"]
+    );
+    assert_eq!(
+        selection["active_revision"],
+        initial_appearance["active_revision"]
+    );
+    assert_eq!(selection["intended_theme_name"], json!("Disposable Theme"));
+    assert_eq!(selection["intended_theme_id"], json!(theme));
+    assert_eq!(selection["intended_revision"], json!(rev));
     assert_eq!(proposed["intended_theme_id"], json!(theme));
     assert_eq!(proposed["intended_theme"], json!(rev));
     assert_eq!(
@@ -114,7 +160,16 @@ pub(super) async fn run(app: &Application) -> Result<()> {
         json!([declared])
     );
     apply(app, &a).await;
-    assert_eq!(review(app, &a).await["active_theme"], json!(rev));
+    let recorded = review(app, &a).await;
+    assert_eq!(recorded["active_theme"], json!(rev));
+    let appearance = theme_view(app, &author).await;
+    assert_eq!(
+        appearance["active_generation"],
+        recorded["active_generation"]
+    );
+    assert_eq!(appearance["active_theme_id"], json!(theme));
+    assert_eq!(appearance["active_theme_name"], json!("Disposable Theme"));
+    assert_eq!(appearance["active_revision"], json!(rev));
     let css_route = format!("/_achrix/theme/{}/site.css", source.asset_identity()?);
     let css_root = tree.active()?.unwrap();
     let html = std::fs::read_to_string(tree.artifact_path(css_root, "/", "html")?)?;
@@ -165,6 +220,7 @@ pub(super) async fn run(app: &Application) -> Result<()> {
         serde_json::from_value(uploaded.json())?,
     );
 
+    source.name = "Disposable Theme — newer saved head".into();
     source.sources.javascript = "document.body.dataset.fixtureTheme = 'yes';".into();
     source
         .sources
@@ -179,6 +235,22 @@ pub(super) async fn run(app: &Application) -> Result<()> {
     )
     .await
     .assert_ok();
+    let appearance = theme_view(app, &author).await;
+    assert_eq!(appearance["active_revision"], json!(rev));
+    assert_eq!(appearance["active_theme_name"], json!("Disposable Theme"));
+    assert_eq!(appearance["intended_revision"], json!(rev));
+    assert_eq!(appearance["intended_theme_name"], json!("Disposable Theme"));
+    let current = appearance["themes"]["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["theme_id"] == json!(theme))
+        .unwrap();
+    assert_eq!(current["head_revision"], json!(executable));
+    assert_eq!(current["name"], json!(source.name));
+    println!(
+        "PASS: authorized Theme appearance names preserve exact recorded/selected revisions independently of the saved head"
+    );
     select(app, &a, json!(executable)).await.assert_status(422);
     let preview = "https://preview-a.example.test/";
     app.scope(async ||{

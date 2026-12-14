@@ -12,10 +12,10 @@ export function language(file:string){
   return javascript(file.endsWith('.json')?{typescript:false}:undefined)
 }
 export const appearance=EditorView.theme({
-  '&':{fontSize:'14px',minHeight:'16rem',border:'1px solid #cbd5e1',borderRadius:'0.5rem',overflow:'hidden'},
+  '&':{fontSize:'14px',minHeight:'16rem',border:'1px solid var(--admin-field-line)',borderRadius:'0.5rem',overflow:'hidden'},
   '.cm-scroller':{overflow:'auto',maxHeight:'65vh',fontFamily:'ui-monospace, monospace'},
   '.cm-content':{minHeight:'16rem',padding:'0.5rem 0'},
-  '&.cm-focused':{outline:'2px solid #64748b',outlineOffset:'1px'}
+  '&.cm-focused':{outline:'2px solid var(--admin-focus)',outlineOffset:'1px'}
 })
 export default function ThemeCode({file,value,change,readonly=false,label}:{file:string;value:string;change:(s:string)=>void;readonly?:boolean;label:string}){
   const parent=useRef<HTMLDivElement>(null),editor=useRef<EditorView|null>(null),current=useRef(change),readMode=useRef(new Compartment())

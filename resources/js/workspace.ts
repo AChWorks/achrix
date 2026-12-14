@@ -32,3 +32,8 @@ export async function request<T>(url:string,ctx:Workspace,body?:FormData|object)
 export function sessionIssue(error:unknown){return error instanceof RequestFailure&&(error.sessionChanged||[401,412,419].includes(error.status))}
 export function failureMessage(error:unknown,fallback:string){return sessionIssue(error)?'session_expired':fallback}
 export function known(error:unknown){return error instanceof RequestFailure&&!sessionIssue(error)&&[400,403,404,409,413,422].includes(error.status)}
+
+export function appendCursorRows<T>(previous:T[],next:T[],identity:(item:T)=>string){
+  const seen=new Set(previous.map(identity))
+  return [...previous,...next.filter(item=>{const key=identity(item);if(seen.has(key))return false;seen.add(key);return true})]
+}
