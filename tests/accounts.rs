@@ -397,6 +397,97 @@ async fn assert_absent(app: &Application, scope: Scope, keys: &[u128]) -> larave
     .await
 }
 
+// Cancel an actual admitted domain mutation after its credential insert,
+// while PostgreSQL blocks the account insert. Use one runtime connection
+// only in this fixture to make cleanup/reacquisition deterministic.
+async fn cancellation_regression(control: &Principal) -> laravel::Result<()> {
+    let path = std::path::PathBuf::from(std::env::var("ACHRIX_TOPOLOGY_FILE").unwrap());
+    let topology = Topology::load(&path)?;
+    let mut database = topology.database(None)?;
+    let pool = topology.site_data_pool(Uuid::parse_str(A).unwrap())?;
+    database
+        .connections
+        .get_mut(&format!("site-runtime:{pool}"))
+        .unwrap()
+        .max_connections = 1;
+    let app = fixture_routes(
+        app::app::configure(Env::from_process(), topology, None, false, path)?.with_config(
+            move |config, _| {
+                config.set(database);
+            },
+        ),
+        "4",
+    );
+    let key = 118;
+    app.scope(async || {
+        let runtime = domain_connection(site(A))?;
+        let owner = database_connection(site(A))?;
+        let mut gate = owner.begin().await?;
+        // SHARE permits the admission checks and account reads, but
+        // conflicts with the RowExclusiveLock for the account insertion.
+        gate.query("LOCK TABLE public.accounts IN SHARE MODE").statement().await?;
+        let actor = control.clone();
+        let pending = task::spawn(async move {
+            accounts::create_local(&actor, site(A), create(key, "cancelled-admission", &Password::from(LOCAL_A.to_owned()), MEMBER)).await
+        });
+        let blocked = task::timeout(8.seconds(), async {
+            loop {
+                if let Some(pid) = gate.query("SELECT pid FROM pg_locks WHERE relation='public.accounts'::regclass AND mode='RowExclusiveLock' AND NOT granted AND pg_backend_pid()=ANY(pg_blocking_pids(pid))").scalar::<i32>().await? {
+                    return Ok::<i32, laravel::Error>(pid);
+                }
+                task::sleep(10.milliseconds()).await;
+            }
+        }).await;
+        // Do not leave a detached mutation running even on fixture failure.
+        pending.abort();
+        assert!(pending.await.expect_err("cancelled domain operation").is_cancelled());
+        gate.rollback().await?;
+        let blocked = blocked??;
+        // The native transaction must be rolled back/discarded, the
+        // enrollment gate released, and the only runtime slot usable.
+        task::timeout(8.seconds(), async {
+            assert_eq!(runtime.query("SELECT public.achrix_current_site() IS NULL").scalar::<bool>().await?,Some(true));
+            assert_eq!(runtime.query("SELECT count(*) FROM accounts").scalar::<i64>().await?,Some(0));
+            loop {
+                if !db::query!(owner, "SELECT EXISTS(SELECT 1 FROM pg_locks WHERE pid={blocked} AND relation='public.site_enrollments'::regclass)").scalar::<bool>().await?.unwrap_or(false) {
+                    break;
+                }
+                task::sleep(10.milliseconds()).await;
+            }
+            Ok::<(), laravel::Error>(())
+        }).await??;
+        Ok::<(), laravel::Error>(())
+    }).await?;
+    assert_absent(&app, site(A), &[key]).await?;
+    app.scope(async || {
+        let password = Password::from(LOCAL_A.to_owned());
+        let Created(account) = accounts::create_local(
+            control,
+            site(A),
+            create(key, "cancelled-admission", &password, MEMBER),
+        )
+        .await?
+        else {
+            panic!("cancelled creation must not retain a receipt");
+        };
+        assert_eq!(
+            accounts::create_local(
+                control,
+                site(A),
+                create(key, "cancelled-admission", &password, MEMBER)
+            )
+            .await?,
+            CurrentStateMatches(account)
+        );
+        Ok::<(), laravel::Error>(())
+    })
+    .await?;
+    println!(
+        "PASS: cancelled actual account mutation rolls back credential and account, clears tenant context and enrollment gate, exact retry succeeds"
+    );
+    Ok(())
+}
+
 async fn admission_regression(app: &Application, control: &Principal) -> laravel::Result<()> {
     let (local_id, control_id) = app
         .scope(async || -> laravel::Result<_> {
@@ -1321,6 +1412,7 @@ async fn postgres_accounts() -> laravel::Result<()> {
         .assert_unprocessable();
     reconciliation_regression(&app, &control).await?;
     admission_regression(&app, &control).await?;
+    cancellation_regression(&control).await?;
     credential_regression(&app, &control).await?;
     // Ordinary authorized settings changes through the existing current
     // Control administrator. Exercise inheritance and site override.
