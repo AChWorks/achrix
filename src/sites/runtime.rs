@@ -14,15 +14,30 @@ const TARGET: &str = "SELECT json_build_object('database',current_database(),'oi
 // Shared with the migration/restore grant admission. This SQL contains no
 // operator input and checks current effective authority, not role names alone.
 pub(crate) const ROLE_CHECK: &str = r"SELECT coalesce((current_user=session_user AND r.rolcanlogin
-          AND NOT pg_has_role(r.oid,d.datdba,'MEMBER')
+          -- Database ownership is cluster-local authority, regardless of the DSN.
+          AND NOT EXISTS(SELECT 1 FROM pg_database owned
+              WHERE pg_has_role(r.oid,owned.datdba,'MEMBER'))
           AND NOT EXISTS(SELECT 1 FROM pg_roles p WHERE
-              (p.rolsuper OR p.rolbypassrls OR p.rolcreaterole OR p.rolcreatedb OR p.rolreplication OR p.rolname IN ('pg_read_server_files','pg_write_server_files','pg_execute_server_program','pg_read_all_data','pg_write_all_data','pg_signal_backend'))
+              (p.rolsuper OR p.rolbypassrls OR p.rolcreaterole OR p.rolcreatedb OR p.rolreplication OR p.rolname IN ('pg_read_server_files','pg_write_server_files','pg_execute_server_program','pg_read_all_data','pg_write_all_data','pg_signal_backend','pg_maintain'))
               AND pg_has_role(r.oid,p.oid,'MEMBER'))
           AND current_schema()='public'
           AND NOT has_database_privilege(r.oid,d.oid,'CREATE')
           AND NOT has_schema_privilege(r.oid,'public','CREATE')),false) AS valid
         FROM pg_roles r JOIN pg_database d ON d.datname=current_database()
         WHERE r.rolname=current_user";
+
+// Only sequences owned by tenant-domain columns are part of the runtime
+// profile. Use the same native catalog predicate for grants and verification.
+const DOMAIN_SEQUENCES: &str = r"SELECT DISTINCT seq.oid,seq.relname
+    FROM pg_class seq JOIN pg_namespace n ON n.oid=seq.relnamespace
+    JOIN pg_depend dep ON dep.objid=seq.oid AND dep.classid='pg_class'::regclass
+        AND dep.refclassid='pg_class'::regclass AND dep.deptype IN ('a','i')
+    JOIN pg_class owner ON owner.oid=dep.refobjid
+    JOIN pg_namespace owner_namespace ON owner_namespace.oid=owner.relnamespace
+    WHERE n.nspname='public' AND seq.relkind='S' AND dep.refobjsubid>0
+        AND owner_namespace.nspname='public' AND owner.relkind='r'
+        AND owner.relname NOT IN ('achrix_ownership','site_enrollments','migrations')
+        AND owner.relrowsecurity AND owner.relforcerowsecurity";
 
 pub(crate) const CURRENT_SITE_BODY: &str =
     "SELECT nullif(current_setting('achrix.site_id', true), '')::uuid";
@@ -110,7 +125,7 @@ pub(crate) async fn provision(
     )
     .scalar::<String>()
     .await?;
-    tx.query(r"
+    tx.query(db::AssertSqlSafe(format!(r"
         DO $grants$
         DECLARE grantee text := current_setting('achrix.runtime_grantee');
                 relation record;
@@ -129,19 +144,13 @@ pub(crate) async fn provision(
                 END IF;
                 EXECUTE format('GRANT SELECT,INSERT,UPDATE,DELETE ON public.%I TO %I',relation.relname,grantee);
             END LOOP;
-            FOR relation IN SELECT DISTINCT seq.relname
-                FROM pg_class seq JOIN pg_namespace n ON n.oid=seq.relnamespace
-                JOIN pg_depend dep ON dep.objid=seq.oid AND dep.classid='pg_class'::regclass
-                    AND dep.refclassid='pg_class'::regclass AND dep.deptype IN ('a','i')
-                JOIN pg_class owner ON owner.oid=dep.refobjid
-                WHERE n.nspname='public' AND seq.relkind='S'
-                    AND owner.relrowsecurity AND owner.relforcerowsecurity
+            FOR relation IN {DOMAIN_SEQUENCES}
             LOOP
                 EXECUTE format('GRANT USAGE ON SEQUENCE public.%I TO %I',relation.relname,grantee);
             END LOOP;
         END
         $grants$
-    ").statement().await?;
+    "))).statement().await?;
     Ok(())
 }
 
@@ -163,14 +172,15 @@ async fn verify_identity(connection: &Connection) -> Result<String> {
     // the exact target from the privilege observation, not another pooled
     // checkout. The format inserts only static SQL; function bodies are bound.
     let check: RuntimeCheck = connection.query(db::AssertSqlSafe(format!(r"
-        WITH role_check AS ({ROLE_CHECK})
+        WITH role_check AS ({ROLE_CHECK}), domain_sequences AS ({DOMAIN_SEQUENCES})
         SELECT coalesce((SELECT valid FROM role_check),false) AS role_valid,
         ({TARGET}) AS target,
         coalesce((NOT EXISTS(
             SELECT 1 FROM pg_class c JOIN pg_namespace n ON n.oid=c.relnamespace
             WHERE n.nspname='public' AND c.relkind='r' AND (
                 pg_has_role(current_user,c.relowner,'MEMBER')
-                OR has_table_privilege(c.oid,'TRUNCATE,REFERENCES,TRIGGER') OR has_any_column_privilege(c.oid,'REFERENCES')
+                OR has_table_privilege(c.oid, CASE WHEN current_setting('server_version_num')::int >= 170000
+                    THEN 'TRUNCATE,REFERENCES,TRIGGER,MAINTAIN' ELSE 'TRUNCATE,REFERENCES,TRIGGER' END) OR has_any_column_privilege(c.oid,'REFERENCES')
                 OR NOT has_table_privilege(c.oid,'SELECT')
                 OR CASE WHEN c.relname IN ('achrix_ownership','site_enrollments','migrations')
                     THEN has_table_privilege(c.oid,'INSERT,UPDATE,DELETE') OR has_any_column_privilege(c.oid,'INSERT,UPDATE,REFERENCES')
@@ -190,8 +200,11 @@ async fn verify_identity(connection: &Connection) -> Result<String> {
         AND NOT EXISTS(
             SELECT 1 FROM pg_class c JOIN pg_namespace n ON n.oid=c.relnamespace
             WHERE n.nspname='public' AND (
-                (c.relkind IN ('v','m','f','p') AND has_table_privilege(c.oid,'SELECT,INSERT,UPDATE,DELETE,TRUNCATE,REFERENCES,TRIGGER'))
-                OR (c.relkind='S' AND has_sequence_privilege(c.oid,'UPDATE,SELECT'))
+                (c.relkind IN ('v','m','f','p') AND has_table_privilege(c.oid, CASE WHEN current_setting('server_version_num')::int >= 170000
+                    THEN 'SELECT,INSERT,UPDATE,DELETE,TRUNCATE,REFERENCES,TRIGGER,MAINTAIN'
+                    ELSE 'SELECT,INSERT,UPDATE,DELETE,TRUNCATE,REFERENCES,TRIGGER' END))
+                OR (c.relkind='S' AND (has_sequence_privilege(c.oid,'UPDATE,SELECT')
+                    OR has_sequence_privilege(c.oid,'USAGE') <> EXISTS(SELECT 1 FROM domain_sequences s WHERE s.oid=c.oid)))
             )
         )
         AND EXISTS(

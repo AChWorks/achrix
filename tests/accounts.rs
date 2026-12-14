@@ -934,6 +934,30 @@ async fn fixture_principal(scope: Scope, namespace: LoginNamespace, login: &str)
 }
 
 #[laravel::test]
+#[ignore = "requires a registered disposable site with a deliberately invalid runtime profile"]
+async fn postgres_runtime_refusal() -> laravel::Result<()> {
+    assert_eq!(std::env::var("ACHRIX_TEST_POSTGRES").as_deref(), Ok("1"));
+    let expected = std::env::var("ACHRIX_TEST_RUNTIME_REFUSAL").unwrap();
+    let path = std::path::PathBuf::from(std::env::var("ACHRIX_TOPOLOGY_FILE").unwrap());
+    let app =
+        app::app::configure_serving(Env::from_process(), Topology::load(&path)?, path)?.create();
+    app.scope(async || {
+        accounts::with_request_scope(site(A));
+        accounts::with_login_namespace(LoginNamespace::Local);
+        let error = Accounts
+            .find_for_login("owner")
+            .await
+            .err()
+            .expect("ordinary serving must refuse the invalid runtime profile");
+        assert!(error.to_string().contains(&expected), "{error}");
+        Ok::<(), laravel::Error>(())
+    })
+    .await?;
+    println!("PASS: ordinary serving refuses invalid native runtime authority");
+    Ok(())
+}
+
+#[laravel::test]
 #[ignore = "requires the retained disposable site after runtime password rotation"]
 async fn postgres_rotated_runtime() -> laravel::Result<()> {
     assert_eq!(std::env::var("ACHRIX_TEST_POSTGRES").as_deref(), Ok("1"));

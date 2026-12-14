@@ -82,13 +82,16 @@ add_site(data,e['SITE_A'],'a','a','publication-a')
 add_site(data,e['SITE_B'],'b','b','publication-b')
 (root/'topology.json').write_text(json.dumps(data))
 # Runtime selection must fail before any site schema effect.
-for label in ('missing-runtime','owner-runtime','foreign-runtime','bad-runtime'):
+for label in ('missing-runtime','owner-runtime','control-owner-runtime','sibling-owner-runtime','foreign-runtime','bad-runtime'):
     invalid=json.loads(json.dumps(data))
     pool=invalid['site_data_pools'][0]
     if label=='missing-runtime':
         del pool['runtime_database_url']
     elif label=='owner-runtime':
         pool['runtime_database_url']=pool['database_url'].replace('postgres://','postgresql://',1)
+    elif label in ('control-owner-runtime','sibling-owner-runtime'):
+        scope = 'control' if label == 'control-owner-runtime' else 'b'
+        pool['runtime_database_url']=url(scope).rsplit('/',1)[0]+'/'+e['FIXTURE_PREFIX']+'_a'
     elif label=='foreign-runtime':
         pool['runtime_database_url']=runtime_url('b')
     else:
@@ -343,6 +346,15 @@ test "$(admin -At -d "${prefix}_control" -c 'SELECT count(*) FROM migrations')" 
 # selected owner database, nor grant access to the wrong physical target.
 expect_failure missing-runtime "runtime_database_url is required" env ACHRIX_TOPOLOGY_FILE="$work/missing-runtime.json" ACHRIX_MIGRATION_TARGET="site:$a" "$app" migrate --force
 expect_failure owner-runtime "independent restricted PostgreSQL login" env ACHRIX_TOPOLOGY_FILE="$work/owner-runtime.json" ACHRIX_MIGRATION_TARGET="site:$a" "$app" migrate --force
+# Real cluster principals may have different DSNs to the same destination.
+# Give the disposable foreign owners CONNECT, not target ownership.
+admin -d postgres -c "GRANT CONNECT ON DATABASE ${prefix}_a TO ${prefix}_control,${prefix}_b" >/dev/null
+for label in control-owner-runtime sibling-owner-runtime; do
+    expect_failure "$label" "independent restricted PostgreSQL login" env ACHRIX_TOPOLOGY_FILE="$work/$label.json" ACHRIX_MIGRATION_TARGET="site:$a" "$app" migrate --force
+done
+admin -d postgres -c "GRANT ${prefix}_b TO ${prefix}_a_runtime" >/dev/null
+expect_failure runtime-owner-membership "independent restricted PostgreSQL login" env ACHRIX_MIGRATION_TARGET="site:$a" "$app" migrate --force
+admin -d postgres -c "REVOKE ${prefix}_b FROM ${prefix}_a_runtime" >/dev/null
 expect_failure foreign-runtime "different physical site-data database" env ACHRIX_TOPOLOGY_FILE="$work/foreign-runtime.json" ACHRIX_MIGRATION_TARGET="site:$a" "$app" migrate --force
 expect_failure bad-runtime "password authentication failed" env ACHRIX_TOPOLOGY_FILE="$work/bad-runtime.json" ACHRIX_MIGRATION_TARGET="site:$a" "$app" migrate --force
 test "$(admin -At -d "${prefix}_a" -c "SELECT to_regclass('public.migrations') IS NULL AND to_regclass('public.achrix_ownership') IS NULL")" = t
@@ -509,6 +521,13 @@ admin -d "${prefix}_a" -c "UPDATE achrix_ownership SET installation_id='$control
 # Every case must be refused without auto-repair, and exact restoration
 # must return readiness before the rest of the native regression.
 role="${prefix}_a_runtime"
+ordinary_runtime_refusal() {
+    ACHRIX_TEST_RUNTIME_REFUSAL="$1" cargo test --locked --test accounts postgres_runtime_refusal -- --ignored --nocapture
+}
+for label in control-owner-runtime sibling-owner-runtime; do
+    expect_failure "$label-ready" "independent restricted PostgreSQL login" env ACHRIX_TOPOLOGY_FILE="$work/$label.json" "$app" achrix:ready --site "$a"
+    ACHRIX_TOPOLOGY_FILE="$work/$label.json" ordinary_runtime_refusal "independent restricted PostgreSQL login"
+done
 admin -d "${prefix}_a" -c "GRANT UPDATE(placement_epoch) ON site_enrollments TO $role" >/dev/null
 expect_failure runtime-metadata-column-grant "grants or RLS policy coverage differ" "$app" achrix:ready --site "$a"
 expect_failure runtime-host-plan-drift "grants or RLS policy coverage differ" "$app" achrix:host-plan
@@ -517,6 +536,36 @@ admin -d "${prefix}_a" -c "REVOKE UPDATE(placement_epoch) ON site_enrollments FR
 admin -d "${prefix}_a" -c "GRANT SELECT ON SEQUENCE accounts_id_seq TO $role" >/dev/null
 expect_failure runtime-sequence-grant "grants or RLS policy coverage differ" "$app" achrix:ready --site "$a"
 admin -d "${prefix}_a" -c "REVOKE SELECT ON SEQUENCE accounts_id_seq FROM $role" >/dev/null
+# Compare every effective sequence privilege with its actual domain ownership.
+admin -d "${prefix}_a" -c "GRANT USAGE ON SEQUENCE migrations_id_seq TO $role" >/dev/null
+expect_failure runtime-migration-sequence-usage "grants or RLS policy coverage differ" "$app" achrix:ready --site "$a"
+ordinary_runtime_refusal "grants or RLS policy coverage differ"
+admin -d "${prefix}_a" -c "REVOKE USAGE ON SEQUENCE migrations_id_seq FROM $role" >/dev/null
+admin -d "${prefix}_a" -c "REVOKE USAGE ON SEQUENCE accounts_id_seq FROM $role" >/dev/null
+expect_failure runtime-required-sequence-usage "grants or RLS policy coverage differ" "$app" achrix:ready --site "$a"
+admin -d "${prefix}_a" -c "GRANT USAGE ON SEQUENCE accounts_id_seq TO $role" >/dev/null
+if (( $(admin -At -d postgres -c "SHOW server_version_num") >= 170000 )); then
+    admin -d "${prefix}_a" -c "GRANT MAINTAIN ON accounts TO $role" >/dev/null
+    expect_failure runtime-relation-maintain "grants or RLS policy coverage differ" "$app" achrix:ready --site "$a"
+    ordinary_runtime_refusal "grants or RLS policy coverage differ"
+    admin -d "${prefix}_a" -c "REVOKE MAINTAIN ON accounts FROM $role" >/dev/null
+    admin -d postgres -c "GRANT pg_maintain TO $role" >/dev/null
+    expect_failure runtime-cluster-maintain "independent restricted PostgreSQL login" "$app" achrix:ready --site "$a"
+    admin -d postgres -c "REVOKE pg_maintain FROM $role" >/dev/null
+fi
+# Inherited effective privileges are subject to exactly the same checks.
+grant_role="${prefix}_drift_grants"
+admin -d postgres -c "CREATE ROLE $grant_role; GRANT $grant_role TO $role" >/dev/null
+roles+=("$grant_role")
+admin -d "${prefix}_a" -c "GRANT USAGE ON SEQUENCE migrations_id_seq TO $grant_role" >/dev/null
+expect_failure runtime-inherited-migration-sequence "grants or RLS policy coverage differ" "$app" achrix:ready --site "$a"
+admin -d "${prefix}_a" -c "REVOKE USAGE ON SEQUENCE migrations_id_seq FROM $grant_role" >/dev/null
+admin -d postgres -c "REVOKE $grant_role FROM $role" >/dev/null
+admin -d postgres -c "GRANT ${prefix}_control TO $role" >/dev/null
+expect_failure runtime-registered-owner-membership "independent restricted PostgreSQL login" "$app" achrix:ready --site "$a"
+expect_failure runtime-host-owner-membership "independent restricted PostgreSQL login" "$app" achrix:host-plan
+ordinary_runtime_refusal "independent restricted PostgreSQL login"
+admin -d postgres -c "REVOKE ${prefix}_control FROM $role" >/dev/null
 admin -d "${prefix}_a" -c "GRANT EXECUTE ON FUNCTION public.achrix_lock_site(uuid,uuid,uuid,bigint) TO PUBLIC" >/dev/null
 expect_failure runtime-public-lock-grant "grants or RLS policy coverage differ" "$app" achrix:ready --site "$a"
 admin -d "${prefix}_a" -c "REVOKE EXECUTE ON FUNCTION public.achrix_lock_site(uuid,uuid,uuid,bigint) FROM PUBLIC" >/dev/null
