@@ -59,8 +59,8 @@ export function ThemeLibrary({view,t,locale,busy,observed,open,copy,importBundle
         {observed?(view.active_generation?<div className="space-y-2">
           <p className="break-words text-lg font-semibold" dir="auto">{view.active_revision===null?t('theme_builtin'):view.active_theme_name}</p>
           <Status>{t('theme_recorded_revision')}</Status>
-          <div><button type="button" className={secondary} disabled={busy} onClick={()=>open(view.active_theme_id,view.active_revision)}>{t('theme_open_recorded')}<ArrowRight size={16} aria-hidden="true" className="rtl:rotate-180"/></button></div>
-        </div>:<p className="admin-muted text-sm">{t('theme_no_generation')}</p>):<p className="admin-muted text-sm">{t('theme_observation_failed')}</p>}
+          <div><button type="button" className={secondary} disabled={busy} onClick={()=>open(view.active_theme_id,view.active_revision)}>{t(view.active_revision===null?'theme_open_builtin':'theme_open_recorded')}<ArrowRight size={16} aria-hidden="true" className="rtl:rotate-180"/></button></div>
+        </div>:<p className="admin-muted text-sm">{t('theme_no_generation')}</p>):<p className="admin-muted text-sm">{t('editor_observation_unknown')}</p>}
       </section>
       <section className={panel+' space-y-3'} aria-label={t('theme_selected')}>
         <div className="flex items-start gap-3">
@@ -70,8 +70,8 @@ export function ThemeLibrary({view,t,locale,busy,observed,open,copy,importBundle
         {observed?<div className="space-y-2">
           <p className="break-words text-lg font-semibold" dir="auto">{view.intended_revision===null?t('theme_builtin'):view.intended_theme_name}</p>
           <Status tone={view.active_generation&&view.active_revision===view.intended_revision?'neutral':'warning'}>{t(view.active_generation&&view.active_revision===view.intended_revision?'theme_selection_matches':'theme_selected_revision')}</Status>
-          <div><button type="button" className={secondary} disabled={busy} onClick={()=>open(view.intended_theme_id,view.intended_revision)}>{t('theme_open_selected')}<ArrowRight size={16} aria-hidden="true" className="rtl:rotate-180"/></button></div>
-        </div>:<p className="admin-muted text-sm">{t('theme_observation_failed')}</p>}
+          <div><button type="button" className={secondary} disabled={busy} onClick={()=>open(view.intended_theme_id,view.intended_revision)}>{t(view.intended_revision===null?'theme_open_builtin':'theme_open_selected')}<ArrowRight size={16} aria-hidden="true" className="rtl:rotate-180"/></button></div>
+        </div>:<p className="admin-muted text-sm">{t('editor_observation_unknown')}</p>}
       </section>
     </div>
     <section className="admin-card">

@@ -59,8 +59,14 @@ try {
     }else check((await active.innerText()).includes("No published generation"),"Unpublished site does not masquerade as active built-in");
     await screenshot("themes-library-en");
     const themeRead=u=>u.searchParams.get("action")==="theme-view";
-    await page.route(themeRead,route=>route.abort());
+    let releaseRead;
+    const delayedRead=new Promise(resolve=>{releaseRead=resolve});
+    await page.route(themeRead,async route=>{await delayedRead;await route.abort()});
     await button("Refresh").click();
+    try{
+      await page.getByText("Refreshing theme inventory and recorded appearance…",{exact:true}).waitFor();
+      check(await page.getByText("Current Theme information could not be refreshed.",{exact:false}).count()===0,"Pending refresh must not report failure");
+    }finally{releaseRead()}
     await page.getByText("Current Theme information could not be refreshed.",{exact:false}).first().waitFor();
     check(await library().isVisible(),"Failed observation retains library and exposes recovery");
     await page.unroute(themeRead);
@@ -102,6 +108,7 @@ try {
     await restoreHistory();
     await waitCode(originalScript);
     check(await page.getByLabel("Theme name",{exact:true}).inputValue()==="Browser Theme fixture","Native history retains Theme draft and slot");
+    check(await page.locator(".admin-theme-workspace").evaluate(el=>!el.querySelector("aside")&&Math.abs(el.getBoundingClientRect().width-el.firstElementChild.getBoundingClientRect().width)<2),"New draft uses available width without an empty sidebar");
     await screenshot("themes-workspace-en");
     await button("Settings").click();
     await page.getByLabel("External resource origins",{exact:false}).fill(JSON.stringify({image:[externalOrigin]}));
@@ -269,6 +276,7 @@ try {
     const resume=button("Resume import");
     await resume.waitFor();
     check(await resume.evaluate(el=>el===document.activeElement),"Retained import closure focuses Resume import");
+    check(await page.getByText("The result is unconfirmed. Retry the exact request to resolve it.",{exact:true}).count()===1,"Retained import exposes one recovery message");
     await screenshot("themes-import-recovery-en");
     await resume.press("Enter");
     await importDialog.waitFor();

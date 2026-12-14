@@ -263,8 +263,9 @@ export default function Themes({p,t}:{p:{theme_view?:ThemeView;editorial_context
       }
     }catch(e){fail(e)}finally{if(alive.current)setBusy(false)}
   }
+  const hasSidebar=!editing||!!selected||!!(themeId&&view.history.items.length)
   const feedback=<>
-    <WorkspaceFeedback message={message} t={t}/>
+    <WorkspaceFeedback message={importPending&&!importOpen&&message==='theme_uncertain'?'':message} t={t}/>
     {diagnostic&&<details className="admin-notice text-sm"><summary className="cursor-pointer font-medium">{t('details')}</summary><pre dir="ltr" className="mt-2 overflow-auto whitespace-pre-wrap break-all">{t(diagnostic)}</pre></details>}
   </>
   const importAction=<button type="button" className={secondary} disabled={blocked} onClick={()=>{resetFeedback();setImportOpen(true)}}><Upload size={16} aria-hidden="true"/>{t('theme_import_title')}</button>
@@ -273,7 +274,7 @@ export default function Themes({p,t}:{p:{theme_view?:ThemeView;editorial_context
   return <div className="min-w-0 space-y-4">
     {!importOpen&&feedback}
     {!observed&&<div className="admin-notice admin-notice-warning flex flex-wrap items-center justify-between gap-2"><p role="status">{t(observation==='refreshing'?'theme_observation_refreshing':'theme_observation_failed')}</p>{observation==='failed'&&<button type="button" className={secondary} disabled={busy} onClick={()=>void refresh()}>{t('overview_refresh')}</button>}</div>}
-    {importPending&&!importOpen&&<div className="admin-notice admin-notice-warning space-y-2"><p>{t('theme_uncertain')}</p><p className="break-words font-medium" dir="auto">{importPending.file.name}</p><button ref={resumeImport} type="button" className={primary} disabled={busy} onClick={()=>setImportOpen(true)}>{t('theme_resume_import')}</button></div>}
+    {importPending&&!importOpen&&<div className="admin-notice admin-notice-warning space-y-2"><p role="status">{t('theme_uncertain')}</p><p className="break-words font-medium" dir="auto">{importPending.file.name}</p><button ref={resumeImport} type="button" className={primary} disabled={busy} onClick={()=>setImportOpen(true)}>{t('theme_resume_import')}</button></div>}
     {!workspaceOpen?<div ref={library} className="space-y-4">
       <ThemeLibrary view={view} t={t} locale={locale} busy={blocked} observed={observed} open={(theme,revision)=>void load(theme,revision??null)} copy={create} importBundle={()=>{resetFeedback();setImportOpen(true)}} refresh={()=>void refresh()} more={()=>void more(false)}/>
     </div>:<>
@@ -302,7 +303,7 @@ export default function Themes({p,t}:{p:{theme_view?:ThemeView;editorial_context
           <div className="flex flex-wrap gap-2"><button className={secondary} disabled={blocked||dirty} onClick={()=>void select()}>{t('select_revision')}</button><Link href={address(ctx,{view:'publication'})} className={secondary}>{t('review_publication')}</Link></div>
         </div>}
       </section>
-      <div className="admin-theme-workspace grid min-w-0 items-start gap-4">
+      <div className={'admin-theme-workspace grid min-w-0 items-start gap-4'+(hasSidebar?' admin-theme-workspace-with-sidebar':'')}>
         <section className={panel}>
           <div className="grid gap-3 sm:grid-cols-2">
             <label className="space-y-1 text-sm"><span>{t('theme_name')}</span><input className={input} dir="auto" disabled={readonly} value={draft.name} onChange={e=>setDraft(old=>({...old,name:e.target.value}))}/></label>
@@ -331,7 +332,7 @@ export default function Themes({p,t}:{p:{theme_view?:ThemeView;editorial_context
             <button className={secondary} disabled={blocked} onClick={()=>{if(window.confirm(t('reconcile_confirm'))){setHead(conflict.head_revision);setConflict(null);setMessage('manual_reconciliation')}}}>{t('reconcile_manually')}</button></div></div>}
           {compare&&<div className="min-w-0 space-y-2"><h3 className="text-sm font-medium">{t('compare_current')}</h3><div className="grid grid-cols-2 gap-2 text-xs"><span>{t('comparison_yours')}</span><span>{t('comparison_current')}</span></div>{slots.includes(tab as Slot)?<Suspense fallback={<p>{t('loading_editorial')}</p>}><Diff file={tab} left={draft.sources[tab as Slot]} right={compare.source.sources[tab as Slot]} leftLabel={t('comparison_yours')} rightLabel={t('comparison_current')}/></Suspense>:<div className="grid gap-2 sm:grid-cols-2">{[tab==='settings'?settings+'\n'+resources:pretty(draft.assets),tab==='settings'?pretty(compare.source.settings)+'\n'+pretty(compare.source.external_resources):pretty(compare.source.assets)].map((value,i)=><pre key={i} dir="ltr" className="min-w-0 overflow-auto rounded bg-slate-50 p-3 text-xs">{value}</pre>)}</div>}<button className={secondary} onClick={()=>setCompare(null)}>{t('close')}</button></div>}
         </section>
-        <aside className="min-w-0 space-y-4">
+        {hasSidebar&&<aside className="min-w-0 space-y-4">
           {(!editing||selected)&&<section className={panel}>
             <div className="flex items-center gap-2"><Eye size={18} aria-hidden="true"/><h2 className="font-semibold">{t('theme_preview')}</h2></div>
             <p className="admin-muted text-sm">{t('theme_preview_help')}</p>
@@ -364,7 +365,7 @@ export default function Themes({p,t}:{p:{theme_view?:ThemeView;editorial_context
             <details className="admin-muted text-xs"><summary>{t('details')}</summary><bdi className="break-all">{item.id}</bdi></details>
             <button className={secondary} disabled={blocked} onClick={()=>void load(themeId,item.id)}>{t('theme_open_revision')}</button>
           </div>)}</div>{view.history.next&&<button className={secondary} disabled={blocked} onClick={()=>void more(true)}>{t('next_page')}</button>}</section>}
-        </aside>
+        </aside>}
       </div>
     </>}
     {busy&&!importOpen&&<p role="status" className="admin-notice text-sm">{t('loading_editorial')}</p>}

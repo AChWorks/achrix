@@ -384,6 +384,7 @@ theme_open_selected = باز کردن نسخهٔ انتخاب‌شده
 theme_saved_themes = قالب‌های ذخیره‌شده
 theme_created_at = ایجاد
 theme_no_custom = هنوز قالب سفارشی وجود ندارد.
+theme_open_builtin = باز کردن منبع قالب داخلی
 theme_open_theme = باز کردن قالب
 theme_back_library = بازگشت به قالب‌ها
 theme_untitled = قالب بدون نام

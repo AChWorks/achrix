@@ -158,4 +158,4 @@ button:disabled { cursor: not-allowed; opacity: .65; }
 /* Code-first Theme workspace uses the shared administration vocabulary. */
 .admin-theme-workspace { grid-template-columns: minmax(0,1fr); }
 .admin-theme-tab[aria-pressed="true"] { background:var(--admin-brand-soft);color:var(--admin-brand);border-color:#bddbcc; }
-@media(min-width:80rem) { .admin-theme-workspace { grid-template-columns:minmax(0,1fr) minmax(16rem,20rem); } }
+@media(min-width:80rem) { .admin-theme-workspace-with-sidebar { grid-template-columns:minmax(0,1fr) minmax(16rem,20rem); } }

@@ -387,6 +387,7 @@ theme_open_selected = Open selected revision
 theme_saved_themes = Saved themes
 theme_created_at = Created
 theme_no_custom = No custom themes yet.
+theme_open_builtin = Open built-in source
 theme_open_theme = Open theme
 theme_back_library = Back to Themes
 theme_untitled = Untitled theme
