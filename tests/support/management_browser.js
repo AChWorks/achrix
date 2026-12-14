@@ -793,9 +793,9 @@ async function checkEditorialBrowser(page, context) {
     const status=text=>page.getByRole("status").filter({hasText:text}).waitFor();
     const link=name=>page.getByRole("link",{name,exact:true});
     const button=name=>page.getByRole("button",{name,exact:true});
-    const interrupted=async(action,trigger)=>{
+    const interrupted=async(action,trigger,{captureReceipt=false}={})=>{
         const session=await context.newCDPSession(page);
-        let exact,ack,failure;
+        let exact,ack,failure,result;
         const track=request=>{
             if(request.method()==="POST"&&new URL(request.url()).searchParams.get("action")===action){
                 exact=JSON.parse(request.postDataJSON().draft_json);
@@ -807,6 +807,10 @@ async function checkEditorialBrowser(page, context) {
             try {
                 if(event.request.method==="POST"){
                     ack=event.responseStatusCode;
+                    if(captureReceipt){
+                        const response=await session.send("Fetch.getResponseBody",{requestId:event.requestId});
+                        result=JSON.parse(response.base64Encoded?Buffer.from(response.body,"base64").toString("utf8"):response.body);
+                    }
                     await session.send("Fetch.failRequest",{requestId:event.requestId,errorReason:"Failed"});
                 }else await session.send("Fetch.continueRequest",{requestId:event.requestId});
             }catch(error){failure=String(error.message)}
@@ -818,8 +822,8 @@ async function checkEditorialBrowser(page, context) {
             await trigger();
             await button("Retry exact request").waitFor();
             await page.waitForFunction(()=>Array.from(document.querySelectorAll("button")).some(b=>b.textContent==="Retry exact request"&&!b.disabled));
-            check(!failure&&ack===200&&exact?.operation_id,"Actual committed operation acknowledgement interruption: "+action+" "+ack+" "+failure);
-            return exact;
+            check(!failure&&ack===200&&(captureReceipt?Array.isArray(exact?.selections)&&exact.selections.length>0&&Array.isArray(result):!!exact?.operation_id),"Actual committed operation acknowledgement interruption: "+action+" "+ack+" "+failure);
+            return captureReceipt?{request:exact,result}:exact;
         }finally{
             await session.send("Fetch.disable");
             page.off("request",track);
@@ -1278,18 +1282,11 @@ async function checkEditorialBrowser(page, context) {
     if(mediaEvidence)await page.screenshot({path:mediaEvidence+"/media-usage-review-en.jpg",type:"jpeg",quality:76});
     // Lose an actual committed usage update acknowledgement and prove the
     // exact batch is replayed rather than constructing fresh draft operations.
-    let committed;
     const usageUpdate=url=>url.searchParams.get("action")==="media-update-usages";
-    await page.route(usageUpdate,async route=>{
-        const response=await route.fetch();
-        committed={status:response.status(),request:JSON.parse(route.request().postDataJSON().draft_json),result:await response.json()};
-        await route.abort();
-    });
     page.once("dialog",dialog=>dialog.accept());
-    await page.getByRole("button",{name:/Update selected drafts/}).click();
+    const committed=await interrupted("media-update-usages",()=>page.getByRole("button",{name:/Update selected drafts/}).click(),{captureReceipt:true});
     await status("Some effects may be unconfirmed. Retry the exact request.");
-    check(committed?.status===200&&committed.result[0]?.outcome?.receipt,"Usage update committed before acknowledgement loss");
-    await page.unroute(usageUpdate);
+    check(committed.result[0]?.outcome?.receipt,"Usage update committed before acknowledgement loss");
     const exactBatch=page.waitForRequest(r=>r.method()==="POST"&&usageUpdate(new URL(r.url())));
     const batchResult=page.waitForResponse(r=>usageUpdate(new URL(r.url()))&&r.ok());
     await button("Retry exact request").click();
