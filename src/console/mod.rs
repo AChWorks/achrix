@@ -23,10 +23,7 @@ async fn ready(#[arg(long)] site: Option<String>, console: &mut Console) -> lara
         }
         crate::sites::private_root::verify(topology, id)?;
     }
-    console.success(format!(
-        "{}: initialized database verified",
-        scope.connection_name()
-    ));
+    console.success(format!("{}: initialized database verified", scope.key()));
     Ok(())
 }
 
@@ -326,10 +323,7 @@ async fn bootstrap_admin(scope: String, console: &mut Console) -> laravel::Resul
             Some(site.management_binding()?.address())
         }
     };
-    console.info(format!(
-        "Initial local administrator: {}",
-        scope.connection_name()
-    ));
+    console.info(format!("Initial local administrator: {}", scope.key()));
     if let Some(address) = &address {
         console.info(format!("Configured management address: {address}"));
     }

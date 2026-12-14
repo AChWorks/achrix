@@ -8,7 +8,7 @@ use super::{
 };
 use crate::{
     accounts::{self, Principal, SiteCapability},
-    config::topology::{Topology, parse_id},
+    config::topology::{Topology, database_connection, parse_id},
     editorial::store::{self as editorial, Page},
     sites::private_root,
 };
@@ -76,7 +76,7 @@ pub(crate) async fn verify_capture(site: Uuid) -> Result<()> {
         kind: String,
         byte_count: i64,
     }
-    let connection = db::connection(&crate::config::topology::Scope::Site(site).connection_name())?;
+    let connection = database_connection(crate::config::topology::Scope::Site(site))?;
     let rows: Vec<Retained> = connection
         .query("SELECT digest,kind,byte_count FROM theme_assets")
         .select_as()

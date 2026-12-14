@@ -19,11 +19,27 @@ use uuid::Uuid;
 
 #[derive(Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub struct SiteBinding {
+struct RawSiteBinding {
     id: String,
-    database_url: String,
+    data_pool_id: String,
     pub private_root: PathBuf,
     #[serde(default)]
+    pub publication_root: Option<PathBuf>,
+}
+
+/// A physical site-data pool has a stable configured identity independently
+/// of the logical sites that use it. Keep connection credentials protected.
+#[derive(Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawDataPool {
+    id: String,
+    database_url: String,
+}
+
+#[derive(Clone)]
+pub struct SiteBinding {
+    data_pool_id: Uuid,
+    pub private_root: PathBuf,
     pub publication_root: Option<PathBuf>,
 }
 
@@ -39,7 +55,9 @@ struct RawTopology {
     #[serde(default)]
     trusted_hosts: Option<Vec<String>>,
     #[serde(default)]
-    sites: Vec<SiteBinding>,
+    site_data_pools: Vec<RawDataPool>,
+    #[serde(default)]
+    sites: Vec<RawSiteBinding>,
 }
 
 // Physical connection bindings are protected installation configuration. The
@@ -52,6 +70,7 @@ pub struct Topology {
     control_management: Option<Binding>,
     trusted_proxies: Vec<String>,
     trusted_hosts: Option<Vec<String>>,
+    site_data_pools: BTreeMap<Uuid, String>,
     sites: BTreeMap<Uuid, SiteBinding>,
 }
 
@@ -72,7 +91,7 @@ impl Scope {
         Ok(Self::Site(parse_id(id)?))
     }
 
-    pub fn connection_name(self) -> String {
+    pub fn key(self) -> String {
         match self {
             Self::Control => "control".into(),
             Self::Site(id) => format!("site:{id}"),
@@ -93,6 +112,12 @@ pub fn parse_id(value: &str) -> Result<Uuid> {
         return Err(Error::msg("A durable identity cannot be nil"));
     }
     Ok(id)
+}
+
+/// Resolve an explicitly selected logical scope through the protected
+/// physical registry. Domain callers still enforce their owning authority.
+pub fn database_connection(scope: Scope) -> Result<laravel::db::Connection> {
+    laravel::config().section::<Topology>().connection(scope)
 }
 
 fn check_database_url(value: &str) -> Result<()> {
@@ -130,10 +155,25 @@ impl Topology {
         laravel::http::MiddlewareConfig::default()
             .try_trust_proxies(&raw.trusted_proxies)
             .map_err(|e| Error::msg(format!("Invalid ingress proxy configuration: {e}")))?;
+        let mut site_data_pools = BTreeMap::new();
+        for pool in raw.site_data_pools {
+            let id = parse_id(&pool.id)?;
+            check_database_url(&pool.database_url)?;
+            if site_data_pools.insert(id, pool.database_url).is_some() {
+                return Err(Error::msg(format!(
+                    "Duplicate site-data pool identity {id}"
+                )));
+            }
+        }
         let mut sites = BTreeMap::new();
         for binding in raw.sites {
             let id = parse_id(&binding.id)?;
-            check_database_url(&binding.database_url)?;
+            let data_pool_id = parse_id(&binding.data_pool_id)?;
+            if !site_data_pools.contains_key(&data_pool_id) {
+                return Err(Error::msg(format!(
+                    "Site {id}: unknown configured data pool {data_pool_id}"
+                )));
+            }
             if !binding.private_root.is_absolute() {
                 return Err(Error::msg(format!(
                     "Site {id}: private root must be absolute"
@@ -148,6 +188,11 @@ impl Topology {
                     "Site {id}: publication root must be absolute"
                 )));
             }
+            let binding = SiteBinding {
+                data_pool_id,
+                private_root: binding.private_root,
+                publication_root: binding.publication_root,
+            };
             if sites.insert(id, binding).is_some() {
                 return Err(Error::msg(format!("Duplicate site identity {id}")));
             }
@@ -176,6 +221,7 @@ impl Topology {
             control_management,
             trusted_proxies: raw.trusted_proxies,
             trusted_hosts: raw.trusted_hosts,
+            site_data_pools,
             sites,
         })
     }
@@ -215,7 +261,7 @@ impl Topology {
     /// Native capture uses the same protected connection as the owning
     /// site; this value must never enter output, receipts or command argv.
     pub(crate) fn site_database_url(&self, id: Uuid) -> Result<&str> {
-        Ok(&self.site(id)?.database_url)
+        self.data_pool_url(self.site_data_pool(id)?)
     }
 
     /// A portable capture contains credentials and private site data. Never
@@ -252,9 +298,40 @@ impl Topology {
         self.sites.keys().copied()
     }
 
+    pub fn site_data_pool(&self, site: Uuid) -> Result<Uuid> {
+        Ok(self.site(site)?.data_pool_id)
+    }
+
+    fn data_pool_url(&self, pool: Uuid) -> Result<&str> {
+        self.site_data_pools
+            .get(&pool)
+            .map(String::as_str)
+            .ok_or_else(|| Error::msg(format!("Unknown configured data pool {pool}")))
+    }
+
+    fn pool_connection_name(pool: Uuid) -> String {
+        format!("site-pool:{pool}")
+    }
+
+    /// Physical native connection identity, not an actor/site scope key.
+    /// The current dedicated schema still verifies its logical site owner
+    /// before ordinary operations. Catalog enrollment and transaction-local
+    /// tenant admission are introduced by the foundation refactor, not by
+    /// treating a configured binding alone as authorization.
+    pub fn connection_name(&self, scope: Scope) -> Result<String> {
+        match scope {
+            Scope::Control => Ok("control".into()),
+            Scope::Site(site) => Ok(Self::pool_connection_name(self.site_data_pool(site)?)),
+        }
+    }
+
+    pub fn connection(&self, scope: Scope) -> Result<laravel::db::Connection> {
+        laravel::db::connection(&self.connection_name(scope)?)
+    }
+
     pub fn database(&self, migration_target: Option<Scope>) -> Result<Database> {
         let mut database = Database {
-            default: migration_target.unwrap_or(Scope::Control).connection_name(),
+            default: self.connection_name(migration_target.unwrap_or(Scope::Control))?,
             ..Database::default()
         };
         if migration_target.is_none() || migration_target == Some(Scope::Control) {
@@ -263,16 +340,19 @@ impl Topology {
                 ConnectionConfig::new(self.control_database_url.clone()),
             );
         }
-        for (id, binding) in &self.sites {
-            if migration_target.is_none() || migration_target == Some(Scope::Site(*id)) {
-                database.add_connection(
-                    Scope::Site(*id).connection_name(),
-                    ConnectionConfig::new(binding.database_url.clone()),
-                );
+        let selected = match migration_target {
+            Some(Scope::Site(site)) => Some(self.site_data_pool(site)?),
+            _ => None,
+        };
+        if migration_target != Some(Scope::Control) {
+            for (id, url) in &self.site_data_pools {
+                if selected.is_none_or(|selected| selected == *id) {
+                    database.add_connection(
+                        Self::pool_connection_name(*id),
+                        ConnectionConfig::new(url.clone()),
+                    );
+                }
             }
-        }
-        if let Some(Scope::Site(id)) = migration_target {
-            self.site(id)?;
         }
         Ok(database)
     }

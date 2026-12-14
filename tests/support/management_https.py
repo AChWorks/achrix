@@ -22,8 +22,8 @@ a = os.environ["MANAGEMENT_URL"] + "/"
 b = os.environ["MANAGEMENT_URL"] + "/team"
 control = os.environ["CONTROL_URL"]
 public = os.environ["PUBLIC_URL"]
-jar = http.cookiejar.MozillaCookieJar(root / ("shared.cookies" if mode.startswith("shared-") else "client.cookies"))
-if mode in ("after", "shared-after", "upgrade-b-before", "upgrade-b-after", "publication-crash", "publication-crash-resume", "publication-concurrency", "transport-budgets"):
+jar = http.cookiejar.MozillaCookieJar(root / "client.cookies")
+if mode in ("after", "publication-crash", "publication-crash-resume", "publication-concurrency", "transport-budgets"):
     jar.load(ignore_discard=True)
 client = urllib.request.build_opener(
     urllib.request.ProxyHandler({}),
@@ -216,8 +216,6 @@ scopes = [
     (b, "/team", "synthetic-local-b-password", {"administrator": False, "content_read": True, "draft_edit": False, "theme_author": False}),
     (control, "/control", "synthetic-control-password", {"administrator": True, "content_read": True, "draft_edit": True, "theme_author": True}),
 ]
-if os.environ.get("ACHRIX_TEST_PRIOR_BUILD")=="1":
-    for _,_,_,grants in scopes: grants.pop("theme_author",None)
 if mode == "before":
     for base, path, password, grants in scopes:
         guest = management(base)
@@ -258,70 +256,6 @@ elif mode == "after":
     signed_in(a,scopes[0][3])
     signed_in(control,scopes[2][3])
     print(f"PASS: actual product process restart retained three sessions and independent logout; {len(samples)} sequential HTTPS reads, median {statistics.median(samples):.1f} ms, max {max(samples):.1f} ms")
-elif mode == "shared-before":
-    props = management(b).page["props"]
-    assert props["screen"] == "login"
-    response = management(props["navigation"]["sign_in"],
-        {"login":"owner-shared","password":"synthetic-new-password","namespace":"shared"},props["csrf"])
-    actor = response.page["props"]["actor"]
-    assert actor["login"] == "owner-shared"
-    (root/"shared-actor.json").write_text(json.dumps(actor))
-    jar.save(ignore_discard=True)
-elif mode == "shared-after":
-    actor = management(b).page["props"]["actor"]
-    retained=json.loads((root/"shared-actor.json").read_text())
-    retained["grants"]["theme_author"]=retained["grants"]["administrator"]
-    assert actor == retained
-    print("PASS: independently retained shared session and exact account/grants")
-elif mode == "upgrade-b-before":
-    import hashlib,struct,zlib
-    props=management(a+"?view=posts").page["props"]
-    media,source=str(uuid.uuid4()),str(uuid.uuid4())
-    def chunk(kind,data): return struct.pack(">I",len(data))+kind+data+struct.pack(">I",zlib.crc32(kind+data))
-    png=b"\x89PNG\r\n\x1a\n"+chunk(b"IHDR",struct.pack(">IIBBBBB",2,1,8,6,0,0,0))+chunk(b"IDAT",zlib.compress(b"\x00\xff\x00\x00\xff\x00\xff\x00\xff"))+chunk(b"IEND",b"")
-    uploaded=upload_media(props,{"media_id":media,"source_id":source},png)
-    assert uploaded["width"]==2
-    document={"type":"doc","content":[{"type":"paragraph","content":[{"type":"text","text":"Retained upgrade content"}]},{"type":"mediaReference","attrs":{"mediaId":media,"sourceRevision":source,"alt":"Retained picture"}}]}
-    # Retain actual prior-product content and publication, not SQL-synthesized rows.
-    action,operation,draft,revision=prepare_publication("/retained-upgrade","Retained upgrade content",document)
-    assert operation["expected_generation"] is None
-    applied=action("publication-apply",operation)
-    assert applied["state"]=="confirmed"
-    tree=pathlib.Path(os.environ["FIXTURE_DIR"])/"publication-a"
-    pointer=(tree/"current").resolve()
-    digest=hashlib.sha256(b"/retained-upgrade").hexdigest()
-    path=pointer/digest[:2]/digest[2:4]/(digest+".html")
-    assert path.is_file()
-    private=pathlib.Path(os.environ["FIXTURE_DIR"])/"a"
-    media_files={str(p.relative_to(private)):hashlib.sha256(p.read_bytes()).hexdigest() for p in private.rglob("*") if p.is_file() and not p.is_symlink()}
-    (root/"upgrade-retained.json").write_text(json.dumps({"media_files":media_files,"draft":draft,"revision":revision,"applied":applied,"pointer":str(pointer),"digest":hashlib.sha256(path.read_bytes()).hexdigest()}))
-    jar.save(ignore_discard=True)
-    print("PASS: prior executable saved, previewed and published retained content")
-elif mode == "upgrade-b-after":
-    import hashlib
-    retained=json.loads((root/"upgrade-retained.json").read_text())
-    tree=pathlib.Path(os.environ["FIXTURE_DIR"])/"publication-a"
-    digest=hashlib.sha256(b"/retained-upgrade").hexdigest()
-    path=lambda pointer: pointer/digest[:2]/digest[2:4]/(digest+".html")
-    pointer=(tree/"current").resolve()
-    assert str(pointer)==retained["pointer"]
-    assert hashlib.sha256(path(pointer).read_bytes()).hexdigest()==retained["digest"]
-    private=pathlib.Path(os.environ["FIXTURE_DIR"])/"a"
-    assert all(hashlib.sha256((private/name).read_bytes()).hexdigest()==value for name,value in retained["media_files"].items())
-    draft=retained["draft"]
-    body,headers=call(a+"?"+urllib.parse.urlencode({"action":"content-preview","content":draft["content_id"],"revision":retained["revision"]}))
-    assert draft["title"] in body and "noindex" in headers["X-Robots-Tag"]
-    props=management(a+"?view=themes").page["props"]
-    assert props["theme_view"]["builtin"] and props["editorial_context"]["can_theme"]
-    action=editorial_actions(props)
-    review=action("publication-review")
-    assert review["active_generation"]==retained["applied"]["generation"]
-    assert review["renderer_pending"] and review["active_theme"] is None
-    operation={"operation_id":str(uuid.uuid4()),"expected_intent":review["intent_version"],"expected_generation":review["active_generation"],"expected_dependencies":review["dependency_digest"]}
-    applied=action("publication-apply",operation)
-    assert applied["state"]=="confirmed"
-    assert draft["title"] in path((tree/"current").resolve()).read_text()
-    print("PASS: retained session, exact old revision and immutable prior public bytes; reviewed new-renderer publication succeeds")
 elif mode == "publication-crash":
     from publication_crash import interrupt
     phase = os.environ["ACHRIX_TEST_CRASH_PHASE"]

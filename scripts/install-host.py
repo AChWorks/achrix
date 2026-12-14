@@ -560,11 +560,13 @@ def prepare_site_roots(state, account, topology):
 
 
 def initial_topology(state, urls):
+    pool_id = str(uuid.uuid4())
     return {"installation_id": state["installation"], "control_database_url": urls["control"],
             "trusted_hosts": sorted({"127.0.0.1", *state.get("native_binding_preview", {}).get("hosts",
                                      [urlsplit(state["public_url"]).hostname, urlsplit(state["management_url"]).hostname])}),
             "trusted_proxies": ["127.0.0.1"] if state["ingress"] in ("external", "direct") else [],
-            "sites": [{"id": state["site"], "database_url": urls["site"],
+            "site_data_pools": [{"id": pool_id, "database_url": urls["site"]}],
+            "sites": [{"id": state["site"], "data_pool_id": pool_id,
                        "private_root": str(HOME / "private"),
                        "publication_root": str(publication_root(state))}]}
 
@@ -674,7 +676,8 @@ def prepare_config(state, account, cluster, state_path, probe):
     if state["database"] == "local":
         identities = [provision_database(state, cluster, label, dsn, probe)
                       for label, dsn in (("control", topology["control_database_url"]),
-                                         ("site", topology["sites"][0]["database_url"]))]
+                                         ("site", next(p["database_url"] for p in topology["site_data_pools"]
+                                                       if p["id"] == topology["sites"][0]["data_pool_id"])))]
         verify_independent_databases(*identities)
     return topology_path, environment_path
 

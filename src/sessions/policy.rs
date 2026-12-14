@@ -103,7 +103,7 @@ pub async fn set_idle_minutes(
                 if !site.enabled { return Err(laravel::abort(404)); }
                 crate::accounts::authorize_management(actor, target).await?;
                 if site.session_idle_minutes == minutes { return Ok(()); }
-                let scope = target.connection_name();
+                let scope = target.key();
                 // Other settings mutations cannot change the default while
                 // we own the Control gate. Overridden sites need not lock it.
                 let effective = match minutes {

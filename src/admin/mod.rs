@@ -319,8 +319,8 @@ async fn show(auth: Auth<Principal>, session: Session, request: Request) -> Resu
                 .with("creation_result", session.get::<serde_json::Value>("admin.creation_result"))
                 .with("creation_context", serde_json::json!({
                     "installation": laravel::config().section::<crate::config::topology::Topology>().identity(Scope::Control),
-                    "actor_scope": actor.scope().connection_name(),
-                    "target_scope": target.connection_name(),
+                    "actor_scope": actor.scope().key(),
+                    "target_scope": target.key(),
                 }))
                 .with("creation_id", Uuid::new_v4().to_string());
             if control {

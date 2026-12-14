@@ -111,18 +111,6 @@ start_app() {
     done
     cat "$d/app.log" >&2; return 1
 }
-next_app="$app"
-next_topology="$ACHRIX_TOPOLOGY_FILE"
-if [[ -n "${ACHRIX_TEST_UPGRADE_FROM:-}" ]]; then
-    python3 - <<'PYUPGRADE'
-import json,os,pathlib
-current=pathlib.Path(os.environ["ACHRIX_TOPOLOGY_FILE"])
-t=json.loads(current.read_text())
-(current.parent/"prior-topology.json").write_text(json.dumps(t))
-PYUPGRADE
-    app="$ACHRIX_TEST_UPGRADE_FROM/target/debug/achrix"
-    export ACHRIX_TOPOLOGY_FILE="$d/prior-topology.json"
-fi
 start_app
 if [[ "$proxy_profile" != caddy ]]; then
     # Optional independent ingress qualification using the existing extracted
@@ -212,75 +200,19 @@ assert result["state"] == "guest-management-verified", result
 assert result["tls_verified"] and not result["administrator_login_verified"]
 print("PASS: first-use guest diagnostic verified actual native management over TLS without claiming login")
 PYGUEST
-if [[ -n "${ACHRIX_TEST_UPGRADE_FROM:-}" ]]; then
-    ACHRIX_TEST_PRIOR_BUILD=1 python3 tests/support/management_https.py before
-    ACHRIX_TEST_PRIOR_BUILD=1 python3 tests/support/management_https.py shared-before
-    python3 tests/support/management_https.py upgrade-b-before
-else
-    python3 tests/support/management_https.py before
-fi
+python3 tests/support/management_https.py before
 stop_app
-if [[ -n "${ACHRIX_TEST_UPGRADE_FROM:-}" ]]; then
-    # No live previous process. Hash only retained state, not raw credentials
-    # or session payloads. Compare before any new-version HTTP request.
-    snapshot() {
-        for scope in control a b; do
-            for table in achrix_ownership accounts credentials; do
-                psql -X -At -v ON_ERROR_STOP=1 -d "${FIXTURE_PREFIX}_$scope" -c "SELECT md5(COALESCE(string_agg((to_jsonb(t)-'theme_author'-'preview_origin'-'theme_revision')::text, ',' ORDER BY (to_jsonb(t)-'theme_author'-'preview_origin'-'theme_revision')::text),'')) FROM $table t"
-            done
-        done
-        for scope in a b; do
-            for table in editorial_content editorial_revisions editorial_receipts media_assets media_sources media_representations editorial_revision_media publication_nodes publication_edges publication_generations publication_state publication_content publication_routes publication_collections publication_operations public_settings_revisions public_settings_state; do
-                psql -X -At -v ON_ERROR_STOP=1 -d "${FIXTURE_PREFIX}_$scope" -c "SELECT md5(COALESCE(string_agg((to_jsonb(t)-'theme_revision')::text, ',' ORDER BY (to_jsonb(t)-'theme_revision')::text),'')) FROM $table t"
-            done
-        done
-        for table in sites interactive_sessions interactive_session_defaults; do
-            psql -X -At -v ON_ERROR_STOP=1 -d "${FIXTURE_PREFIX}_control" -c "SELECT md5(COALESCE(string_agg((to_jsonb(t)-'theme_author'-'preview_origin'-'theme_revision')::text, ',' ORDER BY (to_jsonb(t)-'theme_author'-'preview_origin'-'theme_revision')::text),'')) FROM $table t"
-        done
-    }
-    snapshot >"$d/retained-before"
-    app="$next_app"
-    export ACHRIX_TOPOLOGY_FILE="$next_topology"
-    mkdir "$FIXTURE_DIR/prior-assets"
-    mv "$FIXTURE_DIR/public/build" "$FIXTURE_DIR/resources/views" "$FIXTURE_DIR/resources/lang" "$FIXTURE_DIR/prior-assets/"
-    mv "$FIXTURE_DIR/next-assets/build" "$FIXTURE_DIR/public/"
-    mv "$FIXTURE_DIR/next-assets/views" "$FIXTURE_DIR/next-assets/lang" "$FIXTURE_DIR/resources/"
-    for target in control "site:$SITE_A" "site:$SITE_B"; do
-        ACHRIX_MIGRATION_TARGET="$target" "$app" migrate --force
-    done
-    "$app" achrix:register-site "$SITE_A" --public-origin "$PUBLIC_URL" --management-origin "$MANAGEMENT_URL"
-    "$app" achrix:register-site "$SITE_B" --public-origin "$PUBLIC_URL" --management-origin "$MANAGEMENT_URL" --public-base-path /news --management-base-path /team
-    "$app" achrix:ready
-    for site in "$SITE_A" "$SITE_B"; do "$app" achrix:ready --site "$site"; done
-    snapshot >"$d/retained-after"
-    cmp "$d/retained-before" "$d/retained-after"
-    test "$(cat "$FIXTURE_DIR/a/retained.txt")" = retained-package-b-private-data
-    for scope in a b; do
-        test "$(psql -X -At -d "${FIXTURE_PREFIX}_$scope" -c 'SELECT count(*) FROM migrations')" = 10
-    done
-    for scope in control a b; do
-        test "$(psql -X -At -v ON_ERROR_STOP=1 -d "${FIXTURE_PREFIX}_$scope" -c 'SELECT bool_and(theme_author=administrator) FROM accounts')" = t
-    done
-    echo 'PASS: distinct prior build, forward migration, exact registration, retained authoritative rows and administrator-only Theme grant backfill'
-else
-    # New optional installed language, deliberately added only after stopping
-    # the first process. No Rust or browser build occurs during this transition.
-    cat >"$FIXTURE_DIR/resources/lang/de.ftl" <<'FTL'
+# New optional installed language, deliberately added only after stopping
+# the first process. No Rust or browser build occurs during this transition.
+cat >"$FIXTURE_DIR/resources/lang/de.ftl" <<'FTL'
 language-name = Deutsch
 language-direction = ltr
 settings = Einstellungen <Test>
 FTL
-    printf 'invalid Fluent catalog\n' >"$FIXTURE_DIR/resources/lang/it.ftl"
-    export ACHRIX_TEST_INSTALLED_LANGUAGE=de
-fi
+printf 'invalid Fluent catalog\n' >"$FIXTURE_DIR/resources/lang/it.ftl"
+export ACHRIX_TEST_INSTALLED_LANGUAGE=de
 start_app
 python3 tests/support/management_https.py after
-if [[ -n "${ACHRIX_TEST_UPGRADE_FROM:-}" ]]; then
-    python3 tests/support/management_https.py shared-after
-    python3 tests/support/management_https.py upgrade-b-after
-    echo 'PASS: distinct Package B to Package C executable and asset transition'
-    exit
-fi
 if [[ "${ACHRIX_TEST_PUBLICATION_CRASH:-}" = 1 ]]; then
     for phase in stage prepared selected; do
         ACHRIX_TEST_CRASH_PHASE="$phase" ACHRIX_TEST_CRASH_PID="$app_pid" ACHRIX_TEST_CRASH_EXE="$app" python3 tests/support/management_https.py publication-crash

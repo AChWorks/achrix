@@ -4,6 +4,7 @@
 use super::{
     A, Application, CONTROL, MakesHttpRequests, Result, SITE_B, TestResponse, db, editorial_action,
 };
+use app::config::topology::database_connection;
 use app::{
     config::topology::Scope,
     publication::{
@@ -27,7 +28,7 @@ pub(super) async fn prepared_noop(
     let operation = Uuid::new_v4().to_string();
     let root = root.to_string();
     app.scope(async || {
-        let conn=db::connection(&Scope::Site(site).connection_name())?;
+        let conn=database_connection(Scope::Site(site))?;
         db::query!(conn,"INSERT INTO publication_generations(id,root_id,intent_version,settings_revision,renderer_digest,claim_identity,theme_revision) SELECT {generation}::uuid,{root}::uuid,{intent},settings_revision,renderer_digest,claim_identity,theme_revision FROM publication_generations WHERE id={previous}::uuid").statement().await?;
         let delta=json!({"contents":[],"routes":[],"collections":[],"archive_memberships":[]});
         db::query!(conn,"INSERT INTO publication_operations(id,actor_key,expected_intent,expected_generation,generation,state,delta) SELECT {operation}::uuid,actor_key,{intent},{previous}::uuid,{generation}::uuid,'prepared',{delta}::jsonb||jsonb_build_object('origin',delta->'origin','claim_identity',delta->'claim_identity','settings_revision',delta->'settings_revision','renderer_digest',delta->'renderer_digest','theme_revision',delta->'theme_revision','theme_digest',delta->'theme_digest','theme_profile',delta->'theme_profile') FROM publication_operations WHERE id={actor_operation}::uuid").statement().await?;
@@ -202,7 +203,7 @@ pub(super) async fn run(
     }
     let active_id = active.to_string();
     let edge=app.scope(async || {
-        let conn=db::connection(&Scope::Site(site).connection_name())?;
+        let conn=database_connection(Scope::Site(site))?;
         let edge:Edge=db::query!(conn,"SELECT segment,child::text AS child FROM publication_edges WHERE parent={active_id}::uuid ORDER BY segment LIMIT 1").select_one_as().await?.unwrap();
         let segment=&edge.segment;
         db::query!(conn,"DELETE FROM publication_edges WHERE parent={active_id}::uuid AND segment={segment}").statement().await?;
@@ -210,7 +211,7 @@ pub(super) async fn run(
     }).await?;
     let refused = app.scope(async || maintenance::reclaim(site).await).await;
     app.scope(async || {
-        let conn=db::connection(&Scope::Site(site).connection_name())?;
+        let conn=database_connection(Scope::Site(site))?;
         let segment=&edge.segment;let child=&edge.child;
         db::query!(conn,"INSERT INTO publication_edges(parent,segment,child) VALUES({active_id}::uuid,{segment},{child}::uuid)").statement().await?;
         Ok::<(),laravel::Error>(())
@@ -226,7 +227,7 @@ pub(super) async fn run(
     // Swapping two edges preserves the reachable node set but is not the
     // same graph. Reclamation must compare the actual segment ownership.
     let edges=app.scope(async || {
-        let conn=db::connection(&Scope::Site(site).connection_name())?;
+        let conn=database_connection(Scope::Site(site))?;
         let edges:Vec<Edge>=db::query!(conn,"SELECT segment,child::text AS child FROM publication_edges WHERE parent={active_id}::uuid ORDER BY segment LIMIT 2").select_as().await?;
         assert_eq!(edges.len(),2);
         let a=&edges[0];let b=&edges[1];
@@ -237,7 +238,7 @@ pub(super) async fn run(
     }).await?;
     let refused = app.scope(async || maintenance::reclaim(site).await).await;
     app.scope(async || {
-        let conn=db::connection(&Scope::Site(site).connection_name())?;
+        let conn=database_connection(Scope::Site(site))?;
         let a=&edges[0];let b=&edges[1];
         let sa=&a.segment;let sb=&b.segment;let ca=&a.child;let cb=&b.child;
         db::query!(conn,"UPDATE publication_edges SET child=CASE WHEN segment={sa} THEN {ca}::uuid ELSE {cb}::uuid END WHERE parent={active_id}::uuid AND segment IN ({sa},{sb})").statement().await?;

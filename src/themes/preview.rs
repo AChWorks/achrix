@@ -90,7 +90,7 @@ pub(crate) async fn issue(
     let token = format!("{}{}", Uuid::new_v4().simple(), Uuid::new_v4().simple());
     let digest = crate::digest::bytes(token.as_bytes());
     let site_id = site.to_string();
-    let scope = actor.scope().connection_name();
+    let scope = actor.scope().key();
     let account = actor.account_id();
     let (auth, hash_revision) = accounts::preview_identity(actor);
     let source_session = session.id();

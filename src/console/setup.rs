@@ -5,7 +5,7 @@
 use super::{initial_credentials, initialize_admin};
 use crate::{
     accounts::{self, InitialAccountState},
-    config::topology::{Scope, Topology, parse_id},
+    config::topology::{Scope, Topology, database_connection, parse_id},
     lifecycle::{self, SetupContext},
     sites::{binding::Binding, catalog, migrations::Progress, ownership, private_root},
 };
@@ -44,17 +44,11 @@ impl Observed {
         inventory: Vec<catalog::Site>,
     ) -> Result<Self> {
         let scope = Scope::Site(id);
-        let site = ownership::inspect(
-            &db::connection(&scope.connection_name())?,
-            topology,
-            scope,
-            true,
-        )
-        .await?;
+        let site = ownership::inspect(&database_connection(scope)?, topology, scope, true).await?;
         let config = laravel::config();
         for (target, progress) in [(Scope::Control, &control), (scope, &site)] {
             if !progress.ready() {
-                crate::app::verify_migration_artifact(target, &config.app.base_path)?;
+                crate::app::verify_migration_artifact(topology, target, &config.app.base_path)?;
             }
         }
         let root_owned = private_root::inspect(topology, id)?;
@@ -67,7 +61,7 @@ impl Observed {
         // The actual connected database names, not a credential-bearing DSN,
         // identify the reviewed resources for the operator.
         let database_name = async |target: Scope| -> Result<String> {
-            db::connection(&target.connection_name())?
+            database_connection(target)?
                 .query("SELECT current_database()::text")
                 .scalar::<String>()
                 .await?
@@ -398,7 +392,7 @@ async fn host_plan(app: &Application) -> Result<()> {
     crate::admin::verify_setup_resources()?;
     let control_connection = db::connection("control")?;
     let control = ownership::inspect(&control_connection, topology, Scope::Control, true).await?;
-    crate::app::verify_migration_artifact(Scope::Control, &config.app.base_path)?;
+    crate::app::verify_migration_artifact(topology, Scope::Control, &config.app.base_path)?;
     let inventory = catalog::setup_inventory(&control).await?;
     catalog::validate_control_binding(topology, &inventory)?;
     let mut targets = vec![serde_json::json!({
@@ -409,13 +403,13 @@ async fn host_plan(app: &Application) -> Result<()> {
     for site in inventory {
         let id = parse_id(&site.id)?;
         let scope = Scope::Site(id);
-        let connection = db::connection(&scope.connection_name())?;
+        let connection = database_connection(scope)?;
         let progress = ownership::inspect(&connection, topology, scope, false).await?;
-        crate::app::verify_migration_artifact(scope, &config.app.base_path)?;
+        crate::app::verify_migration_artifact(topology, scope, &config.app.base_path)?;
         private_root::verify(topology, id)?;
         private_root::verify_publication(topology, id)?;
         targets.push(serde_json::json!({
-            "scope": scope.connection_name(), "pending": progress.pending(),
+            "scope": scope.key(), "pending": progress.pending(),
             "database_identity": ownership::physical_identity(&connection).await?
         }));
         sites.push(serde_json::json!({
@@ -463,10 +457,7 @@ async fn migrate(
     scope: Scope,
     console: &mut Console,
 ) -> Result<()> {
-    console.step(format!(
-        "Applying native migrations: {}",
-        scope.connection_name()
-    ));
+    console.step(format!("Applying native migrations: {}", scope.key()));
     // The same executable's supported native command acquires the existing
     // lifecycle lock and verifies the selected owning database before writes.
     // No shell, undocumented framework internals or second migration engine.
@@ -482,7 +473,7 @@ async fn migrate(
                 Error::msg(format!("Cannot locate operator working directory: {e}"))
             })?)
             .env("ACHRIX_TOPOLOGY_FILE", context.topology_path.as_os_str())
-            .env("ACHRIX_MIGRATION_TARGET", scope.connection_name())
+            .env("ACHRIX_MIGRATION_TARGET", scope.key())
             .env("ACHRIX_EXPECT_TOPOLOGY_REVISION", topology.revision())
             .forever()
             .run()
@@ -490,13 +481,13 @@ async fn migrate(
     if result.failed() {
         return Err(Error::msg(format!(
             "{} migration incomplete. Run setup again after resolving the native error: {}",
-            scope.connection_name(),
+            scope.key(),
             result.error_output().trim()
         )));
     }
     console.success(format!(
         "{}: native migration command completed",
-        scope.connection_name()
+        scope.key()
     ));
     Ok(())
 }

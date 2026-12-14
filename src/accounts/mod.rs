@@ -27,7 +27,7 @@ pub use shared_sites::destinations as switch_destinations;
 pub(crate) use shared_sites::reconcile_registered_site;
 
 use crate::{
-    config::topology::{Scope, Topology, parse_id},
+    config::topology::{Scope, Topology, database_connection, parse_id},
     sites::{catalog, ownership},
 };
 use laravel::{Error, Result, db};
@@ -126,7 +126,7 @@ async fn connection(scope: Scope) -> Result<db::Connection> {
         return Err(laravel::abort(404));
     }
     ownership::verify_ready(topology, scope).await?;
-    db::connection(&scope.connection_name())
+    database_connection(scope)
 }
 
 fn installation() -> Uuid {
@@ -230,7 +230,7 @@ pub(crate) async fn host_operator_identity(
         ));
     }
     Ok(serde_json::json!({
-        "scope": scope.connection_name(),
+        "scope": scope.key(),
         "account": actor.account_id(),
         "credential": actor.credential_id()?
     }))

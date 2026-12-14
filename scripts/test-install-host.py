@@ -374,7 +374,10 @@ class FirstUseTests(unittest.TestCase):
             result = installer.prepare_topology(self.state, self.account, None,
                                                 self.state_path, self.path, probe)
         self.assertEqual(result["control_database_url"], "control-fixture")
-        self.assertEqual(result["sites"][0]["database_url"], "site-fixture")
+        pool = result["site_data_pools"][0]
+        self.assertEqual(pool["database_url"], "site-fixture")
+        self.assertEqual(result["sites"][0]["data_pool_id"], pool["id"])
+        self.assertNotEqual(pool["id"], result["sites"][0]["id"])
         self.assertEqual(self.events, ["record", "publish", "record"])
         self.assertNotIn("pending_topology", self.durable)
         self.assertEqual(self.durable["topology_digest"], hashlib.sha256(self.files[self.path]).hexdigest())

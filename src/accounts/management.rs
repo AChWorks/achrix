@@ -3,7 +3,7 @@ use super::{
     Account, Grants, Principal, conflict, connection, credentials, installation, lock_mutation,
     validate_new_password,
 };
-use crate::config::topology::{Scope, parse_id};
+use crate::config::topology::{Scope, database_connection, parse_id};
 use laravel::{
     Result, db,
     hash::{self, Password, PasswordHash},
@@ -108,7 +108,7 @@ pub(crate) async fn inspect_initial_accounts(
     shared_ready: bool,
 ) -> Result<InitialAccountState> {
     use InitialAccountState::*;
-    let conn = db::connection(&Scope::Site(site).connection_name())?;
+    let conn = database_connection(Scope::Site(site))?;
     let observed: InitialAccountObservation = conn.query(
         "SELECT EXISTS(SELECT 1 FROM accounts) AS accounts_present,
                 EXISTS(SELECT 1 FROM accounts WHERE enabled AND administrator) AS enabled_administrator,

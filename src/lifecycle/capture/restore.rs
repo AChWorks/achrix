@@ -6,7 +6,7 @@
 //! unrelated retained data. No registration, access grant or activation.
 use super::{DATABASE, Manifest, PRIVATE, PUBLICATION, Postgres, open_capture, zip_error};
 use crate::{
-    config::topology::{Scope, Topology},
+    config::topology::{Scope, Topology, database_connection},
     digest,
     lifecycle::OfflineMaintenance,
     sites::{catalog, migrations, ownership, private_root},
@@ -535,7 +535,7 @@ pub(crate) async fn review(site: Uuid, bundle: PathBuf, expected: String) -> Res
         ownership::RESTORE_RECEIPT_PREFIX
     );
     let database_receipt = format!("{receipt}:database");
-    let connection = db::connection(&scope.connection_name())?;
+    let connection = database_connection(scope)?;
     let current = ownership::restore_receipt(&connection).await?;
     let path = bundle.clone();
     let sha = expected.clone();
@@ -637,7 +637,7 @@ pub(crate) async fn restore(
     }
     let topology = config.section::<Topology>();
     let scope = Scope::Site(site);
-    let connection = db::connection(&scope.connection_name())?;
+    let connection = database_connection(scope)?;
     if ownership::physical_identity(&connection).await? != reviewed.database_identity
         || ownership::physical_identity(&db::connection("control")?).await?
             != reviewed.control_database_identity

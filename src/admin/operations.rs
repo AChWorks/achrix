@@ -222,7 +222,7 @@ impl HostContext {
             self.root.as_os_str().to_owned(),
             action.into(),
             "--scope".into(),
-            actor.scope().connection_name().into(),
+            actor.scope().key().into(),
             "--account".into(),
             actor.account_id().to_string().into(),
             "--credential".into(),

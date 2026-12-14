@@ -2,7 +2,7 @@
 //! A Control-owned candidate locator, never an authorization directory.
 use super::{Principal, connection, installation, lock_mutation, provider};
 use crate::{
-    config::topology::{Scope, Topology, parse_id},
+    config::topology::{Scope, Topology, database_connection, parse_id},
     sites::{
         binding::Binding,
         catalog,
@@ -35,7 +35,7 @@ pub(crate) async fn reconcile_registered_site(site: Uuid) -> Result<()> {
     let scope = Scope::Site(site);
     let config = laravel::config();
     ownership::verify_ready(config.section::<Topology>(), scope).await?;
-    let conn = db::connection(&scope.connection_name())?;
+    let conn = database_connection(scope)?;
     let install = installation().to_string();
     let site = site.to_string();
     conn.transaction(async |tx| {

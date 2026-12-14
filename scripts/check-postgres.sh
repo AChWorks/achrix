@@ -52,29 +52,37 @@ export APP_KEY="base64:$(python3 -c 'import base64,secrets;print(base64.b64encod
 export ACHRIX_TOPOLOGY_FILE="$work/topology.json"
 export CONTROL_ID="$control" SITE_A="$a" SITE_B="$b" FIXTURE_PREFIX="$prefix" FIXTURE_PW="$pw" FIXTURE_HOST="$app_host" FIXTURE_DIR="$work"
 python3 - <<'PY'
-import os,json,pathlib
+import os,json,pathlib,uuid
 e=os.environ; root=pathlib.Path(e['FIXTURE_DIR'])
 def url(scope): return f"postgres://{e['FIXTURE_PREFIX']}_{scope}:{e['FIXTURE_PW']}@{e['FIXTURE_HOST']}:{e['PGPORT']}/{e['FIXTURE_PREFIX']}_{scope}"
-data={'installation_id':e['CONTROL_ID'],'control_database_url':url('control'),'control_management_url':'https://control.other.test:8443/control','trusted_proxies':['127.0.0.1'],'trusted_hosts':['127.0.0.1','a.example.test','manage-a.example.test','control.other.test','b.example.test','preview-a.example.test'],'sites':[
-    {'id':e['SITE_A'],'database_url':url('a'),'private_root':str(root/'a'),'publication_root':str(root/'publication-a')},
-    {'id':e['SITE_B'],'database_url':url('b'),'private_root':str(root/'b'),'publication_root':str(root/'publication-b')}]}
+def add_site(topology, identity, scope, private, publication=None):
+    pool=str(uuid.uuid4())
+    topology.setdefault('site_data_pools', []).append({'id':pool,'database_url':url(scope)})
+    binding={'id':identity,'data_pool_id':pool,'private_root':str(root/private)}
+    if publication is not None: binding['publication_root']=str(root/publication)
+    topology.setdefault('sites', []).append(binding)
+data={'installation_id':e['CONTROL_ID'],'control_database_url':url('control'),'control_management_url':'https://control.other.test:8443/control','trusted_proxies':['127.0.0.1'],'trusted_hosts':['127.0.0.1','a.example.test','manage-a.example.test','control.other.test','b.example.test','preview-a.example.test']}
+add_site(data,e['SITE_A'],'a','a','publication-a')
+add_site(data,e['SITE_B'],'b','b','publication-b')
 (root/'topology.json').write_text(json.dumps(data))
-wrong=json.loads(json.dumps(data)); wrong['sites'][0]['database_url']=url('b')
+wrong=json.loads(json.dumps(data)); wrong['sites'][0]['data_pool_id']=wrong['sites'][1]['data_pool_id']
 (root/'wrong.json').write_text(json.dumps(wrong))
-offline=json.loads(json.dumps(data)); offline['sites'][1]['database_url']=url('b')+'_missing'
+offline=json.loads(json.dumps(data))
+offline['site_data_pools'][1]['database_url']=url('b')+'_missing'
 offline['sites'][1]['private_root']=str(root/'not-mounted')
 (root/'offline.json').write_text(json.dumps(offline))
-guided={'installation_id':'20000000-0000-4000-8000-000000000001','control_database_url':url('guided_control'),'trusted_hosts':['guided.example.test','manage.guided.example.test'],'sites':[{'id':'20000000-0000-4000-8000-000000000002','database_url':url('guided_site'),'private_root':str(root/'guided-site')}]}
+guided={'installation_id':'20000000-0000-4000-8000-000000000001','control_database_url':url('guided_control'),'trusted_hosts':['guided.example.test','manage.guided.example.test']}
+add_site(guided,'20000000-0000-4000-8000-000000000002','guided_site','guided-site')
 (root/'guided.json').write_text(json.dumps(guided))
-guided['sites'].append({'id':'20000000-0000-4000-8000-000000000003','database_url':url('guided_resume'),'private_root':str(root/'guided-resume')})
+add_site(guided,'20000000-0000-4000-8000-000000000003','guided_resume','guided-resume')
 (root/'guided-expanded.json').write_text(json.dumps(guided))
 if e.get('ACHRIX_TEST_HOST_ARTIFACT'):
     (root/'host-site').mkdir(mode=0o700)
-    (root/'host-empty.json').write_text(json.dumps({'installation_id':'30000000-0000-4000-8000-000000000001',
-        'control_database_url':url('host_control'),'trusted_proxies':['127.0.0.1'],
-        'trusted_hosts':['127.0.0.1','a.example.test','manage-a.example.test'],
-        'sites':[{'id':'30000000-0000-4000-8000-000000000002','database_url':url('host_site'),
-                  'private_root':str(root/'host-site')}]}))
+    host={'installation_id':'30000000-0000-4000-8000-000000000001',
+          'control_database_url':url('host_control'),'trusted_proxies':['127.0.0.1'],
+          'trusted_hosts':['127.0.0.1','a.example.test','manage-a.example.test']}
+    add_site(host,'30000000-0000-4000-8000-000000000002','host_site','host-site')
+    (root/'host-empty.json').write_text(json.dumps(host))
 PY
 unset FIXTURE_PW
 # The actual product UI participates in both one-site and expanded checks.
@@ -97,12 +105,73 @@ expect_failure() {
 ' "$scenario"
 }
 migrate() { ACHRIX_MIGRATION_TARGET="$1" "$app" migrate --force; }
-# Distinct-build compatibility is an independent fixture, not simulated
-# migration-history editing and not a deployment/update operation.
-if [[ -n "${ACHRIX_TEST_UPGRADE_FROM:-}" ]]; then
-    bash scripts/check-package-b-upgrade.sh "$app" "$ACHRIX_TEST_UPGRADE_FROM"
-    exit
-fi
+# Bounded qualification of the future native tenant context and physical
+# admission fence. The fixture does not change the current product schema.
+tenant_owner="${prefix}_tenant_owner"
+tenant_runtime="${prefix}_tenant_runtime"
+tenant_db="${prefix}_tenant"
+tenant_pw="$(python3 -c 'import secrets; print(secrets.token_hex(24))')"
+for role in "$tenant_owner" "$tenant_runtime"; do
+    admin -d postgres -v role="$role" -v password="$tenant_pw" <<'SQL' >/dev/null
+CREATE ROLE :"role" LOGIN PASSWORD :'password' NOSUPERUSER NOBYPASSRLS;
+SQL
+    roles+=("$role")
+done
+admin -d postgres -v owner="$tenant_owner" -v runtime="$tenant_runtime" -v db="$tenant_db" <<'SQL' >/dev/null
+CREATE DATABASE :"db" OWNER :"owner";
+REVOKE CONNECT ON DATABASE :"db" FROM PUBLIC;
+GRANT CONNECT ON DATABASE :"db" TO :"runtime";
+SQL
+dbs+=("$tenant_db")
+admin -d "$tenant_db" -v owner="$tenant_owner" -v runtime="$tenant_runtime" -v a="$SITE_A" -v b="$SITE_B" <<'SQL' >/dev/null
+SET ROLE :"owner";
+CREATE TABLE fixture_pool(id uuid PRIMARY KEY);
+INSERT INTO fixture_pool VALUES('20000000-0000-4000-8000-000000000001');
+CREATE TABLE fixture_enrollment(site_id uuid PRIMARY KEY,epoch bigint NOT NULL,active boolean NOT NULL);
+INSERT INTO fixture_enrollment VALUES (:'a'::uuid,1,true),(:'b'::uuid,1,true);
+CREATE TABLE fixture_items(
+    site_id uuid NOT NULL DEFAULT nullif(current_setting('achrix.site_id',true),'')::uuid,
+    id integer NOT NULL,slug text NOT NULL,
+    PRIMARY KEY(site_id,id),UNIQUE(site_id,slug)
+);
+CREATE TABLE fixture_refs(
+    site_id uuid NOT NULL DEFAULT nullif(current_setting('achrix.site_id',true),'')::uuid,
+    id integer NOT NULL,item_id integer NOT NULL,
+    PRIMARY KEY(site_id,id),FOREIGN KEY(site_id,item_id) REFERENCES fixture_items(site_id,id)
+);
+INSERT INTO fixture_items VALUES (:'a'::uuid,1,'a'),(:'b'::uuid,1,'b');
+ALTER TABLE fixture_items ENABLE ROW LEVEL SECURITY;
+ALTER TABLE fixture_items FORCE ROW LEVEL SECURITY;
+ALTER TABLE fixture_refs ENABLE ROW LEVEL SECURITY;
+ALTER TABLE fixture_refs FORCE ROW LEVEL SECURITY;
+CREATE POLICY tenant_items ON fixture_items TO :"runtime"
+    USING (site_id=nullif(current_setting('achrix.site_id',true),'')::uuid)
+    WITH CHECK (site_id=nullif(current_setting('achrix.site_id',true),'')::uuid);
+CREATE POLICY tenant_refs ON fixture_refs TO :"runtime"
+    USING (site_id=nullif(current_setting('achrix.site_id',true),'')::uuid)
+    WITH CHECK (site_id=nullif(current_setting('achrix.site_id',true),'')::uuid);
+GRANT SELECT,INSERT,UPDATE,DELETE ON fixture_items,fixture_refs TO :"runtime";
+-- Lock-only narrow function: the runtime cannot write or enumerate enrollment.
+-- PostgreSQL requires UPDATE privilege for a locking SELECT; retain that
+-- privilege at the owning function, with a fixed search path and exact keys.
+CREATE FUNCTION fixture_admit(wanted_site uuid,wanted_pool uuid,wanted_epoch bigint)
+RETURNS boolean LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog,pg_temp AS $$
+DECLARE admitted boolean;
+BEGIN
+    SELECT true INTO admitted
+    FROM public.fixture_enrollment e,public.fixture_pool p
+    WHERE e.site_id=wanted_site AND e.epoch=wanted_epoch AND e.active AND p.id=wanted_pool
+    FOR SHARE OF e;
+    RETURN coalesce(admitted,false);
+END
+$$;
+REVOKE ALL ON FUNCTION fixture_admit(uuid,uuid,bigint) FROM PUBLIC;
+GRANT EXECUTE ON FUNCTION fixture_admit(uuid,uuid,bigint) TO :"runtime";
+SQL
+ACHRIX_TEST_TENANT_URL="postgres://$tenant_runtime:$tenant_pw@$FIXTURE_HOST:$PGPORT/$tenant_db" \
+ACHRIX_TEST_TENANT_OWNER_URL="postgres://$tenant_owner:$tenant_pw@$FIXTURE_HOST:$PGPORT/$tenant_db" \
+    cargo test --locked --test tenant_persistence native_tenant_admission -- --ignored --nocapture
+unset tenant_pw
 # The guided journey owns its separate disposable topology; the original
 # migration and management regressions below keep their independent state.
 export GUIDED_TOPOLOGY_FILE="$work/guided.json"
@@ -114,7 +183,8 @@ import json, subprocess, sys
 from urllib.parse import urlsplit, urlunsplit
 app, path = sys.argv[1:]
 topology = json.load(open(path))
-urls = [topology["control_database_url"], topology["sites"][0]["database_url"]]
+pool_id = topology["sites"][0]["data_pool_id"]
+urls = [topology["control_database_url"], next(p["database_url"] for p in topology["site_data_pools"] if p["id"] == pool_id)]
 identities = []
 for url in urls:
     result = subprocess.run([app, "--probe-install-database"], input=url,

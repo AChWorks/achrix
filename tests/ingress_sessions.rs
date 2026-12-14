@@ -5,7 +5,7 @@
 mod management;
 use app::{
     accounts::{self, Accounts, CreationOutcome, Grants, LoginNamespace},
-    config::topology::{Scope, Topology},
+    config::topology::{Scope, Topology, database_connection},
     sessions,
     sites::{
         binding::Binding,
@@ -187,7 +187,7 @@ async fn postgres_initial_site() -> Result<()> {
         .assert_error_output_contains("Cancelled");
     app.scope(async || {
         for scope in [Scope::Control, site(A)] {
-            let conn = db::connection(&scope.connection_name())?;
+            let conn = database_connection(scope)?;
             assert_eq!(
                 db::query!(conn, "SELECT count(*) FROM accounts")
                     .scalar::<i64>()
@@ -274,7 +274,7 @@ async fn postgres_initial_site() -> Result<()> {
                     .await?,
                 Some(0)
             );
-            let conn = db::connection(&site(A).connection_name())?;
+            let conn = database_connection(site(A))?;
             assert_eq!(
                 db::query!(conn, "SELECT count(*) FROM accounts")
                     .scalar::<i64>()
@@ -311,7 +311,7 @@ async fn postgres_initial_site() -> Result<()> {
     // Remove only the new anonymous session created by this synthetic
     // device's logout; the following independent fixture starts empty.
     let guest = session_id(&logged_out, site(A));
-    let scope = site(A).connection_name();
+    let scope = site(A).key();
     recreated
         .scope(async || {
             db::query!(
@@ -403,8 +403,8 @@ async fn postgres_ingress_sessions() -> Result<()> {
         .assert_see(&format!("site:{B}:2"));
     // Ordinary expiry and renewal of the synthetic guest counter. Only
     // fixture timestamps are moved; no waiting or real account is involved.
-    let scope_a = site(A).connection_name();
-    let scope_b = site(B).connection_name();
+    let scope_a = site(A).key();
+    let scope_b = site(B).key();
     app.scope(async || {
         let c = db::connection("control")?;
         assert_eq!(db::query!(c, "SELECT count(*) FROM interactive_sessions WHERE scope={scope_a}").scalar::<i64>().await?, Some(1));
@@ -505,7 +505,7 @@ fn session_id(response: &TestResponse, scope: Scope) -> String {
 }
 
 async fn row_exists(app: &Application, id: &str, scope: Scope) -> Result<bool> {
-    let scope = scope.connection_name();
+    let scope = scope.key();
     app.scope(async || {
         Ok(db::query!(
             db::connection("control")?,

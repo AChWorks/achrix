@@ -6,12 +6,18 @@ use uuid::Uuid;
 const CONTROL: &str = "10000000-0000-4000-8000-000000000001";
 const A: &str = "10000000-0000-4000-8000-000000000002";
 const B: &str = "10000000-0000-4000-8000-000000000003";
+const POOL_A: &str = "20000000-0000-4000-8000-000000000002";
+const POOL_B: &str = "20000000-0000-4000-8000-000000000003";
 
 fn topology(sites: serde_json::Value) -> laravel::Result<Topology> {
     Topology::from_json(
         &serde_json::to_vec(&json!({
             "installation_id": CONTROL,
             "control_database_url": "postgres://control@localhost/control",
+            "site_data_pools": [
+                {"id": POOL_A, "database_url": "postgres://site_a@localhost/site_a"},
+                {"id": POOL_B, "database_url": "postgres://site_b@localhost/site_b"}
+            ],
             "sites": sites
         }))
         .unwrap(),
@@ -19,7 +25,7 @@ fn topology(sites: serde_json::Value) -> laravel::Result<Topology> {
 }
 
 fn binding(id: &str, root: &str) -> serde_json::Value {
-    json!({"id": id, "database_url": "postgres://site@localhost/site", "private_root": root})
+    json!({"id": id, "data_pool_id": if id == A {POOL_A} else {POOL_B}, "private_root": root})
 }
 
 #[test]
@@ -39,10 +45,57 @@ fn explicit_scope_and_migration_compositions() {
     assert_eq!(runtime.default, "control");
     assert_eq!(runtime.connections.len(), 3);
     let migration = topology.database(Some(scope)).unwrap();
-    assert_eq!(migration.default, scope.connection_name());
+    assert_eq!(scope.key(), format!("site:{A}"));
+    assert_eq!(migration.default, topology.connection_name(scope).unwrap());
+    assert_eq!(migration.default, format!("site-pool:{POOL_A}"));
+    assert_ne!(scope.key(), migration.default);
     assert_eq!(migration.connections.len(), 1);
     assert!(!migration.connections.contains_key("control"));
     assert!(topology.database(Some(Scope::Site(Uuid::nil()))).is_err());
+}
+
+#[test]
+fn native_pool_registry_is_independent_of_logical_sites() {
+    let mut b = binding(B, "/private/site-b");
+    b["data_pool_id"] = json!(POOL_A);
+    let topology = topology(json!([binding(A, "/private/site-a"), b])).unwrap();
+    let a = Scope::Site(A.parse().unwrap());
+    let b = Scope::Site(B.parse().unwrap());
+    let a_pool = topology.connection_name(a).unwrap();
+    assert_eq!(a_pool, topology.connection_name(b).unwrap());
+    assert_ne!(a.key(), b.key());
+    let runtime = topology.database(None).unwrap();
+    // Control and two configured physical pools; B does not add a pool.
+    assert_eq!(runtime.connections.len(), 3);
+    assert_eq!(
+        topology.database(Some(a)).unwrap().default,
+        topology.database(Some(b)).unwrap().default
+    );
+    assert_eq!(
+        topology.site_data_pool(A.parse().unwrap()).unwrap(),
+        POOL_A.parse::<Uuid>().unwrap()
+    );
+    // This verifies registry composition, not tenant isolation in the
+    // currently dedicated site schema.
+}
+
+#[test]
+fn invalid_pool_references_fail_without_credentials_in_diagnostics() {
+    let mut missing = binding(A, "/private/site-a");
+    missing["data_pool_id"] = json!("30000000-0000-4000-8000-000000000001");
+    assert!(topology(json!([missing])).is_err());
+    let duplicated = json!({
+        "installation_id": CONTROL,
+        "control_database_url": "postgres://control@localhost/control",
+        "site_data_pools": [
+            {"id": POOL_A, "database_url": "postgres://secret@localhost/a"},
+            {"id": POOL_A, "database_url": "postgres://secret@localhost/b"}
+        ]
+    });
+    let result = Topology::from_json(&serde_json::to_vec(&duplicated).unwrap());
+    let error = result.err().expect("duplicate pool identity").to_string();
+    assert!(error.contains("Duplicate site-data pool identity"));
+    assert!(!error.contains("secret"));
 }
 
 #[test]
