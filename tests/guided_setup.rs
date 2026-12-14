@@ -380,7 +380,7 @@ async fn postgres_guided_setup() -> Result<()> {
         db::query!(control, "INSERT INTO credentials(id,login,password_hash) VALUES({shared}::uuid,'synthetic-guided-shared',{hash})").statement().await?;
         let conn = database_connection(app::config::topology::Scope::Site(RESUME_SITE.parse().unwrap()))?;
         conn.query("UPDATE credentials SET enabled=false").statement().await?;
-        db::query!(conn, "INSERT INTO accounts(creation_id,shared_installation_id,shared_credential_id,administrator) VALUES({shared}::uuid,{install}::uuid,{shared}::uuid,true)").statement().await?;
+        db::query!(conn, "INSERT INTO accounts(site_id,creation_id,shared_installation_id,shared_credential_id,administrator) VALUES({RESUME_SITE}::uuid,{shared}::uuid,{install}::uuid,{shared}::uuid,true)").statement().await?;
         Ok::<_, laravel::Error>(())
     }).await?;
     assert_retained_access(

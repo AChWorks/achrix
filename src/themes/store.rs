@@ -227,7 +227,7 @@ pub(crate) async fn value(conn: &db::Connection, revision: Option<&str>) -> Resu
     Ok(value_with_identity(conn, revision).await?.1)
 }
 pub(crate) async fn intended(conn: &db::Connection) -> Result<Option<String>> {
-    conn.query("SELECT intended_revision::text FROM theme_state WHERE singleton")
+    conn.query("SELECT intended_revision::text FROM theme_state")
         .scalar::<Option<String>>()
         .await
         .map(Option::flatten)
@@ -339,7 +339,7 @@ pub async fn view(
     // Read both exact revision names in one statement, independent of the
     // current page of saved heads. A null active revision is built-in only
     // when an actual generation has been recorded.
-    let appearance:Appearance=db::query!(conn,"SELECT p.active_generation::text AS active_generation,g.theme_revision::text AS active_revision,a.theme_id::text AS active_theme_id,CASE WHEN p.active_generation IS NULL THEN NULL WHEN g.theme_revision IS NULL THEN {name} ELSE a.name END AS active_theme_name,t.intended_revision::text AS intended_revision,i.theme_id::text AS intended_theme_id,CASE WHEN t.intended_revision IS NULL THEN {name} ELSE i.name END AS intended_theme_name FROM publication_state p CROSS JOIN theme_state t LEFT JOIN publication_generations g ON g.id=p.active_generation LEFT JOIN theme_revisions a ON a.id=g.theme_revision LEFT JOIN theme_revisions i ON i.id=t.intended_revision WHERE p.singleton AND t.singleton").select_one_as().await?.ok_or_else(||Error::msg("Missing Theme appearance state"))?;
+    let appearance:Appearance=db::query!(conn,"SELECT p.active_generation::text AS active_generation,g.theme_revision::text AS active_revision,a.theme_id::text AS active_theme_id,CASE WHEN p.active_generation IS NULL THEN NULL WHEN g.theme_revision IS NULL THEN {name} ELSE a.name END AS active_theme_name,t.intended_revision::text AS intended_revision,i.theme_id::text AS intended_theme_id,CASE WHEN t.intended_revision IS NULL THEN {name} ELSE i.name END AS intended_theme_name FROM publication_state p JOIN theme_state t ON t.site_id=p.site_id LEFT JOIN publication_generations g ON g.site_id=p.site_id AND g.id=p.active_generation LEFT JOIN theme_revisions a ON a.site_id=p.site_id AND a.id=g.theme_revision LEFT JOIN theme_revisions i ON i.site_id=p.site_id AND i.id=t.intended_revision").select_one_as().await?.ok_or_else(||Error::msg("Missing Theme appearance state"))?;
     Ok(View {
         themes: editorial::page(themes, size, |r| &r.theme_id),
         head_revision,

@@ -405,13 +405,22 @@ fn apply_database(
     site: Uuid,
 ) -> Result<()> {
     pg.verify_query(TARGET_SQL, observed)?;
-    let sql = NamedTempFile::new_in(database.parent().expect("private restore input directory"))?;
-    let mut generate = Command::new("pg_restore");
-    generate
-        .args(["--no-owner", "--no-acl", "--exit-on-error", "--file"])
-        .arg(sql.path())
-        .arg(database);
-    checked(pg, generate, "restore preparation")?;
+    let parent = database.parent().expect("private restore input directory");
+    let schema_data = NamedTempFile::new_in(parent)?;
+    let constraints = NamedTempFile::new_in(parent)?;
+    for (output, sections) in [
+        (&schema_data, &["--section=pre-data", "--section=data"][..]),
+        (&constraints, &["--section=post-data"][..]),
+    ] {
+        let mut generate = Command::new("pg_restore");
+        generate
+            .args(["--no-owner", "--no-acl", "--exit-on-error"])
+            .args(sections)
+            .arg("--file")
+            .arg(output.path())
+            .arg(database);
+        checked(pg, generate, "restore preparation")?;
+    }
     let mut apply = pg.command("psql");
     // Receipt is assembled only from typed UUIDs and verified hex SHA-256.
     // achrix_ownership is product-owned metadata, not transferred content.
@@ -427,9 +436,11 @@ fn apply_database(
             "--set=ON_ERROR_STOP=1",
             "--file",
         ])
-        .arg(sql.path())
+        .arg(schema_data.path())
         .arg("--command")
-        .arg(marker);
+        .arg(marker)
+        .arg("--file")
+        .arg(constraints.path());
     checked(pg, apply, "restore transaction")
 }
 

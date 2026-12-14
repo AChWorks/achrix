@@ -25,7 +25,7 @@ use zip::{CompressionMethod, ZipArchive, ZipWriter, write::SimpleFileOptions};
 mod restore;
 pub(crate) use restore::{restore, review as review_restore};
 
-const FORMAT: &str = "achrix-site-capture-v2";
+const FORMAT: &str = "achrix-site-capture-v3";
 const DATABASE: &str = "site.dump";
 const PRIVATE: &str = "private.tar.gz";
 const PUBLICATION: &str = "publication.tar.gz";

@@ -85,7 +85,7 @@ with zipfile.ZipFile(d/'site.zip') as z:
     m=json.loads(z.read('manifest.json'))
     assert set(z.namelist())=={'manifest.json','site.dump','private.tar.gz','publication.tar.gz'}
     assert m['site']==os.environ['SITE_A'] and m['source_installation']==os.environ['CONTROL_ID']
-    assert m['format']=='achrix-site-capture-v2' and m['session_idle_minutes']==480
+    assert m['format']=='achrix-site-capture-v3' and m['session_idle_minutes']==480
     assert set(m['components'])=={'site.dump','private.tar.gz','publication.tar.gz'}
     assert 'database_url' not in json.dumps(m) and 'APP_KEY' not in json.dumps(m)
     with zipfile.ZipFile(d/'tampered.zip','w',allowZip64=True) as bad:
@@ -280,7 +280,7 @@ def query(database,sql):
 a=os.environ['FIXTURE_PREFIX']+'_a'; b=os.environ['CAPTURE_NEW_SITE']
 tables=query(a,"SELECT tablename FROM pg_tables WHERE schemaname='public' ORDER BY tablename").splitlines()
 assert tables==query(b,"SELECT tablename FROM pg_tables WHERE schemaname='public' ORDER BY tablename").splitlines()
-# Physical ownership and enrollment are destination-local in Capture v2.
+# Physical ownership and enrollment are destination-local in Capture v3.
 # Verify them explicitly above, rather than expecting source row equality.
 assert query(a,"SELECT identity FROM achrix_ownership") != query(b,"SELECT identity FROM achrix_ownership")
 assert query(a,"SELECT installation_id FROM achrix_ownership") != query(b,"SELECT installation_id FROM achrix_ownership")

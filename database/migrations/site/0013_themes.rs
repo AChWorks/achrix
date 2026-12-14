@@ -4,36 +4,44 @@ use laravel::db::Transaction;
 pub async fn migrate(tx:&mut Transaction<'_>)->laravel::Result<()> {
     for statement in r"
         CREATE TABLE theme_assets(
+            site_id uuid NOT NULL DEFAULT public.achrix_current_site() REFERENCES public.site_enrollments(site_id),
             digest text NOT NULL,
             kind text NOT NULL,
             byte_count bigint NOT NULL CHECK(byte_count>=0),
-            PRIMARY KEY(digest,kind)
+            PRIMARY KEY (site_id,digest,kind)
         );
         CREATE TABLE themes(
-            id uuid PRIMARY KEY,
+            site_id uuid NOT NULL DEFAULT public.achrix_current_site() REFERENCES public.site_enrollments(site_id),
+            id uuid NOT NULL,
             head_revision uuid,
-            created_at timestamptz NOT NULL DEFAULT statement_timestamp()
+            created_at timestamptz NOT NULL DEFAULT statement_timestamp(),
+            PRIMARY KEY (site_id,id)
         );
         CREATE TABLE theme_revisions(
-            id uuid PRIMARY KEY,
-            theme_id uuid NOT NULL REFERENCES themes(id),
+            site_id uuid NOT NULL DEFAULT public.achrix_current_site() REFERENCES public.site_enrollments(site_id),
+            id uuid NOT NULL,
+            theme_id uuid NOT NULL,
             parent_revision uuid,
             actor_key text NOT NULL,
             source text NOT NULL,
             name text GENERATED ALWAYS AS ((source::jsonb->>'name')) STORED,
             digest text NOT NULL,
             created_at timestamptz NOT NULL DEFAULT statement_timestamp(),
-            UNIQUE(theme_id,id),
-            FOREIGN KEY(theme_id,parent_revision) REFERENCES theme_revisions(theme_id,id)
+            PRIMARY KEY (site_id,id),
+            FOREIGN KEY (site_id,theme_id) REFERENCES themes(site_id,id),
+            UNIQUE (site_id,theme_id,id),
+            FOREIGN KEY (site_id,theme_id,parent_revision) REFERENCES theme_revisions(site_id,theme_id,id)
         );
-        ALTER TABLE themes ADD FOREIGN KEY(id,head_revision) REFERENCES theme_revisions(theme_id,id);
-        CREATE INDEX theme_revision_history ON theme_revisions(theme_id,created_at DESC,id DESC);
+        ALTER TABLE themes ADD FOREIGN KEY (site_id,id,head_revision) REFERENCES theme_revisions(site_id,theme_id,id);
+        CREATE INDEX theme_revision_history ON theme_revisions(site_id,theme_id,created_at DESC,id DESC);
         CREATE TABLE theme_state(
-            singleton boolean PRIMARY KEY CHECK(singleton),
-            intended_revision uuid REFERENCES theme_revisions(id)
+            site_id uuid NOT NULL DEFAULT public.achrix_current_site() REFERENCES public.site_enrollments(site_id),
+            intended_revision uuid,
+            PRIMARY KEY (site_id),
+            FOREIGN KEY (site_id,intended_revision) REFERENCES theme_revisions(site_id,id)
         );
-        INSERT INTO theme_state(singleton) VALUES(true);
-        ALTER TABLE publication_generations ADD COLUMN theme_revision uuid REFERENCES theme_revisions(id);
+        INSERT INTO theme_state(site_id) SELECT site_id FROM public.site_enrollments;
+        ALTER TABLE publication_generations ADD COLUMN theme_revision uuid, ADD FOREIGN KEY (site_id,theme_revision) REFERENCES theme_revisions(site_id,id);
     ".split(';').map(str::trim).filter(|s|!s.is_empty()) {
         tx.query(statement).statement().await?;
     }

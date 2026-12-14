@@ -284,7 +284,7 @@ expect_failure wrong-migration-connection "database connection \`site:$a\` isn't
 test "$(admin -At -d "${prefix}_a" -c "SELECT to_regclass('public.migrations') IS NULL")" = t
 # Model the native committed first migration with the second still pending.
 # This is an empty, disposable Control catalog, before any registration.
-admin -d "${prefix}_control" -c "DROP VIEW shared_credentials; DROP TABLE theme_previews, shared_site_switches, shared_site_candidates, interactive_sessions, interactive_session_defaults, accounts, credentials, sites; DELETE FROM migrations WHERE migration <> '0001_database_ownership'" >/dev/null
+admin -d "${prefix}_control" -c "DROP VIEW shared_credentials; DROP TABLE theme_previews, shared_site_switches, shared_site_candidates, interactive_sessions, interactive_session_defaults, accounts, credentials, sites; DELETE FROM migrations WHERE migration <> '0001_physical_ownership'" >/dev/null
 expect_failure incomplete-native-history "incomplete migration state" "$app" achrix:ready
 test "$(admin -At -d "${prefix}_control" -c 'SELECT count(*) FROM migrations')" = 1
 test "$(admin -At -d "${prefix}_control" -c "SELECT to_regclass('public.sites') IS NULL")" = t
@@ -313,6 +313,7 @@ admin -d "${prefix}_a" -c "SET ROLE ${prefix}_a; CREATE TABLE migrations (id ser
 test "$(admin -At -d "${prefix}_a" -c 'SELECT count(*) FROM migrations')" = 0
 migrate "site:$a"
 migrate "site:$b"
+python3 tests/support/site_relations.py
 expect_failure wrong-enrollment-before-registration "Physical site enrollment does not match" env ACHRIX_TOPOLOGY_FILE="$work/wrong.json" ACHRIX_MIGRATION_TARGET="site:$a" "$app" migrate --force
 expect_failure site-migration-cannot-select-control "database connection \`control\` isn't defined" env ACHRIX_MIGRATION_TARGET="site:$a" "$app" migrate --database control --force
 for scope in control a b; do
@@ -457,10 +458,10 @@ test "$(admin -At -d "${prefix}_a" -c "SELECT to_regclass('public.migrations') I
 test "$(admin -At -d "${prefix}_a" -c 'SELECT count(*) FROM migrations_saved')" = 10
 expect_failure owned-missing-history-migration "incompatible migration history" env ACHRIX_MIGRATION_TARGET="site:$a" "$app" migrate --force
 admin -d "${prefix}_a" -c 'ALTER TABLE migrations_saved RENAME TO migrations' >/dev/null
-admin -d "${prefix}_b" -c "UPDATE migrations SET migration='retained_unknown_history' WHERE migration='0001_database_ownership'" >/dev/null
+admin -d "${prefix}_b" -c "UPDATE migrations SET migration='0001_database_ownership' WHERE migration='0001_physical_ownership'" >/dev/null
 expect_failure incompatible-native-history "incompatible migration history" "$app" achrix:ready --site "$b"
-test "$(admin -At -d "${prefix}_b" -c "SELECT count(*) FROM migrations WHERE migration='retained_unknown_history'")" = 1
-admin -d "${prefix}_b" -c "UPDATE migrations SET migration='0001_database_ownership' WHERE migration='retained_unknown_history'" >/dev/null
+test "$(admin -At -d "${prefix}_b" -c "SELECT count(*) FROM migrations WHERE migration='0001_database_ownership'")" = 1
+admin -d "${prefix}_b" -c "UPDATE migrations SET migration='0001_physical_ownership' WHERE migration='0001_database_ownership'" >/dev/null
 "$app" achrix:ready
 # The Control and A prefixes were exercised before initial setup. Reenter
 # B's previous common prefix without touching the retained A administrator.

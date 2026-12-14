@@ -558,7 +558,7 @@ pub async fn change_lock(actor: &Principal, site: Uuid, change: LockChange) -> R
                 Some(lock) if lock.id == lock_id && lock.actor_key == key => "unchanged",
                 Some(_) => "conflict",
                 None => {
-                    let inserted = db::query!(tx,"INSERT INTO editorial_edit_locks(id,content_id,actor_key) VALUES({lock_id}::uuid,{id}::uuid,{key}) ON CONFLICT(id) DO NOTHING RETURNING id::text").scalar::<String>().await?;
+                    let inserted = db::query!(tx,"INSERT INTO editorial_edit_locks(id,content_id,actor_key) VALUES({lock_id}::uuid,{id}::uuid,{key}) ON CONFLICT(site_id,id) DO NOTHING RETURNING id::text").scalar::<String>().await?;
                     if inserted.is_some() { "acquired" } else { "conflict" }
                 }
             }

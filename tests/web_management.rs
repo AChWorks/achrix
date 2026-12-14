@@ -1163,7 +1163,7 @@ async fn qualify_classification(
         assert!(accounts::create_linked(&actor,site_b,Uuid::new_v4(),control_id,accounts::Grants::ADMINISTRATOR).await.is_err());
         let install=control_id.to_string();
         let conn=database_connection(Scope::Site(site_b))?;
-        let id:i64=db::query!(conn,"INSERT INTO accounts(creation_id,shared_installation_id,shared_credential_id,content_read) VALUES({retained_key}::uuid,{install}::uuid,{install}::uuid,true) RETURNING id").scalar().await?.unwrap();
+        let id:i64=db::query!(conn,"INSERT INTO accounts(site_id,creation_id,shared_installation_id,shared_credential_id,content_read) VALUES({SITE_B}::uuid,{retained_key}::uuid,{install}::uuid,{install}::uuid,true) RETURNING id").scalar().await?.unwrap();
         let rows=accounts::list_accounts(&actor,Scope::Site(site_b)).await?;
         let row=rows.iter().find(|r| r.id==id.to_string()).unwrap();
         assert_eq!(row.kind,"unlinked");
@@ -2615,7 +2615,7 @@ async fn postgres_archive_dependencies() -> Result<()> {
     // Exercise exact counter transport above JavaScript's safe-integer range.
     app.scope(async || {
         let conn = database_connection(app::config::topology::Scope::Site(site))?;
-        conn.query("UPDATE publication_state SET intent_version=9007199254740993 WHERE singleton")
+        conn.query("UPDATE publication_state SET intent_version=9007199254740993")
             .statement()
             .await?;
         Ok::<(), laravel::Error>(())

@@ -61,7 +61,7 @@ async fn verify_graph(
         "WITH RECURSIVE live(id) AS (
             SELECT root_id FROM publication_generations
             WHERE root_id IS NOT NULL AND ({include_retired} OR
-                id=(SELECT active_generation FROM publication_state WHERE singleton)
+                id=(SELECT active_generation FROM publication_state)
                 OR id IN (SELECT generation FROM publication_operations WHERE state='prepared'))
             UNION SELECT e.child FROM publication_edges e JOIN live l ON l.id=e.parent
         ) SELECT l.id::text AS id,e.segment,e.child::text AS child
@@ -148,22 +148,33 @@ pub async fn reclaim(site: Uuid) -> Result<Reclaimed> {
     // Commit reference retirement first; an interruption afterward leaves
     // only unrecorded, unreachable files for the next maintenance run.
     conn.transaction(async |tx| {
-        tx.query("UPDATE publication_generations SET root_id=NULL
+        crate::accounts::lock_mutation(tx, scope).await?;
+        tx.query(
+            "UPDATE publication_generations SET root_id=NULL
             WHERE root_id IS NOT NULL
-              AND id IS DISTINCT FROM (SELECT active_generation FROM publication_state WHERE singleton)
-              AND id NOT IN (SELECT generation FROM publication_operations WHERE state='prepared')")
-            .statement().await?;
-        tx.query("WITH RECURSIVE live(id) AS (
+              AND id IS DISTINCT FROM (SELECT active_generation FROM publication_state)
+              AND id NOT IN (SELECT generation FROM publication_operations WHERE state='prepared')",
+        )
+        .statement()
+        .await?;
+        tx.query(
+            "WITH RECURSIVE live(id) AS (
             SELECT root_id FROM publication_generations WHERE root_id IS NOT NULL
             UNION SELECT e.child FROM publication_edges e JOIN live l ON l.id=e.parent
-        ) DELETE FROM publication_edges WHERE parent NOT IN (SELECT id FROM live)")
-            .statement().await?;
-        tx.query("DELETE FROM publication_nodes WHERE id NOT IN (
+        ) DELETE FROM publication_edges WHERE parent NOT IN (SELECT id FROM live)",
+        )
+        .statement()
+        .await?;
+        tx.query(
+            "DELETE FROM publication_nodes WHERE id NOT IN (
             SELECT root_id FROM publication_generations WHERE root_id IS NOT NULL
-            UNION SELECT child FROM publication_edges)")
-            .statement().await?;
+            UNION SELECT child FROM publication_edges)",
+        )
+        .statement()
+        .await?;
         Ok(())
-    }).await?;
+    })
+    .await?;
     let retained_nodes = retained.len();
     let removed_nodes = task::spawn_blocking(move || -> Result<usize> {
         // Keep the exclusive reader lease alive through the last disk effect.

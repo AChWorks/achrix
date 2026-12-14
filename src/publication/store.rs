@@ -90,7 +90,7 @@ pub(super) struct State {
     pub(super) root_id: Option<String>,
 }
 pub(super) async fn state(conn: &db::Connection) -> Result<State> {
-    db::query!(conn,"SELECT s.intent_version,s.active_generation::text AS active_generation,g.root_id::text AS root_id,g.settings_revision::text AS settings_revision,g.theme_revision::text AS theme_revision,g.renderer_digest,g.claim_identity FROM publication_state s LEFT JOIN publication_generations g ON g.id=s.active_generation WHERE s.singleton").select_one_as().await?.ok_or_else(||Error::msg("Missing site publication state"))
+    db::query!(conn,"SELECT s.intent_version,s.active_generation::text AS active_generation,g.root_id::text AS root_id,g.settings_revision::text AS settings_revision,g.theme_revision::text AS theme_revision,g.renderer_digest,g.claim_identity FROM publication_state s LEFT JOIN publication_generations g ON g.site_id=s.site_id AND g.id=s.active_generation").select_one_as().await?.ok_or_else(||Error::msg("Missing site publication state"))
 }
 async fn active_binding(conn: &db::Connection, generation: &str) -> Result<Binding> {
     let origin = db::query!(
@@ -393,10 +393,10 @@ pub async fn select(actor: &Principal, site: Uuid, selection: Selection) -> Resu
             Document::parse(saved.schema_version,&saved.document).map_err(|e|editorial::invalid(&e.to_string()))?;
         }
         let bucket=&content[..2];
-        db::query!(tx,"INSERT INTO publication_content(content_id,kind,bucket) VALUES({content}::uuid,{kind},{bucket}) ON CONFLICT(content_id) DO NOTHING").statement().await?;
+        db::query!(tx,"INSERT INTO publication_content(content_id,kind,bucket) VALUES({content}::uuid,{kind},{bucket}) ON CONFLICT(site_id,content_id) DO NOTHING").statement().await?;
         let changed=db::query!(tx,"UPDATE publication_content SET intended_revision={revision}::uuid WHERE content_id={content}::uuid AND intended_revision IS DISTINCT FROM {revision}::uuid RETURNING content_id::text").scalar::<String>().await?;
         if changed.is_none(){return Ok(s.intent_version);}
-        db::query!(tx,"UPDATE publication_state SET intent_version=intent_version+1 WHERE singleton RETURNING intent_version").scalar::<i64>().await?.ok_or_else(||Error::msg("Missing site publication state"))
+        db::query!(tx,"UPDATE publication_state SET intent_version=intent_version+1 WHERE site_id=public.achrix_current_site() RETURNING intent_version").scalar::<i64>().await?.ok_or_else(||Error::msg("Missing site publication state"))
     }).await
 }
 
@@ -431,9 +431,9 @@ pub async fn select_theme(actor: &Principal, site: Uuid, request: ThemeSelect) -
             return Err(conflict("publication_review_changed"));
         }
         theme_profile::identity(site,&theme).await?;
-        let changed=db::query!(tx,"UPDATE theme_state SET intended_revision={revision}::uuid WHERE singleton AND intended_revision IS DISTINCT FROM {revision}::uuid RETURNING singleton").scalar::<bool>().await?;
+        let changed=db::query!(tx,"UPDATE theme_state SET intended_revision={revision}::uuid WHERE site_id=public.achrix_current_site() AND intended_revision IS DISTINCT FROM {revision}::uuid RETURNING true").scalar::<bool>().await?;
         if changed.is_none(){return Ok(current.intent_version.to_string());}
-        let next=db::query!(tx,"UPDATE publication_state SET intent_version=intent_version+1 WHERE singleton RETURNING intent_version").scalar::<i64>().await?.ok_or_else(||Error::msg("Missing publication intent"))?;
+        let next=db::query!(tx,"UPDATE publication_state SET intent_version=intent_version+1 WHERE site_id=public.achrix_current_site() RETURNING intent_version").scalar::<i64>().await?.ok_or_else(||Error::msg("Missing publication intent"))?;
         Ok(next.to_string())
     }).await
 }
@@ -1471,12 +1471,12 @@ async fn finish(tx: &mut db::Transaction<'_>, op: &Operation) -> Result<()> {
     }
     if !delta.routes.is_empty() {
         let routes = serde_json::to_value(&delta.routes)?;
-        db::query!(tx,"INSERT INTO publication_routes(route,owner_key,status,target) SELECT route,owner_key,status,target FROM jsonb_to_recordset({routes}::jsonb) AS r(route text,owner_key text,status text,target text) ON CONFLICT(route) DO UPDATE SET status=excluded.status,target=excluded.target WHERE publication_routes.owner_key=excluded.owner_key").statement().await?;
+        db::query!(tx,"INSERT INTO publication_routes(route,owner_key,status,target) SELECT route,owner_key,status,target FROM jsonb_to_recordset({routes}::jsonb) AS r(route text,owner_key text,status text,target text) ON CONFLICT(site_id,route) DO UPDATE SET status=excluded.status,target=excluded.target WHERE publication_routes.owner_key=excluded.owner_key").statement().await?;
     }
     if !delta.collections.is_empty() {
         let collections = serde_json::to_value(&delta.collections)?;
         db::query!(tx,"DELETE FROM publication_collections p USING jsonb_to_recordset({collections}::jsonb) AS c(kind text,bucket text,pages integer) WHERE c.pages=0 AND p.kind=c.kind AND p.bucket=c.bucket").statement().await?;
-        db::query!(tx,"INSERT INTO publication_collections(kind,bucket,pages) SELECT kind,bucket,pages FROM jsonb_to_recordset({collections}::jsonb) AS c(kind text,bucket text,pages integer) WHERE pages>0 ON CONFLICT(kind,bucket) DO UPDATE SET pages=excluded.pages").statement().await?;
+        db::query!(tx,"INSERT INTO publication_collections(kind,bucket,pages) SELECT kind,bucket,pages FROM jsonb_to_recordset({collections}::jsonb) AS c(kind text,bucket text,pages integer) WHERE pages>0 ON CONFLICT(site_id,kind,bucket) DO UPDATE SET pages=excluded.pages").statement().await?;
     }
     let generation = op
         .generation
@@ -1488,7 +1488,7 @@ async fn finish(tx: &mut db::Transaction<'_>, op: &Operation) -> Result<()> {
     db::query!(tx,"UPDATE publication_generations SET activated_at=statement_timestamp() WHERE id={generation}::uuid").statement().await?;
     db::query!(
         tx,
-        "UPDATE publication_state SET active_generation={generation}::uuid WHERE singleton"
+        "UPDATE publication_state SET active_generation={generation}::uuid WHERE site_id=public.achrix_current_site()"
     )
     .statement()
     .await?;

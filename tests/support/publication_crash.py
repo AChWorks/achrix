@@ -75,7 +75,7 @@ def observation(op):
 
 
 def active_generation():
-    return sql("SELECT active_generation::text FROM publication_state WHERE singleton")
+    return sql("SELECT active_generation::text FROM publication_state")
 
 
 def create_pause(op, phase):

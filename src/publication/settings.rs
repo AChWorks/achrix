@@ -155,7 +155,7 @@ pub(crate) struct Heads {
     pub intended_revision: Option<String>,
 }
 pub(crate) async fn heads(conn: &db::Connection) -> Result<Heads> {
-    conn.query("SELECT head_revision::text AS head_revision,intended_revision::text AS intended_revision FROM public_settings_state WHERE singleton").select_one_as().await?.ok_or_else(||Error::msg("Missing public settings state"))
+    conn.query("SELECT head_revision::text AS head_revision,intended_revision::text AS intended_revision FROM public_settings_state").select_one_as().await?.ok_or_else(||Error::msg("Missing public settings state"))
 }
 async fn revision(conn: &db::Connection, id: &str) -> Result<Revision> {
     let id = parse_id(id)?.to_string();
@@ -308,7 +308,7 @@ pub async fn save(actor: &Principal, site: Uuid, request: Save) -> Result<Saved>
         let h=heads(&conn).await?;
         if h.head_revision!=parent{return Ok(Saved{status:"head_conflict",revision_id:id});}
         db::query!(tx,"INSERT INTO public_settings_revisions(id,parent_revision,actor_key,settings) VALUES({id}::uuid,{parent}::uuid,{key},{data}::jsonb)").statement().await?;
-        db::query!(tx,"UPDATE public_settings_state SET head_revision={id}::uuid WHERE singleton").statement().await?;
+        db::query!(tx,"UPDATE public_settings_state SET head_revision={id}::uuid WHERE site_id=public.achrix_current_site()").statement().await?;
         Ok(Saved{status:"saved",revision_id:id})
     }).await
 }
@@ -333,9 +333,9 @@ pub async fn select(actor: &Principal, site: Uuid, request: Select) -> Result<St
         let s=store::state(&conn).await?;
         if s.intent_version.to_string()!=request.expected_intent||s.active_generation!=request.expected_generation{return Err(laravel::abort_with(409,"publication_review_changed".to_owned()));}
         value(&conn,revision_id.as_deref()).await?;
-        let changed=db::query!(tx,"UPDATE public_settings_state SET intended_revision={revision_id}::uuid WHERE singleton AND intended_revision IS DISTINCT FROM {revision_id}::uuid RETURNING singleton").scalar::<bool>().await?;
+        let changed=db::query!(tx,"UPDATE public_settings_state SET intended_revision={revision_id}::uuid WHERE site_id=public.achrix_current_site() AND intended_revision IS DISTINCT FROM {revision_id}::uuid RETURNING true").scalar::<bool>().await?;
         if changed.is_none(){return Ok(s.intent_version.to_string());}
-        let next=db::query!(tx,"UPDATE publication_state SET intent_version=intent_version+1 WHERE singleton RETURNING intent_version").scalar::<i64>().await?.ok_or_else(||Error::msg("Missing site publication state"))?;
+        let next=db::query!(tx,"UPDATE publication_state SET intent_version=intent_version+1 WHERE site_id=public.achrix_current_site() RETURNING intent_version").scalar::<i64>().await?.ok_or_else(||Error::msg("Missing site publication state"))?;
         Ok(next.to_string())
     }).await
 }

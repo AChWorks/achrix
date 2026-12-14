@@ -358,6 +358,26 @@ pub(crate) async fn lock_site_mutation(
     let pool = topology.site_data_pool(site)?.to_string();
     let installation = topology.identity(Scope::Control).to_string();
     let key = site.to_string();
+    let current = tx
+        .query("SELECT public.achrix_current_site()::text")
+        .scalar::<Option<String>>()
+        .await?
+        .flatten();
+    if tx.level() == 1 && current.is_some() {
+        return Err(Error::msg(
+            "Root site mutation must not inherit a tenant context",
+        ));
+    }
+    if current.as_deref().is_some_and(|current| current != key) {
+        return Err(Error::msg(
+            "Cannot change tenant within an admitted transaction",
+        ));
+    }
+    if current.is_none() && tx.level() != 1 {
+        return Err(Error::msg(
+            "Nested tenant mutation requires the same admitted outer transaction",
+        ));
+    }
     let epoch = db::query!(tx, "SELECT e.placement_epoch FROM public.site_enrollments e JOIN public.achrix_ownership o ON o.singleton WHERE e.site_id={key}::uuid AND o.kind='site' AND o.identity={pool}::uuid AND o.installation_id={installation}::uuid AND NOT EXISTS (SELECT 1 FROM public.site_enrollments sibling WHERE sibling.site_id<>e.site_id) FOR UPDATE OF e").scalar::<i64>().await?
         .ok_or_else(|| Error::msg("Physical site enrollment does not match the selected site and placement epoch"))?;
     let expected = match super::catalog::dedicated_placement(topology, site).await? {
@@ -375,6 +395,14 @@ pub(crate) async fn lock_site_mutation(
     if epoch != expected {
         return Err(Error::msg(
             "Physical site enrollment does not match the selected site and placement epoch",
+        ));
+    }
+    let observed = db::query!(tx, "SELECT set_config('achrix.site_id',{key},true)")
+        .scalar::<String>()
+        .await?;
+    if observed.as_deref() != Some(key.as_str()) {
+        return Err(Error::msg(
+            "Cannot establish transaction-local site context",
         ));
     }
     Ok(())

@@ -325,6 +325,7 @@ async fn gated_request(
             Scope::Site(site) => {
                 let key=site.to_string();
                 db::query!(tx,"SELECT placement_epoch FROM site_enrollments WHERE site_id={key}::uuid FOR UPDATE").scalar::<i64>().await?;
+                db::query!(tx,"SELECT set_config('achrix.site_id',{key},true)").scalar::<String>().await?;
             }
         }
         let pending = task::spawn(async move { request.await });
@@ -446,6 +447,62 @@ async fn admission_regression(app: &Application, control: &Principal) -> laravel
     })
     .await?;
     assert_absent(app, site(B), &[114, 115]).await?;
+    app.scope(async || {
+        let target = site(B);
+        let conn = database_connection(target)?;
+        let password = Password::from(LOCAL_A.to_owned());
+        let mut tx = conn.begin().await?;
+        let result = tx
+            .scope(async |_| {
+                accounts::create_local(
+                    control,
+                    target,
+                    create(116, "nested-unadmitted", &password, MEMBER),
+                )
+                .await
+            })
+            .await;
+        assert!(
+            result
+                .expect_err("unadmitted nested operation refused")
+                .to_string()
+                .contains("Nested tenant mutation")
+        );
+        tx.rollback().await?;
+        let mut tx = conn.begin().await?;
+        db::query!(tx, "SELECT set_config('achrix.site_id',{A},true)")
+            .scalar::<String>()
+            .await?;
+        let result = tx
+            .scope(async |_| {
+                accounts::create_local(
+                    control,
+                    target,
+                    create(117, "nested-wrong-tenant", &password, MEMBER),
+                )
+                .await
+            })
+            .await;
+        assert!(
+            result
+                .expect_err("cross-tenant nested operation refused")
+                .to_string()
+                .contains("Cannot change tenant")
+        );
+        tx.rollback().await?;
+        assert_eq!(
+            conn.query("SELECT public.achrix_current_site() IS NULL")
+                .scalar::<bool>()
+                .await?,
+            Some(true)
+        );
+        Ok::<(), laravel::Error>(())
+    })
+    .await?;
+    assert_absent(app, site(B), &[116, 117]).await?;
+    println!(
+        "PASS: actual account mutation refuses unadmitted or wrong-site nested context and retains no account or credential effect"
+    );
     println!(
         "PASS: absent and disabled sites retain ordinary runtime not-found behavior without admitting writes"
     );
