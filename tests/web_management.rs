@@ -314,14 +314,22 @@ async fn postgres_web_management() -> Result<()> {
     )
     .await;
     assert_eq!(props(&serving_ops)["operations"]["database_ready"], true);
-    let serving_site = login(&serving, B, "owner", "synthetic-local-b-password", "local").await;
+    let serving_site = login(&serving, A, "owner", "synthetic-local-a-password", "local").await;
     let serving_ops = page(
         &serving,
-        &format!("{B}?view=operations"),
+        &format!("{A}?view=operations"),
         Some(&serving_site),
     )
     .await;
     assert_eq!(props(&serving_ops)["operations"]["database_ready"], true);
+    let serving_member = login(&serving, B, "owner", "synthetic-local-b-password", "local").await;
+    page(
+        &serving,
+        &format!("{B}?view=operations"),
+        Some(&serving_member),
+    )
+    .await
+    .assert_forbidden();
     println!(
         "PASS: actual serving-only registry admits selected-site and local management status without site-owner connections"
     );
