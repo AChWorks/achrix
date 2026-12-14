@@ -282,6 +282,49 @@ async fn postgres_web_management() -> Result<()> {
     assert_eq!(operations["database_ready"], true);
     assert!(operations.get("host").is_none());
     assert!(operations.get("configuration").is_none());
+    // Actual ordinary HTTP composition must work without an owner
+    // connection in the application registry, not merely prefer runtime.
+    let path = PathBuf::from(std::env::var("ACHRIX_TOPOLOGY_FILE").unwrap());
+    let serving = app::app::configure_serving(Env::from_process(), Topology::load(&path)?, path)?
+        .with_env("BCRYPT_ROUNDS", "4")
+        .with_env("SESSION_COOKIE", "achrix_session")
+        .with_env("SESSION_ENCRYPT", "true")
+        .create();
+    serving
+        .scope(async || {
+            let config = laravel::config();
+            let scope = app::config::topology::Scope::Site(SITE_B.parse().unwrap());
+            let name = config.section::<Topology>().connection_name(scope)?;
+            assert!(db::connection(&name).is_err());
+            Ok::<(), laravel::Error>(())
+        })
+        .await?;
+    let serving_control = login(
+        &serving,
+        CONTROL,
+        "owner",
+        "synthetic-control-password",
+        "local",
+    )
+    .await;
+    let serving_ops = page(
+        &serving,
+        &format!("{CONTROL}?view=operations&site={SITE_B}"),
+        Some(&serving_control),
+    )
+    .await;
+    assert_eq!(props(&serving_ops)["operations"]["database_ready"], true);
+    let serving_site = login(&serving, B, "owner", "synthetic-local-b-password", "local").await;
+    let serving_ops = page(
+        &serving,
+        &format!("{B}?view=operations"),
+        Some(&serving_site),
+    )
+    .await;
+    assert_eq!(props(&serving_ops)["operations"]["database_ready"], true);
+    println!(
+        "PASS: actual serving-only registry admits selected-site and local management status without site-owner connections"
+    );
     assert!(
         props(&page(&app, &format!("{B}?view=operations"), None).await)
             .get("operations")

@@ -218,6 +218,8 @@ def local_urls(state, port):
         name = "achrix_" + state["installation"].replace("-", "")[:20] + "_" + label
         password = secrets.token_urlsafe(32)
         result[label] = f"postgres://{name}:{password}@127.0.0.1:{port}/{name}"
+    site = urlsplit(result["site"])
+    result["site_runtime"] = f"postgres://{site.username}_runtime:{secrets.token_urlsafe(32)}@127.0.0.1:{port}/{site.path[1:]}"
     return result
 
 
@@ -437,7 +439,49 @@ def provision_database(state, cluster, label, dsn, probe):
     return probe(dsn)
 
 
-def test_db(account, helper, receipt, selection, dsn):
+def provision_site_runtime(state, cluster, pool, owner_identity, probe):
+    url = urlsplit(pool["runtime_database_url"])
+    installation = str(uuid.UUID(state["installation"]))
+    require(installation == state["installation"], "Expected canonical installation identity")
+    database = "achrix_" + uuid.UUID(installation).hex[:20] + "_site"
+    role = database + "_runtime"
+    password = url.password
+    require(url.username == role and url.path == "/" + database
+            and url.hostname == "127.0.0.1" and url.port == cluster["port"]
+            and not url.query and not url.fragment
+            and password and re.fullmatch(r"[A-Za-z0-9_-]+", password),
+            "Retained local runtime connection differs from the reviewed target")
+    marker = "AChrix installation " + installation + " site runtime"
+    observed_owner = pg_admin(cluster, f"SELECT pg_get_userbyid(datdba) FROM pg_database WHERE datname='{database}';")
+    require(observed_owner == database and owner_identity["role"] == database,
+            "Site runtime requires the independently verified site owner")
+    role_query = (f"SELECT coalesce(shobj_description(oid,'pg_authid'),'') || '|' || "
+                  f"(rolcanlogin AND NOT rolsuper AND NOT rolcreatedb AND NOT rolcreaterole "
+                  f"AND NOT rolreplication AND NOT rolbypassrls "
+                  f"AND NOT EXISTS(SELECT 1 FROM pg_auth_members WHERE member=pg_roles.oid))::text "
+                  f"FROM pg_roles WHERE rolname='{role}';")
+    if not pg_admin(cluster, role_query):
+        # Password and login ownership/CONNECT commit together. An
+        # interrupted native transaction leaves no half-created login.
+        execute(["runuser", "-u", cluster["owner"], "--", "psql", "-X", "-q",
+                 "-h", "/var/run/postgresql", "-p", str(cluster["port"]),
+                 "-d", "postgres", "-v", "ON_ERROR_STOP=1",
+                 "-c", f"BEGIN; CREATE ROLE {role} LOGIN;",
+                 "-c", f"\\password {role}",
+                 "-c", f"COMMENT ON ROLE {role} IS '{marker}'; GRANT CONNECT ON DATABASE {database} TO {role}; COMMIT;"],
+                data=(password + "\n" + password + "\n").encode(), confidential=True, detached=True)
+    require(pg_admin(cluster, role_query) == marker + "|true",
+            "Existing site runtime role does not match this installation")
+    # Reentry observes the retained login. Never reset its password,
+    # grant new memberships, or silently repair external privilege drift.
+    runtime = probe(pool["runtime_database_url"], runtime=True)
+    require(runtime["restricted"] is True and runtime["role"] == role
+            and all(runtime[key] == owner_identity[key] for key in ("database_oid", "address", "port")),
+            "Site runtime connection resolves a different physical database")
+    return runtime
+
+
+def test_db(account, helper, receipt, selection, dsn, *, runtime=False):
     # The compiled native connection helper already owns libpq URI handling,
     # private service files and redaction for capture/restore. A URI in
     # PGDATABASE is not expanded by libpq, so do not duplicate that parser.
@@ -445,13 +489,13 @@ def test_db(account, helper, receipt, selection, dsn):
     try:
         raw = user_run(account, [sys.executable, "-I", helper.with_name("check-artifact.py"),
                                 archive, "--sha256", selection.sha256, "--source", selection.source_commit,
-                                "--check-native", "--probe-database"],
+                                "--check-native", "--probe-runtime" if runtime else "--probe-database"],
                        data=dsn.encode(), capture=True, confidential=True)
         result = json.loads(raw)
         source.verify_build(result["build"], selection)
         identity = result["database"]
-        require(isinstance(identity, dict) and identity.get("owned") is True,
-                "Database connection must use its non-superuser owner and public schema")
+        require(isinstance(identity, dict) and identity.get("restricted" if runtime else "owned") is True,
+                "Database connection does not match its selected owner or restricted runtime role")
         return identity
     except (InstallError, ValueError, KeyError, TypeError):
         raise InstallError("Cannot verify the selected PostgreSQL database and native client tools; check endpoint, authentication, ownership and pg_dump/pg_restore compatibility") from None
@@ -561,11 +605,14 @@ def prepare_site_roots(state, account, topology):
 
 def initial_topology(state, urls):
     pool_id = str(uuid.uuid4())
+    pool = {"id": pool_id, "database_url": urls["site"]}
+    if "site_runtime" in urls:
+        pool["runtime_database_url"] = urls["site_runtime"]
     return {"installation_id": state["installation"], "control_database_url": urls["control"],
             "trusted_hosts": sorted({"127.0.0.1", *state.get("native_binding_preview", {}).get("hosts",
                                      [urlsplit(state["public_url"]).hostname, urlsplit(state["management_url"]).hostname])}),
             "trusted_proxies": ["127.0.0.1"] if state["ingress"] in ("external", "direct") else [],
-            "site_data_pools": [{"id": pool_id, "database_url": urls["site"]}],
+            "site_data_pools": [pool],
             "sites": [{"id": state["site"], "data_pool_id": pool_id,
                        "private_root": str(HOME / "private"),
                        "publication_root": str(publication_root(state))}]}
@@ -674,11 +721,12 @@ def prepare_config(state, account, cluster, state_path, probe):
     prepare_environment(state, account, state_path, environment_path)
     prepare_site_roots(state, account, topology)
     if state["database"] == "local":
-        identities = [provision_database(state, cluster, label, dsn, probe)
-                      for label, dsn in (("control", topology["control_database_url"]),
-                                         ("site", next(p["database_url"] for p in topology["site_data_pools"]
-                                                       if p["id"] == topology["sites"][0]["data_pool_id"])))]
-        verify_independent_databases(*identities)
+        pool = next(p for p in topology["site_data_pools"] if p["id"] == topology["sites"][0]["data_pool_id"])
+        control = provision_database(state, cluster, "control", topology["control_database_url"], probe)
+        site = provision_database(state, cluster, "site", pool["database_url"], probe)
+        verify_independent_databases(control, site)
+        if "runtime_database_url" in pool:
+            provision_site_runtime(state, cluster, pool, site, probe)
     return topology_path, environment_path
 
 
@@ -1711,8 +1759,8 @@ def install(receipt, *, timeout=source.DEFAULT_NETWORK_TIMEOUT):
             helper, admitted_receipt = admit_runtime(account, archive, selection)
             preview_installation(account, helper, admitted_receipt, selection, state, state_path)
         runtime_manager(account)
-        def probe(dsn):
-            return test_db(account, helper, admitted_receipt, selection, dsn)
+        def probe(dsn, *, runtime=False):
+            return test_db(account, helper, admitted_receipt, selection, dsn, runtime=runtime)
         topology, environment = prepare_config(state, account, cluster, state_path, probe)
         if "pending_backend_port" in state:
             resume_first_port(state, state_path, account, helper, selection)

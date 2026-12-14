@@ -80,6 +80,34 @@ fn native_pool_registry_is_independent_of_logical_sites() {
 }
 
 #[test]
+fn serving_composition_excludes_configured_site_owner_connections() {
+    let topology=Topology::from_json(&serde_json::to_vec(&json!({
+        "installation_id":CONTROL,
+        "control_database_url":"postgres://control@localhost/control",
+        "site_data_pools":[
+            {"id":POOL_A,"database_url":"postgres://owner@localhost/site","runtime_database_url":"postgres://runtime@localhost/site"}
+        ],
+        "sites":[binding(A,"/private/site-a")]
+    })).unwrap()).unwrap();
+    let scope = Scope::Site(A.parse().unwrap());
+    let owner = topology.connection_name(scope).unwrap();
+    let runtime = format!("site-runtime:{POOL_A}");
+    assert!(
+        topology
+            .database(None)
+            .unwrap()
+            .connections
+            .contains_key(&owner)
+    );
+    let serving = topology.serving();
+    let database = serving.database(None).unwrap();
+    assert!(!database.connections.contains_key(&owner));
+    assert!(database.connections.contains_key(&runtime));
+    assert!(database.connections.contains_key("control"));
+    assert!(serving.database(Some(scope)).is_err());
+}
+
+#[test]
 fn invalid_pool_references_fail_without_credentials_in_diagnostics() {
     let mut missing = binding(A, "/private/site-a");
     missing["data_pool_id"] = json!("30000000-0000-4000-8000-000000000001");

@@ -20,6 +20,10 @@ pub fn installation_database_probe(dsn: &str) -> Result<serde_json::Value> {
     postgres::probe(dsn)
 }
 
+pub fn installation_runtime_probe(dsn: &str) -> Result<serde_json::Value> {
+    postgres::probe_runtime(dsn)
+}
+
 #[derive(Clone, Copy)]
 pub(crate) struct OfflineMaintenance;
 

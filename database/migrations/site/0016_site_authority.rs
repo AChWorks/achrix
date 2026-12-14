@@ -23,21 +23,10 @@ pub async fn migrate(tx: &mut Transaction<'_>) -> laravel::Result<()> {
         END
         $policy$
     ").statement().await?;
-    tx.query(r"
+    tx.query(laravel::db::AssertSqlSafe(format!(r"
         CREATE FUNCTION public.achrix_lock_site(wanted_site uuid,wanted_pool uuid,wanted_installation uuid,wanted_epoch bigint)
-        RETURNS boolean LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog,pg_temp AS $lock$
-        DECLARE admitted boolean;
-        BEGIN
-            SELECT true INTO admitted
-            FROM public.site_enrollments e JOIN public.achrix_ownership o ON o.singleton
-            WHERE e.site_id=wanted_site AND e.placement_epoch=wanted_epoch
-              AND o.kind='site' AND o.identity=wanted_pool AND o.installation_id=wanted_installation
-              AND NOT EXISTS(SELECT 1 FROM public.site_enrollments sibling WHERE sibling.site_id<>e.site_id)
-            FOR UPDATE OF e;
-            RETURN coalesce(admitted,false);
-        END
-        $lock$
-    ").statement().await?;
+        RETURNS boolean LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog,pg_temp AS $lock${}$lock$
+    ",crate::sites::runtime::LOCK_SITE_BODY))).statement().await?;
     let config = laravel::config();
     let target = config.section::<crate::app::MigrationTarget>();
     let crate::config::topology::Scope::Site(site) = target.scope else {

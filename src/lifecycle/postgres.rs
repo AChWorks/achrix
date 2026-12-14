@@ -171,6 +171,22 @@ impl Postgres {
     }
 }
 
+/// Read-only restricted-login identity for pre-provisioned and installer
+/// generated credentials. No schema or grants are changed by the probe.
+pub(super) fn probe_runtime(dsn: &str) -> Result<serde_json::Value> {
+    let pg = Postgres::new(dsn)?;
+    let identity = pg.query_identity(&format!(
+        "WITH role_check AS ({}) SELECT json_build_object('restricted',coalesce((SELECT valid FROM role_check),false),'database',current_database(),'database_oid',(SELECT oid FROM pg_database WHERE datname=current_database()),'role',current_user,'address',inet_server_addr()::text,'port',inet_server_port(),'server_version',current_setting('server_version_num'))::text",
+        crate::sites::runtime::ROLE_CHECK
+    ))?;
+    if identity["restricted"] != true {
+        return Err(Error::msg(
+            "Site runtime requires an independent restricted PostgreSQL login",
+        ));
+    }
+    Ok(identity)
+}
+
 /// Actual native client compatibility on a selected first-use database.
 /// No migrations, role changes, data dump, or persistent fixture files.
 pub(super) fn probe(dsn: &str) -> Result<serde_json::Value> {

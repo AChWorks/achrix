@@ -170,7 +170,28 @@ $proof$;
 -- non-owner role, using its actual native migration-provisioned grants.
 INSERT INTO accounts(site_id,id,creation_id) OVERRIDING SYSTEM VALUE
 SELECT '{a}',n,gen_random_uuid() FROM generate_series(1000,10999) n;
+-- A bounded set of additional real-domain rows on the same site.
+-- Native FK checks remain enabled; only the circular head references
+-- are deferred until their matching revision has been inserted.
+SET CONSTRAINTS ALL DEFERRED;
+INSERT INTO editorial_content(site_id,id,kind,head_revision)
+SELECT '{a}',md5('editorial-plan-'||n)::uuid,'post',md5('revision-plan-'||n)::uuid FROM generate_series(1,3000) n;
+INSERT INTO editorial_revisions(site_id,id,content_id,schema_version,title,description,route,language,direction,document,actor_key)
+SELECT '{a}',md5('revision-plan-'||n)::uuid,md5('editorial-plan-'||n)::uuid,1,'fixture','','/plan-'||n,'en','ltr','{{}}','fixture' FROM generate_series(1,3000) n;
+INSERT INTO media_assets(site_id,id,head_revision)
+SELECT '{a}',md5('media-plan-'||n)::uuid,md5('source-plan-'||n)::uuid FROM generate_series(1,3000) n;
+INSERT INTO media_sources(site_id,id,media_id,filename,format,byte_count,digest,actor_key)
+SELECT '{a}',md5('source-plan-'||n)::uuid,md5('media-plan-'||n)::uuid,'fixture.png','png',1,'plan-'||n,'fixture' FROM generate_series(1,3000) n;
+INSERT INTO publication_routes(site_id,route,owner_key,status)
+SELECT '{a}','/plan-'||n,'plan-'||n,'active' FROM generate_series(1,3000) n;
+INSERT INTO theme_assets(site_id,digest,kind,byte_count)
+SELECT '{a}','plan-'||n,'css',1 FROM generate_series(1,3000) n;
+SET CONSTRAINTS ALL IMMEDIATE;
 ANALYZE accounts;
+ANALYZE editorial_content;
+ANALYZE media_sources;
+ANALYZE publication_routes;
+ANALYZE theme_assets;
 SET LOCAL ROLE "{owner}";
 SELECT set_config('achrix.site_id','',true);
 DO $force$
@@ -186,6 +207,7 @@ DO $rls$
 DECLARE changed bigint;
         plan json;
         cond text;
+        sample record;
 BEGIN
     IF current_user='{owner}' OR EXISTS(SELECT 1 FROM pg_roles WHERE rolname=current_user AND (rolsuper OR rolbypassrls))
        OR pg_has_role(current_user,'{owner}','MEMBER') OR has_schema_privilege(current_user,'public','CREATE')
@@ -232,6 +254,27 @@ BEGIN
     END IF;
     RAISE NOTICE 'actual RLS account plan: %, shared hit blocks %, shared read blocks %',
        plan->0->'Plan'->>'Node Type',plan->0->'Plan'->>'Shared Hit Blocks',plan->0->'Plan'->>'Shared Read Blocks';
+    -- Match the product's owning point and route-owner queries; let
+    -- the optimizer choose the plan with ordinary planner settings.
+    FOR sample IN SELECT * FROM (VALUES
+      ('editorial', 'id', $q$SELECT kind,head_revision::text AS head FROM editorial_content WHERE id=md5('editorial-plan-1500')::uuid$q$),
+      ('media', 'id', $q$SELECT media_id::text AS media_id,id::text AS source_id,parent_revision::text AS parent_revision,filename,format,byte_count,digest,actor_key FROM media_sources WHERE media_id=md5('media-plan-1500')::uuid AND id=md5('source-plan-1500')::uuid$q$),
+      ('publication', 'owner_key', $q$SELECT route,owner_key,status,target FROM publication_routes WHERE owner_key='plan-1500' AND status='active'$q$),
+      ('theme', 'digest', $q$SELECT byte_count FROM theme_assets WHERE digest='plan-1500' AND kind='css'$q$)
+    ) AS samples(name,lookup_key,query)
+    LOOP
+        EXECUTE 'EXPLAIN (FORMAT JSON, ANALYZE, BUFFERS) '||sample.query INTO plan;
+        IF (plan->0->'Plan'->>'Actual Rows')::int<>1
+           OR NOT EXISTS (
+               SELECT 1 FROM jsonb_path_query(plan::jsonb, '$.**."Index Cond"') index_condition
+               WHERE index_condition::text ~ 'site_id'
+                 AND index_condition::text ~ ('(^|[^a-z_])'||sample.lookup_key||' =')
+           ) THEN
+            RAISE EXCEPTION 'tenant % lookup did not use tenant-leading index: %',sample.name,plan;
+        END IF;
+        RAISE NOTICE 'actual RLS % plan: %, shared hit blocks %, shared read blocks %',
+          sample.name,plan->0->'Plan'->>'Node Type',plan->0->'Plan'->>'Shared Hit Blocks',plan->0->'Plan'->>'Shared Read Blocks';
+    END LOOP;
     PERFORM set_config('achrix.site_id','{b}',true);
     IF (SELECT count(*) FROM accounts WHERE id=42)<>1
        OR NOT (SELECT enabled FROM accounts WHERE id=42)
@@ -258,5 +301,5 @@ control = subprocess.check_output(
      "SELECT count(*) FROM information_schema.columns WHERE table_schema='public' AND table_name IN ('accounts','credentials') AND column_name='site_id'"],
     text=True, timeout=15).strip()
 assert control == "0", control
-print(f"PASS: actual native RLS FORCE coverage and independent non-owner role visibility, denied sibling writes, tenant-leading account lookup on 10000 rows")
+print(f"PASS: actual native RLS FORCE coverage and independent non-owner role visibility, denied sibling writes, tenant-leading plans for Accounts (10000 rows), Editorial, Media, Publication and Theme (3000 rows each)")
 print(f"PASS: actual native schema has {len(tables)} site-owned relations, scoped primary/unique/index/FK keys, overlapping logical IDs and routes, independent state and prepared receipts, refused sibling FKs and unscoped inserts, rolled back fixture")

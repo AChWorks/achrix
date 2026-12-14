@@ -316,35 +316,22 @@ pub async fn verify(
 /// Ordinary runtime acquisition uses the committed Control placement and
 /// current enabled state in one catalog observation. Prepared destinations
 /// are available only through the protected provisioning/recovery paths.
-pub(crate) async fn registered_connection(
+pub(crate) async fn registered_target(
     topology: &Topology,
     site: uuid::Uuid,
-) -> Result<Connection> {
+) -> Result<(Connection, i64)> {
     let placement = super::catalog::registered_dedicated_placement(topology, site)
         .await?
         .ok_or_else(|| laravel::abort(404))?;
     placement.verify_binding(topology, site)?;
-    if let Some(connection) = topology.runtime_connection(site)? {
-        super::runtime::verify(&connection).await?;
-        if !inspect_physical(
-            &connection,
-            topology,
-            Scope::Site(site),
-            false,
-            placement.epoch,
-        )
-        .await?
-        .ready()
-        {
-            return Err(Error::msg("Runtime target has incomplete migration state"));
-        }
-        return Ok(connection);
-    }
-    // Development checkpoint: the existing dedicated owner profile remains
-    // FORCE-RLS scoped until installer role provisioning is completed.
-    let connection = placement.connection(topology, site)?;
-    require_ready(&connection, topology, Scope::Site(site), placement.epoch).await?;
-    Ok(connection)
+    // Transitional owner profile remains only while the existing remote
+    // installer credential workflow is reconciled. Never fall back when
+    // a restricted connection is configured but invalid.
+    let connection = match topology.runtime_connection(site)? {
+        Some(connection) => connection,
+        None => placement.connection(topology, site)?,
+    };
+    Ok((connection, placement.epoch))
 }
 
 pub async fn verify_ready(topology: &Topology, scope: Scope) -> Result<()> {
@@ -383,40 +370,17 @@ async fn require_ready(
     Ok(())
 }
 
-/// The existing short account/domain mutation gate belongs to the logical
-/// site, not its physical pool. Read the actual enrolled epoch while
-/// holding the native row lock through transaction commit.
-/// A root read owns a short native transaction. Reuse only the exact
-/// context already established by the owning operation; a savepoint may
-/// never change sites. Physical movement remains disabled in this package.
-pub(crate) async fn admit_site_read(
+/// Admit on the backend that will execute the operation. Control placement
+/// was observed immediately before the native transaction; do not acquire
+/// or validate a different pooled backend first. Protected lifecycle may
+/// observe an unregistered target, ordinary domain operations may not.
+pub(crate) async fn admit_site(
     tx: &mut db::Transaction<'_>,
-    site: uuid::Uuid,
-    lifecycle: bool,
-) -> Result<()> {
-    admit_site(tx, site, false, lifecycle).await
-}
-
-pub(crate) async fn lock_site_mutation(
-    tx: &mut db::Transaction<'_>,
-    site: uuid::Uuid,
-) -> Result<()> {
-    admit_site(
-        tx,
-        site,
-        true,
-        laravel::config()
-            .get::<crate::lifecycle::OfflineMaintenance>()
-            .is_some(),
-    )
-    .await
-}
-
-async fn admit_site(
-    tx: &mut db::Transaction<'_>,
+    connection: &Connection,
     site: uuid::Uuid,
     mutation: bool,
     lifecycle: bool,
+    registered_epoch: Option<i64>,
 ) -> Result<()> {
     let config = laravel::config();
     let topology = config.section::<Topology>();
@@ -424,7 +388,7 @@ async fn admit_site(
     let installation = topology.identity(Scope::Control).to_string();
     let key = site.to_string();
     let current = tx
-        .query("SELECT public.achrix_current_site()::text")
+        .query("SELECT nullif(current_setting('achrix.site_id',true),'')")
         .scalar::<Option<String>>()
         .await?
         .flatten();
@@ -438,19 +402,30 @@ async fn admit_site(
             "Cannot change tenant within an admitted transaction",
         ));
     }
-    if tx.level() != 1 {
-        if current.is_none() {
-            return Err(Error::msg(
-                "Nested tenant operation requires the same admitted outer transaction",
-            ));
-        }
-        // Native joins share the admitted backend. A nested mutation still
-        // needs the exclusive owning gate; a nested read uses the held scope.
-        if !mutation {
-            return Ok(());
-        }
+    if tx.level() != 1 && current.is_none() {
+        return Err(Error::msg(
+            "Nested tenant operation requires the same admitted outer transaction",
+        ));
     }
-    let expected = if lifecycle {
+    // The protected lifecycle has independently inspected its selected
+    // owner/history. A runtime operation must verify effective role and
+    // native history on the very same backend, including nested calls.
+    if !lifecycle {
+        if topology.runtime_config(site)?.is_some() {
+            super::runtime::verify(connection).await?;
+        } else {
+            require_owned_role(connection).await?;
+        }
+        migrations::require_current(connection, Scope::Site(site)).await?;
+    }
+    let offline = lifecycle
+        && config
+            .get::<crate::lifecycle::OfflineMaintenance>()
+            .is_some();
+    let lifecycle_read = lifecycle && !mutation;
+    let expected = if let Some(epoch) = registered_epoch {
+        epoch
+    } else if offline || lifecycle_read {
         let control = db::connection("control")?;
         if config.get::<crate::lifecycle::SetupContext>().is_some()
             && !control.schema().has_table("sites").await?
@@ -483,7 +458,7 @@ async fn admit_site(
     // For a writer, the catalog is observed again after waiting on the
     // owning gate; an earlier observation is never a retained write grant.
     if mutation {
-        let placement = if lifecycle {
+        let placement = if offline {
             super::catalog::dedicated_placement(topology, site)
                 .await?
                 .map_or(INITIAL_PLACEMENT_EPOCH, |p| p.epoch)
@@ -498,6 +473,9 @@ async fn admit_site(
                 "Effective site placement changed during admission",
             ));
         }
+    }
+    if current.is_some() {
+        return Ok(());
     }
     let observed = db::query!(tx, "SELECT set_config('achrix.site_id',{key},true)")
         .scalar::<String>()

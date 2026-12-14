@@ -235,6 +235,17 @@ for url in urls:
     assert url not in result.stdout and urlsplit(url).password not in result.stdout
     identities.append(identity)
 assert identities[0]["database_oid"] != identities[1]["database_oid"]
+runtime_url = next(p["runtime_database_url"] for p in topology["site_data_pools"] if p["id"] == pool_id)
+runtime = subprocess.run([app, "--probe-install-runtime"], input=runtime_url, text=True, capture_output=True)
+assert runtime.returncode == 0, runtime.stderr
+runtime_identity = json.loads(runtime.stdout)
+assert runtime_identity["restricted"] is True and runtime_identity["database_oid"] == identities[1]["database_oid"]
+assert runtime_identity["role"] != identities[1]["role"]
+assert urlsplit(runtime_url).password not in runtime.stdout
+bad_role = subprocess.run([app, "--probe-install-runtime"], input=urls[1], text=True, capture_output=True)
+assert bad_role.returncode != 0 and not bad_role.stdout
+assert urls[1] not in bad_role.stderr and urlsplit(urls[1]).password not in bad_role.stderr
+print("PASS: native runtime preflight identifies separate restricted login on the same physical database and refuses the owner")
 parts = urlsplit(urls[0])
 bad_secret = "synthetic-invalid-install-password"
 wrong = urlunsplit((parts.scheme, f"{parts.username}:{bad_secret}@{parts.hostname}:{parts.port}", parts.path, parts.query, ""))
@@ -243,6 +254,11 @@ assert failed.returncode != 0 and not failed.stdout
 assert bad_secret not in failed.stderr and wrong not in failed.stderr
 print("PASS: native first-use PostgreSQL identity, actual pg_dump/pg_restore schema compatibility, and protected invalid credentials")
 PYPROBE
+if [[ "$PGHOST" = 127.0.0.1 && "$app_host" = 127.0.0.1 ]]; then
+    python3 tests/support/local_runtime_provision.py "$app"
+else
+    echo "SKIP: native local installer transport fixture requires loopback PostgreSQL"
+fi
 test "$(admin -At -d "${prefix}_guided_control" -c "SELECT to_regclass('public.migrations') IS NULL")" = t
 test "$(admin -At -d "${prefix}_guided_site" -c "SELECT to_regclass('public.migrations') IS NULL")" = t
 expect_failure guided-no-interaction "without an interactive terminal" env ACHRIX_TOPOLOGY_FILE="$GUIDED_TOPOLOGY_FILE" "$app" achrix:setup --no-interaction </dev/null
@@ -459,6 +475,23 @@ admin -d "${prefix}_a" -c "DELETE FROM site_enrollments WHERE site_id='$b'" >/de
 admin -d "${prefix}_a" -c "UPDATE achrix_ownership SET installation_id='$b'" >/dev/null
 expect_failure wrong-installation-owner "database ownership does not match configured identity" "$app" achrix:ready --site "$a"
 admin -d "${prefix}_a" -c "UPDATE achrix_ownership SET installation_id='$control'" >/dev/null
+"$app" achrix:ready --site "$a"
+# Only disposable owned tables/functions are changed by these drift cases.
+# Every case must be refused without auto-repair, and exact restoration
+# must return readiness before the rest of the native regression.
+role="${prefix}_a_runtime"
+admin -d "${prefix}_a" -c "GRANT UPDATE(placement_epoch) ON site_enrollments TO $role" >/dev/null
+expect_failure runtime-metadata-column-grant "grants or RLS policy coverage differ" "$app" achrix:ready --site "$a"
+admin -d "${prefix}_a" -c "REVOKE UPDATE(placement_epoch) ON site_enrollments FROM $role" >/dev/null
+admin -d "${prefix}_a" -c "GRANT SELECT ON SEQUENCE accounts_id_seq TO $role" >/dev/null
+expect_failure runtime-sequence-grant "grants or RLS policy coverage differ" "$app" achrix:ready --site "$a"
+admin -d "${prefix}_a" -c "REVOKE SELECT ON SEQUENCE accounts_id_seq FROM $role" >/dev/null
+admin -d "${prefix}_a" -c "GRANT EXECUTE ON FUNCTION public.achrix_lock_site(uuid,uuid,uuid,bigint) TO PUBLIC" >/dev/null
+expect_failure runtime-public-lock-grant "grants or RLS policy coverage differ" "$app" achrix:ready --site "$a"
+admin -d "${prefix}_a" -c "REVOKE EXECUTE ON FUNCTION public.achrix_lock_site(uuid,uuid,uuid,bigint) FROM PUBLIC" >/dev/null
+admin -d "${prefix}_a" -c "ALTER FUNCTION public.achrix_current_site() SECURITY DEFINER" >/dev/null
+expect_failure runtime-context-function-drift "grants or RLS policy coverage differ" "$app" achrix:ready --site "$a"
+admin -d "${prefix}_a" -c "ALTER FUNCTION public.achrix_current_site() SECURITY INVOKER" >/dev/null
 "$app" achrix:ready --site "$a"
 ACHRIX_TOPOLOGY_FILE="$work/offline.json" "$app" achrix:site "$b"
 expect_failure selected-site-unavailable "does not exist" env ACHRIX_TOPOLOGY_FILE="$work/offline.json" "$app" achrix:ready --site "$b"

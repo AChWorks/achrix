@@ -39,7 +39,7 @@ mod collections;
 mod transfer;
 use collections::{archive_navigation, archives, latest_entries, same_listing};
 pub(crate) use transfer::{
-    prepare_transferred_publication, transfer_status, verify_transferred_projection,
+    prepare_transferred_publication, status_on, transfer_status, verify_transferred_projection,
 };
 
 fn identity(value: &str) -> Result<String> {

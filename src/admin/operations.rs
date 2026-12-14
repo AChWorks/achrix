@@ -52,9 +52,13 @@ pub(super) async fn view(actor: &Principal, site: Uuid) -> Result<OperationsView
     // protected transfer status. Never return paths, raw receipts or other
     // sites' state to this account.
     let observed = async {
-        accounts::site_connection(site).await?;
-        result.database_ready = true;
-        store::transfer_status(site).await
+        accounts::site_connection(site)
+            .await?
+            .read(async |conn| {
+                result.database_ready = true;
+                store::status_on(conn, site).await
+            })
+            .await
     }
     .await;
     match observed {

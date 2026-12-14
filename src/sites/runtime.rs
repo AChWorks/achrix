@@ -11,31 +11,51 @@ use uuid::Uuid;
 
 const TARGET: &str = "SELECT json_build_object('database',current_database(),'oid',(SELECT oid FROM pg_database WHERE datname=current_database()),'address',inet_server_addr()::text,'port',inet_server_port(),'started',pg_postmaster_start_time())::text";
 
-async fn independent_role(connection: &Connection) -> Result<()> {
-    let valid = connection
-        .query(
-            r"
-        SELECT current_user=session_user AND r.rolcanlogin
+// Shared with the migration/restore grant admission. This SQL contains no
+// operator input and checks current effective authority, not role names alone.
+pub(crate) const ROLE_CHECK: &str = r"SELECT coalesce((current_user=session_user AND r.rolcanlogin
           AND NOT pg_has_role(r.oid,d.datdba,'MEMBER')
           AND NOT EXISTS(SELECT 1 FROM pg_roles p WHERE
-              (p.rolsuper OR p.rolbypassrls OR p.rolcreaterole OR p.rolcreatedb OR p.rolreplication)
+              (p.rolsuper OR p.rolbypassrls OR p.rolcreaterole OR p.rolcreatedb OR p.rolreplication OR p.rolname IN ('pg_read_server_files','pg_write_server_files','pg_execute_server_program','pg_read_all_data','pg_write_all_data','pg_signal_backend'))
               AND pg_has_role(r.oid,p.oid,'MEMBER'))
           AND current_schema()='public'
           AND NOT has_database_privilege(r.oid,d.oid,'CREATE')
-          AND NOT has_schema_privilege(r.oid,'public','CREATE')
+          AND NOT has_schema_privilege(r.oid,'public','CREATE')),false) AS valid
         FROM pg_roles r JOIN pg_database d ON d.datname=current_database()
-        WHERE r.rolname=current_user
-    ",
-        )
-        .scalar::<bool>()
-        .await?
-        .unwrap_or(false);
+        WHERE r.rolname=current_user";
+
+pub(crate) const CURRENT_SITE_BODY: &str =
+    "SELECT nullif(current_setting('achrix.site_id', true), '')::uuid";
+pub(crate) const LOCK_SITE_BODY: &str = r"
+        DECLARE admitted boolean;
+        BEGIN
+            SELECT true INTO admitted
+            FROM public.site_enrollments e JOIN public.achrix_ownership o ON o.singleton
+            WHERE e.site_id=wanted_site AND e.placement_epoch=wanted_epoch
+              AND o.kind='site' AND o.identity=wanted_pool AND o.installation_id=wanted_installation
+              AND NOT EXISTS(SELECT 1 FROM public.site_enrollments sibling WHERE sibling.site_id<>e.site_id)
+            FOR UPDATE OF e;
+            RETURN coalesce(admitted,false);
+        END
+";
+
+fn require_independent(valid: bool) -> Result<()> {
     if !valid {
         return Err(Error::msg(
             "Site runtime requires an independent restricted PostgreSQL login, not a schema owner or privileged member",
         ));
     }
     Ok(())
+}
+
+async fn independent_role(connection: &Connection) -> Result<()> {
+    require_independent(
+        connection
+            .query(ROLE_CHECK)
+            .scalar::<bool>()
+            .await?
+            .unwrap_or(false),
+    )
 }
 
 /// Run in the protected owner's migration or exact restore transaction.
@@ -110,32 +130,78 @@ pub(crate) async fn provision(
 
 /// Verify effective privileges, including inherited grants, before ordinary
 /// access. A configured runtime profile must never fall back to the owner.
+#[derive(db::FromRow)]
+struct RuntimeCheck {
+    role_valid: bool,
+    grants_valid: bool,
+}
+
 pub(crate) async fn verify(connection: &Connection) -> Result<()> {
-    independent_role(connection).await?;
-    let valid = connection.query(r"
-        SELECT NOT EXISTS(
+    // One statement, same current snapshot and same native backend. The
+    // format inserts only a static SQL fragment; function bodies are bound.
+    let check: RuntimeCheck = connection.query(db::AssertSqlSafe(format!(r"
+        WITH role_check AS ({ROLE_CHECK})
+        SELECT coalesce((SELECT valid FROM role_check),false) AS role_valid,
+        coalesce((NOT EXISTS(
             SELECT 1 FROM pg_class c JOIN pg_namespace n ON n.oid=c.relnamespace
             WHERE n.nspname='public' AND c.relkind='r' AND (
                 pg_has_role(current_user,c.relowner,'MEMBER')
-                OR has_table_privilege(c.oid,'TRUNCATE,REFERENCES,TRIGGER')
+                OR has_table_privilege(c.oid,'TRUNCATE,REFERENCES,TRIGGER') OR has_any_column_privilege(c.oid,'REFERENCES')
                 OR NOT has_table_privilege(c.oid,'SELECT')
                 OR CASE WHEN c.relname IN ('achrix_ownership','site_enrollments','migrations')
-                    THEN has_table_privilege(c.oid,'INSERT,UPDATE,DELETE')
+                    THEN has_table_privilege(c.oid,'INSERT,UPDATE,DELETE') OR has_any_column_privilege(c.oid,'INSERT,UPDATE,REFERENCES')
                     ELSE NOT c.relrowsecurity OR NOT c.relforcerowsecurity
                         OR NOT has_table_privilege(c.oid,'INSERT')
                         OR NOT has_table_privilege(c.oid,'UPDATE')
                         OR NOT has_table_privilege(c.oid,'DELETE')
                         OR (SELECT count(*) FROM pg_policy p WHERE p.polrelid=c.oid)<>1
                         OR NOT EXISTS(SELECT 1 FROM pg_policy p WHERE p.polrelid=c.oid
-                            AND p.polname='site_authority' AND p.polcmd='*'
+                            AND p.polname='site_authority' AND p.polcmd='*' AND p.polpermissive
                             AND p.polroles=ARRAY[0::oid]
                             AND pg_get_expr(p.polqual,p.polrelid)='(site_id = achrix_current_site())'
                             AND pg_get_expr(p.polwithcheck,p.polrelid)='(site_id = achrix_current_site())')
                 END
             )
-        ) AND has_function_privilege('public.achrix_lock_site(uuid,uuid,uuid,bigint)','EXECUTE')
-    ").scalar::<bool>().await?.unwrap_or(false);
-    if !valid {
+        )
+        AND NOT EXISTS(
+            SELECT 1 FROM pg_class c JOIN pg_namespace n ON n.oid=c.relnamespace
+            WHERE n.nspname='public' AND (
+                (c.relkind IN ('v','m','f','p') AND has_table_privilege(c.oid,'SELECT,INSERT,UPDATE,DELETE,TRUNCATE,REFERENCES,TRIGGER'))
+                OR (c.relkind='S' AND has_sequence_privilege(c.oid,'UPDATE,SELECT'))
+            )
+        )
+        AND EXISTS(
+            SELECT 1 FROM pg_proc p JOIN pg_language l ON l.oid=p.prolang
+            JOIN pg_database d ON d.datname=current_database()
+            WHERE p.oid=to_regprocedure('public.achrix_current_site()')
+              AND p.proowner=d.datdba AND NOT p.prosecdef AND p.provolatile='s'
+              AND l.lanname='sql' AND p.prorettype='uuid'::regtype
+              AND p.proconfig=ARRAY['search_path=pg_catalog']
+              AND p.prosrc=$1
+              AND has_function_privilege(p.oid,'EXECUTE')
+        )
+        AND EXISTS(
+            SELECT 1 FROM pg_proc p JOIN pg_language l ON l.oid=p.prolang
+            JOIN pg_database d ON d.datname=current_database()
+            WHERE p.oid=to_regprocedure('public.achrix_lock_site(uuid,uuid,uuid,bigint)')
+              AND p.proowner=d.datdba AND p.prosecdef AND p.provolatile='v'
+              AND l.lanname='plpgsql' AND p.prorettype='boolean'::regtype
+              AND p.proconfig=ARRAY['search_path=pg_catalog, pg_temp']
+              AND p.prosrc=$2
+              AND has_function_privilege(p.oid,'EXECUTE')
+              AND NOT EXISTS(SELECT 1 FROM aclexplode(coalesce(p.proacl,acldefault('f',p.proowner))) a
+                  WHERE a.grantee=0 AND a.privilege_type='EXECUTE')
+        )
+        AND NOT EXISTS(
+            SELECT 1 FROM pg_proc p JOIN pg_namespace n ON n.oid=p.pronamespace
+            WHERE n.nspname='public' AND p.prosecdef
+              AND p.oid<>to_regprocedure('public.achrix_lock_site(uuid,uuid,uuid,bigint)')
+              AND has_function_privilege(p.oid,'EXECUTE')
+        )),false) AS grants_valid
+    "))).bind(CURRENT_SITE_BODY).bind(LOCK_SITE_BODY).select_one_as().await?
+        .ok_or_else(|| Error::msg("Cannot observe restricted runtime authority"))?;
+    require_independent(check.role_valid)?;
+    if !check.grants_valid {
         return Err(Error::msg(
             "Site runtime grants or RLS policy coverage differ from the restricted domain profile",
         ));

@@ -40,7 +40,7 @@ struct RawDataPool {
 
 #[derive(Clone)]
 struct DataPool {
-    owner_url: String,
+    owner_url: Option<String>,
     runtime_url: Option<String>,
 }
 
@@ -174,7 +174,7 @@ impl Topology {
                 .insert(
                     id,
                     DataPool {
-                        owner_url: pool.database_url,
+                        owner_url: Some(pool.database_url),
                         runtime_url: pool.runtime_database_url,
                     },
                 )
@@ -333,8 +333,12 @@ impl Topology {
     fn data_pool_url(&self, pool: Uuid) -> Result<&str> {
         self.site_data_pools
             .get(&pool)
-            .map(|pool| pool.owner_url.as_str())
-            .ok_or_else(|| Error::msg(format!("Unknown configured data pool {pool}")))
+            .ok_or_else(|| Error::msg(format!("Unknown configured data pool {pool}")))?
+            .owner_url
+            .as_deref()
+            .ok_or_else(|| {
+                Error::msg("Protected owner connection is not available in serving composition")
+            })
     }
 
     fn pool_connection_name(pool: Uuid) -> String {
@@ -391,6 +395,20 @@ impl Topology {
         laravel::db::connection(&self.connection_name(scope)?)
     }
 
+    /// Ordinary serving does not register or retain site-owner DSNs for
+    /// pools with the restricted profile. Protected CLI/lifecycle loads
+    /// the original topology separately. The protected file remains
+    /// readable by the trusted installation OS identity; this is not an
+    /// OS-process sandbox or a substitute for native role enforcement.
+    pub fn serving(mut self) -> Self {
+        for pool in self.site_data_pools.values_mut() {
+            if pool.runtime_url.is_some() {
+                pool.owner_url = None;
+            }
+        }
+        self
+    }
+
     pub fn database(&self, migration_target: Option<Scope>) -> Result<Database> {
         let mut database = Database {
             default: self.connection_name(migration_target.unwrap_or(Scope::Control))?,
@@ -409,10 +427,16 @@ impl Topology {
         if migration_target != Some(Scope::Control) {
             for (id, pool) in &self.site_data_pools {
                 if selected.is_none_or(|selected| selected == *id) {
-                    database.add_connection(
-                        Self::pool_connection_name(*id),
-                        ConnectionConfig::new(pool.owner_url.clone()),
-                    );
+                    if let Some(url) = &pool.owner_url {
+                        database.add_connection(
+                            Self::pool_connection_name(*id),
+                            ConnectionConfig::new(url.clone()),
+                        );
+                    } else if migration_target.is_some() {
+                        return Err(Error::msg(
+                            "Protected owner connection is not available in serving composition",
+                        ));
+                    }
                     if migration_target.is_none()
                         && let Some(url) = &pool.runtime_url
                     {

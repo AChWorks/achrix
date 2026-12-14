@@ -23,6 +23,15 @@ pub fn configure(
     configure_inner(env, topology, target, allow_initial, topology_path, None)
 }
 
+/// Ordinary HTTP serving uses only the configured restricted site roles.
+pub fn configure_serving(
+    env: Env,
+    topology: Topology,
+    topology_path: PathBuf,
+) -> laravel::Result<ApplicationBuilder> {
+    configure_inner(env, topology.serving(), None, false, topology_path, None)
+}
+
 pub fn configure_offline(
     env: Env,
     topology: Topology,

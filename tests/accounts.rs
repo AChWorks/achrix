@@ -858,6 +858,79 @@ async fn postgres_accounts() -> laravel::Result<()> {
     println!(
         "PASS: actual registered runtime role cannot enumerate unscoped accounts, change enrollment or truncate domain tables"
     );
+    app.scope(async || {
+        let principal = fixture_principal(site(A), LoginNamespace::Local, "owner").await;
+        let identity = principal.auth_id();
+        let owner = fixture_connection(site(A))?;
+        owner
+            .query("ALTER FUNCTION public.achrix_current_site() SECURITY DEFINER")
+            .statement()
+            .await?;
+        let observed = Accounts.find(&identity).await;
+        owner
+            .query("ALTER FUNCTION public.achrix_current_site() SECURITY INVOKER")
+            .statement()
+            .await?;
+        assert!(
+            observed
+                .err()
+                .expect("runtime refuses drifted context function")
+                .to_string()
+                .contains("grants or RLS policy coverage differ")
+        );
+        assert_eq!(
+            Accounts
+                .find(&identity)
+                .await?
+                .expect("restored profile")
+                .auth_id(),
+            identity
+        );
+        Ok::<(), laravel::Error>(())
+    })
+    .await?;
+    println!(
+        "PASS: ordinary runtime lookup refuses context function drift and recovers after exact owner correction"
+    );
+    // Same bounded ordinary provider lookup before and after admission
+    // changes. No password hashing, HTTP overhead or fixture SQL in sample.
+    if std::env::var("ACHRIX_TEST_ADMISSION_SAMPLE").as_deref() == Ok("1") {
+        use std::sync::atomic::AtomicUsize;
+        let active = Arc::new(AtomicBool::new(false));
+        let calls = Arc::new(AtomicUsize::new(0));
+        let site_calls = Arc::new(AtomicUsize::new(0));
+        app.scope(async || {
+            let watched = active.clone();
+            let total = calls.clone();
+            let site_total = site_calls.clone();
+            db::listen(move |q| {
+                if watched.load(Ordering::Relaxed) {
+                    total.fetch_add(1, Ordering::Relaxed);
+                    if q.connection.starts_with("site-runtime:") {
+                        site_total.fetch_add(1, Ordering::Relaxed);
+                    }
+                }
+            });
+            let principal = fixture_principal(site(A), LoginNamespace::Local, "owner").await;
+            let identity = principal.auth_id();
+            const SAMPLES: usize = 20;
+            active.store(true, Ordering::Relaxed);
+            let started = std::time::Instant::now();
+            for _ in 0..SAMPLES {
+                let found = Accounts.find(&identity).await?.expect("retained owner");
+                assert_eq!(found.auth_id(), identity);
+            }
+            active.store(false, Ordering::Relaxed);
+            println!(
+                "ADMISSION_SAMPLE lookups={SAMPLES} all_calls={} site_calls={} elapsed_us={}",
+                calls.load(Ordering::Relaxed),
+                site_calls.load(Ordering::Relaxed),
+                started.elapsed().as_micros()
+            );
+            Ok::<(), laravel::Error>(())
+        })
+        .await?;
+    }
     // Site A already has its first administrator from the actual
     // single-site setup phase of check-postgres.sh. The expanded topology
     // must preserve that site-local account and its independent password.

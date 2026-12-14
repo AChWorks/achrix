@@ -303,6 +303,57 @@ class FirstUseTests(unittest.TestCase):
             self.assertEqual(run.call_args.kwargs['data'], dsn.encode())
             self.assertTrue(run.call_args.kwargs['confidential'])
 
+    def test_generated_local_runtime_has_separate_retained_secret(self):
+        from urllib.parse import urlsplit
+        topology = self.prepare()
+        pool = topology["site_data_pools"][0]
+        owner = urlsplit(pool["database_url"])
+        runtime = urlsplit(pool["runtime_database_url"])
+        self.assertEqual(runtime.username, owner.username + "_runtime")
+        self.assertEqual((owner.hostname, owner.port, owner.path),
+                         (runtime.hostname, runtime.port, runtime.path))
+        self.assertNotEqual(owner.password, runtime.password)
+        self.assertEqual(self.prepare(), topology)
+
+    def test_runtime_provision_atomic_creation_and_no_reset_on_reentry(self):
+        from urllib.parse import urlsplit
+        from unittest.mock import Mock
+        pool = self.prepare()["site_data_pools"][0]
+        url = urlsplit(pool["runtime_database_url"])
+        database = url.path[1:]
+        marker = "AChrix installation " + self.state["installation"] + " site runtime|true"
+        owner = {"role": database, "database_oid": 101, "address": "127.0.0.1", "port": 5432}
+        runtime = {**owner, "role": url.username, "restricted": True}
+        cluster = {**self.cluster, "owner": "postgres"}
+        probe = Mock(return_value=runtime)
+        with patch.object(installer, "pg_admin", side_effect=[database, "", marker]) as admin, \
+                patch.object(installer, "execute") as execute:
+            self.assertEqual(installer.provision_site_runtime(self.state, cluster, pool, owner, probe), runtime)
+            execute.assert_called_once()
+            args = execute.call_args.args[0]
+            self.assertTrue(any(x.startswith("BEGIN; CREATE ROLE ") for x in args))
+            self.assertTrue(any(x.endswith("; COMMIT;") for x in args))
+            self.assertIn("\\password " + url.username, args)
+            self.assertTrue(execute.call_args.kwargs["confidential"])
+            self.assertNotIn(url.password, repr(args))
+            self.assertEqual(execute.call_args.kwargs["data"], (url.password + "\n" + url.password + "\n").encode())
+        probe.assert_called_once_with(pool["runtime_database_url"], runtime=True)
+        with patch.object(installer, "pg_admin", side_effect=[database, marker, marker]), \
+                patch.object(installer, "execute") as execute:
+            installer.provision_site_runtime(self.state, cluster, pool, owner, probe)
+            execute.assert_not_called()
+        with patch.object(installer, "pg_admin", side_effect=[database, "foreign|true", "foreign|true"]), \
+                patch.object(installer, "execute") as execute:
+            with self.assertRaisesRegex(installer.InstallError, "does not match"):
+                installer.provision_site_runtime(self.state, cluster, pool, owner, probe)
+            execute.assert_not_called()
+        with patch.object(installer, "pg_admin", side_effect=[database, marker, marker]), \
+                patch.object(installer, "execute") as execute:
+            probe.return_value = {**runtime, "database_oid": 999}
+            with self.assertRaisesRegex(installer.InstallError, "different physical"):
+                installer.provision_site_runtime(self.state, cluster, pool, owner, probe)
+            execute.assert_not_called()
+
     def test_same_observed_database_or_owner_is_not_independent(self):
         control = {'database_oid': 100, 'role': 'control', 'address': '127.0.0.1', 'port': 5432}
         site = {**control, 'database_oid': 101, 'role': 'site'}
@@ -1422,8 +1473,8 @@ class NativeFirstUsePreparationTests(unittest.TestCase):
             helper, receipt = installer.admit_runtime(account, artifact, selection)
             installer.preview_installation(account, helper, receipt, selection, state, path)
             installer.runtime_manager(account)
-            def probe(dsn):
-                return installer.test_db(account, helper, receipt, selection, dsn)
+            def probe(dsn, *, runtime=False):
+                return installer.test_db(account, helper, receipt, selection, dsn, runtime=runtime)
             topology, environment = installer.prepare_config(state, account, cluster, path, probe)
             protected = (state["topology_digest"], state["environment_digest"])
             installer.native(account, helper, "configure", "--topology", topology, "--environment", environment,

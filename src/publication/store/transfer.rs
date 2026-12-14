@@ -142,23 +142,27 @@ fn target(
 /// Observe exact generation and prepared operation before registration.
 pub(crate) async fn transfer_status(site: Uuid) -> Result<Value> {
     crate::sites::data::Data::lifecycle(site)?
-        .read(async |conn| {
-            let current = state(conn).await?;
-            let actual = root(site)?
-                .map(Tree::open)
-                .transpose()?
-                .map(|tree| tree.active())
-                .transpose()?
-                .flatten();
-            let prepared = conn
-                .query("SELECT id::text FROM publication_operations WHERE state='prepared'")
-                .scalar::<String>()
-                .await?;
-            let binding = match &current.active_generation {
-                Some(generation) => Some(active_binding(conn, generation).await?.address()),
-                None => None,
-            };
-            let pending = match prepared {
+        .read(async |conn| status_on(conn, site).await)
+        .await
+}
+
+pub(crate) async fn status_on(conn: &db::Connection, site: Uuid) -> Result<Value> {
+    let current = state(conn).await?;
+    let actual = root(site)?
+        .map(Tree::open)
+        .transpose()?
+        .map(|tree| tree.active())
+        .transpose()?
+        .flatten();
+    let prepared = conn
+        .query("SELECT id::text FROM publication_operations WHERE state='prepared'")
+        .scalar::<String>()
+        .await?;
+    let binding = match &current.active_generation {
+        Some(generation) => Some(active_binding(conn, generation).await?.address()),
+        None => None,
+    };
+    let pending = match prepared {
         Some(id) => operation(conn, &id).await?.map(|op| serde_json::json!({
             "operation_id":op.id, "expected_generation":op.expected_generation,
             "generation":op.generation, "root_id":op.root_id,
@@ -167,13 +171,11 @@ pub(crate) async fn transfer_status(site: Uuid) -> Result<Value> {
         })),
         None => None,
     };
-            Ok(
-                serde_json::json!({"active_generation":current.active_generation,
+    Ok(
+        serde_json::json!({"active_generation":current.active_generation,
         "confirmed_public_address":binding,"confirmed_root":current.root_id,
         "selected_root":actual,"prepared":pending}),
-            )
-        })
-        .await
+    )
 }
 
 /// Initial registration of a restored destination cannot expose a
