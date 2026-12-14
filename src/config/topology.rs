@@ -239,6 +239,14 @@ impl Topology {
         }
     }
 
+    /// The physical owner identity is deliberately not the logical site ID.
+    pub(crate) fn database_identity(&self, scope: Scope) -> Result<Uuid> {
+        match scope {
+            Scope::Control => Ok(self.installation_id),
+            Scope::Site(site) => self.site_data_pool(site),
+        }
+    }
+
     pub fn control_management(&self) -> Option<&Binding> {
         self.control_management.as_ref()
     }
@@ -323,6 +331,16 @@ impl Topology {
             Scope::Control => Ok("control".into()),
             Scope::Site(site) => Ok(Self::pool_connection_name(self.site_data_pool(site)?)),
         }
+    }
+
+    pub(crate) fn data_pool_connection(&self, pool: Uuid) -> Result<laravel::db::Connection> {
+        self.data_pool_url(pool)?;
+        laravel::db::connection(&Self::pool_connection_name(pool))
+    }
+
+    /// An on-demand Control observation is never a named migration target.
+    pub(crate) fn migration_control_connection(&self) -> Result<laravel::db::Connection> {
+        laravel::db::manager().connect(ConnectionConfig::new(self.control_database_url.clone()))
     }
 
     pub fn connection(&self, scope: Scope) -> Result<laravel::db::Connection> {

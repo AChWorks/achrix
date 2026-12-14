@@ -369,7 +369,7 @@ impl UserProvider for Accounts {
         let conn = connection(user.credential_scope).await?;
         let revision = conn
             .transaction(async |tx| {
-                lock_mutation(tx).await?;
+                lock_mutation(tx, user.credential_scope).await?;
                 // Reconcile membership and credential only after the owner gate.
                 // Native named connections join their own active transaction.
                 if user.current().await?.is_none() {

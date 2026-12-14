@@ -25,12 +25,12 @@ use zip::{CompressionMethod, ZipArchive, ZipWriter, write::SimpleFileOptions};
 mod restore;
 pub(crate) use restore::{restore, review as review_restore};
 
-const FORMAT: &str = "achrix-site-capture-v1";
+const FORMAT: &str = "achrix-site-capture-v2";
 const DATABASE: &str = "site.dump";
 const PRIVATE: &str = "private.tar.gz";
 const PUBLICATION: &str = "publication.tar.gz";
 const MANIFEST: &str = "manifest.json";
-const IDENTITY_SQL: &str = "SELECT json_build_object('database',current_database(),'role',current_user,'address',inet_server_addr()::text,'port',inet_server_port(),'server_version',current_setting('server_version_num'),'server_start',extract(epoch FROM pg_postmaster_start_time()),'kind',kind,'identity',identity::text)::text FROM achrix_ownership WHERE singleton";
+const IDENTITY_SQL: &str = "SELECT json_build_object('database',current_database(),'role',current_user,'address',inet_server_addr()::text,'port',inet_server_port(),'server_version',current_setting('server_version_num'),'server_start',extract(epoch FROM pg_postmaster_start_time()),'kind',kind,'identity',identity::text,'installation',installation_id::text,'site',site_id::text,'epoch',placement_epoch)::text FROM achrix_ownership CROSS JOIN site_enrollments WHERE singleton";
 
 #[derive(Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
@@ -205,7 +205,15 @@ fn write_bundle(
     {
         let mut archive = ZipWriter::new(pending.as_file_mut());
         let mut dump = postgres.command("pg_dump");
-        dump.args(["--format=custom", "--no-owner", "--no-acl"]);
+        // Destination-local physical authority is never portable content.
+        dump.args([
+            "--format=custom",
+            "--no-owner",
+            "--no-acl",
+            "--no-comments",
+            "--exclude-table-data=public.achrix_ownership",
+            "--exclude-table-data=public.site_enrollments",
+        ]);
         manifest.components.insert(
             DATABASE.into(),
             component(&mut archive, DATABASE, dump, Some(&postgres))?,

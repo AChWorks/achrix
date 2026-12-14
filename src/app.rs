@@ -77,10 +77,14 @@ fn configure_inner(
     let guided = setup.is_some();
     let database = topology.database(target)?;
     let boot_topology = topology.clone();
-    let migration_target = target.map(|scope| MigrationTarget {
-        scope,
-        identity: topology.identity(scope),
-    });
+    let migration_target = target
+        .map(|scope| -> laravel::Result<_> {
+            Ok(MigrationTarget {
+                scope,
+                identity: topology.database_identity(scope)?,
+            })
+        })
+        .transpose()?;
     let expected_database = env.get::<String>("ACHRIX_EXPECT_DATABASE_IDENTITY");
     let body_bytes = env.get::<usize>("ACHRIX_REQUEST_BODY_BYTES");
     let upload_bytes = env.get::<usize>("ACHRIX_UPLOAD_BODY_BYTES");
@@ -148,7 +152,27 @@ fn configure_inner(
                 {
                     return Err(laravel::Error::msg("Physical PostgreSQL identity changed since the host plan; review the actual target before migration"));
                 }
-                ownership::verify(&connection, &boot_topology, scope, allow_initial).await.map(|_| ())
+                if let Scope::Site(site) = scope {
+                    // A registered site may never be reinitialized on an
+                    // empty/rebound database just because its configured
+                    // pool UUID was retained. Keep Control off the named
+                    // native migration target registry.
+                    let control = boot_topology.migration_control_connection()?;
+                    let progress = ownership::inspect(&control, &boot_topology, Scope::Control, false).await?;
+                    let placement = if progress.has("0002_control_catalog") {
+                        crate::sites::catalog::data_placement_on(&control, site).await?
+                    } else { None };
+                    let epoch = match &placement {
+                        Some(placement) => {
+                            placement.verify_binding(&boot_topology, site)?;
+                            placement.epoch
+                        }
+                        None => ownership::INITIAL_PLACEMENT_EPOCH,
+                    };
+                    ownership::inspect_at_epoch(&connection, &boot_topology, scope, allow_initial && placement.is_none(), epoch).await.map(|_| ())
+                } else {
+                    ownership::verify(&connection, &boot_topology, scope, allow_initial).await.map(|_| ())
+                }
             } else if guided {
                 // Only the explicitly selected host setup command may inspect
                 // an uninitialized Control database. No HTTP entry uses this mode.

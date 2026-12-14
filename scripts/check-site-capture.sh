@@ -85,7 +85,7 @@ with zipfile.ZipFile(d/'site.zip') as z:
     m=json.loads(z.read('manifest.json'))
     assert set(z.namelist())=={'manifest.json','site.dump','private.tar.gz','publication.tar.gz'}
     assert m['site']==os.environ['SITE_A'] and m['source_installation']==os.environ['CONTROL_ID']
-    assert m['format']=='achrix-site-capture-v1' and m['session_idle_minutes']==480
+    assert m['format']=='achrix-site-capture-v2' and m['session_idle_minutes']==480
     assert set(m['components'])=={'site.dump','private.tar.gz','publication.tar.gz'}
     assert 'database_url' not in json.dumps(m) and 'APP_KEY' not in json.dumps(m)
     with zipfile.ZipFile(d/'tampered.zip','w',allowZip64=True) as bad:
@@ -224,6 +224,10 @@ p=json.load(open(sys.argv[1]))
 assert p["sha256"]==sys.argv[2] and p["review_digest"]==sys.argv[3]
 assert p["recovered_from"]=="empty" and p["source_installation"]!=p["installation"]
 PYRESTORE
+destination_pool="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["sites"][0]["data_pool_id"])' "$ACHRIX_TOPOLOGY_FILE")"
+test "$(admin -At -d "$new_site" -c 'SELECT identity FROM achrix_ownership')" = "$destination_pool"
+test "$(admin -At -d "$new_site" -c 'SELECT installation_id FROM achrix_ownership')" = 40000000-0000-4000-8000-000000000001
+test "$(admin -At -d "$new_site" -c 'SELECT site_id||chr(58)||placement_epoch FROM site_enrollments')" = "$SITE_A:1"
 echo 'PASS: exact native restore review, stale review refusal, reader drain before database effect and structured completion'
 test "$(admin -At -d "$new_control" -c 'SELECT count(*) FROM sites')" = 0
 test "$(admin -At -d "$new_site" -c "SELECT obj_description('public.achrix_ownership'::regclass,'pg_class')")" = "achrix-independent-restore-v1:40000000-0000-4000-8000-000000000001:$SITE_A:$sha:verified:480"

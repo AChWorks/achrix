@@ -1779,7 +1779,7 @@ async fn postgres_editorial_publication() -> Result<()> {
             }
             if query.sql=="COMMIT"&&observer.compare_exchange(1,2,Ordering::AcqRel,Ordering::Acquire).is_ok() {
                 let result=std::process::Command::new("psql")
-                    .args(["-X","-v","ON_ERROR_STOP=1","-d",&fixture_db,"-c",&format!("BEGIN; SELECT singleton FROM achrix_ownership WHERE singleton FOR UPDATE; UPDATE accounts SET administrator=false WHERE id={owner_id}; COMMIT;")])
+                    .args(["-X","-v","ON_ERROR_STOP=1","-d",&fixture_db,"-c",&format!("BEGIN; SELECT placement_epoch FROM site_enrollments FOR UPDATE; UPDATE accounts SET administrator=false WHERE id={owner_id}; COMMIT;")])
                     .output().expect("disposable grant change");
                 assert!(result.status.success(),"fixture grant transition failed");
                 observer.store(3,Ordering::Release);

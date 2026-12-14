@@ -81,7 +81,7 @@ pub(crate) async fn reconcile_returning(site: Uuid, expected: &str) -> Result<Re
     let conn = destination(site).await?;
     let installation = super::installation().to_string();
     conn.transaction(async |tx| {
-        super::lock_mutation(tx).await?;
+        super::lock_mutation(tx, Scope::Site(site)).await?;
         let links: Vec<ReturningLink> = db::query!(tx, "SELECT id AS account_id,epoch AS account_epoch,shared_installation_id::text AS installation_id,shared_credential_id::text AS credential_id FROM accounts WHERE shared_installation_id={installation}::uuid ORDER BY id").select_as().await?;
         let current = review(site, links)?;
         if current.links.is_empty() {

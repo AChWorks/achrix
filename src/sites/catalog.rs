@@ -152,6 +152,47 @@ pub(crate) fn proposed_registration(
     Ok(proposed)
 }
 
+/// Effective placement belongs to Control; a protected host mapping is
+/// only a proposed/physical binding and cannot silently move a site.
+#[derive(db::FromRow)]
+pub(crate) struct DataPlacement {
+    pool: String,
+    pub epoch: i64,
+    pub enabled: bool,
+}
+
+impl DataPlacement {
+    pub(crate) fn connection(
+        &self,
+        topology: &Topology,
+        site: uuid::Uuid,
+    ) -> Result<db::Connection> {
+        self.verify_binding(topology, site)?;
+        topology.data_pool_connection(parse_id(&self.pool)?)
+    }
+
+    pub(crate) fn verify_binding(&self, topology: &Topology, site: uuid::Uuid) -> Result<()> {
+        if self.pool != topology.site_data_pool(site)?.to_string() {
+            return Err(Error::msg(
+                "Control effective data placement differs from configured binding; retained placement unchanged",
+            ));
+        }
+        Ok(())
+    }
+}
+
+pub(crate) async fn data_placement(site: uuid::Uuid) -> Result<Option<DataPlacement>> {
+    data_placement_on(&db::connection("control")?, site).await
+}
+
+pub(crate) async fn data_placement_on(
+    connection: &db::Connection,
+    site: uuid::Uuid,
+) -> Result<Option<DataPlacement>> {
+    let site = site.to_string();
+    db::query!(connection, "SELECT data_pool_id::text AS pool, data_epoch AS epoch, enabled FROM public.sites WHERE id = {site}::uuid").select_one_as().await
+}
+
 pub(crate) async fn all() -> Result<Vec<Site>> {
     db::connection("control")?.query("SELECT id::text AS id, public_origin, public_base_path, management_origin, management_base_path, enabled, preview_origin FROM sites ORDER BY id").select_as().await
 }
@@ -169,7 +210,16 @@ pub async fn register(
     let id = parse_id(site_id)?;
     topology.site(id)?;
     let key = id.to_string();
+    let pool = topology.site_data_pool(id)?.to_string();
+    let epoch = super::ownership::INITIAL_PLACEMENT_EPOCH;
     let existing = find(&key).await?;
+    let observed_epoch = match data_placement(id).await? {
+        Some(placement) => {
+            placement.verify_binding(topology, id)?;
+            placement.epoch
+        }
+        None => epoch,
+    };
     if let Some(existing) = &existing
         && !existing.matches(public, management)?
     {
@@ -230,7 +280,12 @@ pub async fn register(
             ).await?;
         }
         let idle = restored.and_then(|metadata| metadata.session_idle_minutes);
-        db::query!(tx, "INSERT INTO sites (id, public_origin, public_base_path, management_origin, management_base_path, session_idle_minutes) VALUES ({key}::uuid, {p}, {pp}, {m}, {mp}, {idle}) ON CONFLICT (id) DO NOTHING").insert().await?;
+        db::query!(tx, "INSERT INTO sites (id, public_origin, public_base_path, management_origin, management_base_path, session_idle_minutes, data_pool_id, data_epoch) VALUES ({key}::uuid, {p}, {pp}, {m}, {mp}, {idle}, {pool}::uuid, {epoch}) ON CONFLICT (id) DO NOTHING").insert().await?;
+        let placement: DataPlacement = db::query!(tx, "SELECT data_pool_id::text AS pool, data_epoch AS epoch, enabled FROM sites WHERE id = {key}::uuid").select_one_as().await?.ok_or_else(|| Error::msg("Site data placement missing"))?;
+        placement.verify_binding(topology, id)?;
+        if placement.epoch != observed_epoch {
+            return Err(Error::msg("Control effective data placement changed during registration; review the retained placement"));
+        }
         if let Some(origin)=&requested_preview{
             db::query!(tx,"UPDATE sites SET preview_origin={origin} WHERE id={key}::uuid AND preview_origin IS NULL").statement().await?;
         }

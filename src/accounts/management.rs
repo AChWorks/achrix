@@ -226,7 +226,7 @@ async fn create_local_inner(
         _ => connection(target).await?,
     };
     let (identity, retained) = conn.transaction(async |tx| {
-        lock_mutation(tx).await?;
+        lock_mutation(tx, target).await?;
         if let LocalAdmission::Current(actor) = admission {
             admit(actor, target, target).await?;
         }
@@ -273,7 +273,7 @@ pub async fn create_shared_identity(
     let key = valid_id(id)?;
     let password_hash = hash::make(password).await?;
     let retained = connection(Scope::Control).await?.transaction(async |tx| {
-        lock_mutation(tx).await?;
+        lock_mutation(tx, Scope::Control).await?;
         admit(actor, Scope::Control, Scope::Control).await?;
         let id = &key;
         let inserted = db::query!(tx, "INSERT INTO credentials(id, login, password_hash) VALUES({id}::uuid, {login}, {password_hash}) ON CONFLICT DO NOTHING RETURNING id::text AS id").select_one().await?;
@@ -308,7 +308,7 @@ pub async fn create_linked(
     let draft_edit = grants.draft_edit;
     let theme_author = grants.theme_author;
     connection(target).await?.transaction(async |tx| {
-        lock_mutation(tx).await?;
+        lock_mutation(tx, target).await?;
         admit(actor, target, Scope::Control).await?;
         // Read the required credential after all target admission waits.
         // A later disablement prevents use of the linked account; it
@@ -344,7 +344,7 @@ pub async fn set_grants(
     let draft_edit = grants.draft_edit;
     let theme_author = grants.theme_author;
     conn.transaction(async |tx| {
-        lock_mutation(tx).await?;
+        lock_mutation(tx, target).await?;
         admit(actor, target, target).await?;
         let updated = db::query!(tx, "UPDATE accounts SET administrator={administrator}, content_read={content_read}, draft_edit={draft_edit}, theme_author={theme_author} WHERE id={account}").update().await?;
         if updated != 1 {
@@ -363,7 +363,7 @@ pub async fn set_account_enabled(
     authorize(actor, target).await?;
     let conn = connection(target).await?;
     conn.transaction(async |tx| {
-        lock_mutation(tx).await?;
+        lock_mutation(tx, target).await?;
         admit(actor, target, target).await?;
         let updated = db::query!(tx, "UPDATE accounts SET epoch=epoch+CASE WHEN enabled<>{enabled} THEN 1 ELSE 0 END, enabled={enabled} WHERE id={account}").update().await?;
         if updated != 1 {
@@ -380,7 +380,7 @@ pub async fn unlink_shared(actor: &Principal, site: Uuid, account: i64) -> Resul
     // Preserve stable site account, attribution and grants. Do not touch
     // the shared credential or memberships in any other database.
     conn.transaction(async |tx| {
-        lock_mutation(tx).await?;
+        lock_mutation(tx, target).await?;
         admit(actor, target, target).await?;
         super::transfer::retain_link(tx, account, "explicit_unlink").await?;
         let updated = db::query!(tx, "UPDATE accounts SET epoch=epoch+1, shared_installation_id=NULL, shared_credential_id=NULL WHERE id={account} AND shared_credential_id IS NOT NULL").update().await?;
@@ -401,7 +401,7 @@ pub async fn set_credential_enabled(
     let conn = connection(source).await?;
     let id = valid_id(credential)?;
     conn.transaction(async |tx| {
-        lock_mutation(tx).await?;
+        lock_mutation(tx, source).await?;
         admit(actor, source, source).await?;
         let updated = db::query!(tx, "UPDATE credentials SET epoch=epoch+CASE WHEN enabled<>{enabled} THEN 1 ELSE 0 END, enabled={enabled} WHERE id={id}::uuid").update().await?;
         if updated != 1 {

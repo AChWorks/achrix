@@ -395,7 +395,15 @@ fn checked(pg: &Postgres, mut command: Command, phase: &str) -> Result<()> {
 /// Generate SQL only from the already verified trusted custom dump. The
 /// native transaction commits the import AND exact destination receipt,
 /// making a lost response distinguishable from an unapplied operation.
-fn apply_database(pg: &Postgres, database: &Path, observed: &str, receipt: &str) -> Result<()> {
+fn apply_database(
+    pg: &Postgres,
+    database: &Path,
+    observed: &str,
+    receipt: &str,
+    installation: Uuid,
+    pool: Uuid,
+    site: Uuid,
+) -> Result<()> {
     pg.verify_query(TARGET_SQL, observed)?;
     let sql = NamedTempFile::new_in(database.parent().expect("private restore input directory"))?;
     let mut generate = Command::new("pg_restore");
@@ -407,7 +415,10 @@ fn apply_database(pg: &Postgres, database: &Path, observed: &str, receipt: &str)
     let mut apply = pg.command("psql");
     // Receipt is assembled only from typed UUIDs and verified hex SHA-256.
     // achrix_ownership is product-owned metadata, not transferred content.
-    let marker = format!("COMMENT ON TABLE public.achrix_ownership IS '{receipt}'");
+    let epoch = ownership::INITIAL_PLACEMENT_EPOCH;
+    let marker = format!(
+        "INSERT INTO public.achrix_ownership (kind, identity, installation_id) VALUES ('site', '{pool}', '{installation}'); INSERT INTO public.site_enrollments (site_id, placement_epoch) VALUES ('{site}', {epoch}); COMMENT ON TABLE public.achrix_ownership IS '{receipt}'"
+    );
     apply
         .args([
             "-X",
@@ -657,6 +668,7 @@ pub(crate) async fn restore(
     let database_receipt = reviewed.database_receipt.clone();
     let verified_receipt = reviewed.verified_receipt.clone();
     let installation = reviewed.installation;
+    let pool = topology.site_data_pool(site)?;
     let private = reviewed.private_root.clone();
     let publication = reviewed.publication_root.clone();
     let observed: String = connection
@@ -679,7 +691,15 @@ pub(crate) async fn restore(
             publication.inspect_target(committed)?;
         }
         if !committed {
-            apply_database(&pg, staged.database.path(), &observed, &database_receipt)?;
+            apply_database(
+                &pg,
+                staged.database.path(),
+                &observed,
+                &database_receipt,
+                installation,
+                pool,
+                site,
+            )?;
         }
         Ok((staged.private, staged.publication, pg, observed))
     })

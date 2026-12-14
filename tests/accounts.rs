@@ -319,7 +319,13 @@ async fn gated_request(
     app.scope(async || {
         let conn = database_connection(target)?;
         let mut tx = conn.begin().await?;
-        tx.query("SELECT singleton FROM achrix_ownership WHERE singleton FOR UPDATE").scalar::<bool>().await?;
+        match target {
+            Scope::Control => { tx.query("SELECT singleton FROM achrix_ownership WHERE singleton FOR UPDATE").scalar::<bool>().await?; }
+            Scope::Site(site) => {
+                let key=site.to_string();
+                db::query!(tx,"SELECT placement_epoch FROM site_enrollments WHERE site_id={key}::uuid FOR UPDATE").scalar::<i64>().await?;
+            }
+        }
         let pending = task::spawn(async move { request.await });
         task::timeout(8.seconds(), async {
             loop {
@@ -449,8 +455,36 @@ async fn admission_regression(app: &Application, control: &Principal) -> laravel
     )
     .await?;
     response.assert_status(404);
+    // A real already-waiting owning operation cannot admit against a
+    // newly fenced physical epoch merely because its earlier readiness
+    // observation was valid. The fixture changes only the disposable
+    // site enrollment; Control still retains the previous assignment.
+    let response = gated_request(
+        app,
+        site(B),
+        app.post("/control/pending-create")
+            .with_cookies_from(&primary)
+            .json(json!({"key":113})),
+        async || {
+            database_connection(site(B))?
+                .query("UPDATE site_enrollments SET placement_epoch=2")
+                .statement()
+                .await?;
+            Ok(())
+        },
+    )
+    .await?;
+    response.assert_status(500);
+    app.scope(async || {
+        database_connection(site(B))?
+            .query("UPDATE site_enrollments SET placement_epoch=1")
+            .statement()
+            .await?;
+        Ok::<(), laravel::Error>(())
+    })
+    .await?;
     assert_absent(app, site(A), &[110, 111]).await?;
-    assert_absent(app, site(B), &[112, 121]).await?;
+    assert_absent(app, site(B), &[112, 113, 121]).await?;
     app.get("/control/who")
         .with_cookies_from(&primary)
         .await
