@@ -665,7 +665,10 @@ async function checkExplicitRevisionEditing(page, context) {
     await link("Explicit revision editing fixture").click();
     await doc.waitFor();
     await page.getByText("Revision history",{exact:true}).click();
-    await link("Open").first().click();
+    const openHead=link("Open").first();
+    check(new URL(await openHead.getAttribute("href"),page.url()).searchParams.get("revision")===a,"History link addresses current revision");
+    await openHead.click();
+    await page.waitForURL(url=>url.searchParams.get("revision")===a);
     await doc.waitFor();
     check(new URL(page.url()).searchParams.get("revision")===a,"Opening current revision must use explicit history URL");
     const explicit=new URL(page.url());
