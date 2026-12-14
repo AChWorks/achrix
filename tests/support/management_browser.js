@@ -893,7 +893,15 @@ async function checkEditorialBrowser(page, context) {
     await page.getByRole("button",{name:"بارگذاری رسانه",exact:true}).click();
     const faUpload=page.getByRole("dialog",{name:"بارگذاری رسانه",exact:true});
     await faUpload.waitFor();
-    await checkFieldBoundary(faUpload.locator('input[type="file"]'));
+    // A file input is a button-like native control: pointer-induced
+    // programmatic focus need not match :focus-visible. Exercise actual
+    // keyboard movement, then measure the focused input.
+    const faFile=faUpload.locator('input[type="file"]');
+    await faFile.focus();
+    await page.keyboard.press("Tab");
+    await page.keyboard.press("Shift+Tab");
+    check(await faFile.evaluate(el=>el===document.activeElement&&el.matches(":focus-visible")),"Keyboard-visible focus on Persian file input");
+    await checkFieldBoundary(faFile);
     check(await faUpload.evaluate(el=>el.scrollWidth<=el.clientWidth&&el.getBoundingClientRect().width<=window.innerWidth),"Media upload RTL dialog fits narrow viewport");
     if(mediaEvidence)await page.screenshot({path:mediaEvidence+"/media-upload-fa-mobile.jpg",type:"jpeg",quality:76});
     await page.keyboard.press("Escape");
