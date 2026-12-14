@@ -626,7 +626,7 @@ function Management(p:Props) {
     {p.screen==='operations'&&p.operations&&ctx&&<Operations key={[p.operations.site,ctx.actor_key].join(':')} ctx={ctx} value={p.operations} t={t} back={p.navigation.settings} publication={editorialUrl('publication')} />}
     {p.screen==='settings'&&p.policy&&<Settings key={target} p={p} t={t}/>}
     {p.screen==='settings'&&ctx&&p.public_settings&&<Suspense fallback={<Loading t={t}/>}><Editorial key={[ctx.site,ctx.actor_key,'settings'].join(':')} p={p} t={t}/></Suspense>}
-    {ctx&&p.screen==='themes'&&p.theme_view&&<Suspense fallback={<Loading t={t}/>}><Themes key={JSON.stringify([ctx.site,ctx.actor_key,p.theme_view.revision?.theme_id,p.theme_view.revision?.id])} p={p} t={t}/></Suspense>}
+    {ctx&&p.screen==='themes'&&p.theme_view&&<Suspense fallback={<Loading t={t}/>}><Themes key={JSON.stringify([ctx.site,ctx.actor_key,query.get('theme'),query.get('revision'),query.get('after'),query.get('history_after')])} p={p} t={t}/></Suspense>}
     {ctx&&['posts','pages','media','publication'].includes(p.screen)&&<Suspense fallback={<Loading t={t}/>}><Editorial key={[ctx.site,ctx.actor_key,p.screen,p.open_revision?.content_id,query.get('revision'),p.new_content_id?'new':''].join(':')} p={p} t={t}/></Suspense>}
   </>
 }

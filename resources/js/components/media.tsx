@@ -4,7 +4,7 @@ import {Download,File,ImageOff,Layers,RefreshCw} from 'lucide-react'
 import {Empty,Status,primary,secondary,panel,inputClass,WorkspaceFeedback} from './admin'
 import {formattedDate} from './content-state'
 import {useAlive} from './admin-hooks'
-import {action,request,failureMessage,type Workspace} from '../workspace'
+import {action,request,failureMessage,appendCursorRows,type Workspace} from '../workspace'
 import type {Translate} from '../language'
 
 export type MediaItem={media_id:string;source_id:string;filename:string;format:string;byte_count:number;created_at:string;processing_error:string|null;width:number|null;height:number|null}
@@ -14,10 +14,6 @@ export type MediaHistory={head_revision:string;versions:CursorPage<MediaItem>}
 // The existing backend admits PNG/JPEG and prepares an image representation.
 // Keep the image-specific metadata and rendering at this boundary rather than
 // treating the library's asset identity, upload choices or versions as images.
-export function appendCursorRows<T>(previous:T[],next:T[],identity:(item:T)=>string){
-  const seen=new Set(previous.map(identity))
-  return [...previous,...next.filter(item=>{const key=identity(item);if(seen.has(key))return false;seen.add(key);return true})]
-}
 export async function readMediaHistory(ctx:Workspace,media:string,previous:MediaHistory|null,after?:string){
   let value=await request<MediaHistory>(action(ctx,'media-history',{media,after}),ctx)
   // A changed head invalidates the paginated observation, not an exact
