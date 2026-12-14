@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MPL-2.0
-import {useEffect,useState,type ReactNode} from 'react'
-import {Download,File,ImageOff,Layers} from 'lucide-react'
+import {useEffect,useRef,useState,type ReactNode} from 'react'
+import {Download,File,ImageOff,Layers,RefreshCw} from 'lucide-react'
 import {Empty,Status,primary,secondary,panel,inputClass,WorkspaceFeedback} from './admin'
 import {formattedDate} from './content-state'
 import {useAlive} from './admin-hooks'
@@ -43,11 +43,17 @@ export function fileSize(bytes:number,locale:string){
 }
 export function MediaPreview({ctx,item,t}:{ctx:Workspace;item:MediaItem;t:Translate}){
   const [failed,setFailed]=useState(false)
+  const preview=useRef<HTMLDivElement>(null)
+  const prepared=imageRepresentation(item),unavailable=prepared&&failed
   useEffect(()=>setFailed(false),[ctx.site,item.source_id,item.width,item.height])
-  return <div className="flex aspect-[4/3] items-center justify-center overflow-hidden rounded-md bg-slate-100">
-    {imageRepresentation(item)&&!failed?<img loading="lazy" alt="" src={mediaUrl(ctx,item)} className="size-full object-contain" onError={()=>setFailed(true)}/>:<div className="flex flex-col items-center gap-2 p-3 text-center text-sm admin-muted">
-      {failed?<ImageOff size={30} aria-hidden="true"/>:<File size={30} aria-hidden="true"/>}
-      {t(failed?'media_preview_unavailable':item.processing_error?'media_preparation_failed':'media_preview_not_ready')}
+  // Transport failure does not invalidate a prepared source. Retry only
+  // its exact private image URL, and keep focus in the preview when the
+  // recovery button is replaced by the image.
+  return <div ref={preview} role="group" aria-label={t('media_preview')} tabIndex={-1} className="flex aspect-[4/3] items-center justify-center overflow-hidden rounded-md bg-slate-100">
+    {prepared&&!unavailable?<img loading="lazy" alt="" src={mediaUrl(ctx,item)} className="size-full object-contain" onError={()=>setFailed(true)}/>:<div className="flex max-w-full flex-col items-center gap-2 p-3 text-center text-sm admin-muted">
+      {unavailable?<ImageOff size={30} aria-hidden="true"/>:<File size={30} aria-hidden="true"/>}
+      <span role="status">{t(unavailable?'media_preview_unavailable':item.processing_error?'media_preparation_failed':'media_preview_not_ready')}</span>
+      {unavailable&&<button className={secondary} type="button" onClick={()=>{preview.current?.focus({preventScroll:true});setFailed(false)}}><RefreshCw size={15} aria-hidden="true"/>{t('media_retry_preview')}</button>}
     </div>}
   </div>
 }

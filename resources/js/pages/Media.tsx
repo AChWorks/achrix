@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MPL-2.0
 import {Link,router,usePage} from '@inertiajs/react'
-import {useEffect,useRef,useState,type FormEvent} from 'react'
+import {useEffect,useLayoutEffect,useRef,useState,type FormEvent} from 'react'
 import {ArrowLeft,FilePlus,Images,Layers,RefreshCw,Upload} from 'lucide-react'
 import {Empty,Status,ReviewDialog,WorkspaceFeedback,panel,primary,secondary,inputClass} from '../components/admin'
 import {MediaTile,OriginalDownload,MediaStatus,MediaPreview,fileSize,supportedMediaAccept,imageRepresentation,appendCursorRows,readMediaHistory,type MediaItem,type MediaHistory,type CursorPage} from '../components/media'
@@ -38,6 +38,8 @@ function MediaWorkspace({p,t,cursor}:{p:Props;t:Translate;cursor:string|null}){
   const [message,setMessage]=useState(restored?.message||(restored?.pending?'upload_uncertain':restored?.batch?'media_usage_uncertain':''))
   const [review,setReview]=useState<UsageReview|null>(restored?.review||null),[selected,setSelected]=useState<UsageSelection[]>(restored?.selected||[]),[batch,setBatch]=useState<UsageRequest|null>(restored?.batch||null),[results,setResults]=useState<UsageResult[]>(restored?.results||[])
   const heading=useRef<HTMLHeadingElement>(null),lastAsset=useRef(asset)
+  const resumeUpload=useRef<HTMLButtonElement>(null)
+  const closeFocus=useRef<'resume'|'heading'|null>(null)
   const head=history?.versions.items.find(item=>item.source_id===history.head_revision)
   const retained=!!file||!!pending||!!batch||selected.length>0
   // Retain only local unfinished work and the exact reviewed parent/source
@@ -45,8 +47,15 @@ function MediaWorkspace({p,t,cursor}:{p:Props;t:Translate;cursor:string|null}){
   memory.latest.current=retained||uploadOpen?{asset,history,file,filename,mode,uploadOpen,pending,review,selected,batch,results,message}:undefined
   useLeaveGuard(retained,t,()=>{memory.discard.current=true})
   useEffect(()=>router.on('finish',()=>{if(alive.current)memory.discard.current=false}),[])
-  useEffect(()=>{
-    if(!uploadOpen&&lastAsset.current!==asset){lastAsset.current=asset;heading.current?.focus()}
+  // Native ReviewDialog restores an available opener. The pending upload
+  // replaces/disables its opener, so the owning workspace provides the
+  // actual recovery destination after the dialog has been removed.
+  useLayoutEffect(()=>{
+    if(uploadOpen)return
+    const destination=closeFocus.current,changed=lastAsset.current!==asset
+    closeFocus.current=null;lastAsset.current=asset
+    if(destination==='resume')resumeUpload.current?.focus()
+    else if(destination==='heading'||changed)heading.current?.focus()
   },[asset,uploadOpen])
 
   async function refreshLibrary(){
@@ -87,6 +96,7 @@ function MediaWorkspace({p,t,cursor}:{p:Props;t:Translate;cursor:string|null}){
   }
   function closeUpload(){
     if(busy)return
+    if(pending)closeFocus.current='resume'
     setUploadOpen(false)
     if(!pending){clearUpload();setMessage('')}
   }
@@ -123,6 +133,7 @@ function MediaWorkspace({p,t,cursor}:{p:Props;t:Translate;cursor:string|null}){
       setReview(null);setResults([]);setSelected([])
       if(exact.mode==='usages'&&exact.previous&&imageRepresentation(item))await loadUsages(exact.previous,item)
       if(!alive.current)return
+      closeFocus.current='heading'
       setPending(null);clearUpload();setMode('version');setUploadOpen(false)
       setMessage(observed?.head_revision!==item.source_id?(imageRepresentation(item)?'media_ready_other_head':'media_failed_other_head'):(imageRepresentation(item)?'media_ready':'media_processing_failed'))
     }catch(error){
@@ -197,7 +208,7 @@ function MediaWorkspace({p,t,cursor}:{p:Props;t:Translate;cursor:string|null}){
     {busy&&!uploadOpen&&<p role="status" className="admin-notice text-sm">{t('loading_editorial')}</p>}
     {pending&&!uploadOpen&&<div className="admin-notice admin-notice-warning space-y-2">
       <p>{t('upload_uncertain')}</p><p className="break-words font-medium" dir="auto">{pending.filename}</p>
-      <button className={primary} type="button" disabled={busy} onClick={openUpload}>{t('media_resume_upload')}</button>
+      <button ref={resumeUpload} className={primary} type="button" disabled={busy} onClick={openUpload}>{t('media_resume_upload')}</button>
     </div>}
     {batch&&<div className="admin-notice admin-notice-warning space-y-2"><p>{t('media_usage_uncertain')}</p><button className={primary} type="button" disabled={busy} onClick={()=>void update(batch)}>{t('retry_exact')}</button></div>}
 
