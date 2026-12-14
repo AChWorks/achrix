@@ -4,6 +4,7 @@ import { lazy, Suspense, useEffect, useMemo, useRef, useState, type FormEvent, t
 
 import type { EditorialProps } from './Editorial'
 import {address} from '../workspace'
+import {WorkspaceMemory,HistoryRestoration,CurrentHistoryView} from '../components/workspace-memory'
 import { Activity, ChevronDown, ExternalLink, FileText, Files, Globe, Images, LayoutDashboard, LogOut, Menu, Palette, Settings as SettingsIcon, Users, ListChecks, X, type LucideIcon } from 'lucide-react'
 import Overview, { type OverviewView } from './Overview'
 import Operations, { type OperationsView } from './Operations'
@@ -55,7 +56,7 @@ function LanguageSelect({ p, t }: { p: Props; t: Translate }) {
     <select id="interface-language" className="max-w-32 rounded-lg border admin-field-boundary bg-white px-2 py-1.5 text-sm" value={p.locale} onChange={(event) => {
       const url = new URL(window.location.href)
       url.searchParams.set('lang', event.target.value)
-      router.get(url.toString(), {}, { preserveState: true, preserveScroll: true })
+      router.get(url.toString(), {}, { preserveState: true, preserveScroll: true, replace: true })
     }}>{p.languages.map((language) => <option key={language.code} value={language.code}>{language.name}</option>)}</select>
   </div>
 }
@@ -595,13 +596,14 @@ function Shell({p,t,children}:{p:Props;t:Translate;children:ReactNode}) {
         {visiting&&<p role="status" className="sr-only">{t('loading_editorial')}</p>}
         <div className="space-y-5">
           <Feedback p={p} t={t}/>
-          {children}
+          <WorkspaceMemory scope={JSON.stringify([p.scope,actor.id,actor.kind,actor.grants,ctx?.site,ctx?.actor_key,p.address])}>{children}</WorkspaceMemory>
         </div>
       </main>
     </div>
   </div>
 }
 function Management(p:Props) {
+  const query=new URL(usePage().url,window.location.origin).searchParams
   const t=useMemo(()=>translator(p.language_sources),[p.language_sources])
   if(p.screen==='switching')return <Switching p={p} t={t}/>
   if(p.screen==='login'||!p.actor)return <Login p={p} t={t}/>
@@ -611,7 +613,7 @@ function Management(p:Props) {
   const editorialUrl=(view:string)=>ctx?address(ctx,{view}):p.navigation.home
   return <>
     <Head title={t(p.screen)+' · AChrix'}/>
-    {p.screen==='overview'&&ctx&&p.overview&&<Overview ctx={ctx} value={p.overview} locale={p.locale} t={t}/>}
+    {p.screen==='overview'&&ctx&&p.overview&&<CurrentHistoryView t={t}><Overview ctx={ctx} value={p.overview} locale={p.locale} t={t}/></CurrentHistoryView>}
     {p.screen==='overview'&&<SwitchDestinations p={p} t={t}/>}
     {p.screen==='overview'&&p.can_associate&&<AssociateAccount p={p} t={t}/>}
     {p.screen==='overview'&&<details className={panel}><summary className="cursor-pointer font-medium">{t('account')}</summary><div className="mt-3 space-y-2"><p className="text-sm text-slate-600">{t('signed_in_as')}</p><p className="text-lg font-semibold"><bdi className="whitespace-pre-wrap break-all">{actor.login}</bdi></p><p className="text-sm text-slate-600">{t('account_id')} <bdi>{actor.id}</bdi> · {t(actor.kind)}</p><GrantSummary grants={actor.grants} t={t}/></div></details>}
@@ -625,7 +627,7 @@ function Management(p:Props) {
     {p.screen==='settings'&&p.policy&&<Settings key={target} p={p} t={t}/>}
     {p.screen==='settings'&&ctx&&p.public_settings&&<Suspense fallback={<Loading t={t}/>}><Editorial key={[ctx.site,ctx.actor_key,'settings'].join(':')} p={p} t={t}/></Suspense>}
     {ctx&&p.screen==='themes'&&p.theme_view&&<Suspense fallback={<Loading t={t}/>}><Themes key={JSON.stringify([ctx.site,ctx.actor_key,p.theme_view.revision?.theme_id,p.theme_view.revision?.id])} p={p} t={t}/></Suspense>}
-    {ctx&&['posts','pages','media','publication'].includes(p.screen)&&<Suspense fallback={<Loading t={t}/>}><Editorial key={[ctx.site,ctx.actor_key,p.screen,p.open_revision?.revision_id,p.new_content_id].join(':')} p={p} t={t}/></Suspense>}
+    {ctx&&['posts','pages','media','publication'].includes(p.screen)&&<Suspense fallback={<Loading t={t}/>}><Editorial key={[ctx.site,ctx.actor_key,p.screen,p.open_revision?.content_id,query.get('revision'),p.new_content_id?'new':''].join(':')} p={p} t={t}/></Suspense>}
   </>
 }
 // Inertia's persistent layout keeps only the shell across ordinary visits.
@@ -634,8 +636,9 @@ function Management(p:Props) {
 function ManagementLayout({children,...p}:Props&{children:ReactNode}) {
   const t=useMemo(()=>translator(p.language_sources),[p.language_sources])
   useEffect(()=>{document.documentElement.lang=p.locale;document.documentElement.dir=p.direction},[p.locale,p.direction])
-  if(p.screen==='login'||p.screen==='switching'||!p.actor)return children
   const ctx=p.editorial_context
-  return <Shell key={JSON.stringify([p.scope,p.actor.id,p.actor.kind,ctx?.actor_key,ctx?.site,p.address])} p={p} t={t}>{children}</Shell>
+  return <HistoryRestoration>{p.screen==='login'||p.screen==='switching'||!p.actor?children:
+    <Shell key={JSON.stringify([p.scope,p.actor.id,p.actor.kind,ctx?.actor_key,ctx?.site,p.address])} p={p} t={t}>{children}</Shell>}
+  </HistoryRestoration>
 }
 export default Object.assign(Management,{layout:ManagementLayout})

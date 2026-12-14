@@ -28,3 +28,24 @@ export function formattedDate(value:string,locale:string) {
     year:'numeric',month:'short',day:'numeric',hour:'numeric',minute:'2-digit',timeZoneName:'short',
   }).format(date)
 }
+// Presentation only: retain the route's exact relative path semantics.
+// The owning server still validates and canonicalizes routes.
+export function routeInput(value:string) {
+  return value.startsWith('/')?value.slice(1):value
+}
+export function routeValue(value:string) {
+  return !value||value.startsWith('/')?value:'/'+value
+}
+export function routeFromInput(value:string,base:string) {
+  const prefix=base.replace(/\/$/,'')
+  // Only remove an exact configured-site prefix; don't interpret external
+  // URLs, decode segments or normalize invalid separators on the client.
+  return routeValue(value.startsWith(prefix+'/')?value.slice(prefix.length):value)
+}
+export function suggestSlug(title:string) {
+  if(!/^[a-zA-Z0-9 _.-]+$/.test(title.trim()))return ''
+  return title.trim().toLowerCase().replace(/[ _.]+/g,'-').replace(/-+/g,'-').replace(/^-|-$/g,'')
+}
+export function publicUrl(base:string,route:string) {
+  return base.replace(/\/$/,'')+routeValue(route)
+}

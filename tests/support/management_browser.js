@@ -1,19 +1,19 @@
 // SPDX-License-Identifier: MPL-2.0
 // Run against the actual AChrix executable in the disposable HTTPS fixture.
 // Verify computed colors rather than screenshot pixels (WCAG 2.2 SC 1.4.11).
-async function checkFieldBoundary(locator,focusTarget=locator) {
+async function checkFieldBoundary(locator,focusTarget=locator,compound=false) {
     await locator.waitFor();
     await focusTarget.focus();
-    const result=await locator.evaluate(el=>{
+    const result=await locator.evaluate((el,compound)=>{
         const luminance=color=>{
             const channels=color.match(/[\d.]+/g).slice(0,3).map(v=>Number(v)/255);
             return channels.reduce((sum,v,i)=>sum+[.2126,.7152,.0722][i]*(v<=.04045?v/12.92:((v+.055)/1.055)**2.4),0);
         };
         const ratio=(a,b)=>{const x=luminance(a),y=luminance(b);return (Math.max(x,y)+.05)/(Math.min(x,y)+.05)};
-        const style=getComputedStyle(el),focus=getComputedStyle(document.activeElement);
+        const style=getComputedStyle(el),focus=getComputedStyle(compound?el:document.activeElement);
         const canvas=getComputedStyle(document.documentElement).backgroundColor;
         return {border:Math.min(ratio(style.borderTopColor,'rgb(255, 255, 255)'),ratio(style.borderTopColor,canvas)),width:parseFloat(style.borderTopWidth),focus:Math.min(ratio(focus.outlineColor,'rgb(255, 255, 255)'),ratio(focus.outlineColor,canvas)),focusWidth:parseFloat(focus.outlineWidth),focusStyle:focus.outlineStyle};
-    });
+    },compound);
     if(result.border<3||result.width<1||result.focus<3||result.focusWidth<2||result.focusStyle==='none')
         throw new Error("Field boundary/focus contrast: "+JSON.stringify(result));
 }
@@ -37,7 +37,7 @@ async function checkManagementBrowser(page, context, { management, control, publ
     const a = management + "/", b = management + "/team";
     const check = (condition, label) => { if (!condition) throw new Error(label); };
     const errors = [];
-    page.on("pageerror", error => errors.push(error.message));
+    page.on("pageerror", error => {errors.push(error.message);console.error("Browser error:",error.stack||error.message)});
     const visit = async (url) => {
         const response = await page.goto(url);
         check(response?.status() === 200, "Management navigation failed");
@@ -546,7 +546,7 @@ async function checkPublicSettingsBrowser(page) {
     await page.getByRole("heading",{name:"Public settings and dependency changes",exact:true}).waitFor();
     check(await page.getByText("Browser public settings",{exact:true}).count()>0,"Review presents the selected settings difference");
     page.once("dialog",dialog=>dialog.accept());
-    await button("Apply publication").click();
+    await page.getByRole("button",{name:/^(Publish now|Update now|Publish all reviewed changes)$/}).click();
     await status("Generation activation confirmed.");
     await link("Settings").click();
     await page.getByRole("heading",{name:"Public site settings",exact:true}).waitFor();
@@ -555,7 +555,7 @@ async function checkPublicSettingsBrowser(page) {
     await status("Publication intent saved.");
     await link("Review publication").click();
     page.once("dialog",dialog=>dialog.accept());
-    await button("Apply publication").click();
+    await page.getByRole("button",{name:/^(Publish now|Update now|Publish all reviewed changes)$/}).click();
     await status("Generation activation confirmed.");
     await link("Settings").click();
     await page.getByRole("heading",{name:"Public site settings",exact:true}).waitFor();
@@ -682,14 +682,59 @@ async function checkEditorialBrowser(page, context) {
     await button("Upload media").click();
     await status("Image ready. Private original retained.");
     await link("Posts").click();
-    await link("New draft").click();
+    await link("New post").click();
     const doc=page.getByRole("textbox",{name:"Document",exact:true});
-    await doc.waitFor();
+    try{await doc.waitFor({timeout:10000})}catch(error){
+        console.error("Editor opening failed:",page.url(),(await page.locator("body").innerText()).slice(0,2000));
+        const evidence=process.env.ACHRIX_TEST_UI_EVIDENCE_DIR;
+        if(evidence)await page.screenshot({path:evidence+"/editor-failure.jpg",type:"jpeg",quality:76});
+        throw error;
+    }
+    const permalink=page.locator(".admin-permalink");
+    const permalinkInput=page.getByLabel("Public route",{exact:true});
+    await checkFieldBoundary(permalink,permalinkInput,true);
+    check(await permalinkInput.inputValue()==="","Empty permalink is available");
     await page.getByLabel("Title",{exact:true}).fill("Browser editorial fixture");
-    await page.getByLabel("Public route",{exact:true}).fill("/browser-editorial-fixture");
+    const route=page.getByLabel("Public route",{exact:true});
+    check(await route.inputValue()==="browser-editorial-fixture","New Latin title suggests a slug");
+    await route.fill("browser-editorial-fixture");
+    check(await route.inputValue()==="browser-editorial-fixture","Permalink omits mandatory leading slash");
+    await checkFieldBoundary(permalink,permalinkInput,true);
     await page.getByLabel("Content language",{exact:true}).fill("fa");
     await page.getByLabel("Content direction",{exact:true}).selectOption("rtl");
     await doc.fill("متن فارسی with English");
+    const evidence=process.env.ACHRIX_TEST_UI_EVIDENCE_DIR;
+    await doc.evaluate(el=>{window.achrixEditorMarker=el});
+    const unexpected=[];
+    const noDiscard=async d=>{unexpected.push(d.type());await d.dismiss()};
+    page.on("dialog",noDiscard);
+    try{
+        await page.locator("#interface-language").selectOption("fa");
+        await page.waitForFunction(()=>document.documentElement.dir==="rtl");
+        const faDoc=page.getByRole("textbox",{name:"سند",exact:true});
+        await faDoc.waitFor();
+        await checkFieldBoundary(permalink,page.locator("#editorial-route"),true);
+        check(await faDoc.evaluate(el=>el===window.achrixEditorMarker),"Locale change retains editor DOM");
+        check(await page.getByLabel("عنوان",{exact:true}).inputValue()==="Browser editorial fixture","Locale change retains input");
+        if(evidence)await page.screenshot({path:evidence+"/editor-fa.jpg",type:"jpeg",quality:76});
+        await page.setViewportSize({width:390,height:844});
+        check(await page.evaluate(()=>document.documentElement.scrollWidth<=window.innerWidth),"Persian mobile editor fits viewport");
+        if(evidence)await page.screenshot({path:evidence+"/editor-fa-mobile.jpg",type:"jpeg",quality:76});
+        await page.setViewportSize({width:1280,height:844});
+        await page.locator("#interface-language").selectOption("en");
+        await doc.waitFor();
+        check(await doc.evaluate(el=>el===window.achrixEditorMarker),"Return locale retains editor DOM");
+        await page.goBack();
+        await link("New post").waitFor();
+        await page.goForward();
+        await doc.waitFor();
+        check(await page.getByLabel("Title",{exact:true}).inputValue()==="Browser editorial fixture","History restores draft title");
+        check((await doc.innerText()).includes("متن فارسی with English"),"History restores unsaved document");
+        check(await route.inputValue()==="browser-editorial-fixture","History restores permalink");
+        check(unexpected.length===0,"Locale and history navigation do not discard input");
+        if(evidence)await page.screenshot({path:evidence+"/editor-en.jpg",type:"jpeg",quality:76});
+    }finally{page.off("dialog",noDiscard);}
+
     await page.setViewportSize({width:390,height:844});
     check(await page.evaluate(()=>document.documentElement.scrollWidth<=window.innerWidth),"Editorial RTL content mobile overflow");
     check(await doc.getAttribute("aria-multiline")==="true","Editor accessible multiline semantics");
@@ -721,6 +766,7 @@ async function checkEditorialBrowser(page, context) {
     await picker.getByRole("button",{name:"Insert image",exact:true}).click();
     await doc.locator('img[alt="تصویر نمونه"]').waitFor();
     const exactSave=await interrupted("content-save",()=>button("Save draft").click());
+    check(exactSave.route==="/browser-editorial-fixture","Permalink stored in canonical existing format");
     check(exactSave.document.content.some(n=>n.type==="mediaReference"),"Exact media reference retained in submitted document");
     const authTab=await context.newPage();
     try{
@@ -739,20 +785,107 @@ async function checkEditorialBrowser(page, context) {
     const preview=await link("Preview saved revision").getAttribute("href");
     const response=await page.evaluate(async url=>{const r=await fetch(url);return {status:r.status,text:await r.text(),robots:r.headers.get("x-robots-tag")}},preview);
     check(response.status===200&&response.text.includes("متن فارسی")&&response.robots?.includes("noindex"),"Exact private preview: status="+response.status+" contains-text="+response.text.includes("متن فارسی")+" noindex="+!!response.robots?.includes("noindex"));
-    await button("Select saved revision").click();
-    await status("Publication intent saved.");
-    // Enabling the editor after a save must not mark unchanged input dirty.
-    check(await page.getByText("Unsaved changes",{exact:false}).count()===0,"Save acknowledgement must leave editor clean");
-    const unexpectedDialogs=[];
-    const unexpectedDialog=async dialog=>{unexpectedDialogs.push(dialog.type());await dialog.dismiss()};
-    page.on("dialog",unexpectedDialog);
-    try {
-        await link("Review publication").click();
-        await page.getByRole("heading",{name:"Publication",exact:true}).waitFor({timeout:10000});
-        check(unexpectedDialogs.length===0,"Confirmed draft navigation must not require a discard dialog");
-    } finally { page.off("dialog",unexpectedDialog); }
+    const readReview=content=>page.evaluate(async content=>{
+        const u=new URL(location.href);u.search="";u.searchParams.set("action","publication-review");u.searchParams.set("content",content);
+        const r=await fetch(u,{headers:{Accept:"application/json"}});if(!r.ok)throw new Error("Review read: "+r.status);return r.json();
+    },content);
+    const beforeSelection=await readReview(exactSave.content_id);
+    // The editor had been restored before its first save. Its successful
+    // receipt must now reveal the current observation, not a permanent
+    // history-refresh placeholder.
+    await page.locator(".admin-editor-actions").getByText("Draft",{exact:true}).waitFor();
+    await button("Publish").click();
+    const selectionDialog=page.getByRole("dialog",{name:"Review revision selection"});
+    await selectionDialog.waitFor();
+    if(evidence)await page.screenshot({path:evidence+"/editor-select.jpg",type:"jpeg",quality:76});
+    await selectionDialog.getByRole("button",{name:"Cancel",exact:true}).click();
+    const afterCancel=await readReview(exactSave.content_id);
+    check(afterCancel.intent_version===beforeSelection.intent_version&&afterCancel.active_generation===beforeSelection.active_generation,"Cancel does not select or publish");
+    await page.getByLabel("Description",{exact:true}).fill("Edited description before publication");
+    await button("Publish").click();
+    await selectionDialog.waitFor();
+    const chosenRevision=new URL(await page.locator("a[href*='action=content-preview']").first().getAttribute("href")).searchParams.get("revision");
+    check(chosenRevision!==new URL(preview).searchParams.get("revision"),"Publish saves unsaved changes as a new exact revision");
+    await selectionDialog.getByRole("button",{name:"Select and review",exact:true}).click();
+    await page.getByRole("heading",{name:"Publication",exact:true}).waitFor();
+    await status("The selected revision is pending publication.");
+    const selected=await readReview(exactSave.content_id);
+    check(selected.focused_content?.intended_revision===chosenRevision&&selected.active_generation===beforeSelection.active_generation,"Selection chooses saved receipt without activating a generation");
+    if(evidence)await page.screenshot({path:evidence+"/publication-review.jpg",type:"jpeg",quality:76});
+    await page.goBack();
+    await doc.waitFor();
+    const actions=page.locator(".admin-editor-actions");
+    await actions.getByText("Publication pending",{exact:true}).waitFor();
+    check(new URL(await link("Preview saved revision").getAttribute("href")).searchParams.get("revision")===chosenRevision,"History preserves exact saved revision after selection");
+    await page.goForward();
+    await status("The selected revision is pending publication.");
+    check((await readReview(exactSave.content_id)).active_generation===beforeSelection.active_generation,"Back/Forward does not publish selection");
     page.once("dialog",dialog=>dialog.accept());
-    const exactApply=await interrupted("publication-apply",()=>button("Apply publication").click());
+    await page.getByRole("button",{name:/^(Publish now|Update now|Publish all reviewed changes)$/}).click();
+    await status("Generation activation confirmed.");
+    const published=await readReview(exactSave.content_id);
+    check(published.focused_content.active_revision===chosenRevision,"Explicit apply activates chosen revision");
+    const observationRead=url=>url.searchParams.get("action")==="content-observation";
+    await page.route(observationRead,route=>route.abort("internetdisconnected"));
+    await page.goBack();
+    await doc.waitFor();
+    await status("Current publication state could not be read.");
+    await actions.getByText("Current publication state not confirmed",{exact:true}).waitFor();
+    check(await actions.getByText("Publication pending",{exact:true}).count()===0,"Failed refresh must not present historical selection as current");
+    check(await page.getByLabel("Title",{exact:true}).inputValue()==="Browser editorial fixture","Failed history read retains editor input");
+    check(await button("Save draft").isEnabled(),"Read failure does not disable normal save");
+    check(new URL(await link("Preview saved revision").getAttribute("href")).searchParams.get("revision")===chosenRevision,"Failed history read retains exact preview");
+    await doc.evaluate(el=>window.achrixHistoryEditor=el);
+    await page.unroute(observationRead);
+    await button("Refresh publication status").click();
+    await actions.getByText("Published",{exact:true}).waitFor();
+    check(await doc.evaluate(el=>el===window.achrixHistoryEditor),"Refresh reconciles without remounting editor");
+    check(await page.getByText("The selected revision is pending publication.",{exact:false}).count()===0,"No stale selected-pending notice after activation");
+    await page.goForward();
+    await status("The requested revision is already recorded as active.");
+    check(await page.getByText("The selected revision is pending publication.",{exact:false}).count()===0,"Forward review reconciles active generation");
+    console.log("PASS: history selection, activated revision, failed observation recovery and exact editor/preview preservation");
+    await link("Pages").click();
+    await link("New page").click();
+    await doc.waitFor();
+    await page.getByLabel("Title",{exact:true}).fill("Browser review scope page");
+    await page.getByLabel("Public route",{exact:true}).fill("browser-review-scope/page");
+    await doc.fill("A separately selected page");
+    await button("Publish").click();
+    await selectionDialog.waitFor();
+    await selectionDialog.getByRole("button",{name:"Select and review",exact:true}).click();
+    await page.getByRole("heading",{name:"Publication",exact:true}).waitFor();
+    const pageContent=new URL(page.url()).searchParams.get("content");
+    check(!!pageContent,"Page selection carries exact navigation context");
+    await link("Posts").click();
+    await link("Browser editorial fixture").click();
+    await doc.waitFor();
+    await page.getByLabel("Description",{exact:true}).fill("Updated alongside reviewed page");
+    await button("Update").click();
+    await selectionDialog.waitFor();
+    await selectionDialog.getByRole("button",{name:"Select and review",exact:true}).click();
+    await page.getByRole("heading",{name:"Publication",exact:true}).waitFor();
+    const multi=await readReview(exactSave.content_id);
+    check(multi.pending_count===2,"Site-wide review includes both explicit selections");
+    await button("Publish all reviewed changes").waitFor();
+    page.once("dialog",dialog=>dialog.dismiss());
+    await button("Publish all reviewed changes").click();
+    check((await readReview(exactSave.content_id)).active_generation===published.active_generation,"Declining site-wide apply preserves generation");
+    page.once("dialog",dialog=>dialog.accept());
+    await button("Publish all reviewed changes").click();
+    await status("Generation activation confirmed.");
+    check((await readReview(pageContent)).focused_content.active_revision!==null,"Reviewed page activated only by explicit site-wide apply");
+    await link("Posts").click();
+    await link("Browser editorial fixture").click();
+    await doc.waitFor();
+    await page.getByLabel("Description",{exact:true}).fill("Single content update");
+    await button("Update").click();
+    await selectionDialog.waitFor();
+    await selectionDialog.getByRole("button",{name:"Select and review",exact:true}).click();
+    await page.getByRole("heading",{name:"Publication",exact:true}).waitFor();
+    await button("Update now").waitFor();
+    page.once("dialog",dialog=>dialog.accept());
+    const exactApply=await interrupted("publication-apply",()=>button("Update now").click());
     page.once("dialog",dialog=>dialog.accept());
     await page.reload();
     await button("Retry exact request").waitFor();
@@ -761,11 +894,12 @@ async function checkEditorialBrowser(page, context) {
     check(JSON.stringify(JSON.parse((await retry).postDataJSON().draft_json))===JSON.stringify(exactApply),"Publication remount must retry the exact request");
     await status("Generation activation confirmed.");
     check(await page.evaluate(()=>!Object.keys(sessionStorage).some(k=>k.startsWith('["achrix.publication",'))),"Terminal receipt cleared only the scoped publication intent");
+    console.log("PASS: exact editorial selection, cancelled review, saved dirty publication, multi-content scope and single update");
     await link("Posts").click();
     await page.getByText("Browser editorial fixture",{exact:true}).waitFor();
     console.log("PASS: actual Chromium editorial and Media journey, mixed-direction mobile content, exact receipt recovery and private preview, explicit publication with lost acknowledgement and reload");
     // Exercise the installed editor rather than a standalone Tiptap model.
-    await link("New draft").click();
+    await link("New post").click();
     await doc.waitFor();
     await page.getByLabel("Title",{exact:true}).fill("Browser large document");
     await page.getByLabel("Public route",{exact:true}).fill("/browser-large-document");
@@ -834,6 +968,7 @@ async function checkEditorialBrowser(page, context) {
         await page.getByText("Concurrent saved title",{exact:true}).waitFor();
         await page.goto(savedAddress.toString());
         await doc.waitFor();
+        await page.getByText("Advanced editing and publication",{exact:true}).click();
         await button("Lock editing").click();
         await status("Editing lock state updated.");
         check(await page.getByText("You hold the editing lock.",{exact:false}).count()===1,"Explicit lock ownership");
@@ -843,6 +978,7 @@ async function checkEditorialBrowser(page, context) {
         const historical=new URL(savedAddress);historical.searchParams.set("revision",new URL(savedPreview).searchParams.get("revision"));
         await page.goto(historical.toString());
         await doc.waitFor();
+        await page.getByText("Advanced editing and publication",{exact:true}).click();
         await button("Compare with current revision").click();
         await page.getByRole("heading",{name:"Compare with current revision",exact:true}).waitFor();
         check(await page.getByText("Current saved revision",{exact:true}).count()===1,"Comparison current snapshot");
@@ -913,7 +1049,7 @@ async function checkEditorialBrowser(page, context) {
 }
 
 async function checkPublicationDivergence(page,fixture) {
-    const call=(action,body)=>page.evaluate(async ({action,body,workspace})=>{
+    const call=(action,body,tab=page)=>tab.evaluate(async ({action,body,workspace})=>{
         const url=new URL(location.href);url.search="";
         const headers={Accept:"application/json",...workspace};
         if(body){
@@ -930,15 +1066,15 @@ async function checkPublicationDivergence(page,fixture) {
     },{action,body,workspace:fixture.workspace});
     const id=await page.evaluate(()=>crypto.randomUUID());
     const title="Overview divergence fixture";
-    const save=async(expected_head,body)=>{
-        const operation_id=await page.evaluate(()=>crypto.randomUUID());
-        const result=await call("content-save",{...fixture.template,content_id:id,operation_id,expected_head,title,route:"/overview-divergence-fixture",description:body,document:{type:"doc",content:[{type:"paragraph",content:[{type:"text",text:body}]}]}});
+    const save=async(expected_head,body,tab=page)=>{
+        const operation_id=await tab.evaluate(()=>crypto.randomUUID());
+        const result=await call("content-save",{...fixture.template,content_id:id,operation_id,expected_head,title,route:"/overview-divergence-fixture",description:body,document:{type:"doc",content:[{type:"paragraph",content:[{type:"text",text:body}]}]}},tab);
         if(result.status!=="saved"||!result.receipt?.revision_id)throw new Error("Divergence save: "+JSON.stringify(result));
         return result.receipt.revision_id;
     };
-    const select=async revision_id=>{
-        const review=await call("publication-review");
-        await call("publication-select",{content_id:id,revision_id,expected_intent:review.intent_version,expected_generation:review.active_generation});
+    const select=async(revision_id,tab=page)=>{
+        const review=await call("publication-review",undefined,tab);
+        await call("publication-select",{content_id:id,revision_id,expected_intent:review.intent_version,expected_generation:review.active_generation},tab);
     };
     const inspect=async(active,intended,head,primary)=>{
         const link=name=>page.getByRole("link",{name,exact:true});
@@ -953,6 +1089,15 @@ async function checkPublicationDivergence(page,fixture) {
         const row=page.getByRole("row").filter({hasText:title});
         await row.getByText(primary,{exact:true}).waitFor();
         await row.getByText("Unselected saved edits",{exact:true}).waitFor();
+        await link("Posts").click();
+        const listRow=page.getByRole("row").filter({hasText:title});
+        await listRow.getByText(primary,{exact:true}).waitFor();
+        await listRow.getByText("Unselected saved edits",{exact:true}).waitFor();
+        await listRow.getByRole("link",{name:title,exact:true}).click();
+        await page.getByRole("textbox",{name:"Document",exact:true}).waitFor();
+        const editor=page.locator(".admin-editor-actions");
+        await editor.getByText(primary,{exact:true}).waitFor();
+        await editor.getByText("Unselected saved edits",{exact:true}).waitFor();
     };
     const a=await save(null,"Selected first publication");
     await select(a);
@@ -966,12 +1111,47 @@ async function checkPublicationDivergence(page,fixture) {
     await select(b);
     const c=await save(b,"Third saved revision");
     await inspect(a,b,c,"Pending update");
-    await select(null);
-    await inspect(a,null,c,"Withdrawal pending");
-    // Cancel the withdrawal by restoring the exact active selection, not
-    // by implicitly selecting the newer saved revision.
-    await select(a);
-    console.log("PASS: actual first publication, active/selected/head divergence, withdrawal plus saved edits; exact selected revision activated");
+    const input=page.getByLabel("Description",{exact:true});
+    const retained="Unsaved local input during external change";
+    await input.fill(retained);
+    const preview=page.getByRole("link",{name:"Preview saved revision",exact:true});
+    if(new URL(await preview.getAttribute("href")).searchParams.get("revision")!==c)throw new Error("Unexpected saved preview");
+    await page.goBack();
+    await page.getByRole("row").filter({hasText:title}).waitFor();
+    const tab=await page.context().newPage();
+    try{
+        await tab.goto(new URL(page.url()).origin+"/");
+        await select(null,tab);
+        const d=await save(c,"Newer external-tab head",tab);
+        await page.goForward();
+        await input.waitFor();
+        const editor=page.locator(".admin-editor-actions");
+        await editor.getByText("Withdrawal pending",{exact:true}).waitFor();
+        await editor.getByText("Unselected saved edits",{exact:true}).waitFor();
+        await page.getByText("A different saved head now exists.",{exact:false}).waitFor();
+        if(await input.inputValue()!==retained||new URL(await preview.getAttribute("href")).searchParams.get("revision")!==c)
+            throw new Error("External state reconciliation must not replace dirty input or exact preview");
+        await page.goBack();
+        await page.getByRole("row").filter({hasText:title}).waitFor();
+        const withdrawal=await call("publication-review",undefined,tab);
+        const op=await tab.evaluate(()=>crypto.randomUUID());
+        const result=await call("publication-apply",{operation_id:op,expected_intent:withdrawal.intent_version,expected_generation:withdrawal.active_generation,expected_dependencies:withdrawal.dependency_digest},tab);
+        if(result.state!=="confirmed")throw new Error("Withdrawal not confirmed");
+        await page.goForward();
+        await editor.getByText("Draft",{exact:true}).waitFor();
+        if(await input.inputValue()!==retained)throw new Error("Forward after withdrawal loses dirty input");
+        const observed=await page.evaluate(async id=>{
+            const url=new URL(location.href);url.search="";url.searchParams.set("action","content-observation");url.searchParams.set("content",id);
+            const r=await fetch(url,{cache:"no-store"});return r.json();
+        },id);
+        if(observed.head_revision!==d||observed.publication.active_revision!==null||observed.publication.intended_revision!==null)
+            throw new Error("Withdrawal/external head observation incorrect");
+        // Leave by explicit user discard, not a silent input replacement.
+        page.once("dialog",dialog=>dialog.accept());
+        await page.getByRole("link",{name:"Back to content",exact:true}).click();
+        await page.getByRole("row").filter({hasText:title}).waitFor();
+    }finally{await tab.close()}
+    console.log("PASS: three distinct identities in Overview, list and editor; external-tab head/withdrawal, dirty history and exact selected activation");
 }
 
 async function checkEditorialRoles(context,address,editorial,users) {
@@ -980,6 +1160,7 @@ async function checkEditorialRoles(context,address,editorial,users) {
         const roleContext=await context.browser().newContext({viewport:{width:390,height:844}});
         try {
             const page=await roleContext.newPage();
+            page.on("pageerror",error=>console.error("Role browser error:",error.stack||error.message));
             await page.goto(address);
             await page.locator("#login-username").fill(name);
             await page.locator("#login-password").fill(users.password);
@@ -997,7 +1178,7 @@ async function checkEditorialRoles(context,address,editorial,users) {
     await withRole(users.reader,async(page,link)=>{
         await link("Posts").click();
         await page.getByText("Browser editorial fixture",{exact:true}).waitFor();
-        check(await link("New draft").count()===0,"Reader must not gain draft creation");
+        check(await link("New post").count()===0,"Reader must not gain draft creation");
         const target=new URL(address);target.searchParams.set("view","posts");target.searchParams.set("content",editorial.content);
         const response=await page.goto(target.toString());
         check(response.status()===200,"Reader can open the saved document");
@@ -1018,11 +1199,21 @@ async function checkEditorialRoles(context,address,editorial,users) {
         await link("Posts").click();
         await page.getByText("Your grant allows creating drafts, but does not grant browsing saved content.",{exact:true}).waitFor();
         check(await page.getByText("Browser editorial fixture",{exact:true}).count()===0,"Draft-only member cannot browse saved content");
-        const create=link("New draft");
+        // Wait for the preceding Inertia navigation and its heading focus
+        // restoration before exercising the next keyboard-only action.
+        await page.locator('main[aria-busy="false"]').waitFor();
+        const create=link("New post");
         await create.focus();
-        await create.press("Enter");
+        check(await create.evaluate(el=>document.activeElement===el),"Draft-only creation receives keyboard focus");
         const doc=page.getByRole("textbox",{name:"Document",exact:true});
-        await doc.waitFor();
+        try {
+            await create.press("Enter");
+            await page.waitForURL(url=>url.searchParams.get("view")==="posts"&&url.searchParams.get("new")==="1");
+            await doc.waitFor();
+        } catch(error) {
+            console.error("Draft-only keyboard navigation failed:",page.url(),await page.locator("body").innerText());
+            throw error;
+        }
         check(await page.getByRole("button",{name:"Insert image",exact:true}).count()===0,"Draft-only member has no Media picker");
         await page.getByLabel("Title",{exact:true}).fill("Browser draft-only fixture");
         await page.getByLabel("Public route",{exact:true}).fill("/browser-draft-only-fixture");
@@ -1032,7 +1223,7 @@ async function checkEditorialRoles(context,address,editorial,users) {
         await save.press("Enter");
         await page.getByRole("status").filter({hasText:"Draft revision saved."}).waitFor();
         check(await link("Preview saved revision").count()===0,"Draft-only member has no read/preview grant");
-        check(await page.getByRole("button",{name:"Select saved revision",exact:true}).count()===0,"Draft-only member has no publication grant");
+        check(await page.getByRole("button",{name:"Publish",exact:true}).count()===0,"Draft-only member has no publication grant");
         await link("Back to content").click();
         await page.getByText("Your grant allows creating drafts, but does not grant browsing saved content.",{exact:true}).waitFor();
         check(await page.getByText("Browser draft-only fixture",{exact:true}).count()===0,"Own saved receipt does not grant broad discovery");

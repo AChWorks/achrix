@@ -1,17 +1,21 @@
 // SPDX-License-Identifier: MPL-2.0
-import { ContentStatuses, primary, secondary, panel, inputClass as input, Status } from '../components/admin'
-import {Link,router} from '@inertiajs/react'
+import { ContentStatuses, primary, secondary, panel, inputClass as input, Status, Empty, ReviewDialog } from '../components/admin'
+import {Link,router,usePage} from '@inertiajs/react'
 import {Fragment,lazy,Suspense,useEffect,useRef,useState,type FormEvent} from 'react'
+import {Eye, ImagePlus, Plus, Save, Send} from 'lucide-react'
+import {formattedDate,routeInput,routeFromInput,routeValue,suggestSlug,publicUrl,unpublishedContent,type ContentPublication} from '../components/content-state'
 import type {JSONContent} from '@tiptap/core'
 import type {Translate} from '../language'
 const RichDocument=lazy(()=>import('./RichDocument'))
 
 import {address,action,request,known,failureMessage,sessionIssue,RequestFailure,type Workspace} from '../workspace'
 import {useAlive,useLeaveGuard} from '../components/admin-hooks'
+import {useHistoryWorkspace,useHistoryRestoration,CurrentHistoryView} from '../components/workspace-memory'
 type Page<T>={items:T[];next:string|null}
-type Summary={id:string;kind:'post'|'page';head_revision:string;title:string;route:string;created_at:string;modified_at:string;intended_revision?:string|null;active_revision?:string|null}
+type Summary={id:string;kind:'post'|'page';head_revision:string;title:string;route:string;created_at:string;modified_at:string;intended_revision:string|null;active_revision:string|null}
 type EditLock={id:string;actor_key:string;acquired_at:string}
-type Revision={content_id:string;kind:'post'|'page';head_revision:string;revision_id:string;parent_revision:string|null;schema_version:number;title:string;description:string;route:string;language:string;direction:'ltr'|'rtl'|'auto';document:JSONContent;actor_key:string;created_at:string;document_error:string|null;edit_lock:EditLock|null}
+type Revision={content_id:string;kind:'post'|'page';head_revision:string;revision_id:string;parent_revision:string|null;schema_version:number;title:string;description:string;route:string;language:string;direction:'ltr'|'rtl'|'auto';document:JSONContent;actor_key:string;created_at:string;document_error:string|null;edit_lock:EditLock|null;publication:ContentPublication}
+type ContentObservation={content_id:string;head_revision:string;publication:ContentPublication;edit_lock:EditLock|null}
 type History={id:string;parent_revision:string|null;title:string;route:string;created_at:string;actor_key:string}
 export type MediaItem={media_id:string;source_id:string;filename:string;format:string;byte_count:number;created_at:string;processing_error:string|null;width:number|null;height:number|null}
 type MediaHistory={head_revision:string;versions:Page<MediaItem>}
@@ -25,7 +29,7 @@ type PublicSettingsValue={title:string;description:string;language:string;direct
 type SettingsHistory={id:string;parent_revision:string|null;actor_key:string;created_at:string}
 type RobotsPlan={origin:string;base_path:string;owner:'site'|'host';excluded_bindings:string[];opt_out_agents:string[];sitemap:string|null}
 type PublicSettingsView={head_revision:string|null;selected_revision:string|null;intended_revision:string|null;active_revision:string|null;settings:PublicSettingsValue;history:Page<SettingsHistory>;draft_robots:RobotsPlan;active_robots:RobotsPlan}
-export type Review={theme_pending:boolean;intended_theme:string|null;active_theme:string|null;proposed_theme_name:string;previous_theme_name:string;theme_digest:string;intended_theme_id:string|null;proposed_theme_resources:Record<string,string[]>;settings_pending:boolean;intended_settings:string|null;active_settings:string|null;renderer_pending:boolean;origin_pending:boolean;robots:RobotsPlan;dependency_digest:string;proposed_settings:PublicSettingsValue;previous_settings:PublicSettingsValue;affected_articles:number|null;intent_version:string;active_generation:string|null;serving_configured:boolean;pointer_matches:boolean;generation_status:'confirmed'|'unpublished'|'unknown'|'recovery';prepared_operation:string|null;resume_operation:ApplyIntent|null;pending_count:number;pending:Page<Pending>}
+export type Review={theme_pending:boolean;intended_theme:string|null;active_theme:string|null;proposed_theme_name:string;previous_theme_name:string;theme_digest:string;intended_theme_id:string|null;proposed_theme_resources:Record<string,string[]>;settings_pending:boolean;intended_settings:string|null;active_settings:string|null;renderer_pending:boolean;origin_pending:boolean;robots:RobotsPlan;dependency_digest:string;proposed_settings:PublicSettingsValue;previous_settings:PublicSettingsValue;affected_articles:number|null;intent_version:string;active_generation:string|null;serving_configured:boolean;pointer_matches:boolean;generation_status:'confirmed'|'unpublished'|'unknown'|'recovery';confirmed_public_address:string|null;public_address:string;prepared_operation:string|null;resume_operation:ApplyIntent|null;pending_count:number;pending:Page<Pending>;focused_content:Pending|null}
 export type EditorialProps={theme_view?:import("./Themes").ThemeView;public_settings?:PublicSettingsView;editorial_context?:Workspace;content_rows?:Page<Summary>;open_revision?:Revision;revision_history?:Page<History>;new_content_id?:string;new_document?:JSONContent;schema_version?:number;media_rows?:Page<MediaItem>;publication_review?:Review}
 type Props=EditorialProps&{screen:string;csrf:string;locale:string}
 type T=Translate
@@ -65,15 +69,23 @@ function Picker({p,t,onSelect,close}:RequestProps&{onSelect:(item:MediaItem,alt:
     {selected&&<form className="space-y-3 border-t border-slate-200 pt-3" onSubmit={e=>{e.preventDefault();onSelect(selected,alt)}}><p dir="auto" className="break-all font-medium">{selected.filename}</p><label className="block space-y-1 text-sm">{t('alt_text')}<input className={input} dir="auto" value={alt} onChange={e=>setAlt(e.target.value)}/></label><p className="text-xs text-slate-500">{t('alt_help')}</p><button className={primary}>{t('insert_media')}</button></form>}
   </section>
 }
-function Intent({p,t,content,revision}:RequestProps&{content:string;revision:string}){
+async function selectIntent(ctx:Workspace,review:Review,content:string,revision:string|null) {
+  const result=await request<{intent_version:string}>(action(ctx,'publication-select'),ctx,{
+    content_id:content,revision_id:revision,expected_intent:review.intent_version,expected_generation:review.active_generation
+  })
+  if(typeof result.intent_version!=='string')throw new Error('unknown_publication_intent')
+}
+function Intent({p,t,content,revision,changed,disabled}:RequestProps&{content:string;revision:string;changed:(value:ContentObservation)=>void;disabled:boolean}){
   const ctx=p.editorial_context!,alive=useAlive(),[message,setMessage]=useState(''),[busy,setBusy]=useState(false)
-  async function choose(value:string|null){setBusy(true);try{
+  async function choose(value:string|null){setBusy(true);setMessage('');try{
     const review=await request<Review>(action(ctx,'publication-review'),ctx)
     if(!alive.current)return
-    await request(action(ctx,'publication-select'),ctx,{content_id:content,revision_id:value,expected_intent:review.intent_version,expected_generation:review.active_generation})
-    if(alive.current)setMessage('publication_intent_saved')
+    await selectIntent(ctx,review,content,value)
+    if(!alive.current)return
+    const observed=await request<ContentObservation>(action(ctx,'content-observation',{content}),ctx)
+    if(alive.current){changed(observed);setMessage('publication_intent_saved')}
   }catch(error){if(alive.current)setMessage(failureMessage(error,'publication_review_required'))}finally{if(alive.current)setBusy(false)}}
-  return <section className={panel+' space-y-3'}><h2 className="font-semibold">{t('publication')}</h2><p className="text-sm text-slate-600">{t('intent_help')}</p><div className="flex flex-wrap gap-2"><button type="button" className={secondary} disabled={busy} onClick={()=>void choose(revision)}>{t('select_revision')}</button><button type="button" className={secondary} disabled={busy} onClick={()=>void choose(null)}>{t('withdraw_intent')}</button><Link className={secondary} href={address(ctx,{view:'publication'})}>{t('review_publication')}</Link></div><Feedback message={message} t={t}/></section>
+  return <div className="space-y-3"><p className="admin-muted text-sm">{t('intent_help')}</p><div className="flex flex-wrap gap-2"><button type="button" className={secondary} disabled={busy||disabled} onClick={()=>void choose(revision)}>{t('select_revision')}</button><button type="button" className={secondary} disabled={busy||disabled} onClick={()=>void choose(null)}>{t('withdraw_intent')}</button><Link className={secondary} href={address(ctx,{view:'publication'})}>{t('review_publication')}</Link></div><Feedback message={message} t={t}/></div>
 }
 // Comparison is read-only and works with the exact structured snapshots.
 function Comparison({p,t,left,right,leftRevision}:{p:Props;t:T;left:Draft;right:Revision;leftRevision:string|null}){
@@ -97,23 +109,114 @@ function Comparison({p,t,left,right,leftRevision}:{p:Props;t:T;left:Draft;right:
     <div className="grid gap-2 sm:grid-cols-2">{[left.document,right.document].map((doc,i)=><div key={i} className="min-w-0 space-y-2 break-words rounded bg-slate-50 p-3 text-sm">{blocks(doc,i===0?leftRevision:right.revision_id)}<details><summary>{t('retained_document')}</summary><pre className="max-h-64 overflow-auto whitespace-pre-wrap break-all text-xs" dir="ltr">{JSON.stringify(doc,null,2)}</pre></details></div>)}</div>
   </div>
 }
+type EditorSnapshot={
+  draft:Draft;confirmed:string|null;pending:Draft|null;dirty:boolean;invalid:boolean;
+  restoreSource:string|null;conflicted:boolean;routeEdited:boolean;
+  message:string;saveDiagnostic:string;selectionUncertain:boolean
+}
 function Editor({p,t}:RequestProps){
   const ctx=p.editorial_context!,saved=p.open_revision,alive=useAlive()
+  const revisionParam=new URL(usePage().url,window.location.origin).searchParams.get('revision')
   const initial:Draft={operation_id:'',content_id:saved?.content_id||p.new_content_id!,expected_head:saved?.head_revision||null,kind:p.screen==='posts'?'post':'page',schema_version:saved?.schema_version||p.schema_version!,title:saved?.title||'',description:saved?.description||'',route:saved?.route||'',language:saved?.language||'en',direction:saved?.direction||'auto',document:saved?.document||p.new_document!}
-  const [draft,setDraft]=useState(initial),[confirmed,setConfirmed]=useState(saved?.revision_id||null),[pending,setPending]=useState<Draft|null>(null),[dirty,setDirty]=useState(false),[busy,setBusy]=useState(false),[message,setMessage]=useState(''),[invalid,setInvalid]=useState(!!saved?.document_error)
+  const memory=useHistoryWorkspace<EditorSnapshot>(JSON.stringify(['achrix.editor',ctx.site,ctx.actor_key,p.screen,saved?.content_id||'new',revisionParam]))
+  const restored=memory.restored,historyRestore=useHistoryRestoration()
+  const [draft,setDraft]=useState(restored?.draft||initial),[confirmed,setConfirmed]=useState(restored?restored.confirmed:saved?.revision_id||null),[pending,setPending]=useState<Draft|null>(restored?.pending||null),[dirty,setDirty]=useState(restored?.dirty||false),[busy,setBusy]=useState(false),[message,setMessage]=useState(restored&&(restored.pending||restored.conflicted||restored.selectionUncertain)?restored.message:''),[invalid,setInvalid]=useState(restored?.invalid??!!saved?.document_error)
   const [picker,setPicker]=useState(false),[selection,setSelection]=useState<{item:MediaItem;alt:string}|null>(null)
-  const [history,setHistory]=useState(p.revision_history),[current,setCurrent]=useState<Revision|null>(null),[lock,setLock]=useState<EditLock|null>(saved?.edit_lock||null),[editorGeneration,setEditorGeneration]=useState(0),[restoreSource,setRestoreSource]=useState<string|null>(null)
-  const [conflicted,setConflicted]=useState(false)
-  const old=!!saved&&confirmed===saved.revision_id&&saved.revision_id!==saved.head_revision
-  const locked=!!lock&&lock.actor_key!==ctx.actor_key
-  const editable=ctx.can_edit&&!old&&!invalid&&!pending&&!busy&&!locked
+  const [history,setHistory]=useState(p.revision_history),[current,setCurrent]=useState<Revision|null>(null),[lock,setLock]=useState<EditLock|null>(restored||historyRestore?null:saved?.edit_lock||null),[editorGeneration,setEditorGeneration]=useState(0),[restoreSource,setRestoreSource]=useState<string|null>(restored?.restoreSource||null)
+  const [conflicted,setConflicted]=useState(restored?.conflicted||false)
+  const [observation,setObservation]=useState<ContentObservation|null>(()=>
+    ctx.can_read&&(restored?.confirmed||restored?.pending||historyRestore&&saved)?null:
+    {content_id:initial.content_id,head_revision:saved?.head_revision||'',publication:saved?.publication||unpublishedContent,edit_lock:saved?.edit_lock||null})
+  const [observationFeedback,setObservationFeedback]=useState('')
+  const observationSequence=useRef(0)
+  const observationInFlight=useRef<number|null>(null)
+  const observationRequired=ctx.can_read&&!!(confirmed||pending||saved)
+  const historyObserved=useRef<number|null>(null)
+  const restoring=observationRequired&&historyRestore!==null&&historyObserved.current!==historyRestore
+  const currentObservation=restoring?null:observation
+  const publication=currentObservation?.publication
+  const [routeEdited,setRouteEdited]=useState(restored?.routeEdited??!!saved)
+  const [publicationReview,setPublicationReview]=useState<{saved:Revision;review:Review}|null>(null)
+  const [publishing,setPublishing]=useState(false)
+  const publishingRef=useRef(false)
+  const [saveDiagnostic,setSaveDiagnostic]=useState(restored?.saveDiagnostic||'')
+  const [selectionUncertain,setSelectionUncertain]=useState(restored?.selectionUncertain||false)
+  const [goReview,setGoReview]=useState<string|null>(null)
+  memory.latest.current=dirty||pending||confirmed!==(saved?.revision_id||null)||selectionUncertain||conflicted
+    ?{draft,confirmed,pending,dirty,invalid,restoreSource,conflicted,routeEdited,message,saveDiagnostic,selectionUncertain}:undefined
+  const old=!!saved&&revisionParam!==null&&confirmed===saved.revision_id&&saved.revision_id!==(currentObservation?.head_revision||saved.head_revision)
+  const locked=!restoring&&!!lock&&lock.actor_key!==ctx.actor_key
+  const editable=ctx.can_edit&&!old&&!invalid&&!pending&&!busy&&!locked&&!publishing&&!publicationReview
+  function acceptObservation(value:ContentObservation){
+    observationSequence.current++
+    observationInFlight.current=null
+    setObservation({content_id:value.content_id,head_revision:value.head_revision,publication:value.publication,edit_lock:value.edit_lock});setLock(value.edit_lock);setObservationFeedback('');setSelectionUncertain(false)
+    setMessage(old=>old==='publication_intent_saved'||old==='publication_review_required'?'':old)
+  }
+  function invalidateObservation(){
+    observationSequence.current++
+    observationInFlight.current=null
+    setObservation(null);setObservationFeedback('')
+  }
+  async function refreshObservation(content=draft.content_id,force=false){
+    if(!ctx.can_read||!content||(!force&&observationInFlight.current!==null))return
+    const sequence=++observationSequence.current
+    observationInFlight.current=sequence
+    setObservation(null);setObservationFeedback('editor_observation_refreshing')
+    // A historical lock is not a current precondition; the owning server
+    // independently enforces any current lock on a subsequent mutation.
+    setLock(null)
+    try{
+      const value=await request<ContentObservation>(action(ctx,'content-observation',{content}),ctx)
+      if(!alive.current||sequence!==observationSequence.current)return
+      if(value.content_id!==content||!value.head_revision)throw new Error('unexpected_observation')
+      acceptObservation(value)
+      if(conflicted){
+        // Preserve exact local input and the old expected head. A full
+        // comparison is needed only for the unresolved conflict.
+        const accepted=observationSequence.current
+        try{
+          const comparison=await request<Revision>(action(ctx,'content-revision',{content}),ctx)
+          if(alive.current&&accepted===observationSequence.current&&comparison.content_id===content)setCurrent(comparison)
+        }catch(error){if(alive.current&&accepted===observationSequence.current)setMessage(failureMessage(error,'history_unavailable'))}
+      }
+    }catch(error){
+      if(alive.current&&sequence===observationSequence.current){
+        setObservation(null);setObservationFeedback(failureMessage(error,'editor_observation_unavailable'))
+      }
+    }finally{if(observationInFlight.current===sequence)observationInFlight.current=null}
+  }
+  useEffect(()=>{
+    if(historyRestore!==null&&historyObserved.current!==historyRestore){
+      // Consume the restoration even for a never-saved draft. Its first
+      // successful save will obtain a new observation through acknowledge().
+      historyObserved.current=historyRestore
+      if(observationRequired){
+        void refreshObservation(draft.content_id,true)
+        void refreshHistory()
+      }
+      return
+    }
+    if(observationRequired&&restored&&!observation&&!observationFeedback&&historyRestore===null){
+      void refreshObservation()
+      void refreshHistory()
+    }
+  },[historyRestore,observationRequired])
+  // Recheck when a user returns from another tab. Do not poll, reload the
+  // editor, replace its document, advance expected_head or retry mutations.
+  useEffect(()=>{
+    if(!observationRequired)return
+    const visible=()=>{if(document.visibilityState==='visible'&&!publishingRef.current&&!busy)void refreshObservation()}
+    document.addEventListener('visibilitychange',visible)
+    return ()=>document.removeEventListener('visibilitychange',visible)
+  },[observationRequired,draft.content_id,busy,conflicted])
   async function refreshHistory(after?:string){
     if(!ctx.can_read)return
     try{const result=await request<Page<History>>(action(ctx,'content-history',{content:draft.content_id,after}),ctx);if(alive.current)setHistory(result)}catch(error){if(alive.current)setMessage(failureMessage(error,'history_unavailable'))}
   }
   async function inspectCurrent(){
     setBusy(true)
-    try{const value=await request<Revision>(action(ctx,'content-revision',{content:draft.content_id}),ctx);if(alive.current){setCurrent(value);setLock(value.edit_lock)}}catch(error){if(alive.current)setMessage(failureMessage(error,'history_unavailable'))}finally{if(alive.current)setBusy(false)}
+    try{const value=await request<Revision>(action(ctx,'content-revision',{content:draft.content_id}),ctx);if(alive.current){setCurrent(value);acceptObservation(value)}}catch(error){if(alive.current)setMessage(failureMessage(error,'history_unavailable'))}finally{if(alive.current)setBusy(false)}
   }
   async function changeLock(acquire:boolean){
     const id=acquire?crypto.randomUUID():lock?.id
@@ -124,62 +227,168 @@ function Editor({p,t}:RequestProps){
   function useCurrent(keepInput:boolean){
     if(!current||!window.confirm(t(keepInput?'reconcile_confirm':'use_current_confirm')))return
     if(keepInput){setDraft(d=>({...d,expected_head:current.revision_id}));setDirty(true)}
-    else{setDraft({...initial,expected_head:current.revision_id,schema_version:current.schema_version,title:current.title,description:current.description,route:current.route,language:current.language,direction:current.direction,document:current.document});setInvalid(!!current.document_error);setEditorGeneration(v=>v+1);setDirty(false)}
-    if(!keepInput){setConfirmed(current.revision_id);setCurrent(null)}setConflicted(false);setRestoreSource(null);setMessage(keepInput?'manual_reconciliation':'current_loaded')
+    else{setDraft({...draft,operation_id:'',expected_head:current.revision_id,schema_version:current.schema_version,title:current.title,description:current.description,route:current.route,language:current.language,direction:current.direction,document:current.document});setInvalid(!!current.document_error);setEditorGeneration(v=>v+1);setDirty(false)}
+    if(!keepInput){setConfirmed(current.revision_id);setRouteEdited(true);setCurrent(null)}setConflicted(false);setRestoreSource(null);setMessage(keepInput?'manual_reconciliation':'current_loaded')
   }
-  useLeaveGuard(dirty||!!pending,t)
-  function change<K extends keyof Draft>(field:K,value:Draft[K]){setDraft(d=>({...d,[field]:value}));setDirty(true)}
-  function acknowledge(receipt:Receipt,exact:Draft){
-    if(receipt.operation_id!==exact.operation_id||receipt.content_id!==exact.content_id||!receipt.revision_id){setMessage('save_uncertain');return}
-    setConfirmed(receipt.revision_id);setDraft({...exact,operation_id:'',expected_head:receipt.revision_id});setDirty(false);setPending(null);setRestoreSource(null);setConflicted(false);setCurrent(null);setMessage('draft_saved');void refreshHistory()
+  useLeaveGuard(dirty||!!pending||publishing,t,()=>{memory.discard.current=true})
+  useEffect(()=>router.on('finish',()=>{if(alive.current)memory.discard.current=false}),[])
+  useEffect(()=>{
+    if(goReview&&!publishing&&!dirty&&!pending){
+      setGoReview(null)
+      router.visit(goReview)
+    }
+  },[goReview,publishing,dirty,pending])
+  function change<K extends keyof Draft>(field:K,value:Draft[K]){memory.discard.current=false;setDraft(d=>({...d,[field]:value}));setDirty(true)}
+  function changeTitle(value:string){
+    memory.discard.current=false
+    setDraft(d=>({...d,title:value,...(!routeEdited&&!d.expected_head?{route:routeValue(suggestSlug(value))}:{})}))
+    setDirty(true)
   }
-  async function send(exact:Draft,source:string|null=restoreSource){
+  function acknowledge(receipt:Receipt,exact:Draft):Receipt|null{
+    if(receipt.operation_id!==exact.operation_id||receipt.content_id!==exact.content_id||!receipt.revision_id){setMessage('save_uncertain');return null}
+    setConfirmed(receipt.revision_id);setDraft({...exact,operation_id:'',expected_head:receipt.revision_id});setDirty(false);setPending(null);setRestoreSource(null);setConflicted(false);setCurrent(null);setMessage('draft_saved');setRouteEdited(true);void refreshHistory();if(ctx.can_read&&!publishingRef.current)void refreshObservation(exact.content_id,true);return receipt
+  }
+  async function send(exact:Draft,source:string|null=restoreSource):Promise<Receipt|null>{
     const retrying=!!pending
-    setPending(exact);setRestoreSource(source);setBusy(true);setMessage('')
-    try{const result=await request<SaveResult>(action(ctx,source?'content-restore':'content-save'),ctx,source?{operation_id:exact.operation_id,content_id:exact.content_id,revision_id:source,expected_head:exact.expected_head}:exact);if(!alive.current)return
-      if(result.receipt&&(result.status==='saved'||result.status==='replayed'))acknowledge(result.receipt,exact)
+    memory.discard.current=false
+    setPending(exact);setRestoreSource(source);setBusy(true);setMessage('');setSaveDiagnostic('')
+    try{const result=await request<SaveResult>(action(ctx,source?'content-restore':'content-save'),ctx,source?{operation_id:exact.operation_id,content_id:exact.content_id,revision_id:source,expected_head:exact.expected_head}:exact);if(!alive.current)return null
+      if(result.receipt&&(result.status==='saved'||result.status==='replayed'))return acknowledge(result.receipt,exact)
       else if(result.status==='head_conflict'||result.status==='operation_conflict'||result.status==='locked'){setPending(null);setRestoreSource(null);setConflicted(result.status==='head_conflict'&&ctx.can_read);setMessage(result.status==='locked'?'document_locked':result.status);if(ctx.can_read&&(result.status==='head_conflict'||result.status==='locked'))await inspectCurrent()}
       else setMessage('save_uncertain')
-    }catch(error){if(alive.current){if(known(error)&&!retrying){setPending(null);setRestoreSource(null);setMessage('save_rejected')}else setMessage(failureMessage(error,'save_uncertain'))}}finally{if(alive.current)setBusy(false)}
+    }catch(error){if(alive.current){if(known(error)&&!retrying){setPending(null);setRestoreSource(null);setMessage('save_rejected');if(error instanceof RequestFailure)setSaveDiagnostic(error.diagnostic||'')}else setMessage(failureMessage(error,'save_uncertain'))}}finally{if(alive.current)setBusy(false)}
+    return null
   }
   async function reconcile(){if(!pending)return;setBusy(true);try{const receipt=await request<Receipt|null>(action(ctx,'content-receipt',{op:pending.operation_id}),ctx);if(!alive.current)return;if(receipt)acknowledge(receipt,pending);else setMessage('save_uncertain')}catch(error){if(alive.current)setMessage(failureMessage(error,'save_uncertain'))}finally{if(alive.current)setBusy(false)}}
+  async function preparePublication(){
+    if(publishingRef.current)return
+    publishingRef.current=true;setPublishing(true);setSelectionUncertain(false);setMessage('')
+    try {
+      let revision=confirmed
+      if(dirty||!revision){
+        const receipt=await send({...draft,operation_id:crypto.randomUUID()},null)
+        if(!receipt||!alive.current)return
+        revision=receipt.revision_id
+        invalidateObservation()
+      }
+      if(!revision)return
+      const exact=await request<Revision>(action(ctx,'content-revision',{content:draft.content_id,revision}),ctx)
+      if(!alive.current)return
+      if(exact.content_id!==draft.content_id||exact.revision_id!==revision||exact.document_error)throw new Error('unexpected_revision')
+      acceptObservation(exact)
+      const review=await request<Review>(action(ctx,'publication-review',{content:exact.content_id}),ctx)
+      if(alive.current){
+        const observed=review.focused_content
+        const publication=observed?{active_revision:observed.active_revision,intended_revision:observed.intended_revision,active_route:observed.active_route}:unpublishedContent
+        acceptObservation({...exact,publication});setPublicationReview({saved:{...exact,publication},review})
+      }
+    }catch(error){if(alive.current)setMessage(failureMessage(error,'publication_review_required'))}
+    finally{publishingRef.current=false;if(alive.current)setPublishing(false)}
+  }
+  async function confirmPublication(){
+    if(!publicationReview||publishingRef.current)return
+    const exact=publicationReview
+    publishingRef.current=true;setPublishing(true);setMessage('');setSelectionUncertain(true)
+    try{
+      await selectIntent(ctx,exact.review,exact.saved.content_id,exact.saved.revision_id)
+      if(!alive.current)return
+      // The current site-wide review is fetched on the Publication page.
+      // Retain the selected revision if navigation is cancelled/interrupted.
+      acceptObservation({...exact.saved,publication:{...exact.saved.publication,intended_revision:exact.saved.revision_id}})
+      setPublicationReview(null);setMessage('publication_intent_saved')
+      setSelectionUncertain(false)
+      setGoReview(address(ctx,{view:'publication',content:exact.saved.content_id,revision:exact.saved.revision_id}))
+    }catch(error){
+      if(alive.current){setPublicationReview(null);invalidateObservation();setSelectionUncertain(true);setMessage(failureMessage(error,'publication_review_required'))}
+    }finally{publishingRef.current=false;if(alive.current)setPublishing(false)}
+  }
+  const canSave=ctx.can_edit&&!old&&!invalid&&!locked&&!conflicted&&!busy&&!pending&&!publishing&&!!draft.title.trim()&&!!draft.route
+  const selectionAlreadySaved=!!publication?.intended_revision&&publication.intended_revision!==publication.active_revision
+  const publishLabel=publication?.active_revision?'editor_update':!publication&&confirmed?'review_publication':'editor_publish'
+  const reviewLink=address(ctx,{view:'publication',content:draft.content_id,revision:selectionUncertain?confirmed:publication?.intended_revision||confirmed})
+  const newerHead=!!currentObservation&&!!confirmed&&currentObservation.head_revision!==draft.expected_head
+  const suggestedSlug=suggestSlug(draft.title)
   return <div className="space-y-4">
-    <div className="flex flex-wrap items-center justify-between gap-2"><Link className={secondary} href={address(ctx,{view:p.screen})}>{t('back_to_content')}</Link><div className="flex flex-wrap gap-2">
-      {confirmed&&ctx.can_read&&<a className={secondary} target="_blank" rel="noopener" href={action(ctx,'content-preview',{content:draft.content_id,revision:confirmed})}>{t('preview_saved')}</a>}
-      {ctx.can_edit&&!old&&!invalid&&<button type="button" className={primary} disabled={busy||!!pending||locked||conflicted||!draft.title.trim()||!draft.route} onClick={()=>void send({...draft,operation_id:crypto.randomUUID()},null)}>{t('save_draft')}</button>}
-    </div></div>
+    <div className="admin-editor-actions">
+      <div className="flex flex-wrap items-center gap-2">
+        <Link className={secondary} href={address(ctx,{view:p.screen})}>{t('back_to_content')}</Link>
+        {currentObservation?<ContentStatuses value={{...currentObservation.publication,head_revision:currentObservation.head_revision}} t={t}/>:<Status tone="warning">{t('editor_observation_unknown')}</Status>}
+        {dirty&&<Status tone="warning">{t('unsaved')}</Status>}
+      </div>
+      <div className="flex flex-wrap items-center gap-2">
+        {confirmed&&ctx.can_read?<a className={secondary} target="_blank" rel="noopener" href={action(ctx,'content-preview',{content:draft.content_id,revision:confirmed})}><Eye size={16} aria-hidden="true"/>{t('preview_saved')}</a>:ctx.can_read&&<span className="admin-muted text-xs">{t('editor_preview_after_save')}</span>}
+        {ctx.can_edit&&!old&&!invalid&&<button type="button" className={ctx.can_publish?secondary:primary} disabled={!canSave} onClick={()=>void send({...draft,operation_id:crypto.randomUUID()},null)}><Save size={16} aria-hidden="true"/>{t('save_draft')}</button>}
+        {ctx.can_publish&&!old&&!invalid&&<button type="button" className={primary} disabled={!canSave} onClick={()=>void preparePublication()}><Send size={16} aria-hidden="true"/>{t(publishing?'editor_preparing_publication':publishLabel)}</button>}
+      </div>
+    </div>
+    {observationRequired&&<div className="flex flex-wrap items-center gap-2 text-sm">
+      {observationFeedback&&<p role="status" className="admin-muted">{t(observationFeedback)}</p>}
+      <button className="admin-text-link" type="button" disabled={busy||publishing} onClick={()=>void refreshObservation(draft.content_id,true)}>{t('editor_refresh_status')}</button>
+    </div>}
+    {newerHead&&<div className="admin-notice flex flex-wrap gap-2 items-center justify-between"><p>{t('editor_newer_head')}</p><button className={secondary} disabled={busy||!!pending||publishing} onClick={()=>void inspectCurrent()}>{t('compare_current')}</button></div>}
+    {dirty&&confirmed&&ctx.can_read&&<p className="admin-muted text-xs">{t('editor_preview_saved_help')}</p>}
     <Feedback message={message} t={t}/>
-    {pending&&<div className={panel+' space-y-2'}><p className="text-sm">{t('uncertain_help')}</p><p className="break-all text-xs" dir="ltr">{pending.operation_id}</p><div className="flex flex-wrap gap-2"><button className={secondary} disabled={busy} onClick={()=>void reconcile()}>{t('inspect_receipt')}</button><button className={primary} disabled={busy} onClick={()=>void send(pending)}>{t('retry_exact')}</button></div></div>}
-    <p className="text-xs text-slate-500 break-all">{t('saved_revision')} · <bdi>{confirmed||t('not_saved')}</bdi>{dirty?' · '+t('unsaved'):''}</p>
-    {old&&<p className="rounded-lg bg-slate-100 p-3 text-sm">{t('historical_revision')}</p>}
-    {ctx.can_read&&confirmed&&<section className={panel+' space-y-2'}><h2 className="font-semibold">{t('editing_lock')}</h2><p className="text-sm">{t(lock?(locked?'document_locked':'own_lock'):'document_unlocked')}</p>{lock&&<p className="break-all text-xs"><bdi>{lock.actor_key}</bdi> · <bdi>{lock.acquired_at}</bdi></p>}<div className="flex flex-wrap gap-2"><button type="button" className={secondary} disabled={busy||!!pending} onClick={()=>void inspectCurrent()}>{t('compare_current')}</button>{ctx.can_edit&&(!lock||!locked||ctx.can_publish)&&<button type="button" className={secondary} disabled={busy||!!pending} onClick={()=>{if(!locked||window.confirm(t('recover_lock_confirm')))void changeLock(!lock)}}>{t(lock?'unlock_document':'lock_document')}</button>}</div></section>}
-    {current&&<section className={panel+' space-y-3'}><h2 className="font-semibold">{t('compare_current')}</h2><p className="text-xs break-all"><bdi>{current.revision_id}</bdi> · <bdi>{current.actor_key}</bdi> · <bdi>{current.created_at}</bdi></p><Comparison p={p} t={t} left={draft} right={current} leftRevision={dirty?null:confirmed}/><div className="flex flex-wrap gap-2">{ctx.can_edit&&<button className={secondary} disabled={busy||!!pending} onClick={()=>useCurrent(false)}>{t('use_current')}</button>}{ctx.can_edit&&!old&&conflicted&&!current.document_error&&<button className={secondary} disabled={busy||!!pending||locked} onClick={()=>useCurrent(true)}>{t('reconcile_manually')}</button>}{ctx.can_edit&&old&&!invalid&&!locked&&confirmed&&current.revision_id!==confirmed&&<button className={primary} disabled={busy||!!pending} onClick={()=>{if(window.confirm(t('restore_confirm')))void send({...draft,expected_head:current.revision_id,operation_id:crypto.randomUUID()},confirmed)}}>{t('restore_revision')}</button>}<button className={secondary} onClick={()=>setCurrent(null)}>{t('close')}</button></div></section>}
+    {saveDiagnostic&&<details className="admin-notice"><summary className="cursor-pointer font-medium">{t('details')}</summary><p className="break-all pt-2" dir="auto">{t(saveDiagnostic)}</p></details>}
+    {pending&&<div className={panel+' space-y-2'}><p className="text-sm">{t('uncertain_help')}</p><details><summary className="cursor-pointer text-sm">{t('details')}</summary><p className="break-all text-xs" dir="ltr">{pending.operation_id}</p></details><div className="flex flex-wrap gap-2"><button className={secondary} disabled={busy} onClick={()=>void reconcile()}>{t('inspect_receipt')}</button><button className={primary} disabled={busy} onClick={()=>void send(pending)}>{t('retry_exact')}</button></div></div>}
+    {ctx.can_publish&&(selectionAlreadySaved||selectionUncertain)&&<div className="admin-notice flex flex-wrap items-center justify-between gap-3">
+      <p>{t(selectionUncertain?'editor_selection_unconfirmed':'editor_selected_pending')}</p><Link className={primary} href={reviewLink}>{t('review_publication')}</Link>
+    </div>}
+    {old&&<p className="admin-notice">{t('historical_revision')}</p>}
+    {locked&&<p role="alert" className="admin-notice admin-notice-warning">{t('document_locked')}</p>}
+    {publicationReview&&<ReviewDialog title={t('editor_review_selection')} busy={publishing} close={()=>setPublicationReview(null)}>
+      <p className="admin-muted text-sm">{t('editor_select_explanation')}</p>
+      <div className="admin-notice space-y-2"><p className="font-semibold break-words" dir="auto">{publicationReview.saved.title}</p>
+        <p className="text-xs admin-muted">{t('editor_saved_at')} <time dateTime={publicationReview.saved.created_at}>{formattedDate(publicationReview.saved.created_at,p.locale)}</time></p>
+        {publicationReview.saved.publication.active_route&&<div><p className="text-xs admin-muted">{t('editor_current_public_address')}</p><p className="break-all text-sm" dir="ltr">{publicationReview.review.confirmed_public_address?new URL(publicationReview.review.confirmed_public_address).origin+publicationReview.saved.publication.active_route:publicationReview.saved.publication.active_route}</p></div>}
+        <p className="text-xs admin-muted">{t('editor_proposed_public_address')}</p>
+        <p className="break-all text-sm" dir="ltr">{publicUrl(publicationReview.review.public_address,publicationReview.saved.route)}</p>
+        <details><summary className="cursor-pointer text-xs">{t('saved_revision')}</summary><bdi className="break-all text-xs">{publicationReview.saved.revision_id}</bdi></details>
+      </div>
+      <div className="flex flex-wrap justify-end gap-2"><button type="button" className={secondary} autoFocus disabled={publishing} onClick={()=>setPublicationReview(null)}>{t('editor_cancel')}</button><button type="button" className={primary} disabled={publishing} onClick={()=>void confirmPublication()}>{t('editor_select_for_review')}</button></div>
+    </ReviewDialog>}
+    {current&&<section className={panel+' space-y-3'}><h2 className="font-semibold">{t('compare_current')}</h2><p className="admin-muted text-sm">{t('editor_saved_at')} <time dateTime={current.created_at}>{formattedDate(current.created_at,p.locale)}</time></p><details><summary className="cursor-pointer text-sm">{t('details')}</summary><p className="text-xs break-all"><bdi>{current.revision_id}</bdi> · <bdi>{current.actor_key}</bdi></p></details><Comparison p={p} t={t} left={draft} right={current} leftRevision={dirty?null:confirmed}/><div className="flex flex-wrap gap-2">{ctx.can_edit&&<button className={secondary} disabled={busy||!!pending} onClick={()=>useCurrent(false)}>{t('use_current')}</button>}{ctx.can_edit&&!old&&conflicted&&!current.document_error&&<button className={secondary} disabled={busy||!!pending||locked} onClick={()=>useCurrent(true)}>{t('reconcile_manually')}</button>}{ctx.can_edit&&old&&!invalid&&!locked&&confirmed&&current.revision_id!==confirmed&&<button className={primary} disabled={busy||!!pending} onClick={()=>{if(window.confirm(t('restore_confirm')))void send({...draft,expected_head:current.revision_id,operation_id:crypto.randomUUID()},confirmed)}}>{t('restore_revision')}</button>}<button className={secondary} onClick={()=>setCurrent(null)}>{t('close')}</button></div></section>}
     {invalid?<section className={panel+' space-y-2'}><p role="alert">{t('unsupported_document')}</p><textarea className={input+' min-h-64 font-mono'} dir="ltr" readOnly value={JSON.stringify(draft.document,null,2)} aria-label={t('retained_document')}/></section>:
-    <div className="grid gap-4 xl:grid-cols-[minmax(0,1fr)_17rem]">
+    <div className="admin-editor-grid">
       <div className="min-w-0 space-y-3">
-        <label className="block space-y-1 text-sm font-medium">{t('title')}<input className={input+' text-lg'} dir="auto" value={draft.title} disabled={!editable} onChange={e=>change('title',e.target.value)}/></label>
+        <label className="block space-y-1 text-sm font-medium">{t('title')}<input className={input+' admin-editor-title'} dir="auto" value={draft.title} disabled={!editable} onChange={e=>changeTitle(e.target.value)}/></label>
         <Suspense fallback={<p role="status">{t('loading_editorial')}</p>}><RichDocument key={editorGeneration} initial={draft.document} editable={editable} direction={draft.direction} context={ctx} revision={confirmed?{content_id:draft.content_id,revision_id:confirmed}:undefined} selected={selection?.item||null} selectedAlt={selection?.alt||''} clearSelection={()=>setSelection(null)} onUpdate={value=>change('document',value)} onInvalid={()=>setInvalid(true)} t={t}/></Suspense>
-        {editable&&ctx.can_media&&<button type="button" className={secondary} onClick={()=>setPicker(v=>!v)}>{t('insert_media')}</button>}
+        {editable&&ctx.can_media&&<button type="button" className={secondary} onClick={()=>setPicker(v=>!v)}><ImagePlus size={17} aria-hidden="true"/>{t('insert_media')}</button>}
         {picker&&editable&&<Picker p={p} t={t} close={()=>setPicker(false)} onSelect={(item,alt)=>{setSelection({item,alt});setPicker(false)}}/>}
       </div>
       <details open className={panel+' h-fit space-y-4'}><summary className="cursor-pointer font-semibold">{t('details')}</summary>
-        <label className="block space-y-1 text-sm">{t('public_route')}<input className={input} dir="ltr" value={draft.route} disabled={!editable} placeholder="/article" onChange={e=>change('route',e.target.value)}/></label>
-        <label className="block space-y-1 text-sm">{t('description')}<textarea className={input} rows={4} dir="auto" value={draft.description} disabled={!editable} onChange={e=>change('description',e.target.value)}/></label>
+        <div className="space-y-2">
+          <label htmlFor="editorial-route" className="block text-sm font-medium">{t('public_route')}</label>
+          <p className="admin-muted break-all text-xs" dir="ltr">{ctx.public_address.replace(/\/$/,'')}</p>
+          <div className="admin-permalink" dir="ltr"><span aria-hidden="true">/</span><input id="editorial-route" className={input} dir="ltr" value={routeInput(draft.route)} disabled={!editable} placeholder="article" aria-describedby="editorial-route-help" onChange={e=>{setRouteEdited(true);change('route',routeFromInput(e.target.value,ctx.public_address))}}/></div>
+          <p id="editorial-route-help" className="admin-muted text-xs">{t('editor_slug_help')}</p>
+          {editable&&suggestedSlug&&routeInput(draft.route)!==suggestedSlug&&<button type="button" className="admin-text-link text-xs" onClick={()=>{setRouteEdited(true);change('route',routeValue(suggestedSlug))}}>{t('editor_suggest_slug')} <bdi dir="ltr">{suggestedSlug}</bdi></button>}
+        </div>
+        <div className="space-y-1 text-sm"><label htmlFor="editorial-description">{t('description')}</label><textarea id="editorial-description" className={input} rows={4} dir="auto" value={draft.description} disabled={!editable} onChange={e=>change('description',e.target.value)}/></div>
         <label className="block space-y-1 text-sm">{t('content_language')}<input className={input} dir="ltr" value={draft.language} disabled={!editable} onChange={e=>change('language',e.target.value)}/></label>
         <div className="space-y-1 text-sm"><label htmlFor="editorial-content-direction">{t('content_direction')}</label><select id="editorial-content-direction" className={input} value={draft.direction} disabled={!editable} onChange={e=>change('direction',e.target.value as Draft['direction'])}><option value="auto">{t('direction_auto')}</option><option value="ltr">LTR</option><option value="rtl">RTL</option></select></div>
       </details>
     </div>}
-    {ctx.can_publish&&confirmed&&!invalid&&<Intent p={p} t={t} content={draft.content_id} revision={confirmed}/>}
-    {history&&<section className={panel+' space-y-3'}><h2 className="font-semibold">{t('history')}</h2><div className="divide-y divide-slate-200">{history.items.map(row=><div key={row.id} className="flex flex-wrap items-center justify-between gap-2 py-3"><div className="min-w-0"><p dir="auto" className="break-words text-sm font-medium">{row.title}</p><p className="break-all text-xs text-slate-500"><bdi>{row.id}</bdi> · <bdi>{row.actor_key}</bdi> · {row.created_at}</p></div><Link className={secondary} href={address(ctx,{view:p.screen,content:draft.content_id,revision:row.id})}>{t('open_revision')}</Link></div>)}</div>{history.next&&<button className={secondary} disabled={busy||!!pending} onClick={()=>void refreshHistory(history.next!)}>{t('next_page')}</button>}</section>}
+    {confirmed&&<details className={panel+' space-y-3'} open={locked||undefined}><summary className="cursor-pointer font-semibold">{t('editor_advanced')}</summary>
+      <p className="admin-muted break-all text-xs">{t('saved_revision')} · <bdi>{confirmed}</bdi></p>
+      {ctx.can_read&&<section className="space-y-2"><h2 className="text-sm font-semibold">{t('editing_lock')}</h2><p className="text-sm">{t(!currentObservation?'editor_observation_unknown':lock?(locked?'document_locked':'own_lock'):'document_unlocked')}</p>{lock&&<p className="break-all text-xs"><bdi>{lock.actor_key}</bdi> · <bdi>{lock.acquired_at}</bdi></p>}<div className="flex flex-wrap gap-2">{!newerHead&&<button type="button" className={secondary} disabled={busy||!!pending||publishing} onClick={()=>void inspectCurrent()}>{t('compare_current')}</button>}{ctx.can_edit&&(!lock||!locked||ctx.can_publish)&&<button type="button" className={secondary} disabled={busy||!!pending||publishing} onClick={()=>{if(!locked||window.confirm(t('recover_lock_confirm')))void changeLock(!lock)}}>{t(lock?'unlock_document':'lock_document')}</button>}</div></section>}
+      {ctx.can_publish&&!invalid&&<section className="space-y-2 border-t border-slate-200 pt-3"><h2 className="text-sm font-semibold">{t('publication')}</h2><Intent p={p} t={t} content={draft.content_id} revision={confirmed} changed={acceptObservation} disabled={busy||!!pending||publishing}/></section>}
+    </details>}
+    {history&&<details className="admin-card"><summary className="admin-card-head cursor-pointer font-semibold">{t('history')}</summary><div className="admin-card-pad space-y-2"><div className="divide-y divide-slate-200">{history.items.map(row=><div key={row.id} className="flex flex-wrap items-center justify-between gap-2 py-3"><div className="min-w-0"><p dir="auto" className="break-words text-sm font-medium">{row.title}</p><time dateTime={row.created_at} className="admin-muted text-xs">{formattedDate(row.created_at,p.locale)}</time><details><summary className="cursor-pointer text-xs">{t('details')}</summary><p className="break-all text-xs admin-muted"><bdi>{row.id}</bdi> · <bdi>{row.actor_key}</bdi></p></details></div><Link className={secondary} href={address(ctx,{view:p.screen,content:draft.content_id,revision:row.id})}>{t('open_revision')}</Link></div>)}</div>{history.next&&<button className={secondary} disabled={busy||!!pending||publishing} onClick={()=>void refreshHistory(history.next!)}>{t('next_page')}</button>}</div></details>}
   </div>
 }
 function ContentList({p,t}:RequestProps){
   const ctx=p.editorial_context!,rows=p.content_rows
-  return <section className={panel+' space-y-4'}><div className="flex flex-wrap justify-between gap-2"><h2 className="font-semibold">{t(p.screen)}</h2>{ctx.can_edit&&<Link className={primary} href={address(ctx,{view:p.screen,new:'1'})}>{t('new_draft')}</Link>}</div>
-    {ctx.can_read&&rows?.items.length===0&&<p className="text-sm text-slate-600">{t('no_content')}</p>}
-    {!ctx.can_read&&<p className="text-sm text-slate-600">{t('draft_only_help')}</p>}
-    <div className="divide-y divide-slate-200">{rows?.items.map(row=><div key={row.id} className="flex flex-wrap items-center justify-between gap-3 py-3"><div className="min-w-0"><p dir="auto" className="break-words font-medium">{row.title}</p><p dir="ltr" className="break-all text-xs text-slate-500">{row.route}</p><p className="break-all text-xs text-slate-500">{t('saved_revision')} · <bdi>{row.head_revision}</bdi></p><ContentStatuses value={{...row,active_revision:row.active_revision??null,intended_revision:row.intended_revision??null}} t={t}/></div><Link className={secondary} href={address(ctx,{view:p.screen,content:row.id})}>{t('open_revision')}</Link></div>)}</div>
-    {rows&&<More p={p} t={t} next={rows.next}/>}
+  return <section className="admin-card">
+    <header className="admin-card-head"><p className="admin-muted text-sm">{t(p.screen==='posts'?'editor_posts_intro':'editor_pages_intro')}</p>{ctx.can_edit&&<Link className={primary} href={address(ctx,{view:p.screen,new:'1'})}><Plus size={17} aria-hidden="true"/>{t(p.screen==='posts'?'overview_new_post':'overview_new_page')}</Link>}</header>
+    {!ctx.can_read?<Empty>{t('draft_only_help')}</Empty>:rows?.items.length===0?<Empty>{t('no_content')}</Empty>:<div className="admin-table-wrap"><table className="admin-table admin-content-table">
+      <thead><tr><th scope="col">{t('title')}</th><th scope="col">{t('status')}</th><th scope="col">{t('overview_modified')}</th></tr></thead>
+      <tbody>{rows?.items.map(row=><tr key={row.id}>
+        <td><Link className="admin-text-link break-words font-semibold" href={address(ctx,{view:p.screen,content:row.id})}><bdi>{row.title}</bdi></Link><p className="admin-muted text-xs break-all mt-1" dir="ltr">{row.route}</p></td>
+        <td><ContentStatuses value={row} t={t}/></td>
+        <td className="admin-muted"><time dateTime={row.modified_at}>{formattedDate(row.modified_at,p.locale)}</time></td>
+      </tr>)}</tbody>
+    </table></div>}
+    {rows?.next&&<div className="admin-card-pad"><More p={p} t={t} next={rows.next}/></div>}
   </section>
 }
 type UploadMode='version'|'usages'|'independent'
@@ -340,33 +549,99 @@ function readPublicationRecovery(key:string):ApplyIntent|null{
   return null
 }
 function Publication({p,t}:RequestProps){
+  const historyRestore=useHistoryRestoration()
   const ctx=p.editorial_context!,key=publicationRecoveryKey(ctx),alive=useAlive(),[review,setReview]=useState(p.publication_review!),[pending,setPending]=useState<ApplyIntent|null>(()=>readPublicationRecovery(key)||p.publication_review!.resume_operation),[busy,setBusy]=useState(false),[message,setMessage]=useState('')
+  const [reviewFresh,setReviewFresh]=useState(historyRestore===null)
+  const observedRestore=useRef<number|null>(null)
+  const params=new URL(usePage().url,window.location.origin).searchParams
+  const focus=params.get('content'),focusRevision=params.get('revision')
+  const selected=review.focused_content
+  const focusMatches=!!focusRevision&&selected?.intended_revision===focusRevision
+  const focusActive=!!focusRevision&&selected?.active_revision===focusRevision
+  const dependencyChanges=review.theme_pending||review.settings_pending||review.renderer_pending||review.origin_pending
+  const [afterCursor,setAfterCursor]=useState<string|null>(null)
+  const single=review.pending_count===1&&review.pending.items.length===1&&!review.pending.next&&!afterCursor&&!dependencyChanges&&!review.prepared_operation&&review.pending.items[0].intended_revision!==null&&(!focus||focusMatches&&review.pending.items[0].content_id===focus)?review.pending.items[0]:null
+  const applyLabel=single?(single.active_revision?'editor_update_now':'editor_publish_now'):'editor_publish_all'
+  const applyConfirmation=single?t(single.active_revision?'editor_confirm_update':'editor_confirm_publish',{title:single.title||single.proposed_route||''}):t('editor_confirm_all',{count:review.pending_count})
   function remember(exact:ApplyIntent|null){
     setPending(exact)
     try{if(exact)sessionStorage.setItem(key,JSON.stringify(exact));else sessionStorage.removeItem(key)}catch{/* The current workspace retains the request. */}
   }
   useLeaveGuard(!!pending,t)
-  async function refresh(after?:string,settled=false){setBusy(true);try{const next=await request<Review>(action(ctx,'publication-review',{after}),ctx);if(alive.current){setReview(next);if((settled||!pending)&&next.resume_operation)remember(next.resume_operation)}}catch(error){if(alive.current)setMessage(failureMessage(error,'request_failed'))}finally{if(alive.current)setBusy(false)}}
+  async function refresh(after?:string,settled=false,restoring=false){
+    setBusy(true);if(restoring)setReviewFresh(false)
+    try{
+      const next=await request<Review>(action(ctx,'publication-review',{after,content:focus}),ctx)
+      if(alive.current){
+        setReview(next);setAfterCursor(after||null);setReviewFresh(true)
+        if(restoring){
+          // Reuse an exact locally retained operation, never a stale
+          // server resume snapshot embedded in the browser history.
+          const retained=readPublicationRecovery(key)
+          if(retained)setPending(retained)
+          else remember(next.resume_operation)
+        }else if((settled||!pending)&&next.resume_operation)remember(next.resume_operation)
+      }
+    }catch(error){if(alive.current){setReviewFresh(false);setMessage(failureMessage(error,'editor_observation_unavailable'))}}
+    finally{if(alive.current)setBusy(false)}
+  }
+  useEffect(()=>{
+    if(historyRestore!==null&&observedRestore.current!==historyRestore){
+      observedRestore.current=historyRestore
+      setMessage('');void refresh(undefined,false,true)
+    }
+  },[historyRestore])
   async function apply(exact:ApplyIntent){const retrying=!!pending;remember(exact);setBusy(true);try{const result=await request<{operation_id:string;generation:string|null;state:string}>(action(ctx,'publication-apply'),ctx,exact)
     if(!alive.current)return
     if(result.operation_id!==exact.operation_id)throw new Error('unknown_publication')
     if(result.state==='confirmed'||result.state==='stale'||result.state==='not_started'){remember(null);setMessage(result.state==='confirmed'?'publication_confirmed':'publication_review_required');await refresh(undefined,true)}
     else setMessage('publication_uncertain')
   }catch(error){if(alive.current){if(known(error)&&!retrying){remember(null);setMessage('publication_review_required');await refresh(undefined,true)}else setMessage(failureMessage(error,'publication_uncertain'))}}finally{if(alive.current)setBusy(false)}}
-  return <section className={panel+' space-y-4'}><p className="text-sm text-slate-600">{t('publication_help')}</p><dl className="grid gap-3 rounded-lg bg-slate-50 p-4 text-sm"><div><dt className="text-slate-500">{t(review.generation_status==='confirmed'?'active_generation':'overview_recorded_generation')}</dt><dd className="space-y-1 break-all"><bdi className="block">{review.active_generation||t('not_published')}</bdi><Status tone={review.generation_status==='confirmed'?'success':review.generation_status==='unpublished'?'neutral':'warning'}>{t('overview_publication_'+review.generation_status)}</Status></dd></div><div><dt className="text-slate-500">{t('pending_changes')}</dt><dd className="font-semibold">{new Intl.NumberFormat(p.locale).format(review.pending_count)}</dd></div></dl>
-    {(review.theme_pending||review.settings_pending||review.renderer_pending||review.origin_pending)&&<section className="space-y-3 rounded-lg border border-slate-200 p-3"><h2 className="font-semibold">{t('settings_publication_changes')}</h2>{review.settings_pending&&<><p className="break-all text-xs"><bdi>{review.active_settings||t('settings_builtin')}</bdi> → <bdi>{review.intended_settings||t('settings_builtin')}</bdi></p><SettingsChanges before={review.previous_settings} after={review.proposed_settings} t={t}/></>}{review.theme_pending&&<div className="space-y-1 rounded border border-slate-200 p-3"><h3 className="text-sm font-medium">{t('theme_change')}</h3><p dir="auto">{review.previous_theme_name} → {review.proposed_theme_name}</p><p dir="ltr" className="break-all text-xs">{review.active_theme||t('theme_builtin')} → {review.intended_theme||t('theme_builtin')}</p><p dir="ltr" className="break-all text-xs">{review.theme_digest}</p><div className="space-y-1 text-sm"><h4 className="font-medium">{t('theme_external')}</h4>{Object.entries(review.proposed_theme_resources).some(([,origins])=>origins.length)?<dl className="space-y-1">{Object.entries(review.proposed_theme_resources).filter(([,origins])=>origins.length).map(([kind,origins])=><div key={kind}><dt dir="ltr" className="font-mono text-xs">{kind}</dt>{origins.map(origin=><dd key={origin} dir="ltr" className="break-all font-mono text-xs">{origin}</dd>)}</div>)}</dl>:<p>{t('theme_no_external')}</p>}</div><Link className={secondary} href={address(ctx,{view:'themes',theme:review.intended_theme_id,revision:review.intended_theme})}>{t(review.intended_theme?'theme_open_revision':'theme_builtin')}</Link></div>}{review.renderer_pending&&<p className="text-sm">{t('renderer_pending')}</p>}{review.origin_pending&&<p className="text-sm">{t('origin_pending')}</p>}{review.affected_articles!==null&&<p className="text-sm">{t('publication_affected_count',{count:review.affected_articles})}</p>}<RobotsSummary value={review.robots} t={t}/></section>}
+  if(!reviewFresh||historyRestore!==null&&observedRestore.current!==historyRestore)return <section className={panel+' space-y-3'}>
+    <p role="status">{t(busy?'editor_observation_refreshing':'editor_observation_unknown')}</p>
+    <Feedback message={message} t={t}/>
+    <div className="flex flex-wrap gap-2"><button className={secondary} disabled={busy} onClick={()=>void refresh(undefined,false,true)}>{t('refresh_review')}</button>
+      {readPublicationRecovery(key)&&pending&&<button className={primary} disabled={busy} onClick={()=>void apply(pending)}>{t('retry_exact')}</button>}
+    </div>
+  </section>
+  return <div className="space-y-4">
+    <section className={panel+' space-y-3'}>
+      <p className="admin-muted text-sm">{t('publication_help')}</p>
+      <div className="flex flex-wrap items-center justify-between gap-3"><Status tone={review.generation_status==='confirmed'?'success':review.generation_status==='unpublished'?'neutral':'warning'}>{t('overview_publication_'+review.generation_status)}</Status><p className="text-sm"><strong className="text-xl tabular-nums">{new Intl.NumberFormat(p.locale).format(review.pending_count)}</strong> {t('pending_changes')}</p></div>
+      {focus&&focusRevision&&<p className={'admin-notice '+(!focusMatches?'admin-notice-warning':'')} role="status">{t(focusMatches?(focusActive?'editor_focus_active':'editor_selected_pending'):'editor_focus_changed')}</p>}
+      <details><summary className="cursor-pointer text-sm font-medium">{t('details')}</summary><p className="admin-muted mt-2 break-all text-xs">{t('overview_recorded_generation')} · <bdi>{review.active_generation||t('not_published')}</bdi></p></details>
+    </section>
+    <section className={panel+' space-y-4'}>
+    {(review.theme_pending||review.settings_pending||review.renderer_pending||review.origin_pending)&&<section className="space-y-3 rounded-lg border border-slate-200 p-3"><h2 className="font-semibold">{t('settings_publication_changes')}</h2>{review.settings_pending&&<><details><summary className="cursor-pointer text-xs">{t('saved_revision')}</summary><p className="break-all text-xs"><bdi>{review.active_settings||t('settings_builtin')}</bdi> → <bdi>{review.intended_settings||t('settings_builtin')}</bdi></p></details><SettingsChanges before={review.previous_settings} after={review.proposed_settings} t={t}/></>}{review.theme_pending&&<div className="space-y-1 rounded border border-slate-200 p-3"><h3 className="text-sm font-medium">{t('theme_change')}</h3><p dir="auto">{review.previous_theme_name} → {review.proposed_theme_name}</p><details><summary className="cursor-pointer text-xs">{t('saved_revision')}</summary><p dir="ltr" className="break-all text-xs">{review.active_theme||t('theme_builtin')} → {review.intended_theme||t('theme_builtin')}</p><p dir="ltr" className="break-all text-xs">{review.theme_digest}</p></details><div className="space-y-1 text-sm"><h4 className="font-medium">{t('theme_external')}</h4>{Object.entries(review.proposed_theme_resources).some(([,origins])=>origins.length)?<dl className="space-y-1">{Object.entries(review.proposed_theme_resources).filter(([,origins])=>origins.length).map(([kind,origins])=><div key={kind}><dt dir="ltr" className="font-mono text-xs">{kind}</dt>{origins.map(origin=><dd key={origin} dir="ltr" className="break-all font-mono text-xs">{origin}</dd>)}</div>)}</dl>:<p>{t('theme_no_external')}</p>}</div><Link className={secondary} href={address(ctx,{view:'themes',theme:review.intended_theme_id,revision:review.intended_theme})}>{t(review.intended_theme?'theme_open_revision':'theme_builtin')}</Link></div>}{review.renderer_pending&&<p className="text-sm">{t('renderer_pending')}</p>}{review.origin_pending&&<p className="text-sm">{t('origin_pending')}</p>}{review.affected_articles!==null&&<p className="text-sm">{t('publication_affected_count',{count:review.affected_articles})}</p>}<RobotsSummary value={review.robots} t={t}/></section>}
     {!review.serving_configured&&<p role="alert" className="text-sm">{t('serving_not_configured')}</p>}
     {review.generation_status==='unknown'&&<p role="alert" className="text-sm">{t('publication_uncertain')}</p>}
-    {review.prepared_operation&&<p className="break-all text-sm">{t('prepared_operation')} · <bdi>{review.prepared_operation}</bdi></p>}
-    <div className="divide-y divide-slate-200">{review.pending.items.map(item=><div key={item.content_id} className="space-y-1 py-3"><p className="font-medium" dir="auto">{item.title||t('withdraw_pending')}</p><p className="break-all text-sm" dir="ltr">{item.active_route||'—'} → {item.proposed_route||'—'}</p><p className="break-all text-xs text-slate-500"><bdi>{item.active_revision||'—'}</bdi> → <bdi>{item.intended_revision||'—'}</bdi></p></div>)}</div>
-    {review.pending.next&&<button className={secondary} disabled={busy||!!pending} onClick={()=>void refresh(review.pending.next!)}>{t('next_page')}</button>}
-    <Feedback message={message} t={t}/><div className="flex flex-wrap gap-2"><button className={secondary} disabled={busy} onClick={()=>void refresh()}>{t('refresh_review')}</button>
-      {pending?<button className={primary} disabled={busy} onClick={()=>void apply(pending)}>{t('retry_exact')}</button>:<button className={primary} disabled={busy||!review.serving_configured||(!review.pending_count&&!review.theme_pending&&!review.settings_pending&&!review.renderer_pending&&!review.origin_pending&&!!review.active_generation&&!review.prepared_operation)} onClick={()=>{if(window.confirm(t('apply_confirm')))void apply({operation_id:crypto.randomUUID(),expected_intent:review.intent_version,expected_generation:review.active_generation,expected_dependencies:review.dependency_digest})}}>{t('apply_publication')}</button>}</div>
-  </section>
+    {review.prepared_operation&&<div className="admin-notice admin-notice-warning"><p>{t('overview_publication_recovery')}</p><details><summary className="cursor-pointer text-xs">{t('details')}</summary><p className="break-all text-xs"><bdi>{review.prepared_operation}</bdi></p></details></div>}
+    <h2 className="font-semibold">{t('editor_selected_changes')}</h2>
+    {review.pending.items.length===0?<Empty>{t('overview_no_pending')}</Empty>:<div className="divide-y divide-slate-200">
+      {review.pending.items.map(item=><div key={item.content_id} className="space-y-2 py-3">
+        <div className="flex flex-wrap items-center justify-between gap-2"><p className="font-medium break-words" dir="auto">{item.title||item.active_route||t('withdraw_pending')}</p><Status tone="warning">{t(!item.intended_revision?'withdraw_pending':item.active_revision?'overview_pending_update':'publication_pending')}</Status></div>
+        <div className="grid gap-2 sm:grid-cols-2">
+          <div className="min-w-0"><p className="admin-muted text-xs">{t('editor_current_public_address')}</p><p className="break-all text-sm" dir="ltr">{item.active_route?(review.confirmed_public_address?new URL(review.confirmed_public_address).origin+item.active_route:item.active_route):'—'}</p></div>
+          <div className="min-w-0"><p className="admin-muted text-xs">{t('editor_proposed_public_address')}</p><p className="break-all text-sm" dir="ltr">{item.proposed_route?publicUrl(review.public_address,item.proposed_route):'—'}</p></div>
+        </div>
+        <details><summary className="cursor-pointer text-xs">{t('details')}</summary><p className="break-all text-xs admin-muted"><bdi>{item.active_revision||'—'}</bdi> → <bdi>{item.intended_revision||'—'}</bdi></p></details>
+      </div>)}
+    </div>}
+    {(afterCursor||review.pending.next)&&<div className="flex flex-wrap items-center gap-2"><p className="admin-muted text-sm">{t('editor_review_page_count',{shown:review.pending.items.length,total:review.pending_count})}</p>{afterCursor&&<button className={secondary} disabled={busy||!!pending} onClick={()=>void refresh()}>{t('editor_first_page')}</button>}{review.pending.next&&<button className={secondary} disabled={busy||!!pending} onClick={()=>void refresh(review.pending.next!)}>{t('next_page')}</button>}</div>}
+    <Feedback message={message} t={t}/>
+    <div className="admin-notice space-y-3">
+      <p className="text-sm">{single?t('editor_apply_single_help'):t('editor_apply_all_help')}</p>
+      <div className="flex flex-wrap gap-2"><button className={secondary} disabled={busy} onClick={()=>void refresh()}>{t('refresh_review')}</button>
+        {pending?<button className={primary} disabled={busy} onClick={()=>void apply(pending)}>{t('retry_exact')}</button>:<button className={primary} disabled={busy||!review.serving_configured||(!review.pending_count&&!dependencyChanges&&!!review.active_generation&&!review.prepared_operation)} onClick={()=>{if(window.confirm(applyConfirmation))void apply({operation_id:crypto.randomUUID(),expected_intent:review.intent_version,expected_generation:review.active_generation,expected_dependencies:review.dependency_digest})}}>{t(applyLabel)}</button>}
+      </div>
+    </div>
+    </section>
+  </div>
+
 }
 export default function Editorial({p,t}:RequestProps){
   if(p.screen==='settings'&&p.public_settings)return <PublicSettings p={p} t={t}/>
   if(p.screen==='media')return <Media p={p} t={t}/>
   if(p.screen==='publication'&&p.publication_review)return <Publication p={p} t={t}/>
-  return p.open_revision||p.new_content_id?<Editor p={p} t={t}/>:<ContentList p={p} t={t}/>
+  return p.open_revision||p.new_content_id?<Editor p={p} t={t}/>:<CurrentHistoryView t={t}><ContentList p={p} t={t}/></CurrentHistoryView>
 }

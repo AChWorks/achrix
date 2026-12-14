@@ -109,12 +109,43 @@ pub struct Revision {
     pub created_at: String,
 }
 
+/// Recorded editorial publication state, not a network reachability claim.
+#[derive(Debug, Default, Serialize, db::FromRow)]
+pub struct ContentPublication {
+    pub intended_revision: Option<String>,
+    pub active_revision: Option<String>,
+    pub active_route: Option<String>,
+}
+
+/// A lightweight, current read of the owning content head, intent, active
+/// revision and lock. No document body is transferred for reconciliation.
+#[derive(Debug, Serialize)]
+pub struct ContentObservation {
+    pub content_id: String,
+    pub head_revision: String,
+    pub publication: ContentPublication,
+    pub edit_lock: Option<EditLock>,
+}
+
+#[derive(db::FromRow)]
+struct ObservationRow {
+    content_id: String,
+    head_revision: String,
+    intended_revision: Option<String>,
+    active_revision: Option<String>,
+    active_route: Option<String>,
+    lock_id: Option<String>,
+    lock_actor: Option<String>,
+    lock_acquired: Option<String>,
+}
+
 #[derive(Debug, Serialize)]
 pub struct OpenRevision {
     #[serde(flatten)]
     pub revision: Revision,
     pub document_error: Option<String>,
     pub edit_lock: Option<EditLock>,
+    pub publication: ContentPublication,
 }
 
 #[derive(Debug, Serialize)]
@@ -327,9 +358,9 @@ pub async fn list(
         {
             return Err(invalid("invalid_content_cursor"));
         }
-        db::query!(conn,"SELECT c.id::text AS id,c.kind,c.head_revision::text AS head_revision,r.title,r.route,c.created_at::text AS created_at,r.created_at::text AS modified_at,p.intended_revision::text AS intended_revision,p.active_revision::text AS active_revision FROM editorial_content c JOIN editorial_revisions r ON r.id=c.head_revision LEFT JOIN publication_content p ON p.content_id=c.id WHERE c.kind={kind} AND (c.created_at,c.id)<(SELECT created_at,id FROM editorial_content WHERE id={cursor}::uuid) ORDER BY c.created_at DESC,c.id DESC LIMIT {fetch}").select_as().await?
+        db::query!(conn,"SELECT c.id::text AS id,c.kind,c.head_revision::text AS head_revision,r.title,r.route,c.created_at::text AS created_at,to_char(r.created_at AT TIME ZONE 'UTC','YYYY-MM-DD\"T\"HH24:MI:SS.US\"Z\"') AS modified_at,p.intended_revision::text AS intended_revision,p.active_revision::text AS active_revision FROM editorial_content c JOIN editorial_revisions r ON r.id=c.head_revision LEFT JOIN publication_content p ON p.content_id=c.id WHERE c.kind={kind} AND (c.created_at,c.id)<(SELECT created_at,id FROM editorial_content WHERE id={cursor}::uuid) ORDER BY c.created_at DESC,c.id DESC LIMIT {fetch}").select_as().await?
     } else {
-        db::query!(conn,"SELECT c.id::text AS id,c.kind,c.head_revision::text AS head_revision,r.title,r.route,c.created_at::text AS created_at,r.created_at::text AS modified_at,p.intended_revision::text AS intended_revision,p.active_revision::text AS active_revision FROM editorial_content c JOIN editorial_revisions r ON r.id=c.head_revision LEFT JOIN publication_content p ON p.content_id=c.id WHERE c.kind={kind} ORDER BY c.created_at DESC,c.id DESC LIMIT {fetch}").select_as().await?
+        db::query!(conn,"SELECT c.id::text AS id,c.kind,c.head_revision::text AS head_revision,r.title,r.route,c.created_at::text AS created_at,to_char(r.created_at AT TIME ZONE 'UTC','YYYY-MM-DD\"T\"HH24:MI:SS.US\"Z\"') AS modified_at,p.intended_revision::text AS intended_revision,p.active_revision::text AS active_revision FROM editorial_content c JOIN editorial_revisions r ON r.id=c.head_revision LEFT JOIN publication_content p ON p.content_id=c.id WHERE c.kind={kind} ORDER BY c.created_at DESC,c.id DESC LIMIT {fetch}").select_as().await?
     };
     Ok(page(rows, size, |r| &r.id))
 }
@@ -403,6 +434,37 @@ pub(crate) async fn exact_revision(
         .ok_or_else(|| laravel::abort(404))
 }
 
+async fn observe_connection(conn: &db::Connection, id: &str) -> Result<ContentObservation> {
+    let id = uuid(id)?;
+    let row: ObservationRow = db::query!(conn,"SELECT c.id::text AS content_id,c.head_revision::text AS head_revision,p.intended_revision::text AS intended_revision,p.active_revision::text AS active_revision,p.active_route,l.id::text AS lock_id,l.actor_key AS lock_actor,l.acquired_at::text AS lock_acquired FROM editorial_content c LEFT JOIN publication_content p ON p.content_id=c.id LEFT JOIN editorial_edit_locks l ON l.content_id=c.id AND l.released_at IS NULL WHERE c.id={id}::uuid")
+        .select_one_as().await?.ok_or_else(||laravel::abort(404))?;
+    let edit_lock = match (row.lock_id, row.lock_actor, row.lock_acquired) {
+        (Some(id), Some(actor_key), Some(acquired_at)) => Some(EditLock {
+            id,
+            actor_key,
+            acquired_at,
+        }),
+        (None, None, None) => None,
+        _ => return Err(Error::msg("Incomplete editorial lock observation")),
+    };
+    Ok(ContentObservation {
+        content_id: row.content_id,
+        head_revision: row.head_revision,
+        publication: ContentPublication {
+            intended_revision: row.intended_revision,
+            active_revision: row.active_revision,
+            active_route: row.active_route,
+        },
+        edit_lock,
+    })
+}
+
+pub async fn observe(actor: &Principal, site: Uuid, id: &str) -> Result<ContentObservation> {
+    accounts::authorize_site(actor, site, SiteCapability::ReadContent).await?;
+    let conn = accounts::site_connection(site).await?;
+    observe_connection(&conn, id).await
+}
+
 pub async fn open(
     actor: &Principal,
     site: Uuid,
@@ -415,12 +477,12 @@ pub async fn open(
     let document_error = Document::parse(revision.schema_version, &revision.document)
         .err()
         .map(|e| e.to_string());
-    let id = &revision.content_id;
-    let edit_lock = db::query!(conn,"SELECT id::text AS id,actor_key,acquired_at::text AS acquired_at FROM editorial_edit_locks WHERE content_id={id}::uuid AND released_at IS NULL").select_one_as().await?;
+    let observation = observe_connection(&conn, &revision.content_id).await?;
     Ok(OpenRevision {
         revision,
         document_error,
-        edit_lock,
+        edit_lock: observation.edit_lock,
+        publication: observation.publication,
     })
 }
 
@@ -450,9 +512,9 @@ pub async fn history(
         if !db::query!(conn,"SELECT EXISTS(SELECT 1 FROM editorial_revisions WHERE content_id={id}::uuid AND id={cursor}::uuid)").scalar::<bool>().await?.unwrap_or(false) {
             return Err(invalid("invalid_history_cursor"));
         }
-        db::query!(conn,"SELECT id::text AS id,parent_revision::text AS parent_revision,title,route,created_at::text AS created_at,actor_key FROM editorial_revisions WHERE content_id={id}::uuid AND (created_at,id)<(SELECT created_at,id FROM editorial_revisions WHERE id={cursor}::uuid) ORDER BY created_at DESC,id DESC LIMIT {fetch}").select_as().await?
+        db::query!(conn,"SELECT id::text AS id,parent_revision::text AS parent_revision,title,route,to_char(created_at AT TIME ZONE 'UTC','YYYY-MM-DD\"T\"HH24:MI:SS.US\"Z\"') AS created_at,actor_key FROM editorial_revisions WHERE content_id={id}::uuid AND (created_at,id)<(SELECT created_at,id FROM editorial_revisions WHERE id={cursor}::uuid) ORDER BY created_at DESC,id DESC LIMIT {fetch}").select_as().await?
     } else {
-        db::query!(conn,"SELECT id::text AS id,parent_revision::text AS parent_revision,title,route,created_at::text AS created_at,actor_key FROM editorial_revisions WHERE content_id={id}::uuid ORDER BY created_at DESC,id DESC LIMIT {fetch}").select_as().await?
+        db::query!(conn,"SELECT id::text AS id,parent_revision::text AS parent_revision,title,route,to_char(created_at AT TIME ZONE 'UTC','YYYY-MM-DD\"T\"HH24:MI:SS.US\"Z\"') AS created_at,actor_key FROM editorial_revisions WHERE content_id={id}::uuid ORDER BY created_at DESC,id DESC LIMIT {fetch}").select_as().await?
     };
     Ok(page(rows, size, |r| &r.id))
 }

@@ -471,3 +471,44 @@ overview_all_pages = مشاهده برگه‌ها
 overview_review_pending = بررسی تغییرات انتخاب‌شده
 overview_recorded_generation = نسخهٔ ثبت‌شدهٔ سایت
 overview_recorded_theme = ظاهر نسخهٔ ثبت‌شدهٔ سایت
+
+## Editorial administration workflows
+editor_posts_intro = مدیریت نوشته‌های ذخیره‌شده و وضعیت انتشار آن‌ها.
+editor_pages_intro = مدیریت برگه‌های ذخیره‌شده و وضعیت انتشار آن‌ها.
+editor_publish = انتشار
+editor_update = به‌روزرسانی
+editor_preparing_publication = در حال آماده‌سازی انتشار…
+editor_preview_after_save = برای پیش‌نمایش، پیش‌نویس را ذخیره کنید.
+editor_preview_saved_help = پیش‌نمایش آخرین نسخهٔ ذخیره‌شده را نشان می‌دهد، نه تغییرات ذخیره‌نشده.
+editor_advanced = ویرایش و انتشار پیشرفته
+editor_slug_help = از نامک انگلیسی یا لاتین استفاده کنید. اسلش ابتدایی خودکار اضافه می‌شود. مسیرهای تودرتو نیز قابل استفاده‌اند.
+editor_suggest_slug = استفاده از نامک پیشنهادی:
+editor_review_selection = بررسی انتخاب نسخه
+editor_select_explanation = همین نسخهٔ ذخیره‌شده را برای انتشار انتخاب کنید. این کار سایت عمومی را تغییر نمی‌دهد. پیش از انتشار، همهٔ تغییرات انتخاب‌شدهٔ سایت را بررسی کنید.
+editor_saved_at = زمان ذخیره:
+editor_current_public_address = نشانی عمومی ثبت‌شده
+editor_proposed_public_address = نشانی عمومی پیشنهادی
+editor_cancel = لغو
+editor_select_for_review = انتخاب و بررسی
+editor_selected_pending = نسخهٔ انتخاب‌شده در انتظار انتشار است. پیش از انتشار، تغییرات سایت را بررسی کنید.
+editor_selection_unconfirmed = نتیجهٔ انتخاب تأیید نشد. پیش از تکرار، وضعیت فعلی انتشار را بررسی کنید.
+editor_focus_active = نسخهٔ درخواستی به‌عنوان نسخهٔ فعال ثبت شده است. سایر تغییرات سایت را جداگانه بررسی کنید.
+editor_focus_changed = نسخهٔ درخواستی دیگر انتخاب نشده است. تغییرات فعلی را بررسی کنید؛ ممکن است با انتخاب قبلی متفاوت باشند.
+editor_selected_changes = تغییرات محتوای انتخاب‌شده
+editor_publish_now = انتشار اکنون
+editor_update_now = به‌روزرسانی اکنون
+editor_publish_all = انتشار همهٔ تغییرات بررسی‌شده
+editor_confirm_publish = «{ $title }» با همان انتخاب بررسی‌شده منتشر شود؟
+editor_confirm_update = «{ $title }» با همان انتخاب بررسی‌شده به‌روز شود؟
+editor_confirm_all = همهٔ تغییرات بررسی‌شدهٔ سایت، شامل { $count } تغییر محتوا و تغییرات وابسته یا لغو انتشارهای فهرست‌شده، اعمال شوند؟
+editor_apply_single_help = تنها تغییر محتوای انتخاب‌شدهٔ بالا اعمال می‌شود.
+editor_apply_all_help = این کار همهٔ تغییرات محتوا، لغو انتشارها و تغییرات وابستهٔ انتخاب‌شده برای سایت را اعمال می‌کند، نه فقط موارد صفحهٔ فعلی.
+editor_review_page_count = نمایش { $shown } از { $total } تغییر محتوای انتخاب‌شده.
+editor_first_page = صفحهٔ اول
+
+## Current editorial observation
+editor_observation_unknown = وضعیت فعلی انتشار تأیید نشده
+editor_observation_refreshing = در حال بررسی وضعیت فعلی انتشار…
+editor_observation_unavailable = خواندن وضعیت فعلی انتشار ممکن نشد. ورودی و امکان بازیابی دقیق عملیات شما حفظ شده است.
+editor_refresh_status = به‌روزرسانی وضعیت انتشار
+editor_newer_head = نسخهٔ ذخیره‌شدهٔ دیگری اکنون آخرین نسخه است. ورودی و پیش‌نمایش دقیق نسخهٔ شما جایگزین نشده‌اند. در صورت نیاز با نسخهٔ فعلی مقایسه کنید.
