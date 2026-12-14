@@ -31,7 +31,7 @@ SQL
     rm -rf -- "$work"
 }
 trap cleanup EXIT
-scopes=(control a b guided_control guided_site guided_resume)
+scopes=(control a b guided_control guided_site guided_resume unowned_target placement_control placement_a placement_b)
 if [[ -n "${ACHRIX_TEST_HOST_ARTIFACT:-}" ]]; then scopes+=(host_control host_site); fi
 for scope in "${scopes[@]}"; do
     role="${prefix}_$scope"; db="$role"
@@ -67,6 +67,25 @@ add_site(data,e['SITE_B'],'b','b','publication-b')
 (root/'topology.json').write_text(json.dumps(data))
 wrong=json.loads(json.dumps(data)); wrong['sites'][0]['data_pool_id']=wrong['sites'][1]['data_pool_id']
 (root/'wrong.json').write_text(json.dumps(wrong))
+rebound=json.loads(json.dumps(data))
+rebound['site_data_pools'][0]['database_url']=url('unowned_target')
+(root/'rebound.json').write_text(json.dumps(rebound))
+rebound['sites'][1]['data_pool_id']=rebound['sites'][0]['data_pool_id']
+(root/'rebound-sibling.json').write_text(json.dumps(rebound))
+# Two independently prepared physical targets compete for one as-yet
+# unclaimed dedicated pool UUID in the same disposable Control database.
+# Separate configuration directories bypass the host-local lock so the
+# native Control transaction is actually responsible for serialization.
+placement_installation=str(uuid.uuid4())
+placement_pool=str(uuid.uuid4())
+for label in ('a','b'):
+    directory=root/f'placement-{label}'
+    (directory/'private').mkdir(parents=True)
+    t={'installation_id':placement_installation,
+       'control_database_url':url('placement_control'),
+       'site_data_pools':[{'id':placement_pool,'database_url':url(f'placement_{label}')}],
+       'sites':[{'id':str(uuid.uuid4()),'data_pool_id':placement_pool,'private_root':str(directory/'private')}]}
+    (directory/'topology.json').write_text(json.dumps(t))
 offline=json.loads(json.dumps(data))
 offline['site_data_pools'][1]['database_url']=url('b')+'_missing'
 offline['sites'][1]['private_root']=str(root/'not-mounted')
@@ -84,6 +103,10 @@ if e.get('ACHRIX_TEST_HOST_ARTIFACT'):
     add_site(host,'30000000-0000-4000-8000-000000000002','host_site','host-site')
     (root/'host-empty.json').write_text(json.dumps(host))
 PY
+# The configured physical pool identities are distinct from their sites.
+read -r pool_a pool_b < <(python3 -c 'import json,sys; print(*(x["data_pool_id"] for x in json.load(open(sys.argv[1]))["sites"]))' "$ACHRIX_TOPOLOGY_FILE")
+test "$pool_a" != "$a"
+test "$pool_b" != "$b"
 unset FIXTURE_PW
 # The actual product UI participates in both one-site and expanded checks.
 resources_root="${ACHRIX_TEST_ARTIFACT_ROOT:-.}"
@@ -105,6 +128,8 @@ expect_failure() {
 ' "$scenario"
 }
 migrate() { ACHRIX_MIGRATION_TARGET="$1" "$app" migrate --force; }
+python3 tests/support/dedicated_placement.py "$app"
+
 # Bounded qualification of the future native tenant context and physical
 # admission fence. The fixture does not change the current product schema.
 tenant_owner="${prefix}_tenant_owner"
@@ -288,14 +313,16 @@ admin -d "${prefix}_a" -c "SET ROLE ${prefix}_a; CREATE TABLE migrations (id ser
 test "$(admin -At -d "${prefix}_a" -c 'SELECT count(*) FROM migrations')" = 0
 migrate "site:$a"
 migrate "site:$b"
+expect_failure wrong-enrollment-before-registration "Physical site enrollment does not match" env ACHRIX_TOPOLOGY_FILE="$work/wrong.json" ACHRIX_MIGRATION_TARGET="site:$a" "$app" migrate --force
+expect_failure site-migration-cannot-select-control "database connection \`control\` isn't defined" env ACHRIX_MIGRATION_TARGET="site:$a" "$app" migrate --database control --force
 for scope in control a b; do
     expected=10; target="site:$a"
     if [[ "$scope" = control ]]; then expected=8; target=control; elif [[ "$scope" = b ]]; then target="site:$b"; fi
     migrate "$target"
     test "$(admin -At -d "${prefix}_$scope" -c 'SELECT count(*) FROM migrations')" = "$expected"
 done
-test "$(admin -At -d "${prefix}_a" -c 'SELECT identity FROM achrix_ownership')" = "$a"
-test "$(admin -At -d "${prefix}_b" -c 'SELECT identity FROM achrix_ownership')" = "$b"
+test "$(admin -At -d "${prefix}_a" -c 'SELECT identity FROM achrix_ownership')" = "$pool_a"
+test "$(admin -At -d "${prefix}_b" -c 'SELECT identity FROM achrix_ownership')" = "$pool_b"
 test "$(admin -At -d "${prefix}_a" -c "SELECT to_regclass('public.sites') IS NULL")" = t
 # Actual role separation with distinct database ownership and grants.
 expect_failure independent-role-denial "permission denied for database" env PGPASSWORD="$pw" psql -X -h "$app_host" -p "$PGPORT" -U "${prefix}_a" -d "${prefix}_b" -c 'SELECT 1'
@@ -313,7 +340,7 @@ admin -d "${prefix}_control" -c "DROP VIEW shared_credentials; DROP TABLE theme_
 # The old registration path canonicalized origins but did not reject
 # two distinct site owners at the same address. Retain that representable
 # old state and prove atomic refusal; never guess which owner should win.
-admin -d "${prefix}_control" -c "INSERT INTO sites (id,public_origin,management_origin) VALUES ('$b','https://a.example.test','https://manage-b.example.test')" >/dev/null
+admin -d "${prefix}_control" -c "INSERT INTO sites (id,public_origin,management_origin,data_pool_id,data_epoch) VALUES ('$b','https://a.example.test','https://manage-b.example.test','$pool_b',1)" >/dev/null
 expect_failure ambiguous-retained-bindings "Ambiguous retained site bindings" migrate control
 test "$(admin -At -d "${prefix}_control" -c "SELECT count(*) FROM sites")" = 2
 test "$(admin -At -d "${prefix}_control" -c "SELECT count(*) FROM information_schema.columns WHERE table_name='sites' AND column_name IN ('public_base_path','management_base_path')")" = 0
@@ -343,6 +370,27 @@ test "$(admin -At -d "${prefix}_control" -c 'SELECT count(*) FROM accounts')" = 
 ACHRIX_TOPOLOGY_FILE="$work/single.json" cargo test --locked --test ingress_sessions postgres_initial_site -- --ignored --nocapture
 test "$(admin -At -d "${prefix}_control" -c 'SELECT count(*) FROM sites')" = 1
 test "$(admin -At -d "${prefix}_control" -c 'SELECT count(*) FROM accounts')" = 0
+# R185-01: an unregistered B must not initialize a rebound physical
+# database under A's already committed dedicated pool identity.
+retained_placement="$(admin -At -d "${prefix}_control" -c "SELECT to_jsonb(s)::text FROM sites s WHERE id='$a'")"
+retained_site_data="$(admin -At -d "${prefix}_a" -c "SELECT md5(jsonb_build_array((SELECT to_jsonb(o) FROM achrix_ownership o),(SELECT jsonb_agg(to_jsonb(e) ORDER BY site_id) FROM site_enrollments e),(SELECT jsonb_agg(to_jsonb(a) ORDER BY id) FROM accounts a),(SELECT jsonb_agg(to_jsonb(c) ORDER BY id) FROM credentials c))::text)")"
+dedicated_conflict="Dedicated data pool $pool_a is already assigned to site $a"
+expect_failure rebound-sibling-migration "$dedicated_conflict" env ACHRIX_TOPOLOGY_FILE="$work/rebound-sibling.json" ACHRIX_MIGRATION_TARGET="site:$b" "$app" migrate --force
+expect_failure rebound-sibling-status "$dedicated_conflict" env ACHRIX_TOPOLOGY_FILE="$work/rebound-sibling.json" "$app" achrix:status --site "$b"
+expect_failure rebound-sibling-setup "$dedicated_conflict" env ACHRIX_TOPOLOGY_FILE="$work/rebound-sibling.json" "$app" achrix:setup --site "$b" --no-interaction
+expect_failure rebound-sibling-registration "$dedicated_conflict" env ACHRIX_TOPOLOGY_FILE="$work/rebound-sibling.json" "$app" achrix:register-site "$b" --public-origin https://b.example.test --management-origin https://manage-b.example.test
+admin -d "${prefix}_control" -c "UPDATE sites SET enabled=false WHERE id='$a'" >/dev/null
+expect_failure rebound-disabled-owner "$dedicated_conflict" env ACHRIX_TOPOLOGY_FILE="$work/rebound-sibling.json" ACHRIX_MIGRATION_TARGET="site:$b" "$app" migrate --force
+admin -d "${prefix}_control" -c "UPDATE sites SET enabled=true WHERE id='$a'" >/dev/null
+test "$(admin -At -d "${prefix}_unowned_target" -c "SELECT to_regclass('public.migrations') IS NULL AND to_regclass('public.achrix_ownership') IS NULL AND to_regclass('public.site_enrollments') IS NULL")" = t
+test -z "$(ls -A "$work/b")"
+test "$(admin -At -d "${prefix}_control" -c 'SELECT count(*) FROM sites')" = 1
+test "$(admin -At -d "${prefix}_control" -c "SELECT to_jsonb(s)::text FROM sites s WHERE id='$a'")" = "$retained_placement"
+test "$(admin -At -d "${prefix}_a" -c "SELECT md5(jsonb_build_array((SELECT to_jsonb(o) FROM achrix_ownership o),(SELECT jsonb_agg(to_jsonb(e) ORDER BY site_id) FROM site_enrollments e),(SELECT jsonb_agg(to_jsonb(a) ORDER BY id) FROM accounts a),(SELECT jsonb_agg(to_jsonb(c) ORDER BY id) FROM credentials c))::text)")" = "$retained_site_data"
+test "$(cat "$work/a/retained.txt")" = site-data
+"$app" achrix:ready --site "$a"
+register "$a" https://a.example.test https://manage-a.example.test
+echo 'PASS: rebound sibling cannot claim retained dedicated pool; original owner data, placement and exact registration retry preserved'
 expect_failure conflicting-site-binding "Conflicting site binding ownership" register "$b" https://a.example.test https://other.example.test
 expect_failure conflicting-control-binding "Conflicting site binding ownership" register "$b" https://b.example.test https://control.other.test:8443 --management-base-path /control
 # Visible ownership marker, but no committed catalog row: model an
@@ -373,12 +421,35 @@ topology["control_management_url"]="https://manage-a.example.test/team"
 (path.parent/"conflicting-control.json").write_text(json.dumps(topology))
 PYTHON
 expect_failure conflicting-retained-control-readiness "Conflicting site binding ownership" env ACHRIX_TOPOLOGY_FILE="$work/conflicting-control.json" "$app" achrix:ready
-expect_failure wrong-database-readiness "database ownership does not match configured identity" env ACHRIX_TOPOLOGY_FILE="$work/wrong.json" "$app" achrix:ready --site "$a"
-expect_failure wrong-database-migration "database ownership does not match configured identity" env ACHRIX_TOPOLOGY_FILE="$work/wrong.json" ACHRIX_MIGRATION_TARGET="site:$a" "$app" migrate --force
+expect_failure wrong-database-readiness "Control effective data placement differs" env ACHRIX_TOPOLOGY_FILE="$work/wrong.json" "$app" achrix:ready --site "$a"
+expect_failure wrong-database-migration "Control effective data placement differs" env ACHRIX_TOPOLOGY_FILE="$work/wrong.json" ACHRIX_MIGRATION_TARGET="site:$a" "$app" migrate --force
+# Retaining a pool UUID while redirecting its connection cannot
+# initialize an already registered site's missing database.
+expect_failure rebound-readiness "database is not initialized" env ACHRIX_TOPOLOGY_FILE="$work/rebound.json" "$app" achrix:ready --site "$a"
+expect_failure rebound-setup "database is not initialized" env ACHRIX_TOPOLOGY_FILE="$work/rebound.json" "$app" achrix:status --site "$a"
+expect_failure rebound-migration "database is not initialized" env ACHRIX_TOPOLOGY_FILE="$work/rebound.json" ACHRIX_MIGRATION_TARGET="site:$a" "$app" migrate --force
+test "$(admin -At -d "${prefix}_unowned_target" -c "SELECT to_regclass('public.migrations') IS NULL AND to_regclass('public.achrix_ownership') IS NULL")" = t
+# Control's effective assignment and native enrollment must agree, not
+# merely the host mapping or physical pool ID. Refusals do not repair state.
+test "$(admin -At -d "${prefix}_control" -c "SELECT data_pool_id||':'||data_epoch FROM sites WHERE id='$a'")" = "$pool_a:1"
+test "$(admin -At -d "${prefix}_a" -c "SELECT site_id||':'||placement_epoch FROM site_enrollments")" = "$a:1"
+admin -d "${prefix}_control" -c "UPDATE sites SET data_epoch=2 WHERE id='$a'" >/dev/null
+expect_failure stale-enrollment "Physical site enrollment does not match" "$app" achrix:ready --site "$a"
+"$app" achrix:ready --site "$b"
+test "$(admin -At -d "${prefix}_control" -c "SELECT data_epoch FROM sites WHERE id='$a'")" = 2
+admin -d "${prefix}_control" -c "UPDATE sites SET data_epoch=1 WHERE id='$a'" >/dev/null
+admin -d "${prefix}_a" -c "INSERT INTO site_enrollments VALUES ('$b',1)" >/dev/null
+expect_failure unsafe-sibling-enrollment "Physical site enrollment does not match" "$app" achrix:ready --site "$a"
+test "$(admin -At -d "${prefix}_a" -c 'SELECT count(*) FROM site_enrollments')" = 2
+admin -d "${prefix}_a" -c "DELETE FROM site_enrollments WHERE site_id='$b'" >/dev/null
+admin -d "${prefix}_a" -c "UPDATE achrix_ownership SET installation_id='$b'" >/dev/null
+expect_failure wrong-installation-owner "database ownership does not match configured identity" "$app" achrix:ready --site "$a"
+admin -d "${prefix}_a" -c "UPDATE achrix_ownership SET installation_id='$control'" >/dev/null
+"$app" achrix:ready --site "$a"
 ACHRIX_TOPOLOGY_FILE="$work/offline.json" "$app" achrix:site "$b"
 expect_failure selected-site-unavailable "does not exist" env ACHRIX_TOPOLOGY_FILE="$work/offline.json" "$app" achrix:ready --site "$b"
-test "$(admin -At -d "${prefix}_a" -c 'SELECT identity FROM achrix_ownership')" = "$a"
-test "$(admin -At -d "${prefix}_b" -c 'SELECT identity FROM achrix_ownership')" = "$b"
+test "$(admin -At -d "${prefix}_a" -c 'SELECT identity FROM achrix_ownership')" = "$pool_a"
+test "$(admin -At -d "${prefix}_b" -c 'SELECT identity FROM achrix_ownership')" = "$pool_b"
 # Readiness must recognize native history drift without repairing or writing.
 admin -d "${prefix}_a" -c 'ALTER TABLE migrations RENAME TO migrations_saved' >/dev/null
 expect_failure missing-native-history "incompatible migration history" "$app" achrix:ready --site "$a"
@@ -396,7 +467,7 @@ admin -d "${prefix}_b" -c "UPDATE migrations SET migration='0001_database_owners
 admin -d "${prefix}_b" -c "DROP TABLE theme_state, theme_revisions, themes, theme_assets, public_settings_state, public_settings_revisions, editorial_edit_locks, publication_operations, publication_collections, publication_routes, publication_content, publication_state, publication_generations, publication_edges, publication_nodes, editorial_revision_media, media_representations, media_sources, media_assets, editorial_receipts, editorial_revisions, editorial_content CASCADE; DROP TABLE account_shared_link_history, accounts, credentials; DELETE FROM migrations WHERE migration IN ('0003_accounts','0007_editorial','0008_publication','0009_editorial_locks','0010_media_version_lookup','0011_public_settings','0012_theme_author','0013_themes','0015_shared_link_provenance')" >/dev/null
 migrate "site:$b"
 test "$(admin -At -d "${prefix}_control" -c 'SELECT count(*) FROM sites')" = 2
-test "$(admin -At -d "${prefix}_a" -c 'SELECT identity FROM achrix_ownership')" = "$a"
+test "$(admin -At -d "${prefix}_a" -c 'SELECT identity FROM achrix_ownership')" = "$pool_a"
 test "$(cat "$work/a/retained.txt")" = site-data
 # Exercise product account operations and native guard against these actual
 # databases. Representative fixture-only routes are absent from the installed binary.

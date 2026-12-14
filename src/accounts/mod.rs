@@ -118,12 +118,8 @@ impl Account {
 async fn connection(scope: Scope) -> Result<db::Connection> {
     let config = laravel::config();
     let topology = config.section::<Topology>();
-    if let Scope::Site(id) = scope
-        && !catalog::find(&id.to_string())
-            .await?
-            .is_some_and(|s| s.enabled)
-    {
-        return Err(laravel::abort(404));
+    if let Scope::Site(id) = scope {
+        return ownership::registered_connection(topology, id).await;
     }
     ownership::verify_ready(topology, scope).await?;
     database_connection(scope)
@@ -144,10 +140,12 @@ async fn account_by_id(scope: Scope, id: i64) -> Result<Option<Account>> {
     db::query!(conn, "SELECT id, creation_id::text AS creation_id, local_credential_id::text AS local_credential_id, shared_installation_id::text AS shared_installation_id, shared_credential_id::text AS shared_credential_id, enabled, epoch, administrator, content_read, draft_edit, theme_author FROM accounts WHERE id={id}").select_one_as().await
 }
 
-// Reuse the existing per-owned-database creation gate for short account
-// mutation transactions. Reads and password hashing remain outside it.
-// This is not an installation-wide lock: each physical owner is independent.
-pub(crate) async fn lock_mutation(tx: &mut db::Transaction<'_>) -> Result<()> {
+// Short domain mutation gates retain current authority. Site gates now
+// lock the owning enrollment row; Control keeps its installation gate.
+pub(crate) async fn lock_mutation(tx: &mut db::Transaction<'_>, scope: Scope) -> Result<()> {
+    if let Scope::Site(site) = scope {
+        return ownership::lock_site_mutation(tx, site).await;
+    }
     tx.query("SELECT singleton FROM achrix_ownership WHERE singleton FOR UPDATE")
         .scalar::<bool>()
         .await?
@@ -207,7 +205,7 @@ pub(crate) async fn admit_site_mutation(
     id: Uuid,
     capability: SiteCapability,
 ) -> Result<()> {
-    lock_mutation(tx).await?;
+    lock_mutation(tx, Scope::Site(id)).await?;
     if !catalog::find(&id.to_string())
         .await?
         .is_some_and(|site| site.enabled)

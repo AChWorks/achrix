@@ -154,6 +154,7 @@ async fn selected(auth: Auth<Principal>) -> laravel::Result<String> {
 #[validate(anyone)]
 struct PendingCreation {
     key: u64,
+    site: Option<String>,
 }
 
 async fn pending_create(
@@ -162,7 +163,7 @@ async fn pending_create(
 ) -> laravel::Result<&'static str> {
     let actor = auth.user().await?.ok_or_else(|| laravel::abort(401))?;
     let target = if actor.scope() == Scope::Control {
-        site(B)
+        form.site.as_deref().map(site).unwrap_or_else(|| site(B))
     } else {
         actor.scope()
     };
@@ -319,7 +320,13 @@ async fn gated_request(
     app.scope(async || {
         let conn = database_connection(target)?;
         let mut tx = conn.begin().await?;
-        tx.query("SELECT singleton FROM achrix_ownership WHERE singleton FOR UPDATE").scalar::<bool>().await?;
+        match target {
+            Scope::Control => { tx.query("SELECT singleton FROM achrix_ownership WHERE singleton FOR UPDATE").scalar::<bool>().await?; }
+            Scope::Site(site) => {
+                let key=site.to_string();
+                db::query!(tx,"SELECT placement_epoch FROM site_enrollments WHERE site_id={key}::uuid FOR UPDATE").scalar::<i64>().await?;
+            }
+        }
         let pending = task::spawn(async move { request.await });
         task::timeout(8.seconds(), async {
             loop {
@@ -405,6 +412,43 @@ async fn admission_regression(app: &Application, control: &Principal) -> laravel
         .json(json!({"login":"owner","password":OWNER}))
         .await;
     primary.assert_ok();
+    // Preserve the normal not-found outcome for missing/disabled sites,
+    // without treating them as provisioning candidates. A disabled site
+    // remains a retained pool owner, even if its protected binding differs.
+    let absent = id(114).to_string();
+    app.post("/control/pending-create")
+        .with_cookies_from(&primary)
+        .json(json!({"key":114,"site":absent}))
+        .await
+        .assert_not_found();
+    let old_pool: String = app.scope(async || {
+        let control = db::connection("control")?;
+        let pool = control.query("SELECT data_pool_id::text FROM sites WHERE id='10000000-0000-4000-8000-000000000003'").scalar().await?
+            .ok_or_else(|| laravel::Error::msg("Missing fixture site"))?;
+        let drifted = id(115).to_string();
+        db::query!(control, "UPDATE sites SET enabled=false,data_pool_id={drifted}::uuid WHERE id={B}::uuid").statement().await?;
+        Ok::<String, laravel::Error>(pool)
+    }).await?;
+    app.post("/control/pending-create")
+        .with_cookies_from(&primary)
+        .json(json!({"key":115}))
+        .await
+        .assert_not_found();
+    app.scope(async || {
+        let control = db::connection("control")?;
+        db::query!(
+            control,
+            "UPDATE sites SET enabled=true,data_pool_id={old_pool}::uuid WHERE id={B}::uuid"
+        )
+        .statement()
+        .await?;
+        Ok::<(), laravel::Error>(())
+    })
+    .await?;
+    assert_absent(app, site(B), &[114, 115]).await?;
+    println!(
+        "PASS: absent and disabled sites retain ordinary runtime not-found behavior without admitting writes"
+    );
     let response = gated_request(
         app,
         site(A),
@@ -449,8 +493,36 @@ async fn admission_regression(app: &Application, control: &Principal) -> laravel
     )
     .await?;
     response.assert_status(404);
+    // A real already-waiting owning operation cannot admit against a
+    // newly fenced physical epoch merely because its earlier readiness
+    // observation was valid. The fixture changes only the disposable
+    // site enrollment; Control still retains the previous assignment.
+    let response = gated_request(
+        app,
+        site(B),
+        app.post("/control/pending-create")
+            .with_cookies_from(&primary)
+            .json(json!({"key":113})),
+        async || {
+            database_connection(site(B))?
+                .query("UPDATE site_enrollments SET placement_epoch=2")
+                .statement()
+                .await?;
+            Ok(())
+        },
+    )
+    .await?;
+    response.assert_status(500);
+    app.scope(async || {
+        database_connection(site(B))?
+            .query("UPDATE site_enrollments SET placement_epoch=1")
+            .statement()
+            .await?;
+        Ok::<(), laravel::Error>(())
+    })
+    .await?;
     assert_absent(app, site(A), &[110, 111]).await?;
-    assert_absent(app, site(B), &[112, 121]).await?;
+    assert_absent(app, site(B), &[112, 113, 121]).await?;
     app.get("/control/who")
         .with_cookies_from(&primary)
         .await

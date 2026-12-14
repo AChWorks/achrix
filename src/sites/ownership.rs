@@ -12,7 +12,10 @@ use laravel::{
 struct Ownership {
     kind: String,
     identity: String,
+    installation: String,
 }
+
+pub(crate) const INITIAL_PLACEMENT_EPOCH: i64 = 1;
 
 /// Non-secret physical identity observed by the native PostgreSQL
 /// connection. The direct-host profile permits a database restart, but a
@@ -221,6 +224,23 @@ pub(crate) async fn inspect(
     scope: Scope,
     allow_initial: bool,
 ) -> Result<migrations::Progress> {
+    inspect_at_epoch(
+        connection,
+        topology,
+        scope,
+        allow_initial,
+        INITIAL_PLACEMENT_EPOCH,
+    )
+    .await
+}
+
+pub(crate) async fn inspect_at_epoch(
+    connection: &Connection,
+    topology: &Topology,
+    scope: Scope,
+    allow_initial: bool,
+    epoch: i64,
+) -> Result<migrations::Progress> {
     require_owned_role(connection).await?;
     if !connection.schema().has_table("achrix_ownership").await? {
         if !allow_initial {
@@ -234,21 +254,34 @@ pub(crate) async fn inspect(
     }
     let ownership: Ownership = connection
         .query(
-            "SELECT kind, identity::text AS identity FROM public.achrix_ownership WHERE singleton",
+            "SELECT kind, identity::text AS identity, installation_id::text AS installation FROM public.achrix_ownership WHERE singleton",
         )
         .select_one_as()
         .await?
         .ok_or_else(|| Error::msg("Database ownership record missing"))?;
-    if ownership.kind != scope.kind() || ownership.identity != topology.identity(scope).to_string()
+    if ownership.kind != scope.kind()
+        || ownership.identity != topology.database_identity(scope)?.to_string()
+        || ownership.installation != topology.identity(Scope::Control).to_string()
     {
         return Err(Error::msg(format!(
             "{}: database ownership does not match configured identity",
             connection.name()
         )));
     }
+    if let Scope::Site(site) = scope {
+        let site = site.to_string();
+        // Existing domain tables are dedicated, so enrollment of any
+        // sibling is not safe even when the physical pool owner matches.
+        let admitted = db::query!(connection, "SELECT count(*) = 1 AND coalesce(bool_and(site_id = {site}::uuid AND placement_epoch = {epoch}), false) FROM public.site_enrollments").scalar::<bool>().await?;
+        if admitted != Some(true) {
+            return Err(Error::msg(
+                "Physical site enrollment does not match the selected site and placement epoch",
+            ));
+        }
+    }
     let progress = migrations::progress(connection, scope).await?;
     if progress.ready() && scope == Scope::Control {
-        connection.query("SELECT id, public_origin, public_base_path, management_origin, management_base_path, enabled, preview_origin FROM public.sites WHERE false")
+        connection.query("SELECT id, public_origin, public_base_path, management_origin, management_base_path, enabled, preview_origin, data_pool_id, data_epoch FROM public.sites WHERE false")
             .select().await.map_err(|e| e.context("Incompatible Control catalog"))?;
     }
     Ok(progress)
@@ -266,13 +299,83 @@ pub async fn verify(
         .ready())
 }
 
+/// Ordinary runtime acquisition uses the committed Control placement and
+/// current enabled state in one catalog observation. Prepared destinations
+/// are available only through the protected provisioning/recovery paths.
+pub(crate) async fn registered_connection(
+    topology: &Topology,
+    site: uuid::Uuid,
+) -> Result<Connection> {
+    let placement = super::catalog::registered_dedicated_placement(topology, site)
+        .await?
+        .ok_or_else(|| laravel::abort(404))?;
+    let connection = placement.connection(topology, site)?;
+    require_ready(&connection, topology, Scope::Site(site), placement.epoch).await?;
+    Ok(connection)
+}
+
 pub async fn verify_ready(topology: &Topology, scope: Scope) -> Result<()> {
+    let epoch = match scope {
+        Scope::Site(site) => match super::catalog::dedicated_placement(topology, site).await? {
+            Some(placement) => placement.epoch,
+            // Only protected provisioning and recovery use unregistered
+            // targets. Ordinary accounts require a live catalog record.
+            None => INITIAL_PLACEMENT_EPOCH,
+        },
+        Scope::Control => INITIAL_PLACEMENT_EPOCH,
+    };
     let connection = database_connection(scope)?;
-    if !verify(&connection, topology, scope, false).await? {
+    require_ready(&connection, topology, scope, epoch).await
+}
+
+async fn require_ready(
+    connection: &Connection,
+    topology: &Topology,
+    scope: Scope,
+    epoch: i64,
+) -> Result<()> {
+    if !inspect_at_epoch(connection, topology, scope, false, epoch)
+        .await?
+        .ready()
+    {
         return Err(Error::msg(format!(
             "{}: incomplete migration state; explicit forward migration required",
             connection.name()
         )));
+    }
+    Ok(())
+}
+
+/// The existing short account/domain mutation gate belongs to the logical
+/// site, not its physical pool. Read the actual enrolled epoch while
+/// holding the native row lock through transaction commit.
+pub(crate) async fn lock_site_mutation(
+    tx: &mut db::Transaction<'_>,
+    site: uuid::Uuid,
+) -> Result<()> {
+    let config = laravel::config();
+    let topology = config.section::<Topology>();
+    let pool = topology.site_data_pool(site)?.to_string();
+    let installation = topology.identity(Scope::Control).to_string();
+    let key = site.to_string();
+    let epoch = db::query!(tx, "SELECT e.placement_epoch FROM public.site_enrollments e JOIN public.achrix_ownership o ON o.singleton WHERE e.site_id={key}::uuid AND o.kind='site' AND o.identity={pool}::uuid AND o.installation_id={installation}::uuid AND NOT EXISTS (SELECT 1 FROM public.site_enrollments sibling WHERE sibling.site_id<>e.site_id) FOR UPDATE OF e").scalar::<i64>().await?
+        .ok_or_else(|| Error::msg("Physical site enrollment does not match the selected site and placement epoch"))?;
+    let expected = match super::catalog::dedicated_placement(topology, site).await? {
+        Some(placement) => placement.epoch,
+        // Unregistered writes are only possible through the explicitly
+        // protected independent restore access/publication operations.
+        None if config
+            .get::<crate::lifecycle::OfflineMaintenance>()
+            .is_some() =>
+        {
+            INITIAL_PLACEMENT_EPOCH
+        }
+        None => return Err(laravel::abort(404)),
+    };
+    if epoch != expected {
+        return Err(Error::msg(
+            "Physical site enrollment does not match the selected site and placement epoch",
+        ));
     }
     Ok(())
 }

@@ -85,7 +85,7 @@ with zipfile.ZipFile(d/'site.zip') as z:
     m=json.loads(z.read('manifest.json'))
     assert set(z.namelist())=={'manifest.json','site.dump','private.tar.gz','publication.tar.gz'}
     assert m['site']==os.environ['SITE_A'] and m['source_installation']==os.environ['CONTROL_ID']
-    assert m['format']=='achrix-site-capture-v1' and m['session_idle_minutes']==480
+    assert m['format']=='achrix-site-capture-v2' and m['session_idle_minutes']==480
     assert set(m['components'])=={'site.dump','private.tar.gz','publication.tar.gz'}
     assert 'database_url' not in json.dumps(m) and 'APP_KEY' not in json.dumps(m)
     with zipfile.ZipFile(d/'tampered.zip','w',allowZip64=True) as bad:
@@ -195,8 +195,30 @@ add_site(e['SITE_A'],e['CAPTURE_NEW_SITE'],'destination/private','destination/pu
 add_site(e['CAPTURE_UNPUBLISHED_ID'],e['CAPTURE_NEW_UNPUBLISHED'],'destination/unpublished')
 add_site(e['CAPTURE_EXECUTABLE_ID'],e['CAPTURE_NEW_EXECUTABLE'],'destination/executable-private','destination/executable-publication')
 p=d/'destination/topology.json';p.write_text(json.dumps(t));p.chmod(0o600)
+# Try an actual portable capture for a different, unregistered site on
+# the source Control's already claimed pool identity rebound to an empty
+# destination database. Source and destination Installation IDs differ.
+source_pool=next(x['data_pool_id'] for x in source['sites'] if x['id']==e['SITE_A'])
+next(x for x in source['site_data_pools'] if x['id']==source_pool)['database_url']=url(e['CAPTURE_NEW_UNPUBLISHED'])
+source['sites'].append({'id':e['CAPTURE_UNPUBLISHED_ID'],'data_pool_id':source_pool,'private_root':str(d/'destination/unpublished')})
+(d/'source-rebound.json').write_text(json.dumps(source))
 PY
 unset CAPTURE_NEW_PASSWORD
+# R185-01: both read-only review and execution must refuse before any
+# native restore or destination root effect. Use the same real capture
+# and empty target that will subsequently restore on an independent pool.
+source_claim="$(admin -At -d "${FIXTURE_PREFIX}_control" -c "SELECT to_jsonb(s)::text FROM sites s WHERE id='$SITE_A'")"
+source_pool="$(admin -At -d "${FIXTURE_PREFIX}_control" -c "SELECT data_pool_id FROM sites WHERE id='$SITE_A'")"
+source_database="$(admin -At -d "${FIXTURE_PREFIX}_a" -c "SELECT to_jsonb(o)::text FROM achrix_ownership o")"
+diagnostic="Dedicated data pool $source_pool is already assigned to site $SITE_A"
+expect_failure restore-rebound-sibling-plan "$diagnostic" env ACHRIX_TOPOLOGY_FILE="$d/source-rebound.json" "$app" achrix:restore-site --site "$unpublished_id" --bundle "$d/unpublished.zip" --sha256 "$unpublished_sha" --plan
+expect_failure restore-rebound-sibling-apply "$diagnostic" env ACHRIX_TOPOLOGY_FILE="$d/source-rebound.json" "$app" achrix:restore-site --site "$unpublished_id" --bundle "$d/unpublished.zip" --sha256 "$unpublished_sha"
+test "$(admin -At -d "$new_unpublished" -c "SELECT to_regclass('public.achrix_ownership') IS NULL AND to_regclass('public.site_enrollments') IS NULL AND to_regclass('public.migrations') IS NULL")" = t
+test -z "$(ls -A "$d/destination/unpublished")"
+test "$(admin -At -d "${FIXTURE_PREFIX}_control" -c "SELECT to_jsonb(s)::text FROM sites s WHERE id='$SITE_A'")" = "$source_claim"
+test "$(admin -At -d "${FIXTURE_PREFIX}_a" -c "SELECT to_jsonb(o)::text FROM achrix_ownership o")" = "$source_database"
+"$app" achrix:ready --site "$SITE_A"
+echo 'PASS: dedicated pool conflict refuses independent restore before effects; original owner remains usable'
 export ACHRIX_TOPOLOGY_FILE="$d/destination/topology.json"
 export APP_KEY="base64:$(python3 -c 'import base64,secrets;print(base64.b64encode(secrets.token_bytes(32)).decode())')"
 ACHRIX_MIGRATION_TARGET=control "$app" migrate --force
@@ -224,6 +246,10 @@ p=json.load(open(sys.argv[1]))
 assert p["sha256"]==sys.argv[2] and p["review_digest"]==sys.argv[3]
 assert p["recovered_from"]=="empty" and p["source_installation"]!=p["installation"]
 PYRESTORE
+destination_pool="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["sites"][0]["data_pool_id"])' "$ACHRIX_TOPOLOGY_FILE")"
+test "$(admin -At -d "$new_site" -c 'SELECT identity FROM achrix_ownership')" = "$destination_pool"
+test "$(admin -At -d "$new_site" -c 'SELECT installation_id FROM achrix_ownership')" = 40000000-0000-4000-8000-000000000001
+test "$(admin -At -d "$new_site" -c 'SELECT site_id||chr(58)||placement_epoch FROM site_enrollments')" = "$SITE_A:1"
 echo 'PASS: exact native restore review, stale review refusal, reader drain before database effect and structured completion'
 test "$(admin -At -d "$new_control" -c 'SELECT count(*) FROM sites')" = 0
 test "$(admin -At -d "$new_site" -c "SELECT obj_description('public.achrix_ownership'::regclass,'pg_class')")" = "achrix-independent-restore-v1:40000000-0000-4000-8000-000000000001:$SITE_A:$sha:verified:480"
@@ -254,7 +280,12 @@ def query(database,sql):
 a=os.environ['FIXTURE_PREFIX']+'_a'; b=os.environ['CAPTURE_NEW_SITE']
 tables=query(a,"SELECT tablename FROM pg_tables WHERE schemaname='public' ORDER BY tablename").splitlines()
 assert tables==query(b,"SELECT tablename FROM pg_tables WHERE schemaname='public' ORDER BY tablename").splitlines()
-for table in tables:
+# Physical ownership and enrollment are destination-local in Capture v2.
+# Verify them explicitly above, rather than expecting source row equality.
+assert query(a,"SELECT identity FROM achrix_ownership") != query(b,"SELECT identity FROM achrix_ownership")
+assert query(a,"SELECT installation_id FROM achrix_ownership") != query(b,"SELECT installation_id FROM achrix_ownership")
+portable_tables=[table for table in tables if table not in ('achrix_ownership','site_enrollments')]
+for table in portable_tables:
     ident='"'+table.replace('"','""')+'"'
     sql=f"SELECT md5(coalesce(string_agg(to_jsonb(t)::text, E'\\n' ORDER BY to_jsonb(t)::text),'')) FROM public.{ident} t"
     assert query(a,sql)==query(b,sql),table
@@ -276,7 +307,7 @@ def inspect(root):
     return entries,sorted(sorted(paths) for paths in links.values() if len(paths)>1)
 for old,new in [('a','private'),('publication-a','publication')]:
     assert inspect(source/old)==inspect(d/'destination'/new),old
-print(f'PASS: product independent restore, {len(tables)} exact authoritative table snapshots, sequence state, owned file bytes, symbolic and hard-link relations')
+print(f'PASS: product independent restore, {len(portable_tables)} exact portable table snapshots, destination-local physical identity, sequence state, owned file bytes, symbolic and hard-link relations')
 PY
 readarray -t bindings < <(python3 - <<'PY'
 import json,os,pathlib

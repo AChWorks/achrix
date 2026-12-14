@@ -44,7 +44,23 @@ impl Observed {
         inventory: Vec<catalog::Site>,
     ) -> Result<Self> {
         let scope = Scope::Site(id);
-        let site = ownership::inspect(&database_connection(scope)?, topology, scope, true).await?;
+        let placement = if control.has("0002_control_catalog") {
+            catalog::dedicated_placement(topology, id).await?
+        } else {
+            None
+        };
+        let epoch = match &placement {
+            Some(placement) => placement.epoch,
+            None => ownership::INITIAL_PLACEMENT_EPOCH,
+        };
+        let site = ownership::inspect_at_epoch(
+            &database_connection(scope)?,
+            topology,
+            scope,
+            placement.is_none(),
+            epoch,
+        )
+        .await?;
         let config = laravel::config();
         for (target, progress) in [(Scope::Control, &control), (scope, &site)] {
             if !progress.ready() {
@@ -403,8 +419,13 @@ async fn host_plan(app: &Application) -> Result<()> {
     for site in inventory {
         let id = parse_id(&site.id)?;
         let scope = Scope::Site(id);
+        let placement = catalog::dedicated_placement(topology, id)
+            .await?
+            .ok_or_else(|| Error::msg("Registered site data placement missing"))?;
         let connection = database_connection(scope)?;
-        let progress = ownership::inspect(&connection, topology, scope, false).await?;
+        let progress =
+            ownership::inspect_at_epoch(&connection, topology, scope, false, placement.epoch)
+                .await?;
         crate::app::verify_migration_artifact(topology, scope, &config.app.base_path)?;
         private_root::verify(topology, id)?;
         private_root::verify_publication(topology, id)?;

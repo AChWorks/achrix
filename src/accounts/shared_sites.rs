@@ -39,7 +39,7 @@ pub(crate) async fn reconcile_registered_site(site: Uuid) -> Result<()> {
     let install = installation().to_string();
     let site = site.to_string();
     conn.transaction(async |tx| {
-        lock_mutation(tx).await?;
+        lock_mutation(tx, scope).await?;
         let ids: Vec<String> = db::query!(tx, "SELECT shared_credential_id::text FROM accounts WHERE shared_installation_id={install}::uuid").select_as().await?;
         let control = connection(Scope::Control).await?;
         // The current installation's existing credentials alone may become

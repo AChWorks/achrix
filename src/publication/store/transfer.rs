@@ -242,15 +242,25 @@ pub(crate) async fn verify_transferred_projection(
 
 /// Resume an exact durable host operation. Never select an unrelated
 /// prepared root; a selected root is confirmed rather than rolled back.
+struct TransferIntent<'a> {
+    key: &'a str,
+    expected: &'a str,
+    bindings: &'a TransferBindings,
+}
+
 async fn resume(
+    site: Uuid,
     conn: &db::Connection,
     tree: &Tree,
     op: &Operation,
-    key: &str,
-    expected: &str,
-    bindings: &TransferBindings,
+    intent: TransferIntent<'_>,
     target: Result<Target>,
 ) -> Result<Applied> {
+    let TransferIntent {
+        key,
+        expected,
+        bindings,
+    } = intent;
     if op.actor_key != key
         || op.expected_generation.as_deref() != Some(expected)
         || op.delta.get("replaced_routes").is_none()
@@ -291,7 +301,7 @@ async fn resume(
         ));
     }
     conn.transaction(async |tx| {
-        accounts::lock_mutation(tx).await?;
+        accounts::lock_mutation(tx, Scope::Site(site)).await?;
         let s = state(conn).await?;
         if s.active_generation != op.expected_generation {
             return Err(conflict("publication_generation_unknown"));
@@ -404,7 +414,16 @@ pub(crate) async fn prepare_transferred_publication(
     );
     if let Some(retained) = operation(&conn, &op).await? {
         return resume(
-            &conn, &tree, &retained, &key, &expected, &bindings, proposal,
+            site,
+            &conn,
+            &tree,
+            &retained,
+            TransferIntent {
+                key: &key,
+                expected: &expected,
+                bindings: &bindings,
+            },
+            proposal,
         )
         .await;
     }
@@ -424,7 +443,7 @@ pub(crate) async fn prepare_transferred_publication(
     // an unselected draft. Confirm only that existing effect before the
     // operator's expected-generation comparison.
     conn.transaction(async |tx| {
-        accounts::lock_mutation(tx).await?;
+        accounts::lock_mutation(tx, Scope::Site(site)).await?;
         let s = state(&conn).await?;
         let actual = tree.active()?;
         if actual != optional_id(s.root_id)? {
@@ -499,7 +518,7 @@ pub(crate) async fn prepare_transferred_publication(
     .await??;
     let generation = Uuid::new_v4().to_string();
     conn.transaction(async |tx| {
-        accounts::lock_mutation(tx).await?;
+        accounts::lock_mutation(tx, Scope::Site(site)).await?;
         let current = state(&conn).await?;
         if current.active_generation != s.active_generation
             || current.intent_version != s.intent_version
@@ -528,7 +547,16 @@ pub(crate) async fn prepare_transferred_publication(
     );
     let tree = Tree::open(path)?;
     resume(
-        &conn, &tree, &retained, &key, &expected, &bindings, proposal,
+        site,
+        &conn,
+        &tree,
+        &retained,
+        TransferIntent {
+            key: &key,
+            expected: &expected,
+            bindings: &bindings,
+        },
+        proposal,
     )
     .await
 }
