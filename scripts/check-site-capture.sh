@@ -258,7 +258,12 @@ def query(database,sql):
 a=os.environ['FIXTURE_PREFIX']+'_a'; b=os.environ['CAPTURE_NEW_SITE']
 tables=query(a,"SELECT tablename FROM pg_tables WHERE schemaname='public' ORDER BY tablename").splitlines()
 assert tables==query(b,"SELECT tablename FROM pg_tables WHERE schemaname='public' ORDER BY tablename").splitlines()
-for table in tables:
+# Physical ownership and enrollment are destination-local in Capture v2.
+# Verify them explicitly above, rather than expecting source row equality.
+assert query(a,"SELECT identity FROM achrix_ownership") != query(b,"SELECT identity FROM achrix_ownership")
+assert query(a,"SELECT installation_id FROM achrix_ownership") != query(b,"SELECT installation_id FROM achrix_ownership")
+portable_tables=[table for table in tables if table not in ('achrix_ownership','site_enrollments')]
+for table in portable_tables:
     ident='"'+table.replace('"','""')+'"'
     sql=f"SELECT md5(coalesce(string_agg(to_jsonb(t)::text, E'\\n' ORDER BY to_jsonb(t)::text),'')) FROM public.{ident} t"
     assert query(a,sql)==query(b,sql),table
@@ -280,7 +285,7 @@ def inspect(root):
     return entries,sorted(sorted(paths) for paths in links.values() if len(paths)>1)
 for old,new in [('a','private'),('publication-a','publication')]:
     assert inspect(source/old)==inspect(d/'destination'/new),old
-print(f'PASS: product independent restore, {len(tables)} exact authoritative table snapshots, sequence state, owned file bytes, symbolic and hard-link relations')
+print(f'PASS: product independent restore, {len(portable_tables)} exact portable table snapshots, destination-local physical identity, sequence state, owned file bytes, symbolic and hard-link relations')
 PY
 readarray -t bindings < <(python3 - <<'PY'
 import json,os,pathlib
