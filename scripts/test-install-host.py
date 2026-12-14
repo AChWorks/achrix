@@ -322,7 +322,7 @@ class FirstUseTests(unittest.TestCase):
         url = urlsplit(pool["runtime_database_url"])
         database = url.path[1:]
         marker = "AChrix installation " + self.state["installation"] + " site runtime|true"
-        owner = {"role": database, "database_oid": 101, "address": "127.0.0.1", "port": 5432}
+        owner = {"role": database, "database": database, "database_oid": 101, "address": "127.0.0.1", "port": 5432, "server_version": "170012", "server_started": "1797000000.000000"}
         runtime = {**owner, "role": url.username, "restricted": True}
         cluster = {**self.cluster, "owner": "postgres"}
         probe = Mock(return_value=runtime)
@@ -381,57 +381,79 @@ class FirstUseTests(unittest.TestCase):
         self.assertEqual(changed['site'], state['site'])
         self.assertEqual(changed['management_url'], 'https://first.test/manage')
 
+    @staticmethod
+    def remote_identities():
+        control = {"database": "control", "database_oid": 100, "role": "control",
+                   "address": "127.0.0.1", "port": 5432, "server_version": "170012",
+                   "server_started": "1797000000.000000", "owned": True}
+        site = {**control, "database": "site", "database_oid": 101, "role": "site"}
+        runtime = {**site, "role": "runtime", "restricted": True, "owned": False}
+        return control, site, runtime
+
     def test_remote_input_retries_only_unresolved_connection(self):
-        control = {"database_oid": 100, "role": "control", "address": "127.0.0.1", "port": 5432}
-        site = {**control, "database_oid": 101, "role": "site"}
-        inputs = ["control-fixture", "unresolved-fixture", "same-owner-fixture", "site-fixture"]
-        with patch.object(installer, "secret_input", side_effect=inputs) as ask, \
-                redirect_stdout(StringIO()) as output:
-            from unittest.mock import Mock
-            probe = Mock(side_effect=[control, installer.InstallError("private fixture detail"), control, site])
+        from unittest.mock import Mock
+        control, site, runtime = self.remote_identities()
+        inputs = ["control-fixture", "unresolved-fixture", "same-owner-fixture", "site-fixture",
+                  "site-fixture", "wrong-db-fixture", "privileged-fixture", "wrong-cluster-fixture",
+                  "control-role-fixture", "runtime-fixture"]
+        with patch.object(installer, "secret_input", side_effect=inputs) as ask, redirect_stdout(StringIO()) as output:
+            probe = Mock(side_effect=[control, installer.InstallError("private fixture detail"), control, site,
+                         {**runtime, "database_oid": 999},
+                         {**runtime, "restricted": False},
+                         {**runtime, "server_started": "1797000001.000000"},
+                         {**runtime, "role": control["role"]},
+                         runtime])
             result = installer.collect_remote_urls(probe)
-        self.assertEqual(result, {"control": inputs[0], "site": inputs[-1]})
-        self.assertEqual([x.args[0] for x in probe.call_args_list], inputs)
+        self.assertEqual(result, {"control": inputs[0], "site": inputs[3], "site_runtime": inputs[-1]})
+        self.assertEqual([x.args[0] for x in probe.call_args_list], inputs[:4] + inputs[5:])
+        self.assertTrue(all(x.kwargs == {"runtime": True} for x in probe.call_args_list[4:]))
         self.assertEqual(sum("Control" in x.args[0] for x in ask.call_args_list), 1)
+        self.assertIn("Existing Site runtime database URL (hidden)", ask.call_args_list[-1].args[0])
         self.assertNotIn("private fixture detail", output.getvalue())
         for value in inputs:
             self.assertNotIn(value, output.getvalue())
 
     def test_remote_input_back_and_cancel_preserve_accepted_input_only_in_memory(self):
-        control = {"database_oid": 100, "role": "control", "address": "127.0.0.1", "port": 5432}
-        site = {**control, "database_oid": 101, "role": "site"}
         from unittest.mock import Mock
-        with patch.object(installer, "secret_input", side_effect=["first-fixture", ":back", "", "second-fixture"]), \
-                redirect_stdout(StringIO()):
-            probe = Mock(side_effect=[control, control, site])
+        control, site, runtime = self.remote_identities()
+        with patch.object(installer, "secret_input", side_effect=[
+                "first-fixture", ":back", "", "second-fixture", ":back", "", "third-fixture"]), redirect_stdout(StringIO()):
+            probe = Mock(side_effect=[control, control, site, site, runtime])
             self.assertEqual(installer.collect_remote_urls(probe),
-                             {"control": "first-fixture", "site": "second-fixture"})
+                             {"control": "first-fixture", "site": "second-fixture", "site_runtime": "third-fixture"})
             self.assertEqual([x.args[0] for x in probe.call_args_list],
-                             ["first-fixture", "first-fixture", "second-fixture"])
-        with patch.object(installer, "secret_input", side_effect=["first-fixture", ":cancel"]):
+                             ["first-fixture", "first-fixture", "second-fixture", "second-fixture", "third-fixture"])
+        with patch.object(installer, "secret_input", side_effect=["first-fixture", "second-fixture", ":cancel"]):
             with self.assertRaises(installer.InstallCancelled):
-                installer.collect_remote_urls(lambda _: control)
+                installer.collect_remote_urls(Mock(side_effect=[control, site]))
         self.assertEqual(self.events, [])
         self.assertIsNone(self.durable)
 
-    def test_remote_pair_is_anchored_only_after_both_validate(self):
-        self.state["database"] = "remote"
-        control = {"database_oid": 100, "role": "control", "address": "127.0.0.1", "port": 5432}
-        site = {**control, "database_oid": 101, "role": "site"}
+    def test_remote_topology_is_anchored_only_after_all_three_validate(self):
         from unittest.mock import Mock
-        probe = Mock(side_effect=[control, installer.InstallError("unresolved"), site])
-        with patch.object(installer, "secret_input", side_effect=["control-fixture", "bad-fixture", "site-fixture"]), \
-                redirect_stdout(StringIO()):
-            result = installer.prepare_topology(self.state, self.account, None,
-                                                self.state_path, self.path, probe)
+        self.state["database"] = "remote"
+        control, site, runtime = self.remote_identities()
+        probe = Mock(side_effect=[control, installer.InstallError("unresolved"), site, runtime])
+        with patch.object(installer, "secret_input", side_effect=["control-fixture", "bad-fixture", "site-fixture", "runtime-fixture"]), redirect_stdout(StringIO()):
+            result = installer.prepare_topology(self.state, self.account, None, self.state_path, self.path, probe)
         self.assertEqual(result["control_database_url"], "control-fixture")
         pool = result["site_data_pools"][0]
         self.assertEqual(pool["database_url"], "site-fixture")
+        self.assertEqual(pool["runtime_database_url"], "runtime-fixture")
         self.assertEqual(result["sites"][0]["data_pool_id"], pool["id"])
         self.assertNotEqual(pool["id"], result["sites"][0]["id"])
         self.assertEqual(self.events, ["record", "publish", "record"])
         self.assertNotIn("pending_topology", self.durable)
         self.assertEqual(self.durable["topology_digest"], hashlib.sha256(self.files[self.path]).hexdigest())
+        original = self.files[self.path]
+        probe = Mock(side_effect=[control, site, runtime, control, site, installer.InstallError("invalid retained credentials")])
+        with patch.object(installer, "secret_input") as ask:
+            self.assertEqual(installer.prepare_topology(self.state, self.account, None, self.state_path, self.path, probe), result)
+            with self.assertRaises(installer.InstallError):
+                installer.prepare_topology(self.state, self.account, None, self.state_path, self.path, probe)
+            ask.assert_not_called()
+        self.assertEqual(self.files[self.path], original)
+        self.assertEqual(self.events, ["record", "publish", "record"])
 
     def test_early_preview_drops_identity_and_has_no_private_inputs(self):
         selection = SimpleNamespace(source_commit="b" * 40, target="x86_64-unknown-linux-gnu",
@@ -1368,7 +1390,7 @@ class NativePublicationLayoutTests(unittest.TestCase):
             with patch.object(installer, "HOME", home), patch.object(
                     installer, "user_run", side_effect=lambda account, argv: run(account, *argv)):
                 root = installer.direct_publication_root(state)
-                topology = installer.initial_topology(state, {"control": "fixture-control", "site": "fixture-site"})
+                topology = installer.initial_topology(state, {"control": "fixture-control", "site": "fixture-site", "site_runtime": "fixture-runtime"})
                 # Simulate interruption just before the root-owned empty
                 # staging parent was handed to its runtime account.
                 root.parent.parent.mkdir(mode=0o700)

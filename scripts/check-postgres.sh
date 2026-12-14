@@ -16,6 +16,7 @@ control=10000000-0000-4000-8000-000000000001
 a=10000000-0000-4000-8000-000000000002
 b=10000000-0000-4000-8000-000000000003
 pw="$(python3 -c 'import secrets; print(secrets.token_hex(24))')"
+runtime_pw="$(python3 -c 'import secrets; print(secrets.token_hex(24))')"
 roles=() dbs=() server=
 admin() { psql -X -v ON_ERROR_STOP=1 "$@"; }
 cleanup() {
@@ -48,9 +49,11 @@ SQL
 done
 # Actual product site operations use independent limited logins; the
 # disposable owner remains available solely for lifecycle and assertions.
-for scope in a b guided_site guided_resume; do
+runtime_scopes=(a b guided_site guided_resume placement_a placement_b unowned_target)
+if [[ -n "${ACHRIX_TEST_HOST_ARTIFACT:-}" ]]; then runtime_scopes+=(host_site); fi
+for scope in "${runtime_scopes[@]}"; do
     role="${prefix}_${scope}_runtime"
-    admin -d postgres -v role="$role" -v password="$pw" -v db="${prefix}_$scope" <<'SQL' >/dev/null
+    admin -d postgres -v role="$role" -v password="$runtime_pw" -v db="${prefix}_$scope" <<'SQL' >/dev/null
 CREATE ROLE :"role" LOGIN PASSWORD :'password' NOSUPERUSER NOBYPASSRLS;
 GRANT CONNECT ON DATABASE :"db" TO :"role";
 SQL
@@ -60,16 +63,16 @@ mkdir "$work/a" "$work/b" "$work/guided-site" "$work/guided-resume" "$work/publi
 export APP_ENV=local APP_DEBUG=false APP_NAME=AChrix APP_BASE_PATH="$work"
 export APP_KEY="base64:$(python3 -c 'import base64,secrets;print(base64.b64encode(secrets.token_bytes(32)).decode())')"
 export ACHRIX_TOPOLOGY_FILE="$work/topology.json"
-export CONTROL_ID="$control" SITE_A="$a" SITE_B="$b" FIXTURE_PREFIX="$prefix" FIXTURE_PW="$pw" FIXTURE_HOST="$app_host" FIXTURE_DIR="$work"
+export CONTROL_ID="$control" SITE_A="$a" SITE_B="$b" FIXTURE_PREFIX="$prefix" FIXTURE_PW="$pw" FIXTURE_RUNTIME_PW="$runtime_pw" FIXTURE_HOST="$app_host" FIXTURE_DIR="$work"
 python3 - <<'PY'
 import os,json,pathlib,uuid
 e=os.environ; root=pathlib.Path(e['FIXTURE_DIR'])
 def url(scope): return f"postgres://{e['FIXTURE_PREFIX']}_{scope}:{e['FIXTURE_PW']}@{e['FIXTURE_HOST']}:{e['PGPORT']}/{e['FIXTURE_PREFIX']}_{scope}"
+def runtime_url(scope):
+    return f"postgres://{e['FIXTURE_PREFIX']}_{scope}_runtime:{e['FIXTURE_RUNTIME_PW']}@{e['FIXTURE_HOST']}:{e['PGPORT']}/{e['FIXTURE_PREFIX']}_{scope}"
 def add_site(topology, identity, scope, private, publication=None):
     pool=str(uuid.uuid4())
-    physical={'id':pool,'database_url':url(scope)}
-    if scope in ('a','b','guided_site','guided_resume'):
-        physical['runtime_database_url']=f"postgres://{e['FIXTURE_PREFIX']}_{scope}_runtime:{e['FIXTURE_PW']}@{e['FIXTURE_HOST']}:{e['PGPORT']}/{e['FIXTURE_PREFIX']}_{scope}"
+    physical={'id':pool,'database_url':url(scope),'runtime_database_url':runtime_url(scope)}
     topology.setdefault('site_data_pools', []).append(physical)
     binding={'id':identity,'data_pool_id':pool,'private_root':str(root/private)}
     if publication is not None: binding['publication_root']=str(root/publication)
@@ -78,10 +81,25 @@ data={'installation_id':e['CONTROL_ID'],'control_database_url':url('control'),'c
 add_site(data,e['SITE_A'],'a','a','publication-a')
 add_site(data,e['SITE_B'],'b','b','publication-b')
 (root/'topology.json').write_text(json.dumps(data))
+# Runtime selection must fail before any site schema effect.
+for label in ('missing-runtime','owner-runtime','foreign-runtime','bad-runtime'):
+    invalid=json.loads(json.dumps(data))
+    pool=invalid['site_data_pools'][0]
+    if label=='missing-runtime':
+        del pool['runtime_database_url']
+    elif label=='owner-runtime':
+        pool['runtime_database_url']=pool['database_url'].replace('postgres://','postgresql://',1)
+    elif label=='foreign-runtime':
+        pool['runtime_database_url']=runtime_url('b')
+    else:
+        pool['runtime_database_url']=pool['runtime_database_url'].replace(e['FIXTURE_RUNTIME_PW'],'synthetic-invalid-runtime-secret')
+    (root/(label+'.json')).write_text(json.dumps(invalid))
+
 wrong=json.loads(json.dumps(data)); wrong['sites'][0]['data_pool_id']=wrong['sites'][1]['data_pool_id']
 (root/'wrong.json').write_text(json.dumps(wrong))
 rebound=json.loads(json.dumps(data))
 rebound['site_data_pools'][0]['database_url']=url('unowned_target')
+rebound['site_data_pools'][0]['runtime_database_url']=runtime_url('unowned_target')
 (root/'rebound.json').write_text(json.dumps(rebound))
 rebound['sites'][1]['data_pool_id']=rebound['sites'][0]['data_pool_id']
 (root/'rebound-sibling.json').write_text(json.dumps(rebound))
@@ -96,11 +114,12 @@ for label in ('a','b'):
     (directory/'private').mkdir(parents=True)
     t={'installation_id':placement_installation,
        'control_database_url':url('placement_control'),
-       'site_data_pools':[{'id':placement_pool,'database_url':url(f'placement_{label}')}],
+       'site_data_pools':[{'id':placement_pool,'database_url':url(f'placement_{label}'),'runtime_database_url':runtime_url(f'placement_{label}')}],
        'sites':[{'id':str(uuid.uuid4()),'data_pool_id':placement_pool,'private_root':str(directory/'private')}]}
     (directory/'topology.json').write_text(json.dumps(t))
 offline=json.loads(json.dumps(data))
 offline['site_data_pools'][1]['database_url']=url('b')+'_missing'
+offline['site_data_pools'][1]['runtime_database_url']=runtime_url('b')+'_missing'
 offline['sites'][1]['private_root']=str(root/'not-mounted')
 (root/'offline.json').write_text(json.dumps(offline))
 guided={'installation_id':'20000000-0000-4000-8000-000000000001','control_database_url':url('guided_control'),'trusted_hosts':['guided.example.test','manage.guided.example.test']}
@@ -120,7 +139,7 @@ PY
 read -r pool_a pool_b < <(python3 -c 'import json,sys; print(*(x["data_pool_id"] for x in json.load(open(sys.argv[1]))["sites"]))' "$ACHRIX_TOPOLOGY_FILE")
 test "$pool_a" != "$a"
 test "$pool_b" != "$b"
-unset FIXTURE_PW
+unset FIXTURE_PW FIXTURE_RUNTIME_PW
 # The actual product UI participates in both one-site and expanded checks.
 resources_root="${ACHRIX_TEST_ARTIFACT_ROOT:-.}"
 test -f "$resources_root/public/build/.vite/manifest.json"
@@ -320,6 +339,16 @@ test "$(admin -At -d "${prefix}_control" -c "SELECT to_regclass('public.sites') 
 migrate control
 test "$(admin -At -d "${prefix}_control" -c 'SELECT identity FROM achrix_ownership')" = "$control"
 test "$(admin -At -d "${prefix}_control" -c 'SELECT count(*) FROM migrations')" = 8
+# An invalid runtime profile must not initialize or mutate an empty
+# selected owner database, nor grant access to the wrong physical target.
+expect_failure missing-runtime "runtime_database_url is required" env ACHRIX_TOPOLOGY_FILE="$work/missing-runtime.json" ACHRIX_MIGRATION_TARGET="site:$a" "$app" migrate --force
+expect_failure owner-runtime "independent restricted PostgreSQL login" env ACHRIX_TOPOLOGY_FILE="$work/owner-runtime.json" ACHRIX_MIGRATION_TARGET="site:$a" "$app" migrate --force
+expect_failure foreign-runtime "different physical site-data database" env ACHRIX_TOPOLOGY_FILE="$work/foreign-runtime.json" ACHRIX_MIGRATION_TARGET="site:$a" "$app" migrate --force
+expect_failure bad-runtime "password authentication failed" env ACHRIX_TOPOLOGY_FILE="$work/bad-runtime.json" ACHRIX_MIGRATION_TARGET="site:$a" "$app" migrate --force
+test "$(admin -At -d "${prefix}_a" -c "SELECT to_regclass('public.migrations') IS NULL AND to_regclass('public.achrix_ownership') IS NULL")" = t
+test "$(admin -At -d "${prefix}_b" -c "SELECT to_regclass('public.migrations') IS NULL AND to_regclass('public.achrix_ownership') IS NULL")" = t
+! grep -Fq 'synthetic-invalid-runtime-secret' "$work/bad-runtime.log"
+echo "PASS: mandatory runtime authentication and exact target admission precede site migration effects"
 # Unowned retained data is never adopted as a blank site.
 admin -d "${prefix}_a" -c "CREATE TABLE foreign_state (value text); INSERT INTO foreign_state VALUES ('retained')" >/dev/null
 expect_failure unowned-retained-table "unowned nonempty database" env ACHRIX_MIGRATION_TARGET="site:$a" "$app" migrate --force
@@ -482,6 +511,8 @@ admin -d "${prefix}_a" -c "UPDATE achrix_ownership SET installation_id='$control
 role="${prefix}_a_runtime"
 admin -d "${prefix}_a" -c "GRANT UPDATE(placement_epoch) ON site_enrollments TO $role" >/dev/null
 expect_failure runtime-metadata-column-grant "grants or RLS policy coverage differ" "$app" achrix:ready --site "$a"
+expect_failure runtime-host-plan-drift "grants or RLS policy coverage differ" "$app" achrix:host-plan
+expect_failure runtime-setup-status-drift "grants or RLS policy coverage differ" "$app" achrix:status --site "$a" --summary-json
 admin -d "${prefix}_a" -c "REVOKE UPDATE(placement_epoch) ON site_enrollments FROM $role" >/dev/null
 admin -d "${prefix}_a" -c "GRANT SELECT ON SEQUENCE accounts_id_seq TO $role" >/dev/null
 expect_failure runtime-sequence-grant "grants or RLS policy coverage differ" "$app" achrix:ready --site "$a"
@@ -493,6 +524,10 @@ admin -d "${prefix}_a" -c "ALTER FUNCTION public.achrix_current_site() SECURITY 
 expect_failure runtime-context-function-drift "grants or RLS policy coverage differ" "$app" achrix:ready --site "$a"
 admin -d "${prefix}_a" -c "ALTER FUNCTION public.achrix_current_site() SECURITY INVOKER" >/dev/null
 "$app" achrix:ready --site "$a"
+"$app" achrix:host-plan >/dev/null
+expect_failure runtime-host-plan-auth "password authentication failed" env ACHRIX_TOPOLOGY_FILE="$work/bad-runtime.json" "$app" achrix:host-plan
+expect_failure runtime-setup-status-auth "password authentication failed" env ACHRIX_TOPOLOGY_FILE="$work/bad-runtime.json" "$app" achrix:status --site "$a" --summary-json
+! grep -Fq 'synthetic-invalid-runtime-secret' "$work/runtime-host-plan-auth.log" "$work/runtime-setup-status-auth.log"
 ACHRIX_TOPOLOGY_FILE="$work/offline.json" "$app" achrix:site "$b"
 expect_failure selected-site-unavailable "does not exist" env ACHRIX_TOPOLOGY_FILE="$work/offline.json" "$app" achrix:ready --site "$b"
 test "$(admin -At -d "${prefix}_a" -c 'SELECT identity FROM achrix_ownership')" = "$pool_a"
@@ -592,3 +627,35 @@ fi
 if [[ -n "${ACHRIX_TEST_HTTPS:-}" ]]; then
     bash scripts/check-management-https.sh "$app"
 fi
+
+# Password-only credential rotation after the disposable service is stopped.
+# The owning PostgreSQL operator changes the existing role, not a second
+# app/installer role engine. Protect the replacement topology and its secret.
+rotation_snapshot() {
+    admin -At -d "${prefix}_a" -c "SELECT md5(jsonb_build_array((SELECT to_jsonb(o) FROM achrix_ownership o),(SELECT jsonb_agg(to_jsonb(e) ORDER BY site_id) FROM site_enrollments e),(SELECT jsonb_agg(to_jsonb(a) ORDER BY id) FROM accounts a),(SELECT jsonb_agg(to_jsonb(c) ORDER BY id) FROM credentials c),(SELECT jsonb_agg(to_jsonb(m) ORDER BY migration) FROM migrations m),(SELECT oid FROM pg_roles WHERE rolname='${prefix}_a_runtime'))::text)"
+}
+before_rotation="$(rotation_snapshot)"
+reviewed_revision="$(sha256sum "$ACHRIX_TOPOLOGY_FILE" | cut -d' ' -f1)"
+new_runtime_pw="$(python3 -c 'import secrets; print(secrets.token_hex(24))')"
+printf '%s\n' "$new_runtime_pw" | python3 -c '
+import json,os,pathlib,sys
+from urllib.parse import urlsplit,urlunsplit
+data=json.loads(pathlib.Path(os.environ["ACHRIX_TOPOLOGY_FILE"]).read_text())
+site=next(s for s in data["sites"] if s["id"]==os.environ["SITE_A"])
+pool=next(p for p in data["site_data_pools"] if p["id"]==site["data_pool_id"])
+url=urlsplit(pool["runtime_database_url"])
+pw=sys.stdin.readline().strip()
+pool["runtime_database_url"]=urlunsplit(url._replace(netloc=url.username+":"+pw+"@"+url.netloc.rsplit("@",1)[1]))
+pathlib.Path(sys.argv[1]).write_text(json.dumps(data))
+' "$work/rotated-runtime.json"
+printf '%s\n%s\n' "$new_runtime_pw" "$new_runtime_pw" | admin -d postgres -c "\\password ${prefix}_a_runtime" >/dev/null 2>&1
+unset new_runtime_pw
+expect_failure rotation-old-runtime "password authentication failed" "$app" achrix:ready --site "$a"
+expect_failure rotation-stale-review "Protected topology changed" env ACHRIX_TOPOLOGY_FILE="$work/rotated-runtime.json" ACHRIX_MIGRATION_TARGET="site:$a" ACHRIX_EXPECT_TOPOLOGY_REVISION="$reviewed_revision" "$app" migrate --force
+export ACHRIX_TOPOLOGY_FILE="$work/rotated-runtime.json"
+"$app" achrix:ready --site "$a"
+"$app" achrix:host-plan >/dev/null
+ACHRIX_EXPECT_TOPOLOGY_REVISION="$(sha256sum "$ACHRIX_TOPOLOGY_FILE" | cut -d' ' -f1)" migrate "site:$a"
+cargo test --locked --test accounts postgres_rotated_runtime -- --ignored --nocapture
+test "$(rotation_snapshot)" = "$before_rotation"
+echo 'PASS: same-role runtime password rotation, stale review refusal, exact migration reentry and retained identity/data'

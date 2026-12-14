@@ -176,7 +176,7 @@ impl Postgres {
 pub(super) fn probe_runtime(dsn: &str) -> Result<serde_json::Value> {
     let pg = Postgres::new(dsn)?;
     let identity = pg.query_identity(&format!(
-        "WITH role_check AS ({}) SELECT json_build_object('restricted',coalesce((SELECT valid FROM role_check),false),'database',current_database(),'database_oid',(SELECT oid FROM pg_database WHERE datname=current_database()),'role',current_user,'address',inet_server_addr()::text,'port',inet_server_port(),'server_version',current_setting('server_version_num'))::text",
+        "WITH role_check AS ({}) SELECT json_build_object('restricted',coalesce((SELECT valid FROM role_check),false),'database',current_database(),'database_oid',(SELECT oid FROM pg_database WHERE datname=current_database()),'role',current_user,'address',inet_server_addr()::text,'port',inet_server_port(),'server_version',current_setting('server_version_num'),'server_started',extract(epoch from pg_postmaster_start_time())::text)::text",
         crate::sites::runtime::ROLE_CHECK
     ))?;
     if identity["restricted"] != true {
@@ -191,7 +191,7 @@ pub(super) fn probe_runtime(dsn: &str) -> Result<serde_json::Value> {
 /// No migrations, role changes, data dump, or persistent fixture files.
 pub(super) fn probe(dsn: &str) -> Result<serde_json::Value> {
     let pg = Postgres::new(dsn)?;
-    let identity = pg.query_identity("SELECT json_build_object('owned',d.datdba=r.oid AND r.rolcanlogin AND NOT r.rolsuper AND current_schema()='public','database',current_database(),'database_oid',d.oid,'role',current_user,'address',inet_server_addr()::text,'port',inet_server_port(),'server_version',current_setting('server_version_num'))::text FROM pg_database d JOIN pg_roles r ON r.rolname=current_user WHERE d.datname=current_database()")?;
+    let identity = pg.query_identity("SELECT json_build_object('owned',d.datdba=r.oid AND r.rolcanlogin AND NOT r.rolsuper AND current_schema()='public','database',current_database(),'database_oid',d.oid,'role',current_user,'address',inet_server_addr()::text,'port',inet_server_port(),'server_version',current_setting('server_version_num'),'server_started',extract(epoch from pg_postmaster_start_time())::text)::text FROM pg_database d JOIN pg_roles r ON r.rolname=current_user WHERE d.datname=current_database()")?;
     if identity["owned"] != true {
         return Err(Error::msg(
             "Database connection must use its non-superuser owner and public schema",

@@ -475,9 +475,8 @@ def provision_site_runtime(state, cluster, pool, owner_identity, probe):
     # Reentry observes the retained login. Never reset its password,
     # grant new memberships, or silently repair external privilege drift.
     runtime = probe(pool["runtime_database_url"], runtime=True)
-    require(runtime["restricted"] is True and runtime["role"] == role
-            and all(runtime[key] == owner_identity[key] for key in ("database_oid", "address", "port")),
-            "Site runtime connection resolves a different physical database")
+    require(runtime["role"] == role, "Retained site runtime login differs from the reviewed role")
+    verify_site_runtime(owner_identity, runtime)
     return runtime
 
 
@@ -510,6 +509,21 @@ def verify_independent_databases(control, site):
     require(not same_endpoint or (control["database_oid"] != site["database_oid"] and
                                   control["role"] != site["role"]),
             "Control and site must have independent databases and owners")
+
+
+def verify_site_runtime(owner, runtime, control=None):
+    # Compare the actual native server instance and database, not URL
+    # spelling or a database OID that may collide across clusters. A
+    # server restart during preflight requires a fresh observation.
+    fields = ("database", "database_oid", "address", "port", "server_version", "server_started")
+    require(runtime["restricted"] is True and runtime["role"] != owner["role"],
+            "Site runtime connection must use a separate restricted login")
+    require(all(runtime[key] == owner[key] for key in fields),
+            "Site runtime connection resolves a different physical database")
+    if control is not None:
+        same_server = all(runtime[key] == control[key] for key in ("address", "port", "server_started"))
+        require(not same_server or runtime["role"] != control["role"],
+                "Site runtime login must be independent of the Control owner")
 
 
 def direct_publication_root(state):
@@ -605,9 +619,8 @@ def prepare_site_roots(state, account, topology):
 
 def initial_topology(state, urls):
     pool_id = str(uuid.uuid4())
-    pool = {"id": pool_id, "database_url": urls["site"]}
-    if "site_runtime" in urls:
-        pool["runtime_database_url"] = urls["site_runtime"]
+    pool = {"id": pool_id, "database_url": urls["site"],
+            "runtime_database_url": urls["site_runtime"]}
     return {"installation_id": state["installation"], "control_database_url": urls["control"],
             "trusted_hosts": sorted({"127.0.0.1", *state.get("native_binding_preview", {}).get("hosts",
                                      [urlsplit(state["public_url"]).hostname, urlsplit(state["management_url"]).hostname])}),
@@ -651,15 +664,16 @@ def anchored_config(state, account, state_path, path, key, generate):
 
 
 def collect_remote_urls(probe):
-    """Keep accepted remote inputs private and reusable until both validate."""
+    """Keep all three accepted remote inputs private until they validate."""
     require(probe is not None, "Native database compatibility probe is required")
     urls, identities = {}, {}
-    fields = ("control", "site")
+    fields = ("control", "site", "site_runtime")
+    labels = {"control": "Control", "site": "Site", "site_runtime": "Site runtime"}
     step = 0
     while step < len(fields):
         label = fields[step]
         suffix = " (hidden; Enter retains accepted input)" if label in urls else " (hidden)"
-        candidate = secret_input(f"Existing {label.title()} database URL{suffix}: ")
+        candidate = secret_input(f"Existing {labels[label]} database URL{suffix}: ")
         if candidate == ":cancel":
             raise InstallCancelled("Remote database selection cancelled")
         if candidate == ":back":
@@ -672,14 +686,23 @@ def collect_remote_urls(probe):
             print("Enter the database URL, :back or :cancel.")
             continue
         try:
-            identity = probe(candidate)
-            if label == "site":
-                require(candidate != urls["control"], "Control and site databases must be independent")
-                verify_independent_databases(identities["control"], identity)
+            if label == "site_runtime":
+                require(candidate not in (urls["control"], urls["site"]),
+                        "Site runtime must have independent credentials")
+                identity = probe(candidate, runtime=True)
+                verify_site_runtime(identities["site"], identity, identities["control"])
+            else:
+                identity = probe(candidate)
+                if label == "site":
+                    require(candidate != urls["control"], "Control and site databases must be independent")
+                    verify_independent_databases(identities["control"], identity)
         except (InstallError, ValueError, KeyError, TypeError):
             # The native check may fail with private connection details.
             # Only the unresolved field is retried; never print the input.
-            print(f"Cannot verify the {label} database as an independent compatible target. Correct that connection or use :back / :cancel.")
+            if label == "site_runtime":
+                print("Cannot verify the Site runtime database: use a separate restricted login on the same Site database. Correct that connection or use :back / :cancel.")
+            else:
+                print(f"Cannot verify the {labels[label]} database as an independent compatible target. Correct that connection or use :back / :cancel.")
             continue
         urls[label], identities[label] = candidate, identity
         step += 1
@@ -698,11 +721,23 @@ def prepare_topology(state, account, cluster, state_path, topology_path, probe=N
             urls = local_urls(state, cluster["port"])
         return topology_bytes(initial_topology(state, urls))
 
+    reentry = "topology_digest" in state
     raw = anchored_config(state, account, state_path, topology_path, "topology", generate)
     topology = json.loads(raw)
     require(topology["installation_id"] == state["installation"] and
             len(topology["sites"]) == 1 and topology["sites"][0]["id"] == state["site"],
             "Retained first-use topology differs from the installation identity")
+    pool = next(p for p in topology["site_data_pools"] if p["id"] == topology["sites"][0]["data_pool_id"])
+    require(bool(pool.get("runtime_database_url")),
+            "Retained topology needs its independent Site runtime database URL; recover the reviewed configuration")
+    if reentry and state["database"] == "remote":
+        # Retained bytes are never silently replaced or re-prompted.
+        # Reobserve actual credentials/identity before further effects.
+        require(probe is not None, "Native database compatibility probe is required")
+        control = probe(topology["control_database_url"])
+        site = probe(pool["database_url"])
+        verify_independent_databases(control, site)
+        verify_site_runtime(site, probe(pool["runtime_database_url"], runtime=True), control)
     return topology
 
 
@@ -725,8 +760,7 @@ def prepare_config(state, account, cluster, state_path, probe):
         control = provision_database(state, cluster, "control", topology["control_database_url"], probe)
         site = provision_database(state, cluster, "site", pool["database_url"], probe)
         verify_independent_databases(control, site)
-        if "runtime_database_url" in pool:
-            provision_site_runtime(state, cluster, pool, site, probe)
+        provision_site_runtime(state, cluster, pool, site, probe)
     return topology_path, environment_path
 
 

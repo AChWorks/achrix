@@ -163,15 +163,6 @@ pub(crate) struct DataPlacement {
 }
 
 impl DataPlacement {
-    pub(crate) fn connection(
-        &self,
-        topology: &Topology,
-        site: uuid::Uuid,
-    ) -> Result<db::Connection> {
-        self.verify_binding(topology, site)?;
-        topology.data_pool_connection(parse_id(&self.pool)?)
-    }
-
     pub(crate) fn verify_binding(&self, topology: &Topology, site: uuid::Uuid) -> Result<()> {
         if self.pool != topology.site_data_pool(site)?.to_string() {
             return Err(Error::msg(

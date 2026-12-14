@@ -2,7 +2,7 @@
 //! Bounded real-PostgreSQL qualification of the native tenant-admission seam.
 //! The fixture schema is not the product's current dedicated schema. It proves
 //! selected mechanisms before moving all owning domain operations to them.
-use app::config::topology::{Scope, Topology, database_connection};
+use app::config::topology::{Scope, Topology};
 use laravel::{
     Application, Error, Result,
     config::Env,
@@ -80,7 +80,7 @@ async fn native_tenant_admission() -> Result<()> {
         &serde_json::to_vec(&json!({
             "installation_id":"10000000-0000-4000-8000-000000000001",
             "control_database_url":owner_url,
-            "site_data_pools":[{"id":POOL,"database_url":runtime_url}],
+            "site_data_pools":[{"id":POOL,"database_url":owner_url,"runtime_database_url":runtime_url}],
             "sites":[
                 {"id":A,"data_pool_id":POOL,"private_root":"/fixture/a"},
                 {"id":B,"data_pool_id":POOL,"private_root":"/fixture/b"}
@@ -90,8 +90,13 @@ async fn native_tenant_admission() -> Result<()> {
     )?;
     let a = Scope::Site(A.parse::<Uuid>().unwrap());
     let b = Scope::Site(B.parse::<Uuid>().unwrap());
-    let name = topology.connection_name(a)?;
-    assert_eq!(name, topology.connection_name(b)?);
+    assert_eq!(
+        topology.site_data_pool(A.parse().unwrap())?,
+        topology.site_data_pool(B.parse().unwrap())?
+    );
+    assert_eq!(topology.connection_name(a)?, topology.connection_name(b)?);
+    let name = format!("site-runtime:{POOL}");
+    let topology = topology.serving();
     let mut database = topology.database(None)?;
     assert_eq!(database.connections.len(), 2);
     // One backend makes physical reuse and cleanup deterministic. This is
@@ -105,8 +110,8 @@ async fn native_tenant_admission() -> Result<()> {
         })
         .create();
     app.scope(async || {
-        let conn=database_connection(a)?;
-        let sibling=database_connection(b)?;
+        let conn=db::connection(&name)?;
+        let sibling=db::connection(&name)?;
         let owner=db::connection("control")?;
         assert_eq!(conn.name(),sibling.name());
         assert_eq!(conn.query("SELECT NOT rolsuper AND NOT rolbypassrls FROM pg_roles WHERE rolname=current_user").scalar::<bool>().await?,Some(true));

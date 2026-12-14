@@ -604,6 +604,7 @@ pub(crate) async fn review(site: Uuid, bundle: PathBuf, expected: String) -> Res
     } else {
         ownership::verify_ready(topology, scope).await?;
     }
+    crate::sites::runtime::preflight(topology, site, &connection).await?;
     inspect_root(&private_root, phase != "empty")?;
     if let Some(root) = &publication_root {
         inspect_root(root, phase != "empty")?;

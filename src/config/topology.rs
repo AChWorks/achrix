@@ -41,7 +41,7 @@ struct RawDataPool {
 #[derive(Clone)]
 struct DataPool {
     owner_url: Option<String>,
-    runtime_url: Option<String>,
+    runtime_url: String,
 }
 
 #[derive(Clone)]
@@ -167,15 +167,23 @@ impl Topology {
         for pool in raw.site_data_pools {
             let id = parse_id(&pool.id)?;
             check_database_url(&pool.database_url)?;
-            if let Some(runtime) = &pool.runtime_database_url {
-                check_database_url(runtime)?;
+            let runtime = pool.runtime_database_url.ok_or_else(|| {
+                Error::msg(format!(
+                    "Site-data pool {id}: independent runtime_database_url is required"
+                ))
+            })?;
+            check_database_url(&runtime)?;
+            if runtime == pool.database_url || runtime == raw.control_database_url {
+                return Err(Error::msg(format!(
+                    "Site-data pool {id}: runtime connection must differ from owner connections"
+                )));
             }
             if site_data_pools
                 .insert(
                     id,
                     DataPool {
                         owner_url: Some(pool.database_url),
-                        runtime_url: pool.runtime_database_url,
+                        runtime_url: runtime,
                     },
                 )
                 .is_some()
@@ -357,33 +365,23 @@ impl Topology {
         }
     }
 
-    pub(crate) fn data_pool_connection(&self, pool: Uuid) -> Result<laravel::db::Connection> {
-        self.data_pool_url(pool)?;
-        laravel::db::connection(&Self::pool_connection_name(pool))
-    }
-
-    /// A pool can have a separate restricted connection for ordinary domain
-    /// operations. The owner connection is retained for protected lifecycle
-    /// commands only when this profile is selected.
-    pub(crate) fn runtime_config(&self, site: Uuid) -> Result<Option<ConnectionConfig>> {
+    /// The independently configured restricted connection is mandatory
+    /// for every physical site-data pool. Never substitute its owner.
+    pub(crate) fn runtime_config(&self, site: Uuid) -> Result<ConnectionConfig> {
         let pool = self.site_data_pool(site)?;
-        Ok(self
+        let target = self
             .site_data_pools
             .get(&pool)
-            .and_then(|pool| pool.runtime_url.as_ref())
-            .map(|url| ConnectionConfig::new(url.clone())))
+            .ok_or_else(|| Error::msg(format!("Unknown configured data pool {pool}")))?;
+        Ok(ConnectionConfig::new(target.runtime_url.clone()))
     }
 
     fn runtime_connection_name(pool: Uuid) -> String {
         format!("site-runtime:{pool}")
     }
 
-    pub(crate) fn runtime_connection(&self, site: Uuid) -> Result<Option<laravel::db::Connection>> {
-        if self.runtime_config(site)?.is_none() {
-            return Ok(None);
-        }
+    pub(crate) fn runtime_connection(&self, site: Uuid) -> Result<laravel::db::Connection> {
         laravel::db::connection(&Self::runtime_connection_name(self.site_data_pool(site)?))
-            .map(Some)
     }
 
     /// An on-demand Control observation is never a named migration target.
@@ -395,16 +393,14 @@ impl Topology {
         laravel::db::connection(&self.connection_name(scope)?)
     }
 
-    /// Ordinary serving does not register or retain site-owner DSNs for
-    /// pools with the restricted profile. Protected CLI/lifecycle loads
+    /// Ordinary serving does not register or retain any site-owner DSN.
+    /// Protected CLI/lifecycle loads
     /// the original topology separately. The protected file remains
     /// readable by the trusted installation OS identity; this is not an
     /// OS-process sandbox or a substitute for native role enforcement.
     pub fn serving(mut self) -> Self {
         for pool in self.site_data_pools.values_mut() {
-            if pool.runtime_url.is_some() {
-                pool.owner_url = None;
-            }
+            pool.owner_url = None;
         }
         self
     }
@@ -437,12 +433,10 @@ impl Topology {
                             "Protected owner connection is not available in serving composition",
                         ));
                     }
-                    if migration_target.is_none()
-                        && let Some(url) = &pool.runtime_url
-                    {
+                    if migration_target.is_none() {
                         database.add_connection(
                             Self::runtime_connection_name(*id),
-                            ConnectionConfig::new(url.clone()),
+                            ConnectionConfig::new(pool.runtime_url.clone()),
                         );
                     }
                 }

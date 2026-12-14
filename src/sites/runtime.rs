@@ -9,7 +9,7 @@ use laravel::{
 };
 use uuid::Uuid;
 
-const TARGET: &str = "SELECT json_build_object('database',current_database(),'oid',(SELECT oid FROM pg_database WHERE datname=current_database()),'address',inet_server_addr()::text,'port',inet_server_port(),'started',pg_postmaster_start_time())::text";
+const TARGET: &str = "SELECT json_build_object('database',current_database(),'oid',(SELECT oid FROM pg_database WHERE datname=current_database()),'address',inet_server_addr()::text,'port',inet_server_port(),'started',extract(epoch from pg_postmaster_start_time())::text)::text";
 
 // Shared with the migration/restore grant admission. This SQL contains no
 // operator input and checks current effective authority, not role names alone.
@@ -48,13 +48,43 @@ fn require_independent(valid: bool) -> Result<()> {
     Ok(())
 }
 
-async fn independent_role(connection: &Connection) -> Result<()> {
-    require_independent(
-        connection
-            .query(ROLE_CHECK)
-            .scalar::<bool>()
-            .await?
-            .unwrap_or(false),
+#[derive(db::FromRow)]
+struct RestrictedIdentity {
+    valid: bool,
+    target: String,
+    role: String,
+}
+
+async fn restricted_identity(connection: &Connection) -> Result<RestrictedIdentity> {
+    // Observe the role and physical target on the same native backend.
+    let observed: RestrictedIdentity = connection
+        .query(db::AssertSqlSafe(format!(
+            "WITH role_check AS ({ROLE_CHECK}) SELECT coalesce((SELECT valid FROM role_check),false) AS valid, ({TARGET}) AS target, current_user::text AS role"
+        )))
+        .select_one_as()
+        .await?
+        .ok_or_else(|| Error::msg("Cannot observe site runtime identity"))?;
+    require_independent(observed.valid)?;
+    Ok(observed)
+}
+
+fn require_target(selected: &str, owner: Option<String>) -> Result<()> {
+    if owner.as_deref() != Some(selected) {
+        return Err(Error::msg(
+            "Runtime connection resolves a different physical site-data database",
+        ));
+    }
+    Ok(())
+}
+
+/// Check the independently authenticated role and exact target before
+/// protected schema/data effects. Recheck during the actual grant transaction.
+pub(crate) async fn preflight(topology: &Topology, site: Uuid, owner: &Connection) -> Result<()> {
+    let runtime = db::manager().connect(topology.runtime_config(site)?)?;
+    let selected = restricted_identity(&runtime).await?;
+    require_target(
+        &selected.target,
+        owner.query(TARGET).scalar::<String>().await?,
     )
 }
 
@@ -69,23 +99,10 @@ pub(crate) async fn provision(
     tx.query("REVOKE ALL ON FUNCTION public.achrix_lock_site(uuid,uuid,uuid,bigint) FROM PUBLIC")
         .statement()
         .await?;
-    let Some(config) = topology.runtime_config(site)? else {
-        return Ok(());
-    };
-    let runtime = db::manager().connect(config)?;
-    independent_role(&runtime).await?;
-    let selected = runtime.query(TARGET).scalar::<String>().await?;
-    let owner = tx.query(TARGET).scalar::<String>().await?;
-    if selected.is_none() || selected != owner {
-        return Err(Error::msg(
-            "Runtime connection resolves a different physical site-data database",
-        ));
-    }
-    let role = runtime
-        .query("SELECT current_user::text")
-        .scalar::<String>()
-        .await?
-        .ok_or_else(|| Error::msg("Cannot observe site runtime login"))?;
+    let runtime = db::manager().connect(topology.runtime_config(site)?)?;
+    let selected = restricted_identity(&runtime).await?;
+    require_target(&selected.target, tx.query(TARGET).scalar::<String>().await?)?;
+    let role = selected.role;
     // PostgreSQL quotes role/identifier names, not interpolated DSN text.
     db::query!(
         tx,
@@ -129,7 +146,7 @@ pub(crate) async fn provision(
 }
 
 /// Verify effective privileges, including inherited grants, before ordinary
-/// access. A configured runtime profile must never fall back to the owner.
+/// access. The required runtime role never falls back to the owner.
 #[derive(db::FromRow)]
 struct RuntimeCheck {
     role_valid: bool,
@@ -216,9 +233,7 @@ pub(crate) async fn verify_profile(
     site: Uuid,
     owner: &Connection,
 ) -> Result<()> {
-    let Some(runtime) = topology.runtime_connection(site)? else {
-        return Ok(());
-    };
+    let runtime = topology.runtime_connection(site)?;
     verify(&runtime).await?;
     let selected = runtime.query(TARGET).scalar::<String>().await?;
     if selected.is_none() || selected != owner.query(TARGET).scalar::<String>().await? {

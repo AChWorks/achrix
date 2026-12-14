@@ -15,8 +15,8 @@ fn topology(sites: serde_json::Value) -> laravel::Result<Topology> {
             "installation_id": CONTROL,
             "control_database_url": "postgres://control@localhost/control",
             "site_data_pools": [
-                {"id": POOL_A, "database_url": "postgres://site_a@localhost/site_a"},
-                {"id": POOL_B, "database_url": "postgres://site_b@localhost/site_b"}
+                {"id": POOL_A, "database_url": "postgres://site_a@localhost/site_a", "runtime_database_url": "postgres://runtime_a@localhost/site_a"},
+                {"id": POOL_B, "database_url": "postgres://site_b@localhost/site_b", "runtime_database_url": "postgres://runtime_b@localhost/site_b"}
             ],
             "sites": sites
         }))
@@ -43,7 +43,7 @@ fn explicit_scope_and_migration_compositions() {
     );
     let runtime = topology.database(None).unwrap();
     assert_eq!(runtime.default, "control");
-    assert_eq!(runtime.connections.len(), 3);
+    assert_eq!(runtime.connections.len(), 5);
     let migration = topology.database(Some(scope)).unwrap();
     assert_eq!(scope.key(), format!("site:{A}"));
     assert_eq!(migration.default, topology.connection_name(scope).unwrap());
@@ -65,8 +65,8 @@ fn native_pool_registry_is_independent_of_logical_sites() {
     assert_eq!(a_pool, topology.connection_name(b).unwrap());
     assert_ne!(a.key(), b.key());
     let runtime = topology.database(None).unwrap();
-    // Control and two configured physical pools; B does not add a pool.
-    assert_eq!(runtime.connections.len(), 3);
+    // Control plus each configured owner/runtime pair; B does not add a pool.
+    assert_eq!(runtime.connections.len(), 5);
     assert_eq!(
         topology.database(Some(a)).unwrap().default,
         topology.database(Some(b)).unwrap().default
@@ -116,14 +116,41 @@ fn invalid_pool_references_fail_without_credentials_in_diagnostics() {
         "installation_id": CONTROL,
         "control_database_url": "postgres://control@localhost/control",
         "site_data_pools": [
-            {"id": POOL_A, "database_url": "postgres://secret@localhost/a"},
-            {"id": POOL_A, "database_url": "postgres://secret@localhost/b"}
+            {"id": POOL_A, "database_url": "postgres://secret@localhost/a", "runtime_database_url": "postgres://runtime@localhost/a"},
+            {"id": POOL_A, "database_url": "postgres://secret@localhost/b", "runtime_database_url": "postgres://runtime@localhost/b"}
         ]
     });
     let result = Topology::from_json(&serde_json::to_vec(&duplicated).unwrap());
     let error = result.err().expect("duplicate pool identity").to_string();
     assert!(error.contains("Duplicate site-data pool identity"));
     assert!(!error.contains("secret"));
+}
+
+#[test]
+fn missing_or_identical_runtime_credential_is_rejected_without_secrets() {
+    let mut raw = json!({
+        "installation_id": CONTROL,
+        "control_database_url": "postgres://control:control-secret@localhost/control",
+        "site_data_pools":[{"id":POOL_A,"database_url":"postgres://owner:site-secret@localhost/site"}],
+        "sites":[binding(A,"/private/site-a")]
+    });
+    let error = Topology::from_json(&serde_json::to_vec(&raw).unwrap())
+        .err()
+        .unwrap()
+        .to_string();
+    assert!(error.contains("runtime_database_url is required"));
+    for url in [
+        raw["site_data_pools"][0]["database_url"].clone(),
+        raw["control_database_url"].clone(),
+    ] {
+        raw["site_data_pools"][0]["runtime_database_url"] = url;
+        let error = Topology::from_json(&serde_json::to_vec(&raw).unwrap())
+            .err()
+            .unwrap()
+            .to_string();
+        assert!(error.contains("runtime connection must differ"));
+        assert!(!error.contains("secret"));
+    }
 }
 
 #[test]

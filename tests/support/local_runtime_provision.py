@@ -10,6 +10,8 @@ import importlib.util
 import json
 import os
 from pathlib import Path
+from contextlib import redirect_stdout
+from io import StringIO
 import subprocess
 import sys
 from unittest.mock import patch
@@ -111,6 +113,21 @@ with patch.object(installer, "execute", side_effect=transport):
         assert probe(pool["runtime_database_url"], runtime=True) == runtime
         assert len(mutations) == 4
         print("PASS: native local installer rolls back interrupted runtime creation; retry creates separate login; same database preflight, exact reentry and bad credential never reset passwords")
+        # Use the actual Remote collector against independent PostgreSQL
+        # logins. Only the hidden terminal answers are scripted.
+        unrelated = json.loads(Path(os.environ["GUIDED_TOPOLOGY_FILE"]).read_text())["site_data_pools"][0]["runtime_database_url"]
+        owner_alias = urls["site"].replace("postgres://", "postgresql://", 1)
+        inputs = [urls["control"], urls["site"], owner_alias, unrelated, wrong["runtime_database_url"], ":back", "", urls["site_runtime"]]
+        with patch.object(installer, "secret_input", side_effect=inputs) as ask, redirect_stdout(StringIO()) as output:
+            retained = installer.collect_remote_urls(probe)
+        assert retained == urls
+        assert ask.call_count == len(inputs)
+        for value in urls.values():
+            assert value not in output.getvalue() and urlsplit(value).password not in output.getvalue()
+        assert len(mutations) == 4
+        assert probe(urls["site_runtime"], runtime=True) == runtime
+        print("PASS: actual Remote installer retains accepted owners, refuses owner alias, unrelated restricted target and bad password; back/retry verifies separate runtime without role effects")
+
     finally:
         for db in dbs:
             installer.pg_admin(cluster, f"DROP DATABASE IF EXISTS {db};")

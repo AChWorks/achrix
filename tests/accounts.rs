@@ -934,6 +934,33 @@ async fn fixture_principal(scope: Scope, namespace: LoginNamespace, login: &str)
 }
 
 #[laravel::test]
+#[ignore = "requires the retained disposable site after runtime password rotation"]
+async fn postgres_rotated_runtime() -> laravel::Result<()> {
+    assert_eq!(std::env::var("ACHRIX_TEST_POSTGRES").as_deref(), Ok("1"));
+    let path = std::path::PathBuf::from(std::env::var("ACHRIX_TOPOLOGY_FILE").unwrap());
+    let app =
+        app::app::configure_serving(Env::from_process(), Topology::load(&path)?, path)?.create();
+    app.scope(async || {
+        let principal = fixture_principal(site(A), LoginNamespace::Local, "owner").await;
+        let recovered = Accounts
+            .find(&principal.auth_id())
+            .await?
+            .expect("retained site account");
+        assert_eq!(principal.account_id(), recovered.account_id());
+        assert_eq!(principal.credential_id()?, recovered.credential_id()?);
+        assert!(recovered.is_local_site());
+        let config = laravel::config();
+        assert!(db::connection(&config.section::<Topology>().connection_name(site(A))?).is_err());
+        Ok::<(), laravel::Error>(())
+    })
+    .await?;
+    println!(
+        "PASS: retained account resolves with rotated runtime credentials and no serving owner connection"
+    );
+    Ok(())
+}
+
+#[laravel::test]
 #[ignore = "requires the disposable PostgreSQL topology from scripts/check-postgres.sh"]
 async fn postgres_accounts() -> laravel::Result<()> {
     assert_eq!(std::env::var("ACHRIX_TEST_POSTGRES").as_deref(), Ok("1"));

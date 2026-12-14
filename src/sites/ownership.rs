@@ -324,13 +324,7 @@ pub(crate) async fn registered_target(
         .await?
         .ok_or_else(|| laravel::abort(404))?;
     placement.verify_binding(topology, site)?;
-    // Transitional owner profile remains only while the existing remote
-    // installer credential workflow is reconciled. Never fall back when
-    // a restricted connection is configured but invalid.
-    let connection = match topology.runtime_connection(site)? {
-        Some(connection) => connection,
-        None => placement.connection(topology, site)?,
-    };
+    let connection = topology.runtime_connection(site)?;
     Ok((connection, placement.epoch))
 }
 
@@ -411,11 +405,7 @@ pub(crate) async fn admit_site(
     // owner/history. A runtime operation must verify effective role and
     // native history on the very same backend, including nested calls.
     if !lifecycle {
-        if topology.runtime_config(site)?.is_some() {
-            super::runtime::verify(connection).await?;
-        } else {
-            require_owned_role(connection).await?;
-        }
+        super::runtime::verify(connection).await?;
         migrations::require_current(connection, Scope::Site(site)).await?;
     }
     let offline = lifecycle
