@@ -847,6 +847,7 @@ async function checkEditorialBrowser(page, context) {
     check(await uploadDialog.evaluate(el=>el.contains(document.activeElement)),"Upload dialog contains keyboard focus");
     await page.keyboard.press("Escape");
     await uploadDialog.waitFor({state:"hidden"});
+    await page.waitForFunction(()=>document.activeElement?.textContent?.trim()==="Upload media");
     check(await opener.evaluate(el=>el===document.activeElement),"Cancelling an empty upload returns focus");
     await openUpload();
     await chooseFile("editorial-browser-fixture.png");
