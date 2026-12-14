@@ -195,8 +195,30 @@ add_site(e['SITE_A'],e['CAPTURE_NEW_SITE'],'destination/private','destination/pu
 add_site(e['CAPTURE_UNPUBLISHED_ID'],e['CAPTURE_NEW_UNPUBLISHED'],'destination/unpublished')
 add_site(e['CAPTURE_EXECUTABLE_ID'],e['CAPTURE_NEW_EXECUTABLE'],'destination/executable-private','destination/executable-publication')
 p=d/'destination/topology.json';p.write_text(json.dumps(t));p.chmod(0o600)
+# Try an actual portable capture for a different, unregistered site on
+# the source Control's already claimed pool identity rebound to an empty
+# destination database. Source and destination Installation IDs differ.
+source_pool=next(x['data_pool_id'] for x in source['sites'] if x['id']==e['SITE_A'])
+next(x for x in source['site_data_pools'] if x['id']==source_pool)['database_url']=url(e['CAPTURE_NEW_UNPUBLISHED'])
+source['sites'].append({'id':e['CAPTURE_UNPUBLISHED_ID'],'data_pool_id':source_pool,'private_root':str(d/'destination/unpublished')})
+(d/'source-rebound.json').write_text(json.dumps(source))
 PY
 unset CAPTURE_NEW_PASSWORD
+# R185-01: both read-only review and execution must refuse before any
+# native restore or destination root effect. Use the same real capture
+# and empty target that will subsequently restore on an independent pool.
+source_claim="$(admin -At -d "${FIXTURE_PREFIX}_control" -c "SELECT to_jsonb(s)::text FROM sites s WHERE id='$SITE_A'")"
+source_pool="$(admin -At -d "${FIXTURE_PREFIX}_control" -c "SELECT data_pool_id FROM sites WHERE id='$SITE_A'")"
+source_database="$(admin -At -d "${FIXTURE_PREFIX}_a" -c "SELECT to_jsonb(o)::text FROM achrix_ownership o")"
+diagnostic="Dedicated data pool $source_pool is already assigned to site $SITE_A"
+expect_failure restore-rebound-sibling-plan "$diagnostic" env ACHRIX_TOPOLOGY_FILE="$d/source-rebound.json" "$app" achrix:restore-site --site "$unpublished_id" --bundle "$d/unpublished.zip" --sha256 "$unpublished_sha" --plan
+expect_failure restore-rebound-sibling-apply "$diagnostic" env ACHRIX_TOPOLOGY_FILE="$d/source-rebound.json" "$app" achrix:restore-site --site "$unpublished_id" --bundle "$d/unpublished.zip" --sha256 "$unpublished_sha"
+test "$(admin -At -d "$new_unpublished" -c "SELECT to_regclass('public.achrix_ownership') IS NULL AND to_regclass('public.site_enrollments') IS NULL AND to_regclass('public.migrations') IS NULL")" = t
+test -z "$(ls -A "$d/destination/unpublished")"
+test "$(admin -At -d "${FIXTURE_PREFIX}_control" -c "SELECT to_jsonb(s)::text FROM sites s WHERE id='$SITE_A'")" = "$source_claim"
+test "$(admin -At -d "${FIXTURE_PREFIX}_a" -c "SELECT to_jsonb(o)::text FROM achrix_ownership o")" = "$source_database"
+"$app" achrix:ready --site "$SITE_A"
+echo 'PASS: dedicated pool conflict refuses independent restore before effects; original owner remains usable'
 export ACHRIX_TOPOLOGY_FILE="$d/destination/topology.json"
 export APP_KEY="base64:$(python3 -c 'import base64,secrets;print(base64.b64encode(secrets.token_bytes(32)).decode())')"
 ACHRIX_MIGRATION_TARGET=control "$app" migrate --force

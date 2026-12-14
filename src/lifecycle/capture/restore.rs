@@ -523,7 +523,10 @@ pub(crate) async fn review(site: Uuid, bundle: PathBuf, expected: String) -> Res
     let installation = topology.identity(Scope::Control);
     let scope = Scope::Site(site);
     ownership::verify_ready(topology, Scope::Control).await?;
-    if catalog::find(&site.to_string()).await?.is_some() {
+    if catalog::dedicated_placement(topology, site)
+        .await?
+        .is_some()
+    {
         return Err(Error::msg(
             "Restore target is already registered; retained site unchanged",
         ));
@@ -676,6 +679,16 @@ pub(crate) async fn restore(
         .scalar()
         .await?
         .ok_or_else(|| Error::msg("Cannot observe destination PostgreSQL identity"))?;
+    // Repeat the same owning admission after reviewing the archive and
+    // target identities, before any destination database or root effect.
+    if catalog::dedicated_placement(topology, site)
+        .await?
+        .is_some()
+    {
+        return Err(Error::msg(
+            "Restore target is already registered; retained site unchanged",
+        ));
+    }
     let pg = Postgres::new(topology.site_database_url(site)?)?;
     let expected_receipt = database_receipt.clone();
     let (private, publication, pg, observed) = task::spawn_blocking(move || -> Result<_> {

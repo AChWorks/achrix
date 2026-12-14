@@ -45,15 +45,12 @@ impl Observed {
     ) -> Result<Self> {
         let scope = Scope::Site(id);
         let placement = if control.has("0002_control_catalog") {
-            catalog::data_placement(id).await?
+            catalog::dedicated_placement(topology, id).await?
         } else {
             None
         };
         let epoch = match &placement {
-            Some(placement) => {
-                placement.verify_binding(topology, id)?;
-                placement.epoch
-            }
+            Some(placement) => placement.epoch,
             None => ownership::INITIAL_PLACEMENT_EPOCH,
         };
         let site = ownership::inspect_at_epoch(
@@ -422,10 +419,9 @@ async fn host_plan(app: &Application) -> Result<()> {
     for site in inventory {
         let id = parse_id(&site.id)?;
         let scope = Scope::Site(id);
-        let placement = catalog::data_placement(id)
+        let placement = catalog::dedicated_placement(topology, id)
             .await?
             .ok_or_else(|| Error::msg("Registered site data placement missing"))?;
-        placement.verify_binding(topology, id)?;
         let connection = database_connection(scope)?;
         let progress =
             ownership::inspect_at_epoch(&connection, topology, scope, false, placement.epoch)

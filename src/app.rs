@@ -160,13 +160,10 @@ fn configure_inner(
                     let control = boot_topology.migration_control_connection()?;
                     let progress = ownership::inspect(&control, &boot_topology, Scope::Control, false).await?;
                     let placement = if progress.has("0002_control_catalog") {
-                        crate::sites::catalog::data_placement_on(&control, site).await?
+                        crate::sites::catalog::dedicated_placement_on(&control, &boot_topology, site).await?
                     } else { None };
                     let epoch = match &placement {
-                        Some(placement) => {
-                            placement.verify_binding(&boot_topology, site)?;
-                            placement.epoch
-                        }
+                        Some(placement) => placement.epoch,
                         None => ownership::INITIAL_PLACEMENT_EPOCH,
                     };
                     ownership::inspect_at_epoch(&connection, &boot_topology, scope, allow_initial && placement.is_none(), epoch).await.map(|_| ())

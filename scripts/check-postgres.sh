@@ -31,7 +31,7 @@ SQL
     rm -rf -- "$work"
 }
 trap cleanup EXIT
-scopes=(control a b guided_control guided_site guided_resume unowned_target)
+scopes=(control a b guided_control guided_site guided_resume unowned_target placement_control placement_a placement_b)
 if [[ -n "${ACHRIX_TEST_HOST_ARTIFACT:-}" ]]; then scopes+=(host_control host_site); fi
 for scope in "${scopes[@]}"; do
     role="${prefix}_$scope"; db="$role"
@@ -70,6 +70,22 @@ wrong=json.loads(json.dumps(data)); wrong['sites'][0]['data_pool_id']=wrong['sit
 rebound=json.loads(json.dumps(data))
 rebound['site_data_pools'][0]['database_url']=url('unowned_target')
 (root/'rebound.json').write_text(json.dumps(rebound))
+rebound['sites'][1]['data_pool_id']=rebound['sites'][0]['data_pool_id']
+(root/'rebound-sibling.json').write_text(json.dumps(rebound))
+# Two independently prepared physical targets compete for one as-yet
+# unclaimed dedicated pool UUID in the same disposable Control database.
+# Separate configuration directories bypass the host-local lock so the
+# native Control transaction is actually responsible for serialization.
+placement_installation=str(uuid.uuid4())
+placement_pool=str(uuid.uuid4())
+for label in ('a','b'):
+    directory=root/f'placement-{label}'
+    (directory/'private').mkdir(parents=True)
+    t={'installation_id':placement_installation,
+       'control_database_url':url('placement_control'),
+       'site_data_pools':[{'id':placement_pool,'database_url':url(f'placement_{label}')}],
+       'sites':[{'id':str(uuid.uuid4()),'data_pool_id':placement_pool,'private_root':str(directory/'private')}]}
+    (directory/'topology.json').write_text(json.dumps(t))
 offline=json.loads(json.dumps(data))
 offline['site_data_pools'][1]['database_url']=url('b')+'_missing'
 offline['sites'][1]['private_root']=str(root/'not-mounted')
@@ -112,6 +128,8 @@ expect_failure() {
 ' "$scenario"
 }
 migrate() { ACHRIX_MIGRATION_TARGET="$1" "$app" migrate --force; }
+python3 tests/support/dedicated_placement.py "$app"
+
 # Bounded qualification of the future native tenant context and physical
 # admission fence. The fixture does not change the current product schema.
 tenant_owner="${prefix}_tenant_owner"
@@ -352,6 +370,27 @@ test "$(admin -At -d "${prefix}_control" -c 'SELECT count(*) FROM accounts')" = 
 ACHRIX_TOPOLOGY_FILE="$work/single.json" cargo test --locked --test ingress_sessions postgres_initial_site -- --ignored --nocapture
 test "$(admin -At -d "${prefix}_control" -c 'SELECT count(*) FROM sites')" = 1
 test "$(admin -At -d "${prefix}_control" -c 'SELECT count(*) FROM accounts')" = 0
+# R185-01: an unregistered B must not initialize a rebound physical
+# database under A's already committed dedicated pool identity.
+retained_placement="$(admin -At -d "${prefix}_control" -c "SELECT to_jsonb(s)::text FROM sites s WHERE id='$a'")"
+retained_site_data="$(admin -At -d "${prefix}_a" -c "SELECT md5(jsonb_build_array((SELECT to_jsonb(o) FROM achrix_ownership o),(SELECT jsonb_agg(to_jsonb(e) ORDER BY site_id) FROM site_enrollments e),(SELECT jsonb_agg(to_jsonb(a) ORDER BY id) FROM accounts a),(SELECT jsonb_agg(to_jsonb(c) ORDER BY id) FROM credentials c))::text)")"
+dedicated_conflict="Dedicated data pool $pool_a is already assigned to site $a"
+expect_failure rebound-sibling-migration "$dedicated_conflict" env ACHRIX_TOPOLOGY_FILE="$work/rebound-sibling.json" ACHRIX_MIGRATION_TARGET="site:$b" "$app" migrate --force
+expect_failure rebound-sibling-status "$dedicated_conflict" env ACHRIX_TOPOLOGY_FILE="$work/rebound-sibling.json" "$app" achrix:status --site "$b"
+expect_failure rebound-sibling-setup "$dedicated_conflict" env ACHRIX_TOPOLOGY_FILE="$work/rebound-sibling.json" "$app" achrix:setup --site "$b" --no-interaction
+expect_failure rebound-sibling-registration "$dedicated_conflict" env ACHRIX_TOPOLOGY_FILE="$work/rebound-sibling.json" "$app" achrix:register-site "$b" --public-origin https://b.example.test --management-origin https://manage-b.example.test
+admin -d "${prefix}_control" -c "UPDATE sites SET enabled=false WHERE id='$a'" >/dev/null
+expect_failure rebound-disabled-owner "$dedicated_conflict" env ACHRIX_TOPOLOGY_FILE="$work/rebound-sibling.json" ACHRIX_MIGRATION_TARGET="site:$b" "$app" migrate --force
+admin -d "${prefix}_control" -c "UPDATE sites SET enabled=true WHERE id='$a'" >/dev/null
+test "$(admin -At -d "${prefix}_unowned_target" -c "SELECT to_regclass('public.migrations') IS NULL AND to_regclass('public.achrix_ownership') IS NULL AND to_regclass('public.site_enrollments') IS NULL")" = t
+test -z "$(ls -A "$work/b")"
+test "$(admin -At -d "${prefix}_control" -c 'SELECT count(*) FROM sites')" = 1
+test "$(admin -At -d "${prefix}_control" -c "SELECT to_jsonb(s)::text FROM sites s WHERE id='$a'")" = "$retained_placement"
+test "$(admin -At -d "${prefix}_a" -c "SELECT md5(jsonb_build_array((SELECT to_jsonb(o) FROM achrix_ownership o),(SELECT jsonb_agg(to_jsonb(e) ORDER BY site_id) FROM site_enrollments e),(SELECT jsonb_agg(to_jsonb(a) ORDER BY id) FROM accounts a),(SELECT jsonb_agg(to_jsonb(c) ORDER BY id) FROM credentials c))::text)")" = "$retained_site_data"
+test "$(cat "$work/a/retained.txt")" = site-data
+"$app" achrix:ready --site "$a"
+register "$a" https://a.example.test https://manage-a.example.test
+echo 'PASS: rebound sibling cannot claim retained dedicated pool; original owner data, placement and exact registration retry preserved'
 expect_failure conflicting-site-binding "Conflicting site binding ownership" register "$b" https://a.example.test https://other.example.test
 expect_failure conflicting-control-binding "Conflicting site binding ownership" register "$b" https://b.example.test https://control.other.test:8443 --management-base-path /control
 # Visible ownership marker, but no committed catalog row: model an

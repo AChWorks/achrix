@@ -154,6 +154,7 @@ async fn selected(auth: Auth<Principal>) -> laravel::Result<String> {
 #[validate(anyone)]
 struct PendingCreation {
     key: u64,
+    site: Option<String>,
 }
 
 async fn pending_create(
@@ -162,7 +163,7 @@ async fn pending_create(
 ) -> laravel::Result<&'static str> {
     let actor = auth.user().await?.ok_or_else(|| laravel::abort(401))?;
     let target = if actor.scope() == Scope::Control {
-        site(B)
+        form.site.as_deref().map(site).unwrap_or_else(|| site(B))
     } else {
         actor.scope()
     };
@@ -411,6 +412,43 @@ async fn admission_regression(app: &Application, control: &Principal) -> laravel
         .json(json!({"login":"owner","password":OWNER}))
         .await;
     primary.assert_ok();
+    // Preserve the normal not-found outcome for missing/disabled sites,
+    // without treating them as provisioning candidates. A disabled site
+    // remains a retained pool owner, even if its protected binding differs.
+    let absent = id(114).to_string();
+    app.post("/control/pending-create")
+        .with_cookies_from(&primary)
+        .json(json!({"key":114,"site":absent}))
+        .await
+        .assert_not_found();
+    let old_pool: String = app.scope(async || {
+        let control = db::connection("control")?;
+        let pool = control.query("SELECT data_pool_id::text FROM sites WHERE id='10000000-0000-4000-8000-000000000003'").scalar().await?
+            .ok_or_else(|| laravel::Error::msg("Missing fixture site"))?;
+        let drifted = id(115).to_string();
+        db::query!(control, "UPDATE sites SET enabled=false,data_pool_id={drifted}::uuid WHERE id={B}::uuid").statement().await?;
+        Ok::<String, laravel::Error>(pool)
+    }).await?;
+    app.post("/control/pending-create")
+        .with_cookies_from(&primary)
+        .json(json!({"key":115}))
+        .await
+        .assert_not_found();
+    app.scope(async || {
+        let control = db::connection("control")?;
+        db::query!(
+            control,
+            "UPDATE sites SET enabled=true,data_pool_id={old_pool}::uuid WHERE id={B}::uuid"
+        )
+        .statement()
+        .await?;
+        Ok::<(), laravel::Error>(())
+    })
+    .await?;
+    assert_absent(app, site(B), &[114, 115]).await?;
+    println!(
+        "PASS: absent and disabled sites retain ordinary runtime not-found behavior without admitting writes"
+    );
     let response = gated_request(
         app,
         site(A),

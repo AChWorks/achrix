@@ -306,9 +306,8 @@ pub(crate) async fn registered_connection(
     topology: &Topology,
     site: uuid::Uuid,
 ) -> Result<Connection> {
-    let placement = super::catalog::data_placement(site)
+    let placement = super::catalog::registered_dedicated_placement(topology, site)
         .await?
-        .filter(|placement| placement.enabled)
         .ok_or_else(|| laravel::abort(404))?;
     let connection = placement.connection(topology, site)?;
     require_ready(&connection, topology, Scope::Site(site), placement.epoch).await?;
@@ -317,11 +316,8 @@ pub(crate) async fn registered_connection(
 
 pub async fn verify_ready(topology: &Topology, scope: Scope) -> Result<()> {
     let epoch = match scope {
-        Scope::Site(site) => match super::catalog::data_placement(site).await? {
-            Some(placement) => {
-                placement.verify_binding(topology, site)?;
-                placement.epoch
-            }
+        Scope::Site(site) => match super::catalog::dedicated_placement(topology, site).await? {
+            Some(placement) => placement.epoch,
             // Only protected provisioning and recovery use unregistered
             // targets. Ordinary accounts require a live catalog record.
             None => INITIAL_PLACEMENT_EPOCH,
@@ -364,11 +360,8 @@ pub(crate) async fn lock_site_mutation(
     let key = site.to_string();
     let epoch = db::query!(tx, "SELECT e.placement_epoch FROM public.site_enrollments e JOIN public.achrix_ownership o ON o.singleton WHERE e.site_id={key}::uuid AND o.kind='site' AND o.identity={pool}::uuid AND o.installation_id={installation}::uuid AND NOT EXISTS (SELECT 1 FROM public.site_enrollments sibling WHERE sibling.site_id<>e.site_id) FOR UPDATE OF e").scalar::<i64>().await?
         .ok_or_else(|| Error::msg("Physical site enrollment does not match the selected site and placement epoch"))?;
-    let expected = match super::catalog::data_placement(site).await? {
-        Some(placement) => {
-            placement.verify_binding(topology, site)?;
-            placement.epoch
-        }
+    let expected = match super::catalog::dedicated_placement(topology, site).await? {
+        Some(placement) => placement.epoch,
         // Unregistered writes are only possible through the explicitly
         // protected independent restore access/publication operations.
         None if config
