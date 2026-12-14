@@ -183,19 +183,23 @@ pub(crate) async fn verify_restore_registration(
     let Some(restored) = verified_restore(topology, id).await? else {
         return Ok(None);
     };
-    let connection = database_connection(Scope::Site(id))?;
+    let connection = super::data::Data::lifecycle(id)?;
     // A round-trip transfer can retain a historical link to this very
     // installation. Ordinary admission would interpret it as current
     // authority. Keep provenance intact but do not admit such a link
     // through initial registration without explicit reconciliation.
     let installation = topology.identity(Scope::Control).to_string();
-    let returning: bool = db::query!(
+    let returning: bool = connection
+        .read(async |connection| {
+            Ok(db::query!(
         connection,
         "SELECT EXISTS(SELECT 1 FROM accounts WHERE shared_installation_id={installation}::uuid)"
     )
     .scalar()
     .await?
-    .unwrap_or(false);
+    .unwrap_or(false))
+        })
+        .await?;
     if returning {
         return Err(Error::msg(
             "Restored historical shared links refer to this destination; explicit reconciliation is required before registration",
@@ -242,6 +246,16 @@ pub(crate) async fn inspect_at_epoch(
     epoch: i64,
 ) -> Result<migrations::Progress> {
     require_owned_role(connection).await?;
+    inspect_physical(connection, topology, scope, allow_initial, epoch).await
+}
+
+async fn inspect_physical(
+    connection: &Connection,
+    topology: &Topology,
+    scope: Scope,
+    allow_initial: bool,
+    epoch: i64,
+) -> Result<migrations::Progress> {
     if !connection.schema().has_table("achrix_ownership").await? {
         if !allow_initial {
             return Err(Error::msg(format!(
@@ -309,6 +323,25 @@ pub(crate) async fn registered_connection(
     let placement = super::catalog::registered_dedicated_placement(topology, site)
         .await?
         .ok_or_else(|| laravel::abort(404))?;
+    placement.verify_binding(topology, site)?;
+    if let Some(connection) = topology.runtime_connection(site)? {
+        super::runtime::verify(&connection).await?;
+        if !inspect_physical(
+            &connection,
+            topology,
+            Scope::Site(site),
+            false,
+            placement.epoch,
+        )
+        .await?
+        .ready()
+        {
+            return Err(Error::msg("Runtime target has incomplete migration state"));
+        }
+        return Ok(connection);
+    }
+    // Development checkpoint: the existing dedicated owner profile remains
+    // FORCE-RLS scoped until installer role provisioning is completed.
     let connection = placement.connection(topology, site)?;
     require_ready(&connection, topology, Scope::Site(site), placement.epoch).await?;
     Ok(connection)
@@ -326,6 +359,10 @@ pub async fn verify_ready(topology: &Topology, scope: Scope) -> Result<()> {
     };
     let connection = database_connection(scope)?;
     require_ready(&connection, topology, scope, epoch).await
+}
+
+pub(crate) async fn verify_runtime_profile(topology: &Topology, site: uuid::Uuid) -> Result<()> {
+    super::runtime::verify_profile(topology, site, &database_connection(Scope::Site(site))?).await
 }
 
 async fn require_ready(
@@ -349,9 +386,37 @@ async fn require_ready(
 /// The existing short account/domain mutation gate belongs to the logical
 /// site, not its physical pool. Read the actual enrolled epoch while
 /// holding the native row lock through transaction commit.
+/// A root read owns a short native transaction. Reuse only the exact
+/// context already established by the owning operation; a savepoint may
+/// never change sites. Physical movement remains disabled in this package.
+pub(crate) async fn admit_site_read(
+    tx: &mut db::Transaction<'_>,
+    site: uuid::Uuid,
+    lifecycle: bool,
+) -> Result<()> {
+    admit_site(tx, site, false, lifecycle).await
+}
+
 pub(crate) async fn lock_site_mutation(
     tx: &mut db::Transaction<'_>,
     site: uuid::Uuid,
+) -> Result<()> {
+    admit_site(
+        tx,
+        site,
+        true,
+        laravel::config()
+            .get::<crate::lifecycle::OfflineMaintenance>()
+            .is_some(),
+    )
+    .await
+}
+
+async fn admit_site(
+    tx: &mut db::Transaction<'_>,
+    site: uuid::Uuid,
+    mutation: bool,
+    lifecycle: bool,
 ) -> Result<()> {
     let config = laravel::config();
     let topology = config.section::<Topology>();
@@ -365,7 +430,7 @@ pub(crate) async fn lock_site_mutation(
         .flatten();
     if tx.level() == 1 && current.is_some() {
         return Err(Error::msg(
-            "Root site mutation must not inherit a tenant context",
+            "Root site operation must not inherit a tenant context",
         ));
     }
     if current.as_deref().is_some_and(|current| current != key) {
@@ -373,29 +438,66 @@ pub(crate) async fn lock_site_mutation(
             "Cannot change tenant within an admitted transaction",
         ));
     }
-    if current.is_none() && tx.level() != 1 {
-        return Err(Error::msg(
-            "Nested tenant mutation requires the same admitted outer transaction",
-        ));
+    if tx.level() != 1 {
+        if current.is_none() {
+            return Err(Error::msg(
+                "Nested tenant operation requires the same admitted outer transaction",
+            ));
+        }
+        // Native joins share the admitted backend. A nested mutation still
+        // needs the exclusive owning gate; a nested read uses the held scope.
+        if !mutation {
+            return Ok(());
+        }
     }
-    let epoch = db::query!(tx, "SELECT e.placement_epoch FROM public.site_enrollments e JOIN public.achrix_ownership o ON o.singleton WHERE e.site_id={key}::uuid AND o.kind='site' AND o.identity={pool}::uuid AND o.installation_id={installation}::uuid AND NOT EXISTS (SELECT 1 FROM public.site_enrollments sibling WHERE sibling.site_id<>e.site_id) FOR UPDATE OF e").scalar::<i64>().await?
-        .ok_or_else(|| Error::msg("Physical site enrollment does not match the selected site and placement epoch"))?;
-    let expected = match super::catalog::dedicated_placement(topology, site).await? {
-        Some(placement) => placement.epoch,
-        // Unregistered writes are only possible through the explicitly
-        // protected independent restore access/publication operations.
-        None if config
-            .get::<crate::lifecycle::OfflineMaintenance>()
-            .is_some() =>
+    let expected = if lifecycle {
+        let control = db::connection("control")?;
+        if config.get::<crate::lifecycle::SetupContext>().is_some()
+            && !control.schema().has_table("sites").await?
         {
             INITIAL_PLACEMENT_EPOCH
+        } else {
+            super::catalog::dedicated_placement_on(&control, topology, site)
+                .await?
+                .map_or(INITIAL_PLACEMENT_EPOCH, |placement| placement.epoch)
         }
-        None => return Err(laravel::abort(404)),
+    } else {
+        super::catalog::registered_dedicated_placement(topology, site)
+            .await?
+            .ok_or_else(|| laravel::abort(404))?
+            .epoch
     };
-    if epoch != expected {
+    // Reobserve the physical owner and enrollment on this very backend.
+    // Read admission never takes a mutation lock merely for a read. A
+    // future shared cutover must drain admitted reads as well as writers.
+    let epoch = if mutation {
+        db::query!(tx, "SELECT public.achrix_lock_site({key}::uuid,{pool}::uuid,{installation}::uuid,{expected})").scalar::<bool>().await?.filter(|admitted|*admitted).map(|_|expected)
+    } else {
+        db::query!(tx, "SELECT e.placement_epoch FROM public.site_enrollments e JOIN public.achrix_ownership o ON o.singleton WHERE e.site_id={key}::uuid AND o.kind='site' AND o.identity={pool}::uuid AND o.installation_id={installation}::uuid AND NOT EXISTS (SELECT 1 FROM public.site_enrollments sibling WHERE sibling.site_id<>e.site_id)").scalar::<i64>().await?
+    };
+    if epoch != Some(expected) {
         return Err(Error::msg(
             "Physical site enrollment does not match the selected site and placement epoch",
         ));
+    }
+    // For a writer, the catalog is observed again after waiting on the
+    // owning gate; an earlier observation is never a retained write grant.
+    if mutation {
+        let placement = if lifecycle {
+            super::catalog::dedicated_placement(topology, site)
+                .await?
+                .map_or(INITIAL_PLACEMENT_EPOCH, |p| p.epoch)
+        } else {
+            super::catalog::registered_dedicated_placement(topology, site)
+                .await?
+                .ok_or_else(|| laravel::abort(404))?
+                .epoch
+        };
+        if placement != expected {
+            return Err(Error::msg(
+                "Effective site placement changed during admission",
+            ));
+        }
     }
     let observed = db::query!(tx, "SELECT set_config('achrix.site_id',{key},true)")
         .scalar::<String>()

@@ -1,11 +1,14 @@
 // SPDX-License-Identifier: MPL-2.0
 //! Ordinary management session and binding qualification in a disposable
 //! application instance. The shared HTTP fixture is test-only.
+#[path = "support/site_fixture.rs"]
+mod site_fixture;
+use site_fixture::fixture_connection;
 #[path = "support/management.rs"]
 mod management;
 use app::{
     accounts::{self, Accounts, CreationOutcome, Grants, LoginNamespace},
-    config::topology::{Scope, Topology, database_connection},
+    config::topology::{Scope, Topology},
     sessions,
     sites::{
         binding::Binding,
@@ -187,7 +190,7 @@ async fn postgres_initial_site() -> Result<()> {
         .assert_error_output_contains("Cancelled");
     app.scope(async || {
         for scope in [Scope::Control, site(A)] {
-            let conn = database_connection(scope)?;
+            let conn = fixture_connection(scope)?;
             assert_eq!(
                 db::query!(conn, "SELECT count(*) FROM accounts")
                     .scalar::<i64>()
@@ -274,7 +277,7 @@ async fn postgres_initial_site() -> Result<()> {
                     .await?,
                 Some(0)
             );
-            let conn = database_connection(site(A))?;
+            let conn = fixture_connection(site(A))?;
             assert_eq!(
                 db::query!(conn, "SELECT count(*) FROM accounts")
                     .scalar::<i64>()

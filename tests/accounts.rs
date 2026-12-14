@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: MPL-2.0
 //! Real PostgreSQL and native middleware/guard regression. Test routes are
 //! compiled only into this integration test, not the AChrix application.
+#[path = "support/site_fixture.rs"]
+mod site_fixture;
 use CreationOutcome::{Created, CurrentStateMatches};
 use app::{
     accounts::{self, Accounts, CreateAccount, CreationOutcome, Grants, LoginNamespace, Principal},
@@ -19,6 +21,7 @@ use laravel::{
     time::ToSpan,
 };
 use serde_json::json;
+use site_fixture::fixture_connection;
 use std::sync::{
     Arc,
     atomic::{AtomicBool, Ordering},
@@ -48,6 +51,19 @@ const EDITOR: Grants = Grants {
 fn id(n: u128) -> Uuid {
     Uuid::from_u128(n)
 }
+// Only the admission tests join the actual product runtime pool. All
+// direct fixture observations use the independent owner connection.
+fn domain_connection(scope: Scope) -> laravel::Result<db::Connection> {
+    match scope {
+        Scope::Control => database_connection(scope),
+        Scope::Site(site) => {
+            let config = laravel::config();
+            let pool = config.section::<Topology>().site_data_pool(site)?;
+            db::connection(&format!("site-runtime:{pool}"))
+        }
+    }
+}
+
 fn site(s: &str) -> Scope {
     Scope::Site(Uuid::parse_str(s).unwrap())
 }
@@ -314,17 +330,26 @@ fn controlled_fixture(rounds: &str) -> (Application, Arc<Pause>) {
 async fn gated_request(
     app: &Application,
     target: Scope,
+    owner_gate: bool,
     request: TestRequest,
     change: impl AsyncFnOnce() -> laravel::Result<()>,
 ) -> laravel::Result<TestResponse> {
     app.scope(async || {
-        let conn = database_connection(target)?;
+        let conn = if owner_gate { database_connection(target)? } else { domain_connection(target)? };
         let mut tx = conn.begin().await?;
         match target {
             Scope::Control => { tx.query("SELECT singleton FROM achrix_ownership WHERE singleton FOR UPDATE").scalar::<bool>().await?; }
             Scope::Site(site) => {
                 let key=site.to_string();
-                db::query!(tx,"SELECT placement_epoch FROM site_enrollments WHERE site_id={key}::uuid FOR UPDATE").scalar::<i64>().await?;
+                if owner_gate {
+                    db::query!(tx,"SELECT placement_epoch FROM site_enrollments WHERE site_id={key}::uuid FOR UPDATE").scalar::<i64>().await?;
+                } else {
+                    let config=laravel::config();
+                    let topology=config.section::<Topology>();
+                    let pool=topology.site_data_pool(site)?.to_string();
+                    let installation=topology.identity(Scope::Control).to_string();
+                    assert_eq!(db::query!(tx,"SELECT public.achrix_lock_site({key}::uuid,{pool}::uuid,{installation}::uuid,1)").scalar::<bool>().await?,Some(true));
+                }
                 db::query!(tx,"SELECT set_config('achrix.site_id',{key},true)").scalar::<String>().await?;
             }
         }
@@ -345,7 +370,7 @@ async fn gated_request(
 
 async fn assert_absent(app: &Application, scope: Scope, keys: &[u128]) -> laravel::Result<()> {
     app.scope(async || {
-        let conn = database_connection(scope)?;
+        let conn = fixture_connection(scope)?;
         for key in keys {
             let key = id(*key).to_string();
             assert_eq!(
@@ -449,7 +474,7 @@ async fn admission_regression(app: &Application, control: &Principal) -> laravel
     assert_absent(app, site(B), &[114, 115]).await?;
     app.scope(async || {
         let target = site(B);
-        let conn = database_connection(target)?;
+        let conn = domain_connection(target)?;
         let password = Password::from(LOCAL_A.to_owned());
         let mut tx = conn.begin().await?;
         let result = tx
@@ -466,7 +491,7 @@ async fn admission_regression(app: &Application, control: &Principal) -> laravel
             result
                 .expect_err("unadmitted nested operation refused")
                 .to_string()
-                .contains("Nested tenant mutation")
+                .contains("Nested tenant operation")
         );
         tx.rollback().await?;
         let mut tx = conn.begin().await?;
@@ -509,6 +534,7 @@ async fn admission_regression(app: &Application, control: &Principal) -> laravel
     let response = gated_request(
         app,
         site(A),
+        false,
         app.post("/a/pending-create")
             .with_cookies_from(&local)
             .json(json!({"key":110})),
@@ -523,6 +549,7 @@ async fn admission_regression(app: &Application, control: &Principal) -> laravel
     let response = gated_request(
         app,
         site(A),
+        false,
         app.post("/a/pending-create")
             .with_cookies_from(&local)
             .json(json!({"key":111})),
@@ -533,6 +560,7 @@ async fn admission_regression(app: &Application, control: &Principal) -> laravel
     let response = gated_request(
         app,
         site(B),
+        false,
         app.post("/control/pending-create")
             .with_cookies_from(&operator)
             .json(json!({"key":112})),
@@ -543,6 +571,7 @@ async fn admission_regression(app: &Application, control: &Principal) -> laravel
     let response = gated_request(
         app,
         site(B),
+        false,
         app.post("/control/pending-link")
             .with_cookies_from(&primary)
             .json(json!({})),
@@ -557,6 +586,7 @@ async fn admission_regression(app: &Application, control: &Principal) -> laravel
     let response = gated_request(
         app,
         site(B),
+        true,
         app.post("/control/pending-create")
             .with_cookies_from(&primary)
             .json(json!({"key":113})),
@@ -728,7 +758,7 @@ async fn credential_regression(app: &Application, control: &Principal) -> larave
         .await
         .assert_ok();
     app.scope(async || {
-        let conn = database_connection(site(B))?;
+        let conn = fixture_connection(site(B))?;
         for (key, revision) in [(130, 3), (131, 3), (132, 2)] {
             let key = id(key).to_string();
             assert_eq!(
@@ -787,9 +817,9 @@ async fn reconciliation_regression(app: &Application, control: &Principal) -> la
         // A removed membership stays removed; the original creation ID
         // cannot restore an obsolete link or its grants.
         assert!(accounts::create_linked(control,Uuid::parse_str(A).unwrap(),id(50),id(40),EDITOR).await.is_err());
-        let conn = database_connection(site(B))?;
+        let conn = fixture_connection(site(B))?;
         assert_eq!(conn.query("SELECT count(*) FROM credentials WHERE login='retry-local'").scalar::<i64>().await?,Some(1));
-        let conn = database_connection(site(A))?;
+        let conn = fixture_connection(site(A))?;
         let key = id(50).to_string();
         assert_eq!(db::query!(conn,"SELECT count(*) FROM accounts WHERE creation_id={key}::uuid AND shared_credential_id IS NULL").scalar::<i64>().await?,Some(1));
         Ok::<(), laravel::Error>(())
@@ -817,6 +847,17 @@ async fn fixture_principal(scope: Scope, namespace: LoginNamespace, login: &str)
 async fn postgres_accounts() -> laravel::Result<()> {
     assert_eq!(std::env::var("ACHRIX_TEST_POSTGRES").as_deref(), Ok("1"));
     let app = fixture();
+    app.scope(async || {
+        let conn=domain_connection(site(A))?;
+        assert_eq!(conn.query("SELECT current_user<>pg_get_userbyid(datdba) FROM pg_database WHERE datname=current_database()").scalar::<bool>().await?,Some(true));
+        assert_eq!(conn.query("SELECT count(*) FROM accounts").scalar::<i64>().await?,Some(0));
+        assert!(conn.query("UPDATE site_enrollments SET placement_epoch=2").statement().await.is_err());
+        assert!(conn.query("TRUNCATE accounts").statement().await.is_err());
+        Ok::<(),laravel::Error>(())
+    }).await?;
+    println!(
+        "PASS: actual registered runtime role cannot enumerate unscoped accounts, change enrollment or truncate domain tables"
+    );
     // Site A already has its first administrator from the actual
     // single-site setup phase of check-postgres.sh. The expanded topology
     // must preserve that site-local account and its independent password.
@@ -851,7 +892,7 @@ async fn postgres_accounts() -> laravel::Result<()> {
         .assert_failed()
         .assert_error_output_contains("Existing administrator state does not match");
     app.scope(async || {
-        let conn = database_connection(site(A))?;
+        let conn = fixture_connection(site(A))?;
         assert_eq!(db::query!(conn,"SELECT count(*) FROM accounts WHERE id=1 AND creation_id={A}::uuid AND local_credential_id={A}::uuid AND administrator AND content_read AND draft_edit AND enabled AND epoch=1").scalar::<i64>().await?, Some(1));
         assert_eq!(db::query!(conn,"SELECT hash_revision FROM credentials WHERE id={A}::uuid").scalar::<i64>().await?, Some(1));
         Ok::<(),laravel::Error>(())

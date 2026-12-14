@@ -248,8 +248,8 @@ async fn save_inner(
     };
     let conn = accounts::site_connection(site).await?;
     let key = accounts::site_actor_key(actor);
-    conn.transaction(async |tx| {
-        accounts::admit_site_mutation(tx,actor,site,SiteCapability::EditDraft).await?;
+    conn.transaction(async |_, tx| {
+        accounts::admit_site_mutation(actor,site,SiteCapability::EditDraft).await?;
         if provenance.is_some() {
             accounts::authorize_site(actor,site,SiteCapability::ReadContent).await?;
         }
@@ -330,9 +330,11 @@ async fn save_inner(
 pub async fn receipt(actor: &Principal, site: Uuid, operation: &str) -> Result<Option<Receipt>> {
     accounts::authorize_site(actor, site, SiteCapability::EditDraft).await?;
     let conn = accounts::site_connection(site).await?;
+    conn.read(async |conn| {
     let operation = uuid(operation)?;
     let key = accounts::site_actor_key(actor);
     db::query!(conn,"SELECT operation_id::text AS operation_id,content_id::text AS content_id,revision_id::text AS revision_id FROM editorial_receipts WHERE actor_key={key} AND operation_id={operation}::uuid").select_one_as().await
+    }).await
 }
 
 pub async fn list(
@@ -344,6 +346,7 @@ pub async fn list(
 ) -> Result<Page<Summary>> {
     accounts::authorize_site(actor, site, SiteCapability::ReadContent).await?;
     let conn = accounts::site_connection(site).await?;
+    conn.read(async |conn| {
     let kind = kind.as_str();
     let fetch = page_fetch(size)?;
     let rows: Vec<Summary> = if let Some(after) = after {
@@ -363,6 +366,7 @@ pub async fn list(
         db::query!(conn,"SELECT c.id::text AS id,c.kind,c.head_revision::text AS head_revision,r.title,r.route,c.created_at::text AS created_at,to_char(r.created_at AT TIME ZONE 'UTC','YYYY-MM-DD\"T\"HH24:MI:SS.US\"Z\"') AS modified_at,p.intended_revision::text AS intended_revision,p.active_revision::text AS active_revision FROM editorial_content c JOIN editorial_revisions r ON r.id=c.head_revision LEFT JOIN publication_content p ON p.content_id=c.id WHERE c.kind={kind} ORDER BY c.created_at DESC,c.id DESC LIMIT {fetch}").select_as().await?
     };
     Ok(page(rows, size, |r| &r.id))
+    }).await
 }
 
 /// A bounded selected-site inventory, independent of list pagination. Count
@@ -383,27 +387,30 @@ pub(crate) struct Inventory {
 pub(crate) async fn inventory(actor: &Principal, site: Uuid) -> Result<Inventory> {
     accounts::authorize_site(actor, site, SiteCapability::ReadContent).await?;
     let conn = accounts::site_connection(site).await?;
-    let counts = conn
-        .query(
-            "SELECT c.kind,count(*) AS total,count(p.active_revision) AS active
+    conn.read(async |conn| {
+        let counts = conn
+            .query(
+                "SELECT c.kind,count(*) AS total,count(p.active_revision) AS active
          FROM editorial_content c LEFT JOIN publication_content p ON p.content_id=c.id
          GROUP BY c.kind ORDER BY c.kind",
-        )
-        .select_as()
-        .await?;
-    let recent = conn
-        .query(
-            r#"SELECT c.id::text AS id,c.kind,c.head_revision::text AS head_revision,
+            )
+            .select_as()
+            .await?;
+        let recent = conn
+            .query(
+                r#"SELECT c.id::text AS id,c.kind,c.head_revision::text AS head_revision,
         r.title,r.route,c.created_at::text AS created_at,
         to_char(r.created_at AT TIME ZONE 'UTC','YYYY-MM-DD"T"HH24:MI:SS.US"Z"') AS modified_at,
         p.intended_revision::text AS intended_revision,p.active_revision::text AS active_revision
         FROM editorial_content c JOIN editorial_revisions r ON r.id=c.head_revision
         LEFT JOIN publication_content p ON p.content_id=c.id
         ORDER BY r.created_at DESC,c.id DESC LIMIT 6"#,
-        )
-        .select_as()
-        .await?;
-    Ok(Inventory { counts, recent })
+            )
+            .select_as()
+            .await?;
+        Ok(Inventory { counts, recent })
+    })
+    .await
 }
 
 /// The exact owning revision projection is shared by ordinary single reads
@@ -462,7 +469,8 @@ async fn observe_connection(conn: &db::Connection, id: &str) -> Result<ContentOb
 pub async fn observe(actor: &Principal, site: Uuid, id: &str) -> Result<ContentObservation> {
     accounts::authorize_site(actor, site, SiteCapability::ReadContent).await?;
     let conn = accounts::site_connection(site).await?;
-    observe_connection(&conn, id).await
+    conn.read(async |conn| observe_connection(conn, id).await)
+        .await
 }
 
 pub async fn open(
@@ -473,17 +481,20 @@ pub async fn open(
 ) -> Result<OpenRevision> {
     accounts::authorize_site(actor, site, SiteCapability::ReadContent).await?;
     let conn = accounts::site_connection(site).await?;
-    let revision = exact_revision(&conn, id, revision).await?;
-    let document_error = Document::parse(revision.schema_version, &revision.document)
-        .err()
-        .map(|e| e.to_string());
-    let observation = observe_connection(&conn, &revision.content_id).await?;
-    Ok(OpenRevision {
-        revision,
-        document_error,
-        edit_lock: observation.edit_lock,
-        publication: observation.publication,
+    conn.read(async |conn| {
+        let revision = exact_revision(conn, id, revision).await?;
+        let document_error = Document::parse(revision.schema_version, &revision.document)
+            .err()
+            .map(|e| e.to_string());
+        let observation = observe_connection(conn, &revision.content_id).await?;
+        Ok(OpenRevision {
+            revision,
+            document_error,
+            edit_lock: observation.edit_lock,
+            publication: observation.publication,
+        })
     })
+    .await
 }
 
 pub async fn history(
@@ -495,6 +506,7 @@ pub async fn history(
 ) -> Result<Page<RevisionInfo>> {
     accounts::authorize_site(actor, site, SiteCapability::ReadContent).await?;
     let conn = accounts::site_connection(site).await?;
+    conn.read(async |conn| {
     let id = uuid(id)?;
     let fetch = page_fetch(size)?;
     if !db::query!(
@@ -517,6 +529,7 @@ pub async fn history(
         db::query!(conn,"SELECT id::text AS id,parent_revision::text AS parent_revision,title,route,to_char(created_at AT TIME ZONE 'UTC','YYYY-MM-DD\"T\"HH24:MI:SS.US\"Z\"') AS created_at,actor_key FROM editorial_revisions WHERE content_id={id}::uuid ORDER BY created_at DESC,id DESC LIMIT {fetch}").select_as().await?
     };
     Ok(page(rows, size, |r| &r.id))
+    }).await
 }
 
 /// A lock identity is never reused. Retained acquisition/release metadata
@@ -546,8 +559,8 @@ pub async fn change_lock(actor: &Principal, site: Uuid, change: LockChange) -> R
     let lock_id = uuid(&change.lock_id)?;
     let key = accounts::site_actor_key(actor);
     let conn = accounts::site_connection(site).await?;
-    conn.transaction(async |tx| {
-        accounts::admit_site_mutation(tx, actor, site, SiteCapability::EditDraft).await?;
+    conn.transaction(async |_, tx| {
+        accounts::admit_site_mutation(actor, site, SiteCapability::EditDraft).await?;
         accounts::authorize_site(actor, site, SiteCapability::ReadContent).await?;
         if !db::query!(tx,"SELECT EXISTS(SELECT 1 FROM editorial_content WHERE id={id}::uuid)").scalar::<bool>().await?.unwrap_or(false) {
             return Err(laravel::abort(404));
@@ -595,7 +608,11 @@ pub async fn restore(actor: &Principal, site: Uuid, request: Restore) -> Result<
     accounts::authorize_site(actor, site, SiteCapability::ReadContent).await?;
     accounts::authorize_site(actor, site, SiteCapability::EditDraft).await?;
     let conn = accounts::site_connection(site).await?;
-    let revision = exact_revision(&conn, &request.content_id, Some(&request.revision_id)).await?;
+    let revision = conn
+        .read(async |conn| {
+            exact_revision(conn, &request.content_id, Some(&request.revision_id)).await
+        })
+        .await?;
     let source = revision.revision_id.clone();
     let draft = draft_from_revision(revision, request.operation_id, request.expected_head)?;
     save_inner(
@@ -664,8 +681,11 @@ pub(crate) async fn replace_media_usage(
     accounts::authorize_site(actor, site, SiteCapability::ManageMedia).await?;
     accounts::authorize_site(actor, site, SiteCapability::ReadContent).await?;
     let conn = accounts::site_connection(site).await?;
-    let revision =
-        exact_revision(&conn, &selection.content_id, Some(&selection.expected_head)).await?;
+    let revision = conn
+        .read(async |conn| {
+            exact_revision(conn, &selection.content_id, Some(&selection.expected_head)).await
+        })
+        .await?;
     let document = Document::parse(revision.schema_version, &revision.document)
         .map_err(|e| invalid(&e.to_string()))?;
     if !document.references().contains(from) {

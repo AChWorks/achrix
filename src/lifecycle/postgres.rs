@@ -31,6 +31,14 @@ pub(super) struct Postgres {
 
 impl Postgres {
     pub(super) fn new(dsn: &str) -> Result<Self> {
+        Self::with_capture_site(dsn, None)
+    }
+
+    pub(super) fn for_capture(dsn: &str, site: uuid::Uuid) -> Result<Self> {
+        Self::with_capture_site(dsn, Some(site))
+    }
+
+    fn with_capture_site(dsn: &str, site: Option<uuid::Uuid>) -> Result<Self> {
         let url =
             Url::parse(dsn).map_err(|_| Error::msg("Invalid protected PostgreSQL connection"))?;
         if !matches!(url.scheme(), "postgres" | "postgresql") {
@@ -60,6 +68,16 @@ impl Postgres {
         }
         for (key, value) in url.query_pairs() {
             options.insert(key.into_owned(), value.into_owned());
+        }
+        // The isolated dump connection must select the exact admitted site.
+        // A DSN's service-file options take precedence over PGOPTIONS, so
+        // append the scope inside the protected service itself.
+        if let Some(site) = site {
+            let startup = options.entry("options".to_owned()).or_default();
+            if !startup.is_empty() {
+                startup.push(' ');
+            }
+            startup.push_str(&format!("-c achrix.site_id={site}"));
         }
         let password = options.remove("password");
         let mut protected_values = vec![dsn.to_owned()];

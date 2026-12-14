@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MPL-2.0
 //! Private management handoff. A locator is not a login credential: both
 //! native browser sessions and current owning identities must participate.
-use super::{Accounts, Principal, connection, provider, shared_sites};
+use super::{Accounts, Principal, provider, shared_sites};
 use crate::{
     config::topology::{Scope, parse_id},
     sites::{binding::Binding, ingress::current_management},
@@ -83,7 +83,7 @@ fn current_site() -> Result<Uuid> {
 
 async fn live_session(site: Uuid, session: &str) -> Result<bool> {
     let scope = Scope::Site(site).key();
-    Ok(db::query!(connection(Scope::Control).await?, "SELECT EXISTS(SELECT 1 FROM interactive_sessions WHERE id={session} AND scope={scope} AND expires_at > statement_timestamp())").scalar::<bool>().await?.unwrap_or(false))
+    Ok(db::query!(super::control_connection().await?, "SELECT EXISTS(SELECT 1 FROM interactive_sessions WHERE id={session} AND scope={scope} AND expires_at > statement_timestamp())").scalar::<bool>().await?.unwrap_or(false))
 }
 
 impl Flow {
@@ -119,7 +119,7 @@ impl Flow {
 // redirect addresses or a client-selected source principal.
 async fn find(locator: Uuid, initial: bool) -> Result<Flow> {
     let id = locator.to_string();
-    let conn = connection(Scope::Control).await?;
+    let conn = super::control_connection().await?;
     let result = if initial {
         db::query!(conn, "SELECT id::text AS id, source_site::text AS source_site, source_session, source_account, source_auth, source_revision, target_site::text AS target_site, target_session, challenge::text AS challenge, authorized FROM shared_site_switches WHERE id={id}::uuid AND expires_at>statement_timestamp()").select_one_as().await?
     } else {
@@ -161,7 +161,7 @@ pub(crate) async fn begin(
     let source_auth = actor.auth_id();
     let source_revision = actor.hash_revision();
     let target = target.to_string();
-    let retained: Option<String> = db::query!(connection(Scope::Control).await?, "INSERT INTO shared_site_switches(id,source_site,source_session,source_account,source_auth,source_revision,target_site,expires_at) SELECT {id}::uuid,{source_id}::uuid,s.id,{source_account},{source_auth},{source_revision},{target}::uuid,s.expires_at FROM interactive_sessions s WHERE s.id={source_session} AND s.scope={source_scope} AND s.expires_at>statement_timestamp() RETURNING id::text").scalar().await?;
+    let retained: Option<String> = db::query!(super::control_connection().await?, "INSERT INTO shared_site_switches(id,source_site,source_session,source_account,source_auth,source_revision,target_site,expires_at) SELECT {id}::uuid,{source_id}::uuid,s.id,{source_account},{source_auth},{source_revision},{target}::uuid,s.expires_at FROM interactive_sessions s WHERE s.id={source_session} AND s.scope={source_scope} AND s.expires_at>statement_timestamp() RETURNING id::text").scalar().await?;
     if retained.as_deref() != Some(id.as_str()) {
         return Err(unavailable());
     }
@@ -198,7 +198,7 @@ pub(crate) async fn prepare(
     let id = &flow.id;
     let session_id = session.id();
     let scope = Scope::Site(target).key();
-    let changed = db::query!(connection(Scope::Control).await?, "UPDATE shared_site_switches f SET target_session=s.id, challenge={challenge_id}::uuid, expires_at=LEAST(f.expires_at,s.expires_at) FROM interactive_sessions s WHERE f.id={id}::uuid AND f.target_session IS NULL AND f.expires_at>statement_timestamp() AND s.id={session_id} AND s.scope={scope} AND s.expires_at>statement_timestamp()").update().await?;
+    let changed = db::query!(super::control_connection().await?, "UPDATE shared_site_switches f SET target_session=s.id, challenge={challenge_id}::uuid, expires_at=LEAST(f.expires_at,s.expires_at) FROM interactive_sessions s WHERE f.id={id}::uuid AND f.target_session IS NULL AND f.expires_at>statement_timestamp() AND s.id={session_id} AND s.scope={scope} AND s.expires_at>statement_timestamp()").update().await?;
     if changed != 1 {
         return Err(unavailable());
     }
@@ -234,7 +234,7 @@ pub(crate) async fn authorize(
     let target_session = flow.target_session.as_deref().ok_or_else(unavailable)?;
     let target_scope = Scope::Site(target).key();
     let challenge = flow.challenge.as_deref().ok_or_else(unavailable)?;
-    let changed = db::query!(connection(Scope::Control).await?, "UPDATE shared_site_switches f SET authorized=true WHERE id={id}::uuid AND challenge={challenge}::uuid AND expires_at>statement_timestamp() AND EXISTS(SELECT 1 FROM interactive_sessions WHERE id={target_session} AND scope={target_scope} AND expires_at>statement_timestamp())").update().await?;
+    let changed = db::query!(super::control_connection().await?, "UPDATE shared_site_switches f SET authorized=true WHERE id={id}::uuid AND challenge={challenge}::uuid AND expires_at>statement_timestamp() AND EXISTS(SELECT 1 FROM interactive_sessions WHERE id={target_session} AND scope={target_scope} AND expires_at>statement_timestamp())").update().await?;
     if changed != 1 {
         return Err(unavailable());
     }
@@ -271,7 +271,7 @@ pub(crate) async fn complete(
     let target_scope = Scope::Site(target).key();
     // Single consumption, exact browser-session binding and server expiry.
     // The native guard still performs the only actual session login.
-    let consumed = db::query!(connection(Scope::Control).await?, "DELETE FROM shared_site_switches f WHERE f.id={id}::uuid AND f.challenge={challenge}::uuid AND f.authorized AND f.target_session={target_session} AND f.expires_at>statement_timestamp() AND EXISTS(SELECT 1 FROM interactive_sessions WHERE id={source_session} AND scope={source_scope} AND expires_at>statement_timestamp()) AND EXISTS(SELECT 1 FROM interactive_sessions WHERE id={target_session} AND scope={target_scope} AND expires_at>statement_timestamp())").delete().await?;
+    let consumed = db::query!(super::control_connection().await?, "DELETE FROM shared_site_switches f WHERE f.id={id}::uuid AND f.challenge={challenge}::uuid AND f.authorized AND f.target_session={target_session} AND f.expires_at>statement_timestamp() AND EXISTS(SELECT 1 FROM interactive_sessions WHERE id={source_session} AND scope={source_scope} AND expires_at>statement_timestamp()) AND EXISTS(SELECT 1 FROM interactive_sessions WHERE id={target_session} AND scope={target_scope} AND expires_at>statement_timestamp())").delete().await?;
     if consumed != 1 {
         return Err(unavailable());
     }

@@ -1,9 +1,9 @@
 // SPDX-License-Identifier: MPL-2.0
 use super::{
-    Account, Grants, Principal, conflict, connection, credentials, installation, lock_mutation,
+    Account, Grants, Principal, conflict, connection, credentials, installation,
     validate_new_password,
 };
-use crate::config::topology::{Scope, database_connection, parse_id};
+use crate::config::topology::{Scope, parse_id};
 use laravel::{
     Result, db,
     hash::{self, Password, PasswordHash},
@@ -108,7 +108,8 @@ pub(crate) async fn inspect_initial_accounts(
     shared_ready: bool,
 ) -> Result<InitialAccountState> {
     use InitialAccountState::*;
-    let conn = database_connection(Scope::Site(site))?;
+    let conn = crate::sites::data::Data::lifecycle(site)?;
+    conn.read(async |conn| {
     let observed: InitialAccountObservation = conn.query(
         "SELECT EXISTS(SELECT 1 FROM accounts) AS accounts_present,
                 EXISTS(SELECT 1 FROM accounts WHERE enabled AND administrator) AS enabled_administrator,
@@ -140,6 +141,7 @@ pub(crate) async fn inspect_initial_accounts(
     } else {
         NoEnabledCredential
     })
+    }).await
 }
 
 /// Initial setup primitive for the protected host lifecycle caller only.
@@ -225,8 +227,7 @@ async fn create_local_inner(
         LocalAdmission::Transferred(site) => super::transfer::destination(site).await?,
         _ => connection(target).await?,
     };
-    let (identity, retained) = conn.transaction(async |tx| {
-        lock_mutation(tx, target).await?;
+    let (identity, retained) = conn.transaction(async |_, tx| {
         if let LocalAdmission::Current(actor) = admission {
             admit(actor, target, target).await?;
         }
@@ -272,8 +273,7 @@ pub async fn create_shared_identity(
     }
     let key = valid_id(id)?;
     let password_hash = hash::make(password).await?;
-    let retained = connection(Scope::Control).await?.transaction(async |tx| {
-        lock_mutation(tx, Scope::Control).await?;
+    let retained = connection(Scope::Control).await?.transaction(async |_, tx| {
         admit(actor, Scope::Control, Scope::Control).await?;
         let id = &key;
         let inserted = db::query!(tx, "INSERT INTO credentials(id, login, password_hash) VALUES({id}::uuid, {login}, {password_hash}) ON CONFLICT DO NOTHING RETURNING id::text AS id").select_one().await?;
@@ -307,8 +307,7 @@ pub async fn create_linked(
     let content_read = grants.content_read;
     let draft_edit = grants.draft_edit;
     let theme_author = grants.theme_author;
-    connection(target).await?.transaction(async |tx| {
-        lock_mutation(tx, target).await?;
+    connection(target).await?.transaction(async |_, tx| {
         admit(actor, target, Scope::Control).await?;
         // Read the required credential after all target admission waits.
         // A later disablement prevents use of the linked account; it
@@ -343,8 +342,7 @@ pub async fn set_grants(
     let content_read = grants.content_read;
     let draft_edit = grants.draft_edit;
     let theme_author = grants.theme_author;
-    conn.transaction(async |tx| {
-        lock_mutation(tx, target).await?;
+    conn.transaction(async |_, tx| {
         admit(actor, target, target).await?;
         let updated = db::query!(tx, "UPDATE accounts SET administrator={administrator}, content_read={content_read}, draft_edit={draft_edit}, theme_author={theme_author} WHERE id={account}").update().await?;
         if updated != 1 {
@@ -362,8 +360,7 @@ pub async fn set_account_enabled(
 ) -> Result<()> {
     authorize(actor, target).await?;
     let conn = connection(target).await?;
-    conn.transaction(async |tx| {
-        lock_mutation(tx, target).await?;
+    conn.transaction(async |_, tx| {
         admit(actor, target, target).await?;
         let updated = db::query!(tx, "UPDATE accounts SET epoch=epoch+CASE WHEN enabled<>{enabled} THEN 1 ELSE 0 END, enabled={enabled} WHERE id={account}").update().await?;
         if updated != 1 {
@@ -379,8 +376,7 @@ pub async fn unlink_shared(actor: &Principal, site: Uuid, account: i64) -> Resul
     let conn = connection(target).await?;
     // Preserve stable site account, attribution and grants. Do not touch
     // the shared credential or memberships in any other database.
-    conn.transaction(async |tx| {
-        lock_mutation(tx, target).await?;
+    conn.transaction(async |_, tx| {
         admit(actor, target, target).await?;
         super::transfer::retain_link(tx, account, "explicit_unlink").await?;
         let updated = db::query!(tx, "UPDATE accounts SET epoch=epoch+1, shared_installation_id=NULL, shared_credential_id=NULL WHERE id={account} AND shared_credential_id IS NOT NULL").update().await?;
@@ -400,8 +396,7 @@ pub async fn set_credential_enabled(
     authorize(actor, source).await?;
     let conn = connection(source).await?;
     let id = valid_id(credential)?;
-    conn.transaction(async |tx| {
-        lock_mutation(tx, source).await?;
+    conn.transaction(async |_, tx| {
         admit(actor, source, source).await?;
         let updated = db::query!(tx, "UPDATE credentials SET epoch=epoch+CASE WHEN enabled<>{enabled} THEN 1 ELSE 0 END, enabled={enabled} WHERE id={id}::uuid").update().await?;
         if updated != 1 {
@@ -452,6 +447,7 @@ pub struct SharedIdentitySummary {
 pub async fn list_accounts(actor: &Principal, target: Scope) -> Result<Vec<AccountSummary>> {
     authorize(actor, target).await?;
     let conn = connection(target).await?;
+    conn.read(async |conn| {
     let rows: Vec<ListedAccount> = conn.query("SELECT a.id::text AS id, a.creation_id::text AS creation_id, a.epoch::text AS epoch, a.local_credential_id::text AS local_credential_id, a.shared_installation_id::text AS shared_installation_id, a.shared_credential_id::text AS shared_credential_id, c.login, c.enabled AS credential_enabled, a.enabled, a.administrator, a.content_read, a.draft_edit, a.theme_author FROM accounts a LEFT JOIN credentials c ON c.id=a.local_credential_id ORDER BY a.id").select_as().await?;
     let installation = installation().to_string();
     let ids: Vec<String> = rows
@@ -462,7 +458,7 @@ pub async fn list_accounts(actor: &Principal, target: Scope) -> Result<Vec<Accou
     let shared: std::collections::BTreeMap<String, SharedIdentitySummary> = if ids.is_empty() {
         Default::default()
     } else {
-        let entries: Vec<SharedIdentitySummary> = db::query!(connection(Scope::Control).await?, "SELECT id::text AS id, login, enabled FROM shared_credentials WHERE id IN (SELECT value::uuid FROM jsonb_array_elements_text({ids}::jsonb))").select_as().await?;
+        let entries: Vec<SharedIdentitySummary> = db::query!(super::control_connection().await?, "SELECT id::text AS id, login, enabled FROM shared_credentials WHERE id IN (SELECT value::uuid FROM jsonb_array_elements_text({ids}::jsonb))").select_as().await?;
         entries
             .into_iter()
             .map(|entry| (entry.id.clone(), entry))
@@ -512,11 +508,12 @@ pub async fn list_accounts(actor: &Principal, target: Scope) -> Result<Vec<Accou
             }
         })
         .collect())
+    }).await
 }
 
 pub async fn list_shared_identities(actor: &Principal) -> Result<Vec<SharedIdentitySummary>> {
     authorize(actor, Scope::Control).await?;
-    connection(Scope::Control)
+    super::control_connection()
         .await?
         .query("SELECT id::text AS id, login, enabled FROM shared_credentials ORDER BY login, id")
         .select_as()

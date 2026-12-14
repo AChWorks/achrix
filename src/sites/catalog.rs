@@ -299,6 +299,7 @@ pub async fn register(
     let candidates = all().await?;
     validate_claim(topology, &key, public, management, &candidates)?;
     super::ownership::verify_ready(topology, Scope::Site(id)).await?;
+    super::ownership::verify_runtime_profile(topology, id).await?;
     let restored = if existing.is_none() {
         super::ownership::verify_restore_registration(topology, id).await?
     } else {

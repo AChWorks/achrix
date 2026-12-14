@@ -171,6 +171,15 @@ REVOKE CONNECT ON DATABASE :"db" FROM PUBLIC;
 SQL
     dbs+=("$name")
 done
+# These logins belong solely to the disposable destination databases.
+for name in "$new_site" "$new_unpublished" "$new_executable"; do
+    runtime="${name}_runtime"
+    admin -d postgres -v role="$runtime" -v password="$new_password" -v db="$name" <<'SQL' >/dev/null
+CREATE ROLE :"role" LOGIN PASSWORD :'password' NOSUPERUSER NOBYPASSRLS;
+GRANT CONNECT ON DATABASE :"db" TO :"role";
+SQL
+    roles+=("$runtime")
+done
 mkdir "$d/destination" "$d/destination/private" "$d/destination/publication" "$d/destination/unpublished" "$d/destination/executable-private" "$d/destination/executable-publication"
 export CAPTURE_NEW_CONTROL="$new_control" CAPTURE_NEW_SITE="$new_site" CAPTURE_NEW_UNPUBLISHED="$new_unpublished" CAPTURE_UNPUBLISHED_ID="$unpublished_id" CAPTURE_NEW_EXECUTABLE="$new_executable" CAPTURE_EXECUTABLE_ID="$executable_id" CAPTURE_NEW_PASSWORD="$new_password"
 python3 - <<'PY'
@@ -187,7 +196,8 @@ t={'installation_id':'40000000-0000-4000-8000-000000000001',
    'site_data_pools':[], 'sites':[]}
 def add_site(identity, db, private, publication=None):
     pool=str(uuid.uuid4())
-    t['site_data_pools'].append({'id':pool,'database_url':url(db)})
+    t['site_data_pools'].append({'id':pool,'database_url':url(db),
+       'runtime_database_url':f"postgres://{db}_runtime:{e['CAPTURE_NEW_PASSWORD']}@{e['FIXTURE_HOST']}:{e['PGPORT']}/{db}"})
     binding={'id':identity,'data_pool_id':pool,'private_root':str(d/private)}
     if publication is not None: binding['publication_root']=str(d/publication)
     t['sites'].append(binding)

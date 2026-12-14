@@ -3,7 +3,7 @@
 //! and readers use different locks: ordinary activation never stops readers.
 use super::{store, tree::Tree};
 use crate::{
-    config::topology::{Scope, Topology, database_connection, parse_id},
+    config::topology::{Scope, Topology, parse_id},
     sites::{catalog, ownership},
 };
 use laravel::{Error, Result, db, task};
@@ -101,14 +101,14 @@ async fn verify_graph(
 }
 
 pub(crate) async fn verify_capture(site: Uuid) -> Result<()> {
-    let conn = database_connection(Scope::Site(site))?;
+    crate::sites::data::Data::lifecycle(site)?.read(async |conn| {
     match store::root(site)? {
         Some(root) => {
             let tree = Tree::open(root)?;
-            verify_graph(&conn, &tree, true).await?;
+            verify_graph(conn, &tree, true).await?;
         }
         None => {
-            let state = store::state(&conn).await?;
+            let state = store::state(conn).await?;
             let retained = conn.query("SELECT EXISTS(SELECT 1 FROM publication_generations WHERE root_id IS NOT NULL) OR EXISTS(SELECT 1 FROM publication_operations WHERE state='prepared')").scalar::<bool>().await?;
             if state.active_generation.is_some() || retained != Some(false) {
                 return Err(Error::msg(
@@ -118,6 +118,7 @@ pub(crate) async fn verify_capture(site: Uuid) -> Result<()> {
         }
     }
     Ok(())
+    }).await
 }
 
 /// Operator-only maintenance of a verified owned site. All serving
@@ -140,15 +141,16 @@ pub async fn reclaim(site: Uuid) -> Result<Reclaimed> {
         "Cannot acquire exclusive publication reader lease; drain serving processes before maintenance: {error}"
     )))?;
     let tree = Tree::new(path)?;
-    let conn = database_connection(scope)?;
-    let retained = verify_graph(&conn, &tree, false).await?;
+    let conn = crate::sites::data::Data::lifecycle(site)?;
+    let retained = conn
+        .read(async |conn| verify_graph(conn, &tree, false).await)
+        .await?;
     let nodes = tree.owned_nodes()?;
     // Retain generation/operation identities and receipts. A historical
     // revision is republished through a new generation, not a retained root.
     // Commit reference retirement first; an interruption afterward leaves
     // only unrecorded, unreachable files for the next maintenance run.
-    conn.transaction(async |tx| {
-        crate::accounts::lock_mutation(tx, scope).await?;
+    conn.transaction(async |_, tx| {
         tx.query(
             "UPDATE publication_generations SET root_id=NULL
             WHERE root_id IS NOT NULL

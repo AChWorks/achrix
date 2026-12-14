@@ -17,6 +17,9 @@ async fn ready(#[arg(long)] site: Option<String>, console: &mut Console) -> lara
         None => Scope::Control,
     };
     ownership::verify_ready(topology, scope).await?;
+    if let Scope::Site(site) = scope {
+        ownership::verify_runtime_profile(topology, site).await?;
+    }
     if let Scope::Site(id) = scope {
         if catalog::find(&id.to_string()).await?.is_none() {
             return Err(laravel::Error::msg("Site is not registered in Control"));

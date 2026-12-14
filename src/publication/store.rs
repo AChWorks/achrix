@@ -232,7 +232,8 @@ pub async fn review(
 ) -> Result<Review> {
     accounts::authorize_site(actor, site, SiteCapability::Publish).await?;
     let conn = accounts::site_connection(site).await?;
-    let s = state(&conn).await?;
+    conn.read(async |conn| {
+    let s = state(conn).await?;
     let configured = root(site)?;
     let selected_root = configured
         .as_ref()
@@ -281,10 +282,10 @@ pub async fn review(
     } else {
         None
     };
-    let h = settings::heads(&conn).await?;
+    let h = settings::heads(conn).await?;
     let binding = settings::binding(site).await?;
     let confirmed_address = match s.active_generation.as_deref() {
-        Some(generation) => match active_binding(&conn, generation).await {
+        Some(generation) => match active_binding(conn, generation).await {
             Ok(active) => Some(active.address()),
             Err(error) => {
                 // The review remains available for diagnosis and recovery;
@@ -308,14 +309,14 @@ pub async fn review(
     );
     let claims =
         OriginClaims::load(laravel::config().section::<Topology>(), binding.origin()).await?;
-    let current_settings = settings::value(&conn, h.intended_revision.as_deref()).await?;
+    let current_settings = settings::value(conn, h.intended_revision.as_deref()).await?;
     let robots = settings::RobotsPlan::new(site, &binding, &claims, &current_settings);
     let identity = claims.identity()?;
     let origin_pending = s.claim_identity.as_deref() != Some(identity.as_str());
     let renderer_pending = s.renderer_digest.as_deref() != Some(render::identity().as_str());
-    let previous_settings = settings::value(&conn, s.settings_revision.as_deref()).await?;
-    let selected_theme = ThemeChoice::load(&conn, site).await?;
-    let previous_theme = themes::value(&conn, s.theme_revision.as_deref()).await?;
+    let previous_settings = settings::value(conn, s.settings_revision.as_deref()).await?;
+    let selected_theme = ThemeChoice::load(conn, site).await?;
+    let previous_theme = themes::value(conn, s.theme_revision.as_deref()).await?;
     let theme_changed =
         selected_theme.source.render_identity()? != previous_theme.render_identity()?;
     let affected_articles = if renderer_pending
@@ -362,6 +363,7 @@ pub async fn review(
         pending: editorial::page(rows, size, |r| &r.content_id),
         focused_content,
     })
+    }).await
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -383,13 +385,13 @@ pub async fn select(actor: &Principal, site: Uuid, selection: Selection) -> Resu
         .map(identity)
         .transpose()?;
     let conn = accounts::site_connection(site).await?;
-    conn.transaction(async|tx|{
-        accounts::admit_site_mutation(tx,actor,site,SiteCapability::Publish).await?;
-        let s=state(&conn).await?;
+    conn.transaction(async |conn, tx|{
+        accounts::admit_site_mutation(actor,site,SiteCapability::Publish).await?;
+        let s=state(conn).await?;
         if s.intent_version!=expected_intent||s.active_generation!=expected{return Err(conflict("publication_review_changed"));}
         let kind=db::query!(tx,"SELECT kind FROM editorial_content WHERE id={content}::uuid").scalar::<String>().await?.ok_or_else(||laravel::abort(404))?;
         if let Some(revision)=&revision{
-            let saved=editorial::exact_revision(&conn,&content,Some(revision)).await?;
+            let saved=editorial::exact_revision(conn,&content,Some(revision)).await?;
             Document::parse(saved.schema_version,&saved.document).map_err(|e|editorial::invalid(&e.to_string()))?;
         }
         let bucket=&content[..2];
@@ -411,12 +413,18 @@ pub async fn select_theme(actor: &Principal, site: Uuid, request: ThemeSelect) -
     accounts::authorize_site(actor, site, SiteCapability::Publish).await?;
     let revision = request.revision_id.as_deref().map(identity).transpose()?;
     let conn = accounts::site_connection(site).await?;
-    let theme = themes::value(&conn, revision.as_deref()).await?;
-    let settings = settings::value(
-        &conn,
-        settings::heads(&conn).await?.intended_revision.as_deref(),
-    )
-    .await?;
+    let (theme, settings) = conn
+        .read(async |conn| {
+            Ok((
+                themes::value(conn, revision.as_deref()).await?,
+                settings::value(
+                    conn,
+                    settings::heads(conn).await?.intended_revision.as_deref(),
+                )
+                .await?,
+            ))
+        })
+        .await?;
     let binding = settings::binding(site).await?;
     let presentation = render::Presentation::new(
         &binding,
@@ -424,9 +432,9 @@ pub async fn select_theme(actor: &Principal, site: Uuid, request: ThemeSelect) -
         revision.as_ref().map(|_| theme.clone()),
     )?;
     render::sample(&presentation)?;
-    conn.transaction(async|tx|{
-        accounts::admit_site_mutation(tx,actor,site,SiteCapability::Publish).await?;
-        let current=state(&conn).await?;
+    conn.transaction(async |conn, tx|{
+        accounts::admit_site_mutation(actor,site,SiteCapability::Publish).await?;
+        let current=state(conn).await?;
         if current.intent_version.to_string()!=request.expected_intent||current.active_generation!=request.expected_generation{
             return Err(conflict("publication_review_changed"));
         }
@@ -1501,14 +1509,14 @@ async fn finish(tx: &mut db::Transaction<'_>, op: &Operation) -> Result<()> {
     Ok(())
 }
 async fn reconcile(
-    conn: &db::Connection,
+    conn: &crate::sites::data::Data,
     actor: &Principal,
     site: Uuid,
     tree: &Tree,
     requested: &str,
 ) -> Result<()> {
-    conn.transaction(async |tx| {
-        accounts::admit_site_mutation(tx, actor, site, SiteCapability::Publish).await?;
+    conn.transaction(async |conn, tx| {
+        accounts::admit_site_mutation(actor, site, SiteCapability::Publish).await?;
         let s = state(conn).await?;
         let pending = db::query!(
             tx,
@@ -1599,7 +1607,7 @@ pub async fn apply(actor: &Principal, site: Uuid, request: Apply) -> Result<Appl
     let tree = tree_for(path)?;
     let conn = accounts::site_connection(site).await?;
     // An operation ID cannot be reused for a different actor or review.
-    if let Some(retained) = operation(&conn, &op).await? {
+    if let Some(retained) = conn.read(async |conn| operation(conn, &op).await).await? {
         if retained.actor_key != key
             || retained.expected_intent != expected_intent
             || retained.expected_generation != expected
@@ -1613,23 +1621,23 @@ pub async fn apply(actor: &Principal, site: Uuid, request: Apply) -> Result<Appl
         }
     }
     reconcile(&conn, actor, site, &tree, &op).await?;
-    if let Some(retained) = operation(&conn, &op).await? {
+    if let Some(retained) = conn.read(async |conn| operation(conn, &op).await).await? {
         return Ok(outcome(&retained));
     }
     enum Admission {
         Ready(State, Vec<Change>, Box<PresentationSelection>),
         Terminal(Applied),
     }
-    let admitted=conn.transaction(async|tx|{
-        accounts::admit_site_mutation(tx,actor,site,SiteCapability::Publish).await?;
-        let s=state(&conn).await?;
+    let admitted=conn.transaction(async |conn, tx|{
+        accounts::admit_site_mutation(actor,site,SiteCapability::Publish).await?;
+        let s=state(conn).await?;
         if s.intent_version!=expected_intent||s.active_generation!=expected {
             return Ok(Admission::Terminal(not_started(tx,&op,&key,expected_intent,&expected,&request.expected_dependencies).await?));
         }
-        let h=settings::heads(&conn).await?;
+        let h=settings::heads(conn).await?;
         let binding=settings::binding(site).await?;
         let claims=OriginClaims::load(laravel::config().section::<Topology>(),binding.origin()).await?;
-        let theme=ThemeChoice::load(&conn,site).await?;
+        let theme=ThemeChoice::load(conn,site).await?;
         let reviewed=theme.dependency(&claims.identity()?);
         // Missing and mismatched review identity are both terminal no-effect
         // outcomes for new operations. Retained legacy receipts above
@@ -1637,9 +1645,9 @@ pub async fn apply(actor: &Principal, site: Uuid, request: Apply) -> Result<Appl
         if request.expected_dependencies.as_deref()!=Some(reviewed.as_str()){
             return Ok(Admission::Terminal(not_started(tx,&op,&key,expected_intent,&expected,&request.expected_dependencies).await?));
         }
-        let prior=settings::value(&conn,s.settings_revision.as_deref()).await?;
-        let selected=settings::value(&conn,h.intended_revision.as_deref()).await?;
-        let previous_theme=themes::value(&conn,s.theme_revision.as_deref()).await?;
+        let prior=settings::value(conn,s.settings_revision.as_deref()).await?;
+        let selected=settings::value(conn,h.intended_revision.as_deref()).await?;
+        let previous_theme=themes::value(conn,s.theme_revision.as_deref()).await?;
         let renderer_changed=s.renderer_digest.as_deref()!=Some(render::identity().as_str());
         let refresh_assets=renderer_changed||s.root_id.is_none()||theme.source.asset_identity()?!=previous_theme.asset_identity()?
             || (theme.source.assets.values().any(|asset|asset.kind==theme_model::AssetKind::Svg)
@@ -1655,8 +1663,9 @@ pub async fn apply(actor: &Principal, site: Uuid, request: Apply) -> Result<Appl
         Admission::Terminal(result) => return Ok(result),
     };
     let base = optional_id(s.root_id.clone())?;
-    let (delta, artifacts, projections) =
-        plan(&conn, site, &tree, base, changes, selection, None).await?;
+    let (delta, artifacts, projections) = conn
+        .read(async |conn| plan(conn, site, &tree, base, changes, selection, None).await)
+        .await?;
     // A disconnected HTTP caller must not release the publication lock while
     // the blocking stage still writes its unregistered immutable nodes.
     let (_lock, stage) =
@@ -1664,9 +1673,9 @@ pub async fn apply(actor: &Principal, site: Uuid, request: Apply) -> Result<Appl
             .await??;
     let generation = Uuid::new_v4().to_string();
     let rejected = conn
-        .transaction(async |tx| {
-            accounts::admit_site_mutation(tx, actor, site, SiteCapability::Publish).await?;
-            let current = state(&conn).await?;
+        .transaction(async |conn, tx| {
+            accounts::admit_site_mutation(actor, site, SiteCapability::Publish).await?;
+            let current = state(conn).await?;
             if current.intent_version != s.intent_version
                 || current.active_generation != s.active_generation
                 || request.expected_dependencies.as_deref()
@@ -1719,7 +1728,8 @@ pub async fn apply(actor: &Principal, site: Uuid, request: Apply) -> Result<Appl
         root(site)?.ok_or_else(|| editorial::invalid("publication_serving_not_configured"))?,
     )?;
     reconcile(&conn, actor, site, &tree, &op).await?;
-    let retained = operation(&conn, &op)
+    let retained = conn
+        .read(async |conn| operation(conn, &op).await)
         .await?
         .ok_or_else(|| Error::msg("Missing persisted publication operation"))?;
     Ok(outcome(&retained))

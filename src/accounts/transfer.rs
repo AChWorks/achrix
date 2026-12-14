@@ -2,14 +2,14 @@
 //! Protected independent-restore access preparation. No ordinary account
 //! admission, existing local password reset or implicit Shared association.
 use crate::{
-    config::topology::{Scope, Topology, database_connection},
+    config::topology::{Scope, Topology},
     lifecycle::OfflineMaintenance,
     sites::{catalog, ownership, private_root},
 };
 use laravel::{Error, Result, db};
 use uuid::Uuid;
 
-pub(super) async fn destination(site: Uuid) -> Result<db::Connection> {
+pub(super) async fn destination(site: Uuid) -> Result<crate::sites::data::Data> {
     let config = laravel::config();
     if config.get::<OfflineMaintenance>().is_none() {
         return Err(Error::msg(
@@ -29,7 +29,7 @@ pub(super) async fn destination(site: Uuid) -> Result<db::Connection> {
         ));
     }
     private_root::verify(topology, site)?;
-    database_connection(Scope::Site(site))
+    crate::sites::data::Data::lifecycle(site)
 }
 
 /// Preserve the exact previous shared identity when a deliberate owning
@@ -67,7 +67,7 @@ fn review(site: Uuid, links: Vec<ReturningLink>) -> Result<ReturningReview> {
 pub(crate) async fn review_returning(site: Uuid) -> Result<ReturningReview> {
     let conn = destination(site).await?;
     let installation = super::installation().to_string();
-    let links: Vec<ReturningLink> = db::query!(conn, "SELECT id AS account_id,epoch AS account_epoch,shared_installation_id::text AS installation_id,shared_credential_id::text AS credential_id FROM accounts WHERE shared_installation_id={installation}::uuid ORDER BY id").select_as().await?;
+    let links: Vec<ReturningLink> = conn.read(async |conn| { db::query!(conn, "SELECT id AS account_id,epoch AS account_epoch,shared_installation_id::text AS installation_id,shared_credential_id::text AS credential_id FROM accounts WHERE shared_installation_id={installation}::uuid ORDER BY id").select_as().await }).await?;
     review(site, links)
 }
 
@@ -80,8 +80,7 @@ pub(crate) struct Reconciled {
 pub(crate) async fn reconcile_returning(site: Uuid, expected: &str) -> Result<Reconciled> {
     let conn = destination(site).await?;
     let installation = super::installation().to_string();
-    conn.transaction(async |tx| {
-        super::lock_mutation(tx, Scope::Site(site)).await?;
+    conn.transaction(async |_, tx| {
         let links: Vec<ReturningLink> = db::query!(tx, "SELECT id AS account_id,epoch AS account_epoch,shared_installation_id::text AS installation_id,shared_credential_id::text AS credential_id FROM accounts WHERE shared_installation_id={installation}::uuid ORDER BY id").select_as().await?;
         let current = review(site, links)?;
         if current.links.is_empty() {

@@ -1,9 +1,10 @@
 # SPDX-License-Identifier: MPL-2.0
 """Qualify the actual native site-domain migrations, not a shadow schema.
 
-The owner transaction temporarily introduces a second enrolled site solely
-to exercise relational constraints. The product remains dedicated-only;
-no runtime RLS, shared-site admission or capacity claim follows from this.
+The isolated superuser transaction introduces a sibling only to exercise
+the actual relational and RLS policies. The product remains dedicated-only;
+this fixture verifies the actual migration-provisioned restricted role,
+not the shared-placement or operator provisioning lifecycle.
 """
 import os
 import re
@@ -30,6 +31,17 @@ domain = """SELECT c.oid,c.relname FROM pg_class c
     AND c.relname NOT IN ('achrix_ownership','site_enrollments','migrations')"""
 tables = sql(domain.replace("c.oid,c.relname", "c.relname") + " ORDER BY c.relname").splitlines()
 assert tables
+runtime = prefix + "_a_runtime"
+owner = prefix + "_a"
+policy_violations = sql(f"""WITH domain AS ({domain})
+    SELECT d.relname FROM domain d JOIN pg_class c ON c.oid=d.oid
+    WHERE NOT c.relrowsecurity OR NOT c.relforcerowsecurity
+       OR (SELECT count(*) FROM pg_policy p WHERE p.polrelid=d.oid)<>1
+       OR NOT EXISTS(SELECT 1 FROM pg_policy p WHERE p.polrelid=d.oid
+           AND p.polname='site_authority' AND p.polcmd='*'
+           AND p.polqual IS NOT NULL AND p.polwithcheck IS NOT NULL)
+    ORDER BY 1""")
+assert not policy_violations, policy_violations
 violations = sql(f"""WITH domain AS ({domain})
     SELECT d.relname||': missing owned tenant key' FROM domain d
     WHERE NOT EXISTS(SELECT 1 FROM pg_attribute a WHERE a.attrelid=d.oid
@@ -154,6 +166,83 @@ BEGIN
   END IF;
 END
 $proof$;
+-- Exercise actual policies as the owning role (FORCE) and an independent
+-- non-owner role, using its actual native migration-provisioned grants.
+INSERT INTO accounts(site_id,id,creation_id) OVERRIDING SYSTEM VALUE
+SELECT '{a}',n,gen_random_uuid() FROM generate_series(1000,10999) n;
+ANALYZE accounts;
+SET LOCAL ROLE "{owner}";
+SELECT set_config('achrix.site_id','',true);
+DO $force$
+BEGIN
+    IF EXISTS(SELECT 1 FROM accounts) OR EXISTS(SELECT 1 FROM publication_routes) THEN
+        RAISE EXCEPTION 'FORCE RLS owner read escaped missing context';
+    END IF;
+END
+$force$;
+RESET ROLE;
+SET LOCAL ROLE "{runtime}";
+DO $rls$
+DECLARE changed bigint;
+        plan json;
+        cond text;
+BEGIN
+    IF current_user='{owner}' OR EXISTS(SELECT 1 FROM pg_roles WHERE rolname=current_user AND (rolsuper OR rolbypassrls))
+       OR pg_has_role(current_user,'{owner}','MEMBER') OR has_schema_privilege(current_user,'public','CREATE')
+       OR has_table_privilege(current_user,'public.site_enrollments','UPDATE')
+       OR has_table_privilege(current_user,'public.accounts','TRUNCATE') THEN
+        RAISE EXCEPTION 'runtime fixture role is privileged';
+    END IF;
+    IF EXISTS(SELECT 1 FROM accounts) OR EXISTS(SELECT 1 FROM credentials)
+       OR EXISTS(SELECT 1 FROM editorial_content) OR EXISTS(SELECT 1 FROM media_assets)
+       OR EXISTS(SELECT 1 FROM publication_routes) OR EXISTS(SELECT 1 FROM theme_assets) THEN
+        RAISE EXCEPTION 'missing-context read escaped policy';
+    END IF;
+    PERFORM set_config('achrix.site_id','{a}',true);
+    IF (SELECT count(*) FROM accounts WHERE id=42)<>1
+       OR (SELECT title FROM editorial_revisions WHERE id='00000000-0000-4000-8000-000000000032')<>'a'
+       OR (SELECT count(*) FROM publication_routes WHERE route='/same')<>1
+       OR (SELECT count(*) FROM theme_assets WHERE digest='same-digest')<>1
+       OR EXISTS(SELECT 1 FROM media_sources WHERE site_id='{b}') THEN
+        RAISE EXCEPTION 'site-local visibility or logical identity differs';
+    END IF;
+    UPDATE accounts SET enabled=false WHERE site_id='{b}' AND id=42;
+    GET DIAGNOSTICS changed=ROW_COUNT;
+    IF changed<>0 THEN RAISE EXCEPTION 'cross-site update escaped policy'; END IF;
+    DELETE FROM publication_routes WHERE site_id='{b}';
+    GET DIAGNOSTICS changed=ROW_COUNT;
+    IF changed<>0 THEN RAISE EXCEPTION 'cross-site delete escaped policy'; END IF;
+    BEGIN
+        INSERT INTO publication_routes(site_id,route,owner_key,status) VALUES ('{b}','/wrong','fixture','active');
+        RAISE EXCEPTION 'explicit sibling insert accepted';
+    EXCEPTION WHEN insufficient_privilege THEN NULL;
+    END;
+    BEGIN
+        UPDATE publication_routes SET site_id='{b}',route='/moved' WHERE route='/same';
+        RAISE EXCEPTION 'cross-site retarget accepted';
+    EXCEPTION WHEN insufficient_privilege THEN NULL;
+    END;
+    -- Same omitted-site point lookup as the observed product regression.
+    -- The policy itself must supply the tenant-leading index condition.
+    EXECUTE 'EXPLAIN (FORMAT JSON, ANALYZE, BUFFERS) SELECT id, creation_id::text, local_credential_id::text, shared_installation_id::text, shared_credential_id::text, enabled, epoch, administrator, content_read, draft_edit, theme_author FROM accounts WHERE id=5000' INTO plan;
+    cond := plan->0->'Plan'->>'Index Cond';
+    IF cond IS NULL OR position('site_id' in cond)=0 OR position('id = 5000' in cond)=0
+       OR (plan->0->'Plan'->>'Actual Rows')::int<>1 THEN
+        RAISE EXCEPTION 'tenant account point lookup did not use both index keys: %',plan;
+    END IF;
+    RAISE NOTICE 'actual RLS account plan: %, shared hit blocks %, shared read blocks %',
+       plan->0->'Plan'->>'Node Type',plan->0->'Plan'->>'Shared Hit Blocks',plan->0->'Plan'->>'Shared Read Blocks';
+    PERFORM set_config('achrix.site_id','{b}',true);
+    IF (SELECT count(*) FROM accounts WHERE id=42)<>1
+       OR NOT (SELECT enabled FROM accounts WHERE id=42)
+       OR (SELECT title FROM editorial_revisions WHERE id='00000000-0000-4000-8000-000000000032')<>'b'
+       OR (SELECT count(*) FROM publication_routes WHERE route='/same')<>1
+       OR EXISTS(SELECT 1 FROM accounts WHERE id=5000) THEN
+        RAISE EXCEPTION 'sibling data changed or escaped selected site';
+    END IF;
+END
+$rls$;
+RESET ROLE;
 ROLLBACK;
 SELECT public.achrix_current_site() IS NULL
    AND (SELECT count(*) FROM site_enrollments)=1
@@ -169,4 +258,5 @@ control = subprocess.check_output(
      "SELECT count(*) FROM information_schema.columns WHERE table_schema='public' AND table_name IN ('accounts','credentials') AND column_name='site_id'"],
     text=True, timeout=15).strip()
 assert control == "0", control
+print(f"PASS: actual native RLS FORCE coverage and independent non-owner role visibility, denied sibling writes, tenant-leading account lookup on 10000 rows")
 print(f"PASS: actual native schema has {len(tables)} site-owned relations, scoped primary/unique/index/FK keys, overlapping logical IDs and routes, independent state and prepared receipts, refused sibling FKs and unscoped inserts, rolled back fixture")

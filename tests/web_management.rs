@@ -1,8 +1,9 @@
 // SPDX-License-Identifier: MPL-2.0
 //! Exercise the installed route composition against the disposable PostgreSQL
 //! topology. No test-only authentication or management handlers are mounted.
+#[path = "support/site_fixture.rs"]
+mod site_fixture;
 use app::config::topology::Topology;
-use app::config::topology::database_connection;
 use laravel::{
     Application, Result,
     config::Env,
@@ -13,6 +14,7 @@ use laravel::{
     time::ToSpan,
 };
 use serde_json::{Value, json};
+use site_fixture::fixture_connection;
 use std::{
     path::PathBuf,
     sync::atomic::{AtomicBool, Ordering},
@@ -785,7 +787,7 @@ async fn qualify_reassociation(
         original_account["id"]
     );
     app.scope(async || {
-        let conn=database_connection(Scope::Site(a_id))?;
+        let conn=fixture_connection(Scope::Site(a_id))?;
         assert_eq!(db::query!(conn,"SELECT count(*) FROM accounts WHERE creation_id={local_id}::uuid AND local_credential_id IS NULL AND shared_credential_id={shared_id}::uuid AND draft_edit AND NOT content_read AND epoch=2").scalar::<i64>().await?,Some(1));
         assert_eq!(db::query!(conn,"SELECT count(*) FROM credentials WHERE id={local_id}::uuid").scalar::<i64>().await?,Some(0));
         Ok::<(),laravel::Error>(())
@@ -828,7 +830,7 @@ async fn qualify_reassociation(
         let actor=Accounts.find_for_login("owner").await?.unwrap();
         accounts::unlink_shared(&actor,b_id,member_id).await?;
         let foreign=Uuid::new_v4().to_string();
-        db::query!(database_connection(Scope::Site(b_id))?,
+        db::query!(fixture_connection(Scope::Site(b_id))?,
             "UPDATE accounts SET shared_installation_id={foreign}::uuid, shared_credential_id={shared_id}::uuid WHERE id={member_id}").update().await?;
         Ok::<(),laravel::Error>(())
     }).await?;
@@ -1162,7 +1164,7 @@ async fn qualify_classification(
         assert!(accounts::list_shared_identities(&actor).await?.iter().all(|i| i.id!=control_id.to_string()));
         assert!(accounts::create_linked(&actor,site_b,Uuid::new_v4(),control_id,accounts::Grants::ADMINISTRATOR).await.is_err());
         let install=control_id.to_string();
-        let conn=database_connection(Scope::Site(site_b))?;
+        let conn=fixture_connection(Scope::Site(site_b))?;
         let id:i64=db::query!(conn,"INSERT INTO accounts(site_id,creation_id,shared_installation_id,shared_credential_id,content_read) VALUES({SITE_B}::uuid,{retained_key}::uuid,{install}::uuid,{install}::uuid,true) RETURNING id").scalar().await?.unwrap();
         let rows=accounts::list_accounts(&actor,Scope::Site(site_b)).await?;
         let row=rows.iter().find(|r| r.id==id.to_string()).unwrap();
@@ -1763,9 +1765,10 @@ async fn postgres_editorial_publication() -> Result<()> {
     let scope = app
         .scope(async || {
             let site = std::env::var("SITE_A").unwrap().parse().unwrap();
-            laravel::config()
+            let pool = laravel::config()
                 .section::<app::config::topology::Topology>()
-                .connection_name(app::config::topology::Scope::Site(site))
+                .site_data_pool(site)?;
+            Ok::<_, laravel::Error>(format!("site-runtime:{pool}"))
         })
         .await?;
     let fixture_db = format!("{}_a", std::env::var("FIXTURE_PREFIX").unwrap());
@@ -1802,7 +1805,7 @@ async fn postgres_editorial_publication() -> Result<()> {
     uncertain.assert_status(503);
     assert!(!uncertain.text().contains("replacement.png"));
     let committed=app.scope(async||{
-        let conn=database_connection(app::config::topology::Scope::Site(std::env::var("SITE_A").unwrap().parse().unwrap()))?;
+        let conn=fixture_connection(app::config::topology::Scope::Site(std::env::var("SITE_A").unwrap().parse().unwrap()))?;
         let row=db::query!(conn,"SELECT count(*) FROM media_sources WHERE id={replacement}::uuid AND media_id={media}::uuid").scalar::<i64>().await?;
         let ready=db::query!(conn,"SELECT count(*) FROM media_representations WHERE source_id={replacement}::uuid").scalar::<i64>().await?;
         let head=db::query!(conn,"SELECT head_revision::text FROM media_assets WHERE id={media}::uuid").scalar::<String>().await?;
@@ -1861,7 +1864,7 @@ async fn postgres_editorial_publication() -> Result<()> {
     );
     let retained = app
         .scope(async || {
-            let conn = database_connection(app::config::topology::Scope::Site(
+            let conn = fixture_connection(app::config::topology::Scope::Site(
                 std::env::var("SITE_A").unwrap().parse().unwrap(),
             ))?;
             let count = db::query!(
@@ -2614,7 +2617,7 @@ async fn postgres_archive_dependencies() -> Result<()> {
     assert!(tree.active()?.is_none());
     // Exercise exact counter transport above JavaScript's safe-integer range.
     app.scope(async || {
-        let conn = database_connection(app::config::topology::Scope::Site(site))?;
+        let conn = fixture_connection(app::config::topology::Scope::Site(site))?;
         conn.query("UPDATE publication_state SET intent_version=9007199254740993")
             .statement()
             .await?;
@@ -2654,7 +2657,7 @@ async fn postgres_archive_dependencies() -> Result<()> {
     let initial = tree.active()?.unwrap();
     let month = app
         .scope(async || {
-            let conn = database_connection(app::config::topology::Scope::Site(site))?;
+            let conn = fixture_connection(app::config::topology::Scope::Site(site))?;
             conn.query("SELECT bucket FROM publication_collections WHERE kind='archive'")
                 .scalar::<String>()
                 .await
@@ -2794,7 +2797,7 @@ async fn postgres_archive_dependencies() -> Result<()> {
         assert_eq!(http.request("/news/archive-fixture-41", &[]).status, 410);
     }
     let membership=app.scope(async || {
-        let conn=database_connection(app::config::topology::Scope::Site(site))?;
+        let conn=fixture_connection(app::config::topology::Scope::Site(site))?;
         #[derive(db::FromRow)]
         struct Count { page:i32, count:i64 }
         let rows:Vec<Count>=conn.query("SELECT archive_page AS page,count(*) AS count FROM publication_content WHERE active_revision IS NOT NULL GROUP BY archive_page ORDER BY archive_page").select_as().await?;
@@ -2943,7 +2946,7 @@ async fn postgres_transfer_source() -> Result<()> {
         source_id: String,
     }
     let media = app.scope(async || {
-        let c = database_connection(app::config::topology::Scope::parse("site:10000000-0000-4000-8000-000000000002")?)?;
+        let c = fixture_connection(app::config::topology::Scope::parse("site:10000000-0000-4000-8000-000000000002")?)?;
         c.query("SELECT s.media_id::text AS media_id,s.id::text AS source_id FROM media_sources s JOIN media_representations r ON r.source_id=s.id ORDER BY s.id LIMIT 1").select_one_as::<FixtureMedia>().await
     }).await?.expect("source fixture has prepared Media");
     let id = Uuid::new_v4();
@@ -3066,7 +3069,7 @@ async fn postgres_transfer_source() -> Result<()> {
     )?;
     let previous_root = tree.active()?.expect("confirmed source root");
     app.scope(async || {
-        let conn = database_connection(app::config::topology::Scope::parse("site:10000000-0000-4000-8000-000000000002")?)?;
+        let conn = fixture_connection(app::config::topology::Scope::parse("site:10000000-0000-4000-8000-000000000002")?)?;
         conn.query("CREATE FUNCTION fixture_stop_source_confirmation() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION 'fixture source acknowledgement interrupted'; END $$").statement().await?;
         conn.query("CREATE TRIGGER fixture_stop_source_confirmation BEFORE UPDATE OF active_generation ON publication_state FOR EACH ROW EXECUTE FUNCTION fixture_stop_source_confirmation()").statement().await?;
         Ok::<(), laravel::Error>(())
@@ -3080,7 +3083,7 @@ async fn postgres_transfer_source() -> Result<()> {
     let selected_root = tree.active()?.expect("selected prepared source root");
     assert_ne!(selected_root, previous_root);
     app.scope(async || {
-        let conn = database_connection(app::config::topology::Scope::parse(
+        let conn = fixture_connection(app::config::topology::Scope::parse(
             "site:10000000-0000-4000-8000-000000000002",
         )?)?;
         conn.query("DROP TRIGGER fixture_stop_source_confirmation ON publication_state")
@@ -3134,7 +3137,7 @@ async fn postgres_transfer_access_preparation() -> Result<()> {
         .await
         .assert_failed();
     app.scope(async || {
-        let site = database_connection(app::config::topology::Scope::parse("site:10000000-0000-4000-8000-000000000002")?)?;
+        let site = fixture_connection(app::config::topology::Scope::parse("site:10000000-0000-4000-8000-000000000002")?)?;
         assert_eq!(site.query("SELECT count(*) FROM accounts WHERE creation_id='40000000-0000-4000-8000-000000000009' AND administrator AND enabled").scalar::<i64>().await?, Some(1));
         assert_eq!(db::connection("control")?.query("SELECT count(*) FROM sites").scalar::<i64>().await?, Some(0));
         Ok::<(), laravel::Error>(())
@@ -3255,7 +3258,7 @@ async fn postgres_transferred_site() -> Result<()> {
                 .to_string(),
             "40000000-0000-4000-8000-000000000001"
         );
-        let site = database_connection(app::config::topology::Scope::parse(
+        let site = fixture_connection(app::config::topology::Scope::parse(
             "site:10000000-0000-4000-8000-000000000002",
         )?)?;
         assert!(
@@ -3329,7 +3332,7 @@ async fn postgres_transferred_site() -> Result<()> {
         .to_owned();
     let selected = page(&app, &target, Some(&control)).await;
     let original = app.scope(async || {
-        let conn=database_connection(app::config::topology::Scope::parse("site:10000000-0000-4000-8000-000000000002")?)?;
+        let conn=fixture_connection(app::config::topology::Scope::parse("site:10000000-0000-4000-8000-000000000002")?)?;
         conn.query("SELECT jsonb_build_object('id',id::text,'epoch',epoch::text,'installation',shared_installation_id::text,'credential',shared_credential_id::text) FROM accounts WHERE enabled AND local_credential_id IS NULL AND shared_installation_id IS NOT NULL ORDER BY id LIMIT 1").scalar::<Value>().await?.ok_or_else(|| laravel::Error::msg("Missing retained foreign account fixture"))
     }).await?;
     let account = props(&selected)["accounts"]
@@ -3374,7 +3377,7 @@ async fn postgres_transferred_site() -> Result<()> {
     assert_eq!(props(&member)["actor"]["id"], account["id"]);
     assert_eq!(props(&member)["actor"]["grants"], account["grants"]);
     app.scope(async || {
-        let conn=database_connection(app::config::topology::Scope::parse("site:10000000-0000-4000-8000-000000000002")?)?;
+        let conn=fixture_connection(app::config::topology::Scope::parse("site:10000000-0000-4000-8000-000000000002")?)?;
         let id=original["id"].as_str().unwrap();
         let history: Value=db::query!(conn,"SELECT jsonb_build_object('id',account_id::text,'epoch',account_epoch::text,'installation',installation_id::text,'credential',credential_id::text) FROM account_shared_link_history WHERE account_id={id}::bigint AND reason='explicit_recovery' ORDER BY account_epoch DESC LIMIT 1").scalar().await?.expect("retained original shared reference");
         assert_eq!(history,original);

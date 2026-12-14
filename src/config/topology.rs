@@ -34,6 +34,14 @@ struct RawSiteBinding {
 struct RawDataPool {
     id: String,
     database_url: String,
+    #[serde(default)]
+    runtime_database_url: Option<String>,
+}
+
+#[derive(Clone)]
+struct DataPool {
+    owner_url: String,
+    runtime_url: Option<String>,
 }
 
 #[derive(Clone)]
@@ -70,7 +78,7 @@ pub struct Topology {
     control_management: Option<Binding>,
     trusted_proxies: Vec<String>,
     trusted_hosts: Option<Vec<String>>,
-    site_data_pools: BTreeMap<Uuid, String>,
+    site_data_pools: BTreeMap<Uuid, DataPool>,
     sites: BTreeMap<Uuid, SiteBinding>,
 }
 
@@ -159,7 +167,19 @@ impl Topology {
         for pool in raw.site_data_pools {
             let id = parse_id(&pool.id)?;
             check_database_url(&pool.database_url)?;
-            if site_data_pools.insert(id, pool.database_url).is_some() {
+            if let Some(runtime) = &pool.runtime_database_url {
+                check_database_url(runtime)?;
+            }
+            if site_data_pools
+                .insert(
+                    id,
+                    DataPool {
+                        owner_url: pool.database_url,
+                        runtime_url: pool.runtime_database_url,
+                    },
+                )
+                .is_some()
+            {
                 return Err(Error::msg(format!(
                     "Duplicate site-data pool identity {id}"
                 )));
@@ -313,7 +333,7 @@ impl Topology {
     fn data_pool_url(&self, pool: Uuid) -> Result<&str> {
         self.site_data_pools
             .get(&pool)
-            .map(String::as_str)
+            .map(|pool| pool.owner_url.as_str())
             .ok_or_else(|| Error::msg(format!("Unknown configured data pool {pool}")))
     }
 
@@ -336,6 +356,30 @@ impl Topology {
     pub(crate) fn data_pool_connection(&self, pool: Uuid) -> Result<laravel::db::Connection> {
         self.data_pool_url(pool)?;
         laravel::db::connection(&Self::pool_connection_name(pool))
+    }
+
+    /// A pool can have a separate restricted connection for ordinary domain
+    /// operations. The owner connection is retained for protected lifecycle
+    /// commands only when this profile is selected.
+    pub(crate) fn runtime_config(&self, site: Uuid) -> Result<Option<ConnectionConfig>> {
+        let pool = self.site_data_pool(site)?;
+        Ok(self
+            .site_data_pools
+            .get(&pool)
+            .and_then(|pool| pool.runtime_url.as_ref())
+            .map(|url| ConnectionConfig::new(url.clone())))
+    }
+
+    fn runtime_connection_name(pool: Uuid) -> String {
+        format!("site-runtime:{pool}")
+    }
+
+    pub(crate) fn runtime_connection(&self, site: Uuid) -> Result<Option<laravel::db::Connection>> {
+        if self.runtime_config(site)?.is_none() {
+            return Ok(None);
+        }
+        laravel::db::connection(&Self::runtime_connection_name(self.site_data_pool(site)?))
+            .map(Some)
     }
 
     /// An on-demand Control observation is never a named migration target.
@@ -363,12 +407,20 @@ impl Topology {
             _ => None,
         };
         if migration_target != Some(Scope::Control) {
-            for (id, url) in &self.site_data_pools {
+            for (id, pool) in &self.site_data_pools {
                 if selected.is_none_or(|selected| selected == *id) {
                     database.add_connection(
                         Self::pool_connection_name(*id),
-                        ConnectionConfig::new(url.clone()),
+                        ConnectionConfig::new(pool.owner_url.clone()),
                     );
+                    if migration_target.is_none()
+                        && let Some(url) = &pool.runtime_url
+                    {
+                        database.add_connection(
+                            Self::runtime_connection_name(*id),
+                            ConnectionConfig::new(url.clone()),
+                        );
+                    }
                 }
             }
         }

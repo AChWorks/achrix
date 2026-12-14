@@ -241,8 +241,9 @@ pub async fn view(
 ) -> Result<View> {
     accounts::authorize_site(actor, site, SiteCapability::Publish).await?;
     let conn = accounts::site_connection(site).await?;
-    let h = heads(&conn).await?;
-    let state = store::state(&conn).await?;
+    conn.read(async |conn| {
+    let h = heads(conn).await?;
+    let state = store::state(conn).await?;
     let binding = binding(site).await?;
     let claims =
         OriginClaims::load(laravel::config().section::<Topology>(), binding.origin()).await?;
@@ -251,11 +252,11 @@ pub async fn view(
         .transpose()?
         .map(|id| id.to_string())
         .or_else(|| h.head_revision.clone());
-    let settings = value(&conn, selected_revision.as_deref()).await?;
-    let active = value(&conn, state.settings_revision.as_deref()).await?;
+    let settings = value(conn, selected_revision.as_deref()).await?;
+    let active = value(conn, state.settings_revision.as_deref()).await?;
     let after = after.map(parse_id).transpose()?.map(|id| id.to_string());
     if let Some(id) = &after {
-        revision(&conn, id).await?;
+        revision(conn, id).await?;
     }
     let size = 30;
     let fetch = editorial::page_fetch(size)?;
@@ -272,6 +273,7 @@ pub async fn view(
         draft_robots,
         active_robots,
     })
+    }).await
 }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -298,14 +300,14 @@ pub async fn save(actor: &Principal, site: Uuid, request: Save) -> Result<Saved>
     request.settings.validate(&binding(site).await?)?;
     let data = serde_json::to_value(request.settings)?;
     let conn = accounts::site_connection(site).await?;
-    conn.transaction(async|tx|{
-        accounts::admit_site_mutation(tx,actor,site,SiteCapability::Publish).await?;
+    conn.transaction(async |conn, tx|{
+        accounts::admit_site_mutation(actor,site,SiteCapability::Publish).await?;
         let retained:Option<Revision>=db::query!(tx,"SELECT id::text AS id,parent_revision::text AS parent_revision,actor_key,created_at::text AS created_at,settings FROM public_settings_revisions WHERE id={id}::uuid").select_one_as().await?;
         if let Some(retained)=retained{
             let status=if retained.actor_key==key&&retained.parent_revision==parent&&retained.settings==data{"replayed"}else{"operation_conflict"};
             return Ok(Saved{status,revision_id:id});
         }
-        let h=heads(&conn).await?;
+        let h=heads(conn).await?;
         if h.head_revision!=parent{return Ok(Saved{status:"head_conflict",revision_id:id});}
         db::query!(tx,"INSERT INTO public_settings_revisions(id,parent_revision,actor_key,settings) VALUES({id}::uuid,{parent}::uuid,{key},{data}::jsonb)").statement().await?;
         db::query!(tx,"UPDATE public_settings_state SET head_revision={id}::uuid WHERE site_id=public.achrix_current_site()").statement().await?;
@@ -328,11 +330,11 @@ pub async fn select(actor: &Principal, site: Uuid, request: Select) -> Result<St
         .transpose()?
         .map(|v| v.to_string());
     let conn = accounts::site_connection(site).await?;
-    conn.transaction(async|tx|{
-        accounts::admit_site_mutation(tx,actor,site,SiteCapability::Publish).await?;
-        let s=store::state(&conn).await?;
+    conn.transaction(async |conn, tx|{
+        accounts::admit_site_mutation(actor,site,SiteCapability::Publish).await?;
+        let s=store::state(conn).await?;
         if s.intent_version.to_string()!=request.expected_intent||s.active_generation!=request.expected_generation{return Err(laravel::abort_with(409,"publication_review_changed".to_owned()));}
-        value(&conn,revision_id.as_deref()).await?;
+        value(conn,revision_id.as_deref()).await?;
         let changed=db::query!(tx,"UPDATE public_settings_state SET intended_revision={revision_id}::uuid WHERE site_id=public.achrix_current_site() AND intended_revision IS DISTINCT FROM {revision_id}::uuid RETURNING true").scalar::<bool>().await?;
         if changed.is_none(){return Ok(s.intent_version.to_string());}
         let next=db::query!(tx,"UPDATE publication_state SET intent_version=intent_version+1 WHERE site_id=public.achrix_current_site() RETURNING intent_version").scalar::<i64>().await?.ok_or_else(||Error::msg("Missing site publication state"))?;

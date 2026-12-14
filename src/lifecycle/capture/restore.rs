@@ -440,7 +440,13 @@ fn apply_database(
         .arg("--command")
         .arg(marker)
         .arg("--file")
-        .arg(constraints.path());
+        .arg(constraints.path())
+        // ACLs are not portable. Never publish the restored definer
+        // function with PostgreSQL's default PUBLIC execute privilege.
+        .args([
+            "--command",
+            "REVOKE ALL ON FUNCTION public.achrix_lock_site(uuid,uuid,uuid,bigint) FROM PUBLIC",
+        ]);
     checked(pg, apply, "restore transaction")
 }
 
@@ -740,6 +746,10 @@ pub(crate) async fn restore(
             "Destination restore transaction receipt differs; inspect retained database before proceeding",
         ));
     }
+    connection
+        .transaction(async |tx| crate::sites::runtime::provision(tx, topology, site).await)
+        .await?;
+    ownership::verify_runtime_profile(topology, site).await?;
     task::spawn_blocking(move || -> Result<()> {
         private.install()?;
         if let Some(publication) = publication {
