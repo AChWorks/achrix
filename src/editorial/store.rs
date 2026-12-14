@@ -334,6 +334,47 @@ pub async fn list(
     Ok(page(rows, size, |r| &r.id))
 }
 
+/// A bounded selected-site inventory, independent of list pagination. Count
+/// active revisions separately from saved heads: a live article can have edits.
+#[derive(Debug, Serialize, db::FromRow)]
+pub(crate) struct InventoryCount {
+    pub kind: String,
+    pub total: i64,
+    pub active: i64,
+}
+
+#[derive(Debug, Serialize)]
+pub(crate) struct Inventory {
+    pub counts: Vec<InventoryCount>,
+    pub recent: Vec<Summary>,
+}
+
+pub(crate) async fn inventory(actor: &Principal, site: Uuid) -> Result<Inventory> {
+    accounts::authorize_site(actor, site, SiteCapability::ReadContent).await?;
+    let conn = accounts::site_connection(site).await?;
+    let counts = conn
+        .query(
+            "SELECT c.kind,count(*) AS total,count(p.active_revision) AS active
+         FROM editorial_content c LEFT JOIN publication_content p ON p.content_id=c.id
+         GROUP BY c.kind ORDER BY c.kind",
+        )
+        .select_as()
+        .await?;
+    let recent = conn
+        .query(
+            r#"SELECT c.id::text AS id,c.kind,c.head_revision::text AS head_revision,
+        r.title,r.route,c.created_at::text AS created_at,
+        to_char(r.created_at AT TIME ZONE 'UTC','YYYY-MM-DD"T"HH24:MI:SS.US"Z"') AS modified_at,
+        p.intended_revision::text AS intended_revision,p.active_revision::text AS active_revision
+        FROM editorial_content c JOIN editorial_revisions r ON r.id=c.head_revision
+        LEFT JOIN publication_content p ON p.content_id=c.id
+        ORDER BY r.created_at DESC,c.id DESC LIMIT 6"#,
+        )
+        .select_as()
+        .await?;
+    Ok(Inventory { counts, recent })
+}
+
 /// The exact owning revision projection is shared by ordinary single reads
 /// and publication's streamed set read. A null revision explicitly means head;
 /// publication always passes an immutable non-null revision identity.

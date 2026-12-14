@@ -1,11 +1,13 @@
 // SPDX-License-Identifier: MPL-2.0
+import { primary, secondary, panel, inputClass as input } from '../components/admin'
 import {Link,router} from '@inertiajs/react'
 import {Fragment,lazy,Suspense,useEffect,useRef,useState,type FormEvent} from 'react'
 import type {JSONContent} from '@tiptap/core'
 import type {Translate} from '../language'
 const RichDocument=lazy(()=>import('./RichDocument'))
 
-export type Workspace={site:string;actor_key:string;public_address:string;management_address:string;selected_site?:string|null;can_read:boolean;can_edit:boolean;can_media:boolean;can_publish:boolean;can_theme:boolean}
+import {address,action,type Workspace} from '../workspace'
+export {address,action,type Workspace} from '../workspace'
 type Page<T>={items:T[];next:string|null}
 type Summary={id:string;kind:'post'|'page';head_revision:string;title:string;route:string;created_at:string;modified_at:string;intended_revision?:string|null;active_revision?:string|null}
 type EditLock={id:string;actor_key:string;acquired_at:string}
@@ -32,16 +34,7 @@ type Draft={operation_id:string;content_id:string;expected_head:string|null;kind
 type Receipt={operation_id:string;content_id:string;revision_id:string}
 type SaveResult={status:'saved'|'replayed'|'head_conflict'|'operation_conflict'|'locked';receipt?:Receipt}
 type ApplyIntent={operation_id:string;expected_intent:string;expected_generation:string|null;expected_dependencies?:string}
-const primary='inline-flex min-h-11 items-center justify-center rounded-lg bg-slate-800 px-4 py-2 text-sm font-medium text-white hover:bg-slate-700 disabled:opacity-50'
-const secondary='inline-flex min-h-10 items-center justify-center rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm font-medium text-slate-800 hover:bg-slate-100 disabled:opacity-50'
-const input='w-full rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm shadow-sm'
-const panel='rounded-xl border border-slate-200 bg-white p-5 shadow-sm'
-export function address(ctx:Workspace,parameters:Record<string,string|null|undefined>){
-  const url=new URL(ctx.management_address);if(ctx.selected_site)url.searchParams.set('site',ctx.selected_site)
-  for(const [k,v] of Object.entries(parameters))if(v!=null)url.searchParams.set(k,v)
-  return url.toString()
-}
-export function action(ctx:Workspace,name:string,parameters:Record<string,string|null|undefined>={}){return address(ctx,{action:name,...parameters})}
+
 export class RequestFailure extends Error{constructor(public status:number,public sessionChanged=false,public diagnostic?:string){super('request_failed')}}
 export async function request<T>(url:string,ctx:Workspace,body?:FormData|object):Promise<T>{
   // Reuse the native session, obtain its fresh CSRF token without remounting

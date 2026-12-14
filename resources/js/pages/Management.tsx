@@ -1,7 +1,11 @@
-import { Link, router, useForm } from '@inertiajs/react'
+import { primary, secondary, panel, inputClass, Loading } from '../components/admin'
+import { Head, Link, router, useForm, usePage } from '@inertiajs/react'
 import { lazy, Suspense, useEffect, useMemo, useRef, useState, type FormEvent, type ReactNode } from 'react'
 
 import type { EditorialProps } from './Editorial'
+import {address} from '../workspace'
+import { Activity, ChevronDown, ExternalLink, FileText, Files, Globe, Images, LayoutDashboard, LogOut, Menu, Palette, Settings as SettingsIcon, Users, ListChecks, X, type LucideIcon } from 'lucide-react'
+import Overview, { type OverviewView } from './Overview'
 import Operations, { type OperationsView } from './Operations'
 import { translator, type Translate, type LanguageSource } from '../language'
 const Editorial = lazy(() => import('./Editorial'))
@@ -23,13 +27,9 @@ type Props = EditorialProps & {
   creation_result?: { action: string; id: string; message: string; success: boolean } | null
   reassociation_result?: {site:string;account_id:string;epoch:string;shared_id:string;success:boolean}|null
   switch_destinations?: { id:string; address:string }[]; switch_action?:string;
-  operations?: OperationsView; can_associate?: boolean; policy?: Policy; notice?: string | null; error?: string | null; errors?: Record<string, string | string[]>
+  overview?: OverviewView; operations?: OperationsView; can_associate?: boolean; policy?: Policy; notice?: string | null; error?: string | null; errors?: Record<string, string | string[]>
 }
 
-const inputClass = 'block w-full rounded-lg border border-slate-300 bg-white px-3 py-2.5 text-slate-900 shadow-sm'
-const primary = 'inline-flex min-h-11 items-center justify-center rounded-lg bg-slate-800 px-4 py-2 font-medium text-white hover:bg-slate-700'
-const secondary = 'inline-flex min-h-11 items-center justify-center rounded-lg border border-slate-300 bg-white px-4 py-2 font-medium text-slate-800 hover:bg-slate-100'
-const panel = 'rounded-xl border border-slate-200 bg-white p-5 shadow-sm sm:p-6'
 
 function Field({ id, label, children }: { id: string; label: string; children: ReactNode }) {
   return <div className="space-y-1.5"><label htmlFor={id} className="block text-sm font-medium text-slate-800">{label}</label>{children}</div>
@@ -51,8 +51,8 @@ function Feedback({ p, t }: { p: Props; t: Translate }) {
 }
 function LanguageSelect({ p, t }: { p: Props; t: Translate }) {
   return <div className="flex items-center gap-2">
-    <label htmlFor="interface-language" className="text-sm text-slate-600">{t('language')}</label>
-    <select id="interface-language" className="rounded-lg border border-slate-300 bg-white px-2 py-1.5 text-sm" value={p.locale} onChange={(event) => {
+    <label htmlFor="interface-language" className="sr-only sm:not-sr-only text-sm text-slate-600">{t('language')}</label>
+    <select id="interface-language" className="max-w-32 rounded-lg border border-slate-300 bg-white px-2 py-1.5 text-sm" value={p.locale} onChange={(event) => {
       const url = new URL(window.location.href)
       url.searchParams.set('lang', event.target.value)
       router.get(url.toString(), {}, { preserveState: true, preserveScroll: true })
@@ -70,7 +70,7 @@ function Login({ p, t }: { p: Props; t: Translate }) {
   return <main className="flex min-h-dvh flex-col items-center justify-center gap-5 p-4 sm:p-8">
     <div className="w-full max-w-md space-y-5">
       <header className="text-center">
-        <div className="mx-auto mb-3 flex size-12 items-center justify-center rounded-xl bg-slate-800 text-xl font-semibold text-white" aria-hidden="true">A</div>
+        <div className="admin-mark mx-auto mb-3" aria-hidden="true">A</div>
         <p className="text-2xl font-semibold tracking-tight">AChrix</p>
         <h1 className="mt-2 text-lg font-medium">{t(p.scope === 'control' ? 'sign_in_to_control' : 'sign_in_to_site')}</h1>
         <p className="mt-1 break-all text-sm text-slate-500" dir="ltr">{p.address}</p>
@@ -489,56 +489,153 @@ function SwitchDestinations({p,t}:{p:Props;t:Translate}) {
       </form>)}</div>
   </section>
 }
-function Shell({p,t}:{p:Props;t:Translate}) {
+type NavItem = {name:string;href:string;icon:LucideIcon}
+function siteLabel(address:string) {
+  try {
+    const url=new URL(address)
+    return url.host+(url.pathname==='/'?'':url.pathname)
+  } catch { return address }
+}
+function Shell({p,t,children}:{p:Props;t:Translate;children:ReactNode}) {
   const actor=p.actor!
-  const target=p.selected_address||p.address
+  const ctx=p.editorial_context
+  const target=ctx?.public_address||p.selected_address||p.address
   const admin=actor.grants.administrator
   const control=p.scope==='control'
   const logout=useForm({})
-  const homeScreen=control&&admin?'sites':'overview'
-  const ctx=p.editorial_context
-  const editorialUrl=(view:string)=>{const url=new URL(p.address);url.searchParams.set('view',view);if(ctx?.selected_site)url.searchParams.set('site',ctx.selected_site);return url.toString()}
-  const operationsUrl=editorialUrl('operations')
-  const editorialItems=ctx?[...(ctx.can_read||ctx.can_edit?['posts','pages']:[]),...(ctx.can_media?['media']:[]),...(ctx.can_theme?['themes']:[]),...(ctx.can_publish?['publication']:[])].map(name=>({name,href:editorialUrl(name)})):[]
-  const items=[{name:homeScreen,href:p.navigation.home},...editorialItems,...(admin?[{name:'accounts',href:p.navigation.accounts},{name:'settings',href:p.navigation.settings}]:[])]
-  return <div className="min-h-dvh">
-    <header className="border-b border-slate-200 bg-white px-4 py-4 sm:px-6">
-      <div className="mx-auto flex max-w-screen-2xl flex-wrap items-center justify-between gap-4">
-        <Link href={p.navigation.home} className="text-xl font-semibold">AChrix</Link>
-        <div className="flex flex-wrap items-center gap-4"><LanguageSelect p={p} t={t}/><bdi className="whitespace-pre-wrap break-all text-sm font-medium">{actor.login}</bdi><form onSubmit={(e)=>{e.preventDefault();logout.post(p.navigation.sign_out,{headers:headers(p)})}}><button className={secondary+' text-sm'} disabled={logout.processing}>{t('sign_out')}</button></form></div>
+  const editorialUrl=(view:string)=>ctx?address(ctx,{view}):p.navigation.home
+  const overviewUrl=ctx?editorialUrl('overview'):p.navigation.home
+  const groups:{label?:string;items:NavItem[]}[]=[
+    {items:[ctx||!control||!admin?{name:'overview',href:overviewUrl,icon:LayoutDashboard}:{name:'sites',href:p.navigation.home,icon:Globe}]},
+    {label:'nav_content',items:ctx?[
+      ...(ctx.can_read||ctx.can_edit?[{name:'posts',href:editorialUrl('posts'),icon:FileText},{name:'pages',href:editorialUrl('pages'),icon:Files}]:[]),
+      ...(ctx.can_media?[{name:'media',href:editorialUrl('media'),icon:Images}]:[])
+    ]:[]},
+    {label:'nav_site',items:ctx?[
+      ...(ctx.can_theme?[{name:'themes',href:editorialUrl('themes'),icon:Palette}]:[]),
+      ...(ctx.can_publish?[{name:'publication',href:editorialUrl('publication'),icon:ListChecks}]:[])
+    ]:[]},
+    {label:'nav_administration',items:admin?[
+      {name:'accounts',href:p.navigation.accounts,icon:Users},
+      {name:'settings',href:p.navigation.settings,icon:SettingsIcon},
+      ...(ctx?[{name:'operations',href:editorialUrl('operations'),icon:Activity}]:[])
+    ]:[]},
+  ]
+  const drawer=useRef<HTMLDialogElement>(null)
+  const heading=useRef<HTMLHeadingElement>(null)
+  const pageUrl=usePage().url
+  const routeKey=useMemo(()=>{
+    const url=new URL(pageUrl,window.location.origin)
+    url.searchParams.delete('lang')
+    return url.pathname+'?'+url.searchParams.toString()
+  },[pageUrl])
+  const previousRoute=useRef(routeKey)
+  const [visiting,setVisiting]=useState(false)
+  useEffect(()=>{
+    const start=router.on('start',event=>{if(event.detail.visit.method==='get')setVisiting(true)})
+    const finish=router.on('finish',event=>{if(event.detail.visit.method==='get')setVisiting(false)})
+    return ()=>{start();finish()}
+  },[])
+  useEffect(()=>{
+    if(previousRoute.current!==routeKey){
+      previousRoute.current=routeKey
+      drawer.current?.close()
+      heading.current?.focus({preventScroll:true})
+    }
+  },[routeKey])
+  useEffect(()=>{
+    const wide=window.matchMedia('(min-width: 64rem)')
+    const close=()=>{if(wide.matches)drawer.current?.close()}
+    wide.addEventListener('change',close)
+    return ()=>wide.removeEventListener('change',close)
+  },[])
+  function navigation(mobile:boolean) {
+    return <aside className="admin-sidebar">
+      <div className="flex items-start justify-between gap-2">
+        <Link href={p.navigation.home} className="admin-brand"><span className="admin-mark" aria-hidden="true">A</span>AChrix</Link>
+        {mobile&&<button type="button" autoFocus className="admin-button admin-secondary" aria-label={t('close')} onClick={()=>drawer.current?.close()}><X size={19} aria-hidden="true"/></button>}
       </div>
-    </header>
-    <div className="mx-auto grid max-w-screen-2xl gap-5 p-4 sm:p-6 md:grid-cols-[minmax(12rem,16rem)_minmax(0,1fr)]">
-      <aside className="space-y-4"><div className={panel+' p-4'}><p className="text-xs font-medium text-slate-500">{t(control&&!p.selected_address?'control':'current_site')}</p><p className="mt-2 break-all text-sm font-medium" dir="ltr">{ctx?.public_address||target}</p></div>
-        <nav aria-label={t('management')} className="flex flex-wrap gap-1 md:flex-col">
-          {items.map((item)=><Link key={item.name} href={item.href} aria-current={p.screen===item.name||(p.screen==='operations'&&item.name==='settings')?'page':undefined} className={'rounded-lg px-3 py-2.5 text-sm font-medium '+(p.screen===item.name||(p.screen==='operations'&&item.name==='settings')?'bg-slate-800 text-white':'text-slate-700 hover:bg-slate-200')}>{t(item.name)}</Link>)}
-        </nav>
-      </aside>
-      <main className="min-w-0 space-y-5">
-        {p.selected_address&&<Link className="inline-flex text-sm font-medium text-slate-700 underline underline-offset-4" href={p.navigation.home}>{t('back_to_sites')}</Link>}
-        <header><h1 className="text-2xl font-semibold tracking-tight">{t(p.screen)}</h1><p className="mt-1 break-all text-sm text-slate-500"><bdi>{target}</bdi></p></header>
-        <Feedback p={p} t={t}/>
-        {p.screen==='overview'&&<section className={panel+' space-y-2'}><p className="text-sm text-slate-600">{t('signed_in_as')}</p><p className="text-xl font-semibold"><bdi className="whitespace-pre-wrap break-all">{actor.login}</bdi></p><p className="text-sm text-slate-600">{t('account_id')} <bdi>{actor.id}</bdi> · {t(actor.kind)}</p><GrantSummary grants={actor.grants} t={t}/></section>}
-        {p.screen==='overview'&&<SwitchDestinations p={p} t={t}/>}
-        {p.screen==='overview'&&p.can_associate&&<AssociateAccount p={p} t={t}/>}
-        {p.screen==='sites'&&<Sites p={p} t={t}/>}
-        {p.screen==='accounts'&&<Accounts key={creationKey(p,'local')??target} p={p} t={t}/>}
-        {p.screen==='settings'&&ctx&&admin&&<section className={panel+' flex flex-wrap items-center justify-between gap-4'}>
-          <div className="min-w-0 space-y-1"><h2 className="font-semibold">{t('operations')}</h2><p className="text-sm text-slate-600">{t('operations_intro')}</p></div>
-          <Link href={operationsUrl} className={secondary}>{t('operations_open')}</Link>
-        </section>}
-        {p.screen==='operations'&&p.operations&&ctx&&<Operations key={[p.operations.site,ctx.actor_key].join(':')} ctx={ctx} value={p.operations} t={t} back={p.navigation.settings} publication={editorialUrl('publication')} />}
-        {p.screen==='settings'&&p.policy&&<Settings key={target} p={p} t={t}/>}
-        {p.screen==='settings'&&ctx&&p.public_settings&&<Suspense fallback={<p role="status">{t('loading_editorial')}</p>}><Editorial key={[ctx.site,ctx.actor_key,'settings'].join(':')} p={p} t={t}/></Suspense>}
-        {ctx&&p.screen==='themes'&&p.theme_view&&<Suspense fallback={<p role="status">{t('loading_editorial')}</p>}><Themes key={JSON.stringify([ctx.site,ctx.actor_key,p.theme_view.revision?.theme_id,p.theme_view.revision?.id])} p={p} t={t}/></Suspense>}
-        {ctx&&['posts','pages','media','publication'].includes(p.screen)&&<Suspense fallback={<p role="status">{t('loading_editorial')}</p>}><Editorial key={[ctx.site,ctx.actor_key,p.screen,p.open_revision?.revision_id,p.new_content_id].join(':')} p={p} t={t}/></Suspense>}
+      <Link className="admin-site" title={target} href={control&&admin?p.navigation.home:overviewUrl} aria-label={t(control&&!ctx?'control':'current_site')+': '+target}>
+        <span className="admin-icon-tile"><Globe size={19} aria-hidden="true"/></span>
+        <span className="min-w-0 flex-1">
+          <span className="admin-muted block text-xs">{t(control&&!ctx?'control':'current_site')}</span>
+          <bdi dir="ltr" className="block truncate text-sm font-semibold">{siteLabel(target)}</bdi>
+        </span>
+        {control&&admin&&<ChevronDown size={15} aria-hidden="true" className="shrink-0"/>}
+      </Link>
+      <nav aria-label={t('management')} className="admin-nav">
+        {groups.filter(group=>group.items.length>0).map((group,i)=><div key={group.label||i} className="admin-nav-group">
+          {group.label&&<p className="admin-nav-label">{t(group.label)}</p>}
+          {group.items.map(({name,href,icon:Icon})=><Link key={name} href={href} aria-current={p.screen===name?'page':undefined} className="admin-nav-link"><Icon size={19} strokeWidth={1.8} aria-hidden="true"/>{t(name)}</Link>)}
+        </div>)}
+      </nav>
+      {control&&ctx&&<div className="mt-auto pt-6"><Link className="admin-nav-link" href={p.navigation.home}><Globe size={19} aria-hidden="true"/>{t('back_to_sites')}</Link></div>}
+    </aside>
+  }
+  return <div className="admin-shell">
+    {navigation(false)}
+    <dialog ref={drawer} className="admin-drawer" aria-label={t('management')} onClick={event=>{if(event.target===event.currentTarget)drawer.current?.close()}}>
+      {navigation(true)}
+    </dialog>
+    <div className="admin-workspace">
+      <header className="admin-topbar">
+        <div className="flex min-w-0 items-center gap-3">
+          <button className={secondary+' admin-menu-toggle'} type="button" aria-label={t('nav_open')} onClick={()=>drawer.current?.showModal()}><Menu size={20} aria-hidden="true"/></button>
+          <span className="admin-muted truncate text-sm">{t(p.screen)}</span>
+        </div>
+        <div className="flex min-w-0 flex-wrap items-center gap-2 sm:gap-3">
+          {ctx&&<a className="admin-button admin-secondary" href={ctx.public_address} target="_blank" rel="noopener noreferrer" title={ctx.public_address}><ExternalLink size={16} aria-hidden="true"/><span className="hidden sm:inline">{t('nav_view_site')}</span><span className="sr-only sm:hidden">{t('nav_view_site')}</span></a>}
+          <LanguageSelect p={p} t={t}/>
+          <bdi title={actor.login} className="max-w-32 truncate text-sm font-medium">{actor.login}</bdi>
+          <form onSubmit={e=>{e.preventDefault();logout.post(p.navigation.sign_out,{headers:headers(p)})}}><button className={secondary} disabled={logout.processing}><LogOut size={16} aria-hidden="true"/>{t('sign_out')}</button></form>
+        </div>
+      </header>
+      <main className="admin-main" aria-busy={visiting}>
+        <div className="admin-heading"><h1 ref={heading} tabIndex={-1}>{t(p.screen)}</h1>{p.selected_address&&<p className="admin-muted mt-1 break-all text-sm"><bdi dir="ltr">{p.selected_address}</bdi></p>}</div>
+        {visiting&&<p role="status" className="sr-only">{t('loading_editorial')}</p>}
+        <div className="space-y-5">
+          <Feedback p={p} t={t}/>
+          {children}
+        </div>
       </main>
     </div>
   </div>
 }
-export default function Management(p:Props) {
+function Management(p:Props) {
+  const t=useMemo(()=>translator(p.language_sources),[p.language_sources])
+  if(p.screen==='switching')return <Switching p={p} t={t}/>
+  if(p.screen==='login'||!p.actor)return <Login p={p} t={t}/>
+  const ctx=p.editorial_context
+  const actor=p.actor
+  const target=p.selected_address||p.address
+  const editorialUrl=(view:string)=>ctx?address(ctx,{view}):p.navigation.home
+  return <>
+    <Head title={t(p.screen)+' · AChrix'}/>
+    {p.screen==='overview'&&ctx&&p.overview&&<Overview ctx={ctx} value={p.overview} locale={p.locale} t={t}/>}
+    {p.screen==='overview'&&<SwitchDestinations p={p} t={t}/>}
+    {p.screen==='overview'&&p.can_associate&&<AssociateAccount p={p} t={t}/>}
+    {p.screen==='overview'&&<details className={panel}><summary className="cursor-pointer font-medium">{t('account')}</summary><div className="mt-3 space-y-2"><p className="text-sm text-slate-600">{t('signed_in_as')}</p><p className="text-lg font-semibold"><bdi className="whitespace-pre-wrap break-all">{actor.login}</bdi></p><p className="text-sm text-slate-600">{t('account_id')} <bdi>{actor.id}</bdi> · {t(actor.kind)}</p><GrantSummary grants={actor.grants} t={t}/></div></details>}
+    {p.screen==='sites'&&<Sites p={p} t={t}/>}
+    {p.screen==='accounts'&&<Accounts key={creationKey(p,'local')??target} p={p} t={t}/>}
+    {p.screen==='settings'&&ctx&&actor.grants.administrator&&<section className={panel+' flex flex-wrap items-center justify-between gap-4'}>
+      <div className="min-w-0 space-y-1"><h2 className="font-semibold">{t('operations')}</h2><p className="text-sm text-slate-600">{t('operations_intro')}</p></div>
+      <Link href={editorialUrl('operations')} className={secondary}>{t('operations_open')}</Link>
+    </section>}
+    {p.screen==='operations'&&p.operations&&ctx&&<Operations key={[p.operations.site,ctx.actor_key].join(':')} ctx={ctx} value={p.operations} t={t} back={p.navigation.settings} publication={editorialUrl('publication')} />}
+    {p.screen==='settings'&&p.policy&&<Settings key={target} p={p} t={t}/>}
+    {p.screen==='settings'&&ctx&&p.public_settings&&<Suspense fallback={<Loading t={t}/>}><Editorial key={[ctx.site,ctx.actor_key,'settings'].join(':')} p={p} t={t}/></Suspense>}
+    {ctx&&p.screen==='themes'&&p.theme_view&&<Suspense fallback={<Loading t={t}/>}><Themes key={JSON.stringify([ctx.site,ctx.actor_key,p.theme_view.revision?.theme_id,p.theme_view.revision?.id])} p={p} t={t}/></Suspense>}
+    {ctx&&['posts','pages','media','publication'].includes(p.screen)&&<Suspense fallback={<Loading t={t}/>}><Editorial key={[ctx.site,ctx.actor_key,p.screen,p.open_revision?.revision_id,p.new_content_id].join(':')} p={p} t={t}/></Suspense>}
+  </>
+}
+// Inertia's persistent layout keeps only the shell across ordinary visits.
+// Its identity is scoped to the actual actor and selected site. Page/editor
+// state keeps the established remount and exact workspace identity rules.
+function ManagementLayout({children,...p}:Props&{children:ReactNode}) {
   const t=useMemo(()=>translator(p.language_sources),[p.language_sources])
   useEffect(()=>{document.documentElement.lang=p.locale;document.documentElement.dir=p.direction},[p.locale,p.direction])
-  if(p.screen==='switching')return <Switching p={p} t={t}/>
-  return p.screen==='login'||!p.actor?<Login p={p} t={t}/>:<Shell p={p} t={t}/>
+  if(p.screen==='login'||p.screen==='switching'||!p.actor)return children
+  const ctx=p.editorial_context
+  return <Shell key={JSON.stringify([p.scope,p.actor.id,p.actor.kind,ctx?.actor_key,ctx?.site,p.address])} p={p} t={t}>{children}</Shell>
 }
+export default Object.assign(Management,{layout:ManagementLayout})

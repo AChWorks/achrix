@@ -5,6 +5,7 @@ mod assets;
 mod editorial;
 mod language;
 mod operations;
+mod overview;
 pub use assets::serve_asset;
 
 pub(crate) fn verify_setup_resources() -> Result<()> {
@@ -290,6 +291,9 @@ async fn show(auth: Auth<Principal>, session: Session, request: Request) -> Resu
     }
     match screen {
         "overview" => {
+            if let Scope::Site(site) = target {
+                page = page.with("overview", overview::view(&actor, site).await?);
+            }
             page = page
                 .with(
                     "can_associate",

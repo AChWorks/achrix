@@ -414,6 +414,7 @@ async fn postgres_web_management() -> Result<()> {
         json!({"administrator":false,"content_read":false,"draft_edit":true,"theme_author":false})
     );
     assert_eq!(props(&member)["screen"], "overview");
+    assert_eq!(props(&member)["overview"], json!({}));
     page(&app, &format!("{B}?view=operations"), Some(&member))
         .await
         .assert_status(403);
@@ -1408,6 +1409,15 @@ async fn postgres_editorial_publication() -> Result<()> {
     assert_eq!(saved.json()["status"], "saved");
     assert_eq!(receipt["content_id"], id);
     let revision = receipt["revision_id"].as_str().unwrap();
+    let overview = page(&app, &format!("{A}?view=overview"), Some(&a)).await;
+    let overview = &props(&overview)["overview"];
+    assert_eq!(
+        overview["content"]["counts"],
+        json!([{"kind":"post","total":1,"active":0}])
+    );
+    assert_eq!(overview["content"]["recent"][0]["id"], id);
+    assert_eq!(overview["publication"]["pending_count"], 0);
+
     let replay = editorial_action(&app, A, &a, "content-save", draft.clone()).await;
     replay.assert_ok();
     assert_eq!(replay.json()["status"], "replayed");
@@ -1476,6 +1486,21 @@ async fn postgres_editorial_publication() -> Result<()> {
     )
     .await;
     assert_eq!(props(&selected)["content_rows"]["items"], json!([]));
+    let selected_overview = page(
+        &app,
+        &format!("{CONTROL}?site={SITE_B}&view=overview"),
+        Some(&control),
+    )
+    .await;
+    assert_eq!(
+        props(&selected_overview)["overview"]["content"]["counts"],
+        json!([])
+    );
+    assert_eq!(
+        props(&selected_overview)["overview"]["content"]["recent"],
+        json!([])
+    );
+
     let root = PathBuf::from(std::env::var("FIXTURE_DIR").unwrap()).join("publication-a");
     let tree = app::publication::tree::Tree::new(root.clone())?;
     assert!(tree.active()?.is_none());
@@ -1487,6 +1512,16 @@ async fn postgres_editorial_publication() -> Result<()> {
     let select = editorial_action(&app, A, &a, "publication-select", selection).await;
     select.assert_ok();
     assert_eq!(select.json()["intent_version"], "1");
+    let overview = page(&app, &format!("{A}?view=overview"), Some(&a)).await;
+    assert_eq!(
+        props(&overview)["overview"]["publication"]["pending_count"],
+        1
+    );
+    assert_eq!(
+        props(&overview)["overview"]["publication"]["pending"][0]["content_id"],
+        id
+    );
+
     assert!(tree.active()?.is_none());
     let mismatch = app
         .post(format!(
@@ -1545,6 +1580,15 @@ async fn postgres_editorial_publication() -> Result<()> {
     published.assert_ok();
     let result = published.json();
     assert_eq!(result["state"], "confirmed");
+    let overview = page(&app, &format!("{A}?view=overview"), Some(&a)).await;
+    let overview = &props(&overview)["overview"];
+    assert_eq!(
+        overview["content"]["counts"],
+        json!([{"kind":"post","total":1,"active":1}])
+    );
+    assert_eq!(overview["publication"]["pending_count"], 0);
+    assert_eq!(overview["publication"]["status"], "confirmed");
+
     let first = tree.active()?.unwrap();
     let path = tree.artifact_path(first, "/fixture-publication", "html")?;
     let html = std::fs::read_to_string(path)?;
@@ -2167,6 +2211,14 @@ async fn postgres_editorial_publication() -> Result<()> {
     let saved = editorial_action(&app, A, &a, "content-save", edit).await;
     saved.assert_ok();
     let rev = saved.json()["receipt"]["revision_id"].clone();
+    let overview = page(&app, &format!("{A}?view=overview"), Some(&a)).await;
+    let overview = &props(&overview)["overview"];
+    let recent = overview["content"]["recent"].as_array().unwrap();
+    assert_eq!(recent[0]["id"], id);
+    assert_eq!(recent[0]["head_revision"], rev);
+    assert_eq!(recent[0]["active_revision"], revision);
+    assert_eq!(overview["publication"]["pending_count"], 0);
+
     let select=editorial_action(&app,A,&a,"publication-select",json!({"content_id":id,"revision_id":rev,"expected_intent":"1","expected_generation":result["generation"]})).await;
     select.assert_ok();
     let next_request=with_review_dependencies(&app,A,&a,json!({"operation_id":uuid::Uuid::new_v4().to_string(),"expected_intent":"2","expected_generation":result["generation"]})).await;

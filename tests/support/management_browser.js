@@ -107,9 +107,26 @@ async function checkManagementBrowser(page, context, { management, control, publ
     };
 
     await login(a, "synthetic-local-a-password");
-    await page.evaluate(() => { window.achrixNavigationMarker = true; });
+    await page.getByRole("heading",{name:"Overview",exact:true}).waitFor();
+    await page.getByRole("heading",{name:"Active content",exact:true}).waitFor();
+    await page.evaluate(() => {
+        window.achrixNavigationMarker = true;
+        window.achrixShellMarker = document.querySelector(".admin-topbar");
+    });
+    const navigationRequests=[];
+    const trackNavigation=r=>{if(r.method()==="GET"&&new URL(r.url()).searchParams.get("view")==="accounts")navigationRequests.push(r)};
+    page.on("request",trackNavigation);
+    const navigationStart=Date.now();
     await page.getByRole("link", {name:"Accounts",exact:true}).click();
     await page.getByRole("heading", {name:"Accounts",exact:true}).first().waitFor();
+    page.off("request",trackNavigation);
+    check(navigationRequests.length===1,"Ordinary Accounts navigation makes one management GET");
+    const navigationResponse=await navigationRequests[0].response();
+    const navigationSizes=await navigationRequests[0].sizes();
+    console.log("Navigation observation: accounts GET="+navigationRequests.length+
+        " response_body_bytes="+navigationSizes.responseBodySize+" click_to_heading_ms="+(Date.now()-navigationStart));
+    check(navigationResponse.headers()["x-inertia"]==="true","Navigation uses native Inertia");
+    check(await page.evaluate(()=>window.achrixShellMarker===document.querySelector(".admin-topbar")),"Shell survives ordinary navigation");
     await page.getByRole("link", {name:"Settings",exact:true}).click();
     await page.getByRole("heading", {name:"Settings",exact:true}).first().waitFor();
     await page.getByRole("link",{name:"Open operations",exact:true}).focus();
@@ -192,13 +209,16 @@ async function checkManagementBrowser(page, context, { management, control, publ
     check(await page.evaluate(()=>document.documentElement.scrollWidth<=window.innerWidth),"RTL recovery layout overflow");
     await page.locator("#interface-language").selectOption("en");
     await page.waitForFunction(()=>document.documentElement.dir==="ltr");
+    await page.getByRole("button",{name:"Open navigation",exact:true}).click();
     await page.getByRole("link",{name:"Settings",exact:true}).click();
     await page.getByRole("heading",{name:"Settings",exact:true}).first().waitFor();
+    await page.getByRole("button",{name:"Open navigation",exact:true}).click();
     await page.getByRole("link",{name:"Accounts",exact:true}).click();
     await local.getByRole("button",{name:"Retry creation",exact:true}).waitFor();
     await fillPassword("local-create",localPassword);
     await retry("create-local",local,localId,"The existing account or identity matches this request.");
     check(await countAccount(localName)===1,"No duplicate local account");
+    await page.setViewportSize({width:1280,height:844});
 
     // A lost request before the server received it is also uncertain. It
     // must retain the same key, not create a fresh key merely on remount.
@@ -567,7 +587,7 @@ async function checkEditorialBrowser(page, context) {
         return c.toDataURL("image/png").split(",")[1];
     });
     await page.locator('input[type="file"]').setInputFiles({name:"editorial-browser-fixture.png",mimeType:"image/png",buffer:Buffer.from(image,"base64")});
-    await button("Upload image").click();
+    await button("Upload media").click();
     await status("Image ready. Private original retained.");
     await link("Posts").click();
     await link("New draft").click();
@@ -769,7 +789,7 @@ async function checkEditorialBrowser(page, context) {
     // Retrying must review the original source, not the newly refreshed head.
     const usageRead=url=>url.searchParams.get("action")==="media-usages";
     await page.route(usageRead,route=>route.abort());
-    await button("Upload image").click();
+    await button("Upload media").click();
     await status("Upload outcome unknown. Retry the exact retained file and identity.");
     await page.unroute(usageRead);
     await button("Retry exact request").click();
@@ -784,14 +804,14 @@ async function checkEditorialBrowser(page, context) {
     await page.getByRole("link",{name:"Open",exact:true}).waitFor();
     await createVersion.check();
     await page.locator('input[type="file"]').setInputFiles({name:"browser-next-version.png",mimeType:"image/png",buffer:Buffer.from(image,"base64")});
-    await button("Upload image").click();
+    await button("Upload media").click();
     await status("Image ready. Private original retained.");
     await page.getByRole("radio",{name:/Save as new file/}).check();
     await page.locator('input[type="file"]').setInputFiles({name:"browser-copy.png",mimeType:"image/png",buffer:Buffer.from(image,"base64")});
     const filename=page.getByLabel("Filename",{exact:true});
     check(await filename.inputValue()==="browser-copy.png","Suggested independent filename");
     await filename.fill("browser-custom-name.png");
-    await button("Upload image").click();
+    await button("Upload media").click();
     await status("Image ready. Private original retained.");
     await page.getByText("browser-custom-name.png",{exact:true}).first().waitFor();
     const oldPreview=await page.evaluate(async url=>{const response=await fetch(url);return {status:response.status,body:await response.text()}},preview);
@@ -814,6 +834,7 @@ async function checkEditorialRoles(context,address,editorial,users) {
             await page.getByRole("button",{name:"Sign in",exact:true}).click();
             await page.getByRole("button",{name:"Sign out",exact:true}).waitFor();
             const link=name=>page.getByRole("link",{name,exact:true});
+            await page.getByRole("button",{name:"Open navigation",exact:true}).click();
             await link("Posts").waitFor();
             check(await link("Media").count()===0&&await link("Publication").count()===0,"Role must not expose unrelated Media/publish navigation");
             await run(page,link);
