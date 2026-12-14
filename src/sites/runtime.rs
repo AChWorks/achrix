@@ -151,14 +151,21 @@ pub(crate) async fn provision(
 struct RuntimeCheck {
     role_valid: bool,
     grants_valid: bool,
+    target: String,
 }
 
 pub(crate) async fn verify(connection: &Connection) -> Result<()> {
-    // One statement, same current snapshot and same native backend. The
-    // format inserts only a static SQL fragment; function bodies are bound.
+    verify_identity(connection).await.map(|_| ())
+}
+
+async fn verify_identity(connection: &Connection) -> Result<String> {
+    // One statement, same current snapshot and same native backend. Return
+    // the exact target from the privilege observation, not another pooled
+    // checkout. The format inserts only static SQL; function bodies are bound.
     let check: RuntimeCheck = connection.query(db::AssertSqlSafe(format!(r"
         WITH role_check AS ({ROLE_CHECK})
         SELECT coalesce((SELECT valid FROM role_check),false) AS role_valid,
+        ({TARGET}) AS target,
         coalesce((NOT EXISTS(
             SELECT 1 FROM pg_class c JOIN pg_namespace n ON n.oid=c.relnamespace
             WHERE n.nspname='public' AND c.relkind='r' AND (
@@ -223,7 +230,7 @@ pub(crate) async fn verify(connection: &Connection) -> Result<()> {
             "Site runtime grants or RLS policy coverage differ from the restricted domain profile",
         ));
     }
-    Ok(())
+    Ok(check.target)
 }
 
 /// Protected readiness compares the two actual connections, including
@@ -234,12 +241,6 @@ pub(crate) async fn verify_profile(
     owner: &Connection,
 ) -> Result<()> {
     let runtime = topology.runtime_connection(site)?;
-    verify(&runtime).await?;
-    let selected = runtime.query(TARGET).scalar::<String>().await?;
-    if selected.is_none() || selected != owner.query(TARGET).scalar::<String>().await? {
-        return Err(Error::msg(
-            "Runtime connection resolves a different physical site-data database",
-        ));
-    }
-    Ok(())
+    let selected = verify_identity(&runtime).await?;
+    require_target(&selected, owner.query(TARGET).scalar::<String>().await?)
 }

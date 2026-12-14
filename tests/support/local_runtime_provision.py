@@ -6,6 +6,8 @@ connection. Real psql password commands, transactions, role grants, native
 binary probes and retained reentry execute. No system account or service
 is provisioned by this fixture.
 """
+import base64
+import hashlib
 import importlib.util
 import json
 import os
@@ -14,6 +16,7 @@ from contextlib import redirect_stdout
 from io import StringIO
 import subprocess
 import sys
+import tempfile
 from unittest.mock import patch
 from urllib.parse import urlsplit, urlunsplit
 import uuid
@@ -69,6 +72,88 @@ def state():
     return {"installation": str(uuid.uuid4()), "site": str(uuid.uuid4()),
             "public_url": "https://fixture.test/", "management_url": "https://fixture.test/admin",
             "database": "local", "ingress": "local"}
+
+
+def qualify_remote_anchor(urls, role):
+    """Real protected file publication and actual PostgreSQL reentry.
+
+    Only OS identity switching is substituted: all file bytes, fsync/link,
+    native probes and the disposable DB role changes are real.
+    """
+    with tempfile.TemporaryDirectory(prefix="achrix-remote-anchor-") as directory:
+        base = Path(directory)
+        home = base / "runtime"
+        home.mkdir(mode=0o700)
+        protected = base / "protected"
+        protected.mkdir(mode=0o700)
+        path = home / "config" / "topology.json"
+        state_path = protected / "installation.json"
+        current = {**state(), "database": "remote"}
+        file_writer = installer.user_file
+
+        def runtime_transport(account, argv, **options):
+            return execute(argv, env={**os.environ, "HOME": str(home)}, **options)
+
+        def publish_without_ack(account, target, raw):
+            file_writer(account, target, raw)
+            raise OSError("fixture lost publication acknowledgement")
+
+        def refused_publish(account, target, raw):
+            raise OSError("fixture interrupted before publication")
+
+        def prepare(proposal):
+            return installer.prepare_topology(proposal, None, None, state_path, path, probe)
+
+        with patch.object(installer, "HOME", home), patch.object(installer, "user_run", side_effect=runtime_transport), \
+             patch.object(installer, "user_exists", side_effect=lambda account, target: target.exists()):
+            with patch.object(installer, "secret_input", side_effect=[urls[key] for key in ("control", "site", "site_runtime")]), \
+                 patch.object(installer, "user_file", side_effect=refused_publish):
+                try:
+                    prepare(current)
+                except OSError:
+                    pass
+                else:
+                    raise AssertionError("Expected interrupted publication")
+            pending = state_path.read_bytes()
+            retained = json.loads(pending)
+            exact = base64.b64decode(retained["pending_topology"], validate=True)
+            assert hashlib.sha256(exact).hexdigest() == retained["topology_digest"]
+            assert not path.exists()
+            assert state_path.stat().st_mode & 0o077 == 0
+            # Only this freshly generated fixture login is made unavailable.
+            installer.pg_admin(cluster, f"ALTER ROLE {role} NOLOGIN;")
+            try:
+                with patch.object(installer, "secret_input") as ask:
+                    try:
+                        prepare(json.loads(pending))
+                    except installer.InstallError:
+                        pass
+                    else:
+                        raise AssertionError("Unavailable retained login was accepted")
+                    ask.assert_not_called()
+                assert not path.exists() and state_path.read_bytes() == pending
+            finally:
+                installer.pg_admin(cluster, f"ALTER ROLE {role} LOGIN;")
+            with patch.object(installer, "secret_input") as ask, \
+                 patch.object(installer, "user_file", side_effect=publish_without_ack):
+                try:
+                    prepare(json.loads(pending))
+                except OSError:
+                    pass
+                else:
+                    raise AssertionError("Expected lost acknowledgement")
+                ask.assert_not_called()
+            assert path.read_bytes() == exact and state_path.read_bytes() == pending
+            assert path.stat().st_mode & 0o077 == 0
+            original_inode = path.stat().st_ino
+            with patch.object(installer, "secret_input") as ask:
+                assert prepare(json.loads(pending)) == json.loads(exact)
+                ask.assert_not_called()
+            finished = json.loads(state_path.read_bytes())
+            assert "pending_topology" not in finished
+            assert finished["topology_digest"] == retained["topology_digest"]
+            assert path.read_bytes() == exact and path.stat().st_ino == original_inode
+    print("PASS: actual Remote pending anchor retains exact private bytes on native authentication failure; publication acknowledgement recovery preserves file identity and never re-prompts")
 
 
 with patch.object(installer, "execute", side_effect=transport):
@@ -127,6 +212,10 @@ with patch.object(installer, "execute", side_effect=transport):
         assert len(mutations) == 4
         assert probe(urls["site_runtime"], runtime=True) == runtime
         print("PASS: actual Remote installer retains accepted owners, refuses owner alias, unrelated restricted target and bad password; back/retry verifies separate runtime without role effects")
+        qualify_remote_anchor(urls, names[0])
+        assert len(mutations) == 4
+        assert probe(urls["site_runtime"], runtime=True) == runtime
+
 
     finally:
         for db in dbs:

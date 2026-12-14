@@ -455,6 +455,38 @@ class FirstUseTests(unittest.TestCase):
         self.assertEqual(self.files[self.path], original)
         self.assertEqual(self.events, ["record", "publish", "record"])
 
+    def test_remote_pending_anchor_waits_for_exact_credentials_before_publication(self):
+        from unittest.mock import Mock
+        self.state["database"] = "remote"
+        control, site, runtime = self.remote_identities()
+        self.fail_publish = True
+        with patch.object(installer, "secret_input", side_effect=["control-fixture", "site-fixture", "runtime-fixture"]):
+            with self.assertRaises(OSError):
+                installer.prepare_topology(self.state, self.account, None, self.state_path, self.path,
+                                           Mock(side_effect=[control, site, runtime]))
+        original = copy.deepcopy(self.durable)
+        self.assertNotIn(self.path, self.files)
+        self.assertIn("pending_topology", original)
+        self.state = copy.deepcopy(original)
+        self.fail_publish = False
+        self.events.clear()
+        with patch.object(installer, "secret_input") as ask:
+            with self.assertRaises(installer.InstallError):
+                installer.prepare_topology(self.state, self.account, None, self.state_path, self.path,
+                                           Mock(side_effect=[control, site, installer.InstallError("unavailable")]))
+            ask.assert_not_called()
+        self.assertEqual(self.events, [])
+        self.assertEqual(self.durable, original)
+        self.assertNotIn(self.path, self.files)
+        with patch.object(installer, "secret_input") as ask:
+            resumed = installer.prepare_topology(self.state, self.account, None, self.state_path, self.path,
+                                                 Mock(side_effect=[control, site, runtime]))
+            ask.assert_not_called()
+        self.assertEqual(resumed, json.loads(base64.b64decode(original["pending_topology"])))
+        self.assertEqual(self.events, ["publish", "record"])
+        self.assertNotIn("pending_topology", self.durable)
+        self.assertEqual(self.durable["topology_digest"], original["topology_digest"])
+
     def test_early_preview_drops_identity_and_has_no_private_inputs(self):
         selection = SimpleNamespace(source_commit="b" * 40, target="x86_64-unknown-linux-gnu",
                                     version="0.1.0")
