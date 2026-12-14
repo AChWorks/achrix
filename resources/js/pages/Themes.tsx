@@ -54,37 +54,56 @@ function observe(old:ThemeView,next:ThemeView):ThemeView{
 export default function Themes({p,t}:{p:{theme_view?:ThemeView;editorial_context?:Workspace;locale:string};t:Translate}){
   const ctx=p.editorial_context!,alive=useAlive(),initial=p.theme_view!,locale=p.locale
   const query=new URL(usePage().url,window.location.origin).searchParams
-  const memory=useHistoryWorkspace<Snapshot>(JSON.stringify(['achrix.themes',ctx.site,ctx.actor_key,query.get('theme'),query.get('revision'),query.get('after'),query.get('history_after')]))
+  const copying=query.get('new')==='1'
+  const source=initial.revision?.source||initial.builtin!
+  // Inertia owns the distinct destination entries. An exact acknowledged
+  // save/import replaces the current entry, retaining its opaque memory key.
+  const memory=useHistoryWorkspace<Snapshot>(JSON.stringify(['achrix.themes',ctx.site,ctx.actor_key]),true)
   const restored=memory.restored,restoration=useHistoryRestoration()
-  const [view,setView]=useState(restored?.view||initial),[draft,setDraft]=useState<Source>(()=>restored?.draft||initial.revision?.source||initial.builtin!)
+  const [view,setView]=useState(()=>restored?.view||(copying?{...initial,revision:null,builtin:null,head_revision:null,history:{items:[],next:null}}:initial))
+  const [draft,setDraft]=useState<Source>(()=>restored?.draft||(copying?{...source,name:source.name+' — '+t('theme_copy')}:source))
   const [settings,setSettings]=useState(()=>restored?.settings??pretty(draft.settings)),[resources,setResources]=useState(()=>restored?.resources??pretty(draft.external_resources))
-  const [themeId,setThemeId]=useState(restored?.themeId??initial.revision?.theme_id??'')
-  const [selected,setSelected]=useState(restored?restored.selected:initial.revision?.id||null),[head,setHead]=useState(restored?restored.head:initial.head_revision)
+  const [themeId,setThemeId]=useState(()=>restored?.themeId??(copying?crypto.randomUUID():initial.revision?.theme_id??''))
+  const [selected,setSelected]=useState(restored?restored.selected:copying?null:initial.revision?.id||null),[head,setHead]=useState(restored?restored.head:copying?null:initial.head_revision)
   const [editorEpoch,setEditorEpoch]=useState(0)
-  const [editing,setEditing]=useState(restored?.editing??!!initial.revision),[workspaceOpen,setWorkspaceOpen]=useState(restored?.workspaceOpen??!!initial.revision),[tab,setTab]=useState<Tab>(restored?.tab||'body.html')
+  const [editing,setEditing]=useState(restored?.editing??(copying||!!initial.revision)),[workspaceOpen,setWorkspaceOpen]=useState(restored?.workspaceOpen??(copying||!!initial.revision||query.get('theme')==='builtin')),[tab,setTab]=useState<Tab>(restored?.tab||'body.html')
   const [busy,setBusy]=useState(false),[message,setMessage]=useState(restored?.message||''),[diagnostic,setDiagnostic]=useState(restored?.diagnostic||'')
   const [pending,setPending]=useState<SaveRequest|null>(restored?.pending||null),[importPending,setImportPending]=useState<ImportRequest|null>(restored?.importPending||null)
   const [compare,setCompare]=useState<Revision|null>(restored?.compare||null),[conflict,setConflict]=useState<ThemeView|null>(restored?.conflict||null)
   const [assetPath,setAssetPath]=useState(restored?.assetPath||'assets/'),[assetFile,setAssetFile]=useState<File|null>(restored?.assetFile||null)
   const [importFile,setImportFile]=useState<File|null>(restored?.importFile||null),[importOpen,setImportOpen]=useState(restored?.importOpen||false)
-  const [preview,setPreview]=useState<Preview|null>(null),[privateContent,setPrivateContent]=useState(restored?.privateContent||false),[external,setExternal]=useState(restored?.external||false)
-  const [kind,setKind]=useState<'posts'|'pages'>(restored?.kind||'posts'),[contents,setContents]=useState<Page<Content>|null>(restored?.contents||null),[content,setContent]=useState<Content|null>(restored?.content||null)
+  const [preview,setPreview]=useState<Preview|null>(null),[privateContent,setPrivateContent]=useState(ctx.can_read&&!!restored?.privateContent),[external,setExternal]=useState(restored?.external||false)
+  const [kind,setKind]=useState<'posts'|'pages'>(ctx.can_read?restored?.kind||'posts':'posts'),[contents,setContents]=useState<Page<Content>|null>(ctx.can_read?restored?.contents||null:null),[content,setContent]=useState<Content|null>(ctx.can_read?restored?.content||null:null)
   const [contentReadFailed,setContentReadFailed]=useState(false)
+  const readAuthority=useRef({allowed:ctx.can_read,epoch:0})
+  if(readAuthority.current.allowed!==ctx.can_read)readAuthority.current={allowed:ctx.can_read,epoch:readAuthority.current.epoch+1}
+  // Current grants control both presentation and request construction. Drop
+  // only private-preview state; the Theme draft and pending identities stay.
+  useLayoutEffect(()=>{
+    if(!ctx.can_read){
+      setPrivateContent(false);setContent(null);setContents(null);setKind('posts');setContentReadFailed(false)
+      setPreview(old=>old?.content_revision?null:old)
+    }
+  },[ctx.can_read])
   const [observation,setObservation]=useState<'current'|'refreshing'|'failed'>(restoration!==null?'refreshing':'current')
   const lastRestoration=useRef<number|null>(null),lastInitial=useRef(initial)
-  const original=useRef(restored?.original??pretty(draft)),originalSettings=useRef(restored?.originalSettings??settings),originalResources=useRef(restored?.originalResources??resources)
-  const heading=useRef<HTMLHeadingElement>(null),library=useRef<HTMLDivElement>(null),resumeImport=useRef<HTMLButtonElement>(null)
-  const focusAfter=useRef<'workspace'|'library'|'resume'|null>(null)
+  const original=useRef(restored?.original??pretty(copying?source:draft)),originalSettings=useRef(restored?.originalSettings??settings),originalResources=useRef(restored?.originalResources??resources)
+  const heading=useRef<HTMLHeadingElement>(null),resumeImport=useRef<HTMLButtonElement>(null)
+  const focusAfter=useRef<'workspace'|'resume'|null>(null)
   const dirty=pretty(draft)!==original.current||settings!==originalSettings.current||resources!==originalResources.current
   const retained=dirty||!!pending||!!importPending||!!assetFile||!!importFile
   const blocked=busy||!!pending||!!importPending,readonly=!editing||blocked
   const observed=observation==='current'
+  const canDiscoverContent=ctx.can_read&&(restoration===null||observed)
+  const privateMode=canDiscoverContent&&privateContent
+  const visiblePreview=preview&&(canDiscoverContent||!preview.content_revision)?preview:null
   const newerHead=observed&&!!selected&&!!themeId&&view.head_revision!==head
   // Retain exact local work, not preview tickets. File objects stay in the
   // actor/site/history-scoped memory and never enter serialized history.
   memory.latest.current=workspaceOpen||retained||importOpen?{
     view,draft,settings,resources,themeId,selected,head,original:original.current,originalSettings:originalSettings.current,originalResources:originalResources.current,
-    editing,workspaceOpen,tab,pending,importPending,importOpen,importFile,assetFile,assetPath,message,diagnostic,conflict,compare,privateContent,external,kind,content,contents
+    editing,workspaceOpen,tab,pending,importPending,importOpen,importFile,assetFile,assetPath,message,diagnostic,conflict,compare,
+    privateContent:ctx.can_read&&privateContent,external,kind:ctx.can_read?kind:'posts',content:ctx.can_read?content:null,contents:ctx.can_read?contents:null
   }:undefined
   useLeaveGuard(retained,t,()=>{memory.discard.current=true})
   useEffect(()=>router.on('finish',()=>{if(alive.current)memory.discard.current=false}),[])
@@ -92,7 +111,6 @@ export default function Themes({p,t}:{p:{theme_view?:ThemeView;editorial_context
     if(importOpen)return
     const target=focusAfter.current;focusAfter.current=null
     if(target==='workspace')heading.current?.focus()
-    else if(target==='library')library.current?.querySelector<HTMLElement>('h2')?.focus()
     else if(target==='resume')resumeImport.current?.focus()
   },[workspaceOpen,editorEpoch,importOpen])
 
@@ -102,7 +120,12 @@ export default function Themes({p,t}:{p:{theme_view?:ThemeView;editorial_context
     setDiagnostic(error instanceof RequestFailure?error.diagnostic||'':'')
   }
   function resetFeedback(){setMessage('');setDiagnostic('')}
-  function discardAllowed(){return !retained||window.confirm(t('discard_unsaved'))}
+  function destination(theme:string|null,revision:string|null=null,open=true,copy=false){
+    const url=new URL(address(ctx,{view:'themes',theme:theme??(open?'builtin':null),revision,new:copy?'1':null}))
+    const lang=query.get('lang')
+    if(lang)url.searchParams.set('lang',lang)
+    return url.href
+  }
   function clearFiles(){setAssetFile(null);setImportFile(null);setAssetPath('assets/')}
   function install(next:ThemeView,open=true,reviewedHead=next.head_revision){
     const value=next.revision?.source||next.builtin!
@@ -116,13 +139,26 @@ export default function Themes({p,t}:{p:{theme_view?:ThemeView;editorial_context
     if(next.preview_address!==view.preview_address)setPreview(null)
     setObservation('current')
   }
-  async function refresh(){
+  function refresh(){
     setBusy(true);setObservation('refreshing')
-    try{
-      const next=await fetchView(selected?themeId:null,selected)
-      if(!alive.current)return
-      acceptObservation(next,!workspaceOpen||!!selected)
-    }catch(error){if(alive.current)setObservation('failed')}finally{if(alive.current)setBusy(false)}
+    const failed=()=>{if(alive.current)setObservation('failed');return false}
+    // One native refresh obtains the current actor grants and destination
+    // observation together. Never rebase the local reviewed save parent.
+    router.reload({
+      onSuccess:page=>{
+        if(!alive.current)return
+        try{
+          const props=page.props as {theme_view?:ThemeView;editorial_context?:Workspace}
+          if(props.editorial_context?.site!==ctx.site||props.editorial_context.actor_key!==ctx.actor_key||!props.theme_view)throw new Error('unexpected_theme_workspace')
+          const q=new URL(page.url,window.location.origin).searchParams
+          const theme=q.get('theme')
+          const next=exactView(props.theme_view,theme==='builtin'?null:theme,q.get('revision'))
+          acceptObservation(next,!workspaceOpen||!!selected)
+        }catch{failed()}
+      },
+      onError:failed,onHttpException:failed,onNetworkError:failed,onCancel:failed,
+      onFinish:()=>{if(alive.current)setBusy(false)}
+    })
   }
   useEffect(()=>{
     if(restoration!==null&&lastRestoration.current!==restoration){
@@ -140,21 +176,49 @@ export default function Themes({p,t}:{p:{theme_view?:ThemeView;editorial_context
       }
     }
   },[initial,restoration])
-  async function load(theme:string|null=null,revision:string|null=null,open=true){
-    if(!discardAllowed())return
-    setBusy(true);resetFeedback()
-    try{
-      const next=await fetchView(theme,revision)
-      if(alive.current){clearFiles();focusAfter.current=open?'workspace':'library';install(next,open)}
-    }catch(e){fail(e)}finally{if(alive.current)setBusy(false)}
+  function navigate(url:string){
+    // Native visits get current authority and destination props in one
+    // request. The existing leave guard owns explicit discard/cancel.
+    const failed=()=>{if(alive.current)setMessage('request_failed');return false}
+    router.get(url,{},{
+      preserveState:false,onStart:()=>{setBusy(true);resetFeedback()},
+      onError:failed,onHttpException:failed,onNetworkError:failed,
+      onFinish:()=>{if(alive.current){setBusy(false);memory.discard.current=false}}
+    })
+  }
+  function load(theme:string|null=null,revision:string|null=null,open=true){
+    navigate(destination(theme,revision,open))
   }
   function create(){
-    if(!discardAllowed())return
-    const saved=JSON.parse(original.current) as Source
-    const value={...saved,name:saved.name+' — '+t('theme_copy')}
-    setView(old=>({...old,revision:null,builtin:null,head_revision:null,history:{items:[],next:null}}))
-    clearFiles();resetFeedback();setSettings(pretty(value.settings));setResources(pretty(value.external_resources))
-    setEditorEpoch(epoch=>epoch+1);setThemeId(crypto.randomUUID());setSelected(null);setHead(null);setDraft(value);setEditing(true);setWorkspaceOpen(true);setPreview(null);setCompare(null);setConflict(null);focusAfter.current='workspace'
+    const sourceTheme=selected?themeId:copying&&query.get('theme')!=='builtin'?query.get('theme'):null
+    const sourceRevision=selected??(copying?query.get('revision'):null)
+    navigate(destination(sourceTheme,sourceRevision,true,true))
+  }
+  // Existing head-only entrypoints remain valid, but once opened, identify
+  // the exact saved revision. Reuse the already authorized server props.
+  useEffect(()=>{
+    if(!copying&&initial.revision&&!query.get('revision')){
+      router.replace({url:destination(initial.revision.theme_id,initial.revision.id),preserveState:true,preserveScroll:true})
+    }
+  },[initial,copying,query.get('revision')])
+  async function adopt(next:ThemeView,reviewedHead=next.head_revision){
+    const exact=next.revision
+    if(!exact)throw new Error('unexpected_theme_revision')
+    const url=destination(exact.theme_id,exact.id)
+    // The exact readback has already completed. Update the native history
+    // entry and its props without a second GET or serializing local Files.
+    if(new URL(window.location.href).href!==url)await new Promise<void>((resolve,reject)=>{
+      let committed=false
+      router.replace({url,props:props=>({...props,theme_view:next}),preserveState:true,preserveScroll:true,
+        onSuccess:()=>{
+          committed=alive.current&&new URL(window.location.href).href===url
+          if(committed)resolve();else reject(new Error('theme_destination_changed'))
+        },
+        onFinish:()=>{if(!committed)reject(new Error('theme_destination_unconfirmed'))}
+      })
+    })
+    if(!alive.current)throw new Error('theme_workspace_changed')
+    install(next,true,reviewedHead)
   }
   async function send(exact:SaveRequest){
     const retrying=!!pending;let acknowledged=false
@@ -166,7 +230,7 @@ export default function Themes({p,t}:{p:{theme_view?:ThemeView;editorial_context
       if(result.status==='saved'||result.status==='replayed'){
         acknowledged=true
         const next=await fetchView(result.theme_id,result.revision_id)
-        if(alive.current){install(next,true,result.revision_id);setPending(null);setMessage('theme_saved')}
+        if(alive.current){await adopt(next,result.revision_id);setPending(null);setMessage('theme_saved')}
       }else if(result.status==='head_conflict'){
         setPending(null);setMessage('theme_conflict')
         try{
@@ -202,7 +266,7 @@ export default function Themes({p,t}:{p:{theme_view?:ThemeView;editorial_context
       if(result.status==='saved'||result.status==='replayed'){
         acknowledged=true
         const next=await fetchView(result.theme_id,result.revision_id)
-        if(alive.current){clearFiles();focusAfter.current='workspace';install(next,true,result.revision_id);setImportPending(null);setImportOpen(false);setMessage('theme_saved')}
+        if(alive.current){await adopt(next,result.revision_id);clearFiles();focusAfter.current='workspace';setImportPending(null);setImportOpen(false);setMessage('theme_saved')}
       }else if(result.status==='head_conflict'||result.status==='operation_conflict'){setImportPending(null);setMessage('theme_conflict')}
       else throw new Error('unexpected_theme_import')
     }catch(e){if(known(e)&&!retrying&&!acknowledged){setImportPending(null);fail(e,'theme_rejected')}else fail(e,'theme_uncertain')}finally{if(alive.current)setBusy(false)}
@@ -238,19 +302,26 @@ export default function Themes({p,t}:{p:{theme_view?:ThemeView;editorial_context
     }finally{if(alive.current)setBusy(false)}
   }
   async function listContent(nextKind:'posts'|'pages',after?:string){
+    if(!readAuthority.current.allowed)return
+    const epoch=readAuthority.current.epoch
+    const permitted=()=>alive.current&&readAuthority.current.allowed&&readAuthority.current.epoch===epoch
     setBusy(true);setContentReadFailed(false);resetFeedback()
     if(!after){setContents(null);if(nextKind!==kind){setKind(nextKind);setContent(null);setPreview(null)}}
     try{const next=await request<Page<Content>>(action(ctx,'theme-preview-content',{view:nextKind,after}),ctx)
-      if(alive.current)setContents(old=>({items:after?appendCursorRows(old?.items||[],next.items,item=>item.id):next.items,next:next.next}))
-    }catch(e){if(alive.current)setContentReadFailed(true)}finally{if(alive.current)setBusy(false)}
+      if(permitted())setContents(old=>({items:after?appendCursorRows(old?.items||[],next.items,item=>item.id):next.items,next:next.next}))
+    }catch(e){if(permitted())setContentReadFailed(true)}finally{if(alive.current)setBusy(false)}
   }
   async function preparePreview(){
-    const exact={revision_id:selected,content_id:privateContent?content?.id:null,content_revision:privateContent?content?.head_revision:null,allow_external:external}
+    const usePrivate=canDiscoverContent&&readAuthority.current.allowed&&privateContent
+    if(usePrivate&&!content)return
+    const epoch=readAuthority.current.epoch
+    const permitted=()=>alive.current&&(!usePrivate||(readAuthority.current.allowed&&readAuthority.current.epoch===epoch))
+    const exact={revision_id:selected,content_id:usePrivate?content!.id:null,content_revision:usePrivate?content!.head_revision:null,allow_external:external}
     setBusy(true);setPreview(null);resetFeedback()
     try{const result=await request<Preview>(action(ctx,'theme-preview'),ctx,exact)
       if(result.theme_revision!==exact.revision_id||result.content_revision!==(exact.content_revision||null)||!view.preview_address||new URL(result.url).origin!==new URL(view.preview_address).origin)throw new Error('unexpected_theme_preview')
-      if(alive.current)setPreview(result)
-    }catch(e){fail(e,'theme_preview_unavailable')}finally{if(alive.current)setBusy(false)}
+      if(permitted())setPreview(result)
+    }catch(e){if(permitted())fail(e,'theme_preview_unavailable')}finally{if(alive.current)setBusy(false)}
   }
   async function more(history:boolean){
     setBusy(true)
@@ -275,7 +346,7 @@ export default function Themes({p,t}:{p:{theme_view?:ThemeView;editorial_context
     {!importOpen&&feedback}
     {!observed&&<div className="admin-notice admin-notice-warning flex flex-wrap items-center justify-between gap-2"><p role="status">{t(observation==='refreshing'?'theme_observation_refreshing':'theme_observation_failed')}</p>{observation==='failed'&&<button type="button" className={secondary} disabled={busy} onClick={()=>void refresh()}>{t('overview_refresh')}</button>}</div>}
     {importPending&&!importOpen&&<div className="admin-notice admin-notice-warning space-y-2"><p role="status">{t('theme_uncertain')}</p><p className="break-words font-medium" dir="auto">{importPending.file.name}</p><button ref={resumeImport} type="button" className={primary} disabled={busy} onClick={()=>setImportOpen(true)}>{t('theme_resume_import')}</button></div>}
-    {!workspaceOpen?<div ref={library} className="space-y-4">
+    {!workspaceOpen?<div className="space-y-4">
       <ThemeLibrary view={view} t={t} locale={locale} busy={blocked} observed={observed} open={(theme,revision)=>void load(theme,revision??null)} copy={create} importBundle={()=>{resetFeedback();setImportOpen(true)}} refresh={()=>void refresh()} more={()=>void more(false)}/>
     </div>:<>
       <section className={panel}>
@@ -328,7 +399,7 @@ export default function Themes({p,t}:{p:{theme_view?:ThemeView;editorial_context
           <details className="rounded border border-slate-200 p-3 text-sm"><summary className="cursor-pointer font-medium">{t('theme_bindings')}</summary><p className="mt-2">{t('theme_binding_help')}</p><pre dir="ltr" className="mt-2 overflow-auto whitespace-pre-wrap">{'site.title · site.description · site.language · site.direction · site.base_address · site.home · site.home_label · site.sitemap · site.navigation\npage.kind · page.title · page.description · page.language · page.direction · page.canonical · page.content_id · page.revision_id · page.published_at · page.modified_at\nentries[].title · entries[].url · entries[].description · entries[].kind · entries[].published_at · entries[].modified_at\nsettings.key · assets["assets/file.css"]\n{{ body }}'}</pre></details>
           {themeId&&selected&&<button className={secondary} disabled={blocked} onClick={()=>void compareHead()}>{t('compare_current')}</button>}
           {conflict&&<div className="admin-notice admin-notice-warning space-y-2"><p>{t('theme_conflict')}</p><div className="flex flex-wrap gap-2">
-            <button className={secondary} disabled={blocked} onClick={()=>{if(window.confirm(t('use_current_confirm'))){clearFiles();install(conflict)}}}>{t('use_current')}</button>
+            <button className={secondary} disabled={blocked} onClick={()=>{if(window.confirm(t('use_current_confirm'))){setBusy(true);void adopt(conflict).then(()=>{if(alive.current)clearFiles()}).catch(e=>fail(e)).finally(()=>{if(alive.current)setBusy(false)})}}}>{t('use_current')}</button>
             <button className={secondary} disabled={blocked} onClick={()=>{if(window.confirm(t('reconcile_confirm'))){setHead(conflict.head_revision);setConflict(null);setMessage('manual_reconciliation')}}}>{t('reconcile_manually')}</button></div></div>}
           {compare&&<div className="min-w-0 space-y-2"><h3 className="text-sm font-medium">{t('compare_current')}</h3><div className="grid grid-cols-2 gap-2 text-xs"><span>{t('comparison_yours')}</span><span>{t('comparison_current')}</span></div>{slots.includes(tab as Slot)?<Suspense fallback={<p>{t('loading_editorial')}</p>}><Diff file={tab} left={draft.sources[tab as Slot]} right={compare.source.sources[tab as Slot]} leftLabel={t('comparison_yours')} rightLabel={t('comparison_current')}/></Suspense>:<div className="grid gap-2 sm:grid-cols-2">{[tab==='settings'?settings+'\n'+resources:pretty(draft.assets),tab==='settings'?pretty(compare.source.settings)+'\n'+pretty(compare.source.external_resources):pretty(compare.source.assets)].map((value,i)=><pre key={i} dir="ltr" className="min-w-0 overflow-auto rounded bg-slate-50 p-3 text-xs">{value}</pre>)}</div>}<button className={secondary} onClick={()=>setCompare(null)}>{t('close')}</button></div>}
         </section>
@@ -338,8 +409,8 @@ export default function Themes({p,t}:{p:{theme_view?:ThemeView;editorial_context
             <p className="admin-muted text-sm">{t('theme_preview_help')}</p>
             {!view.preview_address?<div className="admin-notice admin-notice-warning">{t('theme_isolated_profile_required')}</div>:<details className="admin-muted text-xs"><summary>{t('details')}</summary><bdi dir="ltr" className="break-all">{view.preview_address}</bdi></details>}
             {dirty&&<p className="admin-notice admin-notice-warning">{t('theme_preview_save_first')}</p>}
-            {ctx.can_read&&<label className="flex items-start gap-2 text-sm"><input type="checkbox" className="mt-1" checked={privateContent} disabled={busy} onChange={e=>{setPrivateContent(e.target.checked);setPreview(null);if(e.target.checked)void listContent(kind)}}/>{t('theme_private_snapshot')}</label>}
-            {privateContent&&<div className="space-y-2">
+            {canDiscoverContent&&<label className="flex items-start gap-2 text-sm"><input type="checkbox" className="mt-1" checked={privateMode} disabled={busy} onChange={e=>{setPrivateContent(e.target.checked);setPreview(null);if(e.target.checked)void listContent(kind)}}/>{t('theme_private_snapshot')}</label>}
+            {privateMode&&<div className="space-y-2">
               <div className="flex flex-wrap gap-2">{(['posts','pages'] as const).map(k=><button key={k} className={secondary+' admin-theme-tab'} aria-pressed={kind===k} disabled={busy} onClick={()=>void listContent(k)}>{t(k)}</button>)}</div>
               {contentReadFailed&&<div className="admin-notice admin-notice-warning space-y-2"><p>{t('history_unavailable')}</p><button className={secondary} disabled={busy} onClick={()=>void listContent(kind)}>{t('overview_refresh')}</button></div>}
               {content&&<div className="admin-notice text-sm space-y-1"><p className="font-medium">{t('theme_preview_selected_content')}</p><p className="break-words" dir="auto">{content.title}</p><details className="admin-muted text-xs"><summary>{t('details')}</summary><bdi dir="ltr" className="break-all">{content.head_revision}</bdi></details></div>}
@@ -350,13 +421,13 @@ export default function Themes({p,t}:{p:{theme_view?:ThemeView;editorial_context
             </div>}
             <label className="flex items-start gap-2 text-sm"><input type="checkbox" className="mt-1" checked={external} disabled={busy} onChange={e=>{setExternal(e.target.checked);setPreview(null)}}/>{t('theme_preview_external')}</label>
             <p className="admin-muted text-sm">{t('theme_preview_privacy')}</p>
-            <button className={primary} disabled={blocked||dirty||!view.preview_address||(privateContent&&!content)} onClick={()=>void preparePreview()}><Eye size={16} aria-hidden="true"/>{t('theme_prepare_preview')}</button>
-            {preview&&<div className="space-y-2 rounded-lg border border-slate-200 p-3">
+            <button className={primary} disabled={blocked||dirty||!view.preview_address||(privateMode&&!content)||(ctx.can_read&&privateContent&&!canDiscoverContent)} onClick={()=>void preparePreview()}><Eye size={16} aria-hidden="true"/>{t('theme_prepare_preview')}</button>
+            {visiblePreview&&<div className="space-y-2 rounded-lg border border-slate-200 p-3">
               <Status>{t('theme_preview_prepared')}</Status>
-              <p className="admin-muted text-xs">{t('theme_preview_expires')} <time dateTime={preview.expires_at}><bdi>{formattedDate(preview.expires_at,locale)}</bdi></time></p>
+              <p className="admin-muted text-xs">{t('theme_preview_expires')} <time dateTime={visiblePreview.expires_at}><bdi>{formattedDate(visiblePreview.expires_at,locale)}</bdi></time></p>
               <p className="admin-muted text-xs">{t('theme_preview_expiry_help')}</p>
-              <details className="admin-muted text-xs"><summary>{t('details')}</summary><dl className="mt-2 space-y-1"><dt>{t('theme_revision')}</dt><dd className="break-all"><bdi>{preview.theme_revision||t('theme_builtin')}</bdi></dd><dt>{t('theme_content_revision')}</dt><dd className="break-all"><bdi>{preview.content_revision||t('theme_sample')}</bdi></dd></dl></details>
-              <a className={secondary} href={preview.url} target="_blank" rel="noopener noreferrer">{t('theme_open_preview')}</a>
+              <details className="admin-muted text-xs"><summary>{t('details')}</summary><dl className="mt-2 space-y-1"><dt>{t('theme_revision')}</dt><dd className="break-all"><bdi>{visiblePreview.theme_revision||t('theme_builtin')}</bdi></dd><dt>{t('theme_content_revision')}</dt><dd className="break-all"><bdi>{visiblePreview.content_revision||t('theme_sample')}</bdi></dd></dl></details>
+              <a className={secondary} href={visiblePreview.url} target="_blank" rel="noopener noreferrer">{t('theme_open_preview')}</a>
             </div>}
           </section>}
           {themeId&&view.history.items.length>0&&<section className={panel}><h2 className="font-semibold">{t('history')}</h2><div className="divide-y divide-slate-200">{view.history.items.map(item=><div key={item.id} className="space-y-2 py-3">

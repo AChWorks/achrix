@@ -72,8 +72,12 @@ export function CurrentHistoryView({children,t}:{children:ReactNode;t:Translate}
   </section>
 }
 
-export function useHistoryWorkspace<T>(identity:string){
-  const memory=useRef(useContext(MemoryContext)).current
+export function useHistoryWorkspace<T>(identity:string,followCurrentScope=false){
+  const currentMemory=useContext(MemoryContext)
+  const initialMemory=useRef(currentMemory).current
+  // Only an explicitly reconciled mounted workspace may continue writing
+  // to the current grant scope. Never restore entries from another scope.
+  const memory=followCurrentScope?currentMemory:initialMemory
   const [initialToken]=useState(()=>crypto.randomUUID())
   const [entry]=useRemember(initialToken,identity)
   const [restored]=useState(()=>memory?.get(entry) as T|undefined)

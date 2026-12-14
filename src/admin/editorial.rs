@@ -202,12 +202,19 @@ pub(super) async fn show(
             );
         }
         "themes" => {
+            // The management destination can identify the built-in source
+            // separately from the library. The owning Theme API still uses
+            // a null revision for the built-in profile.
+            let theme = match q.theme.as_deref() {
+                Some("builtin") if q.revision.is_none() => None,
+                other => other,
+            };
             page = page.with(
                 "theme_view",
                 themes::view(
                     actor,
                     site,
-                    q.theme.as_deref(),
+                    theme,
                     q.revision.as_deref(),
                     q.after.as_deref(),
                     q.history_after.as_deref(),

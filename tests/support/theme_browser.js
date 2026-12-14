@@ -16,7 +16,8 @@ try {
   try{
     let externalRequests=0;
     const page=await context.newPage();
-    page.on("dialog",dialog=>dialog.accept());
+    let acceptDiscard=true;
+    page.on("dialog",dialog=>acceptDiscard?dialog.accept():dialog.dismiss());
     const button=name=>page.getByRole("button",{name,exact:true});
     const waitSaved=()=>page.getByRole("status").filter({hasText:"Theme revision saved."}).waitFor();
     const evidence=process.env.ACHRIX_TEST_UI_EVIDENCE_DIR;
@@ -31,11 +32,26 @@ try {
       const v=await response.json();
       return {active_generation:v.active_generation,active_revision:v.active_revision,active_theme_name:v.active_theme_name,intended_revision:v.intended_revision,intended_theme_name:v.intended_theme_name};
     });
+    const assertSaved=async saved=>{
+      await page.waitForURL(u=>u.searchParams.get("view")==="themes"&&u.searchParams.get("theme")===saved.theme_id&&u.searchParams.get("revision")===saved.revision_id&&!u.searchParams.has("new"));
+      const opened=page.getByText("Opened revision",{exact:true}).locator("../..");
+      await opened.waitFor();
+      check((await opened.textContent()).includes(saved.revision_id),"Displayed opened revision must match exact native destination");
+    };
     const restoreHistory=async()=>{
+      const current=page.url();
       await page.goBack();
-      await page.waitForURL(u=>u.searchParams.get("view")!=="themes");
+      await page.waitForURL(u=>u.href!==current);
+      const previous=new URL(page.url());
+      if(previous.searchParams.get("view")==="themes"){
+        if(!previous.searchParams.has("theme"))await library().waitFor();
+        else if(previous.searchParams.has("revision")&&!previous.searchParams.has("new"))
+          await assertSaved({theme_id:previous.searchParams.get("theme"),revision_id:previous.searchParams.get("revision")});
+        else await page.getByLabel("Theme name",{exact:true}).waitFor();
+        await page.getByText("Refreshing theme inventory and recorded appearance…",{exact:true}).waitFor({state:"hidden"});
+      }
       await page.goForward();
-      await page.waitForURL(u=>u.searchParams.get("view")==="themes");
+      await page.waitForURL(current);
       await page.getByLabel("Theme name",{exact:true}).waitFor();
       await page.getByText("Refreshing theme inventory and recorded appearance…",{exact:true}).waitFor({state:"hidden"});
     };
@@ -58,7 +74,7 @@ try {
       check((await active.innerText()).includes(name),"Library identifies exact recorded appearance");
     }else check((await active.innerText()).includes("No published generation"),"Unpublished site does not masquerade as active built-in");
     await screenshot("themes-library-en");
-    const themeRead=u=>u.searchParams.get("action")==="theme-view";
+    const themeRead=u=>u.searchParams.get("view")==="themes"&&!u.searchParams.has("action");
     let releaseRead;
     const delayedRead=new Promise(resolve=>{releaseRead=resolve});
     await page.route(themeRead,async route=>{await delayedRead;await route.abort()});
@@ -126,24 +142,82 @@ try {
     await button("Save draft").click();
     const first=await (await firstResponse).json();
     await waitSaved();
+    await assertSaved(first);
     await button("site.js").click();
     await waitCode(originalScript);
     // A deliberate saved revision transition must create a fresh document
     // state, while ordinary edits retain CodeMirror's own history.
     await editor.fill(originalScript+' /* second revision */');
+    let revisionReads=0,destinationReads=0;
+    const countReads=r=>{
+      const u=new URL(r.url());
+      if(r.method()==="GET"&&u.searchParams.get("action")==="theme-view")revisionReads++;
+      if(r.method()==="GET"&&u.searchParams.get("view")==="themes"&&!u.searchParams.has("action"))destinationReads++;
+    };
+    page.on("request",countReads);
     const secondResponse=page.waitForResponse(isSave);
     await button("Save draft").click();
     const second=await (await secondResponse).json();
     check(second.revision_id!==first.revision_id,"New immutable revision identity");
     await waitSaved();
+    await assertSaved(second);
+    page.off("request",countReads);
+    check(revisionReads===1&&destinationReads===0,"Save adopts verified readback without duplicate destination GET");
     await waitCode(originalScript+' /* second revision */');
+    // Direct entry and reload resolve the advertised immutable revision.
+    const direct=await context.newPage();
+    try{
+      check((await direct.goto(page.url())).status()===200,"Exact Theme URL direct entry");
+      await direct.getByRole("button",{name:"site.js",exact:true}).click();
+      check(await direct.locator('.cm-content[aria-label="site.js"]').textContent()===originalScript+' /* second revision */',"Direct entry resolves exact advertised revision");
+      check((await direct.reload()).status()===200,"Exact Theme URL reload");
+      await direct.getByRole("button",{name:"site.js",exact:true}).click();
+      check(await direct.locator('.cm-content[aria-label="site.js"]').textContent()===originalScript+' /* second revision */',"Reload resolves same advertised revision");
+    }finally{await direct.close()}
     await page.getByRole("button",{name:"Open revision",exact:true}).last().click();
+    await assertSaved(first);
+    await button("site.js").click();
     await waitCode(originalScript);
     await editor.press("Control+z");
     check(await readCode()===originalScript,"Historical revision cannot undo into another revision");
+    const historicalUrl=page.url();
+    await editor.fill(originalScript+" /* retained historical input */");
+    acceptDiscard=false;
+    try{
+      await button("Back to Themes").click();
+      check(page.url()===historicalUrl,"Cancelled discard leaves the address unchanged");
+      await waitCode(originalScript+" /* retained historical input */");
+    }finally{acceptDiscard=true}
+    await restoreHistory();
+    await assertSaved(first);
+    await waitCode(originalScript+" /* retained historical input */");
+    await editor.fill(originalScript);
+    const restoreResponse=page.waitForResponse(isSave);
     await button("Restore as new draft").click();
+    const restoredRevision=await (await restoreResponse).json();
     await waitSaved();
+    await assertSaved(restoredRevision);
     await waitCode(originalScript);
+    await openLibrary();
+    check(!new URL(page.url()).searchParams.has("theme")&&!new URL(page.url()).searchParams.has("revision"),"Library has its own destination");
+    const otherSaved=await page.evaluate(async()=>{
+      const u=new URL(location.href);u.searchParams.delete("view");u.searchParams.set("action","theme-view");
+      const r=await fetch(u,{cache:"no-store"});
+      const v=await r.json();return v.themes.items.find(x=>x.name==="Disposable Theme — newer saved head");
+    });
+    check(!!otherSaved,"Second real saved Theme exists");
+    await openTheme(otherSaved.name);
+    await assertSaved({theme_id:otherSaved.theme_id,revision_id:otherSaved.head_revision});
+    check(await page.getByLabel("Theme name",{exact:true}).inputValue()===otherSaved.name,"Theme B displayed at its exact address");
+    await restoreHistory();
+    await assertSaved({theme_id:otherSaved.theme_id,revision_id:otherSaved.head_revision});
+    await openLibrary();
+    await openTheme("Browser Theme fixture");
+    await assertSaved(restoredRevision);
+    await button("site.js").click();
+    await waitCode(originalScript);
+    check(await page.evaluate(()=>window.__themeNavigationMarker==="retained"),"Within-Theme destinations keep the native document");
+    await screenshot("r18101-exact-destination-en");
     // A same-slot unsaved discard/copy must not inherit another draft's history.
     await editor.fill("/* discarded source from previous Theme */");
     await openLibrary();
@@ -151,6 +225,8 @@ try {
     await button("site.js").click();
     await waitCode("");
     await button("Create a draft from this theme").click();
+    await page.waitForURL(u=>u.searchParams.get("new")==="1");
+    await button("site.js").click();
     await waitCode("");
     await editor.press("Control+z");
     check(await readCode()==="","New draft cannot undo into discarded Theme");
@@ -190,6 +266,9 @@ try {
       session.off("Fetch.requestPaused",paused);
       await session.detach();
     }
+    await restoreHistory();
+    await assertSaved(restoredRevision);
+    await waitCode(originalScript+" /* recovered */");
     // A replayed mutation is not a confirmed workspace until its exact
     // immutable revision can be read back. Preserve the request on failure.
     const exactRead=u=>u.searchParams.get("action")==="theme-view"&&u.searchParams.get("revision")===lost.revision_id;
@@ -207,6 +286,7 @@ try {
     check(JSON.stringify(JSON.parse(recovered.request().postDataJSON().draft_json))===JSON.stringify(lost),"Failed readback preserves exact retained Theme request");
     check((await recovered.json()).status==="replayed","Readback recovery replays immutable revision");
     await waitSaved();
+    await assertSaved(lost);
     await waitCode(originalScript+" /* recovered */");
 
     // Compare a concurrent saved head, retain the local input, reconcile
@@ -216,6 +296,7 @@ try {
       const address=new URL(process.env.MANAGEMENT_URL+"/");
       address.searchParams.set("view","themes");address.searchParams.set("theme",first.theme_id);
       await other.goto(address.toString());
+      await other.waitForURL(u=>u.searchParams.get("revision")===lost.revision_id);
       await other.getByRole("button",{name:"site.js",exact:true}).click();
       await other.locator('.cm-content[aria-label="site.js"]').fill(originalScript+" /* other editor */");
       await other.getByRole("button",{name:"Save draft",exact:true}).click();
@@ -285,6 +366,7 @@ try {
     const importedReplay=await (await importResponse).json();
     check(importedReplay.status==="replayed"&&importedReplay.theme_id===imported.theme_id&&importedReplay.revision_id===imported.revision_id,"Exact retained ZIP import replays same revision");
     await waitSaved();
+    await assertSaved(imported);
     await importDialog.waitFor({state:"hidden"});
     check(await page.getByRole("heading",{name:"Browser Theme fixture",exact:true}).evaluate(el=>el===document.activeElement),"Successful import focuses workspace heading");
     // Inspect exact proposed resource declarations in existing review,
@@ -352,6 +434,8 @@ try {
       await opted.waitForFunction(()=>document.body.dataset.resourceFixture==="loaded").catch(()=>{throw new Error("Declared opted-in resource did not load")});
       check(externalRequests===1,"Only opted-in preview made the declared image request");
     }finally{await opted.close()}
+    await checkReadGrantTransition(browser,context,page,imported,originalScript,evidence);
+    console.log("PASS R181-01: actual exact Theme A/B addresses, historical/direct/reload/native history, cancelled discard, acknowledged save/import and pending replay without duplicate read or document reload");
     console.log("PASS R2: actual browser default bundled-only preview, declared external opt-in and exact publisher review");
     console.log("PASS R3: same-slot revision/draft undo boundary, keyboard undo/redo, historical restore, compare, conflict retention/reconciliation and exact save replay");
     // Reset selection to the built-in profile before the fixture removes
@@ -379,3 +463,138 @@ try {
     console.log("PASS: Theme library recorded/selected identity, native navigation, stale read recovery, EN/FA layout, retained draft and File/history, exact save readback, keyboard import recovery and selection/preview boundaries");
   }finally{await context.close()}
 }finally{await browser.close()}
+
+// The current Theme author retains their local draft and exact committed
+// save receipt while an authorized administrator changes only ReadContent.
+async function checkReadGrantTransition(browser,ownerContext,ownerPage,saved,script,evidence){
+  const admin=await ownerContext.newPage();
+  const memberContext=await browser.newContext();
+  const member=await memberContext.newPage();
+  const username="browser-theme-reader",password="synthetic browser theme reader password";
+  const privateLabel="Preview an authorized saved content revision instead of the sample";
+  const memberButton=name=>member.getByRole("button",{name,exact:true});
+  const toggle=()=>member.getByLabel(privateLabel,{exact:true});
+  const link=()=>member.getByRole("link",{name:"Open isolated preview",exact:true});
+  const selected=()=>member.getByText("Selected saved content",{exact:true});
+  const code=()=>member.locator('.cm-content[aria-label="site.js"]');
+  const screenshot=async name=>{if(evidence)await member.screenshot({path:evidence+"/"+name+".jpg",type:"jpeg",quality:76})};
+  const actionResponse=(name)=>member.waitForResponse(r=>r.request().method()==="POST"&&new URL(r.url()).searchParams.get("action")===name);
+  const grant=async allowed=>{
+    const row=admin.locator("div.py-3").filter({has:admin.getByText(username,{exact:true})});
+    await row.getByRole("button",{name:"Edit permissions",exact:true}).click();
+    const form=row.locator("form");
+    await form.getByLabel("Read content",{exact:true}).setChecked(allowed);
+    check(await form.getByLabel("Author themes",{exact:true}).isChecked(),"Theme author grant remains enabled");
+    await form.getByRole("button",{name:"Save",exact:true}).click();
+    await admin.getByRole("status").filter({hasText:"Permissions saved."}).waitFor();
+    await form.waitFor({state:"hidden"});
+    const grants=await row.innerText();
+    check(grants.includes("Author themes")&&grants.includes("Read content")===allowed,"Actual persisted grant changed only ReadContent");
+  };
+  member.on("dialog",dialog=>dialog.accept());
+  try{
+    const accounts=new URL(ownerPage.url());accounts.search="";accounts.searchParams.set("view","accounts");
+    await admin.goto(accounts.href);
+    const form=admin.locator("form").filter({has:admin.locator("#local-create-login")});
+    await admin.locator("#local-create-login").fill(username);
+    await admin.locator("#local-create-password").fill(password);
+    await admin.locator("#local-create-confirm").fill(password);
+    await form.getByLabel("Read content",{exact:true}).check();
+    await form.getByLabel("Author themes",{exact:true}).check();
+    await form.getByLabel("Administrator",{exact:true}).uncheck();
+    await form.getByLabel("Edit drafts",{exact:true}).uncheck();
+    await form.getByRole("button",{name:"Create account",exact:true}).click();
+    await admin.getByRole("status").filter({hasText:"Account or identity created."}).waitFor();
+    await member.goto(process.env.MANAGEMENT_URL+"/");
+    await member.locator("#login-username").fill(username);
+    await member.locator("#login-password").fill(password);
+    if(await member.locator("#login-type").count())await member.locator("#login-type").selectOption("local");
+    await memberButton("Sign in").click();
+    await memberButton("Sign out").waitFor();
+    await member.goto(ownerPage.url());
+    await toggle().check();
+    const radio=member.locator('input[name="preview-content"]').first();
+    await radio.waitFor();await radio.check();
+    await selected().waitFor();
+    const privateResponse=actionResponse("theme-preview");
+    await memberButton("Prepare preview").click();
+    const privateReceipt=await (await privateResponse).json();
+    check(!!privateReceipt.content_revision&&privateReceipt.theme_revision===saved.revision_id,"Real private preview issued to reader-author");
+    await link().waitFor();
+    const privateUrl=await link().getAttribute("href");
+    await member.evaluate(()=>window.__grantNavigationMarker=true);
+    await memberButton("Settings").click();
+    await member.getByLabel("Typed appearance settings",{exact:false}).fill(JSON.stringify({grant_fixture:"retained"}));
+    await memberButton("Assets").click();
+    await member.getByLabel("Declared relative path").fill("assets/retained-grant.txt");
+    await member.getByLabel("Asset file",{exact:true}).setInputFiles({name:"retained-grant.txt",mimeType:"text/plain",buffer:Buffer.from("synthetic retained file")});
+    await memberButton("site.js").click();
+    const changed=script+" /* retained grant transition */";
+    await code().fill(changed);
+    let exact,committed,interceptionFailed=false;
+    const cdp=await memberContext.newCDPSession(member);
+    const track=r=>{if(r.method()==="POST"&&new URL(r.url()).searchParams.get("action")==="theme-save")exact=JSON.parse(r.postDataJSON().draft_json)};
+    const handler=async event=>{
+      try{
+        if(event.request.method==="POST"){committed=event.responseStatusCode;await cdp.send("Fetch.failRequest",{requestId:event.requestId,errorReason:"Failed"})}
+        else await cdp.send("Fetch.continueRequest",{requestId:event.requestId});
+      }catch{interceptionFailed=true}
+    };
+    member.on("request",track);
+    cdp.on("Fetch.requestPaused",handler);
+    await cdp.send("Fetch.enable",{patterns:[{urlPattern:"*action=theme-save*",requestStage:"Response"}]});
+    try{
+      await memberButton("Save draft").click();
+      await member.getByRole("status").filter({hasText:"The result is unconfirmed."}).waitFor();
+      check(!interceptionFailed&&committed===200&&exact?.expected_head===saved.revision_id,"Exact committed save pending across grant refresh");
+    }finally{
+      await cdp.send("Fetch.disable");cdp.off("Fetch.requestPaused",handler);member.off("request",track);await cdp.detach();
+    }
+    await grant(false);
+    await member.locator("#interface-language").selectOption("fa");
+    await member.waitForFunction(()=>document.documentElement.dir==="rtl");
+    await member.locator("#interface-language").selectOption("en");
+    await member.waitForFunction(()=>document.documentElement.dir==="ltr");
+    await memberButton("Retry exact request").waitFor();
+    check(await member.evaluate(()=>window.__grantNavigationMarker===true),"Grant refresh preserves native document and mounted Theme workspace");
+    check(await toggle().count()===0&&await selected().count()===0&&await member.locator('input[name="preview-content"]').count()===0&&await link().count()===0,"R181-02 revoked private mode, content metadata and link are removed");
+    check(await code().textContent()===changed,"Theme source survives current grant change");
+    await screenshot("r18102-revoked-pending-en");
+    const revokedPreview=await memberContext.newPage();
+    try{
+      let denied;try{denied=await revokedPreview.goto(privateUrl)}catch{throw new Error("Revoked preview navigation failed")}
+      check([403,410].includes(denied?.status()),"Previously issued private preview denied by current server authority");
+    }finally{await revokedPreview.close()}
+    const retry=actionResponse("theme-save");
+    await memberButton("Retry exact request").click();
+    const replay=await retry;
+    check(JSON.stringify(JSON.parse(replay.request().postDataJSON().draft_json))===JSON.stringify(exact),"Grant change preserves exact pending mutation identity");
+    check((await replay.json()).status==="replayed","Previously committed save recovered under remaining Theme authority");
+    await member.getByRole("status").filter({hasText:"Theme revision saved."}).waitFor();
+    await member.waitForURL(u=>u.searchParams.get("revision")===exact.revision_id);
+    await memberButton("Settings").click();
+    check(JSON.parse(await member.getByLabel("Typed appearance settings",{exact:false}).inputValue()).grant_fixture==="retained","Theme settings retained");
+    await memberButton("Assets").click();
+    check(await member.getByLabel("Declared relative path").inputValue()==="assets/retained-grant.txt"&&await member.getByText("retained-grant.txt",{exact:true}).isVisible(),"Unsubmitted asset File/path retained after grant change and exact recovery");
+    const sample=actionResponse("theme-preview");
+    await memberButton("Prepare preview").click();
+    const sampleResponse=await sample;
+    const sampleRequest=JSON.parse(sampleResponse.request().postDataJSON().draft_json);
+    const sampleReceipt=await sampleResponse.json();
+    check(sampleRequest.content_id===null&&sampleRequest.content_revision===null&&sampleReceipt.content_revision===null&&sampleReceipt.theme_revision===exact.revision_id,"Author-only sample preview remains usable");
+    await link().waitFor();
+    await screenshot("r18102-sample-only-en");
+    await grant(true);
+    await memberButton("Refresh").click();
+    await toggle().waitFor();
+    check(!(await toggle().isChecked())&&await selected().count()===0,"Restored authority does not resurrect stale private selection");
+    await toggle().check();
+    await radio.waitFor();await radio.check();
+    const restored=actionResponse("theme-preview");
+    await memberButton("Prepare preview").click();
+    const result=await (await restored).json();
+    check(!!result.content_revision&&result.theme_revision===exact.revision_id,"Explicit private selection works after grant restoration");
+    await link().waitFor();
+    console.log("PASS R181-02: actual ReadContent removal/restoration, state-preserving locale refresh, private metadata/link reconciliation, server denial, sample preview, retained source/settings/File and exact pending replay");
+  }finally{await memberContext.close();await admin.close()}
+}
