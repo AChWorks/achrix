@@ -8,7 +8,7 @@ import {formattedDate} from '../components/content-state'
 import type {Translate} from '../language'
 import {action,address,request,known,failureMessage,RequestFailure,appendCursorRows,type Workspace} from '../workspace'
 import {useAlive,useLeaveGuard} from '../components/admin-hooks'
-import {useHistoryWorkspace,useHistoryRestoration} from '../components/workspace-memory'
+import {useThemeHistoryWorkspace,useHistoryRestoration} from '../components/workspace-memory'
 import type {Review} from './Editorial'
 
 export type {ThemeView} from '../components/themes'
@@ -26,8 +26,9 @@ type Snapshot={
   original:string;originalSettings:string;originalResources:string;editing:boolean;workspaceOpen:boolean;tab:Tab;
   pending:SaveRequest|null;importPending:ImportRequest|null;importOpen:boolean;importFile:File|null;assetFile:File|null;assetPath:string;
   message:string;diagnostic:string;conflict:ThemeView|null;compare:Revision|null;
-  privateContent:boolean;external:boolean;kind:'posts'|'pages';content:Content|null;contents:Page<Content>|null;
+  external:boolean;
 }
+type PrivatePreviewSnapshot={privateContent:boolean;kind:'posts'|'pages';content:Content|null;contents:Page<Content>|null}
 const pretty=(x:unknown)=>JSON.stringify(x,null,2)
 function readMap(value:string){const obj:unknown=JSON.parse(value);if(!obj||typeof obj!=='object'||Array.isArray(obj))throw new Error('invalid');return obj as Record<string,unknown>}
 function sourceValue(draft:Source,settings:string,resources:string):Source{
@@ -58,8 +59,9 @@ export default function Themes({p,t}:{p:{theme_view?:ThemeView;editorial_context
   const source=initial.revision?.source||initial.builtin!
   // Inertia owns the distinct destination entries. An exact acknowledged
   // save/import replaces the current entry, retaining its opaque memory key.
-  const memory=useHistoryWorkspace<Snapshot>(JSON.stringify(['achrix.themes',ctx.site,ctx.actor_key]),true)
-  const restored=memory.restored,restoration=useHistoryRestoration()
+  const memory=useThemeHistoryWorkspace<Snapshot,PrivatePreviewSnapshot>(JSON.stringify(['achrix.themes',ctx.site,ctx.actor_key]))
+  const restored=memory.restored,privateRestored=memory.preview.restored,restoration=useHistoryRestoration()
+  const readAllowed=ctx.can_read&&memory.canRead
   const [view,setView]=useState(()=>restored?.view||(copying?{...initial,revision:null,builtin:null,head_revision:null,history:{items:[],next:null}}:initial))
   const [draft,setDraft]=useState<Source>(()=>restored?.draft||(copying?{...source,name:source.name+' — '+t('theme_copy')}:source))
   const [settings,setSettings]=useState(()=>restored?.settings??pretty(draft.settings)),[resources,setResources]=useState(()=>restored?.resources??pretty(draft.external_resources))
@@ -72,19 +74,19 @@ export default function Themes({p,t}:{p:{theme_view?:ThemeView;editorial_context
   const [compare,setCompare]=useState<Revision|null>(restored?.compare||null),[conflict,setConflict]=useState<ThemeView|null>(restored?.conflict||null)
   const [assetPath,setAssetPath]=useState(restored?.assetPath||'assets/'),[assetFile,setAssetFile]=useState<File|null>(restored?.assetFile||null)
   const [importFile,setImportFile]=useState<File|null>(restored?.importFile||null),[importOpen,setImportOpen]=useState(restored?.importOpen||false)
-  const [preview,setPreview]=useState<Preview|null>(null),[privateContent,setPrivateContent]=useState(ctx.can_read&&!!restored?.privateContent),[external,setExternal]=useState(restored?.external||false)
-  const [kind,setKind]=useState<'posts'|'pages'>(ctx.can_read?restored?.kind||'posts':'posts'),[contents,setContents]=useState<Page<Content>|null>(ctx.can_read?restored?.contents||null:null),[content,setContent]=useState<Content|null>(ctx.can_read?restored?.content||null:null)
+  const [preview,setPreview]=useState<Preview|null>(null),[privateContent,setPrivateContent]=useState(readAllowed&&!!privateRestored?.privateContent),[external,setExternal]=useState(restored?.external||false)
+  const [kind,setKind]=useState<'posts'|'pages'>(readAllowed?privateRestored?.kind||'posts':'posts'),[contents,setContents]=useState<Page<Content>|null>(readAllowed?privateRestored?.contents||null:null),[content,setContent]=useState<Content|null>(readAllowed?privateRestored?.content||null:null)
   const [contentReadFailed,setContentReadFailed]=useState(false)
-  const readAuthority=useRef({allowed:ctx.can_read,epoch:0})
-  if(readAuthority.current.allowed!==ctx.can_read)readAuthority.current={allowed:ctx.can_read,epoch:readAuthority.current.epoch+1}
+  const readAuthority=useRef({allowed:readAllowed,epoch:0})
+  if(readAuthority.current.allowed!==readAllowed)readAuthority.current={allowed:readAllowed,epoch:readAuthority.current.epoch+1}
   // Current grants control both presentation and request construction. Drop
   // only private-preview state; the Theme draft and pending identities stay.
   useLayoutEffect(()=>{
-    if(!ctx.can_read){
+    if(!readAllowed){
       setPrivateContent(false);setContent(null);setContents(null);setKind('posts');setContentReadFailed(false)
       setPreview(old=>old?.content_revision?null:old)
     }
-  },[ctx.can_read])
+  },[readAllowed])
   const [observation,setObservation]=useState<'current'|'refreshing'|'failed'>(restoration!==null?'refreshing':'current')
   const lastRestoration=useRef<number|null>(null),lastInitial=useRef(initial)
   const original=useRef(restored?.original??pretty(copying?source:draft)),originalSettings=useRef(restored?.originalSettings??settings),originalResources=useRef(restored?.originalResources??resources)
@@ -94,7 +96,7 @@ export default function Themes({p,t}:{p:{theme_view?:ThemeView;editorial_context
   const retained=dirty||!!pending||!!importPending||!!assetFile||!!importFile
   const blocked=busy||!!pending||!!importPending,readonly=!editing||blocked
   const observed=observation==='current'
-  const canDiscoverContent=ctx.can_read&&(restoration===null||observed)
+  const canDiscoverContent=readAllowed&&(restoration===null||observed)
   const privateMode=canDiscoverContent&&privateContent
   const visiblePreview=preview&&(canDiscoverContent||!preview.content_revision)?preview:null
   const newerHead=observed&&!!selected&&!!themeId&&view.head_revision!==head
@@ -102,9 +104,11 @@ export default function Themes({p,t}:{p:{theme_view?:ThemeView;editorial_context
   // actor/site/history-scoped memory and never enter serialized history.
   memory.latest.current=workspaceOpen||retained||importOpen?{
     view,draft,settings,resources,themeId,selected,head,original:original.current,originalSettings:originalSettings.current,originalResources:originalResources.current,
-    editing,workspaceOpen,tab,pending,importPending,importOpen,importFile,assetFile,assetPath,message,diagnostic,conflict,compare,
-    privateContent:ctx.can_read&&privateContent,external,kind:ctx.can_read?kind:'posts',content:ctx.can_read?content:null,contents:ctx.can_read?contents:null
+    editing,workspaceOpen,tab,pending,importPending,importOpen,importFile,assetFile,assetPath,message,diagnostic,conflict,compare,external
   }:undefined
+  // Private discovery and selection are separately revocable observations,
+  // not part of the retained source or exact mutation identity.
+  memory.preview.latest.current=readAllowed&&workspaceOpen?{privateContent,kind,content,contents}:undefined
   useLeaveGuard(retained,t,()=>{memory.discard.current=true})
   useEffect(()=>router.on('finish',()=>{if(alive.current)memory.discard.current=false}),[])
   useLayoutEffect(()=>{
@@ -156,7 +160,12 @@ export default function Themes({p,t}:{p:{theme_view?:ThemeView;editorial_context
           acceptObservation(next,!workspaceOpen||!!selected)
         }catch{failed()}
       },
-      onError:failed,onHttpException:failed,onNetworkError:failed,onCancel:failed,
+      onError:failed,onHttpException:response=>{
+        // An authoritative refusal of this Theme destination is not a
+        // stale grant observation. Retire its retained authority scope.
+        if(alive.current&&response.status===403)memory.revoke?.()
+        return failed()
+      },onNetworkError:failed,onCancel:failed,
       onFinish:()=>{if(alive.current)setBusy(false)}
     })
   }

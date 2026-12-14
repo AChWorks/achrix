@@ -596,7 +596,7 @@ function Shell({p,t,children}:{p:Props;t:Translate;children:ReactNode}) {
         {visiting&&<p role="status" className="sr-only">{t('loading_editorial')}</p>}
         <div className="space-y-5">
           <Feedback p={p} t={t}/>
-          <WorkspaceMemory scope={JSON.stringify([p.scope,actor.id,actor.kind,actor.grants,ctx?.site,ctx?.actor_key,p.address])}>{children}</WorkspaceMemory>
+          <WorkspaceMemory scope={JSON.stringify([p.scope,actor.id,actor.kind,actor.grants,ctx?.site,ctx?.actor_key,p.address])} themeAuthority={ctx}>{children}</WorkspaceMemory>
         </div>
       </main>
     </div>

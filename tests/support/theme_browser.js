@@ -434,7 +434,7 @@ try {
       await opted.waitForFunction(()=>document.body.dataset.resourceFixture==="loaded").catch(()=>{throw new Error("Declared opted-in resource did not load")});
       check(externalRequests===1,"Only opted-in preview made the declared image request");
     }finally{await opted.close()}
-    await checkReadGrantTransition(browser,context,page,imported,originalScript,evidence);
+    await checkReadGrantTransition(browser,context,page,imported,originalScript,bytes,evidence);
     console.log("PASS R181-01: actual exact Theme A/B addresses, historical/direct/reload/native history, cancelled discard, acknowledged save/import and pending replay without duplicate read or document reload");
     console.log("PASS R2: actual browser default bundled-only preview, declared external opt-in and exact publisher review");
     console.log("PASS R3: same-slot revision/draft undo boundary, keyboard undo/redo, historical restore, compare, conflict retention/reconciliation and exact save replay");
@@ -466,7 +466,7 @@ try {
 
 // The current Theme author retains their local draft and exact committed
 // save receipt while an authorized administrator changes only ReadContent.
-async function checkReadGrantTransition(browser,ownerContext,ownerPage,saved,script,evidence){
+async function checkReadGrantTransition(browser,ownerContext,ownerPage,saved,script,bytes,evidence){
   const admin=await ownerContext.newPage();
   const memberContext=await browser.newContext();
   const member=await memberContext.newPage();
@@ -479,17 +479,17 @@ async function checkReadGrantTransition(browser,ownerContext,ownerPage,saved,scr
   const code=()=>member.locator('.cm-content[aria-label="site.js"]');
   const screenshot=async name=>{if(evidence)await member.screenshot({path:evidence+"/"+name+".jpg",type:"jpeg",quality:76})};
   const actionResponse=(name)=>member.waitForResponse(r=>r.request().method()==="POST"&&new URL(r.url()).searchParams.get("action")===name);
-  const grant=async allowed=>{
+  const grant=async(allowed,author=true)=>{
     const row=admin.locator("div.py-3").filter({has:admin.getByText(username,{exact:true})});
     await row.getByRole("button",{name:"Edit permissions",exact:true}).click();
     const form=row.locator("form");
     await form.getByLabel("Read content",{exact:true}).setChecked(allowed);
-    check(await form.getByLabel("Author themes",{exact:true}).isChecked(),"Theme author grant remains enabled");
+    await form.getByLabel("Author themes",{exact:true}).setChecked(author);
     await form.getByRole("button",{name:"Save",exact:true}).click();
     await admin.getByRole("status").filter({hasText:"Permissions saved."}).waitFor();
     await form.waitFor({state:"hidden"});
     const grants=await row.innerText();
-    check(grants.includes("Author themes")&&grants.includes("Read content")===allowed,"Actual persisted grant changed only ReadContent");
+    check(grants.includes("Author themes")===author&&grants.includes("Read content")===allowed,"Actual persisted Theme/content-read grants match the intended change");
   };
   member.on("dialog",dialog=>dialog.accept());
   try{
@@ -511,7 +511,12 @@ async function checkReadGrantTransition(browser,ownerContext,ownerPage,saved,scr
     if(await member.locator("#login-type").count())await member.locator("#login-type").selectOption("local");
     await memberButton("Sign in").click();
     await memberButton("Sign out").waitFor();
-    await member.goto(ownerPage.url());
+    await member.evaluate(()=>window.__grantNavigationMarker=true);
+    await member.getByRole("link",{name:"Themes",exact:true}).click();
+    await member.getByRole("heading",{name:"Theme library",exact:true}).waitFor();
+    const libraryUrl=member.url();
+    await memberButton("Open selected revision").click();
+    await member.waitForURL(u=>u.searchParams.get("theme")===saved.theme_id&&u.searchParams.get("revision")===saved.revision_id);
     await toggle().check();
     const radio=member.locator('input[name="preview-content"]').first();
     await radio.waitFor();await radio.check();
@@ -560,6 +565,28 @@ async function checkReadGrantTransition(browser,ownerContext,ownerPage,saved,scr
     check(await toggle().count()===0&&await selected().count()===0&&await member.locator('input[name="preview-content"]').count()===0&&await link().count()===0,"R181-02 revoked private mode, content metadata and link are removed");
     check(await code().textContent()===changed,"Theme source survives current grant change");
     await screenshot("r18102-revoked-pending-en");
+    const workspaceUrl=member.url();
+    const restoreCurrent=async(direction,url,read)=>{
+      const response=member.waitForResponse(r=>r.request().method()==="GET"&&r.url()===url&&r.request().headers()["x-inertia"]==="true");
+      await member[direction]();
+      await member.waitForURL(url);
+      const refreshed=await (await response).json();
+      check(refreshed.props.editorial_context.can_theme&&refreshed.props.editorial_context.can_read===read,"History revalidation obtains current Theme and content-read authority");
+      await member.getByText("Refreshing theme inventory and recorded appearance…",{exact:true}).waitFor({state:"hidden"});
+      check(await member.evaluate(()=>window.__grantNavigationMarker===true),"History restores within the same native document");
+    };
+    await restoreCurrent("goBack",libraryUrl,false);
+    await member.getByRole("heading",{name:"Theme library",exact:true}).waitFor();
+    await restoreCurrent("goForward",workspaceUrl,false);
+    await memberButton("Retry exact request").waitFor({timeout:10000});
+    check(await code().textContent()===changed,"R181-03 retained source and exact pending save survive stale historical grants");
+    check(await toggle().count()===0&&await selected().count()===0&&await member.locator('input[name="preview-content"]').count()===0&&await link().count()===0,"R181-03 history does not restore revoked private metadata or link");
+    await memberButton("Settings").click();
+    check(JSON.parse(await member.getByLabel("Typed appearance settings",{exact:false}).inputValue()).grant_fixture==="retained","R181-03 retained unsaved settings survive history");
+    await memberButton("Assets").click();
+    check(await member.getByLabel("Declared relative path").inputValue()==="assets/retained-grant.txt"&&await member.getByText("retained-grant.txt",{exact:true}).isVisible(),"R181-03 retained unsubmitted File/path survive history");
+    await memberButton("site.js").click();
+    await screenshot("r18103-save-history-en");
     const revokedPreview=await memberContext.newPage();
     try{
       let denied;try{denied=await revokedPreview.goto(privateUrl)}catch{throw new Error("Revoked preview navigation failed")}
@@ -596,5 +623,89 @@ async function checkReadGrantTransition(browser,ownerContext,ownerPage,saved,scr
     check(!!result.content_revision&&result.theme_revision===exact.revision_id,"Explicit private selection works after grant restoration");
     await link().waitFor();
     console.log("PASS R181-02: actual ReadContent removal/restoration, state-preserving locale refresh, private metadata/link reconciliation, server denial, sample preview, retained source/settings/File and exact pending replay");
+
+    // Begin a separate native history entry under the restored reader grant,
+    // then lose the acknowledgement of an actual immutable ZIP import.
+    await memberButton("Back to Themes").click();
+    await member.getByRole("heading",{name:"Theme library",exact:true}).waitFor();
+    const importLibraryUrl=member.url();
+    await memberButton("Open selected revision").click();
+    await member.waitForURL(u=>u.searchParams.get("theme")===saved.theme_id&&u.searchParams.get("revision")===saved.revision_id);
+    const importWorkspaceUrl=member.url();
+    await memberButton("Import theme").click();
+    const dialog=member.getByRole("dialog",{name:"Import theme",exact:true});
+    await dialog.waitFor();
+    await member.getByLabel("Theme bundle",{exact:true}).setInputFiles({name:"grant-history.zip",mimeType:"application/zip",buffer:bytes});
+    const importSession=await memberContext.newCDPSession(member);
+    let imported,importFailure=false;
+    const interruptedImport=async event=>{
+      try{
+        if(event.request.method==="POST"){
+          const body=await importSession.send("Fetch.getResponseBody",{requestId:event.requestId});
+          imported=JSON.parse(body.base64Encoded?Buffer.from(body.body,"base64").toString("utf8"):body.body);
+          await importSession.send("Fetch.failRequest",{requestId:event.requestId,errorReason:"Failed"});
+        }else await importSession.send("Fetch.continueRequest",{requestId:event.requestId});
+      }catch{importFailure=true}
+    };
+    importSession.on("Fetch.requestPaused",interruptedImport);
+    await importSession.send("Fetch.enable",{patterns:[{urlPattern:"*action=theme-import*",requestStage:"Response"}]});
+    try{
+      await dialog.getByRole("button",{name:"Import as draft",exact:true}).click();
+      await dialog.getByRole("status").filter({hasText:"The result is unconfirmed."}).waitFor();
+      check(!importFailure&&imported?.status==="saved","Actual ZIP import committed before acknowledgement loss");
+    }finally{
+      await importSession.send("Fetch.disable");importSession.off("Fetch.requestPaused",interruptedImport);await importSession.detach();
+    }
+    await member.keyboard.press("Escape");
+    await dialog.waitFor({state:"hidden"});
+    const resume=memberButton("Resume import");
+    await resume.waitFor();
+    check(await resume.evaluate(el=>el===document.activeElement),"Import recovery retains keyboard focus");
+    await grant(false);
+    const refreshed=member.waitForResponse(r=>r.request().method()==="GET"&&r.url()===importWorkspaceUrl&&r.request().headers()["x-inertia"]==="true");
+    await memberButton("Refresh").click();
+    check(!(await (await refreshed).json()).props.editorial_context.can_read,"Current grant refreshed for pending import");
+    await member.getByText("Refreshing theme inventory and recorded appearance…",{exact:true}).waitFor({state:"hidden"});
+    await restoreCurrent("goBack",importLibraryUrl,false);
+    await member.getByRole("heading",{name:"Theme library",exact:true}).waitFor();
+    await restoreCurrent("goForward",importWorkspaceUrl,false);
+    await resume.waitFor();
+    check(await member.getByText("grant-history.zip",{exact:true}).isVisible(),"R181-03 retains exact pending ZIP File across stale grant history");
+    check(await toggle().count()===0&&await selected().count()===0&&await link().count()===0,"R181-03 import recovery never restores revoked private metadata");
+    await screenshot("r18103-import-history-en");
+    await resume.focus();
+    await resume.press("Enter");
+    await dialog.waitFor();
+    const importRetry=actionResponse("theme-import");
+    await dialog.getByRole("button",{name:"Retry exact request",exact:true}).click();
+    const importedReplay=await (await importRetry).json();
+    check(importedReplay.status==="replayed"&&importedReplay.theme_id===imported.theme_id&&importedReplay.revision_id===imported.revision_id,"R181-03 immutable import retry has the exact identity and no duplicate effect");
+    await member.getByRole("status").filter({hasText:"Theme revision saved."}).waitFor();
+    await member.waitForURL(u=>u.searchParams.get("theme")===imported.theme_id&&u.searchParams.get("revision")===imported.revision_id);
+    await dialog.waitFor({state:"hidden"});
+    check(await member.getByRole("heading",{name:"Browser Theme fixture",exact:true}).evaluate(el=>el===document.activeElement),"Exact import recovery focuses workspace heading");
+    const importedUrl=member.url();
+    await memberButton("site.js").click();
+    const importedSource=await code().textContent();
+    await code().fill(importedSource+" /* retained only while Theme authority remains */");
+    await restoreCurrent("goBack",importLibraryUrl,false);
+    await member.getByRole("heading",{name:"Theme library",exact:true}).waitFor();
+    // Unlike stale historical grants, an actual authoritative Theme denial
+    // must retire the old work map; a later restoration must not revive it.
+    await grant(false,false);
+    const denied=member.waitForResponse(r=>r.request().method()==="GET"&&r.url()===importLibraryUrl&&r.request().headers()["x-inertia"]==="true");
+    await memberButton("Refresh").click();
+    check((await denied).status()===403,"Actual Theme-author loss denies current native Theme destination");
+    const unavailable=member.getByText("Current Theme information could not be refreshed. Last loaded inventory may be out of date; your input and exact recovery remain available.",{exact:true});
+    await unavailable.waitFor({timeout:10000});
+    await grant(false,true);
+    const reauthorized=member.waitForResponse(r=>r.request().method()==="GET"&&r.url()===importLibraryUrl&&r.request().headers()["x-inertia"]==="true");
+    await unavailable.locator("..").getByRole("button",{name:"Refresh",exact:true}).click();
+    check((await (await reauthorized).json()).props.editorial_context.can_theme,"Current Theme authority deliberately restored");
+    await member.getByText("Refreshing theme inventory and recorded appearance…",{exact:true}).waitFor({state:"hidden"});
+    await restoreCurrent("goForward",importedUrl,false);
+    await memberButton("site.js").click();
+    check(await code().textContent()===importedSource,"Actual Theme-author loss retires previously retained work");
+    console.log("PASS R181-03: actual stale-grant history Back/Forward retains exact Save and Import, source/settings/parent/File, no stale private preview, immutable replay and actual Theme-author loss retires old retained work");
   }finally{await memberContext.close();await admin.close()}
 }
