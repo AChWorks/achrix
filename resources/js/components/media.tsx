@@ -49,8 +49,8 @@ export function MediaPreview({ctx,item,t}:{ctx:Workspace;item:MediaItem;t:Transl
   // Transport failure does not invalidate a prepared source. Retry only
   // its exact private image URL, and keep focus in the preview when the
   // recovery button is replaced by the image.
-  return <div ref={preview} role="group" aria-label={t('media_preview')} tabIndex={-1} className="flex aspect-[4/3] items-center justify-center overflow-hidden rounded-md bg-slate-100">
-    {prepared&&!unavailable?<img loading="lazy" alt="" src={mediaUrl(ctx,item)} className="size-full object-contain" onError={()=>setFailed(true)}/>:<div className="flex max-w-full flex-col items-center gap-2 p-3 text-center text-sm admin-muted">
+  return <div ref={preview} role="group" aria-label={t('media_preview')} tabIndex={-1} className={'overflow-hidden rounded-md bg-slate-100 '+(prepared&&!unavailable?'flex aspect-[4/3] items-center justify-center':'grid grid-cols-1 place-items-center before:col-start-1 before:row-start-1 before:aspect-[4/3] before:w-full before:content-[\'\']')}>
+    {prepared&&!unavailable?<img loading="lazy" alt="" src={mediaUrl(ctx,item)} className="size-full object-contain" onError={()=>setFailed(true)}/>:<div className="col-start-1 row-start-1 flex min-w-0 max-w-full flex-col items-center gap-2 p-3 text-center text-sm admin-muted">
       {unavailable?<ImageOff size={30} aria-hidden="true"/>:<File size={30} aria-hidden="true"/>}
       <span role="status">{t(unavailable?'media_preview_unavailable':item.processing_error?'media_preparation_failed':'media_preview_not_ready')}</span>
       {unavailable&&<button className={secondary} type="button" onClick={()=>{preview.current?.focus({preventScroll:true});setFailed(false)}}><RefreshCw size={15} aria-hidden="true"/>{t('media_retry_preview')}</button>}

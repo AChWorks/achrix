@@ -876,12 +876,18 @@ async function checkEditorialBrowser(page, context) {
         }finally{await page.unroute(matches)}
         const retry=card.getByRole("button",{name:"Retry preview",exact:true});
         if(mediaRecoveryCheck(await retry.isVisible(),"R179-01: Failed exact preview has no recovery action in "+surface)){
+            const group=card.getByRole("group",{name:"Media preview",exact:true});
+            check(await group.evaluate(el=>{
+                const a=el.getBoundingClientRect(),b=el.querySelector("button").getBoundingClientRect();
+                return el.scrollHeight<=el.clientHeight+1&&el.scrollWidth<=el.clientWidth+1&&b.top>=a.top-1&&b.bottom<=a.bottom+1&&b.left>=a.left-1&&b.right<=a.right+1;
+            }),"R179-01 recovery control fits its preview: "+surface);
             const response=page.waitForResponse(r=>r.url()===exact&&r.request().method()==="GET"&&r.ok());
             await retry.press("Enter");
             await response;
             await card.locator("img").waitFor();
             await card.locator("img").evaluate(img=>img.decode());
             check(await card.locator("img").evaluate((img,url)=>img.src===url&&img.complete&&img.naturalWidth>0,exact),"Rendered exact preview recovered: "+surface);
+            check(await group.evaluate(el=>el===document.activeElement),"Keyboard preview retry preserves logical focus: "+surface);
             check(await card.getByText("Ready",{exact:true}).isVisible(),"Prepared status retained after recovery: "+surface);
             if(mediaEvidence)await page.screenshot({path:mediaEvidence+"/r17901-"+surface+"-recovered.jpg",type:"jpeg",quality:76});
         }
@@ -1297,7 +1303,11 @@ async function checkEditorialBrowser(page, context) {
     const originalSource=new URL(await initialCard.getByRole("link",{name:"Download private original",exact:true}).getAttribute("href")).searchParams.get("source");
     await initialCard.getByRole("button",{name:"Manage",exact:true}).click();
     await page.getByRole("heading",{name:"editorial-browser-fixture.png",exact:true}).waitFor();
-    await button("Upload media").press("Enter");
+    // The history read can render the heading before the upload button
+    // becomes enabled. Keyboard input must target the settled control.
+    await page.waitForFunction(()=>Array.from(document.querySelectorAll("button")).some(b=>b.textContent?.trim()==="Upload media"&&!b.disabled));
+    await button("Upload media").focus();
+    await page.keyboard.press("Enter");
     await uploadDialog.waitFor();
     check(await uploadDialog.evaluate(el=>el.contains(document.activeElement)),"R179-02 keyboard opens existing asset upload");
     const createVersion=uploadDialog.getByRole("radio",{name:/Create new version/});
