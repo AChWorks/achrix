@@ -37,7 +37,7 @@ function Field({ id, label, children }: { id: string; label: string; children: R
 function PasswordField({ id, label, value, change, t, autoComplete }: { id: string; label: string; value: string; change: (s: string) => void; t: Translate; autoComplete: string }) {
   const [visible, setVisible] = useState(false)
   return <Field id={id} label={label}>
-    <div className="flex items-stretch rounded-lg border border-slate-300 bg-white shadow-sm focus-within:ring-1 focus-within:ring-slate-500">
+    <div className="flex items-stretch rounded-lg border admin-field-boundary bg-white shadow-sm focus-within:ring-1 focus-within:ring-slate-500">
       <input className="min-w-0 flex-1 rounded-s-lg px-3 py-2.5 text-slate-900" id={id} type={visible ? 'text' : 'password'} dir="auto" autoComplete={autoComplete} value={value} onChange={(event) => change(event.target.value)} required />
       <button className="shrink-0 rounded-e-lg px-3 text-xs font-medium text-slate-700 hover:bg-slate-100" type="button" aria-pressed={visible} aria-label={t(visible ? 'hide_password' : 'show_password')} onClick={() => setVisible(!visible)}>{t(visible ? 'hide_password' : 'show_password')}</button>
     </div>
@@ -52,7 +52,7 @@ function Feedback({ p, t }: { p: Props; t: Translate }) {
 function LanguageSelect({ p, t }: { p: Props; t: Translate }) {
   return <div className="flex items-center gap-2">
     <label htmlFor="interface-language" className="sr-only sm:not-sr-only text-sm text-slate-600">{t('language')}</label>
-    <select id="interface-language" className="max-w-32 rounded-lg border border-slate-300 bg-white px-2 py-1.5 text-sm" value={p.locale} onChange={(event) => {
+    <select id="interface-language" className="max-w-32 rounded-lg border admin-field-boundary bg-white px-2 py-1.5 text-sm" value={p.locale} onChange={(event) => {
       const url = new URL(window.location.href)
       url.searchParams.set('lang', event.target.value)
       router.get(url.toString(), {}, { preserveState: true, preserveScroll: true })
@@ -579,9 +579,9 @@ function Shell({p,t,children}:{p:Props;t:Translate;children:ReactNode}) {
     </dialog>
     <div className="admin-workspace">
       <header className="admin-topbar">
-        <div className="flex min-w-0 items-center gap-3">
+        <div className="admin-topbar-context flex min-w-0 items-center gap-3">
           <button className={secondary+' admin-menu-toggle'} type="button" aria-label={t('nav_open')} onClick={()=>drawer.current?.showModal()}><Menu size={20} aria-hidden="true"/></button>
-          <span className="admin-muted truncate text-sm">{t(p.screen)}</span>
+          <div className="min-w-0"><span className="admin-muted block truncate text-sm">{t(p.screen)}</span><span className="admin-mobile-site" title={target}><bdi dir="ltr">{siteLabel(target)}</bdi></span></div>
         </div>
         <div className="flex min-w-0 flex-wrap items-center gap-2 sm:gap-3">
           {ctx&&<a className="admin-button admin-secondary" href={ctx.public_address} target="_blank" rel="noopener noreferrer" title={ctx.public_address}><ExternalLink size={16} aria-hidden="true"/><span className="hidden sm:inline">{t('nav_view_site')}</span><span className="sr-only sm:hidden">{t('nav_view_site')}</span></a>}

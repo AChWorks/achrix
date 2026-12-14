@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MPL-2.0
-import { primary, secondary, panel, inputClass as input, Status } from '../components/admin'
+import { ContentStatuses, primary, secondary, panel, inputClass as input, Status } from '../components/admin'
 import {Link,router} from '@inertiajs/react'
 import {Fragment,lazy,Suspense,useEffect,useRef,useState,type FormEvent} from 'react'
 import type {JSONContent} from '@tiptap/core'
@@ -178,7 +178,7 @@ function ContentList({p,t}:RequestProps){
   return <section className={panel+' space-y-4'}><div className="flex flex-wrap justify-between gap-2"><h2 className="font-semibold">{t(p.screen)}</h2>{ctx.can_edit&&<Link className={primary} href={address(ctx,{view:p.screen,new:'1'})}>{t('new_draft')}</Link>}</div>
     {ctx.can_read&&rows?.items.length===0&&<p className="text-sm text-slate-600">{t('no_content')}</p>}
     {!ctx.can_read&&<p className="text-sm text-slate-600">{t('draft_only_help')}</p>}
-    <div className="divide-y divide-slate-200">{rows?.items.map(row=><div key={row.id} className="flex flex-wrap items-center justify-between gap-3 py-3"><div className="min-w-0"><p dir="auto" className="break-words font-medium">{row.title}</p><p dir="ltr" className="break-all text-xs text-slate-500">{row.route}</p><p className="break-all text-xs text-slate-500">{t('saved_revision')} · <bdi>{row.head_revision}</bdi></p><p className="text-xs">{t(row.active_revision?(row.intended_revision===null?'withdraw_pending':row.active_revision===row.intended_revision?'published':'publication_pending'):(row.intended_revision?'publication_pending':'draft'))}</p></div><Link className={secondary} href={address(ctx,{view:p.screen,content:row.id})}>{t('open_revision')}</Link></div>)}</div>
+    <div className="divide-y divide-slate-200">{rows?.items.map(row=><div key={row.id} className="flex flex-wrap items-center justify-between gap-3 py-3"><div className="min-w-0"><p dir="auto" className="break-words font-medium">{row.title}</p><p dir="ltr" className="break-all text-xs text-slate-500">{row.route}</p><p className="break-all text-xs text-slate-500">{t('saved_revision')} · <bdi>{row.head_revision}</bdi></p><ContentStatuses value={{...row,active_revision:row.active_revision??null,intended_revision:row.intended_revision??null}} t={t}/></div><Link className={secondary} href={address(ctx,{view:p.screen,content:row.id})}>{t('open_revision')}</Link></div>)}</div>
     {rows&&<More p={p} t={t} next={rows.next}/>}
   </section>
 }

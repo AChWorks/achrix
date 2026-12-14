@@ -1,5 +1,38 @@
 // SPDX-License-Identifier: MPL-2.0
 // Run against the actual AChrix executable in the disposable HTTPS fixture.
+// Verify computed colors rather than screenshot pixels (WCAG 2.2 SC 1.4.11).
+async function checkFieldBoundary(locator,focusTarget=locator) {
+    await locator.waitFor();
+    await focusTarget.focus();
+    const result=await locator.evaluate(el=>{
+        const luminance=color=>{
+            const channels=color.match(/[\d.]+/g).slice(0,3).map(v=>Number(v)/255);
+            return channels.reduce((sum,v,i)=>sum+[.2126,.7152,.0722][i]*(v<=.04045?v/12.92:((v+.055)/1.055)**2.4),0);
+        };
+        const ratio=(a,b)=>{const x=luminance(a),y=luminance(b);return (Math.max(x,y)+.05)/(Math.min(x,y)+.05)};
+        const style=getComputedStyle(el),focus=getComputedStyle(document.activeElement);
+        const canvas=getComputedStyle(document.documentElement).backgroundColor;
+        return {border:Math.min(ratio(style.borderTopColor,'rgb(255, 255, 255)'),ratio(style.borderTopColor,canvas)),width:parseFloat(style.borderTopWidth),focus:Math.min(ratio(focus.outlineColor,'rgb(255, 255, 255)'),ratio(focus.outlineColor,canvas)),focusWidth:parseFloat(focus.outlineWidth),focusStyle:focus.outlineStyle};
+    });
+    if(result.border<3||result.width<1||result.focus<3||result.focusWidth<2||result.focusStyle==='none')
+        throw new Error("Field boundary/focus contrast: "+JSON.stringify(result));
+}
+async function checkMobileSite(page,expectedAddress) {
+    const site=page.locator(".admin-topbar .admin-mobile-site");
+    await site.waitFor();
+    const actual=await site.getAttribute("title");
+    if(actual!==expectedAddress)throw new Error("Mobile site identity: "+actual+" != "+expectedAddress);
+    const expected=new URL(expectedAddress);
+    if(await site.innerText()!==expected.host+(expected.pathname==='/'?'':expected.pathname))
+        throw new Error("Mobile site label loses binding identity");
+    // A long path is a presentation stress fixture, not a server binding change.
+    const fits=await site.evaluate(el=>{
+        const text=el.querySelector("bdi"),previous=text.textContent;
+        try{text.textContent="very-long-tenant.example.test/"+("nested-segment/".repeat(15))+"distinct-site";return el.scrollWidth<=el.clientWidth&&document.documentElement.scrollWidth<=innerWidth}
+        finally{text.textContent=previous}
+    });
+    if(!fits)throw new Error("Mobile identity overflows with long address");
+}
 async function checkManagementBrowser(page, context, { management, control, publicOrigin }) {
     const a = management + "/", b = management + "/team";
     const check = (condition, label) => { if (!condition) throw new Error(label); };
@@ -11,6 +44,8 @@ async function checkManagementBrowser(page, context, { management, control, publ
     };
     const login = async (address, password) => {
         await visit(address);
+        await checkFieldBoundary(page.locator("#login-username"));
+        await checkFieldBoundary(page.locator("#login-password").locator(".."),page.locator("#login-password"));
         await page.locator("#login-username").fill("owner");
         await page.locator("#login-password").fill(password);
         const namespace = page.locator("#login-type");
@@ -119,9 +154,12 @@ async function checkManagementBrowser(page, context, { management, control, publ
     if(evidence)await page.screenshot({path:evidence+"/overview-fa.jpg",type:"jpeg",quality:76});
     await page.setViewportSize({width:390,height:844});
     check(await page.evaluate(()=>document.documentElement.scrollWidth<=window.innerWidth),"Overview RTL mobile overflow");
+    await checkMobileSite(page,publicOrigin+"/");
+    await checkFieldBoundary(page.locator("#interface-language"));
     if(evidence)await page.screenshot({path:evidence+"/overview-fa-mobile.jpg",type:"jpeg",quality:76});
     await page.locator("#interface-language").selectOption("en");
     await page.waitForFunction(()=>document.documentElement.dir==="ltr");
+    await checkMobileSite(page,publicOrigin+"/");
     const menu=page.getByRole("button",{name:"Open navigation",exact:true});
     await menu.focus();
     await page.keyboard.press("Enter");
@@ -213,6 +251,7 @@ async function checkManagementBrowser(page, context, { management, control, publ
     }
     console.log("PASS: actual root login, native Inertia no-document-reload navigation, Persian RTL/mobile and desktop");
     const editorial = await checkEditorialBrowser(page, context);
+    await checkPublicationDivergence(page,editorial);
     await checkPublicSettingsBrowser(page);
 
     await page.getByRole("link",{name:"Accounts",exact:true}).click();
@@ -320,6 +359,18 @@ async function checkManagementBrowser(page, context, { management, control, publ
     };
     await selectSite(1);
     check((await page.locator("main").innerText()).includes(b), "Selected-site address");
+    const selectedAddress=await page.locator(".admin-shell > .admin-sidebar .admin-site").getAttribute("title");
+    check(new URL(selectedAddress).pathname!=="/","Selected nested public site");
+    await page.setViewportSize({width:320,height:844});
+    await checkMobileSite(page,selectedAddress);
+    await page.locator("#interface-language").selectOption("fa");
+    await page.waitForFunction(()=>document.documentElement.dir==="rtl");
+    await checkMobileSite(page,selectedAddress);
+    await checkFieldBoundary(page.locator("#interface-language"));
+    await page.locator("#interface-language").selectOption("en");
+    await page.waitForFunction(()=>document.documentElement.dir==="ltr");
+    await page.setViewportSize({width:1280,height:844});
+    console.log("PASS: mobile selected-site identity, long addresses and actual field/focus contrast in both locales");
     console.log("PASS: actual nested login, member navigation, separate Control login and one selected-site view");
 
     const shared=accountForm("shared-create");
@@ -582,6 +633,7 @@ async function checkWorkspaceRecovery(page,context,address,replacement,password)
 }
 
 async function checkEditorialBrowser(page, context) {
+    let workspace;
     const check=(condition,label)=>{if(!condition)throw new Error(label)};
     const status=text=>page.getByRole("status").filter({hasText:text}).waitFor();
     const link=name=>page.getByRole("link",{name,exact:true});
@@ -590,8 +642,11 @@ async function checkEditorialBrowser(page, context) {
         const session=await context.newCDPSession(page);
         let exact,ack,failure;
         const track=request=>{
-            if(request.method()==="POST"&&new URL(request.url()).searchParams.get("action")===action)
+            if(request.method()==="POST"&&new URL(request.url()).searchParams.get("action")===action){
                 exact=JSON.parse(request.postDataJSON().draft_json);
+                const headers=request.headers();
+                workspace={"X-AChrix-Workspace-Actor":headers["x-achrix-workspace-actor"],"X-AChrix-Workspace-Site":headers["x-achrix-workspace-site"]};
+            }
         };
         const paused=async event=>{
             try {
@@ -854,7 +909,69 @@ async function checkEditorialBrowser(page, context) {
     const oldPreview=await page.evaluate(async url=>{const response=await fetch(url);return {status:response.status,body:await response.text()}},preview);
     check(oldPreview.status===200&&oldPreview.body.includes("تصویر نمونه"),"Exact historical preview remains available after all three Media choices");
     console.log("PASS: actual Chromium three Media choices, exact upload recovery after lost usage read, explicit reviewed usage selection, editable independent filename and preserved exact old preview");
-    return {content:exactSave.content_id,preview};
+    return {content:exactSave.content_id,preview,workspace,template:exactSave};
+}
+
+async function checkPublicationDivergence(page,fixture) {
+    const call=(action,body)=>page.evaluate(async ({action,body,workspace})=>{
+        const url=new URL(location.href);url.search="";
+        const headers={Accept:"application/json",...workspace};
+        if(body){
+            url.searchParams.set("action","workspace-session");
+            const session=await fetch(url,{headers,cache:"no-store"});
+            if(!session.ok)throw new Error("Workspace session: "+session.status);
+            headers["X-CSRF-TOKEN"]=(await session.json()).csrf;
+            headers["Content-Type"]="application/json";
+        }
+        url.searchParams.set("action",action);
+        const response=await fetch(url,{headers,method:body?"POST":"GET",body:body?JSON.stringify({draft_json:JSON.stringify(body)}):undefined,cache:"no-store"});
+        if(!response.ok)throw new Error(action+": "+response.status+" "+await response.text());
+        return response.json();
+    },{action,body,workspace:fixture.workspace});
+    const id=await page.evaluate(()=>crypto.randomUUID());
+    const title="Overview divergence fixture";
+    const save=async(expected_head,body)=>{
+        const operation_id=await page.evaluate(()=>crypto.randomUUID());
+        const result=await call("content-save",{...fixture.template,content_id:id,operation_id,expected_head,title,route:"/overview-divergence-fixture",description:body,document:{type:"doc",content:[{type:"paragraph",content:[{type:"text",text:body}]}]}});
+        if(result.status!=="saved"||!result.receipt?.revision_id)throw new Error("Divergence save: "+JSON.stringify(result));
+        return result.receipt.revision_id;
+    };
+    const select=async revision_id=>{
+        const review=await call("publication-review");
+        await call("publication-select",{content_id:id,revision_id,expected_intent:review.intent_version,expected_generation:review.active_generation});
+    };
+    const inspect=async(active,intended,head,primary)=>{
+        const link=name=>page.getByRole("link",{name,exact:true});
+        await link("Posts").click();
+        await page.getByRole("heading",{name:"Posts",exact:true}).first().waitFor();
+        const read=page.waitForResponse(r=>r.request().method()==="GET"&&new URL(r.url()).searchParams.get("view")==="overview"&&r.headers()["x-inertia"]==="true");
+        await link("Overview").click();
+        const view=(await (await read).json()).props.overview;
+        const observed=view.content.recent.find(row=>row.id===id);
+        if(!observed||observed.active_revision!==active||observed.intended_revision!==intended||observed.head_revision!==head)
+            throw new Error("Divergence projection: "+JSON.stringify(observed));
+        const row=page.getByRole("row").filter({hasText:title});
+        await row.getByText(primary,{exact:true}).waitFor();
+        await row.getByText("Unselected saved edits",{exact:true}).waitFor();
+    };
+    const a=await save(null,"Selected first publication");
+    await select(a);
+    const b=await save(a,"Newer saved revision");
+    await inspect(null,a,b,"Publication pending");
+    const review=await call("publication-review");
+    if(review.pending_count!==1)throw new Error("Unexpected unrelated selected changes in fixture");
+    const operation_id=await page.evaluate(()=>crypto.randomUUID());
+    const applied=await call("publication-apply",{operation_id,expected_intent:review.intent_version,expected_generation:review.active_generation,expected_dependencies:review.dependency_digest});
+    if(applied.state!=="confirmed")throw new Error("Divergence activation: "+JSON.stringify(applied));
+    await select(b);
+    const c=await save(b,"Third saved revision");
+    await inspect(a,b,c,"Pending update");
+    await select(null);
+    await inspect(a,null,c,"Withdrawal pending");
+    // Cancel the withdrawal by restoring the exact active selection, not
+    // by implicitly selecting the newer saved revision.
+    await select(a);
+    console.log("PASS: actual first publication, active/selected/head divergence, withdrawal plus saved edits; exact selected revision activated");
 }
 
 async function checkEditorialRoles(context,address,editorial,users) {

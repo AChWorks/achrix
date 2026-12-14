@@ -3,7 +3,7 @@ import {Link} from '@inertiajs/react'
 import {FileText, Files, Globe, ListChecks, Plus, ArrowUpRight, RefreshCw, Palette} from 'lucide-react'
 import type {Translate} from '../language'
 import {address,type Workspace} from '../workspace'
-import {Empty, Section, Status, primary, secondary, type Tone} from '../components/admin'
+import {ContentStatuses, Empty, Section, Status, primary, secondary, type Tone} from '../components/admin'
 
 type Kind = 'post'|'page'
 type Count = {kind:Kind;total:number;active:number}
@@ -12,21 +12,10 @@ type Pending = {content_id:string;kind:Kind;active_revision:string|null;intended
 type Publication = {status:'confirmed'|'unpublished'|'unknown'|'recovery'|'not_configured';pending_count:number;pending:Pending[];theme_pending:boolean;settings_pending:boolean;renderer_pending:boolean;origin_pending:boolean;active_theme_name:string|null;proposed_theme_name:string}
 export type OverviewView = {content?:{counts:Count[];recent:Row[]}|null;publication?:Publication|null}
 
-function state(row:Row):{label:string;tone:Tone} {
-  if(row.active_revision && !row.intended_revision) return {label:'withdraw_pending',tone:'warning'}
-  if(row.intended_revision !== row.active_revision) return {label:'publication_pending',tone:'warning'}
-  if(row.active_revision && row.active_revision!==row.head_revision) return {label:'overview_saved_edits',tone:'warning'}
-  if(row.active_revision) return {label:'published',tone:'success'}
-  return {label:'draft',tone:'neutral'}
-}
+import {formattedDate} from '../components/content-state'
 
 function href(ctx:Workspace,view:string,extra:Record<string,string>={}) {
   return address(ctx,{view,...extra})
-}
-
-function formattedDate(value:string,locale:string) {
-  const date=new Date(value)
-  return Number.isNaN(date.getTime())?value:new Intl.DateTimeFormat(locale,{year:'numeric',month:'short',day:'numeric',hour:'numeric',minute:'2-digit',timeZoneName:'short'}).format(date)
 }
 
 export default function Overview({ctx,value,locale,t}:{ctx:Workspace;value:OverviewView;locale:string;t:Translate}) {
@@ -83,11 +72,11 @@ export default function Overview({ctx,value,locale,t}:{ctx:Workspace;value:Overv
         <Section title={t('overview_recent')} action={<div className="flex flex-wrap gap-3"><Link className="admin-text-link text-sm" href={href(ctx,'posts')}>{t('overview_all_posts')}</Link><Link className="admin-text-link text-sm" href={href(ctx,'pages')}>{t('overview_all_pages')}</Link></div>}>
           {value.content.recent.length===0?<Empty>{t('no_content')}</Empty>:<div className="admin-table-wrap"><table className="admin-table">
             <thead><tr><th scope="col">{t('title')}</th><th scope="col">{t('status')}</th><th scope="col">{t('overview_modified')}</th></tr></thead>
-            <tbody>{value.content.recent.map(row=>{const item=state(row);return <tr key={row.id}>
+            <tbody>{value.content.recent.map(row=><tr key={row.id}>
               <td><Link className="admin-text-link break-words font-medium" href={href(ctx,row.kind==='post'?'posts':'pages',{content:row.id})}><bdi>{row.title}</bdi></Link><div className="admin-muted mt-1 text-xs"><FileText size={13} aria-hidden="true" className="inline"/> {t(row.kind==='post'?'posts':'pages')} · <bdi className="break-all" dir="ltr">{row.route}</bdi></div></td>
-              <td><Status tone={item.tone}>{t(item.label)}</Status></td>
+              <td><ContentStatuses value={row} t={t}/></td>
               <td className="admin-muted"><time dateTime={row.modified_at}>{formattedDate(row.modified_at,locale)}</time></td>
-            </tr>})}</tbody>
+            </tr>)}</tbody>
           </table></div>}
         </Section>
       </div>}

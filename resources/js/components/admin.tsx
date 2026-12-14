@@ -2,6 +2,7 @@
 import type { ReactNode } from 'react'
 import { CircleCheck, CircleAlert, CircleMinus, CircleX } from 'lucide-react'
 import type { Translate } from '../language'
+import {contentState,type ContentStateInput} from './content-state'
 
 // One vocabulary for the existing administration surfaces. Composition and
 // workflow-specific behavior remain with their owning pages.
@@ -29,4 +30,12 @@ export function Empty({children}:{children:ReactNode}) {
 
 export function Loading({t}:{t:Translate}) {
   return <p className="admin-card admin-card-pad text-sm text-slate-600" role="status">{t('loading_editorial')}</p>
+}
+
+export function ContentStatuses({value,t}:{value:ContentStateInput;t:Translate}) {
+  const state=contentState(value)
+  return <span className="inline-flex flex-wrap items-center gap-1.5">
+    <Status tone={state.tone}>{t(state.label)}</Status>
+    {state.unselectedEdits&&<Status tone="warning">{t('overview_saved_edits')}</Status>}
+  </span>
 }
