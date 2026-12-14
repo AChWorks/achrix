@@ -63,23 +63,14 @@ pub(super) async fn view(actor: &Principal, site: Uuid) -> Result<OperationsView
             result.prepared_operation = value["prepared"]["operation_id"]
                 .as_str()
                 .map(str::to_owned);
-            result.publication_state = if result.prepared_operation.is_some() {
-                "recovery"
-            } else if result.active_generation.is_none()
-                && value["confirmed_root"].is_null()
-                && value["selected_root"].is_null()
-            {
-                "unpublished"
-            } else if result.active_generation.is_some()
-                && !value["confirmed_root"].is_null()
-                && value["confirmed_root"] == value["selected_root"]
-                && value["confirmed_public_address"].as_str()
-                    == Some(result.public_address.as_str())
-            {
-                "confirmed"
-            } else {
-                "unknown"
-            };
+            result.publication_state = store::generation_status(
+                result.active_generation.as_deref(),
+                value["confirmed_root"].as_str(),
+                value["selected_root"].as_str(),
+                value["confirmed_public_address"].as_str(),
+                &result.public_address,
+                result.prepared_operation.is_some(),
+            );
         }
         Err(error) => {
             let diagnostic = Uuid::new_v4();

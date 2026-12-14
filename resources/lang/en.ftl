@@ -472,3 +472,5 @@ overview_selected_theme = Selected appearance:
 overview_all_posts = View posts
 overview_all_pages = View pages
 overview_review_pending = Review selected changes
+overview_recorded_generation = Recorded generation
+overview_recorded_theme = Appearance in recorded generation

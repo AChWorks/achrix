@@ -108,7 +108,7 @@ export default function Overview({ctx,value,locale,t}:{ctx:Workspace;value:Overv
           <div className="admin-card-pad flex items-start gap-3">
             <span className="admin-icon-tile"><Palette size={20} aria-hidden="true"/></span>
             <div className="min-w-0 space-y-1"><p className="font-semibold break-words"><bdi>{pub.active_theme_name||t('not_published')}</bdi></p>
-              <p className="admin-muted text-sm">{t('overview_active_theme')}</p>
+              <p className="admin-muted text-sm">{t(pub.status==='confirmed'?'overview_active_theme':'overview_recorded_theme')}</p>
               {pub.theme_pending&&<p className="text-sm break-words">{t('overview_selected_theme')} <bdi>{pub.proposed_theme_name}</bdi></p>}
             </div>
           </div>

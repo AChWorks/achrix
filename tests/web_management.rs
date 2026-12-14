@@ -2716,6 +2716,16 @@ async fn postgres_archive_dependencies() -> Result<()> {
         let preview=app::sites::binding::Binding::parse("https://preview-b.example.test/")?;
         app::sites::catalog::register(config.section::<Topology>(),SITE_B,&public,&management,Some(&preview)).await
     }).await?;
+    let drifted = page(&app, &format!("{target}&view=overview"), Some(&admin)).await;
+    assert_eq!(
+        props(&drifted)["overview"]["publication"]["status"],
+        "unknown"
+    );
+    let operations = page(&app, &format!("{target}&view=operations"), Some(&admin)).await;
+    assert_eq!(
+        props(&operations)["operations"]["publication_state"],
+        "unknown"
+    );
     let mut theme = app::themes::model::Theme::builtin();
     theme.sources.header.push_str(r#"{% for entry in entries %}<span data-entry="{{ entry.revision_id }}">{{ entry.modified_at }}</span>{% endfor %}"#);
     let theme_id = uuid::Uuid::new_v4();
@@ -2737,6 +2747,11 @@ async fn postgres_archive_dependencies() -> Result<()> {
     editorial_action(&app,&target,&admin,"theme-select",json!({"revision_id":theme_revision,"expected_intent":r["intent_version"],"expected_generation":r["active_generation"]})).await.assert_ok();
     apply_current().await;
     let themed = tree.active()?.unwrap();
+    let observed = page(&app, &format!("{target}&view=overview"), Some(&admin)).await;
+    assert_eq!(
+        props(&observed)["overview"]["publication"]["status"],
+        "confirmed"
+    );
     let (draft, old_rev) = &drafts[39];
     assert!(html(themed, "/news/")?.contains(old_rev.as_str().unwrap()));
     assert!(html(themed, &archive(1))?.contains(old_rev.as_str().unwrap()));

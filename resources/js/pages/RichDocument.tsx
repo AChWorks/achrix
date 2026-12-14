@@ -3,7 +3,8 @@ import {useEffect, useState} from 'react'
 import {Node, mergeAttributes, type JSONContent} from '@tiptap/core'
 import {useEditor, EditorContent} from '@tiptap/react'
 import StarterKit from '@tiptap/starter-kit'
-import type {MediaItem, Workspace} from './Editorial'
+import type {MediaItem} from './Editorial'
+import type {Workspace} from '../workspace'
 
 type Props={initial:JSONContent; editable:boolean; direction:string; context:Workspace; revision?:{content_id:string;revision_id:string}; selected:MediaItem|null; selectedAlt:string; clearSelection:()=>void; onUpdate:(value:JSONContent)=>void; onInvalid:()=>void; t:(key:string)=>string}
 export default function RichDocument(p:Props){

@@ -2,7 +2,7 @@
 //! Selected-site summaries: only authorized domain projections, never host
 //! tasks, analytics, private cross-site rows or full publication review data.
 use crate::{
-    accounts::{self, Principal, SiteCapability},
+    accounts::Principal,
     editorial::store::{self as content, Inventory},
     publication::store::{self as publication, Pending},
 };
@@ -33,14 +33,15 @@ struct Publication {
     proposed_theme_name: String,
 }
 
-fn unavailable<T>(site: Uuid, operation: &str, result: Result<T>) -> Option<T> {
+fn observation<T>(site: Uuid, operation: &str, result: Result<T>) -> Result<Option<T>> {
     match result {
-        Ok(value) => Some(value),
+        Ok(value) => Ok(Some(value)),
+        Err(error) if matches!(error.status().as_u16(), 401 | 403) => Err(error),
         Err(error) => {
             eprintln!(
                 "Overview observation failed: site={site} operation={operation} error={error}"
             );
-            None
+            Ok(None)
         }
     }
 }
@@ -48,35 +49,27 @@ fn unavailable<T>(site: Uuid, operation: &str, result: Result<T>) -> Option<T> {
 pub(super) async fn view(actor: &Principal, site: Uuid) -> Result<Overview> {
     let grants = actor.grants();
     let content = if grants.can_read() {
-        accounts::authorize_site(actor, site, SiteCapability::ReadContent).await?;
-        Some(unavailable(
+        Some(observation(
             site,
             "inventory",
             content::inventory(actor, site).await,
-        ))
+        )?)
     } else {
         None
     };
     let publication = if grants.administrator {
-        accounts::authorize_site(actor, site, SiteCapability::Publish).await?;
         // Reuse the owning review's dependency and root observation; do not
         // independently reinterpret the publication state or transfer host data.
-        let review = unavailable(
+        let review = observation(
             site,
             "publication",
             publication::review(actor, site, None, 4).await,
-        );
+        )?;
         Some(review.map(|r| {
-            let status = if r.prepared_operation.is_some() {
-                "recovery"
-            } else if !r.pointer_matches {
-                "unknown"
-            } else if !r.serving_configured {
+            let status = if r.generation_status == "unpublished" && !r.serving_configured {
                 "not_configured"
-            } else if r.active_generation.is_some() {
-                "confirmed"
             } else {
-                "unpublished"
+                r.generation_status
             };
             Publication {
                 status,

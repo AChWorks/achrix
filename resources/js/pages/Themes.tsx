@@ -3,7 +3,9 @@ import { primary, secondary, panel as sharedPanel, inputClass as input } from '.
 import {Link} from '@inertiajs/react'
 import {lazy,Suspense,useRef,useState} from 'react'
 import type {Translate} from '../language'
-import {action,address,request,known,failureMessage,useLeaveGuard,useAlive,RequestFailure,type Workspace,type Review} from './Editorial'
+import {action,address,request,known,failureMessage,RequestFailure,type Workspace} from '../workspace'
+import {useAlive,useLeaveGuard} from '../components/admin-hooks'
+import type {Review} from './Editorial'
 
 const Code=lazy(()=>import('./ThemeCode'))
 const Diff=lazy(()=>import('./ThemeDiff'))

@@ -566,7 +566,7 @@ function Shell({p,t,children}:{p:Props;t:Translate;children:ReactNode}) {
       <nav aria-label={t('management')} className="admin-nav">
         {groups.filter(group=>group.items.length>0).map((group,i)=><div key={group.label||i} className="admin-nav-group">
           {group.label&&<p className="admin-nav-label">{t(group.label)}</p>}
-          {group.items.map(({name,href,icon:Icon})=><Link key={name} href={href} aria-current={p.screen===name?'page':undefined} className="admin-nav-link"><Icon size={19} strokeWidth={1.8} aria-hidden="true"/>{t(name)}</Link>)}
+          {group.items.map(({name,href,icon:Icon})=><Link key={name} href={href} onSuccess={()=>{if(mobile)drawer.current?.close()}} aria-current={p.screen===name?'page':undefined} className="admin-nav-link"><Icon size={19} strokeWidth={1.8} aria-hidden="true"/>{t(name)}</Link>)}
         </div>)}
       </nav>
       {control&&ctx&&<div className="mt-auto pt-6"><Link className="admin-nav-link" href={p.navigation.home}><Globe size={19} aria-hidden="true"/>{t('back_to_sites')}</Link></div>}

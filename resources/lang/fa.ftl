@@ -469,3 +469,5 @@ overview_selected_theme = ظاهر انتخاب‌شده:
 overview_all_posts = مشاهده نوشته‌ها
 overview_all_pages = مشاهده برگه‌ها
 overview_review_pending = بررسی تغییرات انتخاب‌شده
+overview_recorded_generation = نسخهٔ ثبت‌شدهٔ سایت
+overview_recorded_theme = ظاهر نسخهٔ ثبت‌شدهٔ سایت

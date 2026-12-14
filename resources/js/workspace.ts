@@ -7,3 +7,28 @@ export function address(ctx:Workspace,parameters:Record<string,string|null|undef
   return url.toString()
 }
 export function action(ctx:Workspace,name:string,parameters:Record<string,string|null|undefined>={}){return address(ctx,{action:name,...parameters})}
+
+export class RequestFailure extends Error{constructor(public status:number,public sessionChanged=false,public diagnostic?:string){super('request_failed')}}
+export async function request<T>(url:string,ctx:Workspace,body?:FormData|object):Promise<T>{
+  // Reuse the native session, obtain its fresh CSRF token without remounting
+  // the retained workspace, and bind every subsequent mutation to the same
+  // expected site/actor. The server independently checks both requests.
+  const headers:Record<string,string>={Accept:'application/json','X-AChrix-Workspace-Actor':ctx.actor_key,'X-AChrix-Workspace-Site':ctx.site}
+  if(body){
+    const session=await request<{csrf:string}>(action(ctx,'workspace-session'),ctx)
+    if(typeof session.csrf!=='string'||!session.csrf)throw new Error('unexpected_session')
+    headers['X-CSRF-TOKEN']=session.csrf
+    if(!(body instanceof FormData))headers['Content-Type']='application/json'
+  }
+  const response=await fetch(url,{method:body?'POST':'GET',credentials:'same-origin',redirect:'error',cache:'no-store',headers,body:body instanceof FormData?body:body?JSON.stringify({draft_json:JSON.stringify(body)}):undefined})
+  if(!response.ok){
+    let diagnostic:string|undefined
+    if(response.status===422){try{const value=await response.json();if(typeof value.message==='string')diagnostic=value.message}catch{/* No trusted structured diagnostic. */}}
+    throw new RequestFailure(response.status,response.headers.get('x-achrix-session-transition')==='unconfirmed',diagnostic)
+  }
+  if(!response.headers.get('content-type')?.includes('application/json'))throw new Error('unexpected_response')
+  return response.json() as Promise<T>
+}
+export function sessionIssue(error:unknown){return error instanceof RequestFailure&&(error.sessionChanged||[401,412,419].includes(error.status))}
+export function failureMessage(error:unknown,fallback:string){return sessionIssue(error)?'session_expired':fallback}
+export function known(error:unknown){return error instanceof RequestFailure&&!sessionIssue(error)&&[400,403,404,409,413,422].includes(error.status)}
