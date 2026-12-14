@@ -78,23 +78,6 @@ pub(super) fn retain_route_history(
     Ok(())
 }
 
-async fn active_binding(conn: &db::Connection, generation: &str) -> Result<Binding> {
-    let origin = db::query!(
-        conn,
-        "SELECT delta->>'origin' FROM publication_operations WHERE generation={generation}::uuid AND state='confirmed'"
-    ).scalar::<String>().await?.ok_or_else(|| Error::msg("Active publication has no confirmed origin receipt"))?;
-    let home = conn.query(
-        "SELECT route FROM publication_routes WHERE owner_key='generated:home' AND status='active'"
-    ).scalar::<String>().await?.ok_or_else(|| Error::msg("Active publication has no retained home route"))?;
-    let binding = Binding::from_parts(&origin, &home)?;
-    if path_at(&binding, "/") != home {
-        return Err(Error::msg(
-            "Retained home route differs from its canonical binding",
-        ));
-    }
-    Ok(binding)
-}
-
 #[derive(Clone, Debug, Eq, PartialEq, Deserialize, Serialize)]
 pub(super) struct TransferBindings {
     public: String,

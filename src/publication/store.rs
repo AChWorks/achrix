@@ -92,6 +92,48 @@ pub(super) struct State {
 pub(super) async fn state(conn: &db::Connection) -> Result<State> {
     db::query!(conn,"SELECT s.intent_version,s.active_generation::text AS active_generation,g.root_id::text AS root_id,g.settings_revision::text AS settings_revision,g.theme_revision::text AS theme_revision,g.renderer_digest,g.claim_identity FROM publication_state s LEFT JOIN publication_generations g ON g.id=s.active_generation WHERE s.singleton").select_one_as().await?.ok_or_else(||Error::msg("Missing site publication state"))
 }
+async fn active_binding(conn: &db::Connection, generation: &str) -> Result<Binding> {
+    let origin = db::query!(
+        conn,
+        "SELECT delta->>'origin' FROM publication_operations WHERE generation={generation}::uuid AND state='confirmed'"
+    ).scalar::<String>().await?.ok_or_else(|| Error::msg("Active publication has no confirmed origin receipt"))?;
+    let home = conn.query(
+        "SELECT route FROM publication_routes WHERE owner_key='generated:home' AND status='active'"
+    ).scalar::<String>().await?.ok_or_else(|| Error::msg("Active publication has no retained home route"))?;
+    let binding = Binding::from_parts(&origin, &home)?;
+    if path_at(&binding, "/") != home {
+        return Err(Error::msg(
+            "Retained home route differs from its canonical binding",
+        ));
+    }
+    Ok(binding)
+}
+
+/// Classify only the retained generation, selected root and exact public
+/// binding. This is not a network-health or serving observation.
+pub(crate) fn generation_status(
+    active: Option<&str>,
+    confirmed_root: Option<&str>,
+    selected_root: Option<&str>,
+    confirmed_address: Option<&str>,
+    current_address: &str,
+    prepared: bool,
+) -> &'static str {
+    if prepared {
+        "recovery"
+    } else if active.is_none() && confirmed_root.is_none() && selected_root.is_none() {
+        "unpublished"
+    } else if active.is_some()
+        && confirmed_root.is_some()
+        && confirmed_root == selected_root
+        && confirmed_address == Some(current_address)
+    {
+        "confirmed"
+    } else {
+        "unknown"
+    }
+}
+
 #[derive(Debug, Serialize, db::FromRow)]
 pub struct Pending {
     pub content_id: String,
@@ -108,6 +150,7 @@ pub struct Review {
     pub active_generation: Option<String>,
     pub serving_configured: bool,
     pub pointer_matches: bool,
+    pub generation_status: &'static str,
     pub prepared_operation: Option<String>,
     pub resume_operation: Option<Apply>,
     pub pending_count: i64,
@@ -187,8 +230,15 @@ pub async fn review(
     let conn = accounts::site_connection(site).await?;
     let s = state(&conn).await?;
     let configured = root(site)?;
-    let pointer_matches = if let Some(path) = &configured {
-        Tree::open(path.clone())?.active()? == optional_id(s.root_id.clone())?
+    let selected_root = configured
+        .as_ref()
+        .map(|path| Tree::open(path.clone()))
+        .transpose()?
+        .map(|tree| tree.active())
+        .transpose()?
+        .flatten();
+    let pointer_matches = if configured.is_some() {
+        selected_root == optional_id(s.root_id.clone())?
     } else {
         s.active_generation.is_none()
     };
@@ -221,6 +271,29 @@ pub async fn review(
     let rows:Vec<Pending>=db::query!(conn,"SELECT p.content_id::text AS content_id,p.kind,p.active_revision::text AS active_revision,p.intended_revision::text AS intended_revision,p.active_route,r.route AS proposed_route,r.title FROM publication_content p LEFT JOIN editorial_revisions r ON r.id=p.intended_revision WHERE p.dirty AND ({after}::uuid IS NULL OR p.content_id>{after}::uuid) ORDER BY p.content_id LIMIT {fetch}").select_as().await?;
     let h = settings::heads(&conn).await?;
     let binding = settings::binding(site).await?;
+    let confirmed_address = match s.active_generation.as_deref() {
+        Some(generation) => match active_binding(&conn, generation).await {
+            Ok(active) => Some(active.address()),
+            Err(error) => {
+                // The review remains available for diagnosis and recovery;
+                // the generation must not be reported as confirmed.
+                eprintln!(
+                    "Publication binding observation failed: site={site} generation={generation} error={error}"
+                );
+                None
+            }
+        },
+        None => None,
+    };
+    let selected_root_id = selected_root.map(|root| root.to_string());
+    let generation_status = generation_status(
+        s.active_generation.as_deref(),
+        s.root_id.as_deref(),
+        selected_root_id.as_deref(),
+        confirmed_address.as_deref(),
+        &binding.address(),
+        prepared_operation.is_some(),
+    );
     let claims =
         OriginClaims::load(laravel::config().section::<Topology>(), binding.origin()).await?;
     let current_settings = settings::value(&conn, h.intended_revision.as_deref()).await?;
@@ -268,6 +341,7 @@ pub async fn review(
         active_generation: s.active_generation,
         serving_configured: configured.is_some(),
         pointer_matches,
+        generation_status,
         prepared_operation,
         resume_operation,
         pending_count,

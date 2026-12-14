@@ -181,6 +181,7 @@ pub(super) async fn run(
     tree.activate(Some(active), unknown.root)?;
     let observed = review(app, session).await;
     assert_eq!(observed["pointer_matches"], false);
+    assert_eq!(observed["generation_status"], "unknown");
     editorial_action(app,A,session,"publication-apply",json!({"operation_id":Uuid::new_v4().to_string(),"expected_intent":intent.to_string(),"expected_generation":generation,"expected_dependencies":observed["dependency_digest"]})).await.assert_status(409);
     assert_eq!(tree.active()?, Some(unknown.root));
     let refused = app.scope(async || maintenance::reclaim(site).await).await;

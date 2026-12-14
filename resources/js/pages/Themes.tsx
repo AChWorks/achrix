@@ -1,8 +1,11 @@
 // SPDX-License-Identifier: MPL-2.0
+import { primary, secondary, panel as sharedPanel, inputClass as input } from '../components/admin'
 import {Link} from '@inertiajs/react'
 import {lazy,Suspense,useRef,useState} from 'react'
 import type {Translate} from '../language'
-import {action,address,request,known,failureMessage,useLeaveGuard,useAlive,RequestFailure,type Workspace,type Review} from './Editorial'
+import {action,address,request,known,failureMessage,RequestFailure,type Workspace} from '../workspace'
+import {useAlive,useLeaveGuard} from '../components/admin-hooks'
+import type {Review} from './Editorial'
 
 const Code=lazy(()=>import('./ThemeCode'))
 const Diff=lazy(()=>import('./ThemeDiff'))
@@ -19,10 +22,10 @@ type Save={theme_id:string;revision_id:string;expected_head:string|null;source:S
 type Saved={status:'saved'|'replayed'|'head_conflict'|'operation_conflict';theme_id:string;revision_id:string}
 type Preview={url:string;theme_revision:string|null;content_revision:string|null;expires_at:string}
 type Content={id:string;title:string;head_revision:string;kind:string}
-const panel='rounded-xl border border-slate-200 bg-white p-5 shadow-sm space-y-4'
-const primary='inline-flex min-h-11 items-center justify-center rounded-lg bg-slate-800 px-4 py-2 text-sm font-medium text-white hover:bg-slate-700 disabled:opacity-50'
-const secondary='inline-flex min-h-11 items-center justify-center rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm font-medium text-slate-800 hover:bg-slate-100 disabled:opacity-50'
-const input='w-full rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm'
+const panel = sharedPanel + ' space-y-4'
+
+
+
 const pretty=(x:unknown)=>JSON.stringify(x,null,2)
 function readMap(value:string){const obj:unknown=JSON.parse(value);if(!obj||typeof obj!=='object'||Array.isArray(obj))throw new Error('invalid');return obj as Record<string,unknown>}
 function sourceValue(draft:Source,settings:string,resources:string):Source{
