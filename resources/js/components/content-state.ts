@@ -1,6 +1,9 @@
 // SPDX-License-Identifier: MPL-2.0
 import type {Tone} from './admin'
 
+export type SaveReceipt={operation_id:string;content_id:string;revision_id:string}
+export type SaveResult={status:'saved'|'replayed'|'head_conflict'|'operation_conflict'|'locked';receipt?:SaveReceipt}
+
 export type ContentPublication = {
   intended_revision: string | null
   active_revision: string | null

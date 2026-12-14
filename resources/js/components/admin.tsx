@@ -28,6 +28,10 @@ export function Empty({children}:{children:ReactNode}) {
   return <p className="admin-empty">{children}</p>
 }
 
+export function WorkspaceFeedback({message,t}:{message:string;t:Translate}) {
+  return message?<p role="status" className="rounded-lg border border-slate-200 bg-slate-50 p-3 text-sm">{t(message)}</p>:null
+}
+
 export function Loading({t}:{t:Translate}) {
   return <p className="admin-card admin-card-pad text-sm text-slate-600" role="status">{t('loading_editorial')}</p>
 }
