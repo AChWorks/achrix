@@ -296,7 +296,7 @@ test "$(admin -At -d "${prefix}_a" -c 'SELECT count(*) FROM migrations')" = 0
 migrate "site:$a"
 migrate "site:$b"
 expect_failure wrong-enrollment-before-registration "Physical site enrollment does not match" env ACHRIX_TOPOLOGY_FILE="$work/wrong.json" ACHRIX_MIGRATION_TARGET="site:$a" "$app" migrate --force
-expect_failure site-migration-cannot-select-control "database connection `control` isn't defined" env ACHRIX_MIGRATION_TARGET="site:$a" "$app" migrate --database control --force
+expect_failure site-migration-cannot-select-control "database connection \`control\` isn't defined" env ACHRIX_MIGRATION_TARGET="site:$a" "$app" migrate --database control --force
 for scope in control a b; do
     expected=10; target="site:$a"
     if [[ "$scope" = control ]]; then expected=8; target=control; elif [[ "$scope" = b ]]; then target="site:$b"; fi
