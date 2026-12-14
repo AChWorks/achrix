@@ -793,9 +793,9 @@ async function checkEditorialBrowser(page, context) {
     const status=text=>page.getByRole("status").filter({hasText:text}).waitFor();
     const link=name=>page.getByRole("link",{name,exact:true});
     const button=name=>page.getByRole("button",{name,exact:true});
-    const interrupted=async(action,trigger)=>{
+    const interrupted=async(action,trigger,{captureReceipt=false}={})=>{
         const session=await context.newCDPSession(page);
-        let exact,ack,failure;
+        let exact,ack,failure,result;
         const track=request=>{
             if(request.method()==="POST"&&new URL(request.url()).searchParams.get("action")===action){
                 exact=JSON.parse(request.postDataJSON().draft_json);
@@ -807,6 +807,10 @@ async function checkEditorialBrowser(page, context) {
             try {
                 if(event.request.method==="POST"){
                     ack=event.responseStatusCode;
+                    if(captureReceipt){
+                        const response=await session.send("Fetch.getResponseBody",{requestId:event.requestId});
+                        result=JSON.parse(response.base64Encoded?Buffer.from(response.body,"base64").toString("utf8"):response.body);
+                    }
                     await session.send("Fetch.failRequest",{requestId:event.requestId,errorReason:"Failed"});
                 }else await session.send("Fetch.continueRequest",{requestId:event.requestId});
             }catch(error){failure=String(error.message)}
@@ -818,8 +822,8 @@ async function checkEditorialBrowser(page, context) {
             await trigger();
             await button("Retry exact request").waitFor();
             await page.waitForFunction(()=>Array.from(document.querySelectorAll("button")).some(b=>b.textContent==="Retry exact request"&&!b.disabled));
-            check(!failure&&ack===200&&exact?.operation_id,"Actual committed operation acknowledgement interruption: "+action+" "+ack+" "+failure);
-            return exact;
+            check(!failure&&ack===200&&(captureReceipt?Array.isArray(exact?.selections)&&exact.selections.length>0&&Array.isArray(result):!!exact?.operation_id),"Actual committed operation acknowledgement interruption: "+action+" "+ack+" "+failure);
+            return captureReceipt?{request:exact,result}:exact;
         }finally{
             await session.send("Fetch.disable");
             page.off("request",track);
@@ -833,9 +837,141 @@ async function checkEditorialBrowser(page, context) {
         const ctx=c.getContext("2d");ctx.fillStyle="#234567";ctx.fillRect(0,0,4,3);
         return c.toDataURL("image/png").split(",")[1];
     });
-    await page.locator('input[type="file"]').setInputFiles({name:"editorial-browser-fixture.png",mimeType:"image/png",buffer:Buffer.from(image,"base64")});
-    await button("Upload media").click();
+    const mediaEvidence=process.env.ACHRIX_TEST_UI_EVIDENCE_DIR;
+    // Collect the two independently observable recovery defects so the
+    // reviewed baseline can exercise both paths in the same fixture. Any
+    // failure still fails this journey; no baseline-only product behavior.
+    const mediaRecoveryFailures=[];
+    const mediaRecoveryCheck=(condition,label)=>{
+        if(!condition){mediaRecoveryFailures.push(label);console.error(label)}
+        return condition;
+    };
+    const exactMediaSnapshot=original=>page.evaluate(async original=>{
+        const address=new URL(original);
+        const read=async url=>{
+            const response=await fetch(url,{cache:"no-store",credentials:"same-origin"});
+            if(!response.ok)throw new Error("Exact read failed: "+response.status);
+            return response;
+        };
+        const history=new URL(address);history.searchParams.set("action","media-history");history.searchParams.delete("source");
+        const publication=new URL(address);publication.searchParams.set("action","publication-review");publication.searchParams.delete("source");publication.searchParams.delete("media");
+        const observed=await (await read(publication)).json();
+        return {original:Array.from(new Uint8Array(await (await read(address)).arrayBuffer())),
+            history:await (await read(history)).json(),
+            publication:{active_generation:observed.active_generation,intent_version:observed.intent_version,dependency_digest:observed.dependency_digest,pending_count:observed.pending_count}};
+    },original);
+    const exactImageUrl=original=>{const url=new URL(original);url.searchParams.set("action","media-image");return url.toString()};
+    const recoverPreview=async(card,original,surface,open)=>{
+        const exact=exactImageUrl(original),matches=url=>url.href===exact;
+        const before=await exactMediaSnapshot(original);
+        let interrupted=0;
+        await page.route(matches,async route=>{interrupted++;await route.abort("internetdisconnected")});
+        try{
+            await open();
+            await card.scrollIntoViewIfNeeded();
+            await card.getByText("Preview unavailable",{exact:true}).waitFor();
+            check(interrupted>0,"R179-01 exact preview transport was interrupted: "+surface);
+            check(await card.getByText("Ready",{exact:true}).isVisible(),"Preview failure is not preparation failure: "+surface);
+            if(mediaEvidence)await page.screenshot({path:mediaEvidence+"/r17901-"+surface+"-failed.jpg",type:"jpeg",quality:76});
+        }finally{await page.unroute(matches)}
+        const retry=card.getByRole("button",{name:"Retry preview",exact:true});
+        if(mediaRecoveryCheck(await retry.isVisible(),"R179-01: Failed exact preview has no recovery action in "+surface)){
+            const group=card.getByRole("group",{name:"Media preview",exact:true});
+            check(await group.evaluate(el=>{
+                const a=el.getBoundingClientRect(),b=el.querySelector("button").getBoundingClientRect();
+                return el.scrollHeight<=el.clientHeight+1&&el.scrollWidth<=el.clientWidth+1&&b.top>=a.top-1&&b.bottom<=a.bottom+1&&b.left>=a.left-1&&b.right<=a.right+1;
+            }),"R179-01 recovery control fits its preview: "+surface);
+            const response=page.waitForResponse(r=>r.url()===exact&&r.request().method()==="GET"&&r.ok());
+            await retry.press("Enter");
+            await response;
+            await card.locator("img").waitFor();
+            await card.locator("img").evaluate(img=>img.decode());
+            check(await card.locator("img").evaluate((img,url)=>img.src===url&&img.complete&&img.naturalWidth>0,exact),"Rendered exact preview recovered: "+surface);
+            check(await group.evaluate(el=>el===document.activeElement),"Keyboard preview retry preserves logical focus: "+surface);
+            check(await card.getByText("Ready",{exact:true}).isVisible(),"Prepared status retained after recovery: "+surface);
+            if(mediaEvidence)await page.screenshot({path:mediaEvidence+"/r17901-"+surface+"-recovered.jpg",type:"jpeg",quality:76});
+        }
+        check(JSON.stringify(await exactMediaSnapshot(original))===JSON.stringify(before),"Preview recovery preserves source history, original bytes and publication state: "+surface);
+    };
+    const libraryHeading=page.getByRole("heading",{name:"Media library",exact:true});
+    const uploadDialog=page.getByRole("dialog",{name:"Upload media",exact:true});
+    const openUpload=async()=>{await button("Upload media").click();await uploadDialog.waitFor()};
+    const chooseFile=(name,bytes=Buffer.from(image,"base64"))=>uploadDialog.locator('input[type="file"]').setInputFiles({name,mimeType:"image/png",buffer:bytes});
+    const submitUpload=()=>uploadDialog.getByRole("button",{name:"Upload media",exact:true}).click();
+    await libraryHeading.waitFor();
+    const opener=button("Upload media");
+    await opener.focus();
+    await opener.press("Enter");
+    await uploadDialog.waitFor();
+    check(await uploadDialog.evaluate(el=>el.contains(document.activeElement)),"Upload dialog contains keyboard focus");
+    await page.keyboard.press("Escape");
+    await uploadDialog.waitFor({state:"hidden"});
+    await page.waitForFunction(()=>document.activeElement?.textContent?.trim()==="Upload media");
+    check(await opener.evaluate(el=>el===document.activeElement),"Cancelling an empty upload returns focus");
+    await openUpload();
+    await chooseFile("editorial-browser-fixture.png");
+    const selectedFilename=uploadDialog.getByLabel("Filename",{exact:true});
+    await selectedFilename.fill("editorial-browser-fixture.png");
+    // Native history restores the File and its independent filename in the
+    // owning history entry, not in serialized browser state or a new asset.
+    await page.goBack();
+    await page.waitForURL(url=>url.searchParams.get("view")==="posts");
+    await page.goForward();
+    await page.waitForURL(url=>url.searchParams.get("view")==="media");
+    await uploadDialog.waitFor();
+    check(await selectedFilename.inputValue()==="editorial-browser-fixture.png","Native history retains unsubmitted upload filename");
+    check(await uploadDialog.getByText("Selected file",{exact:true}).isVisible(),"Native history retains the actual selected file");
+    await submitUpload();
     await status("Image ready. Private original retained.");
+    await uploadDialog.waitFor({state:"hidden"});
+    const uploadedHeading=page.getByRole("heading",{name:"editorial-browser-fixture.png",exact:true});
+    await uploadedHeading.waitFor();
+    await page.waitForFunction(()=>document.activeElement?.matches("h2")&&document.activeElement.textContent==="editorial-browser-fixture.png");
+    const originalDownload=await link("Download private original").getAttribute("href");
+    const uploadedCard=page.getByRole("article",{name:"editorial-browser-fixture.png",exact:true});
+    await recoverPreview(uploadedCard,originalDownload,"library",()=>button("Back to Media").click());
+    await uploadedCard.waitFor();
+    check((await uploadedCard.innerText()).includes("PNG")&&(await uploadedCard.innerText()).includes("Ready"),"Library displays actual format and preparation status");
+    check((await uploadedCard.getByRole("link",{name:"Download private original",exact:true}).getAttribute("href")).includes("action=media-original"),"Private original remains an exact download action");
+    if(mediaEvidence)await page.screenshot({path:mediaEvidence+"/media-library-en.jpg",type:"jpeg",quality:76});
+    // A failed current library read is not an empty library or a failed
+    // mutation. The previous list is marked stale and can be refreshed.
+    const libraryRead=url=>url.searchParams.get("action")==="media-list";
+    await page.route(libraryRead,route=>route.abort());
+    await button("Refresh").first().click();
+    await page.getByText("Showing the last loaded list; it may be out of date.",{exact:true}).waitFor();
+    check(await uploadedCard.isVisible(),"Failed read retains previous library observation");
+    await page.unroute(libraryRead);
+    const freshLibrary=page.waitForResponse(r=>libraryRead(new URL(r.url()))&&r.ok());
+    await button("Refresh").first().click();
+    await freshLibrary;
+    await page.getByText("Showing the last loaded list; it may be out of date.",{exact:true}).waitFor({state:"hidden"});
+    await page.locator("#interface-language").selectOption("fa");
+    await page.waitForFunction(()=>document.documentElement.dir==="rtl");
+    await page.getByRole("heading",{name:"کتابخانهٔ رسانه",exact:true}).waitFor();
+    await page.setViewportSize({width:390,height:844});
+    check(await page.evaluate(()=>document.documentElement.scrollWidth<=window.innerWidth),"Media library RTL mobile overflow");
+    if(mediaEvidence)await page.screenshot({path:mediaEvidence+"/media-library-fa-mobile.jpg",type:"jpeg",quality:76});
+    await page.getByRole("button",{name:"بارگذاری رسانه",exact:true}).click();
+    const faUpload=page.getByRole("dialog",{name:"بارگذاری رسانه",exact:true});
+    await faUpload.waitFor();
+    // A file input is a button-like native control: pointer-induced
+    // programmatic focus need not match :focus-visible. Exercise actual
+    // keyboard movement, then measure the focused input.
+    const faFile=faUpload.locator('input[type="file"]');
+    await faFile.focus();
+    await page.keyboard.press("Tab");
+    await page.keyboard.press("Shift+Tab");
+    check(await faFile.evaluate(el=>el===document.activeElement&&el.matches(":focus-visible")),"Keyboard-visible focus on Persian file input");
+    await checkFieldBoundary(faFile);
+    check(await faUpload.evaluate(el=>el.scrollWidth<=el.clientWidth&&el.getBoundingClientRect().width<=window.innerWidth),"Media upload RTL dialog fits narrow viewport");
+    if(mediaEvidence)await page.screenshot({path:mediaEvidence+"/media-upload-fa-mobile.jpg",type:"jpeg",quality:76});
+    await page.keyboard.press("Escape");
+    await faUpload.waitFor({state:"hidden"});
+    await page.setViewportSize({width:1280,height:844});
+    await page.locator("#interface-language").selectOption("en");
+    await libraryHeading.waitFor();
+    console.log("PASS: Media library native upload history, private exact source, stale-read recovery, keyboard dialog focus and Persian mobile");
     await link("Posts").click();
     await link("New post").click();
     const doc=page.getByRole("textbox",{name:"Document",exact:true});
@@ -913,9 +1049,10 @@ async function checkEditorialBrowser(page, context) {
     check(await page.evaluate(()=>window.getSelection().isCollapsed),"Keyboard caret after formatting");
 
 
-    await button("Insert image").click();
     const picker=page.getByRole("region",{name:"Choose image",exact:true});
-    const card=picker.locator("div.rounded-lg").filter({has:page.getByText("editorial-browser-fixture.png",{exact:true})});
+    const card=picker.getByRole("article",{name:"editorial-browser-fixture.png",exact:true});
+    await recoverPreview(card,originalDownload,"picker",()=>button("Insert image").click());
+    // The exact source remains selectable even if the visual preview failed.
     await card.getByRole("button",{name:"Choose image",exact:true}).click();
     await picker.getByLabel("Alternative text").fill("تصویر نمونه");
     await picker.getByRole("button",{name:"Insert image",exact:true}).click();
@@ -1161,45 +1298,113 @@ async function checkEditorialBrowser(page, context) {
     }finally{await other.close();}
     console.log("PASS: installed large-document paste, keyboard undo/redo, saved/reopened semantics, responsive document and two-tab head-conflict input preservation; blocks="+exactLarge.document.content.length+" JSON bytes="+Buffer.byteLength(JSON.stringify(exactLarge.document))+" paste_ms="+pasteMs+" save_ms="+saveMs);
     await link("Media").click();
-    const initialCard=page.locator("div.space-y-2").filter({has:page.getByText("editorial-browser-fixture.png",{exact:true})}).filter({has:button("Versions")}).last();
-    await initialCard.getByRole("button",{name:"Versions",exact:true}).click();
-    const createVersion=page.getByRole("radio",{name:/Create new version/});
-    await createVersion.waitFor();
+    const initialCard=page.getByRole("article",{name:"editorial-browser-fixture.png",exact:true});
+    await initialCard.waitFor();
+    const originalSource=new URL(await initialCard.getByRole("link",{name:"Download private original",exact:true}).getAttribute("href")).searchParams.get("source");
+    await initialCard.getByRole("button",{name:"Manage",exact:true}).click();
+    await page.getByRole("heading",{name:"editorial-browser-fixture.png",exact:true}).waitFor();
+    // The history read can render the heading before the upload button
+    // becomes enabled. Keyboard input must target the settled control.
+    await page.waitForFunction(()=>Array.from(document.querySelectorAll("button")).some(b=>b.textContent?.trim()==="Upload media"&&!b.disabled));
+    await button("Upload media").focus();
+    await page.keyboard.press("Enter");
+    await uploadDialog.waitFor();
+    check(await uploadDialog.evaluate(el=>el.contains(document.activeElement)),"R179-02 keyboard opens existing asset upload");
+    const createVersion=uploadDialog.getByRole("radio",{name:/Create new version/});
     check(await createVersion.isChecked(),"Existing asset defaults to independent exact version creation");
-    await page.getByRole("radio",{name:/Update existing usages/}).check();
-    await page.locator('input[type="file"]').setInputFiles({name:"browser-replacement.png",mimeType:"image/png",buffer:Buffer.from(image,"base64")});
+    await uploadDialog.getByRole("radio",{name:/Update existing usages/}).check();
+    await chooseFile("browser-replacement.png");
+    if(mediaEvidence)await page.screenshot({path:mediaEvidence+"/media-version-upload-en.jpg",type:"jpeg",quality:76});
     // Upload and history readback succeed, then the usage read fails.
     // Retrying must review the original source, not the newly refreshed head.
     const usageRead=url=>url.searchParams.get("action")==="media-usages";
+    const historyRead=r=>new URL(r.url()).searchParams.get("action")==="media-history"&&r.ok();
     await page.route(usageRead,route=>route.abort());
-    await button("Upload media").click();
+    const firstHistory=page.waitForResponse(historyRead);
+    const firstUsage=page.waitForRequest(r=>usageRead(new URL(r.url())));
+    await submitUpload();
+    const afterFirst=await (await firstHistory).json();
+    check(new URL((await firstUsage).url()).searchParams.get("source")===originalSource,"Initial usage review addresses exact original source");
     await status("Upload outcome unknown. Retry the exact retained file and identity.");
     await page.unroute(usageRead);
-    await button("Retry exact request").click();
+    // Closing an unconfirmed upload disables/removes its original opener.
+    // Neither the chosen asset nor the pending request is discarded.
+    await uploadDialog.getByRole("button",{name:"Close",exact:true}).press("Enter");
+    await uploadDialog.waitFor({state:"hidden"});
+    const resume=button("Resume upload");
+    await resume.waitFor();
+    mediaRecoveryCheck(await resume.evaluate(el=>el===document.activeElement),"R179-02: Retained upload closure did not focus Resume upload");
+    if(mediaEvidence)await page.screenshot({path:mediaEvidence+"/r17902-resume-focus.jpg",type:"jpeg",quality:76});
+    await resume.press("Enter");
+    await uploadDialog.waitFor();
+    check(await uploadDialog.evaluate(el=>el.contains(document.activeElement)),"R179-02 keyboard resumes with dialog focus");
+    check(await uploadDialog.getByRole("button",{name:"Retry exact request",exact:true}).isEnabled(),"R179-02 exact retry remains available");
+    check(await uploadDialog.getByText("Retained upload",{exact:true}).isVisible(),"Closing recovery preserves exact upload");
+    if(mediaEvidence)await page.screenshot({path:mediaEvidence+"/media-upload-recovery-en.jpg",type:"jpeg",quality:76});
+    const replayHistory=page.waitForResponse(historyRead);
+    const replayUsage=page.waitForRequest(r=>usageRead(new URL(r.url())));
+    await uploadDialog.getByRole("button",{name:"Retry exact request",exact:true}).click();
+    const afterReplay=await (await replayHistory).json();
+    check(afterReplay.head_revision===afterFirst.head_revision&&afterReplay.versions.items.length===afterFirst.versions.items.length,"Exact upload replay does not duplicate source versions");
+    check(new URL((await replayUsage).url()).searchParams.get("source")===originalSource,"Retry still reviews original source");
     await status("Image ready. Private original retained.");
+    await page.waitForFunction(()=>document.activeElement?.matches("h2")&&document.activeElement.textContent==="browser-replacement.png");
     const use=page.getByRole("checkbox",{name:/Browser editorial fixture/});
     await use.waitFor();
     check(!(await use.isChecked()),"Bulk usage update requires explicit reviewed selection");
     await use.check();
+    if(mediaEvidence)await page.screenshot({path:mediaEvidence+"/media-usage-review-en.jpg",type:"jpeg",quality:76});
+    // Lose an actual committed usage update acknowledgement and prove the
+    // exact batch is replayed rather than constructing fresh draft operations.
+    const usageUpdate=url=>url.searchParams.get("action")==="media-update-usages";
     page.once("dialog",dialog=>dialog.accept());
-    await page.getByRole("button",{name:/Update selected drafts/}).click();
+    const committed=await interrupted("media-update-usages",()=>page.getByRole("button",{name:/Update selected drafts/}).click(),{captureReceipt:true});
+    await status("Some effects may be unconfirmed. Retry the exact request.");
+    check(committed.result[0]?.outcome?.receipt,"Usage update committed before acknowledgement loss");
+    const exactBatch=page.waitForRequest(r=>r.method()==="POST"&&usageUpdate(new URL(r.url())));
+    const batchResult=page.waitForResponse(r=>usageUpdate(new URL(r.url()))&&r.ok());
+    await button("Retry exact request").click();
+    check(JSON.stringify(JSON.parse((await exactBatch).postDataJSON().draft_json))===JSON.stringify(committed.request),"Usage recovery retries exact reviewed operation identities");
+    const replayedBatch=await (await batchResult).json();
+    check(replayedBatch[0]?.outcome?.receipt?.revision_id===committed.result[0].outcome.receipt.revision_id,"Usage replay returns original immutable draft receipt");
     await status("Review the outcome of each selected draft.");
     await page.getByRole("link",{name:"Open",exact:true}).waitFor();
+    await openUpload();
     await createVersion.check();
-    await page.locator('input[type="file"]').setInputFiles({name:"browser-next-version.png",mimeType:"image/png",buffer:Buffer.from(image,"base64")});
-    await button("Upload media").click();
+    await chooseFile("browser-next-version.png");
+    await submitUpload();
     await status("Image ready. Private original retained.");
-    await page.getByRole("radio",{name:/Save as new file/}).check();
-    await page.locator('input[type="file"]').setInputFiles({name:"browser-copy.png",mimeType:"image/png",buffer:Buffer.from(image,"base64")});
-    const filename=page.getByLabel("Filename",{exact:true});
+    await openUpload();
+    await uploadDialog.getByRole("radio",{name:/Save as new file/}).check();
+    await chooseFile("browser-copy.png");
+    const filename=uploadDialog.getByLabel("Filename",{exact:true});
     check(await filename.inputValue()==="browser-copy.png","Suggested independent filename");
     await filename.fill("browser-custom-name.png");
-    await button("Upload media").click();
+    await submitUpload();
     await status("Image ready. Private original retained.");
-    await page.getByText("browser-custom-name.png",{exact:true}).first().waitFor();
+    await page.getByRole("heading",{name:"browser-custom-name.png",exact:true}).waitFor();
+    // A recognized PNG with incomplete image data is retained privately
+    // but cannot be represented as a ready preview.
+    await button("Back to Media").click();
+    await libraryHeading.waitFor();
+    await openUpload();
+    await chooseFile("browser-unprepared.png",Buffer.from(image,"base64").subarray(0,24));
+    await submitUpload();
+    await status("Original retained; a clean representation could not be prepared.");
+    await page.getByRole("heading",{name:"browser-unprepared.png",exact:true}).waitFor();
+    check(await page.getByText("Preparation failed",{exact:true}).count()>0,"Unprepared original has explicit failed preparation status");
+    await button("Retry preparation").click();
+    await status("Original retained; a clean representation could not be prepared.");
+    await button("Back to Media").click();
+    const failedAsset=page.getByRole("article",{name:"browser-unprepared.png",exact:true});
+    await failedAsset.waitFor();
+    check(await failedAsset.getByRole("link",{name:"Download private original",exact:true}).isVisible(),"Failed preparation preserves private original download");
+    if(mediaEvidence)await page.screenshot({path:mediaEvidence+"/media-preparation-failed-en.jpg",type:"jpeg",quality:76});
     const oldPreview=await page.evaluate(async url=>{const response=await fetch(url);return {status:response.status,body:await response.text()}},preview);
     check(oldPreview.status===200&&oldPreview.body.includes("تصویر نمونه"),"Exact historical preview remains available after all three Media choices");
-    console.log("PASS: actual Chromium three Media choices, exact upload recovery after lost usage read, explicit reviewed usage selection, editable independent filename and preserved exact old preview");
+    console.log("PASS: actual Chromium three Media choices, exact upload and usage replay, preparation failure, explicit reviewed usage selection, editable independent filename and preserved exact old preview");
+    check(mediaRecoveryFailures.length===0,mediaRecoveryFailures.join("; "));
+    console.log("PASS: R179-01 exact preview recovery in library/picker with unchanged original, history and publication; R179-02 keyboard close/resume and exact retry");
     return {content:exactSave.content_id,preview,workspace,template:exactSave};
 }
 

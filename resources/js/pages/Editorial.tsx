@@ -1,14 +1,16 @@
 // SPDX-License-Identifier: MPL-2.0
-import { ContentStatuses, primary, secondary, panel, inputClass as input, Status, Empty, ReviewDialog } from '../components/admin'
+import { ContentStatuses, primary, secondary, panel, inputClass as input, Status, Empty, ReviewDialog, WorkspaceFeedback as Feedback } from '../components/admin'
 import {Link,router,usePage} from '@inertiajs/react'
-import {Fragment,lazy,Suspense,useEffect,useRef,useState,type FormEvent} from 'react'
+import {Fragment,lazy,Suspense,useEffect,useRef,useState} from 'react'
 import {Eye, ImagePlus, Plus, Save, Send} from 'lucide-react'
-import {formattedDate,routeInput,routeFromInput,routeValue,suggestSlug,publicUrl,unpublishedContent,type ContentPublication} from '../components/content-state'
+import {formattedDate,routeInput,routeFromInput,routeValue,suggestSlug,publicUrl,unpublishedContent,type ContentPublication,type SaveReceipt as Receipt,type SaveResult} from '../components/content-state'
 import type {JSONContent} from '@tiptap/core'
 import type {Translate} from '../language'
 const RichDocument=lazy(()=>import('./RichDocument'))
+const Media=lazy(()=>import('./Media'))
+import {MediaPicker,type MediaItem} from '../components/media'
 
-import {address,action,request,known,failureMessage,sessionIssue,RequestFailure,type Workspace} from '../workspace'
+import {address,action,request,known,failureMessage,RequestFailure,type Workspace} from '../workspace'
 import {useAlive,useLeaveGuard} from '../components/admin-hooks'
 import {useHistoryWorkspace,useHistoryRestoration,CurrentHistoryView} from '../components/workspace-memory'
 type Page<T>={items:T[];next:string|null}
@@ -17,12 +19,6 @@ type EditLock={id:string;actor_key:string;acquired_at:string}
 type Revision={content_id:string;kind:'post'|'page';head_revision:string;revision_id:string;parent_revision:string|null;schema_version:number;title:string;description:string;route:string;language:string;direction:'ltr'|'rtl'|'auto';document:JSONContent;actor_key:string;created_at:string;document_error:string|null;edit_lock:EditLock|null;publication:ContentPublication}
 type ContentObservation={content_id:string;head_revision:string;publication:ContentPublication;edit_lock:EditLock|null}
 type History={id:string;parent_revision:string|null;title:string;route:string;created_at:string;actor_key:string}
-export type MediaItem={media_id:string;source_id:string;filename:string;format:string;byte_count:number;created_at:string;processing_error:string|null;width:number|null;height:number|null}
-type MediaHistory={head_revision:string;versions:Page<MediaItem>}
-type Usage={content_id:string;expected_head:string;title:string;kind:'post'|'page';route:string;active_revision:string|null;lock_owner:string|null}
-type UsageSelection={operation_id:string;content_id:string;expected_head:string}
-type UsageRequest={media_id:string;from_source:string;to_source:string;selections:UsageSelection[]}
-type UsageResult={content_id:string;outcome:SaveResult|null;status:string}
 type Pending={content_id:string;kind:string;active_revision:string|null;intended_revision:string|null;active_route:string|null;proposed_route:string|null;title:string|null}
 type Discovery={noindex:boolean;nosnippet:boolean;openai_search_opt_out:boolean;openai_training_opt_out:boolean;anthropic_search_opt_out:boolean;anthropic_training_opt_out:boolean;google_extended_opt_out:boolean}
 type PublicSettingsValue={title:string;description:string;language:string;direction:'ltr'|'rtl'|'auto';navigation:{label:string;href:string}[];discovery:Discovery}
@@ -35,40 +31,9 @@ type Props=EditorialProps&{screen:string;csrf:string;locale:string}
 type T=Translate
 type RequestProps={p:Props;t:T}
 type Draft={operation_id:string;content_id:string;expected_head:string|null;kind:'post'|'page';schema_version:number;title:string;description:string;route:string;language:string;direction:'ltr'|'rtl'|'auto';document:JSONContent}
-type Receipt={operation_id:string;content_id:string;revision_id:string}
-type SaveResult={status:'saved'|'replayed'|'head_conflict'|'operation_conflict'|'locked';receipt?:Receipt}
 type ApplyIntent={operation_id:string;expected_intent:string;expected_generation:string|null;expected_dependencies?:string}
 
-function uploadRejected(error:unknown){return error instanceof RequestFailure&&!sessionIssue(error)&&[400,409,413,422].includes(error.status)}
-function Feedback({message,t}:{message:string;t:T}){return message?<p role="status" className="rounded-lg border border-slate-200 bg-slate-50 p-3 text-sm">{t(message)}</p>:null}
 function More({p,next,t,extra={}}:RequestProps&{next:string|null;extra?:Record<string,string>}){return next?<Link className={secondary} href={address(p.editorial_context!,{view:p.screen,after:next,...extra})}>{t('next_page')}</Link>:null}
-function mediaUrl(ctx:Workspace,item:MediaItem,kind='media-image'){return action(ctx,kind,{media:item.media_id,source:item.source_id})}
-function MediaCard({ctx,item,t,choose,version}:{ctx:Workspace;item:MediaItem;t:T;choose?:()=>void;version?:boolean}){
-  return <div className="min-w-0 space-y-2 rounded-lg border border-slate-200 p-3">
-    {item.width!==null&&<img loading="lazy" alt="" src={mediaUrl(ctx,item)} className="h-32 w-full rounded-md bg-slate-100 object-contain"/>}
-    <p dir="auto" className="break-all text-sm font-medium">{item.filename}</p>
-    <p className="text-xs text-slate-500">{item.width!==null?item.width+' × '+item.height:t(item.processing_error||'media_pending')} · {new Intl.NumberFormat().format(item.byte_count)} B</p>
-    {version&&<p className="break-all text-xs text-slate-500"><bdi>{item.source_id}</bdi> · {item.created_at}</p>}
-    {choose?<button type="button" className={secondary} disabled={item.width===null} onClick={choose}>{t('select_media')}</button>:<a className={secondary} href={mediaUrl(ctx,item,'media-original')}>{t('download_original')}</a>}
-  </div>
-}
-function Picker({p,t,onSelect,close}:RequestProps&{onSelect:(item:MediaItem,alt:string)=>void;close:()=>void}){
-  const ctx=p.editorial_context!,alive=useAlive()
-  const [rows,setRows]=useState<Page<MediaItem>|null>(null),[selected,setSelected]=useState<MediaItem|null>(null),[alt,setAlt]=useState(''),[error,setError]=useState('')
-  const [busy,setBusy]=useState(false),[versions,setVersions]=useState<MediaHistory|null>(null),[asset,setAsset]=useState<string|null>(null)
-  async function load(after?:string){setBusy(true);try{const page=await request<Page<MediaItem>>(action(ctx,'media-ready-list',{after}),ctx);if(alive.current)setRows(old=>({items:after?[...(old?.items||[]),...page.items]:page.items,next:page.next}))}catch(error){if(alive.current)setError(failureMessage(error,'request_failed'))}finally{if(alive.current)setBusy(false)}}
-  async function loadVersions(media:string,after?:string){setBusy(true);try{const value=await request<MediaHistory>(action(ctx,'media-history',{media,after}),ctx);if(alive.current){setAsset(media);setVersions(old=>({...value,versions:{items:after?[...(old?.versions.items||[]),...value.versions.items]:value.versions.items,next:value.versions.next}}))}}catch(error){if(alive.current)setError(failureMessage(error,'request_failed'))}finally{if(alive.current)setBusy(false)}}
-  useEffect(()=>{void load()},[])
-  return <section className={panel+' space-y-3'} aria-label={t('select_media')}>
-    <div className="flex flex-wrap items-center justify-between gap-2"><h2 className="font-semibold">{t('select_media')}</h2><button className={secondary} type="button" onClick={close}>{t('close')}</button></div>
-    <Feedback message={error} t={t}/>
-    {busy&&!rows&&<p role="status">{t('loading_editorial')}</p>}
-    {versions?<><button type="button" className={secondary} onClick={()=>{setVersions(null);setAsset(null)}}>{t('back_to_media')}</button><div className="grid grid-cols-2 gap-3 sm:grid-cols-3">{versions.versions.items.map(item=><div key={item.source_id}><MediaCard ctx={ctx} item={item} t={t} version choose={()=>setSelected(item)}/>{item.source_id===versions.head_revision&&<p className="text-xs">{t('current_media_head')}</p>}</div>)}</div>{versions.versions.next&&asset&&<button type="button" disabled={busy} className={secondary} onClick={()=>void loadVersions(asset,versions.versions.next!)}>{t('next_page')}</button>}</>:<><div className="grid grid-cols-2 gap-3 sm:grid-cols-3">{rows?.items.map(item=><div key={item.media_id} className="space-y-2"><MediaCard ctx={ctx} item={item} t={t} choose={()=>setSelected(item)}/><button type="button" className={secondary} disabled={busy} onClick={()=>void loadVersions(item.media_id)}>{t('media_versions')}</button></div>)}</div>
-    {rows&&!rows.items.length&&<p className="text-sm">{t('no_ready_media')}</p>}
-    {rows?.next&&<button type="button" disabled={busy} className={secondary} onClick={()=>void load(rows.next!)}>{t('next_page')}</button>}</>}
-    {selected&&<form className="space-y-3 border-t border-slate-200 pt-3" onSubmit={e=>{e.preventDefault();onSelect(selected,alt)}}><p dir="auto" className="break-all font-medium">{selected.filename}</p><label className="block space-y-1 text-sm">{t('alt_text')}<input className={input} dir="auto" value={alt} onChange={e=>setAlt(e.target.value)}/></label><p className="text-xs text-slate-500">{t('alt_help')}</p><button className={primary}>{t('insert_media')}</button></form>}
-  </section>
-}
 async function selectIntent(ctx:Workspace,review:Review,content:string,revision:string|null) {
   const result=await request<{intent_version:string}>(action(ctx,'publication-select'),ctx,{
     content_id:content,revision_id:revision,expected_intent:review.intent_version,expected_generation:review.active_generation
@@ -369,7 +334,7 @@ function Editor({p,t}:RequestProps){
         <label className="block space-y-1 text-sm font-medium">{t('title')}<input className={input+' admin-editor-title'} dir="auto" value={draft.title} disabled={!editable} onChange={e=>changeTitle(e.target.value)}/></label>
         <Suspense fallback={<p role="status">{t('loading_editorial')}</p>}><RichDocument key={editorGeneration} initial={draft.document} editable={editable} direction={draft.direction} context={ctx} revision={confirmed?{content_id:draft.content_id,revision_id:confirmed}:undefined} selected={selection?.item||null} selectedAlt={selection?.alt||''} clearSelection={()=>setSelection(null)} onUpdate={value=>change('document',value)} onInvalid={()=>setInvalid(true)} t={t}/></Suspense>
         {editable&&ctx.can_media&&<button type="button" className={secondary} onClick={()=>setPicker(v=>!v)}><ImagePlus size={17} aria-hidden="true"/>{t('insert_media')}</button>}
-        {picker&&editable&&<Picker p={p} t={t} close={()=>setPicker(false)} onSelect={(item,alt)=>{setSelection({item,alt});setPicker(false)}}/>}
+        {picker&&editable&&<MediaPicker ctx={ctx} locale={p.locale} t={t} close={()=>setPicker(false)} onSelect={(item,alt)=>{setSelection({item,alt});setPicker(false)}}/>}
       </div>
       <details open className={panel+' h-fit space-y-4'}><summary className="cursor-pointer font-semibold">{t('details')}</summary>
         <div className="space-y-2">
@@ -406,67 +371,6 @@ function ContentList({p,t}:RequestProps){
     </table></div>}
     {rows?.next&&<div className="admin-card-pad"><More p={p} t={t} next={rows.next}/></div>}
   </section>
-}
-type UploadMode='version'|'usages'|'independent'
-type UploadRequest={media_id:string;source_id:string;expected_head:string|null;file:File;filename:string;mode:UploadMode;previous:MediaItem|null}
-function Media({p,t}:RequestProps){
-  const ctx=p.editorial_context!,alive=useAlive()
-  const [file,setFile]=useState<File|null>(null),[filename,setFilename]=useState(''),[mode,setMode]=useState<UploadMode>('independent'),[pending,setPending]=useState<UploadRequest|null>(null),[busy,setBusy]=useState(false),[message,setMessage]=useState('')
-  const [added,setAdded]=useState<MediaItem[]>([]),[asset,setAsset]=useState<string|null>(null),[history,setHistory]=useState<MediaHistory|null>(null)
-  const [review,setReview]=useState<{from:MediaItem;to:MediaItem;rows:Page<Usage>}|null>(null),[selected,setSelected]=useState<UsageSelection[]>([]),[batch,setBatch]=useState<UsageRequest|null>(null),[results,setResults]=useState<UsageResult[]>([])
-  useLeaveGuard(!!pending||!!batch,t)
-  async function loadHistory(media:string,after?:string){
-    const value=await request<MediaHistory>(action(ctx,'media-history',{media,after}),ctx)
-    if(!alive.current)return
-    setAsset(media);setHistory(old=>({...value,versions:{items:after?[...(old?.versions.items||[]),...value.versions.items]:value.versions.items,next:value.versions.next}}))
-    const head=value.versions.items.find(item=>item.source_id===value.head_revision)
-    if(head)setAdded(rows=>[head,...rows.filter(row=>row.media_id!==head.media_id)])
-    return value
-  }
-  async function manage(item:MediaItem){setBusy(true);setMessage('');setReview(null);setResults([]);setSelected([]);try{await loadHistory(item.media_id);if(alive.current)setMode('version')}catch(error){if(alive.current)setMessage(failureMessage(error,'request_failed'))}finally{if(alive.current)setBusy(false)}}
-  async function loadUsages(from:MediaItem,to:MediaItem,after?:string){
-    const value=await request<Page<Usage>>(action(ctx,'media-usages',{media:from.media_id,source:from.source_id,after}),ctx)
-    if(alive.current)setReview(old=>({from,to,rows:{items:after?[...(old?.rows.items||[]),...value.items]:value.items,next:value.next}}))
-  }
-  async function inspectUsages(from:MediaItem,to:MediaItem){setBusy(true);setMessage('');setSelected([]);setResults([]);try{await loadUsages(from,to)}catch(error){if(alive.current)setMessage(failureMessage(error,'request_failed'))}finally{if(alive.current)setBusy(false)}}
-  async function upload(exact:UploadRequest){
-    const retrying=!!pending
-    let confirmed=false
-    setPending(exact);setBusy(true);setMessage('')
-    try{const data=new FormData();data.append('media_id',exact.media_id);data.append('source_id',exact.source_id);data.append('file',exact.file);data.append('filename',exact.filename);if(exact.expected_head)data.append('expected_head',exact.expected_head);const item=await request<MediaItem>(action(ctx,'media-upload'),ctx,data);if(!alive.current)return
-      if(item.media_id!==exact.media_id||item.source_id!==exact.source_id)throw new Error('unknown_upload')
-      confirmed=true
-      const previous=exact.previous
-      await loadHistory(item.media_id)
-      if(!alive.current)return
-      setReview(null);setResults([]);setSelected([])
-      if(exact.mode==='usages'&&previous&&item.width!==null)await loadUsages(previous,item)
-      if(!alive.current)return
-      setPending(null);setFile(null);setFilename('');setMode('version');setMessage(item.width!==null?'media_ready':'media_processing_failed')
-    }catch(error){if(alive.current){if(uploadRejected(error)&&!retrying&&!confirmed){setPending(null);setMessage('upload_rejected')}else setMessage(failureMessage(error,'upload_uncertain'))}}finally{if(alive.current)setBusy(false)}
-  }
-  async function retry(item:MediaItem){setBusy(true);setMessage('');try{await request<MediaItem>(action(ctx,'media-prepare'),ctx,{media_id:item.media_id,source_id:item.source_id});await loadHistory(item.media_id)}catch(error){if(alive.current)setMessage(failureMessage(error,'request_failed'))}finally{if(alive.current)setBusy(false)}}
-  async function update(exact:UsageRequest){setBatch(exact);setBusy(true);setMessage('');try{
-    const response=await request<UsageResult[]>(action(ctx,'media-update-usages'),ctx,exact)
-    if(!alive.current)return
-    if(!Array.isArray(response)||response.length!==exact.selections.length||response.some((row,index)=>row.content_id!==exact.selections[index].content_id||(row.outcome?.receipt&&(row.outcome.receipt.content_id!==row.content_id||row.outcome.receipt.operation_id!==exact.selections[index].operation_id))))throw new Error('uncertain_batch')
-    setResults(response);if(response.every(row=>row.status!=='unconfirmed')){setBatch(null);setSelected([])}setMessage('media_usage_results')
-  }catch(error){if(alive.current)setMessage(failureMessage(error,'media_usage_uncertain'))}finally{if(alive.current)setBusy(false)}}
-  const rows=[...added,...(p.media_rows?.items||[]).filter(row=>!added.some(item=>item.media_id===row.media_id))]
-  const head=history?.versions.items.find(item=>item.source_id===history.head_revision)
-  const blocked=busy||!!pending||!!batch
-  return <div className="space-y-4"><section className={panel+' space-y-3'}><div className="flex flex-wrap items-center justify-between gap-2"><h2 className="font-semibold">{t('upload_media')}</h2>{asset&&<button type="button" className={secondary} disabled={blocked} onClick={()=>{setAsset(null);setHistory(null);setMode('independent');setReview(null);setResults([]);setSelected([])}}>{t('new_media_asset')}</button>}</div><p className="text-sm text-slate-600">{t('media_help')}</p>
-    {asset&&head&&<p dir="auto" className="break-all text-sm font-medium">{head.filename} · <bdi>{history?.head_revision}</bdi></p>}
-    {asset&&<fieldset className="space-y-2" disabled={blocked}><legend className="font-medium text-sm">{t('media_upload_choice')}</legend>{(['version','usages','independent'] as const).map(value=><label key={value} className="flex items-start gap-2 text-sm"><input type="radio" name="media-mode" checked={mode===value} onChange={()=>setMode(value)}/><span>{t('media_mode_'+value)}<span className="block text-xs text-slate-600">{t('media_mode_'+value+'_help')}</span></span></label>)}</fieldset>}
-    <form className="space-y-3" onSubmit={(e:FormEvent)=>{e.preventDefault();if(file&&(mode==='independent'||(asset&&history)))void upload({media_id:mode==='independent'?crypto.randomUUID():asset!,source_id:crypto.randomUUID(),expected_head:mode==='independent'?null:history!.head_revision,file,filename:mode==='independent'?filename:file.name,mode,previous:mode==='usages'?(head||null):null})}}><label className="block space-y-1 text-sm">{t('choose_image')}<input type="file" accept="image/png,image/jpeg" disabled={blocked} className={input} onChange={e=>{const next=e.target.files?.[0]||null;setFile(next);setFilename(next?.name||'')}}/></label>{mode==='independent'&&file&&<label className="block space-y-1 text-sm">{t('media_filename')}<input className={input} dir="auto" required disabled={blocked} value={filename} onChange={e=>setFilename(e.target.value)}/></label>}<button className={primary} disabled={!file||blocked||(mode==='independent'&&!filename.trim())}>{t('upload_media')}</button></form>
-    {pending&&<button className={secondary} disabled={busy} onClick={()=>void upload(pending)}>{t('retry_exact')}</button>}<Feedback message={message} t={t}/></section>
-    {history&&asset&&<section className={panel+' space-y-3'}><h2 className="font-semibold">{t('media_versions')}</h2><div className="grid grid-cols-1 gap-3 sm:grid-cols-2 xl:grid-cols-3">{history.versions.items.map(item=><div key={item.source_id} className="space-y-2"><MediaCard item={item} ctx={ctx} t={t} version/>{item.source_id===history.head_revision&&<p className="text-xs font-medium">{t('current_media_head')}</p>}{item.width===null&&<button className={secondary} disabled={blocked} onClick={()=>void retry(item)}>{t('prepare_media')}</button>}{head&&head.width!==null&&item.source_id!==head.source_id&&<button className={secondary} disabled={blocked} onClick={()=>void inspectUsages(item,head)}>{t('review_media_usages')}</button>}</div>)}</div>{history.versions.next&&<button className={secondary} disabled={blocked} onClick={()=>{setBusy(true);void loadHistory(asset,history.versions.next!).catch(error=>setMessage(failureMessage(error,'request_failed'))).finally(()=>setBusy(false))}}>{t('next_page')}</button>}</section>}
-    {review&&<section className={panel+' space-y-3'}><h2 className="font-semibold">{t('review_media_usages')}</h2><p className="text-sm">{t('media_usage_help')}</p><div className="grid gap-2 sm:grid-cols-2"><MediaCard item={review.from} ctx={ctx} t={t} version/><MediaCard item={review.to} ctx={ctx} t={t} version/></div>
-      {review.rows.items.map(row=><label key={row.content_id} className="flex items-start gap-2 border-b border-slate-200 py-2"><input type="checkbox" disabled={blocked} checked={selected.some(s=>s.content_id===row.content_id)} onChange={e=>setSelected(old=>e.target.checked?[...old,{content_id:row.content_id,expected_head:row.expected_head,operation_id:crypto.randomUUID()}]:old.filter(s=>s.content_id!==row.content_id))}/><span className="min-w-0 break-words text-sm">{row.title}<span className="block text-xs text-slate-500"><bdi>{row.route}</bdi> · <bdi>{row.expected_head}</bdi>{row.active_revision?' · '+t('published'):''}{row.lock_owner?' · '+t('editing_lock')+' '+row.lock_owner:''}</span></span></label>)}
-      {!review.rows.items.length&&<p className="text-sm">{t('no_media_usages')}</p>}{review.rows.next&&<button className={secondary} disabled={blocked} onClick={()=>{setBusy(true);void loadUsages(review.from,review.to,review.rows.next!).catch(error=>setMessage(failureMessage(error,'request_failed'))).finally(()=>setBusy(false))}}>{t('next_page')}</button>}
-      <div className="flex flex-wrap gap-2"><button className={primary} disabled={blocked||!selected.length} onClick={()=>{if(window.confirm(t('media_usage_confirm')))void update({media_id:review.from.media_id,from_source:review.from.source_id,to_source:review.to.source_id,selections:selected})}}>{t('update_selected_usages')} ({selected.length})</button><button className={secondary} disabled={blocked} onClick={()=>void inspectUsages(review.from,review.to)}>{t('refresh_review')}</button>{batch&&<button className={secondary} disabled={busy} onClick={()=>void update(batch)}>{t('retry_exact')}</button>}</div>
-      {results.map(row=><p key={row.content_id} className="break-all text-sm"><bdi>{row.content_id}</bdi> · {t(row.outcome?.status==='saved'?'draft_saved':row.outcome?.status||row.status)} {row.outcome?.receipt&&<Link className="underline" href={address(ctx,{view:review.rows.items.find(item=>item.content_id===row.content_id)?.kind==='page'?'pages':'posts',content:row.content_id,revision:row.outcome.receipt.revision_id})}>{t('open_revision')}</Link>}</p>)}{results.length>0&&<Link className={secondary} href={address(ctx,{view:'publication'})}>{t('review_publication')}</Link>}</section>}
-    <section className={panel+' space-y-3'}><h2 className="font-semibold">{t('media')}</h2>{!rows.length&&<p className="text-sm">{t('no_ready_media')}</p>}<div className="grid grid-cols-1 gap-3 sm:grid-cols-2 xl:grid-cols-3">{rows.map(item=><div key={item.media_id} className="space-y-2"><MediaCard item={item} ctx={ctx} t={t}/><button className={secondary} disabled={blocked} onClick={()=>void manage(item)}>{t('media_versions')}</button>{item.width===null&&<button className={secondary} disabled={blocked} onClick={()=>void retry(item)}>{t('prepare_media')}</button>}</div>)}</div>{p.media_rows&&<More p={p} t={t} next={p.media_rows.next}/>}</section></div>
 }
 const discoveryKeys: (keyof Discovery)[]=['noindex','nosnippet','openai_search_opt_out','openai_training_opt_out','anthropic_search_opt_out','anthropic_training_opt_out','google_extended_opt_out']
 function RobotsSummary({value,t}:{value:RobotsPlan;t:T}){
@@ -657,7 +561,7 @@ function Publication({p,t}:RequestProps){
 }
 export default function Editorial({p,t}:RequestProps){
   if(p.screen==='settings'&&p.public_settings)return <PublicSettings p={p} t={t}/>
-  if(p.screen==='media')return <Media p={p} t={t}/>
+  if(p.screen==='media')return <Suspense fallback={<p role="status">{t('loading_editorial')}</p>}><Media p={p} t={t}/></Suspense>
   if(p.screen==='publication'&&p.publication_review)return <Publication p={p} t={t}/>
   return p.open_revision||p.new_content_id?<Editor p={p} t={t}/>:<CurrentHistoryView t={t}><ContentList p={p} t={t}/></CurrentHistoryView>
 }

@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MPL-2.0
-import {useEffect,useRef,type ReactNode} from 'react'
+import {useLayoutEffect,useRef,type ReactNode} from 'react'
 import { CircleCheck, CircleAlert, CircleMinus, CircleX } from 'lucide-react'
 import type { Translate } from '../language'
 import {contentState,type ContentStateInput} from './content-state'
@@ -28,6 +28,10 @@ export function Empty({children}:{children:ReactNode}) {
   return <p className="admin-empty">{children}</p>
 }
 
+export function WorkspaceFeedback({message,t}:{message:string;t:Translate}) {
+  return message?<p role="status" className="rounded-lg border border-slate-200 bg-slate-50 p-3 text-sm">{t(message)}</p>:null
+}
+
 export function Loading({t}:{t:Translate}) {
   return <p className="admin-card admin-card-pad text-sm text-slate-600" role="status">{t('loading_editorial')}</p>
 }
@@ -37,10 +41,17 @@ export function Loading({t}:{t:Translate}) {
 // automatic mutation when opening, closing or visiting the next screen.
 export function ReviewDialog({title,children,close,busy=false}:{title:string;children:ReactNode;close:()=>void;busy?:boolean}) {
   const ref=useRef<HTMLDialogElement>(null)
-  useEffect(()=>{
+  // Close while the dialog is still connected so the native focus-return
+  // algorithm can run. A removed/disabled opener must not steal focus from
+  // the next workspace (for example after a successful upload).
+  useLayoutEffect(()=>{
     const dialog=ref.current
+    const opener=document.activeElement instanceof HTMLElement?document.activeElement:null
     dialog?.showModal()
-    return ()=>{dialog?.close()}
+    return ()=>{
+      if(dialog?.open)dialog.close()
+      if(opener?.isConnected&&!opener.matches(':disabled')&&(document.activeElement===document.body||document.activeElement===document.documentElement||dialog?.contains(document.activeElement)))opener.focus({preventScroll:true})
+    }
   },[])
   return <dialog ref={ref} className="admin-review-dialog" aria-label={title} onCancel={e=>{e.preventDefault();if(!busy)close()}}>
     <h2 className="text-lg font-semibold">{title}</h2>
