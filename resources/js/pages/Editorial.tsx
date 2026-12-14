@@ -111,7 +111,7 @@ function Comparison({p,t,left,right,leftRevision}:{p:Props;t:T;left:Draft;right:
 }
 type EditorSnapshot={
   draft:Draft;confirmed:string|null;pending:Draft|null;dirty:boolean;invalid:boolean;
-  restoreSource:string|null;conflicted:boolean;routeEdited:boolean;
+  restoreSource:string|null;conflicted:boolean;routeEdited:boolean;historical:boolean;
   message:string;saveDiagnostic:string;selectionUncertain:boolean
 }
 function Editor({p,t}:RequestProps){
@@ -142,11 +142,14 @@ function Editor({p,t}:RequestProps){
   const [saveDiagnostic,setSaveDiagnostic]=useState(restored?.saveDiagnostic||'')
   const [selectionUncertain,setSelectionUncertain]=useState(restored?.selectionUncertain||false)
   const [goReview,setGoReview]=useState<string|null>(null)
-  memory.latest.current=dirty||pending||confirmed!==(saved?.revision_id||null)||selectionUncertain||conflicted
-    ?{draft,confirmed,pending,dirty,invalid,restoreSource,conflicted,routeEdited,message,saveDiagnostic,selectionUncertain}:undefined
-  const old=!!saved&&revisionParam!==null&&confirmed===saved.revision_id&&saved.revision_id!==(currentObservation?.head_revision||saved.head_revision)
+  // Opening an explicit current revision establishes an editing workspace.
+  // Later observations describe the server, not the user's viewing intent.
+  // Keep that intent even for clean explicit entries restored by Back/Forward.
+  const [historical,setHistorical]=useState(restored?.historical??(!!saved&&revisionParam!==null&&saved.revision_id!==saved.head_revision))
+  memory.latest.current=dirty||pending||confirmed!==(saved?.revision_id||null)||selectionUncertain||conflicted||(revisionParam!==null&&!historical)
+    ?{draft,confirmed,pending,dirty,invalid,restoreSource,conflicted,routeEdited,historical,message,saveDiagnostic,selectionUncertain}:undefined
   const locked=!restoring&&!!lock&&lock.actor_key!==ctx.actor_key
-  const editable=ctx.can_edit&&!old&&!invalid&&!pending&&!busy&&!locked&&!publishing&&!publicationReview
+  const editable=ctx.can_edit&&!historical&&!invalid&&!pending&&!busy&&!locked&&!publishing&&!publicationReview
   function acceptObservation(value:ContentObservation){
     observationSequence.current++
     observationInFlight.current=null
@@ -228,7 +231,7 @@ function Editor({p,t}:RequestProps){
     if(!current||!window.confirm(t(keepInput?'reconcile_confirm':'use_current_confirm')))return
     if(keepInput){setDraft(d=>({...d,expected_head:current.revision_id}));setDirty(true)}
     else{setDraft({...draft,operation_id:'',expected_head:current.revision_id,schema_version:current.schema_version,title:current.title,description:current.description,route:current.route,language:current.language,direction:current.direction,document:current.document});setInvalid(!!current.document_error);setEditorGeneration(v=>v+1);setDirty(false)}
-    if(!keepInput){setConfirmed(current.revision_id);setRouteEdited(true);setCurrent(null)}setConflicted(false);setRestoreSource(null);setMessage(keepInput?'manual_reconciliation':'current_loaded')
+    if(!keepInput){setHistorical(false);setConfirmed(current.revision_id);setRouteEdited(true);setCurrent(null)}setConflicted(false);setRestoreSource(null);setMessage(keepInput?'manual_reconciliation':'current_loaded')
   }
   useLeaveGuard(dirty||!!pending||publishing,t,()=>{memory.discard.current=true})
   useEffect(()=>router.on('finish',()=>{if(alive.current)memory.discard.current=false}),[])
@@ -244,22 +247,35 @@ function Editor({p,t}:RequestProps){
     setDraft(d=>({...d,title:value,...(!routeEdited&&!d.expected_head?{route:routeValue(suggestSlug(value))}:{})}))
     setDirty(true)
   }
-  function acknowledge(receipt:Receipt,exact:Draft):Receipt|null{
+  async function acknowledge(receipt:Receipt,exact:Draft,source:string|null):Promise<Receipt|null>{
     if(receipt.operation_id!==exact.operation_id||receipt.content_id!==exact.content_id||!receipt.revision_id){setMessage('save_uncertain');return null}
-    setConfirmed(receipt.revision_id);setDraft({...exact,operation_id:'',expected_head:receipt.revision_id});setDirty(false);setPending(null);setRestoreSource(null);setConflicted(false);setCurrent(null);setMessage('draft_saved');setRouteEdited(true);void refreshHistory();if(ctx.can_read&&!publishingRef.current)void refreshObservation(exact.content_id,true);return receipt
+    let accepted=exact
+    if(source){
+      // Restore copies the server's immutable source, not the browser draft.
+      // Confirm the actual receipt revision before claiming a clean workspace.
+      // A failed read leaves the same pending request available for recovery.
+      try{
+        const value=await request<Revision>(action(ctx,'content-revision',{content:exact.content_id,revision:receipt.revision_id}),ctx)
+        if(!alive.current)return null
+        if(value.content_id!==exact.content_id||value.revision_id!==receipt.revision_id||value.document_error)throw new Error('unexpected_revision')
+        accepted={...exact,kind:value.kind,schema_version:value.schema_version,title:value.title,description:value.description,route:value.route,language:value.language,direction:value.direction,document:value.document}
+        setInvalid(false);setEditorGeneration(v=>v+1)
+      }catch(error){if(alive.current)setMessage(failureMessage(error,'save_uncertain'));return null}
+    }
+    setHistorical(false);setConfirmed(receipt.revision_id);setDraft({...accepted,operation_id:'',expected_head:receipt.revision_id});setDirty(false);setPending(null);setRestoreSource(null);setConflicted(false);setCurrent(null);setMessage('draft_saved');setRouteEdited(true);void refreshHistory();if(ctx.can_read&&!publishingRef.current)void refreshObservation(exact.content_id,true);return receipt
   }
   async function send(exact:Draft,source:string|null=restoreSource):Promise<Receipt|null>{
     const retrying=!!pending
     memory.discard.current=false
     setPending(exact);setRestoreSource(source);setBusy(true);setMessage('');setSaveDiagnostic('')
     try{const result=await request<SaveResult>(action(ctx,source?'content-restore':'content-save'),ctx,source?{operation_id:exact.operation_id,content_id:exact.content_id,revision_id:source,expected_head:exact.expected_head}:exact);if(!alive.current)return null
-      if(result.receipt&&(result.status==='saved'||result.status==='replayed'))return acknowledge(result.receipt,exact)
+      if(result.receipt&&(result.status==='saved'||result.status==='replayed'))return await acknowledge(result.receipt,exact,source)
       else if(result.status==='head_conflict'||result.status==='operation_conflict'||result.status==='locked'){setPending(null);setRestoreSource(null);setConflicted(result.status==='head_conflict'&&ctx.can_read);setMessage(result.status==='locked'?'document_locked':result.status);if(ctx.can_read&&(result.status==='head_conflict'||result.status==='locked'))await inspectCurrent()}
       else setMessage('save_uncertain')
     }catch(error){if(alive.current){if(known(error)&&!retrying){setPending(null);setRestoreSource(null);setMessage('save_rejected');if(error instanceof RequestFailure)setSaveDiagnostic(error.diagnostic||'')}else setMessage(failureMessage(error,'save_uncertain'))}}finally{if(alive.current)setBusy(false)}
     return null
   }
-  async function reconcile(){if(!pending)return;setBusy(true);try{const receipt=await request<Receipt|null>(action(ctx,'content-receipt',{op:pending.operation_id}),ctx);if(!alive.current)return;if(receipt)acknowledge(receipt,pending);else setMessage('save_uncertain')}catch(error){if(alive.current)setMessage(failureMessage(error,'save_uncertain'))}finally{if(alive.current)setBusy(false)}}
+  async function reconcile(){if(!pending)return;setBusy(true);try{const receipt=await request<Receipt|null>(action(ctx,'content-receipt',{op:pending.operation_id}),ctx);if(!alive.current)return;if(receipt)await acknowledge(receipt,pending,restoreSource);else setMessage('save_uncertain')}catch(error){if(alive.current)setMessage(failureMessage(error,'save_uncertain'))}finally{if(alive.current)setBusy(false)}}
   async function preparePublication(){
     if(publishingRef.current)return
     publishingRef.current=true;setPublishing(true);setSelectionUncertain(false);setMessage('')
@@ -302,7 +318,7 @@ function Editor({p,t}:RequestProps){
       if(alive.current){setPublicationReview(null);invalidateObservation();setSelectionUncertain(true);setMessage(failureMessage(error,'publication_review_required'))}
     }finally{publishingRef.current=false;if(alive.current)setPublishing(false)}
   }
-  const canSave=ctx.can_edit&&!old&&!invalid&&!locked&&!conflicted&&!busy&&!pending&&!publishing&&!!draft.title.trim()&&!!draft.route
+  const canSave=ctx.can_edit&&!historical&&!invalid&&!locked&&!conflicted&&!busy&&!pending&&!publishing&&!!draft.title.trim()&&!!draft.route
   const selectionAlreadySaved=!!publication?.intended_revision&&publication.intended_revision!==publication.active_revision
   const publishLabel=publication?.active_revision?'editor_update':!publication&&confirmed?'review_publication':'editor_publish'
   const reviewLink=address(ctx,{view:'publication',content:draft.content_id,revision:selectionUncertain?confirmed:publication?.intended_revision||confirmed})
@@ -317,8 +333,8 @@ function Editor({p,t}:RequestProps){
       </div>
       <div className="flex flex-wrap items-center gap-2">
         {confirmed&&ctx.can_read?<a className={secondary} target="_blank" rel="noopener" href={action(ctx,'content-preview',{content:draft.content_id,revision:confirmed})}><Eye size={16} aria-hidden="true"/>{t('preview_saved')}</a>:ctx.can_read&&<span className="admin-muted text-xs">{t('editor_preview_after_save')}</span>}
-        {ctx.can_edit&&!old&&!invalid&&<button type="button" className={ctx.can_publish?secondary:primary} disabled={!canSave} onClick={()=>void send({...draft,operation_id:crypto.randomUUID()},null)}><Save size={16} aria-hidden="true"/>{t('save_draft')}</button>}
-        {ctx.can_publish&&!old&&!invalid&&<button type="button" className={primary} disabled={!canSave} onClick={()=>void preparePublication()}><Send size={16} aria-hidden="true"/>{t(publishing?'editor_preparing_publication':publishLabel)}</button>}
+        {ctx.can_edit&&!historical&&!invalid&&<button type="button" className={ctx.can_publish?secondary:primary} disabled={!canSave} onClick={()=>void send({...draft,operation_id:crypto.randomUUID()},null)}><Save size={16} aria-hidden="true"/>{t('save_draft')}</button>}
+        {ctx.can_publish&&!historical&&!invalid&&<button type="button" className={primary} disabled={!canSave} onClick={()=>void preparePublication()}><Send size={16} aria-hidden="true"/>{t(publishing?'editor_preparing_publication':publishLabel)}</button>}
       </div>
     </div>
     {observationRequired&&<div className="flex flex-wrap items-center gap-2 text-sm">
@@ -333,7 +349,7 @@ function Editor({p,t}:RequestProps){
     {ctx.can_publish&&(selectionAlreadySaved||selectionUncertain)&&<div className="admin-notice flex flex-wrap items-center justify-between gap-3">
       <p>{t(selectionUncertain?'editor_selection_unconfirmed':'editor_selected_pending')}</p><Link className={primary} href={reviewLink}>{t('review_publication')}</Link>
     </div>}
-    {old&&<p className="admin-notice">{t('historical_revision')}</p>}
+    {historical&&<p className="admin-notice">{t('historical_revision')}</p>}
     {locked&&<p role="alert" className="admin-notice admin-notice-warning">{t('document_locked')}</p>}
     {publicationReview&&<ReviewDialog title={t('editor_review_selection')} busy={publishing} close={()=>setPublicationReview(null)}>
       <p className="admin-muted text-sm">{t('editor_select_explanation')}</p>
@@ -346,7 +362,7 @@ function Editor({p,t}:RequestProps){
       </div>
       <div className="flex flex-wrap justify-end gap-2"><button type="button" className={secondary} autoFocus disabled={publishing} onClick={()=>setPublicationReview(null)}>{t('editor_cancel')}</button><button type="button" className={primary} disabled={publishing} onClick={()=>void confirmPublication()}>{t('editor_select_for_review')}</button></div>
     </ReviewDialog>}
-    {current&&<section className={panel+' space-y-3'}><h2 className="font-semibold">{t('compare_current')}</h2><p className="admin-muted text-sm">{t('editor_saved_at')} <time dateTime={current.created_at}>{formattedDate(current.created_at,p.locale)}</time></p><details><summary className="cursor-pointer text-sm">{t('details')}</summary><p className="text-xs break-all"><bdi>{current.revision_id}</bdi> · <bdi>{current.actor_key}</bdi></p></details><Comparison p={p} t={t} left={draft} right={current} leftRevision={dirty?null:confirmed}/><div className="flex flex-wrap gap-2">{ctx.can_edit&&<button className={secondary} disabled={busy||!!pending} onClick={()=>useCurrent(false)}>{t('use_current')}</button>}{ctx.can_edit&&!old&&conflicted&&!current.document_error&&<button className={secondary} disabled={busy||!!pending||locked} onClick={()=>useCurrent(true)}>{t('reconcile_manually')}</button>}{ctx.can_edit&&old&&!invalid&&!locked&&confirmed&&current.revision_id!==confirmed&&<button className={primary} disabled={busy||!!pending} onClick={()=>{if(window.confirm(t('restore_confirm')))void send({...draft,expected_head:current.revision_id,operation_id:crypto.randomUUID()},confirmed)}}>{t('restore_revision')}</button>}<button className={secondary} onClick={()=>setCurrent(null)}>{t('close')}</button></div></section>}
+    {current&&<section className={panel+' space-y-3'}><h2 className="font-semibold">{t('compare_current')}</h2><p className="admin-muted text-sm">{t('editor_saved_at')} <time dateTime={current.created_at}>{formattedDate(current.created_at,p.locale)}</time></p><details><summary className="cursor-pointer text-sm">{t('details')}</summary><p className="text-xs break-all"><bdi>{current.revision_id}</bdi> · <bdi>{current.actor_key}</bdi></p></details><Comparison p={p} t={t} left={draft} right={current} leftRevision={dirty?null:confirmed}/><div className="flex flex-wrap gap-2">{ctx.can_edit&&<button className={secondary} disabled={busy||!!pending} onClick={()=>useCurrent(false)}>{t('use_current')}</button>}{ctx.can_edit&&!historical&&conflicted&&!current.document_error&&<button className={secondary} disabled={busy||!!pending||locked} onClick={()=>useCurrent(true)}>{t('reconcile_manually')}</button>}{ctx.can_edit&&historical&&!dirty&&!invalid&&!locked&&confirmed&&current.revision_id!==confirmed&&<button className={primary} disabled={busy||!!pending} onClick={()=>{if(window.confirm(t('restore_confirm')))void send({...draft,expected_head:current.revision_id,operation_id:crypto.randomUUID()},confirmed)}}>{t('restore_revision')}</button>}<button className={secondary} onClick={()=>setCurrent(null)}>{t('close')}</button></div></section>}
     {invalid?<section className={panel+' space-y-2'}><p role="alert">{t('unsupported_document')}</p><textarea className={input+' min-h-64 font-mono'} dir="ltr" readOnly value={JSON.stringify(draft.document,null,2)} aria-label={t('retained_document')}/></section>:
     <div className="admin-editor-grid">
       <div className="min-w-0 space-y-3">
