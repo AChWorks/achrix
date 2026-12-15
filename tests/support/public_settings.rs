@@ -3,7 +3,7 @@
 use super::{
     A, Application, MakesHttpRequests, Result, SITE_B, TestResponse, db, editorial_action,
 };
-use app::publication::tree::Tree;
+use app::publication::tree::{RetainedArtifact, Tree};
 use serde_json::{Value, json};
 use std::{fs, os::unix::fs::MetadataExt};
 use uuid::Uuid;
@@ -231,10 +231,7 @@ pub(super) async fn root(
     let restricted =
         fs::read_to_string(tree.artifact_path(hidden, "/fixture-publication", "html")?)?;
     assert!(restricted.contains("content=\"noindex, nosnippet\""));
-    assert!(
-        tree.artifact_path(hidden, "/sitemap.xml", "gone")?
-            .is_file()
-    );
+    assert!(tree.retained_artifact(hidden, "/sitemap.xml")? == RetainedArtifact::Gone);
     let robots = fs::read_to_string(tree.artifact_path(hidden, "/robots.txt", "txt")?)?;
     assert!(!robots.contains("Sitemap:"));
     let date = |markup: &str| {
@@ -271,8 +268,7 @@ pub(super) async fn root(
     assert_eq!(shared["robots"]["excluded_bindings"], json!(["/news"]));
     apply(app, session, A).await;
     assert!(
-        tree.artifact_path(tree.active()?.unwrap(), "/robots.txt", "gone")?
-            .is_file()
+        tree.retained_artifact(tree.active()?.unwrap(), "/robots.txt")? == RetainedArtifact::Gone
     );
     select(app, session, A, Value::Null).await;
     apply(app, session, A).await;

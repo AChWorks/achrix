@@ -2,7 +2,7 @@
 //! Actual owning management routes in the disposable two-site fixture.
 use super::*;
 use app::{
-    publication::tree::Tree,
+    publication::tree::{RetainedArtifact, Tree},
     sites::{binding::Binding, catalog},
     themes::model::{ResourceKind, Theme},
 };
@@ -388,7 +388,17 @@ pub(super) async fn run(app: &Application) -> Result<()> {
         std::fs::read(tree.artifact_path(active, &svg_route, "svg")?)?,
         svg
     );
-    let stored_policy = std::fs::read_to_string(tree.artifact_path(active, &svg_route, "csp")?)?;
+    let policy = |root| -> Result<String> {
+        match tree.retained_artifact(root, &svg_route)? {
+            RetainedArtifact::Body {
+                suffix: "svg",
+                policy: Some(value),
+                ..
+            } => Ok(value),
+            _ => Err(laravel::Error::msg("Expected exact retained SVG policy")),
+        }
+    };
+    let stored_policy = policy(active)?;
     assert!(stored_policy.contains(declared));
     assert!(std::fs::read_to_string(tree.artifact_path(active, "/", "html")?)?.contains(declared));
     assert_eq!(
@@ -435,12 +445,9 @@ pub(super) async fn run(app: &Application) -> Result<()> {
         std::fs::metadata(tree.artifact_path(tree.active()?.unwrap(), &js_route, "js")?)?.ino()
     );
     let next = tree.active()?.unwrap();
-    let next_policy = std::fs::read_to_string(tree.artifact_path(next, &svg_route, "csp")?)?;
+    let next_policy = policy(next)?;
     assert!(next_policy.contains(replacement_origin) && !next_policy.contains(declared));
-    assert_eq!(
-        std::fs::read_to_string(tree.artifact_path(active, &svg_route, "csp")?)?,
-        stored_policy
-    );
+    assert_eq!(policy(active)?, stored_policy);
     if let Some(http) = publication_http::PublicHttp::start(&root) {
         assert_eq!(
             http.request(&svg_route, &[])

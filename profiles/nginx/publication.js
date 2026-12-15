@@ -6,7 +6,7 @@ import fs from 'fs';
 import crypto from 'crypto';
 
 const bodyTypes = ['html', 'xml', 'txt', 'css', 'js', 'png', 'jpeg', 'svg', 'webp', 'woff', 'woff2', 'json'];
-const rootIdentity = /^objects\/[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
+const rootIdentity = /^objects-v2\/[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
 
 function missing(error) {
     return error.code === 'ENOENT';
@@ -62,44 +62,49 @@ function serve(r) {
             if (missing(error)) return r.return(404);
             throw error;
         }
-        if (!rootIdentity.test(selected) || !fs.statSync(root + '/' + selected).isDirectory()) {
+        if (!rootIdentity.test(selected)) {
             throw new Error('Invalid selected publication root');
         }
         const hash = crypto.createHash('sha256').update(key).digest('hex');
         const relative = '/' + selected + '/' + hash.slice(0, 2) + '/' + hash.slice(2, 4) + '/' + hash;
         const path = root + relative;
         let retained;
-        try { retained = fs.readFileSync(path + '.key'); }
+        try { retained = fs.readFileSync(path + '.record'); }
         catch (error) {
-            if (missing(error)) return r.return(404);
+            if (missing(error)) {
+                if (!fs.statSync(root + '/' + selected).isDirectory()) throw new Error('Invalid selected publication root');
+                return r.return(404);
+            }
             throw error;
         }
-        if (!retained.equals(Buffer.from(key))) return r.return(404);
-        if (fileExists(path + '.gone')) return r.return(410);
-        if (fileExists(path + '.redirect')) {
-            const target = fs.readFileSync(path + '.redirect', 'utf8');
-            if (!/^https?:\/\//.test(target) || /[\r\n]/.test(target)) {
-                throw new Error('Invalid retained publication redirect');
-            }
+        const split = retained.indexOf(10);
+        if (split < 1) throw new Error('Invalid retained route record');
+        const end = retained.indexOf(10, split + 1);
+        const keyEnd = end === -1 ? retained.length : end;
+        if (!retained.slice(split + 1, keyEnd).equals(Buffer.from(key))) return r.return(404);
+        const type = retained.slice(0, split).toString();
+        if (type === 'gone') {
+            if (end !== -1) throw new Error('Invalid retained Gone record');
+            return r.return(410);
+        }
+        if (type === 'redirect') {
+            if (end === -1) throw new Error('Invalid retained publication redirect');
+            const target = retained.slice(end + 1).toString();
+            if (!/^https?:\/\//.test(target) || /[\r\n]/.test(target)) throw new Error('Invalid retained publication redirect');
             return r.return(308, target);
         }
-        for (let i = 0; i < bodyTypes.length; i++) {
-            const type = bodyTypes[i];
-            if (fileExists(path + '.' + type)) {
-                // Active document policy is part of the same immutable route
-                // leaf, resolved from the already selected root.
-                if (type === 'svg') {
-                    const policy = fs.readFileSync(path + '.csp', 'utf8');
-                    if (!policy.startsWith("default-src 'none';") || /[\r\n]/.test(policy)) {
-                        throw new Error('Invalid retained SVG resource policy');
-                    }
-                    r.variables.achrix_csp = policy;
-                }
-                r.variables.achrix_file = relative + '.' + type;
-                return r.internalRedirect('@achrix_static');
-            }
+        if (!bodyTypes.includes(type)) throw new Error('Invalid retained artifact type');
+        if (type === 'svg') {
+            if (end === -1) throw new Error('Invalid retained SVG resource policy');
+            const policy = retained.slice(end + 1).toString();
+            if (!policy.startsWith("default-src 'none';") || /[\r\n]/.test(policy)) throw new Error('Invalid retained SVG resource policy');
+            r.variables.achrix_csp = policy;
+        } else if (end !== -1) {
+            throw new Error('Unexpected retained route payload');
         }
-        throw new Error('Selected publication key has no artifact');
+        if (!fileExists(path + '.' + type)) throw new Error('Selected publication key has no artifact');
+        r.variables.achrix_file = relative + '.' + type;
+        return r.internalRedirect('@achrix_static');
     } catch (error) {
         r.error('AChrix public route resolution failed: ' + error.message);
         return r.return(503);

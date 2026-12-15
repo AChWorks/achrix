@@ -4,7 +4,7 @@
 use super::{
     render::{self, Entry},
     settings::{self, Settings},
-    tree::{Artifact, Stage, Tree},
+    tree::{Artifact, RetainedArtifact, Stage, Tree},
 };
 use crate::{
     accounts::{self, Principal, SiteCapability},
@@ -686,32 +686,28 @@ impl Plan<'_> {
         };
         // Avoid rewriting an unchanged projection or retained representation.
         let unchanged = if let Some(base) = self.base {
-            let suffix = artifact.suffix()?;
-            if let Ok(file) = self.tree.artifact_path(base, &path, suffix) {
-                match &artifact {
+            match self.tree.retained_artifact(base, &path) {
+                Ok(RetainedArtifact::Gone) => matches!(&artifact, Artifact::Gone),
+                Ok(RetainedArtifact::Redirect(target)) => {
+                    matches!(&artifact, Artifact::Redirect(value) if *value == target)
+                }
+                Ok(RetainedArtifact::Body {
+                    path: file,
+                    suffix,
+                    policy,
+                }) if suffix == artifact.suffix()? => match &artifact {
                     Artifact::Html(v)
                     | Artifact::Xml(v)
                     | Artifact::Text(v)
                     | Artifact::Css(v)
                     | Artifact::Javascript(v) => std::fs::read(file).is_ok_and(|b| b == *v),
-                    Artifact::Gone => file.is_file(),
-                    Artifact::Redirect(target) => {
-                        std::fs::read(file).is_ok_and(|v| v == target.as_bytes())
-                    }
                     Artifact::Image { .. } => file.is_file(),
-                    Artifact::ThemeAsset { policy, .. } => {
-                        file.is_file()
-                            && policy.as_ref().is_none_or(|value| {
-                                self.tree
-                                    .artifact_path(base, &path, "csp")
-                                    .ok()
-                                    .and_then(|file| std::fs::read(file).ok())
-                                    .is_some_and(|bytes| bytes == value.as_bytes())
-                            })
-                    } // exact bytes and associated immutable policy
-                }
-            } else {
-                false
+                    Artifact::ThemeAsset {
+                        policy: expected, ..
+                    } => file.is_file() && *expected == policy,
+                    _ => false,
+                },
+                _ => false,
             }
         } else {
             false

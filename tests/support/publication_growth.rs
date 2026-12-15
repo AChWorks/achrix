@@ -5,7 +5,7 @@ use super::{
     Application, CONTROL, SITE_B, TestResponse, application, editorial_action, login, page, props,
     publication_http, with_review_dependencies, workspace_identity,
 };
-use app::publication::tree::Tree;
+use app::publication::tree::{RetainedArtifact, Tree};
 use laravel::{Result, testing::MakesHttpRequests};
 use serde_json::{Value, json};
 use std::{
@@ -466,7 +466,7 @@ pub(super) async fn run() -> Result<()> {
                 Some(inode(active, "/news/growth-1", "html")?),
                 first_changed_inode
             );
-            assert!(tree.artifact_path(active, &image_route, "gone")?.is_file());
+            assert!(tree.retained_artifact(active, &image_route)? == RetainedArtifact::Gone);
             for (n, _, _) in &shared_posts {
                 let html = read(active, &format!("/news/growth-{n}"), "html")?;
                 assert!(html.contains(&replacement) && !html.contains(&source));

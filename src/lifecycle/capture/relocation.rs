@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MPL-2.0
 //! Same-installation placement relocation. One durable Control intent and
 //! selected-site lease cover both independent components; the native DB
-//! fence and Capture v5 projection/staging remain their owning mechanisms.
+//! fence and Capture v6 projection/staging remain their owning mechanisms.
 use super::{IDENTITY_SQL, Postgres, projection, restore};
 use crate::{
     config::topology::{DatabaseTarget, PoolPlacement, Scope, Topology, parse_id},

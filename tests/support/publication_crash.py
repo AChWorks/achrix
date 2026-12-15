@@ -101,7 +101,7 @@ def interrupt(root, phase, action, operation):
     previous = operation["expected_generation"]
     assert previous == active_generation()
     old_root = pointer()
-    before = set((publication/"objects").iterdir())
+    before = set((publication/"objects-v2").iterdir())
     count = int(sql("SELECT count(*) FROM publication_generations"))
     pid = int(os.environ["ACHRIX_TEST_CRASH_PID"])
     executable = pathlib.Path(os.environ["ACHRIX_TEST_CRASH_EXE"]).resolve(strict=True)
@@ -138,13 +138,13 @@ def interrupt(root, phase, action, operation):
         observed = observation(op)
         if phase == "stage":
             assert observed is None and pointer()==old_root
-            assert set((publication/"objects").iterdir())-before
+            assert set((publication/"objects-v2").iterdir())-before
         else:
             assert observed and observed[0]=="prepared"
             if phase == "prepared":
                 assert pointer()==old_root
             else:
-                assert pointer()=="objects/"+observed[2] and pointer()!=old_root
+                assert pointer()=="objects-v2/"+observed[2] and pointer()!=old_root
         assert active_generation()==previous
         (root/"publication-crash.json").write_text(json.dumps({"phase":phase,"operation":operation,
             "old_root":old_root,"observed":observed,"count":count}))
@@ -173,7 +173,7 @@ def resume(root, action):
     op=str(uuid.UUID(operation["operation_id"]))
     assert active_generation()==operation["expected_generation"]
     assert observation(op)==observed
-    assert pointer()==("objects/"+observed[2] if phase=="selected" else checkpoint["old_root"])
+    assert pointer()==("objects-v2/"+observed[2] if phase=="selected" else checkpoint["old_root"])
     if observed:
         review=action("publication-review")
         assert review["resume_operation"]==operation
@@ -182,13 +182,13 @@ def resume(root, action):
     assert result==action("publication-apply",operation)
     final=observation(op)
     assert final[0]=="confirmed" and final[1]==result["generation"]==active_generation()
-    assert pointer()=="objects/"+final[2]
+    assert pointer()=="objects-v2/"+final[2]
     if observed:
         assert final[1:]==observed[1:]
     assert int(sql("SELECT count(*) FROM publication_generations"))==checkpoint["count"]+1
     route="/crash-"+phase
     digest=hashlib.sha256(route.encode()).hexdigest()
     leaf=publication/"current"/digest[:2]/digest[2:4]
-    assert (leaf/(digest+".key")).read_text()==route
+    assert (leaf/(digest+".record")).read_text()=="html\n"+route
     assert "Process death "+phase in (leaf/(digest+".html")).read_text()
     print("PASS: "+phase+" exact operation retry after real restart; complete active artifact and one confirmed generation")
