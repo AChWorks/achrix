@@ -1233,7 +1233,8 @@ def direct_activation_plan(state, profile, certificates, addresses, *, unit="ngi
                 and previous["addresses"] == list(addresses),
                 "Ingress refresh must retain the reviewed native service, publication and listener identities")
     config = ingress.render(state["native_binding_preview"], state["port"], publication,
-                            profile, certificates, addresses)
+                            profile, certificates, addresses,
+                            gzip_static=ingress.gzip_static_available(native_start[0]))
     record = {"unit": unit, "original_argv": native_start,
               "wrapped_argv": ingress.systemd_reader_command(native_start, publication, launcher),
               "include": str(include), "configuration": config, "dropin": str(dropin),
