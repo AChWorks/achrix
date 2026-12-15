@@ -413,56 +413,51 @@ pub(crate) async fn admit_site(
             .get::<crate::lifecycle::OfflineMaintenance>()
             .is_some();
     let lifecycle_read = lifecycle && !mutation;
-    let expected = if let Some(epoch) = registered_epoch {
-        epoch
-    } else if offline || lifecycle_read {
-        let control = db::connection("control")?;
-        if config.get::<crate::lifecycle::SetupContext>().is_some()
-            && !control.schema().has_table("sites").await?
-        {
-            INITIAL_PLACEMENT_EPOCH
+    let observe_epoch = async || -> Result<i64> {
+        if offline || lifecycle_read {
+            let control = db::connection("control")?;
+            if config.get::<crate::lifecycle::SetupContext>().is_some()
+                && !control.schema().has_table("sites").await?
+            {
+                Ok(INITIAL_PLACEMENT_EPOCH)
+            } else {
+                Ok(
+                    super::catalog::dedicated_placement_on(&control, topology, site)
+                        .await?
+                        .map_or(INITIAL_PLACEMENT_EPOCH, |placement| placement.epoch),
+                )
+            }
         } else {
-            super::catalog::dedicated_placement_on(&control, topology, site)
-                .await?
-                .map_or(INITIAL_PLACEMENT_EPOCH, |placement| placement.epoch)
+            Ok(
+                super::catalog::registered_dedicated_placement(topology, site)
+                    .await?
+                    .ok_or_else(|| laravel::abort(404))?
+                    .epoch,
+            )
         }
-    } else {
-        super::catalog::registered_dedicated_placement(topology, site)
-            .await?
-            .ok_or_else(|| laravel::abort(404))?
-            .epoch
     };
-    // Reobserve the physical owner and enrollment on this very backend.
-    // Read admission never takes a mutation lock merely for a read. A
-    // future shared cutover must drain admitted reads as well as writers.
-    let epoch = if mutation {
-        db::query!(tx, "SELECT public.achrix_lock_site({key}::uuid,{pool}::uuid,{installation}::uuid,{expected})").scalar::<bool>().await?.filter(|admitted|*admitted).map(|_|expected)
-    } else {
-        db::query!(tx, "SELECT e.placement_epoch FROM public.site_enrollments e JOIN public.achrix_ownership o ON o.singleton WHERE e.site_id={key}::uuid AND o.kind='site' AND o.identity={pool}::uuid AND o.installation_id={installation}::uuid AND NOT EXISTS (SELECT 1 FROM public.site_enrollments sibling WHERE sibling.site_id<>e.site_id)").scalar::<i64>().await?
+    let expected = match registered_epoch {
+        Some(epoch) => epoch,
+        None => observe_epoch().await?,
     };
-    if epoch != Some(expected) {
+    // Hold the exact enrollment fence until transaction completion, for
+    // reads as well as mutations. The native routine serializes writers
+    // without excluding ordinary readers; a cutover takes FOR UPDATE.
+    let admitted = db::query!(tx, "SELECT public.achrix_lock_site({key}::uuid,{pool}::uuid,{installation}::uuid,{expected},{mutation})")
+        .scalar::<bool>().await?;
+    if admitted != Some(true) {
         return Err(Error::msg(
             "Physical site enrollment does not match the selected site and placement epoch",
         ));
     }
-    // For a writer, the catalog is observed again after waiting on the
-    // owning gate; an earlier observation is never a retained write grant.
-    if mutation {
-        let placement = if offline {
-            super::catalog::dedicated_placement(topology, site)
-                .await?
-                .map_or(INITIAL_PLACEMENT_EPOCH, |p| p.epoch)
-        } else {
-            super::catalog::registered_dedicated_placement(topology, site)
-                .await?
-                .ok_or_else(|| laravel::abort(404))?
-                .epoch
-        };
-        if placement != expected {
-            return Err(Error::msg(
-                "Effective site placement changed during admission",
-            ));
-        }
+    // Reobserve committed authority after acquiring the physical fence.
+    // Protected reads may inspect an unregistered lifecycle destination;
+    // ordinary reads and writes must still address an enabled assignment.
+    let placement = observe_epoch().await?;
+    if placement != expected {
+        return Err(Error::msg(
+            "Effective site placement changed during admission",
+        ));
     }
     if current.is_some() {
         return Ok(());

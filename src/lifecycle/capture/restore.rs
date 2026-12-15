@@ -445,7 +445,7 @@ fn apply_database(
         // function with PostgreSQL's default PUBLIC execute privilege.
         .args([
             "--command",
-            "REVOKE ALL ON FUNCTION public.achrix_lock_site(uuid,uuid,uuid,bigint) FROM PUBLIC",
+            "REVOKE ALL ON FUNCTION public.achrix_lock_site(uuid,uuid,uuid,bigint,boolean) FROM PUBLIC",
         ]);
     checked(pg, apply, "restore transaction")
 }

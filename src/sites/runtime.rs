@@ -42,15 +42,26 @@ const DOMAIN_SEQUENCES: &str = r"SELECT DISTINCT seq.oid,seq.relname
 pub(crate) const CURRENT_SITE_BODY: &str =
     "SELECT nullif(current_setting('achrix.site_id', true), '')::uuid";
 pub(crate) const LOCK_SITE_BODY: &str = r"
-        DECLARE admitted boolean;
         BEGIN
-            SELECT true INTO admitted
-            FROM public.site_enrollments e JOIN public.achrix_ownership o ON o.singleton
-            WHERE e.site_id=wanted_site AND e.placement_epoch=wanted_epoch
-              AND o.kind='site' AND o.identity=wanted_pool AND o.installation_id=wanted_installation
-              AND NOT EXISTS(SELECT 1 FROM public.site_enrollments sibling WHERE sibling.site_id<>e.site_id)
-            FOR UPDATE OF e;
-            RETURN coalesce(admitted,false);
+            -- Ordinary readers and serialized domain writers can coexist.
+            -- A physical placement transition must acquire FOR UPDATE on
+            -- this exact enrollment before changing its epoch/authority.
+            IF wanted_mutation THEN
+                PERFORM 1 FROM public.site_enrollments
+                    WHERE site_id=wanted_site AND placement_epoch=wanted_epoch
+                    FOR NO KEY UPDATE;
+            ELSE
+                PERFORM 1 FROM public.site_enrollments
+                    WHERE site_id=wanted_site AND placement_epoch=wanted_epoch
+                    FOR KEY SHARE;
+            END IF;
+            IF NOT FOUND THEN RETURN false; END IF;
+            RETURN EXISTS(
+                SELECT 1 FROM public.site_enrollments e JOIN public.achrix_ownership o ON o.singleton
+                WHERE e.site_id=wanted_site AND e.placement_epoch=wanted_epoch
+                  AND o.kind='site' AND o.identity=wanted_pool AND o.installation_id=wanted_installation
+                  AND NOT EXISTS(SELECT 1 FROM public.site_enrollments sibling WHERE sibling.site_id<>e.site_id)
+            );
         END
 ";
 
@@ -111,9 +122,11 @@ pub(crate) async fn provision(
 ) -> Result<()> {
     // pg_dump intentionally omits ACLs. Restore must also remove the
     // default PUBLIC execute privilege before giving a specific role access.
-    tx.query("REVOKE ALL ON FUNCTION public.achrix_lock_site(uuid,uuid,uuid,bigint) FROM PUBLIC")
-        .statement()
-        .await?;
+    tx.query(
+        "REVOKE ALL ON FUNCTION public.achrix_lock_site(uuid,uuid,uuid,bigint,boolean) FROM PUBLIC",
+    )
+    .statement()
+    .await?;
     let runtime = db::manager().connect(topology.runtime_config(site)?)?;
     let selected = restricted_identity(&runtime).await?;
     require_target(&selected.target, tx.query(TARGET).scalar::<String>().await?)?;
@@ -132,7 +145,7 @@ pub(crate) async fn provision(
         BEGIN
             EXECUTE format('GRANT USAGE ON SCHEMA public TO %I',grantee);
             EXECUTE format('GRANT SELECT ON public.achrix_ownership,public.site_enrollments,public.migrations TO %I',grantee);
-            EXECUTE format('GRANT EXECUTE ON FUNCTION public.achrix_lock_site(uuid,uuid,uuid,bigint) TO %I',grantee);
+            EXECUTE format('GRANT EXECUTE ON FUNCTION public.achrix_lock_site(uuid,uuid,uuid,bigint,boolean) TO %I',grantee);
             FOR relation IN SELECT c.relname
                 FROM pg_class c JOIN pg_namespace n ON n.oid=c.relnamespace
                 WHERE n.nspname='public' AND c.relkind='r'
@@ -220,7 +233,7 @@ async fn verify_identity(connection: &Connection) -> Result<String> {
         AND EXISTS(
             SELECT 1 FROM pg_proc p JOIN pg_language l ON l.oid=p.prolang
             JOIN pg_database d ON d.datname=current_database()
-            WHERE p.oid=to_regprocedure('public.achrix_lock_site(uuid,uuid,uuid,bigint)')
+            WHERE p.oid=to_regprocedure('public.achrix_lock_site(uuid,uuid,uuid,bigint,boolean)')
               AND p.proowner=d.datdba AND p.prosecdef AND p.provolatile='v'
               AND l.lanname='plpgsql' AND p.prorettype='boolean'::regtype
               AND p.proconfig=ARRAY['search_path=pg_catalog, pg_temp']
@@ -232,7 +245,7 @@ async fn verify_identity(connection: &Connection) -> Result<String> {
         AND NOT EXISTS(
             SELECT 1 FROM pg_proc p JOIN pg_namespace n ON n.oid=p.pronamespace
             WHERE n.nspname='public' AND p.prosecdef
-              AND p.oid<>to_regprocedure('public.achrix_lock_site(uuid,uuid,uuid,bigint)')
+              AND p.oid<>to_regprocedure('public.achrix_lock_site(uuid,uuid,uuid,bigint,boolean)')
               AND has_function_privilege(p.oid,'EXECUTE')
         )),false) AS grants_valid
     "))).bind(CURRENT_SITE_BODY).bind(LOCK_SITE_BODY).select_one_as().await?

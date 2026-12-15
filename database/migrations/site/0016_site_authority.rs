@@ -24,7 +24,7 @@ pub async fn migrate(tx: &mut Transaction<'_>) -> laravel::Result<()> {
         $policy$
     ").statement().await?;
     tx.query(laravel::db::AssertSqlSafe(format!(r"
-        CREATE FUNCTION public.achrix_lock_site(wanted_site uuid,wanted_pool uuid,wanted_installation uuid,wanted_epoch bigint)
+        CREATE FUNCTION public.achrix_lock_site(wanted_site uuid,wanted_pool uuid,wanted_installation uuid,wanted_epoch bigint,wanted_mutation boolean)
         RETURNS boolean LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog,pg_temp AS $lock${}$lock$
     ",crate::sites::runtime::LOCK_SITE_BODY))).statement().await?;
     let config = laravel::config();

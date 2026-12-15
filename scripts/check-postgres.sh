@@ -422,7 +422,7 @@ migrate control
 test "$(admin -At -d "${prefix}_control" -c "SELECT public_base_path='/' AND management_base_path='/' FROM sites WHERE id='$a'")" = t
 test "$(admin -At -d "${prefix}_control" -c 'SELECT idle_minutes FROM interactive_session_defaults')" = 129600
 # Reenter the previous common migration prefix before initial site setup.
-admin -d "${prefix}_a" -c "DROP FUNCTION public.achrix_lock_site(uuid,uuid,uuid,bigint); DROP TABLE theme_state, theme_revisions, themes, theme_assets, public_settings_state, public_settings_revisions, editorial_edit_locks, publication_operations, publication_collections, publication_routes, publication_content, publication_state, publication_generations, publication_edges, publication_nodes, editorial_revision_media, media_representations, media_sources, media_assets, editorial_receipts, editorial_revisions, editorial_content CASCADE; DROP TABLE account_shared_link_history, accounts, credentials; DELETE FROM migrations WHERE migration IN ('0003_accounts','0007_editorial','0008_publication','0009_editorial_locks','0010_media_version_lookup','0011_public_settings','0012_theme_author','0013_themes','0015_shared_link_provenance','0016_site_authority')" >/dev/null
+admin -d "${prefix}_a" -c "DROP FUNCTION public.achrix_lock_site(uuid,uuid,uuid,bigint,boolean); DROP TABLE theme_state, theme_revisions, themes, theme_assets, public_settings_state, public_settings_revisions, editorial_edit_locks, publication_operations, publication_collections, publication_routes, publication_content, publication_state, publication_generations, publication_edges, publication_nodes, editorial_revision_media, media_representations, media_sources, media_assets, editorial_receipts, editorial_revisions, editorial_content CASCADE; DROP TABLE account_shared_link_history, accounts, credentials; DELETE FROM migrations WHERE migration IN ('0003_accounts','0007_editorial','0008_publication','0009_editorial_locks','0010_media_version_lookup','0011_public_settings','0012_theme_author','0013_themes','0015_shared_link_provenance','0016_site_authority')" >/dev/null
 migrate "site:$a"
 # Exercise the actual one-site configuration before registration of B or
 # creation of a Control administrator. The CLI is registered in the installed
@@ -566,9 +566,9 @@ expect_failure runtime-registered-owner-membership "independent restricted Postg
 expect_failure runtime-host-owner-membership "independent restricted PostgreSQL login" "$app" achrix:host-plan
 ordinary_runtime_refusal "independent restricted PostgreSQL login"
 admin -d postgres -c "REVOKE ${prefix}_control FROM $role" >/dev/null
-admin -d "${prefix}_a" -c "GRANT EXECUTE ON FUNCTION public.achrix_lock_site(uuid,uuid,uuid,bigint) TO PUBLIC" >/dev/null
+admin -d "${prefix}_a" -c "GRANT EXECUTE ON FUNCTION public.achrix_lock_site(uuid,uuid,uuid,bigint,boolean) TO PUBLIC" >/dev/null
 expect_failure runtime-public-lock-grant "grants or RLS policy coverage differ" "$app" achrix:ready --site "$a"
-admin -d "${prefix}_a" -c "REVOKE EXECUTE ON FUNCTION public.achrix_lock_site(uuid,uuid,uuid,bigint) FROM PUBLIC" >/dev/null
+admin -d "${prefix}_a" -c "REVOKE EXECUTE ON FUNCTION public.achrix_lock_site(uuid,uuid,uuid,bigint,boolean) FROM PUBLIC" >/dev/null
 admin -d "${prefix}_a" -c "ALTER FUNCTION public.achrix_current_site() SECURITY DEFINER" >/dev/null
 expect_failure runtime-context-function-drift "grants or RLS policy coverage differ" "$app" achrix:ready --site "$a"
 admin -d "${prefix}_a" -c "ALTER FUNCTION public.achrix_current_site() SECURITY INVOKER" >/dev/null
@@ -595,13 +595,14 @@ admin -d "${prefix}_b" -c "UPDATE migrations SET migration='0001_physical_owners
 "$app" achrix:ready
 # The Control and A prefixes were exercised before initial setup. Reenter
 # B's previous common prefix without touching the retained A administrator.
-admin -d "${prefix}_b" -c "DROP FUNCTION public.achrix_lock_site(uuid,uuid,uuid,bigint); DROP TABLE theme_state, theme_revisions, themes, theme_assets, public_settings_state, public_settings_revisions, editorial_edit_locks, publication_operations, publication_collections, publication_routes, publication_content, publication_state, publication_generations, publication_edges, publication_nodes, editorial_revision_media, media_representations, media_sources, media_assets, editorial_receipts, editorial_revisions, editorial_content CASCADE; DROP TABLE account_shared_link_history, accounts, credentials; DELETE FROM migrations WHERE migration IN ('0003_accounts','0007_editorial','0008_publication','0009_editorial_locks','0010_media_version_lookup','0011_public_settings','0012_theme_author','0013_themes','0015_shared_link_provenance','0016_site_authority')" >/dev/null
+admin -d "${prefix}_b" -c "DROP FUNCTION public.achrix_lock_site(uuid,uuid,uuid,bigint,boolean); DROP TABLE theme_state, theme_revisions, themes, theme_assets, public_settings_state, public_settings_revisions, editorial_edit_locks, publication_operations, publication_collections, publication_routes, publication_content, publication_state, publication_generations, publication_edges, publication_nodes, editorial_revision_media, media_representations, media_sources, media_assets, editorial_receipts, editorial_revisions, editorial_content CASCADE; DROP TABLE account_shared_link_history, accounts, credentials; DELETE FROM migrations WHERE migration IN ('0003_accounts','0007_editorial','0008_publication','0009_editorial_locks','0010_media_version_lookup','0011_public_settings','0012_theme_author','0013_themes','0015_shared_link_provenance','0016_site_authority')" >/dev/null
 migrate "site:$b"
 test "$(admin -At -d "${prefix}_control" -c 'SELECT count(*) FROM sites')" = 2
 test "$(admin -At -d "${prefix}_a" -c 'SELECT identity FROM achrix_ownership')" = "$pool_a"
 test "$(cat "$work/a/retained.txt")" = site-data
 # Exercise product account operations and native guard against these actual
 # databases. Representative fixture-only routes are absent from the installed binary.
+cargo test --locked --lib postgres_read_fence -- --ignored --nocapture
 BCRYPT_ROUNDS=4 cargo test --locked --test accounts postgres_accounts -- --ignored --nocapture
 cargo test --locked --test ingress_sessions postgres_ingress_sessions -- --ignored --nocapture
 test "$(admin -At -d "${prefix}_control" -c "SELECT count(*) FROM credentials WHERE login='owner-shared'")" = 1

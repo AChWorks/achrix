@@ -348,7 +348,7 @@ async fn gated_request(
                     let topology=config.section::<Topology>();
                     let pool=topology.site_data_pool(site)?.to_string();
                     let installation=topology.identity(Scope::Control).to_string();
-                    assert_eq!(db::query!(tx,"SELECT public.achrix_lock_site({key}::uuid,{pool}::uuid,{installation}::uuid,1)").scalar::<bool>().await?,Some(true));
+                    assert_eq!(db::query!(tx,"SELECT public.achrix_lock_site({key}::uuid,{pool}::uuid,{installation}::uuid,1,true)").scalar::<bool>().await?,Some(true));
                 }
                 db::query!(tx,"SELECT set_config('achrix.site_id',{key},true)").scalar::<String>().await?;
             }

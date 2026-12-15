@@ -90,3 +90,125 @@ impl Data {
         .await
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use laravel::{config::Env, db, task, time::ToSpan};
+    use std::{
+        path::PathBuf,
+        sync::{
+            Arc,
+            atomic::{AtomicBool, AtomicI32, Ordering},
+        },
+    };
+
+    #[laravel::test]
+    #[ignore = "requires registered site A in the disposable PostgreSQL fixture"]
+    async fn postgres_read_fence() -> Result<()> {
+        assert_eq!(std::env::var("ACHRIX_TEST_POSTGRES").as_deref(), Ok("1"));
+        let path = PathBuf::from(std::env::var("ACHRIX_TOPOLOGY_FILE").unwrap());
+        let app = crate::app::configure(
+            Env::from_process(),
+            Topology::load(&path)?,
+            None,
+            false,
+            path,
+        )?
+        .create();
+        let key = "10000000-0000-4000-8000-000000000002";
+        let scope = Scope::Site(Uuid::parse_str(key).unwrap());
+        app.scope(async || {
+            let owner = database_connection(scope)?;
+            let entered = Arc::new(AtomicI32::new(0));
+            let released = Arc::new(AtomicBool::new(false));
+            let read = task::spawn({
+                let entered = entered.clone();
+                let released = released.clone();
+                async move {
+                    Data::registered(scope).await?.read(async |connection| {
+                        // Pause after actual admission and a scoped domain query,
+                        // not before privilege verification or on a table lock.
+                        assert!(connection.query("SELECT count(*) FROM accounts").scalar::<i64>().await?.is_some());
+                        let pid = connection.query("SELECT pg_backend_pid()").scalar::<i32>().await?.unwrap();
+                        entered.store(pid, Ordering::Release);
+                        task::timeout(15.seconds(), async {
+                            while !released.load(Ordering::Acquire) {
+                                task::sleep(10.milliseconds()).await;
+                            }
+                        }).await?;
+                        Ok(())
+                    }).await
+                }
+            });
+            let pid = task::timeout(8.seconds(), async {
+                loop {
+                    let pid = entered.load(Ordering::Acquire);
+                    if pid > 0 { return pid; }
+                    task::sleep(10.milliseconds()).await;
+                }
+            }).await.map_err(|e| e.context("waiting for admitted domain read"))?;
+            // Ordinary writers serialize with writers, not with admitted reads.
+            task::timeout(8.seconds(), Data::registered(scope).await?.transaction(async |_, tx| {
+                assert!(tx.query("SELECT count(*) FROM accounts").scalar::<i64>().await?.is_some());
+                Ok(())
+            })).await.map_err(|e| e.context("waiting for ordinary mutation"))??;
+            let fence = task::spawn({
+                let owner = owner.clone();
+                async move {
+                    owner.transaction(async |tx| {
+                        assert_eq!(db::query!(tx, "SELECT placement_epoch FROM public.site_enrollments WHERE site_id={key}::uuid FOR UPDATE").scalar::<i64>().await?, Some(1));
+                        db::query!(tx, "UPDATE public.site_enrollments SET placement_epoch=2 WHERE site_id={key}::uuid").statement().await?;
+                        Ok::<(), laravel::Error>(())
+                    }).await
+                }
+            });
+            task::timeout(8.seconds(), async {
+                loop {
+                    if db::query!(owner, "SELECT EXISTS(SELECT 1 FROM pg_locks WHERE NOT granted AND {pid}=ANY(pg_blocking_pids(pid)))").scalar::<bool>().await?.unwrap_or(false) {
+                        return Ok::<(), laravel::Error>(());
+                    }
+                    task::sleep(10.milliseconds()).await;
+                }
+            }).await.map_err(|e| e.context("waiting for exclusive placement fence"))??;
+            released.store(true, Ordering::Release);
+            task::timeout(8.seconds(), read).await???;
+            task::timeout(8.seconds(), fence).await???;
+            let result = Data::registered(scope).await?.read(async |_| Ok(())).await;
+            assert!(result.expect_err("old physical epoch must fail").to_string().contains("Physical site enrollment"));
+            owner.transaction(async |tx| {
+                db::query!(tx, "SELECT placement_epoch FROM public.site_enrollments WHERE site_id={key}::uuid FOR UPDATE").scalar::<i64>().await?;
+                db::query!(tx, "UPDATE public.site_enrollments SET placement_epoch=1 WHERE site_id={key}::uuid").statement().await?;
+                Ok::<(), laravel::Error>(())
+            }).await?;
+            // Recheck the Control epoch after waiting for the physical row.
+            let mut gate = owner.begin().await?;
+            db::query!(gate, "SELECT placement_epoch FROM public.site_enrollments WHERE site_id={key}::uuid FOR UPDATE").scalar::<i64>().await?;
+            let pending = task::spawn(async move {
+                Data::registered(scope).await?.read(async |_| Ok(())).await
+            });
+            task::timeout(8.seconds(), async {
+                loop {
+                    if gate.query("SELECT EXISTS(SELECT 1 FROM pg_locks WHERE NOT granted AND pg_backend_pid()=ANY(pg_blocking_pids(pid)))").scalar::<bool>().await?.unwrap_or(false) {
+                        return Ok::<(), laravel::Error>(());
+                    }
+                    task::sleep(10.milliseconds()).await;
+                }
+            }).await.map_err(|e| e.context("waiting for ordinary read at placement fence"))??;
+            let control = db::connection("control")?;
+            db::query!(control, "UPDATE public.sites SET data_epoch=2 WHERE id={key}::uuid").statement().await?;
+            gate.rollback().await?;
+            let observed = task::timeout(8.seconds(), pending).await??;
+            db::query!(control, "UPDATE public.sites SET data_epoch=1 WHERE id={key}::uuid").statement().await?;
+            assert!(observed.expect_err("stale Control observation must fail").to_string().contains("Effective site placement changed during admission"));
+            Data::registered(scope).await?.read(async |connection| {
+                assert!(connection.query("SELECT count(*) FROM accounts").scalar::<i64>().await?.is_some());
+                Ok(())
+            }).await
+        }).await?;
+        println!(
+            "PASS: actual native domain read and ordinary writer coexist; exclusive placement drains reads; stale physical and Control epochs refused"
+        );
+        Ok(())
+    }
+}
