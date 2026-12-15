@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: MPL-2.0
 use crate::{
-    config::topology::{Scope, Topology, database_connection},
+    config::topology::{
+        DatabaseTarget, SchemaKind, Scope, Topology, database_connection, parse_id,
+    },
     sites::migrations,
 };
 use laravel::{
@@ -246,7 +248,13 @@ pub(crate) async fn inspect_at_epoch(
     epoch: i64,
 ) -> Result<migrations::Progress> {
     require_owned_role(connection).await?;
-    let progress = inspect_physical(connection, topology, scope, allow_initial).await?;
+    let progress = inspect_physical(
+        connection,
+        topology,
+        topology.database_target(scope)?,
+        allow_initial,
+    )
+    .await?;
     if let Scope::Site(site) = scope
         && progress.has("0001_physical_ownership")
     {
@@ -270,7 +278,7 @@ pub(crate) async fn inspect_site_preparation(
     let progress = inspect_physical(
         connection,
         topology,
-        Scope::Site(site),
+        topology.database_target(Scope::Site(site))?,
         allow_initial && !registered,
     )
     .await?;
@@ -336,10 +344,80 @@ pub(crate) async fn enroll_initial(
     }).await
 }
 
+/// Inspect the physical target independently of logical site creation.
+/// The current dedicated profile requires exact retained Control claims
+/// and enrollment, even if a different site's proposed binding points at
+/// this pool. An unclaimed, empty pool may be migrated without any site.
+pub(crate) async fn inspect_pool_migration(
+    connection: &Connection,
+    control: &Connection,
+    topology: &Topology,
+    pool: uuid::Uuid,
+    control_catalog: bool,
+    allow_initial: bool,
+) -> Result<migrations::Progress> {
+    require_owned_role(connection).await?;
+    let claims = if control_catalog {
+        super::catalog::pool_claims_on(control, pool).await?
+    } else {
+        Vec::new()
+    };
+    if claims.len() > 1 {
+        return Err(Error::msg(
+            "Dedicated data pool has competing retained Control assignments",
+        ));
+    }
+    let progress = inspect_physical(
+        connection,
+        topology,
+        DatabaseTarget::SitePool(pool),
+        allow_initial && claims.is_empty(),
+    )
+    .await?;
+    if !progress.has("0001_physical_ownership") {
+        return Ok(progress);
+    }
+    if let Some(claim) = claims.first() {
+        let site = claim.site_id()?;
+        claim.verify_binding(topology, site)?;
+        inspect_enrollment(connection, site, claim.epoch, false).await?;
+    } else {
+        // A retained prepared enrollment must still be the exact
+        // unregistered site proposed for this pool, not an orphan or
+        // a site committed to a different physical placement.
+        let rows = connection.query("SELECT site_id::text AS site, placement_epoch AS epoch FROM public.site_enrollments").select().await?;
+        if rows.len() > 1 {
+            return Err(Error::msg(
+                "Physical site enrollment does not match the selected dedicated pool",
+            ));
+        }
+        if let Some(row) = rows.first() {
+            let site = parse_id(&row.try_get::<String>("site")?)?;
+            let epoch: i64 = row.try_get("epoch")?;
+            if topology.site_data_pool(site).ok() != Some(pool) || epoch != INITIAL_PLACEMENT_EPOCH
+            {
+                return Err(Error::msg(
+                    "Physical site enrollment does not match the selected dedicated pool",
+                ));
+            }
+            if control_catalog
+                && super::catalog::dedicated_placement_on(control, topology, site)
+                    .await?
+                    .is_some()
+            {
+                return Err(Error::msg(
+                    "Prepared physical site enrollment conflicts with retained Control placement",
+                ));
+            }
+        }
+    }
+    Ok(progress)
+}
+
 async fn inspect_physical(
     connection: &Connection,
     topology: &Topology,
-    scope: Scope,
+    target: DatabaseTarget,
     allow_initial: bool,
 ) -> Result<migrations::Progress> {
     if !connection.schema().has_table("achrix_ownership").await? {
@@ -350,7 +428,7 @@ async fn inspect_physical(
             )));
         }
         verify_initial_baseline(connection).await?;
-        return Ok(migrations::Progress::empty(scope));
+        return Ok(migrations::Progress::empty(target.schema()));
     }
     let ownership: Ownership = connection
         .query(
@@ -359,8 +437,8 @@ async fn inspect_physical(
         .select_one_as()
         .await?
         .ok_or_else(|| Error::msg("Database ownership record missing"))?;
-    if ownership.kind != scope.kind()
-        || ownership.identity != topology.database_identity(scope)?.to_string()
+    if ownership.kind != target.schema().kind()
+        || ownership.identity != topology.target_identity(target)?.to_string()
         || ownership.installation != topology.identity(Scope::Control).to_string()
     {
         return Err(Error::msg(format!(
@@ -368,8 +446,8 @@ async fn inspect_physical(
             connection.name()
         )));
     }
-    let progress = migrations::progress(connection, scope).await?;
-    if progress.ready() && scope == Scope::Control {
+    let progress = migrations::progress(connection, target.schema()).await?;
+    if progress.ready() && target == DatabaseTarget::Control {
         connection.query("SELECT id, public_origin, public_base_path, management_origin, management_base_path, enabled, preview_origin, data_pool_id, data_epoch FROM public.sites WHERE false")
             .select().await.map_err(|e| e.context("Incompatible Control catalog"))?;
     }
@@ -481,7 +559,7 @@ pub(crate) async fn admit_site(
     // native history on the very same backend, including nested calls.
     if !lifecycle {
         super::runtime::verify(connection).await?;
-        migrations::require_current(connection, Scope::Site(site)).await?;
+        migrations::require_current(connection, SchemaKind::Site).await?;
     }
     let offline = lifecycle
         && config

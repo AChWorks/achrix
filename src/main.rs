@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MPL-2.0
-use app::config::topology::{Scope, Topology};
+use app::config::topology::{DatabaseTarget, Topology};
 use laravel::{Error, Result, config::Env};
 use std::{io::Read, path::PathBuf, process::ExitCode};
 
@@ -79,10 +79,10 @@ fn run() -> Result<ExitCode> {
         ));
     }
     let target = match (migration, env.get::<String>("ACHRIX_MIGRATION_TARGET")) {
-        (true, Some(value)) => Some(Scope::parse(&value)?),
+        (true, Some(value)) => Some(DatabaseTarget::parse(&value)?),
         (true, None) => {
             return Err(Error::msg(
-                "Set ACHRIX_MIGRATION_TARGET to control or site:<UUID>",
+                "Set ACHRIX_MIGRATION_TARGET to control or site-pool:<UUID>",
             ));
         }
         (false, Some(_)) => {

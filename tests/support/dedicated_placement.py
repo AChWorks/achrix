@@ -60,8 +60,8 @@ def send(process, statement):
 
 
 run(0, ["migrate", "--force"], ACHRIX_MIGRATION_TARGET="control")
-for index, site in enumerate(sites):
-    run(index, ["migrate", "--force"], ACHRIX_MIGRATION_TARGET=f"site:{site}")
+for index in range(len(sites)):
+    run(index, ["migrate", "--force"], ACHRIX_MIGRATION_TARGET=f"site-pool:{pool}")
 assert sql("SELECT count(*) FROM sites") == "0"
 for label in ("a", "b"):
     prepared = subprocess.check_output(
@@ -104,7 +104,7 @@ try:
     # compensating write to the losing target or a new Control assignment.
     run(winner, registration(winner))
     run(winner, ["achrix:ready", "--site", sites[winner]])
-    run(winner, ["migrate", "--force"], ACHRIX_MIGRATION_TARGET=f"site:{sites[winner]}")
+    run(winner, ["migrate", "--force"], ACHRIX_MIGRATION_TARGET=f"site-pool:{pool}")
     assert sql("SELECT count(*) FROM sites") == "1"
     for index, label in enumerate(("a", "b")):
         row = subprocess.check_output(

@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MPL-2.0
-use app::config::topology::{Scope, Topology};
+use app::config::topology::{DatabaseTarget, Scope, Topology};
 use serde_json::json;
 use uuid::Uuid;
 
@@ -44,14 +44,30 @@ fn explicit_scope_and_migration_compositions() {
     let runtime = topology.database(None).unwrap();
     assert_eq!(runtime.default, "control");
     assert_eq!(runtime.connections.len(), 5);
-    let migration = topology.database(Some(scope)).unwrap();
+    let migration = topology
+        .database(Some(topology.database_target(scope).unwrap()))
+        .unwrap();
     assert_eq!(scope.key(), format!("site:{A}"));
     assert_eq!(migration.default, topology.connection_name(scope).unwrap());
     assert_eq!(migration.default, format!("site-pool:{POOL_A}"));
     assert_ne!(scope.key(), migration.default);
+    let target = DatabaseTarget::parse(&format!("site-pool:{POOL_A}")).unwrap();
+    assert_eq!(target, topology.database_target(scope).unwrap());
+    assert!(DatabaseTarget::parse(&scope.key()).is_err());
+    // A configured physical pool is independently migratable without
+    // any logical site binding; its native registry has exactly one owner.
+    let unbound = self::topology(json!([])).unwrap();
+    let prepared = unbound.database(Some(target)).unwrap();
+    assert_eq!(prepared.default, target.key());
+    assert_eq!(prepared.connections.len(), 1);
+
     assert_eq!(migration.connections.len(), 1);
     assert!(!migration.connections.contains_key("control"));
-    assert!(topology.database(Some(Scope::Site(Uuid::nil()))).is_err());
+    assert!(
+        topology
+            .database(Some(DatabaseTarget::SitePool(Uuid::nil())))
+            .is_err()
+    );
 }
 
 #[test]
@@ -68,8 +84,14 @@ fn native_pool_registry_is_independent_of_logical_sites() {
     // Control plus each configured owner/runtime pair; B does not add a pool.
     assert_eq!(runtime.connections.len(), 5);
     assert_eq!(
-        topology.database(Some(a)).unwrap().default,
-        topology.database(Some(b)).unwrap().default
+        topology
+            .database(Some(topology.database_target(a).unwrap()))
+            .unwrap()
+            .default,
+        topology
+            .database(Some(topology.database_target(b).unwrap()))
+            .unwrap()
+            .default
     );
     assert_eq!(
         topology.site_data_pool(A.parse().unwrap()).unwrap(),
@@ -104,7 +126,11 @@ fn serving_composition_excludes_configured_site_owner_connections() {
     assert!(!database.connections.contains_key(&owner));
     assert!(database.connections.contains_key(&runtime));
     assert!(database.connections.contains_key("control"));
-    assert!(serving.database(Some(scope)).is_err());
+    assert!(
+        serving
+            .database(Some(serving.database_target(scope).unwrap()))
+            .is_err()
+    );
 }
 
 #[test]

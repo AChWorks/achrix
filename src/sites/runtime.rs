@@ -110,8 +110,8 @@ fn require_target(selected: &str, owner: Option<String>) -> Result<()> {
 
 /// Check the independently authenticated role and exact target before
 /// protected schema/data effects. Recheck during the actual grant transaction.
-pub(crate) async fn preflight(topology: &Topology, site: Uuid, owner: &Connection) -> Result<()> {
-    let runtime = db::manager().connect(topology.runtime_config(site)?)?;
+pub(crate) async fn preflight(topology: &Topology, pool: Uuid, owner: &Connection) -> Result<()> {
+    let runtime = db::manager().connect(topology.runtime_config(pool)?)?;
     let selected = restricted_identity(&runtime).await?;
     require_target(
         &selected.target,
@@ -123,7 +123,7 @@ pub(crate) async fn preflight(topology: &Topology, site: Uuid, owner: &Connectio
 pub(crate) async fn provision(
     tx: &mut Transaction<'_>,
     topology: &Topology,
-    site: Uuid,
+    pool: Uuid,
 ) -> Result<()> {
     // pg_dump intentionally omits ACLs. Restore must also remove the
     // default PUBLIC execute privilege before giving a specific role access.
@@ -132,7 +132,7 @@ pub(crate) async fn provision(
     )
     .statement()
     .await?;
-    let runtime = db::manager().connect(topology.runtime_config(site)?)?;
+    let runtime = db::manager().connect(topology.runtime_config(pool)?)?;
     let selected = restricted_identity(&runtime).await?;
     require_target(&selected.target, tx.query(TARGET).scalar::<String>().await?)?;
     let role = selected.role;

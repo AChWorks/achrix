@@ -5,12 +5,12 @@ pub async fn migrate(tx: &mut Transaction<'_>) -> laravel::Result<()> {
     tx.query("CREATE TABLE achrix_ownership (singleton boolean PRIMARY KEY DEFAULT true CHECK (singleton), kind text NOT NULL CHECK (kind IN ('control', 'site')), identity uuid NOT NULL, installation_id uuid NOT NULL)").statement().await?;
     let config = laravel::config();
     let target = config.section::<crate::app::MigrationTarget>();
-    let kind = target.scope.kind();
+    let kind = target.target.schema().kind();
     let identity = target.identity.to_string();
     let installation = config.section::<crate::config::topology::Topology>()
         .identity(crate::config::topology::Scope::Control).to_string();
     laravel::db::query!(tx, "INSERT INTO achrix_ownership (kind, identity, installation_id) VALUES ({kind}, {identity}::uuid, {installation}::uuid)").insert().await?;
-    if matches!(target.scope, crate::config::topology::Scope::Site(_)) {
+    if matches!(target.target, crate::config::topology::DatabaseTarget::SitePool(_)) {
         // Physical schema initialization does not claim a logical site.
         // Enrollment and its initial domain state belong to registration.
         tx.query("CREATE TABLE site_enrollments (site_id uuid PRIMARY KEY, placement_epoch bigint NOT NULL CHECK (placement_epoch > 0))").statement().await?;

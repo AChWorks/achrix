@@ -6,7 +6,7 @@
 //! unrelated retained data. No registration, access grant or activation.
 use super::{DATABASE, Manifest, PRIVATE, PUBLICATION, Postgres, open_capture, zip_error};
 use crate::{
-    config::topology::{Scope, Topology, database_connection},
+    config::topology::{SchemaKind, Scope, Topology, database_connection},
     digest,
     lifecycle::OfflineMaintenance,
     sites::{catalog, migrations, ownership, private_root},
@@ -317,7 +317,7 @@ fn validate_manifest(
             "Capture does not identify this site in an independent source installation",
         ));
     }
-    if manifest.migrations != migrations::expected(Scope::Site(site)) {
+    if manifest.migrations != migrations::expected(SchemaKind::Site) {
         return Err(Error::msg(
             "Capture native migration history differs from this build; select a compatible build",
         ));
@@ -604,7 +604,7 @@ pub(crate) async fn review(site: Uuid, bundle: PathBuf, expected: String) -> Res
     } else {
         ownership::verify_ready(topology, scope).await?;
     }
-    crate::sites::runtime::preflight(topology, site, &connection).await?;
+    crate::sites::runtime::preflight(topology, topology.site_data_pool(site)?, &connection).await?;
     inspect_root(&private_root, phase != "empty")?;
     if let Some(root) = &publication_root {
         inspect_root(root, phase != "empty")?;
@@ -748,7 +748,7 @@ pub(crate) async fn restore(
         ));
     }
     connection
-        .transaction(async |tx| crate::sites::runtime::provision(tx, topology, site).await)
+        .transaction(async |tx| crate::sites::runtime::provision(tx, topology, pool).await)
         .await?;
     ownership::verify_runtime_profile(topology, site).await?;
     task::spawn_blocking(move || -> Result<()> {

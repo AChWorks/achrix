@@ -252,7 +252,7 @@ async fn postgres_guided_setup() -> Result<()> {
     // Simulate interruption after the ordinary native migration and site
     // registration phases, before the operator has created the administrator.
     // Only the new disposable site is initialized by these direct commands.
-    let (expanded_path, _) = configuration("GUIDED_EXPANDED_TOPOLOGY_FILE");
+    let (expanded_path, expanded_topology) = configuration("GUIDED_EXPANDED_TOPOLOGY_FILE");
     let execute = |args: &[&str], target: Option<String>| {
         let mut command = std::process::Command::new(env!("CARGO_BIN_EXE_achrix"));
         command
@@ -273,7 +273,11 @@ async fn postgres_guided_setup() -> Result<()> {
     };
     execute(
         &["migrate", "--force", "--no-interaction"],
-        Some(format!("site:{RESUME_SITE}")),
+        Some(
+            expanded_topology
+                .database_target(Scope::Site(RESUME_SITE.parse().unwrap()))?
+                .key(),
+        ),
     );
     execute(
         &[

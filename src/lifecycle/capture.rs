@@ -5,7 +5,7 @@
 //! configuration, deployment credentials, Control DB or browser sessions.
 use super::postgres::Postgres;
 use crate::{
-    config::topology::{Scope, Topology, database_connection},
+    config::topology::{SchemaKind, Scope, Topology, database_connection},
     digest,
     sites::{catalog, migrations, ownership, private_root},
 };
@@ -494,7 +494,7 @@ pub(crate) async fn capture(
         session_idle_minutes: crate::sessions::captured_override(site).await?,
         build,
         postgres_version,
-        migrations: migrations::expected(scope)
+        migrations: migrations::expected(SchemaKind::Site)
             .into_iter()
             .map(str::to_owned)
             .collect(),

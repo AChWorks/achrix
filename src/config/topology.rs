@@ -114,6 +114,57 @@ impl Scope {
     }
 }
 
+/// Native schema sets do not depend on either a logical site or a
+/// physical pool's particular UUID.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum SchemaKind {
+    Control,
+    Site,
+}
+
+impl SchemaKind {
+    pub(crate) fn kind(self) -> &'static str {
+        match self {
+            Self::Control => "control",
+            Self::Site => "site",
+        }
+    }
+}
+
+/// A migration selects a physical database, never an actor or a logical
+/// site. The native connection name and reviewed target use the same key.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd)]
+pub enum DatabaseTarget {
+    Control,
+    SitePool(Uuid),
+}
+
+impl DatabaseTarget {
+    pub fn parse(value: &str) -> Result<Self> {
+        if value == "control" {
+            return Ok(Self::Control);
+        }
+        let id = value
+            .strip_prefix("site-pool:")
+            .ok_or_else(|| Error::msg("Expected control or site-pool:<UUID>"))?;
+        Ok(Self::SitePool(parse_id(id)?))
+    }
+
+    pub fn key(self) -> String {
+        match self {
+            Self::Control => "control".into(),
+            Self::SitePool(pool) => format!("site-pool:{pool}"),
+        }
+    }
+
+    pub(crate) fn schema(self) -> SchemaKind {
+        match self {
+            Self::Control => SchemaKind::Control,
+            Self::SitePool(_) => SchemaKind::Site,
+        }
+    }
+}
+
 pub fn parse_id(value: &str) -> Result<Uuid> {
     let id = Uuid::parse_str(value).map_err(|_| Error::msg("Invalid UUID"))?;
     if id.is_nil() {
@@ -267,11 +318,23 @@ impl Topology {
         }
     }
 
-    /// The physical owner identity is deliberately not the logical site ID.
-    pub(crate) fn database_identity(&self, scope: Scope) -> Result<Uuid> {
+    pub fn database_target(&self, scope: Scope) -> Result<DatabaseTarget> {
         match scope {
-            Scope::Control => Ok(self.installation_id),
-            Scope::Site(site) => self.site_data_pool(site),
+            Scope::Control => Ok(DatabaseTarget::Control),
+            Scope::Site(site) => Ok(DatabaseTarget::SitePool(self.site_data_pool(site)?)),
+        }
+    }
+
+    /// The physical owner identity is deliberately not the logical site ID.
+    pub(crate) fn target_identity(&self, target: DatabaseTarget) -> Result<Uuid> {
+        match target {
+            DatabaseTarget::Control => Ok(self.installation_id),
+            DatabaseTarget::SitePool(pool) => {
+                if !self.site_data_pools.contains_key(&pool) {
+                    return Err(Error::msg(format!("Unknown configured data pool {pool}")));
+                }
+                Ok(pool)
+            }
         }
     }
 
@@ -349,26 +412,14 @@ impl Topology {
             })
     }
 
-    fn pool_connection_name(pool: Uuid) -> String {
-        format!("site-pool:{pool}")
-    }
-
     /// Physical native connection identity, not an actor/site scope key.
-    /// The current dedicated schema still verifies its logical site owner
-    /// before ordinary operations. Catalog enrollment and transaction-local
-    /// tenant admission are introduced by the foundation refactor, not by
-    /// treating a configured binding alone as authorization.
     pub fn connection_name(&self, scope: Scope) -> Result<String> {
-        match scope {
-            Scope::Control => Ok("control".into()),
-            Scope::Site(site) => Ok(Self::pool_connection_name(self.site_data_pool(site)?)),
-        }
+        Ok(self.database_target(scope)?.key())
     }
 
     /// The independently configured restricted connection is mandatory
     /// for every physical site-data pool. Never substitute its owner.
-    pub(crate) fn runtime_config(&self, site: Uuid) -> Result<ConnectionConfig> {
-        let pool = self.site_data_pool(site)?;
+    pub(crate) fn runtime_config(&self, pool: Uuid) -> Result<ConnectionConfig> {
         let target = self
             .site_data_pools
             .get(&pool)
@@ -381,7 +432,19 @@ impl Topology {
     }
 
     pub(crate) fn runtime_connection(&self, site: Uuid) -> Result<laravel::db::Connection> {
-        laravel::db::connection(&Self::runtime_connection_name(self.site_data_pool(site)?))
+        self.pool_runtime_connection(self.site_data_pool(site)?)
+    }
+
+    pub(crate) fn pool_runtime_connection(&self, pool: Uuid) -> Result<laravel::db::Connection> {
+        laravel::db::connection(&Self::runtime_connection_name(pool))
+    }
+
+    pub(crate) fn target_connection(
+        &self,
+        target: DatabaseTarget,
+    ) -> Result<laravel::db::Connection> {
+        self.target_identity(target)?;
+        laravel::db::connection(&target.key())
     }
 
     /// An on-demand Control observation is never a named migration target.
@@ -390,7 +453,7 @@ impl Topology {
     }
 
     pub fn connection(&self, scope: Scope) -> Result<laravel::db::Connection> {
-        laravel::db::connection(&self.connection_name(scope)?)
+        self.target_connection(self.database_target(scope)?)
     }
 
     /// Ordinary serving does not register or retain any site-owner DSN.
@@ -405,27 +468,29 @@ impl Topology {
         self
     }
 
-    pub fn database(&self, migration_target: Option<Scope>) -> Result<Database> {
+    pub fn database(&self, migration_target: Option<DatabaseTarget>) -> Result<Database> {
+        let target = migration_target.unwrap_or(DatabaseTarget::Control);
+        self.target_identity(target)?;
         let mut database = Database {
-            default: self.connection_name(migration_target.unwrap_or(Scope::Control))?,
+            default: target.key(),
             ..Database::default()
         };
-        if migration_target.is_none() || migration_target == Some(Scope::Control) {
+        if migration_target.is_none() || migration_target == Some(DatabaseTarget::Control) {
             database.add_connection(
                 "control",
                 ConnectionConfig::new(self.control_database_url.clone()),
             );
         }
         let selected = match migration_target {
-            Some(Scope::Site(site)) => Some(self.site_data_pool(site)?),
+            Some(DatabaseTarget::SitePool(pool)) => Some(pool),
             _ => None,
         };
-        if migration_target != Some(Scope::Control) {
+        if migration_target != Some(DatabaseTarget::Control) {
             for (id, pool) in &self.site_data_pools {
                 if selected.is_none_or(|selected| selected == *id) {
                     if let Some(url) = &pool.owner_url {
                         database.add_connection(
-                            Self::pool_connection_name(*id),
+                            DatabaseTarget::SitePool(*id).key(),
                             ConnectionConfig::new(url.clone()),
                         );
                     } else if migration_target.is_some() {

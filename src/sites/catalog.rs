@@ -173,6 +173,24 @@ impl DataPlacement {
     }
 }
 
+/// Physical pool maintenance observes its actual retained claims without
+/// inferring a selected logical site from the protected configuration.
+pub(crate) async fn pool_claims_on(
+    connection: &db::Connection,
+    pool: uuid::Uuid,
+) -> Result<Vec<DataPlacement>> {
+    let pool = pool.to_string();
+    db::query!(connection,
+        "SELECT id::text AS site, data_pool_id::text AS pool, data_epoch AS epoch, enabled FROM public.sites WHERE data_pool_id={pool}::uuid")
+        .select_as().await
+}
+
+impl DataPlacement {
+    pub(crate) fn site_id(&self) -> Result<uuid::Uuid> {
+        parse_id(&self.site)
+    }
+}
+
 /// The current physical schema supports exactly one enrolled site per
 /// dedicated pool. Observe the selected site's assignment and all retained
 /// claims to its proposed pool in one Control snapshot. Do not infer
