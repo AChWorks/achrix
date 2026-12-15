@@ -34,6 +34,14 @@ struct RawSiteBinding {
 struct RawDataPool {
     id: String,
     database_url: String,
+    #[serde(default)]
+    runtime_database_url: Option<String>,
+}
+
+#[derive(Clone)]
+struct DataPool {
+    owner_url: Option<String>,
+    runtime_url: String,
 }
 
 #[derive(Clone)]
@@ -70,7 +78,7 @@ pub struct Topology {
     control_management: Option<Binding>,
     trusted_proxies: Vec<String>,
     trusted_hosts: Option<Vec<String>>,
-    site_data_pools: BTreeMap<Uuid, String>,
+    site_data_pools: BTreeMap<Uuid, DataPool>,
     sites: BTreeMap<Uuid, SiteBinding>,
 }
 
@@ -159,7 +167,27 @@ impl Topology {
         for pool in raw.site_data_pools {
             let id = parse_id(&pool.id)?;
             check_database_url(&pool.database_url)?;
-            if site_data_pools.insert(id, pool.database_url).is_some() {
+            let runtime = pool.runtime_database_url.ok_or_else(|| {
+                Error::msg(format!(
+                    "Site-data pool {id}: independent runtime_database_url is required"
+                ))
+            })?;
+            check_database_url(&runtime)?;
+            if runtime == pool.database_url || runtime == raw.control_database_url {
+                return Err(Error::msg(format!(
+                    "Site-data pool {id}: runtime connection must differ from owner connections"
+                )));
+            }
+            if site_data_pools
+                .insert(
+                    id,
+                    DataPool {
+                        owner_url: Some(pool.database_url),
+                        runtime_url: runtime,
+                    },
+                )
+                .is_some()
+            {
                 return Err(Error::msg(format!(
                     "Duplicate site-data pool identity {id}"
                 )));
@@ -313,8 +341,12 @@ impl Topology {
     fn data_pool_url(&self, pool: Uuid) -> Result<&str> {
         self.site_data_pools
             .get(&pool)
-            .map(String::as_str)
-            .ok_or_else(|| Error::msg(format!("Unknown configured data pool {pool}")))
+            .ok_or_else(|| Error::msg(format!("Unknown configured data pool {pool}")))?
+            .owner_url
+            .as_deref()
+            .ok_or_else(|| {
+                Error::msg("Protected owner connection is not available in serving composition")
+            })
     }
 
     fn pool_connection_name(pool: Uuid) -> String {
@@ -333,9 +365,23 @@ impl Topology {
         }
     }
 
-    pub(crate) fn data_pool_connection(&self, pool: Uuid) -> Result<laravel::db::Connection> {
-        self.data_pool_url(pool)?;
-        laravel::db::connection(&Self::pool_connection_name(pool))
+    /// The independently configured restricted connection is mandatory
+    /// for every physical site-data pool. Never substitute its owner.
+    pub(crate) fn runtime_config(&self, site: Uuid) -> Result<ConnectionConfig> {
+        let pool = self.site_data_pool(site)?;
+        let target = self
+            .site_data_pools
+            .get(&pool)
+            .ok_or_else(|| Error::msg(format!("Unknown configured data pool {pool}")))?;
+        Ok(ConnectionConfig::new(target.runtime_url.clone()))
+    }
+
+    fn runtime_connection_name(pool: Uuid) -> String {
+        format!("site-runtime:{pool}")
+    }
+
+    pub(crate) fn runtime_connection(&self, site: Uuid) -> Result<laravel::db::Connection> {
+        laravel::db::connection(&Self::runtime_connection_name(self.site_data_pool(site)?))
     }
 
     /// An on-demand Control observation is never a named migration target.
@@ -345,6 +391,18 @@ impl Topology {
 
     pub fn connection(&self, scope: Scope) -> Result<laravel::db::Connection> {
         laravel::db::connection(&self.connection_name(scope)?)
+    }
+
+    /// Ordinary serving does not register or retain any site-owner DSN.
+    /// Protected CLI/lifecycle loads
+    /// the original topology separately. The protected file remains
+    /// readable by the trusted installation OS identity; this is not an
+    /// OS-process sandbox or a substitute for native role enforcement.
+    pub fn serving(mut self) -> Self {
+        for pool in self.site_data_pools.values_mut() {
+            pool.owner_url = None;
+        }
+        self
     }
 
     pub fn database(&self, migration_target: Option<Scope>) -> Result<Database> {
@@ -363,12 +421,24 @@ impl Topology {
             _ => None,
         };
         if migration_target != Some(Scope::Control) {
-            for (id, url) in &self.site_data_pools {
+            for (id, pool) in &self.site_data_pools {
                 if selected.is_none_or(|selected| selected == *id) {
-                    database.add_connection(
-                        Self::pool_connection_name(*id),
-                        ConnectionConfig::new(url.clone()),
-                    );
+                    if let Some(url) = &pool.owner_url {
+                        database.add_connection(
+                            Self::pool_connection_name(*id),
+                            ConnectionConfig::new(url.clone()),
+                        );
+                    } else if migration_target.is_some() {
+                        return Err(Error::msg(
+                            "Protected owner connection is not available in serving composition",
+                        ));
+                    }
+                    if migration_target.is_none() {
+                        database.add_connection(
+                            Self::runtime_connection_name(*id),
+                            ConnectionConfig::new(pool.runtime_url.clone()),
+                        );
+                    }
                 }
             }
         }

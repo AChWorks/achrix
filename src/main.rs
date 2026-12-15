@@ -22,13 +22,17 @@ fn run() -> Result<ExitCode> {
         println!("{}", serde_json::to_string(&preview)?);
         return Ok(ExitCode::SUCCESS);
     }
-    if args.as_slice() == ["--probe-install-database"] {
+    if args.as_slice() == ["--probe-install-database"]
+        || args.as_slice() == ["--probe-install-runtime"]
+    {
         let mut dsn = String::new();
         std::io::stdin().read_to_string(&mut dsn)?;
-        println!(
-            "{}",
-            serde_json::to_string(&app::lifecycle::installation_database_probe(&dsn)?)?
-        );
+        let identity = if args[0] == "--probe-install-runtime" {
+            app::lifecycle::installation_runtime_probe(&dsn)?
+        } else {
+            app::lifecycle::installation_database_probe(&dsn)?
+        };
+        println!("{}", serde_json::to_string(&identity)?);
         return Ok(ExitCode::SUCCESS);
     }
     let env = Env::from_process();
@@ -132,6 +136,9 @@ fn run() -> Result<ExitCode> {
         let executable = std::env::current_exe()
             .map_err(|e| Error::msg(format!("Cannot locate current AChrix executable: {e}")))?;
         return Ok(app::app::configure_setup(env, topology, path, executable)?.run());
+    }
+    if command.is_none() || command == Some("serve") {
+        return Ok(app::app::configure_serving(env, topology, path)?.run());
     }
     Ok(app::app::configure(env, topology, target, migration, path)?.run())
 }

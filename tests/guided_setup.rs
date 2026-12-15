@@ -1,7 +1,9 @@
 // SPDX-License-Identifier: MPL-2.0
 //! Actual native guided setup using an independently provisioned disposable
 //! Control/site topology and the built executable's native migration commands.
-use app::config::topology::{Scope, Topology, database_connection};
+#[path = "support/site_fixture.rs"]
+mod site_fixture;
+use app::config::topology::{Scope, Topology};
 use laravel::{
     Application, Result,
     config::Env,
@@ -9,6 +11,7 @@ use laravel::{
     testing::{MakesConsoleRequests, MakesHttpRequests},
 };
 use serde_json::json;
+use site_fixture::fixture_connection;
 use std::path::PathBuf;
 
 const SITE: &str = "20000000-0000-4000-8000-000000000002";
@@ -46,7 +49,7 @@ fn regular() -> Application {
 async fn assert_empty(app: &Application) -> Result<()> {
     app.scope(async || {
         for name in ["control".to_string(), format!("site:{SITE}")] {
-            let conn = database_connection(Scope::parse(&name)?)?;
+            let conn = fixture_connection(Scope::parse(&name)?)?;
             assert_eq!(
                 conn.query("SELECT to_regclass('public.migrations') IS NULL")
                     .scalar::<bool>()
@@ -82,7 +85,7 @@ async fn retained(app: &Application, expected_sites: i64) -> Result<(i64, String
                 .await?,
             Some(expected_sites)
         );
-        let site = database_connection(Scope::Site(SITE.parse().unwrap()))?;
+        let site = fixture_connection(Scope::Site(SITE.parse().unwrap()))?;
         assert_eq!(
             site.query("SELECT count(*) FROM accounts")
                 .scalar::<i64>()
@@ -112,7 +115,7 @@ async fn account_snapshot(app: &Application, site: &str) -> Result<Vec<String>> 
     app.scope(async || {
         let mut values = Vec::new();
         for target in ["control".to_string(), format!("site:{site}")] {
-            let conn = database_connection(Scope::parse(&target)?)?;
+            let conn = fixture_connection(Scope::parse(&target)?)?;
             for statement in [
                 "SELECT md5(COALESCE(string_agg(row_to_json(a)::text, ',' ORDER BY id),'')) FROM accounts a",
                 "SELECT md5(COALESCE(string_agg(row_to_json(c)::text, ',' ORDER BY id),'')) FROM credentials c",
@@ -303,7 +306,7 @@ async fn postgres_guided_setup() -> Result<()> {
     assert_eq!(retained(&expanded, 2).await?, original);
     expanded
         .scope(async || {
-            let conn = database_connection(app::config::topology::Scope::Site(
+            let conn = fixture_connection(app::config::topology::Scope::Site(
                 RESUME_SITE.parse().unwrap(),
             ))?;
             assert_eq!(
@@ -340,7 +343,7 @@ async fn postgres_guided_setup() -> Result<()> {
     ] {
         expanded
             .scope(async || {
-                database_connection(app::config::topology::Scope::Site(SITE.parse().unwrap()))?
+                fixture_connection(app::config::topology::Scope::Site(SITE.parse().unwrap()))?
                     .query(change)
                     .statement()
                     .await
@@ -349,7 +352,7 @@ async fn postgres_guided_setup() -> Result<()> {
         assert_retained_access(&expanded, SITE, diagnostic, false).await?;
         expanded
             .scope(async || {
-                database_connection(app::config::topology::Scope::Site(SITE.parse().unwrap()))?
+                fixture_connection(app::config::topology::Scope::Site(SITE.parse().unwrap()))?
                     .query(restore)
                     .statement()
                     .await
@@ -378,9 +381,9 @@ async fn postgres_guided_setup() -> Result<()> {
         let control = db::connection("control")?;
         let hash = laravel::hash::make(&laravel::hash::Password::from(PASSWORD.to_owned())).await?;
         db::query!(control, "INSERT INTO credentials(id,login,password_hash) VALUES({shared}::uuid,'synthetic-guided-shared',{hash})").statement().await?;
-        let conn = database_connection(app::config::topology::Scope::Site(RESUME_SITE.parse().unwrap()))?;
+        let conn = fixture_connection(app::config::topology::Scope::Site(RESUME_SITE.parse().unwrap()))?;
         conn.query("UPDATE credentials SET enabled=false").statement().await?;
-        db::query!(conn, "INSERT INTO accounts(creation_id,shared_installation_id,shared_credential_id,administrator) VALUES({shared}::uuid,{install}::uuid,{shared}::uuid,true)").statement().await?;
+        db::query!(conn, "INSERT INTO accounts(site_id,creation_id,shared_installation_id,shared_credential_id,administrator) VALUES({RESUME_SITE}::uuid,{shared}::uuid,{install}::uuid,{shared}::uuid,true)").statement().await?;
         Ok::<_, laravel::Error>(())
     }).await?;
     assert_retained_access(
@@ -436,11 +439,11 @@ async fn postgres_guided_setup() -> Result<()> {
     assert_retained_access(&expanded, RESUME_SITE, unavailable, false).await?;
     expanded.scope(async || {
         db::query!(db::connection("control")?, "UPDATE credentials SET enabled=true WHERE id={shared}::uuid").statement().await?;
-        db::query!(database_connection(app::config::topology::Scope::Site(RESUME_SITE.parse().unwrap()))?, "UPDATE accounts SET shared_installation_id='30000000-0000-4000-8000-000000000001'::uuid WHERE shared_credential_id={shared}::uuid").statement().await
+        db::query!(fixture_connection(app::config::topology::Scope::Site(RESUME_SITE.parse().unwrap()))?, "UPDATE accounts SET shared_installation_id='30000000-0000-4000-8000-000000000001'::uuid WHERE shared_credential_id={shared}::uuid").statement().await
     }).await?;
     assert_retained_access(&expanded, RESUME_SITE, unavailable, false).await?;
     expanded.scope(async || {
-        db::query!(database_connection(app::config::topology::Scope::Site(RESUME_SITE.parse().unwrap()))?, "UPDATE accounts SET shared_installation_id={install}::uuid WHERE shared_credential_id={shared}::uuid").statement().await?;
+        db::query!(fixture_connection(app::config::topology::Scope::Site(RESUME_SITE.parse().unwrap()))?, "UPDATE accounts SET shared_installation_id={install}::uuid WHERE shared_credential_id={shared}::uuid").statement().await?;
         db::query!(db::connection("control")?, "INSERT INTO accounts(creation_id,local_credential_id,administrator) VALUES({shared}::uuid,{shared}::uuid,true)").statement().await
     }).await?;
     assert_retained_access(&expanded, RESUME_SITE, unavailable, false).await?;

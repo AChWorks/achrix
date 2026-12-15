@@ -1,7 +1,6 @@
 // SPDX-License-Identifier: MPL-2.0
 //! Native executable-Theme transfer, using only independently owned fixtures.
 use super::*;
-use app::config::topology::database_connection;
 use app::{publication::tree::Tree, themes::model::Theme};
 use uuid::Uuid;
 
@@ -244,7 +243,7 @@ pub(super) async fn destination(app: &Application) -> Result<()> {
     assert!(html.contains("https://exec-transfer.example.test/moved/active"));
     assert!(!html.contains("Executable transfer draft"));
     let src=app.scope(async || {
-        let site=database_connection(app::config::topology::Scope::Site(SITE.parse().unwrap()))?;
+        let site=super::fixture_connection(app::config::topology::Scope::Site(SITE.parse().unwrap()))?;
         let theme: Value=site.query("SELECT source FROM theme_revisions WHERE id=(SELECT theme_revision FROM publication_generations WHERE id=(SELECT active_generation FROM publication_state))").scalar().await?.expect("retained active theme");
         Ok::<_,laravel::Error>(serde_json::from_value::<Theme>(theme)?)
     }).await?;

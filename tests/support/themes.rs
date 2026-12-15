@@ -1,7 +1,6 @@
 // SPDX-License-Identifier: MPL-2.0
 //! Actual owning management routes in the disposable two-site fixture.
 use super::*;
-use app::config::topology::database_connection;
 use app::{
     publication::tree::Tree,
     sites::{binding::Binding, catalog},
@@ -310,7 +309,7 @@ pub(super) async fn run(app: &Application) -> Result<()> {
     // Use the actual earlier editorial fixture, including a retained
     // exact Media representation, rather than inventing a private row.
     let (content_id, content_revision, media_id, source_id) = app.scope(async || {
-        let connection = database_connection(app::config::topology::Scope::Site(site_id.parse().unwrap()))?;
+        let connection = super::fixture_connection(app::config::topology::Scope::Site(site_id.parse().unwrap()))?;
         let row = connection.query("SELECT r.content_id::text AS content_id,r.id::text AS revision_id,m.media_id::text AS media_id,m.source_id::text AS source_id FROM editorial_revisions r JOIN editorial_revision_media m ON m.revision_id=r.id JOIN media_representations p ON p.source_id=m.source_id WHERE r.route='/fixture-publication' ORDER BY r.created_at,r.id LIMIT 1").select().await?.into_iter().next().expect("retained editorial fixture");
         Ok::<_,laravel::Error>((row.try_get::<String>("content_id")?,row.try_get::<String>("revision_id")?,row.try_get::<String>("media_id")?,row.try_get::<String>("source_id")?))
     }).await?;

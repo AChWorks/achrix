@@ -8,7 +8,7 @@ use super::{
 };
 use crate::{
     accounts::{self, Principal, SiteCapability},
-    config::topology::{Topology, database_connection, parse_id},
+    config::topology::{Topology, parse_id},
     editorial::store::{self as editorial, Page},
     sites::private_root,
 };
@@ -76,10 +76,12 @@ pub(crate) async fn verify_capture(site: Uuid) -> Result<()> {
         kind: String,
         byte_count: i64,
     }
-    let connection = database_connection(crate::config::topology::Scope::Site(site))?;
-    let rows: Vec<Retained> = connection
-        .query("SELECT digest,kind,byte_count FROM theme_assets")
-        .select_as()
+    let rows: Vec<Retained> = crate::sites::data::Data::lifecycle(site)?
+        .read(async |conn| {
+            conn.query("SELECT digest,kind,byte_count FROM theme_assets")
+                .select_as()
+                .await
+        })
         .await?;
     if rows.is_empty() {
         return Ok(());
@@ -227,7 +229,7 @@ pub(crate) async fn value(conn: &db::Connection, revision: Option<&str>) -> Resu
     Ok(value_with_identity(conn, revision).await?.1)
 }
 pub(crate) async fn intended(conn: &db::Connection) -> Result<Option<String>> {
-    conn.query("SELECT intended_revision::text FROM theme_state WHERE singleton")
+    conn.query("SELECT intended_revision::text FROM theme_state")
         .scalar::<Option<String>>()
         .await
         .map(Option::flatten)
@@ -290,26 +292,27 @@ pub async fn view(
 ) -> Result<View> {
     accounts::authorize_site(actor, site, SiteCapability::AuthorTheme).await?;
     let conn = accounts::site_connection(site).await?;
+    conn.read(async |conn| {
     let after = after.map(id).transpose()?;
     let fetch = editorial::page_fetch(size)?;
     let themes:Vec<Summary>=db::query!(conn,"SELECT t.id::text AS theme_id,t.head_revision::text AS head_revision,r.name,t.created_at::text AS created_at FROM themes t JOIN theme_revisions r ON r.id=t.head_revision WHERE ({after}::uuid IS NULL OR t.id>{after}::uuid) ORDER BY t.id LIMIT {fetch}").select_as().await?;
     let (head_revision, selected, history) = if let Some(theme) = theme {
         let theme = id(theme)?;
-        let head = head(&conn, &theme)
+        let head = head(conn, &theme)
             .await?
             .ok_or_else(|| laravel::abort(404))?;
         let selected = revision
             .map(id)
             .transpose()?
             .unwrap_or_else(|| head.clone());
-        let selected = row(&conn, &selected)
+        let selected = row(conn, &selected)
             .await?
             .filter(|r| r.theme_id == theme)
             .ok_or_else(|| laravel::abort(404))?
             .verified()?;
         let cursor = history_after.map(id).transpose()?;
         if let Some(cursor) = &cursor
-            && !row(&conn, cursor)
+            && !row(conn, cursor)
                 .await?
                 .is_some_and(|r| r.theme_id == theme)
         {
@@ -339,7 +342,7 @@ pub async fn view(
     // Read both exact revision names in one statement, independent of the
     // current page of saved heads. A null active revision is built-in only
     // when an actual generation has been recorded.
-    let appearance:Appearance=db::query!(conn,"SELECT p.active_generation::text AS active_generation,g.theme_revision::text AS active_revision,a.theme_id::text AS active_theme_id,CASE WHEN p.active_generation IS NULL THEN NULL WHEN g.theme_revision IS NULL THEN {name} ELSE a.name END AS active_theme_name,t.intended_revision::text AS intended_revision,i.theme_id::text AS intended_theme_id,CASE WHEN t.intended_revision IS NULL THEN {name} ELSE i.name END AS intended_theme_name FROM publication_state p CROSS JOIN theme_state t LEFT JOIN publication_generations g ON g.id=p.active_generation LEFT JOIN theme_revisions a ON a.id=g.theme_revision LEFT JOIN theme_revisions i ON i.id=t.intended_revision WHERE p.singleton AND t.singleton").select_one_as().await?.ok_or_else(||Error::msg("Missing Theme appearance state"))?;
+    let appearance:Appearance=db::query!(conn,"SELECT p.active_generation::text AS active_generation,g.theme_revision::text AS active_revision,a.theme_id::text AS active_theme_id,CASE WHEN p.active_generation IS NULL THEN NULL WHEN g.theme_revision IS NULL THEN {name} ELSE a.name END AS active_theme_name,t.intended_revision::text AS intended_revision,i.theme_id::text AS intended_theme_id,CASE WHEN t.intended_revision IS NULL THEN {name} ELSE i.name END AS intended_theme_name FROM publication_state p JOIN theme_state t ON t.site_id=p.site_id LEFT JOIN publication_generations g ON g.site_id=p.site_id AND g.id=p.active_generation LEFT JOIN theme_revisions a ON a.site_id=p.site_id AND a.id=g.theme_revision LEFT JOIN theme_revisions i ON i.site_id=p.site_id AND i.id=t.intended_revision").select_one_as().await?.ok_or_else(||Error::msg("Missing Theme appearance state"))?;
     Ok(View {
         themes: editorial::page(themes, size, |r| &r.theme_id),
         head_revision,
@@ -354,6 +357,7 @@ pub async fn view(
             .map(|b| b.address()),
         history,
     })
+    }).await
 }
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -385,14 +389,14 @@ async fn save_inner(
     let root = task::spawn_blocking(move || root(site, true)).await??;
     let key = accounts::site_actor_key(actor);
     let conn = accounts::site_connection(site).await?;
-    conn.transaction(async|tx|{
-        accounts::admit_site_mutation(tx,actor,site,SiteCapability::AuthorTheme).await?;
+    conn.transaction(async |conn, tx|{
+        accounts::admit_site_mutation(actor,site,SiteCapability::AuthorTheme).await?;
         let outcome=|status|Saved{status,theme_id:theme.clone(),revision_id:revision.clone()};
-        if let Some(existing)=row(&conn,&revision).await?{
+        if let Some(existing)=row(conn,&revision).await?{
             return Ok(outcome(if existing.theme_id==theme&&existing.parent_revision==parent&&
                 existing.actor_key==key&&existing.digest==digest&&existing.source==source{"replayed"}else{"operation_conflict"}));
         }
-        let actual=head(&conn,&theme).await?;
+        let actual=head(conn,&theme).await?;
         if actual!=parent{return Ok(outcome("head_conflict"));}
         for asset in staged{
             let root=root.clone();
@@ -451,8 +455,8 @@ pub async fn upload_asset(
     })
     .await??;
     let conn = accounts::site_connection(site).await?;
-    conn.transaction(async |tx| {
-        accounts::admit_site_mutation(tx, actor, site, SiteCapability::AuthorTheme).await?;
+    conn.transaction(async |_, tx| {
+        accounts::admit_site_mutation(actor, site, SiteCapability::AuthorTheme).await?;
         let reference = task::spawn_blocking(move || persist(&root, asset)).await??;
         register(tx, &reference).await?;
         Ok(reference)
@@ -466,7 +470,7 @@ pub async fn export(
 ) -> Result<tempfile::NamedTempFile> {
     accounts::authorize_site(actor, site, SiteCapability::AuthorTheme).await?;
     let conn = accounts::site_connection(site).await?;
-    let theme = value(&conn, revision).await?;
+    let theme = conn.read(async |conn| value(conn, revision).await).await?;
     task::spawn_blocking(move || {
         let root = root(site, true)?;
         let mut file = tempfile::NamedTempFile::new_in(&root)?;

@@ -7,7 +7,7 @@ use crate::{
     accounts::{self, InitialAccountState},
     config::topology::{Scope, Topology, database_connection, parse_id},
     lifecycle::{self, SetupContext},
-    sites::{binding::Binding, catalog, migrations::Progress, ownership, private_root},
+    sites::{binding::Binding, catalog, migrations::Progress, ownership, private_root, runtime},
 };
 use laravel::{
     Application, Error, Result,
@@ -53,14 +53,11 @@ impl Observed {
             Some(placement) => placement.epoch,
             None => ownership::INITIAL_PLACEMENT_EPOCH,
         };
-        let site = ownership::inspect_at_epoch(
-            &database_connection(scope)?,
-            topology,
-            scope,
-            placement.is_none(),
-            epoch,
-        )
-        .await?;
+        let connection = database_connection(scope)?;
+        let site =
+            ownership::inspect_at_epoch(&connection, topology, scope, placement.is_none(), epoch)
+                .await?;
+        verify_site_runtime(topology, id, &connection, &site).await?;
         let config = laravel::config();
         for (target, progress) in [(Scope::Control, &control), (scope, &site)] {
             if !progress.ready() {
@@ -391,6 +388,22 @@ async fn status(
     Ok(())
 }
 
+// A complete owner migration history is not evidence that the serving
+// identity can use it. Incomplete histories need only the provisioning
+// preflight; the final native migration installs the complete grants.
+async fn verify_site_runtime(
+    topology: &Topology,
+    site: Uuid,
+    owner: &db::Connection,
+    progress: &Progress,
+) -> Result<()> {
+    if progress.ready() {
+        runtime::verify_profile(topology, site, owner).await
+    } else {
+        runtime::preflight(topology, site, owner).await
+    }
+}
+
 /// Machine-readable preflight for the protected native service adapter.
 /// Only registered scopes are considered for an installation-wide update;
 /// ordinary guided setup owns initial site registration and credentials.
@@ -426,6 +439,7 @@ async fn host_plan(app: &Application) -> Result<()> {
         let progress =
             ownership::inspect_at_epoch(&connection, topology, scope, false, placement.epoch)
                 .await?;
+        verify_site_runtime(topology, id, &connection, &progress).await?;
         crate::app::verify_migration_artifact(topology, scope, &config.app.base_path)?;
         private_root::verify(topology, id)?;
         private_root::verify_publication(topology, id)?;

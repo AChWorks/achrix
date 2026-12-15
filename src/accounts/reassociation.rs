@@ -3,7 +3,7 @@
 //! A local sign-in is retired only after current proof of both identities.
 use super::{
     Accounts, Principal, account_by_id, conflict, connection, credentials, installation,
-    lock_mutation, management, provider, validate_password_input,
+    management, provider, validate_password_input,
 };
 use crate::config::topology::{Scope, parse_id};
 use laravel::{
@@ -26,7 +26,7 @@ pub async fn association_available(actor: &Principal) -> Result<bool> {
     if !actor.is_local_site() {
         return Ok(false);
     }
-    connection(Scope::Control)
+    super::control_connection()
         .await?
         .query("SELECT EXISTS (SELECT 1 FROM shared_credentials WHERE enabled)")
         .scalar::<bool>()
@@ -80,8 +80,7 @@ pub async fn replace_local_with_shared(
     };
     let shared_id = parse_id(&shared.id)?;
     let installation = installation().to_string();
-    connection(scope).await?.transaction(async |tx| {
-        lock_mutation(tx, scope).await?;
+    connection(scope).await?.transaction(async |_, tx| {
         // Recheck current authenticated account and both exact credential
         // snapshots after waiting for the site owner gate. Cross-owner
         // observations use the established admission semantics.
@@ -135,8 +134,7 @@ pub async fn recover_shared(
     let scope = Scope::Site(site);
     let own_installation = installation().to_string();
     let next_epoch = expected_epoch.checked_add(1).ok_or_else(conflict)?;
-    connection(scope).await?.transaction(async |tx| {
-        lock_mutation(tx, scope).await?;
+    connection(scope).await?.transaction(async |_, tx| {
         management::admit(actor, scope, Scope::Control).await?;
         let shared = credentials::shared_by_id(shared_id).await?.filter(|c| c.enabled).ok_or_else(|| laravel::abort(404))?;
         let account = account_by_id(scope, account_id).await?.ok_or_else(|| laravel::abort(404))?;

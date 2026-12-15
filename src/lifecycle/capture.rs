@@ -25,7 +25,7 @@ use zip::{CompressionMethod, ZipArchive, ZipWriter, write::SimpleFileOptions};
 mod restore;
 pub(crate) use restore::{restore, review as review_restore};
 
-const FORMAT: &str = "achrix-site-capture-v2";
+const FORMAT: &str = "achrix-site-capture-v3";
 const DATABASE: &str = "site.dump";
 const PRIVATE: &str = "private.tar.gz";
 const PUBLICATION: &str = "publication.tar.gz";
@@ -200,6 +200,10 @@ fn write_bundle(
     observed: String,
 ) -> Result<Capture> {
     postgres.verify_query(IDENTITY_SQL, &observed)?;
+    postgres.verify_query(
+        "SELECT json_build_object('site',public.achrix_current_site()::text)::text",
+        &serde_json::json!({"site": manifest.site}).to_string(),
+    )?;
     let parent = output.parent().expect("absolute capture output");
     let mut pending = NamedTempFile::new_in(parent)?;
     {
@@ -208,6 +212,7 @@ fn write_bundle(
         // Destination-local physical authority is never portable content.
         dump.args([
             "--format=custom",
+            "--enable-row-security",
             "--no-owner",
             "--no-acl",
             "--no-comments",
@@ -475,7 +480,7 @@ pub(crate) async fn capture(
     crate::media::maintenance::verify_capture(site).await?;
     crate::themes::store::verify_capture(site).await?;
     crate::publication::maintenance::verify_capture(site).await?;
-    let postgres = Postgres::new(topology.site_database_url(site)?)?;
+    let postgres = Postgres::for_capture(topology.site_database_url(site)?, site)?;
     let build = serde_json::from_value(serde_json::to_value(super::build_info())?)?;
     let manifest = Manifest {
         format: FORMAT.into(),

@@ -358,7 +358,7 @@ class RendererTests(unittest.TestCase):
                     return subprocess.run(["runuser", "-u", account.pw_name, "--", *map(str, argv)],
                                           capture_output=True, check=True)
                 with patch.object(installer, "HOME", home), patch.object(installer, "user_run", runtime_run):
-                    topology = installer.initial_topology(state, {"control": "fixture", "site": "fixture"})
+                    topology = installer.initial_topology(state, {"control": "fixture-control", "site": "fixture-site", "site_runtime": "fixture-runtime"})
                     installer.prepare_site_roots(state, runtime, topology)
                     publication = installer.direct_publication_root(state)
                 runtime_run(runtime, [sys.executable, "-c",
@@ -873,7 +873,7 @@ class InstalledNativeIngressTests(unittest.TestCase):
                 return subprocess.run(["runuser", "-u", account.pw_name, "--", *map(str, argv)],
                                       capture_output=True, check=True)
             with patch.object(installer, "HOME", home), patch.object(installer, "user_run", runtime_run):
-                topology = installer.initial_topology(state, {"control": "fixture", "site": "fixture"})
+                topology = installer.initial_topology(state, {"control": "fixture-control", "site": "fixture-site", "site_runtime": "fixture-runtime"})
                 installer.prepare_site_roots(state, account, topology)
                 publication = installer.publication_root(state)
                 plan = installer.direct_activation_plan(state, profile, {"127.0.0.1": (cert, key)},

@@ -1,6 +1,5 @@
 // SPDX-License-Identifier: MPL-2.0
-use super::{conflict, connection};
-use crate::config::topology::Scope;
+use super::conflict;
 use laravel::{
     Result, db,
     hash::{self, MAX_PASSWORD_BYTES, Password, PasswordHash},
@@ -45,14 +44,12 @@ pub fn validate_new_password(password: &Password) -> Result<()> {
     Ok(())
 }
 
-pub(super) async fn by_id(scope: Scope, id: Uuid) -> Result<Option<Credential>> {
-    let conn = connection(scope).await?;
+pub(super) async fn by_id_on(conn: &db::Connection, id: Uuid) -> Result<Option<Credential>> {
     let id = id.to_string();
     db::query!(conn, "SELECT id::text AS id, login, password_hash, hash_revision, enabled, epoch FROM credentials WHERE id={id}::uuid").select_one_as().await
 }
 
-pub(super) async fn by_login(scope: Scope, login: &str) -> Result<Option<Credential>> {
-    let conn = connection(scope).await?;
+pub(super) async fn by_login_on(conn: &db::Connection, login: &str) -> Result<Option<Credential>> {
     db::query!(conn, "SELECT id::text AS id, login, password_hash, hash_revision, enabled, epoch FROM credentials WHERE login={login} AND enabled").select_one_as().await
 }
 
@@ -75,10 +72,10 @@ pub(super) async fn replace_hash(
 // Shared ownership is defined by the Control view, not enablement or
 // an asserted site membership. Disabled shared identities remain owned.
 pub(super) async fn shared_by_login(login: &str) -> Result<Option<Credential>> {
-    db::query!(connection(Scope::Control).await?, "SELECT id::text AS id, login, password_hash, hash_revision, enabled, epoch FROM shared_credentials WHERE login={login} AND enabled").select_one_as().await
+    db::query!(super::control_connection().await?, "SELECT id::text AS id, login, password_hash, hash_revision, enabled, epoch FROM shared_credentials WHERE login={login} AND enabled").select_one_as().await
 }
 
 pub(super) async fn shared_by_id(id: Uuid) -> Result<Option<Credential>> {
     let id = id.to_string();
-    db::query!(connection(Scope::Control).await?, "SELECT id::text AS id, login, password_hash, hash_revision, enabled, epoch FROM shared_credentials WHERE id={id}::uuid").select_one_as().await
+    db::query!(super::control_connection().await?, "SELECT id::text AS id, login, password_hash, hash_revision, enabled, epoch FROM shared_credentials WHERE id={id}::uuid").select_one_as().await
 }

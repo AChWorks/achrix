@@ -23,6 +23,15 @@ pub fn configure(
     configure_inner(env, topology, target, allow_initial, topology_path, None)
 }
 
+/// Ordinary HTTP serving uses only the configured restricted site roles.
+pub fn configure_serving(
+    env: Env,
+    topology: Topology,
+    topology_path: PathBuf,
+) -> laravel::Result<ApplicationBuilder> {
+    configure_inner(env, topology.serving(), None, false, topology_path, None)
+}
+
 pub fn configure_offline(
     env: Env,
     topology: Topology,
@@ -166,7 +175,8 @@ fn configure_inner(
                         Some(placement) => placement.epoch,
                         None => ownership::INITIAL_PLACEMENT_EPOCH,
                     };
-                    ownership::inspect_at_epoch(&connection, &boot_topology, scope, allow_initial && placement.is_none(), epoch).await.map(|_| ())
+                    ownership::inspect_at_epoch(&connection, &boot_topology, scope, allow_initial && placement.is_none(), epoch).await?;
+                    crate::sites::runtime::preflight(&boot_topology, site, &connection).await
                 } else {
                     ownership::verify(&connection, &boot_topology, scope, allow_initial).await.map(|_| ())
                 }

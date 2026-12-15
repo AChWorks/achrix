@@ -16,6 +16,7 @@ control=10000000-0000-4000-8000-000000000001
 a=10000000-0000-4000-8000-000000000002
 b=10000000-0000-4000-8000-000000000003
 pw="$(python3 -c 'import secrets; print(secrets.token_hex(24))')"
+runtime_pw="$(python3 -c 'import secrets; print(secrets.token_hex(24))')"
 roles=() dbs=() server=
 admin() { psql -X -v ON_ERROR_STOP=1 "$@"; }
 cleanup() {
@@ -46,18 +47,33 @@ GRANT CONNECT ON DATABASE :"db" TO :"role";
 SQL
     dbs+=("$db")
 done
+# Actual product site operations use independent limited logins; the
+# disposable owner remains available solely for lifecycle and assertions.
+runtime_scopes=(a b guided_site guided_resume placement_a placement_b unowned_target)
+if [[ -n "${ACHRIX_TEST_HOST_ARTIFACT:-}" ]]; then runtime_scopes+=(host_site); fi
+for scope in "${runtime_scopes[@]}"; do
+    role="${prefix}_${scope}_runtime"
+    admin -d postgres -v role="$role" -v password="$runtime_pw" -v db="${prefix}_$scope" <<'SQL' >/dev/null
+CREATE ROLE :"role" LOGIN PASSWORD :'password' NOSUPERUSER NOBYPASSRLS;
+GRANT CONNECT ON DATABASE :"db" TO :"role";
+SQL
+    roles+=("$role")
+done
 mkdir "$work/a" "$work/b" "$work/guided-site" "$work/guided-resume" "$work/publication-a" "$work/publication-b"
 export APP_ENV=local APP_DEBUG=false APP_NAME=AChrix APP_BASE_PATH="$work"
 export APP_KEY="base64:$(python3 -c 'import base64,secrets;print(base64.b64encode(secrets.token_bytes(32)).decode())')"
 export ACHRIX_TOPOLOGY_FILE="$work/topology.json"
-export CONTROL_ID="$control" SITE_A="$a" SITE_B="$b" FIXTURE_PREFIX="$prefix" FIXTURE_PW="$pw" FIXTURE_HOST="$app_host" FIXTURE_DIR="$work"
+export CONTROL_ID="$control" SITE_A="$a" SITE_B="$b" FIXTURE_PREFIX="$prefix" FIXTURE_PW="$pw" FIXTURE_RUNTIME_PW="$runtime_pw" FIXTURE_HOST="$app_host" FIXTURE_DIR="$work"
 python3 - <<'PY'
 import os,json,pathlib,uuid
 e=os.environ; root=pathlib.Path(e['FIXTURE_DIR'])
 def url(scope): return f"postgres://{e['FIXTURE_PREFIX']}_{scope}:{e['FIXTURE_PW']}@{e['FIXTURE_HOST']}:{e['PGPORT']}/{e['FIXTURE_PREFIX']}_{scope}"
+def runtime_url(scope):
+    return f"postgres://{e['FIXTURE_PREFIX']}_{scope}_runtime:{e['FIXTURE_RUNTIME_PW']}@{e['FIXTURE_HOST']}:{e['PGPORT']}/{e['FIXTURE_PREFIX']}_{scope}"
 def add_site(topology, identity, scope, private, publication=None):
     pool=str(uuid.uuid4())
-    topology.setdefault('site_data_pools', []).append({'id':pool,'database_url':url(scope)})
+    physical={'id':pool,'database_url':url(scope),'runtime_database_url':runtime_url(scope)}
+    topology.setdefault('site_data_pools', []).append(physical)
     binding={'id':identity,'data_pool_id':pool,'private_root':str(root/private)}
     if publication is not None: binding['publication_root']=str(root/publication)
     topology.setdefault('sites', []).append(binding)
@@ -65,10 +81,28 @@ data={'installation_id':e['CONTROL_ID'],'control_database_url':url('control'),'c
 add_site(data,e['SITE_A'],'a','a','publication-a')
 add_site(data,e['SITE_B'],'b','b','publication-b')
 (root/'topology.json').write_text(json.dumps(data))
+# Runtime selection must fail before any site schema effect.
+for label in ('missing-runtime','owner-runtime','control-owner-runtime','sibling-owner-runtime','foreign-runtime','bad-runtime'):
+    invalid=json.loads(json.dumps(data))
+    pool=invalid['site_data_pools'][0]
+    if label=='missing-runtime':
+        del pool['runtime_database_url']
+    elif label=='owner-runtime':
+        pool['runtime_database_url']=pool['database_url'].replace('postgres://','postgresql://',1)
+    elif label in ('control-owner-runtime','sibling-owner-runtime'):
+        scope = 'control' if label == 'control-owner-runtime' else 'b'
+        pool['runtime_database_url']=url(scope).rsplit('/',1)[0]+'/'+e['FIXTURE_PREFIX']+'_a'
+    elif label=='foreign-runtime':
+        pool['runtime_database_url']=runtime_url('b')
+    else:
+        pool['runtime_database_url']=pool['runtime_database_url'].replace(e['FIXTURE_RUNTIME_PW'],'synthetic-invalid-runtime-secret')
+    (root/(label+'.json')).write_text(json.dumps(invalid))
+
 wrong=json.loads(json.dumps(data)); wrong['sites'][0]['data_pool_id']=wrong['sites'][1]['data_pool_id']
 (root/'wrong.json').write_text(json.dumps(wrong))
 rebound=json.loads(json.dumps(data))
 rebound['site_data_pools'][0]['database_url']=url('unowned_target')
+rebound['site_data_pools'][0]['runtime_database_url']=runtime_url('unowned_target')
 (root/'rebound.json').write_text(json.dumps(rebound))
 rebound['sites'][1]['data_pool_id']=rebound['sites'][0]['data_pool_id']
 (root/'rebound-sibling.json').write_text(json.dumps(rebound))
@@ -83,11 +117,12 @@ for label in ('a','b'):
     (directory/'private').mkdir(parents=True)
     t={'installation_id':placement_installation,
        'control_database_url':url('placement_control'),
-       'site_data_pools':[{'id':placement_pool,'database_url':url(f'placement_{label}')}],
+       'site_data_pools':[{'id':placement_pool,'database_url':url(f'placement_{label}'),'runtime_database_url':runtime_url(f'placement_{label}')}],
        'sites':[{'id':str(uuid.uuid4()),'data_pool_id':placement_pool,'private_root':str(directory/'private')}]}
     (directory/'topology.json').write_text(json.dumps(t))
 offline=json.loads(json.dumps(data))
 offline['site_data_pools'][1]['database_url']=url('b')+'_missing'
+offline['site_data_pools'][1]['runtime_database_url']=runtime_url('b')+'_missing'
 offline['sites'][1]['private_root']=str(root/'not-mounted')
 (root/'offline.json').write_text(json.dumps(offline))
 guided={'installation_id':'20000000-0000-4000-8000-000000000001','control_database_url':url('guided_control'),'trusted_hosts':['guided.example.test','manage.guided.example.test']}
@@ -107,7 +142,7 @@ PY
 read -r pool_a pool_b < <(python3 -c 'import json,sys; print(*(x["data_pool_id"] for x in json.load(open(sys.argv[1]))["sites"]))' "$ACHRIX_TOPOLOGY_FILE")
 test "$pool_a" != "$a"
 test "$pool_b" != "$b"
-unset FIXTURE_PW
+unset FIXTURE_PW FIXTURE_RUNTIME_PW
 # The actual product UI participates in both one-site and expanded checks.
 resources_root="${ACHRIX_TEST_ARTIFACT_ROOT:-.}"
 test -f "$resources_root/public/build/.vite/manifest.json"
@@ -222,6 +257,17 @@ for url in urls:
     assert url not in result.stdout and urlsplit(url).password not in result.stdout
     identities.append(identity)
 assert identities[0]["database_oid"] != identities[1]["database_oid"]
+runtime_url = next(p["runtime_database_url"] for p in topology["site_data_pools"] if p["id"] == pool_id)
+runtime = subprocess.run([app, "--probe-install-runtime"], input=runtime_url, text=True, capture_output=True)
+assert runtime.returncode == 0, runtime.stderr
+runtime_identity = json.loads(runtime.stdout)
+assert runtime_identity["restricted"] is True and runtime_identity["database_oid"] == identities[1]["database_oid"]
+assert runtime_identity["role"] != identities[1]["role"]
+assert urlsplit(runtime_url).password not in runtime.stdout
+bad_role = subprocess.run([app, "--probe-install-runtime"], input=urls[1], text=True, capture_output=True)
+assert bad_role.returncode != 0 and not bad_role.stdout
+assert urls[1] not in bad_role.stderr and urlsplit(urls[1]).password not in bad_role.stderr
+print("PASS: native runtime preflight identifies separate restricted login on the same physical database and refuses the owner")
 parts = urlsplit(urls[0])
 bad_secret = "synthetic-invalid-install-password"
 wrong = urlunsplit((parts.scheme, f"{parts.username}:{bad_secret}@{parts.hostname}:{parts.port}", parts.path, parts.query, ""))
@@ -230,6 +276,11 @@ assert failed.returncode != 0 and not failed.stdout
 assert bad_secret not in failed.stderr and wrong not in failed.stderr
 print("PASS: native first-use PostgreSQL identity, actual pg_dump/pg_restore schema compatibility, and protected invalid credentials")
 PYPROBE
+if [[ "$PGHOST" = 127.0.0.1 && "$app_host" = 127.0.0.1 ]]; then
+    python3 tests/support/local_runtime_provision.py "$app"
+else
+    echo "SKIP: native local installer transport fixture requires loopback PostgreSQL"
+fi
 test "$(admin -At -d "${prefix}_guided_control" -c "SELECT to_regclass('public.migrations') IS NULL")" = t
 test "$(admin -At -d "${prefix}_guided_site" -c "SELECT to_regclass('public.migrations') IS NULL")" = t
 expect_failure guided-no-interaction "without an interactive terminal" env ACHRIX_TOPOLOGY_FILE="$GUIDED_TOPOLOGY_FILE" "$app" achrix:setup --no-interaction </dev/null
@@ -284,13 +335,32 @@ expect_failure wrong-migration-connection "database connection \`site:$a\` isn't
 test "$(admin -At -d "${prefix}_a" -c "SELECT to_regclass('public.migrations') IS NULL")" = t
 # Model the native committed first migration with the second still pending.
 # This is an empty, disposable Control catalog, before any registration.
-admin -d "${prefix}_control" -c "DROP VIEW shared_credentials; DROP TABLE theme_previews, shared_site_switches, shared_site_candidates, interactive_sessions, interactive_session_defaults, accounts, credentials, sites; DELETE FROM migrations WHERE migration <> '0001_database_ownership'" >/dev/null
+admin -d "${prefix}_control" -c "DROP VIEW shared_credentials; DROP TABLE theme_previews, shared_site_switches, shared_site_candidates, interactive_sessions, interactive_session_defaults, accounts, credentials, sites; DELETE FROM migrations WHERE migration <> '0001_physical_ownership'" >/dev/null
 expect_failure incomplete-native-history "incomplete migration state" "$app" achrix:ready
 test "$(admin -At -d "${prefix}_control" -c 'SELECT count(*) FROM migrations')" = 1
 test "$(admin -At -d "${prefix}_control" -c "SELECT to_regclass('public.sites') IS NULL")" = t
 migrate control
 test "$(admin -At -d "${prefix}_control" -c 'SELECT identity FROM achrix_ownership')" = "$control"
 test "$(admin -At -d "${prefix}_control" -c 'SELECT count(*) FROM migrations')" = 8
+# An invalid runtime profile must not initialize or mutate an empty
+# selected owner database, nor grant access to the wrong physical target.
+expect_failure missing-runtime "runtime_database_url is required" env ACHRIX_TOPOLOGY_FILE="$work/missing-runtime.json" ACHRIX_MIGRATION_TARGET="site:$a" "$app" migrate --force
+expect_failure owner-runtime "independent restricted PostgreSQL login" env ACHRIX_TOPOLOGY_FILE="$work/owner-runtime.json" ACHRIX_MIGRATION_TARGET="site:$a" "$app" migrate --force
+# Real cluster principals may have different DSNs to the same destination.
+# Give the disposable foreign owners CONNECT, not target ownership.
+admin -d postgres -c "GRANT CONNECT ON DATABASE ${prefix}_a TO ${prefix}_control,${prefix}_b" >/dev/null
+for label in control-owner-runtime sibling-owner-runtime; do
+    expect_failure "$label" "independent restricted PostgreSQL login" env ACHRIX_TOPOLOGY_FILE="$work/$label.json" ACHRIX_MIGRATION_TARGET="site:$a" "$app" migrate --force
+done
+admin -d postgres -c "GRANT ${prefix}_b TO ${prefix}_a_runtime" >/dev/null
+expect_failure runtime-owner-membership "independent restricted PostgreSQL login" env ACHRIX_MIGRATION_TARGET="site:$a" "$app" migrate --force
+admin -d postgres -c "REVOKE ${prefix}_b FROM ${prefix}_a_runtime" >/dev/null
+expect_failure foreign-runtime "different physical site-data database" env ACHRIX_TOPOLOGY_FILE="$work/foreign-runtime.json" ACHRIX_MIGRATION_TARGET="site:$a" "$app" migrate --force
+expect_failure bad-runtime "password authentication failed" env ACHRIX_TOPOLOGY_FILE="$work/bad-runtime.json" ACHRIX_MIGRATION_TARGET="site:$a" "$app" migrate --force
+test "$(admin -At -d "${prefix}_a" -c "SELECT to_regclass('public.migrations') IS NULL AND to_regclass('public.achrix_ownership') IS NULL")" = t
+test "$(admin -At -d "${prefix}_b" -c "SELECT to_regclass('public.migrations') IS NULL AND to_regclass('public.achrix_ownership') IS NULL")" = t
+! grep -Fq 'synthetic-invalid-runtime-secret' "$work/bad-runtime.log"
+echo "PASS: mandatory runtime authentication and exact target admission precede site migration effects"
 # Unowned retained data is never adopted as a blank site.
 admin -d "${prefix}_a" -c "CREATE TABLE foreign_state (value text); INSERT INTO foreign_state VALUES ('retained')" >/dev/null
 expect_failure unowned-retained-table "unowned nonempty database" env ACHRIX_MIGRATION_TARGET="site:$a" "$app" migrate --force
@@ -313,10 +383,11 @@ admin -d "${prefix}_a" -c "SET ROLE ${prefix}_a; CREATE TABLE migrations (id ser
 test "$(admin -At -d "${prefix}_a" -c 'SELECT count(*) FROM migrations')" = 0
 migrate "site:$a"
 migrate "site:$b"
+python3 tests/support/site_relations.py
 expect_failure wrong-enrollment-before-registration "Physical site enrollment does not match" env ACHRIX_TOPOLOGY_FILE="$work/wrong.json" ACHRIX_MIGRATION_TARGET="site:$a" "$app" migrate --force
 expect_failure site-migration-cannot-select-control "database connection \`control\` isn't defined" env ACHRIX_MIGRATION_TARGET="site:$a" "$app" migrate --database control --force
 for scope in control a b; do
-    expected=10; target="site:$a"
+    expected=11; target="site:$a"
     if [[ "$scope" = control ]]; then expected=8; target=control; elif [[ "$scope" = b ]]; then target="site:$b"; fi
     migrate "$target"
     test "$(admin -At -d "${prefix}_$scope" -c 'SELECT count(*) FROM migrations')" = "$expected"
@@ -351,7 +422,7 @@ migrate control
 test "$(admin -At -d "${prefix}_control" -c "SELECT public_base_path='/' AND management_base_path='/' FROM sites WHERE id='$a'")" = t
 test "$(admin -At -d "${prefix}_control" -c 'SELECT idle_minutes FROM interactive_session_defaults')" = 129600
 # Reenter the previous common migration prefix before initial site setup.
-admin -d "${prefix}_a" -c "DROP TABLE theme_state, theme_revisions, themes, theme_assets, public_settings_state, public_settings_revisions, editorial_edit_locks, publication_operations, publication_collections, publication_routes, publication_content, publication_state, publication_generations, publication_edges, publication_nodes, editorial_revision_media, media_representations, media_sources, media_assets, editorial_receipts, editorial_revisions, editorial_content CASCADE; DROP TABLE account_shared_link_history, accounts, credentials; DELETE FROM migrations WHERE migration IN ('0003_accounts','0007_editorial','0008_publication','0009_editorial_locks','0010_media_version_lookup','0011_public_settings','0012_theme_author','0013_themes','0015_shared_link_provenance')" >/dev/null
+admin -d "${prefix}_a" -c "DROP FUNCTION public.achrix_lock_site(uuid,uuid,uuid,bigint); DROP TABLE theme_state, theme_revisions, themes, theme_assets, public_settings_state, public_settings_revisions, editorial_edit_locks, publication_operations, publication_collections, publication_routes, publication_content, publication_state, publication_generations, publication_edges, publication_nodes, editorial_revision_media, media_representations, media_sources, media_assets, editorial_receipts, editorial_revisions, editorial_content CASCADE; DROP TABLE account_shared_link_history, accounts, credentials; DELETE FROM migrations WHERE migration IN ('0003_accounts','0007_editorial','0008_publication','0009_editorial_locks','0010_media_version_lookup','0011_public_settings','0012_theme_author','0013_themes','0015_shared_link_provenance','0016_site_authority')" >/dev/null
 migrate "site:$a"
 # Exercise the actual one-site configuration before registration of B or
 # creation of a Control administrator. The CLI is registered in the installed
@@ -446,6 +517,66 @@ admin -d "${prefix}_a" -c "UPDATE achrix_ownership SET installation_id='$b'" >/d
 expect_failure wrong-installation-owner "database ownership does not match configured identity" "$app" achrix:ready --site "$a"
 admin -d "${prefix}_a" -c "UPDATE achrix_ownership SET installation_id='$control'" >/dev/null
 "$app" achrix:ready --site "$a"
+# Only disposable owned tables/functions are changed by these drift cases.
+# Every case must be refused without auto-repair, and exact restoration
+# must return readiness before the rest of the native regression.
+role="${prefix}_a_runtime"
+ordinary_runtime_refusal() {
+    ACHRIX_TEST_RUNTIME_REFUSAL="$1" cargo test --locked --test accounts postgres_runtime_refusal -- --ignored --nocapture
+}
+for label in control-owner-runtime sibling-owner-runtime; do
+    expect_failure "$label-ready" "independent restricted PostgreSQL login" env ACHRIX_TOPOLOGY_FILE="$work/$label.json" "$app" achrix:ready --site "$a"
+    ACHRIX_TOPOLOGY_FILE="$work/$label.json" ordinary_runtime_refusal "independent restricted PostgreSQL login"
+done
+admin -d "${prefix}_a" -c "GRANT UPDATE(placement_epoch) ON site_enrollments TO $role" >/dev/null
+expect_failure runtime-metadata-column-grant "grants or RLS policy coverage differ" "$app" achrix:ready --site "$a"
+expect_failure runtime-host-plan-drift "grants or RLS policy coverage differ" "$app" achrix:host-plan
+expect_failure runtime-setup-status-drift "grants or RLS policy coverage differ" "$app" achrix:status --site "$a" --summary-json
+admin -d "${prefix}_a" -c "REVOKE UPDATE(placement_epoch) ON site_enrollments FROM $role" >/dev/null
+admin -d "${prefix}_a" -c "GRANT SELECT ON SEQUENCE accounts_id_seq TO $role" >/dev/null
+expect_failure runtime-sequence-grant "grants or RLS policy coverage differ" "$app" achrix:ready --site "$a"
+admin -d "${prefix}_a" -c "REVOKE SELECT ON SEQUENCE accounts_id_seq FROM $role" >/dev/null
+# Compare every effective sequence privilege with its actual domain ownership.
+admin -d "${prefix}_a" -c "GRANT USAGE ON SEQUENCE migrations_id_seq TO $role" >/dev/null
+expect_failure runtime-migration-sequence-usage "grants or RLS policy coverage differ" "$app" achrix:ready --site "$a"
+ordinary_runtime_refusal "grants or RLS policy coverage differ"
+admin -d "${prefix}_a" -c "REVOKE USAGE ON SEQUENCE migrations_id_seq FROM $role" >/dev/null
+admin -d "${prefix}_a" -c "REVOKE USAGE ON SEQUENCE accounts_id_seq FROM $role" >/dev/null
+expect_failure runtime-required-sequence-usage "grants or RLS policy coverage differ" "$app" achrix:ready --site "$a"
+admin -d "${prefix}_a" -c "GRANT USAGE ON SEQUENCE accounts_id_seq TO $role" >/dev/null
+if (( $(admin -At -d postgres -c "SHOW server_version_num") >= 170000 )); then
+    admin -d "${prefix}_a" -c "GRANT MAINTAIN ON accounts TO $role" >/dev/null
+    expect_failure runtime-relation-maintain "grants or RLS policy coverage differ" "$app" achrix:ready --site "$a"
+    ordinary_runtime_refusal "grants or RLS policy coverage differ"
+    admin -d "${prefix}_a" -c "REVOKE MAINTAIN ON accounts FROM $role" >/dev/null
+    admin -d postgres -c "GRANT pg_maintain TO $role" >/dev/null
+    expect_failure runtime-cluster-maintain "independent restricted PostgreSQL login" "$app" achrix:ready --site "$a"
+    admin -d postgres -c "REVOKE pg_maintain FROM $role" >/dev/null
+fi
+# Inherited effective privileges are subject to exactly the same checks.
+grant_role="${prefix}_drift_grants"
+admin -d postgres -c "CREATE ROLE $grant_role; GRANT $grant_role TO $role" >/dev/null
+roles+=("$grant_role")
+admin -d "${prefix}_a" -c "GRANT USAGE ON SEQUENCE migrations_id_seq TO $grant_role" >/dev/null
+expect_failure runtime-inherited-migration-sequence "grants or RLS policy coverage differ" "$app" achrix:ready --site "$a"
+admin -d "${prefix}_a" -c "REVOKE USAGE ON SEQUENCE migrations_id_seq FROM $grant_role" >/dev/null
+admin -d postgres -c "REVOKE $grant_role FROM $role" >/dev/null
+admin -d postgres -c "GRANT ${prefix}_control TO $role" >/dev/null
+expect_failure runtime-registered-owner-membership "independent restricted PostgreSQL login" "$app" achrix:ready --site "$a"
+expect_failure runtime-host-owner-membership "independent restricted PostgreSQL login" "$app" achrix:host-plan
+ordinary_runtime_refusal "independent restricted PostgreSQL login"
+admin -d postgres -c "REVOKE ${prefix}_control FROM $role" >/dev/null
+admin -d "${prefix}_a" -c "GRANT EXECUTE ON FUNCTION public.achrix_lock_site(uuid,uuid,uuid,bigint) TO PUBLIC" >/dev/null
+expect_failure runtime-public-lock-grant "grants or RLS policy coverage differ" "$app" achrix:ready --site "$a"
+admin -d "${prefix}_a" -c "REVOKE EXECUTE ON FUNCTION public.achrix_lock_site(uuid,uuid,uuid,bigint) FROM PUBLIC" >/dev/null
+admin -d "${prefix}_a" -c "ALTER FUNCTION public.achrix_current_site() SECURITY DEFINER" >/dev/null
+expect_failure runtime-context-function-drift "grants or RLS policy coverage differ" "$app" achrix:ready --site "$a"
+admin -d "${prefix}_a" -c "ALTER FUNCTION public.achrix_current_site() SECURITY INVOKER" >/dev/null
+"$app" achrix:ready --site "$a"
+"$app" achrix:host-plan >/dev/null
+expect_failure runtime-host-plan-auth "password authentication failed" env ACHRIX_TOPOLOGY_FILE="$work/bad-runtime.json" "$app" achrix:host-plan
+expect_failure runtime-setup-status-auth "password authentication failed" env ACHRIX_TOPOLOGY_FILE="$work/bad-runtime.json" "$app" achrix:status --site "$a" --summary-json
+! grep -Fq 'synthetic-invalid-runtime-secret' "$work/runtime-host-plan-auth.log" "$work/runtime-setup-status-auth.log"
 ACHRIX_TOPOLOGY_FILE="$work/offline.json" "$app" achrix:site "$b"
 expect_failure selected-site-unavailable "does not exist" env ACHRIX_TOPOLOGY_FILE="$work/offline.json" "$app" achrix:ready --site "$b"
 test "$(admin -At -d "${prefix}_a" -c 'SELECT identity FROM achrix_ownership')" = "$pool_a"
@@ -454,17 +585,17 @@ test "$(admin -At -d "${prefix}_b" -c 'SELECT identity FROM achrix_ownership')" 
 admin -d "${prefix}_a" -c 'ALTER TABLE migrations RENAME TO migrations_saved' >/dev/null
 expect_failure missing-native-history "incompatible migration history" "$app" achrix:ready --site "$a"
 test "$(admin -At -d "${prefix}_a" -c "SELECT to_regclass('public.migrations') IS NULL")" = t
-test "$(admin -At -d "${prefix}_a" -c 'SELECT count(*) FROM migrations_saved')" = 10
+test "$(admin -At -d "${prefix}_a" -c 'SELECT count(*) FROM migrations_saved')" = 11
 expect_failure owned-missing-history-migration "incompatible migration history" env ACHRIX_MIGRATION_TARGET="site:$a" "$app" migrate --force
 admin -d "${prefix}_a" -c 'ALTER TABLE migrations_saved RENAME TO migrations' >/dev/null
-admin -d "${prefix}_b" -c "UPDATE migrations SET migration='retained_unknown_history' WHERE migration='0001_database_ownership'" >/dev/null
+admin -d "${prefix}_b" -c "UPDATE migrations SET migration='0001_database_ownership' WHERE migration='0001_physical_ownership'" >/dev/null
 expect_failure incompatible-native-history "incompatible migration history" "$app" achrix:ready --site "$b"
-test "$(admin -At -d "${prefix}_b" -c "SELECT count(*) FROM migrations WHERE migration='retained_unknown_history'")" = 1
-admin -d "${prefix}_b" -c "UPDATE migrations SET migration='0001_database_ownership' WHERE migration='retained_unknown_history'" >/dev/null
+test "$(admin -At -d "${prefix}_b" -c "SELECT count(*) FROM migrations WHERE migration='0001_database_ownership'")" = 1
+admin -d "${prefix}_b" -c "UPDATE migrations SET migration='0001_physical_ownership' WHERE migration='0001_database_ownership'" >/dev/null
 "$app" achrix:ready
 # The Control and A prefixes were exercised before initial setup. Reenter
 # B's previous common prefix without touching the retained A administrator.
-admin -d "${prefix}_b" -c "DROP TABLE theme_state, theme_revisions, themes, theme_assets, public_settings_state, public_settings_revisions, editorial_edit_locks, publication_operations, publication_collections, publication_routes, publication_content, publication_state, publication_generations, publication_edges, publication_nodes, editorial_revision_media, media_representations, media_sources, media_assets, editorial_receipts, editorial_revisions, editorial_content CASCADE; DROP TABLE account_shared_link_history, accounts, credentials; DELETE FROM migrations WHERE migration IN ('0003_accounts','0007_editorial','0008_publication','0009_editorial_locks','0010_media_version_lookup','0011_public_settings','0012_theme_author','0013_themes','0015_shared_link_provenance')" >/dev/null
+admin -d "${prefix}_b" -c "DROP FUNCTION public.achrix_lock_site(uuid,uuid,uuid,bigint); DROP TABLE theme_state, theme_revisions, themes, theme_assets, public_settings_state, public_settings_revisions, editorial_edit_locks, publication_operations, publication_collections, publication_routes, publication_content, publication_state, publication_generations, publication_edges, publication_nodes, editorial_revision_media, media_representations, media_sources, media_assets, editorial_receipts, editorial_revisions, editorial_content CASCADE; DROP TABLE account_shared_link_history, accounts, credentials; DELETE FROM migrations WHERE migration IN ('0003_accounts','0007_editorial','0008_publication','0009_editorial_locks','0010_media_version_lookup','0011_public_settings','0012_theme_author','0013_themes','0015_shared_link_provenance','0016_site_authority')" >/dev/null
 migrate "site:$b"
 test "$(admin -At -d "${prefix}_control" -c 'SELECT count(*) FROM sites')" = 2
 test "$(admin -At -d "${prefix}_a" -c 'SELECT identity FROM achrix_ownership')" = "$pool_a"
@@ -545,3 +676,35 @@ fi
 if [[ -n "${ACHRIX_TEST_HTTPS:-}" ]]; then
     bash scripts/check-management-https.sh "$app"
 fi
+
+# Password-only credential rotation after the disposable service is stopped.
+# The owning PostgreSQL operator changes the existing role, not a second
+# app/installer role engine. Protect the replacement topology and its secret.
+rotation_snapshot() {
+    admin -At -d "${prefix}_a" -c "SELECT md5(jsonb_build_array((SELECT to_jsonb(o) FROM achrix_ownership o),(SELECT jsonb_agg(to_jsonb(e) ORDER BY site_id) FROM site_enrollments e),(SELECT jsonb_agg(to_jsonb(a) ORDER BY id) FROM accounts a),(SELECT jsonb_agg(to_jsonb(c) ORDER BY id) FROM credentials c),(SELECT jsonb_agg(to_jsonb(m) ORDER BY migration) FROM migrations m),(SELECT oid FROM pg_roles WHERE rolname='${prefix}_a_runtime'))::text)"
+}
+before_rotation="$(rotation_snapshot)"
+reviewed_revision="$(sha256sum "$ACHRIX_TOPOLOGY_FILE" | cut -d' ' -f1)"
+new_runtime_pw="$(python3 -c 'import secrets; print(secrets.token_hex(24))')"
+printf '%s\n' "$new_runtime_pw" | python3 -c '
+import json,os,pathlib,sys
+from urllib.parse import urlsplit,urlunsplit
+data=json.loads(pathlib.Path(os.environ["ACHRIX_TOPOLOGY_FILE"]).read_text())
+site=next(s for s in data["sites"] if s["id"]==os.environ["SITE_A"])
+pool=next(p for p in data["site_data_pools"] if p["id"]==site["data_pool_id"])
+url=urlsplit(pool["runtime_database_url"])
+pw=sys.stdin.readline().strip()
+pool["runtime_database_url"]=urlunsplit(url._replace(netloc=url.username+":"+pw+"@"+url.netloc.rsplit("@",1)[1]))
+pathlib.Path(sys.argv[1]).write_text(json.dumps(data))
+' "$work/rotated-runtime.json"
+printf '%s\n%s\n' "$new_runtime_pw" "$new_runtime_pw" | admin -d postgres -c "\\password ${prefix}_a_runtime" >/dev/null 2>&1
+unset new_runtime_pw
+expect_failure rotation-old-runtime "password authentication failed" "$app" achrix:ready --site "$a"
+expect_failure rotation-stale-review "Protected topology changed" env ACHRIX_TOPOLOGY_FILE="$work/rotated-runtime.json" ACHRIX_MIGRATION_TARGET="site:$a" ACHRIX_EXPECT_TOPOLOGY_REVISION="$reviewed_revision" "$app" migrate --force
+export ACHRIX_TOPOLOGY_FILE="$work/rotated-runtime.json"
+"$app" achrix:ready --site "$a"
+"$app" achrix:host-plan >/dev/null
+ACHRIX_EXPECT_TOPOLOGY_REVISION="$(sha256sum "$ACHRIX_TOPOLOGY_FILE" | cut -d' ' -f1)" migrate "site:$a"
+cargo test --locked --test accounts postgres_rotated_runtime -- --ignored --nocapture
+test "$(rotation_snapshot)" = "$before_rotation"
+echo 'PASS: same-role runtime password rotation, stale review refusal, exact migration reentry and retained identity/data'

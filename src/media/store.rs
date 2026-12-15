@@ -363,8 +363,8 @@ pub async fn upload(
         actor_key: owner,
     };
     let conn = accounts::site_connection(site).await?;
-    conn.transaction(async|tx|{
-        accounts::admit_site_mutation(tx,actor,site,SiteCapability::ManageMedia).await?;
+    conn.transaction(async |_, tx|{
+        accounts::admit_site_mutation(actor,site,SiteCapability::ManageMedia).await?;
         let retained:Option<Source>=db::query!(tx,"SELECT media_id::text AS media_id,id::text AS source_id,parent_revision::text AS parent_revision,filename,format,byte_count,digest,actor_key FROM media_sources WHERE id={revision}::uuid").select_one_as().await?;
         if let Some(existing)=retained{
             if existing.media_id!=proposed.media_id||existing.parent_revision!=proposed.parent_revision||existing.filename!=proposed.filename||existing.format!=proposed.format||existing.byte_count!=proposed.byte_count||existing.digest!=proposed.digest||existing.actor_key!=proposed.actor_key{
@@ -429,18 +429,26 @@ pub async fn prepare(
 ) -> Result<MediaItem> {
     authorize_preparation(actor, site).await?;
     let conn = accounts::site_connection(site).await?;
-    let original = source(&conn, media, revision).await?;
+    let (original, existing) = conn
+        .read(async |conn| {
+            let original = source(conn, media, revision).await?;
+            let existing = prepared(conn, &original.source_id).await?;
+            Ok((original, existing))
+        })
+        .await?;
     let media = original.media_id.clone();
     let revision = original.source_id.clone();
     let root = root(site)?;
     let source_path = verified_file(&root, &original_key(&original)?)?;
-    if let Some(existing) = prepared(&conn, &revision).await? {
+    if let Some(existing) = existing {
         verified_file(
             &root,
             &representation_key(&original.source_id, &original.format, &existing.digest)?,
         )?;
         authorize_preparation(actor, site).await?;
-        return item(&conn, &media, &revision).await;
+        return conn
+            .read(async |conn| item(conn, &media, &revision).await)
+            .await;
     }
     let stage = stage_dir(&root).await?;
     // A ready representation of exactly the same original bytes in this
@@ -458,7 +466,7 @@ pub async fn prepare(
     let source_digest = &original.digest;
     let source_bytes = original.byte_count;
     let source_format = &original.format;
-    let reusable:Option<Reusable>=db::query!(conn,"SELECT r.source_id::text AS source_id,r.digest,r.byte_count,r.width,r.height FROM media_sources s JOIN media_representations r ON r.source_id=s.id AND r.profile={REPRESENTATION_PROFILE} WHERE s.format={source_format} AND s.digest={source_digest} AND s.byte_count={source_bytes} ORDER BY s.created_at,s.id LIMIT 1").select_one_as().await?;
+    let reusable:Option<Reusable>=conn.read(async |conn| { db::query!(conn,"SELECT r.source_id::text AS source_id,r.digest,r.byte_count,r.width,r.height FROM media_sources s JOIN media_representations r ON r.source_id=s.id AND r.profile={REPRESENTATION_PROFILE} WHERE s.format={source_format} AND s.digest={source_digest} AND s.byte_count={source_bytes} ORDER BY s.created_at,s.id LIMIT 1").select_one_as().await }).await?;
     let output = stage.path().join("clean");
     let destination = output.clone();
     let format = format(&original.format)?;
@@ -499,10 +507,10 @@ pub async fn prepare(
         (stage, result)
     })
     .await?;
-    conn.transaction(async|tx|{
-        accounts::admit_site_mutation(tx,actor,site,SiteCapability::ManageMedia).await?;
+    conn.transaction(async |conn, tx|{
+        accounts::admit_site_mutation(actor,site,SiteCapability::ManageMedia).await?;
         // Another admitted request may have prepared the same profile.
-        if prepared(&conn,&revision).await?.is_some(){return Ok(());}
+        if prepared(conn,&revision).await?.is_some(){return Ok(());}
         match result{
             Ok((ref ready,ref reusable))=>{
                 let digest=&ready.digest;let count=ready.byte_count;let format=&original.format;
@@ -528,7 +536,8 @@ pub async fn prepare(
         Ok(())
     }).await?;
     authorize_preparation(actor, site).await?;
-    item(&conn, &media, &revision).await
+    conn.read(async |conn| item(conn, &media, &revision).await)
+        .await
 }
 
 pub async fn list(
@@ -539,6 +548,7 @@ pub async fn list(
 ) -> Result<Page<MediaItem>> {
     accounts::authorize_site(actor, site, SiteCapability::ManageMedia).await?;
     let conn = accounts::site_connection(site).await?;
+    conn.read(async |conn| {
     let fetch = editorial::page_fetch(size)?;
     let rows: Vec<MediaItem> = if let Some(after) = after {
         let cursor = id(after)?;
@@ -557,6 +567,7 @@ pub async fn list(
         db::query!(conn,"SELECT a.id::text AS media_id,s.id::text AS source_id,s.filename,s.format,s.byte_count,s.created_at::text AS created_at,s.processing_error,r.width,r.height FROM media_assets a JOIN media_sources s ON s.id=a.head_revision LEFT JOIN media_representations r ON r.source_id=s.id AND r.profile={REPRESENTATION_PROFILE} ORDER BY a.created_at DESC,a.id DESC LIMIT {fetch}").select_as().await?
     };
     Ok(editorial::page(rows, size, |r| &r.media_id))
+    }).await
 }
 
 #[derive(Debug, Serialize)]
@@ -574,6 +585,7 @@ pub async fn history(
 ) -> Result<MediaHistory> {
     accounts::authorize_site(actor, site, SiteCapability::ManageMedia).await?;
     let conn = accounts::site_connection(site).await?;
+    conn.read(async |conn| {
     let media = id(media)?;
     let after = after.map(id).transpose()?;
     let head_revision = db::query!(
@@ -584,7 +596,7 @@ pub async fn history(
     .await?
     .ok_or_else(|| laravel::abort(404))?;
     if let Some(after) = &after {
-        source(&conn, &media, after).await?;
+        source(conn, &media, after).await?;
     }
     let fetch = editorial::page_fetch(size)?;
     let rows:Vec<MediaItem>=db::query!(conn,"SELECT s.media_id::text AS media_id,s.id::text AS source_id,s.filename,s.format,s.byte_count,s.created_at::text AS created_at,s.processing_error,r.width,r.height FROM media_sources s LEFT JOIN media_representations r ON r.source_id=s.id AND r.profile={REPRESENTATION_PROFILE} WHERE s.media_id={media}::uuid AND ({after}::uuid IS NULL OR (s.created_at,s.id)<(SELECT created_at,id FROM media_sources WHERE id={after}::uuid)) ORDER BY s.created_at DESC,s.id DESC LIMIT {fetch}").select_as().await?;
@@ -592,6 +604,7 @@ pub async fn history(
         head_revision,
         versions: editorial::page(rows, size, |r| &r.source_id),
     })
+    }).await
 }
 
 pub async fn ready_list(
@@ -602,10 +615,12 @@ pub async fn ready_list(
 ) -> Result<Page<MediaItem>> {
     accounts::authorize_site(actor, site, SiteCapability::ManageMedia).await?;
     let conn = accounts::site_connection(site).await?;
+    conn.read(async |conn| {
     let after = after.map(id).transpose()?;
     let fetch = editorial::page_fetch(size)?;
     let rows:Vec<MediaItem>=db::query!(conn,"SELECT s.media_id::text AS media_id,s.id::text AS source_id,s.filename,s.format,s.byte_count,s.created_at::text AS created_at,s.processing_error,s.width,s.height FROM media_assets a JOIN LATERAL (SELECT s.*,r.width,r.height FROM media_sources s JOIN media_representations r ON r.source_id=s.id AND r.profile={REPRESENTATION_PROFILE} WHERE s.media_id=a.id ORDER BY s.created_at DESC,s.id DESC LIMIT 1) s ON true WHERE ({after}::uuid IS NULL OR (a.created_at,a.id)<(SELECT created_at,id FROM media_assets WHERE id={after}::uuid)) ORDER BY a.created_at DESC,a.id DESC LIMIT {fetch}").select_as().await?;
     Ok(editorial::page(rows, size, |r| &r.media_id))
+    }).await
 }
 
 #[derive(Debug, Serialize, db::FromRow)]
@@ -629,13 +644,15 @@ pub async fn usages(
     accounts::authorize_site(actor, site, SiteCapability::ManageMedia).await?;
     accounts::authorize_site(actor, site, SiteCapability::ReadContent).await?;
     let conn = accounts::site_connection(site).await?;
-    let original = source(&conn, media, source_id).await?;
+    conn.read(async |conn| {
+    let original = source(conn, media, source_id).await?;
     let media = &original.media_id;
     let source = &original.source_id;
     let after = after.map(id).transpose()?;
     let fetch = editorial::page_fetch(size)?;
     let rows:Vec<Usage>=db::query!(conn,"SELECT c.id::text AS content_id,c.head_revision::text AS expected_head,r.title,c.kind,r.route,p.active_revision::text AS active_revision,l.actor_key AS lock_owner FROM editorial_revision_media m JOIN editorial_revisions r ON r.id=m.revision_id JOIN editorial_content c ON c.id=r.content_id AND c.head_revision=r.id LEFT JOIN publication_content p ON p.content_id=c.id LEFT JOIN editorial_edit_locks l ON l.content_id=c.id AND l.released_at IS NULL WHERE m.media_id={media}::uuid AND m.source_id={source}::uuid AND ({after}::uuid IS NULL OR c.id>{after}::uuid) ORDER BY c.id LIMIT {fetch}").select_as().await?;
     Ok(editorial::page(rows, size, |r| &r.content_id))
+    }).await
 }
 
 #[derive(Debug, Deserialize)]
@@ -661,20 +678,25 @@ pub async fn update_usages(
     accounts::authorize_site(actor, site, SiteCapability::ManageMedia).await?;
     accounts::authorize_site(actor, site, SiteCapability::ReadContent).await?;
     let conn = accounts::site_connection(site).await?;
-    let from = source(&conn, &request.media_id, &request.from_source).await?;
-    let to = source(&conn, &request.media_id, &request.to_source).await?;
-    if from.source_id == to.source_id {
-        return Err(editorial::invalid("same_media_version"));
-    }
-    let from = MediaRef {
-        media_id: from.media_id,
-        source_revision: from.source_id,
-    };
-    let to = MediaRef {
-        media_id: to.media_id,
-        source_revision: to.source_id,
-    };
-    representation(&conn, site, &to).await?;
+    let (from, to) = conn
+        .read(async |conn| {
+            let from = source(conn, &request.media_id, &request.from_source).await?;
+            let to = source(conn, &request.media_id, &request.to_source).await?;
+            if from.source_id == to.source_id {
+                return Err(editorial::invalid("same_media_version"));
+            }
+            let from = MediaRef {
+                media_id: from.media_id,
+                source_revision: from.source_id,
+            };
+            let to = MediaRef {
+                media_id: to.media_id,
+                source_revision: to.source_id,
+            };
+            representation(conn, site, &to).await?;
+            Ok((from, to))
+        })
+        .await?;
     let mut results = Vec::with_capacity(request.selections.len());
     for selection in request.selections {
         let content_id = selection.content_id.clone();
@@ -789,7 +811,10 @@ pub(crate) async fn library_image(
     reference: &MediaRef,
 ) -> Result<Representation> {
     accounts::authorize_site(actor, site, SiteCapability::ManageMedia).await?;
-    representation(&accounts::site_connection(site).await?, site, reference).await
+    accounts::site_connection(site)
+        .await?
+        .read(async |conn| representation(conn, site, reference).await)
+        .await
 }
 
 /// Reading content permits the clean representation in that exact saved
@@ -803,6 +828,7 @@ pub(crate) async fn revision_image(
 ) -> Result<Representation> {
     accounts::authorize_site(actor, site, SiteCapability::ReadContent).await?;
     let conn = accounts::site_connection(site).await?;
+    conn.read(async |conn| {
     let content = id(content)?;
     let revision = id(revision)?;
     let media = id(&reference.media_id)?;
@@ -811,7 +837,8 @@ pub(crate) async fn revision_image(
     if !present {
         return Err(laravel::abort(404));
     }
-    representation(&conn, site, reference).await
+    representation(conn, site, reference).await
+    }).await
 }
 
 pub(crate) async fn original_file(
@@ -821,7 +848,10 @@ pub(crate) async fn original_file(
 ) -> Result<(PathBuf, String, &'static str)> {
     accounts::authorize_site(actor, site, SiteCapability::ManageMedia).await?;
     let conn = accounts::site_connection(site).await?;
-    let original = source(&conn, &reference.media_id, &reference.source_revision).await?;
-    let path = verified_file(&root(site)?, &original_key(&original)?)?;
-    Ok((path, original.filename, format(&original.format)?.mime()))
+    conn.read(async |conn| {
+        let original = source(conn, &reference.media_id, &reference.source_revision).await?;
+        let path = verified_file(&root(site)?, &original_key(&original)?)?;
+        Ok((path, original.filename, format(&original.format)?.mime()))
+    })
+    .await
 }

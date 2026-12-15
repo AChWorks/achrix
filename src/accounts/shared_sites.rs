@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: MPL-2.0
 //! A Control-owned candidate locator, never an authorization directory.
-use super::{Principal, connection, installation, lock_mutation, provider};
+use super::{Principal, connection, installation, provider};
 use crate::{
-    config::topology::{Scope, Topology, database_connection, parse_id},
+    config::topology::{Scope, Topology, parse_id},
     sites::{
         binding::Binding,
         catalog,
@@ -25,7 +25,7 @@ pub struct Destination {
 pub(super) async fn remember(site: Uuid, credential: Uuid) -> Result<()> {
     let site = site.to_string();
     let credential = credential.to_string();
-    db::query!(connection(Scope::Control).await?, "INSERT INTO shared_site_candidates(credential_id,site_id) SELECT id,{site}::uuid FROM shared_credentials WHERE id={credential}::uuid ON CONFLICT DO NOTHING").insert().await?;
+    db::query!(super::control_connection().await?, "INSERT INTO shared_site_candidates(credential_id,site_id) SELECT id,{site}::uuid FROM shared_credentials WHERE id={credential}::uuid ON CONFLICT DO NOTHING").insert().await?;
     Ok(())
 }
 
@@ -35,16 +35,15 @@ pub(crate) async fn reconcile_registered_site(site: Uuid) -> Result<()> {
     let scope = Scope::Site(site);
     let config = laravel::config();
     ownership::verify_ready(config.section::<Topology>(), scope).await?;
-    let conn = database_connection(scope)?;
+    let conn = crate::sites::data::Data::lifecycle(site)?;
     let install = installation().to_string();
     let site = site.to_string();
-    conn.transaction(async |tx| {
-        lock_mutation(tx, scope).await?;
+    conn.transaction(async |_, tx| {
         let ids: Vec<String> = db::query!(tx, "SELECT shared_credential_id::text FROM accounts WHERE shared_installation_id={install}::uuid").select_as().await?;
         let control = connection(Scope::Control).await?;
         // The current installation's existing credentials alone may become
         // hints. A transferred foreign reference is not a local identity.
-        control.transaction(async |ct| {
+        control.transaction(async |_, ct| {
             db::query!(ct, "INSERT INTO shared_site_candidates(credential_id,site_id) SELECT id,{site}::uuid FROM shared_credentials WHERE id IN (SELECT value::uuid FROM jsonb_array_elements_text({ids}::jsonb)) ON CONFLICT DO NOTHING").insert().await?;
             db::query!(ct, "DELETE FROM shared_site_candidates WHERE site_id={site}::uuid AND credential_id NOT IN (SELECT id FROM shared_credentials WHERE id IN (SELECT value::uuid FROM jsonb_array_elements_text({ids}::jsonb)))").delete().await?;
             Ok(())
@@ -82,7 +81,7 @@ pub async fn destinations(actor: &Principal) -> Result<Vec<Destination>> {
     }
     let credential = actor.credential_id()?.to_string();
     let source = source.to_string();
-    let ids: Vec<String> = db::query!(connection(Scope::Control).await?, "SELECT h.site_id::text FROM shared_site_candidates h JOIN sites s ON s.id=h.site_id WHERE h.credential_id={credential}::uuid AND h.site_id<>{source}::uuid AND s.enabled ORDER BY s.management_origin,s.management_base_path,s.id").select_as().await?;
+    let ids: Vec<String> = db::query!(super::control_connection().await?, "SELECT h.site_id::text FROM shared_site_candidates h JOIN sites s ON s.id=h.site_id WHERE h.credential_id={credential}::uuid AND h.site_id<>{source}::uuid AND s.enabled ORDER BY s.management_origin,s.management_base_path,s.id").select_as().await?;
     let mut result = Vec::new();
     for id in ids {
         let site = parse_id(&id)?;

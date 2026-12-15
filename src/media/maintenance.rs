@@ -3,7 +3,7 @@
 //! or deletion of committed Media identities/versions is implied.
 use super::{REPRESENTATION_PROFILE, codec::Format, store};
 use crate::{
-    config::topology::{Scope, Topology, database_connection},
+    config::topology::{Scope, Topology},
     sites::{catalog, ownership},
 };
 use laravel::{Error, Result, db, task};
@@ -53,8 +53,9 @@ fn retained_key(row: &Retained) -> Result<Option<PathBuf>> {
 /// a compatible reader; never silently omit their bytes or references.
 pub(crate) async fn verify_capture(site: Uuid) -> Result<()> {
     let root = store::root(site)?;
-    let connection = database_connection(Scope::Site(site))?;
-    let rows = retained_entries(&connection).await?;
+    let rows = crate::sites::data::Data::lifecycle(site)?
+        .read(async |conn| retained_entries(conn).await)
+        .await?;
     task::spawn_blocking(move || {
         for row in rows {
             let key = retained_key(&row)?.ok_or_else(|| {
@@ -210,9 +211,9 @@ pub async fn reclaim(site: Uuid) -> Result<Reclaimed> {
     let root = store::root(site)?;
     let lease_root = root.clone();
     let lease = task::spawn_blocking(move || store::maintenance_lease(&lease_root)).await??;
-    let conn = database_connection(scope)?;
+    let conn = crate::sites::data::Data::lifecycle(site)?;
     let mut retained = BTreeSet::new();
-    for row in retained_entries(&conn).await? {
+    for row in conn.read(async |conn| retained_entries(conn).await).await? {
         if let Some(key) = retained_key(&row)? {
             retained.insert(key);
         }

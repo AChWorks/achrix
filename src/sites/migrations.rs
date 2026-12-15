@@ -64,6 +64,28 @@ pub(crate) async fn progress(connection: &Connection, scope: Scope) -> Result<Pr
     } else {
         Vec::new()
     };
+    validate_progress(connection, scope, rows)
+}
+
+/// Runtime history is mandatory. Query it directly on the admitted native
+/// backend, preserving the exact prefix/batch validator used by lifecycle.
+pub(crate) async fn require_current(connection: &Connection, scope: Scope) -> Result<()> {
+    let rows = connection
+        .query("SELECT migration, batch FROM public.migrations ORDER BY batch, migration")
+        .select()
+        .await
+        .map_err(|e| e.context("Cannot read native migration history"))?;
+    if !validate_progress(connection, scope, rows)?.ready() {
+        return Err(Error::msg("Runtime target has incomplete migration state"));
+    }
+    Ok(())
+}
+
+fn validate_progress(
+    connection: &Connection,
+    scope: Scope,
+    rows: Vec<laravel::db::Row>,
+) -> Result<Progress> {
     let expected = expected(scope);
     if rows.is_empty() {
         return Err(Error::msg(format!(
