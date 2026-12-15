@@ -2339,7 +2339,7 @@ async fn postgres_editorial_publication() -> Result<()> {
             &html.as_bytes()[..15]
         );
         assert_eq!(http.request("/current", &[]).status, 404);
-        assert_eq!(http.request("/objects-v2/", &[]).status, 404);
+        assert_eq!(http.request("/objects-v3/", &[]).status, 404);
         assert_eq!(
             http.request("/fixture%2dpublication?query=1", &[]).body,
             html.as_bytes()
@@ -3031,7 +3031,7 @@ async fn postgres_editorial_publication() -> Result<()> {
             .scope(async || app::publication::maintenance::reclaim(site_a).await)
             .await;
         assert!(busy.unwrap_err().to_string().contains("reader lease"));
-        assert!(root.join("objects-v2").join(first.to_string()).is_dir());
+        assert!(root.join("objects-v3").join(first.to_string()).is_dir());
         drop(http);
         let restarted = publication_http::PublicHttp::start(&root).unwrap();
         assert_eq!(restarted.request(CORRECTED, &[]).status, 410);
@@ -3084,7 +3084,7 @@ async fn postgres_editorial_publication() -> Result<()> {
     assert!(reclaimed.removed_nodes > 0);
     assert_eq!(tree.active()?, Some(third));
     for dead in [first, second, unrecorded.root] {
-        assert!(!root.join("objects-v2").join(dead.to_string()).exists());
+        assert!(!root.join("objects-v3").join(dead.to_string()).exists());
     }
     let repeated = app
         .scope(async || app::publication::maintenance::reclaim(site_a).await)
@@ -3594,7 +3594,7 @@ async fn postgres_transfer_source() -> Result<()> {
     "kind":"post","schema_version":1,"title":"Transfer active article",
     "description":"Retained transfer projection","route":"/transfer-old",
     "language":"en","direction":"ltr","document":{"type":"doc","content":[
-      {"type":"paragraph","content":[{"type":"text","text":"Transfer active body"}]},
+      {"type":"paragraph","content":[{"type":"text","text":"Transfer active body ".repeat(128)}]},
       {"type":"mediaReference","attrs":{"mediaId":media.media_id,"sourceRevision":media.source_id,"alt":"Retained Media"}}
     ]}});
     let mut saved = editorial_action(&app, A, &signed, "content-save", draft.clone()).await;

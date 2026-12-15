@@ -102,7 +102,7 @@ with zipfile.ZipFile(d/'site.zip') as z:
     m=json.loads(z.read('manifest.json'))
     assert set(z.namelist())=={'manifest.json','site.dump','private.tar.gz','media.tar.gz','publication.tar.gz'}
     assert m['site']==os.environ['SITE_A'] and m['source_installation']==os.environ['CONTROL_ID']
-    assert m['format']=='achrix-site-capture-v6' and m['session_idle_minutes']==480
+    assert m['format']=='achrix-site-capture-v7' and m['session_idle_minutes']==480
     assert set(m['components'])=={'site.dump','private.tar.gz','media.tar.gz','publication.tar.gz'}
     assert 'database_url' not in json.dumps(m) and 'APP_KEY' not in json.dumps(m)
     with tempfile.NamedTemporaryFile(dir=d) as dump:
@@ -428,7 +428,7 @@ rm "$d/destination/private/unrelated.txt"
 echo 'PASS: native product restore transaction receipt, unregistered target, exact retry, resumed filesystem installation and refusal to overwrite drift'
 # The fixture verifies equality before new login creates any destination session.
 python3 - <<'PY'
-import collections,hashlib,os,pathlib,stat,subprocess
+import collections,gzip,hashlib,os,pathlib,stat,subprocess
 d=pathlib.Path(os.environ['CAPTURE_PROOF']); source=pathlib.Path(os.environ['FIXTURE_DIR'])
 def query(database,sql):
     return subprocess.check_output(['psql','-X','-At','-v','ON_ERROR_STOP=1','-d',database,'-c',sql],text=True).strip()
@@ -462,6 +462,16 @@ def inspect(root):
     return entries,sorted(sorted(paths) for paths in links.values() if len(paths)>1)
 for old,new in [('a','private'),('publication-a','publication')]:
     assert inspect(source/old)==inspect(d/'destination'/new),old
+# Require a real selected compressed route, rather than an empty set of
+# optional encodings passing the complete retained-tree comparison.
+route=hashlib.sha256(b'/transfer-active').hexdigest()
+for root in (source/'publication-a',d/'destination'/'publication'):
+    body=root/'current'/route[:2]/route[2:4]/(route+'.html')
+    identity=body.read_bytes()
+    encoded=body.with_suffix('.html.gz').read_bytes()
+    assert b'Transfer active body' in identity
+    assert gzip.decompress(encoded)==identity
+print('PASS: selected public gzip survives independent native capture and restore with exact identity')
 print(f'PASS: product independent restore, {len(portable_tables)} exact portable table snapshots, destination-local physical identity, native history and sequence state, owned file bytes, symbolic and hard-link relations')
 PY
 readarray -t bindings < <(python3 - <<'PY'
