@@ -247,40 +247,79 @@ pub(crate) async fn register_site(
 mod tests {
     use super::*;
 
+    // A concurrent fork/exec in the libtest process can retain a closed
+    // CLOEXEC flock descriptor until exec. Check drop semantics in a fresh
+    // test process, without other tests spawning children while we hold
+    // leases. Keep the normal parallel test runner and production locks.
+    fn isolated_lease_test(name: &str, check: impl FnOnce()) {
+        const CHILD: &str = "ACHRIX_ISOLATED_LEASE_TEST";
+        let name = format!("lifecycle::tests::{name}");
+        let proof = format!("Completed isolated lease assertions: {name}");
+        if std::env::var(CHILD).as_deref() == Ok(name.as_str()) {
+            check();
+            println!("{proof}");
+            return;
+        }
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", &name, "--nocapture"])
+            .env(CHILD, &name)
+            .output()
+            .expect("start isolated lease test");
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        // Require proof that the exact test ran: an unmatched libtest
+        // filter can exit successfully without executing any assertions.
+        assert!(
+            output.status.success() && stdout.lines().any(|line| line == proof),
+            "Isolated test {name} failed or did not run: {}\n{stdout}\n{stderr}",
+            output.status
+        );
+    }
+
     #[test]
     fn site_lease_drains_only_selected_site_and_survives_cloned_owner() {
-        let dir = tempfile::tempdir().unwrap();
-        let directory = dir.path().canonicalize().unwrap();
-        let a = Uuid::from_u128(1);
-        let b = Uuid::from_u128(2);
-        let writer = acquire_site_lease(&directory, a, false).unwrap();
-        let task_owner = writer.clone();
-        drop(writer);
-        assert!(acquire_site_lease(&directory, a, true).is_err());
-        assert!(acquire_site_lease(&directory, b, true).is_ok());
-        drop(task_owner);
-        let capture = acquire_site_lease(&directory, a, true).unwrap();
-        assert!(acquire_site_lease(&directory, a, false).is_err());
-        assert!(acquire_site_lease(&directory, b, false).is_ok());
-        drop(capture);
-        assert!(acquire_site_lease(&directory, a, false).is_ok());
+        isolated_lease_test(
+            "site_lease_drains_only_selected_site_and_survives_cloned_owner",
+            || {
+                let dir = tempfile::tempdir().unwrap();
+                let directory = dir.path().canonicalize().unwrap();
+                let a = Uuid::from_u128(1);
+                let b = Uuid::from_u128(2);
+                let writer = acquire_site_lease(&directory, a, false).unwrap();
+                let task_owner = writer.clone();
+                drop(writer);
+                assert!(acquire_site_lease(&directory, a, true).is_err());
+                assert!(acquire_site_lease(&directory, b, true).is_ok());
+                drop(task_owner);
+                let capture = acquire_site_lease(&directory, a, true).unwrap();
+                assert!(acquire_site_lease(&directory, a, false).is_err());
+                assert!(acquire_site_lease(&directory, b, false).is_ok());
+                drop(capture);
+                assert!(acquire_site_lease(&directory, a, false).is_ok());
+            },
+        );
     }
 
     #[test]
     fn offline_maintenance_excludes_enrolled_processes_across_topology_replacement() {
-        let dir = tempfile::tempdir().unwrap();
-        let first = dir.path().join("first.json");
-        let second = dir.path().join("second.json");
-        let one = runtime_lease(&first, false).unwrap();
-        let two = runtime_lease(&second, false).unwrap();
-        assert!(runtime_lease(&first, true).is_err());
-        drop(one);
-        assert!(runtime_lease(&first, true).is_err());
-        drop(two);
-        let offline = runtime_lease(&first, true).unwrap();
-        assert!(runtime_lease(&second, false).is_err());
-        assert!(runtime_lease(&second, true).is_err());
-        drop(offline);
-        assert!(runtime_lease(&second, false).is_ok());
+        isolated_lease_test(
+            "offline_maintenance_excludes_enrolled_processes_across_topology_replacement",
+            || {
+                let dir = tempfile::tempdir().unwrap();
+                let first = dir.path().join("first.json");
+                let second = dir.path().join("second.json");
+                let one = runtime_lease(&first, false).unwrap();
+                let two = runtime_lease(&second, false).unwrap();
+                assert!(runtime_lease(&first, true).is_err());
+                drop(one);
+                assert!(runtime_lease(&first, true).is_err());
+                drop(two);
+                let offline = runtime_lease(&first, true).unwrap();
+                assert!(runtime_lease(&second, false).is_err());
+                assert!(runtime_lease(&second, true).is_err());
+                drop(offline);
+                assert!(runtime_lease(&second, false).is_ok());
+            },
+        );
     }
 }
