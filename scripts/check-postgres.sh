@@ -918,5 +918,8 @@ shared_media="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))[
 if [[ "${ACHRIX_TEST_CAPTURE:-}" = 1 ]]; then
     python3 tests/support/media_placement_move.py "$app" "$prefix" compatible-capture
 fi
+if [[ -n "${ACHRIX_TEST_HOST_ARTIFACT:-}" && "${ACHRIX_TEST_HTTPS:-}" != host-browser ]]; then
+    python3 tests/support/media_placement_move.py "$app" "$prefix" managed
+fi
 
 )

@@ -14,7 +14,7 @@ from urllib.parse import urlsplit
 
 app, prefix = sys.argv[1:3]
 mode = sys.argv[3:]
-assert mode in ([], ["compatible-capture"])
+assert mode in ([], ["compatible-capture"], ["managed"])
 assert os.environ["ACHRIX_TEST_POSTGRES"] == "1"
 assert os.environ["ACHRIX_TEST_MIXED"] == "1"
 assert prefix.startswith("achrixt_")
@@ -187,8 +187,128 @@ def compatible_capture():
     print("PASS: actual compatible-domain published historical and current Media, scoped and pool reclamation, independent native capture/restore/replay with unavailable source pool, exact rows/roots/publication and unchanged siblings", flush=True)
 
 
+def managed_placement():
+    """Qualify real managed relocation of the same populated mixed fixture."""
+    import importlib.util
+
+    script = pathlib.Path(__file__).resolve().parents[2] / "scripts/check-host-lifecycle.py"
+    spec = importlib.util.spec_from_file_location("host_fixture", script)
+    host_fixture = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(host_fixture)
+    host = host_fixture.host
+    invoke = host_fixture.invoke
+    proof = base / "managed-placement-proof"
+    proof.mkdir(mode=0o700)
+    environment = proof / "runtime.env"
+    values = {"APP_ENV": "local", "APP_DEBUG": "false", "APP_KEY": os.environ["APP_KEY"],
+              "BCRYPT_ROUNDS": "4", "SESSION_COOKIE": "achrix_session", "SESSION_ENCRYPT": "true",
+              "PATH": os.environ["PATH"]}
+    if os.environ.get("LD_LIBRARY_PATH"):
+        values["LD_LIBRARY_PATH"] = os.environ["LD_LIBRARY_PATH"]
+    environment.write_text("".join(f"{key}={value}\n" for key, value in values.items()))
+    environment.chmod(0o600)
+    candidate = pathlib.Path(os.environ["ACHRIX_TEST_HOST_ARTIFACT"]).resolve(strict=True)
+    admitted = pathlib.Path(os.environ["ACHRIX_TEST_ARTIFACT_ROOT"]).resolve(strict=True)
+    receipt, helper = host_fixture.prepare_release_fixture(candidate, admitted, proof)
+    install = proof / "host"
+    unit = f"achrix-{topology['installation_id']}.service"
+    maintenance = unit.removesuffix(".service") + "-maintenance.service"
+    port = host_fixture.free_port()
+    assert host.unit_state(unit)["LoadState"] == "not-found"
+    assert host.unit_state(maintenance)["LoadState"] == "not-found"
+    identity = json.loads((base / "media-move-fixture.json").read_text())
+
+    def invocation():
+        return host_fixture.command("systemctl", "--user", "show", unit, "--property=InvocationID",
+                                    "--value", capture=True).strip()
+
+    try:
+        invoke(helper, install, "configure", "--topology", os.environ["ACHRIX_TOPOLOGY_FILE"],
+               "--environment", environment, "--port", port)
+        artifact = host_fixture.artifact_args(candidate, receipt)
+        review = json.loads(invoke(helper, install, "plan", *artifact, capture=True))
+        invoke(helper, install, "apply", *artifact, "--yes", "--expected-review", review["review_digest"])
+        status = json.loads(invoke(helper, install, "status", capture=True))
+        assert status["running_exact_artifact"] and status["owned_loopback_listener"]
+        pid = host.unit_state(unit)["MainPID"]
+        generation = invocation()
+        assert int(pid) > 0 and generation
+        sessions = {a: ("/", host_fixture.login(port, "/", "synthetic-local-a-password")),
+                    b: ("/team", host_fixture.login(port, "/team", "synthetic-local-b-password"))}
+
+        def verify_live():
+            assert host.unit_state(unit)["MainPID"] == pid and invocation() == generation
+            assert not (install / "transition.json").exists() and host_fixture.http_ready(port)
+            for path, cookies in sessions.values():
+                host_fixture.assert_actor(port, path, cookies)
+                address = f"{path}?action=media-original&media={identity['media']}&source={identity['source']}"
+                response, content = host_fixture.http_page(port, address, cookies)
+                assert response == 200 and content == bytes(identity["bytes"])
+
+        verify_live()
+        # Both sites already have real data and actual persisted sessions.
+        # A moves only Media to private placement; B then moves DB + Media
+        # into already prepared shared pools. Neither target is its former source.
+        for site, media, data in [(a, None, None), (b, shared, combined)]:
+            before = {s: assignment(s) for s in bindings}
+            rows = {s: snapshot(dbs[before[s][0]], s) for s in bindings}
+            files = {s: inventory(root(s, before[s][2]), media=True, exact=True) for s in bindings}
+            selected_media = inventory(root(site, before[site][2]), media=True)
+            assert any("originals/" in key for key in selected_media)
+            publication = {s: inventory(pathlib.Path(bindings[s]["publication_root"]), exact=True)
+                           for s in bindings}
+            private = {s: inventory(pathlib.Path(bindings[s]["private_root"])) for s in bindings}
+            move = ["move-placement", *command(site, media, data)[2:]]
+            plan = json.loads(invoke(helper, install, *move, "--plan", capture=True))
+            assert plan["native"]["phase"] == "planned"
+            count = sql(control, "SELECT count(*) FROM site_placement_moves")
+            invoke(helper, install, *move, "--yes", "--expected-review", "0" * 64,
+                   failure="Placement review changed")
+            assert sql(control, "SELECT count(*) FROM site_placement_moves") == count
+            assert {s: assignment(s) for s in bindings} == before
+            verify_live()
+            applied = json.loads(invoke(helper, install, *move, "--yes",
+                                        "--expected-review", plan["review_digest"], capture=True))
+            assert applied["native"]["phase"] == "committed"
+            old = before[site]
+            expected = [data or old[0], old[1] + (data is not None), media, old[3] + 1]
+            assert assignment(site) == expected
+            assert inventory(root(site, media), media=True) == selected_media
+            assert inventory(root(site, old[2]), media=True, exact=True) == files[site]
+            assert snapshot(dbs[old[0]], site) == rows[site]
+            after_files = inventory(root(site, media), media=True, exact=True)
+            repeated = json.loads(invoke(helper, install, *move, "--yes",
+                                         "--expected-review", plan["review_digest"], capture=True))
+            assert repeated["native"]["phase"] == "committed"
+            assert assignment(site) == expected
+            assert inventory(root(site, media), media=True, exact=True) == after_files
+            assert sql(control, "SELECT count(*) FROM site_placement_moves") == str(int(count) + 1)
+            for s, binding in bindings.items():
+                db, _, pool, _ = assignment(s)
+                assert snapshot(dbs[db], s) == rows[s]
+                assert inventory(pathlib.Path(binding["publication_root"]), exact=True) == publication[s]
+                assert inventory(pathlib.Path(binding["private_root"])) == private[s]
+                if s != site:
+                    assert assignment(s) == before[s]
+                    assert inventory(root(s, pool), media=True, exact=True) == files[s]
+            verify_live()
+            print("PASS: real managed " + ("combined DB/Media" if data else "Media-only")
+                  + " relocation, stale review refusal, exact replay, same systemd invocation, authenticated original bytes and sibling/site state", flush=True)
+        invoke(helper, install, "remove", "--yes")
+        assert host.unit_state(unit)["LoadState"] == "not-found"
+    finally:
+        # Cleanup only this fixture's exact random installation/service.
+        if host.unit_state(maintenance).get("MainPID", "0") != "0":
+            host_fixture.command("systemctl", "--user", "stop", maintenance)
+        state = host.unit_state(unit)
+        if state.get("FragmentPath") and pathlib.Path(state["FragmentPath"]).resolve() == install / unit:
+            host_fixture.command("systemctl", "--user", "stop", unit)
+            host_fixture.command("systemctl", "--user", "disable", unit)
+            host_fixture.command("systemctl", "--user", "daemon-reload")
+
+
 if mode:
-    compatible_capture()
+    (compatible_capture if mode == ["compatible-capture"] else managed_placement)()
     sys.exit(0)
 
 
