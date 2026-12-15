@@ -2339,7 +2339,7 @@ async fn postgres_editorial_publication() -> Result<()> {
             &html.as_bytes()[..15]
         );
         assert_eq!(http.request("/current", &[]).status, 404);
-        assert_eq!(http.request("/objects/", &[]).status, 404);
+        assert_eq!(http.request("/objects-v2/", &[]).status, 404);
         assert_eq!(
             http.request("/fixture%2dpublication?query=1", &[]).body,
             html.as_bytes()
@@ -2956,8 +2956,10 @@ async fn postgres_editorial_publication() -> Result<()> {
     let second = tree.active()?.unwrap();
     assert_ne!(first, second);
     assert_eq!(
-        std::fs::read_to_string(tree.artifact_path(second, "/fixture-publication", "redirect")?)?,
-        format!("https://a.example.test{CORRECTED}")
+        tree.retained_artifact(second, "/fixture-publication")?,
+        app::publication::tree::RetainedArtifact::Redirect(format!(
+            "https://a.example.test{CORRECTED}"
+        ))
     );
     assert!(
         std::fs::read_to_string(tree.artifact_path(second, CORRECTED, "html")?)?
@@ -2977,7 +2979,10 @@ async fn postgres_editorial_publication() -> Result<()> {
     .path()
     .to_owned();
     assert_ne!(new_media, public_media);
-    assert!(tree.artifact_path(second, &public_media, "gone")?.is_file());
+    assert!(
+        tree.retained_artifact(second, &public_media)?
+            == app::publication::tree::RetainedArtifact::Gone
+    );
     assert!(tree.artifact_path(second, &new_media, "png")?.is_file());
     if let Some(http) = &public_http {
         assert_eq!(http.request(&public_media, &[]).status, 410);
@@ -3010,10 +3015,12 @@ async fn postgres_editorial_publication() -> Result<()> {
     withdrawn.assert_ok();
     let third = tree.active()?.unwrap();
     let site_a = uuid::Uuid::parse_str(&std::env::var("SITE_A").unwrap()).unwrap();
-    assert!(tree.artifact_path(third, CORRECTED, "gone")?.is_file());
     assert!(
-        tree.artifact_path(third, "/fixture-publication", "gone")?
-            .is_file()
+        tree.retained_artifact(third, CORRECTED)? == app::publication::tree::RetainedArtifact::Gone
+    );
+    assert!(
+        tree.retained_artifact(third, "/fixture-publication")?
+            == app::publication::tree::RetainedArtifact::Gone
     );
     if let Some(http) = public_http {
         assert_eq!(http.request(CORRECTED, &[]).status, 410);
@@ -3024,7 +3031,7 @@ async fn postgres_editorial_publication() -> Result<()> {
             .scope(async || app::publication::maintenance::reclaim(site_a).await)
             .await;
         assert!(busy.unwrap_err().to_string().contains("reader lease"));
-        assert!(root.join("objects").join(first.to_string()).is_dir());
+        assert!(root.join("objects-v2").join(first.to_string()).is_dir());
         drop(http);
         let restarted = publication_http::PublicHttp::start(&root).unwrap();
         assert_eq!(restarted.request(CORRECTED, &[]).status, 410);
@@ -3077,7 +3084,7 @@ async fn postgres_editorial_publication() -> Result<()> {
     assert!(reclaimed.removed_nodes > 0);
     assert_eq!(tree.active()?, Some(third));
     for dead in [first, second, unrecorded.root] {
-        assert!(!root.join("objects").join(dead.to_string()).exists());
+        assert!(!root.join("objects-v2").join(dead.to_string()).exists());
     }
     let repeated = app
         .scope(async || app::publication::maintenance::reclaim(site_a).await)
@@ -3417,7 +3424,10 @@ async fn postgres_archive_dependencies() -> Result<()> {
     assert!(html(fourth, &archive(1))?.contains("Archive fixture 21"));
     assert!(html(fourth, &archive(2))?.contains("Corrected archived post"));
     assert!(!html(fourth, &archive(2))?.contains("Next page"));
-    assert!(tree.artifact_path(fourth, &archive(3), "gone")?.is_file());
+    assert!(
+        tree.retained_artifact(fourth, &archive(3))?
+            == app::publication::tree::RetainedArtifact::Gone
+    );
     let map = collection_xml(fourth)?;
     assert!(map.contains(&archive(1)) && map.contains(&archive(2)) && !map.contains(&archive(3)));
 
@@ -3842,12 +3852,10 @@ async fn postgres_transferred_site() -> Result<()> {
             .is_err()
     );
     assert_eq!(
-        std::fs::read_to_string(tree.artifact_path(
-            generation,
-            "/relocated/transfer-old",
-            "redirect"
-        )?)?,
-        "https://transfer.example.test/relocated/transfer-active"
+        tree.retained_artifact(generation, "/relocated/transfer-old")?,
+        app::publication::tree::RetainedArtifact::Redirect(
+            "https://transfer.example.test/relocated/transfer-active".into()
+        )
     );
     let sitemap = std::fs::read_to_string(tree.artifact_path(
         generation,

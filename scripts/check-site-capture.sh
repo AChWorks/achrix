@@ -102,7 +102,7 @@ with zipfile.ZipFile(d/'site.zip') as z:
     m=json.loads(z.read('manifest.json'))
     assert set(z.namelist())=={'manifest.json','site.dump','private.tar.gz','media.tar.gz','publication.tar.gz'}
     assert m['site']==os.environ['SITE_A'] and m['source_installation']==os.environ['CONTROL_ID']
-    assert m['format']=='achrix-site-capture-v5' and m['session_idle_minutes']==480
+    assert m['format']=='achrix-site-capture-v6' and m['session_idle_minutes']==480
     assert set(m['components'])=={'site.dump','private.tar.gz','media.tar.gz','publication.tar.gz'}
     assert 'database_url' not in json.dumps(m) and 'APP_KEY' not in json.dumps(m)
     with tempfile.NamedTemporaryFile(dir=d) as dump:

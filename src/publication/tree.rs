@@ -14,6 +14,12 @@ use std::{
 };
 use uuid::Uuid;
 
+// The pointer namespace is part of the renderer/adapter format contract.
+const OBJECTS: &str = "objects-v2";
+const BODY_TYPES: &[&str] = &[
+    "html", "xml", "txt", "css", "js", "png", "jpeg", "svg", "webp", "woff", "woff2", "json",
+];
+
 #[derive(Debug)]
 pub enum Artifact {
     Html(Vec<u8>),
@@ -55,6 +61,125 @@ impl Artifact {
             }
         })
     }
+}
+
+/// A verified exact route in one immutable generation. A non-body response
+/// has no second artifact; SVG carries its policy alongside the body identity.
+#[derive(Debug, PartialEq, Eq)]
+pub enum RetainedArtifact {
+    Body {
+        path: PathBuf,
+        suffix: &'static str,
+        policy: Option<String>,
+    },
+    Gone,
+    Redirect(String),
+}
+
+fn redirect_valid(value: &str) -> bool {
+    !value.contains(['\r', '\n'])
+        && (value.starts_with("http://") || value.starts_with("https://"))
+        && url::Url::parse(value).is_ok_and(|url| url.host().is_some())
+}
+fn policy_valid(value: &str) -> bool {
+    value.starts_with("default-src 'none';") && !value.contains(['\r', '\n'])
+}
+
+// Route keys never contain a line delimiter (the binding parser rejects
+// control characters). The same compact record is consumed by njs, without
+// copying the route key into a second file.
+fn parse_record(data: &[u8]) -> Result<(&[u8], &'static str, Option<&str>)> {
+    let mut parts = data.splitn(3, |byte| *byte == b'\n');
+    let kind = parts.next().ok_or_else(invalid)?;
+    let key = parts.next().ok_or_else(invalid)?;
+    let payload = parts
+        .next()
+        .map(std::str::from_utf8)
+        .transpose()
+        .map_err(|_| invalid())?;
+    if !key.starts_with(b"/") || std::str::from_utf8(key).is_err() {
+        return Err(invalid());
+    }
+    let suffix = match kind {
+        b"gone" if payload.is_none() => "gone",
+        b"redirect" if payload.is_some_and(redirect_valid) => "redirect",
+        b"svg" if payload.is_some_and(policy_valid) => "svg",
+        _ if payload.is_none() => BODY_TYPES
+            .iter()
+            .copied()
+            .find(|suffix| *suffix != "svg" && suffix.as_bytes() == kind)
+            .ok_or_else(invalid)?,
+        _ => return Err(invalid()),
+    };
+    Ok((key, suffix, payload))
+}
+
+fn record_bytes(change: &Change) -> Result<Vec<u8>> {
+    let suffix = change.artifact.suffix()?;
+    let payload = match &change.artifact {
+        Artifact::Redirect(target) => Some(target.as_str()),
+        Artifact::ThemeAsset { kind, policy, .. } => {
+            if (*kind == crate::themes::model::AssetKind::Svg) != policy.is_some() {
+                return Err(invalid());
+            }
+            policy.as_deref()
+        }
+        _ => None,
+    };
+    let mut record = suffix.as_bytes().to_vec();
+    record.push(b'\n');
+    record.extend_from_slice(&change.key);
+    if let Some(payload) = payload {
+        record.push(b'\n');
+        record.extend_from_slice(payload.as_bytes());
+    }
+    parse_record(&record)?;
+    Ok(record)
+}
+
+fn artifact_name(text: &str) -> Result<(&str, &str)> {
+    let (hash, suffix) = text.split_once('.').ok_or_else(invalid)?;
+    if hash.len() != 64
+        || !hash
+            .bytes()
+            .all(|c| c.is_ascii_digit() || matches!(c, b'a'..=b'f'))
+        || (suffix != "record" && !BODY_TYPES.contains(&suffix))
+    {
+        return Err(invalid());
+    }
+    Ok((hash, suffix))
+}
+
+// Only offline graph verification walks every retained leaf. Verify the
+// compact record/representation association without reading body bytes.
+fn verify_leaf(path: &Path) -> Result<()> {
+    let mut entries = BTreeMap::<String, BTreeSet<String>>::new();
+    for entry in fs::read_dir(path)? {
+        let entry = entry?;
+        if !entry.file_type()?.is_file() {
+            return Err(invalid());
+        }
+        let name = entry.file_name();
+        let (hash, suffix) = artifact_name(name.to_str().ok_or_else(invalid)?)?;
+        entries
+            .entry(hash.into())
+            .or_default()
+            .insert(suffix.into());
+    }
+    for (hash, mut suffixes) in entries {
+        if !suffixes.remove("record") {
+            return Err(invalid());
+        }
+        let data = fs::read(path.join(format!("{hash}.record")))?;
+        let (key, suffix, _) = parse_record(&data)?;
+        if digest_bytes(key) != hash
+            || (BODY_TYPES.contains(&suffix) && !suffixes.remove(suffix))
+            || !suffixes.is_empty()
+        {
+            return Err(invalid());
+        }
+    }
+    Ok(())
 }
 
 #[derive(Debug, Default)]
@@ -128,7 +253,7 @@ impl Tree {
     /// site's separate public root. No user-supplied path enters this layer.
     pub fn new(root: PathBuf) -> Result<Self> {
         let root = root.canonicalize()?;
-        let objects = root.join("objects");
+        let objects = root.join(OBJECTS);
         fs::create_dir_all(&objects)?;
         if objects.canonicalize()? != objects {
             return Err(invalid());
@@ -143,7 +268,7 @@ impl Tree {
         })
     }
     fn objects(&self) -> PathBuf {
-        self.root.join("objects")
+        self.root.join(OBJECTS)
     }
     fn node(&self, id: Uuid) -> PathBuf {
         self.objects().join(id.to_string())
@@ -196,11 +321,7 @@ impl Tree {
                 pending.extend(children.values().map(|child| (*child, depth + 1)));
                 children
             } else {
-                for entry in fs::read_dir(self.checked_node(id)?)? {
-                    if !entry?.file_type()?.is_file() {
-                        return Err(invalid());
-                    }
-                }
+                verify_leaf(&self.checked_node(id)?)?;
                 BTreeMap::new()
             };
             graph.insert(id, children);
@@ -226,7 +347,7 @@ impl Tree {
             Ok(meta) if meta.file_type().is_symlink() => {
                 let target = fs::read_link(&path)?;
                 let name = target
-                    .strip_prefix("objects")
+                    .strip_prefix(OBJECTS)
                     .map_err(|_| invalid())?
                     .to_str()
                     .ok_or_else(invalid)?;
@@ -317,32 +438,8 @@ impl Tree {
                     work.entries_read += 1;
                     let name = entry.file_name();
                     let text = name.to_str().ok_or_else(invalid)?;
-                    let (hash, suffix) = text.split_once('.').ok_or_else(invalid)?;
-                    if hash.len() != 64
-                        || !hash
-                            .bytes()
-                            .all(|c| c.is_ascii_digit() || matches!(c, b'a'..=b'f'))
-                        || !matches!(
-                            suffix,
-                            "key"
-                                | "html"
-                                | "xml"
-                                | "txt"
-                                | "css"
-                                | "js"
-                                | "svg"
-                                | "csp"
-                                | "webp"
-                                | "woff"
-                                | "woff2"
-                                | "json"
-                                | "png"
-                                | "jpeg"
-                                | "gone"
-                                | "redirect"
-                        )
-                        || !entry.file_type()?.is_file()
-                    {
+                    let (hash, _) = artifact_name(text)?;
+                    if !entry.file_type()?.is_file() {
                         return Err(invalid());
                     }
                     if !affected.contains(hash) {
@@ -351,12 +448,13 @@ impl Tree {
                     }
                 }
                 for change in changes {
-                    let key = old.join(format!("{}.key", change.hash));
+                    let key = old.join(format!("{}.record", change.hash));
                     match fs::read(&key) {
-                        Ok(bytes) if bytes != change.key => {
-                            return Err(Error::msg("Publication route digest collision"));
+                        Ok(bytes) => {
+                            if parse_record(&bytes)?.0 != change.key {
+                                return Err(Error::msg("Publication route digest collision"));
+                            }
                         }
-                        Ok(_) => {}
                         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
                         Err(e) => return Err(e.into()),
                     }
@@ -364,8 +462,8 @@ impl Tree {
             }
             for change in changes {
                 write_bytes(
-                    &path.join(format!("{}.key", change.hash)),
-                    &change.key,
+                    &path.join(format!("{}.record", change.hash)),
+                    &record_bytes(change)?,
                     work,
                 )?;
                 let dest = path.join(format!("{}.{}", change.hash, change.artifact.suffix()?));
@@ -375,39 +473,19 @@ impl Tree {
                     | Artifact::Text(v)
                     | Artifact::Css(v)
                     | Artifact::Javascript(v) => write_bytes(&dest, v, work)?,
-                    Artifact::Gone => write_bytes(&dest, &[], work)?,
-                    Artifact::Redirect(target) => {
-                        let url = url::Url::parse(target).map_err(|_| invalid())?;
-                        if !matches!(url.scheme(), "http" | "https") {
-                            return Err(invalid());
-                        }
-                        write_bytes(&dest, target.as_bytes(), work)?;
-                    }
+                    Artifact::Gone | Artifact::Redirect(_) => {}
                     Artifact::Image {
                         path: source,
                         digest,
                         bytes,
                         ..
-                    } => copy_verified_file(source, &dest, digest, *bytes, work)?,
-                    Artifact::ThemeAsset {
+                    }
+                    | Artifact::ThemeAsset {
                         path: source,
                         digest,
                         bytes,
-                        policy,
-                        kind,
-                    } => {
-                        if (*kind == crate::themes::model::AssetKind::Svg) != policy.is_some() {
-                            return Err(invalid());
-                        }
-                        copy_verified_file(source, &dest, digest, *bytes, work)?;
-                        if let Some(policy) = policy {
-                            write_bytes(
-                                &path.join(format!("{}.csp", change.hash)),
-                                policy.as_bytes(),
-                                work,
-                            )?;
-                        }
-                    }
+                        ..
+                    } => copy_verified_file(source, &dest, digest, *bytes, work)?,
                 }
             }
         } else {
@@ -444,7 +522,7 @@ impl Tree {
         }
         self.checked_node(root)?;
         let temporary = self.root.join(format!(".next-{}", Uuid::new_v4()));
-        symlink(PathBuf::from("objects").join(root.to_string()), &temporary)?;
+        symlink(PathBuf::from(OBJECTS).join(root.to_string()), &temporary)?;
         if let Err(error) = fs::rename(&temporary, self.root.join("current")) {
             let _ = fs::remove_file(&temporary);
             return Err(error.into());
@@ -484,13 +562,34 @@ impl Tree {
         }
     }
 
-    pub fn artifact_path(&self, root: Uuid, route: &str, suffix: &str) -> Result<PathBuf> {
+    pub fn retained_artifact(&self, root: Uuid, route: &str) -> Result<RetainedArtifact> {
         let (key, hash) = hash_route(route)?;
         let path = self.checked_node(root)?.join(&hash[..2]).join(&hash[2..4]);
-        if fs::read(path.join(format!("{hash}.key")))? != key {
+        let data = fs::read(path.join(format!("{hash}.record")))?;
+        let (retained, suffix, payload) = parse_record(&data)?;
+        if retained != key {
             return Err(invalid());
         }
-        Ok(path.join(format!("{hash}.{suffix}")))
+        Ok(match suffix {
+            "gone" => RetainedArtifact::Gone,
+            "redirect" => RetainedArtifact::Redirect(payload.ok_or_else(invalid)?.into()),
+            _ => RetainedArtifact::Body {
+                path: path.join(format!("{hash}.{suffix}")),
+                suffix,
+                policy: payload.map(str::to_owned),
+            },
+        })
+    }
+
+    pub fn artifact_path(&self, root: Uuid, route: &str, suffix: &str) -> Result<PathBuf> {
+        match self.retained_artifact(root, route)? {
+            RetainedArtifact::Body {
+                path,
+                suffix: retained,
+                ..
+            } if retained == suffix => Ok(path),
+            _ => Err(invalid()),
+        }
     }
 }
 
@@ -536,6 +635,88 @@ mod tests {
     use super::*;
     use std::os::unix::fs::MetadataExt;
     #[test]
+    fn compact_record_and_verified_leaf() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let tree = Tree::new(tmp.path().into())?;
+        let svg = tmp.path().join("private.svg");
+        let bytes = b"<svg/>";
+        fs::write(&svg, bytes)?;
+        let policy = "default-src 'none'; img-src https://example.test;";
+        let stage = tree.stage(
+            None,
+            BTreeMap::from([
+                ("/gone".into(), Artifact::Gone),
+                (
+                    "/redirect".into(),
+                    Artifact::Redirect("https://example.test/".into()),
+                ),
+                ("/فارسی/".into(), Artifact::Html(b"exact".to_vec())),
+                (
+                    "/icon.svg".into(),
+                    Artifact::ThemeAsset {
+                        path: svg,
+                        kind: crate::themes::model::AssetKind::Svg,
+                        policy: Some(policy.into()),
+                        digest: digest_bytes(bytes),
+                        bytes: bytes.len() as i64,
+                    },
+                ),
+            ]),
+        )?;
+        // Two non-body responses require only one file each; ordinary and
+        // SVG bodies require exactly one record and one representation.
+        assert_eq!(stage.work.files, 6);
+        assert!(tree.reachable([stage.root]).is_ok());
+        let body = tree.artifact_path(stage.root, "/فارسی/", "html")?;
+        assert_eq!(fs::read(&body)?, b"exact");
+        assert!(tree.artifact_path(stage.root, "/فارسی", "html").is_err());
+        let record = body.with_extension("record");
+        assert_eq!(fs::read_to_string(&record)?, "html\n/فارسی/");
+        let original = tree.retained_artifact(stage.root, "/icon.svg")?;
+        assert!(
+            matches!(original, RetainedArtifact::Body { suffix: "svg", policy: Some(ref v), .. } if v == policy)
+        );
+        // No obsolete marker or sidecar may be carried into a current leaf.
+        let obsolete = body.with_extension("gone");
+        fs::write(&obsolete, [])?;
+        assert!(tree.reachable([stage.root]).is_err());
+        fs::remove_file(obsolete)?;
+        fs::write(&record, b"html\n/different")?;
+        assert!(tree.retained_artifact(stage.root, "/فارسی/").is_err());
+        assert!(tree.reachable([stage.root]).is_err());
+        fs::write(&record, "html\n/فارسی/")?;
+        fs::remove_file(body)?;
+        assert!(tree.reachable([stage.root]).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn rejects_malformed_and_incompatible_records() -> Result<()> {
+        for record in [
+            b"html".as_slice(),
+            b"html\n/a\nextra",
+            b"gone\n/a\nextra",
+            b"redirect\n/a",
+            b"redirect\n/a\nhttps://example.test/\nInjected",
+            b"svg\n/a",
+            b"svg\n/a\ndefault-src *;",
+            b"unknown\n/a",
+        ] {
+            assert!(parse_record(record).is_err(), "{record:?}");
+        }
+        let tmp = tempfile::tempdir()?;
+        let tree = Tree::new(tmp.path().into())?;
+        let old = PathBuf::from("objects").join(Uuid::new_v4().to_string());
+        fs::create_dir_all(tmp.path().join(&old))?;
+        symlink(&old, tmp.path().join("current"))?;
+        assert!(tree.active().is_err());
+        assert!(tree.activate(None, Uuid::new_v4()).is_err());
+        assert_eq!(fs::read_link(tmp.path().join("current"))?, old);
+        assert!(tmp.path().join(old).is_dir());
+        Ok(())
+    }
+
+    #[test]
     fn retained_tree_and_incremental_activation() -> Result<()> {
         let tmp = tempfile::tempdir()?;
         let tree = Tree::new(tmp.path().into())?;
@@ -575,11 +756,15 @@ mod tests {
             fs::read(tree.artifact_path(second.root, "/post/0", "html")?)?,
             b"changed"
         );
-        assert!(
-            tree.artifact_path(second.root, "/post/1", "gone")?
-                .is_file()
+        assert_eq!(
+            tree.retained_artifact(second.root, "/post/1")?,
+            RetainedArtifact::Gone
         );
-        assert!(!tree.artifact_path(second.root, "/post/1", "html")?.exists());
+        assert_eq!(
+            tree.retained_artifact(second.root, "/old")?,
+            RetainedArtifact::Redirect("https://example.test/post/0".into())
+        );
+        assert!(tree.artifact_path(second.root, "/post/1", "html").is_err());
         assert!(second.work.directories < first.work.directories);
         assert!(second.work.entries_read < 1000);
         assert_eq!(
