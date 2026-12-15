@@ -5,7 +5,7 @@
 //! receipt and byte/link comparison distinguish a committed retry from
 //! unrelated retained data. No registration, access grant or activation.
 use super::{
-    DATABASE, Manifest, PRIVATE, PUBLICATION, Postgres, open_capture, projection, zip_error,
+    DATABASE, MEDIA, Manifest, PRIVATE, PUBLICATION, Postgres, open_capture, projection, zip_error,
 };
 use crate::{
     config::topology::{
@@ -207,7 +207,7 @@ struct RootStage {
 }
 
 impl RootStage {
-    fn prepare(file: &File, target: PathBuf, marker: &str, site: Uuid) -> Result<Self> {
+    fn prepare(file: &File, target: PathBuf, marker: Option<(&str, Uuid)>) -> Result<Self> {
         validate_tar(file)?;
         let parent = target
             .parent()
@@ -224,13 +224,15 @@ impl RootStage {
         let mut archive = tar::Archive::new(MultiGzDecoder::new(input));
         archive.set_overwrite(false);
         archive.unpack(&root)?;
-        let marker = root.join(marker);
-        if !fs::symlink_metadata(&marker)?.is_file()
-            || fs::read_to_string(marker)? != format!("{site}\n")
-        {
-            return Err(Error::msg(
-                "Capture filesystem ownership marker differs from selected site",
-            ));
+        if let Some((marker, site)) = marker {
+            let marker = root.join(marker);
+            if !fs::symlink_metadata(&marker)?.is_file()
+                || fs::read_to_string(marker)? != format!("{site}\n")
+            {
+                return Err(Error::msg(
+                    "Capture filesystem ownership marker differs from selected site",
+                ));
+            }
         }
         fs::set_permissions(&root, fs::metadata(&target)?.permissions())?;
         let inventory = inventory(&root, true)?;
@@ -241,6 +243,11 @@ impl RootStage {
             inventory,
             retained: false,
         })
+    }
+
+    fn refresh_inventory(&mut self) -> Result<()> {
+        self.inventory = inventory(&self.root, true)?;
+        Ok(())
     }
 
     fn inspect_target(&mut self, committed: bool) -> Result<()> {
@@ -282,6 +289,7 @@ impl RootStage {
 struct Staged {
     sql: NamedTempFile,
     private: RootStage,
+    media: Option<RootStage>,
     publication: Option<RootStage>,
     _input: TempDir,
 }
@@ -336,11 +344,59 @@ fn validate_manifest(
     Ok(())
 }
 
+/// Media has the same logical names in both placement profiles. Reject
+/// an archive that attempts to replace private/physical ownership state.
+fn validate_media_tar(file: &File) -> Result<()> {
+    validate_tar(file)?;
+    let mut input = file;
+    input.rewind()?;
+    let mut archive = tar::Archive::new(MultiGzDecoder::new(input));
+    for item in archive.entries()? {
+        let entry = item?;
+        let path = normal_path(&entry.path()?)?;
+        let valid = path.starts_with("media")
+            || (path == Path::new(".achrix-media.lock") && entry.header().entry_type().is_file());
+        if !valid
+            || entry.header().entry_type().is_symlink()
+            || (path == Path::new("media") && !entry.header().entry_type().is_dir())
+        {
+            return Err(Error::msg("Invalid portable Media component path or link"));
+        }
+        if entry.header().entry_type().is_hard_link() {
+            let link = entry
+                .link_name()?
+                .ok_or_else(|| Error::msg("Missing Media hard-link target"))?;
+            if !normal_path(&link)?.starts_with("media") {
+                return Err(Error::msg("Media hard link leaves its component"));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn unpack_media(file: &File, root: &Path) -> Result<()> {
+    validate_media_tar(file)?;
+    for name in ["media", ".achrix-media.lock"] {
+        if fs::symlink_metadata(root.join(name)).is_ok() {
+            return Err(Error::msg(
+                "Private capture overlaps the separate Media component",
+            ));
+        }
+    }
+    let mut input = file;
+    input.rewind()?;
+    let mut archive = tar::Archive::new(MultiGzDecoder::new(input));
+    archive.set_overwrite(false);
+    archive.unpack(root)?;
+    Ok(())
+}
+
 fn prepare(
     site: Uuid,
     mut file: File,
     manifest: Manifest,
     private: PathBuf,
+    media: crate::media::placement::Target,
     publication: Option<PathBuf>,
 ) -> Result<Staged> {
     // Same admitted open file and manifest; component streaming verifies
@@ -358,16 +414,46 @@ fn prepare(
     let sql = projection::restore_sql(database.path(), &manifest.relations)?;
     drop(database);
     let private_bytes = unpack_component(&mut archive, &manifest, PRIVATE, input.path())?;
-    let private = RootStage::prepare(private_bytes.as_file(), private, ".achrix-site-owner", site)?;
+    let mut private = RootStage::prepare(
+        private_bytes.as_file(),
+        private,
+        Some((".achrix-site-owner", site)),
+    )?;
     drop(private_bytes);
+    for name in ["media", ".achrix-media.lock"] {
+        if fs::symlink_metadata(private.root.join(name)).is_ok() {
+            return Err(Error::msg(
+                "Private capture overlaps the separate Media component",
+            ));
+        }
+    }
+    let media_bytes = unpack_component(&mut archive, &manifest, MEDIA, input.path())?;
+    let media = if media.external() {
+        validate_media_tar(media_bytes.as_file())?;
+        let mut stage = RootStage::prepare(media_bytes.as_file(), media.root, None)?;
+        use std::io::Write;
+        use std::os::unix::fs::OpenOptionsExt;
+        let mut marker = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(stage.root.join(crate::media::placement::SITE_MARKER))?;
+        marker.write_all(format!("{site}\n").as_bytes())?;
+        marker.sync_all()?;
+        stage.refresh_inventory()?;
+        Some(stage)
+    } else {
+        unpack_media(media_bytes.as_file(), &private.root)?;
+        private.refresh_inventory()?;
+        None
+    };
     let publication = match publication {
         Some(target) => {
             let bytes = unpack_component(&mut archive, &manifest, PUBLICATION, input.path())?;
             Some(RootStage::prepare(
                 bytes.as_file(),
                 target,
-                ".achrix-publication-owner",
-                site,
+                Some((".achrix-publication-owner", site)),
             )?)
         }
         None => None,
@@ -375,6 +461,7 @@ fn prepare(
     Ok(Staged {
         sql,
         private,
+        media,
         publication,
         _input: input,
     })
@@ -526,6 +613,7 @@ pub(crate) struct RestorePlan {
     source_management_address: String,
     source_preview_address: Option<String>,
     private_root: PathBuf,
+    media: crate::media::placement::Target,
     publication_root: Option<PathBuf>,
     database_identity: String,
     control_database_identity: String,
@@ -609,10 +697,12 @@ pub(crate) async fn review(site: Uuid, bundle: PathBuf, expected: String) -> Res
         ));
     }
     let private_root = topology.private_root(site, &config.app.public_path(""))?;
+    let media = crate::media::placement::target(topology, site).await?;
     let publication_root = topology.publication_root(site, &config.app.public_path(""))?;
     // The exact input is an existing file, never a member of a replaced root.
     let bundle = bundle.canonicalize()?;
     if bundle.starts_with(&private_root)
+        || bundle.starts_with(&media.root)
         || publication_root
             .as_ref()
             .is_some_and(|root| bundle.starts_with(root))
@@ -684,6 +774,9 @@ pub(crate) async fn review(site: Uuid, bundle: PathBuf, expected: String) -> Res
         )?;
     }
     inspect_root(&private_root, phase != "empty")?;
+    if media.external() && media.root.exists() {
+        inspect_root(&media.root, phase != "empty")?;
+    }
     if let Some(root) = &publication_root {
         inspect_root(root, phase != "empty")?;
         // Observe reader ownership without keeping a lease across review.
@@ -702,6 +795,7 @@ pub(crate) async fn review(site: Uuid, bundle: PathBuf, expected: String) -> Res
         &database_identity,
         &control_database_identity,
         &private_root,
+        &media,
         &publication_root,
     ))?);
     Ok(RestorePlan {
@@ -714,6 +808,7 @@ pub(crate) async fn review(site: Uuid, bundle: PathBuf, expected: String) -> Res
         source_management_address: manifest.management_address.clone(),
         source_preview_address: manifest.preview_address.clone(),
         private_root,
+        media,
         publication_root,
         database_identity,
         control_database_identity,
@@ -769,6 +864,13 @@ pub(crate) async fn restore(
     let installation = reviewed.installation;
     let pool = topology.site_data_pool(site)?;
     let relations = reviewed.manifest.relations.clone();
+    let reserved_media = crate::media::placement::reserve(topology, site).await?;
+    if reserved_media.root != reviewed.media.root || reserved_media.pool != reviewed.media.pool {
+        return Err(Error::msg(
+            "Media placement changed during restore admission",
+        ));
+    }
+    let media = crate::media::placement::prepare_namespace(topology, site, false).await?;
     let private = reviewed.private_root.clone();
     let publication = reviewed.publication_root.clone();
     let mut staged = task::spawn_blocking(move || -> Result<_> {
@@ -777,9 +879,13 @@ pub(crate) async fn restore(
             reviewed.input,
             reviewed.manifest,
             private,
+            media,
             publication,
         )?;
         staged.private.inspect_target(committed)?;
+        if let Some(media) = &mut staged.media {
+            media.inspect_target(committed)?;
+        }
         if let Some(publication) = &mut staged.publication {
             publication.inspect_target(committed)?;
         }
@@ -811,6 +917,13 @@ pub(crate) async fn restore(
     }
     // Hold the leases, including during native import and verification.
     let leases = Arc::new((runtime, lock, readers));
+    let media = crate::media::placement::target(topology, site).await?;
+    if media.root != reviewed.media.root || media.pool != reviewed.media.pool {
+        return Err(Error::msg(
+            "Media placement changed after restore preparation",
+        ));
+    }
+
     if Topology::load(path)?.revision() != topology.revision()
         || ownership::physical_identity(&connection).await? != reviewed.database_identity
         || ownership::physical_identity(&control).await? != reviewed.control_database_identity
@@ -855,11 +968,12 @@ pub(crate) async fn restore(
             placement: topology.pool_placement(pool)?,
         };
         let import_leases = leases.clone();
-        let (private, publication) = task::spawn_blocking(move || -> Result<_> {
+        let (private, media, publication) = task::spawn_blocking(move || -> Result<_> {
             // Cancellation of the async command cannot release its host
             // leases while a native blocking import is still running.
             let _leases = import_leases;
             staged.private.inspect_target(committed)?;
+            if let Some(media) = &mut staged.media { media.inspect_target(committed)?; }
             if let Some(publication) = &mut staged.publication {
                 publication.inspect_target(committed)?;
             }
@@ -870,7 +984,7 @@ pub(crate) async fn restore(
                     restore: Some(&database_receipt),
                 }, target)?;
             }
-            Ok((staged.private, staged.publication))
+            Ok((staged.private, staged.media, staged.publication))
         }).await??;
     // Re-observe native transaction and retained history before publishing
     // either root. On interruption, the same capture can resume; unrelated
@@ -889,6 +1003,7 @@ pub(crate) async fn restore(
     task::spawn_blocking(move || -> Result<()> {
         let _leases = install_leases;
         private.install()?;
+        if let Some(media) = media { media.install()?; }
         if let Some(publication) = publication {
             publication.install()?;
         }

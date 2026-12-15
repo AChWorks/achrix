@@ -440,6 +440,7 @@ pub(crate) async fn enroll_initial(
             super::private_root::verify_publication(topology, site)?;
         }
         super::private_root::initialize(topology, site)?;
+        crate::media::placement::prepare_namespace(topology, site, true).await?;
         super::private_root::initialize_publication(topology, site)?;
         if enrolled { return Ok(()); }
         let key = site.to_string();

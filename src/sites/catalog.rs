@@ -518,6 +518,7 @@ pub async fn register(
     }
     super::ownership::verify_runtime_profile(topology, id).await?;
     retain_prepared_pool(topology, id, &owner, expected_epoch).await?;
+    crate::media::placement::reserve(topology, id).await?;
     let pp = public.base_path();
     let mp = management.base_path();
     connection.transaction(async |tx| {
@@ -564,6 +565,7 @@ pub async fn register(
             super::ownership::enroll_initial(topology, id, observed_epoch, restored.as_ref()).await?;
         } else {
             super::private_root::reconcile(topology, id)?;
+            crate::media::placement::root(id).await?;
             super::private_root::initialize_publication(topology, id)?;
             super::ownership::verify_ready(topology, Scope::Site(id)).await?;
         }

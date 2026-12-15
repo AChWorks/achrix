@@ -22,6 +22,8 @@ use uuid::Uuid;
 struct RawSiteBinding {
     id: String,
     data_pool_id: String,
+    #[serde(default)]
+    media_pool_id: Option<String>,
     pub private_root: PathBuf,
     #[serde(default)]
     pub publication_root: Option<PathBuf>,
@@ -63,9 +65,26 @@ impl PoolPlacement {
     }
 }
 
+/// An independently configured POSIX Media pool. The namespace under
+/// this root belongs to one site; the pool itself is not a permission.
+#[derive(Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawMediaPool {
+    id: String,
+    placement: PoolPlacement,
+    root: PathBuf,
+}
+
+#[derive(Clone)]
+pub(crate) struct MediaPool {
+    pub placement: PoolPlacement,
+    pub root: PathBuf,
+}
+
 #[derive(Clone)]
 pub struct SiteBinding {
     data_pool_id: Uuid,
+    media_pool_id: Option<Uuid>,
     pub private_root: PathBuf,
     pub publication_root: Option<PathBuf>,
 }
@@ -84,6 +103,8 @@ struct RawTopology {
     #[serde(default)]
     site_data_pools: Vec<RawDataPool>,
     #[serde(default)]
+    media_pools: Vec<RawMediaPool>,
+    #[serde(default)]
     sites: Vec<RawSiteBinding>,
 }
 
@@ -98,6 +119,7 @@ pub struct Topology {
     trusted_proxies: Vec<String>,
     trusted_hosts: Option<Vec<String>>,
     site_data_pools: BTreeMap<Uuid, DataPool>,
+    media_pools: BTreeMap<Uuid, MediaPool>,
     sites: BTreeMap<Uuid, SiteBinding>,
 }
 
@@ -264,6 +286,27 @@ impl Topology {
                 )));
             }
         }
+        let mut media_pools = BTreeMap::new();
+        for pool in raw.media_pools {
+            let id = parse_id(&pool.id)?;
+            if !pool.root.is_absolute() {
+                return Err(Error::msg(format!(
+                    "Media pool {id}: root must be absolute"
+                )));
+            }
+            if media_pools
+                .insert(
+                    id,
+                    MediaPool {
+                        placement: pool.placement,
+                        root: pool.root,
+                    },
+                )
+                .is_some()
+            {
+                return Err(Error::msg(format!("Duplicate Media pool identity {id}")));
+            }
+        }
         let mut sites = BTreeMap::new();
         for binding in raw.sites {
             let id = parse_id(&binding.id)?;
@@ -287,8 +330,15 @@ impl Topology {
                     "Site {id}: publication root must be absolute"
                 )));
             }
+            let media_pool_id = binding.media_pool_id.as_deref().map(parse_id).transpose()?;
+            if media_pool_id.is_some_and(|id| !media_pools.contains_key(&id)) {
+                return Err(Error::msg(format!(
+                    "Site {id}: unknown configured Media pool"
+                )));
+            }
             let binding = SiteBinding {
                 data_pool_id,
+                media_pool_id,
                 private_root: binding.private_root,
                 publication_root: binding.publication_root,
             };
@@ -303,6 +353,7 @@ impl Topology {
                     .chain(binding.publication_root.iter().map(move |root| (root, id)))
             })
             .collect();
+        roots.extend(media_pools.iter().map(|(id, pool)| (&pool.root, id)));
         roots.sort_unstable();
         for pair in roots.windows(2) {
             if pair[1].0.starts_with(pair[0].0) {
@@ -321,6 +372,7 @@ impl Topology {
             trusted_proxies: raw.trusted_proxies,
             trusted_hosts: raw.trusted_hosts,
             site_data_pools,
+            media_pools,
             sites,
         })
     }
@@ -405,6 +457,9 @@ impl Topology {
                 roots.push(resolve_path(root)?);
             }
         }
+        for pool in self.media_pools.values() {
+            roots.push(resolve_path(&pool.root)?);
+        }
         if roots.iter().any(|root| parent.starts_with(root)) {
             return Err(Error::msg(
                 "Capture output must be outside site and public serving roots",
@@ -419,6 +474,56 @@ impl Topology {
 
     pub fn site_data_pool(&self, site: Uuid) -> Result<Uuid> {
         Ok(self.site(site)?.data_pool_id)
+    }
+
+    /// None is the site's ordinary dedicated, co-located private storage
+    /// profile. An explicit pool can independently be shared or dedicated.
+    pub(crate) fn proposed_media_pool(&self, site: Uuid) -> Result<Option<Uuid>> {
+        Ok(self.site(site)?.media_pool_id)
+    }
+
+    pub(crate) fn media_pool(&self, pool: Uuid) -> Result<&MediaPool> {
+        self.media_pools
+            .get(&pool)
+            .ok_or_else(|| Error::msg(format!("Unknown configured Media pool {pool}")))
+    }
+
+    pub(crate) fn media_pool_root(&self, pool: Uuid, public_root: &Path) -> Result<PathBuf> {
+        let root = self
+            .media_pool(pool)?
+            .root
+            .canonicalize()
+            .map_err(|e| Error::msg(format!("Media pool {pool}: cannot resolve root: {e}")))?;
+        if !root.is_dir() {
+            return Err(Error::msg(format!(
+                "Media pool {pool}: root is not a directory"
+            )));
+        }
+        let public = resolve_path(public_root)?;
+        if root.starts_with(&public) || public.starts_with(&root) {
+            return Err(Error::msg("Media pool overlaps public serving root"));
+        }
+        for binding in self.sites.values() {
+            for path in
+                std::iter::once(&binding.private_root).chain(binding.publication_root.iter())
+            {
+                let other = resolve_path(path)?;
+                if root.starts_with(&other) || other.starts_with(&root) {
+                    return Err(Error::msg(
+                        "Media pool overlaps a private/publication site root",
+                    ));
+                }
+            }
+        }
+        for (id, binding) in &self.media_pools {
+            if *id != pool {
+                let other = resolve_path(&binding.root)?;
+                if root.starts_with(&other) || other.starts_with(&root) {
+                    return Err(Error::msg("Media pool roots overlap"));
+                }
+            }
+        }
+        Ok(root)
     }
 
     pub fn pool_placement(&self, pool: Uuid) -> Result<PoolPlacement> {
@@ -570,6 +675,20 @@ impl Topology {
                 site_roots.insert(resolved);
             }
         }
+        for pool in self.media_pools.values() {
+            let resolved = resolve_path(&pool.root)?;
+            if site_roots
+                .iter()
+                .any(|other: &PathBuf| resolved.starts_with(other) || other.starts_with(&resolved))
+                || resolved.starts_with(&topology_path)
+                || topology_path.starts_with(&resolved)
+            {
+                return Err(Error::msg(
+                    "Media pool overlaps protected topology or another owned root",
+                ));
+            }
+            site_roots.insert(resolved);
+        }
         protected.extend(site_roots);
         let mut serving = BTreeSet::new();
         serving.insert(resolve_path(&config.app.public_path(""))?);
@@ -644,6 +763,14 @@ impl Topology {
                         "Site {id}: private roots overlap or publication root overlaps another site root"
                     )));
                 }
+            }
+        }
+        for pool in self.media_pools.values() {
+            let other = resolve_path(&pool.root)?;
+            if root.starts_with(&other) || other.starts_with(&root) {
+                return Err(Error::msg(
+                    "Private/publication site root overlaps a Media pool",
+                ));
             }
         }
         Ok(root)

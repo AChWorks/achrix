@@ -473,6 +473,7 @@ async fn host_plan(app: &Application) -> Result<()> {
             &config.app.base_path,
         )?;
         private_root::verify(topology, id)?;
+        crate::media::placement::root(id).await?;
         private_root::verify_publication(topology, id)?;
         let target = topology.database_target(scope)?;
         if planned_pools.insert(target) {

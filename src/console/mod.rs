@@ -25,6 +25,7 @@ async fn ready(#[arg(long)] site: Option<String>, console: &mut Console) -> lara
             return Err(laravel::Error::msg("Site is not registered in Control"));
         }
         crate::sites::private_root::verify(topology, id)?;
+        crate::media::placement::root(id).await?;
     }
     console.success(format!("{}: initialized database verified", scope.key()));
     Ok(())

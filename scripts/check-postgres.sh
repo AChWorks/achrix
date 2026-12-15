@@ -32,7 +32,7 @@ SQL
     rm -rf -- "$work"
 }
 trap cleanup EXIT
-scopes=(control a b guided_control guided_site guided_resume unowned_target placement_control placement_a placement_b mixed_control mixed_shared mixed_dedicated mixed_rebound mixed_move_dedicated mixed_move_shared)
+scopes=(control a b guided_control guided_site guided_resume unowned_target placement_control placement_a placement_b mixed_control mixed_shared mixed_dedicated mixed_rebound mixed_move_dedicated mixed_move_shared mixed_fourth)
 if [[ -n "${ACHRIX_TEST_HOST_ARTIFACT:-}" ]]; then scopes+=(host_control host_site); fi
 for scope in "${scopes[@]}"; do
     role="${prefix}_$scope"; db="$role"
@@ -49,7 +49,7 @@ SQL
 done
 # Actual product site operations use independent limited logins; the
 # disposable owner remains available solely for lifecycle and assertions.
-runtime_scopes=(a b guided_site guided_resume placement_a placement_b unowned_target mixed_shared mixed_dedicated mixed_rebound mixed_move_dedicated mixed_move_shared)
+runtime_scopes=(a b guided_site guided_resume placement_a placement_b unowned_target mixed_shared mixed_dedicated mixed_rebound mixed_move_dedicated mixed_move_shared mixed_fourth)
 if [[ -n "${ACHRIX_TEST_HOST_ARTIFACT:-}" ]]; then runtime_scopes+=(host_site); fi
 for scope in "${runtime_scopes[@]}"; do
     role="${prefix}_${scope}_runtime"
@@ -140,7 +140,40 @@ add_site(mixed,'10000000-0000-4000-8000-000000000004','mixed_dedicated','mixed/c
 for scope,policy in [('mixed_move_dedicated','dedicated'),('mixed_move_shared','shared')]:
     mixed['site_data_pools'].append({'id':str(uuid.uuid4()),'placement':policy,
         'database_url':url(scope),'runtime_database_url':runtime_url(scope)})
+media_id=str(uuid.uuid4())
+media_root=root/'mixed/media-pool'
+media_root.mkdir(mode=0o700)
+mixed['media_pools']=[{'id':media_id,'placement':'shared','root':str(media_root)}]
+mixed['sites'][0]['media_pool_id']=media_id
+mixed['sites'][2]['media_pool_id']=media_id
+# A separate external dedicated Media pool for the fourth site.
+fourth_media=str(uuid.uuid4())
+(root/'mixed/media-dedicated').mkdir(mode=0o700)
+mixed['media_pools'].append({'id':fourth_media,'placement':'dedicated','root':str(root/'mixed/media-dedicated')})
 (root/'mixed/topology.json').write_text(json.dumps(mixed))
+# Fourth site activates only after the existing three-site fixtures and
+# DB move assertions have exercised the same baseline contracts.
+four=json.loads(json.dumps(mixed))
+four['trusted_hosts'].extend(['d.example.test','manage-d.example.test'])
+(root/'mixed/d').mkdir()
+(root/'mixed/publication-d').mkdir()
+add_site(four,'10000000-0000-4000-8000-000000000005','mixed_fourth','mixed/d','mixed/publication-d')
+four['sites'][-1]['media_pool_id']=fourth_media
+(root/'mixed/four.json').write_text(json.dumps(four))
+conflict=json.loads(json.dumps(four))
+(root/'mixed/e').mkdir()
+conflict['trusted_hosts'].extend(['e.example.test','manage-e.example.test'])
+conflict['sites'].append({'id':'10000000-0000-4000-8000-000000000006','data_pool_id':four['site_data_pools'][3]['id'],'private_root':str(root/'mixed/e'),'media_pool_id':fourth_media})
+(root/'mixed/media-conflict.json').write_text(json.dumps(conflict))
+# Config proposals cannot silently change retained placement.
+media_drift=json.loads(json.dumps(mixed))
+media_drift['sites'][0].pop('media_pool_id')
+(root/'mixed/media-proposal.json').write_text(json.dumps(media_drift))
+# A different, empty root cannot replace a claimed physical instance.
+(root/'mixed/media-impostor').mkdir(mode=0o700)
+media_rebound=json.loads(json.dumps(mixed))
+media_rebound['media_pools'][0]['root']=str(root/'mixed/media-impostor')
+(root/'mixed/media-rebound.json').write_text(json.dumps(media_rebound))
 single=json.loads(json.dumps(mixed));single['sites']=single['sites'][:1]
 single.pop('control_management_url',None)
 (root/'mixed/single.json').write_text(json.dumps(single))
@@ -365,7 +398,7 @@ expect_failure wrong-migration-connection "database connection \`site-pool:$pool
 test "$(admin -At -d "${prefix}_a" -c "SELECT to_regclass('public.migrations') IS NULL")" = t
 # Model the native committed first migration with the second still pending.
 # This is an empty, disposable Control catalog, before any registration.
-admin -d "${prefix}_control" -c "DROP VIEW shared_credentials; DROP TABLE theme_previews, shared_site_switches, shared_site_candidates, interactive_sessions, interactive_session_defaults, accounts, credentials, site_data_moves, sites, site_data_pools; DELETE FROM migrations WHERE migration <> '0001_physical_ownership'" >/dev/null
+admin -d "${prefix}_control" -c "DROP VIEW shared_credentials; DROP TABLE theme_previews, shared_site_switches, shared_site_candidates, interactive_sessions, interactive_session_defaults, accounts, credentials, site_data_moves, sites, site_data_pools, site_media_placements, site_media_pools; DELETE FROM migrations WHERE migration <> '0001_physical_ownership'" >/dev/null
 expect_failure incomplete-native-history "incomplete migration state" "$app" achrix:ready
 test "$(admin -At -d "${prefix}_control" -c 'SELECT count(*) FROM migrations')" = 1
 test "$(admin -At -d "${prefix}_control" -c "SELECT to_regclass('public.sites') IS NULL")" = t
@@ -808,6 +841,7 @@ cargo test --locked --test ingress_sessions postgres_ingress_sessions -- --ignor
 # The actual handlers use the same test operations and scoped observers
 # in both layouts. Do not copy dedicated-only database assumptions.
 export ACHRIX_TEST_MIXED=1 FIXTURE_DIR="$work/mixed"
+export FIXTURE_MEDIA_A="$work/mixed/media-pool/sites/$a"
 export CONTROL_ID="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["installation_id"])' "$ACHRIX_TOPOLOGY_FILE")"
 dedicated_before="$(admin -At -d "${prefix}_mixed_dedicated" -c "SELECT jsonb_build_array((SELECT to_jsonb(e) FROM site_enrollments e),(SELECT to_jsonb(a) FROM account_identity a),(SELECT to_jsonb(p) FROM publication_state p),(SELECT count(*) FROM accounts),(SELECT count(*) FROM editorial_content),(SELECT count(*) FROM media_sources),(SELECT count(*) FROM themes))")"
 cargo test --locked --test web_management postgres_editorial_publication -- --ignored --nocapture
@@ -827,4 +861,21 @@ read -r move_dedicated move_shared < <(python3 -c 'import json,sys; print(*(p["i
 migrate "site-pool:$move_dedicated"
 migrate "site-pool:$move_shared"
 python3 tests/support/placement_move.py "$app" "$prefix"
+env ACHRIX_TOPOLOGY_FILE="$work/mixed/media-proposal.json" "$app" achrix:ready --site "$a"
+expect_failure media-root-rebound "Missing Media pool ownership marker" env ACHRIX_TOPOLOGY_FILE="$work/mixed/media-rebound.json" "$app" achrix:ready --site "$a"
+test -z "$(ls -A "$work/mixed/media-impostor")"
+export ACHRIX_TOPOLOGY_FILE="$work/mixed/four.json"
+d=10000000-0000-4000-8000-000000000005
+fourth="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["sites"][-1]["data_pool_id"])' "$ACHRIX_TOPOLOGY_FILE")"
+migrate "site-pool:$fourth"
+register "$d" https://d.example.test https://manage-d.example.test
+e=10000000-0000-4000-8000-000000000006
+expect_failure media-dedicated-conflict "Dedicated Media pool is retained by another site" env ACHRIX_TOPOLOGY_FILE="$work/mixed/media-conflict.json" "$app" achrix:register-site "$e" --public-origin https://e.example.test --management-origin https://manage-e.example.test
+test ! -e "$work/mixed/media-dedicated/sites/$e"
+test "$(admin -At -d "${prefix}_mixed_control" -c "SELECT count(*) FROM sites WHERE id='$e'")" = 0
+cargo test --locked --test web_management postgres_media_placement -- --ignored --nocapture
+"$app" achrix:reclaim-media --site "$a"
+"$app" achrix:ready --site "$c"
+"$app" achrix:ready --site "$d"
+
 )

@@ -56,8 +56,11 @@ def snapshot(database, site):
 def owned_roots(site):
     binding = next(s for s in topology["sites"] if s["id"] == site)
     result = {}
-    for key in ("private_root", "publication_root"):
-        root = pathlib.Path(binding[key])
+    locations = [(key, pathlib.Path(binding[key])) for key in ("private_root", "publication_root")]
+    if binding.get("media_pool_id"):
+        pool = next(p for p in topology["media_pools"] if p["id"] == binding["media_pool_id"])
+        locations.append(("media", pathlib.Path(pool["root"]) / "sites" / site))
+    for key, root in locations:
         for path in sorted(root.rglob("*")):
             item = path.lstat()
             name = (key, str(path.relative_to(root)))

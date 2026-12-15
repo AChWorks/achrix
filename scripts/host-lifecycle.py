@@ -185,6 +185,9 @@ class Installation:
                 if site.get(key):
                     require(disjoint(self.root, Path(site[key]).resolve()),
                             f"Host artifact root overlaps site-owned {key}")
+        for pool in topology.get("media_pools", []):
+            require(disjoint(self.root, Path(pool["root"]).resolve()),
+                    "Host artifact root overlaps a Media pool")
         private_file(self.environment)
         owned_dir(self.releases)
         owned_dir(self.storage)
@@ -231,6 +234,9 @@ class Installation:
                 if site.get(key):
                     require(disjoint(self.root, Path(site[key]).resolve()),
                             f"Host artifact root overlaps site-owned {key}")
+        for pool in read_json(topology).get("media_pools", []):
+            require(disjoint(self.root, Path(pool["root"]).resolve()),
+                    "Host artifact root overlaps a Media pool")
         if self.config_file.exists():
             require(read_json(self.config_file) == config, "Retained host configuration differs; no changes made")
         else:

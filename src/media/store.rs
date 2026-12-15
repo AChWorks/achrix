@@ -8,12 +8,12 @@ use super::{
 };
 use crate::{
     accounts::{self, Principal, SiteCapability},
-    config::topology::{Topology, parse_id},
+    config::topology::parse_id,
     editorial::{
         document::MediaRef,
         store::{self as editorial, Page},
     },
-    sites::{catalog, private_root},
+    sites::catalog,
 };
 use laravel::{
     Error, Result,
@@ -81,11 +81,8 @@ fn id(value: &str) -> Result<String> {
 fn format(value: &str) -> Result<Format> {
     Format::from_name(value).ok_or_else(|| Error::msg("Unknown retained Media format"))
 }
-pub(super) fn root(site: Uuid) -> Result<PathBuf> {
-    let config = laravel::config();
-    let topology = config.section::<Topology>();
-    private_root::verify(topology, site)?;
-    topology.private_root(site, &config.app.public_path(""))
+pub(super) async fn root(site: Uuid) -> Result<PathBuf> {
+    super::placement::root(site).await
 }
 fn disk(root: &Path) -> Result<Disk> {
     storage::build(LocalDisk::new(root))
@@ -181,8 +178,7 @@ impl Stage {
         self.directory.path()
     }
 }
-async fn stage_dir(site: Uuid, root: &Path) -> Result<Stage> {
-    let site_lease = crate::lifecycle::site_operation_lease(site).await?;
+async fn stage_dir(site_lease: std::sync::Arc<File>, root: &Path) -> Result<Stage> {
     let root = root.to_owned();
     let (root, lease, site_lease) = task::spawn_blocking(move || -> Result<_> {
         let lease = open_media_lease(&root)?;
@@ -321,8 +317,9 @@ pub async fn upload(
         return Err(editorial::invalid("invalid_media_filename"));
     }
     let owner = accounts::site_actor_key(actor);
-    let root = root(site)?;
-    let incoming = stage_dir(site, &root).await?;
+    let site_lease = crate::lifecycle::site_operation_lease(site).await?;
+    let root = root(site).await?;
+    let incoming = stage_dir(site_lease, &root).await?;
     let write_root = root.clone();
     // Native local-disk write internally runs blocking copy/commit tasks.
     // Retain the stage and lease in the async owner until the native write
@@ -431,6 +428,7 @@ pub async fn prepare(
     revision: &str,
 ) -> Result<MediaItem> {
     authorize_preparation(actor, site).await?;
+    let site_lease = crate::lifecycle::site_operation_lease(site).await?;
     let conn = accounts::site_connection(site).await?;
     let (original, existing) = conn
         .read(async |conn| {
@@ -441,7 +439,7 @@ pub async fn prepare(
         .await?;
     let media = original.media_id.clone();
     let revision = original.source_id.clone();
-    let root = root(site)?;
+    let root = root(site).await?;
     let source_path = verified_file(&root, &original_key(&original)?)?;
     if let Some(existing) = existing {
         verified_file(
@@ -453,7 +451,7 @@ pub async fn prepare(
             .read(async |conn| item(conn, &media, &revision).await)
             .await;
     }
-    let stage = stage_dir(site, &root).await?;
+    let stage = stage_dir(site_lease, &root).await?;
     // A ready representation of exactly the same original bytes in this
     // site and profile is already qualified. Reuse it without re-decoding.
     // Concurrent first preparations may both compute; the owning admission
@@ -760,7 +758,7 @@ pub(crate) async fn representations(
     if rows.len() != references.len() {
         return Err(laravel::abort(404));
     }
-    let root = root(site)?;
+    let root = root(site).await?;
     let mut result = BTreeMap::new();
     for row in rows {
         let (Some(digest), Some(byte_count), Some(width), Some(height)) =
@@ -853,7 +851,7 @@ pub(crate) async fn original_file(
     let conn = accounts::site_connection(site).await?;
     conn.read(async |conn| {
         let original = source(conn, &reference.media_id, &reference.source_revision).await?;
-        let path = verified_file(&root(site)?, &original_key(&original)?)?;
+        let path = verified_file(&root(site).await?, &original_key(&original)?)?;
         Ok((path, original.filename, format(&original.format)?.mime()))
     })
     .await

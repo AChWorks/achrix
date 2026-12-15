@@ -28,9 +28,10 @@ mod restore;
 pub(crate) use relocation::{move_site_data, review_move};
 pub(crate) use restore::{restore, review as review_restore};
 
-const FORMAT: &str = "achrix-site-capture-v4";
+const FORMAT: &str = "achrix-site-capture-v5";
 const DATABASE: &str = "site.dump";
 const PRIVATE: &str = "private.tar.gz";
+const MEDIA: &str = "media.tar.gz";
 const PUBLICATION: &str = "publication.tar.gz";
 const MANIFEST: &str = "manifest.json";
 const IDENTITY_SQL: &str = "SELECT json_build_object('database',current_database(),'role',current_user,'address',inet_server_addr()::text,'port',inet_server_port(),'server_version',current_setting('server_version_num'),'server_start',extract(epoch FROM pg_postmaster_start_time()),'kind',kind,'identity',identity::text,'installation',installation_id::text,'instance',instance_id::text,'placement',placement,'site',site_id::text,'epoch',placement_epoch)::text FROM achrix_ownership CROSS JOIN site_enrollments WHERE singleton";
@@ -125,6 +126,8 @@ pub(crate) struct CapturePlan {
     #[serde(skip)]
     private: PathBuf,
     #[serde(skip)]
+    media: PathBuf,
+    #[serde(skip)]
     publication: Option<PathBuf>,
 }
 
@@ -195,10 +198,63 @@ fn tar(root: &Path) -> Command {
     command
 }
 
+// Logical capture components are independent of physical placement.
+// The private component must not include a retained Media source tree
+// after a relocation; all selected Media bytes come from its authority.
+fn private_tar(root: &Path) -> Command {
+    let mut command = Command::new("tar");
+    command.env_remove("TAR_OPTIONS");
+    command
+        .args([
+            "--format=posix",
+            "--exclude=./media",
+            "--exclude=./.achrix-media.lock",
+            "-czf",
+            "-",
+            "-C",
+        ])
+        .arg(root)
+        .arg(".");
+    command
+}
+
+fn media_tar(root: &Path) -> Result<Command> {
+    let mut command = Command::new("tar");
+    command.env_remove("TAR_OPTIONS");
+    command
+        .args(["--format=posix", "-czf", "-", "-C"])
+        .arg(root);
+    let mut selected = false;
+    for name in ["media", ".achrix-media.lock"] {
+        let path = root.join(name);
+        match fs::symlink_metadata(&path) {
+            Ok(meta)
+                if path.canonicalize()? == path
+                    && if name == "media" {
+                        meta.file_type().is_dir()
+                    } else {
+                        meta.file_type().is_file()
+                    } =>
+            {
+                command.arg(name);
+                selected = true;
+            }
+            Ok(_) => return Err(Error::msg("Invalid selected Media capture root entry")),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error.into()),
+        }
+    }
+    if !selected {
+        command.args(["--files-from", "/dev/null"]);
+    }
+    Ok(command)
+}
+
 fn write_bundle(
     mut manifest: Manifest,
     output: PathBuf,
     private: PathBuf,
+    media: PathBuf,
     publication: Option<PathBuf>,
     postgres: Postgres,
     observed: String,
@@ -221,7 +277,11 @@ fn write_bundle(
         );
         manifest.components.insert(
             PRIVATE.into(),
-            component(&mut archive, PRIVATE, tar(&private), None)?,
+            component(&mut archive, PRIVATE, private_tar(&private), None)?,
+        );
+        manifest.components.insert(
+            MEDIA.into(),
+            component(&mut archive, MEDIA, media_tar(&media)?, None)?,
         );
         if let Some(publication) = publication {
             manifest.components.insert(
@@ -290,10 +350,11 @@ fn open_capture<'a>(
             .is_some_and(|minutes| minutes <= 0)
         || !manifest.components.contains_key(DATABASE)
         || !manifest.components.contains_key(PRIVATE)
+        || !manifest.components.contains_key(MEDIA)
         || manifest
             .components
             .keys()
-            .any(|name| !matches!(name.as_str(), DATABASE | PRIVATE | PUBLICATION))
+            .any(|name| !matches!(name.as_str(), DATABASE | PRIVATE | MEDIA | PUBLICATION))
         || archive.len() != manifest.components.len() + 1
     {
         return Err(Error::msg(
@@ -356,6 +417,8 @@ pub(crate) async fn review(
     ownership::verify_ready(topology, scope).await?;
     private_root::verify(topology, site)?;
     let private = topology.private_root(site, &config.app.public_path(""))?;
+    let media_target = crate::media::placement::target(topology, site).await?;
+    let media = crate::media::placement::root(site).await?;
     let publication = private_root::verify_publication(topology, site)?;
     let name = requested
         .file_name()
@@ -416,6 +479,7 @@ pub(crate) async fn review(
         &preview_address,
         registered.enabled,
         &database_identity,
+        &media_target,
     ))?);
     Ok(CapturePlan {
         site,
@@ -430,6 +494,7 @@ pub(crate) async fn review(
         review_digest,
         retained,
         private,
+        media,
         publication,
     })
 }
@@ -526,6 +591,7 @@ pub(crate) async fn capture(
                     manifest,
                     reviewed.output,
                     reviewed.private,
+                    reviewed.media,
                     reviewed.publication,
                     postgres,
                     observed,

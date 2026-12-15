@@ -94,10 +94,10 @@ import json,os,pathlib,shutil,subprocess,tempfile,zipfile
 d=pathlib.Path(os.environ['CAPTURE_PROOF'])
 with zipfile.ZipFile(d/'site.zip') as z:
     m=json.loads(z.read('manifest.json'))
-    assert set(z.namelist())=={'manifest.json','site.dump','private.tar.gz','publication.tar.gz'}
+    assert set(z.namelist())=={'manifest.json','site.dump','private.tar.gz','media.tar.gz','publication.tar.gz'}
     assert m['site']==os.environ['SITE_A'] and m['source_installation']==os.environ['CONTROL_ID']
-    assert m['format']=='achrix-site-capture-v4' and m['session_idle_minutes']==480
-    assert set(m['components'])=={'site.dump','private.tar.gz','publication.tar.gz'}
+    assert m['format']=='achrix-site-capture-v5' and m['session_idle_minutes']==480
+    assert set(m['components'])=={'site.dump','private.tar.gz','media.tar.gz','publication.tar.gz'}
     assert 'database_url' not in json.dumps(m) and 'APP_KEY' not in json.dumps(m)
     with tempfile.NamedTemporaryFile(dir=d) as dump:
         with z.open('site.dump') as src:
@@ -128,7 +128,7 @@ unpublished_sha="$(sha256sum "$d/unpublished.zip" | cut -d' ' -f1)"
 python3 - "$d/unpublished.zip" <<'PYUNPUBLISHED'
 import json,sys,zipfile
 with zipfile.ZipFile(sys.argv[1]) as z:
-    assert set(z.namelist())=={'manifest.json','site.dump','private.tar.gz'}
+    assert set(z.namelist())=={'manifest.json','site.dump','private.tar.gz','media.tar.gz'}
     assert json.loads(z.read('manifest.json'))['session_idle_minutes'] is None
 PYUNPUBLISHED
 # Reuse the other independently owned guided fixture, not the primary
@@ -181,7 +181,7 @@ with zipfile.ZipFile(sys.argv[1]) as z:
     assert m['capture_operation']==sys.argv[2]
     assert m['preview_address']=='https://preview-source.example.test/'
     assert m['public_address']=='https://exec-source.example.test/second'
-    assert set(z.namelist())=={'manifest.json','site.dump','private.tar.gz','publication.tar.gz'}
+    assert set(z.namelist())=={'manifest.json','site.dump','private.tar.gz','media.tar.gz','publication.tar.gz'}
 PYEXEC_MANIFEST
 # New, independent, non-superuser database owners; no source Control DB,
 # configuration, key or sessions are restored.
@@ -255,6 +255,13 @@ for profile,control,pool_db,mode,sites in (
         if publication:
             (base/'publication').mkdir();binding['publication_root']=str(base/'publication')
         t['sites'].append(binding)
+    if profile=='shared-destination':
+        media_id=str(uuid.uuid4())
+        media_root=d/profile/'media-pool'
+        media_root.mkdir(mode=0o700)
+        t['media_pools']=[{'id':media_id,'placement':'shared','root':str(media_root)}]
+        for binding in t['sites']:
+            binding['media_pool_id']=media_id
     (d/profile/'topology.json').write_text(json.dumps(t))
 t=original
 
@@ -299,7 +306,7 @@ with zipfile.ZipFile(d/"site.zip") as source, zipfile.ZipFile(d/"foreign.zip","w
     manifest["components"]["site.dump"]={"sha256":hashlib.sha256(data).hexdigest(),"bytes":len(data)}
     target.writestr("manifest.json",json.dumps(manifest))
     target.writestr("site.dump",data)
-    for name in ("private.tar.gz","publication.tar.gz"):
+    for name in ("private.tar.gz","media.tar.gz","publication.tar.gz"):
         target.writestr(name,source.read(name))
 PYFOREIGN
 expect_failure restore-unsafe-native-entry "Native archive contains an unexpected non-site or duplicate data entry" "$app" achrix:restore-site --site "$SITE_A" --bundle "$d/foreign.zip" --sha256 "$(sha256sum "$d/foreign.zip" | cut -d' ' -f1)"
@@ -719,6 +726,11 @@ generation="$(admin -At -d "$shared_pool" -c "SELECT active_generation FROM publ
 "$app" achrix:register-site "$SITE_A" "${target_args[@]}"
 "$app" achrix:ready --site "$SITE_A"
 "$app" achrix:ready --site "$unpublished_id"
+media_namespace="$d/shared-destination/media-pool/sites/$SITE_A"
+test -d "$media_namespace/media/originals"
+test ! -e "$d/shared-destination/$SITE_A/private/media"
+test "$(cat "$media_namespace/.achrix-media-owner")" = "$SITE_A"
+test "$(cat "$d/shared-destination/media-pool/sites/$unpublished_id/.achrix-media-owner")" = "$unpublished_id"
 "$app" achrix:capture-site --site "$SITE_A" --output "$d/shared-site.zip"
 shared_sha="$(sha256sum "$d/shared-site.zip" | cut -d' ' -f1)"
 "$app" achrix:verify-capture --bundle "$d/shared-site.zip" --sha256 "$shared_sha"
@@ -727,7 +739,32 @@ snapshot "$shared_pool" "$unpublished_id" >"$d/shared-sibling-final.txt"
 cmp "$d/shared-sibling-before.txt" "$d/shared-sibling-final.txt"
 export ACHRIX_TOPOLOGY_FILE="$d/shared-copy/topology.json"
 ACHRIX_MIGRATION_TARGET=control "$app" migrate --force
-"$app" achrix:restore-site --site "$SITE_A" --bundle "$d/shared-site.zip" --sha256 "$shared_sha"
+# The independent archive must carry actual Media bytes, not a path or a
+# link to the source shared pool. Hide only our disposable source pool
+# during restore, then compare the verified per-site exact bytes.
+(
+    mv "$d/shared-destination/media-pool" "$d/shared-destination/media-pool-offline"
+    trap 'mv "$d/shared-destination/media-pool-offline" "$d/shared-destination/media-pool"' EXIT
+    "$app" achrix:restore-site --site "$SITE_A" --bundle "$d/shared-site.zip" --sha256 "$shared_sha"
+)
+python3 - "$media_namespace/media" "$d/shared-copy/$SITE_A/private/media" <<'PYMEDIA'
+import pathlib,sys,hashlib,collections
+def inspect(root):
+    root=pathlib.Path(root)
+    files={}
+    links=collections.defaultdict(list)
+    for p in root.rglob('*'):
+        if p.is_file():
+            assert not p.is_symlink()
+            key=p.relative_to(root).as_posix()
+            with p.open('rb') as f: files[key]=hashlib.file_digest(f,'sha256').hexdigest()
+            info=p.stat()
+            links[(info.st_dev,info.st_ino)].append(key)
+    assert files
+    return files,sorted(sorted(paths) for paths in links.values() if len(paths)>1)
+assert inspect(sys.argv[1])==inspect(sys.argv[2])
+print('PASS: independent selected Media component restores exact bytes and site-local hard links with the source physical pool unavailable')
+PYMEDIA
 snapshot "$copy_pool" "$SITE_A" >"$d/shared-copy-selected.txt"
 cmp "$d/shared-source-selected.txt" "$d/shared-copy-selected.txt"
 test "$(admin -At -d "$copy_pool" -c 'SELECT count(*) FROM site_enrollments')" = 1

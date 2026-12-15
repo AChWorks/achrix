@@ -40,6 +40,12 @@ const B: &str = "https://manage-a.example.test/team";
 const CONTROL: &str = "https://control.other.test:8443/control";
 const SITE_B: &str = "10000000-0000-4000-8000-000000000003";
 
+fn fixture_media_a() -> PathBuf {
+    std::env::var("FIXTURE_MEDIA_A")
+        .map(PathBuf::from)
+        .unwrap_or_else(|_| PathBuf::from(std::env::var("FIXTURE_DIR").unwrap()).join("a"))
+}
+
 fn application() -> Application {
     assert_eq!(std::env::var("ACHRIX_TEST_POSTGRES").as_deref(), Ok("1"));
     let path = PathBuf::from(std::env::var("ACHRIX_TOPOLOGY_FILE").unwrap());
@@ -1505,6 +1511,134 @@ async fn check_content_observation(
 }
 
 #[laravel::test]
+#[ignore = "requires all four actual DB/Media placement combinations"]
+async fn postgres_media_placement() -> Result<()> {
+    use std::os::unix::fs::MetadataExt;
+    use uuid::Uuid;
+    let app = application();
+    let control = login(
+        &app,
+        CONTROL,
+        "owner",
+        "synthetic-control-password",
+        "local",
+    )
+    .await;
+    assert_eq!(props(&control)["sites"].as_array().unwrap().len(), 4);
+    let fixture = PathBuf::from(std::env::var("FIXTURE_DIR").unwrap());
+    let a = std::env::var("SITE_A").unwrap();
+    let b = SITE_B.to_string();
+    let c = "10000000-0000-4000-8000-000000000004".to_string();
+    let d = "10000000-0000-4000-8000-000000000005".to_string();
+    let sites = [
+        (a.clone(), fixture.join("media-pool/sites").join(&a)),
+        (b, fixture.join("b")),
+        (c.clone(), fixture.join("media-pool/sites").join(&c)),
+        (d.clone(), fixture.join("media-dedicated/sites").join(&d)),
+    ];
+    let media = Uuid::new_v4().to_string();
+    let source = Uuid::new_v4().to_string();
+    let other_source = Uuid::new_v4().to_string();
+    let other_media = Uuid::new_v4().to_string();
+    let mut image = Vec::new();
+    {
+        let mut encoder = png::Encoder::new(&mut image, 1, 1);
+        encoder.set_color(png::ColorType::Rgba);
+        let mut writer = encoder.write_header().unwrap();
+        writer.write_image_data(&[3, 29, 81, 255]).unwrap();
+    }
+    let upload = async |site: &str, media: &str, source: &str| {
+        let address = format!("{CONTROL}?site={site}");
+        let (actor, workspace) = workspace_identity(&control, &address);
+        let response = app
+            .post(format!("{address}&action=media-upload"))
+            .header("accept", "application/json")
+            .header("x-csrf-token", props(&control)["csrf"].as_str().unwrap())
+            .header("x-achrix-workspace-actor", actor)
+            .header("x-achrix-workspace-site", workspace)
+            .with_cookies_from(&control)
+            .attach(
+                "file",
+                laravel::http::client::Attachment::from_data(image.clone(), "placement.png"),
+            )
+            .form([("media_id", media), ("source_id", source)])
+            .await;
+        response.assert_ok();
+        assert_eq!(response.json()["width"], 1);
+        assert_eq!(response.json()["source_id"], source);
+    };
+    // Same exact IDs and bytes in all four real sites, with isolated
+    // metadata, current ownership, permissions and native file paths.
+    // First confirm C cannot read A's reference despite sharing storage.
+    upload(&a, &media, &source).await;
+    app.get(format!(
+        "{CONTROL}?site={c}&action=media-original&media={media}&source={source}"
+    ))
+    .with_cookies_from(&control)
+    .await
+    .assert_status(404);
+    for (site, _) in sites.iter().skip(1) {
+        upload(site, &media, &source).await;
+    }
+    for (site, _) in &sites {
+        upload(site, &other_media, &other_source).await;
+    }
+    let mut inodes = std::collections::BTreeSet::new();
+    for (site, root) in &sites {
+        let original = std::fs::read_dir(root.join("media/originals").join(&source))?
+            .next()
+            .unwrap()?
+            .path();
+        let other = root
+            .join("media/originals")
+            .join(&other_source)
+            .join(original.file_name().unwrap());
+        assert_eq!(std::fs::read(&original)?, image);
+        let first = original.metadata()?;
+        let second = other.metadata()?;
+        assert_eq!((first.dev(), first.ino()), (second.dev(), second.ino()));
+        assert!(
+            inodes.insert((first.dev(), first.ino())),
+            "unapproved cross-site reuse"
+        );
+        app.get(format!(
+            "{CONTROL}?site={site}&action=media-original&media={media}&source={source}"
+        ))
+        .with_cookies_from(&control)
+        .await
+        .assert_ok();
+    }
+    // Both tenants of the shared physical Media pool retain independent
+    // files and site-local exact reuse. Only the selected namespace may
+    // be affected by ordinary maintenance.
+    let orphan = sites[2]
+        .1
+        .join("media/originals")
+        .join(Uuid::new_v4().to_string());
+    std::fs::create_dir_all(&orphan)?;
+    let c_source = std::fs::read_dir(sites[2].1.join("media/originals").join(&source))?
+        .next()
+        .unwrap()?
+        .path();
+    let retained_orphan = orphan.join(c_source.file_name().unwrap());
+    std::fs::hard_link(&c_source, &retained_orphan)?;
+    app.scope(async || app::media::maintenance::reclaim(Uuid::parse_str(&a)?).await)
+        .await?;
+    assert_eq!(std::fs::read(&retained_orphan)?, image);
+    assert_eq!(std::fs::read(&c_source)?, image);
+    let reclaimed = app
+        .scope(async || app::media::maintenance::reclaim(Uuid::parse_str(&c)?).await)
+        .await?;
+    assert_eq!(reclaimed.removed_files, 1);
+    assert!(!retained_orphan.exists());
+    assert_eq!(std::fs::read(&c_source)?, image);
+    println!(
+        "PASS: actual Media operations in all four independent DB/Media combinations, overlapping logical IDs, per-site inode reuse, shared-pool namespace isolation and scoped reclamation"
+    );
+    Ok(())
+}
+
+#[laravel::test]
 #[ignore = "requires disposable PostgreSQL and built UI from scripts/check-postgres.sh"]
 async fn postgres_editorial_publication() -> Result<()> {
     let app = application();
@@ -1951,12 +2085,8 @@ async fn postgres_editorial_publication() -> Result<()> {
         Ok::<_,laravel::Error>((row,ready,head))
     }).await?;
     assert_eq!(committed, (Some(1), Some(0), Some(replacement.clone())));
-    let files = std::fs::read_dir(
-        PathBuf::from(std::env::var("FIXTURE_DIR").unwrap())
-            .join("a/media/originals")
-            .join(&replacement),
-    )?
-    .collect::<std::io::Result<Vec<_>>>()?;
+    let files = std::fs::read_dir(fixture_media_a().join("media/originals").join(&replacement))?
+        .collect::<std::io::Result<Vec<_>>>()?;
     assert_eq!(files.len(), 1);
     assert_eq!(std::fs::read(files[0].path())?, replacement_png);
     editorial_action(
@@ -2060,9 +2190,7 @@ async fn postgres_editorial_publication() -> Result<()> {
     assert_eq!(matching["source_id"], replacement);
     let old = app.get(&original_url).with_cookies_from(&a).await;
     old.assert_ok();
-    let private = PathBuf::from(std::env::var("FIXTURE_DIR").unwrap())
-        .join("a/media/originals")
-        .join(&source);
+    let private = fixture_media_a().join("media/originals").join(&source);
     let files = std::fs::read_dir(private)?.collect::<std::io::Result<Vec<_>>>()?;
     assert_eq!(files.len(), 1);
     assert_eq!(std::fs::read(files[0].path())?, png);
@@ -2096,7 +2224,7 @@ async fn postgres_editorial_publication() -> Result<()> {
     assert_eq!(duplicate.json()["filename"], "renamed.png");
     assert_eq!(duplicate.json()["media_id"], independent);
     assert_ne!(duplicate.json()["source_id"], source);
-    let private = PathBuf::from(std::env::var("FIXTURE_DIR").unwrap()).join("a/media");
+    let private = fixture_media_a().join("media");
     #[cfg(unix)]
     {
         use std::os::unix::fs::MetadataExt;
@@ -2424,8 +2552,8 @@ async fn postgres_editorial_publication() -> Result<()> {
         .await;
         retried.assert_ok();
         assert_eq!(retried.json(), failed.json());
-        let retained = PathBuf::from(std::env::var("FIXTURE_DIR").unwrap())
-            .join("a/media/originals")
+        let retained = fixture_media_a()
+            .join("media/originals")
             .join(&broken_source);
         let files = std::fs::read_dir(retained)?.collect::<std::io::Result<Vec<_>>>()?;
         assert_eq!(files.len(), 1);

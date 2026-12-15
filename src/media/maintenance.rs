@@ -52,7 +52,7 @@ fn retained_key(row: &Retained) -> Result<Option<PathBuf>> {
 /// the quiesced installation capture point. Unknown retained profiles need
 /// a compatible reader; never silently omit their bytes or references.
 pub(crate) async fn verify_capture(site: Uuid) -> Result<()> {
-    let root = store::root(site)?;
+    let root = store::root(site).await?;
     let rows = crate::sites::data::Data::lifecycle(site)?
         .read(async |conn| retained_entries(conn).await)
         .await?;
@@ -208,8 +208,8 @@ pub async fn reclaim(site: Uuid) -> Result<Reclaimed> {
     }
     let scope = Scope::Site(site);
     ownership::verify_ready(topology, scope).await?;
-    let root = store::root(site)?;
     let site_lease = crate::lifecycle::site_operation_lease(site).await?;
+    let root = store::root(site).await?;
     let lease_root = root.clone();
     let (lease, site_lease) = task::spawn_blocking(move || -> Result<_> {
         Ok((store::maintenance_lease(&lease_root)?, site_lease))
