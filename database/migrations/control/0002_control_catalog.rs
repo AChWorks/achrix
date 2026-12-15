@@ -12,7 +12,7 @@ pub async fn migrate(tx: &mut Transaction<'_>) -> laravel::Result<()> {
     // Media placement is independently retained, including a prepared
     // unregistered restore. NULL is the ordinary site-private dedicated
     // root, not an unbound or shared default inferred from the DB pool.
-    tx.query("CREATE TABLE site_media_pools (id uuid PRIMARY KEY, instance_id uuid NOT NULL UNIQUE, placement text NOT NULL CHECK (placement IN ('shared','dedicated')))").statement().await?;
+    tx.query("CREATE TABLE site_media_pools (id uuid PRIMARY KEY, instance_id uuid NOT NULL UNIQUE, placement text NOT NULL CHECK (placement IN ('shared','dedicated')), reuse_domain uuid)").statement().await?;
     tx.query("CREATE TABLE site_media_placements (site_id uuid PRIMARY KEY, pool_id uuid REFERENCES site_media_pools(id), epoch bigint NOT NULL CHECK (epoch > 0))").statement().await?;
     tx.query("CREATE INDEX site_media_placements_pool_idx ON site_media_placements(pool_id)").statement().await?;
     // Durable placement intent survives an interrupted operator process.

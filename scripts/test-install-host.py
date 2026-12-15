@@ -794,13 +794,17 @@ class FirstUseTests(unittest.TestCase):
             with patch.object(installer, "prepare_direct_parent") as parent, patch.object(installer, "user_run") as run:
                 installer.prepare_site_roots(self.state, self.account, topology)
                 parent.assert_called_once_with(self.state, self.account)
-                self.assertEqual(run.call_args.args[1][-3:], [private, root, "direct"])
+                self.assertEqual(run.call_args.args[1][-4:], [private, root, "direct", installer.HOME / "media"])
                 topology["sites"][0]["publication_root"] = str(private)
                 with self.assertRaisesRegex(installer.InstallError, "Retained site roots"):
                     installer.prepare_site_roots(self.state, self.account, topology)
         self.state["ingress"] = "local"
         topology = installer.initial_topology(self.state, installer.local_urls(self.state, 5432))
         self.assertEqual(topology["sites"][0]["publication_root"], str(installer.HOME / "publication"))
+        self.assertEqual(topology["site_data_pools"][0]["placement"], "shared")
+        self.assertEqual(topology["media_pools"][0]["placement"], "shared")
+        self.assertEqual(topology["sites"][0]["media_pool_id"], topology["media_pools"][0]["id"])
+        self.assertNotIn("reuse_domain", topology["media_pools"][0])
         self.assertEqual(topology["trusted_proxies"], [])
 
     def test_direct_namespace_collision_precedes_topology_anchor(self):

@@ -19,6 +19,8 @@ pub struct Reclaimed {
     pub retained_files: usize,
     pub removed_files: usize,
     pub removed_stages: usize,
+    pub removed_pool_receipts: usize,
+    pub removed_pool_objects: usize,
 }
 #[derive(db::FromRow)]
 struct Retained {
@@ -245,7 +247,9 @@ pub async fn reclaim(site: Uuid) -> Result<Reclaimed> {
     let scope = Scope::Site(site);
     ownership::verify_ready(topology, scope).await?;
     let site_lease = crate::lifecycle::site_operation_lease(site).await?;
-    let root = store::root(site).await?;
+    let location = super::placement::location(site).await?;
+    let root = location.root;
+    let domain = location.reuse;
     let lease_root = root.clone();
     let (lease, site_lease) = task::spawn_blocking(move || -> Result<_> {
         Ok((store::maintenance_lease(&lease_root)?, site_lease))
@@ -253,8 +257,9 @@ pub async fn reclaim(site: Uuid) -> Result<Reclaimed> {
     .await??;
     let conn = crate::sites::data::Data::lifecycle(site)?;
     let mut retained = BTreeSet::new();
-    for row in conn.read(async |conn| retained_entries(conn).await).await? {
-        if let Some(key) = retained_key(&row)? {
+    let rows = conn.read(async |conn| retained_entries(conn).await).await?;
+    for row in &rows {
+        if let Some(key) = retained_key(row)? {
             retained.insert(key);
         }
     }
@@ -265,6 +270,16 @@ pub async fn reclaim(site: Uuid) -> Result<Reclaimed> {
         // evidence that other files are safe to delete.
         for key in &retained {
             store::verified_file(&root, key)?;
+        }
+        if domain.is_some() {
+            for row in &rows {
+                if let Some(key) = retained_key(row)? {
+                    let path = store::verified_file(&root, &key)?;
+                    if crate::digest::file(&path)? != (row.digest.clone(), row.byte_count) {
+                        return Err(Error::msg("Retained compatible Media object bytes differ"));
+                    }
+                }
+            }
         }
         let mut files = list_files(&root, &retained, false)?;
         files.extend(list_files(&root, &retained, true)?);
@@ -292,11 +307,31 @@ pub async fn reclaim(site: Uuid) -> Result<Reclaimed> {
             fs::remove_dir(&dir)?;
             store::sync_ancestors(&root, &dir)?;
         }
+        let (removed_pool_receipts, removed_pool_objects) = match domain {
+            Some(domain) => domain.reclaim(&root, &retained)?,
+            None => (0, 0),
+        };
         Ok(Reclaimed {
             retained_files: retained.len(),
+            removed_pool_receipts,
+            removed_pool_objects,
             removed_files,
             removed_stages,
         })
     })
     .await?
+}
+
+/// Reconcile unpinned canonical objects left by interrupted promotion
+/// before receipt admission. Every eligible object is checked under its
+/// stable shard lock; the operation never queries or deletes site rows,
+/// site reference files or retained source namespaces.
+pub async fn reclaim_pool(pool: Uuid) -> Result<usize> {
+    let config = laravel::config();
+    let topology = config.section::<Topology>();
+    ownership::verify_ready(topology, Scope::Control).await?;
+    let Some((root, domain)) = super::placement::pool_domain(pool).await? else {
+        return Ok(0);
+    };
+    task::spawn_blocking(move || super::objects::Domain::sweep(&root, domain)).await?
 }

@@ -1679,6 +1679,149 @@ async fn postgres_media_after_move() -> Result<()> {
 }
 
 #[laravel::test]
+#[ignore = "requires disposable compatible-domain Media after relocation"]
+async fn postgres_compatible_media_reuse() -> Result<()> {
+    use std::os::unix::fs::MetadataExt;
+    use uuid::Uuid;
+    let app = application();
+    let control = login(
+        &app,
+        CONTROL,
+        "owner",
+        "synthetic-control-password",
+        "local",
+    )
+    .await;
+    let fixture = PathBuf::from(std::env::var("FIXTURE_DIR").unwrap());
+    let a = std::env::var("SITE_A").unwrap();
+    let b = SITE_B.to_string();
+    let c = "10000000-0000-4000-8000-000000000004".to_string();
+    let d = "10000000-0000-4000-8000-000000000005".to_string();
+    let pool = fixture.join("media-move-shared");
+    let sites = [
+        (a.clone(), pool.join("sites").join(&a)),
+        (b.clone(), pool.join("sites").join(&b)),
+        (c.clone(), pool.join("sites").join(&c)),
+        (d.clone(), fixture.join("d")),
+    ];
+    let media = Uuid::new_v4().to_string();
+    let source = Uuid::new_v4().to_string();
+    let other_source = Uuid::new_v4().to_string();
+    let other_media = Uuid::new_v4().to_string();
+    let mut image = Vec::new();
+    {
+        let mut encoder = png::Encoder::new(&mut image, 1, 1);
+        encoder.set_color(png::ColorType::Rgba);
+        let mut writer = encoder.write_header().unwrap();
+        writer.write_image_data(&[190, 47, 22, 255]).unwrap();
+    }
+    let upload = async |site: &str, media: &str, source: &str| {
+        let address = format!("{CONTROL}?site={site}");
+        let (actor, workspace) = workspace_identity(&control, &address);
+        let response = app
+            .post(format!("{address}&action=media-upload"))
+            .header("accept", "application/json")
+            .header("x-csrf-token", props(&control)["csrf"].as_str().unwrap())
+            .header("x-achrix-workspace-actor", actor)
+            .header("x-achrix-workspace-site", workspace)
+            .with_cookies_from(&control)
+            .attach(
+                "file",
+                laravel::http::client::Attachment::from_data(image.clone(), "compatible.png"),
+            )
+            .form([("media_id", media), ("source_id", source)])
+            .await;
+        response.assert_ok();
+        assert_eq!(response.json()["width"], 1);
+        assert_eq!(response.json()["source_id"], source);
+    };
+    upload(&a, &media, &source).await;
+    app.get(format!(
+        "{CONTROL}?site={c}&action=media-original&media={media}&source={source}"
+    ))
+    .with_cookies_from(&control)
+    .await
+    .assert_status(404);
+    for (site, _) in sites.iter().skip(1) {
+        upload(site, &media, &source).await;
+    }
+    upload(&a, &other_media, &other_source).await;
+    let mut originals = Vec::new();
+    let mut representations = Vec::new();
+    for (site, root) in &sites {
+        let original = std::fs::read_dir(root.join("media/originals").join(&source))?
+            .next()
+            .unwrap()?
+            .path();
+        let profile = std::fs::read_dir(root.join("media/representations").join(&source))?
+            .next()
+            .unwrap()?
+            .path();
+        let representation = std::fs::read_dir(profile)?.next().unwrap()?.path();
+        assert_eq!(std::fs::read(&original)?, image);
+        let metadata = original.metadata()?;
+        originals.push((metadata.dev(), metadata.ino()));
+        let metadata = representation.metadata()?;
+        representations.push((metadata.dev(), metadata.ino()));
+        app.get(format!(
+            "{CONTROL}?site={site}&action=media-original&media={media}&source={source}"
+        ))
+        .with_cookies_from(&control)
+        .await
+        .assert_ok();
+    }
+    assert_eq!(originals[0], originals[1]);
+    assert_eq!(originals[0], originals[2]);
+    assert_ne!(originals[0], originals[3]);
+    assert_eq!(representations[0], representations[1]);
+    assert_eq!(representations[0], representations[2]);
+    assert_ne!(representations[0], representations[3]);
+    assert_ne!(originals[0], representations[0]);
+    let first = std::fs::read_dir(sites[0].1.join("media/originals").join(&source))?
+        .next()
+        .unwrap()?
+        .path();
+    let filename = first.file_name().unwrap();
+    let domain = std::fs::read_dir(pool.join(".achrix-objects"))?
+        .next()
+        .unwrap()?
+        .path();
+    let orphan_source = Uuid::new_v4().to_string();
+    let orphan_key = PathBuf::from("media/originals")
+        .join(&orphan_source)
+        .join(filename);
+    let orphan = sites[0].1.join(&orphan_key);
+    let receipt = domain.join("pins").join(&a).join(&orphan_key);
+    std::fs::create_dir_all(orphan.parent().unwrap())?;
+    std::fs::create_dir_all(receipt.parent().unwrap())?;
+    std::fs::hard_link(&first, &orphan)?;
+    std::fs::hard_link(&first, &receipt)?;
+    let reclaimed = app
+        .scope(async || app::media::maintenance::reclaim(Uuid::parse_str(&a)?).await)
+        .await?;
+    assert_eq!(reclaimed.removed_files, 1);
+    assert_eq!(reclaimed.removed_pool_receipts, 1);
+    assert_eq!(reclaimed.removed_pool_objects, 0);
+    assert!(!orphan.exists() && !receipt.exists());
+    for (site, root) in &sites {
+        assert_eq!(
+            std::fs::read(root.join("media/originals").join(&source).join(filename))?,
+            image
+        );
+        app.get(format!(
+            "{CONTROL}?site={site}&action=media-original&media={media}&source={source}"
+        ))
+        .with_cookies_from(&control)
+        .await
+        .assert_ok();
+    }
+    println!(
+        "PASS: actual compatible-domain original and representation reuse across shared/dedicated DBs, independent private tenant, authorization and durable orphan receipt reconciliation"
+    );
+    Ok(())
+}
+
+#[laravel::test]
 #[ignore = "requires disposable PostgreSQL and built UI from scripts/check-postgres.sh"]
 async fn postgres_editorial_publication() -> Result<()> {
     let app = application();

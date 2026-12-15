@@ -165,8 +165,13 @@ for label,policy in [('media-move-dedicated','dedicated'),('media-move-shared','
     path=root/'mixed'/label
     path.mkdir(mode=0o700)
     four['media_pools'].append({'id':str(uuid.uuid4()),'placement':policy,'root':str(path)})
+    if label=='media-move-shared':
+        four['media_pools'][-1]['reuse_domain']=str(uuid.uuid4())
 
 (root/'mixed/four.json').write_text(json.dumps(four))
+domain_drift=json.loads(json.dumps(four))
+domain_drift['media_pools'][-1].pop('reuse_domain')
+(root/'mixed/media-domain-drift.json').write_text(json.dumps(domain_drift))
 conflict=json.loads(json.dumps(four))
 (root/'mixed/e').mkdir()
 conflict['trusted_hosts'].extend(['e.example.test','manage-e.example.test'])
@@ -206,6 +211,10 @@ if e.get('ACHRIX_TEST_HOST_ARTIFACT'):
           'control_database_url':url('host_control'),'trusted_proxies':['127.0.0.1'],
           'trusted_hosts':['127.0.0.1','a.example.test','manage-a.example.test']}
     add_site(host,'30000000-0000-4000-8000-000000000002','host_site','host-site')
+    host['site_data_pools'][0]['placement']='shared'
+    (root/'host-media').mkdir(mode=0o700)
+    host['media_pools']=[{'id':str(uuid.uuid4()),'placement':'shared','root':str(root/'host-media')}]
+    host['sites'][0]['media_pool_id']=host['media_pools'][0]['id']
     (root/'host-empty.json').write_text(json.dumps(host))
 PY
 # The configured physical pool identities are distinct from their sites.
@@ -888,5 +897,9 @@ combined="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["sit
 migrate "site-pool:$combined"
 python3 tests/support/media_placement_move.py "$app" "$prefix"
 cargo test --locked --test web_management postgres_media_after_move -- --ignored --nocapture
+cargo test --locked --test web_management postgres_compatible_media_reuse -- --ignored --nocapture
+expect_failure media-domain-drift "Media pool physical ownership or policy differs" env ACHRIX_TOPOLOGY_FILE="$work/mixed/media-domain-drift.json" "$app" achrix:ready --site "$a"
+shared_media="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["media_pools"][-1]["id"])' "$ACHRIX_TOPOLOGY_FILE")"
+"$app" achrix:reclaim-media-pool --pool "$shared_media"
 
 )

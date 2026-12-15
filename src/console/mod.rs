@@ -321,12 +321,29 @@ async fn reclaim_publication(
     Ok(())
 }
 
+/// Reclaim only unpinned canonical objects in an explicitly compatible Media pool.
+#[command("achrix:reclaim-media-pool")]
+async fn reclaim_media_pool(
+    #[arg(long)] pool: String,
+    console: &mut Console,
+) -> laravel::Result<()> {
+    let count = crate::media::maintenance::reclaim_pool(parse_id(&pool)?).await?;
+    console.success(format!(
+        "Media pool {pool}: reclaimed {count} unpinned objects"
+    ));
+    Ok(())
+}
+
 /// Reclaim unrecorded private Media files and abandoned stages only.
 /// All committed source and representation versions remain retained.
 #[command("achrix:reclaim-media")]
 async fn reclaim_media(#[arg(long)] site: String, console: &mut Console) -> laravel::Result<()> {
     let result = crate::media::maintenance::reclaim(parse_id(&site)?).await?;
     console.success(format!("Site {site}: retained {} Media files; reclaimed {} unrecorded files and {} abandoned stages",result.retained_files,result.removed_files,result.removed_stages));
+    if result.removed_pool_receipts != 0 || result.removed_pool_objects != 0 {
+        console.info(format!("Compatible Media pool: reconciled {} unrecorded reference receipts; reclaimed {} unpinned objects",
+            result.removed_pool_receipts, result.removed_pool_objects));
+    }
     Ok(())
 }
 

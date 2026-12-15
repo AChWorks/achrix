@@ -73,12 +73,17 @@ struct RawMediaPool {
     id: String,
     placement: PoolPlacement,
     root: PathBuf,
+    #[serde(default)]
+    reuse_domain: Option<String>,
 }
 
 #[derive(Clone)]
 pub(crate) struct MediaPool {
     pub placement: PoolPlacement,
     pub root: PathBuf,
+    // Operator explicitly declares every namespace in this physical pool
+    // compatible with the same trust/encryption boundary. No global domain.
+    pub reuse_domain: Option<Uuid>,
 }
 
 #[derive(Clone)]
@@ -300,6 +305,7 @@ impl Topology {
                     MediaPool {
                         placement: pool.placement,
                         root: pool.root,
+                        reuse_domain: pool.reuse_domain.as_deref().map(parse_id).transpose()?,
                     },
                 )
                 .is_some()

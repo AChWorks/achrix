@@ -26,6 +26,7 @@ struct Marker {
     pool: Uuid,
     instance: Uuid,
     placement: String,
+    reuse_domain: Option<Uuid>,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, db::FromRow)]
@@ -38,6 +39,7 @@ struct Assignment {
 struct Claim {
     instance: String,
     placement: String,
+    reuse_domain: Option<String>,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize)]
@@ -59,7 +61,7 @@ async fn assigned(control: &db::Connection, site: Uuid) -> Result<Option<Assignm
 
 async fn claimed(control: &db::Connection, pool: Uuid) -> Result<Option<Claim>> {
     let pool = pool.to_string();
-    db::query!(control, "SELECT instance_id::text AS instance,placement FROM public.site_media_pools WHERE id={pool}::uuid").select_one_as().await
+    db::query!(control, "SELECT instance_id::text AS instance,placement,reuse_domain::text AS reuse_domain FROM public.site_media_pools WHERE id={pool}::uuid").select_one_as().await
 }
 
 fn pool_root(topology: &Topology, pool: Uuid) -> Result<PathBuf> {
@@ -82,6 +84,7 @@ fn read_marker(root: &Path, topology: &Topology, pool: Uuid) -> Result<Option<Ma
                 || observed.pool != pool
                 || observed.instance.is_nil()
                 || observed.placement != topology.media_pool(pool)?.placement.key()
+                || observed.reuse_domain != topology.media_pool(pool)?.reuse_domain
             {
                 return Err(Error::msg(
                     "Media pool physical ownership or policy differs",
@@ -132,13 +135,17 @@ fn prepare_pool(
         pool,
         instance: new_instance.unwrap_or_else(Uuid::new_v4),
         placement: topology.media_pool(pool)?.placement.key().into(),
+        reuse_domain: topology.media_pool(pool)?.reuse_domain,
     };
     write_marker(root, POOL_MARKER, &serde_json::to_vec(&marker)?)?;
     Ok(marker)
 }
 
 fn verify_claim(marker: &Marker, claim: &Claim) -> Result<()> {
-    if marker.instance.to_string() != claim.instance || marker.placement != claim.placement {
+    if marker.instance.to_string() != claim.instance
+        || marker.placement != claim.placement
+        || marker.reuse_domain.map(|id| id.to_string()) != claim.reuse_domain
+    {
         return Err(Error::msg(
             "Media pool physical ownership instance differs from retained Control claim",
         ));
@@ -267,7 +274,8 @@ pub(crate) async fn reserve(topology: &Topology, site: Uuid) -> Result<Target> {
             let marker = prepare_pool(topology, pool, &root, None)?;
             let pool_id = pool.to_string();
             let instance = marker.instance.to_string(); let policy = &marker.placement;
-            db::query!(tx, "INSERT INTO public.site_media_pools(id,instance_id,placement) VALUES ({pool_id}::uuid,{instance}::uuid,{policy}) ON CONFLICT(id) DO NOTHING").statement().await?;
+            let domain = marker.reuse_domain.map(|id| id.to_string());
+            db::query!(tx, "INSERT INTO public.site_media_pools(id,instance_id,placement,reuse_domain) VALUES ({pool_id}::uuid,{instance}::uuid,{policy},{domain}::uuid) ON CONFLICT(id) DO NOTHING").statement().await?;
             verify_claim(&marker, &claimed(&control, pool).await?.ok_or_else(|| Error::msg("Media pool claim missing"))?)?;
         }
         let key = site.to_string();
@@ -318,10 +326,20 @@ struct Effective {
     pool: Option<String>,
     instance: Option<String>,
     placement: Option<String>,
+    reuse_domain: Option<String>,
     dedicated_conflict: bool,
 }
 
+pub(super) struct Location {
+    pub root: PathBuf,
+    pub reuse: Option<super::objects::Domain>,
+}
+
 pub(crate) async fn root(site: Uuid) -> Result<PathBuf> {
+    Ok(location(site).await?.root)
+}
+
+pub(super) async fn location(site: Uuid) -> Result<Location> {
     let config = laravel::config();
     let topology = config.section::<Topology>();
     let control = db::connection("control")?;
@@ -329,7 +347,7 @@ pub(crate) async fn root(site: Uuid) -> Result<PathBuf> {
     // Resolve the committed Media authority once per operation. Do not
     // query sibling databases or retain an unvalidated placement cache.
     let effective: Effective = db::query!(control,
-        "SELECT a.pool_id::text AS pool,p.instance_id::text AS instance,p.placement,coalesce(p.placement='dedicated' AND EXISTS(SELECT 1 FROM public.site_media_placements b WHERE b.pool_id=a.pool_id AND b.site_id<>a.site_id UNION ALL SELECT 1 FROM public.site_placement_moves m WHERE m.source_media_epoch IS NOT NULL AND m.site_id<>a.site_id AND (m.source_media_pool_id=a.pool_id OR m.target_media_pool_id=a.pool_id)),false) AS dedicated_conflict FROM public.site_media_placements a LEFT JOIN public.site_media_pools p ON p.id=a.pool_id WHERE a.site_id={key}::uuid")
+        "SELECT a.pool_id::text AS pool,p.instance_id::text AS instance,p.placement,p.reuse_domain::text AS reuse_domain,coalesce(p.placement='dedicated' AND EXISTS(SELECT 1 FROM public.site_media_placements b WHERE b.pool_id=a.pool_id AND b.site_id<>a.site_id UNION ALL SELECT 1 FROM public.site_placement_moves m WHERE m.source_media_epoch IS NOT NULL AND m.site_id<>a.site_id AND (m.source_media_pool_id=a.pool_id OR m.target_media_pool_id=a.pool_id)),false) AS dedicated_conflict FROM public.site_media_placements a LEFT JOIN public.site_media_pools p ON p.id=a.pool_id WHERE a.site_id={key}::uuid")
         .select_one_as().await?.ok_or_else(|| Error::msg("Site has no retained Media placement"))?;
     if let Some(pool) = effective.pool {
         if effective.dedicated_conflict {
@@ -348,14 +366,23 @@ pub(crate) async fn root(site: Uuid) -> Result<PathBuf> {
             placement: effective
                 .placement
                 .ok_or_else(|| Error::msg("Missing retained Media pool policy"))?,
+            reuse_domain: effective.reuse_domain,
         };
         verify_claim(&marker, &claim)?;
         let path = namespace(&root, site);
         check_namespace(&path, site, true)?;
-        Ok(path)
+        Ok(Location {
+            root: path,
+            reuse: marker
+                .reuse_domain
+                .map(|domain| super::objects::Domain::new(root, domain, site)),
+        })
     } else {
         private_root::verify(topology, site)?;
-        topology.private_root(site, &config.app.public_path(""))
+        Ok(Location {
+            root: topology.private_root(site, &config.app.public_path(""))?,
+            reuse: None,
+        })
     }
 }
 
@@ -390,6 +417,8 @@ pub(crate) struct MovePlan {
     pub target_instance: Option<String>,
     source_policy: Option<String>,
     target_policy: Option<String>,
+    source_domain: Option<String>,
+    target_domain: Option<String>,
 }
 
 pub(crate) async fn review_move(
@@ -442,6 +471,7 @@ pub(crate) async fn review_move(
             (None, Some(marker)) => Claim {
                 instance: marker.instance.to_string(),
                 placement: marker.placement,
+                reuse_domain: marker.reuse_domain.map(|id| id.to_string()),
             },
             (None, None) => {
                 if fs::read_dir(&pool_path)?.next().transpose()?.is_some() {
@@ -452,6 +482,10 @@ pub(crate) async fn review_move(
                 Claim {
                     instance: operation.to_string(),
                     placement: topology.media_pool(pool)?.placement.key().into(),
+                    reuse_domain: topology
+                        .media_pool(pool)?
+                        .reuse_domain
+                        .map(|id| id.to_string()),
                 }
             }
         };
@@ -506,8 +540,10 @@ pub(crate) async fn review_move(
             .ok_or_else(|| Error::msg("Media placement epoch exceeds addressable history"))?,
         source_instance: source_claim.as_ref().map(|c| c.instance.clone()),
         target_instance: target_claim.as_ref().map(|c| c.instance.clone()),
-        source_policy: source_claim.map(|c| c.placement),
-        target_policy: target_claim.map(|c| c.placement),
+        source_policy: source_claim.as_ref().map(|c| c.placement.clone()),
+        target_policy: target_claim.as_ref().map(|c| c.placement.clone()),
+        source_domain: source_claim.and_then(|c| c.reuse_domain),
+        target_domain: target_claim.and_then(|c| c.reuse_domain),
     })
 }
 
@@ -542,13 +578,16 @@ pub(crate) async fn reserve_move(
         )?;
         let pool_id = pool.to_string();
         let policy = &marker.placement;
-        if marker.instance.to_string() != instance || plan.target_policy.as_deref() != Some(policy)
+        let domain = marker.reuse_domain.map(|id| id.to_string());
+        if marker.instance.to_string() != instance
+            || plan.target_policy.as_deref() != Some(policy)
+            || domain != plan.target_domain
         {
             return Err(Error::msg(
                 "Reviewed Media target physical identity changed",
             ));
         }
-        db::query!(tx, "INSERT INTO public.site_media_pools(id,instance_id,placement) VALUES ({pool_id}::uuid,{instance}::uuid,{policy}) ON CONFLICT(id) DO NOTHING").statement().await?;
+        db::query!(tx, "INSERT INTO public.site_media_pools(id,instance_id,placement,reuse_domain) VALUES ({pool_id}::uuid,{instance}::uuid,{policy},{domain}::uuid) ON CONFLICT(id) DO NOTHING").statement().await?;
         verify_claim(
             &marker,
             &claimed(control, pool)
@@ -573,6 +612,7 @@ pub(crate) fn prepare_move_namespace(
             .ok_or_else(|| Error::msg("Missing Media move target marker"))?;
         if plan.target_instance.as_deref() != Some(marker.instance.to_string().as_str())
             || plan.target_policy.as_deref() != Some(&marker.placement)
+            || plan.target_domain != marker.reuse_domain.map(|id| id.to_string())
         {
             return Err(Error::msg("Media move target physical identity changed"));
         }
@@ -602,4 +642,21 @@ pub(crate) async fn commit_move(
         return Err(Error::msg("Effective source Media assignment changed before cutover"));
     }
     Ok(())
+}
+
+/// Explicit pool maintenance does not resolve or inspect sibling DBs.
+/// The retained physical claim and explicit compatibility policy own
+/// the canonical object namespace.
+pub(super) async fn pool_domain(pool: Uuid) -> Result<Option<(PathBuf, Uuid)>> {
+    let config = laravel::config();
+    let topology = config.section::<Topology>();
+    let control = db::connection("control")?;
+    let root = pool_root(topology, pool)?;
+    let claim = claimed(&control, pool)
+        .await?
+        .ok_or_else(|| Error::msg("Missing retained Media pool claim"))?;
+    let marker = read_marker(&root, topology, pool)?
+        .ok_or_else(|| Error::msg("Missing Media pool ownership marker"))?;
+    verify_claim(&marker, &claim)?;
+    Ok(marker.reuse_domain.map(|domain| (root, domain)))
 }
