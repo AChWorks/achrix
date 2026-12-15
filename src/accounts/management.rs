@@ -82,7 +82,6 @@ pub(crate) enum InitialAccountState {
     NoEnabledAdministrator,
     NoEnabledCredential,
     SharedUnverified,
-    SchemaPending,
     AdministratorObserved,
 }
 
@@ -101,8 +100,8 @@ struct InitialAccountObservation {
 
 /// The host caller has already verified the site's ownership and account
 /// migration. Inspect metadata only, including retained scopes before their
-/// registration. Use the existing shared ownership view when its migration
-/// is available; an older Control prefix cannot prove shared availability.
+/// registration. An uninitialized Control database cannot establish
+/// shared availability; never infer a missing account from that condition.
 /// No password material, session or new authentication path is involved.
 pub(crate) async fn inspect_initial_accounts(
     site: Uuid,

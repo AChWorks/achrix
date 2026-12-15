@@ -277,7 +277,7 @@ pub(crate) async fn inspect_at_epoch(
     )
     .await?;
     if let Scope::Site(site) = scope
-        && progress.has("0001_physical_ownership")
+        && progress.ready()
     {
         let pool = topology.site_data_pool(site)?;
         verify_selected_pool_claim(connection, topology, pool).await?;
@@ -372,7 +372,7 @@ pub(crate) async fn inspect_site_preparation(
         allow_initial && !registered && retained.is_none(),
     )
     .await?;
-    let enrolled = if progress.has("0001_physical_ownership") {
+    let enrolled = if progress.ready() {
         verify_pool_claim(connection, topology, pool, retained.as_ref()).await?;
         inspect_enrollment(
             connection,
@@ -499,7 +499,7 @@ pub(crate) async fn inspect_pool_migration(
         allow_initial && retained.is_none() && claims.is_empty(),
     )
     .await?;
-    if !progress.has("0001_physical_ownership") {
+    if !progress.ready() {
         return Ok(progress);
     }
     verify_pool_claim(connection, topology, pool, retained.as_ref()).await?;
@@ -737,7 +737,7 @@ async fn require_ready(
         .ready()
     {
         return Err(Error::msg(format!(
-            "{}: incomplete migration state; explicit forward migration required",
+            "{}: database is not initialized; explicit native initialization required",
             connection.name()
         )));
     }

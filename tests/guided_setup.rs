@@ -397,37 +397,40 @@ async fn postgres_guided_setup() -> Result<()> {
         true,
     )
     .await?;
-    // Model the existing retained Control migration prefix in the
-    // disposable fixture only. A pending ownership-view migration must
-    // defer shared verification, not mark the account empty or unavailable.
+    // Earlier prerelease history must not trigger a historical migration,
+    // bootstrap, or retained account mutation through guided setup.
+    let before = account_snapshot(&expanded, RESUME_SITE).await?;
     expanded
         .scope(async || {
             db::connection("control")?
-                .transaction(async |tx| {
-                    tx.query("DROP TABLE theme_previews, shared_site_switches, shared_site_candidates")
-                        .statement()
-                        .await?;
-                    tx.query("DROP VIEW shared_credentials").statement().await?;
-                    tx.query("ALTER TABLE accounts DROP COLUMN theme_author").statement().await?;
-                    tx.query("ALTER TABLE sites DROP COLUMN preview_origin").statement().await?;
-                    tx.query("DELETE FROM migrations WHERE migration IN ('0006_shared_site_switching','0012_theme_author','0014_theme_preview_origin')")
-                        .statement()
-                        .await?;
-                    Ok::<_, laravel::Error>(())
-                })
+                .query("UPDATE migrations SET migration='0001_physical_ownership'")
+                .statement()
                 .await
         })
         .await?;
-    let before = account_snapshot(&expanded, RESUME_SITE).await?;
-    expanded.command(&format!("achrix:setup --site {RESUME_SITE}"))
-        .expects_confirmation("Apply this setup plan?", true)
-        .await.assert_successful()
-        .assert_error_output_contains("Administrator access unverified: shared credential ownership must be checked after Control migration")
-        .assert_error_output_contains("Enabled administrator and credential observed")
-        .assert_error_output_contains("Live service and login have not been verified");
+    expanded
+        .command(&format!("achrix:setup --site {RESUME_SITE}"))
+        .await
+        .assert_failed()
+        .assert_error_output_contains("incompatible migration history");
     assert_eq!(account_snapshot(&expanded, RESUME_SITE).await?, before);
+    expanded
+        .scope(async || {
+            db::connection("control")?
+                .query("UPDATE migrations SET migration='0001_control_schema'")
+                .statement()
+                .await
+        })
+        .await?;
+    assert_retained_access(
+        &expanded,
+        RESUME_SITE,
+        "Enabled administrator and credential observed",
+        true,
+    )
+    .await?;
     println!(
-        "PASS: guided readiness defers shared classification until native Control migration and reobserves availability"
+        "PASS: guided setup refuses historical Control history without mutating retained account state"
     );
     let unavailable = "Administrator access unavailable: no enabled administrator has an enabled local or installation-owned shared credential.";
     expanded

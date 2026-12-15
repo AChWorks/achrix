@@ -1045,6 +1045,16 @@ class FirstPortRecoveryTests(unittest.TestCase):
         self.assertEqual(self.install.config_file.stat().st_ino, before)
         self.native_systemctl.assert_not_called()
 
+    def test_missing_transition_kind_fails_closed(self):
+        prior = self.receipt("prepared")
+        del prior["kind"]
+        self.host.write_json(self.install.pending, prior)
+        with self.assertRaisesRegex(self.host.HostError, "Unrecognized retained transition"):
+            self.request(yes=True)
+        self.assertEqual(self.host.read_json(self.install.pending), prior)
+        self.assertEqual(self.install.configuration_identity(), self.original_identity)
+        self.native_systemctl.assert_not_called()
+
     def test_port_conflict_preserves_prepared_migration_receipt(self):
         prior = self.receipt("prepared")
         self.host.write_json(self.install.pending, prior)

@@ -82,6 +82,14 @@ def read_json(path):
     return json.loads(path.read_text())
 
 
+def read_transition(path):
+    receipt = read_json(path)
+    require(isinstance(receipt, dict)
+            and receipt.get("kind") in ("apply", "capture", "restore", "remove", "first-port"),
+            "Unrecognized retained transition; inspect it with its matching build")
+    return receipt
+
+
 def exact_digest(value):
     require(bool(re.fullmatch(r"[0-9a-f]{64}", value)), "Expected an exact SHA-256 artifact identity")
     return value
@@ -546,8 +554,8 @@ class Installation:
         request = {"kind": "first-port", "candidate": digest,
                    "previous_port": previous_port, "port": port}
         tree, build = self.release(digest)
-        pending = read_json(self.pending) if self.pending.exists() else None
-        last = read_json(self.last) if self.last.exists() else None
+        pending = read_transition(self.pending) if self.pending.exists() else None
+        last = read_transition(self.last) if self.last.exists() else None
         configuration = self.configuration_identity()
         # The coordinator may have lost the acknowledgement after the port
         # change committed, while an independent native activation finished.
@@ -555,7 +563,7 @@ class Installation:
         # a *new* first-use port change would be permitted. No native write,
         # migration, start or database plan is necessary to acknowledge it.
         if (self.config["port"] == port and pending is None and last is not None
-                and last.get("kind", "apply") == "apply" and last["phase"] == "verified"):
+                and last["kind"] == "apply" and last["phase"] == "verified"):
             require(last["previous"] is None and last["candidate"] == digest
                     and last["configuration"] == configuration and not last.get("web")
                     and last["plan"]["installation"] == self.config["installation"]
@@ -581,7 +589,7 @@ class Installation:
             prior = pending if pending is not None else last
             location = "pending" if pending is not None else "last" if last is not None else None
             if prior is not None:
-                require(prior.get("kind", "apply") == "apply" and prior["previous"] is None
+                require(prior["kind"] == "apply" and prior["previous"] is None
                         and prior["candidate"] == digest and prior["configuration"] == configuration
                         and not prior.get("web")
                         and prior["phase"] in ("prepared", "migrating", "switching", "activation_pending")
@@ -678,12 +686,12 @@ class Installation:
         """A selected native effect still awaits owned service verification."""
         if not self.last.exists():
             return None
-        receipt = read_json(self.last)
+        receipt = read_transition(self.last)
         return receipt if receipt["phase"] == "activation_pending" else None
 
     @staticmethod
     def activation_message(receipt):
-        kind = receipt.get("kind", "apply")
+        kind = receipt["kind"]
         label = "Update" if kind == "apply" else kind.capitalize()
         return f"{label} service activation is pending; reconcile that operation first"
 
@@ -702,7 +710,7 @@ class Installation:
                     "Physical PostgreSQL target changed since the transition was reviewed")
             pending, remaining = prior_target["pending"], target["pending"]
             require(len(remaining) <= len(pending) and pending[len(pending) - len(remaining):] == remaining,
-                    "Native migration history no longer matches the reviewed forward plan")
+                    "Native initialization no longer matches the reviewed plan")
             if complete:
                 require(not remaining, "Selected update still has pending native migrations")
 
@@ -735,13 +743,13 @@ class Installation:
         activation = self.pending_activation()
         pending = self.pending.exists()
         if activation:
-            require(not pending and activation.get("kind", "apply") == "apply"
+            require(not pending and activation["kind"] == "apply"
                     and activation["candidate"] == digest, self.activation_message(activation))
-        retained = activation or (read_json(self.pending) if pending else None)
+        retained = activation or (read_transition(self.pending) if pending else None)
         configuration = self.configuration_identity()
         previous = self.active()
         if retained is not None:
-            require(retained.get("kind", "apply") == "apply",
+            require(retained["kind"] == "apply",
                     "A different lifecycle transition is pending; reconcile it before staging an update")
             require(retained["candidate"] == digest and retained["configuration"] == configuration
                     and previous in (retained["previous"], digest),
@@ -791,8 +799,8 @@ class Installation:
             self.activate_update(retained, timeout)
             return
         if retained is None and previous == digest and self.last.exists():
-            receipt = read_json(self.last)
-            if (((receipt.get("kind", "apply") == "apply" and receipt["phase"] == "verified")
+            receipt = read_transition(self.last)
+            if (((receipt["kind"] == "apply" and receipt["phase"] == "verified")
                  or (receipt.get("kind") in ("capture", "restore") and receipt["phase"] in ("verified", "cancelled")))
                     and receipt["candidate"] == digest and receipt.get("configuration") == configuration
                     and not any(target["pending"] for target in plan["targets"])):
@@ -813,7 +821,7 @@ class Installation:
                 else:
                     self.ensure_unit()
                     self.start_owned(digest, timeout)
-                    if receipt.get("kind", "apply") == "apply":
+                    if receipt["kind"] == "apply":
                         receipt["phase"] = "verified"
                         write_json(self.last, receipt)
                     print("Exact active artifact and local service health reverified without another migration or restart")
@@ -857,7 +865,7 @@ class Installation:
 
     @staticmethod
     def transition_summary(receipt):
-        value = {"kind": receipt.get("kind", "apply"), "artifact": receipt.get("candidate"),
+        value = {"kind": receipt["kind"], "artifact": receipt.get("candidate"),
                  "phase": receipt["phase"]}
         if value["kind"] == "first-port":
             value.update(previous_port=receipt["previous_port"], port=receipt["port"])
@@ -882,8 +890,8 @@ class Installation:
             receipt = read_json(self.releases / digest / "receipt.json")
             record = receipt.get("selected_release")
             if record is None and self.last.exists():
-                last = read_json(self.last)
-                if last.get("candidate") == digest and last.get("kind", "apply") == "apply":
+                last = read_transition(self.last)
+                if last.get("candidate") == digest and last["kind"] == "apply":
                     record = last.get("selected_release")
             if record is None:
                 return None
@@ -915,7 +923,7 @@ class Installation:
     def observe(self, stable=True):
         # A busy observation does not claim the current link and running
         # executable are an atomic pair during a switch or removal.
-        recovering_port = stable and self.pending.exists() and read_json(self.pending).get("kind") == "first-port"
+        recovering_port = stable and self.pending.exists() and read_transition(self.pending).get("kind") == "first-port"
         verified = stable and not recovering_port
         digest = self.active() if verified else None
         state = self.owned_unit() if verified else unit_state(self.unit)
@@ -936,7 +944,7 @@ class Installation:
             if not path.exists():
                 continue
             try:
-                value[field] = self.transition_summary(read_json(path))
+                value[field] = self.transition_summary(read_transition(path))
             except (FileNotFoundError, HostError):
                 # An atomic pending-to-last rename can race a busy read.
                 # Never suppress malformed or unexpected retained state.
@@ -1007,13 +1015,13 @@ class Installation:
         receipt = None
         pending = self.pending.exists()
         activating = self.pending_activation()
-        require(not activating or (activating.get("kind", "apply") == kind and activating["operation_id"] == operation_id),
+        require(not activating or (activating["kind"] == kind and activating["operation_id"] == operation_id),
                 self.activation_message(activating) if activating else "")
         if pending:
-            receipt = read_json(self.pending)
+            receipt = read_transition(self.pending)
             require(receipt.get("kind") == kind, "A different lifecycle transition is pending")
         elif self.last.exists():
-            last = read_json(self.last)
+            last = read_transition(self.last)
             if last.get("kind") == kind and last["operation_id"] == operation_id:
                 receipt = last
         if receipt is not None:
@@ -1252,7 +1260,7 @@ class Installation:
         require(not activation, self.activation_message(activation) if activation else "")
         retired = self.root / ".removing-releases"
         if self.pending.exists():
-            receipt = read_json(self.pending)
+            receipt = read_transition(self.pending)
             require(receipt.get("kind") == "remove", "A different lifecycle transition is pending; reconcile its recovery state first")
         else:
             require(not retired.exists() and not retired.is_symlink(),
@@ -1433,7 +1441,7 @@ class WebOperations:
         for path in (self.install.pending, self.install.last):
             if path.exists():
                 try:
-                    return read_json(path)
+                    return read_transition(path)
                 except (FileNotFoundError, HostError):
                     if path.exists() or path.is_symlink():
                         raise

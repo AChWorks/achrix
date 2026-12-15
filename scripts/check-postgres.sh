@@ -391,7 +391,7 @@ import json,sys
 p=json.load(open(sys.argv[1]))
 assert p["configured_sites"]==2 and p["registered_sites"]==[]
 assert len(p["targets"])==1 and p["targets"][0]["scope"]=="control"
-assert len(p["targets"][0]["pending"])==8
+assert p["targets"][0]["pending"]==["0001_control_schema"]
 assert json.loads(p["targets"][0]["database_identity"])["database"]
 PYTHON
 test "$(admin -At -d "${prefix}_control" -c "SELECT to_regclass('public.migrations') IS NULL")" = t
@@ -426,15 +426,26 @@ cat "$work/migrate-first.log" "$work/migrate-second.log"
 # Wrong native database option cannot select another configured binding.
 expect_failure wrong-migration-connection "database connection \`site-pool:$pool_a\` isn't defined" env ACHRIX_MIGRATION_TARGET=control "$app" migrate --database "site-pool:$pool_a" --force
 test "$(admin -At -d "${prefix}_a" -c "SELECT to_regclass('public.migrations') IS NULL")" = t
-# Model the native committed first migration with the second still pending.
-# This is an empty, disposable Control catalog, before any registration.
-admin -d "${prefix}_control" -c "DROP VIEW shared_credentials; DROP TABLE theme_previews, shared_site_switches, shared_site_candidates, interactive_sessions, interactive_session_defaults, accounts, credentials, site_placement_moves, sites, site_data_pools, site_media_placements, site_media_pools; DELETE FROM migrations WHERE migration <> '0001_physical_ownership'" >/dev/null
-expect_failure incomplete-native-history "incomplete migration state" "$app" achrix:ready
-test "$(admin -At -d "${prefix}_control" -c 'SELECT count(*) FROM migrations')" = 1
-test "$(admin -At -d "${prefix}_control" -c "SELECT to_regclass('public.sites') IS NULL")" = t
-migrate control
+# The owned schema and exact history commit together. An old or incomplete
+# record must never initiate a historical upgrade or alter retained data.
 test "$(admin -At -d "${prefix}_control" -c 'SELECT identity FROM achrix_ownership')" = "$control"
-test "$(admin -At -d "${prefix}_control" -c 'SELECT count(*) FROM migrations')" = 8
+test "$(admin -At -d "${prefix}_control" -c 'SELECT migration FROM migrations')" = 0001_control_schema
+admin -d "${prefix}_control" -c "UPDATE migrations SET migration='0001_physical_ownership'" >/dev/null
+expect_failure historical-control-history "incompatible migration history" "$app" achrix:ready
+expect_failure historical-control-migration "incompatible migration history" migrate control
+test "$(admin -At -d "${prefix}_control" -c 'SELECT migration FROM migrations')" = 0001_physical_ownership
+test "$(admin -At -d "${prefix}_control" -c 'SELECT count(*) FROM sites')" = 0
+admin -d "${prefix}_control" -c "UPDATE migrations SET migration='0001_control_schema'" >/dev/null
+admin -d "${prefix}_control" -c "UPDATE migrations SET batch=2" >/dev/null
+expect_failure invalid-native-batch "incompatible migration history" migrate control
+test "$(admin -At -d "${prefix}_control" -c 'SELECT batch FROM migrations')" = 2
+admin -d "${prefix}_control" -c "UPDATE migrations SET batch=1" >/dev/null
+duplicate_id="$(admin -qAt -d "${prefix}_control" -c "INSERT INTO migrations(migration,batch) VALUES ('0001_control_schema',1) RETURNING id")"
+expect_failure duplicate-native-history "incompatible migration history" migrate control
+test "$(admin -At -d "${prefix}_control" -c 'SELECT count(*) FROM migrations')" = 2
+admin -d "${prefix}_control" -c "DELETE FROM migrations WHERE id=$duplicate_id" >/dev/null
+migrate control
+echo 'PASS: atomic Control initialization, exact retry and read-only refusal of historical native history'
 # An invalid runtime profile must not initialize or mutate an empty
 # selected owner database, nor grant access to the wrong physical target.
 expect_failure missing-runtime "runtime_database_url is required" env ACHRIX_TOPOLOGY_FILE="$work/missing-runtime.json" ACHRIX_MIGRATION_TARGET="site-pool:$pool_a" "$app" migrate --force
@@ -490,23 +501,19 @@ expect_failure wrong-enrollment-before-registration "Physical site enrollment do
 admin -d "${prefix}_b" -c "DELETE FROM site_enrollments WHERE site_id='$a'" >/dev/null
 expect_failure site-migration-cannot-select-control "database connection \`control\` isn't defined" env ACHRIX_MIGRATION_TARGET="site-pool:$pool_a" "$app" migrate --database control --force
 for scope in control a b; do
-    expected=11; target="site-pool:$pool_a"
-    if [[ "$scope" = control ]]; then expected=8; target=control; elif [[ "$scope" = b ]]; then target="site-pool:$pool_b"; fi
+    expected=0001_site_schema; target="site-pool:$pool_a"
+    if [[ "$scope" = control ]]; then expected=0001_control_schema; target=control; elif [[ "$scope" = b ]]; then target="site-pool:$pool_b"; fi
     migrate "$target"
-    test "$(admin -At -d "${prefix}_$scope" -c 'SELECT count(*) FROM migrations')" = "$expected"
+    test "$(admin -At -d "${prefix}_$scope" -c 'SELECT migration FROM migrations')" = "$expected"
+    test "$(admin -At -d "${prefix}_$scope" -c 'SELECT batch FROM migrations')" = 1
 done
 test "$(admin -At -d "${prefix}_a" -c 'SELECT identity FROM achrix_ownership')" = "$pool_a"
 test "$(admin -At -d "${prefix}_b" -c 'SELECT identity FROM achrix_ownership')" = "$pool_b"
 test "$(admin -At -d "${prefix}_a" -c "SELECT to_regclass('public.sites') IS NULL")" = t
-# Reenter interrupted physical migration prefixes before logical enrollment.
-admin -d "${prefix}_a" -c "DROP FUNCTION public.achrix_lock_site(uuid,uuid,uuid,uuid,text,bigint,boolean); DROP TABLE theme_state, theme_revisions, themes, theme_assets, public_settings_state, public_settings_revisions, editorial_edit_locks, publication_operations, publication_collections, publication_routes, publication_content, publication_state, publication_generations, publication_edges, publication_nodes, editorial_revision_media, media_representations, media_sources, media_assets, editorial_receipts, editorial_revisions, editorial_content CASCADE; DROP TABLE account_shared_link_history, accounts, credentials; DROP FUNCTION public.achrix_next_account_id(); DROP TABLE account_identity; DELETE FROM migrations WHERE migration IN ('0003_accounts','0007_editorial','0008_publication','0009_editorial_locks','0010_media_version_lookup','0011_public_settings','0012_theme_author','0013_themes','0015_shared_link_provenance','0016_site_authority')" >/dev/null
-migrate "site-pool:$pool_a"
-admin -d "${prefix}_b" -c "DROP FUNCTION public.achrix_lock_site(uuid,uuid,uuid,uuid,text,bigint,boolean); DROP TABLE theme_state, theme_revisions, themes, theme_assets, public_settings_state, public_settings_revisions, editorial_edit_locks, publication_operations, publication_collections, publication_routes, publication_content, publication_state, publication_generations, publication_edges, publication_nodes, editorial_revision_media, media_representations, media_sources, media_assets, editorial_receipts, editorial_revisions, editorial_content CASCADE; DROP TABLE account_shared_link_history, accounts, credentials; DROP FUNCTION public.achrix_next_account_id(); DROP TABLE account_identity; DELETE FROM migrations WHERE migration IN ('0003_accounts','0007_editorial','0008_publication','0009_editorial_locks','0010_media_version_lookup','0011_public_settings','0012_theme_author','0013_themes','0015_shared_link_provenance','0016_site_authority')" >/dev/null
-migrate "site-pool:$pool_b"
 for prepared in a b; do
     test "$(admin -At -d "${prefix}_$prepared" -c "SELECT (SELECT count(*) FROM site_enrollments)=0 AND (SELECT count(*) FROM account_identity)=0 AND (SELECT count(*) FROM publication_state)=0 AND (SELECT count(*) FROM public_settings_state)=0 AND (SELECT count(*) FROM theme_state)=0")" = t
 done
-echo 'PASS: physical pool migration/reentry creates no logical enrollment or singleton site state'
+echo 'PASS: physical pool atomic initialization/reentry creates no logical enrollment or singleton site state'
 # Actual role separation with distinct database ownership and grants.
 expect_failure independent-role-denial "permission denied for database" env PGPASSWORD="$pw" psql -X -h "$app_host" -p "$PGPORT" -U "${prefix}_a" -d "${prefix}_b" -c 'SELECT 1'
 register() { local id="$1" pub="$2" manage="$3"; shift 3; "$app" achrix:register-site "$id" --public-origin "$pub" --management-origin "$manage" "$@"; }
@@ -522,20 +529,14 @@ done
 test "$(admin -At -d "${prefix}_a" -c "SELECT site_id||':'||placement_epoch FROM site_enrollments")" = "$a:1"
 echo 'PASS: explicit registration atomically enrolls the logical site and initializes its singleton state'
 printf 'site-data' >"$work/a/retained.txt"
-# The previous Control prefix already has its site/account schema.
-# Reenter forward migration with the existing root binding and private data.
-admin -d "${prefix}_control" -c "DROP VIEW shared_credentials; DROP TABLE theme_previews, shared_site_switches, shared_site_candidates, interactive_sessions, interactive_session_defaults; ALTER TABLE accounts DROP COLUMN theme_author; ALTER TABLE sites DROP COLUMN preview_origin; ALTER TABLE sites DROP COLUMN session_idle_minutes, DROP COLUMN public_base_path, DROP COLUMN management_base_path; DROP INDEX sites_public_origin_idx, sites_management_origin_idx; DELETE FROM migrations WHERE migration IN ('0004_site_bindings','0005_scoped_sessions','0006_shared_site_switching','0012_theme_author','0014_theme_preview_origin')" >/dev/null
-# The old registration path canonicalized origins but did not reject
-# two distinct site owners at the same address. Retain that representable
-# old state and prove atomic refusal; never guess which owner should win.
+# A conflicting *current* catalog claim must fail closed, not rely on a
+# historical binding migration. Retain both exact rows until the fixture
+# removes only its synthetic conflict.
 b_instance="$(admin -At -d "${prefix}_b" -c 'SELECT instance_id FROM achrix_ownership')"
 admin -d "${prefix}_control" -c "INSERT INTO site_data_pools VALUES ('$pool_b','$b_instance','dedicated')" >/dev/null
 admin -d "${prefix}_control" -c "INSERT INTO sites (id,public_origin,management_origin,data_pool_id,data_epoch) VALUES ('$b','https://a.example.test','https://manage-b.example.test','$pool_b',1)" >/dev/null
-expect_failure ambiguous-retained-bindings "Ambiguous retained site bindings" migrate control
+expect_failure ambiguous-current-bindings "binding" "$app" achrix:ready
 test "$(admin -At -d "${prefix}_control" -c "SELECT count(*) FROM sites")" = 2
-test "$(admin -At -d "${prefix}_control" -c "SELECT count(*) FROM information_schema.columns WHERE table_name='sites' AND column_name IN ('public_base_path','management_base_path')")" = 0
-test "$(admin -At -d "${prefix}_control" -c "SELECT count(*) FROM migrations WHERE migration IN ('0004_site_bindings','0005_scoped_sessions','0006_shared_site_switching','0012_theme_author','0014_theme_preview_origin')")" = 0
-# Reconcile only the synthetic conflicting catalog record, then reenter.
 admin -d "${prefix}_control" -c "DELETE FROM sites WHERE id='$b'" >/dev/null
 migrate control
 test "$(admin -At -d "${prefix}_control" -c "SELECT public_base_path='/' AND management_base_path='/' FROM sites WHERE id='$a'")" = t
@@ -711,13 +712,13 @@ test "$(admin -At -d "${prefix}_b" -c 'SELECT identity FROM achrix_ownership')" 
 admin -d "${prefix}_a" -c 'ALTER TABLE migrations RENAME TO migrations_saved' >/dev/null
 expect_failure missing-native-history "incompatible migration history" "$app" achrix:ready --site "$a"
 test "$(admin -At -d "${prefix}_a" -c "SELECT to_regclass('public.migrations') IS NULL")" = t
-test "$(admin -At -d "${prefix}_a" -c 'SELECT count(*) FROM migrations_saved')" = 11
+test "$(admin -At -d "${prefix}_a" -c 'SELECT count(*) FROM migrations_saved')" = 1
 expect_failure owned-missing-history-migration "incompatible migration history" env ACHRIX_MIGRATION_TARGET="site-pool:$pool_a" "$app" migrate --force
 admin -d "${prefix}_a" -c 'ALTER TABLE migrations_saved RENAME TO migrations' >/dev/null
-admin -d "${prefix}_b" -c "UPDATE migrations SET migration='0001_database_ownership' WHERE migration='0001_physical_ownership'" >/dev/null
+admin -d "${prefix}_b" -c "UPDATE migrations SET migration='0001_database_ownership' WHERE migration='0001_site_schema'" >/dev/null
 expect_failure incompatible-native-history "incompatible migration history" "$app" achrix:ready --site "$b"
 test "$(admin -At -d "${prefix}_b" -c "SELECT count(*) FROM migrations WHERE migration='0001_database_ownership'")" = 1
-admin -d "${prefix}_b" -c "UPDATE migrations SET migration='0001_physical_ownership' WHERE migration='0001_database_ownership'" >/dev/null
+admin -d "${prefix}_b" -c "UPDATE migrations SET migration='0001_site_schema' WHERE migration='0001_database_ownership'" >/dev/null
 "$app" achrix:ready
 test "$(admin -At -d "${prefix}_control" -c 'SELECT count(*) FROM sites')" = 2
 test "$(admin -At -d "${prefix}_a" -c 'SELECT identity FROM achrix_ownership')" = "$pool_a"
@@ -739,7 +740,7 @@ if [[ "${ACHRIX_TEST_PUBLICATION_GROWTH:-}" = 1 ]]; then
 fi
 cargo test --locked --test web_management postgres_web_management -- --ignored --nocapture
 cargo test --locked --test web_management postgres_themes -- --ignored --nocapture
-# Model the absence of the derived locator after a forward migration;
+# Model loss of the derived discovery locator;
 # no authoritative membership or credential is removed.
 admin -d "${prefix}_control" -c 'DELETE FROM shared_site_candidates' >/dev/null
 register "$a" https://a.example.test https://manage-a.example.test

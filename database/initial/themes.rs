@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MPL-2.0
 use laravel::db::Transaction;
 
-pub async fn migrate(tx:&mut Transaction<'_>)->laravel::Result<()> {
+pub(super) async fn initialize(tx: &mut Transaction<'_>) -> laravel::Result<()> {
     for statement in r"
         CREATE TABLE theme_assets(
             site_id uuid NOT NULL DEFAULT public.achrix_current_site() REFERENCES public.site_enrollments(site_id),
@@ -40,7 +40,6 @@ pub async fn migrate(tx:&mut Transaction<'_>)->laravel::Result<()> {
             PRIMARY KEY (site_id),
             FOREIGN KEY (site_id,intended_revision) REFERENCES theme_revisions(site_id,id) DEFERRABLE INITIALLY IMMEDIATE
         );
-        ALTER TABLE publication_generations ADD COLUMN theme_revision uuid, ADD FOREIGN KEY (site_id,theme_revision) REFERENCES theme_revisions(site_id,id) DEFERRABLE INITIALLY IMMEDIATE;
     ".split(';').map(str::trim).filter(|s|!s.is_empty()) {
         tx.query(statement).statement().await?;
     }

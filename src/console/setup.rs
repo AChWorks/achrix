@@ -31,7 +31,7 @@ impl Observed {
         let control =
             ownership::inspect(&db::connection("control")?, topology, Scope::Control, true).await?;
         let inventory = catalog::setup_inventory(&control).await?;
-        catalog::validate_control_binding(topology, &inventory)?;
+        catalog::validate_inventory(topology, &inventory)?;
         Self::read_with_control(topology, id, control, inventory).await
     }
 
@@ -42,7 +42,7 @@ impl Observed {
         inventory: Vec<catalog::Site>,
     ) -> Result<Self> {
         let scope = Scope::Site(id);
-        let placement = if control.has("0002_control_catalog") {
+        let placement = if control.ready() {
             catalog::data_placement(topology, id).await?
         } else {
             None
@@ -80,12 +80,7 @@ impl Observed {
         }
         let root_owned = private_root::inspect(topology, id)?;
         let account_state = if enrolled && site.ready() {
-            accounts::inspect_initial_accounts(id, control.has("0006_shared_site_switching"))
-                .await?
-        } else if enrolled && site.has("0003_accounts") {
-            // Do not infer a missing administrator from an unreadable
-            // partially migrated retained schema.
-            InitialAccountState::SchemaPending
+            accounts::inspect_initial_accounts(id, control.ready()).await?
         } else {
             InitialAccountState::Empty
         };
@@ -202,8 +197,7 @@ fn show_administrator_state(console: &mut Console, state: InitialAccountState) {
         Empty => console.info("Initial administrator: missing"),
         NoEnabledAdministrator => console.warn("Administrator access unavailable: no enabled administrator account."),
         NoEnabledCredential => console.warn("Administrator access unavailable: no enabled administrator has an enabled local or installation-owned shared credential."),
-        SchemaPending => console.warn("Administrator access unverified: finish native migration and inspect retained accounts."),
-        SharedUnverified => console.warn("Administrator access unverified: shared credential ownership must be checked after Control migration."),
+        SharedUnverified => console.warn("Administrator access unverified: shared credential ownership must be checked after Control initialization."),
         AdministratorObserved => console.info("Enabled administrator and credential observed."),
     }
 }
@@ -253,7 +247,7 @@ async fn status(
         let control =
             ownership::inspect(&db::connection("control")?, topology, Scope::Control, true).await?;
         let inventory = catalog::setup_inventory(&control).await?;
-        catalog::validate_control_binding(topology, &inventory)?;
+        catalog::validate_inventory(topology, &inventory)?;
         let selected = site.as_deref().map(parse_id).transpose()?;
         if let Some(id) = selected {
             topology.site(id)?;
@@ -313,7 +307,7 @@ async fn status(
         ownership::inspect(&db::connection("control")?, topology, Scope::Control, true).await?;
     show_progress(console, "Control database", &control);
     let inventory = catalog::setup_inventory(&control).await?;
-    catalog::validate_control_binding(topology, &inventory)?;
+    catalog::validate_inventory(topology, &inventory)?;
     let configured: Vec<_> = topology.site_ids().collect();
     console.info(format!(
         "Sites: {} configured, {} registered",
@@ -408,9 +402,9 @@ async fn status(
     Ok(())
 }
 
-// A complete owner migration history is not evidence that the serving
-// identity can use it. Incomplete histories need only the provisioning
-// preflight; the final native migration installs the complete grants.
+// A complete current schema is not evidence that the serving identity
+// can use it. First-use checks the separate runtime role before atomic
+// native initialization installs the complete grants.
 async fn verify_site_runtime(
     topology: &Topology,
     site: Uuid,
@@ -447,7 +441,7 @@ async fn host_plan(app: &Application) -> Result<()> {
         &config.app.base_path,
     )?;
     let inventory = catalog::setup_inventory(&control).await?;
-    catalog::validate_control_binding(topology, &inventory)?;
+    catalog::validate_inventory(topology, &inventory)?;
     let mut targets = vec![serde_json::json!({
         "scope": "control", "pending": control.pending(),
         "database_identity": ownership::physical_identity(&control_connection).await?
@@ -657,14 +651,7 @@ async fn setup(
         console.warn("Site is disabled; setup will preserve that state.");
         None
     } else if !observed.account_state.bootstrap_eligible() {
-        if observed.account_state == InitialAccountState::SchemaPending {
-            console.info(
-                "Retained account state unverified; no administrator password requested or reset",
-            );
-        } else {
-            console
-                .info("Existing accounts retained; no administrator password requested or reset");
-        }
+        console.info("Existing accounts retained; no administrator password requested or reset");
         show_administrator_state(console, observed.account_state);
         None
     } else {
@@ -737,7 +724,6 @@ async fn setup(
         .registered(id)
         .is_some_and(|site| site.enabled != enabled)
         || (!observed.account_state.bootstrap_eligible()
-            && observed.account_state != InitialAccountState::SchemaPending
             && current.account_state.bootstrap_eligible())
     {
         return Err(Error::msg(
@@ -763,7 +749,7 @@ async fn setup(
             "Retained site binding changed; inspect current registration",
         ));
     }
-    crate::sites::catalog::verify_control_binding(topology).await?;
+    crate::sites::catalog::verify_inventory(topology).await?;
     crate::admin::verify_setup_resources()?;
     console.new_line();
     console.success("Database, registration, private root and management resources verified.");

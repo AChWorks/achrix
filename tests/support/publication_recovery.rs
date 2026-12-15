@@ -30,7 +30,7 @@ pub(super) async fn prepared_noop(
         let conn=super::fixture_connection(Scope::Site(site))?;
         db::query!(conn,"INSERT INTO publication_generations(site_id,id,root_id,intent_version,settings_revision,renderer_digest,claim_identity,theme_revision) SELECT site_id,{generation}::uuid,{root}::uuid,{intent},settings_revision,renderer_digest,claim_identity,theme_revision FROM publication_generations WHERE id={previous}::uuid").statement().await?;
         let delta=json!({"contents":[],"routes":[],"collections":[],"archive_memberships":[]});
-        db::query!(conn,"INSERT INTO publication_operations(site_id,id,actor_key,expected_intent,expected_generation,generation,state,delta) SELECT site_id,{operation}::uuid,actor_key,{intent},{previous}::uuid,{generation}::uuid,'prepared',{delta}::jsonb||jsonb_build_object('origin',delta->'origin','claim_identity',delta->'claim_identity','settings_revision',delta->'settings_revision','renderer_digest',delta->'renderer_digest','theme_revision',delta->'theme_revision','theme_digest',delta->'theme_digest','theme_profile',delta->'theme_profile') FROM publication_operations WHERE id={actor_operation}::uuid").statement().await?;
+        db::query!(conn,"INSERT INTO publication_operations(site_id,id,actor_key,expected_intent,expected_generation,generation,state,delta) SELECT site_id,{operation}::uuid,actor_key,{intent},{previous}::uuid,{generation}::uuid,'prepared',{delta}::jsonb||jsonb_build_object('origin',delta->'origin','claim_identity',delta->'claim_identity','settings_revision',delta->'settings_revision','renderer_digest',delta->'renderer_digest','theme_revision',delta->'theme_revision','theme_digest',delta->'theme_digest','theme_profile',delta->'theme_profile','expected_dependencies',delta->'expected_dependencies') FROM publication_operations WHERE id={actor_operation}::uuid").statement().await?;
         Ok::<(),laravel::Error>(())
     }).await?;
     Ok((generation, operation))
@@ -65,7 +65,7 @@ pub(super) async fn run(
         .unwrap();
     let (candidate, op) =
         prepared_noop(app, site, active, generation, intent, actor_operation).await?;
-    let exact = json!({"operation_id":op,"expected_intent":intent.to_string(),"expected_generation":generation});
+    let exact = json!({"operation_id":op,"expected_intent":intent.to_string(),"expected_generation":generation,"expected_dependencies":before["dependency_digest"]});
     let unrelated = json!({"operation_id":Uuid::new_v4().to_string(),"expected_intent":intent.to_string(),"expected_generation":generation,"expected_dependencies":before["dependency_digest"]});
     editorial_action(
         app,
@@ -109,7 +109,7 @@ pub(super) async fn run(
         .unwrap();
     let (candidate, op) =
         prepared_noop(app, site, active, generation, intent, actor_operation).await?;
-    let exact = json!({"operation_id":op,"expected_intent":intent.to_string(),"expected_generation":generation});
+    let exact = json!({"operation_id":op,"expected_intent":intent.to_string(),"expected_generation":generation,"expected_dependencies":before["dependency_digest"]});
     // Simulate a change to the existing synthetic origin inventory between
     // durable preparation and selection, through the owning Control lock.
     let change = async |enabled: bool| -> Result<()> {

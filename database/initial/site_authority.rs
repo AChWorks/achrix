@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MPL-2.0
 use laravel::db::Transaction;
 
-pub async fn migrate(tx: &mut Transaction<'_>) -> laravel::Result<()> {
+pub(super) async fn initialize(tx: &mut Transaction<'_>) -> laravel::Result<()> {
     tx.query(r"
         DO $policy$
         DECLARE relation record;
@@ -30,7 +30,14 @@ pub async fn migrate(tx: &mut Transaction<'_>) -> laravel::Result<()> {
     let config = laravel::config();
     let target = config.section::<crate::app::MigrationTarget>();
     let crate::config::topology::DatabaseTarget::SitePool(pool) = target.target else {
-        return Err(laravel::Error::msg("Site authority migration requires a physical pool target"));
+        return Err(laravel::Error::msg(
+            "Site authority migration requires a physical pool target",
+        ));
     };
-    crate::sites::runtime::provision(tx, config.section::<crate::config::topology::Topology>(), pool).await
+    crate::sites::runtime::provision(
+        tx,
+        config.section::<crate::config::topology::Topology>(),
+        pool,
+    )
+    .await
 }

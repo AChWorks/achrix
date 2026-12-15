@@ -3053,7 +3053,7 @@ async fn postgres_editorial_publication() -> Result<()> {
     let exact = review.json()["resume_operation"].clone();
     assert_eq!(
         exact,
-        json!({"operation_id":op,"expected_intent":"3","expected_generation":previous})
+        json!({"operation_id":op,"expected_intent":"3","expected_generation":previous,"expected_dependencies":withdrawal_request["expected_dependencies"]})
     );
     let different_actor = app
         .get(format!("{CONTROL}?site={site_a}&action=publication-review"))

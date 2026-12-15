@@ -5,112 +5,95 @@ use laravel::{
     db::{Connection, Migrations},
 };
 
+#[path = "../../database/initial/mod.rs"]
+pub(crate) mod initial;
+
 include!(concat!(env!("OUT_DIR"), "/migration_sets.rs"));
 
 pub(crate) fn composition(schema: SchemaKind) -> Migrations {
-    let mut migrations = common();
-    if schema == SchemaKind::Control {
-        migrations.add(control());
-    } else {
-        migrations.add(site());
+    match schema {
+        SchemaKind::Control => control(),
+        SchemaKind::Site => site(),
     }
-    migrations
+}
+
+fn names(schema: SchemaKind) -> &'static [&'static str] {
+    match schema {
+        SchemaKind::Control => CONTROL,
+        SchemaKind::Site => SITE,
+    }
 }
 
 pub(crate) fn expected(schema: SchemaKind) -> Vec<&'static str> {
-    let mut names = COMMON.to_vec();
-    if schema == SchemaKind::Control {
-        names.extend_from_slice(CONTROL);
-    } else {
-        names.extend_from_slice(SITE);
-    }
-    names.sort_unstable();
-    names
+    names(schema).to_vec()
 }
 
+/// A physical database has either not initialized or committed its entire
+/// current schema. No earlier development schema is an admissible prefix.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Progress {
-    expected: Vec<&'static str>,
-    applied: usize,
+    schema: SchemaKind,
+    initialized: bool,
 }
 
 impl Progress {
     pub(crate) fn empty(schema: SchemaKind) -> Self {
         Self {
-            expected: expected(schema),
-            applied: 0,
+            schema,
+            initialized: false,
         }
     }
-    pub(crate) fn pending(&self) -> &[&'static str] {
-        &self.expected[self.applied..]
+
+    pub(crate) fn pending(&self) -> &'static [&'static str] {
+        if self.initialized {
+            &[]
+        } else {
+            names(self.schema)
+        }
     }
-    pub(crate) fn has(&self, migration: &str) -> bool {
-        self.expected[..self.applied].contains(&migration)
-    }
+
     pub(crate) fn ready(&self) -> bool {
-        self.pending().is_empty()
+        self.initialized
     }
 }
 
-/// The native history is the only record of completed migrations.
-/// Forward-only startup recognizes only an ordered, unique prefix.
+/// Native transactional initialization records its history with the schema.
+/// The empty pre-transaction history is admitted only by the owning
+/// first-use baseline check. Any owned database must match the current
+/// history, never be interpreted as an older schema awaiting conversion.
 pub(crate) async fn progress(connection: &Connection, schema: SchemaKind) -> Result<Progress> {
-    let rows = if connection.schema().has_table("migrations").await? {
-        connection
-            .query("SELECT migration, batch FROM public.migrations ORDER BY batch, migration")
-            .select()
-            .await
-            .map_err(|e| e.context("Cannot read native migration history"))?
-    } else {
-        Vec::new()
-    };
-    validate_progress(connection, schema, rows)
+    if !connection.schema().has_table("migrations").await? {
+        return Err(incompatible(connection));
+    }
+    require_current(connection, schema).await?;
+    Ok(Progress {
+        schema,
+        initialized: true,
+    })
 }
 
-/// Runtime history is mandatory. Query it directly on the admitted native
-/// backend, preserving the exact prefix/batch validator used by lifecycle.
+fn incompatible(connection: &Connection) -> Error {
+    Error::msg(format!(
+        "{}: incompatible migration history: expected the complete current schema; inspect retained data with its matching build",
+        connection.name()
+    ))
+}
+
+/// Observe the exact history on the admitted native runtime backend.
 pub(crate) async fn require_current(connection: &Connection, schema: SchemaKind) -> Result<()> {
     let rows = connection
         .query("SELECT migration, batch FROM public.migrations ORDER BY batch, migration")
         .select()
         .await
-        .map_err(|e| e.context("Cannot read native migration history"))?;
-    if !validate_progress(connection, schema, rows)?.ready() {
-        return Err(Error::msg("Runtime target has incomplete migration state"));
+        .map_err(|error| error.context("Cannot read native migration history"))?;
+    let names = names(schema);
+    if rows.len() != names.len() {
+        return Err(incompatible(connection));
+    }
+    for (row, name) in rows.into_iter().zip(names) {
+        if row.try_get::<String>("migration")? != *name || row.try_get::<i32>("batch")? != 1 {
+            return Err(incompatible(connection));
+        }
     }
     Ok(())
-}
-
-fn validate_progress(
-    connection: &Connection,
-    schema: SchemaKind,
-    rows: Vec<laravel::db::Row>,
-) -> Result<Progress> {
-    let expected = expected(schema);
-    if rows.is_empty() {
-        return Err(Error::msg(format!(
-            "{}: incompatible migration history: ownership exists without its recorded migration",
-            connection.name()
-        )));
-    }
-    let mut previous_batch = 0;
-    for (index, row) in rows.iter().enumerate() {
-        let name: String = row.try_get("migration")?;
-        let batch: i32 = row.try_get("batch")?;
-        if expected.get(index).is_none_or(|expected| *expected != name)
-            || batch < 1
-            || batch < previous_batch
-            || batch - previous_batch > 1
-        {
-            return Err(Error::msg(format!(
-                "{}: incompatible migration history: not a valid forward prefix",
-                connection.name()
-            )));
-        }
-        previous_batch = batch;
-    }
-    Ok(Progress {
-        applied: rows.len(),
-        expected,
-    })
 }
