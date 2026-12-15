@@ -82,6 +82,7 @@ pub(crate) enum InitialAccountState {
     NoEnabledAdministrator,
     NoEnabledCredential,
     SharedUnverified,
+    SchemaPending,
     AdministratorObserved,
 }
 

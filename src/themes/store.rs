@@ -377,16 +377,21 @@ async fn save_inner(
     actor: &Principal,
     site: Uuid,
     request: Save,
+    lease: std::sync::Arc<File>,
     staged: Vec<bundle::StagedAsset>,
 ) -> Result<Saved> {
-    accounts::authorize_site(actor, site, SiteCapability::AuthorTheme).await?;
     let theme = id(&request.theme_id)?;
     let revision = id(&request.revision_id)?;
     let parent = request.expected_head.as_deref().map(id).transpose()?;
     request.source.validate()?;
     let source = serde_json::to_string(&request.source)?;
     let digest = crate::digest::bytes(source.as_bytes());
-    let root = task::spawn_blocking(move || root(site, true)).await??;
+    let root_lease = lease.clone();
+    let root = task::spawn_blocking(move || {
+        let _lease = root_lease;
+        root(site, true)
+    })
+    .await??;
     let key = accounts::site_actor_key(actor);
     let conn = accounts::site_connection(site).await?;
     conn.transaction(async |conn, tx|{
@@ -400,7 +405,11 @@ async fn save_inner(
         if actual!=parent{return Ok(outcome("head_conflict"));}
         for asset in staged{
             let root=root.clone();
-            let retained=task::spawn_blocking(move||persist(&root,asset)).await??;
+            let lease=lease.clone();
+            let retained=task::spawn_blocking(move|| {
+                let _lease=lease;
+                persist(&root,asset)
+            }).await??;
             register(tx,&retained).await?;
         }
         verify_assets(tx,&root,&request.source).await?;
@@ -411,7 +420,9 @@ async fn save_inner(
     }).await
 }
 pub async fn save(actor: &Principal, site: Uuid, request: Save) -> Result<Saved> {
-    save_inner(actor, site, request, vec![]).await
+    accounts::authorize_site(actor, site, SiteCapability::AuthorTheme).await?;
+    let lease = crate::lifecycle::site_operation_lease(site).await?;
+    save_inner(actor, site, request, lease, vec![]).await
 }
 pub async fn import(
     actor: &Principal,
@@ -422,9 +433,15 @@ pub async fn import(
     file: UploadedFile,
 ) -> Result<Saved> {
     accounts::authorize_site(actor, site, SiteCapability::AuthorTheme).await?;
-    let imported =
-        task::spawn_blocking(move || bundle::read(File::open(file.path())?, &root(site, true)?))
-            .await??;
+    let lease = crate::lifecycle::site_operation_lease(site).await?;
+    let staging_lease = lease.clone();
+    // The returned staged assets remain paired with a lease until the
+    // awaiting owner receives them, including cancellation of that await.
+    let (imported, _staging_lease) = task::spawn_blocking(move || -> Result<_> {
+        let imported = bundle::read(File::open(file.path())?, &root(site, true)?)?;
+        Ok((imported, staging_lease))
+    })
+    .await??;
     save_inner(
         actor,
         site,
@@ -434,6 +451,7 @@ pub async fn import(
             expected_head,
             source: imported.theme,
         },
+        lease,
         imported.staged,
     )
     .await
@@ -448,16 +466,22 @@ pub async fn upload_asset(
     model::asset_path(path)?;
     let kind = AssetKind::from_path(path)
         .ok_or_else(|| editorial::invalid("unsupported_theme_asset_type"))?;
-    let (root, asset) = task::spawn_blocking(move || -> Result<_> {
+    let lease = crate::lifecycle::site_operation_lease(site).await?;
+    let staging_lease = lease.clone();
+    let (root, asset, _staging_lease) = task::spawn_blocking(move || -> Result<_> {
         let root = root(site, true)?;
         let asset = bundle::stage(&root, kind, File::open(file.path())?)?;
-        Ok((root, asset))
+        Ok((root, asset, staging_lease))
     })
     .await??;
     let conn = accounts::site_connection(site).await?;
     conn.transaction(async |_, tx| {
         accounts::admit_site_mutation(actor, site, SiteCapability::AuthorTheme).await?;
-        let reference = task::spawn_blocking(move || persist(&root, asset)).await??;
+        let reference = task::spawn_blocking(move || {
+            let _lease = lease;
+            persist(&root, asset)
+        })
+        .await??;
         register(tx, &reference).await?;
         Ok(reference)
     })
@@ -469,11 +493,15 @@ pub async fn export(
     revision: Option<&str>,
 ) -> Result<tempfile::NamedTempFile> {
     accounts::authorize_site(actor, site, SiteCapability::AuthorTheme).await?;
+    let lease = crate::lifecycle::site_operation_lease(site).await?;
     let conn = accounts::site_connection(site).await?;
     let theme = conn.read(async |conn| value(conn, revision).await).await?;
     task::spawn_blocking(move || {
+        let _lease = lease;
         let root = root(site, true)?;
-        let mut file = tempfile::NamedTempFile::new_in(&root)?;
+        // The protected download is not part of the site's durable tree.
+        // Streaming it must not insert/remove a transient capture entry.
+        let mut file = tempfile::NamedTempFile::new()?;
         bundle::write(file.as_file_mut(), &theme, |reference| {
             retained_file(&root, reference)
         })?;

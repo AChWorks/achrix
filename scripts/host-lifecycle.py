@@ -185,6 +185,9 @@ class Installation:
                 if site.get(key):
                     require(disjoint(self.root, Path(site[key]).resolve()),
                             f"Host artifact root overlaps site-owned {key}")
+        for pool in topology.get("media_pools", []):
+            require(disjoint(self.root, Path(pool["root"]).resolve()),
+                    "Host artifact root overlaps a Media pool")
         private_file(self.environment)
         owned_dir(self.releases)
         owned_dir(self.storage)
@@ -231,6 +234,9 @@ class Installation:
                 if site.get(key):
                     require(disjoint(self.root, Path(site[key]).resolve()),
                             f"Host artifact root overlaps site-owned {key}")
+        for pool in read_json(topology).get("media_pools", []):
+            require(disjoint(self.root, Path(pool["root"]).resolve()),
+                    "Host artifact root overlaps a Media pool")
         if self.config_file.exists():
             require(read_json(self.config_file) == config, "Retained host configuration differs; no changes made")
         else:
@@ -1128,6 +1134,75 @@ class Installation:
         write_json(self.pending, receipt)
         self.finish_site_operation(receipt, timeout, "verified")
 
+    def move_placement(self, site, operation_id, target_pool, target_media_pool, yes, expected_review):
+        """One protected native operation; Control owns durable placement state.
+
+        Do not use the installation-wide offline transition marker for a
+        site-scoped move. The existing host lock and maintenance unit
+        serialize managed host operations; the native operation owns its
+        persistent selected-site fence and exact retry, even after this
+        adapter or its systemd invocation has exited.
+        """
+        require(not self.pending.exists() and not self.pending_activation(),
+                "Resume the pending installation transition before placement relocation")
+        require(target_pool is not None or target_media_pool is not None,
+                "Select at least one placement component to move")
+        site, operation_id = str(uuid.UUID(site)), str(uuid.UUID(operation_id))
+        if target_pool is not None:
+            target_pool = str(uuid.UUID(target_pool))
+        if target_media_pool is not None and target_media_pool != "private":
+            target_media_pool = str(uuid.UUID(target_media_pool))
+        digest = self.active()
+        require(digest is not None, "Install an exact artifact first")
+        tree, _ = self.release(digest)
+        configuration = self.configuration_identity()
+        state = self.owned_unit()
+        require(state["ActiveState"] in ("active", "inactive", "failed"),
+                "Owned service is transitioning; inspect status and retry review")
+        if state["ActiveState"] == "active":
+            require(self.pid_matches(state, digest), "Running service does not match the selected artifact")
+        args = ["achrix:move-site-placement", "--site", site, "--operation-id", operation_id]
+        if target_pool is not None:
+            args.extend(["--target-pool", target_pool])
+        if target_media_pool is not None:
+            args.extend(["--target-media-pool", target_media_pool])
+
+        def verified(result):
+            move = result["move"]
+            require(move["site"] == site and move["operation"] == operation_id
+                    and (move["target_pool"] if move["source_pool"] != move["target_pool"] else None) == target_pool
+                    and ((move["target_media_pool"] or "private") if move["source_media_epoch"] is not None else None) == target_media_pool,
+                    "Native placement receipt differs from the exact selected operation")
+            require(exact_digest(result["review_digest"]) == move["review_digest"],
+                    "Native placement review digest differs from its operation")
+            return result
+
+        plan = verified(json.loads(self.native(tree, *args, "--plan", capture=True).stdout))
+        require(configuration == self.configuration_identity() and self.active() == digest,
+                "Protected installation changed during placement review")
+        review = hashlib.sha256(json.dumps({
+            "installation": self.config["installation"], "artifact": digest,
+            "configuration": configuration, "native_review": plan["review_digest"],
+        }, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+        preview = {"artifact": digest, "review_digest": review, "native": plan,
+                   "effects": "Move selected site placements under native scoped fencing; do not stop the installation or retire a source."}
+        if not yes:
+            print(json.dumps(preview, indent=2))
+            return preview
+        require(expected_review == review, "Placement review changed; inspect --plan and supply its exact --expected-review")
+        if plan["phase"] != "committed":
+            result = verified(json.loads(self.native(tree, *args, "--expected-review",
+                plan["review_digest"], capture=True).stdout))
+            require(result["phase"] == "committed" and result["review_digest"] == plan["review_digest"],
+                    "Native placement outcome not confirmed; inspect the exact operation")
+        else:
+            result = plan
+        require(configuration == self.configuration_identity() and self.active() == digest,
+                "Installation changed during relocation; inspect the exact native operation for its committed outcome")
+        preview["native"] = result
+        print(json.dumps(preview, indent=2))
+        return preview
+
     def check_restore_result(self, result, receipt):
         require(result["site"] == receipt["site"] and result["installation"] == self.config["installation"]
                 and result["source_installation"] == receipt["review"]["source_installation"]
@@ -1839,6 +1914,15 @@ def main():
         mode.add_argument("--yes", action="store_true")
         mode.add_argument("--cancel", action="store_true")
         operation.add_argument("--health-timeout", type=float, default=30)
+    move = sub.add_parser("move-placement", help="protected selected-site DB and/or Media relocation")
+    move.add_argument("--site", required=True)
+    move.add_argument("--operation-id", required=True)
+    move.add_argument("--target-pool")
+    move.add_argument("--target-media-pool")
+    move.add_argument("--expected-review")
+    move_mode = move.add_mutually_exclusive_group()
+    move_mode.add_argument("--plan", action="store_true")
+    move_mode.add_argument("--yes", action="store_true")
     sub.add_parser("stop")
     restart = sub.add_parser("restart")
     restart.add_argument("--health-timeout", type=float, default=30)
@@ -1922,6 +2006,9 @@ def main():
                     args.output if args.command == "capture" else args.bundle,
                     args.operation_id, mode, args.health_timeout,
                     getattr(args, "sha256", None), args.expected_review)
+            elif args.command == "move-placement":
+                install.move_placement(args.site, args.operation_id, args.target_pool,
+                                       args.target_media_pool, args.yes, args.expected_review)
             elif args.command == "restart":
                 install.restart(args.health_timeout)
             elif args.command == "stop":

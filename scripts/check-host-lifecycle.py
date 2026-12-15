@@ -18,6 +18,8 @@ from pathlib import Path
 import re
 import pty
 import select
+import shlex
+import shutil
 import socket
 import statistics
 import struct
@@ -89,8 +91,8 @@ def http_page(port, path, cookies, method="GET", body=None, headers=None, manage
         with_http.close()
 
 
-def page(port, path, cookies):
-    status, body = http_page(port, path, cookies)
+def page(port, path, cookies, headers=None):
+    status, body = http_page(port, path, cookies, headers=headers)
     check(status == 200, f"Management GET {path}: HTTP {status}")
     match = re.search(rb'<script data-page="app" type="application/json">(.*?)</script>', body, re.S)
     check(match is not None, "Expected actual native Inertia page")
@@ -538,29 +540,30 @@ def qualify_managed_capture(helper, install, root, prefix, unit):
           "Verified replay must not recapture or restart")
     print("PASS: native managed capture, exact receipt, resume previously running service and replay")
 
-    # Hold a fixture-owned table lock until the actual pg_dump is waiting.
-    # Terminate only the client controller, not the systemd maintenance
-    # unit. The actual native outcome may complete or be interrupted.
+    # Stop the controller only after the native capture has admitted the
+    # selected site and launched its dump component. A table lock taken
+    # before admission can also block schema inventory introspection.
+    # The fixture-only client wrapper gates just the real custom dump;
+    # it executes the unmodified native client when released.
     interrupted = root / "interrupted-capture.zip"
     interrupted_op = str(uuid.uuid4())
     interrupted_args = capture_args(interrupted, interrupted_op)
-    blocker = subprocess.Popen(["psql", "-X", "-qAt", "-v", "ON_ERROR_STOP=1", "-d", prefix + "_a"],
-                               stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
+    gate = root / "dump-gate"
+    arm, entered, release = (gate / name for name in ("arm", "entered", "release"))
     controller = None
     try:
-        blocker.stdin.write("BEGIN; LOCK TABLE public.account_shared_link_history IN ACCESS EXCLUSIVE MODE; SELECT 'locked';\n")
-        blocker.stdin.flush()
-        check(bool(select.select([blocker.stdout], [], [], 10)[0])
-              and blocker.stdout.readline().strip() == "locked", "Fixture capture lock acquired")
-        with (root / "interrupted-controller.log").open("wb") as log:
+        arm.touch()
+        log_path = root / "interrupted-controller.log"
+        with log_path.open("wb") as log:
             controller = subprocess.Popen([str(x) for x in (sys.executable, helper, "--root", install,
                                                            *interrupted_args, "--yes")],
                                           stdout=log, stderr=log)
             def dumping():
-                return (controller.poll() is None and pending_path.exists()
-                        and host.read_json(pending_path)["phase"] == "capturing"
-                        and query(prefix + "_a", "SELECT count(*) FROM pg_stat_activity WHERE datname=current_database() AND application_name='pg_dump' AND wait_event_type='Lock'") != "0")
-            wait_until(dumping, "Actual native pg_dump never reached the fixture lock")
+                if controller.poll() is not None:
+                    raise AssertionError("Capture controller exited before dump: " + log_path.read_text())
+                return (entered.exists() and pending_path.exists()
+                        and host.read_json(pending_path)["phase"] == "capturing")
+            wait_until(dumping, "Native capture never reached the fixture dump gate")
             busy = status()
             check(busy["operation_lock"] == "busy" and busy["running_exact_artifact"] is None
                   and busy["pending_transition"]["operation_id"] == interrupted_op
@@ -568,13 +571,17 @@ def qualify_managed_capture(helper, install, root, prefix, unit):
                   and busy["maintenance_service_state"] == "active"
                   and host.unit_state(unit)["MainPID"] == "0",
                   "Busy status reports actual capture without claiming stable process")
+            probe = subprocess.run(["psql", "-X", "-At", "-v", "ON_ERROR_STOP=1",
+                "-d", prefix + "_a", "-c",
+                f"SELECT placement_epoch FROM site_enrollments WHERE site_id='{site}'::uuid FOR UPDATE NOWAIT"],
+                text=True, capture_output=True, timeout=10)
+            check(probe.returncode != 0 and "could not obtain lock" in probe.stderr,
+                  "Native capture holds the selected enrollment fence")
             controller.terminate()
             controller.wait(timeout=10)
             command("systemctl", "--user", "start", unit)
             check(host.unit_state(unit)["MainPID"] == "0", "Pending capture prevents premature restart")
-        blocker.stdin.write("ROLLBACK;\n\\q\n")
-        blocker.stdin.flush()
-        blocker.wait(timeout=10)
+        release.touch()
         wait_until(lambda: host.unit_state(maintenance)["MainPID"] == "0",
                    "Fixture native maintenance did not finish")
         check(pending_path.exists() and host.read_json(pending_path)["operation_id"] == interrupted_op,
@@ -586,15 +593,14 @@ def qualify_managed_capture(helper, install, root, prefix, unit):
         if retained:
             check((digest(interrupted), interrupted.stat().st_ino) == retained,
                   "Recovery after native commit preserves exact bytes and file")
-        print("PASS: actual controller disconnect during native pg_dump; observed pending state and recovered service"
+        print("PASS: actual controller disconnect at native dump component, selected enrollment fence, observed pending state and recovered service"
               + (" with retained committed bundle" if retained else " by completing uncommitted capture"))
     finally:
+        release.touch()
+        arm.unlink(missing_ok=True)
         if controller is not None and controller.poll() is None:
             controller.terminate()
             controller.wait(timeout=10)
-        if blocker.poll() is None:
-            blocker.terminate()
-            blocker.wait(timeout=10)
         # A failure must not leave the exact fixture maintenance unit running.
         state = host.unit_state(maintenance)
         if state["MainPID"] != "0":
@@ -1029,6 +1035,25 @@ def fixture():
               "PATH": os.environ["PATH"]}
     if os.environ.get("LD_LIBRARY_PATH"):
         values["LD_LIBRARY_PATH"] = os.environ["LD_LIBRARY_PATH"]
+    # Only this fixture's managed environment uses the deterministic dump
+    # gate, inactive except during its controller-disconnect scenario.
+    gate = root / "dump-gate"
+    gate.mkdir(mode=0o700)
+    real_dump = shutil.which("pg_dump")
+    check(real_dump is not None, "Native pg_dump required")
+    wrapper = gate / "pg_dump"
+    wrapper.write_text(
+        "#!/bin/sh\nset -eu\n"
+        + "gate=" + shlex.quote(str(gate)) + "\n"
+        + "for arg do\n"
+        + '  if [ "$arg" = "--format=custom" ] && [ -e "$gate/arm" ]; then\n'
+        + '    touch "$gate/entered"\n'
+        + '    while [ ! -e "$gate/release" ]; do sleep 0.05; done\n'
+        + '    break\n  fi\ndone\n'
+        + "exec " + shlex.quote(real_dump) + ' "$@"\n'
+    )
+    wrapper.chmod(0o700)
+    values["PATH"] = str(gate) + ":" + values["PATH"]
     environment.write_text("".join(f"{key}={value}\n" for key, value in values.items()))
     topology.chmod(0o600); environment.chmod(0o600)
     configuration = (digest(topology), digest(environment))

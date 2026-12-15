@@ -393,7 +393,7 @@ pub(crate) async fn prepare_transferred_publication(
     let expected = identity(&expected_generation)?;
     let key = format!("host-transfer:{}", topology.identity(Scope::Control));
     let path = root(site)?.ok_or_else(|| Error::msg("Destination has no publication root"))?;
-    let _lock = file_lock(path.clone()).await?;
+    let _lock = file_lock(site, path.clone()).await?;
     // No public destination serving is authorized by this operation.
     // Verify that enrolled readers are stopped before changing the root.
     let readers = File::open(&path)?;

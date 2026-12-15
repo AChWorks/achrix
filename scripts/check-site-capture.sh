@@ -14,6 +14,10 @@ new_control="${FIXTURE_PREFIX}_transfer_control"
 new_site="${FIXTURE_PREFIX}_transfer_site"
 new_unpublished="${FIXTURE_PREFIX}_transfer_unpublished"
 new_executable="${FIXTURE_PREFIX}_transfer_executable"
+shared_control="${FIXTURE_PREFIX}_shared_transfer_ctl"
+shared_pool="${FIXTURE_PREFIX}_shared_transfer_pool"
+copy_control="${FIXTURE_PREFIX}_shared_copy_ctl"
+copy_pool="${FIXTURE_PREFIX}_shared_copy_pool"
 executable_id=20000000-0000-4000-8000-000000000003
 unpublished_id=20000000-0000-4000-8000-000000000002
 new_password="$(python3 -c 'import secrets; print(secrets.token_hex(24))')"
@@ -51,7 +55,11 @@ for i in $(seq 1 30); do
     sleep 1
 done
 test "$ok" = 1
-expect_failure capture-busy "Installation writers are active" "$app" achrix:capture-site --site "$SITE_A" --output "$d/busy.zip"
+# The running installation itself no longer prevents capture. A selected
+# site's actual operation lease must still prevent a new snapshot.
+site_lease="$(dirname "$ACHRIX_TOPOLOGY_FILE")/.achrix-site-$SITE_A.lock"
+test -f "$site_lease"
+expect_failure capture-busy "site operations are active" flock --shared "$site_lease" "$app" achrix:capture-site --site "$SITE_A" --output "$d/busy.zip"
 test ! -e "$d/busy.zip"
 plan_op="$(python3 -c 'import uuid; print(uuid.uuid4())')"
 "$app" achrix:capture-site --site "$SITE_A" --output "$d/plan.zip" --operation-id "$plan_op" --plan >"$d/capture-plan.json"
@@ -63,12 +71,15 @@ assert len(p["review_digest"])==64 and p["retained"] is None
 PYPLAN
 test ! -e "$d/plan.zip"
 echo 'PASS: read-only exact capture review while enrolled source writers are active'
-kill "$backend"; wait "$backend" || true; backend=
 expect_failure capture-stale-review "Capture review changed" "$app" achrix:capture-site --site "$SITE_A" --output "$d/plan.zip" --operation-id "$plan_op" --expected-review "$(printf '%064d' 0)"
 test ! -e "$d/plan.zip"
 expect_failure capture-public-output "outside site and public serving roots" "$app" achrix:capture-site --site "$SITE_A" --output "$FIXTURE_DIR/public/private.zip"
 expect_failure capture-private-output "outside site and public serving roots" "$app" achrix:capture-site --site "$SITE_A" --output "$FIXTURE_DIR/a/private.zip"
 "$app" achrix:capture-site --site "$SITE_A" --output "$d/site.zip"
+curl --noproxy '*' -fsS "http://127.0.0.1:$port/up" >/dev/null
+kill -0 "$backend"
+echo 'PASS: actual selected-site capture completes while enrolled service remains running'
+kill "$backend"; wait "$backend" || true; backend=
 test "$(stat -c %a "$d/site.zip")" = 600
 sha="$(sha256sum "$d/site.zip" | cut -d' ' -f1)"
 "$app" achrix:verify-capture --bundle "$d/site.zip" --sha256 "$sha"
@@ -79,15 +90,29 @@ test "$(sha256sum "$d/site.zip" | cut -d' ' -f1)" = "$sha"
 # well. Only our generated, already verified fixture is extracted here.
 export CAPTURE_PROOF="$d"
 python3 - <<'PY'
-import json,os,pathlib,shutil,zipfile
+import json,os,pathlib,shutil,subprocess,tempfile,zipfile
 d=pathlib.Path(os.environ['CAPTURE_PROOF'])
 with zipfile.ZipFile(d/'site.zip') as z:
     m=json.loads(z.read('manifest.json'))
-    assert set(z.namelist())=={'manifest.json','site.dump','private.tar.gz','publication.tar.gz'}
+    assert set(z.namelist())=={'manifest.json','site.dump','private.tar.gz','media.tar.gz','publication.tar.gz'}
     assert m['site']==os.environ['SITE_A'] and m['source_installation']==os.environ['CONTROL_ID']
-    assert m['format']=='achrix-site-capture-v3' and m['session_idle_minutes']==480
-    assert set(m['components'])=={'site.dump','private.tar.gz','publication.tar.gz'}
+    assert m['format']=='achrix-site-capture-v5' and m['session_idle_minutes']==480
+    assert set(m['components'])=={'site.dump','private.tar.gz','media.tar.gz','publication.tar.gz'}
     assert 'database_url' not in json.dumps(m) and 'APP_KEY' not in json.dumps(m)
+    with tempfile.NamedTemporaryFile(dir=d) as dump:
+        with z.open('site.dump') as src:
+            shutil.copyfileobj(src,dump)
+        dump.flush()
+        entries=[line.split() for line in subprocess.check_output(
+            ['pg_restore','--list',dump.name],text=True).splitlines()
+            if line.strip() and not line.startswith(';')]
+    assert all(entry[3:6]==['TABLE','DATA','public'] for entry in entries)
+    names=[entry[6] for entry in entries]
+    assert len(names)==len(set(names))
+    assert sorted(names)==[relation['name'] for relation in m['relations']]
+    assert not {'achrix_ownership','site_enrollments','migrations'} & set(names)
+    assert 'account_identity' in names
+
     with zipfile.ZipFile(d/'tampered.zip','w',allowZip64=True) as bad:
         for name in z.namelist():
             with z.open(name) as src,bad.open(name,'w',force_zip64=True) as out:
@@ -103,7 +128,7 @@ unpublished_sha="$(sha256sum "$d/unpublished.zip" | cut -d' ' -f1)"
 python3 - "$d/unpublished.zip" <<'PYUNPUBLISHED'
 import json,sys,zipfile
 with zipfile.ZipFile(sys.argv[1]) as z:
-    assert set(z.namelist())=={'manifest.json','site.dump','private.tar.gz'}
+    assert set(z.namelist())=={'manifest.json','site.dump','private.tar.gz','media.tar.gz'}
     assert json.loads(z.read('manifest.json'))['session_idle_minutes'] is None
 PYUNPUBLISHED
 # Reuse the other independently owned guided fixture, not the primary
@@ -156,11 +181,11 @@ with zipfile.ZipFile(sys.argv[1]) as z:
     assert m['capture_operation']==sys.argv[2]
     assert m['preview_address']=='https://preview-source.example.test/'
     assert m['public_address']=='https://exec-source.example.test/second'
-    assert set(z.namelist())=={'manifest.json','site.dump','private.tar.gz','publication.tar.gz'}
+    assert set(z.namelist())=={'manifest.json','site.dump','private.tar.gz','media.tar.gz','publication.tar.gz'}
 PYEXEC_MANIFEST
 # New, independent, non-superuser database owners; no source Control DB,
 # configuration, key or sessions are restored.
-for name in "$new_control" "$new_site" "$new_unpublished" "$new_executable"; do
+for name in "$new_control" "$new_site" "$new_unpublished" "$new_executable" "$shared_control" "$shared_pool" "$copy_control" "$copy_pool"; do
     admin -d postgres -v role="$name" -v password="$new_password" <<'SQL' >/dev/null
 CREATE ROLE :"role" LOGIN PASSWORD :'password';
 SQL
@@ -172,7 +197,7 @@ SQL
     dbs+=("$name")
 done
 # These logins belong solely to the disposable destination databases.
-for name in "$new_site" "$new_unpublished" "$new_executable"; do
+for name in "$new_site" "$new_unpublished" "$new_executable" "$shared_pool" "$copy_pool"; do
     runtime="${name}_runtime"
     admin -d postgres -v role="$runtime" -v password="$new_password" -v db="$name" <<'SQL' >/dev/null
 CREATE ROLE :"role" LOGIN PASSWORD :'password' NOSUPERUSER NOBYPASSRLS;
@@ -181,6 +206,7 @@ SQL
     roles+=("$runtime")
 done
 mkdir "$d/destination" "$d/destination/private" "$d/destination/publication" "$d/destination/unpublished" "$d/destination/executable-private" "$d/destination/executable-publication"
+export CAPTURE_SHARED_CONTROL="$shared_control" CAPTURE_SHARED_POOL="$shared_pool" CAPTURE_COPY_CONTROL="$copy_control" CAPTURE_COPY_POOL="$copy_pool"
 export CAPTURE_NEW_CONTROL="$new_control" CAPTURE_NEW_SITE="$new_site" CAPTURE_NEW_UNPUBLISHED="$new_unpublished" CAPTURE_UNPUBLISHED_ID="$unpublished_id" CAPTURE_NEW_EXECUTABLE="$new_executable" CAPTURE_EXECUTABLE_ID="$executable_id" CAPTURE_NEW_PASSWORD="$new_password"
 python3 - <<'PY'
 import os,json,pathlib,uuid
@@ -196,7 +222,7 @@ t={'installation_id':'40000000-0000-4000-8000-000000000001',
    'site_data_pools':[], 'sites':[]}
 def add_site(identity, db, private, publication=None):
     pool=str(uuid.uuid4())
-    t['site_data_pools'].append({'id':pool,'database_url':url(db),
+    t['site_data_pools'].append({'id':pool,'placement':'dedicated','database_url':url(db),
        'runtime_database_url':f"postgres://{db}_runtime:{e['CAPTURE_NEW_PASSWORD']}@{e['FIXTURE_HOST']}:{e['PGPORT']}/{db}"})
     binding={'id':identity,'data_pool_id':pool,'private_root':str(d/private)}
     if publication is not None: binding['publication_root']=str(d/publication)
@@ -205,6 +231,40 @@ add_site(e['SITE_A'],e['CAPTURE_NEW_SITE'],'destination/private','destination/pu
 add_site(e['CAPTURE_UNPUBLISHED_ID'],e['CAPTURE_NEW_UNPUBLISHED'],'destination/unpublished')
 add_site(e['CAPTURE_EXECUTABLE_ID'],e['CAPTURE_NEW_EXECUTABLE'],'destination/executable-private','destination/executable-publication')
 p=d/'destination/topology.json';p.write_text(json.dumps(t));p.chmod(0o600)
+# Independent shared destination and independent dedicated copy of a
+# later shared-source capture, using the same actual transfer mechanism.
+import copy
+original=copy.deepcopy(t)
+for profile,control,pool_db,mode,sites in (
+    ('shared-destination','CAPTURE_SHARED_CONTROL','CAPTURE_SHARED_POOL','shared',[
+        (e['CAPTURE_UNPUBLISHED_ID'],False),(e['SITE_A'],True)]),
+    ('shared-copy','CAPTURE_COPY_CONTROL','CAPTURE_COPY_POOL','dedicated',[(e['SITE_A'],True)]),
+):
+    t=copy.deepcopy(original)
+    t['installation_id']=str(uuid.uuid4())
+    t['control_database_url']=url(e[control])
+    t['sites']=[];t['site_data_pools']=[]
+    (d/profile).mkdir()
+    pool=str(uuid.uuid4())
+    t['site_data_pools'].append({'id':pool,'placement':mode,'database_url':url(e[pool_db]),
+        'runtime_database_url':f"postgres://{e[pool_db]}_runtime:{e['CAPTURE_NEW_PASSWORD']}@{e['FIXTURE_HOST']}:{e['PGPORT']}/{e[pool_db]}"})
+    for identity,publication in sites:
+        base=d/profile/identity;base.mkdir()
+        (base/'private').mkdir()
+        binding={'id':identity,'data_pool_id':pool,'private_root':str(base/'private')}
+        if publication:
+            (base/'publication').mkdir();binding['publication_root']=str(base/'publication')
+        t['sites'].append(binding)
+    if profile=='shared-destination':
+        media_id=str(uuid.uuid4())
+        media_root=d/profile/'media-pool'
+        media_root.mkdir(mode=0o700)
+        t['media_pools']=[{'id':media_id,'placement':'shared','root':str(media_root)}]
+        for binding in t['sites']:
+            binding['media_pool_id']=media_id
+    (d/profile/'topology.json').write_text(json.dumps(t))
+t=original
+
 # Try an actual portable capture for a different, unregistered site on
 # the source Control's already claimed pool identity rebound to an empty
 # destination database. Source and destination Installation IDs differ.
@@ -235,6 +295,24 @@ ACHRIX_MIGRATION_TARGET=control "$app" migrate --force
 restore() { "$app" achrix:restore-site --site "$SITE_A" --bundle "$d/site.zip" --sha256 "$sha"; }
 expect_failure restore-wrong-digest "SHA-256 differs" "$app" achrix:restore-site --site "$SITE_A" --bundle "$d/site.zip" --sha256 "$(printf '%064d' 0)"
 test "$(admin -At -d "$new_site" -c "SELECT to_regclass('achrix_ownership') IS NULL")" = t
+# An intact outer digest cannot authorize unrelated native archive entries.
+pg_dump --format=custom --data-only --table=public.migrations --file="$d/foreign.dump" --dbname="${FIXTURE_PREFIX}_a"
+python3 - <<'PYFOREIGN'
+import hashlib,json,os,pathlib,zipfile
+d=pathlib.Path(os.environ["CAPTURE_PROOF"])
+data=(d/"foreign.dump").read_bytes()
+with zipfile.ZipFile(d/"site.zip") as source, zipfile.ZipFile(d/"foreign.zip","w") as target:
+    manifest=json.loads(source.read("manifest.json"))
+    manifest["components"]["site.dump"]={"sha256":hashlib.sha256(data).hexdigest(),"bytes":len(data)}
+    target.writestr("manifest.json",json.dumps(manifest))
+    target.writestr("site.dump",data)
+    for name in ("private.tar.gz","media.tar.gz","publication.tar.gz"):
+        target.writestr(name,source.read(name))
+PYFOREIGN
+expect_failure restore-unsafe-native-entry "Native archive contains an unexpected non-site or duplicate data entry" "$app" achrix:restore-site --site "$SITE_A" --bundle "$d/foreign.zip" --sha256 "$(sha256sum "$d/foreign.zip" | cut -d' ' -f1)"
+test "$(admin -At -d "$new_site" -c "SELECT to_regclass('achrix_ownership') IS NULL")" = t
+test -z "$(ls -A "$d/destination/private")"
+test -z "$(ls -A "$d/destination/publication")"
 printf 'unrelated destination fixture\n' >"$d/destination/private/unrelated.txt"
 expect_failure restore-nonempty-root "Restore target root is not empty" restore
 test "$(cat "$d/destination/private/unrelated.txt")" = "unrelated destination fixture"
@@ -249,7 +327,69 @@ expect_failure restore-stale-review "Restore review changed" "$app" achrix:resto
 # transaction, using the same directory lease as the actual static adapter.
 expect_failure restore-reader-busy "Drain destination publication readers" flock --shared "$d/destination/publication" "$app" achrix:restore-site --site "$SITE_A" --bundle "$d/site.zip" --sha256 "$sha"
 test "$(admin -At -d "$new_site" -c "SELECT to_regclass('achrix_ownership') IS NULL")" = t
+# An independently prepared pool keeps its own native history, grants
+# and sequence state; an empty logical site can restore without reinitializing it.
+destination_pool="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["sites"][0]["data_pool_id"])' "$ACHRIX_TOPOLOGY_FILE")"
+ACHRIX_MIGRATION_TARGET="site-pool:$destination_pool" "$app" migrate --force
+test "$(admin -At -d "$new_site" -c 'SELECT count(*) FROM site_enrollments')" = 0
+test "$(admin -At -d "$new_site" -c 'SELECT count(*) FROM account_identity')" = 0
+pool_state() {
+    admin -At -d "$new_site" -c "SELECT jsonb_build_object('owner',(SELECT to_jsonb(o) FROM achrix_ownership o),'history',(SELECT jsonb_agg(to_jsonb(m) ORDER BY id) FROM migrations m),'sequences',(SELECT jsonb_agg(to_jsonb(s) ORDER BY sequencename) FROM pg_sequences s WHERE schemaname='public'),'grants',(SELECT jsonb_agg(jsonb_build_array(relname,relacl) ORDER BY relname) FROM pg_class WHERE relnamespace='public'::regnamespace))"
+}
+admin -d "$new_site" -c 'ALTER TABLE account_identity ADD CONSTRAINT fixture_projection_drift CHECK(last_id>=0)' >/dev/null
+expect_failure restore-schema-drift "Destination portable schema differs from capture" restore
+test "$(admin -At -d "$new_site" -c 'SELECT count(*) FROM site_enrollments')" = 0
+admin -d "$new_site" -c 'ALTER TABLE account_identity DROP CONSTRAINT fixture_projection_drift' >/dev/null
+# Model the durable receipt arriving after registration's initial review:
+# wait until the actual CLI is blocked by the physical owner gate, commit
+# a pending enrollment, and ensure it cannot claim either filesystem root.
+python3 - "$app" <<'PYLATE'
+import os,pathlib,subprocess,sys,time
+e=os.environ; app=sys.argv[1]; site=e["SITE_A"]
+db=e["CAPTURE_NEW_SITE"]; control=e["CAPTURE_NEW_CONTROL"]
+root=pathlib.Path(e["CAPTURE_PROOF"])/"destination"
+psql=["psql","-X","-qAt","-v","ON_ERROR_STOP=1","-d",db]
+def sql(statement):
+    return subprocess.check_output([*psql,"-c",statement],text=True,timeout=10).strip()
+def wait_for(predicate,description):
+    deadline=time.monotonic()+15
+    while time.monotonic()<deadline:
+        if predicate(): return
+        time.sleep(0.1)
+    raise AssertionError(description)
+def send(process,statement):
+    process.stdin.write(statement+"\n"); process.stdin.flush()
+holder=subprocess.Popen(psql,env={**e,"PGAPPNAME":"achrix-late-receipt-holder"},
+                        text=True,stdin=subprocess.PIPE,stdout=subprocess.DEVNULL)
+registration=None
+try:
+    send(holder,"BEGIN; SELECT singleton FROM achrix_ownership WHERE singleton FOR UPDATE;")
+    wait_for(lambda:sql("SELECT EXISTS(SELECT 1 FROM pg_stat_activity WHERE datname=current_database() AND application_name='achrix-late-receipt-holder' AND state='idle in transaction')")=="t","physical owner gate held")
+    registration=subprocess.Popen([app,"achrix:register-site",site,"--public-origin","https://a.example.test","--management-origin","https://manage-a.example.test"],text=True,stdout=subprocess.PIPE,stderr=subprocess.STDOUT)
+    wait_for(lambda:sql("SELECT EXISTS(SELECT 1 FROM pg_stat_activity a WHERE a.datname=current_database() AND a.wait_event_type='Lock' AND a.query LIKE 'SELECT singleton FROM public.achrix_ownership WHERE singleton FOR UPDATE%' AND EXISTS(SELECT 1 FROM pg_stat_activity b WHERE b.pid=ANY(pg_blocking_pids(a.pid)) AND b.application_name='achrix-late-receipt-holder'))")=="t","actual registration waiting on physical gate")
+    # The Control reservation is already durable while native enrollment
+    # is blocked, even if the remaining registration is interrupted.
+    assert subprocess.check_output(["psql","-X","-qAt","-d",control,"-c","SELECT instance_id||':'||placement FROM site_data_pools"],text=True,timeout=10).strip()==sql("SELECT instance_id||':'||placement FROM achrix_ownership")
+    send(holder,f"INSERT INTO site_enrollments(site_id,placement_epoch,restore_sha256) VALUES ('{site}',1,repeat('a',64)); COMMIT;")
+    send(holder,r"\q")
+    assert holder.wait(timeout=15)==0
+    output=registration.communicate(timeout=30)[0]
+    assert registration.returncode!=0 and "Independent restore is not verified for registration or its receipt changed" in output,output
+    assert not any((root/"private").iterdir()) and not any((root/"publication").iterdir())
+    assert subprocess.check_output(["psql","-X","-qAt","-d",control,"-c","SELECT count(*) FROM sites"],text=True,timeout=10).strip()=="0"
+    assert sql(f"SELECT restore_verified FROM site_enrollments WHERE site_id='{site}'")=="f"
+    assert sql("SELECT count(*) FROM account_identity")=="0"
+    sql(f"DELETE FROM site_enrollments WHERE site_id='{site}' AND restore_sha256=repeat('a',64) AND NOT restore_verified")
+    print("PASS: registration reobserves a late pending restore receipt before root or singleton claims")
+finally:
+    for process in (holder,registration):
+        if process is not None and process.poll() is None:
+            process.kill(); process.wait(timeout=10)
+PYLATE
+pool_before="$(pool_state)"
 "$app" achrix:restore-site --site "$SITE_A" --bundle "$d/site.zip" --sha256 "$sha" --expected-review "$restore_review" --json >"$d/restore-result.json"
+test "$(pool_state)" = "$pool_before"
+echo 'PASS: data-only restore preserves destination owner, native history, sequences and grants'
 python3 - "$d/restore-result.json" "$sha" "$restore_review" <<'PYRESTORE'
 import json,sys
 p=json.load(open(sys.argv[1]))
@@ -262,15 +402,14 @@ test "$(admin -At -d "$new_site" -c 'SELECT installation_id FROM achrix_ownershi
 test "$(admin -At -d "$new_site" -c 'SELECT site_id||chr(58)||placement_epoch FROM site_enrollments')" = "$SITE_A:1"
 echo 'PASS: exact native restore review, stale review refusal, reader drain before database effect and structured completion'
 test "$(admin -At -d "$new_control" -c 'SELECT count(*) FROM sites')" = 0
-test "$(admin -At -d "$new_site" -c "SELECT obj_description('public.achrix_ownership'::regclass,'pg_class')")" = "achrix-independent-restore-v1:40000000-0000-4000-8000-000000000001:$SITE_A:$sha:verified:480"
+test "$(admin -At -d "$new_site" -c "SELECT restore_sha256||':'||restore_verified::text||':'||restore_session_idle_minutes FROM site_enrollments WHERE site_id='$SITE_A'")" = "$sha:true:480"
+test "$(admin -At -d "$new_site" -c "SELECT obj_description('public.achrix_ownership'::regclass,'pg_class') IS NULL")" = t
 restore
 # Model the durable boundary after database/private commit and before
 # publication-root installation. Move only our disposable restored fixture.
 mv "$d/destination/publication" "$d/destination/interrupted-publication"
 mkdir "$d/destination/publication"
-admin -d "$new_site" -v receipt="achrix-independent-restore-v1:40000000-0000-4000-8000-000000000001:$SITE_A:$sha:database" <<'SQL' >/dev/null
-COMMENT ON TABLE public.achrix_ownership IS :'receipt';
-SQL
+admin -d "$new_site" -c "UPDATE site_enrollments SET restore_verified=false WHERE site_id='$SITE_A' AND restore_sha256='$sha'" >/dev/null
 expect_failure restore-incomplete-registration "Independent restore is not verified" "$app" achrix:register-site "$SITE_A" --public-origin https://a.example.test --management-origin https://manage-a.example.test
 test "$(admin -At -d "$new_control" -c 'SELECT count(*) FROM sites')" = 0
 test ! -e "$d/destination/publication/.achrix-publication-owner"
@@ -290,16 +429,16 @@ def query(database,sql):
 a=os.environ['FIXTURE_PREFIX']+'_a'; b=os.environ['CAPTURE_NEW_SITE']
 tables=query(a,"SELECT tablename FROM pg_tables WHERE schemaname='public' ORDER BY tablename").splitlines()
 assert tables==query(b,"SELECT tablename FROM pg_tables WHERE schemaname='public' ORDER BY tablename").splitlines()
-# Physical ownership and enrollment are destination-local in Capture v3.
-# Verify them explicitly above, rather than expecting source row equality.
+# Physical ownership, enrollment and native history belong to the
+# destination; their unchanged state is verified independently above.
 assert query(a,"SELECT identity FROM achrix_ownership") != query(b,"SELECT identity FROM achrix_ownership")
 assert query(a,"SELECT installation_id FROM achrix_ownership") != query(b,"SELECT installation_id FROM achrix_ownership")
-portable_tables=[table for table in tables if table not in ('achrix_ownership','site_enrollments')]
+portable_tables=[table for table in tables if table not in ('achrix_ownership','site_enrollments','migrations')]
 for table in portable_tables:
     ident='"'+table.replace('"','""')+'"'
     sql=f"SELECT md5(coalesce(string_agg(to_jsonb(t)::text, E'\\n' ORDER BY to_jsonb(t)::text),'')) FROM public.{ident} t"
     assert query(a,sql)==query(b,sql),table
-assert query(a,"SELECT coalesce(string_agg(sequencename||':'||coalesce(last_value::text,'null'),',' ORDER BY sequencename),'') FROM pg_sequences WHERE schemaname='public'")==query(b,"SELECT coalesce(string_agg(sequencename||':'||coalesce(last_value::text,'null'),',' ORDER BY sequencename),'') FROM pg_sequences WHERE schemaname='public'")
+assert query(b,"SELECT count(*) FROM migrations")=='11'
 for name in ('editorial_revisions','media_sources','theme_revisions','publication_generations','accounts'):
     assert int(query(a,f'SELECT count(*) FROM {name}'))>0,name
 assert query(b,"SELECT to_regclass('interactive_sessions') IS NULL AND to_regclass('shared_credentials') IS NULL")=='t'
@@ -317,7 +456,7 @@ def inspect(root):
     return entries,sorted(sorted(paths) for paths in links.values() if len(paths)>1)
 for old,new in [('a','private'),('publication-a','publication')]:
     assert inspect(source/old)==inspect(d/'destination'/new),old
-print(f'PASS: product independent restore, {len(portable_tables)} exact portable table snapshots, destination-local physical identity, sequence state, owned file bytes, symbolic and hard-link relations')
+print(f'PASS: product independent restore, {len(portable_tables)} exact portable table snapshots, destination-local physical identity, native history and sequence state, owned file bytes, symbolic and hard-link relations')
 PY
 readarray -t bindings < <(python3 - <<'PY'
 import json,os,pathlib
@@ -544,3 +683,91 @@ echo 'PASS: executable profile drift before and after selection; exact reconcili
 if [[ -n "${ACHRIX_TEST_HOST_ARTIFACT:-}" && -n "${ACHRIX_TEST_NGINX:-}" ]]; then
     python3 scripts/check-managed-transfer.py ingress "$d/executable.zip" "$exec_sha" "$executable_id"
 fi
+
+# Restore into a populated shared product pool, then capture the selected
+# site from that pool and independently restore it to a dedicated pool.
+# The same actual portable relations, native schema and root contracts apply.
+(
+export ACHRIX_TOPOLOGY_FILE="$d/shared-destination/topology.json"
+ACHRIX_MIGRATION_TARGET=control "$app" migrate --force
+"$app" achrix:restore-site --site "$unpublished_id" --bundle "$d/unpublished.zip" --sha256 "$unpublished_sha"
+"$app" achrix:register-site "$unpublished_id" --public-origin https://transfer.example.test --public-base-path /relocated/sibling --management-origin https://manage-transfer.example.test --management-base-path /sibling
+snapshot() {
+    python3 - "$1" "$2" <<'PYSNAPSHOT'
+import hashlib,subprocess,sys,uuid
+db,site=sys.argv[1:];site=str(uuid.UUID(site))
+def query(sql):
+    return subprocess.check_output(['psql','-X','-At','-v','ON_ERROR_STOP=1','-d',db,'-c',sql],text=True).strip()
+tables=query("""SELECT c.relname FROM pg_class c JOIN pg_namespace n ON n.oid=c.relnamespace
+ WHERE n.nspname='public' AND c.relkind='r' AND EXISTS(SELECT 1 FROM pg_attribute a
+ WHERE a.attrelid=c.oid AND a.attname='site_id' AND NOT a.attisdropped)
+ AND c.relname<>'site_enrollments' ORDER BY c.relname""").splitlines()
+for name in tables:
+    assert name.replace('_','').isalnum()
+    print(name,hashlib.sha256(query(f"""SELECT coalesce(string_agg(to_jsonb(t)::text,chr(10) ORDER BY to_jsonb(t)::text),'') FROM public."{name}" t WHERE site_id='{site}'::uuid""").encode()).hexdigest())
+PYSNAPSHOT
+}
+snapshot "$shared_pool" "$unpublished_id" >"$d/shared-sibling-before.txt"
+sibling_enrollment="$(admin -At -d "$shared_pool" -c "SELECT to_jsonb(e)::text FROM site_enrollments e WHERE site_id='$unpublished_id'")"
+pool_snapshot="$(admin -At -d "$shared_pool" -c "SELECT jsonb_build_array((SELECT to_jsonb(o) FROM achrix_ownership o),(SELECT jsonb_agg(to_jsonb(m) ORDER BY migration) FROM migrations m),(SELECT jsonb_agg(jsonb_build_array(relname,relacl) ORDER BY relname) FROM pg_class WHERE relnamespace='public'::regnamespace))")"
+"$app" achrix:restore-site --site "$SITE_A" --bundle "$d/site.zip" --sha256 "$sha"
+"$app" achrix:restore-site --site "$SITE_A" --bundle "$d/site.zip" --sha256 "$sha"
+snapshot "${FIXTURE_PREFIX}_a" "$SITE_A" >"$d/shared-source-before.txt"
+snapshot "$shared_pool" "$SITE_A" >"$d/shared-restored.txt"
+cmp "$d/shared-source-before.txt" "$d/shared-restored.txt"
+test "$(admin -At -d "$shared_pool" -c "SELECT jsonb_build_array((SELECT to_jsonb(o) FROM achrix_ownership o),(SELECT jsonb_agg(to_jsonb(m) ORDER BY migration) FROM migrations m),(SELECT jsonb_agg(jsonb_build_array(relname,relacl) ORDER BY relname) FROM pg_class WHERE relnamespace='public'::regnamespace))")" = "$pool_snapshot"
+test "$(admin -At -d "$shared_pool" -c "SELECT to_jsonb(e)::text FROM site_enrollments e WHERE site_id='$unpublished_id'")" = "$sibling_enrollment"
+snapshot "$shared_pool" "$unpublished_id" >"$d/shared-sibling-after.txt"
+cmp "$d/shared-sibling-before.txt" "$d/shared-sibling-after.txt"
+test "$(admin -At -d "$shared_pool" -c 'SELECT count(*) FROM site_enrollments')" = 2
+"$app" achrix:ready --site "$unpublished_id"
+generation="$(admin -At -d "$shared_pool" -c "SELECT active_generation FROM publication_state WHERE site_id='$SITE_A'")"
+"$app" achrix:prepare-transferred-publication --site "$SITE_A" "${target_args[@]}" --operation-id "$(python3 -c 'import uuid; print(uuid.uuid4())')" --expected-generation "$generation"
+"$app" achrix:register-site "$SITE_A" "${target_args[@]}"
+"$app" achrix:ready --site "$SITE_A"
+"$app" achrix:ready --site "$unpublished_id"
+media_namespace="$d/shared-destination/media-pool/sites/$SITE_A"
+test -d "$media_namespace/media/originals"
+test ! -e "$d/shared-destination/$SITE_A/private/media"
+test "$(cat "$media_namespace/.achrix-media-owner")" = "$SITE_A"
+test "$(cat "$d/shared-destination/media-pool/sites/$unpublished_id/.achrix-media-owner")" = "$unpublished_id"
+"$app" achrix:capture-site --site "$SITE_A" --output "$d/shared-site.zip"
+shared_sha="$(sha256sum "$d/shared-site.zip" | cut -d' ' -f1)"
+"$app" achrix:verify-capture --bundle "$d/shared-site.zip" --sha256 "$shared_sha"
+snapshot "$shared_pool" "$SITE_A" >"$d/shared-source-selected.txt"
+snapshot "$shared_pool" "$unpublished_id" >"$d/shared-sibling-final.txt"
+cmp "$d/shared-sibling-before.txt" "$d/shared-sibling-final.txt"
+export ACHRIX_TOPOLOGY_FILE="$d/shared-copy/topology.json"
+ACHRIX_MIGRATION_TARGET=control "$app" migrate --force
+# The independent archive must carry actual Media bytes, not a path or a
+# link to the source shared pool. Hide only our disposable source pool
+# during restore, then compare the verified per-site exact bytes.
+(
+    mv "$d/shared-destination/media-pool" "$d/shared-destination/media-pool-offline"
+    trap 'mv "$d/shared-destination/media-pool-offline" "$d/shared-destination/media-pool"' EXIT
+    "$app" achrix:restore-site --site "$SITE_A" --bundle "$d/shared-site.zip" --sha256 "$shared_sha"
+)
+python3 - "$media_namespace/media" "$d/shared-copy/$SITE_A/private/media" <<'PYMEDIA'
+import pathlib,sys,hashlib,collections
+def inspect(root):
+    root=pathlib.Path(root)
+    files={}
+    links=collections.defaultdict(list)
+    for p in root.rglob('*'):
+        if p.is_file():
+            assert not p.is_symlink()
+            key=p.relative_to(root).as_posix()
+            with p.open('rb') as f: files[key]=hashlib.file_digest(f,'sha256').hexdigest()
+            info=p.stat()
+            links[(info.st_dev,info.st_ino)].append(key)
+    assert files
+    return files,sorted(sorted(paths) for paths in links.values() if len(paths)>1)
+assert inspect(sys.argv[1])==inspect(sys.argv[2])
+print('PASS: independent selected Media component restores exact bytes and site-local hard links with the source physical pool unavailable')
+PYMEDIA
+snapshot "$copy_pool" "$SITE_A" >"$d/shared-copy-selected.txt"
+cmp "$d/shared-source-selected.txt" "$d/shared-copy-selected.txt"
+test "$(admin -At -d "$copy_pool" -c 'SELECT count(*) FROM site_enrollments')" = 1
+test "$(admin -At -d "$copy_pool" -c "SELECT count(*) FROM account_identity WHERE site_id='$unpublished_id'")" = 0
+echo 'PASS: populated shared destination and shared source, exact portable rows, independent dedicated recovery, sibling enrollment/rows and destination native ownership/history/grants retained'
+)

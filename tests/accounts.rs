@@ -307,6 +307,7 @@ fn controlled_fixture(rounds: &str) -> (Application, Arc<Pause>) {
     let path = std::path::PathBuf::from(std::env::var("ACHRIX_TOPOLOGY_FILE").unwrap());
     let topology = Topology::load(&path).unwrap();
     let database = topology.database(None).unwrap();
+    let lease_directory = app::lifecycle::SiteLeaseDirectory::for_topology(&path).unwrap();
     let pause = Arc::new(Pause::default());
     let provider = PausedProvider(pause.clone());
     let builder = Application::configure()
@@ -314,6 +315,7 @@ fn controlled_fixture(rounds: &str) -> (Application, Arc<Pause>) {
         .with_config(move |config, _| {
             config.set(topology);
             config.set(database);
+            config.set(lease_directory);
         })
         .with_services(move |services| {
             services.instance(provider);
@@ -348,7 +350,11 @@ async fn gated_request(
                     let topology=config.section::<Topology>();
                     let pool=topology.site_data_pool(site)?.to_string();
                     let installation=topology.identity(Scope::Control).to_string();
-                    assert_eq!(db::query!(tx,"SELECT public.achrix_lock_site({key}::uuid,{pool}::uuid,{installation}::uuid,1)").scalar::<bool>().await?,Some(true));
+                    let control=db::connection("control")?;
+                    let claim=db::query!(control,"SELECT instance_id::text AS instance,placement FROM site_data_pools WHERE id={pool}::uuid").select_one().await?.unwrap();
+                    let instance=claim.try_get::<String>("instance")?;
+                    let placement=claim.try_get::<String>("placement")?;
+                    assert_eq!(db::query!(tx,"SELECT public.achrix_lock_site({key}::uuid,{pool}::uuid,{installation}::uuid,{instance}::uuid,{placement},1,true)").scalar::<bool>().await?,Some(true));
                 }
                 db::query!(tx,"SELECT set_config('achrix.site_id',{key},true)").scalar::<String>().await?;
             }
@@ -543,6 +549,7 @@ async fn admission_regression(app: &Application, control: &Principal) -> laravel
         let pool = control.query("SELECT data_pool_id::text FROM sites WHERE id='10000000-0000-4000-8000-000000000003'").scalar().await?
             .ok_or_else(|| laravel::Error::msg("Missing fixture site"))?;
         let drifted = id(115).to_string();
+        db::query!(control, "INSERT INTO site_data_pools VALUES ({drifted}::uuid,{drifted}::uuid,'dedicated')").insert().await?;
         db::query!(control, "UPDATE sites SET enabled=false,data_pool_id={drifted}::uuid WHERE id={B}::uuid").statement().await?;
         Ok::<String, laravel::Error>(pool)
     }).await?;
@@ -556,6 +563,13 @@ async fn admission_regression(app: &Application, control: &Principal) -> laravel
         db::query!(
             control,
             "UPDATE sites SET enabled=true,data_pool_id={old_pool}::uuid WHERE id={B}::uuid"
+        )
+        .statement()
+        .await?;
+        let drifted = id(115).to_string();
+        db::query!(
+            control,
+            "DELETE FROM site_data_pools WHERE id={drifted}::uuid"
         )
         .statement()
         .await?;

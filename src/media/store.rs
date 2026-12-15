@@ -8,12 +8,12 @@ use super::{
 };
 use crate::{
     accounts::{self, Principal, SiteCapability},
-    config::topology::{Topology, parse_id},
+    config::topology::parse_id,
     editorial::{
         document::MediaRef,
         store::{self as editorial, Page},
     },
-    sites::{catalog, private_root},
+    sites::catalog,
 };
 use laravel::{
     Error, Result,
@@ -81,11 +81,8 @@ fn id(value: &str) -> Result<String> {
 fn format(value: &str) -> Result<Format> {
     Format::from_name(value).ok_or_else(|| Error::msg("Unknown retained Media format"))
 }
-pub(super) fn root(site: Uuid) -> Result<PathBuf> {
-    let config = laravel::config();
-    let topology = config.section::<Topology>();
-    private_root::verify(topology, site)?;
-    topology.private_root(site, &config.app.public_path(""))
+pub(super) async fn root(site: Uuid) -> Result<PathBuf> {
+    super::placement::root(site).await
 }
 fn disk(root: &Path) -> Result<Disk> {
     storage::build(LocalDisk::new(root))
@@ -174,17 +171,18 @@ pub(super) fn maintenance_lease(root: &Path) -> Result<File> {
 struct Stage {
     directory: tempfile::TempDir,
     _lease: File,
+    _site: std::sync::Arc<File>,
 }
 impl Stage {
     fn path(&self) -> &Path {
         self.directory.path()
     }
 }
-async fn stage_dir(root: &Path) -> Result<Stage> {
+async fn stage_dir(site_lease: std::sync::Arc<File>, root: &Path) -> Result<Stage> {
     let root = root.to_owned();
-    let (root, lease) = task::spawn_blocking(move || -> Result<_> {
+    let (root, lease, site_lease) = task::spawn_blocking(move || -> Result<_> {
         let lease = open_media_lease(&root)?;
-        Ok((root, lease))
+        Ok((root, lease, site_lease))
     })
     .await??;
     // Do not occupy the blocking pool while deliberate maintenance owns
@@ -208,13 +206,20 @@ async fn stage_dir(root: &Path) -> Result<Stage> {
                 .prefix("stage-")
                 .tempdir_in(staging)?,
             _lease: lease,
+            _site: site_lease,
         })
     })
     .await?
 }
 /// The final name is immutable and includes the verified content digest.
 /// A previous uncertain filesystem effect is reconciled, never overwritten.
-fn promote(root: &Path, staged: &Path, key: &Path, expected: &str, size: i64) -> Result<()> {
+pub(super) fn promote(
+    root: &Path,
+    staged: &Path,
+    key: &Path,
+    expected: &str,
+    size: i64,
+) -> Result<()> {
     let path = root.join(key);
     let parent = path
         .parent()
@@ -237,6 +242,19 @@ fn promote(root: &Path, staged: &Path, key: &Path, expected: &str, size: i64) ->
     fs::File::open(&path)?.sync_all()?;
     sync_ancestors(root, &path)
 }
+fn admit(
+    domain: Option<&super::objects::Domain>,
+    root: &Path,
+    staged: &Path,
+    key: &Path,
+    digest: &str,
+    size: i64,
+) -> Result<()> {
+    match domain {
+        Some(domain) => domain.admit(root, staged, key, digest, size),
+        None => promote(root, staged, key, digest, size),
+    }
+}
 // The filename is descriptive metadata, never a storage path or asset key.
 fn consistent_filename(name: &str, format: Format) -> String {
     let suffix = match format {
@@ -257,6 +275,7 @@ fn consistent_filename(name: &str, format: Format) -> String {
 /// Reuse a verified inode only inside the selected site's private storage
 /// and only between originals or between equivalent clean representations.
 fn reuse_existing(
+    domain: Option<&super::objects::Domain>,
     root: &Path,
     candidate: &Path,
     key: &Path,
@@ -267,9 +286,10 @@ fn reuse_existing(
     if digest_file(&path)? != (digest.to_owned(), size) {
         return Err(Error::msg("Retained Media reuse candidate digest mismatch"));
     }
-    promote(root, &path, key, digest, size)
+    admit(domain, root, &path, key, digest, size)
 }
 fn reuse_bytes(
+    domain: Option<&super::objects::Domain>,
     root: &Path,
     candidate: Option<PathBuf>,
     staged: &Path,
@@ -278,9 +298,9 @@ fn reuse_bytes(
     size: i64,
 ) -> Result<()> {
     if let Some(candidate) = candidate {
-        reuse_existing(root, &candidate, key, digest, size)
+        reuse_existing(domain, root, &candidate, key, digest, size)
     } else {
-        promote(root, staged, key, digest, size)
+        admit(domain, root, staged, key, digest, size)
     }
 }
 
@@ -318,8 +338,11 @@ pub async fn upload(
         return Err(editorial::invalid("invalid_media_filename"));
     }
     let owner = accounts::site_actor_key(actor);
-    let root = root(site)?;
-    let incoming = stage_dir(&root).await?;
+    let site_lease = crate::lifecycle::site_operation_lease(site).await?;
+    let location = super::placement::location(site).await?;
+    let root = location.root;
+    let domain = location.reuse.as_ref();
+    let incoming = stage_dir(site_lease, &root).await?;
     let write_root = root.clone();
     // Native local-disk write internally runs blocking copy/commit tasks.
     // Retain the stage and lease in the async owner until the native write
@@ -371,7 +394,7 @@ pub async fn upload(
                 return Err(laravel::abort_with(409,"media_operation_conflict"));
             }
             // Exact retry can reconcile a previously committed original.
-            promote(&root,&staged,&original_key(&existing)?,&existing.digest,existing.byte_count)?;
+            admit(domain,&root,&staged,&original_key(&existing)?,&existing.digest,existing.byte_count)?;
             return Ok(());
         }
         let current:Option<String>=db::query!(tx,"SELECT head_revision::text FROM media_assets WHERE id={media}::uuid").scalar().await?;
@@ -380,7 +403,7 @@ pub async fn upload(
         }
         let format=&proposed.format;let digest=&proposed.digest;let bytes=proposed.byte_count;
         let duplicate:Option<Source>=db::query!(tx,"SELECT media_id::text AS media_id,id::text AS source_id,parent_revision::text AS parent_revision,filename,format,byte_count,digest,actor_key FROM media_sources WHERE format={format} AND digest={digest} AND byte_count={bytes} LIMIT 1").select_one_as().await?;
-        reuse_bytes(&root,duplicate.as_ref().map(original_key).transpose()?,&staged,&original_key(&proposed)?,digest,bytes)?;
+        reuse_bytes(domain,&root,duplicate.as_ref().map(original_key).transpose()?,&staged,&original_key(&proposed)?,digest,bytes)?;
         let filename=&proposed.filename;let format=&proposed.format;let digest=&proposed.digest;let bytes=proposed.byte_count;let key=&proposed.actor_key;
         let parent=&proposed.parent_revision;
         if current.is_none(){
@@ -428,6 +451,7 @@ pub async fn prepare(
     revision: &str,
 ) -> Result<MediaItem> {
     authorize_preparation(actor, site).await?;
+    let site_lease = crate::lifecycle::site_operation_lease(site).await?;
     let conn = accounts::site_connection(site).await?;
     let (original, existing) = conn
         .read(async |conn| {
@@ -438,7 +462,9 @@ pub async fn prepare(
         .await?;
     let media = original.media_id.clone();
     let revision = original.source_id.clone();
-    let root = root(site)?;
+    let location = super::placement::location(site).await?;
+    let root = location.root;
+    let domain = location.reuse.as_ref();
     let source_path = verified_file(&root, &original_key(&original)?)?;
     if let Some(existing) = existing {
         verified_file(
@@ -450,7 +476,7 @@ pub async fn prepare(
             .read(async |conn| item(conn, &media, &revision).await)
             .await;
     }
-    let stage = stage_dir(&root).await?;
+    let stage = stage_dir(site_lease, &root).await?;
     // A ready representation of exactly the same original bytes in this
     // site and profile is already qualified. Reuse it without re-decoding.
     // Concurrent first preparations may both compute; the owning admission
@@ -516,11 +542,11 @@ pub async fn prepare(
                 let digest=&ready.digest;let count=ready.byte_count;let format=&original.format;
                 let key=representation_key(&original.source_id,format,digest)?;
                 if let Some(candidate)=reusable {
-                    reuse_existing(&root,candidate,&key,digest,count)?;
+                    reuse_existing(domain,&root,candidate,&key,digest,count)?;
                 } else {
                     let duplicate:Option<String>=db::query!(tx,"SELECT r.source_id::text FROM media_representations r JOIN media_sources s ON s.id=r.source_id WHERE r.profile={REPRESENTATION_PROFILE} AND r.digest={digest} AND r.byte_count={count} AND s.format={format} LIMIT 1").scalar().await?;
                     let candidate=duplicate.as_deref().map(|id| representation_key(id,format,digest)).transpose()?;
-                    reuse_bytes(&root,candidate,&output,&key,digest,count)?;
+                    reuse_bytes(domain,&root,candidate,&output,&key,digest,count)?;
                 }
                 let digest=&ready.digest;let count=ready.byte_count;let width=ready.width;let height=ready.height;
                 db::query!(tx,"INSERT INTO media_representations(source_id,profile,digest,byte_count,width,height) VALUES({revision}::uuid,{REPRESENTATION_PROFILE},{digest},{count},{width},{height})").statement().await?;
@@ -757,7 +783,7 @@ pub(crate) async fn representations(
     if rows.len() != references.len() {
         return Err(laravel::abort(404));
     }
-    let root = root(site)?;
+    let root = root(site).await?;
     let mut result = BTreeMap::new();
     for row in rows {
         let (Some(digest), Some(byte_count), Some(width), Some(height)) =
@@ -850,7 +876,7 @@ pub(crate) async fn original_file(
     let conn = accounts::site_connection(site).await?;
     conn.read(async |conn| {
         let original = source(conn, &reference.media_id, &reference.source_revision).await?;
-        let path = verified_file(&root(site)?, &original_key(&original)?)?;
+        let path = verified_file(&root(site).await?, &original_key(&original)?)?;
         Ok((path, original.filename, format(&original.format)?.mime()))
     })
     .await

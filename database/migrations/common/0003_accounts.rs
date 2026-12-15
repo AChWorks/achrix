@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MPL-2.0
-use crate::config::topology::Scope;
+use crate::config::topology::SchemaKind;
 use laravel::db::Transaction;
 
 pub async fn migrate(tx: &mut Transaction<'_>) -> laravel::Result<()> {
@@ -11,14 +11,14 @@ pub async fn migrate(tx: &mut Transaction<'_>) -> laravel::Result<()> {
         enabled boolean NOT NULL DEFAULT true,
         epoch bigint NOT NULL DEFAULT 1
     )"#).statement().await?;
-    let scope = laravel::config().section::<crate::app::MigrationTarget>().scope;
-    if scope == Scope::Control {
+    let schema = laravel::config().section::<crate::app::MigrationTarget>().target.schema();
+    if schema == SchemaKind::Control {
         tx.query("ALTER TABLE credentials ADD PRIMARY KEY (id), ADD UNIQUE (login)").statement().await?;
     } else {
         tx.query("ALTER TABLE credentials ADD COLUMN site_id uuid NOT NULL DEFAULT public.achrix_current_site() REFERENCES public.site_enrollments(site_id), ADD PRIMARY KEY (site_id,id), ADD UNIQUE (site_id,login)").statement().await?;
     }
     tx.query(r"CREATE TABLE accounts (
-        id bigint GENERATED ALWAYS AS IDENTITY NOT NULL,
+        id bigint NOT NULL,
         creation_id uuid NOT NULL,
         local_credential_id uuid,
         shared_installation_id uuid,
@@ -31,10 +31,15 @@ pub async fn migrate(tx: &mut Transaction<'_>) -> laravel::Result<()> {
         CHECK ((shared_installation_id IS NULL) = (shared_credential_id IS NULL)),
         CHECK (local_credential_id IS NULL OR shared_credential_id IS NULL)
     )").statement().await?;
-    if scope == Scope::Control {
-        tx.query("ALTER TABLE accounts ADD PRIMARY KEY (id), ADD UNIQUE (creation_id), ADD UNIQUE (local_credential_id), ADD FOREIGN KEY (local_credential_id) REFERENCES credentials(id), ADD UNIQUE (shared_installation_id,shared_credential_id), ADD CONSTRAINT control_local_credentials CHECK (shared_credential_id IS NULL)").statement().await?;
+    if schema == SchemaKind::Control {
+        tx.query("ALTER TABLE accounts ALTER COLUMN id ADD GENERATED ALWAYS AS IDENTITY, ADD PRIMARY KEY (id), ADD UNIQUE (creation_id), ADD UNIQUE (local_credential_id), ADD FOREIGN KEY (local_credential_id) REFERENCES credentials(id), ADD UNIQUE (shared_installation_id,shared_credential_id), ADD CONSTRAINT control_local_credentials CHECK (shared_credential_id IS NULL)").statement().await?;
     } else {
-        tx.query("ALTER TABLE accounts ADD COLUMN site_id uuid NOT NULL DEFAULT public.achrix_current_site() REFERENCES public.site_enrollments(site_id), ADD PRIMARY KEY (site_id,id), ADD UNIQUE (site_id,creation_id), ADD UNIQUE (site_id,local_credential_id), ADD FOREIGN KEY (site_id,local_credential_id) REFERENCES credentials(site_id,id), ADD UNIQUE (site_id,shared_installation_id,shared_credential_id)").statement().await?;
+        // Account references remain stable within the logical site. A pool
+        // sequence is not portable site state and must never be rewound by
+        // restoration of a single tenant.
+        tx.query("CREATE TABLE account_identity (site_id uuid PRIMARY KEY DEFAULT public.achrix_current_site() REFERENCES public.site_enrollments(site_id), last_id bigint NOT NULL DEFAULT 0 CHECK (last_id >= 0))").statement().await?;
+        tx.query(laravel::db::AssertSqlSafe(format!("CREATE FUNCTION public.achrix_next_account_id() RETURNS bigint LANGUAGE sql VOLATILE SECURITY INVOKER SET search_path = pg_catalog AS $alloc${}$alloc$", crate::sites::runtime::NEXT_ACCOUNT_ID_BODY))).statement().await?;
+        tx.query("ALTER TABLE accounts ALTER COLUMN id SET DEFAULT public.achrix_next_account_id(), ADD COLUMN site_id uuid NOT NULL DEFAULT public.achrix_current_site() REFERENCES public.site_enrollments(site_id), ADD PRIMARY KEY (site_id,id), ADD UNIQUE (site_id,creation_id), ADD UNIQUE (site_id,local_credential_id), ADD FOREIGN KEY (site_id,local_credential_id) REFERENCES credentials(site_id,id) DEFERRABLE INITIALLY IMMEDIATE, ADD UNIQUE (site_id,shared_installation_id,shared_credential_id)").statement().await?;
     }
     Ok(())
 }

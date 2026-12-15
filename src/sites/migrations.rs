@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MPL-2.0
-use crate::config::topology::Scope;
+use crate::config::topology::SchemaKind;
 use laravel::{
     Error, Result,
     db::{Connection, Migrations},
@@ -7,9 +7,9 @@ use laravel::{
 
 include!(concat!(env!("OUT_DIR"), "/migration_sets.rs"));
 
-pub fn composition(scope: Scope) -> Migrations {
+pub(crate) fn composition(schema: SchemaKind) -> Migrations {
     let mut migrations = common();
-    if scope == Scope::Control {
+    if schema == SchemaKind::Control {
         migrations.add(control());
     } else {
         migrations.add(site());
@@ -17,9 +17,9 @@ pub fn composition(scope: Scope) -> Migrations {
     migrations
 }
 
-pub(crate) fn expected(scope: Scope) -> Vec<&'static str> {
+pub(crate) fn expected(schema: SchemaKind) -> Vec<&'static str> {
     let mut names = COMMON.to_vec();
-    if scope == Scope::Control {
+    if schema == SchemaKind::Control {
         names.extend_from_slice(CONTROL);
     } else {
         names.extend_from_slice(SITE);
@@ -35,9 +35,9 @@ pub(crate) struct Progress {
 }
 
 impl Progress {
-    pub(crate) fn empty(scope: Scope) -> Self {
+    pub(crate) fn empty(schema: SchemaKind) -> Self {
         Self {
-            expected: expected(scope),
+            expected: expected(schema),
             applied: 0,
         }
     }
@@ -54,7 +54,7 @@ impl Progress {
 
 /// The native history is the only record of completed migrations.
 /// Forward-only startup recognizes only an ordered, unique prefix.
-pub(crate) async fn progress(connection: &Connection, scope: Scope) -> Result<Progress> {
+pub(crate) async fn progress(connection: &Connection, schema: SchemaKind) -> Result<Progress> {
     let rows = if connection.schema().has_table("migrations").await? {
         connection
             .query("SELECT migration, batch FROM public.migrations ORDER BY batch, migration")
@@ -64,18 +64,18 @@ pub(crate) async fn progress(connection: &Connection, scope: Scope) -> Result<Pr
     } else {
         Vec::new()
     };
-    validate_progress(connection, scope, rows)
+    validate_progress(connection, schema, rows)
 }
 
 /// Runtime history is mandatory. Query it directly on the admitted native
 /// backend, preserving the exact prefix/batch validator used by lifecycle.
-pub(crate) async fn require_current(connection: &Connection, scope: Scope) -> Result<()> {
+pub(crate) async fn require_current(connection: &Connection, schema: SchemaKind) -> Result<()> {
     let rows = connection
         .query("SELECT migration, batch FROM public.migrations ORDER BY batch, migration")
         .select()
         .await
         .map_err(|e| e.context("Cannot read native migration history"))?;
-    if !validate_progress(connection, scope, rows)?.ready() {
+    if !validate_progress(connection, schema, rows)?.ready() {
         return Err(Error::msg("Runtime target has incomplete migration state"));
     }
     Ok(())
@@ -83,10 +83,10 @@ pub(crate) async fn require_current(connection: &Connection, scope: Scope) -> Re
 
 fn validate_progress(
     connection: &Connection,
-    scope: Scope,
+    schema: SchemaKind,
     rows: Vec<laravel::db::Row>,
 ) -> Result<Progress> {
-    let expected = expected(scope);
+    let expected = expected(schema);
     if rows.is_empty() {
         return Err(Error::msg(format!(
             "{}: incompatible migration history: ownership exists without its recorded migration",

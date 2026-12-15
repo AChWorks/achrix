@@ -1,11 +1,11 @@
 // SPDX-License-Identifier: MPL-2.0
-//! Protected offline capture of one site. Native PostgreSQL and tar retain
+//! Protected scoped capture of one site. Native PostgreSQL and tar retain
 //! database semantics, hard links and relative publication links. The outer
 //! archive contains only explicit logical components, never installation
 //! configuration, deployment credentials, Control DB or browser sessions.
 use super::postgres::Postgres;
 use crate::{
-    config::topology::{Scope, Topology, database_connection},
+    config::topology::{SchemaKind, Scope, Topology},
     digest,
     sites::{catalog, migrations, ownership, private_root},
 };
@@ -22,15 +22,19 @@ use tempfile::NamedTempFile;
 use uuid::Uuid;
 use zip::{CompressionMethod, ZipArchive, ZipWriter, write::SimpleFileOptions};
 
+mod projection;
+mod relocation;
 mod restore;
+pub(crate) use relocation::{move_site_placement, review_move};
 pub(crate) use restore::{restore, review as review_restore};
 
-const FORMAT: &str = "achrix-site-capture-v3";
+const FORMAT: &str = "achrix-site-capture-v5";
 const DATABASE: &str = "site.dump";
 const PRIVATE: &str = "private.tar.gz";
+const MEDIA: &str = "media.tar.gz";
 const PUBLICATION: &str = "publication.tar.gz";
 const MANIFEST: &str = "manifest.json";
-const IDENTITY_SQL: &str = "SELECT json_build_object('database',current_database(),'role',current_user,'address',inet_server_addr()::text,'port',inet_server_port(),'server_version',current_setting('server_version_num'),'server_start',extract(epoch FROM pg_postmaster_start_time()),'kind',kind,'identity',identity::text,'installation',installation_id::text,'site',site_id::text,'epoch',placement_epoch)::text FROM achrix_ownership CROSS JOIN site_enrollments WHERE singleton";
+const IDENTITY_SQL: &str = "SELECT json_build_object('database',current_database(),'role',current_user,'address',inet_server_addr()::text,'port',inet_server_port(),'server_version',current_setting('server_version_num'),'server_start',extract(epoch FROM pg_postmaster_start_time()),'kind',kind,'identity',identity::text,'installation',installation_id::text,'instance',instance_id::text,'placement',placement,'site',site_id::text,'epoch',placement_epoch)::text FROM achrix_ownership CROSS JOIN site_enrollments WHERE singleton";
 
 #[derive(Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
@@ -67,6 +71,7 @@ struct Manifest {
     build: Build,
     postgres_version: String,
     migrations: Vec<String>,
+    relations: Vec<projection::Relation>,
     components: BTreeMap<String, Component>,
 }
 
@@ -120,6 +125,8 @@ pub(crate) struct CapturePlan {
     retained: Option<Capture>,
     #[serde(skip)]
     private: PathBuf,
+    #[serde(skip)]
+    media: PathBuf,
     #[serde(skip)]
     publication: Option<PathBuf>,
 }
@@ -191,15 +198,69 @@ fn tar(root: &Path) -> Command {
     command
 }
 
+// Logical capture components are independent of physical placement.
+// The private component must not include a retained Media source tree
+// after a relocation; all selected Media bytes come from its authority.
+fn private_tar(root: &Path) -> Command {
+    let mut command = Command::new("tar");
+    command.env_remove("TAR_OPTIONS");
+    command
+        .args([
+            "--format=posix",
+            "--exclude=./media",
+            "--exclude=./.achrix-media.lock",
+            "-czf",
+            "-",
+            "-C",
+        ])
+        .arg(root)
+        .arg(".");
+    command
+}
+
+fn media_tar(root: &Path) -> Result<Command> {
+    let mut command = Command::new("tar");
+    command.env_remove("TAR_OPTIONS");
+    command
+        .args(["--format=posix", "-czf", "-", "-C"])
+        .arg(root);
+    let mut selected = false;
+    for name in ["media", ".achrix-media.lock"] {
+        let path = root.join(name);
+        match fs::symlink_metadata(&path) {
+            Ok(meta)
+                if path.canonicalize()? == path
+                    && if name == "media" {
+                        meta.file_type().is_dir()
+                    } else {
+                        meta.file_type().is_file()
+                    } =>
+            {
+                command.arg(name);
+                selected = true;
+            }
+            Ok(_) => return Err(Error::msg("Invalid selected Media capture root entry")),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error.into()),
+        }
+    }
+    if !selected {
+        command.args(["--files-from", "/dev/null"]);
+    }
+    Ok(command)
+}
+
 fn write_bundle(
     mut manifest: Manifest,
     output: PathBuf,
     private: PathBuf,
+    media: PathBuf,
     publication: Option<PathBuf>,
     postgres: Postgres,
     observed: String,
 ) -> Result<Capture> {
-    postgres.verify_query(IDENTITY_SQL, &observed)?;
+    let selected_identity = format!("{IDENTITY_SQL} AND site_id='{}'::uuid", manifest.site);
+    postgres.verify_query(&selected_identity, &observed)?;
     postgres.verify_query(
         "SELECT json_build_object('site',public.achrix_current_site()::text)::text",
         &serde_json::json!({"site": manifest.site}).to_string(),
@@ -209,23 +270,18 @@ fn write_bundle(
     {
         let mut archive = ZipWriter::new(pending.as_file_mut());
         let mut dump = postgres.command("pg_dump");
-        // Destination-local physical authority is never portable content.
-        dump.args([
-            "--format=custom",
-            "--enable-row-security",
-            "--no-owner",
-            "--no-acl",
-            "--no-comments",
-            "--exclude-table-data=public.achrix_ownership",
-            "--exclude-table-data=public.site_enrollments",
-        ]);
+        projection::dump_arguments(&mut dump, &manifest.relations);
         manifest.components.insert(
             DATABASE.into(),
             component(&mut archive, DATABASE, dump, Some(&postgres))?,
         );
         manifest.components.insert(
             PRIVATE.into(),
-            component(&mut archive, PRIVATE, tar(&private), None)?,
+            component(&mut archive, PRIVATE, private_tar(&private), None)?,
+        );
+        manifest.components.insert(
+            MEDIA.into(),
+            component(&mut archive, MEDIA, media_tar(&media)?, None)?,
         );
         if let Some(publication) = publication {
             manifest.components.insert(
@@ -294,16 +350,18 @@ fn open_capture<'a>(
             .is_some_and(|minutes| minutes <= 0)
         || !manifest.components.contains_key(DATABASE)
         || !manifest.components.contains_key(PRIVATE)
+        || !manifest.components.contains_key(MEDIA)
         || manifest
             .components
             .keys()
-            .any(|name| !matches!(name.as_str(), DATABASE | PRIVATE | PUBLICATION))
+            .any(|name| !matches!(name.as_str(), DATABASE | PRIVATE | MEDIA | PUBLICATION))
         || archive.len() != manifest.components.len() + 1
     {
         return Err(Error::msg(
             "Site capture manifest/component inventory differs",
         ));
     }
+    projection::validate_inventory(&manifest.relations)?;
     let mut names = std::collections::BTreeSet::new();
     for index in 0..archive.len() {
         let entry = archive.by_index(index).map_err(zip_error)?;
@@ -359,6 +417,8 @@ pub(crate) async fn review(
     ownership::verify_ready(topology, scope).await?;
     private_root::verify(topology, site)?;
     let private = topology.private_root(site, &config.app.public_path(""))?;
+    let media_target = crate::media::placement::target(topology, site).await?;
+    let media = crate::media::placement::root(site).await?;
     let publication = private_root::verify_publication(topology, site)?;
     let name = requested
         .file_name()
@@ -401,7 +461,8 @@ pub(crate) async fn review(
             }).await??)
         }
     };
-    let database_identity = ownership::physical_identity(&database_connection(scope)?).await?;
+    let database_identity =
+        ownership::physical_identity(&catalog::effective_owner(topology, site).await?).await?;
     let public_address = registered.public_binding()?.address();
     let management_address = registered.management_binding()?.address();
     let preview_address = registered
@@ -418,6 +479,7 @@ pub(crate) async fn review(
         &preview_address,
         registered.enabled,
         &database_identity,
+        &media_target,
     ))?);
     Ok(CapturePlan {
         site,
@@ -432,13 +494,15 @@ pub(crate) async fn review(
         review_digest,
         retained,
         private,
+        media,
         publication,
     })
 }
 
-/// Requires the exclusive installation runtime lease acquired by main.
-/// All participating writers are stopped for this native local profile;
-/// unregistered external/older writers must be stopped by the operator.
+/// Keep the installation enrolled, but drain only the selected site.
+/// The local site lease covers admitted domain work and filesystem stages;
+/// the native enrollment row additionally fences transactions on the real
+/// physical backend. Static publication readers need not stop.
 pub(crate) async fn capture(
     site: Uuid,
     requested: PathBuf,
@@ -446,69 +510,93 @@ pub(crate) async fn capture(
     expected_review: Option<&str>,
 ) -> Result<Capture> {
     let config = laravel::config();
-    if config.get::<super::OfflineMaintenance>().is_none() {
+    if config.get::<super::ScopedMaintenance>().is_none() {
         return Err(Error::msg(
-            "Run capture directly through the protected offline host command",
+            "Run capture directly through the protected host command",
         ));
     }
-    let topology = config.section::<Topology>();
-    let scope = Scope::Site(site);
-    let reviewed = review(site, requested, operation).await?;
-    if expected_review.is_some_and(|expected| expected != reviewed.review_digest) {
-        return Err(Error::msg(
-            "Capture review changed; review the current selected source and output again",
-        ));
-    }
-    if let Some(retained) = reviewed.retained {
-        return Ok(retained);
-    }
-    let connection = database_connection(scope)?;
-    if ownership::physical_identity(&connection).await? != reviewed.database_identity {
-        return Err(Error::msg("Capture PostgreSQL target changed since review"));
-    }
-    let observed: String = connection
-        .query(IDENTITY_SQL)
-        .scalar()
-        .await?
-        .ok_or_else(|| Error::msg("Cannot observe selected PostgreSQL identity"))?;
-    let postgres_version: String = connection
-        .query("SELECT current_setting('server_version_num')")
-        .scalar()
-        .await?
-        .ok_or_else(|| Error::msg("Cannot observe PostgreSQL version"))?;
-    // Verify actual retained references before writing the portable archive.
-    crate::media::maintenance::verify_capture(site).await?;
-    crate::themes::store::verify_capture(site).await?;
-    crate::publication::maintenance::verify_capture(site).await?;
-    let postgres = Postgres::for_capture(topology.site_database_url(site)?, site)?;
-    let build = serde_json::from_value(serde_json::to_value(super::build_info())?)?;
-    let manifest = Manifest {
-        format: FORMAT.into(),
-        site,
-        source_installation: reviewed.source_installation,
-        capture_operation: reviewed.capture_operation,
-        public_address: reviewed.public_address,
-        management_address: reviewed.management_address,
-        preview_address: reviewed.preview_address,
-        enabled: reviewed.enabled,
-        session_idle_minutes: crate::sessions::captured_override(site).await?,
-        build,
-        postgres_version,
-        migrations: migrations::expected(scope)
-            .into_iter()
-            .map(str::to_owned)
-            .collect(),
-        components: BTreeMap::new(),
-    };
-    task::spawn_blocking(move || {
-        write_bundle(
-            manifest,
-            reviewed.output,
-            reviewed.private,
-            reviewed.publication,
-            postgres,
-            observed,
-        )
-    })
-    .await?
+    let lease = super::site_lease(site, true)?;
+    let expected_review = expected_review.map(str::to_owned);
+    // Keep both the local operation lease and the native transaction alive
+    // when an awaiting caller is cancelled during the blocking archive.
+    task::spawn(async move {
+        let capture_lease = lease;
+        let reviewed = review(site, requested, operation).await?;
+        if expected_review.as_deref().is_some_and(|expected| expected != reviewed.review_digest) {
+            return Err(Error::msg(
+                "Capture review changed; review the current selected source and output again",
+            ));
+        }
+        if let Some(retained) = reviewed.retained {
+            return Ok(retained);
+        }
+        let config = laravel::config();
+        let topology = config.section::<Topology>();
+        let placement = catalog::data_placement(topology, site).await?
+            .ok_or_else(|| Error::msg("Site is not registered"))?;
+        let data = crate::sites::data::Data::lifecycle(site)?;
+        data.read(async |connection| {
+            let key = site.to_string();
+            let locked = laravel::db::query!(connection,
+                "SELECT placement_epoch FROM public.site_enrollments WHERE site_id={key}::uuid FOR UPDATE")
+                .scalar::<i64>().await?;
+            if locked != Some(placement.epoch)
+                || catalog::data_placement(topology, site).await?.as_ref() != Some(&placement)
+            {
+                return Err(Error::msg("Effective site placement changed during capture admission"));
+            }
+            if ownership::physical_identity(connection).await? != reviewed.database_identity {
+                return Err(Error::msg("Capture PostgreSQL target changed since review"));
+            }
+            let selected_identity = format!("{IDENTITY_SQL} AND site_id='{site}'::uuid");
+            let observed: String = connection
+                .query(laravel::db::AssertSqlSafe(selected_identity))
+                .scalar()
+                .await?
+                .ok_or_else(|| Error::msg("Cannot observe selected PostgreSQL identity"))?;
+            let postgres_version: String = connection
+                .query("SELECT current_setting('server_version_num')")
+                .scalar()
+                .await?
+                .ok_or_else(|| Error::msg("Cannot observe PostgreSQL version"))?;
+            // These nested protected reads join the same native transaction.
+            crate::media::maintenance::verify_capture(site).await?;
+            crate::themes::store::verify_capture(site).await?;
+            crate::publication::maintenance::verify_capture(site).await?;
+            let postgres = Postgres::for_capture(topology.data_pool_url(placement.pool_id()?)?, site)?;
+            let build = serde_json::from_value(serde_json::to_value(super::build_info())?)?;
+            let manifest = Manifest {
+                format: FORMAT.into(),
+                site,
+                source_installation: reviewed.source_installation,
+                capture_operation: reviewed.capture_operation,
+                public_address: reviewed.public_address,
+                management_address: reviewed.management_address,
+                preview_address: reviewed.preview_address,
+                enabled: reviewed.enabled,
+                session_idle_minutes: crate::sessions::captured_override(site).await?,
+                build,
+                postgres_version,
+                migrations: migrations::expected(SchemaKind::Site)
+                    .into_iter()
+                    .map(str::to_owned)
+                    .collect(),
+                relations: projection::inspect(connection).await?,
+                components: BTreeMap::new(),
+            };
+            let archive_lease = capture_lease.clone();
+            task::spawn_blocking(move || {
+                let _lease = archive_lease;
+                write_bundle(
+                    manifest,
+                    reviewed.output,
+                    reviewed.private,
+                    reviewed.media,
+                    reviewed.publication,
+                    postgres,
+                    observed,
+                )
+            }).await?
+        }).await
+    }).await?
 }

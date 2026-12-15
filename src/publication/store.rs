@@ -65,8 +65,13 @@ pub(super) fn root(site: Uuid) -> Result<Option<PathBuf>> {
 fn tree_for(path: PathBuf) -> Result<Tree> {
     Tree::new(path)
 }
-pub(super) async fn file_lock(path: PathBuf) -> Result<File> {
-    task::spawn_blocking(move || -> Result<File> {
+pub(super) struct FileMutation {
+    _lock: File,
+    _site: std::sync::Arc<File>,
+}
+pub(super) async fn file_lock(site: Uuid, path: PathBuf) -> Result<FileMutation> {
+    let site_lease = crate::lifecycle::site_operation_lease(site).await?;
+    task::spawn_blocking(move || -> Result<FileMutation> {
         let f = OpenOptions::new()
             .create(true)
             .truncate(false)
@@ -74,7 +79,10 @@ pub(super) async fn file_lock(path: PathBuf) -> Result<File> {
             .read(true)
             .open(path.join(".achrix-publication.lock"))?;
         f.lock()?;
-        Ok(f)
+        Ok(FileMutation {
+            _lock: f,
+            _site: site_lease,
+        })
     })
     .await?
 }
@@ -1603,7 +1611,7 @@ pub async fn apply(actor: &Principal, site: Uuid, request: Apply) -> Result<Appl
     let key = accounts::site_actor_key(actor);
     let path =
         root(site)?.ok_or_else(|| editorial::invalid("publication_serving_not_configured"))?;
-    let _lock = file_lock(path.clone()).await?;
+    let _lock = file_lock(site, path.clone()).await?;
     let tree = tree_for(path)?;
     let conn = accounts::site_connection(site).await?;
     // An operation ID cannot be reused for a different actor or review.

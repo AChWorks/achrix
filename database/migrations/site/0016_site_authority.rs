@@ -24,13 +24,13 @@ pub async fn migrate(tx: &mut Transaction<'_>) -> laravel::Result<()> {
         $policy$
     ").statement().await?;
     tx.query(laravel::db::AssertSqlSafe(format!(r"
-        CREATE FUNCTION public.achrix_lock_site(wanted_site uuid,wanted_pool uuid,wanted_installation uuid,wanted_epoch bigint)
+        CREATE FUNCTION public.achrix_lock_site(wanted_site uuid,wanted_pool uuid,wanted_installation uuid,wanted_instance uuid,wanted_placement text,wanted_epoch bigint,wanted_mutation boolean)
         RETURNS boolean LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog,pg_temp AS $lock${}$lock$
     ",crate::sites::runtime::LOCK_SITE_BODY))).statement().await?;
     let config = laravel::config();
     let target = config.section::<crate::app::MigrationTarget>();
-    let crate::config::topology::Scope::Site(site) = target.scope else {
-        return Err(laravel::Error::msg("Site authority migration requires a site target"));
+    let crate::config::topology::DatabaseTarget::SitePool(pool) = target.target else {
+        return Err(laravel::Error::msg("Site authority migration requires a physical pool target"));
     };
-    crate::sites::runtime::provision(tx, config.section::<crate::config::topology::Topology>(), site).await
+    crate::sites::runtime::provision(tx, config.section::<crate::config::topology::Topology>(), pool).await
 }

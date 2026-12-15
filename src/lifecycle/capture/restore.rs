@@ -4,11 +4,15 @@
 //! is installed from a verified private sibling stage. An exact transaction
 //! receipt and byte/link comparison distinguish a committed retry from
 //! unrelated retained data. No registration, access grant or activation.
-use super::{DATABASE, Manifest, PRIVATE, PUBLICATION, Postgres, open_capture, zip_error};
+use super::{
+    DATABASE, MEDIA, Manifest, PRIVATE, PUBLICATION, Postgres, open_capture, projection, zip_error,
+};
 use crate::{
-    config::topology::{Scope, Topology, database_connection},
+    config::topology::{
+        DatabaseTarget, PoolPlacement, SchemaKind, Scope, Topology, database_connection,
+    },
     digest,
-    lifecycle::OfflineMaintenance,
+    lifecycle::{self, RestoreContext},
     sites::{catalog, migrations, ownership, private_root},
 };
 use flate2::read::MultiGzDecoder;
@@ -21,6 +25,7 @@ use std::{
     os::unix::fs::{MetadataExt, PermissionsExt},
     path::{Component, Path, PathBuf},
     process::{Command, Stdio},
+    sync::Arc,
 };
 use tempfile::{NamedTempFile, TempDir};
 use uuid::Uuid;
@@ -28,7 +33,7 @@ use zip::ZipArchive;
 
 // Compare the native client target with the already observed framework
 // connection, even before a new database has an ownership table.
-const TARGET_SQL: &str = "SELECT json_build_object('database',current_database(),'database_oid',(SELECT oid FROM pg_database WHERE datname=current_database()),'role',current_user,'address',inet_server_addr()::text,'port',inet_server_port(),'server_version',current_setting('server_version_num'),'server_start',extract(epoch FROM pg_postmaster_start_time()))::text";
+pub(super) const TARGET_SQL: &str = "SELECT json_build_object('database',current_database(),'database_oid',(SELECT oid FROM pg_database WHERE datname=current_database()),'role',current_user,'address',inet_server_addr()::text,'port',inet_server_port(),'server_version',current_setting('server_version_num'),'server_start',extract(epoch FROM pg_postmaster_start_time()))::text";
 
 fn normal_path(path: &Path) -> Result<PathBuf> {
     let mut result = PathBuf::new();
@@ -116,23 +121,38 @@ enum Item {
 }
 
 fn inventory(root: &Path, sync: bool) -> Result<BTreeMap<PathBuf, Item>> {
+    inventory_selected(root, sync, None)
+}
+
+fn inventory_selected(
+    root: &Path,
+    sync: bool,
+    selected: Option<&[&str]>,
+) -> Result<BTreeMap<PathBuf, Item>> {
     fn walk(
         root: &Path,
         relative: &Path,
         entries: &mut BTreeMap<PathBuf, Item>,
         links: &mut BTreeMap<(u64, u64), (PathBuf, String, i64)>,
         sync: bool,
+        selected: Option<&[&str]>,
     ) -> Result<()> {
         let dir = root.join(relative);
         let mut children = fs::read_dir(&dir)?.collect::<io::Result<Vec<_>>>()?;
         children.sort_by_key(|entry| entry.file_name());
         for child in children {
+            if relative.as_os_str().is_empty()
+                && selected
+                    .is_some_and(|names| !names.iter().any(|name| child.file_name() == *name))
+            {
+                continue;
+            }
             let path = relative.join(child.file_name());
             let meta = fs::symlink_metadata(child.path())?;
             let kind = meta.file_type();
             let mode = meta.permissions().mode() & 0o777;
             let item = if kind.is_dir() {
-                walk(root, &path, entries, links, sync)?;
+                walk(root, &path, entries, links, sync, None)?;
                 Item::Directory(mode)
             } else if kind.is_file() {
                 let id = (meta.dev(), meta.ino());
@@ -189,6 +209,7 @@ fn inventory(root: &Path, sync: bool) -> Result<BTreeMap<PathBuf, Item>> {
         &mut entries,
         &mut BTreeMap::new(),
         sync,
+        selected,
     )?;
     Ok(entries)
 }
@@ -202,7 +223,7 @@ struct RootStage {
 }
 
 impl RootStage {
-    fn prepare(file: &File, target: PathBuf, marker: &str, site: Uuid) -> Result<Self> {
+    fn prepare(file: &File, target: PathBuf, marker: Option<(&str, Uuid)>) -> Result<Self> {
         validate_tar(file)?;
         let parent = target
             .parent()
@@ -219,13 +240,15 @@ impl RootStage {
         let mut archive = tar::Archive::new(MultiGzDecoder::new(input));
         archive.set_overwrite(false);
         archive.unpack(&root)?;
-        let marker = root.join(marker);
-        if !fs::symlink_metadata(&marker)?.is_file()
-            || fs::read_to_string(marker)? != format!("{site}\n")
-        {
-            return Err(Error::msg(
-                "Capture filesystem ownership marker differs from selected site",
-            ));
+        if let Some((marker, site)) = marker {
+            let marker = root.join(marker);
+            if !fs::symlink_metadata(&marker)?.is_file()
+                || fs::read_to_string(marker)? != format!("{site}\n")
+            {
+                return Err(Error::msg(
+                    "Capture filesystem ownership marker differs from selected site",
+                ));
+            }
         }
         fs::set_permissions(&root, fs::metadata(&target)?.permissions())?;
         let inventory = inventory(&root, true)?;
@@ -238,7 +261,13 @@ impl RootStage {
         })
     }
 
+    fn refresh_inventory(&mut self) -> Result<()> {
+        self.inventory = inventory(&self.root, true)?;
+        Ok(())
+    }
+
     fn inspect_target(&mut self, committed: bool) -> Result<()> {
+        self.retained = false;
         if fs::read_dir(&self.target)?.next().transpose()?.is_none() {
             return Ok(());
         }
@@ -274,8 +303,9 @@ impl RootStage {
 }
 
 struct Staged {
-    database: NamedTempFile,
+    sql: NamedTempFile,
     private: RootStage,
+    media: Option<RootStage>,
     publication: Option<RootStage>,
     _input: TempDir,
 }
@@ -317,7 +347,7 @@ fn validate_manifest(
             "Capture does not identify this site in an independent source installation",
         ));
     }
-    if manifest.migrations != migrations::expected(Scope::Site(site)) {
+    if manifest.migrations != migrations::expected(SchemaKind::Site) {
         return Err(Error::msg(
             "Capture native migration history differs from this build; select a compatible build",
         ));
@@ -330,11 +360,171 @@ fn validate_manifest(
     Ok(())
 }
 
+/// Media has the same logical names in both placement profiles. Reject
+/// an archive that attempts to replace private/physical ownership state.
+fn validate_media_tar(file: &File) -> Result<()> {
+    validate_tar(file)?;
+    let mut input = file;
+    input.rewind()?;
+    let mut archive = tar::Archive::new(MultiGzDecoder::new(input));
+    for item in archive.entries()? {
+        let entry = item?;
+        let path = normal_path(&entry.path()?)?;
+        let valid = path.starts_with("media")
+            || (path == Path::new(".achrix-media.lock") && entry.header().entry_type().is_file());
+        if !valid
+            || entry.header().entry_type().is_symlink()
+            || (path == Path::new("media") && !entry.header().entry_type().is_dir())
+        {
+            return Err(Error::msg("Invalid portable Media component path or link"));
+        }
+        if entry.header().entry_type().is_hard_link() {
+            let link = entry
+                .link_name()?
+                .ok_or_else(|| Error::msg("Missing Media hard-link target"))?;
+            if !normal_path(&link)?.starts_with("media") {
+                return Err(Error::msg("Media hard link leaves its component"));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn unpack_media(file: &File, root: &Path) -> Result<()> {
+    validate_media_tar(file)?;
+    for name in ["media", ".achrix-media.lock"] {
+        if fs::symlink_metadata(root.join(name)).is_ok() {
+            return Err(Error::msg(
+                "Private capture overlaps the separate Media component",
+            ));
+        }
+    }
+    let mut input = file;
+    input.rewind()?;
+    let mut archive = tar::Archive::new(MultiGzDecoder::new(input));
+    archive.set_overwrite(false);
+    archive.unpack(root)?;
+    Ok(())
+}
+
+const MEDIA_ENTRIES: &[&str] = &["media", ".achrix-media.lock"];
+
+fn external_media_stage(file: &File, site: Uuid, target: PathBuf) -> Result<RootStage> {
+    validate_media_tar(file)?;
+    let mut stage = RootStage::prepare(file, target, None)?;
+    use std::io::Write;
+    use std::os::unix::fs::OpenOptionsExt;
+    let mut marker = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(stage.root.join(crate::media::placement::SITE_MARKER))?;
+    marker.write_all(format!("{site}\n").as_bytes())?;
+    marker.sync_all()?;
+    stage.refresh_inventory()?;
+    Ok(stage)
+}
+
+/// The pending Control operation and exclusive local site lease own this
+/// component, not the private/Theme/publication roots. Use the same portable
+/// tar admission, staging and exact byte/link inventory as independent restore.
+pub(super) fn relocate_media(site: Uuid, plan: &crate::media::placement::MovePlan) -> Result<()> {
+    let source = &plan.source.root;
+    let target = &plan.target.root;
+    let expected = inventory_selected(source, false, Some(MEDIA_ENTRIES))?;
+    let archive = NamedTempFile::new()?;
+    let output = super::media_tar(source)?
+        .stdout(Stdio::from(archive.reopen()?))
+        .stderr(Stdio::piped())
+        .output()?;
+    if !output.status.success() {
+        return Err(Error::msg(format!(
+            "Cannot capture selected Media component: {}",
+            String::from_utf8_lossy(&output.stderr)
+        )));
+    }
+    archive.as_file().sync_all()?;
+    validate_media_tar(archive.as_file())?;
+    if plan.target.external() {
+        let mut stage = external_media_stage(archive.as_file(), site, target.clone())?;
+        if inventory_selected(&stage.root, false, Some(MEDIA_ENTRIES))? != expected {
+            return Err(Error::msg(
+                "Staged Media component differs from retained source",
+            ));
+        }
+        // A nonempty target is acceptable only if it is exactly this
+        // pending operation's complete verified stage.
+        stage.inspect_target(true)?;
+        stage.install()?;
+    } else {
+        // Keep all non-Media private content in place. Each of the two
+        // top-level portable entries is either entirely installed or absent.
+        // On interruption verify already installed entries before adding
+        // missing ones; no unrelated target bytes are overwritten.
+        let stage = RootStage::prepare(archive.as_file(), target.clone(), None)?;
+        if stage.inventory != expected {
+            return Err(Error::msg(
+                "Staged Media component differs from retained source",
+            ));
+        }
+        let present = inventory_selected(target, false, Some(MEDIA_ENTRIES))?;
+        let expected_present: BTreeMap<_, _> = expected
+            .iter()
+            .filter(|(path, _)| {
+                MEDIA_ENTRIES
+                    .iter()
+                    .any(|name| path.starts_with(name) && present.contains_key(Path::new(name)))
+            })
+            .collect();
+        if present.len() != expected_present.len()
+            || present
+                .iter()
+                .any(|(path, item)| expected_present.get(path) != Some(&item))
+        {
+            return Err(Error::msg(
+                "Media move target contains unrelated or changed retained entries",
+            ));
+        }
+        for name in MEDIA_ENTRIES {
+            let key = Path::new(name);
+            if !expected.contains_key(key) || present.contains_key(key) {
+                continue;
+            }
+            let from = stage.root.join(key);
+            let to = target.join(key);
+            match fs::symlink_metadata(&to) {
+                Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+                Err(e) => return Err(e.into()),
+                Ok(_) => {
+                    return Err(Error::msg(
+                        "Media target appeared during component installation",
+                    ));
+                }
+            }
+            if *name == "media" {
+                fs::rename(from, to)?;
+            } else {
+                fs::hard_link(from, to)?;
+            }
+            File::open(target)?.sync_all()?;
+        }
+    }
+    if inventory_selected(target, true, Some(MEDIA_ENTRIES))? != expected {
+        return Err(Error::msg(
+            "Installed Media component differs from retained source",
+        ));
+    }
+    File::open(target)?.sync_all()?;
+    File::open(target.parent().expect("validated parent"))?.sync_all()?;
+    Ok(())
+}
+
 fn prepare(
     site: Uuid,
     mut file: File,
     manifest: Manifest,
     private: PathBuf,
+    media: crate::media::placement::Target,
     publication: Option<PathBuf>,
 ) -> Result<Staged> {
     // Same admitted open file and manifest; component streaming verifies
@@ -349,30 +539,55 @@ fn prepare(
                 .ok_or_else(|| Error::msg("Restore target has no parent"))?,
         )?;
     let database = unpack_component(&mut archive, &manifest, DATABASE, input.path())?;
+    let sql = projection::restore_sql(database.path(), &manifest.relations)?;
+    drop(database);
     let private_bytes = unpack_component(&mut archive, &manifest, PRIVATE, input.path())?;
-    let private = RootStage::prepare(private_bytes.as_file(), private, ".achrix-site-owner", site)?;
+    let mut private = RootStage::prepare(
+        private_bytes.as_file(),
+        private,
+        Some((".achrix-site-owner", site)),
+    )?;
     drop(private_bytes);
+    for name in ["media", ".achrix-media.lock"] {
+        if fs::symlink_metadata(private.root.join(name)).is_ok() {
+            return Err(Error::msg(
+                "Private capture overlaps the separate Media component",
+            ));
+        }
+    }
+    let media_bytes = unpack_component(&mut archive, &manifest, MEDIA, input.path())?;
+    let media = if media.external() {
+        Some(external_media_stage(
+            media_bytes.as_file(),
+            site,
+            media.root,
+        )?)
+    } else {
+        unpack_media(media_bytes.as_file(), &private.root)?;
+        private.refresh_inventory()?;
+        None
+    };
     let publication = match publication {
         Some(target) => {
             let bytes = unpack_component(&mut archive, &manifest, PUBLICATION, input.path())?;
             Some(RootStage::prepare(
                 bytes.as_file(),
                 target,
-                ".achrix-publication-owner",
-                site,
+                Some((".achrix-publication-owner", site)),
             )?)
         }
         None => None,
     };
     Ok(Staged {
-        database,
+        sql,
         private,
+        media,
         publication,
         _input: input,
     })
 }
 
-fn checked(pg: &Postgres, mut command: Command, phase: &str) -> Result<()> {
+pub(super) fn checked(pg: &Postgres, mut command: Command, phase: &str) -> Result<()> {
     let mut diagnostic = tempfile::tempfile()?;
     let status = command
         .stdin(Stdio::null())
@@ -392,62 +607,116 @@ fn checked(pg: &Postgres, mut command: Command, phase: &str) -> Result<()> {
     Ok(())
 }
 
-/// Generate SQL only from the already verified trusted custom dump. The
-/// native transaction commits the import AND exact destination receipt,
-/// making a lost response distinguishable from an unapplied operation.
-fn apply_database(
+/// Import only the admitted site data into the native destination schema.
+/// The owner transaction retains FORCE RLS and validates every dependency
+/// before committing the exact enrollment receipt. No source DDL, grants,
+/// migration history or sequence state is applied.
+pub(super) struct RestoreTarget {
+    pub installation: Uuid,
+    pub pool: Uuid,
+    pub instance: Uuid,
+    pub placement: PoolPlacement,
+    pub site: Uuid,
+}
+
+/// Both independent restore and same-installation relocation own the same
+/// native data import. Only their destination enrollment metadata differs.
+pub(super) struct ImportEnrollment<'a> {
+    pub epoch: i64,
+    pub operation: Option<Uuid>,
+    pub restore: Option<&'a ownership::RestoreReceipt>,
+}
+
+pub(super) fn apply_database(
     pg: &Postgres,
-    database: &Path,
+    sql: &Path,
     observed: &str,
-    receipt: &str,
-    installation: Uuid,
-    pool: Uuid,
-    site: Uuid,
+    enrollment: ImportEnrollment<'_>,
+    target: RestoreTarget,
 ) -> Result<()> {
     pg.verify_query(TARGET_SQL, observed)?;
-    let parent = database.parent().expect("private restore input directory");
-    let schema_data = NamedTempFile::new_in(parent)?;
-    let constraints = NamedTempFile::new_in(parent)?;
-    for (output, sections) in [
-        (&schema_data, &["--section=pre-data", "--section=data"][..]),
-        (&constraints, &["--section=post-data"][..]),
-    ] {
-        let mut generate = Command::new("pg_restore");
-        generate
-            .args(["--no-owner", "--no-acl", "--exit-on-error"])
-            .args(sections)
-            .arg("--file")
-            .arg(output.path())
-            .arg(database);
-        checked(pg, generate, "restore preparation")?;
-    }
-    let mut apply = pg.command("psql");
-    // Receipt is assembled only from typed UUIDs and verified hex SHA-256.
-    // achrix_ownership is product-owned metadata, not transferred content.
-    let epoch = ownership::INITIAL_PLACEMENT_EPOCH;
+    let RestoreTarget {
+        installation,
+        pool,
+        instance,
+        placement,
+        site,
+    } = target;
+    let policy = placement.key();
+    let epoch = enrollment.epoch;
+    let operation = enrollment
+        .operation
+        .map_or_else(|| "NULL".into(), |id| format!("'{id}'::uuid"));
+    let sha = match enrollment.restore {
+        Some(receipt) => {
+            if receipt.sha256.len() != 64
+                || !receipt
+                    .sha256
+                    .bytes()
+                    .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+            {
+                return Err(Error::msg("Invalid retained restore identity"));
+            }
+            format!("'{}'", receipt.sha256)
+        }
+        None => "NULL".into(),
+    };
+    let verified = enrollment.restore.is_some_and(|receipt| receipt.verified);
+    let idle = enrollment
+        .restore
+        .and_then(|receipt| receipt.session_idle_minutes)
+        .map_or_else(|| "NULL".into(), |n| n.to_string());
     let marker = format!(
-        "INSERT INTO public.achrix_ownership (kind, identity, installation_id) VALUES ('site', '{pool}', '{installation}'); INSERT INTO public.site_enrollments (site_id, placement_epoch) VALUES ('{site}', {epoch}); COMMENT ON TABLE public.achrix_ownership IS '{receipt}'"
+        r"
+        DO $guard$ BEGIN
+            PERFORM 1 FROM public.achrix_ownership WHERE singleton
+              AND kind='site' AND identity='{pool}'::uuid
+              AND installation_id='{installation}'::uuid
+              AND instance_id='{instance}'::uuid AND placement='{policy}' FOR UPDATE;
+            IF NOT FOUND OR public.achrix_current_site() IS DISTINCT FROM '{site}'::uuid THEN
+                RAISE EXCEPTION 'Restore physical pool or tenant context changed';
+            END IF;
+            IF EXISTS (SELECT 1 FROM public.site_enrollments
+                WHERE site_id='{site}'::uuid OR '{policy}'='dedicated') THEN
+                RAISE EXCEPTION 'Restore target enrollment is already retained';
+            END IF;
+        END $guard$;
+        INSERT INTO public.site_enrollments (site_id, placement_epoch, imported_by_move, restore_sha256, restore_verified, restore_session_idle_minutes)
+            VALUES ('{site}', {epoch}, {operation}, {sha}, {verified}, {idle});
+        SET CONSTRAINTS ALL DEFERRED;
+    "
     );
+    let validate = r"
+        SET CONSTRAINTS ALL IMMEDIATE;
+        DO $validate$ BEGIN
+            IF (SELECT count(*) FROM public.account_identity) <> 1
+              OR (SELECT count(*) FROM public.publication_state) <> 1
+              OR (SELECT count(*) FROM public.public_settings_state) <> 1
+              OR (SELECT count(*) FROM public.theme_state) <> 1
+              OR (SELECT last_id FROM public.account_identity) <
+                 (SELECT coalesce(max(id),0) FROM public.accounts)
+            THEN
+                RAISE EXCEPTION 'Incomplete site singleton or account allocator state';
+            END IF;
+        END $validate$;
+    ";
+    let mut apply = pg.command("psql");
     apply
         .args([
             "-X",
             "--quiet",
             "--single-transaction",
             "--set=ON_ERROR_STOP=1",
-            "--file",
+            "--set=VERBOSITY=terse",
+            "--set=SHOW_CONTEXT=never",
+            "--command",
         ])
-        .arg(schema_data.path())
-        .arg("--command")
         .arg(marker)
         .arg("--file")
-        .arg(constraints.path())
-        // ACLs are not portable. Never publish the restored definer
-        // function with PostgreSQL's default PUBLIC execute privilege.
-        .args([
-            "--command",
-            "REVOKE ALL ON FUNCTION public.achrix_lock_site(uuid,uuid,uuid,bigint) FROM PUBLIC",
-        ]);
-    checked(pg, apply, "restore transaction")
+        .arg(sql)
+        .arg("--command")
+        .arg(validate);
+    checked(pg, apply, "site data restore transaction")
 }
 
 /// The same verified target and archive envelope are used by review and
@@ -464,21 +733,23 @@ pub(crate) struct RestorePlan {
     source_management_address: String,
     source_preview_address: Option<String>,
     private_root: PathBuf,
+    media: crate::media::placement::Target,
     publication_root: Option<PathBuf>,
     database_identity: String,
     control_database_identity: String,
     review_digest: String,
     phase: &'static str,
+    pool_pending_migrations: Vec<&'static str>,
     #[serde(skip)]
     input: File,
     #[serde(skip)]
     manifest: Manifest,
     #[serde(skip)]
-    current: Option<String>,
+    current: Option<ownership::RestoreReceipt>,
     #[serde(skip)]
-    database_receipt: String,
+    database_receipt: ownership::RestoreReceipt,
     #[serde(skip)]
-    verified_receipt: String,
+    verified_receipt: ownership::RestoreReceipt,
 }
 
 #[derive(Serialize)]
@@ -540,19 +811,18 @@ pub(crate) async fn review(site: Uuid, bundle: PathBuf, expected: String) -> Res
     let installation = topology.identity(Scope::Control);
     let scope = Scope::Site(site);
     ownership::verify_ready(topology, Scope::Control).await?;
-    if catalog::dedicated_placement(topology, site)
-        .await?
-        .is_some()
-    {
+    if catalog::data_placement(topology, site).await?.is_some() {
         return Err(Error::msg(
             "Restore target is already registered; retained site unchanged",
         ));
     }
     let private_root = topology.private_root(site, &config.app.public_path(""))?;
+    let media = crate::media::placement::target(topology, site).await?;
     let publication_root = topology.publication_root(site, &config.app.public_path(""))?;
     // The exact input is an existing file, never a member of a replaced root.
     let bundle = bundle.canonicalize()?;
     if bundle.starts_with(&private_root)
+        || bundle.starts_with(&media.root)
         || publication_root
             .as_ref()
             .is_some_and(|root| bundle.starts_with(root))
@@ -561,13 +831,8 @@ pub(crate) async fn review(site: Uuid, bundle: PathBuf, expected: String) -> Res
             "Restore input must be outside destination roots",
         ));
     }
-    let receipt = format!(
-        "{}{installation}:{site}:{expected}",
-        ownership::RESTORE_RECEIPT_PREFIX
-    );
-    let database_receipt = format!("{receipt}:database");
     let connection = database_connection(scope)?;
-    let current = ownership::restore_receipt(&connection).await?;
+    let current = ownership::restore_receipt(&connection, site).await?;
     let path = bundle.clone();
     let sha = expected.clone();
     let (input, manifest) = task::spawn_blocking(move || -> Result<_> {
@@ -577,35 +842,61 @@ pub(crate) async fn review(site: Uuid, bundle: PathBuf, expected: String) -> Res
     })
     .await??;
     validate_manifest(&manifest, site, installation, publication_root.is_some())?;
-    let verified_receipt = format!(
-        "{receipt}:verified:{}",
-        manifest
-            .session_idle_minutes
-            .map(|n| n.to_string())
-            .unwrap_or_else(|| "inherit".into())
-    );
-    let phase = if current.as_deref() == Some(&database_receipt) {
+    let database_receipt = ownership::RestoreReceipt {
+        sha256: expected.clone(),
+        verified: false,
+        session_idle_minutes: manifest.session_idle_minutes,
+    };
+    let verified_receipt = ownership::RestoreReceipt {
+        verified: true,
+        ..database_receipt.clone()
+    };
+    let phase = if current.as_ref() == Some(&database_receipt) {
         "database_committed"
-    } else if current.as_deref() == Some(&verified_receipt) {
+    } else if current.as_ref() == Some(&verified_receipt) {
         "verified"
     } else {
-        if current
-            .as_deref()
-            .is_some_and(|r| r.starts_with(ownership::RESTORE_RECEIPT_PREFIX))
-        {
+        if current.is_some() {
             return Err(Error::msg(
                 "Destination restore receipt differs from the exact capture",
             ));
         }
         "empty"
     };
-    if phase == "empty" {
-        ownership::verify_empty_restore_target(&connection).await?;
-    } else {
-        ownership::verify_ready(topology, scope).await?;
+    let (progress, enrolled) = ownership::inspect_site_preparation(
+        &connection,
+        topology,
+        site,
+        false,
+        true,
+        ownership::INITIAL_PLACEMENT_EPOCH,
+    )
+    .await?;
+    if enrolled != (phase != "empty") || (enrolled && !progress.ready()) {
+        return Err(Error::msg(
+            "Restore target has unrelated or incomplete retained enrollment",
+        ));
     }
-    crate::sites::runtime::preflight(topology, site, &connection).await?;
+    if progress.ready() {
+        ownership::verify_runtime_profile(topology, site).await?;
+        if projection::inspect(&connection).await? != manifest.relations {
+            return Err(Error::msg(
+                "Destination portable schema differs from capture",
+            ));
+        }
+    } else {
+        crate::sites::runtime::preflight(topology, topology.site_data_pool(site)?, &connection)
+            .await?;
+        crate::app::verify_migration_artifact(
+            topology,
+            topology.database_target(scope)?,
+            &config.app.base_path,
+        )?;
+    }
     inspect_root(&private_root, phase != "empty")?;
+    if media.external() && media.root.exists() {
+        inspect_root(&media.root, phase != "empty")?;
+    }
     if let Some(root) = &publication_root {
         inspect_root(root, phase != "empty")?;
         // Observe reader ownership without keeping a lease across review.
@@ -624,6 +915,7 @@ pub(crate) async fn review(site: Uuid, bundle: PathBuf, expected: String) -> Res
         &database_identity,
         &control_database_identity,
         &private_root,
+        &media,
         &publication_root,
     ))?);
     Ok(RestorePlan {
@@ -636,11 +928,13 @@ pub(crate) async fn review(site: Uuid, bundle: PathBuf, expected: String) -> Res
         source_management_address: manifest.management_address.clone(),
         source_preview_address: manifest.preview_address.clone(),
         private_root,
+        media,
         publication_root,
         database_identity,
         control_database_identity,
         review_digest,
         phase,
+        pool_pending_migrations: progress.pending().to_vec(),
         input,
         manifest,
         current,
@@ -656,9 +950,16 @@ pub(crate) async fn restore(
     expected_review: Option<&str>,
 ) -> Result<Restored> {
     let config = laravel::config();
-    if config.get::<OfflineMaintenance>().is_none() {
+    let context = config.get::<RestoreContext>().ok_or_else(|| {
+        Error::msg("Run restore directly through the protected offline host command")
+    })?;
+    let path = &context.0.topology_path;
+    let topology = config.section::<Topology>();
+    let mut runtime = lifecycle::runtime_lease(path, true)?;
+    let mut lock = lifecycle::lock(path)?;
+    if Topology::load(path)?.revision() != topology.revision() {
         return Err(Error::msg(
-            "Run restore directly through the protected offline host command",
+            "Protected topology changed; review the destination again",
         ));
     }
     let reviewed = review(site, bundle, expected).await?;
@@ -667,20 +968,12 @@ pub(crate) async fn restore(
             "Restore review changed; review the current selected destination again",
         ));
     }
-    let topology = config.section::<Topology>();
     let scope = Scope::Site(site);
     let connection = database_connection(scope)?;
-    if ownership::physical_identity(&connection).await? != reviewed.database_identity
-        || ownership::physical_identity(&db::connection("control")?).await?
-            != reviewed.control_database_identity
-        || ownership::restore_receipt(&connection).await? != reviewed.current
-    {
-        return Err(Error::msg("Restore PostgreSQL target changed since review"));
-    }
-    // Keep the original directory inode leased until root installation and
-    // verification finish. The unregistered replacement must not be served
-    // before deliberate binding/registration and ingress activation.
-    let _readers = reviewed
+    let control = db::connection("control")?;
+    // Keep the destination directory inode leased until installation and
+    // verification. A fresh lease is taken after native pool preparation.
+    let mut readers = reviewed
         .publication_root
         .as_deref()
         .map(publication_reader_lease)
@@ -690,69 +983,147 @@ pub(crate) async fn restore(
     let verified_receipt = reviewed.verified_receipt.clone();
     let installation = reviewed.installation;
     let pool = topology.site_data_pool(site)?;
-    let private = reviewed.private_root.clone();
-    let publication = reviewed.publication_root.clone();
-    let observed: String = connection
-        .query(TARGET_SQL)
-        .scalar()
-        .await?
-        .ok_or_else(|| Error::msg("Cannot observe destination PostgreSQL identity"))?;
-    // Repeat the same owning admission after reviewing the archive and
-    // target identities, before any destination database or root effect.
-    if catalog::dedicated_placement(topology, site)
-        .await?
-        .is_some()
-    {
+    let relations = reviewed.manifest.relations.clone();
+    let reserved_media = crate::media::placement::reserve(topology, site).await?;
+    if reserved_media.root != reviewed.media.root || reserved_media.pool != reviewed.media.pool {
         return Err(Error::msg(
-            "Restore target is already registered; retained site unchanged",
+            "Media placement changed during restore admission",
         ));
     }
-    let pg = Postgres::new(topology.site_database_url(site)?)?;
-    let expected_receipt = database_receipt.clone();
-    let (private, publication, pg, observed) = task::spawn_blocking(move || -> Result<_> {
+    let media = crate::media::placement::prepare_namespace(topology, site, false).await?;
+    let private = reviewed.private_root.clone();
+    let publication = reviewed.publication_root.clone();
+    let mut staged = task::spawn_blocking(move || -> Result<_> {
         let mut staged = prepare(
             site,
             reviewed.input,
             reviewed.manifest,
             private,
+            media,
             publication,
         )?;
         staged.private.inspect_target(committed)?;
+        if let Some(media) = &mut staged.media {
+            media.inspect_target(committed)?;
+        }
         if let Some(publication) = &mut staged.publication {
             publication.inspect_target(committed)?;
         }
-        if !committed {
-            apply_database(
-                &pg,
-                staged.database.path(),
-                &observed,
-                &database_receipt,
-                installation,
-                pool,
-                site,
-            )?;
-        }
-        Ok((staged.private, staged.publication, pg, observed))
+        Ok(staged)
     })
     .await??;
+    if !reviewed.pool_pending_migrations.is_empty() {
+        // Use the ordinary separately admitted migration child, not a
+        // second migrator or a lock bypass. Re-admit everything before
+        // applying site data. A lost response retains only native schema.
+        drop(readers);
+        drop(lock);
+        drop(runtime);
+        lifecycle::migrate_physical(
+            &context.0,
+            topology,
+            DatabaseTarget::SitePool(pool),
+            Some(&reviewed.database_identity),
+            true,
+        )
+        .await?;
+        runtime = lifecycle::runtime_lease(path, true)?;
+        lock = lifecycle::lock(path)?;
+        readers = reviewed
+            .publication_root
+            .as_deref()
+            .map(publication_reader_lease)
+            .transpose()?;
+    }
+    // Hold the leases, including during native import and verification.
+    let leases = Arc::new((runtime, lock, readers));
+    let media = crate::media::placement::target(topology, site).await?;
+    if media.root != reviewed.media.root || media.pool != reviewed.media.pool {
+        return Err(Error::msg(
+            "Media placement changed after restore preparation",
+        ));
+    }
+
+    if Topology::load(path)?.revision() != topology.revision()
+        || ownership::physical_identity(&connection).await? != reviewed.database_identity
+        || ownership::physical_identity(&control).await? != reviewed.control_database_identity
+        || ownership::restore_receipt(&connection, site).await? != reviewed.current
+    {
+        return Err(Error::msg("Restore PostgreSQL target changed since review"));
+    }
+    // Use the same Control claim gate as registration. It prevents
+    // independent operator invocations from enrolling the selected site
+    // during the separately committed native database and root effects.
+    let observed: String = connection
+        .query(TARGET_SQL)
+        .scalar()
+        .await?
+        .ok_or_else(|| Error::msg("Cannot observe destination PostgreSQL identity"))?;
+    let pg = Postgres::for_capture(topology.site_database_url(site)?, site)?;
+    let expected_receipt = database_receipt.clone();
+    catalog::retain_prepared_pool(topology, site, &connection, None).await?;
+    control.transaction(async |tx| {
+        tx.query("SELECT singleton FROM public.achrix_ownership WHERE singleton FOR UPDATE")
+            .scalar::<bool>().await?.ok_or_else(|| Error::msg("Missing Control ownership"))?;
+        if catalog::data_placement_on(&control, topology, site).await?.is_some() {
+            return Err(Error::msg("Restore target is already registered; retained site unchanged"));
+        }
+        let (progress, enrolled) = ownership::inspect_site_preparation(
+            &connection, topology, site, false, false, ownership::INITIAL_PLACEMENT_EPOCH,
+        ).await?;
+        if !progress.ready() || enrolled != committed
+            || ownership::restore_receipt(&connection, site).await? != reviewed.current
+        {
+            return Err(Error::msg("Restore enrollment or migration state changed since review"));
+        }
+        ownership::verify_runtime_profile(topology, site).await?;
+        if projection::inspect(&connection).await? != relations {
+            return Err(Error::msg("Destination portable schema differs from capture"));
+        }
+        let physical = ownership::physical_pool_claim(&connection, topology, pool).await?;
+        catalog::verify_retained_pool_on(&control, pool, &physical).await?;
+        let target = RestoreTarget {
+            installation, pool, site,
+            instance: crate::config::topology::parse_id(&physical.instance)?,
+            placement: topology.pool_placement(pool)?,
+        };
+        let import_leases = leases.clone();
+        let (private, media, publication) = task::spawn_blocking(move || -> Result<_> {
+            // Cancellation of the async command cannot release its host
+            // leases while a native blocking import is still running.
+            let _leases = import_leases;
+            staged.private.inspect_target(committed)?;
+            if let Some(media) = &mut staged.media { media.inspect_target(committed)?; }
+            if let Some(publication) = &mut staged.publication {
+                publication.inspect_target(committed)?;
+            }
+            if !committed {
+                apply_database(&pg, staged.sql.path(), &observed, ImportEnrollment {
+                    epoch: ownership::INITIAL_PLACEMENT_EPOCH,
+                    operation: None,
+                    restore: Some(&database_receipt),
+                }, target)?;
+            }
+            Ok((staged.private, staged.media, staged.publication))
+        }).await??;
     // Re-observe native transaction and retained history before publishing
     // either root. On interruption, the same capture can resume; unrelated
     // target data never qualifies as a committed retry.
     ownership::verify_ready(topology, scope).await?;
-    let observed_receipt = ownership::restore_receipt(&connection).await?;
-    if observed_receipt.as_deref() != Some(expected_receipt.as_str())
-        && observed_receipt.as_deref() != Some(verified_receipt.as_str())
+    let observed_receipt = ownership::restore_receipt(&connection, site).await?;
+    if observed_receipt.as_ref() != Some(&expected_receipt)
+        && observed_receipt.as_ref() != Some(&verified_receipt)
     {
         return Err(Error::msg(
             "Destination restore transaction receipt differs; inspect retained database before proceeding",
         ));
     }
-    connection
-        .transaction(async |tx| crate::sites::runtime::provision(tx, topology, site).await)
-        .await?;
     ownership::verify_runtime_profile(topology, site).await?;
+    let install_leases = leases.clone();
     task::spawn_blocking(move || -> Result<()> {
+        let _leases = install_leases;
         private.install()?;
+        if let Some(media) = media { media.install()?; }
         if let Some(publication) = publication {
             publication.install()?;
         }
@@ -766,22 +1137,24 @@ pub(crate) async fn restore(
     // Commit only the completion marker after both installed roots and
     // their owning references have been checked. The site is still not
     // registered. Reentry can reconstruct either phase without clobber.
-    let marker = format!("COMMENT ON TABLE public.achrix_ownership IS '{verified_receipt}'");
-    task::spawn_blocking(move || -> Result<()> {
-        pg.verify_query(TARGET_SQL, &observed)?;
-        let mut apply = pg.command("psql");
-        apply
-            .args(["-X", "--quiet", "--set=ON_ERROR_STOP=1", "--command"])
-            .arg(marker);
-        checked(&pg, apply, "restore verification receipt")
-    })
-    .await??;
-    if ownership::restore_receipt(&connection).await?.as_deref() != Some(verified_receipt.as_str())
+    ownership::confirm_restore(
+        &connection,
+        site,
+        &reviewed.database_identity,
+        &verified_receipt,
+    )
+    .await?;
+    if ownership::restore_receipt(&connection, site)
+        .await?
+        .as_ref()
+        != Some(&verified_receipt)
     {
         return Err(Error::msg(
             "Restore verification receipt is not confirmed; retry the exact capture",
         ));
     }
+        Ok(())
+    }).await?;
     let access = crate::accounts::inspect_initial_accounts(site, true).await?;
     let access = if matches!(
         access,
@@ -803,4 +1176,126 @@ pub(crate) async fn restore(
         source_public_address: reviewed.source_public_address,
         source_management_address: reviewed.source_management_address,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // Exercise the actual native component writer, validator and destination
+    // stage, not an independent tar implementation. No DB or host setup is
+    // required for this filesystem-level portability invariant.
+    #[test]
+    fn compatible_media_component_is_independent_of_external_links() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let base = temp.path().canonicalize()?;
+        let pool = base.join("pool");
+        let selected = pool.join("selected");
+        let sibling = pool.join("sibling");
+        let objects = pool.join("objects");
+        let publication = base.join("publication");
+        let private = base.join("private");
+        let external = base.join("external");
+        for path in [
+            &selected,
+            &sibling,
+            &objects,
+            &publication,
+            &private,
+            &external,
+        ] {
+            fs::create_dir_all(path)?;
+        }
+        fs::create_dir_all(selected.join("media/originals/old"))?;
+        fs::create_dir_all(selected.join("media/originals/duplicate"))?;
+        fs::create_dir_all(selected.join("media/originals/new"))?;
+        fs::create_dir_all(selected.join("media/representations/old"))?;
+        fs::create_dir_all(selected.join("media/representations/duplicate"))?;
+        let original = objects.join("original");
+        let prepared = objects.join("representation");
+        fs::write(&original, b"historical original bytes")?;
+        fs::write(&prepared, b"historical prepared bytes")?;
+        for path in [
+            selected.join("media/originals/old/content.png"),
+            selected.join("media/originals/duplicate/content.png"),
+            sibling.join("original"),
+            objects.join("selected-original-pin"),
+        ] {
+            fs::hard_link(&original, path)?;
+        }
+        for path in [
+            selected.join("media/representations/old/content.png"),
+            selected.join("media/representations/duplicate/content.png"),
+            sibling.join("representation"),
+            objects.join("selected-representation-pin"),
+            publication.join("active.png"),
+        ] {
+            fs::hard_link(&prepared, path)?;
+        }
+        fs::write(
+            selected.join("media/originals/new/content.png"),
+            b"newer distinct original bytes",
+        )?;
+        fs::write(selected.join(".achrix-media.lock"), b"")?;
+        fs::write(selected.join(".achrix-media-owner"), b"source identity")?;
+        fs::write(sibling.join("unrelated"), b"sibling-only bytes")?;
+        fs::write(private.join("keep"), b"unrelated private content")?;
+
+        let expected = inventory_selected(&selected, false, Some(MEDIA_ENTRIES))?;
+        let archive = NamedTempFile::new_in(&base)?;
+        let output = super::super::media_tar(&selected)?
+            .stdout(Stdio::from(archive.reopen()?))
+            .stderr(Stdio::piped())
+            .output()?;
+        assert!(output.status.success(), "{:?}", output.stderr);
+        validate_media_tar(archive.as_file())?;
+
+        // All pool paths become unavailable before destination preparation.
+        // Publication remains active on its original immutable bytes.
+        let offline = base.join("offline-pool");
+        fs::rename(&pool, &offline)?;
+        unpack_media(archive.as_file(), &private)?;
+        assert_eq!(
+            inventory_selected(&private, false, Some(MEDIA_ENTRIES))?,
+            expected
+        );
+        assert_eq!(
+            fs::read(private.join("keep"))?,
+            b"unrelated private content"
+        );
+        assert!(!private.join(".achrix-media-owner").exists());
+
+        let site = Uuid::new_v4();
+        let mut stage = external_media_stage(archive.as_file(), site, external.clone())?;
+        stage.inspect_target(false)?;
+        stage.install()?;
+        assert_eq!(
+            inventory_selected(&external, false, Some(MEDIA_ENTRIES))?,
+            expected
+        );
+        assert_eq!(
+            fs::read_to_string(external.join(crate::media::placement::SITE_MARKER))?,
+            format!("{site}\n")
+        );
+        assert_eq!(
+            fs::read(publication.join("active.png"))?,
+            b"historical prepared bytes"
+        );
+
+        let restored = external.join("media/originals/old/content.png");
+        let restored_inode = restored.metadata()?.ino();
+        assert_ne!(
+            restored_inode,
+            offline.join("objects/original").metadata()?.ino()
+        );
+        let mut retry = external_media_stage(archive.as_file(), site, external.clone())?;
+        retry.inspect_target(true)?;
+        retry.install()?;
+        assert_eq!(restored.metadata()?.ino(), restored_inode);
+        assert_eq!(
+            fs::read(offline.join("sibling/unrelated"))?,
+            b"sibling-only bytes"
+        );
+        Ok(())
+    }
 }

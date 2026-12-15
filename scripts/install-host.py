@@ -585,7 +585,9 @@ USER_SITE_ROOTS = """import os, pathlib, stat, sys
 os.umask(0o077)
 private, publication = map(pathlib.Path, sys.argv[1:3])
 direct = sys.argv[3] == 'direct'
-for path, mode in ((private, 0o700), (publication, 0o755 if direct else 0o700)):
+roots = [(private, 0o700), (publication, 0o755 if direct else 0o700)]
+roots.extend((pathlib.Path(value), 0o700) for value in sys.argv[4:])
+for path, mode in roots:
     try:
         path.mkdir(mode=0o700)
         created = True
@@ -613,20 +615,25 @@ def prepare_site_roots(state, account, topology):
             "Retained site roots differ from the selected first-use profile")
     if state["ingress"] == "direct":
         prepare_direct_parent(state, account)
+    media_roots = [Path(pool["root"]) for pool in topology.get("media_pools", [])]
+    require(all(path == HOME / "media" for path in media_roots),
+            "Retained Media root differs from the selected first-use profile")
     user_run(account, [sys.executable, "-c", USER_SITE_ROOTS,
-                       HOME / "private", root, state["ingress"]])
+                       HOME / "private", root, state["ingress"], *media_roots])
 
 
 def initial_topology(state, urls):
     pool_id = str(uuid.uuid4())
-    pool = {"id": pool_id, "database_url": urls["site"],
+    pool = {"id": pool_id, "placement": "shared", "database_url": urls["site"],
             "runtime_database_url": urls["site_runtime"]}
+    media_id = str(uuid.uuid4())
+    media = {"id": media_id, "placement": "shared", "root": str(HOME / "media")}
     return {"installation_id": state["installation"], "control_database_url": urls["control"],
             "trusted_hosts": sorted({"127.0.0.1", *state.get("native_binding_preview", {}).get("hosts",
                                      [urlsplit(state["public_url"]).hostname, urlsplit(state["management_url"]).hostname])}),
             "trusted_proxies": ["127.0.0.1"] if state["ingress"] in ("external", "direct") else [],
-            "site_data_pools": [pool],
-            "sites": [{"id": state["site"], "data_pool_id": pool_id,
+            "site_data_pools": [pool], "media_pools": [media],
+            "sites": [{"id": state["site"], "data_pool_id": pool_id, "media_pool_id": media_id,
                        "private_root": str(HOME / "private"),
                        "publication_root": str(publication_root(state))}]}
 

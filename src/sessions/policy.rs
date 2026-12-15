@@ -80,6 +80,10 @@ pub async fn set_idle_minutes(
         return Err(laravel::abort(422));
     }
     crate::accounts::authorize_management(actor, target).await?;
+    let _lease = match target {
+        Scope::Site(site) => Some(crate::lifecycle::site_operation_lease(site).await?),
+        Scope::Control => None,
+    };
     let connection = db::connection("control")?;
     connection.transaction(async |tx| {
         tx.query("SELECT singleton FROM achrix_ownership WHERE singleton FOR UPDATE").scalar::<bool>().await?.ok_or_else(|| Error::msg("Missing Control ownership"))?;

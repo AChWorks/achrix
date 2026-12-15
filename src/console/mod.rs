@@ -25,6 +25,7 @@ async fn ready(#[arg(long)] site: Option<String>, console: &mut Console) -> lara
             return Err(laravel::Error::msg("Site is not registered in Control"));
         }
         crate::sites::private_root::verify(topology, id)?;
+        crate::media::placement::root(id).await?;
     }
     console.success(format!("{}: initialized database verified", scope.key()));
     Ok(())
@@ -62,8 +63,8 @@ async fn register_site(
     Ok(())
 }
 
-/// Capture the selected site into a private, portable file while the
-/// installation's enrolled writers are stopped. Source data is not changed.
+/// Capture the selected site into a private, portable file under its
+/// native and local operation fences. Source data is not changed.
 #[command("achrix:capture-site")]
 async fn capture_site(
     #[arg(long)] site: String,
@@ -100,6 +101,51 @@ async fn capture_site(
     console.info(format!("SHA256: {}", result.sha256));
     console.info(format!("Bytes: {}", result.bytes));
     console.info("Capture integrity verified. Keep this private file and its digest protected; independent restoration and activation have not been performed.");
+    Ok(())
+}
+
+/// Review or move the selected site's independently chosen placement components.
+/// Omit unchanged components; other private/public roots and identity remain.
+#[command("achrix:move-site-placement")]
+async fn move_site_placement(
+    #[arg(long)] site: String,
+    #[arg(long)] target_pool: Option<String>,
+    #[arg(long)] target_media_pool: Option<String>,
+    #[arg(long)] operation_id: String,
+    #[arg(long)] expected_review: Option<String>,
+    #[arg(long)] plan: bool,
+) -> laravel::Result<()> {
+    let site = parse_id(&site)?;
+    let target = target_pool.as_deref().map(parse_id).transpose()?;
+    let target_media = target_media_pool
+        .as_deref()
+        .map(|value| {
+            if value == "private" {
+                Ok(None)
+            } else {
+                parse_id(value).map(Some)
+            }
+        })
+        .transpose()?;
+    let operation = parse_id(&operation_id)?;
+    let result = if plan {
+        crate::lifecycle::capture::review_move(site, target, target_media, operation).await?
+    } else {
+        let expected = expected_review.as_deref().ok_or_else(|| {
+            laravel::Error::msg(
+                "Review the selected data move with --plan, then supply --expected-review",
+            )
+        })?;
+        crate::lifecycle::capture::move_site_placement(
+            site,
+            target,
+            target_media,
+            operation,
+            expected,
+        )
+        .await?
+    };
+    println!("{}", serde_json::to_string_pretty(&result)?);
     Ok(())
 }
 
@@ -275,12 +321,29 @@ async fn reclaim_publication(
     Ok(())
 }
 
+/// Reclaim only unpinned canonical objects in an explicitly compatible Media pool.
+#[command("achrix:reclaim-media-pool")]
+async fn reclaim_media_pool(
+    #[arg(long)] pool: String,
+    console: &mut Console,
+) -> laravel::Result<()> {
+    let count = crate::media::maintenance::reclaim_pool(parse_id(&pool)?).await?;
+    console.success(format!(
+        "Media pool {pool}: reclaimed {count} unpinned objects"
+    ));
+    Ok(())
+}
+
 /// Reclaim unrecorded private Media files and abandoned stages only.
 /// All committed source and representation versions remain retained.
 #[command("achrix:reclaim-media")]
 async fn reclaim_media(#[arg(long)] site: String, console: &mut Console) -> laravel::Result<()> {
     let result = crate::media::maintenance::reclaim(parse_id(&site)?).await?;
     console.success(format!("Site {site}: retained {} Media files; reclaimed {} unrecorded files and {} abandoned stages",result.retained_files,result.removed_files,result.removed_stages));
+    if result.removed_pool_receipts != 0 || result.removed_pool_objects != 0 {
+        console.info(format!("Compatible Media pool: reconciled {} unrecorded reference receipts; reclaimed {} unpinned objects",
+            result.removed_pool_receipts, result.removed_pool_objects));
+    }
     Ok(())
 }
 

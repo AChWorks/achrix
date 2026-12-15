@@ -41,16 +41,34 @@ const DOMAIN_SEQUENCES: &str = r"SELECT DISTINCT seq.oid,seq.relname
 
 pub(crate) const CURRENT_SITE_BODY: &str =
     "SELECT nullif(current_setting('achrix.site_id', true), '')::uuid";
+// Allocation is an ordinary RLS-protected domain mutation on the selected
+// site's own portable state. A missing row returns NULL and the account
+// identity's NOT NULL constraint refuses allocation without context.
+pub(crate) const NEXT_ACCOUNT_ID_BODY: &str = "UPDATE public.account_identity SET last_id=last_id+1 WHERE site_id=public.achrix_current_site() RETURNING last_id";
+
 pub(crate) const LOCK_SITE_BODY: &str = r"
-        DECLARE admitted boolean;
         BEGIN
-            SELECT true INTO admitted
-            FROM public.site_enrollments e JOIN public.achrix_ownership o ON o.singleton
-            WHERE e.site_id=wanted_site AND e.placement_epoch=wanted_epoch
-              AND o.kind='site' AND o.identity=wanted_pool AND o.installation_id=wanted_installation
-              AND NOT EXISTS(SELECT 1 FROM public.site_enrollments sibling WHERE sibling.site_id<>e.site_id)
-            FOR UPDATE OF e;
-            RETURN coalesce(admitted,false);
+            -- Ordinary readers and serialized domain writers can coexist.
+            -- A physical placement transition must acquire FOR UPDATE on
+            -- this exact enrollment before changing its epoch/authority.
+            IF wanted_mutation THEN
+                PERFORM 1 FROM public.site_enrollments
+                    WHERE site_id=wanted_site AND placement_epoch=wanted_epoch AND fenced_by_move IS NULL
+                    FOR NO KEY UPDATE;
+            ELSE
+                PERFORM 1 FROM public.site_enrollments
+                    WHERE site_id=wanted_site AND placement_epoch=wanted_epoch AND fenced_by_move IS NULL
+                    FOR KEY SHARE;
+            END IF;
+            IF NOT FOUND THEN RETURN false; END IF;
+            RETURN EXISTS(
+                SELECT 1 FROM public.site_enrollments e JOIN public.achrix_ownership o ON o.singleton
+                WHERE e.site_id=wanted_site AND e.placement_epoch=wanted_epoch AND e.fenced_by_move IS NULL
+                  AND o.kind='site' AND o.identity=wanted_pool AND o.installation_id=wanted_installation
+                  AND o.instance_id=wanted_instance AND o.placement=wanted_placement
+                  AND (o.placement='shared' OR NOT EXISTS(
+                      SELECT 1 FROM public.site_enrollments sibling WHERE sibling.site_id<>e.site_id))
+            );
         END
 ";
 
@@ -94,8 +112,8 @@ fn require_target(selected: &str, owner: Option<String>) -> Result<()> {
 
 /// Check the independently authenticated role and exact target before
 /// protected schema/data effects. Recheck during the actual grant transaction.
-pub(crate) async fn preflight(topology: &Topology, site: Uuid, owner: &Connection) -> Result<()> {
-    let runtime = db::manager().connect(topology.runtime_config(site)?)?;
+pub(crate) async fn preflight(topology: &Topology, pool: Uuid, owner: &Connection) -> Result<()> {
+    let runtime = db::manager().connect(topology.runtime_config(pool)?)?;
     let selected = restricted_identity(&runtime).await?;
     require_target(
         &selected.target,
@@ -107,14 +125,16 @@ pub(crate) async fn preflight(topology: &Topology, site: Uuid, owner: &Connectio
 pub(crate) async fn provision(
     tx: &mut Transaction<'_>,
     topology: &Topology,
-    site: Uuid,
+    pool: Uuid,
 ) -> Result<()> {
     // pg_dump intentionally omits ACLs. Restore must also remove the
     // default PUBLIC execute privilege before giving a specific role access.
-    tx.query("REVOKE ALL ON FUNCTION public.achrix_lock_site(uuid,uuid,uuid,bigint) FROM PUBLIC")
-        .statement()
-        .await?;
-    let runtime = db::manager().connect(topology.runtime_config(site)?)?;
+    tx.query(
+        "REVOKE ALL ON FUNCTION public.achrix_lock_site(uuid,uuid,uuid,uuid,text,bigint,boolean) FROM PUBLIC",
+    )
+    .statement()
+    .await?;
+    let runtime = db::manager().connect(topology.runtime_config(pool)?)?;
     let selected = restricted_identity(&runtime).await?;
     require_target(&selected.target, tx.query(TARGET).scalar::<String>().await?)?;
     let role = selected.role;
@@ -132,7 +152,7 @@ pub(crate) async fn provision(
         BEGIN
             EXECUTE format('GRANT USAGE ON SCHEMA public TO %I',grantee);
             EXECUTE format('GRANT SELECT ON public.achrix_ownership,public.site_enrollments,public.migrations TO %I',grantee);
-            EXECUTE format('GRANT EXECUTE ON FUNCTION public.achrix_lock_site(uuid,uuid,uuid,bigint) TO %I',grantee);
+            EXECUTE format('GRANT EXECUTE ON FUNCTION public.achrix_lock_site(uuid,uuid,uuid,uuid,text,bigint,boolean) TO %I',grantee);
             FOR relation IN SELECT c.relname
                 FROM pg_class c JOIN pg_namespace n ON n.oid=c.relnamespace
                 WHERE n.nspname='public' AND c.relkind='r'
@@ -220,7 +240,7 @@ async fn verify_identity(connection: &Connection) -> Result<String> {
         AND EXISTS(
             SELECT 1 FROM pg_proc p JOIN pg_language l ON l.oid=p.prolang
             JOIN pg_database d ON d.datname=current_database()
-            WHERE p.oid=to_regprocedure('public.achrix_lock_site(uuid,uuid,uuid,bigint)')
+            WHERE p.oid=to_regprocedure('public.achrix_lock_site(uuid,uuid,uuid,uuid,text,bigint,boolean)')
               AND p.proowner=d.datdba AND p.prosecdef AND p.provolatile='v'
               AND l.lanname='plpgsql' AND p.prorettype='boolean'::regtype
               AND p.proconfig=ARRAY['search_path=pg_catalog, pg_temp']
@@ -229,13 +249,29 @@ async fn verify_identity(connection: &Connection) -> Result<String> {
               AND NOT EXISTS(SELECT 1 FROM aclexplode(coalesce(p.proacl,acldefault('f',p.proowner))) a
                   WHERE a.grantee=0 AND a.privilege_type='EXECUTE')
         )
+        AND EXISTS(
+            SELECT 1 FROM pg_proc p JOIN pg_language l ON l.oid=p.prolang
+            JOIN pg_database d ON d.datname=current_database()
+            WHERE p.oid=to_regprocedure('public.achrix_next_account_id()')
+              AND p.proowner=d.datdba AND NOT p.prosecdef AND p.provolatile='v'
+              AND l.lanname='sql' AND p.prorettype='bigint'::regtype
+              AND p.proconfig=ARRAY['search_path=pg_catalog']
+              AND p.prosrc=$3 AND has_function_privilege(p.oid,'EXECUTE')
+        )
+        AND EXISTS(
+            SELECT 1 FROM pg_attribute a JOIN pg_attrdef d
+              ON d.adrelid=a.attrelid AND d.adnum=a.attnum
+            WHERE a.attrelid='public.accounts'::regclass AND a.attname='id'
+              AND a.atttypid='bigint'::regtype AND a.attnotnull AND a.attidentity=''
+              AND pg_get_expr(d.adbin,d.adrelid)='achrix_next_account_id()'
+        )
         AND NOT EXISTS(
             SELECT 1 FROM pg_proc p JOIN pg_namespace n ON n.oid=p.pronamespace
             WHERE n.nspname='public' AND p.prosecdef
-              AND p.oid<>to_regprocedure('public.achrix_lock_site(uuid,uuid,uuid,bigint)')
+              AND p.oid<>to_regprocedure('public.achrix_lock_site(uuid,uuid,uuid,uuid,text,bigint,boolean)')
               AND has_function_privilege(p.oid,'EXECUTE')
         )),false) AS grants_valid
-    "))).bind(CURRENT_SITE_BODY).bind(LOCK_SITE_BODY).select_one_as().await?
+    "))).bind(CURRENT_SITE_BODY).bind(LOCK_SITE_BODY).bind(NEXT_ACCOUNT_ID_BODY).select_one_as().await?
         .ok_or_else(|| Error::msg("Cannot observe restricted runtime authority"))?;
     require_independent(check.role_valid)?;
     if !check.grants_valid {
@@ -253,7 +289,15 @@ pub(crate) async fn verify_profile(
     site: Uuid,
     owner: &Connection,
 ) -> Result<()> {
-    let runtime = topology.runtime_connection(site)?;
+    verify_pool_profile(topology, topology.site_data_pool(site)?, owner).await
+}
+
+pub(crate) async fn verify_pool_profile(
+    topology: &Topology,
+    pool: Uuid,
+    owner: &Connection,
+) -> Result<()> {
+    let runtime = topology.pool_runtime_connection(pool)?;
     let selected = verify_identity(&runtime).await?;
     require_target(&selected, owner.query(TARGET).scalar::<String>().await?)
 }

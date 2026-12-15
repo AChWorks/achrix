@@ -28,20 +28,19 @@ pub async fn migrate(tx:&mut Transaction<'_>)->laravel::Result<()> {
             digest text NOT NULL,
             created_at timestamptz NOT NULL DEFAULT statement_timestamp(),
             PRIMARY KEY (site_id,id),
-            FOREIGN KEY (site_id,theme_id) REFERENCES themes(site_id,id),
+            FOREIGN KEY (site_id,theme_id) REFERENCES themes(site_id,id) DEFERRABLE INITIALLY IMMEDIATE,
             UNIQUE (site_id,theme_id,id),
-            FOREIGN KEY (site_id,theme_id,parent_revision) REFERENCES theme_revisions(site_id,theme_id,id)
+            FOREIGN KEY (site_id,theme_id,parent_revision) REFERENCES theme_revisions(site_id,theme_id,id) DEFERRABLE INITIALLY IMMEDIATE
         );
-        ALTER TABLE themes ADD FOREIGN KEY (site_id,id,head_revision) REFERENCES theme_revisions(site_id,theme_id,id);
+        ALTER TABLE themes ADD FOREIGN KEY (site_id,id,head_revision) REFERENCES theme_revisions(site_id,theme_id,id) DEFERRABLE INITIALLY IMMEDIATE;
         CREATE INDEX theme_revision_history ON theme_revisions(site_id,theme_id,created_at DESC,id DESC);
         CREATE TABLE theme_state(
             site_id uuid NOT NULL DEFAULT public.achrix_current_site() REFERENCES public.site_enrollments(site_id),
             intended_revision uuid,
             PRIMARY KEY (site_id),
-            FOREIGN KEY (site_id,intended_revision) REFERENCES theme_revisions(site_id,id)
+            FOREIGN KEY (site_id,intended_revision) REFERENCES theme_revisions(site_id,id) DEFERRABLE INITIALLY IMMEDIATE
         );
-        INSERT INTO theme_state(site_id) SELECT site_id FROM public.site_enrollments;
-        ALTER TABLE publication_generations ADD COLUMN theme_revision uuid, ADD FOREIGN KEY (site_id,theme_revision) REFERENCES theme_revisions(site_id,id);
+        ALTER TABLE publication_generations ADD COLUMN theme_revision uuid, ADD FOREIGN KEY (site_id,theme_revision) REFERENCES theme_revisions(site_id,id) DEFERRABLE INITIALLY IMMEDIATE;
     ".split(';').map(str::trim).filter(|s|!s.is_empty()) {
         tx.query(statement).statement().await?;
     }

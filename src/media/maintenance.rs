@@ -19,6 +19,8 @@ pub struct Reclaimed {
     pub retained_files: usize,
     pub removed_files: usize,
     pub removed_stages: usize,
+    pub removed_pool_receipts: usize,
+    pub removed_pool_objects: usize,
 }
 #[derive(db::FromRow)]
 struct Retained {
@@ -52,29 +54,65 @@ fn retained_key(row: &Retained) -> Result<Option<PathBuf>> {
 /// the quiesced installation capture point. Unknown retained profiles need
 /// a compatible reader; never silently omit their bytes or references.
 pub(crate) async fn verify_capture(site: Uuid) -> Result<()> {
-    let root = store::root(site)?;
+    let root = store::root(site).await?;
     let rows = crate::sites::data::Data::lifecycle(site)?
         .read(async |conn| retained_entries(conn).await)
         .await?;
-    task::spawn_blocking(move || {
-        for row in rows {
-            let key = retained_key(&row)?.ok_or_else(|| {
-                Error::msg(
-                    "Cannot verify retained Media representation profile; use a compatible build",
-                )
-            })?;
-            let path = store::verified_file(&root, &key)?;
-            let (digest, bytes) = crate::digest::file(&path)?;
-            if digest != row.digest || bytes != row.byte_count {
-                return Err(Error::msg(format!(
-                    "Retained Media bytes differ: {}",
-                    key.display()
-                )));
+    task::spawn_blocking(move || verify_entries(&root, &rows)).await?
+}
+
+/// Only the protected relocation uses this path: its exact source native
+/// ownership and enrollment are verified by the owning move; the ordinary
+/// Data boundary intentionally refuses pending placement admission.
+pub(crate) async fn verify_relocation(
+    connection: &db::Connection,
+    site: Uuid,
+    roots: Vec<PathBuf>,
+    lease: std::sync::Arc<fs::File>,
+) -> Result<()> {
+    let key = site.to_string();
+    let rows = connection
+        .transaction(async |tx| {
+            if db::query!(tx, "SELECT set_config('achrix.site_id',{key},true)")
+                .scalar::<String>()
+                .await?
+                .as_deref()
+                != Some(&key)
+            {
+                return Err(Error::msg(
+                    "Cannot establish selected Media verification context",
+                ));
             }
+            retained_entries(connection).await
+        })
+        .await?;
+    task::spawn_blocking(move || {
+        let _lease = lease;
+        for root in roots {
+            verify_entries(&root, &rows)?;
         }
         Ok(())
     })
     .await?
+}
+
+fn verify_entries(root: &Path, rows: &[Retained]) -> Result<()> {
+    for row in rows {
+        let key = retained_key(row)?.ok_or_else(|| {
+            Error::msg(
+                "Cannot verify retained Media representation profile; use a compatible build",
+            )
+        })?;
+        let path = store::verified_file(root, &key)?;
+        let (digest, bytes) = crate::digest::file(&path)?;
+        if digest != row.digest || bytes != row.byte_count {
+            return Err(Error::msg(format!(
+                "Retained Media bytes differ: {}",
+                key.display()
+            )));
+        }
+    }
+    Ok(())
 }
 
 // Use exact product directory and file shapes; unknown entries, other
@@ -208,22 +246,40 @@ pub async fn reclaim(site: Uuid) -> Result<Reclaimed> {
     }
     let scope = Scope::Site(site);
     ownership::verify_ready(topology, scope).await?;
-    let root = store::root(site)?;
+    let site_lease = crate::lifecycle::site_operation_lease(site).await?;
+    let location = super::placement::location(site).await?;
+    let root = location.root;
+    let domain = location.reuse;
     let lease_root = root.clone();
-    let lease = task::spawn_blocking(move || store::maintenance_lease(&lease_root)).await??;
+    let (lease, site_lease) = task::spawn_blocking(move || -> Result<_> {
+        Ok((store::maintenance_lease(&lease_root)?, site_lease))
+    })
+    .await??;
     let conn = crate::sites::data::Data::lifecycle(site)?;
     let mut retained = BTreeSet::new();
-    for row in conn.read(async |conn| retained_entries(conn).await).await? {
-        if let Some(key) = retained_key(&row)? {
+    let rows = conn.read(async |conn| retained_entries(conn).await).await?;
+    for row in &rows {
+        if let Some(key) = retained_key(row)? {
             retained.insert(key);
         }
     }
     task::spawn_blocking(move || {
+        let _site_lease = site_lease;
         let _lease = lease;
         // Missing/foreign retained bytes are an operator problem, not
         // evidence that other files are safe to delete.
         for key in &retained {
             store::verified_file(&root, key)?;
+        }
+        if domain.is_some() {
+            for row in &rows {
+                if let Some(key) = retained_key(row)? {
+                    let path = store::verified_file(&root, &key)?;
+                    if crate::digest::file(&path)? != (row.digest.clone(), row.byte_count) {
+                        return Err(Error::msg("Retained compatible Media object bytes differ"));
+                    }
+                }
+            }
         }
         let mut files = list_files(&root, &retained, false)?;
         files.extend(list_files(&root, &retained, true)?);
@@ -251,11 +307,31 @@ pub async fn reclaim(site: Uuid) -> Result<Reclaimed> {
             fs::remove_dir(&dir)?;
             store::sync_ancestors(&root, &dir)?;
         }
+        let (removed_pool_receipts, removed_pool_objects) = match domain {
+            Some(domain) => domain.reclaim(&root, &retained)?,
+            None => (0, 0),
+        };
         Ok(Reclaimed {
             retained_files: retained.len(),
+            removed_pool_receipts,
+            removed_pool_objects,
             removed_files,
             removed_stages,
         })
     })
     .await?
+}
+
+/// Reconcile unpinned canonical objects left by interrupted promotion
+/// before receipt admission. Every eligible object is checked under its
+/// stable shard lock; the operation never queries or deletes site rows,
+/// site reference files or retained source namespaces.
+pub async fn reclaim_pool(pool: Uuid) -> Result<usize> {
+    let config = laravel::config();
+    let topology = config.section::<Topology>();
+    ownership::verify_ready(topology, Scope::Control).await?;
+    let Some((root, domain)) = super::placement::pool_domain(pool).await? else {
+        return Ok(0);
+    };
+    task::spawn_blocking(move || super::objects::Domain::sweep(&root, domain)).await?
 }
