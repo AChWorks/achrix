@@ -307,6 +307,7 @@ fn controlled_fixture(rounds: &str) -> (Application, Arc<Pause>) {
     let path = std::path::PathBuf::from(std::env::var("ACHRIX_TOPOLOGY_FILE").unwrap());
     let topology = Topology::load(&path).unwrap();
     let database = topology.database(None).unwrap();
+    let lease_directory = app::lifecycle::SiteLeaseDirectory::for_topology(&path).unwrap();
     let pause = Arc::new(Pause::default());
     let provider = PausedProvider(pause.clone());
     let builder = Application::configure()
@@ -314,6 +315,7 @@ fn controlled_fixture(rounds: &str) -> (Application, Arc<Pause>) {
         .with_config(move |config, _| {
             config.set(topology);
             config.set(database);
+            config.set(lease_directory);
         })
         .with_services(move |services| {
             services.instance(provider);

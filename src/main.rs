@@ -65,12 +65,13 @@ fn run() -> Result<ExitCode> {
     // Keep this guard until the entire application invocation exits. The
     // shorter host lifecycle lock still serializes migration/setup phases.
     let restore = offline_site && command == Some("achrix:restore-site");
+    let scoped_capture = offline_site && command == Some("achrix:capture-site");
     let _runtime = if restore {
         None
     } else {
         Some(app::lifecycle::runtime_lease(
             &path,
-            offline_site || offline_migration,
+            (offline_site && !scoped_capture) || offline_migration,
         )?)
     };
     let migration = args
@@ -141,6 +142,9 @@ fn run() -> Result<ExitCode> {
         let executable = std::env::current_exe()
             .map_err(|e| Error::msg(format!("Cannot locate current AChrix executable: {e}")))?;
         return Ok(app::app::configure_restore(env, topology, path, executable)?.run());
+    }
+    if scoped_capture {
+        return Ok(app::app::configure_capture(env, topology, path)?.run());
     }
     if offline_site {
         return Ok(app::app::configure_offline(env, topology, path)?.run());

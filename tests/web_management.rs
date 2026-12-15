@@ -119,7 +119,8 @@ async fn live_ids(app: &Application, scope: &str) -> Result<Vec<String>> {
 }
 fn scoped_cookie_name(site: &str) -> String {
     format!(
-        "achrix_session_10000000000040008000000000000001_site_{}",
+        "achrix_session_{}_site_{}",
+        std::env::var("CONTROL_ID").unwrap().replace('-', ""),
         site.replace('-', "")
     )
 }
@@ -233,7 +234,21 @@ async fn postgres_web_management() -> Result<()> {
     }
     let c = props(&control);
     assert_eq!(c["screen"], "sites");
-    assert_eq!(c["sites"].as_array().unwrap().len(), 2);
+    let expected_sites = if std::env::var("ACHRIX_TEST_MIXED").as_deref() == Ok("1") {
+        3
+    } else {
+        2
+    };
+    assert_eq!(c["sites"].as_array().unwrap().len(), expected_sites);
+    if expected_sites == 3 {
+        assert!(
+            c["sites"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|site| site["id"] == "10000000-0000-4000-8000-000000000004")
+        );
+    }
     let b_site = c["sites"]
         .as_array()
         .unwrap()
@@ -253,7 +268,7 @@ async fn postgres_web_management() -> Result<()> {
     );
     assert_eq!(
         selected["creation_context"]["installation"],
-        "10000000-0000-4000-8000-000000000001"
+        std::env::var("CONTROL_ID").unwrap()
     );
     assert_eq!(selected["actor"]["id"], "1");
     assert_ne!(selected["creation_id"], selected["link_creation_id"]);
@@ -1021,10 +1036,7 @@ async fn qualify_switch(
         props(&logged)["actor"]["grants"],
         json!({"administrator":false,"content_read":true,"draft_edit":false,"theme_author":false})
     );
-    let session_cookie = format!(
-        "achrix_session_10000000000040008000000000000001_site_{}",
-        SITE_B.replace('-', "")
-    );
+    let session_cookie = scoped_cookie_name(SITE_B);
     let old = logged
         .cookie(&session_cookie)
         .expect("target scoped session");
@@ -1203,7 +1215,7 @@ async fn qualify_classification(
     use laravel::{auth::UserProvider, hash::Password};
     use uuid::Uuid;
     let site_b = Uuid::parse_str(SITE_B).unwrap();
-    let control_id = Uuid::parse_str("10000000-0000-4000-8000-000000000001").unwrap();
+    let control_id = Uuid::parse_str(&std::env::var("CONTROL_ID").unwrap()).unwrap();
     let retained_key = Uuid::new_v4().to_string();
     let recovery_key = Uuid::new_v4();
     // Model one inconsistent imported reference without modifying or
@@ -1822,7 +1834,20 @@ async fn postgres_editorial_publication() -> Result<()> {
             Ok::<_, laravel::Error>(format!("site-runtime:{pool}"))
         })
         .await?;
-    let fixture_db = format!("{}_a", std::env::var("FIXTURE_PREFIX").unwrap());
+    let fixture_site = uuid::Uuid::parse_str(&std::env::var("SITE_A").unwrap())
+        .unwrap()
+        .to_string();
+    let fixture_db = app
+        .scope(async || {
+            fixture_connection(app::config::topology::Scope::Site(
+                fixture_site.parse().unwrap(),
+            ))?
+            .query("SELECT current_database()")
+            .scalar::<String>()
+            .await?
+            .ok_or_else(|| laravel::Error::msg("Missing disposable fixture database"))
+        })
+        .await?;
     assert!(fixture_db.starts_with("achrixt_"));
     let owner_id = p["actor"]["id"].as_str().unwrap().parse::<i64>().unwrap();
     app.scope(async || {
@@ -1833,7 +1858,7 @@ async fn postgres_editorial_publication() -> Result<()> {
             }
             if query.sql=="COMMIT"&&observer.compare_exchange(1,2,Ordering::AcqRel,Ordering::Acquire).is_ok() {
                 let result=std::process::Command::new("psql")
-                    .args(["-X","-v","ON_ERROR_STOP=1","-d",&fixture_db,"-c",&format!("BEGIN; SELECT placement_epoch FROM site_enrollments FOR UPDATE; UPDATE accounts SET administrator=false WHERE id={owner_id}; COMMIT;")])
+                    .args(["-X","-v","ON_ERROR_STOP=1","-d",&fixture_db,"-c",&format!("BEGIN; SELECT placement_epoch FROM site_enrollments WHERE site_id='{fixture_site}'::uuid FOR UPDATE; UPDATE accounts SET administrator=false WHERE site_id='{fixture_site}'::uuid AND id={owner_id}; COMMIT;")])
                     .output().expect("disposable grant change");
                 assert!(result.status.success(),"fixture grant transition failed");
                 observer.store(3,Ordering::Release);

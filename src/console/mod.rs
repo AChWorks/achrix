@@ -62,8 +62,8 @@ async fn register_site(
     Ok(())
 }
 
-/// Capture the selected site into a private, portable file while the
-/// installation's enrolled writers are stopped. Source data is not changed.
+/// Capture the selected site into a private, portable file under its
+/// native and local operation fences. Source data is not changed.
 #[command("achrix:capture-site")]
 async fn capture_site(
     #[arg(long)] site: String,

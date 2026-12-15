@@ -127,6 +127,7 @@ mixed=json.loads(json.dumps(data))
 mixed['installation_id']=str(uuid.uuid4())
 mixed['control_database_url']=url('mixed_control')
 mixed['site_data_pools']=[]; mixed['sites']=[]
+mixed['trusted_hosts'].extend(['c.example.test','manage-c.example.test'])
 (root/'mixed').mkdir()
 for name in ('a','b','c','publication-a','publication-b','publication-c'):
     (root/'mixed'/name).mkdir()
@@ -787,7 +788,7 @@ test "$(admin -At -d "${prefix}_mixed_rebound" -c 'SELECT count(*) FROM site_enr
 test ! -e "$work/mixed/b/.achrix-site-owner"
 expect_failure shared-policy-drift "placement policy differs" env ACHRIX_TOPOLOGY_FILE="$work/mixed/changed-policy.json" "$app" achrix:ready --site "$a"
 register "$b" https://a.example.test https://manage-a.example.test --public-base-path /news --management-base-path /team
-register "$c" https://b.example.test https://b.example.test --management-base-path /ops
+register "$c" https://c.example.test https://manage-c.example.test --management-base-path /ops
 register "$b" https://a.example.test https://manage-a.example.test --public-base-path /news --management-base-path /team
 migrate "site-pool:$shared"
 migrate "site-pool:$dedicated"
@@ -800,5 +801,22 @@ python3 -c 'import json,sys; p=json.loads(sys.argv[1]); assert {t["scope"] for t
 ACHRIX_TEST_MIXED=1 cargo test --locked --lib postgres_read_fence -- --ignored --nocapture
 BCRYPT_ROUNDS=4 cargo test --locked --test accounts postgres_accounts -- --ignored --nocapture
 cargo test --locked --test ingress_sessions postgres_ingress_sessions -- --ignored --nocapture
-echo 'PASS: actual mixed shared/dedicated placement, independent physical-instance refusal, scoped admission, native account and ingress regressions'
+# The actual handlers use the same test operations and scoped observers
+# in both layouts. Do not copy dedicated-only database assumptions.
+export ACHRIX_TEST_MIXED=1 FIXTURE_DIR="$work/mixed"
+export CONTROL_ID="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["installation_id"])' "$ACHRIX_TOPOLOGY_FILE")"
+dedicated_before="$(admin -At -d "${prefix}_mixed_dedicated" -c "SELECT jsonb_build_array((SELECT to_jsonb(e) FROM site_enrollments e),(SELECT to_jsonb(a) FROM account_identity a),(SELECT to_jsonb(p) FROM publication_state p),(SELECT count(*) FROM accounts),(SELECT count(*) FROM editorial_content),(SELECT count(*) FROM media_sources),(SELECT count(*) FROM themes))")"
+cargo test --locked --test web_management postgres_editorial_publication -- --ignored --nocapture
+"$app" achrix:reclaim-media --site "$a"
+cargo test --locked --test web_management postgres_archive_dependencies -- --ignored --nocapture
+cargo test --locked --test web_management postgres_web_management -- --ignored --nocapture
+cargo test --locked --test web_management postgres_themes -- --ignored --nocapture
+test "$(admin -At -d "${prefix}_mixed_dedicated" -c "SELECT jsonb_build_array((SELECT to_jsonb(e) FROM site_enrollments e),(SELECT to_jsonb(a) FROM account_identity a),(SELECT to_jsonb(p) FROM publication_state p),(SELECT count(*) FROM accounts),(SELECT count(*) FROM editorial_content),(SELECT count(*) FROM media_sources),(SELECT count(*) FROM themes))")" = "$dedicated_before"
+test "$(admin -At -d "${prefix}_mixed_shared" -c "SELECT count(DISTINCT site_id) FROM editorial_content")" = 2
+"$app" achrix:ready --site "$c"
+echo 'PASS: actual mixed shared/dedicated Accounts, Ingress, Editorial, Media, Themes and Publication, scoped maintenance and retained dedicated sibling'
+# Pause the actual selected site's native pg_dump only after its local and
+# physical fences are acquired. Siblings must progress through product Data
+# while the archive is active, not merely before or after a global stop.
+python3 tests/support/scoped_capture.py "$app" "$prefix"
 )

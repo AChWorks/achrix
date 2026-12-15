@@ -174,17 +174,19 @@ pub(super) fn maintenance_lease(root: &Path) -> Result<File> {
 struct Stage {
     directory: tempfile::TempDir,
     _lease: File,
+    _site: std::sync::Arc<File>,
 }
 impl Stage {
     fn path(&self) -> &Path {
         self.directory.path()
     }
 }
-async fn stage_dir(root: &Path) -> Result<Stage> {
+async fn stage_dir(site: Uuid, root: &Path) -> Result<Stage> {
+    let site_lease = crate::lifecycle::site_lease(site, false)?;
     let root = root.to_owned();
-    let (root, lease) = task::spawn_blocking(move || -> Result<_> {
+    let (root, lease, site_lease) = task::spawn_blocking(move || -> Result<_> {
         let lease = open_media_lease(&root)?;
-        Ok((root, lease))
+        Ok((root, lease, site_lease))
     })
     .await??;
     // Do not occupy the blocking pool while deliberate maintenance owns
@@ -208,6 +210,7 @@ async fn stage_dir(root: &Path) -> Result<Stage> {
                 .prefix("stage-")
                 .tempdir_in(staging)?,
             _lease: lease,
+            _site: site_lease,
         })
     })
     .await?
@@ -319,7 +322,7 @@ pub async fn upload(
     }
     let owner = accounts::site_actor_key(actor);
     let root = root(site)?;
-    let incoming = stage_dir(&root).await?;
+    let incoming = stage_dir(site, &root).await?;
     let write_root = root.clone();
     // Native local-disk write internally runs blocking copy/commit tasks.
     // Retain the stage and lease in the async owner until the native write
@@ -450,7 +453,7 @@ pub async fn prepare(
             .read(async |conn| item(conn, &media, &revision).await)
             .await;
     }
-    let stage = stage_dir(&root).await?;
+    let stage = stage_dir(site, &root).await?;
     // A ready representation of exactly the same original bytes in this
     // site and profile is already qualified. Reuse it without re-decoding.
     // Concurrent first preparations may both compute; the owning admission

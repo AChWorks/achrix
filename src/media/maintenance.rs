@@ -209,8 +209,12 @@ pub async fn reclaim(site: Uuid) -> Result<Reclaimed> {
     let scope = Scope::Site(site);
     ownership::verify_ready(topology, scope).await?;
     let root = store::root(site)?;
+    let site_lease = crate::lifecycle::site_lease(site, false)?;
     let lease_root = root.clone();
-    let lease = task::spawn_blocking(move || store::maintenance_lease(&lease_root)).await??;
+    let (lease, site_lease) = task::spawn_blocking(move || -> Result<_> {
+        Ok((store::maintenance_lease(&lease_root)?, site_lease))
+    })
+    .await??;
     let conn = crate::sites::data::Data::lifecycle(site)?;
     let mut retained = BTreeSet::new();
     for row in conn.read(async |conn| retained_entries(conn).await).await? {
@@ -219,6 +223,7 @@ pub async fn reclaim(site: Uuid) -> Result<Reclaimed> {
         }
     }
     task::spawn_blocking(move || {
+        let _site_lease = site_lease;
         let _lease = lease;
         // Missing/foreign retained bytes are an operator problem, not
         // evidence that other files are safe to delete.

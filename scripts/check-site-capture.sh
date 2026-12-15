@@ -55,7 +55,11 @@ for i in $(seq 1 30); do
     sleep 1
 done
 test "$ok" = 1
-expect_failure capture-busy "Installation writers are active" "$app" achrix:capture-site --site "$SITE_A" --output "$d/busy.zip"
+# The running installation itself no longer prevents capture. A selected
+# site's actual operation lease must still prevent a new snapshot.
+site_lease="$(dirname "$ACHRIX_TOPOLOGY_FILE")/.achrix-site-$SITE_A.lock"
+test -f "$site_lease"
+expect_failure capture-busy "site operations are active" flock --shared "$site_lease" "$app" achrix:capture-site --site "$SITE_A" --output "$d/busy.zip"
 test ! -e "$d/busy.zip"
 plan_op="$(python3 -c 'import uuid; print(uuid.uuid4())')"
 "$app" achrix:capture-site --site "$SITE_A" --output "$d/plan.zip" --operation-id "$plan_op" --plan >"$d/capture-plan.json"
@@ -67,12 +71,15 @@ assert len(p["review_digest"])==64 and p["retained"] is None
 PYPLAN
 test ! -e "$d/plan.zip"
 echo 'PASS: read-only exact capture review while enrolled source writers are active'
-kill "$backend"; wait "$backend" || true; backend=
 expect_failure capture-stale-review "Capture review changed" "$app" achrix:capture-site --site "$SITE_A" --output "$d/plan.zip" --operation-id "$plan_op" --expected-review "$(printf '%064d' 0)"
 test ! -e "$d/plan.zip"
 expect_failure capture-public-output "outside site and public serving roots" "$app" achrix:capture-site --site "$SITE_A" --output "$FIXTURE_DIR/public/private.zip"
 expect_failure capture-private-output "outside site and public serving roots" "$app" achrix:capture-site --site "$SITE_A" --output "$FIXTURE_DIR/a/private.zip"
 "$app" achrix:capture-site --site "$SITE_A" --output "$d/site.zip"
+curl --noproxy '*' -fsS "http://127.0.0.1:$port/up" >/dev/null
+kill -0 "$backend"
+echo 'PASS: actual selected-site capture completes while enrolled service remains running'
+kill "$backend"; wait "$backend" || true; backend=
 test "$(stat -c %a "$d/site.zip")" = 600
 sha="$(sha256sum "$d/site.zip" | cut -d' ' -f1)"
 "$app" achrix:verify-capture --bundle "$d/site.zip" --sha256 "$sha"

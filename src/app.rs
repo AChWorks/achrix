@@ -32,6 +32,20 @@ pub fn configure_serving(
     configure_inner(env, topology.serving(), None, false, topology_path, None)
 }
 
+pub fn configure_capture(
+    env: Env,
+    topology: Topology,
+    topology_path: PathBuf,
+) -> laravel::Result<ApplicationBuilder> {
+    Ok(
+        configure_inner(env, topology, None, false, topology_path, None)?.with_config(
+            |config, _| {
+                config.set(crate::lifecycle::ScopedCapture);
+            },
+        ),
+    )
+}
+
 pub fn configure_offline(
     env: Env,
     topology: Topology,
@@ -101,6 +115,7 @@ fn configure_inner(
     topology_path: PathBuf,
     setup: Option<crate::lifecycle::SetupContext>,
 ) -> laravel::Result<ApplicationBuilder> {
+    let lease_directory = crate::lifecycle::SiteLeaseDirectory::for_topology(&topology_path)?;
     let guided = setup.is_some();
     let database = topology.database(target)?;
     let boot_topology = topology.clone();
@@ -129,6 +144,7 @@ fn configure_inner(
         .with_config(move |config, _| {
             config.set(database);
             config.set(topology);
+            config.set(lease_directory);
             if let Some(setup) = setup {
                 config.set(setup);
             }

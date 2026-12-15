@@ -52,6 +52,14 @@ impl Data {
         callback: impl AsyncFnOnce(&Connection) -> Result<T>,
     ) -> Result<T> {
         let (connection, epoch) = self.target().await?;
+        // The local site gate precedes actual checkout of a site backend:
+        // a draining site must not consume sibling pool connections.
+        let _lease = match self.scope {
+            Scope::Site(site) if !self.lifecycle => {
+                Some(crate::lifecycle::site_lease(site, false)?)
+            }
+            _ => None,
+        };
         match self.scope {
             Scope::Control => callback(&connection).await,
             Scope::Site(site) => {
@@ -77,6 +85,14 @@ impl Data {
         callback: impl AsyncFnOnce(&Connection, &mut Transaction<'_>) -> Result<T>,
     ) -> Result<T> {
         let (connection, epoch) = self.target().await?;
+        // The local site gate precedes actual checkout of a site backend:
+        // a draining site must not consume sibling pool connections.
+        let _lease = match self.scope {
+            Scope::Site(site) if !self.lifecycle => {
+                Some(crate::lifecycle::site_lease(site, false)?)
+            }
+            _ => None,
+        };
         Box::pin(connection.transaction(async |tx| {
             match self.scope {
                 Scope::Site(site) => {
@@ -102,6 +118,66 @@ mod tests {
             atomic::{AtomicBool, AtomicI32, Ordering},
         },
     };
+
+    #[laravel::test]
+    #[ignore = "requires actual mixed product capture paused in native pg_dump"]
+    async fn postgres_scoped_capture_admission() -> Result<()> {
+        assert_eq!(std::env::var("ACHRIX_TEST_POSTGRES").as_deref(), Ok("1"));
+        assert_eq!(std::env::var("ACHRIX_TEST_MIXED").as_deref(), Ok("1"));
+        let path = PathBuf::from(std::env::var("ACHRIX_TOPOLOGY_FILE").unwrap());
+        let app = crate::app::configure_serving(Env::from_process(), Topology::load(&path)?, path)?
+            .create();
+        let a = Scope::parse("site:10000000-0000-4000-8000-000000000002")?;
+        let b = Scope::parse("site:10000000-0000-4000-8000-000000000003")?;
+        let c = Scope::parse("site:10000000-0000-4000-8000-000000000004")?;
+        app.scope(async || {
+            // The selected site must fail promptly before checking out the
+            // common PostgreSQL backend. Exercise actual admitted domain
+            // mutations for both unaffected sites.
+            for _ in 0..8 {
+                let observed = task::timeout(
+                    2.seconds(),
+                    Data::registered(a).await?.read(async |_| Ok(())),
+                )
+                .await?
+                .err();
+                assert_eq!(
+                    observed
+                        .expect("selected capture must exclude ordinary admission")
+                        .status()
+                        .as_u16(),
+                    503
+                );
+            }
+            for sibling in [b, c] {
+                task::timeout(
+                    8.seconds(),
+                    Data::registered(sibling).await?.transaction(async |_, tx| {
+                        let config = laravel::config();
+                        let site = config.section::<Topology>().identity(sibling).to_string();
+                        assert_eq!(
+                            tx.query("SELECT public.achrix_current_site()::text")
+                                .scalar::<String>()
+                                .await?,
+                            Some(site)
+                        );
+                        // A real tenant-owned row update, not merely /up.
+                        tx.query("UPDATE account_identity SET last_id=last_id")
+                            .statement()
+                            .await?;
+                        Ok(())
+                    }),
+                )
+                .await??;
+            }
+            Ok::<(), laravel::Error>(())
+        })
+        .await?;
+        println!(
+            "PASS: actual scoped capture rejects selected-site admission without pool wait; both shared and dedicated siblings commit native mutations"
+        );
+        Ok(())
+    }
 
     #[laravel::test]
     #[ignore = "requires registered site A in the disposable PostgreSQL fixture"]

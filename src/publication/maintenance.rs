@@ -135,7 +135,7 @@ pub async fn reclaim(site: Uuid) -> Result<Reclaimed> {
     ownership::verify_ready(topology, scope).await?;
     let path =
         store::root(site)?.ok_or_else(|| Error::msg("Publication root is not configured"))?;
-    let _mutation = store::file_lock(path.clone()).await?;
+    let _mutation = store::file_lock(site, path.clone()).await?;
     let readers = File::open(&path)?;
     readers.try_lock().map_err(|error| Error::msg(format!(
         "Cannot acquire exclusive publication reader lease; drain serving processes before maintenance: {error}"
