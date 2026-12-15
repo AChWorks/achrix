@@ -91,8 +91,8 @@ def http_page(port, path, cookies, method="GET", body=None, headers=None, manage
         with_http.close()
 
 
-def page(port, path, cookies):
-    status, body = http_page(port, path, cookies)
+def page(port, path, cookies, headers=None):
+    status, body = http_page(port, path, cookies, headers=headers)
     check(status == 200, f"Management GET {path}: HTTP {status}")
     match = re.search(rb'<script data-page="app" type="application/json">(.*?)</script>', body, re.S)
     check(match is not None, "Expected actual native Inertia page")

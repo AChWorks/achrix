@@ -236,14 +236,44 @@ def managed_placement():
         sessions = {a: ("/", host_fixture.login(port, "/", "synthetic-local-a-password")),
                     b: ("/team", host_fixture.login(port, "/team", "synthetic-local-b-password"))}
 
+        # B's owner was deliberately demoted by the existing native
+        # management regression. Keep that actor and verify its denial;
+        # use the already enrolled Control administrator for exact reads
+        # of all four sites, including B. No fixture grant escalation.
+        control_url = urlsplit(topology["control_management_url"])
+        control_origin = f"{control_url.scheme}://{control_url.netloc}"
+        control_path = control_url.path
+        headers = {"Host": control_url.netloc, "X-Forwarded-Host": control_url.netloc,
+                   "X-Forwarded-Proto": control_url.scheme}
+        control_cookies = {}
+        guest = host_fixture.page(port, control_path, control_cookies, headers=headers)
+        assert guest["props"]["screen"] == "login"
+        action = urlsplit(guest["props"]["navigation"]["sign_in"])
+        response, _ = host_fixture.http_page(
+            port, action.path + "?" + action.query, control_cookies, "POST",
+            json.dumps({"login": "owner", "password": "synthetic-control-password", "namespace": "local"}),
+            {**headers, "Content-Type": "application/json", "X-CSRF-TOKEN": guest["props"]["csrf"],
+             "X-Inertia": "true", "X-Inertia-Version": guest["version"], "Origin": control_origin,
+             "Referer": control_origin + control_path})
+        assert response in (302, 303), f"Control login HTTP {response}"
+        control_page = host_fixture.page(port, control_path, control_cookies, headers=headers)
+        assert control_page["props"]["actor"]["login"] == "owner"
+
         def verify_live():
             assert host.unit_state(unit)["MainPID"] == pid and invocation() == generation
             assert not (install / "transition.json").exists() and host_fixture.http_ready(port)
-            for path, cookies in sessions.values():
+            query = f"action=media-original&media={identity['media']}&source={identity['source']}"
+            for site, (path, cookies) in sessions.items():
                 host_fixture.assert_actor(port, path, cookies)
-                address = f"{path}?action=media-original&media={identity['media']}&source={identity['source']}"
-                response, content = host_fixture.http_page(port, address, cookies)
-                assert response == 200 and content == bytes(identity["bytes"])
+                response, content = host_fixture.http_page(port, f"{path}?{query}", cookies)
+                if site == b:
+                    assert response == 403, f"Read-only site B original HTTP {response}"
+                else:
+                    assert response == 200 and content == bytes(identity["bytes"]), f"Site A original HTTP {response}"
+            for site in identity["sites"]:
+                response, content = host_fixture.http_page(
+                    port, f"{control_path}?site={site}&{query}", control_cookies, headers=headers)
+                assert response == 200 and content == bytes(identity["bytes"]), f"Control original {site}: HTTP {response}"
 
         verify_live()
         # Both sites already have real data and actual persisted sessions.
