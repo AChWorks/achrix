@@ -153,23 +153,33 @@ impl Principal {
     }
 
     pub(super) async fn administrator_current(&self) -> Result<bool> {
-        if self.installation != installation() {
+        if !self.current_installation() {
+            return Ok(false);
+        }
+        connection(self.scope)
+            .await?
+            .read(async |conn| self.administrator_current_on(conn).await)
+            .await
+    }
+
+    /// The caller must have admitted the principal's exact owning scope.
+    /// Local authority is checked in one current statement; a shared
+    /// credential still resolves independently in Control.
+    pub(super) async fn administrator_current_on(&self, conn: &db::Connection) -> Result<bool> {
+        if !self.current_installation() {
             return Ok(false);
         }
         if self.scope == self.credential_scope {
-            // Account and credential have the same database owner. Check
-            // both in one statement even for Control-selected-site work.
-            let conn = connection(self.scope).await?;
             let account = self.account.id;
             let membership_epoch = self.account.epoch;
             let credential = &self.credential.id;
             let credential_epoch = self.credential.epoch;
             let revision = self.credential.hash_revision;
             let password_hash = &self.credential.password_hash;
-            return conn.read(async |conn| { Ok(db::query!(conn, "SELECT EXISTS(SELECT 1 FROM accounts a JOIN credentials c ON c.id=a.local_credential_id WHERE a.id={account} AND a.enabled AND a.administrator AND a.epoch={membership_epoch} AND c.id={credential}::uuid AND c.enabled AND c.epoch={credential_epoch} AND c.hash_revision={revision} AND c.password_hash={password_hash})").scalar::<bool>().await?.unwrap_or(false)) }).await;
+            return Ok(db::query!(conn, "SELECT EXISTS(SELECT 1 FROM accounts a JOIN credentials c ON c.id=a.local_credential_id WHERE a.id={account} AND a.enabled AND a.administrator AND a.epoch={membership_epoch} AND c.id={credential}::uuid AND c.enabled AND c.epoch={credential_epoch} AND c.hash_revision={revision} AND c.password_hash={password_hash})").scalar::<bool>().await?.unwrap_or(false));
         }
         Ok(self
-            .current()
+            .current_on(conn)
             .await?
             .is_some_and(|p| p.grants().administrator))
     }

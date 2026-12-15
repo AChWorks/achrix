@@ -445,10 +445,32 @@ pub struct SharedIdentitySummary {
     pub enabled: bool,
 }
 
+/// Administrative account reads owned by the same scope share its native
+/// admission, not an authority cache. A Control actor selecting a site
+/// must still establish independent Control authority first.
+async fn read_accounts<T>(
+    actor: &Principal,
+    target: Scope,
+    callback: impl AsyncFnOnce(&db::Connection) -> Result<T>,
+) -> Result<T> {
+    if actor.scope() != target {
+        authorize(actor, target).await?;
+    } else if !actor.current_installation() {
+        return Err(laravel::abort(403));
+    }
+    connection(target)
+        .await?
+        .read(async |conn| {
+            if actor.scope() == target && !actor.administrator_current_on(conn).await? {
+                return Err(laravel::abort(403));
+            }
+            callback(conn).await
+        })
+        .await
+}
+
 pub async fn list_accounts(actor: &Principal, target: Scope) -> Result<Vec<AccountSummary>> {
-    authorize(actor, target).await?;
-    let conn = connection(target).await?;
-    conn.read(async |conn| {
+    read_accounts(actor, target, async |conn| {
     let rows: Vec<ListedAccount> = conn.query("SELECT a.id::text AS id, a.creation_id::text AS creation_id, a.epoch::text AS epoch, a.local_credential_id::text AS local_credential_id, a.shared_installation_id::text AS shared_installation_id, a.shared_credential_id::text AS shared_credential_id, c.login, c.enabled AS credential_enabled, a.enabled, a.administrator, a.content_read, a.draft_edit, a.theme_author FROM accounts a LEFT JOIN credentials c ON c.id=a.local_credential_id ORDER BY a.id").select_as().await?;
     let installation = installation().to_string();
     let ids: Vec<String> = rows
@@ -513,10 +535,12 @@ pub async fn list_accounts(actor: &Principal, target: Scope) -> Result<Vec<Accou
 }
 
 pub async fn list_shared_identities(actor: &Principal) -> Result<Vec<SharedIdentitySummary>> {
-    authorize(actor, Scope::Control).await?;
-    super::control_connection()
-        .await?
-        .query("SELECT id::text AS id, login, enabled FROM shared_credentials ORDER BY login, id")
+    read_accounts(actor, Scope::Control, async |conn| {
+        conn.query(
+            "SELECT id::text AS id, login, enabled FROM shared_credentials ORDER BY login, id",
+        )
         .select_as()
         .await
+    })
+    .await
 }
