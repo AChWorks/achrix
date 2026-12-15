@@ -39,7 +39,7 @@ pub async fn migrate(tx: &mut Transaction<'_>) -> laravel::Result<()> {
         // restoration of a single tenant.
         tx.query("CREATE TABLE account_identity (site_id uuid PRIMARY KEY DEFAULT public.achrix_current_site() REFERENCES public.site_enrollments(site_id), last_id bigint NOT NULL DEFAULT 0 CHECK (last_id >= 0))").statement().await?;
         tx.query(laravel::db::AssertSqlSafe(format!("CREATE FUNCTION public.achrix_next_account_id() RETURNS bigint LANGUAGE sql VOLATILE SECURITY INVOKER SET search_path = pg_catalog AS $alloc${}$alloc$", crate::sites::runtime::NEXT_ACCOUNT_ID_BODY))).statement().await?;
-        tx.query("ALTER TABLE accounts ALTER COLUMN id SET DEFAULT public.achrix_next_account_id(), ADD COLUMN site_id uuid NOT NULL DEFAULT public.achrix_current_site() REFERENCES public.site_enrollments(site_id), ADD PRIMARY KEY (site_id,id), ADD UNIQUE (site_id,creation_id), ADD UNIQUE (site_id,local_credential_id), ADD FOREIGN KEY (site_id,local_credential_id) REFERENCES credentials(site_id,id), ADD UNIQUE (site_id,shared_installation_id,shared_credential_id)").statement().await?;
+        tx.query("ALTER TABLE accounts ALTER COLUMN id SET DEFAULT public.achrix_next_account_id(), ADD COLUMN site_id uuid NOT NULL DEFAULT public.achrix_current_site() REFERENCES public.site_enrollments(site_id), ADD PRIMARY KEY (site_id,id), ADD UNIQUE (site_id,creation_id), ADD UNIQUE (site_id,local_credential_id), ADD FOREIGN KEY (site_id,local_credential_id) REFERENCES credentials(site_id,id) DEFERRABLE INITIALLY IMMEDIATE, ADD UNIQUE (site_id,shared_installation_id,shared_credential_id)").statement().await?;
     }
     Ok(())
 }

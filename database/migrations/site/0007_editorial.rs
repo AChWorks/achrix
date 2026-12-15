@@ -30,9 +30,9 @@ pub async fn migrate(tx: &mut Transaction<'_>) -> laravel::Result<()> {
             actor_key text NOT NULL,
             created_at timestamptz NOT NULL DEFAULT statement_timestamp(),
             PRIMARY KEY (site_id,id),
-            FOREIGN KEY (site_id,content_id) REFERENCES editorial_content(site_id,id),
+            FOREIGN KEY (site_id,content_id) REFERENCES editorial_content(site_id,id) DEFERRABLE INITIALLY IMMEDIATE,
             UNIQUE (site_id,content_id,id),
-            FOREIGN KEY (site_id,content_id,parent_revision) REFERENCES editorial_revisions(site_id,content_id,id)
+            FOREIGN KEY (site_id,content_id,parent_revision) REFERENCES editorial_revisions(site_id,content_id,id) DEFERRABLE INITIALLY IMMEDIATE
         );
     ").statement().await?;
     tx.query(r"
@@ -51,7 +51,7 @@ pub async fn migrate(tx: &mut Transaction<'_>) -> laravel::Result<()> {
             content_id uuid NOT NULL,
             revision_id uuid NOT NULL,
             PRIMARY KEY (site_id,actor_key,operation_id),
-            FOREIGN KEY (site_id,content_id,revision_id) REFERENCES editorial_revisions(site_id,content_id,id)
+            FOREIGN KEY (site_id,content_id,revision_id) REFERENCES editorial_revisions(site_id,content_id,id) DEFERRABLE INITIALLY IMMEDIATE
         )
     ").statement().await?;
 
@@ -79,9 +79,9 @@ pub async fn migrate(tx: &mut Transaction<'_>) -> laravel::Result<()> {
             actor_key text NOT NULL,
             created_at timestamptz NOT NULL DEFAULT statement_timestamp(),
             PRIMARY KEY (site_id,id),
-            FOREIGN KEY (site_id,media_id) REFERENCES media_assets(site_id,id),
+            FOREIGN KEY (site_id,media_id) REFERENCES media_assets(site_id,id) DEFERRABLE INITIALLY IMMEDIATE,
             UNIQUE (site_id,media_id,id),
-            FOREIGN KEY (site_id,media_id,parent_revision) REFERENCES media_sources(site_id,media_id,id)
+            FOREIGN KEY (site_id,media_id,parent_revision) REFERENCES media_sources(site_id,media_id,id) DEFERRABLE INITIALLY IMMEDIATE
         )
     ").statement().await?;
     tx.query(r"
@@ -98,7 +98,7 @@ pub async fn migrate(tx: &mut Transaction<'_>) -> laravel::Result<()> {
             byte_count bigint NOT NULL CHECK(byte_count >= 0),
             width integer NOT NULL CHECK(width > 0),
             height integer NOT NULL CHECK(height > 0),
-            FOREIGN KEY (site_id,source_id) REFERENCES media_sources(site_id,id),
+            FOREIGN KEY (site_id,source_id) REFERENCES media_sources(site_id,id) DEFERRABLE INITIALLY IMMEDIATE,
             PRIMARY KEY (site_id,source_id,profile)
         )
     ").statement().await?;
@@ -108,9 +108,9 @@ pub async fn migrate(tx: &mut Transaction<'_>) -> laravel::Result<()> {
             revision_id uuid NOT NULL,
             media_id uuid NOT NULL,
             source_id uuid NOT NULL,
-            FOREIGN KEY (site_id,revision_id) REFERENCES editorial_revisions(site_id,id),
+            FOREIGN KEY (site_id,revision_id) REFERENCES editorial_revisions(site_id,id) DEFERRABLE INITIALLY IMMEDIATE,
             PRIMARY KEY (site_id,revision_id,media_id,source_id),
-            FOREIGN KEY (site_id,media_id,source_id) REFERENCES media_sources(site_id,media_id,id)
+            FOREIGN KEY (site_id,media_id,source_id) REFERENCES media_sources(site_id,media_id,id) DEFERRABLE INITIALLY IMMEDIATE
         )
     ").statement().await?;
     tx.query("CREATE INDEX editorial_media_dependents ON editorial_revision_media(site_id,media_id,source_id,revision_id)").statement().await?;

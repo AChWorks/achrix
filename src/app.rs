@@ -46,6 +46,23 @@ pub fn configure_offline(
     )
 }
 
+pub fn configure_restore(
+    env: Env,
+    topology: Topology,
+    topology_path: PathBuf,
+    executable: PathBuf,
+) -> laravel::Result<ApplicationBuilder> {
+    let context = crate::lifecycle::RestoreContext(crate::lifecycle::SetupContext {
+        topology_path: topology_path.clone(),
+        executable,
+    });
+    Ok(
+        configure_offline(env, topology, topology_path)?.with_config(move |config, _| {
+            config.set(context);
+        }),
+    )
+}
+
 pub fn configure_setup(
     env: Env,
     topology: Topology,

@@ -139,13 +139,27 @@ async fn verify_initial_baseline(connection: &Connection) -> Result<()> {
     Ok(())
 }
 
-pub(crate) const RESTORE_RECEIPT_PREFIX: &str = "achrix-independent-restore-v1:";
+/// Destination-local receipt, owned by the exact logical enrollment.
+/// A pool is not an operation identity: independent restored sites must
+/// never overwrite one another's durable database/verification outcome.
+#[derive(Clone, Debug, Eq, PartialEq, db::FromRow)]
+pub(crate) struct RestoreReceipt {
+    pub sha256: String,
+    pub verified: bool,
+    pub session_idle_minutes: Option<i32>,
+}
 
-/// The owning metadata comment is written in the same native transaction
-/// as the restored database. Empty/uninitialized targets have no comment.
-pub(crate) async fn restore_receipt(connection: &Connection) -> Result<Option<String>> {
-    Ok(connection.query("SELECT coalesce(obj_description(to_regclass('public.achrix_ownership'),'pg_class'),'')::text")
-        .scalar::<String>().await?.filter(|value| !value.is_empty()))
+pub(crate) async fn restore_receipt(
+    connection: &Connection,
+    site: uuid::Uuid,
+) -> Result<Option<RestoreReceipt>> {
+    if !connection.schema().has_table("site_enrollments").await? {
+        return Ok(None);
+    }
+    let key = site.to_string();
+    db::query!(connection,
+        "SELECT restore_sha256 AS sha256, restore_verified AS verified, restore_session_idle_minutes AS session_idle_minutes FROM public.site_enrollments WHERE site_id={key}::uuid AND restore_sha256 IS NOT NULL")
+        .select_one_as().await
 }
 
 /// Do not let ordinary initial registration claim an empty publication root
@@ -162,20 +176,45 @@ pub(crate) async fn verified_restore(
 ) -> Result<Option<VerifiedRestore>> {
     let scope = Scope::Site(id);
     let connection = database_connection(scope)?;
-    let receipt = restore_receipt(&connection).await?;
-    let Some(receipt) = receipt.filter(|value| value.starts_with(RESTORE_RECEIPT_PREFIX)) else {
+    let Some(receipt) = restore_receipt(&connection, id).await? else {
         return Ok(None);
     };
-    let prefix = format!(
-        "{RESTORE_RECEIPT_PREFIX}{}:{id}:",
-        topology.identity(Scope::Control)
-    );
-    let metadata = receipt.strip_prefix(&prefix).and_then(|value| value.split_once(":verified:")).and_then(|(digest, idle)| {
-        if digest.len() != 64 || !digest.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)) { return None; }
-        let session_idle_minutes = if idle == "inherit" { None } else { Some(idle.parse::<i32>().ok().filter(|minutes| *minutes > 0)?) };
-        Some(VerifiedRestore { session_idle_minutes })
-    }).ok_or_else(|| Error::msg("Independent restore is not verified for this installation; complete the exact restore before registering the site"))?;
-    Ok(Some(metadata))
+    // A verified row belongs to an admitted physical owner/enrollment,
+    // not merely a matching digest or a user-supplied site identity.
+    verify_ready(topology, scope).await?;
+    if !receipt.verified {
+        return Err(Error::msg(
+            "Independent restore is not verified for this installation; complete the exact restore before registering the site",
+        ));
+    }
+    Ok(Some(VerifiedRestore {
+        session_idle_minutes: receipt.session_idle_minutes,
+    }))
+}
+
+/// Mark verification only on the exact retained database import. Reentry
+/// cannot acknowledge another site's receipt or changed archive/policy.
+pub(crate) async fn confirm_restore(
+    connection: &Connection,
+    site: uuid::Uuid,
+    database_identity: &str,
+    expected: &RestoreReceipt,
+) -> Result<()> {
+    let key = site.to_string();
+    let sha = &expected.sha256;
+    let idle = expected.session_idle_minutes;
+    connection.transaction(async |tx| {
+        if physical_identity(connection).await? != database_identity {
+            return Err(Error::msg("Restore PostgreSQL target changed before verification"));
+        }
+        let confirmed = db::query!(tx,
+            "UPDATE public.site_enrollments SET restore_verified=true WHERE site_id={key}::uuid AND restore_sha256={sha} AND restore_session_idle_minutes IS NOT DISTINCT FROM {idle} RETURNING restore_verified")
+            .scalar::<bool>().await?;
+        if confirmed != Some(true) {
+            return Err(Error::msg("Restore verification receipt is not confirmed; retry the exact capture"));
+        }
+        Ok(())
+    }).await
 }
 
 pub(crate) async fn verify_restore_registration(
@@ -208,19 +247,6 @@ pub(crate) async fn verify_restore_registration(
         ));
     }
     Ok(Some(restored))
-}
-
-/// An independent import must have a genuinely empty, independently owned
-/// target. Native initialization's empty history exception does not apply
-/// to an archive that creates its own history.
-pub(crate) async fn verify_empty_restore_target(connection: &Connection) -> Result<()> {
-    require_owned_role(connection).await?;
-    if connection.schema().has_table("migrations").await? {
-        return Err(Error::msg(
-            "Restore requires an empty target database, not an initialized migration history",
-        ));
-    }
-    verify_initial_baseline(connection).await
 }
 
 /// Inspect only the owning database and its native recorded migration progress.

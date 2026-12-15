@@ -4,11 +4,13 @@
 //! is installed from a verified private sibling stage. An exact transaction
 //! receipt and byte/link comparison distinguish a committed retry from
 //! unrelated retained data. No registration, access grant or activation.
-use super::{DATABASE, Manifest, PRIVATE, PUBLICATION, Postgres, open_capture, zip_error};
+use super::{
+    DATABASE, Manifest, PRIVATE, PUBLICATION, Postgres, open_capture, projection, zip_error,
+};
 use crate::{
-    config::topology::{SchemaKind, Scope, Topology, database_connection},
+    config::topology::{DatabaseTarget, SchemaKind, Scope, Topology, database_connection},
     digest,
-    lifecycle::OfflineMaintenance,
+    lifecycle::{self, RestoreContext},
     sites::{catalog, migrations, ownership, private_root},
 };
 use flate2::read::MultiGzDecoder;
@@ -239,6 +241,7 @@ impl RootStage {
     }
 
     fn inspect_target(&mut self, committed: bool) -> Result<()> {
+        self.retained = false;
         if fs::read_dir(&self.target)?.next().transpose()?.is_none() {
             return Ok(());
         }
@@ -274,7 +277,7 @@ impl RootStage {
 }
 
 struct Staged {
-    database: NamedTempFile,
+    sql: NamedTempFile,
     private: RootStage,
     publication: Option<RootStage>,
     _input: TempDir,
@@ -349,6 +352,8 @@ fn prepare(
                 .ok_or_else(|| Error::msg("Restore target has no parent"))?,
         )?;
     let database = unpack_component(&mut archive, &manifest, DATABASE, input.path())?;
+    let sql = projection::restore_sql(database.path(), &manifest.relations)?;
+    drop(database);
     let private_bytes = unpack_component(&mut archive, &manifest, PRIVATE, input.path())?;
     let private = RootStage::prepare(private_bytes.as_file(), private, ".achrix-site-owner", site)?;
     drop(private_bytes);
@@ -365,7 +370,7 @@ fn prepare(
         None => None,
     };
     Ok(Staged {
-        database,
+        sql,
         private,
         publication,
         _input: input,
@@ -392,62 +397,74 @@ fn checked(pg: &Postgres, mut command: Command, phase: &str) -> Result<()> {
     Ok(())
 }
 
-/// Generate SQL only from the already verified trusted custom dump. The
-/// native transaction commits the import AND exact destination receipt,
-/// making a lost response distinguishable from an unapplied operation.
+/// Import only the admitted site data into the native destination schema.
+/// The owner transaction retains FORCE RLS and validates every dependency
+/// before committing the exact enrollment receipt. No source DDL, grants,
+/// migration history or sequence state is applied.
 fn apply_database(
     pg: &Postgres,
-    database: &Path,
+    sql: &Path,
     observed: &str,
-    receipt: &str,
+    receipt: &ownership::RestoreReceipt,
     installation: Uuid,
     pool: Uuid,
     site: Uuid,
 ) -> Result<()> {
     pg.verify_query(TARGET_SQL, observed)?;
-    let parent = database.parent().expect("private restore input directory");
-    let schema_data = NamedTempFile::new_in(parent)?;
-    let constraints = NamedTempFile::new_in(parent)?;
-    for (output, sections) in [
-        (&schema_data, &["--section=pre-data", "--section=data"][..]),
-        (&constraints, &["--section=post-data"][..]),
-    ] {
-        let mut generate = Command::new("pg_restore");
-        generate
-            .args(["--no-owner", "--no-acl", "--exit-on-error"])
-            .args(sections)
-            .arg("--file")
-            .arg(output.path())
-            .arg(database);
-        checked(pg, generate, "restore preparation")?;
-    }
-    let mut apply = pg.command("psql");
-    // Receipt is assembled only from typed UUIDs and verified hex SHA-256.
-    // achrix_ownership is product-owned metadata, not transferred content.
     let epoch = ownership::INITIAL_PLACEMENT_EPOCH;
+    let sha = &receipt.sha256;
+    let idle = receipt
+        .session_idle_minutes
+        .map_or_else(|| "NULL".into(), |n| n.to_string());
     let marker = format!(
-        "INSERT INTO public.achrix_ownership (kind, identity, installation_id) VALUES ('site', '{pool}', '{installation}'); INSERT INTO public.site_enrollments (site_id, placement_epoch) VALUES ('{site}', {epoch}); COMMENT ON TABLE public.achrix_ownership IS '{receipt}'"
+        r"
+        DO $guard$ BEGIN
+            PERFORM 1 FROM public.achrix_ownership WHERE singleton
+              AND kind='site' AND identity='{pool}'::uuid
+              AND installation_id='{installation}'::uuid FOR UPDATE;
+            IF NOT FOUND OR public.achrix_current_site() IS DISTINCT FROM '{site}'::uuid THEN
+                RAISE EXCEPTION 'Restore physical pool or tenant context changed';
+            END IF;
+            IF EXISTS (SELECT 1 FROM public.site_enrollments) THEN
+                RAISE EXCEPTION 'Restore target enrollment is already retained';
+            END IF;
+        END $guard$;
+        INSERT INTO public.site_enrollments (site_id, placement_epoch, restore_sha256, restore_session_idle_minutes)
+            VALUES ('{site}', {epoch}, '{sha}', {idle});
+        SET CONSTRAINTS ALL DEFERRED;
+    "
     );
+    let validate = r"
+        SET CONSTRAINTS ALL IMMEDIATE;
+        DO $validate$ BEGIN
+            IF (SELECT count(*) FROM public.account_identity) <> 1
+              OR (SELECT count(*) FROM public.publication_state) <> 1
+              OR (SELECT count(*) FROM public.public_settings_state) <> 1
+              OR (SELECT count(*) FROM public.theme_state) <> 1
+              OR (SELECT last_id FROM public.account_identity) <
+                 (SELECT coalesce(max(id),0) FROM public.accounts)
+            THEN
+                RAISE EXCEPTION 'Incomplete site singleton or account allocator state';
+            END IF;
+        END $validate$;
+    ";
+    let mut apply = pg.command("psql");
     apply
         .args([
             "-X",
             "--quiet",
             "--single-transaction",
             "--set=ON_ERROR_STOP=1",
-            "--file",
+            "--set=VERBOSITY=terse",
+            "--set=SHOW_CONTEXT=never",
+            "--command",
         ])
-        .arg(schema_data.path())
-        .arg("--command")
         .arg(marker)
         .arg("--file")
-        .arg(constraints.path())
-        // ACLs are not portable. Never publish the restored definer
-        // function with PostgreSQL's default PUBLIC execute privilege.
-        .args([
-            "--command",
-            "REVOKE ALL ON FUNCTION public.achrix_lock_site(uuid,uuid,uuid,bigint,boolean) FROM PUBLIC",
-        ]);
-    checked(pg, apply, "restore transaction")
+        .arg(sql)
+        .arg("--command")
+        .arg(validate);
+    checked(pg, apply, "site data restore transaction")
 }
 
 /// The same verified target and archive envelope are used by review and
@@ -469,16 +486,17 @@ pub(crate) struct RestorePlan {
     control_database_identity: String,
     review_digest: String,
     phase: &'static str,
+    pool_pending_migrations: Vec<&'static str>,
     #[serde(skip)]
     input: File,
     #[serde(skip)]
     manifest: Manifest,
     #[serde(skip)]
-    current: Option<String>,
+    current: Option<ownership::RestoreReceipt>,
     #[serde(skip)]
-    database_receipt: String,
+    database_receipt: ownership::RestoreReceipt,
     #[serde(skip)]
-    verified_receipt: String,
+    verified_receipt: ownership::RestoreReceipt,
 }
 
 #[derive(Serialize)]
@@ -561,13 +579,8 @@ pub(crate) async fn review(site: Uuid, bundle: PathBuf, expected: String) -> Res
             "Restore input must be outside destination roots",
         ));
     }
-    let receipt = format!(
-        "{}{installation}:{site}:{expected}",
-        ownership::RESTORE_RECEIPT_PREFIX
-    );
-    let database_receipt = format!("{receipt}:database");
     let connection = database_connection(scope)?;
-    let current = ownership::restore_receipt(&connection).await?;
+    let current = ownership::restore_receipt(&connection, site).await?;
     let path = bundle.clone();
     let sha = expected.clone();
     let (input, manifest) = task::spawn_blocking(move || -> Result<_> {
@@ -577,34 +590,57 @@ pub(crate) async fn review(site: Uuid, bundle: PathBuf, expected: String) -> Res
     })
     .await??;
     validate_manifest(&manifest, site, installation, publication_root.is_some())?;
-    let verified_receipt = format!(
-        "{receipt}:verified:{}",
-        manifest
-            .session_idle_minutes
-            .map(|n| n.to_string())
-            .unwrap_or_else(|| "inherit".into())
-    );
-    let phase = if current.as_deref() == Some(&database_receipt) {
+    let database_receipt = ownership::RestoreReceipt {
+        sha256: expected.clone(),
+        verified: false,
+        session_idle_minutes: manifest.session_idle_minutes,
+    };
+    let verified_receipt = ownership::RestoreReceipt {
+        verified: true,
+        ..database_receipt.clone()
+    };
+    let phase = if current.as_ref() == Some(&database_receipt) {
         "database_committed"
-    } else if current.as_deref() == Some(&verified_receipt) {
+    } else if current.as_ref() == Some(&verified_receipt) {
         "verified"
     } else {
-        if current
-            .as_deref()
-            .is_some_and(|r| r.starts_with(ownership::RESTORE_RECEIPT_PREFIX))
-        {
+        if current.is_some() {
             return Err(Error::msg(
                 "Destination restore receipt differs from the exact capture",
             ));
         }
         "empty"
     };
-    if phase == "empty" {
-        ownership::verify_empty_restore_target(&connection).await?;
-    } else {
-        ownership::verify_ready(topology, scope).await?;
+    let (progress, enrolled) = ownership::inspect_site_preparation(
+        &connection,
+        topology,
+        site,
+        false,
+        true,
+        ownership::INITIAL_PLACEMENT_EPOCH,
+    )
+    .await?;
+    if enrolled != (phase != "empty") || (enrolled && !progress.ready()) {
+        return Err(Error::msg(
+            "Restore target has unrelated or incomplete retained enrollment",
+        ));
     }
-    crate::sites::runtime::preflight(topology, topology.site_data_pool(site)?, &connection).await?;
+    if progress.ready() {
+        ownership::verify_runtime_profile(topology, site).await?;
+        if projection::inspect(&connection).await? != manifest.relations {
+            return Err(Error::msg(
+                "Destination portable schema differs from capture",
+            ));
+        }
+    } else {
+        crate::sites::runtime::preflight(topology, topology.site_data_pool(site)?, &connection)
+            .await?;
+        crate::app::verify_migration_artifact(
+            topology,
+            topology.database_target(scope)?,
+            &config.app.base_path,
+        )?;
+    }
     inspect_root(&private_root, phase != "empty")?;
     if let Some(root) = &publication_root {
         inspect_root(root, phase != "empty")?;
@@ -641,6 +677,7 @@ pub(crate) async fn review(site: Uuid, bundle: PathBuf, expected: String) -> Res
         control_database_identity,
         review_digest,
         phase,
+        pool_pending_migrations: progress.pending().to_vec(),
         input,
         manifest,
         current,
@@ -656,9 +693,16 @@ pub(crate) async fn restore(
     expected_review: Option<&str>,
 ) -> Result<Restored> {
     let config = laravel::config();
-    if config.get::<OfflineMaintenance>().is_none() {
+    let context = config.get::<RestoreContext>().ok_or_else(|| {
+        Error::msg("Run restore directly through the protected offline host command")
+    })?;
+    let path = &context.0.topology_path;
+    let topology = config.section::<Topology>();
+    let mut runtime = lifecycle::runtime_lease(path, true)?;
+    let mut lock = lifecycle::lock(path)?;
+    if Topology::load(path)?.revision() != topology.revision() {
         return Err(Error::msg(
-            "Run restore directly through the protected offline host command",
+            "Protected topology changed; review the destination again",
         ));
     }
     let reviewed = review(site, bundle, expected).await?;
@@ -667,20 +711,12 @@ pub(crate) async fn restore(
             "Restore review changed; review the current selected destination again",
         ));
     }
-    let topology = config.section::<Topology>();
     let scope = Scope::Site(site);
     let connection = database_connection(scope)?;
-    if ownership::physical_identity(&connection).await? != reviewed.database_identity
-        || ownership::physical_identity(&db::connection("control")?).await?
-            != reviewed.control_database_identity
-        || ownership::restore_receipt(&connection).await? != reviewed.current
-    {
-        return Err(Error::msg("Restore PostgreSQL target changed since review"));
-    }
-    // Keep the original directory inode leased until root installation and
-    // verification finish. The unregistered replacement must not be served
-    // before deliberate binding/registration and ingress activation.
-    let _readers = reviewed
+    let control = db::connection("control")?;
+    // Keep the destination directory inode leased until installation and
+    // verification. A fresh lease is taken after native pool preparation.
+    let mut readers = reviewed
         .publication_root
         .as_deref()
         .map(publication_reader_lease)
@@ -690,26 +726,10 @@ pub(crate) async fn restore(
     let verified_receipt = reviewed.verified_receipt.clone();
     let installation = reviewed.installation;
     let pool = topology.site_data_pool(site)?;
+    let relations = reviewed.manifest.relations.clone();
     let private = reviewed.private_root.clone();
     let publication = reviewed.publication_root.clone();
-    let observed: String = connection
-        .query(TARGET_SQL)
-        .scalar()
-        .await?
-        .ok_or_else(|| Error::msg("Cannot observe destination PostgreSQL identity"))?;
-    // Repeat the same owning admission after reviewing the archive and
-    // target identities, before any destination database or root effect.
-    if catalog::dedicated_placement(topology, site)
-        .await?
-        .is_some()
-    {
-        return Err(Error::msg(
-            "Restore target is already registered; retained site unchanged",
-        ));
-    }
-    let pg = Postgres::new(topology.site_database_url(site)?)?;
-    let expected_receipt = database_receipt.clone();
-    let (private, publication, pg, observed) = task::spawn_blocking(move || -> Result<_> {
+    let mut staged = task::spawn_blocking(move || -> Result<_> {
         let mut staged = prepare(
             site,
             reviewed.input,
@@ -721,35 +741,92 @@ pub(crate) async fn restore(
         if let Some(publication) = &mut staged.publication {
             publication.inspect_target(committed)?;
         }
-        if !committed {
-            apply_database(
-                &pg,
-                staged.database.path(),
-                &observed,
-                &database_receipt,
-                installation,
-                pool,
-                site,
-            )?;
-        }
-        Ok((staged.private, staged.publication, pg, observed))
+        Ok(staged)
     })
     .await??;
+    if !reviewed.pool_pending_migrations.is_empty() {
+        // Use the ordinary separately admitted migration child, not a
+        // second migrator or a lock bypass. Re-admit everything before
+        // applying site data. A lost response retains only native schema.
+        drop(readers);
+        drop(lock);
+        drop(runtime);
+        lifecycle::migrate_physical(
+            &context.0,
+            topology,
+            DatabaseTarget::SitePool(pool),
+            Some(&reviewed.database_identity),
+            true,
+        )
+        .await?;
+        runtime = lifecycle::runtime_lease(path, true)?;
+        lock = lifecycle::lock(path)?;
+        readers = reviewed
+            .publication_root
+            .as_deref()
+            .map(publication_reader_lease)
+            .transpose()?;
+    }
+    // Hold the leases, including during native import and verification.
+    let (_runtime, _lock, _readers) = (runtime, lock, readers);
+    if Topology::load(path)?.revision() != topology.revision()
+        || ownership::physical_identity(&connection).await? != reviewed.database_identity
+        || ownership::physical_identity(&control).await? != reviewed.control_database_identity
+        || ownership::restore_receipt(&connection, site).await? != reviewed.current
+    {
+        return Err(Error::msg("Restore PostgreSQL target changed since review"));
+    }
+    // Use the same Control claim gate as registration. It prevents
+    // independent operator invocations from enrolling the selected site
+    // during the separately committed native database and root effects.
+    let observed: String = connection
+        .query(TARGET_SQL)
+        .scalar()
+        .await?
+        .ok_or_else(|| Error::msg("Cannot observe destination PostgreSQL identity"))?;
+    let pg = Postgres::for_capture(topology.site_database_url(site)?, site)?;
+    let expected_receipt = database_receipt.clone();
+    control.transaction(async |tx| {
+        tx.query("SELECT singleton FROM public.achrix_ownership WHERE singleton FOR UPDATE")
+            .scalar::<bool>().await?.ok_or_else(|| Error::msg("Missing Control ownership"))?;
+        if catalog::dedicated_placement_on(&control, topology, site).await?.is_some() {
+            return Err(Error::msg("Restore target is already registered; retained site unchanged"));
+        }
+        let (progress, enrolled) = ownership::inspect_site_preparation(
+            &connection, topology, site, false, false, ownership::INITIAL_PLACEMENT_EPOCH,
+        ).await?;
+        if !progress.ready() || enrolled != committed
+            || ownership::restore_receipt(&connection, site).await? != reviewed.current
+        {
+            return Err(Error::msg("Restore enrollment or migration state changed since review"));
+        }
+        ownership::verify_runtime_profile(topology, site).await?;
+        if projection::inspect(&connection).await? != relations {
+            return Err(Error::msg("Destination portable schema differs from capture"));
+        }
+        let (private, publication) = task::spawn_blocking(move || -> Result<_> {
+            staged.private.inspect_target(committed)?;
+            if let Some(publication) = &mut staged.publication {
+                publication.inspect_target(committed)?;
+            }
+            if !committed {
+                apply_database(&pg, staged.sql.path(), &observed, &database_receipt,
+                    installation, pool, site)?;
+            }
+            Ok((staged.private, staged.publication))
+        }).await??;
     // Re-observe native transaction and retained history before publishing
     // either root. On interruption, the same capture can resume; unrelated
     // target data never qualifies as a committed retry.
     ownership::verify_ready(topology, scope).await?;
-    let observed_receipt = ownership::restore_receipt(&connection).await?;
-    if observed_receipt.as_deref() != Some(expected_receipt.as_str())
-        && observed_receipt.as_deref() != Some(verified_receipt.as_str())
+    let observed_receipt = ownership::restore_receipt(&connection, site).await?;
+    if observed_receipt.as_ref() != Some(&expected_receipt)
+        && observed_receipt.as_ref() != Some(&verified_receipt)
     {
         return Err(Error::msg(
             "Destination restore transaction receipt differs; inspect retained database before proceeding",
         ));
     }
-    connection
-        .transaction(async |tx| crate::sites::runtime::provision(tx, topology, pool).await)
-        .await?;
     ownership::verify_runtime_profile(topology, site).await?;
     task::spawn_blocking(move || -> Result<()> {
         private.install()?;
@@ -766,22 +843,24 @@ pub(crate) async fn restore(
     // Commit only the completion marker after both installed roots and
     // their owning references have been checked. The site is still not
     // registered. Reentry can reconstruct either phase without clobber.
-    let marker = format!("COMMENT ON TABLE public.achrix_ownership IS '{verified_receipt}'");
-    task::spawn_blocking(move || -> Result<()> {
-        pg.verify_query(TARGET_SQL, &observed)?;
-        let mut apply = pg.command("psql");
-        apply
-            .args(["-X", "--quiet", "--set=ON_ERROR_STOP=1", "--command"])
-            .arg(marker);
-        checked(&pg, apply, "restore verification receipt")
-    })
-    .await??;
-    if ownership::restore_receipt(&connection).await?.as_deref() != Some(verified_receipt.as_str())
+    ownership::confirm_restore(
+        &connection,
+        site,
+        &reviewed.database_identity,
+        &verified_receipt,
+    )
+    .await?;
+    if ownership::restore_receipt(&connection, site)
+        .await?
+        .as_ref()
+        != Some(&verified_receipt)
     {
         return Err(Error::msg(
             "Restore verification receipt is not confirmed; retry the exact capture",
         ));
     }
+        Ok(())
+    }).await?;
     let access = crate::accounts::inspect_initial_accounts(site, true).await?;
     let access = if matches!(
         access,

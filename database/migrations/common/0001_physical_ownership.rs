@@ -13,7 +13,14 @@ pub async fn migrate(tx: &mut Transaction<'_>) -> laravel::Result<()> {
     if matches!(target.target, crate::config::topology::DatabaseTarget::SitePool(_)) {
         // Physical schema initialization does not claim a logical site.
         // Enrollment and its initial domain state belong to registration.
-        tx.query("CREATE TABLE site_enrollments (site_id uuid PRIMARY KEY, placement_epoch bigint NOT NULL CHECK (placement_epoch > 0))").statement().await?;
+        tx.query(r"CREATE TABLE site_enrollments (
+            site_id uuid PRIMARY KEY,
+            placement_epoch bigint NOT NULL CHECK (placement_epoch > 0),
+            restore_sha256 text CHECK (restore_sha256 ~ '^[0-9a-f]{64}$'),
+            restore_verified boolean NOT NULL DEFAULT false,
+            restore_session_idle_minutes integer CHECK (restore_session_idle_minutes > 0),
+            CHECK (restore_sha256 IS NOT NULL OR (NOT restore_verified AND restore_session_idle_minutes IS NULL))
+        )").statement().await?;
         // Default ownership is transaction-local, never inferred from a
         // connection, session-wide setting or the first physical enrollment.
         tx.query(laravel::db::AssertSqlSafe(format!("CREATE FUNCTION public.achrix_current_site() RETURNS uuid LANGUAGE sql STABLE SET search_path = pg_catalog AS $${}$$",crate::sites::runtime::CURRENT_SITE_BODY))).statement().await?;

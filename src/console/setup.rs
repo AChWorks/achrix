@@ -13,9 +13,7 @@ use laravel::{
     Application, Error, Result,
     console::{Console, command},
     db,
-    process::Process,
 };
-use std::ffi::OsString;
 use uuid::Uuid;
 
 struct Observed {
@@ -521,33 +519,7 @@ async fn migrate(
 ) -> Result<()> {
     let target = topology.database_target(scope)?;
     console.step(format!("Applying native migrations: {}", target.key()));
-    // The same executable's supported native command acquires the existing
-    // lifecycle lock and verifies the selected owning database before writes.
-    // No shell, undocumented framework internals or second migration engine.
-    let args = [
-        context.executable.as_os_str().to_owned(),
-        OsString::from("migrate"),
-        OsString::from("--force"),
-        OsString::from("--no-interaction"),
-    ];
-    let result =
-        Process::new(args)
-            .path(std::env::current_dir().map_err(|e| {
-                Error::msg(format!("Cannot locate operator working directory: {e}"))
-            })?)
-            .env("ACHRIX_TOPOLOGY_FILE", context.topology_path.as_os_str())
-            .env("ACHRIX_MIGRATION_TARGET", target.key())
-            .env("ACHRIX_EXPECT_TOPOLOGY_REVISION", topology.revision())
-            .forever()
-            .run()
-            .await?;
-    if result.failed() {
-        return Err(Error::msg(format!(
-            "{} migration incomplete. Run setup again after resolving the native error: {}",
-            target.key(),
-            result.error_output().trim()
-        )));
-    }
+    lifecycle::migrate_physical(context, topology, target, None, false).await?;
     console.success(format!(
         "{}: native migration command completed",
         target.key()

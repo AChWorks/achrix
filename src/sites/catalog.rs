@@ -308,7 +308,7 @@ pub async fn register(
     let candidates = all().await?;
     validate_claim(topology, &key, public, management, &candidates)?;
     let owner = topology.connection(Scope::Site(id))?;
-    let (progress, enrolled) = super::ownership::inspect_site_preparation(
+    let (progress, _) = super::ownership::inspect_site_preparation(
         &owner,
         topology,
         id,
@@ -323,17 +323,6 @@ pub async fn register(
         ));
     }
     super::ownership::verify_runtime_profile(topology, id).await?;
-    let restored = if existing.is_none() && enrolled {
-        super::ownership::verify_restore_registration(topology, id).await?
-    } else {
-        None
-    };
-    if restored.is_some() {
-        // The restored roots must exist. Never initialize a new empty root
-        // in place of a previously verified retained restore.
-        super::private_root::verify(topology, id)?;
-        super::private_root::verify_publication(topology, id)?;
-    }
     let pp = public.base_path();
     let mp = management.base_path();
     connection.transaction(async |tx| {
@@ -349,12 +338,29 @@ pub async fn register(
         }
         let candidates:Vec<Site>=tx.query("SELECT id::text AS id, public_origin, public_base_path, management_origin, management_base_path, enabled, preview_origin FROM sites ORDER BY id").select_as().await?;
         validate_claim(topology, &key, public, management, &candidates)?;
+        let current = find(&key).await?;
+        let (progress, enrolled) = super::ownership::inspect_site_preparation(
+            &owner, topology, id, current.is_some(), false, observed_epoch,
+        ).await?;
+        if !progress.ready() {
+            return Err(Error::msg("Incomplete migration state; initialize the physical pool first"));
+        }
+        let restored = if current.is_none() && enrolled {
+            super::ownership::verify_restore_registration(topology, id).await?
+        } else {
+            None
+        };
         if restored.is_some() {
+            // An interrupted import cannot be mistaken for an ordinary
+            // empty initial enrollment. Reobserve under the Control gate.
+            super::private_root::verify(topology, id)?;
+            super::private_root::verify_publication(topology, id)?;
+
             crate::publication::store::verify_transferred_projection(
                 topology, id, public, management, preview, &candidates
             ).await?;
         }
-        if existing.is_some() {
+        if current.is_some() {
             super::private_root::reconcile(topology, id)?;
         } else {
             super::private_root::initialize(topology, id)?;
@@ -363,7 +369,7 @@ pub async fn register(
         // Logical enrollment is a separate, idempotent physical transaction,
         // under the same Control claim. An interruption may leave the exact
         // prepared enrollment, never a competing committed registration.
-        if existing.is_none() {
+        if current.is_none() {
             super::ownership::enroll_initial(topology, id, observed_epoch).await?;
         } else {
             super::ownership::verify_ready(topology, Scope::Site(id)).await?;

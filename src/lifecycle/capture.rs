@@ -22,10 +22,11 @@ use tempfile::NamedTempFile;
 use uuid::Uuid;
 use zip::{CompressionMethod, ZipArchive, ZipWriter, write::SimpleFileOptions};
 
+mod projection;
 mod restore;
 pub(crate) use restore::{restore, review as review_restore};
 
-const FORMAT: &str = "achrix-site-capture-v3";
+const FORMAT: &str = "achrix-site-capture-v4";
 const DATABASE: &str = "site.dump";
 const PRIVATE: &str = "private.tar.gz";
 const PUBLICATION: &str = "publication.tar.gz";
@@ -67,6 +68,7 @@ struct Manifest {
     build: Build,
     postgres_version: String,
     migrations: Vec<String>,
+    relations: Vec<projection::Relation>,
     components: BTreeMap<String, Component>,
 }
 
@@ -199,7 +201,8 @@ fn write_bundle(
     postgres: Postgres,
     observed: String,
 ) -> Result<Capture> {
-    postgres.verify_query(IDENTITY_SQL, &observed)?;
+    let selected_identity = format!("{IDENTITY_SQL} AND site_id='{}'::uuid", manifest.site);
+    postgres.verify_query(&selected_identity, &observed)?;
     postgres.verify_query(
         "SELECT json_build_object('site',public.achrix_current_site()::text)::text",
         &serde_json::json!({"site": manifest.site}).to_string(),
@@ -209,16 +212,7 @@ fn write_bundle(
     {
         let mut archive = ZipWriter::new(pending.as_file_mut());
         let mut dump = postgres.command("pg_dump");
-        // Destination-local physical authority is never portable content.
-        dump.args([
-            "--format=custom",
-            "--enable-row-security",
-            "--no-owner",
-            "--no-acl",
-            "--no-comments",
-            "--exclude-table-data=public.achrix_ownership",
-            "--exclude-table-data=public.site_enrollments",
-        ]);
+        projection::dump_arguments(&mut dump, &manifest.relations);
         manifest.components.insert(
             DATABASE.into(),
             component(&mut archive, DATABASE, dump, Some(&postgres))?,
@@ -304,6 +298,7 @@ fn open_capture<'a>(
             "Site capture manifest/component inventory differs",
         ));
     }
+    projection::validate_inventory(&manifest.relations)?;
     let mut names = std::collections::BTreeSet::new();
     for index in 0..archive.len() {
         let entry = archive.by_index(index).map_err(zip_error)?;
@@ -466,8 +461,9 @@ pub(crate) async fn capture(
     if ownership::physical_identity(&connection).await? != reviewed.database_identity {
         return Err(Error::msg("Capture PostgreSQL target changed since review"));
     }
+    let selected_identity = format!("{IDENTITY_SQL} AND site_id='{site}'::uuid");
     let observed: String = connection
-        .query(IDENTITY_SQL)
+        .query(laravel::db::AssertSqlSafe(selected_identity))
         .scalar()
         .await?
         .ok_or_else(|| Error::msg("Cannot observe selected PostgreSQL identity"))?;
@@ -498,6 +494,7 @@ pub(crate) async fn capture(
             .into_iter()
             .map(str::to_owned)
             .collect(),
+        relations: projection::inspect(&connection).await?,
         components: BTreeMap::new(),
     };
     task::spawn_blocking(move || {

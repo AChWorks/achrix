@@ -1,11 +1,12 @@
 // SPDX-License-Identifier: MPL-2.0
 //! Protected host lifecycle, shared by native commands and guided setup.
 use crate::{
-    config::topology::Topology,
+    config::topology::{DatabaseTarget, Topology},
     sites::{binding::Binding, catalog},
 };
-use laravel::{Error, Result};
+use laravel::{Error, Result, process::Process};
 use std::{
+    ffi::OsString,
     fs::{File, OpenOptions},
     path::{Path, PathBuf},
 };
@@ -54,6 +55,54 @@ pub fn build_info() -> BuildInfo {
 pub(crate) struct SetupContext {
     pub topology_path: PathBuf,
     pub executable: PathBuf,
+}
+
+/// Actual restore execution owns its offline lease and may release it for
+/// the separately admitted native migration child. No command bypasses it.
+#[derive(Clone)]
+pub(crate) struct RestoreContext(pub SetupContext);
+
+/// Reuse the native migrator for guided setup and destination preparation.
+/// The caller releases its host locks before invoking the child.
+pub(crate) async fn migrate_physical(
+    context: &SetupContext,
+    topology: &Topology,
+    target: DatabaseTarget,
+    expected_database: Option<&str>,
+    offline: bool,
+) -> Result<()> {
+    let args = [
+        context.executable.as_os_str().to_owned(),
+        OsString::from("migrate"),
+        OsString::from("--force"),
+        OsString::from("--no-interaction"),
+    ];
+    let mut process =
+        Process::new(args)
+            .path(std::env::current_dir().map_err(|e| {
+                Error::msg(format!("Cannot locate operator working directory: {e}"))
+            })?)
+            .env("ACHRIX_TOPOLOGY_FILE", context.topology_path.as_os_str())
+            .env("ACHRIX_MIGRATION_TARGET", target.key())
+            .env("ACHRIX_EXPECT_TOPOLOGY_REVISION", topology.revision())
+            .remove_env("ACHRIX_EXPECT_DATABASE_IDENTITY")
+            .remove_env("ACHRIX_OFFLINE_MIGRATION")
+            .forever();
+    if let Some(expected) = expected_database {
+        process = process.env("ACHRIX_EXPECT_DATABASE_IDENTITY", expected);
+    }
+    if offline {
+        process = process.env("ACHRIX_OFFLINE_MIGRATION", "1");
+    }
+    let result = process.run().await?;
+    if result.failed() {
+        return Err(Error::msg(format!(
+            "{} migration incomplete; resolve the native error and retry: {}",
+            target.key(),
+            result.error_output().trim()
+        )));
+    }
+    Ok(())
 }
 
 /// The existing single-host lock serializes every native mutation phase.

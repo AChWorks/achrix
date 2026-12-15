@@ -12,7 +12,7 @@ pub async fn migrate(tx: &mut Transaction<'_>) -> laravel::Result<()> {
             released_at timestamptz,
             released_by text,
             PRIMARY KEY (site_id,id),
-            FOREIGN KEY (site_id,content_id) REFERENCES editorial_content(site_id,id),
+            FOREIGN KEY (site_id,content_id) REFERENCES editorial_content(site_id,id) DEFERRABLE INITIALLY IMMEDIATE,
             CHECK ((released_at IS NULL) = (released_by IS NULL))
         );
     ").statement().await?;

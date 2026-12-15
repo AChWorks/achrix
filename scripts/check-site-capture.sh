@@ -79,15 +79,29 @@ test "$(sha256sum "$d/site.zip" | cut -d' ' -f1)" = "$sha"
 # well. Only our generated, already verified fixture is extracted here.
 export CAPTURE_PROOF="$d"
 python3 - <<'PY'
-import json,os,pathlib,shutil,zipfile
+import json,os,pathlib,shutil,subprocess,tempfile,zipfile
 d=pathlib.Path(os.environ['CAPTURE_PROOF'])
 with zipfile.ZipFile(d/'site.zip') as z:
     m=json.loads(z.read('manifest.json'))
     assert set(z.namelist())=={'manifest.json','site.dump','private.tar.gz','publication.tar.gz'}
     assert m['site']==os.environ['SITE_A'] and m['source_installation']==os.environ['CONTROL_ID']
-    assert m['format']=='achrix-site-capture-v3' and m['session_idle_minutes']==480
+    assert m['format']=='achrix-site-capture-v4' and m['session_idle_minutes']==480
     assert set(m['components'])=={'site.dump','private.tar.gz','publication.tar.gz'}
     assert 'database_url' not in json.dumps(m) and 'APP_KEY' not in json.dumps(m)
+    with tempfile.NamedTemporaryFile(dir=d) as dump:
+        with z.open('site.dump') as src:
+            shutil.copyfileobj(src,dump)
+        dump.flush()
+        entries=[line.split() for line in subprocess.check_output(
+            ['pg_restore','--list',dump.name],text=True).splitlines()
+            if line.strip() and not line.startswith(';')]
+    assert all(entry[3:6]==['TABLE','DATA','public'] for entry in entries)
+    names=[entry[6] for entry in entries]
+    assert len(names)==len(set(names))
+    assert sorted(names)==[relation['name'] for relation in m['relations']]
+    assert not {'achrix_ownership','site_enrollments','migrations'} & set(names)
+    assert 'account_identity' in names
+
     with zipfile.ZipFile(d/'tampered.zip','w',allowZip64=True) as bad:
         for name in z.namelist():
             with z.open(name) as src,bad.open(name,'w',force_zip64=True) as out:
@@ -249,7 +263,19 @@ expect_failure restore-stale-review "Restore review changed" "$app" achrix:resto
 # transaction, using the same directory lease as the actual static adapter.
 expect_failure restore-reader-busy "Drain destination publication readers" flock --shared "$d/destination/publication" "$app" achrix:restore-site --site "$SITE_A" --bundle "$d/site.zip" --sha256 "$sha"
 test "$(admin -At -d "$new_site" -c "SELECT to_regclass('achrix_ownership') IS NULL")" = t
+# An independently prepared pool keeps its own native history, grants
+# and sequence state; an empty logical site can restore without reinitializing it.
+destination_pool="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["sites"][0]["data_pool_id"])' "$ACHRIX_TOPOLOGY_FILE")"
+ACHRIX_MIGRATION_TARGET="site-pool:$destination_pool" "$app" migrate --force
+test "$(admin -At -d "$new_site" -c 'SELECT count(*) FROM site_enrollments')" = 0
+test "$(admin -At -d "$new_site" -c 'SELECT count(*) FROM account_identity')" = 0
+pool_state() {
+    admin -At -d "$new_site" -c "SELECT jsonb_build_object('owner',(SELECT to_jsonb(o) FROM achrix_ownership o),'history',(SELECT jsonb_agg(to_jsonb(m) ORDER BY id) FROM migrations m),'sequences',(SELECT jsonb_agg(to_jsonb(s) ORDER BY sequencename) FROM pg_sequences s WHERE schemaname='public'),'grants',(SELECT jsonb_agg(jsonb_build_array(relname,relacl) ORDER BY relname) FROM pg_class WHERE relnamespace='public'::regnamespace))"
+}
+pool_before="$(pool_state)"
 "$app" achrix:restore-site --site "$SITE_A" --bundle "$d/site.zip" --sha256 "$sha" --expected-review "$restore_review" --json >"$d/restore-result.json"
+test "$(pool_state)" = "$pool_before"
+echo 'PASS: data-only restore preserves destination owner, native history, sequences and grants'
 python3 - "$d/restore-result.json" "$sha" "$restore_review" <<'PYRESTORE'
 import json,sys
 p=json.load(open(sys.argv[1]))
@@ -262,15 +288,14 @@ test "$(admin -At -d "$new_site" -c 'SELECT installation_id FROM achrix_ownershi
 test "$(admin -At -d "$new_site" -c 'SELECT site_id||chr(58)||placement_epoch FROM site_enrollments')" = "$SITE_A:1"
 echo 'PASS: exact native restore review, stale review refusal, reader drain before database effect and structured completion'
 test "$(admin -At -d "$new_control" -c 'SELECT count(*) FROM sites')" = 0
-test "$(admin -At -d "$new_site" -c "SELECT obj_description('public.achrix_ownership'::regclass,'pg_class')")" = "achrix-independent-restore-v1:40000000-0000-4000-8000-000000000001:$SITE_A:$sha:verified:480"
+test "$(admin -At -d "$new_site" -c "SELECT restore_sha256||':'||restore_verified::text||':'||restore_session_idle_minutes FROM site_enrollments WHERE site_id='$SITE_A'")" = "$sha:true:480"
+test "$(admin -At -d "$new_site" -c "SELECT obj_description('public.achrix_ownership'::regclass,'pg_class') IS NULL")" = t
 restore
 # Model the durable boundary after database/private commit and before
 # publication-root installation. Move only our disposable restored fixture.
 mv "$d/destination/publication" "$d/destination/interrupted-publication"
 mkdir "$d/destination/publication"
-admin -d "$new_site" -v receipt="achrix-independent-restore-v1:40000000-0000-4000-8000-000000000001:$SITE_A:$sha:database" <<'SQL' >/dev/null
-COMMENT ON TABLE public.achrix_ownership IS :'receipt';
-SQL
+admin -d "$new_site" -c "UPDATE site_enrollments SET restore_verified=false WHERE site_id='$SITE_A' AND restore_sha256='$sha'" >/dev/null
 expect_failure restore-incomplete-registration "Independent restore is not verified" "$app" achrix:register-site "$SITE_A" --public-origin https://a.example.test --management-origin https://manage-a.example.test
 test "$(admin -At -d "$new_control" -c 'SELECT count(*) FROM sites')" = 0
 test ! -e "$d/destination/publication/.achrix-publication-owner"
@@ -290,16 +315,16 @@ def query(database,sql):
 a=os.environ['FIXTURE_PREFIX']+'_a'; b=os.environ['CAPTURE_NEW_SITE']
 tables=query(a,"SELECT tablename FROM pg_tables WHERE schemaname='public' ORDER BY tablename").splitlines()
 assert tables==query(b,"SELECT tablename FROM pg_tables WHERE schemaname='public' ORDER BY tablename").splitlines()
-# Physical ownership and enrollment are destination-local in Capture v3.
-# Verify them explicitly above, rather than expecting source row equality.
+# Physical ownership, enrollment and native history belong to the
+# destination; their unchanged state is verified independently above.
 assert query(a,"SELECT identity FROM achrix_ownership") != query(b,"SELECT identity FROM achrix_ownership")
 assert query(a,"SELECT installation_id FROM achrix_ownership") != query(b,"SELECT installation_id FROM achrix_ownership")
-portable_tables=[table for table in tables if table not in ('achrix_ownership','site_enrollments')]
+portable_tables=[table for table in tables if table not in ('achrix_ownership','site_enrollments','migrations')]
 for table in portable_tables:
     ident='"'+table.replace('"','""')+'"'
     sql=f"SELECT md5(coalesce(string_agg(to_jsonb(t)::text, E'\\n' ORDER BY to_jsonb(t)::text),'')) FROM public.{ident} t"
     assert query(a,sql)==query(b,sql),table
-assert query(a,"SELECT coalesce(string_agg(sequencename||':'||coalesce(last_value::text,'null'),',' ORDER BY sequencename),'') FROM pg_sequences WHERE schemaname='public'")==query(b,"SELECT coalesce(string_agg(sequencename||':'||coalesce(last_value::text,'null'),',' ORDER BY sequencename),'') FROM pg_sequences WHERE schemaname='public'")
+assert query(b,"SELECT count(*) FROM migrations")=='11'
 for name in ('editorial_revisions','media_sources','theme_revisions','publication_generations','accounts'):
     assert int(query(a,f'SELECT count(*) FROM {name}'))>0,name
 assert query(b,"SELECT to_regclass('interactive_sessions') IS NULL AND to_regclass('shared_credentials') IS NULL")=='t'
@@ -317,7 +342,7 @@ def inspect(root):
     return entries,sorted(sorted(paths) for paths in links.values() if len(paths)>1)
 for old,new in [('a','private'),('publication-a','publication')]:
     assert inspect(source/old)==inspect(d/'destination'/new),old
-print(f'PASS: product independent restore, {len(portable_tables)} exact portable table snapshots, destination-local physical identity, sequence state, owned file bytes, symbolic and hard-link relations')
+print(f'PASS: product independent restore, {len(portable_tables)} exact portable table snapshots, destination-local physical identity, native history and sequence state, owned file bytes, symbolic and hard-link relations')
 PY
 readarray -t bindings < <(python3 - <<'PY'
 import json,os,pathlib

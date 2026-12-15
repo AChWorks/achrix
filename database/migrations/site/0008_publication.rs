@@ -15,8 +15,8 @@ pub async fn migrate(tx:&mut Transaction<'_>)->laravel::Result<()>{
             parent uuid NOT NULL,
             segment text NOT NULL,
             child uuid NOT NULL,
-            FOREIGN KEY (site_id,parent) REFERENCES publication_nodes(site_id,id),
-            FOREIGN KEY (site_id,child) REFERENCES publication_nodes(site_id,id),
+            FOREIGN KEY (site_id,parent) REFERENCES publication_nodes(site_id,id) DEFERRABLE INITIALLY IMMEDIATE,
+            FOREIGN KEY (site_id,child) REFERENCES publication_nodes(site_id,id) DEFERRABLE INITIALLY IMMEDIATE,
             PRIMARY KEY (site_id,parent,segment),
             CHECK(parent<>child)
         )
@@ -32,7 +32,7 @@ pub async fn migrate(tx:&mut Transaction<'_>)->laravel::Result<()>{
             activated_at timestamptz,
             retired_at timestamptz,
             PRIMARY KEY (site_id,id),
-            FOREIGN KEY (site_id,root_id) REFERENCES publication_nodes(site_id,id)
+            FOREIGN KEY (site_id,root_id) REFERENCES publication_nodes(site_id,id) DEFERRABLE INITIALLY IMMEDIATE
         )
     ").statement().await?;
     tx.query("CREATE INDEX publication_generation_roots ON publication_generations(site_id,root_id)").statement().await?;
@@ -42,7 +42,7 @@ pub async fn migrate(tx:&mut Transaction<'_>)->laravel::Result<()>{
             intent_version bigint NOT NULL DEFAULT 0,
             active_generation uuid,
             PRIMARY KEY (site_id),
-            FOREIGN KEY (site_id,active_generation) REFERENCES publication_generations(site_id,id)
+            FOREIGN KEY (site_id,active_generation) REFERENCES publication_generations(site_id,id) DEFERRABLE INITIALLY IMMEDIATE
         )
     ").statement().await?;
     tx.query(r"
@@ -59,9 +59,9 @@ pub async fn migrate(tx:&mut Transaction<'_>)->laravel::Result<()>{
             archive_page integer CHECK(archive_page > 0),
             dirty boolean GENERATED ALWAYS AS (intended_revision IS DISTINCT FROM active_revision) STORED,
             PRIMARY KEY (site_id,content_id),
-            FOREIGN KEY (site_id,content_id) REFERENCES editorial_content(site_id,id),
-            FOREIGN KEY (site_id,content_id,intended_revision) REFERENCES editorial_revisions(site_id,content_id,id),
-            FOREIGN KEY (site_id,content_id,active_revision) REFERENCES editorial_revisions(site_id,content_id,id),
+            FOREIGN KEY (site_id,content_id) REFERENCES editorial_content(site_id,id) DEFERRABLE INITIALLY IMMEDIATE,
+            FOREIGN KEY (site_id,content_id,intended_revision) REFERENCES editorial_revisions(site_id,content_id,id) DEFERRABLE INITIALLY IMMEDIATE,
+            FOREIGN KEY (site_id,content_id,active_revision) REFERENCES editorial_revisions(site_id,content_id,id) DEFERRABLE INITIALLY IMMEDIATE,
             CHECK((active_revision IS NULL)=(active_route IS NULL))
         )
     ").statement().await?;
@@ -104,8 +104,8 @@ pub async fn migrate(tx:&mut Transaction<'_>)->laravel::Result<()>{
             delta jsonb NOT NULL,
             created_at timestamptz NOT NULL DEFAULT statement_timestamp(),
             PRIMARY KEY (site_id,id),
-            FOREIGN KEY (site_id,expected_generation) REFERENCES publication_generations(site_id,id),
-            FOREIGN KEY (site_id,generation) REFERENCES publication_generations(site_id,id),
+            FOREIGN KEY (site_id,expected_generation) REFERENCES publication_generations(site_id,id) DEFERRABLE INITIALLY IMMEDIATE,
+            FOREIGN KEY (site_id,generation) REFERENCES publication_generations(site_id,id) DEFERRABLE INITIALLY IMMEDIATE,
             CHECK ((generation IS NULL) = (state='not_started'))
         )
     ").statement().await?;

@@ -73,6 +73,21 @@ assert not violations, violations
 statement = f"""
 BEGIN;
 INSERT INTO site_enrollments(site_id,placement_epoch) VALUES ('{a}',1),('{b}',1);
+-- Independently scoped destination restore receipts coexist in the same
+-- physical metadata relation. Advancing A cannot acknowledge B.
+UPDATE site_enrollments SET restore_sha256=repeat('a',64), restore_session_idle_minutes=480 WHERE site_id='{a}';
+UPDATE site_enrollments SET restore_sha256=repeat('b',64) WHERE site_id='{b}';
+UPDATE site_enrollments SET restore_verified=true WHERE site_id='{a}' AND restore_sha256=repeat('a',64);
+DO $receipts$
+BEGIN
+    IF NOT (SELECT restore_verified FROM site_enrollments WHERE site_id='{a}')
+       OR (SELECT restore_verified FROM site_enrollments WHERE site_id='{b}')
+       OR (SELECT restore_sha256 FROM site_enrollments WHERE site_id='{b}')<>repeat('b',64) THEN
+        RAISE EXCEPTION 'site restore receipt escaped selected enrollment';
+    END IF;
+END
+$receipts$;
+
 INSERT INTO account_identity(site_id,last_id) VALUES ('{a}',42),('{b}',42);
 INSERT INTO publication_state(site_id) VALUES ('{a}'),('{b}');
 INSERT INTO public_settings_state(site_id) VALUES ('{a}'),('{b}');
@@ -215,6 +230,7 @@ BEGIN
     IF current_user='{owner}' OR EXISTS(SELECT 1 FROM pg_roles WHERE rolname=current_user AND (rolsuper OR rolbypassrls))
        OR pg_has_role(current_user,'{owner}','MEMBER') OR has_schema_privilege(current_user,'public','CREATE')
        OR has_table_privilege(current_user,'public.site_enrollments','UPDATE')
+       OR has_column_privilege(current_user,'public.site_enrollments','restore_verified','UPDATE')
        OR has_table_privilege(current_user,'public.accounts','TRUNCATE') THEN
         RAISE EXCEPTION 'runtime fixture role is privileged';
     END IF;
@@ -329,3 +345,5 @@ print(f"PASS: actual native RLS FORCE coverage and independent non-owner role vi
 print(f"PASS: actual native schema has {len(tables)} site-owned relations, scoped primary/unique/index/FK keys, overlapping logical IDs and routes, independent state and prepared receipts, refused sibling FKs and unscoped inserts, rolled back fixture")
 
 print("PASS: site-owned account allocation, transactional retry, overlapping logical identifiers, sibling allocator isolation")
+
+print("PASS: site-scoped restore receipt identity and independent verification state; runtime cannot change receipt authority")
