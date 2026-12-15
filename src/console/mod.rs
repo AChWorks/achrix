@@ -104,28 +104,46 @@ async fn capture_site(
     Ok(())
 }
 
-/// Review or move only the selected registered site's data placement.
-/// Owned file roots and Control/session identity remain unchanged.
-#[command("achrix:move-site-data")]
-async fn move_site_data(
+/// Review or move the selected site's independently chosen placement components.
+/// Omit unchanged components; other private/public roots and identity remain.
+#[command("achrix:move-site-placement")]
+async fn move_site_placement(
     #[arg(long)] site: String,
-    #[arg(long)] target_pool: String,
+    #[arg(long)] target_pool: Option<String>,
+    #[arg(long)] target_media_pool: Option<String>,
     #[arg(long)] operation_id: String,
     #[arg(long)] expected_review: Option<String>,
     #[arg(long)] plan: bool,
 ) -> laravel::Result<()> {
     let site = parse_id(&site)?;
-    let target = parse_id(&target_pool)?;
+    let target = target_pool.as_deref().map(parse_id).transpose()?;
+    let target_media = target_media_pool
+        .as_deref()
+        .map(|value| {
+            if value == "private" {
+                Ok(None)
+            } else {
+                parse_id(value).map(Some)
+            }
+        })
+        .transpose()?;
     let operation = parse_id(&operation_id)?;
     let result = if plan {
-        crate::lifecycle::capture::review_move(site, target, operation).await?
+        crate::lifecycle::capture::review_move(site, target, target_media, operation).await?
     } else {
         let expected = expected_review.as_deref().ok_or_else(|| {
             laravel::Error::msg(
                 "Review the selected data move with --plan, then supply --expected-review",
             )
         })?;
-        crate::lifecycle::capture::move_site_data(site, target, operation, expected).await?
+        crate::lifecycle::capture::move_site_placement(
+            site,
+            target,
+            target_media,
+            operation,
+            expected,
+        )
+        .await?
     };
     println!("{}", serde_json::to_string_pretty(&result)?);
     Ok(())

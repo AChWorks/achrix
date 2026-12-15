@@ -32,7 +32,7 @@ SQL
     rm -rf -- "$work"
 }
 trap cleanup EXIT
-scopes=(control a b guided_control guided_site guided_resume unowned_target placement_control placement_a placement_b mixed_control mixed_shared mixed_dedicated mixed_rebound mixed_move_dedicated mixed_move_shared mixed_fourth)
+scopes=(control a b guided_control guided_site guided_resume unowned_target placement_control placement_a placement_b mixed_control mixed_shared mixed_dedicated mixed_rebound mixed_move_dedicated mixed_move_shared mixed_fourth mixed_combined)
 if [[ -n "${ACHRIX_TEST_HOST_ARTIFACT:-}" ]]; then scopes+=(host_control host_site); fi
 for scope in "${scopes[@]}"; do
     role="${prefix}_$scope"; db="$role"
@@ -49,7 +49,7 @@ SQL
 done
 # Actual product site operations use independent limited logins; the
 # disposable owner remains available solely for lifecycle and assertions.
-runtime_scopes=(a b guided_site guided_resume placement_a placement_b unowned_target mixed_shared mixed_dedicated mixed_rebound mixed_move_dedicated mixed_move_shared mixed_fourth)
+runtime_scopes=(a b guided_site guided_resume placement_a placement_b unowned_target mixed_shared mixed_dedicated mixed_rebound mixed_move_dedicated mixed_move_shared mixed_fourth mixed_combined)
 if [[ -n "${ACHRIX_TEST_HOST_ARTIFACT:-}" ]]; then runtime_scopes+=(host_site); fi
 for scope in "${runtime_scopes[@]}"; do
     role="${prefix}_${scope}_runtime"
@@ -159,6 +159,13 @@ four['trusted_hosts'].extend(['d.example.test','manage-d.example.test'])
 (root/'mixed/publication-d').mkdir()
 add_site(four,'10000000-0000-4000-8000-000000000005','mixed_fourth','mixed/d','mixed/publication-d')
 four['sites'][-1]['media_pool_id']=fourth_media
+four['site_data_pools'].append({'id':str(uuid.uuid4()),'placement':'shared',
+    'database_url':url('mixed_combined'),'runtime_database_url':runtime_url('mixed_combined')})
+for label,policy in [('media-move-dedicated','dedicated'),('media-move-shared','shared')]:
+    path=root/'mixed'/label
+    path.mkdir(mode=0o700)
+    four['media_pools'].append({'id':str(uuid.uuid4()),'placement':policy,'root':str(path)})
+
 (root/'mixed/four.json').write_text(json.dumps(four))
 conflict=json.loads(json.dumps(four))
 (root/'mixed/e').mkdir()
@@ -398,7 +405,7 @@ expect_failure wrong-migration-connection "database connection \`site-pool:$pool
 test "$(admin -At -d "${prefix}_a" -c "SELECT to_regclass('public.migrations') IS NULL")" = t
 # Model the native committed first migration with the second still pending.
 # This is an empty, disposable Control catalog, before any registration.
-admin -d "${prefix}_control" -c "DROP VIEW shared_credentials; DROP TABLE theme_previews, shared_site_switches, shared_site_candidates, interactive_sessions, interactive_session_defaults, accounts, credentials, site_data_moves, sites, site_data_pools, site_media_placements, site_media_pools; DELETE FROM migrations WHERE migration <> '0001_physical_ownership'" >/dev/null
+admin -d "${prefix}_control" -c "DROP VIEW shared_credentials; DROP TABLE theme_previews, shared_site_switches, shared_site_candidates, interactive_sessions, interactive_session_defaults, accounts, credentials, site_placement_moves, sites, site_data_pools, site_media_placements, site_media_pools; DELETE FROM migrations WHERE migration <> '0001_physical_ownership'" >/dev/null
 expect_failure incomplete-native-history "incomplete migration state" "$app" achrix:ready
 test "$(admin -At -d "${prefix}_control" -c 'SELECT count(*) FROM migrations')" = 1
 test "$(admin -At -d "${prefix}_control" -c "SELECT to_regclass('public.sites') IS NULL")" = t
@@ -877,5 +884,9 @@ cargo test --locked --test web_management postgres_media_placement -- --ignored 
 "$app" achrix:reclaim-media --site "$a"
 "$app" achrix:ready --site "$c"
 "$app" achrix:ready --site "$d"
+combined="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["site_data_pools"][-1]["id"])' "$ACHRIX_TOPOLOGY_FILE")"
+migrate "site-pool:$combined"
+python3 tests/support/media_placement_move.py "$app" "$prefix"
+cargo test --locked --test web_management postgres_media_after_move -- --ignored --nocapture
 
 )

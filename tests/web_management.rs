@@ -244,7 +244,7 @@ async fn postgres_move_serving_session() -> Result<()> {
             task::spawn_blocking(move || {
                 std::process::Command::new(binary)
                     .args([
-                        "achrix:move-site-data",
+                        "achrix:move-site-placement",
                         "--site",
                         SITE_B,
                         "--target-pool",
@@ -1632,8 +1632,48 @@ async fn postgres_media_placement() -> Result<()> {
     assert_eq!(reclaimed.removed_files, 1);
     assert!(!retained_orphan.exists());
     assert_eq!(std::fs::read(&c_source)?, image);
+    std::fs::write(
+        fixture.join("media-move-fixture.json"),
+        serde_json::to_vec(&json!({
+            "media":media, "source":source, "bytes":image,
+            "sites":sites.iter().map(|(site,_)|site).collect::<Vec<_>>(),
+        }))?,
+    )?;
     println!(
         "PASS: actual Media operations in all four independent DB/Media combinations, overlapping logical IDs, per-site inode reuse, shared-pool namespace isolation and scoped reclamation"
+    );
+    Ok(())
+}
+
+#[laravel::test]
+#[ignore = "requires the completed disposable populated Media relocation fixture"]
+async fn postgres_media_after_move() -> Result<()> {
+    let fixture = PathBuf::from(std::env::var("FIXTURE_DIR").unwrap());
+    let identity: Value =
+        serde_json::from_slice(&std::fs::read(fixture.join("media-move-fixture.json"))?)?;
+    let media = identity["media"].as_str().unwrap();
+    let source = identity["source"].as_str().unwrap();
+    let app = application();
+    let control = login(
+        &app,
+        CONTROL,
+        "owner",
+        "synthetic-control-password",
+        "local",
+    )
+    .await;
+    for site in identity["sites"].as_array().unwrap() {
+        let response = app
+            .get(format!(
+                "{CONTROL}?site={}&action=media-original&media={media}&source={source}",
+                site.as_str().unwrap()
+            ))
+            .with_cookies_from(&control)
+            .await;
+        response.assert_ok();
+    }
+    println!(
+        "PASS: authenticated originals resolve the committed placement after Media-only and combined moves"
     );
     Ok(())
 }

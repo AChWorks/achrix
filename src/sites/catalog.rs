@@ -304,7 +304,7 @@ impl DataPlacement {
 /// A configuration's initial pool proposal is not the current assignment.
 /// The first committed move establishes its retained provenance; a new
 /// arbitrary binding still cannot silently redirect an existing site.
-const PLACEMENT_COLUMNS: &str = "s.id::text AS site, s.data_pool_id::text AS pool, s.data_epoch AS epoch, s.enabled, p.instance_id::text AS instance, p.placement, coalesce((SELECT m.source_pool_id FROM public.site_data_moves m WHERE m.site_id=s.id AND m.committed ORDER BY m.source_epoch LIMIT 1),s.data_pool_id)::text AS initial_pool, EXISTS(SELECT 1 FROM public.site_data_moves m WHERE m.site_id=s.id AND NOT m.committed) AS moving";
+const PLACEMENT_COLUMNS: &str = "s.id::text AS site, s.data_pool_id::text AS pool, s.data_epoch AS epoch, s.enabled, p.instance_id::text AS instance, p.placement, coalesce((SELECT m.source_pool_id FROM public.site_placement_moves m WHERE m.site_id=s.id AND m.committed AND m.source_pool_id<>m.target_pool_id ORDER BY m.source_epoch LIMIT 1),s.data_pool_id)::text AS initial_pool, EXISTS(SELECT 1 FROM public.site_placement_moves m WHERE m.site_id=s.id AND NOT m.committed) AS moving";
 
 pub(crate) async fn pool_claims_on(
     connection: &db::Connection,
@@ -375,7 +375,7 @@ async fn observe_data_placement(
             return Err(if registered_only {
                 laravel::abort_with(503, "site_maintenance_active")
             } else {
-                Error::msg("Site data placement move is pending; resume the exact move")
+                Error::msg("Site placement move is pending; resume the exact move")
             });
         }
     }
@@ -417,7 +417,7 @@ pub(crate) async fn effective_owner(
 pub(crate) async fn ensure_no_pending_move(site: uuid::Uuid) -> Result<()> {
     let site = site.to_string();
     if db::query!(db::connection("control")?,
-        "SELECT EXISTS(SELECT 1 FROM public.site_data_moves WHERE site_id={site}::uuid AND NOT committed)")
+        "SELECT EXISTS(SELECT 1 FROM public.site_placement_moves WHERE site_id={site}::uuid AND NOT committed)")
         .scalar::<bool>().await? == Some(true)
     {
         return Err(laravel::abort_with(503, "site_maintenance_active"));
@@ -437,7 +437,7 @@ pub(crate) async fn verify_pool_available(
         let pool = pool.to_string();
         let site = site.to_string();
         if db::query!(connection,
-            "SELECT EXISTS(SELECT 1 FROM public.sites WHERE data_pool_id={pool}::uuid AND id<>{site}::uuid UNION ALL SELECT 1 FROM public.site_data_moves WHERE target_pool_id={pool}::uuid AND site_id<>{site}::uuid AND NOT committed)")
+            "SELECT EXISTS(SELECT 1 FROM public.sites WHERE data_pool_id={pool}::uuid AND id<>{site}::uuid UNION ALL SELECT 1 FROM public.site_placement_moves WHERE target_pool_id={pool}::uuid AND site_id<>{site}::uuid AND NOT committed)")
             .scalar::<bool>().await? == Some(true)
         {
             return Err(Error::msg("Dedicated data pool is assigned or reserved to another site"));

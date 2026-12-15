@@ -47,7 +47,7 @@ fn run() -> Result<ExitCode> {
         .map(String::as_str);
     let site_plan = matches!(
         command,
-        Some("achrix:capture-site" | "achrix:restore-site" | "achrix:move-site-data")
+        Some("achrix:capture-site" | "achrix:restore-site" | "achrix:move-site-placement")
     ) && args.iter().any(|arg| arg == "--plan");
     let offline_site = !site_plan
         && matches!(
@@ -70,7 +70,7 @@ fn run() -> Result<ExitCode> {
     let scoped_maintenance = !site_plan
         && matches!(
             command,
-            Some("achrix:capture-site" | "achrix:move-site-data")
+            Some("achrix:capture-site" | "achrix:move-site-placement")
         );
     let _runtime = if restore {
         None

@@ -9,16 +9,20 @@ pub async fn migrate(tx: &mut Transaction<'_>) -> laravel::Result<()> {
     // Dedicated exclusivity is checked under the Control owner gate.
     // Shared placement retains the same indexed, nonunique assignment.
     tx.query("CREATE INDEX sites_data_pool_idx ON sites (data_pool_id)").statement().await?;
-    // Durable placement intent survives an interrupted operator process.
-    // The final catalog assignment and committed marker change atomically.
-    tx.query("CREATE TABLE site_data_moves (operation_id uuid PRIMARY KEY, site_id uuid NOT NULL REFERENCES sites(id), source_pool_id uuid NOT NULL REFERENCES site_data_pools(id), source_instance_id uuid NOT NULL, source_epoch bigint NOT NULL CHECK (source_epoch > 0), target_pool_id uuid NOT NULL REFERENCES site_data_pools(id), target_instance_id uuid NOT NULL, target_epoch bigint NOT NULL CHECK (target_epoch=source_epoch+1), review_digest text NOT NULL CHECK (review_digest ~ '^[0-9a-f]{64}$'), committed boolean NOT NULL DEFAULT false, CHECK (source_pool_id<>target_pool_id), UNIQUE(site_id,source_epoch))").statement().await?;
-    tx.query("CREATE UNIQUE INDEX site_data_moves_pending_site ON site_data_moves(site_id) WHERE NOT committed").statement().await?;
-    tx.query("CREATE INDEX site_data_moves_pending_target ON site_data_moves(target_pool_id) WHERE NOT committed").statement().await?;
     // Media placement is independently retained, including a prepared
     // unregistered restore. NULL is the ordinary site-private dedicated
     // root, not an unbound or shared default inferred from the DB pool.
     tx.query("CREATE TABLE site_media_pools (id uuid PRIMARY KEY, instance_id uuid NOT NULL UNIQUE, placement text NOT NULL CHECK (placement IN ('shared','dedicated')))").statement().await?;
     tx.query("CREATE TABLE site_media_placements (site_id uuid PRIMARY KEY, pool_id uuid REFERENCES site_media_pools(id), epoch bigint NOT NULL CHECK (epoch > 0))").statement().await?;
     tx.query("CREATE INDEX site_media_placements_pool_idx ON site_media_placements(pool_id)").statement().await?;
+    // Durable placement intent survives an interrupted operator process.
+    // The final catalog assignment and committed marker change atomically.
+    tx.query("CREATE TABLE site_placement_moves (operation_id uuid PRIMARY KEY, site_id uuid NOT NULL REFERENCES sites(id), source_pool_id uuid NOT NULL REFERENCES site_data_pools(id), source_instance_id uuid NOT NULL, source_epoch bigint NOT NULL CHECK (source_epoch > 0), target_pool_id uuid NOT NULL REFERENCES site_data_pools(id), target_instance_id uuid NOT NULL, target_epoch bigint NOT NULL CHECK (target_epoch=source_epoch+CASE WHEN source_pool_id<>target_pool_id THEN 1 ELSE 0 END), source_media_pool_id uuid REFERENCES site_media_pools(id), source_media_instance_id uuid, source_media_epoch bigint, target_media_pool_id uuid REFERENCES site_media_pools(id), target_media_instance_id uuid, target_media_epoch bigint, review_digest text NOT NULL CHECK (review_digest ~ '^[0-9a-f]{64}$'), committed boolean NOT NULL DEFAULT false, CHECK (source_pool_id<>target_pool_id OR source_media_epoch IS NOT NULL), CHECK ((source_media_epoch IS NULL AND target_media_epoch IS NULL AND source_media_pool_id IS NULL AND target_media_pool_id IS NULL AND source_media_instance_id IS NULL AND target_media_instance_id IS NULL) OR (source_media_epoch IS NOT NULL AND target_media_epoch IS NOT NULL AND source_media_epoch > 0 AND target_media_epoch=source_media_epoch+1 AND source_media_pool_id IS DISTINCT FROM target_media_pool_id AND (source_media_pool_id IS NULL)=(source_media_instance_id IS NULL) AND (target_media_pool_id IS NULL)=(target_media_instance_id IS NULL))))").statement().await?;
+    tx.query("CREATE UNIQUE INDEX site_placement_moves_pending_site ON site_placement_moves(site_id) WHERE NOT committed").statement().await?;
+    tx.query("CREATE UNIQUE INDEX site_placement_moves_data_epoch ON site_placement_moves(site_id,source_epoch) WHERE source_pool_id<>target_pool_id").statement().await?;
+    tx.query("CREATE UNIQUE INDEX site_placement_moves_media_epoch ON site_placement_moves(site_id,source_media_epoch) WHERE source_media_epoch IS NOT NULL").statement().await?;
+    tx.query("CREATE INDEX site_placement_moves_media_source ON site_placement_moves(source_media_pool_id) WHERE source_media_epoch IS NOT NULL").statement().await?;
+    tx.query("CREATE INDEX site_placement_moves_media_target ON site_placement_moves(target_media_pool_id) WHERE source_media_epoch IS NOT NULL").statement().await?;
+    tx.query("CREATE INDEX site_placement_moves_pending_target ON site_placement_moves(target_pool_id) WHERE NOT committed").statement().await?;
     Ok(())
 }

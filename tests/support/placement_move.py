@@ -74,7 +74,7 @@ def owned_roots(site):
 
 
 def command(site, target, operation):
-    return [app, "achrix:move-site-data", "--site", site, "--target-pool", target, "--operation-id", operation]
+    return [app, "achrix:move-site-placement", "--site", site, "--target-pool", target, "--operation-id", operation]
 
 
 def run(args, *, env=None, failure=None):
@@ -118,7 +118,7 @@ operation = str(uuid.uuid4())
 review = plan(a, new_dedicated, operation)
 assert review["phase"] == "planned"
 run(command(a, new_dedicated, operation) + ["--expected-review", "0" * 64], failure="review changed")
-assert sql(control, "SELECT count(*) FROM site_data_moves") == "0"
+assert sql(control, "SELECT count(*) FROM site_placement_moves") == "0"
 
 with tempfile.TemporaryDirectory(prefix="move-interrupt-", dir=base) as directory:
     work = pathlib.Path(directory)
@@ -149,7 +149,7 @@ exit 43
                     log.seek(0)
                     raise AssertionError(f"Move never reached native dump: {log.read()}")
                 time.sleep(0.05)
-            assert sql(control, f"SELECT NOT committed FROM site_data_moves WHERE operation_id='{operation}'") == "t"
+            assert sql(control, f"SELECT NOT committed FROM site_placement_moves WHERE operation_id='{operation}'") == "t"
             assert sql(names[shared], f"SELECT fenced_by_move FROM site_enrollments WHERE site_id='{a}'") == operation
             assert native_lock(names[shared], a, shared, 1) == "f"
             assert assignment(a) == f"{shared}:1"
@@ -256,5 +256,5 @@ with tempfile.TemporaryDirectory(prefix="moved-capture-", dir=base) as directory
     checksum = hashlib.sha256(bundle.read_bytes()).hexdigest()
     run([app,"achrix:verify-capture","--bundle",str(bundle),"--sha256",checksum])
 assert roots == {site: owned_roots(site) for site in [a, b, c]}
-assert sql(control, "SELECT count(*) FROM site_data_moves WHERE committed") == "3"
+assert sql(control, "SELECT count(*) FROM site_placement_moves WHERE committed") == "3"
 print("PASS: actual populated Dedicated to Shared move, repeated epoch, retained source refusal, effective host plan and native migration reentry, exact unchanged roots and siblings")

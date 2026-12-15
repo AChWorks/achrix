@@ -121,23 +121,38 @@ enum Item {
 }
 
 fn inventory(root: &Path, sync: bool) -> Result<BTreeMap<PathBuf, Item>> {
+    inventory_selected(root, sync, None)
+}
+
+fn inventory_selected(
+    root: &Path,
+    sync: bool,
+    selected: Option<&[&str]>,
+) -> Result<BTreeMap<PathBuf, Item>> {
     fn walk(
         root: &Path,
         relative: &Path,
         entries: &mut BTreeMap<PathBuf, Item>,
         links: &mut BTreeMap<(u64, u64), (PathBuf, String, i64)>,
         sync: bool,
+        selected: Option<&[&str]>,
     ) -> Result<()> {
         let dir = root.join(relative);
         let mut children = fs::read_dir(&dir)?.collect::<io::Result<Vec<_>>>()?;
         children.sort_by_key(|entry| entry.file_name());
         for child in children {
+            if relative.as_os_str().is_empty()
+                && selected
+                    .is_some_and(|names| !names.iter().any(|name| child.file_name() == *name))
+            {
+                continue;
+            }
             let path = relative.join(child.file_name());
             let meta = fs::symlink_metadata(child.path())?;
             let kind = meta.file_type();
             let mode = meta.permissions().mode() & 0o777;
             let item = if kind.is_dir() {
-                walk(root, &path, entries, links, sync)?;
+                walk(root, &path, entries, links, sync, None)?;
                 Item::Directory(mode)
             } else if kind.is_file() {
                 let id = (meta.dev(), meta.ino());
@@ -194,6 +209,7 @@ fn inventory(root: &Path, sync: bool) -> Result<BTreeMap<PathBuf, Item>> {
         &mut entries,
         &mut BTreeMap::new(),
         sync,
+        selected,
     )?;
     Ok(entries)
 }
@@ -391,6 +407,118 @@ fn unpack_media(file: &File, root: &Path) -> Result<()> {
     Ok(())
 }
 
+const MEDIA_ENTRIES: &[&str] = &["media", ".achrix-media.lock"];
+
+fn external_media_stage(file: &File, site: Uuid, target: PathBuf) -> Result<RootStage> {
+    validate_media_tar(file)?;
+    let mut stage = RootStage::prepare(file, target, None)?;
+    use std::io::Write;
+    use std::os::unix::fs::OpenOptionsExt;
+    let mut marker = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(stage.root.join(crate::media::placement::SITE_MARKER))?;
+    marker.write_all(format!("{site}\n").as_bytes())?;
+    marker.sync_all()?;
+    stage.refresh_inventory()?;
+    Ok(stage)
+}
+
+/// The pending Control operation and exclusive local site lease own this
+/// component, not the private/Theme/publication roots. Use the same portable
+/// tar admission, staging and exact byte/link inventory as independent restore.
+pub(super) fn relocate_media(site: Uuid, plan: &crate::media::placement::MovePlan) -> Result<()> {
+    let source = &plan.source.root;
+    let target = &plan.target.root;
+    let expected = inventory_selected(source, false, Some(MEDIA_ENTRIES))?;
+    let archive = NamedTempFile::new()?;
+    let output = super::media_tar(source)?
+        .stdout(Stdio::from(archive.reopen()?))
+        .stderr(Stdio::piped())
+        .output()?;
+    if !output.status.success() {
+        return Err(Error::msg(format!(
+            "Cannot capture selected Media component: {}",
+            String::from_utf8_lossy(&output.stderr)
+        )));
+    }
+    archive.as_file().sync_all()?;
+    validate_media_tar(archive.as_file())?;
+    if plan.target.external() {
+        let mut stage = external_media_stage(archive.as_file(), site, target.clone())?;
+        if inventory_selected(&stage.root, false, Some(MEDIA_ENTRIES))? != expected {
+            return Err(Error::msg(
+                "Staged Media component differs from retained source",
+            ));
+        }
+        // A nonempty target is acceptable only if it is exactly this
+        // pending operation's complete verified stage.
+        stage.inspect_target(true)?;
+        stage.install()?;
+    } else {
+        // Keep all non-Media private content in place. Each of the two
+        // top-level portable entries is either entirely installed or absent.
+        // On interruption verify already installed entries before adding
+        // missing ones; no unrelated target bytes are overwritten.
+        let stage = RootStage::prepare(archive.as_file(), target.clone(), None)?;
+        if stage.inventory != expected {
+            return Err(Error::msg(
+                "Staged Media component differs from retained source",
+            ));
+        }
+        let present = inventory_selected(target, false, Some(MEDIA_ENTRIES))?;
+        let expected_present: BTreeMap<_, _> = expected
+            .iter()
+            .filter(|(path, _)| {
+                MEDIA_ENTRIES
+                    .iter()
+                    .any(|name| path.starts_with(name) && present.contains_key(Path::new(name)))
+            })
+            .collect();
+        if present.len() != expected_present.len()
+            || present
+                .iter()
+                .any(|(path, item)| expected_present.get(path) != Some(&item))
+        {
+            return Err(Error::msg(
+                "Media move target contains unrelated or changed retained entries",
+            ));
+        }
+        for name in MEDIA_ENTRIES {
+            let key = Path::new(name);
+            if !expected.contains_key(key) || present.contains_key(key) {
+                continue;
+            }
+            let from = stage.root.join(key);
+            let to = target.join(key);
+            match fs::symlink_metadata(&to) {
+                Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+                Err(e) => return Err(e.into()),
+                Ok(_) => {
+                    return Err(Error::msg(
+                        "Media target appeared during component installation",
+                    ));
+                }
+            }
+            if *name == "media" {
+                fs::rename(from, to)?;
+            } else {
+                fs::hard_link(from, to)?;
+            }
+            File::open(target)?.sync_all()?;
+        }
+    }
+    if inventory_selected(target, true, Some(MEDIA_ENTRIES))? != expected {
+        return Err(Error::msg(
+            "Installed Media component differs from retained source",
+        ));
+    }
+    File::open(target)?.sync_all()?;
+    File::open(target.parent().expect("validated parent"))?.sync_all()?;
+    Ok(())
+}
+
 fn prepare(
     site: Uuid,
     mut file: File,
@@ -429,19 +557,11 @@ fn prepare(
     }
     let media_bytes = unpack_component(&mut archive, &manifest, MEDIA, input.path())?;
     let media = if media.external() {
-        validate_media_tar(media_bytes.as_file())?;
-        let mut stage = RootStage::prepare(media_bytes.as_file(), media.root, None)?;
-        use std::io::Write;
-        use std::os::unix::fs::OpenOptionsExt;
-        let mut marker = fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(0o600)
-            .open(stage.root.join(crate::media::placement::SITE_MARKER))?;
-        marker.write_all(format!("{site}\n").as_bytes())?;
-        marker.sync_all()?;
-        stage.refresh_inventory()?;
-        Some(stage)
+        Some(external_media_stage(
+            media_bytes.as_file(),
+            site,
+            media.root,
+        )?)
     } else {
         unpack_media(media_bytes.as_file(), &private.root)?;
         private.refresh_inventory()?;

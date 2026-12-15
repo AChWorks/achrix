@@ -483,7 +483,7 @@ pub(crate) async fn inspect_pool_migration(
     }
     if control_catalog {
         let key = pool.to_string();
-        if db::query!(control, "SELECT EXISTS(SELECT 1 FROM public.site_data_moves WHERE NOT committed AND (source_pool_id={key}::uuid OR target_pool_id={key}::uuid))").scalar::<bool>().await? == Some(true) {
+        if db::query!(control, "SELECT EXISTS(SELECT 1 FROM public.site_placement_moves WHERE NOT committed AND (source_pool_id={key}::uuid OR target_pool_id={key}::uuid))").scalar::<bool>().await? == Some(true) {
             return Err(Error::msg("Site data placement move is pending in this pool; resume the exact move before migration"));
         }
     }
@@ -540,7 +540,7 @@ pub(crate) async fn inspect_pool_migration(
             let physical = physical_pool_claim(connection, topology, pool).await?;
             let instance = physical.instance;
             if control_catalog && db::query!(control,
-                "SELECT EXISTS(SELECT 1 FROM public.site_data_moves WHERE operation_id={operation}::uuid AND site_id={site_key}::uuid AND source_pool_id={pool_key}::uuid AND source_instance_id={instance}::uuid AND source_epoch={epoch} AND committed)")
+                "SELECT EXISTS(SELECT 1 FROM public.site_placement_moves WHERE operation_id={operation}::uuid AND site_id={site_key}::uuid AND source_pool_id={pool_key}::uuid AND source_instance_id={instance}::uuid AND source_epoch={epoch} AND committed)")
                 .scalar::<bool>().await? == Some(true) {
                 continue;
             }
@@ -608,7 +608,7 @@ pub(crate) async fn inspect_physical(
     if progress.ready() && target == DatabaseTarget::Control {
         connection.query("SELECT s.id, s.public_origin, s.public_base_path, s.management_origin, s.management_base_path, s.enabled, s.preview_origin, s.data_pool_id, s.data_epoch, p.instance_id, p.placement FROM public.sites s JOIN public.site_data_pools p ON p.id=s.data_pool_id WHERE false")
             .select().await.map_err(|e| e.context("Incompatible Control catalog"))?;
-        connection.query("SELECT operation_id, site_id, source_pool_id, source_instance_id, source_epoch, target_pool_id, target_instance_id, target_epoch, review_digest, committed FROM public.site_data_moves WHERE false")
+        connection.query("SELECT operation_id, site_id, source_pool_id, source_instance_id, source_epoch, target_pool_id, target_instance_id, target_epoch, source_media_pool_id, source_media_instance_id, source_media_epoch, target_media_pool_id, target_media_instance_id, target_media_epoch, review_digest, committed FROM public.site_placement_moves WHERE false")
             .select().await.map_err(|e| e.context("Incompatible Control placement history"))?;
     }
     Ok(progress)

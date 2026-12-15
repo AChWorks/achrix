@@ -56,25 +56,61 @@ pub(crate) async fn verify_capture(site: Uuid) -> Result<()> {
     let rows = crate::sites::data::Data::lifecycle(site)?
         .read(async |conn| retained_entries(conn).await)
         .await?;
-    task::spawn_blocking(move || {
-        for row in rows {
-            let key = retained_key(&row)?.ok_or_else(|| {
-                Error::msg(
-                    "Cannot verify retained Media representation profile; use a compatible build",
-                )
-            })?;
-            let path = store::verified_file(&root, &key)?;
-            let (digest, bytes) = crate::digest::file(&path)?;
-            if digest != row.digest || bytes != row.byte_count {
-                return Err(Error::msg(format!(
-                    "Retained Media bytes differ: {}",
-                    key.display()
-                )));
+    task::spawn_blocking(move || verify_entries(&root, &rows)).await?
+}
+
+/// Only the protected relocation uses this path: its exact source native
+/// ownership and enrollment are verified by the owning move; the ordinary
+/// Data boundary intentionally refuses pending placement admission.
+pub(crate) async fn verify_relocation(
+    connection: &db::Connection,
+    site: Uuid,
+    roots: Vec<PathBuf>,
+    lease: std::sync::Arc<fs::File>,
+) -> Result<()> {
+    let key = site.to_string();
+    let rows = connection
+        .transaction(async |tx| {
+            if db::query!(tx, "SELECT set_config('achrix.site_id',{key},true)")
+                .scalar::<String>()
+                .await?
+                .as_deref()
+                != Some(&key)
+            {
+                return Err(Error::msg(
+                    "Cannot establish selected Media verification context",
+                ));
             }
+            retained_entries(connection).await
+        })
+        .await?;
+    task::spawn_blocking(move || {
+        let _lease = lease;
+        for root in roots {
+            verify_entries(&root, &rows)?;
         }
         Ok(())
     })
     .await?
+}
+
+fn verify_entries(root: &Path, rows: &[Retained]) -> Result<()> {
+    for row in rows {
+        let key = retained_key(row)?.ok_or_else(|| {
+            Error::msg(
+                "Cannot verify retained Media representation profile; use a compatible build",
+            )
+        })?;
+        let path = store::verified_file(root, &key)?;
+        let (digest, bytes) = crate::digest::file(&path)?;
+        if digest != row.digest || bytes != row.byte_count {
+            return Err(Error::msg(format!(
+                "Retained Media bytes differ: {}",
+                key.display()
+            )));
+        }
+    }
+    Ok(())
 }
 
 // Use exact product directory and file shapes; unknown entries, other

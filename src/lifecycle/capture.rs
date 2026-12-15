@@ -25,7 +25,7 @@ use zip::{CompressionMethod, ZipArchive, ZipWriter, write::SimpleFileOptions};
 mod projection;
 mod relocation;
 mod restore;
-pub(crate) use relocation::{move_site_data, review_move};
+pub(crate) use relocation::{move_site_placement, review_move};
 pub(crate) use restore::{restore, review as review_restore};
 
 const FORMAT: &str = "achrix-site-capture-v5";

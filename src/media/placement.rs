@@ -40,7 +40,7 @@ struct Claim {
     placement: String,
 }
 
-#[derive(Clone, Debug, Serialize)]
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
 pub(crate) struct Target {
     pub root: PathBuf,
     pub pool: Option<Uuid>,
@@ -107,7 +107,12 @@ fn write_marker(root: &Path, name: &str, bytes: &[u8]) -> Result<()> {
     Ok(())
 }
 
-fn prepare_pool(topology: &Topology, pool: Uuid, root: &Path) -> Result<Marker> {
+fn prepare_pool(
+    topology: &Topology,
+    pool: Uuid,
+    root: &Path,
+    new_instance: Option<Uuid>,
+) -> Result<Marker> {
     real_directory(root)?;
     // Serialize competing initial claims without modifying unrelated files.
     let directory = File::open(root)?;
@@ -125,7 +130,7 @@ fn prepare_pool(topology: &Topology, pool: Uuid, root: &Path) -> Result<Marker> 
     let marker = Marker {
         installation: topology.identity(Scope::Control),
         pool,
-        instance: Uuid::new_v4(),
+        instance: new_instance.unwrap_or_else(Uuid::new_v4),
         placement: topology.media_pool(pool)?.placement.key().into(),
     };
     write_marker(root, POOL_MARKER, &serde_json::to_vec(&marker)?)?;
@@ -229,13 +234,7 @@ pub(crate) async fn target(topology: &Topology, site: Uuid) -> Result<Target> {
         }
         _ => {}
     }
-    if topology.media_pool(pool)?.placement == PoolPlacement::Dedicated {
-        let key = site.to_string();
-        let pool_id = pool.to_string();
-        if db::query!(control, "SELECT EXISTS(SELECT 1 FROM public.site_media_placements WHERE pool_id={pool_id}::uuid AND site_id<>{key}::uuid)").scalar::<bool>().await? == Some(true) {
-            return Err(Error::msg("Dedicated Media pool is retained by another site"));
-        }
-    }
+    verify_available(&control, topology, pool, site).await?;
     let path = namespace(&root, site);
     let parent = path.parent().expect("site namespace parent");
     if fs::symlink_metadata(parent).is_ok() {
@@ -265,7 +264,7 @@ pub(crate) async fn reserve(topology: &Topology, site: Uuid) -> Result<Target> {
         let target = target(topology, site).await?;
         if let Some(pool) = target.pool {
             let root = pool_root(topology, pool)?;
-            let marker = prepare_pool(topology, pool, &root)?;
+            let marker = prepare_pool(topology, pool, &root, None)?;
             let pool_id = pool.to_string();
             let instance = marker.instance.to_string(); let policy = &marker.placement;
             db::query!(tx, "INSERT INTO public.site_media_pools(id,instance_id,placement) VALUES ({pool_id}::uuid,{instance}::uuid,{policy}) ON CONFLICT(id) DO NOTHING").statement().await?;
@@ -330,7 +329,7 @@ pub(crate) async fn root(site: Uuid) -> Result<PathBuf> {
     // Resolve the committed Media authority once per operation. Do not
     // query sibling databases or retain an unvalidated placement cache.
     let effective: Effective = db::query!(control,
-        "SELECT a.pool_id::text AS pool,p.instance_id::text AS instance,p.placement,coalesce(p.placement='dedicated' AND EXISTS(SELECT 1 FROM public.site_media_placements b WHERE b.pool_id=a.pool_id AND b.site_id<>a.site_id),false) AS dedicated_conflict FROM public.site_media_placements a LEFT JOIN public.site_media_pools p ON p.id=a.pool_id WHERE a.site_id={key}::uuid")
+        "SELECT a.pool_id::text AS pool,p.instance_id::text AS instance,p.placement,coalesce(p.placement='dedicated' AND EXISTS(SELECT 1 FROM public.site_media_placements b WHERE b.pool_id=a.pool_id AND b.site_id<>a.site_id UNION ALL SELECT 1 FROM public.site_placement_moves m WHERE m.source_media_epoch IS NOT NULL AND m.site_id<>a.site_id AND (m.source_media_pool_id=a.pool_id OR m.target_media_pool_id=a.pool_id)),false) AS dedicated_conflict FROM public.site_media_placements a LEFT JOIN public.site_media_pools p ON p.id=a.pool_id WHERE a.site_id={key}::uuid")
         .select_one_as().await?.ok_or_else(|| Error::msg("Site has no retained Media placement"))?;
     if let Some(pool) = effective.pool {
         if effective.dedicated_conflict {
@@ -358,4 +357,249 @@ pub(crate) async fn root(site: Uuid) -> Result<PathBuf> {
         private_root::verify(topology, site)?;
         topology.private_root(site, &config.app.public_path(""))
     }
+}
+
+/// A former dedicated namespace remains a claim even after cutover.
+/// Both pending and committed intents protect the retained physical source.
+async fn verify_available(
+    control: &db::Connection,
+    topology: &Topology,
+    pool: Uuid,
+    site: Uuid,
+) -> Result<()> {
+    if topology.media_pool(pool)?.placement == PoolPlacement::Dedicated {
+        let pool = pool.to_string();
+        let site = site.to_string();
+        if db::query!(control, "SELECT EXISTS(SELECT 1 FROM public.site_media_placements WHERE pool_id={pool}::uuid AND site_id<>{site}::uuid UNION ALL SELECT 1 FROM public.site_placement_moves WHERE source_media_epoch IS NOT NULL AND site_id<>{site}::uuid AND (source_media_pool_id={pool}::uuid OR target_media_pool_id={pool}::uuid))").scalar::<bool>().await? == Some(true) {
+            return Err(Error::msg("Dedicated Media pool is retained by another site"));
+        }
+    }
+    Ok(())
+}
+
+/// Reviewed selected component, independent of the DB placement. Physical
+/// identity and policy (including a proposed first-use instance) are part
+/// of the exact review, not inferred from a pathname or a content digest.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+pub(crate) struct MovePlan {
+    pub source: Target,
+    pub target: Target,
+    pub source_epoch: i64,
+    pub target_epoch: i64,
+    pub source_instance: Option<String>,
+    pub target_instance: Option<String>,
+    source_policy: Option<String>,
+    target_policy: Option<String>,
+}
+
+pub(crate) async fn review_move(
+    topology: &Topology,
+    site: Uuid,
+    target_pool: Option<Uuid>,
+    operation: Uuid,
+    retained: bool,
+) -> Result<MovePlan> {
+    let control = db::connection("control")?;
+    let assignment = assigned(&control, site)
+        .await?
+        .ok_or_else(|| Error::msg("Site has no retained Media placement"))?;
+    let source_pool = assignment.pool.as_deref().map(parse_id).transpose()?;
+    if source_pool == target_pool {
+        return Err(Error::msg(
+            "Media move target is already the effective placement",
+        ));
+    }
+    let key = site.to_string();
+    let target_key = target_pool.map(|p| p.to_string());
+    if db::query!(control, "SELECT EXISTS(SELECT 1 FROM public.site_placement_moves WHERE site_id={key}::uuid AND committed AND source_media_epoch IS NOT NULL AND source_media_pool_id IS NOT DISTINCT FROM {target_key}::uuid)").scalar::<bool>().await? == Some(true) {
+        return Err(Error::msg("Media move target retains a former source; no files will be overwritten"));
+    }
+    let source_root = root(site).await?;
+    let source_claim = match source_pool {
+        Some(pool) => Some(
+            claimed(&control, pool)
+                .await?
+                .ok_or_else(|| Error::msg("Missing retained source Media claim"))?,
+        ),
+        None => None,
+    };
+    let (target_root, target_claim) = if let Some(pool) = target_pool {
+        verify_available(&control, topology, pool, site).await?;
+        let pool_path = pool_root(topology, pool)?;
+        real_directory(&pool_path)?;
+        let claim = claimed(&control, pool).await?;
+        let marker = read_marker(&pool_path, topology, pool)?;
+        let target_claim = match (claim, marker) {
+            (Some(claim), Some(marker)) => {
+                verify_claim(&marker, &claim)?;
+                claim
+            }
+            (Some(_), None) => {
+                return Err(Error::msg(
+                    "Retained Media pool ownership marker is missing",
+                ));
+            }
+            (None, Some(marker)) => Claim {
+                instance: marker.instance.to_string(),
+                placement: marker.placement,
+            },
+            (None, None) => {
+                if fs::read_dir(&pool_path)?.next().transpose()?.is_some() {
+                    return Err(Error::msg("Unowned nonempty Media pool"));
+                }
+                // A first-use reviewed instance is reproducible if its
+                // physical marker commits before the Control intent.
+                Claim {
+                    instance: operation.to_string(),
+                    placement: topology.media_pool(pool)?.placement.key().into(),
+                }
+            }
+        };
+        let path = namespace(&pool_path, site);
+        match fs::symlink_metadata(path.parent().expect("namespace parent")) {
+            Ok(_) => real_directory(path.parent().expect("namespace parent"))?,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e.into()),
+        }
+        match fs::symlink_metadata(&path) {
+            Ok(_) => {
+                real_directory(&path)?;
+                if !retained && fs::read_dir(&path)?.next().transpose()?.is_some() {
+                    return Err(Error::msg("Media move target namespace is not empty"));
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e.into()),
+        }
+        (path, Some(target_claim))
+    } else {
+        private_root::verify(topology, site)?;
+        let path = topology.private_root(site, &laravel::config().app.public_path(""))?;
+        if !retained {
+            for name in ["media", ".achrix-media.lock"] {
+                match fs::symlink_metadata(path.join(name)) {
+                    Ok(_) => {
+                        return Err(Error::msg(
+                            "Media move target private root retains Media entries",
+                        ));
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(e) => return Err(e.into()),
+                }
+            }
+        }
+        (path, None)
+    };
+    Ok(MovePlan {
+        source: Target {
+            root: source_root,
+            pool: source_pool,
+        },
+        target: Target {
+            root: target_root,
+            pool: target_pool,
+        },
+        source_epoch: assignment.epoch,
+        target_epoch: assignment
+            .epoch
+            .checked_add(1)
+            .ok_or_else(|| Error::msg("Media placement epoch exceeds addressable history"))?,
+        source_instance: source_claim.as_ref().map(|c| c.instance.clone()),
+        target_instance: target_claim.as_ref().map(|c| c.instance.clone()),
+        source_policy: source_claim.map(|c| c.placement),
+        target_policy: target_claim.map(|c| c.placement),
+    })
+}
+
+/// Called under the same short Control ownership transaction as the
+/// durable combined intent. Never reserve a logical namespace for a sibling.
+pub(crate) async fn reserve_move(
+    tx: &mut db::Transaction<'_>,
+    control: &db::Connection,
+    topology: &Topology,
+    site: Uuid,
+    plan: &MovePlan,
+) -> Result<()> {
+    let observed = assigned(control, site)
+        .await?
+        .ok_or_else(|| Error::msg("Missing source Media placement"))?;
+    if observed.pool != plan.source.pool.map(|p| p.to_string())
+        || observed.epoch != plan.source_epoch
+    {
+        return Err(Error::msg("Effective source Media placement changed"));
+    }
+    if let Some(pool) = plan.target.pool {
+        verify_available(control, topology, pool, site).await?;
+        let instance = plan
+            .target_instance
+            .as_deref()
+            .ok_or_else(|| Error::msg("Missing reviewed Media instance"))?;
+        let marker = prepare_pool(
+            topology,
+            pool,
+            &pool_root(topology, pool)?,
+            Some(parse_id(instance)?),
+        )?;
+        let pool_id = pool.to_string();
+        let policy = &marker.placement;
+        if marker.instance.to_string() != instance || plan.target_policy.as_deref() != Some(policy)
+        {
+            return Err(Error::msg(
+                "Reviewed Media target physical identity changed",
+            ));
+        }
+        db::query!(tx, "INSERT INTO public.site_media_pools(id,instance_id,placement) VALUES ({pool_id}::uuid,{instance}::uuid,{policy}) ON CONFLICT(id) DO NOTHING").statement().await?;
+        verify_claim(
+            &marker,
+            &claimed(control, pool)
+                .await?
+                .ok_or_else(|| Error::msg("Media target pool claim missing"))?,
+        )?;
+    }
+    Ok(())
+}
+
+/// The intent already owns the target. For an external pool the atomic
+/// staged installation replaces only an empty selected-site namespace.
+pub(crate) fn prepare_move_namespace(
+    topology: &Topology,
+    site: Uuid,
+    plan: &MovePlan,
+) -> Result<()> {
+    if let Some(pool) = plan.target.pool {
+        let pool_path = pool_root(topology, pool)?;
+        real_directory(&pool_path)?;
+        let marker = read_marker(&pool_path, topology, pool)?
+            .ok_or_else(|| Error::msg("Missing Media move target marker"))?;
+        if plan.target_instance.as_deref() != Some(marker.instance.to_string().as_str())
+            || plan.target_policy.as_deref() != Some(&marker.placement)
+        {
+            return Err(Error::msg("Media move target physical identity changed"));
+        }
+        ensure_directory(&pool_path.join("sites"))?;
+        let path = namespace(&pool_path, site);
+        if path != plan.target.root {
+            return Err(Error::msg("Media move target path changed"));
+        }
+        ensure_directory(&path)?;
+    } else {
+        private_root::verify(topology, site)?;
+    }
+    Ok(())
+}
+
+pub(crate) async fn commit_move(
+    tx: &mut db::Transaction<'_>,
+    site: Uuid,
+    plan: &MovePlan,
+) -> Result<()> {
+    let key = site.to_string();
+    let source = plan.source.pool.map(|p| p.to_string());
+    let target = plan.target.pool.map(|p| p.to_string());
+    let old_epoch = plan.source_epoch;
+    let new_epoch = plan.target_epoch;
+    if db::query!(tx, "UPDATE public.site_media_placements SET pool_id={target}::uuid,epoch={new_epoch} WHERE site_id={key}::uuid AND pool_id IS NOT DISTINCT FROM {source}::uuid AND epoch={old_epoch} RETURNING epoch").scalar::<i64>().await? != Some(new_epoch) {
+        return Err(Error::msg("Effective source Media assignment changed before cutover"));
+    }
+    Ok(())
 }
