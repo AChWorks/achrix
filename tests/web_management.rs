@@ -214,6 +214,69 @@ async fn login(
 }
 
 #[laravel::test]
+#[ignore = "requires a populated mixed fixture and reviewed shared relocation target"]
+async fn postgres_move_serving_session() -> Result<()> {
+    assert_eq!(std::env::var("ACHRIX_TEST_POSTGRES").as_deref(), Ok("1"));
+    assert_eq!(std::env::var("ACHRIX_TEST_MIXED").as_deref(), Ok("1"));
+    let path = PathBuf::from(std::env::var("ACHRIX_TOPOLOGY_FILE").unwrap());
+    // Retain the same application, topology and native session throughout
+    // the external protected move. No reconfiguration or owner DSN in it.
+    let app = app::app::configure_serving(Env::from_process(), Topology::load(&path)?, path)?
+        .with_env("BCRYPT_ROUNDS", "4")
+        .with_env("SESSION_COOKIE", "achrix_session")
+        .with_env("SESSION_ENCRYPT", "true")
+        .create();
+    let a = login(&app, A, "owner", "synthetic-local-a-password", "local").await;
+    let b = login(&app, B, "owner", "synthetic-local-b-password", "local").await;
+    let original = props(&b)["actor"].clone();
+    let binary = std::env::var("ACHRIX_MOVE_APP").unwrap();
+    let target = std::env::var("ACHRIX_MOVE_TARGET").unwrap();
+    let operation = std::env::var("ACHRIX_MOVE_OPERATION").unwrap();
+    let expected = std::env::var("ACHRIX_MOVE_REVIEW").unwrap();
+    let result = app
+        .scope(async || {
+            task::spawn_blocking(move || {
+                std::process::Command::new(binary)
+                    .args([
+                        "achrix:move-site-data",
+                        "--site",
+                        SITE_B,
+                        "--target-pool",
+                        &target,
+                        "--operation-id",
+                        &operation,
+                        "--expected-review",
+                        &expected,
+                    ])
+                    .output()
+            })
+            .await
+        })
+        .await??;
+    assert!(
+        result.status.success(),
+        "protected move failed: {}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    let moved: Value = serde_json::from_slice(&result.stdout)?;
+    assert_eq!(moved["phase"], "committed");
+    let after = page(&app, B, Some(&b)).await;
+    let current = props(&after);
+    assert_eq!(current["actor"], original);
+    assert_eq!(current["address"], B);
+    assert_eq!(
+        props(&page(&app, A, Some(&a)).await)["actor"],
+        props(&a)["actor"]
+    );
+    let relogin = login(&app, B, "owner", "synthetic-local-b-password", "local").await;
+    assert_eq!(props(&relogin)["actor"], original);
+    println!(
+        "PASS: original running serving-only application and native sessions survive committed shared-pool relocation with exact site identity and sibling login"
+    );
+    Ok(())
+}
+
+#[laravel::test]
 #[ignore = "requires the disposable PostgreSQL and built UI from scripts/check-postgres.sh"]
 async fn postgres_web_management() -> Result<()> {
     let app = application();

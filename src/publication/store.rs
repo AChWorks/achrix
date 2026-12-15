@@ -70,7 +70,7 @@ pub(super) struct FileMutation {
     _site: std::sync::Arc<File>,
 }
 pub(super) async fn file_lock(site: Uuid, path: PathBuf) -> Result<FileMutation> {
-    let site_lease = crate::lifecycle::site_lease(site, false)?;
+    let site_lease = crate::lifecycle::site_operation_lease(site).await?;
     task::spawn_blocking(move || -> Result<FileMutation> {
         let f = OpenOptions::new()
             .create(true)

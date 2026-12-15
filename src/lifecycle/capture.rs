@@ -5,7 +5,7 @@
 //! configuration, deployment credentials, Control DB or browser sessions.
 use super::postgres::Postgres;
 use crate::{
-    config::topology::{SchemaKind, Scope, Topology, database_connection},
+    config::topology::{SchemaKind, Scope, Topology},
     digest,
     sites::{catalog, migrations, ownership, private_root},
 };
@@ -23,7 +23,9 @@ use uuid::Uuid;
 use zip::{CompressionMethod, ZipArchive, ZipWriter, write::SimpleFileOptions};
 
 mod projection;
+mod relocation;
 mod restore;
+pub(crate) use relocation::{move_site_data, review_move};
 pub(crate) use restore::{restore, review as review_restore};
 
 const FORMAT: &str = "achrix-site-capture-v4";
@@ -396,7 +398,8 @@ pub(crate) async fn review(
             }).await??)
         }
     };
-    let database_identity = ownership::physical_identity(&database_connection(scope)?).await?;
+    let database_identity =
+        ownership::physical_identity(&catalog::effective_owner(topology, site).await?).await?;
     let public_address = registered.public_binding()?.address();
     let management_address = registered.management_binding()?.address();
     let preview_address = registered
@@ -442,7 +445,7 @@ pub(crate) async fn capture(
     expected_review: Option<&str>,
 ) -> Result<Capture> {
     let config = laravel::config();
-    if config.get::<super::ScopedCapture>().is_none() {
+    if config.get::<super::ScopedMaintenance>().is_none() {
         return Err(Error::msg(
             "Run capture directly through the protected host command",
         ));
@@ -495,7 +498,7 @@ pub(crate) async fn capture(
             crate::media::maintenance::verify_capture(site).await?;
             crate::themes::store::verify_capture(site).await?;
             crate::publication::maintenance::verify_capture(site).await?;
-            let postgres = Postgres::for_capture(topology.site_database_url(site)?, site)?;
+            let postgres = Postgres::for_capture(topology.data_pool_url(placement.pool_id()?)?, site)?;
             let build = serde_json::from_value(serde_json::to_value(super::build_info())?)?;
             let manifest = Manifest {
                 format: FORMAT.into(),

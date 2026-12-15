@@ -209,7 +209,7 @@ pub async fn reclaim(site: Uuid) -> Result<Reclaimed> {
     let scope = Scope::Site(site);
     ownership::verify_ready(topology, scope).await?;
     let root = store::root(site)?;
-    let site_lease = crate::lifecycle::site_lease(site, false)?;
+    let site_lease = crate::lifecycle::site_operation_lease(site).await?;
     let lease_root = root.clone();
     let (lease, site_lease) = task::spawn_blocking(move || -> Result<_> {
         Ok((store::maintenance_lease(&lease_root)?, site_lease))

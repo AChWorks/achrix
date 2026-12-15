@@ -53,17 +53,17 @@ pub(crate) const LOCK_SITE_BODY: &str = r"
             -- this exact enrollment before changing its epoch/authority.
             IF wanted_mutation THEN
                 PERFORM 1 FROM public.site_enrollments
-                    WHERE site_id=wanted_site AND placement_epoch=wanted_epoch
+                    WHERE site_id=wanted_site AND placement_epoch=wanted_epoch AND fenced_by_move IS NULL
                     FOR NO KEY UPDATE;
             ELSE
                 PERFORM 1 FROM public.site_enrollments
-                    WHERE site_id=wanted_site AND placement_epoch=wanted_epoch
+                    WHERE site_id=wanted_site AND placement_epoch=wanted_epoch AND fenced_by_move IS NULL
                     FOR KEY SHARE;
             END IF;
             IF NOT FOUND THEN RETURN false; END IF;
             RETURN EXISTS(
                 SELECT 1 FROM public.site_enrollments e JOIN public.achrix_ownership o ON o.singleton
-                WHERE e.site_id=wanted_site AND e.placement_epoch=wanted_epoch
+                WHERE e.site_id=wanted_site AND e.placement_epoch=wanted_epoch AND e.fenced_by_move IS NULL
                   AND o.kind='site' AND o.identity=wanted_pool AND o.installation_id=wanted_installation
                   AND o.instance_id=wanted_instance AND o.placement=wanted_placement
                   AND (o.placement='shared' OR NOT EXISTS(
@@ -289,7 +289,15 @@ pub(crate) async fn verify_profile(
     site: Uuid,
     owner: &Connection,
 ) -> Result<()> {
-    let runtime = topology.runtime_connection(site)?;
+    verify_pool_profile(topology, topology.site_data_pool(site)?, owner).await
+}
+
+pub(crate) async fn verify_pool_profile(
+    topology: &Topology,
+    pool: Uuid,
+    owner: &Connection,
+) -> Result<()> {
+    let runtime = topology.pool_runtime_connection(pool)?;
     let selected = verify_identity(&runtime).await?;
     require_target(&selected, owner.query(TARGET).scalar::<String>().await?)
 }

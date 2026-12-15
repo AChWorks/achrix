@@ -32,7 +32,7 @@ SQL
     rm -rf -- "$work"
 }
 trap cleanup EXIT
-scopes=(control a b guided_control guided_site guided_resume unowned_target placement_control placement_a placement_b mixed_control mixed_shared mixed_dedicated mixed_rebound)
+scopes=(control a b guided_control guided_site guided_resume unowned_target placement_control placement_a placement_b mixed_control mixed_shared mixed_dedicated mixed_rebound mixed_move_dedicated mixed_move_shared)
 if [[ -n "${ACHRIX_TEST_HOST_ARTIFACT:-}" ]]; then scopes+=(host_control host_site); fi
 for scope in "${scopes[@]}"; do
     role="${prefix}_$scope"; db="$role"
@@ -49,7 +49,7 @@ SQL
 done
 # Actual product site operations use independent limited logins; the
 # disposable owner remains available solely for lifecycle and assertions.
-runtime_scopes=(a b guided_site guided_resume placement_a placement_b unowned_target mixed_shared mixed_dedicated mixed_rebound)
+runtime_scopes=(a b guided_site guided_resume placement_a placement_b unowned_target mixed_shared mixed_dedicated mixed_rebound mixed_move_dedicated mixed_move_shared)
 if [[ -n "${ACHRIX_TEST_HOST_ARTIFACT:-}" ]]; then runtime_scopes+=(host_site); fi
 for scope in "${runtime_scopes[@]}"; do
     role="${prefix}_${scope}_runtime"
@@ -136,6 +136,10 @@ mixed['site_data_pools'][0]['placement']='shared'
 mixed['sites'].append({'id':e['SITE_B'],'data_pool_id':mixed['site_data_pools'][0]['id'],
                        'private_root':str(root/'mixed/b'),'publication_root':str(root/'mixed/publication-b')})
 add_site(mixed,'10000000-0000-4000-8000-000000000004','mixed_dedicated','mixed/c','mixed/publication-c')
+# Prepared target pools have no logical site assignment.
+for scope,policy in [('mixed_move_dedicated','dedicated'),('mixed_move_shared','shared')]:
+    mixed['site_data_pools'].append({'id':str(uuid.uuid4()),'placement':policy,
+        'database_url':url(scope),'runtime_database_url':runtime_url(scope)})
 (root/'mixed/topology.json').write_text(json.dumps(mixed))
 single=json.loads(json.dumps(mixed));single['sites']=single['sites'][:1]
 single.pop('control_management_url',None)
@@ -361,7 +365,7 @@ expect_failure wrong-migration-connection "database connection \`site-pool:$pool
 test "$(admin -At -d "${prefix}_a" -c "SELECT to_regclass('public.migrations') IS NULL")" = t
 # Model the native committed first migration with the second still pending.
 # This is an empty, disposable Control catalog, before any registration.
-admin -d "${prefix}_control" -c "DROP VIEW shared_credentials; DROP TABLE theme_previews, shared_site_switches, shared_site_candidates, interactive_sessions, interactive_session_defaults, accounts, credentials, sites, site_data_pools; DELETE FROM migrations WHERE migration <> '0001_physical_ownership'" >/dev/null
+admin -d "${prefix}_control" -c "DROP VIEW shared_credentials; DROP TABLE theme_previews, shared_site_switches, shared_site_candidates, interactive_sessions, interactive_session_defaults, accounts, credentials, site_data_moves, sites, site_data_pools; DELETE FROM migrations WHERE migration <> '0001_physical_ownership'" >/dev/null
 expect_failure incomplete-native-history "incomplete migration state" "$app" achrix:ready
 test "$(admin -At -d "${prefix}_control" -c 'SELECT count(*) FROM migrations')" = 1
 test "$(admin -At -d "${prefix}_control" -c "SELECT to_regclass('public.sites') IS NULL")" = t
@@ -768,7 +772,7 @@ echo 'PASS: same-role runtime password rotation, stale review refusal, exact mig
 # Qualify actual native mixed DB placement through the same product paths.
 (
 export ACHRIX_TOPOLOGY_FILE="$work/mixed/topology.json"
-read -r shared dedicated < <(python3 -c 'import json,sys; print(*(p["id"] for p in json.load(open(sys.argv[1]))["site_data_pools"]))' "$ACHRIX_TOPOLOGY_FILE")
+read -r shared dedicated < <(python3 -c 'import json,sys; print(*(p["id"] for p in json.load(open(sys.argv[1]))["site_data_pools"][:2]))' "$ACHRIX_TOPOLOGY_FILE")
 c=10000000-0000-4000-8000-000000000004
 migrate control
 migrate "site-pool:$shared"
@@ -819,4 +823,8 @@ echo 'PASS: actual mixed shared/dedicated Accounts, Ingress, Editorial, Media, T
 # physical fences are acquired. Siblings must progress through product Data
 # while the archive is active, not merely before or after a global stop.
 python3 tests/support/scoped_capture.py "$app" "$prefix"
+read -r move_dedicated move_shared < <(python3 -c 'import json,sys; print(*(p["id"] for p in json.load(open(sys.argv[1]))["site_data_pools"][2:]))' "$ACHRIX_TOPOLOGY_FILE")
+migrate "site-pool:$move_dedicated"
+migrate "site-pool:$move_shared"
+python3 tests/support/placement_move.py "$app" "$prefix"
 )

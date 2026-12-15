@@ -46,7 +46,7 @@ impl SiteLeaseDirectory {
 }
 
 #[derive(Clone, Copy)]
-pub(crate) struct ScopedCapture;
+pub(crate) struct ScopedMaintenance;
 
 fn acquire_site_lease(
     directory: &Path,
@@ -103,6 +103,14 @@ pub(crate) fn site_lease(site: Uuid, exclusive: bool) -> Result<std::sync::Arc<F
     config.section::<Topology>().site(site)?;
     let directory = &config.section::<SiteLeaseDirectory>().0;
     acquire_site_lease(directory, site, exclusive)
+}
+
+/// Multi-stage filesystem and Control mutations must also reject a
+/// durable pending move after its owning process has exited.
+pub(crate) async fn site_operation_lease(site: Uuid) -> Result<std::sync::Arc<File>> {
+    let lease = site_lease(site, false)?;
+    catalog::ensure_no_pending_move(site).await?;
+    Ok(lease)
 }
 
 /// Compiled identity is available even without installation configuration.

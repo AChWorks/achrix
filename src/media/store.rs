@@ -182,7 +182,7 @@ impl Stage {
     }
 }
 async fn stage_dir(site: Uuid, root: &Path) -> Result<Stage> {
-    let site_lease = crate::lifecycle::site_lease(site, false)?;
+    let site_lease = crate::lifecycle::site_operation_lease(site).await?;
     let root = root.to_owned();
     let (root, lease, site_lease) = task::spawn_blocking(move || -> Result<_> {
         let lease = open_media_lease(&root)?;

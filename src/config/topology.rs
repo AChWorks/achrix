@@ -428,7 +428,21 @@ impl Topology {
             .ok_or_else(|| Error::msg(format!("Unknown configured data pool {pool}")))
     }
 
-    fn data_pool_url(&self, pool: Uuid) -> Result<&str> {
+    /// Internal resolved view for protected lifecycle helpers. Only the
+    /// authoritative catalog (or an explicitly reviewed move target)
+    /// supplies this pool; the protected proposal on disk is unchanged.
+    pub(crate) fn bound_to_pool(&self, site: Uuid, pool: Uuid) -> Result<Self> {
+        self.target_identity(DatabaseTarget::SitePool(pool))?;
+        let mut topology = self.clone();
+        topology
+            .sites
+            .get_mut(&site)
+            .ok_or_else(|| Error::msg("Missing configured site roots"))?
+            .data_pool_id = pool;
+        Ok(topology)
+    }
+
+    pub(crate) fn data_pool_url(&self, pool: Uuid) -> Result<&str> {
         self.site_data_pools
             .get(&pool)
             .ok_or_else(|| Error::msg(format!("Unknown configured data pool {pool}")))?
@@ -456,10 +470,6 @@ impl Topology {
 
     fn runtime_connection_name(pool: Uuid) -> String {
         format!("site-runtime:{pool}")
-    }
-
-    pub(crate) fn runtime_connection(&self, site: Uuid) -> Result<laravel::db::Connection> {
-        self.pool_runtime_connection(self.site_data_pool(site)?)
     }
 
     pub(crate) fn pool_runtime_connection(&self, pool: Uuid) -> Result<laravel::db::Connection> {

@@ -103,6 +103,33 @@ async fn capture_site(
     Ok(())
 }
 
+/// Review or move only the selected registered site's data placement.
+/// Owned file roots and Control/session identity remain unchanged.
+#[command("achrix:move-site-data")]
+async fn move_site_data(
+    #[arg(long)] site: String,
+    #[arg(long)] target_pool: String,
+    #[arg(long)] operation_id: String,
+    #[arg(long)] expected_review: Option<String>,
+    #[arg(long)] plan: bool,
+) -> laravel::Result<()> {
+    let site = parse_id(&site)?;
+    let target = parse_id(&target_pool)?;
+    let operation = parse_id(&operation_id)?;
+    let result = if plan {
+        crate::lifecycle::capture::review_move(site, target, operation).await?
+    } else {
+        let expected = expected_review.as_deref().ok_or_else(|| {
+            laravel::Error::msg(
+                "Review the selected data move with --plan, then supply --expected-review",
+            )
+        })?;
+        crate::lifecycle::capture::move_site_data(site, target, operation, expected).await?
+    };
+    println!("{}", serde_json::to_string_pretty(&result)?);
+    Ok(())
+}
+
 /// Restore a trusted exact capture into an independent, empty owned target.
 /// This does not register or activate the destination.
 #[command("achrix:restore-site")]

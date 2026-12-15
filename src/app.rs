@@ -32,7 +32,7 @@ pub fn configure_serving(
     configure_inner(env, topology.serving(), None, false, topology_path, None)
 }
 
-pub fn configure_capture(
+pub fn configure_scoped_maintenance(
     env: Env,
     topology: Topology,
     topology_path: PathBuf,
@@ -40,7 +40,7 @@ pub fn configure_capture(
     Ok(
         configure_inner(env, topology, None, false, topology_path, None)?.with_config(
             |config, _| {
-                config.set(crate::lifecycle::ScopedCapture);
+                config.set(crate::lifecycle::ScopedMaintenance);
             },
         ),
     )

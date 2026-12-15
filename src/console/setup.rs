@@ -5,7 +5,7 @@
 use super::{initial_credentials, initialize_admin};
 use crate::{
     accounts::{self, InitialAccountState},
-    config::topology::{DatabaseTarget, Scope, Topology, database_connection, parse_id},
+    config::topology::{DatabaseTarget, Scope, Topology, parse_id},
     lifecycle::{self, SetupContext},
     sites::{binding::Binding, catalog, migrations::Progress, ownership, private_root, runtime},
 };
@@ -51,7 +51,13 @@ impl Observed {
             Some(placement) => placement.epoch,
             None => ownership::INITIAL_PLACEMENT_EPOCH,
         };
-        let connection = database_connection(scope)?;
+        let pool = match &placement {
+            Some(placement) => placement.pool_id()?,
+            None => topology.site_data_pool(id)?,
+        };
+        let resolved = topology.bound_to_pool(id, pool)?;
+        let topology = &resolved;
+        let connection = topology.connection(scope)?;
         let (site, enrolled) = ownership::inspect_site_preparation(
             &connection,
             topology,
@@ -86,7 +92,8 @@ impl Observed {
         // The actual connected database names, not a credential-bearing DSN,
         // identify the reviewed resources for the operator.
         let database_name = async |target: Scope| -> Result<String> {
-            database_connection(target)?
+            topology
+                .connection(target)?
                 .query("SELECT current_database()::text")
                 .scalar::<String>()
                 .await?
@@ -453,7 +460,9 @@ async fn host_plan(app: &Application) -> Result<()> {
         let placement = catalog::data_placement(topology, id)
             .await?
             .ok_or_else(|| Error::msg("Registered site data placement missing"))?;
-        let connection = database_connection(scope)?;
+        let resolved = topology.bound_to_pool(id, placement.pool_id()?)?;
+        let topology = &resolved;
+        let connection = topology.connection(scope)?;
         let progress =
             ownership::inspect_at_epoch(&connection, topology, scope, false, placement.epoch)
                 .await?;
@@ -517,7 +526,12 @@ async fn migrate(
     scope: Scope,
     console: &mut Console,
 ) -> Result<()> {
-    let target = topology.database_target(scope)?;
+    let target = match scope {
+        Scope::Control => DatabaseTarget::Control,
+        Scope::Site(site) => {
+            DatabaseTarget::SitePool(catalog::effective_pool(topology, site).await?)
+        }
+    };
     console.step(format!("Applying native migrations: {}", target.key()));
     lifecycle::migrate_physical(context, topology, target, None, false).await?;
     console.success(format!(

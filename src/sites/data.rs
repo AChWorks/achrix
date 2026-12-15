@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MPL-2.0
 //! Native domain operation boundary. Resolve committed placement for each
 //! owning operation; never retain a placement or permission grant in Data.
-use crate::config::topology::{Scope, Topology, database_connection};
+use crate::config::topology::{DatabaseTarget, Scope, Topology, database_connection};
 use laravel::{
     Result,
     db::{Connection, Transaction},
@@ -28,21 +28,27 @@ impl Data {
     /// For the protected lifecycle only, after ownership/history admission.
     pub(crate) fn lifecycle(site: Uuid) -> Result<Self> {
         let scope = Scope::Site(site);
-        database_connection(scope)?;
+        laravel::config().section::<Topology>().site(site)?;
         Ok(Self {
             scope,
             lifecycle: true,
         })
     }
 
-    async fn target(&self) -> Result<(Connection, Option<(i64, String)>)> {
-        if let Scope::Site(site) = self.scope
-            && !self.lifecycle
-        {
+    async fn target(&self) -> Result<(Connection, Option<super::ownership::Admission>)> {
+        if let Scope::Site(site) = self.scope {
             let config = laravel::config();
-            let (connection, epoch) =
-                super::ownership::registered_target(config.section::<Topology>(), site).await?;
-            return Ok((connection, Some(epoch)));
+            let topology = config.section::<Topology>();
+            if !self.lifecycle {
+                let (connection, admission) =
+                    super::ownership::registered_target(topology, site).await?;
+                return Ok((connection, Some(admission)));
+            }
+            let pool = super::catalog::effective_pool(topology, site).await?;
+            let connection = topology.target_connection(DatabaseTarget::SitePool(pool))?;
+            let admission =
+                super::ownership::protected_admission(topology, &connection, site, pool).await?;
+            return Ok((connection, Some(admission)));
         }
         Ok((database_connection(self.scope)?, None))
     }
@@ -175,6 +181,73 @@ mod tests {
         .await?;
         println!(
             "PASS: actual scoped capture rejects selected-site admission without pool wait; both shared and dedicated siblings commit native mutations"
+        );
+        Ok(())
+    }
+
+    #[laravel::test]
+    #[ignore = "requires actual pending or committed placement move in the mixed fixture"]
+    async fn postgres_move_runtime() -> Result<()> {
+        assert_eq!(std::env::var("ACHRIX_TEST_POSTGRES").as_deref(), Ok("1"));
+        assert_eq!(std::env::var("ACHRIX_TEST_MIXED").as_deref(), Ok("1"));
+        let expected: std::collections::BTreeMap<String, String> =
+            serde_json::from_str(&std::env::var("ACHRIX_MOVE_EXPECTED").unwrap())?;
+        let path = PathBuf::from(std::env::var("ACHRIX_TOPOLOGY_FILE").unwrap());
+        let app = crate::app::configure_serving(Env::from_process(), Topology::load(&path)?, path)?
+            .create();
+        app.scope(async || {
+            for (site, database) in expected {
+                let scope = Scope::parse(&format!("site:{site}"))?;
+                let data = Data::registered(scope).await?;
+                if database == "pending" {
+                    for _ in 0..3 {
+                        let outcome =
+                            task::timeout(2.seconds(), data.read(async |_| Ok(()))).await?;
+                        assert_eq!(
+                            outcome
+                                .expect_err("durable pending admission must fail")
+                                .status()
+                                .as_u16(),
+                            503
+                        );
+                    }
+                } else {
+                    assert!(database.starts_with("achrixt_"));
+                    task::timeout(
+                        8.seconds(),
+                        data.transaction(async |_, tx| {
+                            assert_eq!(
+                                tx.query("SELECT current_database()::text")
+                                    .scalar::<String>()
+                                    .await?,
+                                Some(database)
+                            );
+                            assert_eq!(
+                                tx.query("SELECT public.achrix_current_site()::text")
+                                    .scalar::<String>()
+                                    .await?,
+                                Some(site)
+                            );
+                            assert_eq!(
+                                tx.query("SELECT count(*) FROM account_identity")
+                                    .scalar::<i64>()
+                                    .await?,
+                                Some(1)
+                            );
+                            tx.query("UPDATE account_identity SET last_id=last_id")
+                                .statement()
+                                .await?;
+                            Ok(())
+                        }),
+                    )
+                    .await??;
+                }
+            }
+            Ok::<(), laravel::Error>(())
+        })
+        .await?;
+        println!(
+            "PASS: actual serving-only Data observes pending or committed placement and sibling native writes"
         );
         Ok(())
     }

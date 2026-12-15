@@ -421,7 +421,7 @@ async fn save_inner(
 }
 pub async fn save(actor: &Principal, site: Uuid, request: Save) -> Result<Saved> {
     accounts::authorize_site(actor, site, SiteCapability::AuthorTheme).await?;
-    let lease = crate::lifecycle::site_lease(site, false)?;
+    let lease = crate::lifecycle::site_operation_lease(site).await?;
     save_inner(actor, site, request, lease, vec![]).await
 }
 pub async fn import(
@@ -433,7 +433,7 @@ pub async fn import(
     file: UploadedFile,
 ) -> Result<Saved> {
     accounts::authorize_site(actor, site, SiteCapability::AuthorTheme).await?;
-    let lease = crate::lifecycle::site_lease(site, false)?;
+    let lease = crate::lifecycle::site_operation_lease(site).await?;
     let staging_lease = lease.clone();
     // The returned staged assets remain paired with a lease until the
     // awaiting owner receives them, including cancellation of that await.
@@ -466,7 +466,7 @@ pub async fn upload_asset(
     model::asset_path(path)?;
     let kind = AssetKind::from_path(path)
         .ok_or_else(|| editorial::invalid("unsupported_theme_asset_type"))?;
-    let lease = crate::lifecycle::site_lease(site, false)?;
+    let lease = crate::lifecycle::site_operation_lease(site).await?;
     let staging_lease = lease.clone();
     let (root, asset, _staging_lease) = task::spawn_blocking(move || -> Result<_> {
         let root = root(site, true)?;
@@ -493,7 +493,7 @@ pub async fn export(
     revision: Option<&str>,
 ) -> Result<tempfile::NamedTempFile> {
     accounts::authorize_site(actor, site, SiteCapability::AuthorTheme).await?;
-    let lease = crate::lifecycle::site_lease(site, false)?;
+    let lease = crate::lifecycle::site_operation_lease(site).await?;
     let conn = accounts::site_connection(site).await?;
     let theme = conn.read(async |conn| value(conn, revision).await).await?;
     task::spawn_blocking(move || {

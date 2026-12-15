@@ -45,8 +45,10 @@ fn run() -> Result<ExitCode> {
         .iter()
         .find(|arg| !arg.starts_with('-'))
         .map(String::as_str);
-    let site_plan = matches!(command, Some("achrix:capture-site" | "achrix:restore-site"))
-        && args.iter().any(|arg| arg == "--plan");
+    let site_plan = matches!(
+        command,
+        Some("achrix:capture-site" | "achrix:restore-site" | "achrix:move-site-data")
+    ) && args.iter().any(|arg| arg == "--plan");
     let offline_site = !site_plan
         && matches!(
             command,
@@ -65,13 +67,17 @@ fn run() -> Result<ExitCode> {
     // Keep this guard until the entire application invocation exits. The
     // shorter host lifecycle lock still serializes migration/setup phases.
     let restore = offline_site && command == Some("achrix:restore-site");
-    let scoped_capture = offline_site && command == Some("achrix:capture-site");
+    let scoped_maintenance = !site_plan
+        && matches!(
+            command,
+            Some("achrix:capture-site" | "achrix:move-site-data")
+        );
     let _runtime = if restore {
         None
     } else {
         Some(app::lifecycle::runtime_lease(
             &path,
-            (offline_site && !scoped_capture) || offline_migration,
+            (offline_site && !scoped_maintenance) || offline_migration,
         )?)
     };
     let migration = args
@@ -113,6 +119,7 @@ fn run() -> Result<ExitCode> {
             )
         });
     let lifecycle = offline_site
+        || scoped_maintenance
         || site_plan
         || migration
         || args.iter().any(|arg| {
@@ -143,8 +150,8 @@ fn run() -> Result<ExitCode> {
             .map_err(|e| Error::msg(format!("Cannot locate current AChrix executable: {e}")))?;
         return Ok(app::app::configure_restore(env, topology, path, executable)?.run());
     }
-    if scoped_capture {
-        return Ok(app::app::configure_capture(env, topology, path)?.run());
+    if scoped_maintenance {
+        return Ok(app::app::configure_scoped_maintenance(env, topology, path)?.run());
     }
     if offline_site {
         return Ok(app::app::configure_offline(env, topology, path)?.run());

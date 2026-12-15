@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MPL-2.0
 use super::binding::Binding;
-use crate::config::topology::{PoolPlacement, Scope, Topology, parse_id};
+use crate::config::topology::{DatabaseTarget, PoolPlacement, Scope, Topology, parse_id};
 use laravel::{Error, Result, db};
 
 #[derive(Clone, PartialEq, Eq, db::FromRow)]
@@ -183,7 +183,7 @@ pub(crate) async fn pool_claim_on(
 }
 
 /// Called under the same retained Control owner gate as site registration.
-async fn claim_pool_on(
+pub(crate) async fn claim_pool_on(
     connection: &db::Connection,
     pool: uuid::Uuid,
     physical: &PoolClaim,
@@ -220,6 +220,7 @@ pub(crate) async fn retain_prepared_pool(
                 .scalar::<bool>()
                 .await?
                 .ok_or_else(|| Error::msg("Missing Control ownership"))?;
+            verify_pool_available(&control, topology, pool, site).await?;
             let current = data_placement_on(&control, topology, site).await?;
             if current.as_ref().map(|p| p.epoch) != expected_epoch {
                 return Err(Error::msg(
@@ -267,21 +268,23 @@ pub(crate) async fn verify_retained_pool_on(
 pub(crate) struct DataPlacement {
     site: String,
     pool: String,
+    initial_pool: String,
     pub epoch: i64,
     enabled: bool,
     pub instance: String,
     placement: String,
+    moving: bool,
 }
 
 impl DataPlacement {
     pub(crate) fn verify_binding(&self, topology: &Topology, site: uuid::Uuid) -> Result<()> {
         let pool = topology.site_data_pool(site)?;
-        if self.pool != pool.to_string() {
+        if self.pool != pool.to_string() && self.initial_pool != pool.to_string() {
             return Err(Error::msg(
                 "Control effective data placement differs from configured binding; retained placement unchanged",
             ));
         }
-        if self.placement != topology.pool_placement(pool)?.key() {
+        if self.placement != topology.pool_placement(self.pool_id()?)?.key() {
             return Err(Error::msg(
                 "Control retained pool placement policy differs from configured pool; retained placement unchanged",
             ));
@@ -289,21 +292,27 @@ impl DataPlacement {
         Ok(())
     }
 
+    pub(crate) fn pool_id(&self) -> Result<uuid::Uuid> {
+        parse_id(&self.pool)
+    }
+
     pub(crate) fn site_id(&self) -> Result<uuid::Uuid> {
         parse_id(&self.site)
     }
 }
 
-/// Physical pool maintenance observes its actual retained claims without
-/// inferring a selected logical site from the protected configuration.
+/// A configuration's initial pool proposal is not the current assignment.
+/// The first committed move establishes its retained provenance; a new
+/// arbitrary binding still cannot silently redirect an existing site.
+const PLACEMENT_COLUMNS: &str = "s.id::text AS site, s.data_pool_id::text AS pool, s.data_epoch AS epoch, s.enabled, p.instance_id::text AS instance, p.placement, coalesce((SELECT m.source_pool_id FROM public.site_data_moves m WHERE m.site_id=s.id AND m.committed ORDER BY m.source_epoch LIMIT 1),s.data_pool_id)::text AS initial_pool, EXISTS(SELECT 1 FROM public.site_data_moves m WHERE m.site_id=s.id AND NOT m.committed) AS moving";
+
 pub(crate) async fn pool_claims_on(
     connection: &db::Connection,
     pool: uuid::Uuid,
 ) -> Result<Vec<DataPlacement>> {
-    let pool = pool.to_string();
-    db::query!(connection,
-        "SELECT s.id::text AS site, s.data_pool_id::text AS pool, s.data_epoch AS epoch, s.enabled, p.instance_id::text AS instance, p.placement FROM public.sites s JOIN public.site_data_pools p ON p.id=s.data_pool_id WHERE s.data_pool_id={pool}::uuid")
-        .select_as().await
+    connection.query(db::AssertSqlSafe(format!(
+        "SELECT {PLACEMENT_COLUMNS} FROM public.sites s JOIN public.site_data_pools p ON p.id=s.data_pool_id WHERE s.data_pool_id=$1::uuid"
+    ))).bind(pool.to_string()).select_as().await
 }
 
 pub(crate) async fn data_placement(
@@ -318,16 +327,25 @@ pub(crate) async fn data_placement_on(
     topology: &Topology,
     site: uuid::Uuid,
 ) -> Result<Option<DataPlacement>> {
-    observe_data_placement(connection, topology, site, false).await
+    observe_data_placement(connection, topology, site, false, false).await
 }
 
-/// Ordinary runtime requests preserve the existing absent/disabled-site
-/// outcome even when there is no configured physical binding.
 pub(crate) async fn registered_data_placement(
     topology: &Topology,
     site: uuid::Uuid,
 ) -> Result<Option<DataPlacement>> {
-    observe_data_placement(&db::connection("control")?, topology, site, true).await
+    observe_data_placement(&db::connection("control")?, topology, site, true, false).await
+}
+
+/// Only the owning protected move may observe a pending assignment.
+pub(crate) async fn move_placement_on(
+    connection: &db::Connection,
+    topology: &Topology,
+    site: uuid::Uuid,
+) -> Result<DataPlacement> {
+    observe_data_placement(connection, topology, site, false, true)
+        .await?
+        .ok_or_else(|| Error::msg("Site is not registered"))
 }
 
 async fn observe_data_placement(
@@ -335,21 +353,14 @@ async fn observe_data_placement(
     topology: &Topology,
     site: uuid::Uuid,
     registered_only: bool,
+    moving_allowed: bool,
 ) -> Result<Option<DataPlacement>> {
     let configured = topology.site_data_pool(site);
     let pool = configured.as_ref().ok().map(ToString::to_string);
-    let dedicated = configured
-        .as_ref()
-        .ok()
-        .and_then(|pool| topology.pool_placement(*pool).ok())
-        == Some(PoolPlacement::Dedicated);
     let key = site.to_string();
-    // In the shared profile the runtime lookup addresses only the selected
-    // site and its physical claim. Dedicated exclusivity includes disabled
-    // sites and is checked in the same Control snapshot.
-    let mut claims: Vec<DataPlacement> = db::query!(connection,
-        "SELECT s.id::text AS site, s.data_pool_id::text AS pool, s.data_epoch AS epoch, s.enabled, p.instance_id::text AS instance, p.placement FROM public.sites s JOIN public.site_data_pools p ON p.id=s.data_pool_id WHERE s.id={key}::uuid OR ({dedicated} AND s.data_pool_id={pool}::uuid)")
-        .select_as().await?;
+    let mut claims: Vec<DataPlacement> = connection.query(db::AssertSqlSafe(format!(
+        "WITH selected AS (SELECT coalesce((SELECT data_pool_id FROM public.sites WHERE id=$1::uuid),$2::uuid) AS pool) SELECT {PLACEMENT_COLUMNS} FROM public.sites s JOIN public.site_data_pools p ON p.id=s.data_pool_id WHERE s.id=$1::uuid OR (p.placement='dedicated' AND s.data_pool_id=(SELECT pool FROM selected))"
+    ))).bind(&key).bind(pool).select_as().await?;
     let own = claims
         .iter()
         .position(|claim| claim.site == key)
@@ -360,6 +371,13 @@ async fn observe_data_placement(
     let pool = configured?;
     if let Some(placement) = &own {
         placement.verify_binding(topology, site)?;
+        if placement.moving && !moving_allowed {
+            return Err(if registered_only {
+                laravel::abort_with(503, "site_maintenance_active")
+            } else {
+                Error::msg("Site data placement move is pending; resume the exact move")
+            });
+        }
     }
     if let Some(claim) = claims.first() {
         return Err(Error::msg(format!(
@@ -368,6 +386,64 @@ async fn observe_data_placement(
         )));
     }
     Ok(own)
+}
+
+/// The protected lifecycle may inspect an unregistered initial binding,
+/// including a partial Control installation. Registered access always
+/// uses its independently observed effective pool.
+pub(crate) async fn effective_pool(topology: &Topology, site: uuid::Uuid) -> Result<uuid::Uuid> {
+    let control = db::connection("control")?;
+    if control.schema().has_table("sites").await?
+        && let Some(placement) = data_placement_on(&control, topology, site).await?
+    {
+        return placement.pool_id();
+    }
+    topology.site_data_pool(site)
+}
+
+pub(crate) async fn effective_topology(topology: &Topology, site: uuid::Uuid) -> Result<Topology> {
+    topology.bound_to_pool(site, effective_pool(topology, site).await?)
+}
+
+pub(crate) async fn effective_owner(
+    topology: &Topology,
+    site: uuid::Uuid,
+) -> Result<db::Connection> {
+    topology.target_connection(DatabaseTarget::SitePool(
+        effective_pool(topology, site).await?,
+    ))
+}
+
+pub(crate) async fn ensure_no_pending_move(site: uuid::Uuid) -> Result<()> {
+    let site = site.to_string();
+    if db::query!(db::connection("control")?,
+        "SELECT EXISTS(SELECT 1 FROM public.site_data_moves WHERE site_id={site}::uuid AND NOT committed)")
+        .scalar::<bool>().await? == Some(true)
+    {
+        return Err(laravel::abort_with(503, "site_maintenance_active"));
+    }
+    Ok(())
+}
+
+/// A dedicated target reservation competes with initial enrollment under
+/// the same short Control ownership gate.
+pub(crate) async fn verify_pool_available(
+    connection: &db::Connection,
+    topology: &Topology,
+    pool: uuid::Uuid,
+    site: uuid::Uuid,
+) -> Result<()> {
+    if topology.pool_placement(pool)? == PoolPlacement::Dedicated {
+        let pool = pool.to_string();
+        let site = site.to_string();
+        if db::query!(connection,
+            "SELECT EXISTS(SELECT 1 FROM public.sites WHERE data_pool_id={pool}::uuid AND id<>{site}::uuid UNION ALL SELECT 1 FROM public.site_data_moves WHERE target_pool_id={pool}::uuid AND site_id<>{site}::uuid AND NOT committed)")
+            .scalar::<bool>().await? == Some(true)
+        {
+            return Err(Error::msg("Dedicated data pool is assigned or reserved to another site"));
+        }
+    }
+    Ok(())
 }
 
 pub(crate) async fn all() -> Result<Vec<Site>> {
@@ -386,6 +462,8 @@ pub async fn register(
 ) -> Result<()> {
     let id = parse_id(site_id)?;
     topology.site(id)?;
+    let resolved = effective_topology(topology, id).await?;
+    let topology = &resolved;
     let key = id.to_string();
     let pool = topology.site_data_pool(id)?.to_string();
     let epoch = super::ownership::INITIAL_PLACEMENT_EPOCH;
@@ -448,6 +526,7 @@ pub async fn register(
         // The connection's queries join this native transaction. Reobserve
         // after acquiring the existing Control owner lock, so independent
         // host lifecycle invocations cannot commit conflicting physical claims.
+        verify_pool_available(&connection, topology, topology.site_data_pool(id)?, id).await?;
         let current_epoch = data_placement_on(&connection, topology, id).await?
             .map_or(epoch, |placement| placement.epoch);
         if current_epoch != observed_epoch {

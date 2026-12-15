@@ -4,7 +4,12 @@
 use crate::{digest, sites::runtime::CURRENT_SITE_BODY};
 use laravel::{Error, Result, db::Connection};
 use serde::{Deserialize, Serialize};
-use std::{collections::BTreeSet, path::Path, process::Command};
+use std::{
+    collections::BTreeSet,
+    io,
+    path::Path,
+    process::{Command, Stdio},
+};
 use tempfile::NamedTempFile;
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -210,4 +215,44 @@ pub(super) fn restore_sql(database: &Path, relations: &[Relation]) -> Result<Nam
         )));
     }
     Ok(output)
+}
+
+/// Compare the complete logical projection independent of heap/insertion
+/// order or physical database identity. Stream canonical rows through the
+/// native client; the digest never exposes retained content or credentials.
+/// This runs only during a fenced placement transition, not ordinary CRUD.
+pub(super) fn fingerprint(pg: &super::Postgres, relations: &[Relation]) -> Result<(String, i64)> {
+    validate_inventory(relations)?;
+    let mut command = pg.command("psql");
+    command.args(["-X","--quiet","--no-align","--tuples-only","--set=ON_ERROR_STOP=1",
+        "--set=VERBOSITY=terse","--set=SHOW_CONTEXT=never","--command",
+        "SET TIME ZONE 'UTC'; SET DateStyle TO 'ISO, YMD'; SET bytea_output TO 'hex'; SET extra_float_digits TO 3; SET IntervalStyle TO 'iso_8601'"]);
+    for relation in relations {
+        // Relation names have been admitted as native unquoted identifiers.
+        command.arg("--command").arg(format!(
+            r#"COPY (SELECT '{}' AS relation, to_jsonb(r)::text AS value FROM public."{}" r ORDER BY to_jsonb(r)::text COLLATE "C") TO STDOUT"#,
+            relation.name, relation.name));
+    }
+    let mut diagnostics = tempfile::tempfile()?;
+    let mut child = command
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(diagnostics.try_clone()?)
+        .spawn()?;
+    let result = digest::copy(
+        child.stdout.take().expect("native projection stdout"),
+        io::sink(),
+    );
+    let status = child.wait()?;
+    if !status.success() {
+        use io::{Read, Seek};
+        diagnostics.rewind()?;
+        let mut raw = Vec::new();
+        diagnostics.take(64 * 1024).read_to_end(&mut raw)?;
+        return Err(Error::msg(format!(
+            "Native site projection verification failed ({status}): {}",
+            pg.diagnostic(&raw)
+        )));
+    }
+    Ok(result?)
 }

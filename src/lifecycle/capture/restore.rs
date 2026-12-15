@@ -33,7 +33,7 @@ use zip::ZipArchive;
 
 // Compare the native client target with the already observed framework
 // connection, even before a new database has an ownership table.
-const TARGET_SQL: &str = "SELECT json_build_object('database',current_database(),'database_oid',(SELECT oid FROM pg_database WHERE datname=current_database()),'role',current_user,'address',inet_server_addr()::text,'port',inet_server_port(),'server_version',current_setting('server_version_num'),'server_start',extract(epoch FROM pg_postmaster_start_time()))::text";
+pub(super) const TARGET_SQL: &str = "SELECT json_build_object('database',current_database(),'database_oid',(SELECT oid FROM pg_database WHERE datname=current_database()),'role',current_user,'address',inet_server_addr()::text,'port',inet_server_port(),'server_version',current_setting('server_version_num'),'server_start',extract(epoch FROM pg_postmaster_start_time()))::text";
 
 fn normal_path(path: &Path) -> Result<PathBuf> {
     let mut result = PathBuf::new();
@@ -380,7 +380,7 @@ fn prepare(
     })
 }
 
-fn checked(pg: &Postgres, mut command: Command, phase: &str) -> Result<()> {
+pub(super) fn checked(pg: &Postgres, mut command: Command, phase: &str) -> Result<()> {
     let mut diagnostic = tempfile::tempfile()?;
     let status = command
         .stdin(Stdio::null())
@@ -404,19 +404,27 @@ fn checked(pg: &Postgres, mut command: Command, phase: &str) -> Result<()> {
 /// The owner transaction retains FORCE RLS and validates every dependency
 /// before committing the exact enrollment receipt. No source DDL, grants,
 /// migration history or sequence state is applied.
-struct RestoreTarget {
-    installation: Uuid,
-    pool: Uuid,
-    instance: Uuid,
-    placement: PoolPlacement,
-    site: Uuid,
+pub(super) struct RestoreTarget {
+    pub installation: Uuid,
+    pub pool: Uuid,
+    pub instance: Uuid,
+    pub placement: PoolPlacement,
+    pub site: Uuid,
 }
 
-fn apply_database(
+/// Both independent restore and same-installation relocation own the same
+/// native data import. Only their destination enrollment metadata differs.
+pub(super) struct ImportEnrollment<'a> {
+    pub epoch: i64,
+    pub operation: Option<Uuid>,
+    pub restore: Option<&'a ownership::RestoreReceipt>,
+}
+
+pub(super) fn apply_database(
     pg: &Postgres,
     sql: &Path,
     observed: &str,
-    receipt: &ownership::RestoreReceipt,
+    enrollment: ImportEnrollment<'_>,
     target: RestoreTarget,
 ) -> Result<()> {
     pg.verify_query(TARGET_SQL, observed)?;
@@ -428,10 +436,28 @@ fn apply_database(
         site,
     } = target;
     let policy = placement.key();
-    let epoch = ownership::INITIAL_PLACEMENT_EPOCH;
-    let sha = &receipt.sha256;
-    let idle = receipt
-        .session_idle_minutes
+    let epoch = enrollment.epoch;
+    let operation = enrollment
+        .operation
+        .map_or_else(|| "NULL".into(), |id| format!("'{id}'::uuid"));
+    let sha = match enrollment.restore {
+        Some(receipt) => {
+            if receipt.sha256.len() != 64
+                || !receipt
+                    .sha256
+                    .bytes()
+                    .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+            {
+                return Err(Error::msg("Invalid retained restore identity"));
+            }
+            format!("'{}'", receipt.sha256)
+        }
+        None => "NULL".into(),
+    };
+    let verified = enrollment.restore.is_some_and(|receipt| receipt.verified);
+    let idle = enrollment
+        .restore
+        .and_then(|receipt| receipt.session_idle_minutes)
         .map_or_else(|| "NULL".into(), |n| n.to_string());
     let marker = format!(
         r"
@@ -448,8 +474,8 @@ fn apply_database(
                 RAISE EXCEPTION 'Restore target enrollment is already retained';
             END IF;
         END $guard$;
-        INSERT INTO public.site_enrollments (site_id, placement_epoch, restore_sha256, restore_session_idle_minutes)
-            VALUES ('{site}', {epoch}, '{sha}', {idle});
+        INSERT INTO public.site_enrollments (site_id, placement_epoch, imported_by_move, restore_sha256, restore_verified, restore_session_idle_minutes)
+            VALUES ('{site}', {epoch}, {operation}, {sha}, {verified}, {idle});
         SET CONSTRAINTS ALL DEFERRED;
     "
     );
@@ -838,8 +864,11 @@ pub(crate) async fn restore(
                 publication.inspect_target(committed)?;
             }
             if !committed {
-                apply_database(&pg, staged.sql.path(), &observed, &database_receipt,
-                    target)?;
+                apply_database(&pg, staged.sql.path(), &observed, ImportEnrollment {
+                    epoch: ownership::INITIAL_PLACEMENT_EPOCH,
+                    operation: None,
+                    restore: Some(&database_receipt),
+                }, target)?;
             }
             Ok((staged.private, staged.publication))
         }).await??;

@@ -22,6 +22,8 @@ pub async fn migrate(tx: &mut Transaction<'_>) -> laravel::Result<()> {
         tx.query(r"CREATE TABLE site_enrollments (
             site_id uuid PRIMARY KEY,
             placement_epoch bigint NOT NULL CHECK (placement_epoch > 0),
+            fenced_by_move uuid,
+            imported_by_move uuid,
             restore_sha256 text CHECK (restore_sha256 ~ '^[0-9a-f]{64}$'),
             restore_verified boolean NOT NULL DEFAULT false,
             restore_session_idle_minutes integer CHECK (restore_session_idle_minutes > 0),
