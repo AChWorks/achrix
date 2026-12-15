@@ -355,23 +355,18 @@ pub async fn register(
             // empty initial enrollment. Reobserve under the Control gate.
             super::private_root::verify(topology, id)?;
             super::private_root::verify_publication(topology, id)?;
-
             crate::publication::store::verify_transferred_projection(
                 topology, id, public, management, preview, &candidates
             ).await?;
         }
-        if current.is_some() {
-            super::private_root::reconcile(topology, id)?;
-        } else {
-            super::private_root::initialize(topology, id)?;
-        }
-        super::private_root::initialize_publication(topology, id)?;
-        // Logical enrollment is a separate, idempotent physical transaction,
-        // under the same Control claim. An interruption may leave the exact
-        // prepared enrollment, never a competing committed registration.
+        // Root claims and initial enrollment share the physical gate.
+        // A late native restore commit must not create even an empty
+        // registration marker or admit a pending restore.
         if current.is_none() {
-            super::ownership::enroll_initial(topology, id, observed_epoch).await?;
+            super::ownership::enroll_initial(topology, id, observed_epoch, restored.as_ref()).await?;
         } else {
+            super::private_root::reconcile(topology, id)?;
+            super::private_root::initialize_publication(topology, id)?;
             super::ownership::verify_ready(topology, Scope::Site(id)).await?;
         }
         let idle = restored.and_then(|metadata| metadata.session_idle_minutes);

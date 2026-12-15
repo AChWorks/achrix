@@ -249,6 +249,24 @@ ACHRIX_MIGRATION_TARGET=control "$app" migrate --force
 restore() { "$app" achrix:restore-site --site "$SITE_A" --bundle "$d/site.zip" --sha256 "$sha"; }
 expect_failure restore-wrong-digest "SHA-256 differs" "$app" achrix:restore-site --site "$SITE_A" --bundle "$d/site.zip" --sha256 "$(printf '%064d' 0)"
 test "$(admin -At -d "$new_site" -c "SELECT to_regclass('achrix_ownership') IS NULL")" = t
+# An intact outer digest cannot authorize unrelated native archive entries.
+pg_dump --format=custom --data-only --table=public.migrations --file="$d/foreign.dump" --dbname="${FIXTURE_PREFIX}_a"
+python3 - <<'PYFOREIGN'
+import hashlib,json,os,pathlib,zipfile
+d=pathlib.Path(os.environ["CAPTURE_PROOF"])
+data=(d/"foreign.dump").read_bytes()
+with zipfile.ZipFile(d/"site.zip") as source, zipfile.ZipFile(d/"foreign.zip","w") as target:
+    manifest=json.loads(source.read("manifest.json"))
+    manifest["components"]["site.dump"]={"sha256":hashlib.sha256(data).hexdigest(),"bytes":len(data)}
+    target.writestr("manifest.json",json.dumps(manifest))
+    target.writestr("site.dump",data)
+    for name in ("private.tar.gz","publication.tar.gz"):
+        target.writestr(name,source.read(name))
+PYFOREIGN
+expect_failure restore-unsafe-native-entry "Native archive contains an unexpected non-site or duplicate data entry" "$app" achrix:restore-site --site "$SITE_A" --bundle "$d/foreign.zip" --sha256 "$(sha256sum "$d/foreign.zip" | cut -d' ' -f1)"
+test "$(admin -At -d "$new_site" -c "SELECT to_regclass('achrix_ownership') IS NULL")" = t
+test -z "$(ls -A "$d/destination/private")"
+test -z "$(ls -A "$d/destination/publication")"
 printf 'unrelated destination fixture\n' >"$d/destination/private/unrelated.txt"
 expect_failure restore-nonempty-root "Restore target root is not empty" restore
 test "$(cat "$d/destination/private/unrelated.txt")" = "unrelated destination fixture"
@@ -272,6 +290,53 @@ test "$(admin -At -d "$new_site" -c 'SELECT count(*) FROM account_identity')" = 
 pool_state() {
     admin -At -d "$new_site" -c "SELECT jsonb_build_object('owner',(SELECT to_jsonb(o) FROM achrix_ownership o),'history',(SELECT jsonb_agg(to_jsonb(m) ORDER BY id) FROM migrations m),'sequences',(SELECT jsonb_agg(to_jsonb(s) ORDER BY sequencename) FROM pg_sequences s WHERE schemaname='public'),'grants',(SELECT jsonb_agg(jsonb_build_array(relname,relacl) ORDER BY relname) FROM pg_class WHERE relnamespace='public'::regnamespace))"
 }
+admin -d "$new_site" -c 'ALTER TABLE account_identity ADD CONSTRAINT fixture_projection_drift CHECK(last_id>=0)' >/dev/null
+expect_failure restore-schema-drift "Destination portable schema differs from capture" restore
+test "$(admin -At -d "$new_site" -c 'SELECT count(*) FROM site_enrollments')" = 0
+admin -d "$new_site" -c 'ALTER TABLE account_identity DROP CONSTRAINT fixture_projection_drift' >/dev/null
+# Model the durable receipt arriving after registration's initial review:
+# wait until the actual CLI is blocked by the physical owner gate, commit
+# a pending enrollment, and ensure it cannot claim either filesystem root.
+python3 - "$app" <<'PYLATE'
+import os,pathlib,subprocess,sys,time
+e=os.environ; app=sys.argv[1]; site=e["SITE_A"]
+db=e["CAPTURE_NEW_SITE"]; control=e["CAPTURE_NEW_CONTROL"]
+root=pathlib.Path(e["CAPTURE_PROOF"])/"destination"
+psql=["psql","-X","-qAt","-v","ON_ERROR_STOP=1","-d",db]
+def sql(statement):
+    return subprocess.check_output([*psql,"-c",statement],text=True,timeout=10).strip()
+def wait_for(predicate,description):
+    deadline=time.monotonic()+15
+    while time.monotonic()<deadline:
+        if predicate(): return
+        time.sleep(0.1)
+    raise AssertionError(description)
+def send(process,statement):
+    process.stdin.write(statement+"\n"); process.stdin.flush()
+holder=subprocess.Popen(psql,env={**e,"PGAPPNAME":"achrix-late-receipt-holder"},
+                        text=True,stdin=subprocess.PIPE,stdout=subprocess.DEVNULL)
+registration=None
+try:
+    send(holder,"BEGIN; SELECT singleton FROM achrix_ownership WHERE singleton FOR UPDATE;")
+    wait_for(lambda:sql("SELECT EXISTS(SELECT 1 FROM pg_stat_activity WHERE datname=current_database() AND application_name='achrix-late-receipt-holder' AND state='idle in transaction')")=="t","physical owner gate held")
+    registration=subprocess.Popen([app,"achrix:register-site",site,"--public-origin","https://a.example.test","--management-origin","https://manage-a.example.test"],text=True,stdout=subprocess.PIPE,stderr=subprocess.STDOUT)
+    wait_for(lambda:sql("SELECT EXISTS(SELECT 1 FROM pg_stat_activity a WHERE a.datname=current_database() AND a.wait_event_type='Lock' AND a.query LIKE 'SELECT singleton FROM public.achrix_ownership WHERE singleton FOR UPDATE%' AND EXISTS(SELECT 1 FROM pg_stat_activity b WHERE b.pid=ANY(pg_blocking_pids(a.pid)) AND b.application_name='achrix-late-receipt-holder'))")=="t","actual registration waiting on physical gate")
+    send(holder,f"INSERT INTO site_enrollments(site_id,placement_epoch,restore_sha256) VALUES ('{site}',1,repeat('a',64)); COMMIT;")
+    send(holder,r"\q")
+    assert holder.wait(timeout=15)==0
+    output=registration.communicate(timeout=30)[0]
+    assert registration.returncode!=0 and "Independent restore is not verified for registration or its receipt changed" in output,output
+    assert not any((root/"private").iterdir()) and not any((root/"publication").iterdir())
+    assert subprocess.check_output(["psql","-X","-qAt","-d",control,"-c","SELECT count(*) FROM sites"],text=True,timeout=10).strip()=="0"
+    assert sql(f"SELECT restore_verified FROM site_enrollments WHERE site_id='{site}'")=="f"
+    assert sql("SELECT count(*) FROM account_identity")=="0"
+    sql(f"DELETE FROM site_enrollments WHERE site_id='{site}' AND restore_sha256=repeat('a',64) AND NOT restore_verified")
+    print("PASS: registration reobserves a late pending restore receipt before root or singleton claims")
+finally:
+    for process in (holder,registration):
+        if process is not None and process.poll() is None:
+            process.kill(); process.wait(timeout=10)
+PYLATE
 pool_before="$(pool_state)"
 "$app" achrix:restore-site --site "$SITE_A" --bundle "$d/site.zip" --sha256 "$sha" --expected-review "$restore_review" --json >"$d/restore-result.json"
 test "$(pool_state)" = "$pool_before"

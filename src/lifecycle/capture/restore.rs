@@ -23,6 +23,7 @@ use std::{
     os::unix::fs::{MetadataExt, PermissionsExt},
     path::{Component, Path, PathBuf},
     process::{Command, Stdio},
+    sync::Arc,
 };
 use tempfile::{NamedTempFile, TempDir};
 use uuid::Uuid;
@@ -768,7 +769,7 @@ pub(crate) async fn restore(
             .transpose()?;
     }
     // Hold the leases, including during native import and verification.
-    let (_runtime, _lock, _readers) = (runtime, lock, readers);
+    let leases = Arc::new((runtime, lock, readers));
     if Topology::load(path)?.revision() != topology.revision()
         || ownership::physical_identity(&connection).await? != reviewed.database_identity
         || ownership::physical_identity(&control).await? != reviewed.control_database_identity
@@ -804,7 +805,11 @@ pub(crate) async fn restore(
         if projection::inspect(&connection).await? != relations {
             return Err(Error::msg("Destination portable schema differs from capture"));
         }
+        let import_leases = leases.clone();
         let (private, publication) = task::spawn_blocking(move || -> Result<_> {
+            // Cancellation of the async command cannot release its host
+            // leases while a native blocking import is still running.
+            let _leases = import_leases;
             staged.private.inspect_target(committed)?;
             if let Some(publication) = &mut staged.publication {
                 publication.inspect_target(committed)?;
@@ -828,7 +833,9 @@ pub(crate) async fn restore(
         ));
     }
     ownership::verify_runtime_profile(topology, site).await?;
+    let install_leases = leases.clone();
     task::spawn_blocking(move || -> Result<()> {
+        let _leases = install_leases;
         private.install()?;
         if let Some(publication) = publication {
             publication.install()?;

@@ -165,15 +165,10 @@ pub(crate) async fn restore_receipt(
 /// Do not let ordinary initial registration claim an empty publication root
 /// after an interrupted independent restore. The exact verified restore
 /// must finish before registration can own ingress.
-#[derive(Clone, Copy)]
-pub(crate) struct VerifiedRestore {
-    pub session_idle_minutes: Option<i32>,
-}
-
 pub(crate) async fn verified_restore(
     topology: &Topology,
     id: uuid::Uuid,
-) -> Result<Option<VerifiedRestore>> {
+) -> Result<Option<RestoreReceipt>> {
     let scope = Scope::Site(id);
     let connection = database_connection(scope)?;
     let Some(receipt) = restore_receipt(&connection, id).await? else {
@@ -187,9 +182,7 @@ pub(crate) async fn verified_restore(
             "Independent restore is not verified for this installation; complete the exact restore before registering the site",
         ));
     }
-    Ok(Some(VerifiedRestore {
-        session_idle_minutes: receipt.session_idle_minutes,
-    }))
+    Ok(Some(receipt))
 }
 
 /// Mark verification only on the exact retained database import. Reentry
@@ -220,7 +213,7 @@ pub(crate) async fn confirm_restore(
 pub(crate) async fn verify_restore_registration(
     topology: &Topology,
     id: uuid::Uuid,
-) -> Result<Option<VerifiedRestore>> {
+) -> Result<Option<RestoreReceipt>> {
     let Some(restored) = verified_restore(topology, id).await? else {
         return Ok(None);
     };
@@ -347,6 +340,7 @@ pub(crate) async fn enroll_initial(
     topology: &Topology,
     site: uuid::Uuid,
     epoch: i64,
+    reviewed_restore: Option<&RestoreReceipt>,
 ) -> Result<()> {
     let connection = database_connection(Scope::Site(site))?;
     connection.transaction(async |tx| {
@@ -356,6 +350,19 @@ pub(crate) async fn enroll_initial(
         if !progress.ready() {
             return Err(Error::msg("Incomplete migration state; initialize the physical pool first"));
         }
+        // A cancelled native import can outlive the outer Control
+        // transaction. Reobserve its receipt under the physical gate
+        // before any filesystem claim or singleton creation.
+        let current = restore_receipt(&connection, site).await?;
+        if current.as_ref() != reviewed_restore || current.as_ref().is_some_and(|receipt| !receipt.verified) {
+            return Err(Error::msg("Independent restore is not verified for registration or its receipt changed; complete the exact restore before registering the site"));
+        }
+        if reviewed_restore.is_some() {
+            super::private_root::verify(topology, site)?;
+            super::private_root::verify_publication(topology, site)?;
+        }
+        super::private_root::initialize(topology, site)?;
+        super::private_root::initialize_publication(topology, site)?;
         if enrolled { return Ok(()); }
         let key = site.to_string();
         db::query!(tx, "INSERT INTO public.site_enrollments(site_id,placement_epoch) VALUES ({key}::uuid,{epoch})").insert().await?;
