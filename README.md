@@ -19,7 +19,9 @@ AChrix is currently available as a **Development prerelease** for evaluation. Se
 
 The qualified installation profile is Linux x86_64 GNU with Python 3.11+, a persistent systemd user manager and compatible PostgreSQL. Use Nginx/njs for the documented public-serving profile. Rust, Node.js and PHP are not required to run the prebuilt application.
 
-Download the standalone bootstrap from the official repository:
+Installer-capable Development releases include guided first-use provisioning. To evaluate the guided installer, use the exact command and prerequisites in the selected [official release notes](https://github.com/AChWorks/achrix/releases) and [guided installation guide](docs/operations.md#guided-one-command-installation-installer-capable-releases). Real public clean-host installation and authenticated login qualification remain pending.
+
+For the qualified pre-provisioned installation path, download the standalone bootstrap:
 
 ```sh
 curl -fL https://raw.githubusercontent.com/AChWorks/achrix/main/scripts/release-source.py -o achrix-install.py
@@ -33,7 +35,7 @@ python3 achrix-install.py bootstrap --channel development --output-dir "$HOME/ac
 
 The bootstrap verifies the selected release, downloads its exact artifact and prepares matching operator tools. For a reproducible selection use the source from the selected release's exact commit and pass its tag with `--tag`.
 
-The current release requires pre-provisioned database and host configuration; bootstrap alone does not install the service. Follow the [installation guide](docs/operations.md#direct-linux-managed-service-development-profile) for configuration, reviewed installation and guided first-site setup. Use the [operations guide](docs/operations.md#selected-site-operations-and-protected-terminal) for ongoing management, updates and site recovery.
+Bootstrap alone does not install the service. Follow the [installation guide](docs/operations.md#direct-linux-managed-service-development-profile) for configuration, reviewed installation and guided first-site setup. Use the [operations guide](docs/operations.md#selected-site-operations-and-protected-terminal) for ongoing management, updates and site recovery.
 
 ## Development
 
