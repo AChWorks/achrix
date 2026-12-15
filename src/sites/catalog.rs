@@ -44,24 +44,6 @@ pub(crate) fn validate_claim(
     management: &Binding,
     others: &[Site],
 ) -> Result<()> {
-    if topology
-        .control_management()
-        .is_some_and(|c| c == public || c == management)
-    {
-        return Err(conflict());
-    }
-    for site in others.iter().filter(|s| {
-        s.id != id
-            && [public.origin(), management.origin()]
-                .into_iter()
-                .any(|origin| origin == s.public_origin || origin == s.management_origin)
-    }) {
-        let p = site.public_binding()?;
-        let m = site.management_binding()?;
-        if [public, management].into_iter().any(|b| *b == p || *b == m) {
-            return Err(conflict());
-        }
-    }
     let mut claims = others
         .iter()
         .filter(|s| s.id != id)
@@ -79,7 +61,7 @@ pub(crate) fn validate_claim(
             .find(|s| s.id == id)
             .and_then(|s| s.preview_origin.clone()),
     });
-    validate_profiles(topology, &claims)
+    validate_inventory(topology, &claims)
 }
 
 /// An isolated execution profile reserves the public and preview hostnames,
@@ -148,7 +130,7 @@ pub(crate) fn proposed_registration(
         preview_origin: preview.map(|binding| binding.origin().into()),
         enabled: true,
     });
-    validate_profiles(topology, &proposed)?;
+    validate_inventory(topology, &proposed)?;
     Ok(proposed)
 }
 
@@ -580,7 +562,7 @@ pub async fn register(
             db::query!(tx,"UPDATE sites SET preview_origin={origin} WHERE id={key}::uuid AND preview_origin IS NULL").statement().await?;
         }
         let observed:Vec<Site>=tx.query("SELECT id::text AS id, public_origin, public_base_path, management_origin, management_base_path, enabled, preview_origin FROM sites ORDER BY id").select_as().await?;
-        validate_profiles(topology,&observed)?;
+        validate_inventory(topology,&observed)?;
         let actual: Site = db::query!(tx, "SELECT id::text AS id, public_origin, public_base_path, management_origin, management_base_path, enabled, preview_origin FROM sites WHERE id = {key}::uuid").select_one_as().await?.ok_or_else(|| Error::msg("Site catalog record missing"))?;
         if !actual.matches(public, management)? || requested_preview.as_ref().is_some_and(|origin|actual.preview_origin.as_ref()!=Some(origin)) {
             return Err(Error::msg("Site identity already registered with different origins or base paths; retained binding unchanged"));
@@ -608,15 +590,20 @@ pub(super) async fn at_origin(origin: &str) -> Result<Vec<Site>> {
     db::query!(db::connection("control")?, "SELECT id::text AS id, public_origin, public_base_path, management_origin, management_base_path, enabled, preview_origin FROM sites WHERE public_origin = {origin} OR management_origin = {origin} OR preview_origin = {origin}").select_as().await
 }
 
-// A changed protected Control address may conflict with a retained site.
-// Validate at startup as well as at registration; never resolve an exact
-// collision by configuration order.
-pub(crate) fn validate_control_binding(topology: &Topology, sites: &[Site]) -> Result<()> {
+// Validate exact ownership of the current catalog, including disabled
+// sites. A site may share its own public/management binding, but distinct
+// owners must not claim the same canonical address. Nested paths remain
+// legal. This is the same policy used for registration and startup.
+pub(crate) fn validate_inventory(topology: &Topology, sites: &[Site]) -> Result<()> {
+    let mut owners = std::collections::BTreeMap::new();
     if let Some(control) = topology.control_management() {
-        for site in sites.iter().filter(|site| {
-            site.public_origin == control.origin() || site.management_origin == control.origin()
-        }) {
-            if site.public_binding()? == *control || site.management_binding()? == *control {
+        owners.insert(control.address(), "control");
+    }
+    for site in sites {
+        for binding in [site.public_binding()?, site.management_binding()?] {
+            if let Some(owner) = owners.insert(binding.address(), site.id.as_str())
+                && owner != site.id
+            {
                 return Err(conflict());
             }
         }
@@ -624,8 +611,8 @@ pub(crate) fn validate_control_binding(topology: &Topology, sites: &[Site]) -> R
     validate_profiles(topology, sites)
 }
 
-pub async fn verify_control_binding(topology: &Topology) -> Result<()> {
-    validate_control_binding(topology, &all().await?)
+pub async fn verify_inventory(topology: &Topology) -> Result<()> {
+    validate_inventory(topology, &all().await?)
 }
 
 /// Authorized inventory; do not open every site's database to render it.

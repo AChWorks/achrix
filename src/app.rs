@@ -211,7 +211,7 @@ fn configure_inner(
                 Ok(())
             } else {
                 ownership::verify_ready(&boot_topology, Scope::Control).await?;
-                crate::sites::catalog::verify_control_binding(&boot_topology).await
+                crate::sites::catalog::verify_inventory(&boot_topology).await
             }
         });
     if let Some(target) = migration_target {

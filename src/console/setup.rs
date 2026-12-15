@@ -31,7 +31,7 @@ impl Observed {
         let control =
             ownership::inspect(&db::connection("control")?, topology, Scope::Control, true).await?;
         let inventory = catalog::setup_inventory(&control).await?;
-        catalog::validate_control_binding(topology, &inventory)?;
+        catalog::validate_inventory(topology, &inventory)?;
         Self::read_with_control(topology, id, control, inventory).await
     }
 
@@ -247,7 +247,7 @@ async fn status(
         let control =
             ownership::inspect(&db::connection("control")?, topology, Scope::Control, true).await?;
         let inventory = catalog::setup_inventory(&control).await?;
-        catalog::validate_control_binding(topology, &inventory)?;
+        catalog::validate_inventory(topology, &inventory)?;
         let selected = site.as_deref().map(parse_id).transpose()?;
         if let Some(id) = selected {
             topology.site(id)?;
@@ -307,7 +307,7 @@ async fn status(
         ownership::inspect(&db::connection("control")?, topology, Scope::Control, true).await?;
     show_progress(console, "Control database", &control);
     let inventory = catalog::setup_inventory(&control).await?;
-    catalog::validate_control_binding(topology, &inventory)?;
+    catalog::validate_inventory(topology, &inventory)?;
     let configured: Vec<_> = topology.site_ids().collect();
     console.info(format!(
         "Sites: {} configured, {} registered",
@@ -441,7 +441,7 @@ async fn host_plan(app: &Application) -> Result<()> {
         &config.app.base_path,
     )?;
     let inventory = catalog::setup_inventory(&control).await?;
-    catalog::validate_control_binding(topology, &inventory)?;
+    catalog::validate_inventory(topology, &inventory)?;
     let mut targets = vec![serde_json::json!({
         "scope": "control", "pending": control.pending(),
         "database_identity": ownership::physical_identity(&control_connection).await?
@@ -749,7 +749,7 @@ async fn setup(
             "Retained site binding changed; inspect current registration",
         ));
     }
-    crate::sites::catalog::verify_control_binding(topology).await?;
+    crate::sites::catalog::verify_inventory(topology).await?;
     crate::admin::verify_setup_resources()?;
     console.new_line();
     console.success("Database, registration, private root and management resources verified.");
