@@ -55,6 +55,10 @@ for i in $(seq 1 30); do
     sleep 1
 done
 test "$ok" = 1
+# A genuinely enrolled native process must still exclude offline migration
+# in another process. This is distinct from the selected-site capture fence.
+expect_failure offline-migration-busy "Installation writers are active" \
+    env ACHRIX_MIGRATION_TARGET=control ACHRIX_OFFLINE_MIGRATION=1 "$app" migrate --force
 # The running installation itself no longer prevents capture. A selected
 # site's actual operation lease must still prevent a new snapshot.
 site_lease="$(dirname "$ACHRIX_TOPOLOGY_FILE")/.achrix-site-$SITE_A.lock"
@@ -80,6 +84,8 @@ curl --noproxy '*' -fsS "http://127.0.0.1:$port/up" >/dev/null
 kill -0 "$backend"
 echo 'PASS: actual selected-site capture completes while enrolled service remains running'
 kill "$backend"; wait "$backend" || true; backend=
+env ACHRIX_MIGRATION_TARGET=control ACHRIX_OFFLINE_MIGRATION=1 "$app" migrate --force
+echo 'PASS: native offline migration acquires the installation lease after the enrolled service exits'
 test "$(stat -c %a "$d/site.zip")" = 600
 sha="$(sha256sum "$d/site.zip" | cut -d' ' -f1)"
 "$app" achrix:verify-capture --bundle "$d/site.zip" --sha256 "$sha"
