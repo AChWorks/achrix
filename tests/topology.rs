@@ -15,8 +15,8 @@ fn topology(sites: serde_json::Value) -> laravel::Result<Topology> {
             "installation_id": CONTROL,
             "control_database_url": "postgres://control@localhost/control",
             "site_data_pools": [
-                {"id": POOL_A, "database_url": "postgres://site_a@localhost/site_a", "runtime_database_url": "postgres://runtime_a@localhost/site_a"},
-                {"id": POOL_B, "database_url": "postgres://site_b@localhost/site_b", "runtime_database_url": "postgres://runtime_b@localhost/site_b"}
+                {"id": POOL_A, "placement":"dedicated", "database_url": "postgres://site_a@localhost/site_a", "runtime_database_url": "postgres://runtime_a@localhost/site_a"},
+                {"id": POOL_B, "placement":"dedicated", "database_url": "postgres://site_b@localhost/site_b", "runtime_database_url": "postgres://runtime_b@localhost/site_b"}
             ],
             "sites": sites
         }))
@@ -107,7 +107,7 @@ fn serving_composition_excludes_configured_site_owner_connections() {
         "installation_id":CONTROL,
         "control_database_url":"postgres://control@localhost/control",
         "site_data_pools":[
-            {"id":POOL_A,"database_url":"postgres://owner@localhost/site","runtime_database_url":"postgres://runtime@localhost/site"}
+            {"id":POOL_A,"placement":"dedicated", "database_url":"postgres://owner@localhost/site","runtime_database_url":"postgres://runtime@localhost/site"}
         ],
         "sites":[binding(A,"/private/site-a")]
     })).unwrap()).unwrap();
@@ -142,8 +142,8 @@ fn invalid_pool_references_fail_without_credentials_in_diagnostics() {
         "installation_id": CONTROL,
         "control_database_url": "postgres://control@localhost/control",
         "site_data_pools": [
-            {"id": POOL_A, "database_url": "postgres://secret@localhost/a", "runtime_database_url": "postgres://runtime@localhost/a"},
-            {"id": POOL_A, "database_url": "postgres://secret@localhost/b", "runtime_database_url": "postgres://runtime@localhost/b"}
+            {"id": POOL_A, "placement":"dedicated", "database_url": "postgres://secret@localhost/a", "runtime_database_url": "postgres://runtime@localhost/a"},
+            {"id": POOL_A, "placement":"dedicated", "database_url": "postgres://secret@localhost/b", "runtime_database_url": "postgres://runtime@localhost/b"}
         ]
     });
     let result = Topology::from_json(&serde_json::to_vec(&duplicated).unwrap());
@@ -157,7 +157,7 @@ fn missing_or_identical_runtime_credential_is_rejected_without_secrets() {
     let mut raw = json!({
         "installation_id": CONTROL,
         "control_database_url": "postgres://control:control-secret@localhost/control",
-        "site_data_pools":[{"id":POOL_A,"database_url":"postgres://owner:site-secret@localhost/site"}],
+        "site_data_pools":[{"id":POOL_A,"placement":"dedicated", "database_url":"postgres://owner:site-secret@localhost/site"}],
         "sites":[binding(A,"/private/site-a")]
     });
     let error = Topology::from_json(&serde_json::to_vec(&raw).unwrap())

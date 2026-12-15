@@ -8,7 +8,9 @@ use super::{
     DATABASE, Manifest, PRIVATE, PUBLICATION, Postgres, open_capture, projection, zip_error,
 };
 use crate::{
-    config::topology::{DatabaseTarget, SchemaKind, Scope, Topology, database_connection},
+    config::topology::{
+        DatabaseTarget, PoolPlacement, SchemaKind, Scope, Topology, database_connection,
+    },
     digest,
     lifecycle::{self, RestoreContext},
     sites::{catalog, migrations, ownership, private_root},
@@ -402,16 +404,30 @@ fn checked(pg: &Postgres, mut command: Command, phase: &str) -> Result<()> {
 /// The owner transaction retains FORCE RLS and validates every dependency
 /// before committing the exact enrollment receipt. No source DDL, grants,
 /// migration history or sequence state is applied.
+struct RestoreTarget {
+    installation: Uuid,
+    pool: Uuid,
+    instance: Uuid,
+    placement: PoolPlacement,
+    site: Uuid,
+}
+
 fn apply_database(
     pg: &Postgres,
     sql: &Path,
     observed: &str,
     receipt: &ownership::RestoreReceipt,
-    installation: Uuid,
-    pool: Uuid,
-    site: Uuid,
+    target: RestoreTarget,
 ) -> Result<()> {
     pg.verify_query(TARGET_SQL, observed)?;
+    let RestoreTarget {
+        installation,
+        pool,
+        instance,
+        placement,
+        site,
+    } = target;
+    let policy = placement.key();
     let epoch = ownership::INITIAL_PLACEMENT_EPOCH;
     let sha = &receipt.sha256;
     let idle = receipt
@@ -422,11 +438,13 @@ fn apply_database(
         DO $guard$ BEGIN
             PERFORM 1 FROM public.achrix_ownership WHERE singleton
               AND kind='site' AND identity='{pool}'::uuid
-              AND installation_id='{installation}'::uuid FOR UPDATE;
+              AND installation_id='{installation}'::uuid
+              AND instance_id='{instance}'::uuid AND placement='{policy}' FOR UPDATE;
             IF NOT FOUND OR public.achrix_current_site() IS DISTINCT FROM '{site}'::uuid THEN
                 RAISE EXCEPTION 'Restore physical pool or tenant context changed';
             END IF;
-            IF EXISTS (SELECT 1 FROM public.site_enrollments) THEN
+            IF EXISTS (SELECT 1 FROM public.site_enrollments
+                WHERE site_id='{site}'::uuid OR '{policy}'='dedicated') THEN
                 RAISE EXCEPTION 'Restore target enrollment is already retained';
             END IF;
         END $guard$;
@@ -559,10 +577,7 @@ pub(crate) async fn review(site: Uuid, bundle: PathBuf, expected: String) -> Res
     let installation = topology.identity(Scope::Control);
     let scope = Scope::Site(site);
     ownership::verify_ready(topology, Scope::Control).await?;
-    if catalog::dedicated_placement(topology, site)
-        .await?
-        .is_some()
-    {
+    if catalog::data_placement(topology, site).await?.is_some() {
         return Err(Error::msg(
             "Restore target is already registered; retained site unchanged",
         ));
@@ -787,10 +802,11 @@ pub(crate) async fn restore(
         .ok_or_else(|| Error::msg("Cannot observe destination PostgreSQL identity"))?;
     let pg = Postgres::for_capture(topology.site_database_url(site)?, site)?;
     let expected_receipt = database_receipt.clone();
+    catalog::retain_prepared_pool(topology, site, &connection, None).await?;
     control.transaction(async |tx| {
         tx.query("SELECT singleton FROM public.achrix_ownership WHERE singleton FOR UPDATE")
             .scalar::<bool>().await?.ok_or_else(|| Error::msg("Missing Control ownership"))?;
-        if catalog::dedicated_placement_on(&control, topology, site).await?.is_some() {
+        if catalog::data_placement_on(&control, topology, site).await?.is_some() {
             return Err(Error::msg("Restore target is already registered; retained site unchanged"));
         }
         let (progress, enrolled) = ownership::inspect_site_preparation(
@@ -805,6 +821,13 @@ pub(crate) async fn restore(
         if projection::inspect(&connection).await? != relations {
             return Err(Error::msg("Destination portable schema differs from capture"));
         }
+        let physical = ownership::physical_pool_claim(&connection, topology, pool).await?;
+        catalog::verify_retained_pool_on(&control, pool, &physical).await?;
+        let target = RestoreTarget {
+            installation, pool, site,
+            instance: crate::config::topology::parse_id(&physical.instance)?,
+            placement: topology.pool_placement(pool)?,
+        };
         let import_leases = leases.clone();
         let (private, publication) = task::spawn_blocking(move || -> Result<_> {
             // Cancellation of the async command cannot release its host
@@ -816,7 +839,7 @@ pub(crate) async fn restore(
             }
             if !committed {
                 apply_database(&pg, staged.sql.path(), &observed, &database_receipt,
-                    installation, pool, site)?;
+                    target)?;
             }
             Ok((staged.private, staged.publication))
         }).await??;

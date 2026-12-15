@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MPL-2.0
 use crate::{
     config::topology::{
-        DatabaseTarget, SchemaKind, Scope, Topology, database_connection, parse_id,
+        DatabaseTarget, PoolPlacement, SchemaKind, Scope, Topology, database_connection, parse_id,
     },
     sites::migrations,
 };
@@ -15,6 +15,8 @@ struct Ownership {
     kind: String,
     identity: String,
     installation: String,
+    instance: String,
+    placement: Option<String>,
 }
 
 pub(crate) const INITIAL_PLACEMENT_EPOCH: i64 = 1;
@@ -277,14 +279,81 @@ pub(crate) async fn inspect_at_epoch(
     if let Scope::Site(site) = scope
         && progress.has("0001_physical_ownership")
     {
-        inspect_enrollment(connection, site, epoch, false).await?;
+        let pool = topology.site_data_pool(site)?;
+        verify_selected_pool_claim(connection, topology, pool).await?;
+        inspect_enrollment(
+            connection,
+            topology.pool_placement(pool)?,
+            site,
+            epoch,
+            false,
+        )
+        .await?;
     }
     Ok(progress)
 }
 
-/// Inspect a selected site's physical schema and any retained enrollment.
-/// An empty pool is a valid preparation target only for an unregistered
-/// site; migration/status never create its logical enrollment.
+/// Inspect the actual physical ownership instance independently of a
+/// logical site's enrollment. The native marker is never portable data.
+pub(crate) async fn physical_pool_claim(
+    connection: &Connection,
+    topology: &Topology,
+    pool: uuid::Uuid,
+) -> Result<super::catalog::PoolClaim> {
+    let key = pool.to_string();
+    let installation = topology.identity(Scope::Control).to_string();
+    let placement = topology.pool_placement(pool)?.key();
+    let claim: super::catalog::PoolClaim = db::query!(connection,
+        "SELECT instance_id::text AS instance, placement FROM public.achrix_ownership WHERE singleton AND kind='site' AND identity={key}::uuid AND installation_id={installation}::uuid AND placement={placement}")
+        .select_one_as().await?
+        .ok_or_else(|| Error::msg("Physical pool ownership or placement policy differs from configured identity"))?;
+    parse_id(&claim.instance)?;
+    Ok(claim)
+}
+
+async fn verify_pool_claim(
+    connection: &Connection,
+    topology: &Topology,
+    pool: uuid::Uuid,
+    retained: Option<&super::catalog::PoolClaim>,
+) -> Result<()> {
+    let actual = physical_pool_claim(connection, topology, pool).await?;
+    if retained.is_some_and(|claim| claim != &actual) {
+        return Err(Error::msg(
+            "Physical pool ownership instance differs from retained Control claim",
+        ));
+    }
+    Ok(())
+}
+
+async fn retained_pool_claim(
+    topology: &Topology,
+    pool: uuid::Uuid,
+) -> Result<Option<super::catalog::PoolClaim>> {
+    let control = db::connection("control")?;
+    // Guided first-use can inspect an untouched Control database.
+    if !control.schema().has_table("site_data_pools").await? {
+        return Ok(None);
+    }
+    let retained = super::catalog::pool_claim_on(&control, pool).await?;
+    if let Some(claim) = &retained {
+        claim.verify_policy(topology, pool)?;
+    }
+    Ok(retained)
+}
+
+async fn verify_selected_pool_claim(
+    connection: &Connection,
+    topology: &Topology,
+    pool: uuid::Uuid,
+) -> Result<()> {
+    let retained = retained_pool_claim(topology, pool).await?;
+    verify_pool_claim(connection, topology, pool, retained.as_ref()).await
+}
+
+/// Inspect the selected site's enrollment separately from pool schema.
+/// A shared pool may contain other sites, even before this site's first
+/// enrollment. A dedicated pool may only contain the exact selected site.
 pub(crate) async fn inspect_site_preparation(
     connection: &Connection,
     topology: &Topology,
@@ -294,33 +363,42 @@ pub(crate) async fn inspect_site_preparation(
     epoch: i64,
 ) -> Result<(migrations::Progress, bool)> {
     require_owned_role(connection).await?;
+    let pool = topology.site_data_pool(site)?;
+    let retained = retained_pool_claim(topology, pool).await?;
     let progress = inspect_physical(
         connection,
         topology,
-        topology.database_target(Scope::Site(site))?,
-        allow_initial && !registered,
+        DatabaseTarget::SitePool(pool),
+        allow_initial && !registered && retained.is_none(),
     )
     .await?;
     let enrolled = if progress.has("0001_physical_ownership") {
-        inspect_enrollment(connection, site, epoch, !registered).await?
+        verify_pool_claim(connection, topology, pool, retained.as_ref()).await?;
+        inspect_enrollment(
+            connection,
+            topology.pool_placement(pool)?,
+            site,
+            epoch,
+            !registered,
+        )
+        .await?
     } else {
         false
     };
     Ok((progress, enrolled))
 }
 
-// The current profile still admits only one site per physical pool.
-// Distinguish an empty prepared pool from an exact retained enrollment;
-// never infer an enrollment from configured placement or migration state.
 async fn inspect_enrollment(
     connection: &Connection,
+    placement: PoolPlacement,
     site: uuid::Uuid,
     epoch: i64,
     allow_unenrolled: bool,
 ) -> Result<bool> {
     let site = site.to_string();
+    let shared = placement == PoolPlacement::Shared;
     let state: String = db::query!(connection,
-        "SELECT CASE WHEN count(*)=0 THEN 'empty' WHEN count(*)=1 AND bool_and(site_id={site}::uuid AND placement_epoch={epoch}) THEN 'exact' ELSE 'mismatch' END FROM public.site_enrollments")
+        "SELECT CASE WHEN NOT {shared} AND EXISTS(SELECT 1 FROM public.site_enrollments WHERE site_id<>{site}::uuid) THEN 'mismatch' WHEN EXISTS(SELECT 1 FROM public.site_enrollments WHERE site_id={site}::uuid AND placement_epoch={epoch}) THEN 'exact' WHEN NOT EXISTS(SELECT 1 FROM public.site_enrollments WHERE site_id={site}::uuid) THEN 'empty' ELSE 'mismatch' END")
         .scalar().await?.ok_or_else(|| Error::msg("Cannot observe physical site enrollment"))?;
     match state.as_str() {
         "exact" => Ok(true),
@@ -378,9 +456,9 @@ pub(crate) async fn enroll_initial(
 }
 
 /// Inspect the physical target independently of logical site creation.
-/// The current dedicated profile requires exact retained Control claims
-/// and enrollment, even if a different site's proposed binding points at
-/// this pool. An unclaimed, empty pool may be migrated without any site.
+/// Every retained site claim must have the exact physical enrollment.
+/// Prepared, unregistered sites may coexist in a shared pool, but may
+/// not conflict with a committed placement or an unrelated pool instance.
 pub(crate) async fn inspect_pool_migration(
     connection: &Connection,
     control: &Connection,
@@ -390,12 +468,19 @@ pub(crate) async fn inspect_pool_migration(
     allow_initial: bool,
 ) -> Result<migrations::Progress> {
     require_owned_role(connection).await?;
-    let claims = if control_catalog {
-        super::catalog::pool_claims_on(control, pool).await?
+    let placement = topology.pool_placement(pool)?;
+    let (retained, claims) = if control_catalog {
+        (
+            super::catalog::pool_claim_on(control, pool).await?,
+            super::catalog::pool_claims_on(control, pool).await?,
+        )
     } else {
-        Vec::new()
+        (None, Vec::new())
     };
-    if claims.len() > 1 {
+    if let Some(claim) = &retained {
+        claim.verify_policy(topology, pool)?;
+    }
+    if placement == PoolPlacement::Dedicated && claims.len() > 1 {
         return Err(Error::msg(
             "Dedicated data pool has competing retained Control assignments",
         ));
@@ -404,44 +489,54 @@ pub(crate) async fn inspect_pool_migration(
         connection,
         topology,
         DatabaseTarget::SitePool(pool),
-        allow_initial && claims.is_empty(),
+        allow_initial && retained.is_none() && claims.is_empty(),
     )
     .await?;
     if !progress.has("0001_physical_ownership") {
         return Ok(progress);
     }
-    if let Some(claim) = claims.first() {
+    verify_pool_claim(connection, topology, pool, retained.as_ref()).await?;
+    let rows = connection
+        .query(
+            "SELECT site_id::text AS site, placement_epoch AS epoch FROM public.site_enrollments",
+        )
+        .select()
+        .await?;
+    if placement == PoolPlacement::Dedicated && rows.len() > 1 {
+        return Err(Error::msg(
+            "Physical site enrollment does not match the selected dedicated pool",
+        ));
+    }
+    let mut enrollments = std::collections::BTreeMap::new();
+    for row in rows {
+        enrollments.insert(
+            parse_id(&row.try_get::<String>("site")?)?,
+            row.try_get::<i64>("epoch")?,
+        );
+    }
+    for claim in claims {
         let site = claim.site_id()?;
         claim.verify_binding(topology, site)?;
-        inspect_enrollment(connection, site, claim.epoch, false).await?;
-    } else {
-        // A retained prepared enrollment must still be the exact
-        // unregistered site proposed for this pool, not an orphan or
-        // a site committed to a different physical placement.
-        let rows = connection.query("SELECT site_id::text AS site, placement_epoch AS epoch FROM public.site_enrollments").select().await?;
-        if rows.len() > 1 {
+        if enrollments.remove(&site) != Some(claim.epoch) {
             return Err(Error::msg(
-                "Physical site enrollment does not match the selected dedicated pool",
+                "Physical site enrollment does not match the selected site and placement epoch",
             ));
         }
-        if let Some(row) = rows.first() {
-            let site = parse_id(&row.try_get::<String>("site")?)?;
-            let epoch: i64 = row.try_get("epoch")?;
-            if topology.site_data_pool(site).ok() != Some(pool) || epoch != INITIAL_PLACEMENT_EPOCH
-            {
-                return Err(Error::msg(
-                    "Physical site enrollment does not match the selected dedicated pool",
-                ));
-            }
-            if control_catalog
-                && super::catalog::dedicated_placement_on(control, topology, site)
-                    .await?
-                    .is_some()
-            {
-                return Err(Error::msg(
-                    "Prepared physical site enrollment conflicts with retained Control placement",
-                ));
-            }
+    }
+    for (site, epoch) in enrollments {
+        if topology.site_data_pool(site).ok() != Some(pool) || epoch != INITIAL_PLACEMENT_EPOCH {
+            return Err(Error::msg(
+                "Physical site enrollment does not match the selected pool",
+            ));
+        }
+        if control_catalog
+            && super::catalog::data_placement_on(control, topology, site)
+                .await?
+                .is_some()
+        {
+            return Err(Error::msg(
+                "Prepared physical site enrollment conflicts with retained Control placement",
+            ));
         }
     }
     Ok(progress)
@@ -465,14 +560,20 @@ async fn inspect_physical(
     }
     let ownership: Ownership = connection
         .query(
-            "SELECT kind, identity::text AS identity, installation_id::text AS installation FROM public.achrix_ownership WHERE singleton",
+            "SELECT kind, identity::text AS identity, installation_id::text AS installation, instance_id::text AS instance, placement FROM public.achrix_ownership WHERE singleton",
         )
         .select_one_as()
         .await?
         .ok_or_else(|| Error::msg("Database ownership record missing"))?;
+    let expected_placement = match target {
+        DatabaseTarget::Control => None,
+        DatabaseTarget::SitePool(pool) => Some(topology.pool_placement(pool)?.key()),
+    };
+    parse_id(&ownership.instance)?;
     if ownership.kind != target.schema().kind()
         || ownership.identity != topology.target_identity(target)?.to_string()
         || ownership.installation != topology.identity(Scope::Control).to_string()
+        || ownership.placement.as_deref() != expected_placement
     {
         return Err(Error::msg(format!(
             "{}: database ownership does not match configured identity",
@@ -481,7 +582,7 @@ async fn inspect_physical(
     }
     let progress = migrations::progress(connection, target.schema()).await?;
     if progress.ready() && target == DatabaseTarget::Control {
-        connection.query("SELECT id, public_origin, public_base_path, management_origin, management_base_path, enabled, preview_origin, data_pool_id, data_epoch FROM public.sites WHERE false")
+        connection.query("SELECT s.id, s.public_origin, s.public_base_path, s.management_origin, s.management_base_path, s.enabled, s.preview_origin, s.data_pool_id, s.data_epoch, p.instance_id, p.placement FROM public.sites s JOIN public.site_data_pools p ON p.id=s.data_pool_id WHERE false")
             .select().await.map_err(|e| e.context("Incompatible Control catalog"))?;
     }
     Ok(progress)
@@ -505,18 +606,18 @@ pub async fn verify(
 pub(crate) async fn registered_target(
     topology: &Topology,
     site: uuid::Uuid,
-) -> Result<(Connection, i64)> {
-    let placement = super::catalog::registered_dedicated_placement(topology, site)
+) -> Result<(Connection, (i64, String))> {
+    let placement = super::catalog::registered_data_placement(topology, site)
         .await?
         .ok_or_else(|| laravel::abort(404))?;
     placement.verify_binding(topology, site)?;
     let connection = topology.runtime_connection(site)?;
-    Ok((connection, placement.epoch))
+    Ok((connection, (placement.epoch, placement.instance)))
 }
 
 pub async fn verify_ready(topology: &Topology, scope: Scope) -> Result<()> {
     let epoch = match scope {
-        Scope::Site(site) => match super::catalog::dedicated_placement(topology, site).await? {
+        Scope::Site(site) => match super::catalog::data_placement(topology, site).await? {
             Some(placement) => placement.epoch,
             // Only protected provisioning and recovery use unregistered
             // targets. Ordinary accounts require a live catalog record.
@@ -560,11 +661,13 @@ pub(crate) async fn admit_site(
     site: uuid::Uuid,
     mutation: bool,
     lifecycle: bool,
-    registered_epoch: Option<i64>,
+    registered_placement: Option<(i64, String)>,
 ) -> Result<()> {
     let config = laravel::config();
     let topology = config.section::<Topology>();
-    let pool = topology.site_data_pool(site)?.to_string();
+    let pool_id = topology.site_data_pool(site)?;
+    let pool = pool_id.to_string();
+    let policy = topology.pool_placement(pool_id)?.key();
     let installation = topology.identity(Scope::Control).to_string();
     let key = site.to_string();
     let current = tx
@@ -599,37 +702,42 @@ pub(crate) async fn admit_site(
             .get::<crate::lifecycle::OfflineMaintenance>()
             .is_some();
     let lifecycle_read = lifecycle && !mutation;
-    let observe_epoch = async || -> Result<i64> {
+    let observe_placement = async || -> Result<(i64, String)> {
         if offline || lifecycle_read {
             let control = db::connection("control")?;
-            if config.get::<crate::lifecycle::SetupContext>().is_some()
-                && !control.schema().has_table("sites").await?
+            if !(config.get::<crate::lifecycle::SetupContext>().is_some()
+                && !control.schema().has_table("sites").await?)
             {
-                Ok(INITIAL_PLACEMENT_EPOCH)
-            } else {
-                Ok(
-                    super::catalog::dedicated_placement_on(&control, topology, site)
-                        .await?
-                        .map_or(INITIAL_PLACEMENT_EPOCH, |placement| placement.epoch),
-                )
+                if let Some(placement) =
+                    super::catalog::data_placement_on(&control, topology, site).await?
+                {
+                    return Ok((placement.epoch, placement.instance));
+                }
+                if let Some(claim) = super::catalog::pool_claim_on(&control, pool_id).await? {
+                    claim.verify_policy(topology, pool_id)?;
+                    return Ok((INITIAL_PLACEMENT_EPOCH, claim.instance));
+                }
             }
+            // Only protected lifecycle can inspect a prepared, unclaimed
+            // pool. The physical marker is rechecked by native admission.
+            let claim = physical_pool_claim(connection, topology, pool_id).await?;
+            Ok((INITIAL_PLACEMENT_EPOCH, claim.instance))
         } else {
-            Ok(
-                super::catalog::registered_dedicated_placement(topology, site)
-                    .await?
-                    .ok_or_else(|| laravel::abort(404))?
-                    .epoch,
-            )
+            let placement = super::catalog::registered_data_placement(topology, site)
+                .await?
+                .ok_or_else(|| laravel::abort(404))?;
+            Ok((placement.epoch, placement.instance))
         }
     };
-    let expected = match registered_epoch {
-        Some(epoch) => epoch,
-        None => observe_epoch().await?,
+    let expected = match registered_placement {
+        Some(placement) => placement,
+        None => observe_placement().await?,
     };
+    let (epoch, instance) = &expected;
     // Hold the exact enrollment fence until transaction completion, for
     // reads as well as mutations. The native routine serializes writers
     // without excluding ordinary readers; a cutover takes FOR UPDATE.
-    let admitted = db::query!(tx, "SELECT public.achrix_lock_site({key}::uuid,{pool}::uuid,{installation}::uuid,{expected},{mutation})")
+    let admitted = db::query!(tx, "SELECT public.achrix_lock_site({key}::uuid,{pool}::uuid,{installation}::uuid,{instance}::uuid,{policy},{epoch},{mutation})")
         .scalar::<bool>().await?;
     if admitted != Some(true) {
         return Err(Error::msg(
@@ -639,7 +747,7 @@ pub(crate) async fn admit_site(
     // Reobserve committed authority after acquiring the physical fence.
     // Protected reads may inspect an unregistered lifecycle destination;
     // ordinary reads and writes must still address an enabled assignment.
-    let placement = observe_epoch().await?;
+    let placement = observe_placement().await?;
     if placement != expected {
         return Err(Error::msg(
             "Effective site placement changed during admission",

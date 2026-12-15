@@ -31,7 +31,7 @@ const DATABASE: &str = "site.dump";
 const PRIVATE: &str = "private.tar.gz";
 const PUBLICATION: &str = "publication.tar.gz";
 const MANIFEST: &str = "manifest.json";
-const IDENTITY_SQL: &str = "SELECT json_build_object('database',current_database(),'role',current_user,'address',inet_server_addr()::text,'port',inet_server_port(),'server_version',current_setting('server_version_num'),'server_start',extract(epoch FROM pg_postmaster_start_time()),'kind',kind,'identity',identity::text,'installation',installation_id::text,'site',site_id::text,'epoch',placement_epoch)::text FROM achrix_ownership CROSS JOIN site_enrollments WHERE singleton";
+const IDENTITY_SQL: &str = "SELECT json_build_object('database',current_database(),'role',current_user,'address',inet_server_addr()::text,'port',inet_server_port(),'server_version',current_setting('server_version_num'),'server_start',extract(epoch FROM pg_postmaster_start_time()),'kind',kind,'identity',identity::text,'installation',installation_id::text,'instance',instance_id::text,'placement',placement,'site',site_id::text,'epoch',placement_epoch)::text FROM achrix_ownership CROSS JOIN site_enrollments WHERE singleton";
 
 #[derive(Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]

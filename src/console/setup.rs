@@ -43,7 +43,7 @@ impl Observed {
     ) -> Result<Self> {
         let scope = Scope::Site(id);
         let placement = if control.has("0002_control_catalog") {
-            catalog::dedicated_placement(topology, id).await?
+            catalog::data_placement(topology, id).await?
         } else {
             None
         };
@@ -450,7 +450,7 @@ async fn host_plan(app: &Application) -> Result<()> {
     for site in inventory {
         let id = parse_id(&site.id)?;
         let scope = Scope::Site(id);
-        let placement = catalog::dedicated_placement(topology, id)
+        let placement = catalog::data_placement(topology, id)
             .await?
             .ok_or_else(|| Error::msg("Registered site data placement missing"))?;
         let connection = database_connection(scope)?;

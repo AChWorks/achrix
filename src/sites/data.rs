@@ -35,7 +35,7 @@ impl Data {
         })
     }
 
-    async fn target(&self) -> Result<(Connection, Option<i64>)> {
+    async fn target(&self) -> Result<(Connection, Option<(i64, String)>)> {
         if let Scope::Site(site) = self.scope
             && !self.lifecycle
         {
@@ -171,6 +171,25 @@ mod tests {
                     task::sleep(10.milliseconds()).await;
                 }
             }).await.map_err(|e| e.context("waiting for exclusive placement fence"))??;
+            if std::env::var("ACHRIX_TEST_MIXED").as_deref() == Ok("1") {
+                let b = Scope::parse("site:10000000-0000-4000-8000-000000000003")?;
+                let c = Scope::parse("site:10000000-0000-4000-8000-000000000004")?;
+                let config = laravel::config();
+                let topology = config.section::<Topology>();
+                assert_eq!(topology.connection_name(scope)?, topology.connection_name(b)?);
+                assert_ne!(topology.connection_name(scope)?, topology.connection_name(c)?);
+                // A pending exclusive fence must not prevent a sibling's
+                // actual native transaction, even within the same pool.
+                for sibling in [b, c] {
+                    task::timeout(8.seconds(), Data::registered(sibling).await?.transaction(async |_, tx| {
+                        assert_eq!(tx.query("SELECT public.achrix_current_site()::text").scalar::<String>().await?, Some(topology.identity(sibling).to_string()));
+                        assert_eq!(tx.query("SELECT count(*) FROM account_identity").scalar::<i64>().await?, Some(1));
+                        assert_eq!(tx.query("SELECT count(*) FROM accounts").scalar::<i64>().await?, Some(0));
+                        Ok(())
+                    })).await.map_err(|e| e.context("waiting for unaffected sibling"))??;
+                }
+                println!("PASS: same-pool and dedicated siblings admit native transactions while selected-site exclusive fence waits");
+            }
             released.store(true, Ordering::Release);
             task::timeout(8.seconds(), read).await???;
             task::timeout(8.seconds(), fence).await???;

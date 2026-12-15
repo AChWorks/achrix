@@ -34,14 +34,33 @@ struct RawSiteBinding {
 struct RawDataPool {
     id: String,
     database_url: String,
+    placement: PoolPlacement,
     #[serde(default)]
     runtime_database_url: Option<String>,
 }
 
 #[derive(Clone)]
 struct DataPool {
+    placement: PoolPlacement,
     owner_url: Option<String>,
     runtime_url: String,
+}
+
+/// Physical ownership policy is explicit and immutable for a prepared pool.
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq)]
+#[serde(rename_all = "lowercase")]
+pub enum PoolPlacement {
+    Shared,
+    Dedicated,
+}
+
+impl PoolPlacement {
+    pub(crate) fn key(self) -> &'static str {
+        match self {
+            Self::Shared => "shared",
+            Self::Dedicated => "dedicated",
+        }
+    }
 }
 
 #[derive(Clone)]
@@ -233,6 +252,7 @@ impl Topology {
                 .insert(
                     id,
                     DataPool {
+                        placement: pool.placement,
                         owner_url: Some(pool.database_url),
                         runtime_url: runtime,
                     },
@@ -399,6 +419,13 @@ impl Topology {
 
     pub fn site_data_pool(&self, site: Uuid) -> Result<Uuid> {
         Ok(self.site(site)?.data_pool_id)
+    }
+
+    pub fn pool_placement(&self, pool: Uuid) -> Result<PoolPlacement> {
+        self.site_data_pools
+            .get(&pool)
+            .map(|pool| pool.placement)
+            .ok_or_else(|| Error::msg(format!("Unknown configured data pool {pool}")))
     }
 
     fn data_pool_url(&self, pool: Uuid) -> Result<&str> {

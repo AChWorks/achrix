@@ -619,7 +619,7 @@ def prepare_site_roots(state, account, topology):
 
 def initial_topology(state, urls):
     pool_id = str(uuid.uuid4())
-    pool = {"id": pool_id, "database_url": urls["site"],
+    pool = {"id": pool_id, "placement": "dedicated", "database_url": urls["site"],
             "runtime_database_url": urls["site_runtime"]}
     return {"installation_id": state["installation"], "control_database_url": urls["control"],
             "trusted_hosts": sorted({"127.0.0.1", *state.get("native_binding_preview", {}).get("hosts",

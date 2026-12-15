@@ -80,7 +80,7 @@ async fn native_tenant_admission() -> Result<()> {
         &serde_json::to_vec(&json!({
             "installation_id":"10000000-0000-4000-8000-000000000001",
             "control_database_url":owner_url,
-            "site_data_pools":[{"id":POOL,"database_url":owner_url,"runtime_database_url":runtime_url}],
+            "site_data_pools":[{"id":POOL,"placement":"shared", "database_url":owner_url,"runtime_database_url":runtime_url}],
             "sites":[
                 {"id":A,"data_pool_id":POOL,"private_root":"/fixture/a"},
                 {"id":B,"data_pool_id":POOL,"private_root":"/fixture/b"}

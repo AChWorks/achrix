@@ -14,6 +14,10 @@ new_control="${FIXTURE_PREFIX}_transfer_control"
 new_site="${FIXTURE_PREFIX}_transfer_site"
 new_unpublished="${FIXTURE_PREFIX}_transfer_unpublished"
 new_executable="${FIXTURE_PREFIX}_transfer_executable"
+shared_control="${FIXTURE_PREFIX}_shared_transfer_ctl"
+shared_pool="${FIXTURE_PREFIX}_shared_transfer_pool"
+copy_control="${FIXTURE_PREFIX}_shared_copy_ctl"
+copy_pool="${FIXTURE_PREFIX}_shared_copy_pool"
 executable_id=20000000-0000-4000-8000-000000000003
 unpublished_id=20000000-0000-4000-8000-000000000002
 new_password="$(python3 -c 'import secrets; print(secrets.token_hex(24))')"
@@ -174,7 +178,7 @@ with zipfile.ZipFile(sys.argv[1]) as z:
 PYEXEC_MANIFEST
 # New, independent, non-superuser database owners; no source Control DB,
 # configuration, key or sessions are restored.
-for name in "$new_control" "$new_site" "$new_unpublished" "$new_executable"; do
+for name in "$new_control" "$new_site" "$new_unpublished" "$new_executable" "$shared_control" "$shared_pool" "$copy_control" "$copy_pool"; do
     admin -d postgres -v role="$name" -v password="$new_password" <<'SQL' >/dev/null
 CREATE ROLE :"role" LOGIN PASSWORD :'password';
 SQL
@@ -186,7 +190,7 @@ SQL
     dbs+=("$name")
 done
 # These logins belong solely to the disposable destination databases.
-for name in "$new_site" "$new_unpublished" "$new_executable"; do
+for name in "$new_site" "$new_unpublished" "$new_executable" "$shared_pool" "$copy_pool"; do
     runtime="${name}_runtime"
     admin -d postgres -v role="$runtime" -v password="$new_password" -v db="$name" <<'SQL' >/dev/null
 CREATE ROLE :"role" LOGIN PASSWORD :'password' NOSUPERUSER NOBYPASSRLS;
@@ -195,6 +199,7 @@ SQL
     roles+=("$runtime")
 done
 mkdir "$d/destination" "$d/destination/private" "$d/destination/publication" "$d/destination/unpublished" "$d/destination/executable-private" "$d/destination/executable-publication"
+export CAPTURE_SHARED_CONTROL="$shared_control" CAPTURE_SHARED_POOL="$shared_pool" CAPTURE_COPY_CONTROL="$copy_control" CAPTURE_COPY_POOL="$copy_pool"
 export CAPTURE_NEW_CONTROL="$new_control" CAPTURE_NEW_SITE="$new_site" CAPTURE_NEW_UNPUBLISHED="$new_unpublished" CAPTURE_UNPUBLISHED_ID="$unpublished_id" CAPTURE_NEW_EXECUTABLE="$new_executable" CAPTURE_EXECUTABLE_ID="$executable_id" CAPTURE_NEW_PASSWORD="$new_password"
 python3 - <<'PY'
 import os,json,pathlib,uuid
@@ -210,7 +215,7 @@ t={'installation_id':'40000000-0000-4000-8000-000000000001',
    'site_data_pools':[], 'sites':[]}
 def add_site(identity, db, private, publication=None):
     pool=str(uuid.uuid4())
-    t['site_data_pools'].append({'id':pool,'database_url':url(db),
+    t['site_data_pools'].append({'id':pool,'placement':'dedicated','database_url':url(db),
        'runtime_database_url':f"postgres://{db}_runtime:{e['CAPTURE_NEW_PASSWORD']}@{e['FIXTURE_HOST']}:{e['PGPORT']}/{db}"})
     binding={'id':identity,'data_pool_id':pool,'private_root':str(d/private)}
     if publication is not None: binding['publication_root']=str(d/publication)
@@ -219,6 +224,33 @@ add_site(e['SITE_A'],e['CAPTURE_NEW_SITE'],'destination/private','destination/pu
 add_site(e['CAPTURE_UNPUBLISHED_ID'],e['CAPTURE_NEW_UNPUBLISHED'],'destination/unpublished')
 add_site(e['CAPTURE_EXECUTABLE_ID'],e['CAPTURE_NEW_EXECUTABLE'],'destination/executable-private','destination/executable-publication')
 p=d/'destination/topology.json';p.write_text(json.dumps(t));p.chmod(0o600)
+# Independent shared destination and independent dedicated copy of a
+# later shared-source capture, using the same actual transfer mechanism.
+import copy
+original=copy.deepcopy(t)
+for profile,control,pool_db,mode,sites in (
+    ('shared-destination','CAPTURE_SHARED_CONTROL','CAPTURE_SHARED_POOL','shared',[
+        (e['CAPTURE_UNPUBLISHED_ID'],False),(e['SITE_A'],True)]),
+    ('shared-copy','CAPTURE_COPY_CONTROL','CAPTURE_COPY_POOL','dedicated',[(e['SITE_A'],True)]),
+):
+    t=copy.deepcopy(original)
+    t['installation_id']=str(uuid.uuid4())
+    t['control_database_url']=url(e[control])
+    t['sites']=[];t['site_data_pools']=[]
+    (d/profile).mkdir()
+    pool=str(uuid.uuid4())
+    t['site_data_pools'].append({'id':pool,'placement':mode,'database_url':url(e[pool_db]),
+        'runtime_database_url':f"postgres://{e[pool_db]}_runtime:{e['CAPTURE_NEW_PASSWORD']}@{e['FIXTURE_HOST']}:{e['PGPORT']}/{e[pool_db]}"})
+    for identity,publication in sites:
+        base=d/profile/identity;base.mkdir()
+        (base/'private').mkdir()
+        binding={'id':identity,'data_pool_id':pool,'private_root':str(base/'private')}
+        if publication:
+            (base/'publication').mkdir();binding['publication_root']=str(base/'publication')
+        t['sites'].append(binding)
+    (d/profile/'topology.json').write_text(json.dumps(t))
+t=original
+
 # Try an actual portable capture for a different, unregistered site on
 # the source Control's already claimed pool identity rebound to an empty
 # destination database. Source and destination Installation IDs differ.
@@ -321,6 +353,9 @@ try:
     wait_for(lambda:sql("SELECT EXISTS(SELECT 1 FROM pg_stat_activity WHERE datname=current_database() AND application_name='achrix-late-receipt-holder' AND state='idle in transaction')")=="t","physical owner gate held")
     registration=subprocess.Popen([app,"achrix:register-site",site,"--public-origin","https://a.example.test","--management-origin","https://manage-a.example.test"],text=True,stdout=subprocess.PIPE,stderr=subprocess.STDOUT)
     wait_for(lambda:sql("SELECT EXISTS(SELECT 1 FROM pg_stat_activity a WHERE a.datname=current_database() AND a.wait_event_type='Lock' AND a.query LIKE 'SELECT singleton FROM public.achrix_ownership WHERE singleton FOR UPDATE%' AND EXISTS(SELECT 1 FROM pg_stat_activity b WHERE b.pid=ANY(pg_blocking_pids(a.pid)) AND b.application_name='achrix-late-receipt-holder'))")=="t","actual registration waiting on physical gate")
+    # The Control reservation is already durable while native enrollment
+    # is blocked, even if the remaining registration is interrupted.
+    assert subprocess.check_output(["psql","-X","-qAt","-d",control,"-c","SELECT instance_id||':'||placement FROM site_data_pools"],text=True,timeout=10).strip()==sql("SELECT instance_id||':'||placement FROM achrix_ownership")
     send(holder,f"INSERT INTO site_enrollments(site_id,placement_epoch,restore_sha256) VALUES ('{site}',1,repeat('a',64)); COMMIT;")
     send(holder,r"\q")
     assert holder.wait(timeout=15)==0
@@ -634,3 +669,61 @@ echo 'PASS: executable profile drift before and after selection; exact reconcili
 if [[ -n "${ACHRIX_TEST_HOST_ARTIFACT:-}" && -n "${ACHRIX_TEST_NGINX:-}" ]]; then
     python3 scripts/check-managed-transfer.py ingress "$d/executable.zip" "$exec_sha" "$executable_id"
 fi
+
+# Restore into a populated shared product pool, then capture the selected
+# site from that pool and independently restore it to a dedicated pool.
+# The same actual portable relations, native schema and root contracts apply.
+(
+export ACHRIX_TOPOLOGY_FILE="$d/shared-destination/topology.json"
+ACHRIX_MIGRATION_TARGET=control "$app" migrate --force
+"$app" achrix:restore-site --site "$unpublished_id" --bundle "$d/unpublished.zip" --sha256 "$unpublished_sha"
+"$app" achrix:register-site "$unpublished_id" --public-origin https://transfer.example.test --public-base-path /relocated/sibling --management-origin https://manage-transfer.example.test --management-base-path /sibling
+snapshot() {
+    python3 - "$1" "$2" <<'PYSNAPSHOT'
+import hashlib,subprocess,sys,uuid
+db,site=sys.argv[1:];site=str(uuid.UUID(site))
+def query(sql):
+    return subprocess.check_output(['psql','-X','-At','-v','ON_ERROR_STOP=1','-d',db,'-c',sql],text=True).strip()
+tables=query("""SELECT c.relname FROM pg_class c JOIN pg_namespace n ON n.oid=c.relnamespace
+ WHERE n.nspname='public' AND c.relkind='r' AND EXISTS(SELECT 1 FROM pg_attribute a
+ WHERE a.attrelid=c.oid AND a.attname='site_id' AND NOT a.attisdropped)
+ AND c.relname<>'site_enrollments' ORDER BY c.relname""").splitlines()
+for name in tables:
+    assert name.replace('_','').isalnum()
+    print(name,hashlib.sha256(query(f"""SELECT coalesce(string_agg(to_jsonb(t)::text,chr(10) ORDER BY to_jsonb(t)::text),'') FROM public."{name}" t WHERE site_id='{site}'::uuid""").encode()).hexdigest())
+PYSNAPSHOT
+}
+snapshot "$shared_pool" "$unpublished_id" >"$d/shared-sibling-before.txt"
+sibling_enrollment="$(admin -At -d "$shared_pool" -c "SELECT to_jsonb(e)::text FROM site_enrollments e WHERE site_id='$unpublished_id'")"
+pool_snapshot="$(admin -At -d "$shared_pool" -c "SELECT jsonb_build_array((SELECT to_jsonb(o) FROM achrix_ownership o),(SELECT jsonb_agg(to_jsonb(m) ORDER BY migration) FROM migrations m),(SELECT jsonb_agg(jsonb_build_array(relname,relacl) ORDER BY relname) FROM pg_class WHERE relnamespace='public'::regnamespace))")"
+"$app" achrix:restore-site --site "$SITE_A" --bundle "$d/site.zip" --sha256 "$sha"
+"$app" achrix:restore-site --site "$SITE_A" --bundle "$d/site.zip" --sha256 "$sha"
+snapshot "${FIXTURE_PREFIX}_a" "$SITE_A" >"$d/shared-source-before.txt"
+snapshot "$shared_pool" "$SITE_A" >"$d/shared-restored.txt"
+cmp "$d/shared-source-before.txt" "$d/shared-restored.txt"
+test "$(admin -At -d "$shared_pool" -c "SELECT jsonb_build_array((SELECT to_jsonb(o) FROM achrix_ownership o),(SELECT jsonb_agg(to_jsonb(m) ORDER BY migration) FROM migrations m),(SELECT jsonb_agg(jsonb_build_array(relname,relacl) ORDER BY relname) FROM pg_class WHERE relnamespace='public'::regnamespace))")" = "$pool_snapshot"
+test "$(admin -At -d "$shared_pool" -c "SELECT to_jsonb(e)::text FROM site_enrollments e WHERE site_id='$unpublished_id'")" = "$sibling_enrollment"
+snapshot "$shared_pool" "$unpublished_id" >"$d/shared-sibling-after.txt"
+cmp "$d/shared-sibling-before.txt" "$d/shared-sibling-after.txt"
+test "$(admin -At -d "$shared_pool" -c 'SELECT count(*) FROM site_enrollments')" = 2
+"$app" achrix:ready --site "$unpublished_id"
+generation="$(admin -At -d "$shared_pool" -c "SELECT active_generation FROM publication_state WHERE site_id='$SITE_A'")"
+"$app" achrix:prepare-transferred-publication --site "$SITE_A" "${target_args[@]}" --operation-id "$(python3 -c 'import uuid; print(uuid.uuid4())')" --expected-generation "$generation"
+"$app" achrix:register-site "$SITE_A" "${target_args[@]}"
+"$app" achrix:ready --site "$SITE_A"
+"$app" achrix:ready --site "$unpublished_id"
+"$app" achrix:capture-site --site "$SITE_A" --output "$d/shared-site.zip"
+shared_sha="$(sha256sum "$d/shared-site.zip" | cut -d' ' -f1)"
+"$app" achrix:verify-capture --bundle "$d/shared-site.zip" --sha256 "$shared_sha"
+snapshot "$shared_pool" "$SITE_A" >"$d/shared-source-selected.txt"
+snapshot "$shared_pool" "$unpublished_id" >"$d/shared-sibling-final.txt"
+cmp "$d/shared-sibling-before.txt" "$d/shared-sibling-final.txt"
+export ACHRIX_TOPOLOGY_FILE="$d/shared-copy/topology.json"
+ACHRIX_MIGRATION_TARGET=control "$app" migrate --force
+"$app" achrix:restore-site --site "$SITE_A" --bundle "$d/shared-site.zip" --sha256 "$shared_sha"
+snapshot "$copy_pool" "$SITE_A" >"$d/shared-copy-selected.txt"
+cmp "$d/shared-source-selected.txt" "$d/shared-copy-selected.txt"
+test "$(admin -At -d "$copy_pool" -c 'SELECT count(*) FROM site_enrollments')" = 1
+test "$(admin -At -d "$copy_pool" -c "SELECT count(*) FROM account_identity WHERE site_id='$unpublished_id'")" = 0
+echo 'PASS: populated shared destination and shared source, exact portable rows, independent dedicated recovery, sibling enrollment/rows and destination native ownership/history/grants retained'
+)

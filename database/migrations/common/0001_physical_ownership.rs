@@ -2,14 +2,20 @@
 use laravel::db::Transaction;
 
 pub async fn migrate(tx: &mut Transaction<'_>) -> laravel::Result<()> {
-    tx.query("CREATE TABLE achrix_ownership (singleton boolean PRIMARY KEY DEFAULT true CHECK (singleton), kind text NOT NULL CHECK (kind IN ('control', 'site')), identity uuid NOT NULL, installation_id uuid NOT NULL)").statement().await?;
+    tx.query("CREATE TABLE achrix_ownership (singleton boolean PRIMARY KEY DEFAULT true CHECK (singleton), kind text NOT NULL CHECK (kind IN ('control', 'site')), identity uuid NOT NULL, installation_id uuid NOT NULL, instance_id uuid NOT NULL, placement text, CHECK ((kind='control' AND placement IS NULL) OR (kind='site' AND placement IS NOT NULL AND placement IN ('shared','dedicated'))))").statement().await?;
     let config = laravel::config();
     let target = config.section::<crate::app::MigrationTarget>();
     let kind = target.target.schema().kind();
     let identity = target.identity.to_string();
-    let installation = config.section::<crate::config::topology::Topology>()
-        .identity(crate::config::topology::Scope::Control).to_string();
-    laravel::db::query!(tx, "INSERT INTO achrix_ownership (kind, identity, installation_id) VALUES ({kind}, {identity}::uuid, {installation}::uuid)").insert().await?;
+    use crate::config::topology::{DatabaseTarget, Scope, Topology};
+    let topology = config.section::<Topology>();
+    let installation = topology.identity(Scope::Control).to_string();
+    let instance = uuid::Uuid::new_v4().to_string();
+    let placement = match target.target {
+        DatabaseTarget::Control => None,
+        DatabaseTarget::SitePool(pool) => Some(topology.pool_placement(pool)?.key()),
+    };
+    laravel::db::query!(tx, "INSERT INTO achrix_ownership (kind, identity, installation_id, instance_id, placement) VALUES ({kind}, {identity}::uuid, {installation}::uuid, {instance}::uuid, {placement})").insert().await?;
     if matches!(target.target, crate::config::topology::DatabaseTarget::SitePool(_)) {
         // Physical schema initialization does not claim a logical site.
         // Enrollment and its initial domain state belong to registration.

@@ -32,7 +32,7 @@ SQL
     rm -rf -- "$work"
 }
 trap cleanup EXIT
-scopes=(control a b guided_control guided_site guided_resume unowned_target placement_control placement_a placement_b)
+scopes=(control a b guided_control guided_site guided_resume unowned_target placement_control placement_a placement_b mixed_control mixed_shared mixed_dedicated mixed_rebound)
 if [[ -n "${ACHRIX_TEST_HOST_ARTIFACT:-}" ]]; then scopes+=(host_control host_site); fi
 for scope in "${scopes[@]}"; do
     role="${prefix}_$scope"; db="$role"
@@ -49,7 +49,7 @@ SQL
 done
 # Actual product site operations use independent limited logins; the
 # disposable owner remains available solely for lifecycle and assertions.
-runtime_scopes=(a b guided_site guided_resume placement_a placement_b unowned_target)
+runtime_scopes=(a b guided_site guided_resume placement_a placement_b unowned_target mixed_shared mixed_dedicated mixed_rebound)
 if [[ -n "${ACHRIX_TEST_HOST_ARTIFACT:-}" ]]; then runtime_scopes+=(host_site); fi
 for scope in "${runtime_scopes[@]}"; do
     role="${prefix}_${scope}_runtime"
@@ -72,7 +72,7 @@ def runtime_url(scope):
     return f"postgres://{e['FIXTURE_PREFIX']}_{scope}_runtime:{e['FIXTURE_RUNTIME_PW']}@{e['FIXTURE_HOST']}:{e['PGPORT']}/{e['FIXTURE_PREFIX']}_{scope}"
 def add_site(topology, identity, scope, private, publication=None):
     pool=str(uuid.uuid4())
-    physical={'id':pool,'database_url':url(scope),'runtime_database_url':runtime_url(scope)}
+    physical={'id':pool,'placement':'dedicated','database_url':url(scope),'runtime_database_url':runtime_url(scope)}
     topology.setdefault('site_data_pools', []).append(physical)
     binding={'id':identity,'data_pool_id':pool,'private_root':str(root/private)}
     if publication is not None: binding['publication_root']=str(root/publication)
@@ -119,9 +119,32 @@ for label in ('a','b'):
     (directory/'private').mkdir(parents=True)
     t={'installation_id':placement_installation,
        'control_database_url':url('placement_control'),
-       'site_data_pools':[{'id':placement_pool,'database_url':url(f'placement_{label}'),'runtime_database_url':runtime_url(f'placement_{label}')}],
+       'site_data_pools':[{'id':placement_pool,'placement':'dedicated','database_url':url(f'placement_{label}'),'runtime_database_url':runtime_url(f'placement_{label}')}],
        'sites':[{'id':str(uuid.uuid4()),'data_pool_id':placement_pool,'private_root':str(directory/'private')}]}
     (directory/'topology.json').write_text(json.dumps(t))
+# Actual mixed-placement product fixture, not a model schema.
+mixed=json.loads(json.dumps(data))
+mixed['installation_id']=str(uuid.uuid4())
+mixed['control_database_url']=url('mixed_control')
+mixed['site_data_pools']=[]; mixed['sites']=[]
+(root/'mixed').mkdir()
+for name in ('a','b','c','publication-a','publication-b','publication-c'):
+    (root/'mixed'/name).mkdir()
+add_site(mixed,e['SITE_A'],'mixed_shared','mixed/a','mixed/publication-a')
+mixed['site_data_pools'][0]['placement']='shared'
+mixed['sites'].append({'id':e['SITE_B'],'data_pool_id':mixed['site_data_pools'][0]['id'],
+                       'private_root':str(root/'mixed/b'),'publication_root':str(root/'mixed/publication-b')})
+add_site(mixed,'10000000-0000-4000-8000-000000000004','mixed_dedicated','mixed/c','mixed/publication-c')
+(root/'mixed/topology.json').write_text(json.dumps(mixed))
+single=json.loads(json.dumps(mixed));single['sites']=single['sites'][:1]
+single.pop('control_management_url',None)
+(root/'mixed/single.json').write_text(json.dumps(single))
+rebound=json.loads(json.dumps(mixed))
+rebound['site_data_pools'][0]['database_url']=url('mixed_rebound')
+rebound['site_data_pools'][0]['runtime_database_url']=runtime_url('mixed_rebound')
+(root/'mixed/rebound.json').write_text(json.dumps(rebound))
+changed=json.loads(json.dumps(mixed));changed['site_data_pools'][0]['placement']='dedicated'
+(root/'mixed/changed-policy.json').write_text(json.dumps(changed))
 offline=json.loads(json.dumps(data))
 offline['site_data_pools'][1]['database_url']=url('b')+'_missing'
 offline['site_data_pools'][1]['runtime_database_url']=runtime_url('b')+'_missing'
@@ -337,7 +360,7 @@ expect_failure wrong-migration-connection "database connection \`site-pool:$pool
 test "$(admin -At -d "${prefix}_a" -c "SELECT to_regclass('public.migrations') IS NULL")" = t
 # Model the native committed first migration with the second still pending.
 # This is an empty, disposable Control catalog, before any registration.
-admin -d "${prefix}_control" -c "DROP VIEW shared_credentials; DROP TABLE theme_previews, shared_site_switches, shared_site_candidates, interactive_sessions, interactive_session_defaults, accounts, credentials, sites; DELETE FROM migrations WHERE migration <> '0001_physical_ownership'" >/dev/null
+admin -d "${prefix}_control" -c "DROP VIEW shared_credentials; DROP TABLE theme_previews, shared_site_switches, shared_site_candidates, interactive_sessions, interactive_session_defaults, accounts, credentials, sites, site_data_pools; DELETE FROM migrations WHERE migration <> '0001_physical_ownership'" >/dev/null
 expect_failure incomplete-native-history "incomplete migration state" "$app" achrix:ready
 test "$(admin -At -d "${prefix}_control" -c 'SELECT count(*) FROM migrations')" = 1
 test "$(admin -At -d "${prefix}_control" -c "SELECT to_regclass('public.sites') IS NULL")" = t
@@ -408,9 +431,9 @@ test "$(admin -At -d "${prefix}_a" -c 'SELECT identity FROM achrix_ownership')" 
 test "$(admin -At -d "${prefix}_b" -c 'SELECT identity FROM achrix_ownership')" = "$pool_b"
 test "$(admin -At -d "${prefix}_a" -c "SELECT to_regclass('public.sites') IS NULL")" = t
 # Reenter interrupted physical migration prefixes before logical enrollment.
-admin -d "${prefix}_a" -c "DROP FUNCTION public.achrix_lock_site(uuid,uuid,uuid,bigint,boolean); DROP TABLE theme_state, theme_revisions, themes, theme_assets, public_settings_state, public_settings_revisions, editorial_edit_locks, publication_operations, publication_collections, publication_routes, publication_content, publication_state, publication_generations, publication_edges, publication_nodes, editorial_revision_media, media_representations, media_sources, media_assets, editorial_receipts, editorial_revisions, editorial_content CASCADE; DROP TABLE account_shared_link_history, accounts, credentials; DROP FUNCTION public.achrix_next_account_id(); DROP TABLE account_identity; DELETE FROM migrations WHERE migration IN ('0003_accounts','0007_editorial','0008_publication','0009_editorial_locks','0010_media_version_lookup','0011_public_settings','0012_theme_author','0013_themes','0015_shared_link_provenance','0016_site_authority')" >/dev/null
+admin -d "${prefix}_a" -c "DROP FUNCTION public.achrix_lock_site(uuid,uuid,uuid,uuid,text,bigint,boolean); DROP TABLE theme_state, theme_revisions, themes, theme_assets, public_settings_state, public_settings_revisions, editorial_edit_locks, publication_operations, publication_collections, publication_routes, publication_content, publication_state, publication_generations, publication_edges, publication_nodes, editorial_revision_media, media_representations, media_sources, media_assets, editorial_receipts, editorial_revisions, editorial_content CASCADE; DROP TABLE account_shared_link_history, accounts, credentials; DROP FUNCTION public.achrix_next_account_id(); DROP TABLE account_identity; DELETE FROM migrations WHERE migration IN ('0003_accounts','0007_editorial','0008_publication','0009_editorial_locks','0010_media_version_lookup','0011_public_settings','0012_theme_author','0013_themes','0015_shared_link_provenance','0016_site_authority')" >/dev/null
 migrate "site-pool:$pool_a"
-admin -d "${prefix}_b" -c "DROP FUNCTION public.achrix_lock_site(uuid,uuid,uuid,bigint,boolean); DROP TABLE theme_state, theme_revisions, themes, theme_assets, public_settings_state, public_settings_revisions, editorial_edit_locks, publication_operations, publication_collections, publication_routes, publication_content, publication_state, publication_generations, publication_edges, publication_nodes, editorial_revision_media, media_representations, media_sources, media_assets, editorial_receipts, editorial_revisions, editorial_content CASCADE; DROP TABLE account_shared_link_history, accounts, credentials; DROP FUNCTION public.achrix_next_account_id(); DROP TABLE account_identity; DELETE FROM migrations WHERE migration IN ('0003_accounts','0007_editorial','0008_publication','0009_editorial_locks','0010_media_version_lookup','0011_public_settings','0012_theme_author','0013_themes','0015_shared_link_provenance','0016_site_authority')" >/dev/null
+admin -d "${prefix}_b" -c "DROP FUNCTION public.achrix_lock_site(uuid,uuid,uuid,uuid,text,bigint,boolean); DROP TABLE theme_state, theme_revisions, themes, theme_assets, public_settings_state, public_settings_revisions, editorial_edit_locks, publication_operations, publication_collections, publication_routes, publication_content, publication_state, publication_generations, publication_edges, publication_nodes, editorial_revision_media, media_representations, media_sources, media_assets, editorial_receipts, editorial_revisions, editorial_content CASCADE; DROP TABLE account_shared_link_history, accounts, credentials; DROP FUNCTION public.achrix_next_account_id(); DROP TABLE account_identity; DELETE FROM migrations WHERE migration IN ('0003_accounts','0007_editorial','0008_publication','0009_editorial_locks','0010_media_version_lookup','0011_public_settings','0012_theme_author','0013_themes','0015_shared_link_provenance','0016_site_authority')" >/dev/null
 migrate "site-pool:$pool_b"
 for prepared in a b; do
     test "$(admin -At -d "${prefix}_$prepared" -c "SELECT (SELECT count(*) FROM site_enrollments)=0 AND (SELECT count(*) FROM account_identity)=0 AND (SELECT count(*) FROM publication_state)=0 AND (SELECT count(*) FROM public_settings_state)=0 AND (SELECT count(*) FROM theme_state)=0")" = t
@@ -437,6 +460,8 @@ admin -d "${prefix}_control" -c "DROP VIEW shared_credentials; DROP TABLE theme_
 # The old registration path canonicalized origins but did not reject
 # two distinct site owners at the same address. Retain that representable
 # old state and prove atomic refusal; never guess which owner should win.
+b_instance="$(admin -At -d "${prefix}_b" -c 'SELECT instance_id FROM achrix_ownership')"
+admin -d "${prefix}_control" -c "INSERT INTO site_data_pools VALUES ('$pool_b','$b_instance','dedicated')" >/dev/null
 admin -d "${prefix}_control" -c "INSERT INTO sites (id,public_origin,management_origin,data_pool_id,data_epoch) VALUES ('$b','https://a.example.test','https://manage-b.example.test','$pool_b',1)" >/dev/null
 expect_failure ambiguous-retained-bindings "Ambiguous retained site bindings" migrate control
 test "$(admin -At -d "${prefix}_control" -c "SELECT count(*) FROM sites")" = 2
@@ -597,9 +622,9 @@ expect_failure runtime-registered-owner-membership "independent restricted Postg
 expect_failure runtime-host-owner-membership "independent restricted PostgreSQL login" "$app" achrix:host-plan
 ordinary_runtime_refusal "independent restricted PostgreSQL login"
 admin -d postgres -c "REVOKE ${prefix}_control FROM $role" >/dev/null
-admin -d "${prefix}_a" -c "GRANT EXECUTE ON FUNCTION public.achrix_lock_site(uuid,uuid,uuid,bigint,boolean) TO PUBLIC" >/dev/null
+admin -d "${prefix}_a" -c "GRANT EXECUTE ON FUNCTION public.achrix_lock_site(uuid,uuid,uuid,uuid,text,bigint,boolean) TO PUBLIC" >/dev/null
 expect_failure runtime-public-lock-grant "grants or RLS policy coverage differ" "$app" achrix:ready --site "$a"
-admin -d "${prefix}_a" -c "REVOKE EXECUTE ON FUNCTION public.achrix_lock_site(uuid,uuid,uuid,bigint,boolean) FROM PUBLIC" >/dev/null
+admin -d "${prefix}_a" -c "REVOKE EXECUTE ON FUNCTION public.achrix_lock_site(uuid,uuid,uuid,uuid,text,bigint,boolean) FROM PUBLIC" >/dev/null
 admin -d "${prefix}_a" -c "ALTER FUNCTION public.achrix_current_site() SECURITY DEFINER" >/dev/null
 expect_failure runtime-context-function-drift "grants or RLS policy coverage differ" "$app" achrix:ready --site "$a"
 admin -d "${prefix}_a" -c "ALTER FUNCTION public.achrix_current_site() SECURITY INVOKER" >/dev/null
@@ -738,3 +763,42 @@ ACHRIX_EXPECT_TOPOLOGY_REVISION="$(sha256sum "$ACHRIX_TOPOLOGY_FILE" | cut -d' '
 cargo test --locked --test accounts postgres_rotated_runtime -- --ignored --nocapture
 test "$(rotation_snapshot)" = "$before_rotation"
 echo 'PASS: same-role runtime password rotation, stale review refusal, exact migration reentry and retained identity/data'
+
+# Qualify actual native mixed DB placement through the same product paths.
+(
+export ACHRIX_TOPOLOGY_FILE="$work/mixed/topology.json"
+read -r shared dedicated < <(python3 -c 'import json,sys; print(*(p["id"] for p in json.load(open(sys.argv[1]))["site_data_pools"]))' "$ACHRIX_TOPOLOGY_FILE")
+c=10000000-0000-4000-8000-000000000004
+migrate control
+migrate "site-pool:$shared"
+migrate "site-pool:$dedicated"
+# Independently prepared database with the same configured pool UUID.
+ACHRIX_TOPOLOGY_FILE="$work/mixed/rebound.json" migrate "site-pool:$shared"
+touch "$work/mixed/a/unowned.txt"
+expect_failure shared-retained-pool "unowned nonempty private root" "$app" achrix:register-site "$a" --public-origin https://a.example.test --management-origin https://manage-a.example.test
+test "$(admin -At -d "${prefix}_mixed_control" -c 'SELECT count(*) FROM sites')" = 0
+test "$(admin -At -d "${prefix}_mixed_control" -c "SELECT instance_id FROM site_data_pools WHERE id='$shared'")" = "$(admin -At -d "${prefix}_mixed_shared" -c 'SELECT instance_id FROM achrix_ownership')"
+expect_failure shared-retained-rebound "Physical pool ownership instance differs" env ACHRIX_TOPOLOGY_FILE="$work/mixed/rebound.json" "$app" achrix:register-site "$b" --public-origin https://a.example.test --public-base-path /news --management-origin https://manage-a.example.test --management-base-path /team
+rm "$work/mixed/a/unowned.txt"
+register "$a" https://a.example.test https://manage-a.example.test
+ACHRIX_TOPOLOGY_FILE="$work/mixed/single.json" cargo test --locked --test ingress_sessions postgres_initial_site -- --ignored --nocapture
+expect_failure shared-instance-rebound "Physical pool ownership instance differs" env ACHRIX_TOPOLOGY_FILE="$work/mixed/rebound.json" "$app" achrix:register-site "$b" --public-origin https://a.example.test --public-base-path /news --management-origin https://manage-a.example.test --management-base-path /team
+test "$(admin -At -d "${prefix}_mixed_rebound" -c 'SELECT count(*) FROM site_enrollments')" = 0
+test ! -e "$work/mixed/b/.achrix-site-owner"
+expect_failure shared-policy-drift "placement policy differs" env ACHRIX_TOPOLOGY_FILE="$work/mixed/changed-policy.json" "$app" achrix:ready --site "$a"
+register "$b" https://a.example.test https://manage-a.example.test --public-base-path /news --management-base-path /team
+register "$c" https://b.example.test https://b.example.test --management-base-path /ops
+register "$b" https://a.example.test https://manage-a.example.test --public-base-path /news --management-base-path /team
+migrate "site-pool:$shared"
+migrate "site-pool:$dedicated"
+for site in "$a" "$b" "$c"; do "$app" achrix:ready --site "$site"; done
+test "$(admin -At -d "${prefix}_mixed_shared" -c 'SELECT count(*) FROM site_enrollments')" = 2
+test "$(admin -At -d "${prefix}_mixed_dedicated" -c 'SELECT count(*) FROM site_enrollments')" = 1
+test "$(admin -At -d "${prefix}_mixed_control" -c 'SELECT count(*) FROM site_data_pools')" = 2
+plan="$("$app" achrix:host-plan)"
+python3 -c 'import json,sys; p=json.loads(sys.argv[1]); assert {t["scope"] for t in p["targets"]}=={"control","site-pool:"+sys.argv[2],"site-pool:"+sys.argv[3]}; assert len(p["targets"])==3 and len(p["registered_sites"])==3 and all(not t["pending"] for t in p["targets"])' "$plan" "$shared" "$dedicated"
+ACHRIX_TEST_MIXED=1 cargo test --locked --lib postgres_read_fence -- --ignored --nocapture
+BCRYPT_ROUNDS=4 cargo test --locked --test accounts postgres_accounts -- --ignored --nocapture
+cargo test --locked --test ingress_sessions postgres_ingress_sessions -- --ignored --nocapture
+echo 'PASS: actual mixed shared/dedicated placement, independent physical-instance refusal, scoped admission, native account and ingress regressions'
+)

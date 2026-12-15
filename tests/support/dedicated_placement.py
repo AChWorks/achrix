@@ -96,7 +96,8 @@ try:
     assert statuses.count(0) == 1, (statuses, results)
     winner = statuses.index(0)
     loser = 1 - winner
-    assert f"Dedicated data pool {pool} is already assigned to site {sites[winner]}" in results[loser], results
+    assert (f"Dedicated data pool {pool} is already assigned to site {sites[winner]}" in results[loser]
+            or "Physical pool ownership instance differs" in results[loser]), results
     assert sql("SELECT id||':'||data_pool_id||':'||data_epoch FROM sites") == f"{sites[winner]}:{pool}:1"
     assert (configs[winner].parent / "private" / ".achrix-site-owner").read_text().strip() == sites[winner]
     assert not any((configs[loser].parent / "private").iterdir())
