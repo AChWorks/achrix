@@ -207,15 +207,13 @@ fn actual_private_root_cannot_alias_public_or_other_site() {
         binding(B, alias.to_str().unwrap())
     ]))
     .unwrap();
-    assert!(
-        t.private_root(Uuid::parse_str(A).unwrap(), &public)
-            .is_err()
-    );
+    let protected = d.path().join("topology.json");
+    std::fs::write(&protected, "synthetic topology fixture").unwrap();
+    let mut config = laravel::config::Config::default();
+    config.app.base_path = d.path().to_path_buf();
+    assert!(t.validate_serving_layout(&protected, &config).is_err());
     let t = topology(json!([binding(A, public.to_str().unwrap())])).unwrap();
-    assert!(
-        t.private_root(Uuid::parse_str(A).unwrap(), &public)
-            .is_err()
-    );
+    assert!(t.validate_serving_layout(&protected, &config).is_err());
 }
 
 #[test]
@@ -224,9 +222,17 @@ fn unavailable_unrelated_root_does_not_prevent_control_config() {
     let missing = d.path().join("unmounted");
     let t = topology(json!([binding(A, missing.to_str().unwrap())])).unwrap();
     assert!(t.database(None).is_ok());
-    assert!(
-        t.private_root(Uuid::parse_str(A).unwrap(), &d.path().join("public"))
-            .is_err()
+    let protected = d.path().join("topology.json");
+    std::fs::write(&protected, "synthetic topology fixture").unwrap();
+    let mut config = laravel::config::Config::default();
+    config.app.base_path = d.path().to_path_buf();
+    t.validate_serving_layout(&protected, &config).unwrap();
+    let public = d.path().join("public");
+    assert!(t.private_root(A.parse().unwrap(), &public).is_err());
+    std::fs::create_dir(&missing).unwrap();
+    assert_eq!(
+        t.private_root(A.parse().unwrap(), &public).unwrap(),
+        missing
     );
 }
 
@@ -267,6 +273,85 @@ fn serving_layout_reconciles_paths_without_opening_site_databases() {
             .to_string()
             .contains("alias overlaps")
     );
+}
+
+#[test]
+fn admitted_layout_is_shared_but_selected_path_is_rechecked() {
+    use laravel::config::Config;
+    use std::{fs, os::unix::fs::symlink};
+    let dir = tempfile::tempdir().unwrap();
+    let a = dir.path().join("a");
+    let b = dir.path().join("b");
+    let alias = dir.path().join("alias");
+    let publication = dir.path().join("publication");
+    let public = dir.path().join("public");
+    let protected = dir.path().join("topology.json");
+    for root in [&a, &b, &publication, &public] {
+        fs::create_dir(root).unwrap();
+    }
+    fs::write(&protected, "synthetic topology fixture").unwrap();
+    symlink(&a, &alias).unwrap();
+    let mut first = binding(A, alias.to_str().unwrap());
+    first["publication_root"] = json!(publication);
+    let t = topology(json!([first, binding(B, b.to_str().unwrap())])).unwrap();
+    let serving = t.clone().serving();
+    assert!(serving.private_root(A.parse().unwrap(), &public).is_err());
+    let mut config = Config::default();
+    config.app.base_path = dir.path().to_path_buf();
+    t.validate_serving_layout(&protected, &config).unwrap();
+    assert_eq!(
+        serving.private_root(A.parse().unwrap(), &public).unwrap(),
+        a
+    );
+    // Unrelated hard filesystem error after admission, not mere ENOENT.
+    let retained = dir.path().join("retained-b");
+    fs::rename(&b, &retained).unwrap();
+    symlink(&b, &b).unwrap();
+    assert!(serving.private_root(B.parse().unwrap(), &public).is_err());
+    assert_eq!(
+        serving.private_root(A.parse().unwrap(), &public).unwrap(),
+        a
+    );
+    assert_eq!(
+        serving
+            .publication_root(A.parse().unwrap(), &public)
+            .unwrap(),
+        Some(publication)
+    );
+    fs::remove_file(&b).unwrap();
+    fs::rename(&retained, &b).unwrap();
+    // Even a non-overlapping replacement is not silently adopted.
+    fs::remove_file(&alias).unwrap();
+    let replacement = dir.path().join("replacement");
+    fs::create_dir(&replacement).unwrap();
+    symlink(&replacement, &alias).unwrap();
+    assert!(
+        serving
+            .private_root(A.parse().unwrap(), &public)
+            .unwrap_err()
+            .to_string()
+            .contains("changed since topology admission")
+    );
+    assert!(t.validate_serving_layout(&protected, &config).is_err());
+    fs::remove_file(&alias).unwrap();
+    symlink(&b, &alias).unwrap();
+    assert!(serving.private_root(A.parse().unwrap(), &public).is_err());
+    assert!(t.validate_serving_layout(&protected, &config).is_err());
+    assert_eq!(
+        serving.private_root(B.parse().unwrap(), &public).unwrap(),
+        b
+    );
+    // Restore exact original binding; no need to refresh unrelated state.
+    fs::remove_file(&alias).unwrap();
+    symlink(&a, &alias).unwrap();
+    assert_eq!(
+        serving.private_root(A.parse().unwrap(), &public).unwrap(),
+        a
+    );
+    // Keep checking the actual native public root, even after admission.
+    fs::remove_dir(&public).unwrap();
+    symlink(&a, &public).unwrap();
+    assert!(serving.private_root(A.parse().unwrap(), &public).is_err());
 }
 
 #[test]

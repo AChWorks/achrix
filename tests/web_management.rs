@@ -1608,6 +1608,112 @@ async fn postgres_media_placement() -> Result<()> {
         .await
         .assert_ok();
     }
+    // The live application already admitted all four placements. Replace
+    // just a disposable pool path with a self-referential alias to exercise
+    // a genuine canonicalization error (ELOOP), even as a privileged test
+    // runner. Keep the real pool and all bytes intact and restore on unwind.
+    struct UnavailableRoot {
+        path: PathBuf,
+        retained: PathBuf,
+    }
+    impl UnavailableRoot {
+        fn new(path: PathBuf) -> Self {
+            let retained = path.with_extension("r187-retained");
+            assert!(!retained.exists());
+            std::fs::rename(&path, &retained).unwrap();
+            let guard = Self { path, retained };
+            std::os::unix::fs::symlink(&guard.path, &guard.path).unwrap();
+            assert!(guard.path.canonicalize().is_err());
+            guard
+        }
+    }
+    impl Drop for UnavailableRoot {
+        fn drop(&mut self) {
+            // Only the test-owned alias is removed, never a retained root.
+            if std::fs::symlink_metadata(&self.path).is_ok_and(|m| m.is_symlink()) {
+                std::fs::remove_file(&self.path).unwrap();
+            }
+            std::fs::rename(&self.retained, &self.path).unwrap();
+        }
+    }
+    let original_url = |site: &str| {
+        format!("{CONTROL}?site={site}&action=media-original&media={media}&source={source}")
+    };
+    {
+        let _unavailable = UnavailableRoot::new(fixture.join("media-pool"));
+        for site in [&a, &c] {
+            let response = app
+                .get(original_url(site))
+                .with_cookies_from(&control)
+                .await;
+            assert!(
+                !response.status().is_success(),
+                "unavailable pool admitted an original"
+            );
+        }
+        // B is site-private and D uses a separate dedicated Media pool.
+        // Both reads and uploads must work on this same admitted app.
+        for site in [&sites[1].0, &d] {
+            app.get(original_url(site))
+                .with_cookies_from(&control)
+                .await
+                .assert_ok();
+            upload(
+                site,
+                &Uuid::new_v4().to_string(),
+                &Uuid::new_v4().to_string(),
+            )
+            .await;
+        }
+    }
+    {
+        // The reverse direction must not make the shared pool depend on
+        // a dedicated sibling's filesystem.
+        let _unavailable = UnavailableRoot::new(fixture.join("media-dedicated"));
+        assert!(
+            !app.get(original_url(&d))
+                .with_cookies_from(&control)
+                .await
+                .status()
+                .is_success()
+        );
+        for site in [&a, &c, &sites[1].0] {
+            app.get(original_url(site))
+                .with_cookies_from(&control)
+                .await
+                .assert_ok();
+        }
+        upload(&a, &Uuid::new_v4().to_string(), &Uuid::new_v4().to_string()).await;
+    }
+    {
+        // A configured path for an unrelated private/publication root
+        // may fail independently of an external Media pool.
+        let _unavailable = UnavailableRoot::new(fixture.join("b"));
+        assert!(
+            !app.get(original_url(&sites[1].0))
+                .with_cookies_from(&control)
+                .await
+                .status()
+                .is_success()
+        );
+        app.get(original_url(&d))
+            .with_cookies_from(&control)
+            .await
+            .assert_ok();
+        app.get(original_url(&a))
+            .with_cookies_from(&control)
+            .await
+            .assert_ok();
+    }
+    for (site, _) in &sites {
+        app.get(original_url(site))
+            .with_cookies_from(&control)
+            .await
+            .assert_ok();
+    }
+    println!(
+        "PASS: admitted mixed placement isolates actual unavailable independent Media/private roots, authorized uploads and originals continue, unavailable owners refuse, exact restored paths recover"
+    );
     // Both tenants of the shared physical Media pool retain independent
     // files and site-local exact reuse. Only the selected namespace may
     // be affected by ordinary maintenance.

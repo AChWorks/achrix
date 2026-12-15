@@ -13,6 +13,7 @@ use std::{
     collections::{BTreeMap, BTreeSet},
     fs,
     path::{Path, PathBuf},
+    sync::{Arc, OnceLock},
 };
 use url::Url;
 use uuid::Uuid;
@@ -126,6 +127,10 @@ pub struct Topology {
     site_data_pools: BTreeMap<Uuid, DataPool>,
     media_pools: BTreeMap<Uuid, MediaPool>,
     sites: BTreeMap<Uuid, SiteBinding>,
+    // Immutable filesystem layout admitted at composition boot. Clones
+    // used by the application and protected DB binding views share it.
+    // This is not a cache of current ownership or placement authority.
+    admitted_roots: Arc<OnceLock<BTreeMap<PathBuf, PathBuf>>>,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -380,6 +385,7 @@ impl Topology {
             site_data_pools,
             media_pools,
             sites,
+            admitted_roots: Arc::new(OnceLock::new()),
         })
     }
 
@@ -495,41 +501,11 @@ impl Topology {
     }
 
     pub(crate) fn media_pool_root(&self, pool: Uuid, public_root: &Path) -> Result<PathBuf> {
-        let root = self
-            .media_pool(pool)?
-            .root
-            .canonicalize()
-            .map_err(|e| Error::msg(format!("Media pool {pool}: cannot resolve root: {e}")))?;
-        if !root.is_dir() {
-            return Err(Error::msg(format!(
-                "Media pool {pool}: root is not a directory"
-            )));
-        }
-        let public = resolve_path(public_root)?;
-        if root.starts_with(&public) || public.starts_with(&root) {
-            return Err(Error::msg("Media pool overlaps public serving root"));
-        }
-        for binding in self.sites.values() {
-            for path in
-                std::iter::once(&binding.private_root).chain(binding.publication_root.iter())
-            {
-                let other = resolve_path(path)?;
-                if root.starts_with(&other) || other.starts_with(&root) {
-                    return Err(Error::msg(
-                        "Media pool overlaps a private/publication site root",
-                    ));
-                }
-            }
-        }
-        for (id, binding) in &self.media_pools {
-            if *id != pool {
-                let other = resolve_path(&binding.root)?;
-                if root.starts_with(&other) || other.starts_with(&root) {
-                    return Err(Error::msg("Media pool roots overlap"));
-                }
-            }
-        }
-        Ok(root)
+        self.admitted_root(
+            &self.media_pool(pool)?.root,
+            &format!("Media pool {pool}"),
+            public_root,
+        )
     }
 
     pub fn pool_placement(&self, pool: Uuid) -> Result<PoolPlacement> {
@@ -665,6 +641,7 @@ impl Topology {
         let topology_path = resolve_path(topology_path)?;
         let mut protected = vec![topology_path.clone()];
         let mut site_roots = BTreeSet::new();
+        let mut admitted = BTreeMap::new();
         for binding in self.sites.values() {
             for path in
                 std::iter::once(&binding.private_root).chain(binding.publication_root.iter())
@@ -678,6 +655,7 @@ impl Topology {
                 if resolved.starts_with(&topology_path) || topology_path.starts_with(&resolved) {
                     return Err(Error::msg("Site root overlaps protected topology file"));
                 }
+                admitted.insert(path.clone(), resolved.clone());
                 site_roots.insert(resolved);
             }
         }
@@ -693,6 +671,7 @@ impl Topology {
                     "Media pool overlaps protected topology or another owned root",
                 ));
             }
+            admitted.insert(pool.root.clone(), resolved.clone());
             site_roots.insert(resolved);
         }
         protected.extend(site_roots);
@@ -712,6 +691,14 @@ impl Topology {
             // assets, not site-owned content. Check reachable aliases there;
             // never walk a protected root.
             inspect_served_tree(&root, &protected, &topology_path)?;
+        }
+        // Publish only after the complete protected layout has passed.
+        // A different configuration/layout needs a new admission, not an
+        // in-place refresh of the authority used by active operations.
+        if self.admitted_roots.get_or_init(|| admitted.clone()) != &admitted {
+            return Err(Error::msg(
+                "Owned filesystem layout changed since topology admission",
+            ));
         }
         Ok(())
     }
@@ -740,44 +727,37 @@ impl Topology {
         } else {
             (&binding.private_root, "private")
         };
+        self.admitted_root(configured, &format!("Site {id}: {kind}"), public_root)
+    }
+
+    /// Verify just the selected configured root against the admitted
+    /// non-overlapping layout, then let the owning caller verify its live
+    /// site/pool marker and committed placement as before. An unrelated
+    /// filesystem fault cannot require I/O on a sibling root. A root
+    /// missing at admission may become available at the admitted path;
+    /// a changed alias requires a new protected layout admission.
+    fn admitted_root(&self, configured: &Path, label: &str, public_root: &Path) -> Result<PathBuf> {
+        let expected = self
+            .admitted_roots
+            .get()
+            .and_then(|roots| roots.get(configured))
+            .ok_or_else(|| Error::msg("Owned filesystem layout has not been admitted"))?;
         let root = configured
             .canonicalize()
-            .map_err(|e| Error::msg(format!("Site {id}: cannot resolve {kind} root: {e}")))?;
-        if !root.is_dir() {
+            .map_err(|e| Error::msg(format!("{label}: cannot resolve root: {e}")))?;
+        if &root != expected {
             return Err(Error::msg(format!(
-                "Site {id}: {kind} root is not a directory"
+                "{label}: root path changed since topology admission"
             )));
+        }
+        if !root.is_dir() {
+            return Err(Error::msg(format!("{label}: root is not a directory")));
         }
         let public = resolve_path(public_root)?;
         if root.starts_with(&public) || public.starts_with(&root) {
             return Err(Error::msg(format!(
-                "Site {id}: {kind} and public roots overlap"
+                "{label}: root overlaps public serving root"
             )));
-        }
-        for (other, binding) in &self.sites {
-            for (other_publication, path) in std::iter::once((false, &binding.private_root))
-                .chain(binding.publication_root.iter().map(|p| (true, p)))
-            {
-                if *other == id && other_publication == publication {
-                    continue;
-                }
-                // Missing unrelated resources remain independently unavailable.
-                if let Ok(other_root) = path.canonicalize()
-                    && (root.starts_with(&other_root) || other_root.starts_with(&root))
-                {
-                    return Err(Error::msg(format!(
-                        "Site {id}: private roots overlap or publication root overlaps another site root"
-                    )));
-                }
-            }
-        }
-        for pool in self.media_pools.values() {
-            let other = resolve_path(&pool.root)?;
-            if root.starts_with(&other) || other.starts_with(&root) {
-                return Err(Error::msg(
-                    "Private/publication site root overlaps a Media pool",
-                ));
-            }
         }
         Ok(root)
     }
