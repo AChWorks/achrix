@@ -827,6 +827,142 @@ class FirstUseTests(unittest.TestCase):
             self.assertFalse(installer.direct_publication_root(self.state).parent.parent.exists())
 
 
+class ManagedPlacementTests(unittest.TestCase):
+    """The real host review adapter with modeled native/systemd observations."""
+
+    def setUp(self):
+        host_spec = importlib.util.spec_from_file_location(
+            "host_lifecycle", Path(__file__).with_name("host-lifecycle.py"))
+        self.host = importlib.util.module_from_spec(host_spec)
+        host_spec.loader.exec_module(self.host)
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        base = Path(temp.name)
+        root = base / "runtime"
+        root.mkdir()
+        self.install = self.host.Installation(root)
+        self.digest = "a" * 64
+        self.site = "10000000-0000-4000-8000-000000000002"
+        self.operation = "10000000-0000-4000-8000-000000000003"
+        self.source = "10000000-0000-4000-8000-000000000004"
+        self.destination = "10000000-0000-4000-8000-000000000005"
+        self.media = "10000000-0000-4000-8000-000000000006"
+        self.topology = base / "topology.json"
+        self.env = base / "runtime.env"
+        self.host.write_json(self.topology, {"installation_id": "10000000-0000-4000-8000-000000000001"})
+        self.env.write_text("FIXTURE=retained\n")
+        self.env.chmod(0o600)
+        self.install.config = {"installation": "10000000-0000-4000-8000-000000000001",
+                               "topology": str(self.topology), "environment": str(self.env)}
+        self.host.write_json(self.install.config_file, self.install.config)
+        self.phase = "planned"
+        self.native_review = "b" * 64
+        self.native_calls = []
+        self.target_pool = None
+        self.target_media = "private"
+        self.corrupt_receipt = False
+
+        def native(tree, *args, capture=False):
+            self.assertTrue(capture)
+            self.assertEqual(args[0:5], ("achrix:move-site-placement", "--site",
+                                         self.site, "--operation-id", self.operation))
+            requested = list(args[5:])
+            if self.target_pool:
+                self.assertEqual(requested[0:2], ["--target-pool", self.target_pool])
+                requested = requested[2:]
+            if self.target_media:
+                self.assertEqual(requested[0:2], ["--target-media-pool", self.target_media])
+                requested = requested[2:]
+            self.native_calls.append(requested)
+            if requested != ["--plan"]:
+                self.assertEqual(requested, ["--expected-review", self.native_review])
+                self.phase = "committed"
+            result = {"phase": self.phase, "review_digest": self.native_review, "move": {
+                "site": self.site, "operation": self.operation,
+                "source_pool": self.source, "target_pool": self.target_pool or self.source,
+                "source_media_epoch": 1 if self.target_media else None,
+                "target_media_pool": None if self.target_media in (None, "private") else self.target_media,
+                "review_digest": self.native_review}}
+            if self.corrupt_receipt:
+                result["move"]["site"] = self.destination
+            return SimpleNamespace(stdout=json.dumps(result))
+
+        for owner, name, callback in (
+                (self.install, "active", lambda: self.digest),
+                (self.install, "release", lambda *args: (root / "tree", {})),
+                (self.install, "owned_unit", lambda: {"ActiveState": "active"}),
+                (self.install, "pid_matches", lambda *args: True),
+                (self.install, "pending_activation", lambda: False),
+                (self.install, "native", native)):
+            mock = patch.object(owner, name, side_effect=callback)
+            mock.start()
+            self.addCleanup(mock.stop)
+        for name in ("stop", "restart", "start_owned"):
+            mock = patch.object(self.install, name, side_effect=AssertionError("unexpected installation-wide effect"))
+            mock.start()
+            self.addCleanup(mock.stop)
+
+    def request(self, yes=False, review=None):
+        with redirect_stdout(StringIO()) as output:
+            self.install.move_placement(self.site, self.operation, self.target_pool,
+                                        self.target_media, yes, review)
+        return json.loads(output.getvalue())
+
+    def test_exact_private_move_review_and_reentry(self):
+        initial = self.install.configuration_identity()
+        plan = self.request()
+        self.assertEqual(plan["native"]["phase"], "planned")
+        self.assertEqual(self.native_calls, [["--plan"]])
+        with self.assertRaisesRegex(self.host.HostError, "review changed"):
+            self.request(True, "0" * 64)
+        self.assertEqual(self.phase, "planned")
+        self.assertEqual(self.request(True, plan["review_digest"])["native"]["phase"], "committed")
+        self.assertEqual(self.request(True, plan["review_digest"])["native"]["phase"], "committed")
+        self.assertEqual(self.native_calls.count(["--expected-review", self.native_review]), 1)
+        self.assertEqual(self.install.configuration_identity(), initial)
+        self.assertFalse(self.install.pending.exists())
+
+    def test_combined_and_database_only_exact_targets(self):
+        self.target_pool = self.destination
+        self.target_media = self.media
+        plan = self.request()
+        self.assertEqual(self.request(True, plan["review_digest"])["native"]["phase"], "committed")
+        # A different intended move has its own operation identity and
+        # native review. The previous committed operation is not reused.
+        self.source, self.destination = self.destination, self.source
+        self.target_pool = self.destination
+        self.target_media = None
+        self.operation = "10000000-0000-4000-8000-000000000007"
+        self.native_review = "c" * 64
+        self.phase = "planned"
+        self.native_calls.clear()
+        plan = self.request()
+        self.assertEqual(self.request(True, plan["review_digest"])["native"]["phase"], "committed")
+        self.assertEqual(self.native_calls.count(["--expected-review", self.native_review]), 1)
+
+    def test_review_binds_configuration_and_conflicting_transitions(self):
+        plan = self.request()
+        self.host.write_json(self.topology, {"installation_id": self.install.config["installation"],
+                                             "fixture_revision": 2})
+        with self.assertRaisesRegex(self.host.HostError, "review changed"):
+            self.request(True, plan["review_digest"])
+        self.assertEqual(self.phase, "planned")
+        current = self.request()
+        self.assertNotEqual(plan["review_digest"], current["review_digest"])
+        self.host.write_json(self.install.pending, {"kind": "apply"})
+        count = len(self.native_calls)
+        with self.assertRaisesRegex(self.host.HostError, "pending installation transition"):
+            self.request(True, current["review_digest"])
+        self.assertEqual(len(self.native_calls), count)
+
+    def test_mismatched_native_receipt_is_not_accepted(self):
+        self.corrupt_receipt = True
+        with self.assertRaisesRegex(self.host.HostError, "receipt differs"):
+            self.request()
+        self.assertEqual(self.native_calls, [["--plan"]])
+        self.assertEqual(self.phase, "planned")
+
+
 class FirstPortRecoveryTests(unittest.TestCase):
     """Exercise the actual native journal/files with isolated systemd observations."""
     def setUp(self):

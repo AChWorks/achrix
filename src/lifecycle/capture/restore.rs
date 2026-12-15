@@ -1177,3 +1177,125 @@ pub(crate) async fn restore(
         source_management_address: reviewed.source_management_address,
     })
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // Exercise the actual native component writer, validator and destination
+    // stage, not an independent tar implementation. No DB or host setup is
+    // required for this filesystem-level portability invariant.
+    #[test]
+    fn compatible_media_component_is_independent_of_external_links() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let base = temp.path().canonicalize()?;
+        let pool = base.join("pool");
+        let selected = pool.join("selected");
+        let sibling = pool.join("sibling");
+        let objects = pool.join("objects");
+        let publication = base.join("publication");
+        let private = base.join("private");
+        let external = base.join("external");
+        for path in [
+            &selected,
+            &sibling,
+            &objects,
+            &publication,
+            &private,
+            &external,
+        ] {
+            fs::create_dir_all(path)?;
+        }
+        fs::create_dir_all(selected.join("media/originals/old"))?;
+        fs::create_dir_all(selected.join("media/originals/duplicate"))?;
+        fs::create_dir_all(selected.join("media/originals/new"))?;
+        fs::create_dir_all(selected.join("media/representations/old"))?;
+        fs::create_dir_all(selected.join("media/representations/duplicate"))?;
+        let original = objects.join("original");
+        let prepared = objects.join("representation");
+        fs::write(&original, b"historical original bytes")?;
+        fs::write(&prepared, b"historical prepared bytes")?;
+        for path in [
+            selected.join("media/originals/old/content.png"),
+            selected.join("media/originals/duplicate/content.png"),
+            sibling.join("original"),
+            objects.join("selected-original-pin"),
+        ] {
+            fs::hard_link(&original, path)?;
+        }
+        for path in [
+            selected.join("media/representations/old/content.png"),
+            selected.join("media/representations/duplicate/content.png"),
+            sibling.join("representation"),
+            objects.join("selected-representation-pin"),
+            publication.join("active.png"),
+        ] {
+            fs::hard_link(&prepared, path)?;
+        }
+        fs::write(
+            selected.join("media/originals/new/content.png"),
+            b"newer distinct original bytes",
+        )?;
+        fs::write(selected.join(".achrix-media.lock"), b"")?;
+        fs::write(selected.join(".achrix-media-owner"), b"source identity")?;
+        fs::write(sibling.join("unrelated"), b"sibling-only bytes")?;
+        fs::write(private.join("keep"), b"unrelated private content")?;
+
+        let expected = inventory_selected(&selected, false, Some(MEDIA_ENTRIES))?;
+        let archive = NamedTempFile::new_in(&base)?;
+        let output = super::super::media_tar(&selected)?
+            .stdout(Stdio::from(archive.reopen()?))
+            .stderr(Stdio::piped())
+            .output()?;
+        assert!(output.status.success(), "{:?}", output.stderr);
+        validate_media_tar(archive.as_file())?;
+
+        // All pool paths become unavailable before destination preparation.
+        // Publication remains active on its original immutable bytes.
+        let offline = base.join("offline-pool");
+        fs::rename(&pool, &offline)?;
+        unpack_media(archive.as_file(), &private)?;
+        assert_eq!(
+            inventory_selected(&private, false, Some(MEDIA_ENTRIES))?,
+            expected
+        );
+        assert_eq!(
+            fs::read(private.join("keep"))?,
+            b"unrelated private content"
+        );
+        assert!(!private.join(".achrix-media-owner").exists());
+
+        let site = Uuid::new_v4();
+        let mut stage = external_media_stage(archive.as_file(), site, external.clone())?;
+        stage.inspect_target(false)?;
+        stage.install()?;
+        assert_eq!(
+            inventory_selected(&external, false, Some(MEDIA_ENTRIES))?,
+            expected
+        );
+        assert_eq!(
+            fs::read_to_string(external.join(crate::media::placement::SITE_MARKER))?,
+            format!("{site}\n")
+        );
+        assert_eq!(
+            fs::read(publication.join("active.png"))?,
+            b"historical prepared bytes"
+        );
+
+        let restored = external.join("media/originals/old/content.png");
+        let restored_inode = restored.metadata()?.ino();
+        assert_ne!(
+            restored_inode,
+            offline.join("objects/original").metadata()?.ino()
+        );
+        let mut retry = external_media_stage(archive.as_file(), site, external.clone())?;
+        retry.inspect_target(true)?;
+        retry.install()?;
+        assert_eq!(restored.metadata()?.ino(), restored_inode);
+        assert_eq!(
+            fs::read(offline.join("sibling/unrelated"))?,
+            b"sibling-only bytes"
+        );
+        Ok(())
+    }
+}

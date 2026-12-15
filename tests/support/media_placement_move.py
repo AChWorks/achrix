@@ -12,7 +12,9 @@ import tempfile
 import uuid
 from urllib.parse import urlsplit
 
-app, prefix = sys.argv[1:]
+app, prefix = sys.argv[1:3]
+mode = sys.argv[3:]
+assert mode in ([], ["compatible-capture"])
 assert os.environ["ACHRIX_TEST_POSTGRES"] == "1"
 assert os.environ["ACHRIX_TEST_MIXED"] == "1"
 assert prefix.startswith("achrixt_")
@@ -106,6 +108,88 @@ def runtime(expected):
     env = {**os.environ, "ACHRIX_MOVE_EXPECTED": json.dumps(expected)}
     subprocess.run(["cargo", "test", "--locked", "--lib", "postgres_move_runtime",
                     "--", "--ignored", "--nocapture"], env=env, check=True, timeout=180)
+
+
+def compatible_capture():
+    """Recover the same real compatible-domain fixture in an independent installation."""
+    source = assignment(a)
+    source_db = dbs[source[0]]
+    source_root = root(a, source[2])
+    pool = pathlib.Path(pools[source[2]]["root"])
+    assert pools[source[2]]["reuse_domain"]
+    history = json.loads((base / "compatible-history.json").read_text())
+    historical = str(uuid.UUID(history["historical"]))
+    head = str(uuid.UUID(history["head"]))
+    media_id = str(uuid.UUID(history["media"]))
+    active = str(uuid.UUID(history["active_root"]))
+    # Establish the actual authoritative history and physical sharing,
+    # not just equality of filenames or a synthetic link fixture.
+    assert sql(source_db, f"SELECT head_revision FROM media_assets WHERE site_id='{a}' AND id='{media_id}'") == head
+    assert sql(source_db, f"SELECT parent_revision FROM media_sources WHERE site_id='{a}' AND id='{head}'") == historical
+    assert sql(source_db, f"SELECT g.root_id FROM publication_state s JOIN publication_generations g ON g.site_id=s.site_id AND g.id=s.active_generation WHERE s.site_id='{a}'") == active
+    for namespace in ("originals", "representations"):
+        first = next(p for p in (source_root / "media" / namespace / historical).rglob("*") if p.is_file())
+        sibling = root(b, assignment(b)[2]) / first.relative_to(source_root)
+        assert os.path.samefile(first, sibling)
+        assert first.stat().st_nlink >= 3
+    for site in (a, b, c):
+        run([app, "achrix:reclaim-media", "--site", site])
+    run([app, "achrix:reclaim-media-pool", "--pool", source[2]])
+    selected = snapshot(source_db, a)
+    sibling_rows = {site: snapshot(dbs[assignment(site)[0]], site) for site in (b, c, d)}
+    sibling_files = {site: inventory(root(site, assignment(site)[2]), media=True, exact=True)
+                     for site in (b, c, d)}
+    files = inventory(source_root, media=True)
+    publication = pathlib.Path(bindings[a]["publication_root"])
+    published = inventory(publication)
+    assert published
+    private = inventory(pathlib.Path(bindings[a]["private_root"]))
+    bundle = base / "compatible-site.zip"
+    operation = str(uuid.uuid4())
+    capture = [app, "achrix:capture-site", "--site", a, "--output", str(bundle),
+               "--operation-id", operation]
+    review = json.loads(run(capture + ["--plan"]))
+    run(capture + ["--expected-review", review["review_digest"]])
+    sha = hashlib.sha256(bundle.read_bytes()).hexdigest()
+    run([app, "achrix:verify-capture", "--bundle", str(bundle), "--sha256", sha])
+    destination = base.parent / "mixed-copy"
+    env = {**os.environ, "ACHRIX_TOPOLOGY_FILE": str(destination / "topology.json")}
+    run([app, "migrate", "--force"], env={**env, "ACHRIX_MIGRATION_TARGET": "control"})
+    restore = [app, "achrix:restore-site", "--site", a, "--bundle", str(bundle), "--sha256", sha]
+    review = json.loads(run(restore + ["--plan"], env=env))
+    # Hide only this disposable source physical Media pool while restoring.
+    # The destination has no source pool declaration, pin or shared path.
+    offline = pool.with_name(pool.name + "-offline")
+    assert not offline.exists()
+    pool.rename(offline)
+    try:
+        run(restore + ["--expected-review", review["review_digest"]], env=env)
+        first = inventory(destination / "private", media=True, exact=True)
+        run(restore, env=env)
+        assert inventory(destination / "private", media=True, exact=True) == first
+    finally:
+        offline.rename(pool)
+    target_db = prefix + "_mixed_copy_site"
+    assert snapshot(target_db, a) == selected
+    assert sql(target_db, "SELECT count(*) FROM site_enrollments") == "1"
+    assert inventory(destination / "private", media=True) == files
+    assert inventory(destination / "private") == private
+    assert inventory(destination / "publication") == published
+    assert sql(target_db, f"SELECT g.root_id FROM publication_state s JOIN publication_generations g ON g.site_id=s.site_id AND g.id=s.active_generation WHERE s.site_id='{a}'") == active
+    for namespace in ("originals", "representations"):
+        old_path = next(p for p in (source_root / "media" / namespace / historical).rglob("*") if p.is_file())
+        restored = destination / "private" / old_path.relative_to(source_root)
+        assert not os.path.samefile(old_path, restored)
+        assert hashlib.sha256(old_path.read_bytes()).digest() == hashlib.sha256(restored.read_bytes()).digest()
+    for site in (b, c, d):
+        assert snapshot(dbs[assignment(site)[0]], site) == sibling_rows[site]
+        assert inventory(root(site, assignment(site)[2]), media=True, exact=True) == sibling_files[site]
+    print("PASS: actual compatible-domain published historical and current Media, scoped and pool reclamation, independent native capture/restore/replay with unavailable source pool, exact rows/roots/publication and unchanged siblings", flush=True)
+
+
+if mode:
+    compatible_capture()
+    sys.exit(0)
 
 
 initial = {site: assignment(site) for site in bindings}

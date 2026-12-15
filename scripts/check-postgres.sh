@@ -34,6 +34,7 @@ SQL
 trap cleanup EXIT
 scopes=(control a b guided_control guided_site guided_resume unowned_target placement_control placement_a placement_b mixed_control mixed_shared mixed_dedicated mixed_rebound mixed_move_dedicated mixed_move_shared mixed_fourth mixed_combined)
 if [[ -n "${ACHRIX_TEST_HOST_ARTIFACT:-}" ]]; then scopes+=(host_control host_site); fi
+if [[ "${ACHRIX_TEST_CAPTURE:-}" = 1 ]]; then scopes+=(mixed_copy_control mixed_copy_site); fi
 for scope in "${scopes[@]}"; do
     role="${prefix}_$scope"; db="$role"
     admin -d postgres -v role="$role" -v password="$pw" <<'SQL' >/dev/null
@@ -51,6 +52,7 @@ done
 # disposable owner remains available solely for lifecycle and assertions.
 runtime_scopes=(a b guided_site guided_resume placement_a placement_b unowned_target mixed_shared mixed_dedicated mixed_rebound mixed_move_dedicated mixed_move_shared mixed_fourth mixed_combined)
 if [[ -n "${ACHRIX_TEST_HOST_ARTIFACT:-}" ]]; then runtime_scopes+=(host_site); fi
+if [[ "${ACHRIX_TEST_CAPTURE:-}" = 1 ]]; then runtime_scopes+=(mixed_copy_site); fi
 for scope in "${runtime_scopes[@]}"; do
     role="${prefix}_${scope}_runtime"
     admin -d postgres -v role="$role" -v password="$runtime_pw" -v db="${prefix}_$scope" <<'SQL' >/dev/null
@@ -169,6 +171,18 @@ for label,policy in [('media-move-dedicated','dedicated'),('media-move-shared','
         four['media_pools'][-1]['reuse_domain']=str(uuid.uuid4())
 
 (root/'mixed/four.json').write_text(json.dumps(four))
+if e.get('ACHRIX_TEST_CAPTURE') == '1':
+    # Independent recovery of the actual populated compatible-domain fixture.
+    # Reuse the existing disposable native database provisioning and layout.
+    destination=json.loads(json.dumps(mixed))
+    destination['installation_id']=str(uuid.uuid4())
+    destination['control_database_url']=url('mixed_copy_control')
+    destination['site_data_pools']=[];destination['sites']=[];destination['media_pools']=[]
+    (root/'mixed-copy/private').mkdir(parents=True,mode=0o700)
+    (root/'mixed-copy/publication').mkdir(mode=0o700)
+    add_site(destination,e['SITE_A'],'mixed_copy_site','mixed-copy/private','mixed-copy/publication')
+    (root/'mixed-copy/topology.json').write_text(json.dumps(destination))
+
 domain_drift=json.loads(json.dumps(four))
 domain_drift['media_pools'][-1].pop('reuse_domain')
 (root/'mixed/media-domain-drift.json').write_text(json.dumps(domain_drift))
@@ -901,5 +915,8 @@ cargo test --locked --test web_management postgres_compatible_media_reuse -- --i
 expect_failure media-domain-drift "Media pool physical ownership or policy differs" env ACHRIX_TOPOLOGY_FILE="$work/mixed/media-domain-drift.json" "$app" achrix:ready --site "$a"
 shared_media="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["media_pools"][-1]["id"])' "$ACHRIX_TOPOLOGY_FILE")"
 "$app" achrix:reclaim-media-pool --pool "$shared_media"
+if [[ "${ACHRIX_TEST_CAPTURE:-}" = 1 ]]; then
+    python3 tests/support/media_placement_move.py "$app" "$prefix" compatible-capture
+fi
 
 )

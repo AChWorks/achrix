@@ -1715,9 +1715,13 @@ async fn postgres_compatible_media_reuse() -> Result<()> {
         let mut writer = encoder.write_header().unwrap();
         writer.write_image_data(&[190, 47, 22, 255]).unwrap();
     }
-    let upload = async |site: &str, media: &str, source: &str| {
+    let upload = async |site: &str, media: &str, source: &str, head: Option<&str>, bytes: &[u8]| {
         let address = format!("{CONTROL}?site={site}");
         let (actor, workspace) = workspace_identity(&control, &address);
+        let mut fields = vec![("media_id", media), ("source_id", source)];
+        if let Some(head) = head {
+            fields.push(("expected_head", head));
+        }
         let response = app
             .post(format!("{address}&action=media-upload"))
             .header("accept", "application/json")
@@ -1727,15 +1731,15 @@ async fn postgres_compatible_media_reuse() -> Result<()> {
             .with_cookies_from(&control)
             .attach(
                 "file",
-                laravel::http::client::Attachment::from_data(image.clone(), "compatible.png"),
+                laravel::http::client::Attachment::from_data(bytes.to_vec(), "compatible.png"),
             )
-            .form([("media_id", media), ("source_id", source)])
+            .form(fields)
             .await;
         response.assert_ok();
         assert_eq!(response.json()["width"], 1);
         assert_eq!(response.json()["source_id"], source);
     };
-    upload(&a, &media, &source).await;
+    upload(&a, &media, &source, None, &image).await;
     app.get(format!(
         "{CONTROL}?site={c}&action=media-original&media={media}&source={source}"
     ))
@@ -1743,9 +1747,9 @@ async fn postgres_compatible_media_reuse() -> Result<()> {
     .await
     .assert_status(404);
     for (site, _) in sites.iter().skip(1) {
-        upload(site, &media, &source).await;
+        upload(site, &media, &source, None, &image).await;
     }
-    upload(&a, &other_media, &other_source).await;
+    upload(&a, &other_media, &other_source, None, &image).await;
     let mut originals = Vec::new();
     let mut representations = Vec::new();
     for (site, root) in &sites {
@@ -1815,8 +1819,78 @@ async fn postgres_compatible_media_reuse() -> Result<()> {
         .await
         .assert_ok();
     }
+    // Extend this already populated, authenticated fixture: publish the
+    // exact compatible historical version, then admit a distinct new head.
+    // Capture below must preserve the old and new versions and active output.
+    let target = format!("{CONTROL}?site={a}");
+    let content = Uuid::new_v4();
+    let saved = editorial_action(&app, &target, &control, "content-save", json!({
+        "operation_id":Uuid::new_v4(),"content_id":content,"expected_head":null,
+        "kind":"post","schema_version":1,"title":"Compatible historical Media",
+        "description":"Retained compatible reference","route":"/compatible-historical-media",
+        "language":"en","direction":"ltr","document":{"type":"doc","content":[
+            {"type":"mediaReference","attrs":{"mediaId":media,"sourceRevision":source,"alt":"Historical compatible image"}}
+        ]}
+    })).await;
+    saved.assert_ok();
+    let review = || async {
+        let r = app
+            .get(format!("{target}&action=publication-review"))
+            .with_cookies_from(&control)
+            .await;
+        r.assert_ok();
+        r.json()
+    };
+    let r = review().await;
+    editorial_action(
+        &app,
+        &target,
+        &control,
+        "publication-select",
+        json!({
+            "content_id":content,"revision_id":saved.json()["receipt"]["revision_id"],
+            "expected_intent":r["intent_version"],"expected_generation":r["active_generation"]
+        }),
+    )
+    .await
+    .assert_ok();
+    let r = review().await;
+    let applied = editorial_action(&app, &target, &control, "publication-apply", json!({
+        "operation_id":Uuid::new_v4(),"expected_intent":r["intent_version"],
+        "expected_generation":r["active_generation"],"expected_dependencies":r["dependency_digest"]
+    })).await;
+    applied.assert_ok();
+    assert_eq!(applied.json()["state"], "confirmed");
+    let tree = app::publication::tree::Tree::new(fixture.join("publication-a"))?;
+    let active = tree.active()?.expect("compatible historical publication");
+    let html = tree.artifact_path(active, "/compatible-historical-media", "html")?;
+    let before = std::fs::read(&html)?;
+    assert!(String::from_utf8_lossy(&before).contains("Compatible historical Media"));
+    let mut replacement = Vec::new();
+    {
+        let mut encoder = png::Encoder::new(&mut replacement, 1, 1);
+        encoder.set_color(png::ColorType::Rgba);
+        let mut writer = encoder.write_header().unwrap();
+        writer.write_image_data(&[13, 219, 80, 255]).unwrap();
+    }
+    let next = Uuid::new_v4().to_string();
+    upload(&a, &media, &next, Some(&source), &replacement).await;
+    assert_eq!(tree.active()?, Some(active));
+    assert_eq!(std::fs::read(&html)?, before);
+    app.get(format!(
+        "{target}&action=media-original&media={media}&source={source}"
+    ))
+    .with_cookies_from(&control)
+    .await
+    .assert_ok();
+    std::fs::write(
+        fixture.join("compatible-history.json"),
+        serde_json::to_vec(&json!({
+            "media":media,"historical":source,"head":next,"active_root":active,"content":content
+        }))?,
+    )?;
     println!(
-        "PASS: actual compatible-domain original and representation reuse across shared/dedicated DBs, independent private tenant, authorization and durable orphan receipt reconciliation"
+        "PASS: actual compatible-domain original and representation reuse across shared/dedicated DBs, independent private tenant, authorization, orphan receipt reconciliation and retained published historical reference"
     );
     Ok(())
 }
