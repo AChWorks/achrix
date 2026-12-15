@@ -54,9 +54,15 @@ impl Observed {
             None => ownership::INITIAL_PLACEMENT_EPOCH,
         };
         let connection = database_connection(scope)?;
-        let site =
-            ownership::inspect_at_epoch(&connection, topology, scope, placement.is_none(), epoch)
-                .await?;
+        let (site, enrolled) = ownership::inspect_site_preparation(
+            &connection,
+            topology,
+            id,
+            placement.is_some(),
+            true,
+            epoch,
+        )
+        .await?;
         verify_site_runtime(topology, id, &connection, &site).await?;
         let config = laravel::config();
         for (target, progress) in [(Scope::Control, &control), (scope, &site)] {
@@ -65,9 +71,13 @@ impl Observed {
             }
         }
         let root_owned = private_root::inspect(topology, id)?;
-        let account_state = if site.has("0003_accounts") {
+        let account_state = if enrolled && site.ready() {
             accounts::inspect_initial_accounts(id, control.has("0006_shared_site_switching"))
                 .await?
+        } else if enrolled && site.has("0003_accounts") {
+            // Do not infer a missing administrator from an unreadable
+            // partially migrated retained schema.
+            InitialAccountState::SchemaPending
         } else {
             InitialAccountState::Empty
         };
@@ -183,6 +193,7 @@ fn show_administrator_state(console: &mut Console, state: InitialAccountState) {
         Empty => console.info("Initial administrator: missing"),
         NoEnabledAdministrator => console.warn("Administrator access unavailable: no enabled administrator account."),
         NoEnabledCredential => console.warn("Administrator access unavailable: no enabled administrator has an enabled local or installation-owned shared credential."),
+        SchemaPending => console.warn("Administrator access unverified: finish native migration and inspect retained accounts."),
         SharedUnverified => console.warn("Administrator access unverified: shared credential ownership must be checked after Control migration."),
         AdministratorObserved => console.info("Enabled administrator and credential observed."),
     }
@@ -642,7 +653,14 @@ async fn setup(
         console.warn("Site is disabled; setup will preserve that state.");
         None
     } else if !observed.account_state.bootstrap_eligible() {
-        console.info("Existing accounts retained; no administrator password requested or reset");
+        if observed.account_state == InitialAccountState::SchemaPending {
+            console.info(
+                "Retained account state unverified; no administrator password requested or reset",
+            );
+        } else {
+            console
+                .info("Existing accounts retained; no administrator password requested or reset");
+        }
         show_administrator_state(console, observed.account_state);
         None
     } else {
@@ -715,6 +733,7 @@ async fn setup(
         .registered(id)
         .is_some_and(|site| site.enabled != enabled)
         || (!observed.account_state.bootstrap_eligible()
+            && observed.account_state != InitialAccountState::SchemaPending
             && current.account_state.bootstrap_eligible())
     {
         return Err(Error::msg(

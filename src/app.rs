@@ -175,7 +175,7 @@ fn configure_inner(
                         Some(placement) => placement.epoch,
                         None => ownership::INITIAL_PLACEMENT_EPOCH,
                     };
-                    ownership::inspect_at_epoch(&connection, &boot_topology, scope, allow_initial && placement.is_none(), epoch).await?;
+                    ownership::inspect_site_preparation(&connection, &boot_topology, site, placement.is_some(), allow_initial, epoch).await?;
                     crate::sites::runtime::preflight(&boot_topology, site, &connection).await
                 } else {
                     ownership::verify(&connection, &boot_topology, scope, allow_initial).await.map(|_| ())

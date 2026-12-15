@@ -383,8 +383,16 @@ admin -d "${prefix}_a" -c "SET ROLE ${prefix}_a; CREATE TABLE migrations (id ser
 test "$(admin -At -d "${prefix}_a" -c 'SELECT count(*) FROM migrations')" = 0
 migrate "site:$a"
 migrate "site:$b"
+# Verify physical migration and its exact retry have no logical effects.
+for prepared in a b; do
+    test "$(admin -At -d "${prefix}_$prepared" -c "SELECT (SELECT count(*) FROM site_enrollments)=0 AND (SELECT count(*) FROM publication_state)=0 AND (SELECT count(*) FROM public_settings_state)=0 AND (SELECT count(*) FROM theme_state)=0")" = t
+done
 python3 tests/support/site_relations.py
+# An independently retained prepared enrollment must not be overwritten
+# by the wrong logical site, even before Control registration.
+admin -d "${prefix}_b" -c "INSERT INTO site_enrollments VALUES ('$b',1)" >/dev/null
 expect_failure wrong-enrollment-before-registration "Physical site enrollment does not match" env ACHRIX_TOPOLOGY_FILE="$work/wrong.json" ACHRIX_MIGRATION_TARGET="site:$a" "$app" migrate --force
+admin -d "${prefix}_b" -c "DELETE FROM site_enrollments WHERE site_id='$b'" >/dev/null
 expect_failure site-migration-cannot-select-control "database connection \`control\` isn't defined" env ACHRIX_MIGRATION_TARGET="site:$a" "$app" migrate --database control --force
 for scope in control a b; do
     expected=11; target="site:$a"
@@ -395,6 +403,15 @@ done
 test "$(admin -At -d "${prefix}_a" -c 'SELECT identity FROM achrix_ownership')" = "$pool_a"
 test "$(admin -At -d "${prefix}_b" -c 'SELECT identity FROM achrix_ownership')" = "$pool_b"
 test "$(admin -At -d "${prefix}_a" -c "SELECT to_regclass('public.sites') IS NULL")" = t
+# Reenter interrupted physical migration prefixes before logical enrollment.
+admin -d "${prefix}_a" -c "DROP FUNCTION public.achrix_lock_site(uuid,uuid,uuid,bigint,boolean); DROP TABLE theme_state, theme_revisions, themes, theme_assets, public_settings_state, public_settings_revisions, editorial_edit_locks, publication_operations, publication_collections, publication_routes, publication_content, publication_state, publication_generations, publication_edges, publication_nodes, editorial_revision_media, media_representations, media_sources, media_assets, editorial_receipts, editorial_revisions, editorial_content CASCADE; DROP TABLE account_shared_link_history, accounts, credentials; DELETE FROM migrations WHERE migration IN ('0003_accounts','0007_editorial','0008_publication','0009_editorial_locks','0010_media_version_lookup','0011_public_settings','0012_theme_author','0013_themes','0015_shared_link_provenance','0016_site_authority')" >/dev/null
+migrate "site:$a"
+admin -d "${prefix}_b" -c "DROP FUNCTION public.achrix_lock_site(uuid,uuid,uuid,bigint,boolean); DROP TABLE theme_state, theme_revisions, themes, theme_assets, public_settings_state, public_settings_revisions, editorial_edit_locks, publication_operations, publication_collections, publication_routes, publication_content, publication_state, publication_generations, publication_edges, publication_nodes, editorial_revision_media, media_representations, media_sources, media_assets, editorial_receipts, editorial_revisions, editorial_content CASCADE; DROP TABLE account_shared_link_history, accounts, credentials; DELETE FROM migrations WHERE migration IN ('0003_accounts','0007_editorial','0008_publication','0009_editorial_locks','0010_media_version_lookup','0011_public_settings','0012_theme_author','0013_themes','0015_shared_link_provenance','0016_site_authority')" >/dev/null
+migrate "site:$b"
+for prepared in a b; do
+    test "$(admin -At -d "${prefix}_$prepared" -c "SELECT (SELECT count(*) FROM site_enrollments)=0 AND (SELECT count(*) FROM publication_state)=0 AND (SELECT count(*) FROM public_settings_state)=0 AND (SELECT count(*) FROM theme_state)=0")" = t
+done
+echo 'PASS: physical pool migration/reentry creates no logical enrollment or singleton site state'
 # Actual role separation with distinct database ownership and grants.
 expect_failure independent-role-denial "permission denied for database" env PGPASSWORD="$pw" psql -X -h "$app_host" -p "$PGPORT" -U "${prefix}_a" -d "${prefix}_b" -c 'SELECT 1'
 register() { local id="$1" pub="$2" manage="$3"; shift 3; "$app" achrix:register-site "$id" --public-origin "$pub" --management-origin "$manage" "$@"; }
@@ -404,6 +421,11 @@ test "$(cat "$work/a/retained.txt")" = retained
 test "$(admin -At -d "${prefix}_control" -c 'SELECT count(*) FROM sites')" = 0
 rm "$work/a/retained.txt"
 register "$a" https://a.example.test https://manage-a.example.test
+for rel in publication_state public_settings_state theme_state; do
+    test "$(admin -At -d "${prefix}_a" -c "SELECT site_id FROM $rel")" = "$a"
+done
+test "$(admin -At -d "${prefix}_a" -c "SELECT site_id||':'||placement_epoch FROM site_enrollments")" = "$a:1"
+echo 'PASS: explicit registration atomically enrolls the logical site and initializes its singleton state'
 printf 'site-data' >"$work/a/retained.txt"
 # The previous Control prefix already has its site/account schema.
 # Reenter forward migration with the existing root binding and private data.
@@ -421,9 +443,6 @@ admin -d "${prefix}_control" -c "DELETE FROM sites WHERE id='$b'" >/dev/null
 migrate control
 test "$(admin -At -d "${prefix}_control" -c "SELECT public_base_path='/' AND management_base_path='/' FROM sites WHERE id='$a'")" = t
 test "$(admin -At -d "${prefix}_control" -c 'SELECT idle_minutes FROM interactive_session_defaults')" = 129600
-# Reenter the previous common migration prefix before initial site setup.
-admin -d "${prefix}_a" -c "DROP FUNCTION public.achrix_lock_site(uuid,uuid,uuid,bigint,boolean); DROP TABLE theme_state, theme_revisions, themes, theme_assets, public_settings_state, public_settings_revisions, editorial_edit_locks, publication_operations, publication_collections, publication_routes, publication_content, publication_state, publication_generations, publication_edges, publication_nodes, editorial_revision_media, media_representations, media_sources, media_assets, editorial_receipts, editorial_revisions, editorial_content CASCADE; DROP TABLE account_shared_link_history, accounts, credentials; DELETE FROM migrations WHERE migration IN ('0003_accounts','0007_editorial','0008_publication','0009_editorial_locks','0010_media_version_lookup','0011_public_settings','0012_theme_author','0013_themes','0015_shared_link_provenance','0016_site_authority')" >/dev/null
-migrate "site:$a"
 # Exercise the actual one-site configuration before registration of B or
 # creation of a Control administrator. The CLI is registered in the installed
 # binary; without an interactive secret it must fail without mutation.
@@ -593,10 +612,6 @@ expect_failure incompatible-native-history "incompatible migration history" "$ap
 test "$(admin -At -d "${prefix}_b" -c "SELECT count(*) FROM migrations WHERE migration='0001_database_ownership'")" = 1
 admin -d "${prefix}_b" -c "UPDATE migrations SET migration='0001_physical_ownership' WHERE migration='0001_database_ownership'" >/dev/null
 "$app" achrix:ready
-# The Control and A prefixes were exercised before initial setup. Reenter
-# B's previous common prefix without touching the retained A administrator.
-admin -d "${prefix}_b" -c "DROP FUNCTION public.achrix_lock_site(uuid,uuid,uuid,bigint,boolean); DROP TABLE theme_state, theme_revisions, themes, theme_assets, public_settings_state, public_settings_revisions, editorial_edit_locks, publication_operations, publication_collections, publication_routes, publication_content, publication_state, publication_generations, publication_edges, publication_nodes, editorial_revision_media, media_representations, media_sources, media_assets, editorial_receipts, editorial_revisions, editorial_content CASCADE; DROP TABLE account_shared_link_history, accounts, credentials; DELETE FROM migrations WHERE migration IN ('0003_accounts','0007_editorial','0008_publication','0009_editorial_locks','0010_media_version_lookup','0011_public_settings','0012_theme_author','0013_themes','0015_shared_link_provenance','0016_site_authority')" >/dev/null
-migrate "site:$b"
 test "$(admin -At -d "${prefix}_control" -c 'SELECT count(*) FROM sites')" = 2
 test "$(admin -At -d "${prefix}_a" -c 'SELECT identity FROM achrix_ownership')" = "$pool_a"
 test "$(cat "$work/a/retained.txt")" = site-data

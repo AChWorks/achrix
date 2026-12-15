@@ -289,9 +289,23 @@ pub async fn register(
     let connection = db::connection("control")?;
     let candidates = all().await?;
     validate_claim(topology, &key, public, management, &candidates)?;
-    super::ownership::verify_ready(topology, Scope::Site(id)).await?;
+    let owner = topology.connection(Scope::Site(id))?;
+    let (progress, enrolled) = super::ownership::inspect_site_preparation(
+        &owner,
+        topology,
+        id,
+        existing.is_some(),
+        false,
+        observed_epoch,
+    )
+    .await?;
+    if !progress.ready() {
+        return Err(Error::msg(
+            "Incomplete migration state; initialize the physical pool first",
+        ));
+    }
     super::ownership::verify_runtime_profile(topology, id).await?;
-    let restored = if existing.is_none() {
+    let restored = if existing.is_none() && enrolled {
         super::ownership::verify_restore_registration(topology, id).await?
     } else {
         None
@@ -328,6 +342,14 @@ pub async fn register(
             super::private_root::initialize(topology, id)?;
         }
         super::private_root::initialize_publication(topology, id)?;
+        // Logical enrollment is a separate, idempotent physical transaction,
+        // under the same Control claim. An interruption may leave the exact
+        // prepared enrollment, never a competing committed registration.
+        if existing.is_none() {
+            super::ownership::enroll_initial(topology, id, observed_epoch).await?;
+        } else {
+            super::ownership::verify_ready(topology, Scope::Site(id)).await?;
+        }
         let idle = restored.and_then(|metadata| metadata.session_idle_minutes);
         db::query!(tx, "INSERT INTO sites (id, public_origin, public_base_path, management_origin, management_base_path, session_idle_minutes, data_pool_id, data_epoch) VALUES ({key}::uuid, {p}, {pp}, {m}, {mp}, {idle}, {pool}::uuid, {epoch}) ON CONFLICT (id) DO NOTHING").insert().await?;
         let actual_placement = dedicated_placement_on(&connection, topology, id).await?

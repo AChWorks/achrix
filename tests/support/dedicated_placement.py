@@ -63,8 +63,13 @@ run(0, ["migrate", "--force"], ACHRIX_MIGRATION_TARGET="control")
 for index, site in enumerate(sites):
     run(index, ["migrate", "--force"], ACHRIX_MIGRATION_TARGET=f"site:{site}")
 assert sql("SELECT count(*) FROM sites") == "0"
-# Both candidates have valid local physical enrollment before any retained
-# assignment. Hold the Control owner row and observe both actual CLI
+for label in ("a", "b"):
+    prepared = subprocess.check_output(
+        [*psql[:-1], prefix + f"_placement_{label}", "-c",
+         "SELECT count(*) FROM site_enrollments"], text=True, timeout=15).strip()
+    assert prepared == "0"
+# Both candidates have a ready physical schema without logical enrollment
+# or a retained assignment. Hold the Control owner row and observe both actual CLI
 # processes waiting there after their outside-transaction admission.
 holder = subprocess.Popen(psql, env={**os.environ, "PGAPPNAME": "achrix-placement-holder"},
                           text=True, stdin=subprocess.PIPE, stdout=subprocess.DEVNULL)
@@ -106,8 +111,8 @@ try:
             [*psql[:-1], prefix + f"_placement_{label}", "-c",
              "SELECT site_id||':'||placement_epoch FROM site_enrollments"],
             text=True, timeout=15).strip()
-        assert row == f"{sites[index]}:1"
-    print("PASS: competing native registrations waited on one Control lock; one exact claim committed, loser root unchanged, both physical enrollments retained")
+        assert row == (f"{sites[index]}:1" if index == winner else "")
+    print("PASS: competing native registrations waited on one Control lock; one exact claim committed, loser root and unenrolled pool unchanged, exact winner enrollment retained")
 finally:
     if holder.poll() is None:
         holder.kill()

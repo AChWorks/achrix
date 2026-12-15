@@ -246,7 +246,93 @@ pub(crate) async fn inspect_at_epoch(
     epoch: i64,
 ) -> Result<migrations::Progress> {
     require_owned_role(connection).await?;
-    inspect_physical(connection, topology, scope, allow_initial, epoch).await
+    let progress = inspect_physical(connection, topology, scope, allow_initial).await?;
+    if let Scope::Site(site) = scope
+        && progress.has("0001_physical_ownership")
+    {
+        inspect_enrollment(connection, site, epoch, false).await?;
+    }
+    Ok(progress)
+}
+
+/// Inspect a selected site's physical schema and any retained enrollment.
+/// An empty pool is a valid preparation target only for an unregistered
+/// site; migration/status never create its logical enrollment.
+pub(crate) async fn inspect_site_preparation(
+    connection: &Connection,
+    topology: &Topology,
+    site: uuid::Uuid,
+    registered: bool,
+    allow_initial: bool,
+    epoch: i64,
+) -> Result<(migrations::Progress, bool)> {
+    require_owned_role(connection).await?;
+    let progress = inspect_physical(
+        connection,
+        topology,
+        Scope::Site(site),
+        allow_initial && !registered,
+    )
+    .await?;
+    let enrolled = if progress.has("0001_physical_ownership") {
+        inspect_enrollment(connection, site, epoch, !registered).await?
+    } else {
+        false
+    };
+    Ok((progress, enrolled))
+}
+
+// The current profile still admits only one site per physical pool.
+// Distinguish an empty prepared pool from an exact retained enrollment;
+// never infer an enrollment from configured placement or migration state.
+async fn inspect_enrollment(
+    connection: &Connection,
+    site: uuid::Uuid,
+    epoch: i64,
+    allow_unenrolled: bool,
+) -> Result<bool> {
+    let site = site.to_string();
+    let state: String = db::query!(connection,
+        "SELECT CASE WHEN count(*)=0 THEN 'empty' WHEN count(*)=1 AND bool_and(site_id={site}::uuid AND placement_epoch={epoch}) THEN 'exact' ELSE 'mismatch' END FROM public.site_enrollments")
+        .scalar().await?.ok_or_else(|| Error::msg("Cannot observe physical site enrollment"))?;
+    match state.as_str() {
+        "exact" => Ok(true),
+        "empty" if allow_unenrolled => Ok(false),
+        _ => Err(Error::msg(
+            "Physical site enrollment does not match the selected site and placement epoch",
+        )),
+    }
+}
+
+/// Initialize the logical enrollment and its singleton domain rows in one
+/// native transaction. The caller holds the Control registration claim
+/// gate. The physical owner row serializes independently configured
+/// preparations targeting this same pool. Exact reentry never repairs or
+/// replaces existing domain state.
+pub(crate) async fn enroll_initial(
+    topology: &Topology,
+    site: uuid::Uuid,
+    epoch: i64,
+) -> Result<()> {
+    let connection = database_connection(Scope::Site(site))?;
+    connection.transaction(async |tx| {
+        tx.query("SELECT singleton FROM public.achrix_ownership WHERE singleton FOR UPDATE")
+            .scalar::<bool>().await?.ok_or_else(|| Error::msg("Missing physical pool ownership"))?;
+        let (progress, enrolled) = inspect_site_preparation(&connection, topology, site, false, false, epoch).await?;
+        if !progress.ready() {
+            return Err(Error::msg("Incomplete migration state; initialize the physical pool first"));
+        }
+        if enrolled { return Ok(()); }
+        let key = site.to_string();
+        db::query!(tx, "INSERT INTO public.site_enrollments(site_id,placement_epoch) VALUES ({key}::uuid,{epoch})").insert().await?;
+        db::query!(tx, "SELECT set_config('achrix.site_id',{key},true)").scalar::<String>().await?;
+        // RLS/FORCE RLS remain active for the protected owner. Seed only
+        // this newly enrolled site's three owning singleton relations.
+        tx.query("INSERT INTO public.publication_state DEFAULT VALUES").insert().await?;
+        tx.query("INSERT INTO public.public_settings_state DEFAULT VALUES").insert().await?;
+        tx.query("INSERT INTO public.theme_state DEFAULT VALUES").insert().await?;
+        Ok(())
+    }).await
 }
 
 async fn inspect_physical(
@@ -254,7 +340,6 @@ async fn inspect_physical(
     topology: &Topology,
     scope: Scope,
     allow_initial: bool,
-    epoch: i64,
 ) -> Result<migrations::Progress> {
     if !connection.schema().has_table("achrix_ownership").await? {
         if !allow_initial {
@@ -281,17 +366,6 @@ async fn inspect_physical(
             "{}: database ownership does not match configured identity",
             connection.name()
         )));
-    }
-    if let Scope::Site(site) = scope {
-        let site = site.to_string();
-        // Existing domain tables are dedicated, so enrollment of any
-        // sibling is not safe even when the physical pool owner matches.
-        let admitted = db::query!(connection, "SELECT count(*) = 1 AND coalesce(bool_and(site_id = {site}::uuid AND placement_epoch = {epoch}), false) FROM public.site_enrollments").scalar::<bool>().await?;
-        if admitted != Some(true) {
-            return Err(Error::msg(
-                "Physical site enrollment does not match the selected site and placement epoch",
-            ));
-        }
     }
     let progress = migrations::progress(connection, scope).await?;
     if progress.ready() && scope == Scope::Control {

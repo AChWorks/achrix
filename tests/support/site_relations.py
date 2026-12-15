@@ -67,15 +67,15 @@ violations = sql(f"""WITH domain AS ({domain})
     WHERE a.attname IS DISTINCT FROM 'site_id' OR b.attname IS DISTINCT FROM 'site_id'
     ORDER BY 1""")
 assert not violations, violations
-# A prior site and its initialized state are present. The second logical
-# enrollment and all synthetic domain data are rolled back in the same
-# disposable physical database; no product lifecycle command admits it.
+# Physical migration has not enrolled a site. Introduce two synthetic
+# enrollments and their state only inside this rolled-back fixture; the
+# product's dedicated-only registration path remains unchanged.
 statement = f"""
 BEGIN;
-INSERT INTO site_enrollments(site_id,placement_epoch) VALUES ('{b}',1);
-INSERT INTO publication_state(site_id) VALUES ('{b}');
-INSERT INTO public_settings_state(site_id) VALUES ('{b}');
-INSERT INTO theme_state(site_id) VALUES ('{b}');
+INSERT INTO site_enrollments(site_id,placement_epoch) VALUES ('{a}',1),('{b}',1);
+INSERT INTO publication_state(site_id) VALUES ('{a}'),('{b}');
+INSERT INTO public_settings_state(site_id) VALUES ('{a}'),('{b}');
+INSERT INTO theme_state(site_id) VALUES ('{a}'),('{b}');
 DO $proof$
 BEGIN
   BEGIN
@@ -288,7 +288,7 @@ $rls$;
 RESET ROLE;
 ROLLBACK;
 SELECT public.achrix_current_site() IS NULL
-   AND (SELECT count(*) FROM site_enrollments)=1
+   AND (SELECT count(*) FROM site_enrollments)=0
    AND (SELECT count(*) FROM accounts)=0
    AND (SELECT count(*) FROM publication_routes)=0;
 """

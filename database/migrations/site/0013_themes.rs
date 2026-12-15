@@ -40,7 +40,6 @@ pub async fn migrate(tx:&mut Transaction<'_>)->laravel::Result<()> {
             PRIMARY KEY (site_id),
             FOREIGN KEY (site_id,intended_revision) REFERENCES theme_revisions(site_id,id)
         );
-        INSERT INTO theme_state(site_id) SELECT site_id FROM public.site_enrollments;
         ALTER TABLE publication_generations ADD COLUMN theme_revision uuid, ADD FOREIGN KEY (site_id,theme_revision) REFERENCES theme_revisions(site_id,id);
     ".split(';').map(str::trim).filter(|s|!s.is_empty()) {
         tx.query(statement).statement().await?;

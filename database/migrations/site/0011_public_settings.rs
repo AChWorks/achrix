@@ -24,7 +24,6 @@ pub async fn migrate(tx: &mut Transaction<'_>) -> laravel::Result<()> {
             FOREIGN KEY (site_id,intended_revision) REFERENCES public_settings_revisions(site_id,id)
         )
     ").statement().await?;
-    tx.query("INSERT INTO public_settings_state(site_id) SELECT site_id FROM public.site_enrollments").statement().await?;
     tx.query("ALTER TABLE publication_generations ADD COLUMN settings_revision uuid, ADD FOREIGN KEY (site_id,settings_revision) REFERENCES public_settings_revisions(site_id,id), ADD COLUMN renderer_digest text, ADD COLUMN claim_identity text").statement().await?;
     Ok(())
 }

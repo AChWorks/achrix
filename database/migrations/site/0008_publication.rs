@@ -45,7 +45,6 @@ pub async fn migrate(tx:&mut Transaction<'_>)->laravel::Result<()>{
             FOREIGN KEY (site_id,active_generation) REFERENCES publication_generations(site_id,id)
         )
     ").statement().await?;
-    tx.query("INSERT INTO publication_state(site_id) SELECT site_id FROM public.site_enrollments").statement().await?;
     tx.query(r"
         CREATE TABLE publication_content(
             site_id uuid NOT NULL DEFAULT public.achrix_current_site() REFERENCES public.site_enrollments(site_id),
