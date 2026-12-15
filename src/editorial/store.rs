@@ -328,9 +328,7 @@ async fn save_inner(
 }
 
 pub async fn receipt(actor: &Principal, site: Uuid, operation: &str) -> Result<Option<Receipt>> {
-    accounts::authorize_site(actor, site, SiteCapability::EditDraft).await?;
-    let conn = accounts::site_connection(site).await?;
-    conn.read(async |conn| {
+    accounts::read_site(actor, site, SiteCapability::EditDraft, async |conn| {
     let operation = uuid(operation)?;
     let key = accounts::site_actor_key(actor);
     db::query!(conn,"SELECT operation_id::text AS operation_id,content_id::text AS content_id,revision_id::text AS revision_id FROM editorial_receipts WHERE actor_key={key} AND operation_id={operation}::uuid").select_one_as().await
@@ -344,9 +342,7 @@ pub async fn list(
     after: Option<&str>,
     size: i64,
 ) -> Result<Page<Summary>> {
-    accounts::authorize_site(actor, site, SiteCapability::ReadContent).await?;
-    let conn = accounts::site_connection(site).await?;
-    conn.read(async |conn| {
+    accounts::read_site(actor, site, SiteCapability::ReadContent, async |conn| {
     let kind = kind.as_str();
     let fetch = page_fetch(size)?;
     let rows: Vec<Summary> = if let Some(after) = after {
@@ -385,9 +381,7 @@ pub(crate) struct Inventory {
 }
 
 pub(crate) async fn inventory(actor: &Principal, site: Uuid) -> Result<Inventory> {
-    accounts::authorize_site(actor, site, SiteCapability::ReadContent).await?;
-    let conn = accounts::site_connection(site).await?;
-    conn.read(async |conn| {
+    accounts::read_site(actor, site, SiteCapability::ReadContent, async |conn| {
         let counts = conn
             .query(
                 "SELECT c.kind,count(*) AS total,count(p.active_revision) AS active
@@ -467,10 +461,10 @@ async fn observe_connection(conn: &db::Connection, id: &str) -> Result<ContentOb
 }
 
 pub async fn observe(actor: &Principal, site: Uuid, id: &str) -> Result<ContentObservation> {
-    accounts::authorize_site(actor, site, SiteCapability::ReadContent).await?;
-    let conn = accounts::site_connection(site).await?;
-    conn.read(async |conn| observe_connection(conn, id).await)
-        .await
+    accounts::read_site(actor, site, SiteCapability::ReadContent, async |conn| {
+        observe_connection(conn, id).await
+    })
+    .await
 }
 
 pub async fn open(
@@ -479,9 +473,7 @@ pub async fn open(
     id: &str,
     revision: Option<&str>,
 ) -> Result<OpenRevision> {
-    accounts::authorize_site(actor, site, SiteCapability::ReadContent).await?;
-    let conn = accounts::site_connection(site).await?;
-    conn.read(async |conn| {
+    accounts::read_site(actor, site, SiteCapability::ReadContent, async |conn| {
         let revision = exact_revision(conn, id, revision).await?;
         let document_error = Document::parse(revision.schema_version, &revision.document)
             .err()
@@ -504,9 +496,7 @@ pub async fn history(
     after: Option<&str>,
     size: i64,
 ) -> Result<Page<RevisionInfo>> {
-    accounts::authorize_site(actor, site, SiteCapability::ReadContent).await?;
-    let conn = accounts::site_connection(site).await?;
-    conn.read(async |conn| {
+    accounts::read_site(actor, site, SiteCapability::ReadContent, async |conn| {
     let id = uuid(id)?;
     let fetch = page_fetch(size)?;
     if !db::query!(

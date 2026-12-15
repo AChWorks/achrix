@@ -572,9 +572,7 @@ pub async fn list(
     after: Option<&str>,
     size: i64,
 ) -> Result<Page<MediaItem>> {
-    accounts::authorize_site(actor, site, SiteCapability::ManageMedia).await?;
-    let conn = accounts::site_connection(site).await?;
-    conn.read(async |conn| {
+    accounts::read_site(actor, site, SiteCapability::ManageMedia, async |conn| {
     let fetch = editorial::page_fetch(size)?;
     let rows: Vec<MediaItem> = if let Some(after) = after {
         let cursor = id(after)?;
@@ -609,9 +607,7 @@ pub async fn history(
     after: Option<&str>,
     size: i64,
 ) -> Result<MediaHistory> {
-    accounts::authorize_site(actor, site, SiteCapability::ManageMedia).await?;
-    let conn = accounts::site_connection(site).await?;
-    conn.read(async |conn| {
+    accounts::read_site(actor, site, SiteCapability::ManageMedia, async |conn| {
     let media = id(media)?;
     let after = after.map(id).transpose()?;
     let head_revision = db::query!(
@@ -639,9 +635,7 @@ pub async fn ready_list(
     after: Option<&str>,
     size: i64,
 ) -> Result<Page<MediaItem>> {
-    accounts::authorize_site(actor, site, SiteCapability::ManageMedia).await?;
-    let conn = accounts::site_connection(site).await?;
-    conn.read(async |conn| {
+    accounts::read_site(actor, site, SiteCapability::ManageMedia, async |conn| {
     let after = after.map(id).transpose()?;
     let fetch = editorial::page_fetch(size)?;
     let rows:Vec<MediaItem>=db::query!(conn,"SELECT s.media_id::text AS media_id,s.id::text AS source_id,s.filename,s.format,s.byte_count,s.created_at::text AS created_at,s.processing_error,s.width,s.height FROM media_assets a JOIN LATERAL (SELECT s.*,r.width,r.height FROM media_sources s JOIN media_representations r ON r.source_id=s.id AND r.profile={REPRESENTATION_PROFILE} WHERE s.media_id=a.id ORDER BY s.created_at DESC,s.id DESC LIMIT 1) s ON true WHERE ({after}::uuid IS NULL OR (a.created_at,a.id)<(SELECT created_at,id FROM media_assets WHERE id={after}::uuid)) ORDER BY a.created_at DESC,a.id DESC LIMIT {fetch}").select_as().await?;
@@ -667,10 +661,9 @@ pub async fn usages(
     after: Option<&str>,
     size: i64,
 ) -> Result<Page<Usage>> {
-    accounts::authorize_site(actor, site, SiteCapability::ManageMedia).await?;
-    accounts::authorize_site(actor, site, SiteCapability::ReadContent).await?;
-    let conn = accounts::site_connection(site).await?;
-    conn.read(async |conn| {
+    // ManageMedia requires a current administrator, which also grants
+    // ReadContent. Evaluate that same live authority once for this read.
+    accounts::read_site(actor, site, SiteCapability::ManageMedia, async |conn| {
     let original = source(conn, media, source_id).await?;
     let media = &original.media_id;
     let source = &original.source_id;
@@ -836,11 +829,10 @@ pub(crate) async fn library_image(
     site: Uuid,
     reference: &MediaRef,
 ) -> Result<Representation> {
-    accounts::authorize_site(actor, site, SiteCapability::ManageMedia).await?;
-    accounts::site_connection(site)
-        .await?
-        .read(async |conn| representation(conn, site, reference).await)
-        .await
+    accounts::read_site(actor, site, SiteCapability::ManageMedia, async |conn| {
+        representation(conn, site, reference).await
+    })
+    .await
 }
 
 /// Reading content permits the clean representation in that exact saved
@@ -852,9 +844,7 @@ pub(crate) async fn revision_image(
     revision: &str,
     reference: &MediaRef,
 ) -> Result<Representation> {
-    accounts::authorize_site(actor, site, SiteCapability::ReadContent).await?;
-    let conn = accounts::site_connection(site).await?;
-    conn.read(async |conn| {
+    accounts::read_site(actor, site, SiteCapability::ReadContent, async |conn| {
     let content = id(content)?;
     let revision = id(revision)?;
     let media = id(&reference.media_id)?;
@@ -872,9 +862,7 @@ pub(crate) async fn original_file(
     site: Uuid,
     reference: &MediaRef,
 ) -> Result<(PathBuf, String, &'static str)> {
-    accounts::authorize_site(actor, site, SiteCapability::ManageMedia).await?;
-    let conn = accounts::site_connection(site).await?;
-    conn.read(async |conn| {
+    accounts::read_site(actor, site, SiteCapability::ManageMedia, async |conn| {
         let original = source(conn, &reference.media_id, &reference.source_revision).await?;
         let path = verified_file(&root(site).await?, &original_key(&original)?)?;
         Ok((path, original.filename, format(&original.format)?.mime()))

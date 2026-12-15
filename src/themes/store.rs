@@ -290,9 +290,7 @@ pub async fn view(
     history_after: Option<&str>,
     size: i64,
 ) -> Result<View> {
-    accounts::authorize_site(actor, site, SiteCapability::AuthorTheme).await?;
-    let conn = accounts::site_connection(site).await?;
-    conn.read(async |conn| {
+    accounts::read_site(actor, site, SiteCapability::AuthorTheme, async |conn| {
     let after = after.map(id).transpose()?;
     let fetch = editorial::page_fetch(size)?;
     let themes:Vec<Summary>=db::query!(conn,"SELECT t.id::text AS theme_id,t.head_revision::text AS head_revision,r.name,t.created_at::text AS created_at FROM themes t JOIN theme_revisions r ON r.id=t.head_revision WHERE ({after}::uuid IS NULL OR t.id>{after}::uuid) ORDER BY t.id LIMIT {fetch}").select_as().await?;
