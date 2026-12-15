@@ -589,19 +589,12 @@ pub async fn register(
     }).await
 }
 
-// Only the host setup flow observes the retained catalog before the
-// current binding migration. The recorded native prefix defines its shape.
+// Only guided first-use may observe an uninitialized Control database.
 pub(crate) async fn setup_inventory(progress: &super::migrations::Progress) -> Result<Vec<Site>> {
-    if !progress.has("0002_control_catalog") {
-        return Ok(Vec::new());
-    }
-    let conn = db::connection("control")?;
-    if progress.has("0014_theme_preview_origin") {
-        conn.query("SELECT id::text AS id, public_origin, public_base_path, management_origin, management_base_path, enabled, preview_origin FROM sites ORDER BY id").select_as().await
-    } else if progress.has("0004_site_bindings") {
-        conn.query("SELECT id::text AS id, public_origin, public_base_path, management_origin, management_base_path, enabled, NULL::text AS preview_origin FROM sites ORDER BY id").select_as().await
+    if progress.ready() {
+        all().await
     } else {
-        conn.query("SELECT id::text AS id, public_origin, '/' AS public_base_path, management_origin, '/' AS management_base_path, enabled, NULL::text AS preview_origin FROM sites ORDER BY id").select_as().await
+        Ok(Vec::new())
     }
 }
 

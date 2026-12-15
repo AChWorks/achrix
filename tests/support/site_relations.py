@@ -2,9 +2,8 @@
 """Qualify the actual native site-domain migrations, not a shadow schema.
 
 The isolated superuser transaction introduces a sibling only to exercise
-the actual relational and RLS policies. The product remains dedicated-only;
-this fixture verifies the actual migration-provisioned restricted role,
-not the shared-placement or operator provisioning lifecycle.
+the actual relational and RLS policies on this disposable dedicated pool;
+the separate mixed-placement suite exercises the real shared-pool lifecycle.
 """
 import os
 import re
@@ -69,7 +68,7 @@ violations = sql(f"""WITH domain AS ({domain})
 assert not violations, violations
 # Physical migration has not enrolled a site. Introduce two synthetic
 # enrollments and their state only inside this rolled-back fixture; the
-# product's dedicated-only registration path remains unchanged.
+# actual dedicated-pool registration is not used for these synthetic rows.
 statement = f"""
 BEGIN;
 INSERT INTO site_enrollments(site_id,placement_epoch) VALUES ('{a}',1),('{b}',1);
@@ -138,9 +137,9 @@ INSERT INTO publication_nodes(site_id,id) VALUES
     ('{a}','00000000-0000-4000-8000-000000000021'),
     ('{a}','00000000-0000-4000-8000-000000000022'),
     ('{b}','00000000-0000-4000-8000-000000000021');
-INSERT INTO publication_generations(site_id,id,root_id,intent_version) VALUES
-    ('{a}','00000000-0000-4000-8000-000000000023','00000000-0000-4000-8000-000000000021',0),
-    ('{b}','00000000-0000-4000-8000-000000000023','00000000-0000-4000-8000-000000000021',0);
+INSERT INTO publication_generations(site_id,id,root_id,intent_version,renderer_digest,claim_identity) VALUES
+    ('{a}','00000000-0000-4000-8000-000000000023','00000000-0000-4000-8000-000000000021',0,'fixture-renderer','fixture-claims'),
+    ('{b}','00000000-0000-4000-8000-000000000023','00000000-0000-4000-8000-000000000021',0,'fixture-renderer','fixture-claims');
 INSERT INTO publication_operations(site_id,id,actor_key,expected_intent,generation,state,delta) VALUES
     ('{a}','00000000-0000-4000-8000-000000000024','fixture',0,'00000000-0000-4000-8000-000000000023','prepared','{{}}'),
     ('{b}','00000000-0000-4000-8000-000000000024','fixture',0,'00000000-0000-4000-8000-000000000023','prepared','{{}}');

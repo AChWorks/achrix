@@ -273,15 +273,9 @@ async fn resume(
         return Err(conflict("publication_operation_conflict"));
     }
     let delta: Delta = serde_json::from_value(op.delta.clone())?;
-    // Older development receipts retained only the digest. Exact address
-    // readback permits reconciling a selected effect after catalog drift,
-    // but an older receipt must still prove its original dependency digest.
-    let exact = match &delta.transfer_target {
-        Some(retained) => retained == bindings,
-        None => target
-            .as_ref()
-            .is_ok_and(|t| op.expected_dependencies.as_deref() == Some(t.identity.as_str())),
-    };
+    // Exact retained destination bindings identify the original operation,
+    // including after selection when the current catalog has drifted.
+    let exact = delta.transfer_target.as_ref() == Some(bindings);
     if !exact {
         return Err(conflict("publication_operation_conflict"));
     }
@@ -331,8 +325,8 @@ async fn resume(
                     )?;
                     op.expected_dependencies.as_deref() == Some(target.identity.as_str())
                         && delta.claim_identity == target.claims.identity()?
-                        && delta.renderer_digest.as_deref() == Some(render::identity().as_str())
-                        && delta.theme_digest.as_deref() == Some(theme.identity()?.as_str())
+                        && delta.renderer_digest == render::identity()
+                        && delta.theme_digest == theme.identity()?
                         && delta.theme_profile == profile
                 }
                 // The inventory was read successfully. Pure proposed
@@ -499,7 +493,7 @@ pub(crate) async fn prepare_transferred_publication(
         refresh_assets: true,
         theme,
         previous_theme: source,
-        expected_dependencies: Some(admitted.identity.clone()),
+        expected_dependencies: admitted.identity.clone(),
     };
     // Fresh tree: no stale old-binding leaves can remain reachable.
     let (delta, artifacts, _) = plan(

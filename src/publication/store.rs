@@ -259,7 +259,7 @@ pub async fn review(
         actor_key: String,
         expected_intent: i64,
         expected_generation: Option<String>,
-        expected_dependencies: Option<String>,
+        expected_dependencies: String,
     }
     let prepared: Option<Prepared> = conn.query(
         "SELECT id::text AS id,actor_key,expected_intent,expected_generation::text AS expected_generation,delta->>'expected_dependencies' AS expected_dependencies FROM publication_operations WHERE state='prepared'"
@@ -271,7 +271,7 @@ pub async fn review(
             operation_id: p.id,
             expected_intent: p.expected_intent.to_string(),
             expected_generation: p.expected_generation,
-            expected_dependencies: p.expected_dependencies,
+            expected_dependencies: Some(p.expected_dependencies),
         });
     let pending_count = db::query!(conn, "SELECT count(*) FROM publication_content WHERE dirty")
         .scalar::<i64>()
@@ -461,7 +461,6 @@ struct Change {
     published_at: String,
     archive_month: String,
     previous_page: Option<i32>,
-    #[serde(default)]
     dirty: bool,
 }
 #[derive(Clone, Debug, Deserialize, Serialize, db::FromRow, PartialEq, Eq)]
@@ -479,17 +478,11 @@ struct Collection {
 }
 #[derive(Clone, Debug, Deserialize, Serialize)]
 struct Delta {
-    #[serde(default)]
     settings_revision: Option<String>,
-    #[serde(default)]
-    expected_dependencies: Option<String>,
-    #[serde(default)]
-    renderer_digest: Option<String>,
-    #[serde(default)]
+    expected_dependencies: String,
+    renderer_digest: String,
     theme_revision: Option<String>,
-    #[serde(default)]
-    theme_digest: Option<String>,
-    #[serde(default)]
+    theme_digest: String,
     theme_profile: Option<String>,
     origin: String,
     claim_identity: String,
@@ -738,7 +731,7 @@ struct PresentationSelection {
     refresh_assets: bool,
     theme: ThemeChoice,
     previous_theme: Theme,
-    expected_dependencies: Option<String>,
+    expected_dependencies: String,
 }
 struct Reprojection {
     previous: Binding,
@@ -1264,9 +1257,9 @@ async fn plan(
     let delta = Delta {
         settings_revision: selection.revision,
         expected_dependencies: selection.expected_dependencies,
-        renderer_digest: Some(render::identity()),
+        renderer_digest: render::identity(),
         theme_revision: selection.theme.revision,
-        theme_digest: Some(selection.theme.digest),
+        theme_digest: selection.theme.digest,
         theme_profile: selection.theme.profile,
         origin: binding.origin().to_owned(),
         claim_identity,
@@ -1570,8 +1563,8 @@ async fn reconcile(
                         let claims=OriginClaims::load(config.section::<Topology>(),&delta.origin).await?;
                         let theme=themes::value(conn,delta.theme_revision.as_deref()).await?;
                         let profile=theme_profile::identity(site,&theme).await;
-                        if claims.identity()?!=delta.claim_identity || delta.renderer_digest.as_ref().is_some_and(|d|d!=&render::identity())
-                            ||delta.theme_digest.as_deref()!=Some(theme.identity()?.as_str())
+                        if claims.identity()?!=delta.claim_identity || delta.renderer_digest!=render::identity()
+                            ||delta.theme_digest!=theme.identity()?
                             ||profile.as_ref().is_err()||profile?!=delta.theme_profile {
                             db::query!(tx,"UPDATE publication_operations SET state='stale' WHERE id={id}::uuid").statement().await?;
                             return Ok(());
@@ -1646,8 +1639,8 @@ pub async fn apply(actor: &Principal, site: Uuid, request: Apply) -> Result<Appl
         let theme=ThemeChoice::load(conn,site).await?;
         let reviewed=theme.dependency(&claims.identity()?);
         // Missing and mismatched review identity are both terminal no-effect
-        // outcomes for new operations. Retained legacy receipts above
-        // reconcile the original request without retroactive requirements.
+        // outcomes for new operations. Retained terminal receipts above
+        // reconcile the exact original request, including a no-effect result.
         if request.expected_dependencies.as_deref()!=Some(reviewed.as_str()){
             return Ok(Admission::Terminal(not_started(tx,&op,&key,expected_intent,&expected,&request.expected_dependencies).await?));
         }
@@ -1662,7 +1655,7 @@ pub async fn apply(actor: &Principal, site: Uuid, request: Apply) -> Result<Appl
             ||(theme.source.custom_markup()&&selected.public_context_differs(&prior));
         let refresh_articles=refresh_renderer||selected.articles_differ(&prior);
         let changes:Vec<Change>=db::query!(tx,"SELECT p.content_id::text AS content_id,p.kind,p.intended_revision::text AS revision_id,NULL::text AS route,to_char(COALESCE(p.first_published_at,statement_timestamp()) AT TIME ZONE 'UTC','YYYY-MM-DD\"T\"HH24:MI:SS.US\"Z\"') AS published_at,to_char(COALESCE(p.first_published_at,statement_timestamp()) AT TIME ZONE 'UTC','YYYY-MM') AS archive_month,p.archive_page AS previous_page,p.dirty FROM publication_content p WHERE dirty OR ({refresh_articles} AND intended_revision IS NOT NULL) ORDER BY content_id").select_as().await?;
-        Ok(Admission::Ready(s,changes,Box::new(PresentationSelection{revision:h.intended_revision,prior,refresh_renderer,refresh_assets,theme,previous_theme,expected_dependencies:request.expected_dependencies.clone()})))
+        Ok(Admission::Ready(s,changes,Box::new(PresentationSelection{revision:h.intended_revision,prior,refresh_renderer,refresh_assets,theme,previous_theme,expected_dependencies:reviewed})))
     }).await?;
     let (s, changes, selection) = match admitted {
         Admission::Ready(s, changes, selection) => (s, changes, *selection),
@@ -1689,7 +1682,7 @@ pub async fn apply(actor: &Principal, site: Uuid, request: Apply) -> Result<Appl
                         dependency_digest(
                             &delta.claim_identity,
                             delta.theme_revision.as_deref(),
-                            delta.theme_digest.as_deref().unwrap_or(""),
+                            &delta.theme_digest,
                             delta.theme_profile.as_deref(),
                         )
                         .as_str(),

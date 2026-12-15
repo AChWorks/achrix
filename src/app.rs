@@ -101,7 +101,7 @@ pub(crate) fn verify_migration_artifact(
         .is_some()
     {
         return Err(laravel::Error::msg(
-            "Unsupported schema artifact in forward migration profile",
+            "Unsupported schema artifact in native initialization profile",
         ));
     }
     Ok(())
@@ -200,7 +200,7 @@ fn configure_inner(
                     // unrelated site database is a native migration target.
                     let control = boot_topology.migration_control_connection()?;
                     let progress = ownership::inspect(&control, &boot_topology, Scope::Control, false).await?;
-                    ownership::inspect_pool_migration(&connection, &control, &boot_topology, pool, progress.has("0002_control_catalog"), allow_initial).await?;
+                    ownership::inspect_pool_migration(&connection, &control, &boot_topology, pool, progress.ready(), allow_initial).await?;
                     crate::sites::runtime::preflight(&boot_topology, pool, &connection).await
                 } else {
                     ownership::verify(&connection, &boot_topology, Scope::Control, allow_initial).await.map(|_| ())

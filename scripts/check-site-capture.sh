@@ -438,7 +438,7 @@ for table in portable_tables:
     ident='"'+table.replace('"','""')+'"'
     sql=f"SELECT md5(coalesce(string_agg(to_jsonb(t)::text, E'\\n' ORDER BY to_jsonb(t)::text),'')) FROM public.{ident} t"
     assert query(a,sql)==query(b,sql),table
-assert query(b,"SELECT count(*) FROM migrations")=='11'
+assert query(b,"SELECT migration FROM migrations")=='0001_site_schema'
 for name in ('editorial_revisions','media_sources','theme_revisions','publication_generations','accounts'):
     assert int(query(a,f'SELECT count(*) FROM {name}'))>0,name
 assert query(b,"SELECT to_regclass('interactive_sessions') IS NULL AND to_regclass('shared_credentials') IS NULL")=='t'

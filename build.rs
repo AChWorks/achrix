@@ -3,6 +3,7 @@ use std::{env, fs, path::Path};
 
 fn main() {
     println!("cargo::rerun-if-changed=database/migrations");
+    println!("cargo::rerun-if-changed=database/initial");
     // A packaging build supplies the exact checked-out commit. Ordinary
     // development builds make no source-provenance claim.
     println!("cargo::rerun-if-env-changed=ACHRIX_BUILD_SOURCE");
@@ -29,7 +30,6 @@ fn main() {
     // very same inputs as the native macro, never from a second hand-kept list.
     let mut generated = String::new();
     for (set, directory) in [
-        ("common", "database/migrations/common"),
         ("control", "database/migrations/control"),
         ("site", "database/migrations/site"),
     ] {
@@ -46,7 +46,11 @@ fn main() {
                 }
             }
         }
-        names.sort();
+        assert_eq!(
+            names.len(),
+            1,
+            "one atomic native initial schema per database kind before Stable"
+        );
         generated.push_str(&format!(
             "laravel::db::migrations!(fn {set} = {directory:?});\n"
         ));

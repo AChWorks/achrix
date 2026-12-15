@@ -216,20 +216,6 @@ def invoke(helper, root, *args, **options):
     return command(sys.executable, helper, "--root", root, *args, **options)
 
 
-def wait_prior(port, unit, executable):
-    for _ in range(60):
-        state = host.unit_state(unit)
-        pid = int(state.get("MainPID", 0))
-        if pid and Path(f"/proc/{pid}/exe").resolve() == executable:
-            try:
-                if http_page(port, "/up", {}, management=False)[0] == 200:
-                    return
-            except OSError:
-                pass
-        time.sleep(0.25)
-    raise AssertionError("Exact prior service did not reach health")
-
-
 def setup_first_site(helper, install, password):
     """Exercise the actual task menu and owning interactive native setup."""
     prompts = [(b"Choose task: ", b"1"),
@@ -398,7 +384,7 @@ def fresh_fixture(root, prefix, candidate, helper, environment, receipt):
         state = json.loads(invoke(helper, install, "status", capture=True))
         check(state["running_exact_artifact"] and state["owned_loopback_listener"] and state["enabled"] == "enabled",
               "Fresh exact service and listener")
-        check(query(database, "SELECT count(*) FROM migrations") == "8", "Actual initial native migrations")
+        check(query(database, "SELECT migration FROM migrations") == "0001_control_schema", "Actual initial native migrations")
         assert_release_transition(install, receipt)
         check(query(site_database, "SELECT to_regclass('public.migrations') IS NULL") == "t",
               "Install does not silently initialize unregistered site")
@@ -453,7 +439,7 @@ def fresh_fixture(root, prefix, candidate, helper, environment, receipt):
         print("PASS: enabled single-site systemd unit starts directly and retains ordinary login (not OS reboot)")
         invoke(helper, install, "remove", "--yes")
         check(host.unit_state(unit)["LoadState"] == "not-found", "Fresh owned unit removed")
-        check(query(database, "SELECT count(*) FROM migrations") == "8", "Ordinary removal keeps migrated DB")
+        check(query(database, "SELECT migration FROM migrations") == "0001_control_schema", "Ordinary removal keeps migrated DB")
         check(query(site_database, "SELECT count(*) FROM accounts") == "1", "Removal retains actual site administrator")
         print("PASS: fresh managed install, actual writer-busy refusal, exact retry, native migrations and retained removal")
     finally:
@@ -1065,37 +1051,8 @@ def fixture():
     admitted = Path(os.environ["ACHRIX_TEST_ARTIFACT_ROOT"]).resolve(strict=True)
     receipt, helper = prepare_release_fixture(candidate, admitted, root)
     previous_path = os.environ.get("ACHRIX_TEST_HOST_PRIOR_ARTIFACT")
-    prior_c = os.environ.get("ACHRIX_TEST_HOST_PRIOR_C")
-    prior_unit = None
-    prior_executable = None
-    cookies_a = cookies_b = None
     fresh_fixture(root, prefix, candidate, helper, environment, receipt)
     try:
-        if prior_c:
-            prior = Path(prior_c).resolve(strict=True)
-            prior_executable = prior / "target/debug/achrix"
-            check((prior / "source-commit").read_text().strip() == os.environ["ACHRIX_TEST_HOST_PRIOR_C_SOURCE"],
-                  "Exact retained Package C source")
-            check(digest(prior_executable) == os.environ["ACHRIX_TEST_HOST_PRIOR_C_SHA256"],
-                  "Exact retained Package C binary")
-            check(digest(prior / "public/build/.vite/manifest.json") == os.environ["ACHRIX_TEST_HOST_PRIOR_C_UI_SHA256"],
-                  "Exact retained Package C management assets")
-            prior_unit = "achrix-fixture-c-" + str(uuid.uuid4()) + ".service"
-            check(host.unit_state(prior_unit)["LoadState"] == "not-found", "Prior fixture unit already exists")
-            command("systemd-run", "--user", "--quiet", "--collect", "--expand-environment=no",
-                    f"--unit={prior_unit}", "--property=Type=exec", f"--property=EnvironmentFile={environment}",
-                    f"--property=WorkingDirectory={prior}", "/usr/bin/env",
-                    f"APP_BASE_PATH={prior}", f"ACHRIX_TOPOLOGY_FILE={topology}",
-                    "SERVER_HOST=127.0.0.1", f"SERVER_PORT={port}", prior_executable)
-            wait_prior(port, prior_unit, prior_executable)
-            cookies_a = login(port, "/", "synthetic-local-a-password")
-            cookies_b = login(port, "/team", "synthetic-local-b-password")
-            # C predates this managed host adapter. Stop only our exact
-            # fixture service before the first managed install over its data.
-            command("systemctl", "--user", "stop", prior_unit)
-            check(host.unit_state(prior_unit)["MainPID"] == "0", "Prior C service drain")
-            print("PASS: exact retained C process and both actual account sign-ins with current grants; prior service drained")
-        before = {scope: snapshot_database(prefix + "_" + scope) for scope in ("a", "b")}
         files = snapshot_files([Path(os.environ["FIXTURE_DIR"]) / name for name in
                                 ("a", "b", "publication-a", "publication-b")])
         check(int(query(prefix + "_a", "SELECT count(*) FROM editorial_revisions")) > 0
@@ -1105,16 +1062,11 @@ def fixture():
             previous = Path(previous_path).resolve(strict=True)
             old_helper = Path(os.environ["ACHRIX_TEST_HOST_PRIOR_HELPER"]).resolve(strict=True)
             invoke(old_helper, install, "apply", *artifact_args(previous), "--yes")
-            if cookies_a:
-                assert_actor(port, "/", cookies_a)
-                assert_actor(port, "/team", cookies_b)
-                print("PASS: exact C sessions survive first managed D installation")
         else:
             invoke(helper, install, "apply", *artifact_args(candidate, receipt), "--yes")
-        if cookies_a is None:
-            cookies_a = login(port, "/", "synthetic-local-a-password")
-            cookies_b = login(port, "/team", "synthetic-local-b-password")
-            before = {scope: snapshot_database(prefix + "_" + scope) for scope in ("a", "b")}
+        cookies_a = login(port, "/", "synthetic-local-a-password")
+        cookies_b = login(port, "/team", "synthetic-local-b-password")
+        before = {scope: snapshot_database(prefix + "_" + scope) for scope in ("a", "b")}
         if previous_path and os.environ.get("ACHRIX_TEST_WEB_UPGRADE") == "1":
             qualify_distinct_web_update(helper, install, prefix, unit, port, cookies_a, cookies_b, receipt, candidate)
         elif previous_path:
@@ -1193,11 +1145,6 @@ def fixture():
             command("systemctl", "--user", "stop", unit)
             command("systemctl", "--user", "disable", unit)
             command("systemctl", "--user", "daemon-reload")
-        if prior_unit:
-            state = host.unit_state(prior_unit)
-            pid = int(state.get("MainPID", 0))
-            if pid and Path(f"/proc/{pid}/exe").resolve() == prior_executable:
-                command("systemctl", "--user", "stop", prior_unit)
 
 
 if __name__ == "__main__":
