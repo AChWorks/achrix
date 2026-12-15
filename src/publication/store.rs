@@ -238,9 +238,7 @@ pub async fn review(
     size: i64,
     focus: Option<&str>,
 ) -> Result<Review> {
-    accounts::authorize_site(actor, site, SiteCapability::Publish).await?;
-    let conn = accounts::site_connection(site).await?;
-    conn.read(async |conn| {
+    accounts::read_site(actor, site, SiteCapability::Publish, async |conn| {
     let s = state(conn).await?;
     let configured = root(site)?;
     let selected_root = configured

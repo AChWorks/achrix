@@ -123,11 +123,27 @@ impl Principal {
             && self.credential.password_hash == shared.password_hash)
     }
 
+    pub(super) fn current_installation(&self) -> bool {
+        self.installation == installation()
+    }
+
     pub(super) async fn current(&self) -> Result<Option<Self>> {
-        if self.installation != installation() {
+        if !self.current_installation() {
             return Ok(None);
         }
-        let Some(current) = resolve(self.scope, self.account.id).await? else {
+        connection(self.scope)
+            .await?
+            .read(async |conn| self.current_on(conn).await)
+            .await
+    }
+
+    /// Only on an already admitted connection for this principal's scope.
+    /// Reobserve the actual account and credential; never reuse cached grants.
+    pub(super) async fn current_on(&self, conn: &db::Connection) -> Result<Option<Self>> {
+        if !self.current_installation() {
+            return Ok(None);
+        }
+        let Some(current) = resolve_on(conn, self.scope, self.account.id).await? else {
             return Ok(None);
         };
         Ok((current.auth_id() == self.auth_id()
@@ -186,13 +202,15 @@ impl Authenticatable for Principal {
 pub(super) async fn resolve(scope: Scope, id: i64) -> Result<Option<Principal>> {
     connection(scope)
         .await?
-        .read(async |conn| {
-            let Some(account) = account_by_id_on(conn, id).await?.filter(|a| a.enabled) else {
-                return Ok(None);
-            };
-            principal(conn, scope, account).await
-        })
+        .read(async |conn| resolve_on(conn, scope, id).await)
         .await
+}
+
+async fn resolve_on(conn: &db::Connection, scope: Scope, id: i64) -> Result<Option<Principal>> {
+    let Some(account) = account_by_id_on(conn, id).await?.filter(|a| a.enabled) else {
+        return Ok(None);
+    };
+    principal(conn, scope, account).await
 }
 
 async fn principal(

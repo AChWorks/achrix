@@ -188,7 +188,10 @@ pub(crate) async fn authorize_site(
         return Err(laravel::abort(403));
     }
     let current = actor.current().await?.ok_or_else(|| laravel::abort(403))?;
-    let grants = current.grants();
+    require_capability(current.grants(), capability)
+}
+
+fn require_capability(grants: Grants, capability: SiteCapability) -> Result<()> {
     let allowed = match capability {
         SiteCapability::ReadContent => grants.can_read(),
         SiteCapability::EditDraft => grants.can_edit_draft(),
@@ -202,6 +205,39 @@ pub(crate) async fn authorize_site(
     } else {
         Err(laravel::abort(403))
     }
+}
+
+/// Read-only owning domain operation. The selected site is freshly admitted
+/// by Data (current placement, physical fence, runtime role and RLS, history).
+/// A site principal's current account and credential are observed on that
+/// same connection before the dependent data read. Control still authorizes
+/// independently; shared credentials still resolve in Control. No authority
+/// is cached between reads. Never use this to replace mutation admission.
+pub(crate) async fn read_site<T>(
+    actor: &Principal,
+    site: Uuid,
+    capability: SiteCapability,
+    callback: impl AsyncFnOnce(&db::Connection) -> Result<T>,
+) -> Result<T> {
+    let target = Scope::Site(site);
+    if actor.scope() == Scope::Control {
+        authorize_management(actor, target).await?;
+    } else if actor.scope() != target || !actor.current_installation() {
+        return Err(laravel::abort(403));
+    }
+    site_connection(site)
+        .await?
+        .read(async |conn| {
+            if actor.scope() == target {
+                let current = actor
+                    .current_on(conn)
+                    .await?
+                    .ok_or_else(|| laravel::abort(403))?;
+                require_capability(current.grants(), capability)?;
+            }
+            callback(conn).await
+        })
+        .await
 }
 
 pub(crate) async fn admit_site_mutation(

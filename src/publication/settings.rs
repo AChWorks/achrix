@@ -239,9 +239,7 @@ pub async fn view(
     after: Option<&str>,
     selected: Option<&str>,
 ) -> Result<View> {
-    accounts::authorize_site(actor, site, SiteCapability::Publish).await?;
-    let conn = accounts::site_connection(site).await?;
-    conn.read(async |conn| {
+    accounts::read_site(actor, site, SiteCapability::Publish, async |conn| {
     let h = heads(conn).await?;
     let state = store::state(conn).await?;
     let binding = binding(site).await?;

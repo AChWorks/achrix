@@ -255,6 +255,8 @@ mod tests {
     #[laravel::test]
     #[ignore = "requires registered site A in the disposable PostgreSQL fixture"]
     async fn postgres_read_fence() -> Result<()> {
+        use crate::accounts::{self, Accounts, LoginNamespace, SiteCapability};
+        use laravel::auth::UserProvider;
         assert_eq!(std::env::var("ACHRIX_TEST_POSTGRES").as_deref(), Ok("1"));
         let path = PathBuf::from(std::env::var("ACHRIX_TOPOLOGY_FILE").unwrap());
         let app = crate::app::configure(
@@ -266,16 +268,21 @@ mod tests {
         )?
         .create();
         let key = "10000000-0000-4000-8000-000000000002";
-        let scope = Scope::Site(Uuid::parse_str(key).unwrap());
+        let site = Uuid::parse_str(key).unwrap();
+        let scope = Scope::Site(site);
         app.scope(async || {
+            accounts::with_request_scope(scope);
+            accounts::with_login_namespace(LoginNamespace::Local);
+            let actor = Accounts.find_for_login("owner").await?.expect("initial site administrator");
             let owner = database_connection(scope)?;
             let entered = Arc::new(AtomicI32::new(0));
             let released = Arc::new(AtomicBool::new(false));
             let read = task::spawn({
                 let entered = entered.clone();
                 let released = released.clone();
+                let actor = actor.clone();
                 async move {
-                    Data::registered(scope).await?.read(async |connection| {
+                    accounts::read_site(&actor, site, SiteCapability::ReadContent, async |connection| {
                         // Pause after actual admission and a scoped domain query,
                         // not before privilege verification or on a table lock.
                         assert!(connection.query("SELECT count(*) FROM accounts").scalar::<i64>().await?.is_some());
@@ -352,8 +359,11 @@ mod tests {
             // Recheck the Control epoch after waiting for the physical row.
             let mut gate = owner.begin().await?;
             db::query!(gate, "SELECT placement_epoch FROM public.site_enrollments WHERE site_id={key}::uuid FOR UPDATE").scalar::<i64>().await?;
-            let pending = task::spawn(async move {
-                Data::registered(scope).await?.read(async |_| Ok(())).await
+            let pending = task::spawn({
+                let actor = actor.clone();
+                async move {
+                    accounts::read_site(&actor, site, SiteCapability::ReadContent, async |_| Ok(())).await
+                }
             });
             task::timeout(8.seconds(), async {
                 loop {
@@ -369,13 +379,56 @@ mod tests {
             let observed = task::timeout(8.seconds(), pending).await??;
             db::query!(control, "UPDATE public.sites SET data_epoch=1 WHERE id={key}::uuid").statement().await?;
             assert!(observed.expect_err("stale Control observation must fail").to_string().contains("Effective site placement changed during admission"));
-            Data::registered(scope).await?.read(async |connection| {
+            accounts::read_site(&actor, site, SiteCapability::ReadContent, async |connection| {
                 assert!(connection.query("SELECT count(*) FROM accounts").scalar::<i64>().await?.is_some());
                 Ok(())
-            }).await
+            }).await?;
+
+            // Cancel while the actual authorized read owns a native tenant
+            // transaction. A subsequent operation must not inherit it.
+            entered.store(0, Ordering::Release);
+            let cancelled = task::spawn({
+                let actor = actor.clone();
+                let entered = entered.clone();
+                async move {
+                    accounts::read_site(&actor, site, SiteCapability::ReadContent, async |connection| {
+                        let pid = connection.query("SELECT pg_backend_pid()").scalar::<i32>().await?.unwrap();
+                        entered.store(pid, Ordering::Release);
+                        std::future::pending::<Result<()>>().await
+                    }).await
+                }
+            });
+            let observed = task::timeout(8.seconds(), async {
+                loop {
+                    let pid = entered.load(Ordering::Acquire);
+                    if pid > 0 { return pid; }
+                    task::sleep(10.milliseconds()).await;
+                }
+            }).await;
+            cancelled.abort();
+            assert!(cancelled.await.expect_err("cancelled owning read").is_cancelled());
+            let pid = observed?;
+            task::timeout(8.seconds(), async {
+                loop {
+                    if !db::query!(owner, "SELECT EXISTS(SELECT 1 FROM pg_locks WHERE pid={pid} AND relation='public.site_enrollments'::regclass)").scalar::<bool>().await?.unwrap_or(false) {
+                        break;
+                    }
+                    task::sleep(10.milliseconds()).await;
+                }
+                let config = laravel::config();
+                let topology = config.section::<Topology>();
+                let runtime = topology.pool_runtime_connection(topology.site_data_pool(site)?)?;
+                assert_eq!(runtime.query("SELECT public.achrix_current_site() IS NULL").scalar::<bool>().await?, Some(true));
+                assert_eq!(runtime.query("SELECT count(*) FROM accounts").scalar::<i64>().await?, Some(0));
+                accounts::read_site(&actor, site, SiteCapability::ReadContent, async |connection| {
+                    assert_eq!(connection.query("SELECT public.achrix_current_site()::text").scalar::<String>().await?, Some(site.to_string()));
+                    Ok(())
+                }).await
+            }).await??;
+            Ok::<(), laravel::Error>(())
         }).await?;
         println!(
-            "PASS: actual native domain read and ordinary writer coexist; exclusive placement drains reads; stale physical and Control epochs refused"
+            "PASS: actual authorized native read and writer coexist; exclusive placement drains reads; stale epochs refused; cancellation releases fence and tenant context"
         );
         Ok(())
     }

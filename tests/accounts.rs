@@ -1261,6 +1261,163 @@ async fn postgres_accounts() -> laravel::Result<()> {
         })
         .await?;
 
+    // Direct owning reads deliberately retain the earlier Principal across
+    // changes. The native HTTP guard must not be the only revocation check.
+    let (stale_shared_a, stale_shared_b) = app
+        .scope(async || -> laravel::Result<_> {
+            use app::{editorial::store as content, media::store as media};
+            use std::sync::atomic::AtomicUsize;
+            let a = Uuid::parse_str(A).unwrap();
+            let b = Uuid::parse_str(B).unwrap();
+            let local = fixture_principal(site(A), LoginNamespace::Local, "owner").await;
+            let member = fixture_principal(site(B), LoginNamespace::Local, "owner").await;
+            assert_eq!(local.account_id(), member.account_id());
+            let shared_a = fixture_principal(site(A), LoginNamespace::Shared, "owner-shared").await;
+            let shared_b = fixture_principal(site(B), LoginNamespace::Shared, "owner-shared").await;
+
+            // One actual freshly admitted site operation, not two separate
+            // role/RLS and placement checks. Exercise a local and shared identity.
+            let checks = Arc::new(AtomicUsize::new(0));
+            let active = Arc::new(AtomicBool::new(false));
+            let watched = active.clone();
+            let observed = checks.clone();
+            db::listen(move |q| {
+                if watched.load(Ordering::Relaxed)
+                    && q.connection.starts_with("site-runtime:")
+                    && q.sql.contains("grants_valid")
+                {
+                    observed.fetch_add(1, Ordering::Relaxed);
+                }
+            });
+            for (actor, site) in [(&local, a), (&shared_b, b)] {
+                checks.store(0, Ordering::Relaxed);
+                active.store(true, Ordering::Relaxed);
+                let result = content::list(actor, site, content::Kind::Post, None, 30).await;
+                active.store(false, Ordering::Relaxed);
+                result?;
+                assert_eq!(checks.load(Ordering::Relaxed), 1);
+            }
+            // Equal site-local IDs or a valid credential in a sibling must not
+            // make a different site available, including in a shared pool.
+            assert_eq!(
+                content::list(&local, b, content::Kind::Post, None, 30)
+                    .await
+                    .err()
+                    .unwrap()
+                    .status()
+                    .as_u16(),
+                403
+            );
+            assert_eq!(
+                content::list(&shared_b, a, content::Kind::Post, None, 30)
+                    .await
+                    .err()
+                    .unwrap()
+                    .status()
+                    .as_u16(),
+                403
+            );
+            assert_eq!(
+                media::list(&member, b, None, 30)
+                    .await
+                    .err()
+                    .unwrap()
+                    .status()
+                    .as_u16(),
+                403
+            );
+            assert_eq!(
+                content::list(&shared_a, a, content::Kind::Post, None, 30)
+                    .await
+                    .err()
+                    .unwrap()
+                    .status()
+                    .as_u16(),
+                403
+            );
+            content::receipt(&shared_a, a, &id(900).to_string()).await?;
+            media::list(&control, b, None, 30).await?;
+
+            // A retained local member sees current grant changes, not the grants
+            // in its Principal. Restore the fixture's original grants afterwards.
+            let local_member =
+                fixture_principal(site(A), LoginNamespace::Local, "concurrent").await;
+            assert!(local_member.grants().can_read());
+            accounts::set_grants(&control, site(A), local_member.account_id(), EDITOR).await?;
+            assert_eq!(
+                content::list(&local_member, a, content::Kind::Post, None, 30)
+                    .await
+                    .err()
+                    .unwrap()
+                    .status()
+                    .as_u16(),
+                403
+            );
+            content::receipt(&local_member, a, &id(900).to_string()).await?;
+            accounts::set_grants(&control, site(A), local_member.account_id(), MEMBER).await?;
+            accounts::set_account_enabled(&control, site(A), local_member.account_id(), false)
+                .await?;
+            accounts::set_account_enabled(&control, site(A), local_member.account_id(), true)
+                .await?;
+            assert_eq!(
+                content::list(&local_member, a, content::Kind::Post, None, 30)
+                    .await
+                    .err()
+                    .unwrap()
+                    .status()
+                    .as_u16(),
+                403
+            );
+            let current = fixture_principal(site(A), LoginNamespace::Local, "concurrent").await;
+            content::list(&current, a, content::Kind::Post, None, 30).await?;
+
+            // Retained principal cannot bypass live native profile verification.
+            let owner = fixture_connection(site(A))?;
+            owner
+                .query("ALTER FUNCTION public.achrix_current_site() SECURITY DEFINER")
+                .statement()
+                .await?;
+            let refused = content::list(&local, a, content::Kind::Post, None, 30).await;
+            owner
+                .query("ALTER FUNCTION public.achrix_current_site() SECURITY INVOKER")
+                .statement()
+                .await?;
+            assert!(
+                refused
+                    .err()
+                    .unwrap()
+                    .to_string()
+                    .contains("grants or RLS policy coverage differ")
+            );
+            content::list(&local, a, content::Kind::Post, None, 30).await?;
+
+            // The read helper must not serve a stale committed placement epoch.
+            let catalog = db::connection("control")?;
+            db::query!(
+                catalog,
+                "UPDATE sites SET data_epoch=data_epoch+1 WHERE id={A}::uuid"
+            )
+            .update()
+            .await?;
+            let refused = content::list(&local, a, content::Kind::Post, None, 30).await;
+            db::query!(
+                catalog,
+                "UPDATE sites SET data_epoch=data_epoch-1 WHERE id={A}::uuid"
+            )
+            .update()
+            .await?;
+            assert!(
+                refused
+                    .err()
+                    .unwrap()
+                    .to_string()
+                    .contains("Physical site enrollment")
+            );
+            content::list(&local, a, content::Kind::Post, None, 30).await?;
+            Ok((shared_a, shared_b))
+        })
+        .await?;
+
     // A nonempty scope is not a new setup target, even if the supplied
     // password belongs to an existing ordinary member.
     bootstrap(
@@ -1351,6 +1508,23 @@ async fn postgres_accounts() -> laravel::Result<()> {
 
     app.scope(async || accounts::set_grants(&control, site(A), a_shared, MEMBER).await)
         .await?;
+    app.scope(async || -> laravel::Result<()> {
+        use app::editorial::store as content;
+        let a = Uuid::parse_str(A).unwrap();
+        content::list(&stale_shared_a, a, content::Kind::Post, None, 30).await?;
+        assert_eq!(
+            content::receipt(&stale_shared_a, a, &id(900).to_string())
+                .await
+                .err()
+                .unwrap()
+                .status()
+                .as_u16(),
+            403
+        );
+        Ok(())
+    })
+    .await?;
+
     app.scope(async || {
         assert!(
             accounts::create_linked(
@@ -1388,6 +1562,34 @@ async fn postgres_accounts() -> laravel::Result<()> {
         accounts::set_account_enabled(&control, site(A), a_shared, true).await
     })
     .await?;
+    app.scope(async || -> laravel::Result<()> {
+        use app::editorial::store as content;
+        assert_eq!(
+            content::list(
+                &stale_shared_a,
+                Uuid::parse_str(A).unwrap(),
+                content::Kind::Post,
+                None,
+                30
+            )
+            .await
+            .err()
+            .unwrap()
+            .status()
+            .as_u16(),
+            403
+        );
+        content::list(
+            &stale_shared_b,
+            Uuid::parse_str(B).unwrap(),
+            content::Kind::Post,
+            None,
+            30,
+        )
+        .await?;
+        Ok(())
+    })
+    .await?;
     // Even a disable/enable pair between requests invalidates old access.
     app.get("/a/who")
         .with_cookies_from(&a)
@@ -1405,6 +1607,24 @@ async fn postgres_accounts() -> laravel::Result<()> {
         .json(json!({"current":SHARED,"next":CHANGED}))
         .await;
     changed.assert_ok();
+    let rotated_shared_b = app
+        .scope(async || -> laravel::Result<_> {
+            use app::editorial::store as content;
+            let b = Uuid::parse_str(B).unwrap();
+            assert_eq!(
+                content::list(&stale_shared_b, b, content::Kind::Post, None, 30)
+                    .await
+                    .err()
+                    .unwrap()
+                    .status()
+                    .as_u16(),
+                403
+            );
+            let current = fixture_principal(site(B), LoginNamespace::Shared, "owner-shared").await;
+            content::list(&current, b, content::Kind::Post, None, 30).await?;
+            Ok(current)
+        })
+        .await?;
     app.get("/b/who")
         .with_cookies_from(&b)
         .await
@@ -1436,6 +1656,30 @@ async fn postgres_accounts() -> laravel::Result<()> {
         accounts::set_credential_enabled(&control, Scope::Control, id(40), true).await
     })
     .await?;
+    app.scope(async || -> laravel::Result<()> {
+        use app::editorial::store as content;
+        assert_eq!(
+            content::list(
+                &rotated_shared_b,
+                Uuid::parse_str(B).unwrap(),
+                content::Kind::Post,
+                None,
+                30
+            )
+            .await
+            .err()
+            .unwrap()
+            .status()
+            .as_u16(),
+            403
+        );
+        Ok(())
+    })
+    .await?;
+    println!(
+        "PASS: one freshly admitted owning read, current local/shared grants and revocation, equal-ID sibling refusal, Control authority, native profile and placement drift refusal"
+    );
+
     app.get("/b/who")
         .with_cookies_from(&b)
         .await
