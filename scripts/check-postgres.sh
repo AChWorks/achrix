@@ -385,7 +385,7 @@ migrate "site:$a"
 migrate "site:$b"
 # Verify physical migration and its exact retry have no logical effects.
 for prepared in a b; do
-    test "$(admin -At -d "${prefix}_$prepared" -c "SELECT (SELECT count(*) FROM site_enrollments)=0 AND (SELECT count(*) FROM publication_state)=0 AND (SELECT count(*) FROM public_settings_state)=0 AND (SELECT count(*) FROM theme_state)=0")" = t
+    test "$(admin -At -d "${prefix}_$prepared" -c "SELECT (SELECT count(*) FROM site_enrollments)=0 AND (SELECT count(*) FROM account_identity)=0 AND (SELECT count(*) FROM publication_state)=0 AND (SELECT count(*) FROM public_settings_state)=0 AND (SELECT count(*) FROM theme_state)=0")" = t
 done
 python3 tests/support/site_relations.py
 # An independently retained prepared enrollment must not be overwritten
@@ -404,12 +404,12 @@ test "$(admin -At -d "${prefix}_a" -c 'SELECT identity FROM achrix_ownership')" 
 test "$(admin -At -d "${prefix}_b" -c 'SELECT identity FROM achrix_ownership')" = "$pool_b"
 test "$(admin -At -d "${prefix}_a" -c "SELECT to_regclass('public.sites') IS NULL")" = t
 # Reenter interrupted physical migration prefixes before logical enrollment.
-admin -d "${prefix}_a" -c "DROP FUNCTION public.achrix_lock_site(uuid,uuid,uuid,bigint,boolean); DROP TABLE theme_state, theme_revisions, themes, theme_assets, public_settings_state, public_settings_revisions, editorial_edit_locks, publication_operations, publication_collections, publication_routes, publication_content, publication_state, publication_generations, publication_edges, publication_nodes, editorial_revision_media, media_representations, media_sources, media_assets, editorial_receipts, editorial_revisions, editorial_content CASCADE; DROP TABLE account_shared_link_history, accounts, credentials; DELETE FROM migrations WHERE migration IN ('0003_accounts','0007_editorial','0008_publication','0009_editorial_locks','0010_media_version_lookup','0011_public_settings','0012_theme_author','0013_themes','0015_shared_link_provenance','0016_site_authority')" >/dev/null
+admin -d "${prefix}_a" -c "DROP FUNCTION public.achrix_lock_site(uuid,uuid,uuid,bigint,boolean); DROP TABLE theme_state, theme_revisions, themes, theme_assets, public_settings_state, public_settings_revisions, editorial_edit_locks, publication_operations, publication_collections, publication_routes, publication_content, publication_state, publication_generations, publication_edges, publication_nodes, editorial_revision_media, media_representations, media_sources, media_assets, editorial_receipts, editorial_revisions, editorial_content CASCADE; DROP TABLE account_shared_link_history, accounts, credentials; DROP FUNCTION public.achrix_next_account_id(); DROP TABLE account_identity; DELETE FROM migrations WHERE migration IN ('0003_accounts','0007_editorial','0008_publication','0009_editorial_locks','0010_media_version_lookup','0011_public_settings','0012_theme_author','0013_themes','0015_shared_link_provenance','0016_site_authority')" >/dev/null
 migrate "site:$a"
-admin -d "${prefix}_b" -c "DROP FUNCTION public.achrix_lock_site(uuid,uuid,uuid,bigint,boolean); DROP TABLE theme_state, theme_revisions, themes, theme_assets, public_settings_state, public_settings_revisions, editorial_edit_locks, publication_operations, publication_collections, publication_routes, publication_content, publication_state, publication_generations, publication_edges, publication_nodes, editorial_revision_media, media_representations, media_sources, media_assets, editorial_receipts, editorial_revisions, editorial_content CASCADE; DROP TABLE account_shared_link_history, accounts, credentials; DELETE FROM migrations WHERE migration IN ('0003_accounts','0007_editorial','0008_publication','0009_editorial_locks','0010_media_version_lookup','0011_public_settings','0012_theme_author','0013_themes','0015_shared_link_provenance','0016_site_authority')" >/dev/null
+admin -d "${prefix}_b" -c "DROP FUNCTION public.achrix_lock_site(uuid,uuid,uuid,bigint,boolean); DROP TABLE theme_state, theme_revisions, themes, theme_assets, public_settings_state, public_settings_revisions, editorial_edit_locks, publication_operations, publication_collections, publication_routes, publication_content, publication_state, publication_generations, publication_edges, publication_nodes, editorial_revision_media, media_representations, media_sources, media_assets, editorial_receipts, editorial_revisions, editorial_content CASCADE; DROP TABLE account_shared_link_history, accounts, credentials; DROP FUNCTION public.achrix_next_account_id(); DROP TABLE account_identity; DELETE FROM migrations WHERE migration IN ('0003_accounts','0007_editorial','0008_publication','0009_editorial_locks','0010_media_version_lookup','0011_public_settings','0012_theme_author','0013_themes','0015_shared_link_provenance','0016_site_authority')" >/dev/null
 migrate "site:$b"
 for prepared in a b; do
-    test "$(admin -At -d "${prefix}_$prepared" -c "SELECT (SELECT count(*) FROM site_enrollments)=0 AND (SELECT count(*) FROM publication_state)=0 AND (SELECT count(*) FROM public_settings_state)=0 AND (SELECT count(*) FROM theme_state)=0")" = t
+    test "$(admin -At -d "${prefix}_$prepared" -c "SELECT (SELECT count(*) FROM site_enrollments)=0 AND (SELECT count(*) FROM account_identity)=0 AND (SELECT count(*) FROM publication_state)=0 AND (SELECT count(*) FROM public_settings_state)=0 AND (SELECT count(*) FROM theme_state)=0")" = t
 done
 echo 'PASS: physical pool migration/reentry creates no logical enrollment or singleton site state'
 # Actual role separation with distinct database ownership and grants.
@@ -421,7 +421,7 @@ test "$(cat "$work/a/retained.txt")" = retained
 test "$(admin -At -d "${prefix}_control" -c 'SELECT count(*) FROM sites')" = 0
 rm "$work/a/retained.txt"
 register "$a" https://a.example.test https://manage-a.example.test
-for rel in publication_state public_settings_state theme_state; do
+for rel in account_identity publication_state public_settings_state theme_state; do
     test "$(admin -At -d "${prefix}_a" -c "SELECT site_id FROM $rel")" = "$a"
 done
 test "$(admin -At -d "${prefix}_a" -c "SELECT site_id||':'||placement_epoch FROM site_enrollments")" = "$a:1"
@@ -552,17 +552,24 @@ expect_failure runtime-metadata-column-grant "grants or RLS policy coverage diff
 expect_failure runtime-host-plan-drift "grants or RLS policy coverage differ" "$app" achrix:host-plan
 expect_failure runtime-setup-status-drift "grants or RLS policy coverage differ" "$app" achrix:status --site "$a" --summary-json
 admin -d "${prefix}_a" -c "REVOKE UPDATE(placement_epoch) ON site_enrollments FROM $role" >/dev/null
-admin -d "${prefix}_a" -c "GRANT SELECT ON SEQUENCE accounts_id_seq TO $role" >/dev/null
+admin -d "${prefix}_a" -c "GRANT SELECT ON SEQUENCE migrations_id_seq TO $role" >/dev/null
 expect_failure runtime-sequence-grant "grants or RLS policy coverage differ" "$app" achrix:ready --site "$a"
-admin -d "${prefix}_a" -c "REVOKE SELECT ON SEQUENCE accounts_id_seq FROM $role" >/dev/null
+admin -d "${prefix}_a" -c "REVOKE SELECT ON SEQUENCE migrations_id_seq FROM $role" >/dev/null
 # Compare every effective sequence privilege with its actual domain ownership.
 admin -d "${prefix}_a" -c "GRANT USAGE ON SEQUENCE migrations_id_seq TO $role" >/dev/null
 expect_failure runtime-migration-sequence-usage "grants or RLS policy coverage differ" "$app" achrix:ready --site "$a"
 ordinary_runtime_refusal "grants or RLS policy coverage differ"
 admin -d "${prefix}_a" -c "REVOKE USAGE ON SEQUENCE migrations_id_seq FROM $role" >/dev/null
-admin -d "${prefix}_a" -c "REVOKE USAGE ON SEQUENCE accounts_id_seq FROM $role" >/dev/null
-expect_failure runtime-required-sequence-usage "grants or RLS policy coverage differ" "$app" achrix:ready --site "$a"
-admin -d "${prefix}_a" -c "GRANT USAGE ON SEQUENCE accounts_id_seq TO $role" >/dev/null
+# The site account allocator is portable RLS-owned state, not a physical
+# sequence. Retained function/default drift must fail before any operation.
+test "$(admin -At -d "${prefix}_a" -c "SELECT pg_get_serial_sequence('public.accounts','id') IS NULL")" = t
+admin -d "${prefix}_a" -c "ALTER FUNCTION public.achrix_next_account_id() SECURITY DEFINER" >/dev/null
+expect_failure runtime-allocator-function-drift "grants or RLS policy coverage differ" "$app" achrix:ready --site "$a"
+ordinary_runtime_refusal "grants or RLS policy coverage differ"
+admin -d "${prefix}_a" -c "ALTER FUNCTION public.achrix_next_account_id() SECURITY INVOKER" >/dev/null
+admin -d "${prefix}_a" -c "ALTER TABLE accounts ALTER COLUMN id SET DEFAULT 1" >/dev/null
+expect_failure runtime-allocator-default-drift "grants or RLS policy coverage differ" "$app" achrix:ready --site "$a"
+admin -d "${prefix}_a" -c "ALTER TABLE accounts ALTER COLUMN id SET DEFAULT public.achrix_next_account_id()" >/dev/null
 if (( $(admin -At -d postgres -c "SHOW server_version_num") >= 170000 )); then
     admin -d "${prefix}_a" -c "GRANT MAINTAIN ON accounts TO $role" >/dev/null
     expect_failure runtime-relation-maintain "grants or RLS policy coverage differ" "$app" achrix:ready --site "$a"

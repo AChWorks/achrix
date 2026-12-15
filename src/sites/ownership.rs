@@ -327,7 +327,8 @@ pub(crate) async fn enroll_initial(
         db::query!(tx, "INSERT INTO public.site_enrollments(site_id,placement_epoch) VALUES ({key}::uuid,{epoch})").insert().await?;
         db::query!(tx, "SELECT set_config('achrix.site_id',{key},true)").scalar::<String>().await?;
         // RLS/FORCE RLS remain active for the protected owner. Seed only
-        // this newly enrolled site's three owning singleton relations.
+        // this newly enrolled site's owning singleton relations.
+        tx.query("INSERT INTO public.account_identity DEFAULT VALUES").insert().await?;
         tx.query("INSERT INTO public.publication_state DEFAULT VALUES").insert().await?;
         tx.query("INSERT INTO public.public_settings_state DEFAULT VALUES").insert().await?;
         tx.query("INSERT INTO public.theme_state DEFAULT VALUES").insert().await?;

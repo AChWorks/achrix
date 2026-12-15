@@ -73,6 +73,7 @@ assert not violations, violations
 statement = f"""
 BEGIN;
 INSERT INTO site_enrollments(site_id,placement_epoch) VALUES ('{a}',1),('{b}',1);
+INSERT INTO account_identity(site_id,last_id) VALUES ('{a}',42),('{b}',42);
 INSERT INTO publication_state(site_id) VALUES ('{a}'),('{b}');
 INSERT INTO public_settings_state(site_id) VALUES ('{a}'),('{b}');
 INSERT INTO theme_state(site_id) VALUES ('{a}'),('{b}');
@@ -91,9 +92,9 @@ INSERT INTO credentials(id,login,password_hash) VALUES
     ('00000000-0000-4000-8000-000000000012','a-only','synthetic-hash');
 INSERT INTO credentials(site_id,id,login,password_hash) VALUES
     ('{b}','00000000-0000-4000-8000-000000000011','same-login','synthetic-hash');
-INSERT INTO accounts(id,creation_id,local_credential_id) OVERRIDING SYSTEM VALUE VALUES
+INSERT INTO accounts(id,creation_id,local_credential_id) VALUES
     (42,'00000000-0000-4000-8000-000000000013','00000000-0000-4000-8000-000000000011');
-INSERT INTO accounts(site_id,id,creation_id,local_credential_id) OVERRIDING SYSTEM VALUE VALUES
+INSERT INTO accounts(site_id,id,creation_id,local_credential_id) VALUES
     ('{b}',42,'00000000-0000-4000-8000-000000000013','00000000-0000-4000-8000-000000000011');
 INSERT INTO publication_routes(site_id,route,owner_key,status) VALUES
     ('{a}','/same','fixture','active'),('{b}','/same','fixture','active');
@@ -131,7 +132,7 @@ INSERT INTO publication_operations(site_id,id,actor_key,expected_intent,generati
 DO $proof$
 BEGIN
   BEGIN
-    INSERT INTO accounts(site_id,id,creation_id,local_credential_id) OVERRIDING SYSTEM VALUE VALUES
+    INSERT INTO accounts(site_id,id,creation_id,local_credential_id) VALUES
       ('{b}',43,'00000000-0000-4000-8000-000000000014','00000000-0000-4000-8000-000000000012');
     RAISE EXCEPTION 'cross-site credential foreign key accepted';
   EXCEPTION WHEN foreign_key_violation THEN NULL;
@@ -168,8 +169,9 @@ END
 $proof$;
 -- Exercise actual policies as the owning role (FORCE) and an independent
 -- non-owner role, using its actual native migration-provisioned grants.
-INSERT INTO accounts(site_id,id,creation_id) OVERRIDING SYSTEM VALUE
+INSERT INTO accounts(site_id,id,creation_id)
 SELECT '{a}',n,gen_random_uuid() FROM generate_series(1000,10999) n;
+UPDATE account_identity SET last_id=10999 WHERE site_id='{a}';
 -- A bounded set of additional real-domain rows on the same site.
 -- Native FK checks remain enabled; only the circular head references
 -- are deferred until their matching revision has been inserted.
@@ -205,6 +207,7 @@ RESET ROLE;
 SET LOCAL ROLE "{runtime}";
 DO $rls$
 DECLARE changed bigint;
+        allocated bigint;
         plan json;
         cond text;
         sample record;
@@ -228,6 +231,22 @@ BEGIN
        OR EXISTS(SELECT 1 FROM media_sources WHERE site_id='{b}') THEN
         RAISE EXCEPTION 'site-local visibility or logical identity differs';
     END IF;
+    -- Real native account defaults use the site's portable allocation row,
+    -- not a sequence whose value would depend on all tenants in the pool.
+    BEGIN
+        INSERT INTO accounts(creation_id) VALUES(gen_random_uuid()) RETURNING id INTO allocated;
+        IF allocated<>11000 THEN RAISE EXCEPTION 'site A allocator differs'; END IF;
+        RAISE EXCEPTION USING ERRCODE='P0002', MESSAGE='rollback allocation';
+    EXCEPTION WHEN no_data_found THEN NULL;
+    END;
+    IF (SELECT last_id FROM account_identity)<>10999 THEN
+        RAISE EXCEPTION 'rolled-back account allocation changed state';
+    END IF;
+    INSERT INTO accounts(creation_id) VALUES(gen_random_uuid()) RETURNING id INTO allocated;
+    IF allocated<>11000 THEN RAISE EXCEPTION 'site A allocation retry differs'; END IF;
+    UPDATE account_identity SET last_id=999999 WHERE site_id='{b}';
+    GET DIAGNOSTICS changed=ROW_COUNT;
+    IF changed<>0 THEN RAISE EXCEPTION 'sibling allocator update escaped policy'; END IF;
     UPDATE accounts SET enabled=false WHERE site_id='{b}' AND id=42;
     GET DIAGNOSTICS changed=ROW_COUNT;
     IF changed<>0 THEN RAISE EXCEPTION 'cross-site update escaped policy'; END IF;
@@ -276,6 +295,10 @@ BEGIN
           sample.name,plan->0->'Plan'->>'Node Type',plan->0->'Plan'->>'Shared Hit Blocks',plan->0->'Plan'->>'Shared Read Blocks';
     END LOOP;
     PERFORM set_config('achrix.site_id','{b}',true);
+    INSERT INTO accounts(creation_id) VALUES(gen_random_uuid()) RETURNING id INTO allocated;
+    IF allocated<>43 OR (SELECT last_id FROM account_identity)<>43 THEN
+        RAISE EXCEPTION 'site B allocation depends on sibling allocation';
+    END IF;
     IF (SELECT count(*) FROM accounts WHERE id=42)<>1
        OR NOT (SELECT enabled FROM accounts WHERE id=42)
        OR (SELECT title FROM editorial_revisions WHERE id='00000000-0000-4000-8000-000000000032')<>'b'
@@ -290,6 +313,7 @@ ROLLBACK;
 SELECT public.achrix_current_site() IS NULL
    AND (SELECT count(*) FROM site_enrollments)=0
    AND (SELECT count(*) FROM accounts)=0
+   AND (SELECT count(*) FROM account_identity)=0
    AND (SELECT count(*) FROM publication_routes)=0;
 """
 result = sql(statement)
@@ -303,3 +327,5 @@ control = subprocess.check_output(
 assert control == "0", control
 print(f"PASS: actual native RLS FORCE coverage and independent non-owner role visibility, denied sibling writes, tenant-leading plans for Accounts (10000 rows), Editorial, Media, Publication and Theme (3000 rows each)")
 print(f"PASS: actual native schema has {len(tables)} site-owned relations, scoped primary/unique/index/FK keys, overlapping logical IDs and routes, independent state and prepared receipts, refused sibling FKs and unscoped inserts, rolled back fixture")
+
+print("PASS: site-owned account allocation, transactional retry, overlapping logical identifiers, sibling allocator isolation")
