@@ -1297,6 +1297,103 @@ async fn postgres_accounts() -> laravel::Result<()> {
                 result?;
                 assert_eq!(checks.load(Ordering::Relaxed), 1);
             }
+            // Account inventory must likewise use exactly one site admission,
+            // with current administrator authority and independently current
+            // shared credentials. Cross-owner Control remains authorized.
+            let shared_key = Uuid::new_v4();
+            accounts::create_shared_identity(
+                &control,
+                shared_key,
+                "account-read-admin",
+                &Password::from(SHARED.to_owned()),
+            )
+            .await?;
+            let CreationOutcome::Created(shared_admin_id) = accounts::create_linked(
+                &control,
+                b,
+                Uuid::new_v4(),
+                shared_key,
+                Grants::ADMINISTRATOR,
+            )
+            .await?
+            else {
+                panic!("expected new shared administrator");
+            };
+            let shared_admin =
+                fixture_principal(site(B), LoginNamespace::Shared, "account-read-admin").await;
+            for (actor, scope) in [
+                (&local, site(A)),
+                (&shared_admin, site(B)),
+                (&control, site(B)),
+            ] {
+                checks.store(0, Ordering::Relaxed);
+                active.store(true, Ordering::Relaxed);
+                let rows = accounts::list_accounts(actor, scope).await;
+                active.store(false, Ordering::Relaxed);
+                assert!(!rows?.is_empty());
+                assert_eq!(checks.load(Ordering::Relaxed), 1);
+            }
+            assert!(
+                !accounts::list_accounts(&control, Scope::Control)
+                    .await?
+                    .is_empty()
+            );
+            assert!(!accounts::list_shared_identities(&control).await?.is_empty());
+            for (actor, target) in [
+                (&local, site(B)),
+                (&shared_b, site(A)),
+                (&member, site(B)),
+                (&shared_a, Scope::Control),
+            ] {
+                assert_eq!(
+                    accounts::list_accounts(actor, target)
+                        .await
+                        .err()
+                        .unwrap()
+                        .status()
+                        .as_u16(),
+                    403
+                );
+            }
+            assert_eq!(
+                accounts::list_shared_identities(&local)
+                    .await
+                    .err()
+                    .unwrap()
+                    .status()
+                    .as_u16(),
+                403
+            );
+
+            accounts::set_credential_enabled(&control, Scope::Control, shared_key, false).await?;
+            accounts::set_credential_enabled(&control, Scope::Control, shared_key, true).await?;
+            assert_eq!(
+                accounts::list_accounts(&shared_admin, site(B))
+                    .await
+                    .err()
+                    .unwrap()
+                    .status()
+                    .as_u16(),
+                403
+            );
+            let current_shared_admin =
+                fixture_principal(site(B), LoginNamespace::Shared, "account-read-admin").await;
+            assert!(
+                !accounts::list_accounts(&current_shared_admin, site(B))
+                    .await?
+                    .is_empty()
+            );
+            accounts::set_grants(&control, site(B), shared_admin_id, MEMBER).await?;
+            assert_eq!(
+                accounts::list_accounts(&current_shared_admin, site(B))
+                    .await
+                    .err()
+                    .unwrap()
+                    .status()
+                    .as_u16(),
+                403
+            );
+
             // Equal site-local IDs or a valid credential in a sibling must not
             // make a different site available, including in a shared pool.
             assert_eq!(
@@ -1371,6 +1468,56 @@ async fn postgres_accounts() -> laravel::Result<()> {
             let current = fixture_principal(site(A), LoginNamespace::Local, "concurrent").await;
             content::list(&current, a, content::Kind::Post, None, 30).await?;
 
+            // A retained same-owner administrator must be refused after a
+            // grant change or local credential epoch rotation, not just
+            // when the native HTTP guard loads the next session.
+            accounts::set_grants(
+                &control,
+                site(A),
+                current.account_id(),
+                Grants::ADMINISTRATOR,
+            )
+            .await?;
+            let current_admin =
+                fixture_principal(site(A), LoginNamespace::Local, "concurrent").await;
+            assert!(
+                !accounts::list_accounts(&current_admin, site(A))
+                    .await?
+                    .is_empty()
+            );
+            accounts::set_grants(&control, site(A), current.account_id(), MEMBER).await?;
+            assert_eq!(
+                accounts::list_accounts(&current_admin, site(A))
+                    .await
+                    .err()
+                    .unwrap()
+                    .status()
+                    .as_u16(),
+                403
+            );
+            accounts::set_grants(
+                &control,
+                site(A),
+                current.account_id(),
+                Grants::ADMINISTRATOR,
+            )
+            .await?;
+            let current_admin =
+                fixture_principal(site(A), LoginNamespace::Local, "concurrent").await;
+            let key = current_admin.credential_id()?;
+            accounts::set_credential_enabled(&control, site(A), key, false).await?;
+            accounts::set_credential_enabled(&control, site(A), key, true).await?;
+            assert_eq!(
+                accounts::list_accounts(&current_admin, site(A))
+                    .await
+                    .err()
+                    .unwrap()
+                    .status()
+                    .as_u16(),
+                403
+            );
+            accounts::set_grants(&control, site(A), current.account_id(), MEMBER).await?;
+
             // Retained principal cannot bypass live native profile verification.
             let owner = fixture_connection(site(A))?;
             owner
@@ -1378,6 +1525,7 @@ async fn postgres_accounts() -> laravel::Result<()> {
                 .statement()
                 .await?;
             let refused = content::list(&local, a, content::Kind::Post, None, 30).await;
+            let accounts_refused = accounts::list_accounts(&local, site(A)).await;
             owner
                 .query("ALTER FUNCTION public.achrix_current_site() SECURITY INVOKER")
                 .statement()
@@ -1389,7 +1537,15 @@ async fn postgres_accounts() -> laravel::Result<()> {
                     .to_string()
                     .contains("grants or RLS policy coverage differ")
             );
+            assert!(
+                accounts_refused
+                    .err()
+                    .unwrap()
+                    .to_string()
+                    .contains("grants or RLS policy coverage differ")
+            );
             content::list(&local, a, content::Kind::Post, None, 30).await?;
+            accounts::list_accounts(&local, site(A)).await?;
 
             // The read helper must not serve a stale committed placement epoch.
             let catalog = db::connection("control")?;
@@ -1400,6 +1556,7 @@ async fn postgres_accounts() -> laravel::Result<()> {
             .update()
             .await?;
             let refused = content::list(&local, a, content::Kind::Post, None, 30).await;
+            let accounts_refused = accounts::list_accounts(&local, site(A)).await;
             db::query!(
                 catalog,
                 "UPDATE sites SET data_epoch=data_epoch-1 WHERE id={A}::uuid"
@@ -1413,7 +1570,15 @@ async fn postgres_accounts() -> laravel::Result<()> {
                     .to_string()
                     .contains("Physical site enrollment")
             );
+            assert!(
+                accounts_refused
+                    .err()
+                    .unwrap()
+                    .to_string()
+                    .contains("Physical site enrollment")
+            );
             content::list(&local, a, content::Kind::Post, None, 30).await?;
+            accounts::list_accounts(&local, site(A)).await?;
             Ok((shared_a, shared_b))
         })
         .await?;
