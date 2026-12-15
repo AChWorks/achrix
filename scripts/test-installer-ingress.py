@@ -375,12 +375,24 @@ publication = pathlib.Path(sys.argv[1])
 tree = publication / 'objects' / sys.argv[2]
 tree.mkdir(parents=True)
 (publication / 'current').symlink_to(tree.relative_to(publication))
-for route in ('/', '/management', '/management-other'):
+for route in ('/', '/management', '/management-other', '/gone-fixture', '/redirect-fixture',
+              '/invalid-directory', '/invalid-stat', '/invalid-missing-body'):
     digest = hashlib.sha256(route.encode()).hexdigest()
     leaf = tree / digest[:2] / digest[2:4] / digest
     leaf.parent.mkdir(parents=True, exist_ok=True)
     leaf.with_suffix('.key').write_text(route)
-    leaf.with_suffix('.html').write_text('public:' + route)
+    if route == '/gone-fixture':
+        leaf.with_suffix('.gone').write_bytes(b'')
+    elif route == '/redirect-fixture':
+        leaf.with_suffix('.redirect').write_text('https://site.test/')
+    elif route != '/invalid-missing-body':
+        leaf.with_suffix('.html').write_text('public:' + route)
+        # An earlier artifact that is not a regular file, or a stat error
+        # other than ENOENT, must not be treated as an absent alternative.
+        if route == '/invalid-directory':
+            leaf.with_suffix('.gone').mkdir()
+        elif route == '/invalid-stat':
+            leaf.with_suffix('.gone').symlink_to(leaf.with_suffix('.html').name + '/child')
 """
             argv = [sys.executable, "-c", make_tree, publication, str(uuid.uuid4())]
             if root_fixture:
@@ -487,6 +499,11 @@ ssl_certificate "{cert}"; ssl_certificate_key "{key}"; location / {{ return 200 
                 self.assertEqual(wrong["state"], "tls-unverified")
                 self.assertEqual(get('/management-other'), (200,b'public:/management-other'))
                 self.assertEqual(get('/missing')[0], 404)
+                self.assertEqual(get('/gone-fixture')[0], 410)
+                self.assertEqual(get('/redirect-fixture')[0], 308)
+                for path in ('/invalid-directory', '/invalid-stat', '/invalid-missing-body'):
+                    with self.subTest(path=path):
+                        self.assertEqual(get(path)[0], 503)
                 self.assertEqual(get('/', 'unrelated.test'), (200,b'unrelated'))
                 self.assertEqual(get('/', 'unclaimed.test')[0], 404)
                 probe = os.open(publication, os.O_RDONLY | os.O_DIRECTORY)

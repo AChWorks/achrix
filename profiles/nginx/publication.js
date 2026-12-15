@@ -36,14 +36,13 @@ function routeKey(raw) {
     return '/' + result.join('/') + (trailing ? '/' : '');
 }
 
+const optionalStat = { throwIfNoEntry: false };
+
 function fileExists(path) {
-    try {
-        if (!fs.statSync(path).isFile()) throw new Error('Invalid publication artifact');
-        return true;
-    } catch (error) {
-        if (missing(error)) return false;
-        throw error;
-    }
+    const stat = fs.statSync(path, optionalStat);
+    if (stat === undefined) return false;
+    if (!stat.isFile()) throw new Error('Invalid publication artifact');
+    return true;
 }
 
 function serve(r) {
