@@ -41,7 +41,7 @@ impl Queries {
             .map(|(_, n)| *n)
             .sum()
     }
-    fn report(&self, label: &str, total: usize, selected: usize, assert_apply: bool) {
+    fn report(&self, label: &str, total: usize, selected: usize) {
         let revisions = self.count("WHERE r.content_id=c.id AND r.id=COALESCE");
         let representations = self.count("WHERE r.source_id=s.id AND r.profile=");
         let sitemap = self.count("AS wanted(bucket)");
@@ -51,15 +51,13 @@ impl Queries {
             self.total,
             self.statements.len()
         );
-        if assert_apply {
-            assert_eq!(revisions, 1, "one native stream for selected revisions");
-            assert!(
-                representations <= 1,
-                "one exact Media representation set read"
-            );
-            assert_eq!(sitemap, 1, "one affected sitemap set read");
-            assert_eq!(archive, 1, "one affected archive month in this fixture");
-        }
+        assert_eq!(revisions, 1, "one native stream for selected revisions");
+        assert!(
+            representations <= 1,
+            "one exact Media representation set read"
+        );
+        assert_eq!(sitemap, 1, "one affected sitemap set read");
+        assert_eq!(archive, 1, "one affected archive month in this fixture");
     }
 }
 
