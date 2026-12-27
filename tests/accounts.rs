@@ -128,12 +128,9 @@ struct Login {
     login: String,
     password: Password,
 }
-async fn login(
-    auth: Auth<Principal>,
-    request: laravel::http::Request,
-    Valid(form): Valid<Login>,
-) -> laravel::Result<String> {
+async fn login(auth: Auth<Principal>, request: laravel::http::Request) -> laravel::Result<String> {
     let network = request.ip_network();
+    let form: Login = request.validate().await?;
     let principal = Accounts::login(&auth, &network, &form.login, &form.password).await?;
     Ok(format!("{}:{}", principal.account_id(), principal.login()))
 }
