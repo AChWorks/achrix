@@ -31,26 +31,19 @@ pub(crate) async fn physical_identity(connection: &Connection) -> Result<String>
 }
 
 pub(crate) async fn require_owned_role(connection: &Connection) -> Result<()> {
-    let owned = connection.query("SELECT pg_get_userbyid(datdba) = current_user AND NOT (SELECT rolsuper FROM pg_roles WHERE rolname = current_user) FROM pg_database WHERE datname = current_database()")
-        .scalar::<bool>().await?.unwrap_or(false);
-    if !owned {
-        return Err(Error::msg(format!(
-            "{}: expected independent non-superuser database owner",
-            connection.name()
-        )));
-    }
-    if connection
-        .query("SELECT current_schema() = 'public'")
-        .scalar::<bool>()
-        .await?
-        != Some(true)
-    {
-        return Err(Error::msg(format!(
+    let state = connection.query("SELECT CASE WHEN (SELECT pg_get_userbyid(datdba) = current_user AND NOT (SELECT rolsuper FROM pg_roles WHERE rolname = current_user) FROM pg_database WHERE datname = current_database()) IS NOT TRUE THEN 'role' WHEN (current_schema() = 'public') IS NOT TRUE THEN 'schema' ELSE 'ok' END")
+        .scalar::<String>().await?;
+    match state.as_deref() {
+        Some("ok") => Ok(()),
+        Some("schema") => Err(Error::msg(format!(
             "{}: expected the configured public schema",
             connection.name()
-        )));
+        ))),
+        _ => Err(Error::msg(format!(
+            "{}: expected independent non-superuser database owner",
+            connection.name()
+        ))),
     }
-    Ok(())
 }
 
 // Only the exact empty native history table may remain after an interrupted
@@ -606,10 +599,8 @@ pub(crate) async fn inspect_physical(
     }
     let progress = migrations::progress(connection, target.schema()).await?;
     if progress.ready() && target == DatabaseTarget::Control {
-        connection.query("SELECT s.id, s.public_origin, s.public_base_path, s.management_origin, s.management_base_path, s.enabled, s.preview_origin, s.data_pool_id, s.data_epoch, p.instance_id, p.placement FROM public.sites s JOIN public.site_data_pools p ON p.id=s.data_pool_id WHERE false")
-            .select().await.map_err(|e| e.context("Incompatible Control catalog"))?;
-        connection.query("SELECT operation_id, site_id, source_pool_id, source_instance_id, source_epoch, target_pool_id, target_instance_id, target_epoch, source_media_pool_id, source_media_instance_id, source_media_epoch, target_media_pool_id, target_media_instance_id, target_media_epoch, review_digest, committed FROM public.site_placement_moves WHERE false")
-            .select().await.map_err(|e| e.context("Incompatible Control placement history"))?;
+        connection.query("SELECT s.id, s.public_origin, s.public_base_path, s.management_origin, s.management_base_path, s.enabled, s.preview_origin, s.data_pool_id, s.data_epoch, p.instance_id, p.placement, m.operation_id, m.site_id, m.source_pool_id, m.source_instance_id, m.source_epoch, m.target_pool_id, m.target_instance_id, m.target_epoch, m.source_media_pool_id, m.source_media_instance_id, m.source_media_epoch, m.target_media_pool_id, m.target_media_instance_id, m.target_media_epoch, m.review_digest, m.committed FROM public.sites s JOIN public.site_data_pools p ON p.id=s.data_pool_id CROSS JOIN public.site_placement_moves m WHERE false")
+            .select().await.map_err(|e| e.context("Incompatible Control catalog or placement history"))?;
     }
     Ok(progress)
 }
