@@ -96,7 +96,7 @@ impl OriginClaims {
             .iter()
             .map(|c| {
                 (
-                    c.scope.connection_name(),
+                    c.scope.key(),
                     c.binding.base_path(),
                     match c.channel {
                         Channel::Public => 0,
@@ -275,7 +275,7 @@ pub async fn verified_management(request: Request, next: Next) -> Result<Respons
     context::add_hidden(
         MANAGEMENT_BINDING,
         (
-            resolved.scope.connection_name(),
+            resolved.scope.key(),
             resolved.binding.origin(),
             resolved.binding.base_path(),
         ),

@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: MPL-2.0
 //! Exercise the installed route composition against the disposable PostgreSQL
 //! topology. No test-only authentication or management handlers are mounted.
+#[path = "support/site_fixture.rs"]
+mod site_fixture;
 use app::config::topology::Topology;
 use laravel::{
     Application, Result,
@@ -12,6 +14,7 @@ use laravel::{
     time::ToSpan,
 };
 use serde_json::{Value, json};
+use site_fixture::fixture_connection;
 use std::{
     path::PathBuf,
     sync::atomic::{AtomicBool, Ordering},
@@ -36,6 +39,12 @@ const A: &str = "https://manage-a.example.test/";
 const B: &str = "https://manage-a.example.test/team";
 const CONTROL: &str = "https://control.other.test:8443/control";
 const SITE_B: &str = "10000000-0000-4000-8000-000000000003";
+
+fn fixture_media_a() -> PathBuf {
+    std::env::var("FIXTURE_MEDIA_A")
+        .map(PathBuf::from)
+        .unwrap_or_else(|_| PathBuf::from(std::env::var("FIXTURE_DIR").unwrap()).join("a"))
+}
 
 fn application() -> Application {
     assert_eq!(std::env::var("ACHRIX_TEST_POSTGRES").as_deref(), Ok("1"));
@@ -116,7 +125,8 @@ async fn live_ids(app: &Application, scope: &str) -> Result<Vec<String>> {
 }
 fn scoped_cookie_name(site: &str) -> String {
     format!(
-        "achrix_session_10000000000040008000000000000001_site_{}",
+        "achrix_session_{}_site_{}",
+        std::env::var("CONTROL_ID").unwrap().replace('-', ""),
         site.replace('-', "")
     )
 }
@@ -210,6 +220,69 @@ async fn login(
 }
 
 #[laravel::test]
+#[ignore = "requires a populated mixed fixture and reviewed shared relocation target"]
+async fn postgres_move_serving_session() -> Result<()> {
+    assert_eq!(std::env::var("ACHRIX_TEST_POSTGRES").as_deref(), Ok("1"));
+    assert_eq!(std::env::var("ACHRIX_TEST_MIXED").as_deref(), Ok("1"));
+    let path = PathBuf::from(std::env::var("ACHRIX_TOPOLOGY_FILE").unwrap());
+    // Retain the same application, topology and native session throughout
+    // the external protected move. No reconfiguration or owner DSN in it.
+    let app = app::app::configure_serving(Env::from_process(), Topology::load(&path)?, path)?
+        .with_env("BCRYPT_ROUNDS", "4")
+        .with_env("SESSION_COOKIE", "achrix_session")
+        .with_env("SESSION_ENCRYPT", "true")
+        .create();
+    let a = login(&app, A, "owner", "synthetic-local-a-password", "local").await;
+    let b = login(&app, B, "owner", "synthetic-local-b-password", "local").await;
+    let original = props(&b)["actor"].clone();
+    let binary = std::env::var("ACHRIX_MOVE_APP").unwrap();
+    let target = std::env::var("ACHRIX_MOVE_TARGET").unwrap();
+    let operation = std::env::var("ACHRIX_MOVE_OPERATION").unwrap();
+    let expected = std::env::var("ACHRIX_MOVE_REVIEW").unwrap();
+    let result = app
+        .scope(async || {
+            task::spawn_blocking(move || {
+                std::process::Command::new(binary)
+                    .args([
+                        "achrix:move-site-placement",
+                        "--site",
+                        SITE_B,
+                        "--target-pool",
+                        &target,
+                        "--operation-id",
+                        &operation,
+                        "--expected-review",
+                        &expected,
+                    ])
+                    .output()
+            })
+            .await
+        })
+        .await??;
+    assert!(
+        result.status.success(),
+        "protected move failed: {}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    let moved: Value = serde_json::from_slice(&result.stdout)?;
+    assert_eq!(moved["phase"], "committed");
+    let after = page(&app, B, Some(&b)).await;
+    let current = props(&after);
+    assert_eq!(current["actor"], original);
+    assert_eq!(current["address"], B);
+    assert_eq!(
+        props(&page(&app, A, Some(&a)).await)["actor"],
+        props(&a)["actor"]
+    );
+    let relogin = login(&app, B, "owner", "synthetic-local-b-password", "local").await;
+    assert_eq!(props(&relogin)["actor"], original);
+    println!(
+        "PASS: original running serving-only application and native sessions survive committed shared-pool relocation with exact site identity and sibling login"
+    );
+    Ok(())
+}
+
+#[laravel::test]
 #[ignore = "requires the disposable PostgreSQL and built UI from scripts/check-postgres.sh"]
 async fn postgres_web_management() -> Result<()> {
     let app = application();
@@ -230,7 +303,21 @@ async fn postgres_web_management() -> Result<()> {
     }
     let c = props(&control);
     assert_eq!(c["screen"], "sites");
-    assert_eq!(c["sites"].as_array().unwrap().len(), 2);
+    let expected_sites = if std::env::var("ACHRIX_TEST_MIXED").as_deref() == Ok("1") {
+        3
+    } else {
+        2
+    };
+    assert_eq!(c["sites"].as_array().unwrap().len(), expected_sites);
+    if expected_sites == 3 {
+        assert!(
+            c["sites"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|site| site["id"] == "10000000-0000-4000-8000-000000000004")
+        );
+    }
     let b_site = c["sites"]
         .as_array()
         .unwrap()
@@ -250,7 +337,7 @@ async fn postgres_web_management() -> Result<()> {
     );
     assert_eq!(
         selected["creation_context"]["installation"],
-        "10000000-0000-4000-8000-000000000001"
+        std::env::var("CONTROL_ID").unwrap()
     );
     assert_eq!(selected["actor"]["id"], "1");
     assert_ne!(selected["creation_id"], selected["link_creation_id"]);
@@ -279,6 +366,57 @@ async fn postgres_web_management() -> Result<()> {
     assert_eq!(operations["database_ready"], true);
     assert!(operations.get("host").is_none());
     assert!(operations.get("configuration").is_none());
+    // Actual ordinary HTTP composition must work without an owner
+    // connection in the application registry, not merely prefer runtime.
+    let path = PathBuf::from(std::env::var("ACHRIX_TOPOLOGY_FILE").unwrap());
+    let serving = app::app::configure_serving(Env::from_process(), Topology::load(&path)?, path)?
+        .with_env("BCRYPT_ROUNDS", "4")
+        .with_env("SESSION_COOKIE", "achrix_session")
+        .with_env("SESSION_ENCRYPT", "true")
+        .create();
+    serving
+        .scope(async || {
+            let config = laravel::config();
+            let scope = app::config::topology::Scope::Site(SITE_B.parse().unwrap());
+            let name = config.section::<Topology>().connection_name(scope)?;
+            assert!(db::connection(&name).is_err());
+            Ok::<(), laravel::Error>(())
+        })
+        .await?;
+    let serving_control = login(
+        &serving,
+        CONTROL,
+        "owner",
+        "synthetic-control-password",
+        "local",
+    )
+    .await;
+    let serving_ops = page(
+        &serving,
+        &format!("{CONTROL}?view=operations&site={SITE_B}"),
+        Some(&serving_control),
+    )
+    .await;
+    assert_eq!(props(&serving_ops)["operations"]["database_ready"], true);
+    let serving_site = login(&serving, A, "owner", "synthetic-local-a-password", "local").await;
+    let serving_ops = page(
+        &serving,
+        &format!("{A}?view=operations"),
+        Some(&serving_site),
+    )
+    .await;
+    assert_eq!(props(&serving_ops)["operations"]["database_ready"], true);
+    let serving_member = login(&serving, B, "owner", "synthetic-local-b-password", "local").await;
+    page(
+        &serving,
+        &format!("{B}?view=operations"),
+        Some(&serving_member),
+    )
+    .await
+    .assert_forbidden();
+    println!(
+        "PASS: actual serving-only registry admits selected-site and local management status without site-owner connections"
+    );
     assert!(
         props(&page(&app, &format!("{B}?view=operations"), None).await)
             .get("operations")
@@ -414,6 +552,7 @@ async fn postgres_web_management() -> Result<()> {
         json!({"administrator":false,"content_read":false,"draft_edit":true,"theme_author":false})
     );
     assert_eq!(props(&member)["screen"], "overview");
+    assert_eq!(props(&member)["overview"], json!({}));
     page(&app, &format!("{B}?view=operations"), Some(&member))
         .await
         .assert_status(403);
@@ -783,7 +922,7 @@ async fn qualify_reassociation(
         original_account["id"]
     );
     app.scope(async || {
-        let conn=db::connection(&Scope::Site(a_id).connection_name())?;
+        let conn=fixture_connection(Scope::Site(a_id))?;
         assert_eq!(db::query!(conn,"SELECT count(*) FROM accounts WHERE creation_id={local_id}::uuid AND local_credential_id IS NULL AND shared_credential_id={shared_id}::uuid AND draft_edit AND NOT content_read AND epoch=2").scalar::<i64>().await?,Some(1));
         assert_eq!(db::query!(conn,"SELECT count(*) FROM credentials WHERE id={local_id}::uuid").scalar::<i64>().await?,Some(0));
         Ok::<(),laravel::Error>(())
@@ -826,7 +965,7 @@ async fn qualify_reassociation(
         let actor=Accounts.find_for_login("owner").await?.unwrap();
         accounts::unlink_shared(&actor,b_id,member_id).await?;
         let foreign=Uuid::new_v4().to_string();
-        db::query!(db::connection(&Scope::Site(b_id).connection_name())?,
+        db::query!(fixture_connection(Scope::Site(b_id))?,
             "UPDATE accounts SET shared_installation_id={foreign}::uuid, shared_credential_id={shared_id}::uuid WHERE id={member_id}").update().await?;
         Ok::<(),laravel::Error>(())
     }).await?;
@@ -966,10 +1105,7 @@ async fn qualify_switch(
         props(&logged)["actor"]["grants"],
         json!({"administrator":false,"content_read":true,"draft_edit":false,"theme_author":false})
     );
-    let session_cookie = format!(
-        "achrix_session_10000000000040008000000000000001_site_{}",
-        SITE_B.replace('-', "")
-    );
+    let session_cookie = scoped_cookie_name(SITE_B);
     let old = logged
         .cookie(&session_cookie)
         .expect("target scoped session");
@@ -1148,7 +1284,7 @@ async fn qualify_classification(
     use laravel::{auth::UserProvider, hash::Password};
     use uuid::Uuid;
     let site_b = Uuid::parse_str(SITE_B).unwrap();
-    let control_id = Uuid::parse_str("10000000-0000-4000-8000-000000000001").unwrap();
+    let control_id = Uuid::parse_str(&std::env::var("CONTROL_ID").unwrap()).unwrap();
     let retained_key = Uuid::new_v4().to_string();
     let recovery_key = Uuid::new_v4();
     // Model one inconsistent imported reference without modifying or
@@ -1160,8 +1296,8 @@ async fn qualify_classification(
         assert!(accounts::list_shared_identities(&actor).await?.iter().all(|i| i.id!=control_id.to_string()));
         assert!(accounts::create_linked(&actor,site_b,Uuid::new_v4(),control_id,accounts::Grants::ADMINISTRATOR).await.is_err());
         let install=control_id.to_string();
-        let conn=db::connection(&Scope::Site(site_b).connection_name())?;
-        let id:i64=db::query!(conn,"INSERT INTO accounts(creation_id,shared_installation_id,shared_credential_id,content_read) VALUES({retained_key}::uuid,{install}::uuid,{install}::uuid,true) RETURNING id").scalar().await?.unwrap();
+        let conn=fixture_connection(Scope::Site(site_b))?;
+        let id:i64=db::query!(conn,"INSERT INTO accounts(site_id,creation_id,shared_installation_id,shared_credential_id,content_read) VALUES({SITE_B}::uuid,{retained_key}::uuid,{install}::uuid,{install}::uuid,true) RETURNING id").scalar().await?.unwrap();
         let rows=accounts::list_accounts(&actor,Scope::Site(site_b)).await?;
         let row=rows.iter().find(|r| r.id==id.to_string()).unwrap();
         assert_eq!(row.kind,"unlinked");
@@ -1334,6 +1470,537 @@ async fn editorial_action(
         .await
 }
 
+// Keep the observation assertions in their own future instead of retaining
+// more HTTP response state throughout the long publication integration test.
+async fn check_content_observation(
+    app: &Application,
+    a: &TestResponse,
+    b: &TestResponse,
+    id: &str,
+    revision: &str,
+    active: bool,
+) -> Result<()> {
+    let observed = app
+        .get(format!("{A}?action=content-observation&content={id}"))
+        .with_cookies_from(a)
+        .await;
+    observed.assert_ok();
+    let value = observed.json();
+    assert_eq!(value["head_revision"], revision);
+    assert!(value.get("document").is_none());
+    if active {
+        assert_eq!(value["publication"]["active_revision"], revision);
+        assert_eq!(value["publication"]["intended_revision"], revision);
+    } else {
+        assert_eq!(
+            value["publication"],
+            json!({"active_revision":null,"intended_revision":null,"active_route":null})
+        );
+    }
+    app.get(format!("{A}?action=content-observation&content={id}"))
+        .header("X-AChrix-Workspace-Actor", "different")
+        .header("X-AChrix-Workspace-Site", "different")
+        .with_cookies_from(a)
+        .await
+        .assert_status(412);
+    app.get(format!("{B}?action=content-observation&content={id}"))
+        .with_cookies_from(b)
+        .await
+        .assert_status(404);
+    Ok(())
+}
+
+#[laravel::test]
+#[ignore = "requires all four actual DB/Media placement combinations"]
+async fn postgres_media_placement() -> Result<()> {
+    use std::os::unix::fs::MetadataExt;
+    use uuid::Uuid;
+    let app = application();
+    let control = login(
+        &app,
+        CONTROL,
+        "owner",
+        "synthetic-control-password",
+        "local",
+    )
+    .await;
+    assert_eq!(props(&control)["sites"].as_array().unwrap().len(), 4);
+    let fixture = PathBuf::from(std::env::var("FIXTURE_DIR").unwrap());
+    let a = std::env::var("SITE_A").unwrap();
+    let b = SITE_B.to_string();
+    let c = "10000000-0000-4000-8000-000000000004".to_string();
+    let d = "10000000-0000-4000-8000-000000000005".to_string();
+    let sites = [
+        (a.clone(), fixture.join("media-pool/sites").join(&a)),
+        (b, fixture.join("b")),
+        (c.clone(), fixture.join("media-pool/sites").join(&c)),
+        (d.clone(), fixture.join("media-dedicated/sites").join(&d)),
+    ];
+    let media = Uuid::new_v4().to_string();
+    let source = Uuid::new_v4().to_string();
+    let other_source = Uuid::new_v4().to_string();
+    let other_media = Uuid::new_v4().to_string();
+    let mut image = Vec::new();
+    {
+        let mut encoder = png::Encoder::new(&mut image, 1, 1);
+        encoder.set_color(png::ColorType::Rgba);
+        let mut writer = encoder.write_header().unwrap();
+        writer.write_image_data(&[3, 29, 81, 255]).unwrap();
+    }
+    let upload = async |site: &str, media: &str, source: &str| {
+        let address = format!("{CONTROL}?site={site}");
+        let (actor, workspace) = workspace_identity(&control, &address);
+        let response = app
+            .post(format!("{address}&action=media-upload"))
+            .header("accept", "application/json")
+            .header("x-csrf-token", props(&control)["csrf"].as_str().unwrap())
+            .header("x-achrix-workspace-actor", actor)
+            .header("x-achrix-workspace-site", workspace)
+            .with_cookies_from(&control)
+            .attach(
+                "file",
+                laravel::http::client::Attachment::from_data(image.clone(), "placement.png"),
+            )
+            .form([("media_id", media), ("source_id", source)])
+            .await;
+        response.assert_ok();
+        assert_eq!(response.json()["width"], 1);
+        assert_eq!(response.json()["source_id"], source);
+    };
+    // Same exact IDs and bytes in all four real sites, with isolated
+    // metadata, current ownership, permissions and native file paths.
+    // First confirm C cannot read A's reference despite sharing storage.
+    upload(&a, &media, &source).await;
+    app.get(format!(
+        "{CONTROL}?site={c}&action=media-original&media={media}&source={source}"
+    ))
+    .with_cookies_from(&control)
+    .await
+    .assert_status(404);
+    for (site, _) in sites.iter().skip(1) {
+        upload(site, &media, &source).await;
+    }
+    for (site, _) in &sites {
+        upload(site, &other_media, &other_source).await;
+    }
+    let mut inodes = std::collections::BTreeSet::new();
+    for (site, root) in &sites {
+        let original = std::fs::read_dir(root.join("media/originals").join(&source))?
+            .next()
+            .unwrap()?
+            .path();
+        let other = root
+            .join("media/originals")
+            .join(&other_source)
+            .join(original.file_name().unwrap());
+        assert_eq!(std::fs::read(&original)?, image);
+        let first = original.metadata()?;
+        let second = other.metadata()?;
+        assert_eq!((first.dev(), first.ino()), (second.dev(), second.ino()));
+        assert!(
+            inodes.insert((first.dev(), first.ino())),
+            "unapproved cross-site reuse"
+        );
+        app.get(format!(
+            "{CONTROL}?site={site}&action=media-original&media={media}&source={source}"
+        ))
+        .with_cookies_from(&control)
+        .await
+        .assert_ok();
+    }
+    // The live application already admitted all four placements. Replace
+    // just a disposable pool path with a self-referential alias to exercise
+    // a genuine canonicalization error (ELOOP), even as a privileged test
+    // runner. Keep the real pool and all bytes intact and restore on unwind.
+    struct UnavailableRoot {
+        path: PathBuf,
+        retained: PathBuf,
+    }
+    impl UnavailableRoot {
+        fn new(path: PathBuf) -> Self {
+            let retained = path.with_extension("r187-retained");
+            assert!(!retained.exists());
+            std::fs::rename(&path, &retained).unwrap();
+            let guard = Self { path, retained };
+            std::os::unix::fs::symlink(&guard.path, &guard.path).unwrap();
+            assert!(guard.path.canonicalize().is_err());
+            guard
+        }
+    }
+    impl Drop for UnavailableRoot {
+        fn drop(&mut self) {
+            // Only the test-owned alias is removed, never a retained root.
+            if std::fs::symlink_metadata(&self.path).is_ok_and(|m| m.is_symlink()) {
+                std::fs::remove_file(&self.path).unwrap();
+            }
+            std::fs::rename(&self.retained, &self.path).unwrap();
+        }
+    }
+    let original_url = |site: &str| {
+        format!("{CONTROL}?site={site}&action=media-original&media={media}&source={source}")
+    };
+    {
+        let _unavailable = UnavailableRoot::new(fixture.join("media-pool"));
+        for site in [&a, &c] {
+            let response = app
+                .get(original_url(site))
+                .with_cookies_from(&control)
+                .await;
+            assert!(
+                !response.status().is_success(),
+                "unavailable pool admitted an original"
+            );
+        }
+        // B is site-private and D uses a separate dedicated Media pool.
+        // Both reads and uploads must work on this same admitted app.
+        for site in [&sites[1].0, &d] {
+            app.get(original_url(site))
+                .with_cookies_from(&control)
+                .await
+                .assert_ok();
+            upload(
+                site,
+                &Uuid::new_v4().to_string(),
+                &Uuid::new_v4().to_string(),
+            )
+            .await;
+        }
+    }
+    {
+        // The reverse direction must not make the shared pool depend on
+        // a dedicated sibling's filesystem.
+        let _unavailable = UnavailableRoot::new(fixture.join("media-dedicated"));
+        assert!(
+            !app.get(original_url(&d))
+                .with_cookies_from(&control)
+                .await
+                .status()
+                .is_success()
+        );
+        for site in [&a, &c, &sites[1].0] {
+            app.get(original_url(site))
+                .with_cookies_from(&control)
+                .await
+                .assert_ok();
+        }
+        upload(&a, &Uuid::new_v4().to_string(), &Uuid::new_v4().to_string()).await;
+    }
+    {
+        // A configured path for an unrelated private/publication root
+        // may fail independently of an external Media pool.
+        let _unavailable = UnavailableRoot::new(fixture.join("b"));
+        assert!(
+            !app.get(original_url(&sites[1].0))
+                .with_cookies_from(&control)
+                .await
+                .status()
+                .is_success()
+        );
+        app.get(original_url(&d))
+            .with_cookies_from(&control)
+            .await
+            .assert_ok();
+        app.get(original_url(&a))
+            .with_cookies_from(&control)
+            .await
+            .assert_ok();
+    }
+    for (site, _) in &sites {
+        app.get(original_url(site))
+            .with_cookies_from(&control)
+            .await
+            .assert_ok();
+    }
+    println!(
+        "PASS: admitted mixed placement isolates actual unavailable independent Media/private roots, authorized uploads and originals continue, unavailable owners refuse, exact restored paths recover"
+    );
+    // Both tenants of the shared physical Media pool retain independent
+    // files and site-local exact reuse. Only the selected namespace may
+    // be affected by ordinary maintenance.
+    let orphan = sites[2]
+        .1
+        .join("media/originals")
+        .join(Uuid::new_v4().to_string());
+    std::fs::create_dir_all(&orphan)?;
+    let c_source = std::fs::read_dir(sites[2].1.join("media/originals").join(&source))?
+        .next()
+        .unwrap()?
+        .path();
+    let retained_orphan = orphan.join(c_source.file_name().unwrap());
+    std::fs::hard_link(&c_source, &retained_orphan)?;
+    app.scope(async || app::media::maintenance::reclaim(Uuid::parse_str(&a)?).await)
+        .await?;
+    assert_eq!(std::fs::read(&retained_orphan)?, image);
+    assert_eq!(std::fs::read(&c_source)?, image);
+    let reclaimed = app
+        .scope(async || app::media::maintenance::reclaim(Uuid::parse_str(&c)?).await)
+        .await?;
+    assert_eq!(reclaimed.removed_files, 1);
+    assert!(!retained_orphan.exists());
+    assert_eq!(std::fs::read(&c_source)?, image);
+    std::fs::write(
+        fixture.join("media-move-fixture.json"),
+        serde_json::to_vec(&json!({
+            "media":media, "source":source, "bytes":image,
+            "sites":sites.iter().map(|(site,_)|site).collect::<Vec<_>>(),
+        }))?,
+    )?;
+    println!(
+        "PASS: actual Media operations in all four independent DB/Media combinations, overlapping logical IDs, per-site inode reuse, shared-pool namespace isolation and scoped reclamation"
+    );
+    Ok(())
+}
+
+#[laravel::test]
+#[ignore = "requires the completed disposable populated Media relocation fixture"]
+async fn postgres_media_after_move() -> Result<()> {
+    let fixture = PathBuf::from(std::env::var("FIXTURE_DIR").unwrap());
+    let identity: Value =
+        serde_json::from_slice(&std::fs::read(fixture.join("media-move-fixture.json"))?)?;
+    let media = identity["media"].as_str().unwrap();
+    let source = identity["source"].as_str().unwrap();
+    let app = application();
+    let control = login(
+        &app,
+        CONTROL,
+        "owner",
+        "synthetic-control-password",
+        "local",
+    )
+    .await;
+    for site in identity["sites"].as_array().unwrap() {
+        let response = app
+            .get(format!(
+                "{CONTROL}?site={}&action=media-original&media={media}&source={source}",
+                site.as_str().unwrap()
+            ))
+            .with_cookies_from(&control)
+            .await;
+        response.assert_ok();
+    }
+    println!(
+        "PASS: authenticated originals resolve the committed placement after Media-only and combined moves"
+    );
+    Ok(())
+}
+
+#[laravel::test]
+#[ignore = "requires disposable compatible-domain Media after relocation"]
+async fn postgres_compatible_media_reuse() -> Result<()> {
+    use std::os::unix::fs::MetadataExt;
+    use uuid::Uuid;
+    let app = application();
+    let control = login(
+        &app,
+        CONTROL,
+        "owner",
+        "synthetic-control-password",
+        "local",
+    )
+    .await;
+    let fixture = PathBuf::from(std::env::var("FIXTURE_DIR").unwrap());
+    let a = std::env::var("SITE_A").unwrap();
+    let b = SITE_B.to_string();
+    let c = "10000000-0000-4000-8000-000000000004".to_string();
+    let d = "10000000-0000-4000-8000-000000000005".to_string();
+    let pool = fixture.join("media-move-shared");
+    let sites = [
+        (a.clone(), pool.join("sites").join(&a)),
+        (b.clone(), pool.join("sites").join(&b)),
+        (c.clone(), pool.join("sites").join(&c)),
+        (d.clone(), fixture.join("d")),
+    ];
+    let media = Uuid::new_v4().to_string();
+    let source = Uuid::new_v4().to_string();
+    let other_source = Uuid::new_v4().to_string();
+    let other_media = Uuid::new_v4().to_string();
+    let mut image = Vec::new();
+    {
+        let mut encoder = png::Encoder::new(&mut image, 1, 1);
+        encoder.set_color(png::ColorType::Rgba);
+        let mut writer = encoder.write_header().unwrap();
+        writer.write_image_data(&[190, 47, 22, 255]).unwrap();
+    }
+    let upload = async |site: &str, media: &str, source: &str, head: Option<&str>, bytes: &[u8]| {
+        let address = format!("{CONTROL}?site={site}");
+        let (actor, workspace) = workspace_identity(&control, &address);
+        let mut fields = vec![("media_id", media), ("source_id", source)];
+        if let Some(head) = head {
+            fields.push(("expected_head", head));
+        }
+        let response = app
+            .post(format!("{address}&action=media-upload"))
+            .header("accept", "application/json")
+            .header("x-csrf-token", props(&control)["csrf"].as_str().unwrap())
+            .header("x-achrix-workspace-actor", actor)
+            .header("x-achrix-workspace-site", workspace)
+            .with_cookies_from(&control)
+            .attach(
+                "file",
+                laravel::http::client::Attachment::from_data(bytes.to_vec(), "compatible.png"),
+            )
+            .form(fields)
+            .await;
+        response.assert_ok();
+        assert_eq!(response.json()["width"], 1);
+        assert_eq!(response.json()["source_id"], source);
+    };
+    upload(&a, &media, &source, None, &image).await;
+    app.get(format!(
+        "{CONTROL}?site={c}&action=media-original&media={media}&source={source}"
+    ))
+    .with_cookies_from(&control)
+    .await
+    .assert_status(404);
+    for (site, _) in sites.iter().skip(1) {
+        upload(site, &media, &source, None, &image).await;
+    }
+    upload(&a, &other_media, &other_source, None, &image).await;
+    let mut originals = Vec::new();
+    let mut representations = Vec::new();
+    for (site, root) in &sites {
+        let original = std::fs::read_dir(root.join("media/originals").join(&source))?
+            .next()
+            .unwrap()?
+            .path();
+        let profile = std::fs::read_dir(root.join("media/representations").join(&source))?
+            .next()
+            .unwrap()?
+            .path();
+        let representation = std::fs::read_dir(profile)?.next().unwrap()?.path();
+        assert_eq!(std::fs::read(&original)?, image);
+        let metadata = original.metadata()?;
+        originals.push((metadata.dev(), metadata.ino()));
+        let metadata = representation.metadata()?;
+        representations.push((metadata.dev(), metadata.ino()));
+        app.get(format!(
+            "{CONTROL}?site={site}&action=media-original&media={media}&source={source}"
+        ))
+        .with_cookies_from(&control)
+        .await
+        .assert_ok();
+    }
+    assert_eq!(originals[0], originals[1]);
+    assert_eq!(originals[0], originals[2]);
+    assert_ne!(originals[0], originals[3]);
+    assert_eq!(representations[0], representations[1]);
+    assert_eq!(representations[0], representations[2]);
+    assert_ne!(representations[0], representations[3]);
+    assert_ne!(originals[0], representations[0]);
+    let first = std::fs::read_dir(sites[0].1.join("media/originals").join(&source))?
+        .next()
+        .unwrap()?
+        .path();
+    let filename = first.file_name().unwrap();
+    let domain = std::fs::read_dir(pool.join(".achrix-objects"))?
+        .next()
+        .unwrap()?
+        .path();
+    let orphan_source = Uuid::new_v4().to_string();
+    let orphan_key = PathBuf::from("media/originals")
+        .join(&orphan_source)
+        .join(filename);
+    let orphan = sites[0].1.join(&orphan_key);
+    let receipt = domain.join("pins").join(&a).join(&orphan_key);
+    std::fs::create_dir_all(orphan.parent().unwrap())?;
+    std::fs::create_dir_all(receipt.parent().unwrap())?;
+    std::fs::hard_link(&first, &orphan)?;
+    std::fs::hard_link(&first, &receipt)?;
+    let reclaimed = app
+        .scope(async || app::media::maintenance::reclaim(Uuid::parse_str(&a)?).await)
+        .await?;
+    assert_eq!(reclaimed.removed_files, 1);
+    assert_eq!(reclaimed.removed_pool_receipts, 1);
+    assert_eq!(reclaimed.removed_pool_objects, 0);
+    assert!(!orphan.exists() && !receipt.exists());
+    for (site, root) in &sites {
+        assert_eq!(
+            std::fs::read(root.join("media/originals").join(&source).join(filename))?,
+            image
+        );
+        app.get(format!(
+            "{CONTROL}?site={site}&action=media-original&media={media}&source={source}"
+        ))
+        .with_cookies_from(&control)
+        .await
+        .assert_ok();
+    }
+    // Extend this already populated, authenticated fixture: publish the
+    // exact compatible historical version, then admit a distinct new head.
+    // Capture below must preserve the old and new versions and active output.
+    let target = format!("{CONTROL}?site={a}");
+    let content = Uuid::new_v4();
+    let saved = editorial_action(&app, &target, &control, "content-save", json!({
+        "operation_id":Uuid::new_v4(),"content_id":content,"expected_head":null,
+        "kind":"post","schema_version":1,"title":"Compatible historical Media",
+        "description":"Retained compatible reference","route":"/compatible-historical-media",
+        "language":"en","direction":"ltr","document":{"type":"doc","content":[
+            {"type":"mediaReference","attrs":{"mediaId":media,"sourceRevision":source,"alt":"Historical compatible image"}}
+        ]}
+    })).await;
+    saved.assert_ok();
+    let review = || async {
+        let r = app
+            .get(format!("{target}&action=publication-review"))
+            .with_cookies_from(&control)
+            .await;
+        r.assert_ok();
+        r.json()
+    };
+    let r = review().await;
+    editorial_action(
+        &app,
+        &target,
+        &control,
+        "publication-select",
+        json!({
+            "content_id":content,"revision_id":saved.json()["receipt"]["revision_id"],
+            "expected_intent":r["intent_version"],"expected_generation":r["active_generation"]
+        }),
+    )
+    .await
+    .assert_ok();
+    let r = review().await;
+    let applied = editorial_action(&app, &target, &control, "publication-apply", json!({
+        "operation_id":Uuid::new_v4(),"expected_intent":r["intent_version"],
+        "expected_generation":r["active_generation"],"expected_dependencies":r["dependency_digest"]
+    })).await;
+    applied.assert_ok();
+    assert_eq!(applied.json()["state"], "confirmed");
+    let tree = app::publication::tree::Tree::new(fixture.join("publication-a"))?;
+    let active = tree.active()?.expect("compatible historical publication");
+    let html = tree.artifact_path(active, "/compatible-historical-media", "html")?;
+    let before = std::fs::read(&html)?;
+    assert!(String::from_utf8_lossy(&before).contains("Compatible historical Media"));
+    let mut replacement = Vec::new();
+    {
+        let mut encoder = png::Encoder::new(&mut replacement, 1, 1);
+        encoder.set_color(png::ColorType::Rgba);
+        let mut writer = encoder.write_header().unwrap();
+        writer.write_image_data(&[13, 219, 80, 255]).unwrap();
+    }
+    let next = Uuid::new_v4().to_string();
+    upload(&a, &media, &next, Some(&source), &replacement).await;
+    assert_eq!(tree.active()?, Some(active));
+    assert_eq!(std::fs::read(&html)?, before);
+    app.get(format!(
+        "{target}&action=media-original&media={media}&source={source}"
+    ))
+    .with_cookies_from(&control)
+    .await
+    .assert_ok();
+    std::fs::write(
+        fixture.join("compatible-history.json"),
+        serde_json::to_vec(&json!({
+            "media":media,"historical":source,"head":next,"active_root":active,"content":content
+        }))?,
+    )?;
+    println!(
+        "PASS: actual compatible-domain original and representation reuse across shared/dedicated DBs, independent private tenant, authorization, orphan receipt reconciliation and retained published historical reference"
+    );
+    Ok(())
+}
+
 #[laravel::test]
 #[ignore = "requires disposable PostgreSQL and built UI from scripts/check-postgres.sh"]
 async fn postgres_editorial_publication() -> Result<()> {
@@ -1408,6 +2075,16 @@ async fn postgres_editorial_publication() -> Result<()> {
     assert_eq!(saved.json()["status"], "saved");
     assert_eq!(receipt["content_id"], id);
     let revision = receipt["revision_id"].as_str().unwrap();
+    let overview = page(&app, &format!("{A}?view=overview"), Some(&a)).await;
+    let overview = &props(&overview)["overview"];
+    assert_eq!(
+        overview["content"]["counts"],
+        json!([{"kind":"post","total":1,"active":0}])
+    );
+    assert_eq!(overview["content"]["recent"][0]["id"], id);
+    assert_eq!(overview["publication"]["pending_count"], 0);
+    Box::pin(check_content_observation(&app, &a, &b, id, revision, false)).await?;
+
     let replay = editorial_action(&app, A, &a, "content-save", draft.clone()).await;
     replay.assert_ok();
     assert_eq!(replay.json()["status"], "replayed");
@@ -1430,6 +2107,17 @@ async fn postgres_editorial_publication() -> Result<()> {
     );
     let open = page(&app, &format!("{A}?view=posts&content={id}"), Some(&a)).await;
     assert_eq!(props(&open)["open_revision"]["document"], draft["document"]);
+    assert_eq!(
+        props(&open)["open_revision"]["publication"],
+        json!({"intended_revision":null,"active_revision":null,"active_route":null})
+    );
+    let focused = app
+        .get(format!("{A}?action=publication-review&content={id}"))
+        .with_cookies_from(&a)
+        .await;
+    focused.assert_ok();
+    assert!(focused.json()["focused_content"].is_null());
+
     let receipt_url = format!(
         "{A}?action=content-receipt&op={}",
         draft["operation_id"].as_str().unwrap()
@@ -1476,6 +2164,21 @@ async fn postgres_editorial_publication() -> Result<()> {
     )
     .await;
     assert_eq!(props(&selected)["content_rows"]["items"], json!([]));
+    let selected_overview = page(
+        &app,
+        &format!("{CONTROL}?site={SITE_B}&view=overview"),
+        Some(&control),
+    )
+    .await;
+    assert_eq!(
+        props(&selected_overview)["overview"]["content"]["counts"],
+        json!([])
+    );
+    assert_eq!(
+        props(&selected_overview)["overview"]["content"]["recent"],
+        json!([])
+    );
+
     let root = PathBuf::from(std::env::var("FIXTURE_DIR").unwrap()).join("publication-a");
     let tree = app::publication::tree::Tree::new(root.clone())?;
     assert!(tree.active()?.is_none());
@@ -1487,6 +2190,16 @@ async fn postgres_editorial_publication() -> Result<()> {
     let select = editorial_action(&app, A, &a, "publication-select", selection).await;
     select.assert_ok();
     assert_eq!(select.json()["intent_version"], "1");
+    let overview = page(&app, &format!("{A}?view=overview"), Some(&a)).await;
+    assert_eq!(
+        props(&overview)["overview"]["publication"]["pending_count"],
+        1
+    );
+    assert_eq!(
+        props(&overview)["overview"]["publication"]["pending"][0]["content_id"],
+        id
+    );
+
     assert!(tree.active()?.is_none());
     let mismatch = app
         .post(format!(
@@ -1545,6 +2258,49 @@ async fn postgres_editorial_publication() -> Result<()> {
     published.assert_ok();
     let result = published.json();
     assert_eq!(result["state"], "confirmed");
+    let overview = page(&app, &format!("{A}?view=overview"), Some(&a)).await;
+    let overview = &props(&overview)["overview"];
+    assert_eq!(
+        overview["content"]["counts"],
+        json!([{"kind":"post","total":1,"active":1}])
+    );
+    assert_eq!(overview["publication"]["pending_count"], 0);
+    assert_eq!(overview["publication"]["status"], "confirmed");
+    let focused = app
+        .get(format!("{A}?action=publication-review&content={id}"))
+        .with_cookies_from(&a)
+        .await;
+    focused.assert_ok();
+    let review = focused.json();
+    assert_eq!(review["public_address"], "https://a.example.test/");
+    assert_eq!(review["confirmed_public_address"], review["public_address"]);
+    assert_eq!(review["focused_content"]["content_id"], id);
+    assert_eq!(review["focused_content"]["active_revision"], revision);
+    assert_eq!(review["focused_content"]["intended_revision"], revision);
+    assert_eq!(
+        review["focused_content"]["active_route"],
+        "/fixture-publication"
+    );
+    assert_eq!(review["pending_count"], 0);
+    let open = page(&app, &format!("{A}?view=posts&content={id}"), Some(&a)).await;
+    assert_eq!(
+        props(&open)["open_revision"]["publication"]["active_revision"],
+        revision
+    );
+    let other_focus = app
+        .get(format!(
+            "{CONTROL}?site={}&action=publication-review&content={id}",
+            props(&page(&app, &format!("{B}?view=overview"), Some(&b)).await)["editorial_context"]
+                ["site"]
+                .as_str()
+                .unwrap()
+        ))
+        .with_cookies_from(&control)
+        .await;
+    other_focus.assert_ok();
+    assert!(other_focus.json()["focused_content"].is_null());
+    Box::pin(check_content_observation(&app, &a, &b, id, revision, true)).await?;
+
     let first = tree.active()?.unwrap();
     let path = tree.artifact_path(first, "/fixture-publication", "html")?;
     let html = std::fs::read_to_string(path)?;
@@ -1583,7 +2339,7 @@ async fn postgres_editorial_publication() -> Result<()> {
             &html.as_bytes()[..15]
         );
         assert_eq!(http.request("/current", &[]).status, 404);
-        assert_eq!(http.request("/objects/", &[]).status, 404);
+        assert_eq!(http.request("/objects-v3/", &[]).status, 404);
         assert_eq!(
             http.request("/fixture%2dpublication?query=1", &[]).body,
             html.as_bytes()
@@ -1629,8 +2385,29 @@ async fn postgres_editorial_publication() -> Result<()> {
     // test owner's Media grant through the same owning database lock.
     let checkpoint = std::sync::Arc::new(std::sync::atomic::AtomicU8::new(0));
     let observer = checkpoint.clone();
-    let scope = format!("site:{}", std::env::var("SITE_A").unwrap());
-    let fixture_db = format!("{}_a", std::env::var("FIXTURE_PREFIX").unwrap());
+    let scope = app
+        .scope(async || {
+            let site = std::env::var("SITE_A").unwrap().parse().unwrap();
+            let pool = laravel::config()
+                .section::<app::config::topology::Topology>()
+                .site_data_pool(site)?;
+            Ok::<_, laravel::Error>(format!("site-runtime:{pool}"))
+        })
+        .await?;
+    let fixture_site = uuid::Uuid::parse_str(&std::env::var("SITE_A").unwrap())
+        .unwrap()
+        .to_string();
+    let fixture_db = app
+        .scope(async || {
+            fixture_connection(app::config::topology::Scope::Site(
+                fixture_site.parse().unwrap(),
+            ))?
+            .query("SELECT current_database()")
+            .scalar::<String>()
+            .await?
+            .ok_or_else(|| laravel::Error::msg("Missing disposable fixture database"))
+        })
+        .await?;
     assert!(fixture_db.starts_with("achrixt_"));
     let owner_id = p["actor"]["id"].as_str().unwrap().parse::<i64>().unwrap();
     app.scope(async || {
@@ -1641,7 +2418,7 @@ async fn postgres_editorial_publication() -> Result<()> {
             }
             if query.sql=="COMMIT"&&observer.compare_exchange(1,2,Ordering::AcqRel,Ordering::Acquire).is_ok() {
                 let result=std::process::Command::new("psql")
-                    .args(["-X","-v","ON_ERROR_STOP=1","-d",&fixture_db,"-c",&format!("BEGIN; SELECT singleton FROM achrix_ownership WHERE singleton FOR UPDATE; UPDATE accounts SET administrator=false WHERE id={owner_id}; COMMIT;")])
+                    .args(["-X","-v","ON_ERROR_STOP=1","-d",&fixture_db,"-c",&format!("BEGIN; SELECT placement_epoch FROM site_enrollments WHERE site_id='{fixture_site}'::uuid FOR UPDATE; UPDATE accounts SET administrator=false WHERE site_id='{fixture_site}'::uuid AND id={owner_id}; COMMIT;")])
                     .output().expect("disposable grant change");
                 assert!(result.status.success(),"fixture grant transition failed");
                 observer.store(3,Ordering::Release);
@@ -1664,19 +2441,15 @@ async fn postgres_editorial_publication() -> Result<()> {
     uncertain.assert_status(503);
     assert!(!uncertain.text().contains("replacement.png"));
     let committed=app.scope(async||{
-        let conn=db::connection(&format!("site:{}",std::env::var("SITE_A").unwrap()))?;
+        let conn=fixture_connection(app::config::topology::Scope::Site(std::env::var("SITE_A").unwrap().parse().unwrap()))?;
         let row=db::query!(conn,"SELECT count(*) FROM media_sources WHERE id={replacement}::uuid AND media_id={media}::uuid").scalar::<i64>().await?;
         let ready=db::query!(conn,"SELECT count(*) FROM media_representations WHERE source_id={replacement}::uuid").scalar::<i64>().await?;
         let head=db::query!(conn,"SELECT head_revision::text FROM media_assets WHERE id={media}::uuid").scalar::<String>().await?;
         Ok::<_,laravel::Error>((row,ready,head))
     }).await?;
     assert_eq!(committed, (Some(1), Some(0), Some(replacement.clone())));
-    let files = std::fs::read_dir(
-        PathBuf::from(std::env::var("FIXTURE_DIR").unwrap())
-            .join("a/media/originals")
-            .join(&replacement),
-    )?
-    .collect::<std::io::Result<Vec<_>>>()?;
+    let files = std::fs::read_dir(fixture_media_a().join("media/originals").join(&replacement))?
+        .collect::<std::io::Result<Vec<_>>>()?;
     assert_eq!(files.len(), 1);
     assert_eq!(std::fs::read(files[0].path())?, replacement_png);
     editorial_action(
@@ -1723,7 +2496,9 @@ async fn postgres_editorial_publication() -> Result<()> {
     );
     let retained = app
         .scope(async || {
-            let conn = db::connection(&format!("site:{}", std::env::var("SITE_A").unwrap()))?;
+            let conn = fixture_connection(app::config::topology::Scope::Site(
+                std::env::var("SITE_A").unwrap().parse().unwrap(),
+            ))?;
             let count = db::query!(
                 conn,
                 "SELECT count(*) FROM media_sources WHERE media_id={media}::uuid"
@@ -1778,9 +2553,7 @@ async fn postgres_editorial_publication() -> Result<()> {
     assert_eq!(matching["source_id"], replacement);
     let old = app.get(&original_url).with_cookies_from(&a).await;
     old.assert_ok();
-    let private = PathBuf::from(std::env::var("FIXTURE_DIR").unwrap())
-        .join("a/media/originals")
-        .join(&source);
+    let private = fixture_media_a().join("media/originals").join(&source);
     let files = std::fs::read_dir(private)?.collect::<std::io::Result<Vec<_>>>()?;
     assert_eq!(files.len(), 1);
     assert_eq!(std::fs::read(files[0].path())?, png);
@@ -1814,7 +2587,7 @@ async fn postgres_editorial_publication() -> Result<()> {
     assert_eq!(duplicate.json()["filename"], "renamed.png");
     assert_eq!(duplicate.json()["media_id"], independent);
     assert_ne!(duplicate.json()["source_id"], source);
-    let private = PathBuf::from(std::env::var("FIXTURE_DIR").unwrap()).join("a/media");
+    let private = fixture_media_a().join("media");
     #[cfg(unix)]
     {
         use std::os::unix::fs::MetadataExt;
@@ -2142,8 +2915,8 @@ async fn postgres_editorial_publication() -> Result<()> {
         .await;
         retried.assert_ok();
         assert_eq!(retried.json(), failed.json());
-        let retained = PathBuf::from(std::env::var("FIXTURE_DIR").unwrap())
-            .join("a/media/originals")
+        let retained = fixture_media_a()
+            .join("media/originals")
             .join(&broken_source);
         let files = std::fs::read_dir(retained)?.collect::<std::io::Result<Vec<_>>>()?;
         assert_eq!(files.len(), 1);
@@ -2167,6 +2940,14 @@ async fn postgres_editorial_publication() -> Result<()> {
     let saved = editorial_action(&app, A, &a, "content-save", edit).await;
     saved.assert_ok();
     let rev = saved.json()["receipt"]["revision_id"].clone();
+    let overview = page(&app, &format!("{A}?view=overview"), Some(&a)).await;
+    let overview = &props(&overview)["overview"];
+    let recent = overview["content"]["recent"].as_array().unwrap();
+    assert_eq!(recent[0]["id"], id);
+    assert_eq!(recent[0]["head_revision"], rev);
+    assert_eq!(recent[0]["active_revision"], revision);
+    assert_eq!(overview["publication"]["pending_count"], 0);
+
     let select=editorial_action(&app,A,&a,"publication-select",json!({"content_id":id,"revision_id":rev,"expected_intent":"1","expected_generation":result["generation"]})).await;
     select.assert_ok();
     let next_request=with_review_dependencies(&app,A,&a,json!({"operation_id":uuid::Uuid::new_v4().to_string(),"expected_intent":"2","expected_generation":result["generation"]})).await;
@@ -2175,8 +2956,10 @@ async fn postgres_editorial_publication() -> Result<()> {
     let second = tree.active()?.unwrap();
     assert_ne!(first, second);
     assert_eq!(
-        std::fs::read_to_string(tree.artifact_path(second, "/fixture-publication", "redirect")?)?,
-        format!("https://a.example.test{CORRECTED}")
+        tree.retained_artifact(second, "/fixture-publication")?,
+        app::publication::tree::RetainedArtifact::Redirect(format!(
+            "https://a.example.test{CORRECTED}"
+        ))
     );
     assert!(
         std::fs::read_to_string(tree.artifact_path(second, CORRECTED, "html")?)?
@@ -2196,7 +2979,10 @@ async fn postgres_editorial_publication() -> Result<()> {
     .path()
     .to_owned();
     assert_ne!(new_media, public_media);
-    assert!(tree.artifact_path(second, &public_media, "gone")?.is_file());
+    assert!(
+        tree.retained_artifact(second, &public_media)?
+            == app::publication::tree::RetainedArtifact::Gone
+    );
     assert!(tree.artifact_path(second, &new_media, "png")?.is_file());
     if let Some(http) = &public_http {
         assert_eq!(http.request(&public_media, &[]).status, 410);
@@ -2229,10 +3015,12 @@ async fn postgres_editorial_publication() -> Result<()> {
     withdrawn.assert_ok();
     let third = tree.active()?.unwrap();
     let site_a = uuid::Uuid::parse_str(&std::env::var("SITE_A").unwrap()).unwrap();
-    assert!(tree.artifact_path(third, CORRECTED, "gone")?.is_file());
     assert!(
-        tree.artifact_path(third, "/fixture-publication", "gone")?
-            .is_file()
+        tree.retained_artifact(third, CORRECTED)? == app::publication::tree::RetainedArtifact::Gone
+    );
+    assert!(
+        tree.retained_artifact(third, "/fixture-publication")?
+            == app::publication::tree::RetainedArtifact::Gone
     );
     if let Some(http) = public_http {
         assert_eq!(http.request(CORRECTED, &[]).status, 410);
@@ -2243,7 +3031,7 @@ async fn postgres_editorial_publication() -> Result<()> {
             .scope(async || app::publication::maintenance::reclaim(site_a).await)
             .await;
         assert!(busy.unwrap_err().to_string().contains("reader lease"));
-        assert!(root.join("objects").join(first.to_string()).is_dir());
+        assert!(root.join("objects-v3").join(first.to_string()).is_dir());
         drop(http);
         let restarted = publication_http::PublicHttp::start(&root).unwrap();
         assert_eq!(restarted.request(CORRECTED, &[]).status, 410);
@@ -2272,7 +3060,7 @@ async fn postgres_editorial_publication() -> Result<()> {
     let exact = review.json()["resume_operation"].clone();
     assert_eq!(
         exact,
-        json!({"operation_id":op,"expected_intent":"3","expected_generation":previous})
+        json!({"operation_id":op,"expected_intent":"3","expected_generation":previous,"expected_dependencies":withdrawal_request["expected_dependencies"]})
     );
     let different_actor = app
         .get(format!("{CONTROL}?site={site_a}&action=publication-review"))
@@ -2296,7 +3084,7 @@ async fn postgres_editorial_publication() -> Result<()> {
     assert!(reclaimed.removed_nodes > 0);
     assert_eq!(tree.active()?, Some(third));
     for dead in [first, second, unrecorded.root] {
-        assert!(!root.join("objects").join(dead.to_string()).exists());
+        assert!(!root.join("objects-v3").join(dead.to_string()).exists());
     }
     let repeated = app
         .scope(async || app::publication::maintenance::reclaim(site_a).await)
@@ -2408,7 +3196,8 @@ async fn postgres_editorial_publication() -> Result<()> {
     println!(
         "PASS: retained route ownership and deeper site binding conflicts preserve the active generation"
     );
-    publication_recovery::run(
+    // Separate the large nested integration futures from this test frame.
+    Box::pin(publication_recovery::run(
         &app,
         &fresh,
         &control,
@@ -2416,10 +3205,10 @@ async fn postgres_editorial_publication() -> Result<()> {
         &tree,
         (id, revision),
         &old_op,
-    )
+    ))
     .await?;
 
-    public_settings::root(&app, &fresh, &tree, id, revision).await?;
+    Box::pin(public_settings::root(&app, &fresh, &tree, id, revision)).await?;
     let status = page(&app, &format!("{A}?view=operations"), Some(&fresh)).await;
     let status = props(&status)["operations"].clone();
     assert_eq!(status["publication_state"], "confirmed");
@@ -2465,8 +3254,8 @@ async fn postgres_archive_dependencies() -> Result<()> {
     assert!(tree.active()?.is_none());
     // Exercise exact counter transport above JavaScript's safe-integer range.
     app.scope(async || {
-        let conn = db::connection(&app::config::topology::Scope::Site(site).connection_name())?;
-        conn.query("UPDATE publication_state SET intent_version=9007199254740993 WHERE singleton")
+        let conn = fixture_connection(app::config::topology::Scope::Site(site))?;
+        conn.query("UPDATE publication_state SET intent_version=9007199254740993")
             .statement()
             .await?;
         Ok::<(), laravel::Error>(())
@@ -2505,7 +3294,7 @@ async fn postgres_archive_dependencies() -> Result<()> {
     let initial = tree.active()?.unwrap();
     let month = app
         .scope(async || {
-            let conn = db::connection(&app::config::topology::Scope::Site(site).connection_name())?;
+            let conn = fixture_connection(app::config::topology::Scope::Site(site))?;
             conn.query("SELECT bucket FROM publication_collections WHERE kind='archive'")
                 .scalar::<String>()
                 .await
@@ -2635,7 +3424,10 @@ async fn postgres_archive_dependencies() -> Result<()> {
     assert!(html(fourth, &archive(1))?.contains("Archive fixture 21"));
     assert!(html(fourth, &archive(2))?.contains("Corrected archived post"));
     assert!(!html(fourth, &archive(2))?.contains("Next page"));
-    assert!(tree.artifact_path(fourth, &archive(3), "gone")?.is_file());
+    assert!(
+        tree.retained_artifact(fourth, &archive(3))?
+            == app::publication::tree::RetainedArtifact::Gone
+    );
     let map = collection_xml(fourth)?;
     assert!(map.contains(&archive(1)) && map.contains(&archive(2)) && !map.contains(&archive(3)));
 
@@ -2645,7 +3437,7 @@ async fn postgres_archive_dependencies() -> Result<()> {
         assert_eq!(http.request("/news/archive-fixture-41", &[]).status, 410);
     }
     let membership=app.scope(async || {
-        let conn=db::connection(&app::config::topology::Scope::Site(site).connection_name())?;
+        let conn=fixture_connection(app::config::topology::Scope::Site(site))?;
         #[derive(db::FromRow)]
         struct Count { page:i32, count:i64 }
         let rows:Vec<Count>=conn.query("SELECT archive_page AS page,count(*) AS count FROM publication_content WHERE active_revision IS NOT NULL GROUP BY archive_page ORDER BY archive_page").select_as().await?;
@@ -2664,6 +3456,16 @@ async fn postgres_archive_dependencies() -> Result<()> {
         let preview=app::sites::binding::Binding::parse("https://preview-b.example.test/")?;
         app::sites::catalog::register(config.section::<Topology>(),SITE_B,&public,&management,Some(&preview)).await
     }).await?;
+    let drifted = page(&app, &format!("{target}&view=overview"), Some(&admin)).await;
+    assert_eq!(
+        props(&drifted)["overview"]["publication"]["status"],
+        "unknown"
+    );
+    let operations = page(&app, &format!("{target}&view=operations"), Some(&admin)).await;
+    assert_eq!(
+        props(&operations)["operations"]["publication_state"],
+        "unknown"
+    );
     let mut theme = app::themes::model::Theme::builtin();
     theme.sources.header.push_str(r#"{% for entry in entries %}<span data-entry="{{ entry.revision_id }}">{{ entry.modified_at }}</span>{% endfor %}"#);
     let theme_id = uuid::Uuid::new_v4();
@@ -2685,6 +3487,11 @@ async fn postgres_archive_dependencies() -> Result<()> {
     editorial_action(&app,&target,&admin,"theme-select",json!({"revision_id":theme_revision,"expected_intent":r["intent_version"],"expected_generation":r["active_generation"]})).await.assert_ok();
     apply_current().await;
     let themed = tree.active()?.unwrap();
+    let observed = page(&app, &format!("{target}&view=overview"), Some(&admin)).await;
+    assert_eq!(
+        props(&observed)["overview"]["publication"]["status"],
+        "confirmed"
+    );
     let (draft, old_rev) = &drafts[39];
     assert!(html(themed, "/news/")?.contains(old_rev.as_str().unwrap()));
     assert!(html(themed, &archive(1))?.contains(old_rev.as_str().unwrap()));
@@ -2779,7 +3586,7 @@ async fn postgres_transfer_source() -> Result<()> {
         source_id: String,
     }
     let media = app.scope(async || {
-        let c = db::connection("site:10000000-0000-4000-8000-000000000002")?;
+        let c = fixture_connection(app::config::topology::Scope::parse("site:10000000-0000-4000-8000-000000000002")?)?;
         c.query("SELECT s.media_id::text AS media_id,s.id::text AS source_id FROM media_sources s JOIN media_representations r ON r.source_id=s.id ORDER BY s.id LIMIT 1").select_one_as::<FixtureMedia>().await
     }).await?.expect("source fixture has prepared Media");
     let id = Uuid::new_v4();
@@ -2787,7 +3594,7 @@ async fn postgres_transfer_source() -> Result<()> {
     "kind":"post","schema_version":1,"title":"Transfer active article",
     "description":"Retained transfer projection","route":"/transfer-old",
     "language":"en","direction":"ltr","document":{"type":"doc","content":[
-      {"type":"paragraph","content":[{"type":"text","text":"Transfer active body"}]},
+      {"type":"paragraph","content":[{"type":"text","text":"Transfer active body ".repeat(128)}]},
       {"type":"mediaReference","attrs":{"mediaId":media.media_id,"sourceRevision":media.source_id,"alt":"Retained Media"}}
     ]}});
     let mut saved = editorial_action(&app, A, &signed, "content-save", draft.clone()).await;
@@ -2902,7 +3709,7 @@ async fn postgres_transfer_source() -> Result<()> {
     )?;
     let previous_root = tree.active()?.expect("confirmed source root");
     app.scope(async || {
-        let conn = db::connection("site:10000000-0000-4000-8000-000000000002")?;
+        let conn = fixture_connection(app::config::topology::Scope::parse("site:10000000-0000-4000-8000-000000000002")?)?;
         conn.query("CREATE FUNCTION fixture_stop_source_confirmation() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION 'fixture source acknowledgement interrupted'; END $$").statement().await?;
         conn.query("CREATE TRIGGER fixture_stop_source_confirmation BEFORE UPDATE OF active_generation ON publication_state FOR EACH ROW EXECUTE FUNCTION fixture_stop_source_confirmation()").statement().await?;
         Ok::<(), laravel::Error>(())
@@ -2916,7 +3723,9 @@ async fn postgres_transfer_source() -> Result<()> {
     let selected_root = tree.active()?.expect("selected prepared source root");
     assert_ne!(selected_root, previous_root);
     app.scope(async || {
-        let conn = db::connection("site:10000000-0000-4000-8000-000000000002")?;
+        let conn = fixture_connection(app::config::topology::Scope::parse(
+            "site:10000000-0000-4000-8000-000000000002",
+        )?)?;
         conn.query("DROP TRIGGER fixture_stop_source_confirmation ON publication_state")
             .statement()
             .await?;
@@ -2968,7 +3777,7 @@ async fn postgres_transfer_access_preparation() -> Result<()> {
         .await
         .assert_failed();
     app.scope(async || {
-        let site = db::connection("site:10000000-0000-4000-8000-000000000002")?;
+        let site = fixture_connection(app::config::topology::Scope::parse("site:10000000-0000-4000-8000-000000000002")?)?;
         assert_eq!(site.query("SELECT count(*) FROM accounts WHERE creation_id='40000000-0000-4000-8000-000000000009' AND administrator AND enabled").scalar::<i64>().await?, Some(1));
         assert_eq!(db::connection("control")?.query("SELECT count(*) FROM sites").scalar::<i64>().await?, Some(0));
         Ok::<(), laravel::Error>(())
@@ -3043,12 +3852,10 @@ async fn postgres_transferred_site() -> Result<()> {
             .is_err()
     );
     assert_eq!(
-        std::fs::read_to_string(tree.artifact_path(
-            generation,
-            "/relocated/transfer-old",
-            "redirect"
-        )?)?,
-        "https://transfer.example.test/relocated/transfer-active"
+        tree.retained_artifact(generation, "/relocated/transfer-old")?,
+        app::publication::tree::RetainedArtifact::Redirect(
+            "https://transfer.example.test/relocated/transfer-active".into()
+        )
     );
     let sitemap = std::fs::read_to_string(tree.artifact_path(
         generation,
@@ -3089,7 +3896,9 @@ async fn postgres_transferred_site() -> Result<()> {
                 .to_string(),
             "40000000-0000-4000-8000-000000000001"
         );
-        let site = db::connection("site:10000000-0000-4000-8000-000000000002")?;
+        let site = fixture_connection(app::config::topology::Scope::parse(
+            "site:10000000-0000-4000-8000-000000000002",
+        )?)?;
         assert!(
             site.query("SELECT count(*) FROM accounts WHERE shared_installation_id IS NOT NULL")
                 .scalar::<i64>()
@@ -3161,7 +3970,7 @@ async fn postgres_transferred_site() -> Result<()> {
         .to_owned();
     let selected = page(&app, &target, Some(&control)).await;
     let original = app.scope(async || {
-        let conn=db::connection("site:10000000-0000-4000-8000-000000000002")?;
+        let conn=fixture_connection(app::config::topology::Scope::parse("site:10000000-0000-4000-8000-000000000002")?)?;
         conn.query("SELECT jsonb_build_object('id',id::text,'epoch',epoch::text,'installation',shared_installation_id::text,'credential',shared_credential_id::text) FROM accounts WHERE enabled AND local_credential_id IS NULL AND shared_installation_id IS NOT NULL ORDER BY id LIMIT 1").scalar::<Value>().await?.ok_or_else(|| laravel::Error::msg("Missing retained foreign account fixture"))
     }).await?;
     let account = props(&selected)["accounts"]
@@ -3206,7 +4015,7 @@ async fn postgres_transferred_site() -> Result<()> {
     assert_eq!(props(&member)["actor"]["id"], account["id"]);
     assert_eq!(props(&member)["actor"]["grants"], account["grants"]);
     app.scope(async || {
-        let conn=db::connection("site:10000000-0000-4000-8000-000000000002")?;
+        let conn=fixture_connection(app::config::topology::Scope::parse("site:10000000-0000-4000-8000-000000000002")?)?;
         let id=original["id"].as_str().unwrap();
         let history: Value=db::query!(conn,"SELECT jsonb_build_object('id',account_id::text,'epoch',account_epoch::text,'installation',installation_id::text,'credential',credential_id::text) FROM account_shared_link_history WHERE account_id={id}::bigint AND reason='explicit_recovery' ORDER BY account_epoch DESC LIMIT 1").scalar().await?.expect("retained original shared reference");
         assert_eq!(history,original);

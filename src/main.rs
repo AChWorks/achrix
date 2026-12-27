@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MPL-2.0
-use app::config::topology::{Scope, Topology};
+use app::config::topology::{DatabaseTarget, Topology};
 use laravel::{Error, Result, config::Env};
 use std::{io::Read, path::PathBuf, process::ExitCode};
 
@@ -22,13 +22,17 @@ fn run() -> Result<ExitCode> {
         println!("{}", serde_json::to_string(&preview)?);
         return Ok(ExitCode::SUCCESS);
     }
-    if args.as_slice() == ["--probe-install-database"] {
+    if args.as_slice() == ["--probe-install-database"]
+        || args.as_slice() == ["--probe-install-runtime"]
+    {
         let mut dsn = String::new();
         std::io::stdin().read_to_string(&mut dsn)?;
-        println!(
-            "{}",
-            serde_json::to_string(&app::lifecycle::installation_database_probe(&dsn)?)?
-        );
+        let identity = if args[0] == "--probe-install-runtime" {
+            app::lifecycle::installation_runtime_probe(&dsn)?
+        } else {
+            app::lifecycle::installation_database_probe(&dsn)?
+        };
+        println!("{}", serde_json::to_string(&identity)?);
         return Ok(ExitCode::SUCCESS);
     }
     let env = Env::from_process();
@@ -41,8 +45,10 @@ fn run() -> Result<ExitCode> {
         .iter()
         .find(|arg| !arg.starts_with('-'))
         .map(String::as_str);
-    let site_plan = matches!(command, Some("achrix:capture-site" | "achrix:restore-site"))
-        && args.iter().any(|arg| arg == "--plan");
+    let site_plan = matches!(
+        command,
+        Some("achrix:capture-site" | "achrix:restore-site" | "achrix:move-site-placement")
+    ) && args.iter().any(|arg| arg == "--plan");
     let offline_site = !site_plan
         && matches!(
             command,
@@ -60,7 +66,20 @@ fn run() -> Result<ExitCode> {
         && env.get::<String>("ACHRIX_OFFLINE_MIGRATION").as_deref() == Some("1");
     // Keep this guard until the entire application invocation exits. The
     // shorter host lifecycle lock still serializes migration/setup phases.
-    let _runtime = app::lifecycle::runtime_lease(&path, offline_site || offline_migration)?;
+    let restore = offline_site && command == Some("achrix:restore-site");
+    let scoped_maintenance = !site_plan
+        && matches!(
+            command,
+            Some("achrix:capture-site" | "achrix:move-site-placement")
+        );
+    let _runtime = if restore {
+        None
+    } else {
+        Some(app::lifecycle::runtime_lease(
+            &path,
+            (offline_site && !scoped_maintenance) || offline_migration,
+        )?)
+    };
     let migration = args
         .iter()
         .any(|arg| matches!(arg.as_str(), "migrate" | "migrate:status"));
@@ -75,10 +94,10 @@ fn run() -> Result<ExitCode> {
         ));
     }
     let target = match (migration, env.get::<String>("ACHRIX_MIGRATION_TARGET")) {
-        (true, Some(value)) => Some(Scope::parse(&value)?),
+        (true, Some(value)) => Some(DatabaseTarget::parse(&value)?),
         (true, None) => {
             return Err(Error::msg(
-                "Set ACHRIX_MIGRATION_TARGET to control or site:<UUID>",
+                "Set ACHRIX_MIGRATION_TARGET to control or site-pool:<UUID>",
             ));
         }
         (false, Some(_)) => {
@@ -100,6 +119,7 @@ fn run() -> Result<ExitCode> {
             )
         });
     let lifecycle = offline_site
+        || scoped_maintenance
         || site_plan
         || migration
         || args.iter().any(|arg| {
@@ -108,7 +128,7 @@ fn run() -> Result<ExitCode> {
                 "achrix:register-site" | "achrix:bootstrap-admin"
             )
         });
-    let _lock = if lifecycle {
+    let _lock = if lifecycle && !restore {
         Some(app::lifecycle::lock(&path)?)
     } else {
         None
@@ -125,6 +145,14 @@ fn run() -> Result<ExitCode> {
             "Protected topology changed; run setup again to review the current targets",
         ));
     }
+    if restore {
+        let executable = std::env::current_exe()
+            .map_err(|e| Error::msg(format!("Cannot locate current AChrix executable: {e}")))?;
+        return Ok(app::app::configure_restore(env, topology, path, executable)?.run());
+    }
+    if scoped_maintenance {
+        return Ok(app::app::configure_scoped_maintenance(env, topology, path)?.run());
+    }
     if offline_site {
         return Ok(app::app::configure_offline(env, topology, path)?.run());
     }
@@ -132,6 +160,9 @@ fn run() -> Result<ExitCode> {
         let executable = std::env::current_exe()
             .map_err(|e| Error::msg(format!("Cannot locate current AChrix executable: {e}")))?;
         return Ok(app::app::configure_setup(env, topology, path, executable)?.run());
+    }
+    if command.is_none() || command == Some("serve") {
+        return Ok(app::app::configure_serving(env, topology, path)?.run());
     }
     Ok(app::app::configure(env, topology, target, migration, path)?.run())
 }

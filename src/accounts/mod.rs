@@ -28,7 +28,7 @@ pub(crate) use shared_sites::reconcile_registered_site;
 
 use crate::{
     config::topology::{Scope, Topology, parse_id},
-    sites::{catalog, ownership},
+    sites::catalog,
 };
 use laravel::{Error, Result, db};
 use uuid::Uuid;
@@ -115,18 +115,16 @@ impl Account {
 // Only the requested site's database is acquired; catalog resolution does
 // not open other sites. Reuse the installed ownership/readiness check so a
 // stale or incorrect physical connection never becomes an account authority.
-async fn connection(scope: Scope) -> Result<db::Connection> {
+async fn connection(scope: Scope) -> Result<crate::sites::data::Data> {
+    crate::sites::data::Data::registered(scope).await
+}
+
+// Control remains independently owned. Preserve its readiness check for
+// direct catalog/credential observations as well as transactional callers.
+async fn control_connection() -> Result<db::Connection> {
     let config = laravel::config();
-    let topology = config.section::<Topology>();
-    if let Scope::Site(id) = scope
-        && !catalog::find(&id.to_string())
-            .await?
-            .is_some_and(|s| s.enabled)
-    {
-        return Err(laravel::abort(404));
-    }
-    ownership::verify_ready(topology, scope).await?;
-    db::connection(&scope.connection_name())
+    crate::sites::ownership::verify_ready(config.section::<Topology>(), Scope::Control).await?;
+    db::connection("control")
 }
 
 fn installation() -> Uuid {
@@ -140,14 +138,19 @@ fn conflict() -> Error {
 }
 
 async fn account_by_id(scope: Scope, id: i64) -> Result<Option<Account>> {
-    let conn = connection(scope).await?;
+    connection(scope)
+        .await?
+        .read(async |conn| account_by_id_on(conn, id).await)
+        .await
+}
+
+async fn account_by_id_on(conn: &db::Connection, id: i64) -> Result<Option<Account>> {
     db::query!(conn, "SELECT id, creation_id::text AS creation_id, local_credential_id::text AS local_credential_id, shared_installation_id::text AS shared_installation_id, shared_credential_id::text AS shared_credential_id, enabled, epoch, administrator, content_read, draft_edit, theme_author FROM accounts WHERE id={id}").select_one_as().await
 }
 
-// Reuse the existing per-owned-database creation gate for short account
-// mutation transactions. Reads and password hashing remain outside it.
-// This is not an installation-wide lock: each physical owner is independent.
-pub(crate) async fn lock_mutation(tx: &mut db::Transaction<'_>) -> Result<()> {
+// Short domain mutation gates retain current authority. Site gates now
+// lock the owning enrollment row; Control keeps its installation gate.
+pub(crate) async fn lock_control_mutation(tx: &mut db::Transaction<'_>) -> Result<()> {
     tx.query("SELECT singleton FROM achrix_ownership WHERE singleton FOR UPDATE")
         .scalar::<bool>()
         .await?
@@ -168,7 +171,7 @@ pub(crate) enum SiteCapability {
     Publish,
 }
 
-pub(crate) async fn site_connection(id: Uuid) -> Result<db::Connection> {
+pub(crate) async fn site_connection(id: Uuid) -> Result<crate::sites::data::Data> {
     connection(Scope::Site(id)).await
 }
 
@@ -185,7 +188,10 @@ pub(crate) async fn authorize_site(
         return Err(laravel::abort(403));
     }
     let current = actor.current().await?.ok_or_else(|| laravel::abort(403))?;
-    let grants = current.grants();
+    require_capability(current.grants(), capability)
+}
+
+fn require_capability(grants: Grants, capability: SiteCapability) -> Result<()> {
     let allowed = match capability {
         SiteCapability::ReadContent => grants.can_read(),
         SiteCapability::EditDraft => grants.can_edit_draft(),
@@ -201,13 +207,44 @@ pub(crate) async fn authorize_site(
     }
 }
 
+/// Read-only owning domain operation. The selected site is freshly admitted
+/// by Data (current placement, physical fence, runtime role and RLS, history).
+/// A site principal's current account and credential are observed on that
+/// same connection before the dependent data read. Control still authorizes
+/// independently; shared credentials still resolve in Control. No authority
+/// is cached between reads. Never use this to replace mutation admission.
+pub(crate) async fn read_site<T>(
+    actor: &Principal,
+    site: Uuid,
+    capability: SiteCapability,
+    callback: impl AsyncFnOnce(&db::Connection) -> Result<T>,
+) -> Result<T> {
+    let target = Scope::Site(site);
+    if actor.scope() == Scope::Control {
+        authorize_management(actor, target).await?;
+    } else if actor.scope() != target || !actor.current_installation() {
+        return Err(laravel::abort(403));
+    }
+    site_connection(site)
+        .await?
+        .read(async |conn| {
+            if actor.scope() == target {
+                let current = actor
+                    .current_on(conn)
+                    .await?
+                    .ok_or_else(|| laravel::abort(403))?;
+                require_capability(current.grants(), capability)?;
+            }
+            callback(conn).await
+        })
+        .await
+}
+
 pub(crate) async fn admit_site_mutation(
-    tx: &mut db::Transaction<'_>,
     actor: &Principal,
     id: Uuid,
     capability: SiteCapability,
 ) -> Result<()> {
-    lock_mutation(tx).await?;
     if !catalog::find(&id.to_string())
         .await?
         .is_some_and(|site| site.enabled)
@@ -230,7 +267,7 @@ pub(crate) async fn host_operator_identity(
         ));
     }
     Ok(serde_json::json!({
-        "scope": scope.connection_name(),
+        "scope": scope.key(),
         "account": actor.account_id(),
         "credential": actor.credential_id()?
     }))

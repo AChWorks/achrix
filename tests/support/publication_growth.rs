@@ -5,7 +5,7 @@ use super::{
     Application, CONTROL, SITE_B, TestResponse, application, editorial_action, login, page, props,
     publication_http, with_review_dependencies, workspace_identity,
 };
-use app::publication::tree::Tree;
+use app::publication::tree::{RetainedArtifact, Tree};
 use laravel::{Result, testing::MakesHttpRequests};
 use serde_json::{Value, json};
 use std::{
@@ -400,14 +400,39 @@ pub(super) async fn run() -> Result<()> {
         let start = Instant::now();
         let mut intent = review["intent_version"].clone();
         let generation = review["active_generation"].clone();
-        for (n, id, head) in subset {
+        for (index, (n, id, head)) in subset.iter().enumerate() {
             let draft = json!({"operation_id":Uuid::new_v4().to_string(),"content_id":id,"expected_head":head,
                 "kind":"post","schema_version":1,"title":format!("Growth {n}"),"description":"Synthetic description",
                 "route":format!("/growth-{n}"),"language":"en","direction":"ltr","document":replacement_doc});
+            if index == 0 {
+                *queries.lock().unwrap() = Queries::default();
+            }
             let saved = editorial_action(&app, &address, &admin, "content-save", draft).await;
+            if index == 0 {
+                let save_queries = std::mem::take(&mut *queries.lock().unwrap());
+                println!(
+                    "Growth shared save: {label} all_calls={}",
+                    save_queries.total
+                );
+            }
             saved.assert_ok();
             assert_eq!(saved.json()["status"], "saved");
             let selected=editorial_action(&app,&address,&admin,"publication-select",json!({"content_id":id,"revision_id":saved.json()["receipt"]["revision_id"],"expected_intent":intent,"expected_generation":generation})).await;
+            if index == 0 {
+                let select_queries = std::mem::take(&mut *queries.lock().unwrap());
+                println!(
+                    "Growth shared select: {label} all_calls={}",
+                    select_queries.total
+                );
+                assert_eq!(
+                    select_queries.count("WHERE r.content_id=c.id AND r.id=COALESCE"),
+                    1
+                );
+                assert_eq!(
+                    select_queries.count("SELECT kind FROM editorial_content WHERE id="),
+                    0
+                );
+            }
             selected.assert_ok();
             intent = selected.json()["intent_version"].clone();
         }
@@ -466,7 +491,7 @@ pub(super) async fn run() -> Result<()> {
                 Some(inode(active, "/news/growth-1", "html")?),
                 first_changed_inode
             );
-            assert!(tree.artifact_path(active, &image_route, "gone")?.is_file());
+            assert!(tree.retained_artifact(active, &image_route)? == RetainedArtifact::Gone);
             for (n, _, _) in &shared_posts {
                 let html = read(active, &format!("/news/growth-{n}"), "html")?;
                 assert!(html.contains(&replacement) && !html.contains(&source));

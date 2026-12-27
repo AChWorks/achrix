@@ -15,6 +15,7 @@ import http.client
 import ipaddress
 import json
 import re
+import shlex
 import socket
 import os
 import stat
@@ -92,7 +93,28 @@ def location(path, content):
             f'    location ^~ {literal(path + "/")} {{\n{content}\n    }}']
 
 
-def render(bindings, backend_port, publication, profile, certificates, listen_addresses):
+def gzip_static_available(nginx, *, runner=subprocess.run):
+    """Observe the optional built-in module on the selected native binary.
+
+    Missing or unobservable support preserves the existing identity profile.
+    Exact candidate/host configuration checks remain authoritative.
+    """
+    if nginx is None:
+        return False
+    try:
+        result = runner([str(nginx), "-V"], capture_output=True, check=False)
+        if result.returncode != 0:
+            return False
+        for line in ((result.stdout or b"") + b"\n" + (result.stderr or b"")).decode(errors="replace").splitlines():
+            if line.startswith("configure arguments:"):
+                return "--with-http_gzip_static_module" in shlex.split(line.split(":", 1)[1])
+    except (OSError, ValueError):
+        pass
+    return False
+
+
+def render(bindings, backend_port, publication, profile, certificates, listen_addresses,
+           *, gzip_static=False):
     """Return an http-context include; all inputs are explicit reviewed data.
 
     Native registration still owns the binding claims. Longer, segment-bound
@@ -136,6 +158,10 @@ def render(bindings, backend_port, publication, profile, certificates, listen_ad
                   f'    ssl_certificate_key {path_literal(key)};',
                   f'    if ($http_host !~* {literal(host_pattern)}) {{ return 404; }}']
         if 'public' in group:
+            if gzip_static:
+                # Static selection only; no dynamic gzip or change to the
+                # host's existing proxied compression policy.
+                lines += ['    gzip_static on;', '    gzip_vary on;']
             lines += location(group['public'], public)
             lines.append(f'    include {path_literal(profile / "static-location.conf")};')
         if 'management' in group:
@@ -675,7 +701,8 @@ def plan(bindings, backend_port, publication, profile, certificates, listen_addr
     # one. Leave issuance and the actual shared-service review to the owner.
     config = None
     if all(item["state"] == "verified" for item in certificates_review):
-        config = render(bindings, backend_port, publication, profile, certificates, addresses)
+        config = render(bindings, backend_port, publication, profile, certificates, addresses,
+                        gzip_static=gzip_static_available(nginx))
     config_check = check_rendered_configuration(config, nginx, module) if config and nginx else {"state": "not-checked", "shared_configuration_verified": False}
     service = None
     if service_unit is not None:

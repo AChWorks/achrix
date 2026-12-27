@@ -73,10 +73,16 @@ pub(crate) async fn issue(
         .map(parse_id)
         .transpose()?
         .map(|v| v.to_string());
-    let theme = store::value(&conn, revision.as_deref()).await?;
+    let (theme, settings_revision) = conn
+        .read(async |conn| {
+            Ok((
+                store::value(conn, revision.as_deref()).await?,
+                settings::heads(conn).await?.intended_revision,
+            ))
+        })
+        .await?;
     // Diagnose malformed saved source before admitting a preview.
     render::Compiled::new(theme)?;
-    let settings_revision = settings::heads(&conn).await?.intended_revision;
     let (content_id, content_revision) = match (&request.content_id, &request.content_revision) {
         (None, None) => (None, None),
         (Some(id), Some(rev)) => {
@@ -90,7 +96,7 @@ pub(crate) async fn issue(
     let token = format!("{}{}", Uuid::new_v4().simple(), Uuid::new_v4().simple());
     let digest = crate::digest::bytes(token.as_bytes());
     let site_id = site.to_string();
-    let scope = actor.scope().connection_name();
+    let scope = actor.scope().key();
     let account = actor.account_id();
     let (auth, hash_revision) = accounts::preview_identity(actor);
     let source_session = session.id();
@@ -171,10 +177,14 @@ pub(crate) async fn serve(site: Uuid, origin: &Binding, request: &Request) -> Re
         return Err(laravel::abort(404));
     }
     let conn = accounts::site_connection(site).await?;
-    let theme = store::value(&conn, ticket.theme_revision.as_deref()).await?;
+    let theme = conn
+        .read(async |conn| store::value(conn, ticket.theme_revision.as_deref()).await)
+        .await?;
     let base = url::Url::parse(&format!("{}/p/{token}/", origin.origin()))?;
     if tail.is_empty() {
-        let settings = settings::value(&conn, ticket.settings_revision.as_deref()).await?;
+        let settings = conn
+            .read(async |conn| settings::value(conn, ticket.settings_revision.as_deref()).await)
+            .await?;
         let presentation = render::Presentation::isolated(
             &public,
             &settings,

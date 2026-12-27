@@ -14,6 +14,7 @@ pub struct PublicHttp {
     child: Child,
     work: tempfile::TempDir,
     port: u16,
+    gzip_static: bool,
 }
 
 pub struct Response {
@@ -33,12 +34,27 @@ impl Response {
 
 impl PublicHttp {
     pub fn start(root: &Path) -> Option<Self> {
+        Self::start_profile(root, true)
+    }
+
+    fn start_profile(root: &Path, compression: bool) -> Option<Self> {
         let binary = std::env::var_os("ACHRIX_TEST_NGINX");
         let module = std::env::var_os("ACHRIX_TEST_NJS_MODULE");
         if binary.is_none() && module.is_none() {
             return None;
         }
         let binary = binary.expect("ACHRIX_TEST_NGINX required");
+        let version = Command::new(&binary).arg("-V").output().unwrap();
+        assert!(version.status.success());
+        let gzip_static = compression
+            && String::from_utf8_lossy(&version.stderr)
+                .split_whitespace()
+                .any(|arg| arg == "--with-http_gzip_static_module");
+        let compression_config = if gzip_static {
+            "gzip_static on; gzip_vary on;"
+        } else {
+            ""
+        };
         let module = PathBuf::from(module.expect("ACHRIX_TEST_NJS_MODULE required"));
         let profile = Path::new(env!("CARGO_MANIFEST_DIR")).join("profiles/nginx");
         let work = tempfile::tempdir().unwrap();
@@ -70,6 +86,7 @@ http {{
     js_import achrix from "{profile}/publication.js";
     server {{
         listen 127.0.0.1:{port};
+        {compression_config}
         location / {{
             set $achrix_publication_root "{root}";
             add_header Cache-Control "no-cache" always;
@@ -112,7 +129,12 @@ http {{
             .stderr(Stdio::null())
             .spawn()
             .unwrap();
-        let mut server = Self { child, work, port };
+        let mut server = Self {
+            child,
+            work,
+            port,
+            gzip_static,
+        };
         for _ in 0..100 {
             if TcpListener::bind(("127.0.0.1", port)).is_err()
                 && std::net::TcpStream::connect(("127.0.0.1", port)).is_ok()
@@ -186,4 +208,201 @@ impl Drop for PublicHttp {
             let _ = self.child.wait();
         }
     }
+}
+
+#[test]
+fn native_generation_bound_gzip() -> laravel::Result<()> {
+    use app::publication::tree::{Artifact, Tree};
+    use app::themes::model::AssetKind;
+    use sha2::{Digest, Sha256};
+    use std::{collections::BTreeMap, io::Read};
+    if std::env::var_os("ACHRIX_TEST_NGINX").is_none()
+        && std::env::var_os("ACHRIX_TEST_NJS_MODULE").is_none()
+    {
+        return Ok(());
+    }
+    let work = tempfile::tempdir()?;
+    let root = work.path().join("publication");
+    fs::create_dir(&root)?;
+    let tree = Tree::new(root.clone())?;
+    let original = "<article>متن فارسی and English</article>"
+        .repeat(512)
+        .into_bytes();
+    let changed = "<article>New exact public content</article>"
+        .repeat(512)
+        .into_bytes();
+    let svg = ("<svg xmlns=\"http://www.w3.org/2000/svg\">".to_owned()
+        + &"<text>public</text>".repeat(512)
+        + "</svg>")
+        .into_bytes();
+    let svg_source = work.path().join("source.svg");
+    fs::write(&svg_source, &svg)?;
+    let digest = Sha256::digest(&svg)
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect::<String>();
+    let first = tree.stage(
+        None,
+        BTreeMap::from([
+            ("/article".into(), Artifact::Html(original.clone())),
+            ("/tiny".into(), Artifact::Text(b"tiny".to_vec())),
+            (
+                "/icon.svg".into(),
+                Artifact::ThemeAsset {
+                    path: svg_source,
+                    kind: AssetKind::Svg,
+                    policy: Some("default-src 'none';".into()),
+                    digest,
+                    bytes: svg.len() as i64,
+                },
+            ),
+        ]),
+    )?;
+    tree.activate(None, first.root)?;
+    let body = tree.artifact_path(first.root, "/article", "html")?;
+    let gz = fs::read(body.with_extension("html.gz"))?;
+    let plain = PublicHttp::start_profile(&root, false).expect("selected Nginx");
+    let response = plain.request("/article", &["--header", "Accept-Encoding: gzip"]);
+    assert_eq!(response.body, original);
+    assert_eq!(response.header("content-encoding"), None);
+    drop(plain);
+    let public = PublicHttp::start(&root).expect("selected Nginx");
+    let check = |expected: &[u8], encoded: &[u8]| {
+        for coding in ["identity", "gzip;q=0", "br"] {
+            let header = format!("Accept-Encoding: {coding}");
+            let r = public.request("/article", &["--header", &header]);
+            assert_eq!(r.status, 200);
+            assert_eq!(r.body, expected);
+            assert_eq!(r.header("content-encoding"), None);
+            if public.gzip_static {
+                assert_eq!(r.header("vary"), Some("Accept-Encoding"));
+            }
+        }
+        let r = public.request("/article", &["--header", "Accept-Encoding: gzip"]);
+        assert_eq!(r.status, 200);
+        assert_eq!(r.header("cache-control"), Some("no-cache"));
+        assert_eq!(r.header("etag"), None);
+        assert!(r.header("content-type").unwrap().starts_with("text/html"));
+        if public.gzip_static {
+            assert_eq!(r.header("content-encoding"), Some("gzip"));
+            assert_eq!(r.header("vary"), Some("Accept-Encoding"));
+            assert_eq!(r.body, encoded);
+            let mut decoded = Vec::new();
+            flate2::read::GzDecoder::new(r.body.as_slice())
+                .read_to_end(&mut decoded)
+                .unwrap();
+            assert_eq!(decoded, expected);
+            let r = public.request(
+                "/article",
+                &[
+                    "--header",
+                    "Accept-Encoding: gzip",
+                    "--header",
+                    "Range: bytes=5-20",
+                ],
+            );
+            assert_eq!(r.status, 206);
+            assert_eq!(r.body, encoded[5..21]);
+            assert_eq!(r.header("content-encoding"), Some("gzip"));
+            assert_eq!(
+                r.header("content-range"),
+                Some(format!("bytes 5-20/{}", encoded.len()).as_str())
+            );
+            let r = public.request("/article", &["--head", "--header", "Accept-Encoding: gzip"]);
+            assert_eq!(r.status, 200);
+            assert_eq!(
+                r.header("content-length"),
+                Some(encoded.len().to_string().as_str())
+            );
+        } else {
+            assert_eq!(r.body, expected);
+            assert_eq!(r.header("content-encoding"), None);
+        }
+        let r = public.request("/article", &["--header", "Range: bytes=5-20"]);
+        assert_eq!(r.status, 206);
+        assert_eq!(r.body, expected[5..21]);
+        let r = public.request("/tiny", &["--header", "Accept-Encoding: gzip"]);
+        assert_eq!(r.body, b"tiny");
+        assert_eq!(r.header("content-encoding"), None);
+        let r = public.request("/icon.svg", &["--header", "Accept-Encoding: gzip"]);
+        assert_eq!(
+            r.header("content-security-policy"),
+            Some("default-src 'none';")
+        );
+        assert_eq!(r.header("content-type"), Some("image/svg+xml"));
+        if public.gzip_static {
+            assert_eq!(r.header("content-encoding"), Some("gzip"));
+            let mut decoded = Vec::new();
+            flate2::read::GzDecoder::new(r.body.as_slice())
+                .read_to_end(&mut decoded)
+                .unwrap();
+            assert_eq!(decoded, svg);
+        } else {
+            assert_eq!(r.body, svg);
+        }
+    };
+    check(&original, &gz);
+    let second = tree.stage(
+        Some(first.root),
+        BTreeMap::from([("/article".into(), Artifact::Html(changed.clone()))]),
+    )?;
+    let second_gzip = fs::read(
+        tree.artifact_path(second.root, "/article", "html")?
+            .with_extension("html.gz"),
+    )?;
+    tree.activate(Some(first.root), second.root)?;
+    check(&changed, &second_gzip);
+    let r = public.request(
+        "/article",
+        &[
+            "--header",
+            "Accept-Encoding: gzip",
+            "--header",
+            "If-Modified-Since: Sat, 01 Jan 2100 00:00:00 GMT",
+        ],
+    );
+    assert_eq!(r.status, 200);
+    assert_eq!(
+        &r.body,
+        if public.gzip_static {
+            &second_gzip
+        } else {
+            &changed
+        }
+    );
+    let third = tree.stage(
+        Some(second.root),
+        BTreeMap::from([
+            ("/article".into(), Artifact::Gone),
+            (
+                "/redirect".into(),
+                Artifact::Redirect("https://example.test/".into()),
+            ),
+        ]),
+    )?;
+    tree.activate(Some(second.root), third.root)?;
+    assert_eq!(
+        public
+            .request("/article", &["--header", "Accept-Encoding: gzip"])
+            .status,
+        410
+    );
+    assert_eq!(
+        public
+            .request("/redirect", &["--header", "Accept-Encoding: gzip"])
+            .status,
+        308
+    );
+    assert_eq!(
+        public
+            .request("/missing", &["--header", "Accept-Encoding: gzip"])
+            .status,
+        404
+    );
+    assert_eq!(fs::read(body.with_extension("html.gz"))?, gz);
+    println!(
+        "PASS: actual native identity/optional gzip negotiation (gzip_static={}), encoded and identity ranges, generation switch and withdrawal",
+        public.gzip_static
+    );
+    Ok(())
 }

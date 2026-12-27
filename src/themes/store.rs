@@ -76,10 +76,12 @@ pub(crate) async fn verify_capture(site: Uuid) -> Result<()> {
         kind: String,
         byte_count: i64,
     }
-    let connection = db::connection(&crate::config::topology::Scope::Site(site).connection_name())?;
-    let rows: Vec<Retained> = connection
-        .query("SELECT digest,kind,byte_count FROM theme_assets")
-        .select_as()
+    let rows: Vec<Retained> = crate::sites::data::Data::lifecycle(site)?
+        .read(async |conn| {
+            conn.query("SELECT digest,kind,byte_count FROM theme_assets")
+                .select_as()
+                .await
+        })
         .await?;
     if rows.is_empty() {
         return Ok(());
@@ -227,7 +229,7 @@ pub(crate) async fn value(conn: &db::Connection, revision: Option<&str>) -> Resu
     Ok(value_with_identity(conn, revision).await?.1)
 }
 pub(crate) async fn intended(conn: &db::Connection) -> Result<Option<String>> {
-    conn.query("SELECT intended_revision::text FROM theme_state WHERE singleton")
+    conn.query("SELECT intended_revision::text FROM theme_state")
         .scalar::<Option<String>>()
         .await
         .map(Option::flatten)
@@ -256,14 +258,26 @@ pub struct History {
     pub actor_key: String,
     pub created_at: String,
 }
+/// A lightweight selected-site appearance observation for Theme authors.
+/// These are recorded identities, not a public serving-health assertion.
+#[derive(Debug, Serialize, db::FromRow)]
+pub struct Appearance {
+    pub active_generation: Option<String>,
+    pub active_revision: Option<String>,
+    pub active_theme_id: Option<String>,
+    pub active_theme_name: Option<String>,
+    pub intended_revision: Option<String>,
+    pub intended_theme_id: Option<String>,
+    pub intended_theme_name: String,
+}
 #[derive(Debug, Serialize)]
 pub struct View {
     pub themes: Page<Summary>,
     pub head_revision: Option<String>,
     pub revision: Option<Revision>,
     pub builtin: Option<Theme>,
-    pub intended_revision: Option<String>,
-    pub active_revision: Option<String>,
+    #[serde(flatten)]
+    pub appearance: Appearance,
     pub preview_address: Option<String>,
     pub history: Page<History>,
 }
@@ -276,28 +290,27 @@ pub async fn view(
     history_after: Option<&str>,
     size: i64,
 ) -> Result<View> {
-    accounts::authorize_site(actor, site, SiteCapability::AuthorTheme).await?;
-    let conn = accounts::site_connection(site).await?;
+    accounts::read_site(actor, site, SiteCapability::AuthorTheme, async |conn| {
     let after = after.map(id).transpose()?;
     let fetch = editorial::page_fetch(size)?;
     let themes:Vec<Summary>=db::query!(conn,"SELECT t.id::text AS theme_id,t.head_revision::text AS head_revision,r.name,t.created_at::text AS created_at FROM themes t JOIN theme_revisions r ON r.id=t.head_revision WHERE ({after}::uuid IS NULL OR t.id>{after}::uuid) ORDER BY t.id LIMIT {fetch}").select_as().await?;
     let (head_revision, selected, history) = if let Some(theme) = theme {
         let theme = id(theme)?;
-        let head = head(&conn, &theme)
+        let head = head(conn, &theme)
             .await?
             .ok_or_else(|| laravel::abort(404))?;
         let selected = revision
             .map(id)
             .transpose()?
             .unwrap_or_else(|| head.clone());
-        let selected = row(&conn, &selected)
+        let selected = row(conn, &selected)
             .await?
             .filter(|r| r.theme_id == theme)
             .ok_or_else(|| laravel::abort(404))?
             .verified()?;
         let cursor = history_after.map(id).transpose()?;
         if let Some(cursor) = &cursor
-            && !row(&conn, cursor)
+            && !row(conn, cursor)
                 .await?
                 .is_some_and(|r| r.theme_id == theme)
         {
@@ -322,14 +335,18 @@ pub async fn view(
             },
         )
     };
-    let active_revision=conn.query("SELECT g.theme_revision::text FROM publication_state s JOIN publication_generations g ON g.id=s.active_generation WHERE s.singleton").scalar::<Option<String>>().await?.flatten();
+    let builtin = Theme::builtin();
+    let name = &builtin.name;
+    // Read both exact revision names in one statement, independent of the
+    // current page of saved heads. A null active revision is built-in only
+    // when an actual generation has been recorded.
+    let appearance:Appearance=db::query!(conn,"SELECT p.active_generation::text AS active_generation,g.theme_revision::text AS active_revision,a.theme_id::text AS active_theme_id,CASE WHEN p.active_generation IS NULL THEN NULL WHEN g.theme_revision IS NULL THEN {name} ELSE a.name END AS active_theme_name,t.intended_revision::text AS intended_revision,i.theme_id::text AS intended_theme_id,CASE WHEN t.intended_revision IS NULL THEN {name} ELSE i.name END AS intended_theme_name FROM publication_state p JOIN theme_state t ON t.site_id=p.site_id LEFT JOIN publication_generations g ON g.site_id=p.site_id AND g.id=p.active_generation LEFT JOIN theme_revisions a ON a.site_id=p.site_id AND a.id=g.theme_revision LEFT JOIN theme_revisions i ON i.site_id=p.site_id AND i.id=t.intended_revision").select_one_as().await?.ok_or_else(||Error::msg("Missing Theme appearance state"))?;
     Ok(View {
         themes: editorial::page(themes, size, |r| &r.theme_id),
         head_revision,
-        builtin: selected.is_none().then(Theme::builtin),
+        builtin: selected.is_none().then_some(builtin),
         revision: selected,
-        intended_revision: intended(&conn).await?,
-        active_revision,
+        appearance,
         preview_address: crate::sites::catalog::find(&site.to_string())
             .await?
             .map(|s| s.preview_binding())
@@ -338,6 +355,7 @@ pub async fn view(
             .map(|b| b.address()),
         history,
     })
+    }).await
 }
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -357,30 +375,39 @@ async fn save_inner(
     actor: &Principal,
     site: Uuid,
     request: Save,
+    lease: std::sync::Arc<File>,
     staged: Vec<bundle::StagedAsset>,
 ) -> Result<Saved> {
-    accounts::authorize_site(actor, site, SiteCapability::AuthorTheme).await?;
     let theme = id(&request.theme_id)?;
     let revision = id(&request.revision_id)?;
     let parent = request.expected_head.as_deref().map(id).transpose()?;
     request.source.validate()?;
     let source = serde_json::to_string(&request.source)?;
     let digest = crate::digest::bytes(source.as_bytes());
-    let root = task::spawn_blocking(move || root(site, true)).await??;
+    let root_lease = lease.clone();
+    let root = task::spawn_blocking(move || {
+        let _lease = root_lease;
+        root(site, true)
+    })
+    .await??;
     let key = accounts::site_actor_key(actor);
     let conn = accounts::site_connection(site).await?;
-    conn.transaction(async|tx|{
-        accounts::admit_site_mutation(tx,actor,site,SiteCapability::AuthorTheme).await?;
+    conn.transaction(async |conn, tx|{
+        accounts::admit_site_mutation(actor,site,SiteCapability::AuthorTheme).await?;
         let outcome=|status|Saved{status,theme_id:theme.clone(),revision_id:revision.clone()};
-        if let Some(existing)=row(&conn,&revision).await?{
+        if let Some(existing)=row(conn,&revision).await?{
             return Ok(outcome(if existing.theme_id==theme&&existing.parent_revision==parent&&
                 existing.actor_key==key&&existing.digest==digest&&existing.source==source{"replayed"}else{"operation_conflict"}));
         }
-        let actual=head(&conn,&theme).await?;
+        let actual=head(conn,&theme).await?;
         if actual!=parent{return Ok(outcome("head_conflict"));}
         for asset in staged{
             let root=root.clone();
-            let retained=task::spawn_blocking(move||persist(&root,asset)).await??;
+            let lease=lease.clone();
+            let retained=task::spawn_blocking(move|| {
+                let _lease=lease;
+                persist(&root,asset)
+            }).await??;
             register(tx,&retained).await?;
         }
         verify_assets(tx,&root,&request.source).await?;
@@ -391,7 +418,9 @@ async fn save_inner(
     }).await
 }
 pub async fn save(actor: &Principal, site: Uuid, request: Save) -> Result<Saved> {
-    save_inner(actor, site, request, vec![]).await
+    accounts::authorize_site(actor, site, SiteCapability::AuthorTheme).await?;
+    let lease = crate::lifecycle::site_operation_lease(site).await?;
+    save_inner(actor, site, request, lease, vec![]).await
 }
 pub async fn import(
     actor: &Principal,
@@ -402,9 +431,15 @@ pub async fn import(
     file: UploadedFile,
 ) -> Result<Saved> {
     accounts::authorize_site(actor, site, SiteCapability::AuthorTheme).await?;
-    let imported =
-        task::spawn_blocking(move || bundle::read(File::open(file.path())?, &root(site, true)?))
-            .await??;
+    let lease = crate::lifecycle::site_operation_lease(site).await?;
+    let staging_lease = lease.clone();
+    // The returned staged assets remain paired with a lease until the
+    // awaiting owner receives them, including cancellation of that await.
+    let (imported, _staging_lease) = task::spawn_blocking(move || -> Result<_> {
+        let imported = bundle::read(File::open(file.path())?, &root(site, true)?)?;
+        Ok((imported, staging_lease))
+    })
+    .await??;
     save_inner(
         actor,
         site,
@@ -414,6 +449,7 @@ pub async fn import(
             expected_head,
             source: imported.theme,
         },
+        lease,
         imported.staged,
     )
     .await
@@ -428,16 +464,22 @@ pub async fn upload_asset(
     model::asset_path(path)?;
     let kind = AssetKind::from_path(path)
         .ok_or_else(|| editorial::invalid("unsupported_theme_asset_type"))?;
-    let (root, asset) = task::spawn_blocking(move || -> Result<_> {
+    let lease = crate::lifecycle::site_operation_lease(site).await?;
+    let staging_lease = lease.clone();
+    let (root, asset, _staging_lease) = task::spawn_blocking(move || -> Result<_> {
         let root = root(site, true)?;
         let asset = bundle::stage(&root, kind, File::open(file.path())?)?;
-        Ok((root, asset))
+        Ok((root, asset, staging_lease))
     })
     .await??;
     let conn = accounts::site_connection(site).await?;
-    conn.transaction(async |tx| {
-        accounts::admit_site_mutation(tx, actor, site, SiteCapability::AuthorTheme).await?;
-        let reference = task::spawn_blocking(move || persist(&root, asset)).await??;
+    conn.transaction(async |_, tx| {
+        accounts::admit_site_mutation(actor, site, SiteCapability::AuthorTheme).await?;
+        let reference = task::spawn_blocking(move || {
+            let _lease = lease;
+            persist(&root, asset)
+        })
+        .await??;
         register(tx, &reference).await?;
         Ok(reference)
     })
@@ -449,11 +491,15 @@ pub async fn export(
     revision: Option<&str>,
 ) -> Result<tempfile::NamedTempFile> {
     accounts::authorize_site(actor, site, SiteCapability::AuthorTheme).await?;
+    let lease = crate::lifecycle::site_operation_lease(site).await?;
     let conn = accounts::site_connection(site).await?;
-    let theme = value(&conn, revision).await?;
+    let theme = conn.read(async |conn| value(conn, revision).await).await?;
     task::spawn_blocking(move || {
+        let _lease = lease;
         let root = root(site, true)?;
-        let mut file = tempfile::NamedTempFile::new_in(&root)?;
+        // The protected download is not part of the site's durable tree.
+        // Streaming it must not insert/remove a transient capture entry.
+        let mut file = tempfile::NamedTempFile::new()?;
         bundle::write(file.as_file_mut(), &theme, |reference| {
             retained_file(&root, reference)
         })?;

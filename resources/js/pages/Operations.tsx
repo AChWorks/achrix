@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: MPL-2.0
+import { secondary, panel } from '../components/admin'
 import {Link, router} from '@inertiajs/react'
 import {useEffect, useRef, useState} from 'react'
-import type {Workspace} from './Editorial'
+import {action,request,type Workspace} from '../workspace'
 import type {Translate} from '../language'
 
 type HostKind='update'|'capture'|'restore'
@@ -33,8 +34,8 @@ export type OperationsView = {
   host?:HostView; host_unavailable?:boolean
 }
 
-const panel='rounded-xl border border-slate-200 bg-white p-5 shadow-sm sm:p-6'
-const secondary='inline-flex min-h-11 items-center justify-center rounded-lg border border-slate-300 bg-white px-4 py-2 text-sm font-medium text-slate-800 hover:bg-slate-100 disabled:opacity-50'
+
+
 function Fact({label,value,technical=false}:{label:string;value:string;technical?:boolean}){
   return <div className="min-w-0 space-y-1"><dt className="text-sm text-slate-600">{label}</dt><dd className="break-words text-sm font-medium">{technical?<bdi className="[overflow-wrap:anywhere]">{value}</bdi>:value}</dd></div>
 }
@@ -73,7 +74,6 @@ function HostMaintenance({host,ctx,t,refresh}:{host:HostView;ctx:Workspace;t:Tra
     if(!start())return
     setResult(null);setReview(null)
     try{
-      const {action,request}=await import('./Editorial')
       const response=await request<HostReview>(action(ctx,'host-operation-review'),ctx,{task,operation_id})
       if(!sameIntent(response,{task,operation_id}))throw new Error('unexpected_operation')
       if(terminal(response.phase)){clear(response);setResult(response);refresh()}
@@ -88,7 +88,6 @@ function HostMaintenance({host,ctx,t,refresh}:{host:HostView;ctx:Workspace;t:Tra
     // authority, credentials or a reviewed digest across a browser reload.
     remember(exact)
     try{
-      const {action,request}=await import('./Editorial')
       const response=await request<HostReview>(action(ctx,'host-operation-apply'),ctx,{...exact,review_digest:review.review_digest})
       if(!sameIntent(response,exact))throw new Error('unexpected_operation')
       if(terminal(response.phase))clear(exact)

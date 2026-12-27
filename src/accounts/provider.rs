@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: MPL-2.0
 use super::{
-    Account, Grants, account_by_id, connection,
+    Account, Grants, account_by_id_on, connection,
     credentials::{self, Credential, LoginNamespace},
-    installation, lock_mutation, validate_new_password, validate_password_input,
+    installation, validate_new_password, validate_password_input,
 };
 use crate::config::topology::{Scope, parse_id};
 use laravel::{
@@ -34,7 +34,7 @@ fn take_refresh(id: &str) -> Option<i64> {
 // Call only after ingress is resolved by the owning application. These
 // context keys are private request values, never headers/client actor fields.
 pub fn with_request_scope(scope: Scope) {
-    context::add_hidden(REQUEST_SCOPE, scope.connection_name());
+    context::add_hidden(REQUEST_SCOPE, scope.key());
 }
 
 pub fn with_login_namespace(namespace: LoginNamespace) {
@@ -123,11 +123,27 @@ impl Principal {
             && self.credential.password_hash == shared.password_hash)
     }
 
+    pub(super) fn current_installation(&self) -> bool {
+        self.installation == installation()
+    }
+
     pub(super) async fn current(&self) -> Result<Option<Self>> {
-        if self.installation != installation() {
+        if !self.current_installation() {
             return Ok(None);
         }
-        let Some(current) = resolve(self.scope, self.account.id).await? else {
+        connection(self.scope)
+            .await?
+            .read(async |conn| self.current_on(conn).await)
+            .await
+    }
+
+    /// Only on an already admitted connection for this principal's scope.
+    /// Reobserve the actual account and credential; never reuse cached grants.
+    pub(super) async fn current_on(&self, conn: &db::Connection) -> Result<Option<Self>> {
+        if !self.current_installation() {
+            return Ok(None);
+        }
+        let Some(current) = resolve_on(conn, self.scope, self.account.id).await? else {
             return Ok(None);
         };
         Ok((current.auth_id() == self.auth_id()
@@ -137,13 +153,23 @@ impl Principal {
     }
 
     pub(super) async fn administrator_current(&self) -> Result<bool> {
-        if self.installation != installation() {
+        if !self.current_installation() {
+            return Ok(false);
+        }
+        connection(self.scope)
+            .await?
+            .read(async |conn| self.administrator_current_on(conn).await)
+            .await
+    }
+
+    /// The caller must have admitted the principal's exact owning scope.
+    /// Local authority is checked in one current statement; a shared
+    /// credential still resolves independently in Control.
+    pub(super) async fn administrator_current_on(&self, conn: &db::Connection) -> Result<bool> {
+        if !self.current_installation() {
             return Ok(false);
         }
         if self.scope == self.credential_scope {
-            // Account and credential have the same database owner. Check
-            // both in one statement even for Control-selected-site work.
-            let conn = connection(self.scope).await?;
             let account = self.account.id;
             let membership_epoch = self.account.epoch;
             let credential = &self.credential.id;
@@ -153,7 +179,7 @@ impl Principal {
             return Ok(db::query!(conn, "SELECT EXISTS(SELECT 1 FROM accounts a JOIN credentials c ON c.id=a.local_credential_id WHERE a.id={account} AND a.enabled AND a.administrator AND a.epoch={membership_epoch} AND c.id={credential}::uuid AND c.enabled AND c.epoch={credential_epoch} AND c.hash_revision={revision} AND c.password_hash={password_hash})").scalar::<bool>().await?.unwrap_or(false));
         }
         Ok(self
-            .current()
+            .current_on(conn)
             .await?
             .is_some_and(|p| p.grants().administrator))
     }
@@ -168,7 +194,7 @@ impl Authenticatable for Principal {
         format!(
             "{}|{}|{}|{}|{}|{}",
             self.installation,
-            self.scope.connection_name(),
+            self.scope.key(),
             self.account.id,
             self.account.epoch,
             self.credential.id,
@@ -184,19 +210,30 @@ impl Authenticatable for Principal {
 }
 
 pub(super) async fn resolve(scope: Scope, id: i64) -> Result<Option<Principal>> {
-    let Some(account) = account_by_id(scope, id).await?.filter(|a| a.enabled) else {
-        return Ok(None);
-    };
-    principal(scope, account).await
+    connection(scope)
+        .await?
+        .read(async |conn| resolve_on(conn, scope, id).await)
+        .await
 }
 
-async fn principal(scope: Scope, account: Account) -> Result<Option<Principal>> {
+async fn resolve_on(conn: &db::Connection, scope: Scope, id: i64) -> Result<Option<Principal>> {
+    let Some(account) = account_by_id_on(conn, id).await?.filter(|a| a.enabled) else {
+        return Ok(None);
+    };
+    principal(conn, scope, account).await
+}
+
+async fn principal(
+    conn: &db::Connection,
+    scope: Scope,
+    account: Account,
+) -> Result<Option<Principal>> {
     let installation = installation();
     let Some((credential_scope, id)) = account.credential(scope, installation)? else {
         return Ok(None);
     };
     let credential = if credential_scope == scope {
-        credentials::by_id(scope, id).await?
+        credentials::by_id_on(conn, id).await?
     } else {
         credentials::shared_by_id(id).await?
     };
@@ -216,14 +253,15 @@ async fn principal(scope: Scope, account: Account) -> Result<Option<Principal>> 
 // verified owning site, using the same native principal as ordinary login.
 pub(super) async fn shared_principal(site: Uuid, credential: Uuid) -> Result<Option<Principal>> {
     let scope = Scope::Site(site);
-    let conn = connection(scope).await?;
+    connection(scope).await?.read(async |conn| {
     let install = installation().to_string();
     let credential = credential.to_string();
     let account: Option<Account> = db::query!(conn, "SELECT id, creation_id::text AS creation_id, local_credential_id::text AS local_credential_id, shared_installation_id::text AS shared_installation_id, shared_credential_id::text AS shared_credential_id, enabled, epoch, administrator, content_read, draft_edit, theme_author FROM accounts WHERE shared_installation_id={install}::uuid AND shared_credential_id={credential}::uuid AND enabled").select_one_as().await?;
     match account {
-        Some(account) => principal(scope, account).await,
+        Some(account) => principal(conn, scope, account).await,
         None => Ok(None),
     }
+    }).await
 }
 
 /// Coarse account types for the current site's login form, not a username lookup.
@@ -231,11 +269,11 @@ pub async fn login_options(scope: Scope) -> Result<Vec<&'static str>> {
     if scope == Scope::Control {
         return Ok(vec!["local"]);
     }
-    let conn = connection(scope).await?;
+    connection(scope).await?.read(async |conn| {
     let installation = installation().to_string();
     let local = conn.query("SELECT EXISTS(SELECT 1 FROM accounts WHERE enabled AND local_credential_id IS NOT NULL)").scalar::<bool>().await?.unwrap_or(false);
     let ids: Vec<String> = db::query!(conn, "SELECT shared_credential_id::text FROM accounts WHERE enabled AND shared_installation_id={installation}::uuid").select_as().await?;
-    let shared = !ids.is_empty() && db::query!(connection(Scope::Control).await?, "SELECT EXISTS(SELECT 1 FROM shared_credentials WHERE id IN (SELECT value::uuid FROM jsonb_array_elements_text({ids}::jsonb)))").scalar::<bool>().await?.unwrap_or(false);
+    let shared = !ids.is_empty() && db::query!(super::control_connection().await?, "SELECT EXISTS(SELECT 1 FROM shared_credentials WHERE id IN (SELECT value::uuid FROM jsonb_array_elements_text({ids}::jsonb)))").scalar::<bool>().await?.unwrap_or(false);
     let mut options = Vec::new();
     if local || !shared {
         options.push("local");
@@ -244,6 +282,7 @@ pub async fn login_options(scope: Scope) -> Result<Vec<&'static str>> {
         options.push("shared");
     }
     Ok(options)
+    }).await
 }
 
 pub struct Accounts;
@@ -310,7 +349,7 @@ impl UserProvider for Accounts {
         let scope = request_scope()?;
         let mut parts = id.split('|');
         if parts.next() != Some(installation().to_string().as_str())
-            || parts.next() != Some(scope.connection_name().as_str())
+            || parts.next() != Some(scope.key().as_str())
         {
             return Ok(None);
         }
@@ -332,15 +371,15 @@ impl UserProvider for Accounts {
             LoginNamespace::Shared if scope != Scope::Control => Scope::Control,
             LoginNamespace::Shared => return Ok(None),
         };
+        connection(scope).await?.read(async |conn| {
         let credential = if source == scope {
-            credentials::by_login(scope, login).await?
+            credentials::by_login_on(conn, login).await?
         } else {
             credentials::shared_by_login(login).await?
         };
         let Some(credential) = credential else {
             return Ok(None);
         };
-        let conn = connection(scope).await?;
         let id = &credential.id;
         let account: Option<Account> = if source == scope {
             db::query!(conn, "SELECT id, creation_id::text AS creation_id, local_credential_id::text AS local_credential_id, shared_installation_id::text AS shared_installation_id, shared_credential_id::text AS shared_credential_id, enabled, epoch, administrator, content_read, draft_edit, theme_author FROM accounts WHERE local_credential_id={id}::uuid AND enabled").select_one_as().await?
@@ -360,6 +399,7 @@ impl UserProvider for Accounts {
             credential_scope: source,
             credential,
         }))
+        }).await
     }
 
     async fn update_password(&self, user: &Principal, password: &PasswordHash) -> Result<()> {
@@ -368,8 +408,7 @@ impl UserProvider for Accounts {
         }
         let conn = connection(user.credential_scope).await?;
         let revision = conn
-            .transaction(async |tx| {
-                lock_mutation(tx).await?;
+            .transaction(async |_, tx| {
                 // Reconcile membership and credential only after the owner gate.
                 // Native named connections join their own active transaction.
                 if user.current().await?.is_none() {

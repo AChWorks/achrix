@@ -80,6 +80,10 @@ pub async fn set_idle_minutes(
         return Err(laravel::abort(422));
     }
     crate::accounts::authorize_management(actor, target).await?;
+    let _lease = match target {
+        Scope::Site(site) => Some(crate::lifecycle::site_operation_lease(site).await?),
+        Scope::Control => None,
+    };
     let connection = db::connection("control")?;
     connection.transaction(async |tx| {
         tx.query("SELECT singleton FROM achrix_ownership WHERE singleton FOR UPDATE").scalar::<bool>().await?.ok_or_else(|| Error::msg("Missing Control ownership"))?;
@@ -103,7 +107,7 @@ pub async fn set_idle_minutes(
                 if !site.enabled { return Err(laravel::abort(404)); }
                 crate::accounts::authorize_management(actor, target).await?;
                 if site.session_idle_minutes == minutes { return Ok(()); }
-                let scope = target.connection_name();
+                let scope = target.key();
                 // Other settings mutations cannot change the default while
                 // we own the Control gate. Overridden sites need not lock it.
                 let effective = match minutes {

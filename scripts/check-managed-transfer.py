@@ -256,8 +256,7 @@ def qualify_restore(helper, install, port, unit, root, dest, bundle, sha, site):
         receipt["phase"] = "restoring"
         host.write_json(pending, receipt)
         owned.stop()
-    committed = f"achrix-independent-restore-v1:{receipt['review']['installation']}:{site}:{sha}:database"
-    query(db, f"COMMENT ON TABLE public.achrix_ownership IS '{committed}'")
+    query(db, f"UPDATE public.site_enrollments SET restore_verified=false WHERE site_id='{site}' AND restore_sha256='{sha}'")
     invoke(helper, install, *args, "--cancel", failure="Restore has committed")
     check(host.unit_state(unit)["MainPID"] == "0", "Committed restore is not undone")
     invoke(helper, install, *args, "--yes")

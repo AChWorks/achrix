@@ -3,16 +3,23 @@
 //! are copied; untouched subtrees and files retain their identity. The caller
 //! owns SQL intent/activation/reclamation and the verified public root.
 use crate::digest::bytes as digest_bytes;
+use flate2::{Compression, bufread::GzDecoder, write::GzEncoder};
 use laravel::{Error, Result};
 use percent_encoding::percent_decode_str;
 use std::{
     collections::{BTreeMap, BTreeSet},
     fs,
-    io::Write,
-    os::unix::fs::{PermissionsExt, symlink},
+    io::{self, BufRead, BufReader, Read, Write},
+    os::unix::fs::{MetadataExt, PermissionsExt, symlink},
     path::{Path, PathBuf},
 };
 use uuid::Uuid;
+
+// The pointer namespace is part of the renderer/adapter format contract.
+const OBJECTS: &str = "objects-v3";
+const BODY_TYPES: &[&str] = &[
+    "html", "xml", "txt", "css", "js", "png", "jpeg", "svg", "webp", "woff", "woff2", "json",
+];
 
 #[derive(Debug)]
 pub enum Artifact {
@@ -55,6 +62,182 @@ impl Artifact {
             }
         })
     }
+}
+
+/// A verified exact route in one immutable generation. A non-body response
+/// has no second artifact; SVG carries its policy alongside the body identity.
+#[derive(Debug, PartialEq, Eq)]
+pub enum RetainedArtifact {
+    Body {
+        path: PathBuf,
+        suffix: &'static str,
+        policy: Option<String>,
+    },
+    Gone,
+    Redirect(String),
+}
+
+fn redirect_valid(value: &str) -> bool {
+    !value.contains(['\r', '\n'])
+        && (value.starts_with("http://") || value.starts_with("https://"))
+        && url::Url::parse(value).is_ok_and(|url| url.host().is_some())
+}
+fn policy_valid(value: &str) -> bool {
+    value.starts_with("default-src 'none';") && !value.contains(['\r', '\n'])
+}
+
+// Route keys never contain a line delimiter (the binding parser rejects
+// control characters). The same compact record is consumed by njs, without
+// copying the route key into a second file.
+fn parse_record(data: &[u8]) -> Result<(&[u8], &'static str, Option<&str>)> {
+    let mut parts = data.splitn(3, |byte| *byte == b'\n');
+    let kind = parts.next().ok_or_else(invalid)?;
+    let key = parts.next().ok_or_else(invalid)?;
+    let payload = parts
+        .next()
+        .map(std::str::from_utf8)
+        .transpose()
+        .map_err(|_| invalid())?;
+    if !key.starts_with(b"/") || std::str::from_utf8(key).is_err() {
+        return Err(invalid());
+    }
+    let suffix = match kind {
+        b"gone" if payload.is_none() => "gone",
+        b"redirect" if payload.is_some_and(redirect_valid) => "redirect",
+        b"svg" if payload.is_some_and(policy_valid) => "svg",
+        _ if payload.is_none() => BODY_TYPES
+            .iter()
+            .copied()
+            .find(|suffix| *suffix != "svg" && suffix.as_bytes() == kind)
+            .ok_or_else(invalid)?,
+        _ => return Err(invalid()),
+    };
+    Ok((key, suffix, payload))
+}
+
+fn record_bytes(change: &Change) -> Result<Vec<u8>> {
+    let suffix = change.artifact.suffix()?;
+    let payload = match &change.artifact {
+        Artifact::Redirect(target) => Some(target.as_str()),
+        Artifact::ThemeAsset { kind, policy, .. } => {
+            if (*kind == crate::themes::model::AssetKind::Svg) != policy.is_some() {
+                return Err(invalid());
+            }
+            policy.as_deref()
+        }
+        _ => None,
+    };
+    let mut record = suffix.as_bytes().to_vec();
+    record.push(b'\n');
+    record.extend_from_slice(&change.key);
+    if let Some(payload) = payload {
+        record.push(b'\n');
+        record.extend_from_slice(payload.as_bytes());
+    }
+    parse_record(&record)?;
+    Ok(record)
+}
+
+fn gzip_type(suffix: &str) -> bool {
+    matches!(
+        suffix,
+        "html" | "xml" | "txt" | "css" | "js" | "svg" | "json"
+    )
+}
+
+fn gzip_path(body: &Path, suffix: &str) -> PathBuf {
+    body.with_extension(format!("{suffix}.gz"))
+}
+
+fn artifact_name(text: &str) -> Result<(&str, &str)> {
+    let (hash, suffix) = text.split_once('.').ok_or_else(invalid)?;
+    if hash.len() != 64
+        || !hash
+            .bytes()
+            .all(|c| c.is_ascii_digit() || matches!(c, b'a'..=b'f'))
+        || (suffix != "record"
+            && !BODY_TYPES.contains(&suffix)
+            && !suffix.strip_suffix(".gz").is_some_and(gzip_type))
+    {
+        return Err(invalid());
+    }
+    Ok((hash, suffix))
+}
+
+// Verify an optional derived encoding, never trust compressed bytes as a
+// second content authority. Bound decoding by the actual identity stream
+// and refuse trailing bytes or an additional member. The caller holds the
+// existing publication mutation fence; reuse successful comparisons only
+// for the same physical pair during this one offline graph traversal.
+type VerifiedEncodings = BTreeSet<((u64, u64), (u64, u64))>;
+
+fn verify_gzip(body: &Path, encoded: &Path, verified: &mut VerifiedEncodings) -> Result<()> {
+    let mut identity = fs::File::open(body)?;
+    let compressed = fs::File::open(encoded)?;
+    let physical = |file: &fs::File| -> std::io::Result<(u64, u64)> {
+        let meta = file.metadata()?;
+        Ok((meta.dev(), meta.ino()))
+    };
+    let pair = (physical(&identity)?, physical(&compressed)?);
+    if verified.contains(&pair) {
+        return Ok(());
+    }
+    let mut decoder = GzDecoder::new(BufReader::new(compressed));
+    let mut decoded = [0u8; 64 * 1024];
+    let mut expected = [0u8; 64 * 1024];
+    loop {
+        let count = decoder.read(&mut decoded)?;
+        if count == 0 {
+            break;
+        }
+        identity.read_exact(&mut expected[..count])?;
+        if decoded[..count] != expected[..count] {
+            return Err(Error::msg(
+                "Retained publication gzip differs from identity",
+            ));
+        }
+    }
+    if identity.read(&mut expected[..1])? != 0 || !decoder.into_inner().fill_buf()?.is_empty() {
+        return Err(Error::msg("Invalid retained publication gzip extent"));
+    }
+    verified.insert(pair);
+    Ok(())
+}
+
+// Only offline graph verification walks every retained leaf. Ordinary
+// identity-only records still need no full body read at this boundary.
+fn verify_leaf(path: &Path, verified: &mut VerifiedEncodings) -> Result<()> {
+    let mut entries = BTreeMap::<String, BTreeSet<String>>::new();
+    for entry in fs::read_dir(path)? {
+        let entry = entry?;
+        if !entry.file_type()?.is_file() {
+            return Err(invalid());
+        }
+        let name = entry.file_name();
+        let (hash, suffix) = artifact_name(name.to_str().ok_or_else(invalid)?)?;
+        entries
+            .entry(hash.into())
+            .or_default()
+            .insert(suffix.into());
+    }
+    for (hash, mut suffixes) in entries {
+        if !suffixes.remove("record") {
+            return Err(invalid());
+        }
+        let data = fs::read(path.join(format!("{hash}.record")))?;
+        let (key, suffix, _) = parse_record(&data)?;
+        if digest_bytes(key) != hash || (BODY_TYPES.contains(&suffix) && !suffixes.remove(suffix)) {
+            return Err(invalid());
+        }
+        if gzip_type(suffix) && suffixes.remove(&format!("{suffix}.gz")) {
+            let body = path.join(format!("{hash}.{suffix}"));
+            verify_gzip(&body, &gzip_path(&body, suffix), verified)?;
+        }
+        if !suffixes.is_empty() {
+            return Err(invalid());
+        }
+    }
+    Ok(())
 }
 
 #[derive(Debug, Default)]
@@ -128,7 +311,7 @@ impl Tree {
     /// site's separate public root. No user-supplied path enters this layer.
     pub fn new(root: PathBuf) -> Result<Self> {
         let root = root.canonicalize()?;
-        let objects = root.join("objects");
+        let objects = root.join(OBJECTS);
         fs::create_dir_all(&objects)?;
         if objects.canonicalize()? != objects {
             return Err(invalid());
@@ -143,7 +326,7 @@ impl Tree {
         })
     }
     fn objects(&self) -> PathBuf {
-        self.root.join("objects")
+        self.root.join(OBJECTS)
     }
     fn node(&self, id: Uuid) -> PathBuf {
         self.objects().join(id.to_string())
@@ -183,6 +366,7 @@ impl Tree {
     ) -> Result<BTreeMap<Uuid, BTreeMap<String, Uuid>>> {
         let mut graph = BTreeMap::new();
         let mut depths = BTreeMap::new();
+        let mut verified = VerifiedEncodings::new();
         let mut pending = roots.into_iter().map(|id| (id, 0)).collect::<Vec<_>>();
         while let Some((id, depth)) = pending.pop() {
             if let Some(previous) = depths.insert(id, depth) {
@@ -196,11 +380,7 @@ impl Tree {
                 pending.extend(children.values().map(|child| (*child, depth + 1)));
                 children
             } else {
-                for entry in fs::read_dir(self.checked_node(id)?)? {
-                    if !entry?.file_type()?.is_file() {
-                        return Err(invalid());
-                    }
-                }
+                verify_leaf(&self.checked_node(id)?, &mut verified)?;
                 BTreeMap::new()
             };
             graph.insert(id, children);
@@ -226,7 +406,7 @@ impl Tree {
             Ok(meta) if meta.file_type().is_symlink() => {
                 let target = fs::read_link(&path)?;
                 let name = target
-                    .strip_prefix("objects")
+                    .strip_prefix(OBJECTS)
                     .map_err(|_| invalid())?
                     .to_str()
                     .ok_or_else(invalid)?;
@@ -317,32 +497,8 @@ impl Tree {
                     work.entries_read += 1;
                     let name = entry.file_name();
                     let text = name.to_str().ok_or_else(invalid)?;
-                    let (hash, suffix) = text.split_once('.').ok_or_else(invalid)?;
-                    if hash.len() != 64
-                        || !hash
-                            .bytes()
-                            .all(|c| c.is_ascii_digit() || matches!(c, b'a'..=b'f'))
-                        || !matches!(
-                            suffix,
-                            "key"
-                                | "html"
-                                | "xml"
-                                | "txt"
-                                | "css"
-                                | "js"
-                                | "svg"
-                                | "csp"
-                                | "webp"
-                                | "woff"
-                                | "woff2"
-                                | "json"
-                                | "png"
-                                | "jpeg"
-                                | "gone"
-                                | "redirect"
-                        )
-                        || !entry.file_type()?.is_file()
-                    {
+                    let (hash, _) = artifact_name(text)?;
+                    if !entry.file_type()?.is_file() {
                         return Err(invalid());
                     }
                     if !affected.contains(hash) {
@@ -351,12 +507,13 @@ impl Tree {
                     }
                 }
                 for change in changes {
-                    let key = old.join(format!("{}.key", change.hash));
+                    let key = old.join(format!("{}.record", change.hash));
                     match fs::read(&key) {
-                        Ok(bytes) if bytes != change.key => {
-                            return Err(Error::msg("Publication route digest collision"));
+                        Ok(bytes) => {
+                            if parse_record(&bytes)?.0 != change.key {
+                                return Err(Error::msg("Publication route digest collision"));
+                            }
                         }
-                        Ok(_) => {}
                         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
                         Err(e) => return Err(e.into()),
                     }
@@ -364,48 +521,39 @@ impl Tree {
             }
             for change in changes {
                 write_bytes(
-                    &path.join(format!("{}.key", change.hash)),
-                    &change.key,
+                    &path.join(format!("{}.record", change.hash)),
+                    &record_bytes(change)?,
                     work,
                 )?;
-                let dest = path.join(format!("{}.{}", change.hash, change.artifact.suffix()?));
+                let suffix = change.artifact.suffix()?;
+                let dest = path.join(format!("{}.{suffix}", change.hash));
                 match &change.artifact {
                     Artifact::Html(v)
                     | Artifact::Xml(v)
                     | Artifact::Text(v)
                     | Artifact::Css(v)
-                    | Artifact::Javascript(v) => write_bytes(&dest, v, work)?,
-                    Artifact::Gone => write_bytes(&dest, &[], work)?,
-                    Artifact::Redirect(target) => {
-                        let url = url::Url::parse(target).map_err(|_| invalid())?;
-                        if !matches!(url.scheme(), "http" | "https") {
-                            return Err(invalid());
-                        }
-                        write_bytes(&dest, target.as_bytes(), work)?;
+                    | Artifact::Javascript(v) => {
+                        write_bytes(&dest, v, work)?;
+                        write_gzip(&dest, suffix, v.as_slice(), v.len() as u64, work)?;
                     }
+                    Artifact::Gone | Artifact::Redirect(_) => {}
                     Artifact::Image {
                         path: source,
                         digest,
                         bytes,
                         ..
-                    } => copy_verified_file(source, &dest, digest, *bytes, work)?,
-                    Artifact::ThemeAsset {
+                    }
+                    | Artifact::ThemeAsset {
                         path: source,
                         digest,
                         bytes,
-                        policy,
-                        kind,
+                        ..
                     } => {
-                        if (*kind == crate::themes::model::AssetKind::Svg) != policy.is_some() {
-                            return Err(invalid());
-                        }
                         copy_verified_file(source, &dest, digest, *bytes, work)?;
-                        if let Some(policy) = policy {
-                            write_bytes(
-                                &path.join(format!("{}.csp", change.hash)),
-                                policy.as_bytes(),
-                                work,
-                            )?;
+                        // Compress the verified public copy, not a second
+                        // potentially different read of private source bytes.
+                        if gzip_type(suffix) && *bytes > GZIP_MIN_SAVINGS as i64 {
+                            write_gzip(&dest, suffix, fs::File::open(&dest)?, *bytes as u64, work)?;
                         }
                     }
                 }
@@ -444,7 +592,7 @@ impl Tree {
         }
         self.checked_node(root)?;
         let temporary = self.root.join(format!(".next-{}", Uuid::new_v4()));
-        symlink(PathBuf::from("objects").join(root.to_string()), &temporary)?;
+        symlink(PathBuf::from(OBJECTS).join(root.to_string()), &temporary)?;
         if let Err(error) = fs::rename(&temporary, self.root.join("current")) {
             let _ = fs::remove_file(&temporary);
             return Err(error.into());
@@ -484,13 +632,34 @@ impl Tree {
         }
     }
 
-    pub fn artifact_path(&self, root: Uuid, route: &str, suffix: &str) -> Result<PathBuf> {
+    pub fn retained_artifact(&self, root: Uuid, route: &str) -> Result<RetainedArtifact> {
         let (key, hash) = hash_route(route)?;
         let path = self.checked_node(root)?.join(&hash[..2]).join(&hash[2..4]);
-        if fs::read(path.join(format!("{hash}.key")))? != key {
+        let data = fs::read(path.join(format!("{hash}.record")))?;
+        let (retained, suffix, payload) = parse_record(&data)?;
+        if retained != key {
             return Err(invalid());
         }
-        Ok(path.join(format!("{hash}.{suffix}")))
+        Ok(match suffix {
+            "gone" => RetainedArtifact::Gone,
+            "redirect" => RetainedArtifact::Redirect(payload.ok_or_else(invalid)?.into()),
+            _ => RetainedArtifact::Body {
+                path: path.join(format!("{hash}.{suffix}")),
+                suffix,
+                policy: payload.map(str::to_owned),
+            },
+        })
+    }
+
+    pub fn artifact_path(&self, root: Uuid, route: &str, suffix: &str) -> Result<PathBuf> {
+        match self.retained_artifact(root, route)? {
+            RetainedArtifact::Body {
+                path,
+                suffix: retained,
+                ..
+            } if retained == suffix => Ok(path),
+            _ => Err(invalid()),
+        }
     }
 }
 
@@ -506,6 +675,72 @@ fn write_bytes(path: &Path, data: &[u8], work: &mut Work) -> Result<()> {
     work.bytes += data.len() as u64;
     Ok(())
 }
+// This is a codec selection heuristic, not a request/content size limit.
+// Avoid adding an inode and fsync for marginal savings or duplicating a
+// nearly full-sized representation. The identity file is always retained.
+const GZIP_MIN_SAVINGS: u64 = 1024;
+
+fn write_gzip(
+    body: &Path,
+    suffix: &str,
+    input: impl Read,
+    bytes: u64,
+    work: &mut Work,
+) -> Result<()> {
+    if !gzip_type(suffix) || bytes <= GZIP_MIN_SAVINGS {
+        return Ok(());
+    }
+    let path = gzip_path(body, suffix);
+    let create_output = || {
+        fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&path)
+    };
+    // Avoid creating and unlinking marginal small variants. Larger bodies
+    // still stream directly to disk, independent of their total size.
+    let mut file = if bytes <= 64 * 1024 {
+        None
+    } else {
+        Some(create_output()?)
+    };
+    let mut buffered = Vec::new();
+    let output: &mut dyn Write = match file.as_mut() {
+        Some(file) => file,
+        None => &mut buffered,
+    };
+    let mut encoder = GzEncoder::new(output, Compression::new(3));
+    // One extra byte detects growth without buffering an unbounded source.
+    if io::copy(&mut input.take(bytes.saturating_add(1)), &mut encoder)? != bytes {
+        return Err(Error::msg("Publication gzip source extent changed"));
+    }
+    encoder.finish()?;
+    let compressed = match &file {
+        Some(file) => file.metadata()?.len(),
+        None => buffered.len() as u64,
+    };
+    if bytes.saturating_sub(compressed) < GZIP_MIN_SAVINGS.max(bytes.div_ceil(4)) {
+        if let Some(file) = file {
+            drop(file);
+            fs::remove_file(path)?;
+        }
+        return Ok(());
+    }
+    let file = match file {
+        Some(file) => file,
+        None => {
+            let mut file = create_output()?;
+            file.write_all(&buffered)?;
+            file
+        }
+    };
+    file.set_permissions(fs::Permissions::from_mode(0o644))?;
+    file.sync_all()?;
+    work.files += 1;
+    work.bytes += compressed;
+    Ok(())
+}
+
 fn copy_verified_file(
     source: &Path,
     destination: &Path,
@@ -532,9 +767,222 @@ fn copy_verified_file(
 }
 
 #[cfg(test)]
+mod gzip_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use std::os::unix::fs::MetadataExt;
+    #[test]
+    fn compact_record_and_verified_leaf() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let tree = Tree::new(tmp.path().into())?;
+        let svg = tmp.path().join("private.svg");
+        let bytes = b"<svg/>";
+        fs::write(&svg, bytes)?;
+        let policy = "default-src 'none'; img-src https://example.test;";
+        let stage = tree.stage(
+            None,
+            BTreeMap::from([
+                ("/gone".into(), Artifact::Gone),
+                (
+                    "/redirect".into(),
+                    Artifact::Redirect("https://example.test/".into()),
+                ),
+                ("/فارسی/".into(), Artifact::Html(b"exact".to_vec())),
+                (
+                    "/icon.svg".into(),
+                    Artifact::ThemeAsset {
+                        path: svg,
+                        kind: crate::themes::model::AssetKind::Svg,
+                        policy: Some(policy.into()),
+                        digest: digest_bytes(bytes),
+                        bytes: bytes.len() as i64,
+                    },
+                ),
+            ]),
+        )?;
+        // Two non-body responses require only one file each; ordinary and
+        // SVG bodies require exactly one record and one representation.
+        assert_eq!(stage.work.files, 6);
+        assert!(tree.reachable([stage.root]).is_ok());
+        let body = tree.artifact_path(stage.root, "/فارسی/", "html")?;
+        assert_eq!(fs::read(&body)?, b"exact");
+        assert!(tree.artifact_path(stage.root, "/فارسی", "html").is_err());
+        let record = body.with_extension("record");
+        assert_eq!(fs::read_to_string(&record)?, "html\n/فارسی/");
+        let original = tree.retained_artifact(stage.root, "/icon.svg")?;
+        assert!(
+            matches!(original, RetainedArtifact::Body { suffix: "svg", policy: Some(ref v), .. } if v == policy)
+        );
+        // No obsolete marker or sidecar may be carried into a current leaf.
+        let obsolete = body.with_extension("gone");
+        fs::write(&obsolete, [])?;
+        assert!(tree.reachable([stage.root]).is_err());
+        fs::remove_file(obsolete)?;
+        fs::write(&record, b"html\n/different")?;
+        assert!(tree.retained_artifact(stage.root, "/فارسی/").is_err());
+        assert!(tree.reachable([stage.root]).is_err());
+        fs::write(&record, "html\n/فارسی/")?;
+        fs::remove_file(body)?;
+        assert!(tree.reachable([stage.root]).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn optional_gzip_is_exact_incremental_and_verified() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let tree = Tree::new(tmp.path().into())?;
+        let original = "<article>متن فارسی and English</article>"
+            .repeat(512)
+            .into_bytes();
+        let changed = "<article>changed publication</article>"
+            .repeat(512)
+            .into_bytes();
+        let svg = "<svg xmlns=\"http://www.w3.org/2000/svg\">".to_owned()
+            + &"<text>public</text>".repeat(512)
+            + "</svg>";
+        let source = tmp.path().join("source.svg");
+        fs::write(&source, &svg)?;
+        let first = tree.stage(
+            None,
+            BTreeMap::from([
+                ("/article".into(), Artifact::Html(original.clone())),
+                ("/small".into(), Artifact::Text(b"short".to_vec())),
+                (
+                    "/icon.svg".into(),
+                    Artifact::ThemeAsset {
+                        path: source.clone(),
+                        kind: crate::themes::model::AssetKind::Svg,
+                        policy: Some("default-src 'none';".into()),
+                        digest: digest_bytes(svg.as_bytes()),
+                        bytes: svg.len() as i64,
+                    },
+                ),
+                (
+                    "/image.png".into(),
+                    Artifact::Image {
+                        path: source,
+                        format: "png",
+                        digest: digest_bytes(svg.as_bytes()),
+                        bytes: svg.len() as i64,
+                    },
+                ),
+            ]),
+        )?;
+        tree.activate(None, first.root)?;
+        let first_body = tree.artifact_path(first.root, "/article", "html")?;
+        let first_gzip = gzip_path(&first_body, "html");
+        let saved = fs::read(&first_gzip)?;
+        assert!(saved.len() < original.len());
+        let mut decoded = Vec::new();
+        GzDecoder::new(saved.as_slice()).read_to_end(&mut decoded)?;
+        assert_eq!(decoded, original);
+        let svg_body = tree.artifact_path(first.root, "/icon.svg", "svg")?;
+        let svg_gzip = gzip_path(&svg_body, "svg");
+        assert!(svg_gzip.is_file());
+        assert!(!gzip_path(&tree.artifact_path(first.root, "/small", "txt")?, "txt").exists());
+        let png_body = tree.artifact_path(first.root, "/image.png", "png")?;
+        assert!(!gzip_path(&png_body, "png").exists());
+        assert_eq!(first.work.files, 10);
+        assert!(tree.reachable([first.root]).is_ok());
+
+        let second = tree.stage(
+            Some(first.root),
+            BTreeMap::from([("/article".into(), Artifact::Html(changed.clone()))]),
+        )?;
+        let second_body = tree.artifact_path(second.root, "/article", "html")?;
+        let second_gzip = gzip_path(&second_body, "html");
+        assert_ne!(
+            fs::metadata(&first_gzip)?.ino(),
+            fs::metadata(&second_gzip)?.ino()
+        );
+        let mut decoded = Vec::new();
+        GzDecoder::new(BufReader::new(fs::File::open(&second_gzip)?)).read_to_end(&mut decoded)?;
+        assert_eq!(decoded, changed);
+        assert_eq!(fs::read(&first_gzip)?, saved);
+        assert_eq!(
+            fs::metadata(&svg_gzip)?.ino(),
+            fs::metadata(gzip_path(
+                &tree.artifact_path(second.root, "/icon.svg", "svg")?,
+                "svg"
+            ))?
+            .ino()
+        );
+        assert!(tree.reachable([first.root, second.root]).is_ok());
+        tree.activate(Some(first.root), second.root)?;
+        let third = tree.stage(
+            Some(second.root),
+            BTreeMap::from([("/article".into(), Artifact::Gone)]),
+        )?;
+        assert_eq!(
+            tree.retained_artifact(third.root, "/article")?,
+            RetainedArtifact::Gone
+        );
+        let (key, hash) = hash_route("/article")?;
+        assert_eq!(key, b"/article");
+        let third_leaf = tree
+            .checked_node(third.root)?
+            .join(&hash[..2])
+            .join(&hash[2..4]);
+        assert!(!third_leaf.join(format!("{hash}.html.gz")).exists());
+
+        // A gzip member is optional but must decode to the exact identity
+        // whenever present. Reject changed, truncated, multi-member and
+        // trailing data, even when a hard-linked gzip was already verified
+        // against a different identity in this traversal.
+        let good = fs::read(&second_gzip)?;
+        for bad in [
+            saved.clone(),
+            good[..good.len() - 2].to_vec(),
+            [good.clone(), b"extra".to_vec()].concat(),
+            [good.clone(), good.clone()].concat(),
+        ] {
+            fs::write(&second_gzip, bad)?;
+            assert!(tree.reachable([first.root, second.root]).is_err());
+        }
+        fs::write(&second_gzip, &good)?;
+        fs::remove_file(&second_gzip)?;
+        assert!(tree.reachable([second.root]).is_ok());
+        fs::hard_link(&first_gzip, &second_gzip)?;
+        assert!(tree.reachable([first.root, second.root]).is_err());
+        fs::remove_file(&second_gzip)?;
+        fs::write(&second_gzip, &good)?;
+        let forbidden = gzip_path(&png_body, "png");
+        fs::write(&forbidden, &good)?;
+        assert!(tree.reachable([first.root]).is_err());
+        fs::remove_file(forbidden)?;
+        fs::remove_file(second_body)?;
+        assert!(tree.reachable([second.root]).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn rejects_malformed_and_incompatible_records() -> Result<()> {
+        for record in [
+            b"html".as_slice(),
+            b"html\n/a\nextra",
+            b"gone\n/a\nextra",
+            b"redirect\n/a",
+            b"redirect\n/a\nhttps://example.test/\nInjected",
+            b"svg\n/a",
+            b"svg\n/a\ndefault-src *;",
+            b"unknown\n/a",
+        ] {
+            assert!(parse_record(record).is_err(), "{record:?}");
+        }
+        let tmp = tempfile::tempdir()?;
+        let tree = Tree::new(tmp.path().into())?;
+        let old = PathBuf::from("objects-v2").join(Uuid::new_v4().to_string());
+        fs::create_dir_all(tmp.path().join(&old))?;
+        symlink(&old, tmp.path().join("current"))?;
+        assert!(tree.active().is_err());
+        assert!(tree.activate(None, Uuid::new_v4()).is_err());
+        assert_eq!(fs::read_link(tmp.path().join("current"))?, old);
+        assert!(tmp.path().join(old).is_dir());
+        Ok(())
+    }
+
     #[test]
     fn retained_tree_and_incremental_activation() -> Result<()> {
         let tmp = tempfile::tempdir()?;
@@ -575,11 +1023,15 @@ mod tests {
             fs::read(tree.artifact_path(second.root, "/post/0", "html")?)?,
             b"changed"
         );
-        assert!(
-            tree.artifact_path(second.root, "/post/1", "gone")?
-                .is_file()
+        assert_eq!(
+            tree.retained_artifact(second.root, "/post/1")?,
+            RetainedArtifact::Gone
         );
-        assert!(!tree.artifact_path(second.root, "/post/1", "html")?.exists());
+        assert_eq!(
+            tree.retained_artifact(second.root, "/old")?,
+            RetainedArtifact::Redirect("https://example.test/post/0".into())
+        );
+        assert!(tree.artifact_path(second.root, "/post/1", "html").is_err());
         assert!(second.work.directories < first.work.directories);
         assert!(second.work.entries_read < 1000);
         assert_eq!(

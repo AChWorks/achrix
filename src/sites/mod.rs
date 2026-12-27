@@ -1,7 +1,9 @@
 // SPDX-License-Identifier: MPL-2.0
 pub mod binding;
 pub mod catalog;
+pub(crate) mod data;
 pub mod ingress;
 pub mod migrations;
 pub mod ownership;
 pub mod private_root;
+pub(crate) mod runtime;

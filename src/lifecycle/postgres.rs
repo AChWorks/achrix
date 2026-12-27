@@ -31,6 +31,14 @@ pub(super) struct Postgres {
 
 impl Postgres {
     pub(super) fn new(dsn: &str) -> Result<Self> {
+        Self::with_capture_site(dsn, None)
+    }
+
+    pub(super) fn for_capture(dsn: &str, site: uuid::Uuid) -> Result<Self> {
+        Self::with_capture_site(dsn, Some(site))
+    }
+
+    fn with_capture_site(dsn: &str, site: Option<uuid::Uuid>) -> Result<Self> {
         let url =
             Url::parse(dsn).map_err(|_| Error::msg("Invalid protected PostgreSQL connection"))?;
         if !matches!(url.scheme(), "postgres" | "postgresql") {
@@ -60,6 +68,16 @@ impl Postgres {
         }
         for (key, value) in url.query_pairs() {
             options.insert(key.into_owned(), value.into_owned());
+        }
+        // The isolated dump connection must select the exact admitted site.
+        // A DSN's service-file options take precedence over PGOPTIONS, so
+        // append the scope inside the protected service itself.
+        if let Some(site) = site {
+            let startup = options.entry("options".to_owned()).or_default();
+            if !startup.is_empty() {
+                startup.push(' ');
+            }
+            startup.push_str(&format!("-c achrix.site_id={site}"));
         }
         let password = options.remove("password");
         let mut protected_values = vec![dsn.to_owned()];
@@ -153,11 +171,27 @@ impl Postgres {
     }
 }
 
+/// Read-only restricted-login identity for pre-provisioned and installer
+/// generated credentials. No schema or grants are changed by the probe.
+pub(super) fn probe_runtime(dsn: &str) -> Result<serde_json::Value> {
+    let pg = Postgres::new(dsn)?;
+    let identity = pg.query_identity(&format!(
+        "WITH role_check AS ({}) SELECT json_build_object('restricted',coalesce((SELECT valid FROM role_check),false),'database',current_database(),'database_oid',(SELECT oid FROM pg_database WHERE datname=current_database()),'role',current_user,'address',inet_server_addr()::text,'port',inet_server_port(),'server_version',current_setting('server_version_num'),'server_started',extract(epoch from pg_postmaster_start_time())::text)::text",
+        crate::sites::runtime::ROLE_CHECK
+    ))?;
+    if identity["restricted"] != true {
+        return Err(Error::msg(
+            "Site runtime requires an independent restricted PostgreSQL login",
+        ));
+    }
+    Ok(identity)
+}
+
 /// Actual native client compatibility on a selected first-use database.
 /// No migrations, role changes, data dump, or persistent fixture files.
 pub(super) fn probe(dsn: &str) -> Result<serde_json::Value> {
     let pg = Postgres::new(dsn)?;
-    let identity = pg.query_identity("SELECT json_build_object('owned',d.datdba=r.oid AND r.rolcanlogin AND NOT r.rolsuper AND current_schema()='public','database',current_database(),'database_oid',d.oid,'role',current_user,'address',inet_server_addr()::text,'port',inet_server_port(),'server_version',current_setting('server_version_num'))::text FROM pg_database d JOIN pg_roles r ON r.rolname=current_user WHERE d.datname=current_database()")?;
+    let identity = pg.query_identity("SELECT json_build_object('owned',d.datdba=r.oid AND r.rolcanlogin AND NOT r.rolsuper AND current_schema()='public','database',current_database(),'database_oid',d.oid,'role',current_user,'address',inet_server_addr()::text,'port',inet_server_port(),'server_version',current_setting('server_version_num'),'server_started',extract(epoch from pg_postmaster_start_time())::text)::text FROM pg_database d JOIN pg_roles r ON r.rolname=current_user WHERE d.datname=current_database()")?;
     if identity["owned"] != true {
         return Err(Error::msg(
             "Database connection must use its non-superuser owner and public schema",

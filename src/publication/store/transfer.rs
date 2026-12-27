@@ -78,23 +78,6 @@ pub(super) fn retain_route_history(
     Ok(())
 }
 
-async fn active_binding(conn: &db::Connection, generation: &str) -> Result<Binding> {
-    let origin = db::query!(
-        conn,
-        "SELECT delta->>'origin' FROM publication_operations WHERE generation={generation}::uuid AND state='confirmed'"
-    ).scalar::<String>().await?.ok_or_else(|| Error::msg("Active publication has no confirmed origin receipt"))?;
-    let home = conn.query(
-        "SELECT route FROM publication_routes WHERE owner_key='generated:home' AND status='active'"
-    ).scalar::<String>().await?.ok_or_else(|| Error::msg("Active publication has no retained home route"))?;
-    let binding = Binding::from_parts(&origin, &home)?;
-    if path_at(&binding, "/") != home {
-        return Err(Error::msg(
-            "Retained home route differs from its canonical binding",
-        ));
-    }
-    Ok(binding)
-}
-
 #[derive(Clone, Debug, Eq, PartialEq, Deserialize, Serialize)]
 pub(super) struct TransferBindings {
     public: String,
@@ -158,8 +141,13 @@ fn target(
 
 /// Observe exact generation and prepared operation before registration.
 pub(crate) async fn transfer_status(site: Uuid) -> Result<Value> {
-    let conn = db::connection(&Scope::Site(site).connection_name())?;
-    let current = state(&conn).await?;
+    crate::sites::data::Data::lifecycle(site)?
+        .read(async |conn| status_on(conn, site).await)
+        .await
+}
+
+pub(crate) async fn status_on(conn: &db::Connection, site: Uuid) -> Result<Value> {
+    let current = state(conn).await?;
     let actual = root(site)?
         .map(Tree::open)
         .transpose()?
@@ -171,11 +159,11 @@ pub(crate) async fn transfer_status(site: Uuid) -> Result<Value> {
         .scalar::<String>()
         .await?;
     let binding = match &current.active_generation {
-        Some(generation) => Some(active_binding(&conn, generation).await?.address()),
+        Some(generation) => Some(active_binding(conn, generation).await?.address()),
         None => None,
     };
     let pending = match prepared {
-        Some(id) => operation(&conn, &id).await?.map(|op| serde_json::json!({
+        Some(id) => operation(conn, &id).await?.map(|op| serde_json::json!({
             "operation_id":op.id, "expected_generation":op.expected_generation,
             "generation":op.generation, "root_id":op.root_id,
             "transfer_target":op.delta.get("transfer_target"),
@@ -202,8 +190,8 @@ pub(crate) async fn verify_transferred_projection(
     inventory: &[catalog::Site],
 ) -> Result<()> {
     let target = target(topology, site, public, management, preview, inventory)?;
-    let conn = db::connection(&Scope::Site(site).connection_name())?;
-    let state = state(&conn).await?;
+    crate::sites::data::Data::lifecycle(site)?.read(async |conn| {
+    let state = state(conn).await?;
     let pending_host = conn.query(
         "SELECT EXISTS(SELECT 1 FROM publication_operations WHERE state='prepared' AND delta ? 'replaced_routes')"
     ).scalar::<bool>().await?;
@@ -225,14 +213,14 @@ pub(crate) async fn verify_transferred_projection(
     }
     if let Some(generation) = &state.active_generation {
         if actual.is_none()
-            || active_binding(&conn, generation).await? != target.public
+            || active_binding(conn, generation).await? != target.public
             || state.claim_identity.as_deref() != Some(target.claims.identity()?.as_str())
         {
             return Err(Error::msg(
                 "Restored publication requires active-only regeneration for the proposed binding before registration",
             ));
         }
-        let theme = themes::value(&conn, state.theme_revision.as_deref()).await?;
+        let theme = themes::value(conn, state.theme_revision.as_deref()).await?;
         let profile = theme_profile::identity_for(topology, site, &theme, &target.inventory)?;
         let confirmed: Value = db::query!(conn,
             "SELECT delta FROM publication_operations WHERE generation={generation}::uuid AND state='confirmed'"
@@ -254,19 +242,30 @@ pub(crate) async fn verify_transferred_projection(
         }
     }
     Ok(())
+    }).await
 }
 
 /// Resume an exact durable host operation. Never select an unrelated
 /// prepared root; a selected root is confirmed rather than rolled back.
+struct TransferIntent<'a> {
+    key: &'a str,
+    expected: &'a str,
+    bindings: &'a TransferBindings,
+}
+
 async fn resume(
-    conn: &db::Connection,
+    _site: Uuid,
+    conn: &crate::sites::data::Data,
     tree: &Tree,
     op: &Operation,
-    key: &str,
-    expected: &str,
-    bindings: &TransferBindings,
+    intent: TransferIntent<'_>,
     target: Result<Target>,
 ) -> Result<Applied> {
+    let TransferIntent {
+        key,
+        expected,
+        bindings,
+    } = intent;
     if op.actor_key != key
         || op.expected_generation.as_deref() != Some(expected)
         || op.delta.get("replaced_routes").is_none()
@@ -274,15 +273,9 @@ async fn resume(
         return Err(conflict("publication_operation_conflict"));
     }
     let delta: Delta = serde_json::from_value(op.delta.clone())?;
-    // Older development receipts retained only the digest. Exact address
-    // readback permits reconciling a selected effect after catalog drift,
-    // but an older receipt must still prove its original dependency digest.
-    let exact = match &delta.transfer_target {
-        Some(retained) => retained == bindings,
-        None => target
-            .as_ref()
-            .is_ok_and(|t| op.expected_dependencies.as_deref() == Some(t.identity.as_str())),
-    };
+    // Exact retained destination bindings identify the original operation,
+    // including after selection when the current catalog has drifted.
+    let exact = delta.transfer_target.as_ref() == Some(bindings);
     if !exact {
         return Err(conflict("publication_operation_conflict"));
     }
@@ -294,7 +287,7 @@ async fn resume(
             Error::msg("Destination publication has no retained candidate root")
         })?)?;
     if op.state == "confirmed" {
-        let s = state(conn).await?;
+        let s = conn.read(async |conn| state(conn).await).await?;
         if s.active_generation != op.generation || tree.active()? != Some(candidate) {
             return Err(conflict("publication_generation_unknown"));
         }
@@ -306,8 +299,7 @@ async fn resume(
             "Destination publication operation is no longer prepared; review a new operation",
         ));
     }
-    conn.transaction(async |tx| {
-        accounts::lock_mutation(tx).await?;
+    conn.transaction(async |conn, tx| {
         let s = state(conn).await?;
         if s.active_generation != op.expected_generation {
             return Err(conflict("publication_generation_unknown"));
@@ -333,8 +325,8 @@ async fn resume(
                     )?;
                     op.expected_dependencies.as_deref() == Some(target.identity.as_str())
                         && delta.claim_identity == target.claims.identity()?
-                        && delta.renderer_digest.as_deref() == Some(render::identity().as_str())
-                        && delta.theme_digest.as_deref() == Some(theme.identity()?.as_str())
+                        && delta.renderer_digest == render::identity()
+                        && delta.theme_digest == theme.identity()?
                         && delta.theme_profile == profile
                 }
                 // The inventory was read successfully. Pure proposed
@@ -358,7 +350,8 @@ async fn resume(
         finish(tx, op).await
     })
     .await?;
-    let retained = operation(conn, &op.id)
+    let retained = conn
+        .read(async |conn| operation(conn, &op.id).await)
         .await?
         .ok_or_else(|| Error::msg("Missing destination publication receipt"))?;
     Ok(outcome(&retained))
@@ -394,7 +387,7 @@ pub(crate) async fn prepare_transferred_publication(
     let expected = identity(&expected_generation)?;
     let key = format!("host-transfer:{}", topology.identity(Scope::Control));
     let path = root(site)?.ok_or_else(|| Error::msg("Destination has no publication root"))?;
-    let _lock = file_lock(path.clone()).await?;
+    let _lock = file_lock(site, path.clone()).await?;
     // No public destination serving is authorized by this operation.
     // Verify that enrolled readers are stopped before changing the root.
     let readers = File::open(&path)?;
@@ -404,7 +397,7 @@ pub(crate) async fn prepare_transferred_publication(
         ))
     })?;
     let tree = Tree::open(path.clone())?;
-    let conn = db::connection(&Scope::Site(site).connection_name())?;
+    let conn = crate::sites::data::Data::lifecycle(site)?;
     super::super::maintenance::verify_capture(site).await?;
     // Distinguish failure to observe the inventory from a known invalid
     // proposal. A selected exact receipt can still be acknowledged after
@@ -418,18 +411,27 @@ pub(crate) async fn prepare_transferred_publication(
         preview.as_ref(),
         &inventory,
     );
-    if let Some(retained) = operation(&conn, &op).await? {
+    if let Some(retained) = conn.read(async |conn| operation(conn, &op).await).await? {
         return resume(
-            &conn, &tree, &retained, &key, &expected, &bindings, proposal,
+            site,
+            &conn,
+            &tree,
+            &retained,
+            TransferIntent {
+                key: &key,
+                expected: &expected,
+                bindings: &bindings,
+            },
+            proposal,
         )
         .await;
     }
     // A prepared destination operation is not a source preparation. Its
     // selection/acknowledgement boundary must be reconciled by the same
     // reviewed request, never silently superseded by a new operation.
-    let pending_destination = conn.query(
+    let pending_destination = conn.read(async |conn| conn.query(
         "SELECT EXISTS(SELECT 1 FROM publication_operations WHERE state='prepared' AND delta ? 'replaced_routes')"
-    ).scalar::<bool>().await?;
+    ).scalar::<bool>().await).await?;
     if pending_destination == Some(true) {
         return Err(Error::msg(
             "A destination publication operation is prepared; retry its exact reviewed operation before starting another",
@@ -439,9 +441,8 @@ pub(crate) async fn prepare_transferred_publication(
     // An already selected source preparation is actual public state, not
     // an unselected draft. Confirm only that existing effect before the
     // operator's expected-generation comparison.
-    conn.transaction(async |tx| {
-        accounts::lock_mutation(tx).await?;
-        let s = state(&conn).await?;
+    conn.transaction(async |conn, tx| {
+        let s = state(conn).await?;
         let actual = tree.active()?;
         if actual != optional_id(s.root_id)? {
             let id = tx
@@ -449,7 +450,7 @@ pub(crate) async fn prepare_transferred_publication(
                 .scalar::<String>()
                 .await?
                 .ok_or_else(|| conflict("publication_generation_unknown"))?;
-            let pending = operation(&conn, &id)
+            let pending = operation(conn, &id)
                 .await?
                 .ok_or_else(|| conflict("publication_generation_unknown"))?;
             if s.active_generation != pending.expected_generation
@@ -464,16 +465,17 @@ pub(crate) async fn prepare_transferred_publication(
         Ok(())
     })
     .await?;
-    let s = state(&conn).await?;
+    let (s,mut delta,artifacts) = conn.read(async |conn| {
+    let s = state(conn).await?;
     if s.active_generation.as_deref() != Some(expected.as_str()) {
         return Err(Error::msg(
             "Active generation differs from the reviewed generation; inspect current state before regeneration",
         ));
     }
-    let previous = active_binding(&conn, &expected).await?;
-    let prior = settings::value(&conn, s.settings_revision.as_deref()).await?;
+    let previous = active_binding(conn, &expected).await?;
+    let prior = settings::value(conn, s.settings_revision.as_deref()).await?;
     let (theme_id, source) =
-        themes::value_with_identity(&conn, s.theme_revision.as_deref()).await?;
+        themes::value_with_identity(conn, s.theme_revision.as_deref()).await?;
     let theme = ThemeChoice {
         theme_id,
         revision: s.theme_revision.clone(),
@@ -491,11 +493,11 @@ pub(crate) async fn prepare_transferred_publication(
         refresh_assets: true,
         theme,
         previous_theme: source,
-        expected_dependencies: Some(admitted.identity.clone()),
+        expected_dependencies: admitted.identity.clone(),
     };
     // Fresh tree: no stale old-binding leaves can remain reachable.
-    let (mut delta, artifacts, _) = plan(
-        &conn,
+    let (delta, artifacts, _) = plan(
+        conn,
         site,
         &tree,
         None,
@@ -508,15 +510,16 @@ pub(crate) async fn prepare_transferred_publication(
         }),
     )
     .await?;
+    Ok((s,delta,artifacts))
+    }).await?;
     delta.transfer_target = Some(admitted.bindings);
     let (_lock, _readers, stage) = task::spawn_blocking(move || -> Result<_> {
         Ok((_lock, readers, tree.stage(None, artifacts)?))
     })
     .await??;
     let generation = Uuid::new_v4().to_string();
-    conn.transaction(async |tx| {
-        accounts::lock_mutation(tx).await?;
-        let current = state(&conn).await?;
+    conn.transaction(async |conn, tx| {
+        let current = state(conn).await?;
         if current.active_generation != s.active_generation
             || current.intent_version != s.intent_version
         {
@@ -530,7 +533,8 @@ pub(crate) async fn prepare_transferred_publication(
         persist(tx, &stage, &op, &key, &s, &generation, &delta).await
     })
     .await?;
-    let retained = operation(&conn, &op)
+    let retained = conn
+        .read(async |conn| operation(conn, &op).await)
         .await?
         .ok_or_else(|| Error::msg("Missing prepared destination publication receipt"))?;
     let inventory = catalog::all().await?;
@@ -544,7 +548,16 @@ pub(crate) async fn prepare_transferred_publication(
     );
     let tree = Tree::open(path)?;
     resume(
-        &conn, &tree, &retained, &key, &expected, &bindings, proposal,
+        site,
+        &conn,
+        &tree,
+        &retained,
+        TransferIntent {
+            key: &key,
+            expected: &expected,
+            bindings: &bindings,
+        },
+        proposal,
     )
     .await
 }

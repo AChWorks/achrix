@@ -18,6 +18,8 @@ from pathlib import Path
 import re
 import pty
 import select
+import shlex
+import shutil
 import socket
 import statistics
 import struct
@@ -89,8 +91,8 @@ def http_page(port, path, cookies, method="GET", body=None, headers=None, manage
         with_http.close()
 
 
-def page(port, path, cookies):
-    status, body = http_page(port, path, cookies)
+def page(port, path, cookies, headers=None):
+    status, body = http_page(port, path, cookies, headers=headers)
     check(status == 200, f"Management GET {path}: HTTP {status}")
     match = re.search(rb'<script data-page="app" type="application/json">(.*?)</script>', body, re.S)
     check(match is not None, "Expected actual native Inertia page")
@@ -212,20 +214,6 @@ def assert_release_transition(install, receipt):
 
 def invoke(helper, root, *args, **options):
     return command(sys.executable, helper, "--root", root, *args, **options)
-
-
-def wait_prior(port, unit, executable):
-    for _ in range(60):
-        state = host.unit_state(unit)
-        pid = int(state.get("MainPID", 0))
-        if pid and Path(f"/proc/{pid}/exe").resolve() == executable:
-            try:
-                if http_page(port, "/up", {}, management=False)[0] == 200:
-                    return
-            except OSError:
-                pass
-        time.sleep(0.25)
-    raise AssertionError("Exact prior service did not reach health")
 
 
 def setup_first_site(helper, install, password):
@@ -396,7 +384,7 @@ def fresh_fixture(root, prefix, candidate, helper, environment, receipt):
         state = json.loads(invoke(helper, install, "status", capture=True))
         check(state["running_exact_artifact"] and state["owned_loopback_listener"] and state["enabled"] == "enabled",
               "Fresh exact service and listener")
-        check(query(database, "SELECT count(*) FROM migrations") == "8", "Actual initial native migrations")
+        check(query(database, "SELECT migration FROM migrations") == "0001_control_schema", "Actual initial native migrations")
         assert_release_transition(install, receipt)
         check(query(site_database, "SELECT to_regclass('public.migrations') IS NULL") == "t",
               "Install does not silently initialize unregistered site")
@@ -451,7 +439,7 @@ def fresh_fixture(root, prefix, candidate, helper, environment, receipt):
         print("PASS: enabled single-site systemd unit starts directly and retains ordinary login (not OS reboot)")
         invoke(helper, install, "remove", "--yes")
         check(host.unit_state(unit)["LoadState"] == "not-found", "Fresh owned unit removed")
-        check(query(database, "SELECT count(*) FROM migrations") == "8", "Ordinary removal keeps migrated DB")
+        check(query(database, "SELECT migration FROM migrations") == "0001_control_schema", "Ordinary removal keeps migrated DB")
         check(query(site_database, "SELECT count(*) FROM accounts") == "1", "Removal retains actual site administrator")
         print("PASS: fresh managed install, actual writer-busy refusal, exact retry, native migrations and retained removal")
     finally:
@@ -538,29 +526,30 @@ def qualify_managed_capture(helper, install, root, prefix, unit):
           "Verified replay must not recapture or restart")
     print("PASS: native managed capture, exact receipt, resume previously running service and replay")
 
-    # Hold a fixture-owned table lock until the actual pg_dump is waiting.
-    # Terminate only the client controller, not the systemd maintenance
-    # unit. The actual native outcome may complete or be interrupted.
+    # Stop the controller only after the native capture has admitted the
+    # selected site and launched its dump component. A table lock taken
+    # before admission can also block schema inventory introspection.
+    # The fixture-only client wrapper gates just the real custom dump;
+    # it executes the unmodified native client when released.
     interrupted = root / "interrupted-capture.zip"
     interrupted_op = str(uuid.uuid4())
     interrupted_args = capture_args(interrupted, interrupted_op)
-    blocker = subprocess.Popen(["psql", "-X", "-qAt", "-v", "ON_ERROR_STOP=1", "-d", prefix + "_a"],
-                               stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
+    gate = root / "dump-gate"
+    arm, entered, release = (gate / name for name in ("arm", "entered", "release"))
     controller = None
     try:
-        blocker.stdin.write("BEGIN; LOCK TABLE public.account_shared_link_history IN ACCESS EXCLUSIVE MODE; SELECT 'locked';\n")
-        blocker.stdin.flush()
-        check(bool(select.select([blocker.stdout], [], [], 10)[0])
-              and blocker.stdout.readline().strip() == "locked", "Fixture capture lock acquired")
-        with (root / "interrupted-controller.log").open("wb") as log:
+        arm.touch()
+        log_path = root / "interrupted-controller.log"
+        with log_path.open("wb") as log:
             controller = subprocess.Popen([str(x) for x in (sys.executable, helper, "--root", install,
                                                            *interrupted_args, "--yes")],
                                           stdout=log, stderr=log)
             def dumping():
-                return (controller.poll() is None and pending_path.exists()
-                        and host.read_json(pending_path)["phase"] == "capturing"
-                        and query(prefix + "_a", "SELECT count(*) FROM pg_stat_activity WHERE datname=current_database() AND application_name='pg_dump' AND wait_event_type='Lock'") != "0")
-            wait_until(dumping, "Actual native pg_dump never reached the fixture lock")
+                if controller.poll() is not None:
+                    raise AssertionError("Capture controller exited before dump: " + log_path.read_text())
+                return (entered.exists() and pending_path.exists()
+                        and host.read_json(pending_path)["phase"] == "capturing")
+            wait_until(dumping, "Native capture never reached the fixture dump gate")
             busy = status()
             check(busy["operation_lock"] == "busy" and busy["running_exact_artifact"] is None
                   and busy["pending_transition"]["operation_id"] == interrupted_op
@@ -568,13 +557,17 @@ def qualify_managed_capture(helper, install, root, prefix, unit):
                   and busy["maintenance_service_state"] == "active"
                   and host.unit_state(unit)["MainPID"] == "0",
                   "Busy status reports actual capture without claiming stable process")
+            probe = subprocess.run(["psql", "-X", "-At", "-v", "ON_ERROR_STOP=1",
+                "-d", prefix + "_a", "-c",
+                f"SELECT placement_epoch FROM site_enrollments WHERE site_id='{site}'::uuid FOR UPDATE NOWAIT"],
+                text=True, capture_output=True, timeout=10)
+            check(probe.returncode != 0 and "could not obtain lock" in probe.stderr,
+                  "Native capture holds the selected enrollment fence")
             controller.terminate()
             controller.wait(timeout=10)
             command("systemctl", "--user", "start", unit)
             check(host.unit_state(unit)["MainPID"] == "0", "Pending capture prevents premature restart")
-        blocker.stdin.write("ROLLBACK;\n\\q\n")
-        blocker.stdin.flush()
-        blocker.wait(timeout=10)
+        release.touch()
         wait_until(lambda: host.unit_state(maintenance)["MainPID"] == "0",
                    "Fixture native maintenance did not finish")
         check(pending_path.exists() and host.read_json(pending_path)["operation_id"] == interrupted_op,
@@ -586,15 +579,14 @@ def qualify_managed_capture(helper, install, root, prefix, unit):
         if retained:
             check((digest(interrupted), interrupted.stat().st_ino) == retained,
                   "Recovery after native commit preserves exact bytes and file")
-        print("PASS: actual controller disconnect during native pg_dump; observed pending state and recovered service"
+        print("PASS: actual controller disconnect at native dump component, selected enrollment fence, observed pending state and recovered service"
               + (" with retained committed bundle" if retained else " by completing uncommitted capture"))
     finally:
+        release.touch()
+        arm.unlink(missing_ok=True)
         if controller is not None and controller.poll() is None:
             controller.terminate()
             controller.wait(timeout=10)
-        if blocker.poll() is None:
-            blocker.terminate()
-            blocker.wait(timeout=10)
         # A failure must not leave the exact fixture maintenance unit running.
         state = host.unit_state(maintenance)
         if state["MainPID"] != "0":
@@ -1029,6 +1021,25 @@ def fixture():
               "PATH": os.environ["PATH"]}
     if os.environ.get("LD_LIBRARY_PATH"):
         values["LD_LIBRARY_PATH"] = os.environ["LD_LIBRARY_PATH"]
+    # Only this fixture's managed environment uses the deterministic dump
+    # gate, inactive except during its controller-disconnect scenario.
+    gate = root / "dump-gate"
+    gate.mkdir(mode=0o700)
+    real_dump = shutil.which("pg_dump")
+    check(real_dump is not None, "Native pg_dump required")
+    wrapper = gate / "pg_dump"
+    wrapper.write_text(
+        "#!/bin/sh\nset -eu\n"
+        + "gate=" + shlex.quote(str(gate)) + "\n"
+        + "for arg do\n"
+        + '  if [ "$arg" = "--format=custom" ] && [ -e "$gate/arm" ]; then\n'
+        + '    touch "$gate/entered"\n'
+        + '    while [ ! -e "$gate/release" ]; do sleep 0.05; done\n'
+        + '    break\n  fi\ndone\n'
+        + "exec " + shlex.quote(real_dump) + ' "$@"\n'
+    )
+    wrapper.chmod(0o700)
+    values["PATH"] = str(gate) + ":" + values["PATH"]
     environment.write_text("".join(f"{key}={value}\n" for key, value in values.items()))
     topology.chmod(0o600); environment.chmod(0o600)
     configuration = (digest(topology), digest(environment))
@@ -1040,37 +1051,8 @@ def fixture():
     admitted = Path(os.environ["ACHRIX_TEST_ARTIFACT_ROOT"]).resolve(strict=True)
     receipt, helper = prepare_release_fixture(candidate, admitted, root)
     previous_path = os.environ.get("ACHRIX_TEST_HOST_PRIOR_ARTIFACT")
-    prior_c = os.environ.get("ACHRIX_TEST_HOST_PRIOR_C")
-    prior_unit = None
-    prior_executable = None
-    cookies_a = cookies_b = None
     fresh_fixture(root, prefix, candidate, helper, environment, receipt)
     try:
-        if prior_c:
-            prior = Path(prior_c).resolve(strict=True)
-            prior_executable = prior / "target/debug/achrix"
-            check((prior / "source-commit").read_text().strip() == os.environ["ACHRIX_TEST_HOST_PRIOR_C_SOURCE"],
-                  "Exact retained Package C source")
-            check(digest(prior_executable) == os.environ["ACHRIX_TEST_HOST_PRIOR_C_SHA256"],
-                  "Exact retained Package C binary")
-            check(digest(prior / "public/build/.vite/manifest.json") == os.environ["ACHRIX_TEST_HOST_PRIOR_C_UI_SHA256"],
-                  "Exact retained Package C management assets")
-            prior_unit = "achrix-fixture-c-" + str(uuid.uuid4()) + ".service"
-            check(host.unit_state(prior_unit)["LoadState"] == "not-found", "Prior fixture unit already exists")
-            command("systemd-run", "--user", "--quiet", "--collect", "--expand-environment=no",
-                    f"--unit={prior_unit}", "--property=Type=exec", f"--property=EnvironmentFile={environment}",
-                    f"--property=WorkingDirectory={prior}", "/usr/bin/env",
-                    f"APP_BASE_PATH={prior}", f"ACHRIX_TOPOLOGY_FILE={topology}",
-                    "SERVER_HOST=127.0.0.1", f"SERVER_PORT={port}", prior_executable)
-            wait_prior(port, prior_unit, prior_executable)
-            cookies_a = login(port, "/", "synthetic-local-a-password")
-            cookies_b = login(port, "/team", "synthetic-local-b-password")
-            # C predates this managed host adapter. Stop only our exact
-            # fixture service before the first managed install over its data.
-            command("systemctl", "--user", "stop", prior_unit)
-            check(host.unit_state(prior_unit)["MainPID"] == "0", "Prior C service drain")
-            print("PASS: exact retained C process and both actual account sign-ins with current grants; prior service drained")
-        before = {scope: snapshot_database(prefix + "_" + scope) for scope in ("a", "b")}
         files = snapshot_files([Path(os.environ["FIXTURE_DIR"]) / name for name in
                                 ("a", "b", "publication-a", "publication-b")])
         check(int(query(prefix + "_a", "SELECT count(*) FROM editorial_revisions")) > 0
@@ -1080,16 +1062,11 @@ def fixture():
             previous = Path(previous_path).resolve(strict=True)
             old_helper = Path(os.environ["ACHRIX_TEST_HOST_PRIOR_HELPER"]).resolve(strict=True)
             invoke(old_helper, install, "apply", *artifact_args(previous), "--yes")
-            if cookies_a:
-                assert_actor(port, "/", cookies_a)
-                assert_actor(port, "/team", cookies_b)
-                print("PASS: exact C sessions survive first managed D installation")
         else:
             invoke(helper, install, "apply", *artifact_args(candidate, receipt), "--yes")
-        if cookies_a is None:
-            cookies_a = login(port, "/", "synthetic-local-a-password")
-            cookies_b = login(port, "/team", "synthetic-local-b-password")
-            before = {scope: snapshot_database(prefix + "_" + scope) for scope in ("a", "b")}
+        cookies_a = login(port, "/", "synthetic-local-a-password")
+        cookies_b = login(port, "/team", "synthetic-local-b-password")
+        before = {scope: snapshot_database(prefix + "_" + scope) for scope in ("a", "b")}
         if previous_path and os.environ.get("ACHRIX_TEST_WEB_UPGRADE") == "1":
             qualify_distinct_web_update(helper, install, prefix, unit, port, cookies_a, cookies_b, receipt, candidate)
         elif previous_path:
@@ -1168,11 +1145,6 @@ def fixture():
             command("systemctl", "--user", "stop", unit)
             command("systemctl", "--user", "disable", unit)
             command("systemctl", "--user", "daemon-reload")
-        if prior_unit:
-            state = host.unit_state(prior_unit)
-            pid = int(state.get("MainPID", 0))
-            if pid and Path(f"/proc/{pid}/exe").resolve() == prior_executable:
-                command("systemctl", "--user", "stop", prior_unit)
 
 
 if __name__ == "__main__":

@@ -2,7 +2,7 @@
 
 AChrix is a lightweight, self-hosted content management system for blogs and websites. Manage one site or several independent sites from a single installation, with a simple administration experience and fast static public pages.
 
-Built with Laravel Rust and PostgreSQL. Public content is generated incrementally, so ordinary public page requests do not need database queries or a running management application.
+Built with Laravel Rust and PostgreSQL. Public content is generated incrementally, so ordinary public page requests do not need database queries or a running management application. On hosts with [Nginx gzip_static support](docs/operations.md), compatible clients can receive precompressed text assets and pages.
 
 ## Features
 

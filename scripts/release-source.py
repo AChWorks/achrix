@@ -400,7 +400,7 @@ def native_build_info(binary, expected, *, runner=None):
     return actual
 
 
-def native_preview(binary, expected, *, bindings=None, database_dsn=None, runner=None):
+def native_preview(binary, expected, *, bindings=None, database_dsn=None, runtime_probe=False, runner=None):
     """Share the exact compiled compatibility/binding checks across preflight callers."""
     run = runner or subprocess.run
     result = {"build": native_build_info(binary, expected, runner=runner), "host_effects": False}
@@ -414,7 +414,7 @@ def native_preview(binary, expected, *, bindings=None, database_dsn=None, runner
         except (ValueError, TypeError):
             raise ValueError("Selected executable did not return a native binding preview") from None
     if database_dsn is not None:
-        completed = run([str(binary), "--probe-install-database"],
+        completed = run([str(binary), "--probe-install-runtime" if runtime_probe else "--probe-install-database"],
                         input=database_dsn, text=True, capture_output=True, check=False)
         require(completed.returncode == 0,
                 "Native PostgreSQL connection or client compatibility probe failed; inspect the selected database and installed tools")
@@ -425,7 +425,7 @@ def native_preview(binary, expected, *, bindings=None, database_dsn=None, runner
     return result
 
 
-def native_preflight(artifact, digest, source=None, selection=None, *, bindings=None, database_dsn=None):
+def native_preflight(artifact, digest, source=None, selection=None, *, bindings=None, database_dsn=None, runtime_probe=False):
     """Exact, read-only compatibility preview under the current non-root user.
 
     Build and address previews need no installation state. An optional DB
@@ -443,7 +443,7 @@ def native_preflight(artifact, digest, source=None, selection=None, *, bindings=
         else:
             expected = verify_selection(artifact, selection, stage, extract_files={"achrix"})
         return native_preview(stage / "achrix", expected, bindings=bindings,
-                              database_dsn=database_dsn)
+                              database_dsn=database_dsn, runtime_probe=runtime_probe)
 
 
 

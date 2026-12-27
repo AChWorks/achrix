@@ -1,26 +1,49 @@
 // SPDX-License-Identifier: MPL-2.0
 use crate::{
-    config::topology::{Scope, Topology},
+    config::topology::{DatabaseTarget, Scope, Topology},
     sites::{migrations, ownership},
 };
-use laravel::{Application, config::Env, db, foundation::ApplicationBuilder};
+use laravel::{Application, config::Env, foundation::ApplicationBuilder};
 use std::path::{Path, PathBuf};
 use uuid::Uuid;
 
 #[derive(Clone, Copy)]
 pub struct MigrationTarget {
-    pub scope: Scope,
+    pub target: DatabaseTarget,
     pub identity: Uuid,
 }
 
 pub fn configure(
     env: Env,
     topology: Topology,
-    target: Option<Scope>,
+    target: Option<DatabaseTarget>,
     allow_initial: bool,
     topology_path: PathBuf,
 ) -> laravel::Result<ApplicationBuilder> {
     configure_inner(env, topology, target, allow_initial, topology_path, None)
+}
+
+/// Ordinary HTTP serving uses only the configured restricted site roles.
+pub fn configure_serving(
+    env: Env,
+    topology: Topology,
+    topology_path: PathBuf,
+) -> laravel::Result<ApplicationBuilder> {
+    configure_inner(env, topology.serving(), None, false, topology_path, None)
+}
+
+pub fn configure_scoped_maintenance(
+    env: Env,
+    topology: Topology,
+    topology_path: PathBuf,
+) -> laravel::Result<ApplicationBuilder> {
+    Ok(
+        configure_inner(env, topology, None, false, topology_path, None)?.with_config(
+            |config, _| {
+                config.set(crate::lifecycle::ScopedMaintenance);
+            },
+        ),
+    )
 }
 
 pub fn configure_offline(
@@ -37,6 +60,23 @@ pub fn configure_offline(
     )
 }
 
+pub fn configure_restore(
+    env: Env,
+    topology: Topology,
+    topology_path: PathBuf,
+    executable: PathBuf,
+) -> laravel::Result<ApplicationBuilder> {
+    let context = crate::lifecycle::RestoreContext(crate::lifecycle::SetupContext {
+        topology_path: topology_path.clone(),
+        executable,
+    });
+    Ok(
+        configure_offline(env, topology, topology_path)?.with_config(move |config, _| {
+            config.set(context);
+        }),
+    )
+}
+
 pub fn configure_setup(
     env: Env,
     topology: Topology,
@@ -50,13 +90,18 @@ pub fn configure_setup(
     configure_inner(env, topology, None, false, topology_path, Some(setup))
 }
 
-pub(crate) fn verify_migration_artifact(scope: Scope, base_path: &Path) -> laravel::Result<()> {
+pub(crate) fn verify_migration_artifact(
+    topology: &Topology,
+    target: DatabaseTarget,
+    base_path: &Path,
+) -> laravel::Result<()> {
+    topology.target_identity(target)?;
     if laravel::db::SchemaDumps::default()
-        .for_connection(&scope.connection_name(), base_path)?
+        .for_connection(&target.key(), base_path)?
         .is_some()
     {
         return Err(laravel::Error::msg(
-            "Unsupported schema artifact in forward migration profile",
+            "Unsupported schema artifact in native initialization profile",
         ));
     }
     Ok(())
@@ -65,18 +110,23 @@ pub(crate) fn verify_migration_artifact(scope: Scope, base_path: &Path) -> larav
 fn configure_inner(
     env: Env,
     topology: Topology,
-    target: Option<Scope>,
+    target: Option<DatabaseTarget>,
     allow_initial: bool,
     topology_path: PathBuf,
     setup: Option<crate::lifecycle::SetupContext>,
 ) -> laravel::Result<ApplicationBuilder> {
+    let lease_directory = crate::lifecycle::SiteLeaseDirectory::for_topology(&topology_path)?;
     let guided = setup.is_some();
     let database = topology.database(target)?;
     let boot_topology = topology.clone();
-    let migration_target = target.map(|scope| MigrationTarget {
-        scope,
-        identity: topology.identity(scope),
-    });
+    let migration_target = target
+        .map(|target| -> laravel::Result<_> {
+            Ok(MigrationTarget {
+                target,
+                identity: topology.target_identity(target)?,
+            })
+        })
+        .transpose()?;
     let expected_database = env.get::<String>("ACHRIX_EXPECT_DATABASE_IDENTITY");
     let body_bytes = env.get::<usize>("ACHRIX_REQUEST_BODY_BYTES");
     let upload_bytes = env.get::<usize>("ACHRIX_UPLOAD_BODY_BYTES");
@@ -94,6 +144,7 @@ fn configure_inner(
         .with_config(move |config, _| {
             config.set(database);
             config.set(topology);
+            config.set(lease_directory);
             if let Some(setup) = setup {
                 config.set(setup);
             }
@@ -135,27 +186,36 @@ fn configure_inner(
         .booted(move |app| async move {
             let config = app.config();
             boot_topology.validate_serving_layout(&topology_path, config)?;
-            let scope = target.unwrap_or(Scope::Control);
-            if target.is_some() {
-                verify_migration_artifact(scope, &config.app.base_path)?;
-                let connection = db::connection(&scope.connection_name())?;
+            if let Some(target) = target {
+                verify_migration_artifact(&boot_topology, target, &config.app.base_path)?;
+                let connection = boot_topology.target_connection(target)?;
                 if let Some(expected) = expected_database
                     && ownership::physical_identity(&connection).await? != expected
                 {
                     return Err(laravel::Error::msg("Physical PostgreSQL identity changed since the host plan; review the actual target before migration"));
                 }
-                ownership::verify(&connection, &boot_topology, scope, allow_initial).await.map(|_| ())
+                if let DatabaseTarget::SitePool(pool) = target {
+                    // Inspect the selected physical pool and the Control
+                    // claims that actually own it; no logical site alias or
+                    // unrelated site database is a native migration target.
+                    let control = boot_topology.migration_control_connection()?;
+                    let progress = ownership::inspect(&control, &boot_topology, Scope::Control, false).await?;
+                    ownership::inspect_pool_migration(&connection, &control, &boot_topology, pool, progress.ready(), allow_initial).await?;
+                    crate::sites::runtime::preflight(&boot_topology, pool, &connection).await
+                } else {
+                    ownership::verify(&connection, &boot_topology, Scope::Control, allow_initial).await.map(|_| ())
+                }
             } else if guided {
                 // Only the explicitly selected host setup command may inspect
                 // an uninitialized Control database. No HTTP entry uses this mode.
                 Ok(())
             } else {
-                ownership::verify_ready(&boot_topology, scope).await?;
-                crate::sites::catalog::verify_control_binding(&boot_topology).await
+                ownership::verify_ready(&boot_topology, Scope::Control).await?;
+                crate::sites::catalog::verify_inventory(&boot_topology).await
             }
         });
     if let Some(target) = migration_target {
-        let migrations = migrations::composition(target.scope);
+        let migrations = migrations::composition(target.target.schema());
         builder = builder
             .with_config(move |config, _| {
                 config.set(target);

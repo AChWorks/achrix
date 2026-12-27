@@ -6,7 +6,7 @@ use uuid::Uuid;
 
 pub(super) async fn qualify(app: &Application, source: &str, independent: &str) -> Result<()> {
     let fixture = PathBuf::from(std::env::var("FIXTURE_DIR").unwrap());
-    let private = fixture.join("a");
+    let private = super::fixture_media_a();
     let media = private.join("media");
     let original = fs::read_dir(media.join("originals").join(source))?
         .next()

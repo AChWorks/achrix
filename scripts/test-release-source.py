@@ -819,8 +819,8 @@ class ReleaseTests(unittest.TestCase):
             self.assertTrue(missing.is_symlink())
 
     def test_bootstrap_missing_tool_and_non_tool_component_verification(self):
-        # A valid legacy inventory without a bootstrap helper can still be
-        # inspected locally, but cannot produce the claimed operator tools.
+        # An incomplete tool inventory can be inspected for its exact bytes,
+        # but cannot be admitted as a working operator bootstrap.
         old = FILES.pop("scripts/host-lifecycle.py")
         try:
             api = FixtureGitHub()

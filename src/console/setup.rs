@@ -5,17 +5,15 @@
 use super::{initial_credentials, initialize_admin};
 use crate::{
     accounts::{self, InitialAccountState},
-    config::topology::{Scope, Topology, parse_id},
+    config::topology::{DatabaseTarget, Scope, Topology, parse_id},
     lifecycle::{self, SetupContext},
-    sites::{binding::Binding, catalog, migrations::Progress, ownership, private_root},
+    sites::{binding::Binding, catalog, migrations::Progress, ownership, private_root, runtime},
 };
 use laravel::{
     Application, Error, Result,
     console::{Console, command},
     db,
-    process::Process,
 };
-use std::ffi::OsString;
 use uuid::Uuid;
 
 struct Observed {
@@ -33,7 +31,7 @@ impl Observed {
         let control =
             ownership::inspect(&db::connection("control")?, topology, Scope::Control, true).await?;
         let inventory = catalog::setup_inventory(&control).await?;
-        catalog::validate_control_binding(topology, &inventory)?;
+        catalog::validate_inventory(topology, &inventory)?;
         Self::read_with_control(topology, id, control, inventory).await
     }
 
@@ -44,30 +42,53 @@ impl Observed {
         inventory: Vec<catalog::Site>,
     ) -> Result<Self> {
         let scope = Scope::Site(id);
-        let site = ownership::inspect(
-            &db::connection(&scope.connection_name())?,
+        let placement = if control.ready() {
+            catalog::data_placement(topology, id).await?
+        } else {
+            None
+        };
+        let epoch = match &placement {
+            Some(placement) => placement.epoch,
+            None => ownership::INITIAL_PLACEMENT_EPOCH,
+        };
+        let pool = match &placement {
+            Some(placement) => placement.pool_id()?,
+            None => topology.site_data_pool(id)?,
+        };
+        let resolved = topology.bound_to_pool(id, pool)?;
+        let topology = &resolved;
+        let connection = topology.connection(scope)?;
+        let (site, enrolled) = ownership::inspect_site_preparation(
+            &connection,
             topology,
-            scope,
+            id,
+            placement.is_some(),
             true,
+            epoch,
         )
         .await?;
+        verify_site_runtime(topology, id, &connection, &site).await?;
         let config = laravel::config();
         for (target, progress) in [(Scope::Control, &control), (scope, &site)] {
             if !progress.ready() {
-                crate::app::verify_migration_artifact(target, &config.app.base_path)?;
+                crate::app::verify_migration_artifact(
+                    topology,
+                    topology.database_target(target)?,
+                    &config.app.base_path,
+                )?;
             }
         }
         let root_owned = private_root::inspect(topology, id)?;
-        let account_state = if site.has("0003_accounts") {
-            accounts::inspect_initial_accounts(id, control.has("0006_shared_site_switching"))
-                .await?
+        let account_state = if enrolled && site.ready() {
+            accounts::inspect_initial_accounts(id, control.ready()).await?
         } else {
             InitialAccountState::Empty
         };
         // The actual connected database names, not a credential-bearing DSN,
         // identify the reviewed resources for the operator.
         let database_name = async |target: Scope| -> Result<String> {
-            db::connection(&target.connection_name())?
+            topology
+                .connection(target)?
                 .query("SELECT current_database()::text")
                 .scalar::<String>()
                 .await?
@@ -176,7 +197,7 @@ fn show_administrator_state(console: &mut Console, state: InitialAccountState) {
         Empty => console.info("Initial administrator: missing"),
         NoEnabledAdministrator => console.warn("Administrator access unavailable: no enabled administrator account."),
         NoEnabledCredential => console.warn("Administrator access unavailable: no enabled administrator has an enabled local or installation-owned shared credential."),
-        SharedUnverified => console.warn("Administrator access unverified: shared credential ownership must be checked after Control migration."),
+        SharedUnverified => console.warn("Administrator access unverified: shared credential ownership must be checked after Control initialization."),
         AdministratorObserved => console.info("Enabled administrator and credential observed."),
     }
 }
@@ -226,7 +247,7 @@ async fn status(
         let control =
             ownership::inspect(&db::connection("control")?, topology, Scope::Control, true).await?;
         let inventory = catalog::setup_inventory(&control).await?;
-        catalog::validate_control_binding(topology, &inventory)?;
+        catalog::validate_inventory(topology, &inventory)?;
         let selected = site.as_deref().map(parse_id).transpose()?;
         if let Some(id) = selected {
             topology.site(id)?;
@@ -286,7 +307,7 @@ async fn status(
         ownership::inspect(&db::connection("control")?, topology, Scope::Control, true).await?;
     show_progress(console, "Control database", &control);
     let inventory = catalog::setup_inventory(&control).await?;
-    catalog::validate_control_binding(topology, &inventory)?;
+    catalog::validate_inventory(topology, &inventory)?;
     let configured: Vec<_> = topology.site_ids().collect();
     console.info(format!(
         "Sites: {} configured, {} registered",
@@ -381,6 +402,22 @@ async fn status(
     Ok(())
 }
 
+// A complete current schema is not evidence that the serving identity
+// can use it. First-use checks the separate runtime role before atomic
+// native initialization installs the complete grants.
+async fn verify_site_runtime(
+    topology: &Topology,
+    site: Uuid,
+    owner: &db::Connection,
+    progress: &Progress,
+) -> Result<()> {
+    if progress.ready() {
+        runtime::verify_profile(topology, site, owner).await
+    } else {
+        runtime::preflight(topology, topology.site_data_pool(site)?, owner).await
+    }
+}
+
 /// Machine-readable preflight for the protected native service adapter.
 /// Only registered scopes are considered for an installation-wide update;
 /// ordinary guided setup owns initial site registration and credentials.
@@ -398,26 +435,47 @@ async fn host_plan(app: &Application) -> Result<()> {
     crate::admin::verify_setup_resources()?;
     let control_connection = db::connection("control")?;
     let control = ownership::inspect(&control_connection, topology, Scope::Control, true).await?;
-    crate::app::verify_migration_artifact(Scope::Control, &config.app.base_path)?;
+    crate::app::verify_migration_artifact(
+        topology,
+        DatabaseTarget::Control,
+        &config.app.base_path,
+    )?;
     let inventory = catalog::setup_inventory(&control).await?;
-    catalog::validate_control_binding(topology, &inventory)?;
+    catalog::validate_inventory(topology, &inventory)?;
     let mut targets = vec![serde_json::json!({
         "scope": "control", "pending": control.pending(),
         "database_identity": ownership::physical_identity(&control_connection).await?
     })];
     let mut sites = Vec::new();
+    let mut planned_pools = std::collections::BTreeSet::new();
     for site in inventory {
         let id = parse_id(&site.id)?;
         let scope = Scope::Site(id);
-        let connection = db::connection(&scope.connection_name())?;
-        let progress = ownership::inspect(&connection, topology, scope, false).await?;
-        crate::app::verify_migration_artifact(scope, &config.app.base_path)?;
+        let placement = catalog::data_placement(topology, id)
+            .await?
+            .ok_or_else(|| Error::msg("Registered site data placement missing"))?;
+        let resolved = topology.bound_to_pool(id, placement.pool_id()?)?;
+        let topology = &resolved;
+        let connection = topology.connection(scope)?;
+        let progress =
+            ownership::inspect_at_epoch(&connection, topology, scope, false, placement.epoch)
+                .await?;
+        verify_site_runtime(topology, id, &connection, &progress).await?;
+        crate::app::verify_migration_artifact(
+            topology,
+            topology.database_target(scope)?,
+            &config.app.base_path,
+        )?;
         private_root::verify(topology, id)?;
+        crate::media::placement::root(id).await?;
         private_root::verify_publication(topology, id)?;
-        targets.push(serde_json::json!({
-            "scope": scope.connection_name(), "pending": progress.pending(),
-            "database_identity": ownership::physical_identity(&connection).await?
-        }));
+        let target = topology.database_target(scope)?;
+        if planned_pools.insert(target) {
+            targets.push(serde_json::json!({
+                "scope": target.key(), "pending": progress.pending(),
+                "database_identity": ownership::physical_identity(&connection).await?
+            }));
+        }
         sites.push(serde_json::json!({
             "id": id, "enabled": site.enabled,
             "management_url": site.management_binding()?.address(),
@@ -463,40 +521,17 @@ async fn migrate(
     scope: Scope,
     console: &mut Console,
 ) -> Result<()> {
-    console.step(format!(
-        "Applying native migrations: {}",
-        scope.connection_name()
-    ));
-    // The same executable's supported native command acquires the existing
-    // lifecycle lock and verifies the selected owning database before writes.
-    // No shell, undocumented framework internals or second migration engine.
-    let args = [
-        context.executable.as_os_str().to_owned(),
-        OsString::from("migrate"),
-        OsString::from("--force"),
-        OsString::from("--no-interaction"),
-    ];
-    let result =
-        Process::new(args)
-            .path(std::env::current_dir().map_err(|e| {
-                Error::msg(format!("Cannot locate operator working directory: {e}"))
-            })?)
-            .env("ACHRIX_TOPOLOGY_FILE", context.topology_path.as_os_str())
-            .env("ACHRIX_MIGRATION_TARGET", scope.connection_name())
-            .env("ACHRIX_EXPECT_TOPOLOGY_REVISION", topology.revision())
-            .forever()
-            .run()
-            .await?;
-    if result.failed() {
-        return Err(Error::msg(format!(
-            "{} migration incomplete. Run setup again after resolving the native error: {}",
-            scope.connection_name(),
-            result.error_output().trim()
-        )));
-    }
+    let target = match scope {
+        Scope::Control => DatabaseTarget::Control,
+        Scope::Site(site) => {
+            DatabaseTarget::SitePool(catalog::effective_pool(topology, site).await?)
+        }
+    };
+    console.step(format!("Applying native migrations: {}", target.key()));
+    lifecycle::migrate_physical(context, topology, target, None, false).await?;
     console.success(format!(
         "{}: native migration command completed",
-        scope.connection_name()
+        target.key()
     ));
     Ok(())
 }
@@ -714,7 +749,7 @@ async fn setup(
             "Retained site binding changed; inspect current registration",
         ));
     }
-    crate::sites::catalog::verify_control_binding(topology).await?;
+    crate::sites::catalog::verify_inventory(topology).await?;
     crate::admin::verify_setup_resources()?;
     console.new_line();
     console.success("Database, registration, private root and management resources verified.");

@@ -33,6 +33,7 @@ pub(super) fn is_action(action: &str) -> bool {
             | "content-save"
             | "content-receipt"
             | "content-revision"
+            | "content-observation"
             | "content-history"
             | "content-restore"
             | "content-lock"
@@ -201,12 +202,19 @@ pub(super) async fn show(
             );
         }
         "themes" => {
+            // The management destination can identify the built-in source
+            // separately from the library. The owning Theme API still uses
+            // a null revision for the built-in profile.
+            let theme = match q.theme.as_deref() {
+                Some("builtin") if q.revision.is_none() => None,
+                other => other,
+            };
             page = page.with(
                 "theme_view",
                 themes::view(
                     actor,
                     site,
-                    q.theme.as_deref(),
+                    theme,
                     q.revision.as_deref(),
                     q.after.as_deref(),
                     q.history_after.as_deref(),
@@ -218,7 +226,8 @@ pub(super) async fn show(
         "publication" => {
             page = page.with(
                 "publication_review",
-                publication::review(actor, site, q.after.as_deref(), 30).await?,
+                publication::review(actor, site, q.after.as_deref(), 30, q.content.as_deref())
+                    .await?,
             );
         }
         _ => return Err(laravel::abort(404)),
@@ -301,6 +310,9 @@ pub(super) async fn get(
         "content-history" => Ok(json(
             content::history(actor, site, require(&q.content)?, q.after.as_deref(), 30).await?,
         )),
+        "content-observation" => Ok(json(
+            content::observe(actor, site, require(&q.content)?).await?,
+        )),
         "content-revision" => Ok(json(
             content::open(actor, site, require(&q.content)?, q.revision.as_deref()).await?,
         )),
@@ -329,7 +341,7 @@ pub(super) async fn get(
             settings::view(actor, site, q.after.as_deref(), q.revision.as_deref()).await?,
         )),
         "publication-review" => Ok(json(
-            publication::review(actor, site, q.after.as_deref(), 30).await?,
+            publication::review(actor, site, q.after.as_deref(), 30, q.content.as_deref()).await?,
         )),
         "media-image" => Ok(private_image(
             media::library_image(actor, site, &reference(q)?).await?,

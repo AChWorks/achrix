@@ -2,6 +2,7 @@
 # SPDX-License-Identifier: MPL-2.0
 """Direct ingress rendering and optional real isolated TLS/reader fixture."""
 import fcntl
+import gzip
 import hashlib
 import http.client
 import http.server
@@ -55,6 +56,34 @@ class RendererTests(unittest.TestCase):
         self.assertEqual(value.count('server {'), 2)
         self.assertEqual(value.count('location / { return 404; }'), 2)
         self.assertIn('listen [::1]:443 ssl;', value)
+
+    def test_optional_native_gzip_static_observation_and_scope(self):
+        def result(args, **kwargs):
+            self.assertEqual(args, ["/fixture/nginx", "-V"])
+            return subprocess.CompletedProcess(args, 0, b"",
+                b"nginx version: nginx/fixture\nconfigure arguments: --with-http_ssl_module --with-http_gzip_static_module")
+        self.assertTrue(ingress.gzip_static_available("/fixture/nginx", runner=result))
+        for args in (b"--with-http_ssl_module", b"--with-http_gzip_static_module-extra", b"'unterminated"):
+            def unavailable(command, **kwargs):
+                return subprocess.CompletedProcess(command, 0, b"", b"configure arguments: " + args)
+            self.assertFalse(ingress.gzip_static_available("/fixture/nginx", runner=unavailable))
+        self.assertFalse(ingress.gzip_static_available(None))
+        def broken(command, **kwargs):
+            raise FileNotFoundError()
+        self.assertFalse(ingress.gzip_static_available("/fixture/nginx", runner=broken))
+        bindings = {'public_url': 'https://site.test/', 'management_url': 'https://admin.test/ops'}
+        certificates = {'site.test': ('/fixture/cert', '/fixture/key'),
+                        'admin.test': ('/fixture/cert2', '/fixture/key2')}
+        args = (bindings, 8010, '/fixture/publication', PROFILE, certificates, ['127.0.0.1'])
+        identity = ingress.render(*args)
+        self.assertNotIn('gzip_static', identity)
+        self.assertNotIn('gzip_vary', identity)
+        enabled = ingress.render(*args, gzip_static=True)
+        self.assertEqual(enabled.count('gzip_static on;'), 1)
+        self.assertEqual(enabled.count('gzip_vary on;'), 1)
+        self.assertNotIn('gzip on;', enabled)
+        self.assertNotIn('gzip_proxied', enabled)
+        self.assertNotIn('gzip_static', enabled.split('server_name "admin.test";')[1].split('server {')[0])
 
     def test_ambiguous_or_unreviewed_ingress_not_rendered(self):
         for bindings in ({'public_url':'https://site.test/', 'management_url':'https://site.test/'},
@@ -358,7 +387,7 @@ class RendererTests(unittest.TestCase):
                     return subprocess.run(["runuser", "-u", account.pw_name, "--", *map(str, argv)],
                                           capture_output=True, check=True)
                 with patch.object(installer, "HOME", home), patch.object(installer, "user_run", runtime_run):
-                    topology = installer.initial_topology(state, {"control": "fixture", "site": "fixture"})
+                    topology = installer.initial_topology(state, {"control": "fixture-control", "site": "fixture-site", "site_runtime": "fixture-runtime"})
                     installer.prepare_site_roots(state, runtime, topology)
                     publication = installer.direct_publication_root(state)
                 runtime_run(runtime, [sys.executable, "-c",
@@ -369,18 +398,47 @@ class RendererTests(unittest.TestCase):
             else:
                 publication = work / 'publication'
                 publication.mkdir()
-            make_tree = """import hashlib, os, pathlib, sys
+            make_tree = """import gzip, hashlib, os, pathlib, sys
 os.umask(0o022)
 publication = pathlib.Path(sys.argv[1])
-tree = publication / 'objects' / sys.argv[2]
+tree = publication / 'objects-v3' / sys.argv[2]
 tree.mkdir(parents=True)
 (publication / 'current').symlink_to(tree.relative_to(publication))
-for route in ('/', '/management', '/management-other'):
+for route in ('/', '/management', '/management-other', '/gone-fixture', '/redirect-fixture',
+              '/invalid-directory', '/invalid-stat', '/invalid-missing-body',
+              '/invalid-record', '/invalid-kind', '/invalid-svg-policy', '/invalid-redirect', '/wrong-key',
+              '/compressed-fixture'):
     digest = hashlib.sha256(route.encode()).hexdigest()
     leaf = tree / digest[:2] / digest[2:4] / digest
     leaf.parent.mkdir(parents=True, exist_ok=True)
-    leaf.with_suffix('.key').write_text(route)
-    leaf.with_suffix('.html').write_text('public:' + route)
+    record = 'html\\n' + route
+    if route == '/gone-fixture':
+        record = 'gone\\n' + route
+    elif route == '/redirect-fixture':
+        record = 'redirect\\n' + route + '\\nhttps://site.test/'
+    elif route == '/invalid-directory':
+        leaf.with_suffix('.html').mkdir()
+    elif route == '/invalid-stat':
+        source = leaf.with_suffix('.record')
+        leaf.with_suffix('.html').symlink_to(source.name + '/child')
+    elif route == '/invalid-record':
+        record = 'no-delimiter'
+    elif route == '/invalid-kind':
+        record = 'unknown\\n' + route
+    elif route == '/invalid-svg-policy':
+        record = 'svg\\n' + route
+        leaf.with_suffix('.svg').write_text('<svg/>')
+    elif route == '/invalid-redirect':
+        record = 'redirect\\n' + route + '\\ninvalid'
+    elif route == '/compressed-fixture':
+        body = b'<html>published public text</html>' * 512
+        leaf.with_suffix('.html').write_bytes(body)
+        leaf.with_suffix('.html.gz').write_bytes(gzip.compress(body, mtime=0))
+    elif route == '/wrong-key':
+        record = 'html\\n/different'
+    elif route != '/invalid-missing-body':
+        leaf.with_suffix('.html').write_text('public:' + route)
+    leaf.with_suffix('.record').write_text(record)
 """
             argv = [sys.executable, "-c", make_tree, publication, str(uuid.uuid4())]
             if root_fixture:
@@ -475,6 +533,49 @@ ssl_certificate "{cert}"; ssl_certificate_key "{key}"; location / {{ return 200 
                     self.assertEqual(observation["state"], "selected-readers-observed", observation)
                     self.assertFalse(observation["complete_inventory_verified"])
                 reader_snapshot()
+                def encoded(path, encoding, method='GET', extra=None):
+                    connection = http.client.HTTPSConnection('127.0.0.1', tls, context=context, timeout=2)
+                    try:
+                        headers = {'Host': f'site.test:{tls}', 'Accept-Encoding': encoding}
+                        headers.update(extra or {})
+                        connection.request(method, path, headers=headers)
+                        response = connection.getresponse()
+                        return response.status, response.read(), {k.lower(): v for k, v in response.getheaders()}
+                    finally:
+                        connection.close()
+                identity = b'<html>published public text</html>' * 512
+                observed = ingress.gzip_static_available(nginx)
+                self.assertEqual('gzip_static on;' in include, observed)
+                for coding in ('identity', 'gzip;q=0', 'br'):
+                    status, data, headers = encoded('/compressed-fixture', coding)
+                    self.assertEqual((status, data), (200, identity))
+                    self.assertNotIn('content-encoding', headers)
+                    if observed:
+                        self.assertIn('accept-encoding', headers['vary'].lower())
+                status, data, headers = encoded('/compressed-fixture', 'gzip')
+                self.assertEqual(status, 200)
+                self.assertEqual(headers['cache-control'], 'no-cache')
+                self.assertNotIn('etag', headers)
+                if observed:
+                    self.assertEqual(headers['content-encoding'], 'gzip')
+                    self.assertIn('accept-encoding', headers['vary'].lower())
+                    self.assertEqual(gzip.decompress(data), identity)
+                    status, portion, ranged = encoded('/compressed-fixture', 'gzip',
+                        extra={'Range': 'bytes=5-42'})
+                    self.assertEqual((status, portion), (206, data[5:43]))
+                    self.assertEqual(ranged['content-range'], f'bytes 5-42/{len(data)}')
+                    self.assertEqual(ranged['content-encoding'], 'gzip')
+                    status, head, headers = encoded('/compressed-fixture', 'gzip', 'HEAD')
+                    self.assertEqual((status, head, int(headers['content-length'])), (200, b'', len(data)))
+                else:
+                    self.assertEqual(data, identity)
+                status, data, headers = encoded('/compressed-fixture', 'identity',
+                    extra={'Range': 'bytes=5-42'})
+                self.assertEqual((status, data), (206, identity[5:43]))
+                self.assertEqual(headers['content-range'], f'bytes 5-42/{len(identity)}')
+                status, data, headers = encoded('/management', 'gzip')
+                self.assertEqual((status, data), (200, b'management:/management:https'))
+                self.assertNotIn('content-encoding', headers)
                 self.assertEqual(get('/management'), (200,b'management:/management:https'))
                 self.assertEqual(get('/management/assets'), (200,b'management:/management/assets:https'))
                 guest = ingress.probe_management(f"https://site.test:{tls}/management/guest",
@@ -487,6 +588,33 @@ ssl_certificate "{cert}"; ssl_certificate_key "{key}"; location / {{ return 200 
                 self.assertEqual(wrong["state"], "tls-unverified")
                 self.assertEqual(get('/management-other'), (200,b'public:/management-other'))
                 self.assertEqual(get('/missing')[0], 404)
+                self.assertEqual(get('/wrong-key')[0], 404)
+                self.assertEqual(get('/gone-fixture')[0], 410)
+                self.assertEqual(get('/redirect-fixture')[0], 308)
+                for path in ('/invalid-directory', '/invalid-stat', '/invalid-missing-body',
+                             '/invalid-record', '/invalid-kind', '/invalid-svg-policy', '/invalid-redirect'):
+                    with self.subTest(path=path):
+                        self.assertEqual(get(path)[0], 503)
+                original = os.readlink(publication / "current")
+                for invalid in ("objects-v2/" + str(uuid.uuid4()), "objects-v3/" + str(uuid.uuid4())):
+                    if root_fixture:
+                        runtime_run(runtime, [sys.executable, "-c",
+                            "import pathlib,sys; p=pathlib.Path(sys.argv[1]); q=p.with_name('fixture-next'); q.symlink_to(sys.argv[2]); q.replace(p)",
+                            publication / "current", invalid])
+                    else:
+                        temporary_pointer = publication / "fixture-next"
+                        temporary_pointer.symlink_to(invalid)
+                        temporary_pointer.replace(publication / "current")
+                    self.assertEqual(get('/missing')[0], 503)
+                if root_fixture:
+                    runtime_run(runtime, [sys.executable, "-c",
+                        "import pathlib,sys; p=pathlib.Path(sys.argv[1]); q=p.with_name('fixture-next'); q.symlink_to(sys.argv[2]); q.replace(p)",
+                        publication / "current", original])
+                else:
+                    temporary_pointer = publication / "fixture-next"
+                    temporary_pointer.symlink_to(original)
+                    temporary_pointer.replace(publication / "current")
+                self.assertEqual(get('/'), (200,b'public:/'))
                 self.assertEqual(get('/', 'unrelated.test'), (200,b'unrelated'))
                 self.assertEqual(get('/', 'unclaimed.test')[0], 404)
                 probe = os.open(publication, os.O_RDONLY | os.O_DIRECTORY)
@@ -873,7 +1001,7 @@ class InstalledNativeIngressTests(unittest.TestCase):
                 return subprocess.run(["runuser", "-u", account.pw_name, "--", *map(str, argv)],
                                       capture_output=True, check=True)
             with patch.object(installer, "HOME", home), patch.object(installer, "user_run", runtime_run):
-                topology = installer.initial_topology(state, {"control": "fixture", "site": "fixture"})
+                topology = installer.initial_topology(state, {"control": "fixture-control", "site": "fixture-site", "site_runtime": "fixture-runtime"})
                 installer.prepare_site_roots(state, account, topology)
                 publication = installer.publication_root(state)
                 plan = installer.direct_activation_plan(state, profile, {"127.0.0.1": (cert, key)},

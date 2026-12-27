@@ -56,15 +56,20 @@ def during_route_read(action, operation, change):
     future=None
     with ThreadPoolExecutor(max_workers=1) as pool:
         try:
-            send(holder,"BEGIN; LOCK TABLE publication_routes IN ACCESS EXCLUSIVE MODE;")
+            # A table AccessExclusiveLock also blocks pg_get_expr in the
+            # native runtime admission (all site operations), not just
+            # the actual planning read. Lock the route-owner index through
+            # a transactional REINDEX instead. Its table ShareLock permits
+            # admission and unrelated domain writes. Closing the fixture
+            # session rolls back REINDEX without changing the fixture index.
+            send(holder,"BEGIN; REINDEX INDEX publication_route_owner;")
             wait_for(lambda:sql("""SELECT EXISTS(SELECT 1 FROM pg_locks
-                WHERE relation='publication_routes'::regclass AND granted AND mode='AccessExclusiveLock')""")=="t","fixture owns route table")
+                WHERE relation='publication_route_owner'::regclass AND granted AND mode='AccessExclusiveLock')""")=="t","fixture owns route index")
             future=pool.submit(action,"publication-apply",operation)
             def route_wait():
                 return sql("""SELECT EXISTS(SELECT 1 FROM pg_locks l JOIN pg_stat_activity a ON a.pid=l.pid
-                    WHERE a.datname=current_database() AND l.relation='publication_routes'::regclass
-                    AND NOT l.granted AND l.mode='AccessShareLock'
-                    AND a.query LIKE '%publication_routes r%' AND a.query LIKE '%r.owner_key%')""")=="t"
+                    WHERE a.datname=current_database() AND l.relation='publication_route_owner'::regclass
+                    AND NOT l.granted AND l.mode='AccessShareLock')""")=="t"
             try:
                 wait_for(route_wait,"actual Apply waits during route planning")
             except AssertionError:
@@ -73,7 +78,8 @@ def during_route_read(action, operation, change):
                 print("Disposable route lock observations:",sql("""SELECT a.state, a.wait_event_type, a.wait_event,
                     l.mode,l.granted,a.query LIKE '%publication_routes r%',a.query LIKE '%r.owner_key%'
                     FROM pg_locks l JOIN pg_stat_activity a ON a.pid=l.pid
-                    WHERE a.datname=current_database() AND l.relation='publication_routes'::regclass"""))
+                    WHERE a.datname=current_database() AND l.relation IN
+                        ('publication_routes'::regclass,'publication_route_owner'::regclass)"""))
                 raise
             assert observation(operation["operation_id"]) is None
             result=change()
@@ -145,7 +151,10 @@ def run(action, prepare, upload):
     def unselected():
         new=save_next(second,first,revision,"Concurrent unselected head",(40,50,60))
         assert pointer()==before and active_generation()==previous
-        assert action("publication-review")["intent_version"]==operation["expected_intent"]
+        # Full Review also reads the locked route index. Observe the
+        # authoritative intent directly while blocked; the user mutations
+        # themselves still traverse the actual authenticated HTTP boundary.
+        assert sql("SELECT intent_version::text FROM publication_state")==operation["expected_intent"]
         return new
     applied, newer=during_route_read(action,operation,unselected)
     assert applied["state"]=="confirmed" and action("publication-apply",operation)==applied
@@ -166,7 +175,10 @@ def run(action, prepare, upload):
     previous=active_generation()
     def supersede():
         newest=save_next(third,second,newer,"Concurrent selected head",(70,80,90))
-        next_op=selected(action,content,newest)
+        result=action("publication-select",{"content_id":content,"revision_id":newest,
+            "expected_intent":pending["expected_intent"],"expected_generation":pending["expected_generation"]})
+        next_op={"operation_id":identity(),"expected_intent":result["intent_version"],
+            "expected_generation":pending["expected_generation"],"expected_dependencies":pending["expected_dependencies"]}
         assert pointer()==before and active_generation()==previous
         return next_op,newest
     rejected,(next_op,newest)=during_route_read(action,pending,supersede)
@@ -174,12 +186,15 @@ def run(action, prepare, upload):
     assert rejected==action("publication-apply",pending)
     assert pointer()==before and active_generation()==previous
     assert old_image.is_file() and first in artifact(route,"html").read_text()
-    assert action("publication-review")["pending_count"]==1
+    review=action("publication-review")
+    assert review["pending_count"]==1 and review["pointer_matches"]
+    assert (review["intent_version"],review["active_generation"],review["dependency_digest"])==(
+        next_op["expected_intent"],next_op["expected_generation"],next_op["expected_dependencies"])
     applied=action("publication-apply",next_op)
     assert applied["state"]=="confirmed" and applied==action("publication-apply",next_op)
     html=artifact(route,"html").read_text()
     assert "Concurrent selected head" in html and third in html and second not in html and first not in html
-    assert artifact(media_path,"gone").is_file()
+    assert artifact(media_path,"record").read_bytes()==b"gone\n"+media_path.encode()
     assert sql(f"SELECT active_revision::text FROM publication_content WHERE content_id='{content}'::uuid")==newest
     assert action("publication-review")["pending_count"]==0
     print("PASS: real overlapping intent/source change while Apply plans produces exact not_started; newer intent publishes explicitly and retires old Media")

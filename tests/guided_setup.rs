@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: MPL-2.0
 //! Actual native guided setup using an independently provisioned disposable
 //! Control/site topology and the built executable's native migration commands.
+#[path = "support/site_fixture.rs"]
+mod site_fixture;
 use app::config::topology::{Scope, Topology};
 use laravel::{
     Application, Result,
@@ -9,6 +11,7 @@ use laravel::{
     testing::{MakesConsoleRequests, MakesHttpRequests},
 };
 use serde_json::json;
+use site_fixture::fixture_connection;
 use std::path::PathBuf;
 
 const SITE: &str = "20000000-0000-4000-8000-000000000002";
@@ -46,7 +49,7 @@ fn regular() -> Application {
 async fn assert_empty(app: &Application) -> Result<()> {
     app.scope(async || {
         for name in ["control".to_string(), format!("site:{SITE}")] {
-            let conn = db::connection(&name)?;
+            let conn = fixture_connection(Scope::parse(&name)?)?;
             assert_eq!(
                 conn.query("SELECT to_regclass('public.migrations') IS NULL")
                     .scalar::<bool>()
@@ -82,7 +85,7 @@ async fn retained(app: &Application, expected_sites: i64) -> Result<(i64, String
                 .await?,
             Some(expected_sites)
         );
-        let site = db::connection(&Scope::Site(SITE.parse().unwrap()).connection_name())?;
+        let site = fixture_connection(Scope::Site(SITE.parse().unwrap()))?;
         assert_eq!(
             site.query("SELECT count(*) FROM accounts")
                 .scalar::<i64>()
@@ -112,7 +115,7 @@ async fn account_snapshot(app: &Application, site: &str) -> Result<Vec<String>> 
     app.scope(async || {
         let mut values = Vec::new();
         for target in ["control".to_string(), format!("site:{site}")] {
-            let conn = db::connection(&target)?;
+            let conn = fixture_connection(Scope::parse(&target)?)?;
             for statement in [
                 "SELECT md5(COALESCE(string_agg(row_to_json(a)::text, ',' ORDER BY id),'')) FROM accounts a",
                 "SELECT md5(COALESCE(string_agg(row_to_json(c)::text, ',' ORDER BY id),'')) FROM credentials c",
@@ -249,7 +252,7 @@ async fn postgres_guided_setup() -> Result<()> {
     // Simulate interruption after the ordinary native migration and site
     // registration phases, before the operator has created the administrator.
     // Only the new disposable site is initialized by these direct commands.
-    let (expanded_path, _) = configuration("GUIDED_EXPANDED_TOPOLOGY_FILE");
+    let (expanded_path, expanded_topology) = configuration("GUIDED_EXPANDED_TOPOLOGY_FILE");
     let execute = |args: &[&str], target: Option<String>| {
         let mut command = std::process::Command::new(env!("CARGO_BIN_EXE_achrix"));
         command
@@ -270,7 +273,11 @@ async fn postgres_guided_setup() -> Result<()> {
     };
     execute(
         &["migrate", "--force", "--no-interaction"],
-        Some(format!("site:{RESUME_SITE}")),
+        Some(
+            expanded_topology
+                .database_target(Scope::Site(RESUME_SITE.parse().unwrap()))?
+                .key(),
+        ),
     );
     execute(
         &[
@@ -303,7 +310,9 @@ async fn postgres_guided_setup() -> Result<()> {
     assert_eq!(retained(&expanded, 2).await?, original);
     expanded
         .scope(async || {
-            let conn = db::connection(&format!("site:{RESUME_SITE}"))?;
+            let conn = fixture_connection(app::config::topology::Scope::Site(
+                RESUME_SITE.parse().unwrap(),
+            ))?;
             assert_eq!(
                 conn.query("SELECT count(*) FROM accounts WHERE administrator AND enabled")
                     .scalar::<i64>()
@@ -338,7 +347,7 @@ async fn postgres_guided_setup() -> Result<()> {
     ] {
         expanded
             .scope(async || {
-                db::connection(&format!("site:{SITE}"))?
+                fixture_connection(app::config::topology::Scope::Site(SITE.parse().unwrap()))?
                     .query(change)
                     .statement()
                     .await
@@ -347,7 +356,7 @@ async fn postgres_guided_setup() -> Result<()> {
         assert_retained_access(&expanded, SITE, diagnostic, false).await?;
         expanded
             .scope(async || {
-                db::connection(&format!("site:{SITE}"))?
+                fixture_connection(app::config::topology::Scope::Site(SITE.parse().unwrap()))?
                     .query(restore)
                     .statement()
                     .await
@@ -376,9 +385,9 @@ async fn postgres_guided_setup() -> Result<()> {
         let control = db::connection("control")?;
         let hash = laravel::hash::make(&laravel::hash::Password::from(PASSWORD.to_owned())).await?;
         db::query!(control, "INSERT INTO credentials(id,login,password_hash) VALUES({shared}::uuid,'synthetic-guided-shared',{hash})").statement().await?;
-        let conn = db::connection(&format!("site:{RESUME_SITE}"))?;
+        let conn = fixture_connection(app::config::topology::Scope::Site(RESUME_SITE.parse().unwrap()))?;
         conn.query("UPDATE credentials SET enabled=false").statement().await?;
-        db::query!(conn, "INSERT INTO accounts(creation_id,shared_installation_id,shared_credential_id,administrator) VALUES({shared}::uuid,{install}::uuid,{shared}::uuid,true)").statement().await?;
+        db::query!(conn, "INSERT INTO accounts(site_id,creation_id,shared_installation_id,shared_credential_id,administrator) VALUES({RESUME_SITE}::uuid,{shared}::uuid,{install}::uuid,{shared}::uuid,true)").statement().await?;
         Ok::<_, laravel::Error>(())
     }).await?;
     assert_retained_access(
@@ -388,37 +397,40 @@ async fn postgres_guided_setup() -> Result<()> {
         true,
     )
     .await?;
-    // Model the existing retained Control migration prefix in the
-    // disposable fixture only. A pending ownership-view migration must
-    // defer shared verification, not mark the account empty or unavailable.
+    // Earlier prerelease history must not trigger a historical migration,
+    // bootstrap, or retained account mutation through guided setup.
+    let before = account_snapshot(&expanded, RESUME_SITE).await?;
     expanded
         .scope(async || {
             db::connection("control")?
-                .transaction(async |tx| {
-                    tx.query("DROP TABLE theme_previews, shared_site_switches, shared_site_candidates")
-                        .statement()
-                        .await?;
-                    tx.query("DROP VIEW shared_credentials").statement().await?;
-                    tx.query("ALTER TABLE accounts DROP COLUMN theme_author").statement().await?;
-                    tx.query("ALTER TABLE sites DROP COLUMN preview_origin").statement().await?;
-                    tx.query("DELETE FROM migrations WHERE migration IN ('0006_shared_site_switching','0012_theme_author','0014_theme_preview_origin')")
-                        .statement()
-                        .await?;
-                    Ok::<_, laravel::Error>(())
-                })
+                .query("UPDATE migrations SET migration='0001_physical_ownership'")
+                .statement()
                 .await
         })
         .await?;
-    let before = account_snapshot(&expanded, RESUME_SITE).await?;
-    expanded.command(&format!("achrix:setup --site {RESUME_SITE}"))
-        .expects_confirmation("Apply this setup plan?", true)
-        .await.assert_successful()
-        .assert_error_output_contains("Administrator access unverified: shared credential ownership must be checked after Control migration")
-        .assert_error_output_contains("Enabled administrator and credential observed")
-        .assert_error_output_contains("Live service and login have not been verified");
+    expanded
+        .command(&format!("achrix:setup --site {RESUME_SITE}"))
+        .await
+        .assert_failed()
+        .assert_error_output_contains("incompatible migration history");
     assert_eq!(account_snapshot(&expanded, RESUME_SITE).await?, before);
+    expanded
+        .scope(async || {
+            db::connection("control")?
+                .query("UPDATE migrations SET migration='0001_control_schema'")
+                .statement()
+                .await
+        })
+        .await?;
+    assert_retained_access(
+        &expanded,
+        RESUME_SITE,
+        "Enabled administrator and credential observed",
+        true,
+    )
+    .await?;
     println!(
-        "PASS: guided readiness defers shared classification until native Control migration and reobserves availability"
+        "PASS: guided setup refuses historical Control history without mutating retained account state"
     );
     let unavailable = "Administrator access unavailable: no enabled administrator has an enabled local or installation-owned shared credential.";
     expanded
@@ -434,11 +446,11 @@ async fn postgres_guided_setup() -> Result<()> {
     assert_retained_access(&expanded, RESUME_SITE, unavailable, false).await?;
     expanded.scope(async || {
         db::query!(db::connection("control")?, "UPDATE credentials SET enabled=true WHERE id={shared}::uuid").statement().await?;
-        db::query!(db::connection(&format!("site:{RESUME_SITE}"))?, "UPDATE accounts SET shared_installation_id='30000000-0000-4000-8000-000000000001'::uuid WHERE shared_credential_id={shared}::uuid").statement().await
+        db::query!(fixture_connection(app::config::topology::Scope::Site(RESUME_SITE.parse().unwrap()))?, "UPDATE accounts SET shared_installation_id='30000000-0000-4000-8000-000000000001'::uuid WHERE shared_credential_id={shared}::uuid").statement().await
     }).await?;
     assert_retained_access(&expanded, RESUME_SITE, unavailable, false).await?;
     expanded.scope(async || {
-        db::query!(db::connection(&format!("site:{RESUME_SITE}"))?, "UPDATE accounts SET shared_installation_id={install}::uuid WHERE shared_credential_id={shared}::uuid").statement().await?;
+        db::query!(fixture_connection(app::config::topology::Scope::Site(RESUME_SITE.parse().unwrap()))?, "UPDATE accounts SET shared_installation_id={install}::uuid WHERE shared_credential_id={shared}::uuid").statement().await?;
         db::query!(db::connection("control")?, "INSERT INTO accounts(creation_id,local_credential_id,administrator) VALUES({shared}::uuid,{shared}::uuid,true)").statement().await
     }).await?;
     assert_retained_access(&expanded, RESUME_SITE, unavailable, false).await?;

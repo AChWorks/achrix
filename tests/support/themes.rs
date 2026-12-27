@@ -2,7 +2,7 @@
 //! Actual owning management routes in the disposable two-site fixture.
 use super::*;
 use app::{
-    publication::tree::Tree,
+    publication::tree::{RetainedArtifact, Tree},
     sites::{binding::Binding, catalog},
     themes::model::{ResourceKind, Theme},
 };
@@ -11,6 +11,14 @@ use uuid::Uuid;
 async fn review(app: &Application, session: &TestResponse) -> Value {
     let r = app
         .get(format!("{A}?action=publication-review"))
+        .with_cookies_from(session)
+        .await;
+    r.assert_ok();
+    r.json()
+}
+async fn theme_view(app: &Application, session: &TestResponse) -> Value {
+    let r = app
+        .get(format!("{A}?action=theme-view"))
         .with_cookies_from(session)
         .await;
     r.assert_ok();
@@ -48,6 +56,32 @@ pub(super) async fn run(app: &Application) -> Result<()> {
     assert!(p["theme_view"]["builtin"].is_object());
     assert_eq!(p["editorial_context"]["can_theme"], true);
     assert_eq!(p["editorial_context"]["can_publish"], false);
+    let initial_appearance = theme_view(app, &author).await;
+    let initial_review = review(app, &a).await;
+    assert_eq!(
+        initial_appearance["active_generation"],
+        initial_review["active_generation"]
+    );
+    assert_eq!(
+        initial_appearance["active_revision"],
+        initial_review["active_theme"]
+    );
+    assert_eq!(
+        initial_appearance["intended_revision"],
+        initial_review["intended_theme"]
+    );
+    assert_eq!(
+        initial_appearance["intended_theme_name"],
+        initial_review["proposed_theme_name"]
+    );
+    if initial_review["active_generation"].is_null() {
+        assert!(initial_appearance["active_theme_name"].is_null());
+    } else {
+        assert_eq!(
+            initial_appearance["active_theme_name"],
+            initial_review["previous_theme_name"]
+        );
+    }
     app.get(format!("{A}?action=theme-preview-content&view=posts"))
         .with_cookies_from(&author)
         .await
@@ -107,6 +141,18 @@ pub(super) async fn run(app: &Application) -> Result<()> {
     select(app, &a, json!(rev)).await.assert_ok();
     assert_eq!(tree.active()?, original);
     let proposed = review(app, &a).await;
+    let selection = theme_view(app, &author).await;
+    assert_eq!(
+        selection["active_generation"],
+        initial_appearance["active_generation"]
+    );
+    assert_eq!(
+        selection["active_revision"],
+        initial_appearance["active_revision"]
+    );
+    assert_eq!(selection["intended_theme_name"], json!("Disposable Theme"));
+    assert_eq!(selection["intended_theme_id"], json!(theme));
+    assert_eq!(selection["intended_revision"], json!(rev));
     assert_eq!(proposed["intended_theme_id"], json!(theme));
     assert_eq!(proposed["intended_theme"], json!(rev));
     assert_eq!(
@@ -114,7 +160,16 @@ pub(super) async fn run(app: &Application) -> Result<()> {
         json!([declared])
     );
     apply(app, &a).await;
-    assert_eq!(review(app, &a).await["active_theme"], json!(rev));
+    let recorded = review(app, &a).await;
+    assert_eq!(recorded["active_theme"], json!(rev));
+    let appearance = theme_view(app, &author).await;
+    assert_eq!(
+        appearance["active_generation"],
+        recorded["active_generation"]
+    );
+    assert_eq!(appearance["active_theme_id"], json!(theme));
+    assert_eq!(appearance["active_theme_name"], json!("Disposable Theme"));
+    assert_eq!(appearance["active_revision"], json!(rev));
     let css_route = format!("/_achrix/theme/{}/site.css", source.asset_identity()?);
     let css_root = tree.active()?.unwrap();
     let html = std::fs::read_to_string(tree.artifact_path(css_root, "/", "html")?)?;
@@ -165,6 +220,7 @@ pub(super) async fn run(app: &Application) -> Result<()> {
         serde_json::from_value(uploaded.json())?,
     );
 
+    source.name = "Disposable Theme — newer saved head".into();
     source.sources.javascript = "document.body.dataset.fixtureTheme = 'yes';".into();
     source
         .sources
@@ -179,6 +235,22 @@ pub(super) async fn run(app: &Application) -> Result<()> {
     )
     .await
     .assert_ok();
+    let appearance = theme_view(app, &author).await;
+    assert_eq!(appearance["active_revision"], json!(rev));
+    assert_eq!(appearance["active_theme_name"], json!("Disposable Theme"));
+    assert_eq!(appearance["intended_revision"], json!(rev));
+    assert_eq!(appearance["intended_theme_name"], json!("Disposable Theme"));
+    let current = appearance["themes"]["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["theme_id"] == json!(theme))
+        .unwrap();
+    assert_eq!(current["head_revision"], json!(executable));
+    assert_eq!(current["name"], json!(source.name));
+    println!(
+        "PASS: authorized Theme appearance names preserve exact recorded/selected revisions independently of the saved head"
+    );
     select(app, &a, json!(executable)).await.assert_status(422);
     let preview = "https://preview-a.example.test/";
     app.scope(async ||{
@@ -237,7 +309,7 @@ pub(super) async fn run(app: &Application) -> Result<()> {
     // Use the actual earlier editorial fixture, including a retained
     // exact Media representation, rather than inventing a private row.
     let (content_id, content_revision, media_id, source_id) = app.scope(async || {
-        let connection = db::connection(&format!("site:{site_id}"))?;
+        let connection = super::fixture_connection(app::config::topology::Scope::Site(site_id.parse().unwrap()))?;
         let row = connection.query("SELECT r.content_id::text AS content_id,r.id::text AS revision_id,m.media_id::text AS media_id,m.source_id::text AS source_id FROM editorial_revisions r JOIN editorial_revision_media m ON m.revision_id=r.id JOIN media_representations p ON p.source_id=m.source_id WHERE r.route='/fixture-publication' ORDER BY r.created_at,r.id LIMIT 1").select().await?.into_iter().next().expect("retained editorial fixture");
         Ok::<_,laravel::Error>((row.try_get::<String>("content_id")?,row.try_get::<String>("revision_id")?,row.try_get::<String>("media_id")?,row.try_get::<String>("source_id")?))
     }).await?;
@@ -316,7 +388,17 @@ pub(super) async fn run(app: &Application) -> Result<()> {
         std::fs::read(tree.artifact_path(active, &svg_route, "svg")?)?,
         svg
     );
-    let stored_policy = std::fs::read_to_string(tree.artifact_path(active, &svg_route, "csp")?)?;
+    let policy = |root| -> Result<String> {
+        match tree.retained_artifact(root, &svg_route)? {
+            RetainedArtifact::Body {
+                suffix: "svg",
+                policy: Some(value),
+                ..
+            } => Ok(value),
+            _ => Err(laravel::Error::msg("Expected exact retained SVG policy")),
+        }
+    };
+    let stored_policy = policy(active)?;
     assert!(stored_policy.contains(declared));
     assert!(std::fs::read_to_string(tree.artifact_path(active, "/", "html")?)?.contains(declared));
     assert_eq!(
@@ -363,12 +445,9 @@ pub(super) async fn run(app: &Application) -> Result<()> {
         std::fs::metadata(tree.artifact_path(tree.active()?.unwrap(), &js_route, "js")?)?.ino()
     );
     let next = tree.active()?.unwrap();
-    let next_policy = std::fs::read_to_string(tree.artifact_path(next, &svg_route, "csp")?)?;
+    let next_policy = policy(next)?;
     assert!(next_policy.contains(replacement_origin) && !next_policy.contains(declared));
-    assert_eq!(
-        std::fs::read_to_string(tree.artifact_path(active, &svg_route, "csp")?)?,
-        stored_policy
-    );
+    assert_eq!(policy(active)?, stored_policy);
     if let Some(http) = publication_http::PublicHttp::start(&root) {
         assert_eq!(
             http.request(&svg_route, &[])

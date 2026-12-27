@@ -52,9 +52,13 @@ pub(super) async fn view(actor: &Principal, site: Uuid) -> Result<OperationsView
     // protected transfer status. Never return paths, raw receipts or other
     // sites' state to this account.
     let observed = async {
-        accounts::site_connection(site).await?;
-        result.database_ready = true;
-        store::transfer_status(site).await
+        accounts::site_connection(site)
+            .await?
+            .read(async |conn| {
+                result.database_ready = true;
+                store::status_on(conn, site).await
+            })
+            .await
     }
     .await;
     match observed {
@@ -63,23 +67,14 @@ pub(super) async fn view(actor: &Principal, site: Uuid) -> Result<OperationsView
             result.prepared_operation = value["prepared"]["operation_id"]
                 .as_str()
                 .map(str::to_owned);
-            result.publication_state = if result.prepared_operation.is_some() {
-                "recovery"
-            } else if result.active_generation.is_none()
-                && value["confirmed_root"].is_null()
-                && value["selected_root"].is_null()
-            {
-                "unpublished"
-            } else if result.active_generation.is_some()
-                && !value["confirmed_root"].is_null()
-                && value["confirmed_root"] == value["selected_root"]
-                && value["confirmed_public_address"].as_str()
-                    == Some(result.public_address.as_str())
-            {
-                "confirmed"
-            } else {
-                "unknown"
-            };
+            result.publication_state = store::generation_status(
+                result.active_generation.as_deref(),
+                value["confirmed_root"].as_str(),
+                value["selected_root"].as_str(),
+                value["confirmed_public_address"].as_str(),
+                &result.public_address,
+                result.prepared_operation.is_some(),
+            );
         }
         Err(error) => {
             let diagnostic = Uuid::new_v4();
@@ -231,7 +226,7 @@ impl HostContext {
             self.root.as_os_str().to_owned(),
             action.into(),
             "--scope".into(),
-            actor.scope().connection_name().into(),
+            actor.scope().key().into(),
             "--account".into(),
             actor.account_id().to_string().into(),
             "--credential".into(),
