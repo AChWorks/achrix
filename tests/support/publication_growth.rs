@@ -41,6 +41,19 @@ impl Queries {
             .map(|(_, n)| *n)
             .sum()
     }
+    fn check_readiness(&self) {
+        // Check query shape per observation, without freezing the number
+        // of authorization boundaries or unrelated session queries.
+        for (probe, companion) in [
+            ("pg_get_userbyid(datdba)", "current_schema()"),
+            ("s.preview_origin", "public.site_placement_moves"),
+        ] {
+            assert!(self.count(probe) > 0);
+            for sql in self.statements.keys().filter(|sql| sql.contains(probe)) {
+                assert!(sql.contains(companion), "split readiness probe: {probe}");
+            }
+        }
+    }
     fn report(&self, label: &str, total: usize, selected: usize) {
         let revisions = self.count("WHERE r.content_id=c.id AND r.id=COALESCE");
         let representations = self.count("WHERE r.source_id=s.id AND r.profile=");
@@ -410,6 +423,7 @@ pub(super) async fn run() -> Result<()> {
             let saved = editorial_action(&app, &address, &admin, "content-save", draft).await;
             if index == 0 {
                 let save_queries = std::mem::take(&mut *queries.lock().unwrap());
+                save_queries.check_readiness();
                 println!(
                     "Growth shared save: {label} all_calls={}",
                     save_queries.total
@@ -420,6 +434,7 @@ pub(super) async fn run() -> Result<()> {
             let selected=editorial_action(&app,&address,&admin,"publication-select",json!({"content_id":id,"revision_id":saved.json()["receipt"]["revision_id"],"expected_intent":intent,"expected_generation":generation})).await;
             if index == 0 {
                 let select_queries = std::mem::take(&mut *queries.lock().unwrap());
+                select_queries.check_readiness();
                 println!(
                     "Growth shared select: {label} all_calls={}",
                     select_queries.total
