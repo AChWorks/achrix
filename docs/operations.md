@@ -120,7 +120,7 @@ The isolated mixed regression exercises all four DB/Media combinations simultane
 
 ### Sign-in attempt tracking
 
-The [sign-in policy](product-contracts.md#local-and-shared-identities) uses Laravel’s cache-backed rate limiter. The default memory store is process-local and resets on restart. Separate processes do not share counters unless configured with the same compatible atomic cache. Client network identity depends on the verified ingress and trusted proxy configuration. Passwords and raw login names are excluded from cache keys.
+The [sign-in policy](product-contracts.md#local-and-shared-identities) uses Laravel’s cache and per-identity locks. The default memory store is process-local and resets on restart. Separate processes do not share counters unless configured with the same compatible cache with shared locks. Client network identity depends on the verified ingress and trusted proxy configuration. Passwords and raw login names are excluded from cache keys.
 
 ### Guided setup
 

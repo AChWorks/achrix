@@ -315,37 +315,26 @@ impl Accounts {
         digest.update([0]);
         digest.update(login.as_bytes());
         let key = crate::digest::hex(&digest.finalize());
-        // The guard's burst bucket replenishes every 12s. Each independent
-        // one-minute slot instead expires 60s after its own reservation.
-        use laravel::rate_limit::{self, Limit};
-        const ATTEMPTS: u32 = 5;
-        let slot = |i| format!("achrix:login:{key}:{i}");
-        let mut reserved = None;
-        for i in 0..ATTEMPTS {
-            if rate_limit::attempt(&slot(i), Limit::per_minute(1))
-                .await?
-                .is_ok()
-            {
-                reserved = Some(i);
-                break;
-            }
-        }
-        let reserved = reserved.ok_or_else(|| laravel::abort(429))?;
-        context::add_hidden(LOGIN_ATTEMPT, (key.clone(), login.to_owned()));
-        let result = auth
-            .attempt(&key, password)
-            .throttle(Limit::per_minute(ATTEMPTS))
-            .await;
+        use super::login_window::{Attempt, Outcome};
+        let attempt = Attempt::reserve(key).await?;
+        // One guard identity per admitted attempt. Its own burst counter
+        // cannot carry provider errors into a later credential check.
+        context::add_hidden(LOGIN_ATTEMPT, (attempt.id.clone(), login.to_owned()));
+        let result = auth.attempt(&attempt.id, password).await;
         context::forget_hidden(LOGIN_ATTEMPT);
         context::forget_hidden(NATIVE_REFRESH);
-        if result.as_ref().is_err_and(|e| e.status().as_u16() != 422) {
-            rate_limit::clear(&slot(reserved)).await?;
-        }
-        let principal = Self::confirm_current(auth, result?).await?;
-        for i in 0..ATTEMPTS {
-            rate_limit::clear(&slot(i)).await?;
-        }
-        Ok(principal)
+        let result = match result {
+            Ok(principal) => Self::confirm_current(auth, principal).await,
+            Err(error) => Err(error),
+        };
+        attempt
+            .finish(match &result {
+                Ok(_) => Outcome::Success,
+                Err(e) if e.status().as_u16() == 422 => Outcome::Invalid,
+                Err(_) => Outcome::Error,
+            })
+            .await?;
+        result
     }
 
     pub async fn change_password(
