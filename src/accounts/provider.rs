@@ -15,6 +15,7 @@ use uuid::Uuid;
 
 const REQUEST_SCOPE: &str = "achrix.request.scope";
 const LOGIN_NAMESPACE: &str = "achrix.login.namespace";
+const LOGIN_ATTEMPT: &str = "achrix.auth.login_attempt";
 const NATIVE_REFRESH: &str = "achrix.auth.native_refresh";
 
 // Only revision metadata, never the password or hash, enters request
@@ -292,15 +293,59 @@ impl Accounts {
     /// arbitrary Password. Never call Auth::attempt with unvalidated input.
     pub async fn login(
         auth: &Auth<Principal>,
+        network: &str,
         login: &str,
         password: &Password,
     ) -> Result<Principal> {
         validate_password_input(password)?;
         context::forget_hidden(NATIVE_REFRESH);
-        let result = auth.attempt(login, password).await;
+        // Laravel folds login case and accents before adding the client network.
+        // Give it a stable ASCII digest, while the provider needs exact input.
+        use sha2::{Digest, Sha256};
+        let scope = request_scope()?;
+        let namespace = login_namespace()?;
+        let mut digest = Sha256::new();
+        digest.update(installation().as_bytes());
+        digest.update(scope.key());
+        digest.update([match namespace {
+            LoginNamespace::Local => 0,
+            LoginNamespace::Shared => 1,
+        }]);
+        digest.update(network.as_bytes());
+        digest.update([0]);
+        digest.update(login.as_bytes());
+        let key = crate::digest::hex(&digest.finalize());
+        // The guard's burst bucket replenishes every 12s. Each independent
+        // one-minute slot instead expires 60s after its own reservation.
+        use laravel::rate_limit::{self, Limit};
+        const ATTEMPTS: u32 = 5;
+        let slot = |i| format!("achrix:login:{key}:{i}");
+        let mut reserved = None;
+        for i in 0..ATTEMPTS {
+            if rate_limit::attempt(&slot(i), Limit::per_minute(1))
+                .await?
+                .is_ok()
+            {
+                reserved = Some(i);
+                break;
+            }
+        }
+        let reserved = reserved.ok_or_else(|| laravel::abort(429))?;
+        context::add_hidden(LOGIN_ATTEMPT, (key.clone(), login.to_owned()));
+        let result = auth
+            .attempt(&key, password)
+            .throttle(Limit::per_minute(ATTEMPTS))
+            .await;
+        context::forget_hidden(LOGIN_ATTEMPT);
         context::forget_hidden(NATIVE_REFRESH);
-        let principal = result?;
-        Self::confirm_current(auth, principal).await
+        if result.as_ref().is_err_and(|e| e.status().as_u16() != 422) {
+            rate_limit::clear(&slot(reserved)).await?;
+        }
+        let principal = Self::confirm_current(auth, result?).await?;
+        for i in 0..ATTEMPTS {
+            rate_limit::clear(&slot(i)).await?;
+        }
+        Ok(principal)
     }
 
     pub async fn change_password(
@@ -366,6 +411,12 @@ impl UserProvider for Accounts {
     async fn find_for_login(&self, login: &str) -> Result<Option<Principal>> {
         let scope = request_scope()?;
         let namespace = login_namespace()?;
+        let attempt = context::get_hidden::<(String, String)>(LOGIN_ATTEMPT);
+        let login = match &attempt {
+            Some((key, exact)) if key == login => exact.as_str(),
+            Some(_) => return Ok(None),
+            None => login,
+        };
         let source = match namespace {
             LoginNamespace::Local => scope,
             LoginNamespace::Shared if scope != Scope::Control => Scope::Control,

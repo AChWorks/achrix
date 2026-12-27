@@ -234,6 +234,25 @@ async fn postgres_initial_site() -> Result<()> {
         .equals("screen", "login")
         .equals("scope", "site")
         .equals("login_options", ["local"]);
+    for i in 0..6 {
+        let denied = app
+            .post(format!("{A_URL}/?action=login"))
+            .header("x-inertia", "true")
+            .header("x-inertia-version", &page.page().version)
+            .header("x-csrf-token", page.prop("csrf").unwrap().as_str().unwrap())
+            .with_cookies_from(&guest)
+            .json(json!({"login":"missing-login","password":"synthetic-incorrect"}))
+            .follow_redirects()
+            .await;
+        denied.assert_ok().assert_inertia().equals(
+            "error",
+            if i < 5 {
+                "login_failed"
+            } else {
+                "login_throttled"
+            },
+        );
+    }
     let first = app
         .post(format!("{A_URL}/?action=login"))
         .header("x-inertia", "true")
@@ -605,6 +624,64 @@ async fn authenticated_journey(app: &Application) -> Result<()> {
         })
         .await?;
 
+    let failed = async |base: &str, kind: &str, login: &str, ip: &str| {
+        app.post(format!("{base}/login/{kind}"))
+            .with_ip(ip.parse::<std::net::IpAddr>().unwrap())
+            .json(json!({"login":login,"password":"synthetic-incorrect"}))
+            .await
+    };
+    app.freeze_time();
+    let ip = "2001:db8:1::1";
+    for _ in 0..5 {
+        failed(A_URL, "local", "owner", ip)
+            .await
+            .assert_unprocessable();
+    }
+    failed(A_URL, "local", "owner", "2001:db8:1::2")
+        .await
+        .assert_status(429);
+    for (base, kind, user, network) in [
+        (B_URL, "local", "owner", ip),
+        (CONTROL_URL, "local", "owner", ip),
+        (A_URL, "shared", "owner", ip),
+        (A_URL, "local", "Owner", ip),
+        (A_URL, "local", "owner", "2001:db8:2::1"),
+    ] {
+        failed(base, kind, user, network)
+            .await
+            .assert_unprocessable();
+    }
+    for _ in 0..4 {
+        failed(A_URL, "local", "owner", "192.0.2.5")
+            .await
+            .assert_unprocessable();
+    }
+    app.post(format!("{A_URL}/login/local"))
+        .with_ip([192, 0, 2, 5])
+        .json(json!({"login":"owner","password":A_PASSWORD}))
+        .await
+        .assert_ok();
+    for _ in 0..5 {
+        failed(A_URL, "local", "owner", "192.0.2.5")
+            .await
+            .assert_unprocessable();
+    }
+    failed(A_URL, "local", "owner", "192.0.2.5")
+        .await
+        .assert_status(429);
+    failed(A_URL, "local", "owner", "192.0.2.6")
+        .await
+        .assert_unprocessable();
+    app.travel(59.seconds());
+    failed(A_URL, "local", "owner", ip).await.assert_status(429);
+    app.travel(1.second());
+    failed(A_URL, "local", "owner", ip)
+        .await
+        .assert_unprocessable();
+    app.travel_back();
+    println!(
+        "PASS: login throttle isolates scope, account type, exact name and network and resets on success"
+    );
     let guest = app.get(format!("{A_URL}/probe")).await;
     guest.assert_ok();
     let guest_id = session_id(&guest, site(A));

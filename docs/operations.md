@@ -118,6 +118,10 @@ The native pool marker binds installation, pool, actual generated physical-insta
 
 The isolated mixed regression exercises all four DB/Media combinations simultaneously, real authorized upload/read with overlapping logical resource IDs, same-site inode reuse, sibling read refusal, retained-pool rebind refusal, dedicated Media conflict and independent scoped reclamation. Database-only relocation preserves the independently selected Media root and bytes. Capture v6 carries the selected site's Media component without source-pool markers, sibling namespaces or physical paths. The qualified independent restore can install it into either selected profile, with exact bytes and site-local hard links even when the source physical pool is unavailable. The same selected logical bytes and site-local hard links are used by Media-only and combined placement operations. Physical reuse is optional within the declared compatible pool. No multi-host fencing, automatic conversion or source retirement is implied.
 
+### Sign-in attempt tracking
+
+The [sign-in policy](product-contracts.md#local-and-shared-identities) uses Laravel’s cache-backed rate limiter. The default memory store is process-local and resets on restart. Separate processes do not share counters unless configured with the same compatible atomic cache. Client network identity depends on the verified ingress and trusted proxy configuration. Passwords and raw login names are excluded from cache keys.
+
 ### Guided setup
 
 Use the protected operator terminal with the pre-provisioned configuration and built management resources above:
