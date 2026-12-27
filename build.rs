@@ -25,7 +25,7 @@ fn main() {
         "cargo::rustc-env=ACHRIX_COMPILED_PROFILE={}",
         env::var("PROFILE").unwrap()
     );
-    // Laravel 0.3.0 exposes native migration registration but not a public
+    // Laravel 0.7.0 exposes native migration registration but not a public
     // read-only iterator over its names. Generate the expected names from the
     // very same inputs as the native macro, never from a second hand-kept list.
     let mut generated = String::new();
