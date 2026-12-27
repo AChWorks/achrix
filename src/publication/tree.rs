@@ -683,7 +683,7 @@ const GZIP_MIN_SAVINGS: u64 = 1024;
 fn write_gzip(
     body: &Path,
     suffix: &str,
-    mut input: impl Read,
+    input: impl Read,
     bytes: u64,
     work: &mut Work,
 ) -> Result<()> {
@@ -691,21 +691,49 @@ fn write_gzip(
         return Ok(());
     }
     let path = gzip_path(body, suffix);
-    let file = fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(&path)?;
-    let mut encoder = GzEncoder::new(file, Compression::new(3));
-    if io::copy(&mut input, &mut encoder)? != bytes {
+    let create_output = || {
+        fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&path)
+    };
+    // Avoid creating and unlinking marginal small variants. Larger bodies
+    // still stream directly to disk, independent of their total size.
+    let mut file = if bytes <= 64 * 1024 {
+        None
+    } else {
+        Some(create_output()?)
+    };
+    let mut buffered = Vec::new();
+    let output: &mut dyn Write = match file.as_mut() {
+        Some(file) => file,
+        None => &mut buffered,
+    };
+    let mut encoder = GzEncoder::new(output, Compression::new(3));
+    // One extra byte detects growth without buffering an unbounded source.
+    if io::copy(&mut input.take(bytes.saturating_add(1)), &mut encoder)? != bytes {
         return Err(Error::msg("Publication gzip source extent changed"));
     }
-    let file = encoder.finish()?;
-    let compressed = file.metadata()?.len();
+    encoder.finish()?;
+    let compressed = match &file {
+        Some(file) => file.metadata()?.len(),
+        None => buffered.len() as u64,
+    };
     if bytes.saturating_sub(compressed) < GZIP_MIN_SAVINGS.max(bytes.div_ceil(4)) {
-        drop(file);
-        fs::remove_file(path)?;
+        if let Some(file) = file {
+            drop(file);
+            fs::remove_file(path)?;
+        }
         return Ok(());
     }
+    let file = match file {
+        Some(file) => file,
+        None => {
+            let mut file = create_output()?;
+            file.write_all(&buffered)?;
+            file
+        }
+    };
     file.set_permissions(fs::Permissions::from_mode(0o644))?;
     file.sync_all()?;
     work.files += 1;
@@ -737,6 +765,9 @@ fn copy_verified_file(
     work.bytes += count as u64;
     Ok(())
 }
+
+#[cfg(test)]
+mod gzip_tests;
 
 #[cfg(test)]
 mod tests {
