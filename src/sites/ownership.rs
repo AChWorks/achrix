@@ -30,10 +30,22 @@ pub(crate) async fn physical_identity(connection: &Connection) -> Result<String>
         .ok_or_else(|| Error::msg("Cannot observe physical PostgreSQL identity"))
 }
 
+macro_rules! owned_role_case {
+    () => {
+        "CASE WHEN (SELECT pg_get_userbyid(datdba) = current_user AND NOT (SELECT rolsuper FROM pg_roles WHERE rolname = current_user) FROM pg_database WHERE datname = current_database()) IS NOT TRUE THEN 'role' WHEN (current_schema() = 'public') IS NOT TRUE THEN 'schema' ELSE 'ok' END"
+    };
+}
+
 pub(crate) async fn require_owned_role(connection: &Connection) -> Result<()> {
-    let state = connection.query("SELECT CASE WHEN (SELECT pg_get_userbyid(datdba) = current_user AND NOT (SELECT rolsuper FROM pg_roles WHERE rolname = current_user) FROM pg_database WHERE datname = current_database()) IS NOT TRUE THEN 'role' WHEN (current_schema() = 'public') IS NOT TRUE THEN 'schema' ELSE 'ok' END")
-        .scalar::<String>().await?;
-    match state.as_deref() {
+    let state = connection
+        .query(concat!("SELECT ", owned_role_case!()))
+        .scalar::<String>()
+        .await?;
+    validate_owned_role(connection, state.as_deref())
+}
+
+fn validate_owned_role(connection: &Connection, state: Option<&str>) -> Result<()> {
+    match state {
         Some("ok") => Ok(()),
         Some("schema") => Err(Error::msg(format!(
             "{}: expected the configured public schema",
@@ -575,6 +587,19 @@ pub(crate) async fn inspect_physical(
         verify_initial_baseline(connection).await?;
         return Ok(migrations::Progress::empty(target.schema()));
     }
+    verify_ownership(connection, topology, target).await?;
+    let progress = migrations::progress(connection, target.schema()).await?;
+    if progress.ready() && target == DatabaseTarget::Control {
+        migrations::inspect_control_catalog(connection).await?;
+    }
+    Ok(progress)
+}
+
+async fn verify_ownership(
+    connection: &Connection,
+    topology: &Topology,
+    target: DatabaseTarget,
+) -> Result<()> {
     let ownership: Ownership = connection
         .query(
             "SELECT kind, identity::text AS identity, installation_id::text AS installation, instance_id::text AS instance, placement FROM public.achrix_ownership WHERE singleton",
@@ -597,12 +622,36 @@ pub(crate) async fn inspect_physical(
             connection.name()
         )));
     }
-    let progress = migrations::progress(connection, target.schema()).await?;
-    if progress.ready() && target == DatabaseTarget::Control {
-        connection.query("SELECT s.id, s.public_origin, s.public_base_path, s.management_origin, s.management_base_path, s.enabled, s.preview_origin, s.data_pool_id, s.data_epoch, p.instance_id, p.placement, m.operation_id, m.site_id, m.source_pool_id, m.source_instance_id, m.source_epoch, m.target_pool_id, m.target_instance_id, m.target_epoch, m.source_media_pool_id, m.source_media_instance_id, m.source_media_epoch, m.target_media_pool_id, m.target_media_instance_id, m.target_media_epoch, m.review_digest, m.committed FROM public.sites s JOIN public.site_data_pools p ON p.id=s.data_pool_id CROSS JOIN public.site_placement_moves m WHERE false")
-            .select().await.map_err(|e| e.context("Incompatible Control catalog or placement history"))?;
+    Ok(())
+}
+
+#[derive(db::FromRow)]
+struct ControlReadiness {
+    role: String,
+    ownership_table: bool,
+    migrations_table: bool,
+}
+
+/// Runtime Control is never an initial database. Match the framework's
+/// unqualified, quoted to_regclass lookup and table/partitioned-table kinds.
+async fn require_control_ready(connection: &Connection, topology: &Topology) -> Result<()> {
+    let observed: ControlReadiness = connection.query(concat!(r#"
+        SELECT "#, owned_role_case!(), r#" AS role,
+            EXISTS(SELECT 1 FROM pg_class WHERE oid=to_regclass('"achrix_ownership"') AND relkind IN ('r', 'p')) AS ownership_table,
+            EXISTS(SELECT 1 FROM pg_class WHERE oid=to_regclass('"migrations"') AND relkind IN ('r', 'p')) AS migrations_table
+    "#)).select_one_as().await?.ok_or_else(|| Error::msg("Cannot observe Control readiness"))?;
+    validate_owned_role(connection, Some(&observed.role))?;
+    if !observed.ownership_table {
+        return Err(Error::msg(format!(
+            "{}: database is not initialized",
+            connection.name()
+        )));
     }
-    Ok(progress)
+    verify_ownership(connection, topology, DatabaseTarget::Control).await?;
+    if !observed.migrations_table {
+        return Err(migrations::incompatible(connection));
+    }
+    migrations::require_current_control_catalog(connection).await
 }
 
 /// True means the matching owned database also has current native history.
@@ -699,15 +748,7 @@ pub async fn verify_ready(topology: &Topology, scope: Scope) -> Result<()> {
             let connection = resolved.connection(scope)?;
             require_ready(&connection, &resolved, scope, epoch).await
         }
-        Scope::Control => {
-            require_ready(
-                &database_connection(scope)?,
-                topology,
-                scope,
-                INITIAL_PLACEMENT_EPOCH,
-            )
-            .await
-        }
+        Scope::Control => require_control_ready(&database_connection(scope)?, topology).await,
     }
 }
 
