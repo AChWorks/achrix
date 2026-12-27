@@ -26,15 +26,19 @@ struct Login {
     password: Password,
 }
 
-async fn local_login(auth: Auth<Principal>, Valid(form): Valid<Login>) -> Result<String> {
+async fn local_login(auth: Auth<Principal>, request: laravel::http::Request) -> Result<String> {
     accounts::with_login_namespace(LoginNamespace::Local);
-    let p = Accounts::login(&auth, &form.login, &form.password).await?;
+    let network = request.ip_network();
+    let form: Login = request.validate().await?;
+    let p = Accounts::login(&auth, &network, &form.login, &form.password).await?;
     Ok(format!("{}:{}", p.account_id(), p.login()))
 }
 
-async fn shared_login(auth: Auth<Principal>, Valid(form): Valid<Login>) -> Result<String> {
+async fn shared_login(auth: Auth<Principal>, request: laravel::http::Request) -> Result<String> {
     accounts::with_login_namespace(LoginNamespace::Shared);
-    let p = Accounts::login(&auth, &form.login, &form.password).await?;
+    let network = request.ip_network();
+    let form: Login = request.validate().await?;
+    let p = Accounts::login(&auth, &network, &form.login, &form.password).await?;
     Ok(format!("{}:{}", p.account_id(), p.login()))
 }
 

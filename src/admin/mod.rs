@@ -563,6 +563,7 @@ async fn submit(auth: Auth<Principal>, session: Session, request: Request) -> Re
             if auth.user().await?.is_some() {
                 return Ok(back(binding, None, None, &locale));
             }
+            let network = request.ip_network();
             let form: LoginForm = match request.validate().await {
                 Ok(value) => value,
                 Err(laravel::validation::ValidationError::Invalid(_)) => {
@@ -590,10 +591,13 @@ async fn submit(auth: Auth<Principal>, session: Session, request: Request) -> Re
                 }
             };
             accounts::with_login_namespace(namespace);
-            match Accounts::login(&auth, &form.login, &form.password).await {
+            match Accounts::login(&auth, &network, &form.login, &form.password).await {
                 Ok(_) => {
                     inertia::clear_history()?;
                     Ok(back(binding, None, None, &locale))
+                }
+                Err(error) if error.status().as_u16() == 429 => {
+                    Ok(back(binding, None, None, &locale).with("admin.error", "login_throttled"))
                 }
                 Err(error) if error.status().as_u16() == 422 => {
                     Ok(back(binding, None, None, &locale).with("admin.error", "login_failed"))

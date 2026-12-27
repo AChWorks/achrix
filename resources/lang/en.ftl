@@ -38,6 +38,7 @@ effective_idle = Effective idle lifetime (minutes)
 inherit = Use installation default
 save = Save
 saved = Settings saved.
+login_throttled = Too many sign-in attempts. Try again in a minute.
 login_failed = Sign-in failed. Check your credentials and account type.
 invalid_settings = Enter a valid positive number of minutes, or use the default.
 language = Language

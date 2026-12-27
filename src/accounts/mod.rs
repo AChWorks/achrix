@@ -2,6 +2,7 @@
 //! Owning account and credential operations. No management HTTP contract is
 //! registered here: verified ingress and the approved interaction own that boundary.
 mod credentials;
+mod login_window;
 mod management;
 mod provider;
 mod reassociation;
