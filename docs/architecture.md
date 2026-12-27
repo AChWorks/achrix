@@ -2,7 +2,7 @@
 
 **Accepted foundation (Owner, 2026-12-11):** AChrix is a native-first modular monolith using Laravel Rust and PostgreSQL. Build a small, efficient initial CMS with a coherent architecture that can evolve into a large, general-purpose CMS. The design is not a commitment to implement all future features, support every deployment profile, match WordPress, or guarantee a capacity figure. [Initial framework assessment](https://github.com/AChWorks/achrix/issues/149) owns the released-framework and isolated runtime findings. The [product specification](MASTER-SPEC.md), [product contracts](product-contracts.md) and [operations](operations.md) own accepted behavior; this document owns architectural decisions and engineering consequences, not a live implementation checklist.
 
-**Accepted architecture revision (Owner, 2026-12-14):** The target revises module composition, hybrid placement, transaction/isolation, storage, lifecycle and resource ownership before further affected implementation. The current development profile remains separate site databases and owned private roots; it is not a permanent constraint. The [pre-stable policy](MASTER-SPEC.md#scope-and-evolution) permits root-cause replacement, not historical-code compatibility by default. The Owner accepted the concrete architecture direction; the implementation mechanisms must still earn qualification. This does not authorize new user-visible behavior, new restrictions, live conversion or production effects. [#182](https://github.com/AChWorks/achrix/issues/182) owns architecture assessment/decision and [#180](https://github.com/AChWorks/achrix/issues/180) owns subsequent system efficiency and measured evidence.
+**Accepted architecture.** [#182](https://github.com/AChWorks/achrix/issues/182) records the decision. [#187](https://github.com/AChWorks/achrix/pull/187) integrated the hybrid foundation for the [native development profile](operations.md#initial-development-profile). [#180](https://github.com/AChWorks/achrix/issues/180) tracks efficiency work and measured evidence. Apply the [pre-Stable policy](MASTER-SPEC.md#scope-and-evolution) to replacements. Qualify each operating profile separately. Changes to user-visible behavior, restrictions, live data conversion and production effects require separate authorization.
 
 ## Stack and application composition
 
@@ -66,7 +66,7 @@ Seamless sign-on among linked authorized sites is required for qualified profile
 
 ## Persistence, resource isolation and concurrency
 
-PostgreSQL remains the selected persistence engine. The reviewed current implementation uses an installation/Control database plus a database, owner role and private root per site. This gives simple physical containment and native full-database capture, but couples identity, schema, pools, migration and restore to a physical database. The revised target separates those concepts. A dedicated database on a shared server is a useful failure/maintenance boundary, not a separate machine or protection against a compromised runtime.
+The native PostgreSQL profile uses an installation-wide Control database and site-data pools. Each site has a durable logical identity and can use a shared or dedicated pool. [Media placement](operations.md#independent-media-placement) is independent of database placement. A dedicated database on a shared host provides a maintenance boundary while still sharing the host and runtime.
 
 ### Logical ownership and physical placement
 
