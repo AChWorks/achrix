@@ -395,11 +395,13 @@ pub async fn select(actor: &Principal, site: Uuid, selection: Selection) -> Resu
         accounts::admit_site_mutation(actor,site,SiteCapability::Publish).await?;
         let s=state(conn).await?;
         if s.intent_version!=expected_intent||s.active_generation!=expected{return Err(conflict("publication_review_changed"));}
-        let kind=db::query!(tx,"SELECT kind FROM editorial_content WHERE id={content}::uuid").scalar::<String>().await?.ok_or_else(||laravel::abort(404))?;
-        if let Some(revision)=&revision{
+        let kind=if let Some(revision)=&revision{
             let saved=editorial::exact_revision(conn,&content,Some(revision)).await?;
             Document::parse(saved.schema_version,&saved.document).map_err(|e|editorial::invalid(&e.to_string()))?;
-        }
+            saved.kind
+        }else{
+            db::query!(tx,"SELECT kind FROM editorial_content WHERE id={content}::uuid").scalar::<String>().await?.ok_or_else(||laravel::abort(404))?
+        };
         let bucket=&content[..2];
         db::query!(tx,"INSERT INTO publication_content(content_id,kind,bucket) VALUES({content}::uuid,{kind},{bucket}) ON CONFLICT(site_id,content_id) DO NOTHING").statement().await?;
         let changed=db::query!(tx,"UPDATE publication_content SET intended_revision={revision}::uuid WHERE content_id={content}::uuid AND intended_revision IS DISTINCT FROM {revision}::uuid RETURNING content_id::text").scalar::<String>().await?;

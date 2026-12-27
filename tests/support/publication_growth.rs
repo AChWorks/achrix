@@ -41,7 +41,7 @@ impl Queries {
             .map(|(_, n)| *n)
             .sum()
     }
-    fn report(&self, label: &str, total: usize, selected: usize) {
+    fn report(&self, label: &str, total: usize, selected: usize, assert_apply: bool) {
         let revisions = self.count("WHERE r.content_id=c.id AND r.id=COALESCE");
         let representations = self.count("WHERE r.source_id=s.id AND r.profile=");
         let sitemap = self.count("AS wanted(bucket)");
@@ -51,13 +51,15 @@ impl Queries {
             self.total,
             self.statements.len()
         );
-        assert_eq!(revisions, 1, "one native stream for selected revisions");
-        assert!(
-            representations <= 1,
-            "one exact Media representation set read"
-        );
-        assert_eq!(sitemap, 1, "one affected sitemap set read");
-        assert_eq!(archive, 1, "one affected archive month in this fixture");
+        if assert_apply {
+            assert_eq!(revisions, 1, "one native stream for selected revisions");
+            assert!(
+                representations <= 1,
+                "one exact Media representation set read"
+            );
+            assert_eq!(sitemap, 1, "one affected sitemap set read");
+            assert_eq!(archive, 1, "one affected archive month in this fixture");
+        }
     }
 }
 
@@ -400,14 +402,39 @@ pub(super) async fn run() -> Result<()> {
         let start = Instant::now();
         let mut intent = review["intent_version"].clone();
         let generation = review["active_generation"].clone();
-        for (n, id, head) in subset {
+        for (index, (n, id, head)) in subset.iter().enumerate() {
             let draft = json!({"operation_id":Uuid::new_v4().to_string(),"content_id":id,"expected_head":head,
                 "kind":"post","schema_version":1,"title":format!("Growth {n}"),"description":"Synthetic description",
                 "route":format!("/growth-{n}"),"language":"en","direction":"ltr","document":replacement_doc});
+            if index == 0 {
+                *queries.lock().unwrap() = Queries::default();
+            }
             let saved = editorial_action(&app, &address, &admin, "content-save", draft).await;
+            if index == 0 {
+                let save_queries = std::mem::take(&mut *queries.lock().unwrap());
+                println!(
+                    "Growth shared save: {label} all_calls={}",
+                    save_queries.total
+                );
+            }
             saved.assert_ok();
             assert_eq!(saved.json()["status"], "saved");
             let selected=editorial_action(&app,&address,&admin,"publication-select",json!({"content_id":id,"revision_id":saved.json()["receipt"]["revision_id"],"expected_intent":intent,"expected_generation":generation})).await;
+            if index == 0 {
+                let select_queries = std::mem::take(&mut *queries.lock().unwrap());
+                println!(
+                    "Growth shared select: {label} all_calls={}",
+                    select_queries.total
+                );
+                assert_eq!(
+                    select_queries.count("WHERE r.content_id=c.id AND r.id=COALESCE"),
+                    1
+                );
+                assert_eq!(
+                    select_queries.count("SELECT kind FROM editorial_content WHERE id="),
+                    0
+                );
+            }
             selected.assert_ok();
             intent = selected.json()["intent_version"].clone();
         }
