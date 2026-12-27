@@ -19,7 +19,7 @@ AChrix is currently available as a **Development prerelease** for evaluation. Se
 
 The qualified installation profile is Linux x86_64 GNU with Python 3.11+, a persistent systemd user manager and compatible PostgreSQL. Use Nginx/njs for the documented public-serving profile. Rust, Node.js and PHP are not required to run the prebuilt application.
 
-Installer-capable Development releases include guided first-use provisioning. To evaluate the guided installer, use the exact command and prerequisites in the selected [official release notes](https://github.com/AChWorks/achrix/releases) and [guided installation guide](docs/operations.md#guided-one-command-installation-installer-capable-releases). Real public clean-host installation and authenticated login qualification remain pending.
+Installer-capable Development releases include guided first-use provisioning. To evaluate the guided installer, use the exact command and prerequisites in the selected [official release notes](https://github.com/AChWorks/achrix/releases) and [guided installation guide](docs/operations.md#guided-one-command-installation-installer-capable-releases). Administrator login was verified after a prerequisite repair. End-to-end installation and login on a clean host using the public release still need verification.
 
 For the qualified pre-provisioned installation path, download the standalone bootstrap:
 
