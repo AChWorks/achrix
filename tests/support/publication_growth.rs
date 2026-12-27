@@ -44,15 +44,45 @@ impl Queries {
     fn check_readiness(&self) {
         // Check query shape per observation, without freezing the number
         // of authorization boundaries or unrelated session queries.
-        for (probe, companion) in [
-            ("pg_get_userbyid(datdba)", "current_schema()"),
-            ("s.preview_origin", "public.site_placement_moves"),
+        for (probe, companions) in [
+            (
+                "pg_get_userbyid(datdba)",
+                &[
+                    "current_schema()",
+                    r#"to_regclass('"achrix_ownership"') AND relkind IN ('r', 'p')"#,
+                    r#"to_regclass('"migrations"') AND relkind IN ('r', 'p')"#,
+                ][..],
+            ),
+            (
+                "s.preview_origin",
+                &[
+                    "public.site_placement_moves",
+                    "SELECT migration, batch FROM public.migrations LEFT JOIN (",
+                    "AS catalog_shape ON true ORDER BY batch, migration",
+                ][..],
+            ),
         ] {
             assert!(self.count(probe) > 0);
             for sql in self.statements.keys().filter(|sql| sql.contains(probe)) {
-                assert!(sql.contains(companion), "split readiness probe: {probe}");
+                for companion in companions {
+                    assert!(
+                        sql.contains(companion),
+                        "split readiness probe: {probe}, missing {companion}"
+                    );
+                }
             }
         }
+        let checks = self.count("pg_get_userbyid(datdba)");
+        assert_eq!(
+            checks,
+            self.count("SELECT kind, identity::text AS identity"),
+            "one ownership identity observation per Control check"
+        );
+        assert_eq!(
+            checks,
+            self.count("s.preview_origin"),
+            "one history and catalog shape observation per Control check"
+        );
     }
     fn report(&self, label: &str, total: usize, selected: usize) {
         let revisions = self.count("WHERE r.content_id=c.id AND r.id=COALESCE");
