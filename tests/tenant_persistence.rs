@@ -117,8 +117,8 @@ async fn native_tenant_admission() -> Result<()> {
         let sibling=db::connection(&name)?;
         let owner=db::connection("control")?;
         assert_eq!(conn.name(),sibling.name());
-        // The isolated fixture has exactly one non-owner runtime role.
-        let backends = "SELECT count(*) FROM pg_stat_activity WHERE datname=current_database() AND usename<>current_user AND backend_type='client backend'";
+        // Filter by visible role identity. PostgreSQL can hide backend_type across roles.
+        let backends = "SELECT count(*) FROM pg_stat_activity WHERE datname=current_database() AND usename<>current_user";
         assert_eq!(owner.query(backends).scalar::<i64>().await?, Some(0));
         assert_eq!(conn.query("SELECT NOT rolsuper AND NOT rolbypassrls FROM pg_roles WHERE rolname=current_user").scalar::<bool>().await?,Some(true));
         assert_eq!(conn.query("SELECT pg_get_userbyid(datdba)<>current_user FROM pg_database WHERE datname=current_database()").scalar::<bool>().await?,Some(true));
