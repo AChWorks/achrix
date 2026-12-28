@@ -656,7 +656,7 @@ async function checkWorkspaceRecovery(page,context,address,replacement,password)
         check(saved.actor_key===(await sent.allHeaders())["x-achrix-workspace-actor"],"Revision attribution is the original workspace actor");
         check(saved.title===exact.title,"Recovered revision retains submitted input");
         await page.getByRole("link",{name:"Back to content",exact:true}).click();
-        await page.getByText("Workspace recovery fixture",{exact:true}).waitFor();
+        await page.getByRole("link",{name:"Workspace recovery fixture",exact:true}).waitFor();
         console.log("PASS: actual Chromium different-account session replacement refuses retained mutation, preserves exact input and identity, native same-actor sign-in refreshes CSRF and saves with correct attribution");
     }finally{await tab.close();}
 }
@@ -1216,7 +1216,7 @@ async function checkEditorialBrowser(page, context) {
     check(await page.evaluate(()=>!Object.keys(sessionStorage).some(k=>k.startsWith('["achrix.publication",'))),"Terminal receipt cleared only the scoped publication intent");
     console.log("PASS: exact editorial selection, cancelled review, saved dirty publication, multi-content scope and single update");
     await link("Posts").click();
-    await page.getByText("Browser editorial fixture",{exact:true}).waitFor();
+    await page.getByRole("link",{name:"Browser editorial fixture",exact:true}).waitFor();
     console.log("PASS: actual Chromium editorial and Media journey, mixed-direction mobile content, exact receipt recovery and private preview, explicit publication with lost acknowledgement and reload");
     // Exercise the installed editor rather than a standalone Tiptap model.
     await link("New post").click();
@@ -1257,7 +1257,7 @@ async function checkEditorialBrowser(page, context) {
     const savedPreview=await link("Preview").getAttribute("href");
     const savedAddress=new URL(page.url());savedAddress.searchParams.delete("new");savedAddress.searchParams.set("content",exactLarge.content_id);
     await link("Back to content").click();
-    await page.getByText("Browser large document",{exact:true}).waitFor();
+    await page.getByRole("link",{name:"Browser large document",exact:true}).waitFor();
     await page.goto(savedAddress.toString());
     await doc.getByText("Paragraph 999 — متن فارسی",{exact:false}).waitFor();
     check(await doc.locator('ol[start="3"]').count()===1&&await doc.locator('strong').count()>=1000,"Saved and reopened document preserves pasted semantics");
@@ -1285,7 +1285,7 @@ async function checkEditorialBrowser(page, context) {
         check(await page.getByLabel("Title",{exact:true}).inputValue()==="Uncommitted local title","Declined discard preserves input");
         page.once("dialog",dialog=>dialog.accept());
         await link("Back to content").click();
-        await page.getByText("Concurrent saved title",{exact:true}).waitFor();
+        await page.getByRole("link",{name:"Concurrent saved title",exact:true}).waitFor();
         await page.goto(savedAddress.toString());
         await doc.waitFor();
         await page.getByText("Advanced editing and publication",{exact:true}).click();
@@ -1322,7 +1322,7 @@ async function checkEditorialBrowser(page, context) {
         await button("Save draft").click();
         await status("Draft revision saved.");
         await link("Back to content").click();
-        await page.getByText("Reconciled local title",{exact:true}).waitFor();
+        await page.getByRole("link",{name:"Reconciled local title",exact:true}).waitFor();
     }finally{await other.close();}
     console.log("PASS: installed large-document paste, keyboard undo/redo, saved/reopened semantics, responsive document and two-tab head-conflict input preservation; blocks="+exactLarge.document.content.length+" JSON bytes="+Buffer.byteLength(JSON.stringify(exactLarge.document))+" paste_ms="+pasteMs+" save_ms="+saveMs);
     await link("Media").click();
@@ -1565,7 +1565,7 @@ async function checkEditorialRoles(context,address,editorial,users) {
     }
     await withRole(users.reader,async(page,link)=>{
         await link("Posts").click();
-        await page.getByText("Browser editorial fixture",{exact:true}).waitFor();
+        await page.getByRole("link",{name:"Browser editorial fixture",exact:true}).waitFor();
         check(await link("New post").count()===0,"Reader must not gain draft creation");
         const target=new URL(address);target.searchParams.set("view","posts");target.searchParams.set("content",editorial.content);
         const response=await page.goto(target.toString());

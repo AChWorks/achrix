@@ -347,8 +347,8 @@ function Editor({p,t}:RequestProps){
         <Suspense fallback={<p role="status">{t('loading_editorial')}</p>}><RichDocument openPicker={()=>setPicker(true)} key={editorGeneration} initial={draft.document} editable={editable} direction={draft.direction} context={ctx} revision={confirmed?{content_id:draft.content_id,revision_id:confirmed}:undefined} selected={selection?.item||null} selectedAlt={selection?.alt||''} clearSelection={()=>setSelection(null)} onUpdate={value=>change('document',value)} onInvalid={()=>setInvalid(true)} t={t}/></Suspense>
         {picker&&editable&&ctx.can_media&&<MediaPicker ctx={ctx} unsent={unsent} stage={value=>{memory.discard.current=false;setUnsent(value)}} pending={upload} retain={value=>{memory.discard.current=false;setUpload(value)}} locale={p.locale} t={t} close={()=>setPicker(false)} onSelect={(item,alt)=>{setSelection({item,alt});setPicker(false)}}/>}
       </div>
-      <section className={panel+' admin-editor-details'}>
-        <h2>{t('details')}</h2>
+      <details open className={panel+' admin-editor-details'}>
+        <summary className="cursor-pointer font-semibold">{t('details')}</summary>
         <div><h3>{t('publication_status')}</h3>
           {currentObservation?<ContentStatuses value={{...currentObservation.publication,head_revision:currentObservation.head_revision}} t={t}/>:<Status tone="warning">{t('editor_observation_unknown')}</Status>}
           {observationRequired&&currentObservation&&!observationFeedback&&<button className="admin-text-link block text-xs mt-2" type="button" disabled={busy||publishing} onClick={()=>void refreshObservation(draft.content_id,true)}>{t('editor_refresh_status')}</button>}
@@ -363,7 +363,7 @@ function Editor({p,t}:RequestProps){
         <div className="space-y-1 text-sm"><label htmlFor="editorial-description">{t('description')}</label><textarea id="editorial-description" className={input} rows={3} dir="auto" value={draft.description} disabled={!editable} onChange={e=>change('description',e.target.value)}/></div>
         <label className="block space-y-1 text-sm">{t('content_language')}<input className={input} dir="ltr" value={draft.language} disabled={!editable} onChange={e=>change('language',e.target.value)}/></label>
         <div className="space-y-1 text-sm"><label htmlFor="editorial-content-direction">{t('content_direction')}</label><select id="editorial-content-direction" className={input} value={draft.direction} disabled={!editable} onChange={e=>change('direction',e.target.value as Draft['direction'])}><option value="auto">{t('direction_auto')}</option><option value="ltr">LTR</option><option value="rtl">RTL</option></select></div>
-      </section>
+      </details>
     </div>}
     {confirmed&&<details className={panel+' space-y-3'} open={locked||undefined}><summary className="cursor-pointer font-semibold">{t('editor_advanced')}</summary>
       <p className="admin-muted break-all text-xs">{t('saved_revision')} · <bdi>{confirmed}</bdi></p>
