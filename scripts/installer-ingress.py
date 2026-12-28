@@ -520,8 +520,9 @@ def nginx_glob(pattern, files):
             yield path
 
 
-def nginx_directives(files, filename, base, owned):
+def nginx_directives(files, filename, base, owned, visited):
     """Follow includes in their original context using only the tested -T snapshot."""
+    visited.add(filename)
     if filename == owned:
         return
     # Nginx recognizes comments and opening quotes only between arguments.
@@ -545,25 +546,33 @@ def nginx_directives(files, filename, base, owned):
             pattern = os.path.normpath(base / words[1])
             if any(c in pattern for c in "*?["):
                 for path in nginx_glob(pattern, files):
-                    yield from nginx_directives(files, path, base, owned)
+                    yield from nginx_directives(files, path, base, owned, visited)
             elif pattern in files:
-                yield from nginx_directives(files, pattern, base, owned)
+                yield from nginx_directives(files, pattern, base, owned, visited)
         else:
             yield words, token
         words = []
 
 
-def http_listener_conflicts(dump, owned=None):
+def http_listener_conflicts(dump, owned=None, main=None):
     """Report only socket facts, never sibling config text or certificate paths."""
     sections = re.split(rb"(?m)^# configuration file (/[^\n]+):\n", dump)
     files = {os.path.normpath(os.fsdecode(path)): os.fsdecode(body)
              for path, body in zip(sections[1::2], sections[2::2])}
     if not files:
         return {}
-    main = next(iter(files))
+    # -g can preload configuration files before the main configuration.
+    # Resolve all relative includes against the native configuration prefix.
+    base = Path(main or next(iter(files))).parent
+    def directives():
+        visited = set()
+        for filename in files:
+            if filename not in visited:
+                yield from nginx_directives(files, filename, base, str(owned), visited)
+
     stack, wildcard, defaults, conflicts = [], set(), set(), {}
     has_listen = False
-    for fields, mark in nginx_directives(files, main, Path(main).parent, str(owned)):
+    for fields, mark in directives():
         if mark == "{":
             stack.append(fields[0] if fields else "")
             if stack == ["http", "server"]:
@@ -620,7 +629,15 @@ def checked_service_configuration(argv, include=None, *, runner=subprocess.run):
     """
     argv = native_nginx_argv(argv)
     try:
-        result = runner([*argv, "-T"], capture_output=True, check=False)
+        # Keep native syntax diagnostics so the root is available even with -g includes.
+        flags = []
+        options = iter(argv)
+        for option in options:
+            if option != "-q":
+                flags.append(option)
+                if option in ("-p", "-c", "-g", "-e"):
+                    flags.append(next(options))
+        result = runner([*flags, "-T"], capture_output=True, check=False)
     except OSError:
         return {"state": "check-unavailable", "include_loaded": False,
                 "shared_configuration_verified": False, "activation_verified": False}
@@ -628,6 +645,9 @@ def checked_service_configuration(argv, include=None, *, runner=subprocess.run):
     main = next((os.fsdecode(line[len(b"# configuration file "):-1])
                  for line in (result.stdout or b"").splitlines()
                  if line.startswith(b"# configuration file /") and line.endswith(b":")), None)
+    root = re.search(rb"(?m)^nginx: the configuration file (/[^\n]+) syntax is ok$", result.stderr or b"")
+    if root:
+        main = os.fsdecode(root[1])
     loaded = None
     if include is not None:
         expected = os.fsencode(str(Path(include).absolute()))
@@ -636,7 +656,7 @@ def checked_service_configuration(argv, include=None, *, runner=subprocess.run):
         if not loaded and observation["state"] == "candidate-config-verified":
             observation["state"] = "candidate-include-not-loaded"
     verified = observation["state"] == "candidate-config-verified" and loaded is not False
-    return {**observation, "http_conflicts": http_listener_conflicts(result.stdout or b"", include),
+    return {**observation, "http_conflicts": http_listener_conflicts(result.stdout or b"", include, main) if verified else {},
             "main_config": main, "include_loaded": loaded, "shared_configuration_verified": verified,
             "activation_verified": False}
 

@@ -74,6 +74,10 @@ listen 8443; # listen 80;
             root = Path(tmp)
             main, owned, sibling = (root / name for name in ("nginx.conf", "owned", "10-blog.conf"))
             args = [nginx, "-p", tmp, "-c", str(main), "-e", "stderr"]
+            globals_dir = root / "global"
+            globals_dir.mkdir()
+            (globals_dir / "pre.conf").write_text("# loaded before the main file")
+            args += ["-q", "-g", f"include {globals_dir}/pre.conf;"]
             generated, = ingress.http_redirects({("site.test", 443): {"public": "/news"}}, ["0.0.0.0"])
             # nginx -T actually binds sockets. Use a high port and normalize
             # just these listen directives in the real dump for the root profile.
@@ -108,6 +112,7 @@ events {{}} error_log stderr; pid {root}/pid;
 http {{ access_log off; client_body_temp_path {root}; proxy_temp_path {root};
 fastcgi_temp_path {root}; scgi_temp_path {root}; uwsgi_temp_path {root}; {includes} }}""")
                         result = ingress.checked_service_configuration(args, owned if staged else None, runner=check)
+                        self.assertEqual(result["main_config"], str(main))
                         self.assertTrue(result["shared_configuration_verified"], result)
                         self.assertEqual(result["http_conflicts"], {"0.0.0.0": risk} if risk else {},
                                          (first, listen, staged))
