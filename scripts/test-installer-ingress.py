@@ -44,10 +44,15 @@ class RendererTests(unittest.TestCase):
             dump = "# configuration file /nginx.conf:\nhttp { server { listen " + value + "; } }"
             self.assertEqual(ingress.http_listener_conflicts(dump.encode()), expected, value)
 
+    def test_tcp_owners_outside_http(self):
+        for context in ("mail", "stream"):
+            dump = "# configuration file /nginx.conf:\n" + context + " { server { listen 80; } }"
+            self.assertEqual(ingress.http_listener_conflicts(dump.encode()), {"0.0.0.0": "non-http"})
+
     def test_listener_scope_and_included_listen(self):
         dump = b"""# configuration file /etc/nginx/nginx.conf:
-stream { server { listen 127.0.0.1:80; } }
-mail { server { listen 80; } }
+stream { server { listen 127.0.0.1:80 udp; } }
+mail { server { listen 25; } }
 http { server { listen 8080; return 301 https://other.test/it's#intro; }
 include sites/*; }
 # configuration file /etc/nginx/sites/site:
@@ -83,7 +88,8 @@ listen 8443; # listen 80;
                 self.assertEqual(result.returncode, 0, result.stderr)
                 result.stdout = result.stdout.replace(f":{clear}".encode(), b":80")
                 if stream:
-                    result.stdout = result.stdout.replace(f":{stream_port}".encode(), b":80")
+                    tcp = result.stdout.replace(f":{stream_port}".encode(), b":80")
+                    self.assertEqual(ingress.http_listener_conflicts(tcp, owned)["0.0.0.0"], "non-http")
                 return result
 
             for first in (True, False):
@@ -254,6 +260,7 @@ fastcgi_temp_path {root}; scgi_temp_path {root}; uwsgi_temp_path {root}; {includ
             b'nginx: configuration file test is successful\n')
         result = ingress.configuration_observation(conflict)
         self.assertTrue(result["ignored_server_name"])
+        self.assertEqual(result["duplicate_listeners"], ["site.test on 0.0.0.0:443"])
         self.assertFalse(result["shared_configuration_verified"])
         self.assertEqual(result["state"], "candidate-config-conflict")
         harmless = subprocess.CompletedProcess(["nginx", "-t"], 0, b"",

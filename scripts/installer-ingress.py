@@ -573,7 +573,10 @@ def http_listener_conflicts(dump, owned=None):
                 wildcard.add("0.0.0.0")
             if stack:
                 stack.pop()
-        elif stack == ["http", "server"] and fields[:1] == ["listen"] and len(fields) >= 2:
+        elif (len(stack) == 2 and stack[0] in ("http", "stream", "mail") and stack[1] == "server"
+              and fields[:1] == ["listen"] and len(fields) >= 2):
+            if "udp" in fields[2:] or "quic" in fields[2:]:
+                continue
             has_listen = True
             endpoint = fields[1]
             if endpoint.startswith("unix:"):
@@ -590,12 +593,16 @@ def http_listener_conflicts(dump, owned=None):
             family = "::" if address.startswith("[") else "0.0.0.0"
             if family == "::":
                 address = f"[{ipaddress.IPv6Address(address[1:-1])}]"
-            if {"ssl", "proxy_protocol", "http2", "ipv6only=off"}.intersection(fields[2:]):
+            if stack[0] != "http":
+                conflicts[family] = "non-http"
+                if "ipv6only=off" in fields[2:]:
+                    conflicts["0.0.0.0"] = "non-http"
+            elif {"ssl", "proxy_protocol", "http2", "ipv6only=off"}.intersection(fields[2:]):
                 conflicts[family] = "socket-options"
                 if "ipv6only=off" in fields[2:]:
                     conflicts["0.0.0.0"] = "socket-options"
             elif address not in ("*", "0.0.0.0", "[::]"):
-                conflicts[family] = "address-specific"
+                conflicts.setdefault(family, "address-specific")
             else:
                 wildcard.add(family)
                 if {"default", "default_server"}.intersection(fields[2:]):
@@ -771,7 +778,12 @@ def configuration_observation(result):
     missing_njs = any(b'unknown directive "js_import"' in line or
                       b'unknown directive "js_var"' in line or b'unknown directive "js_content"' in line
                       for line in diagnostics)
-    return {"state": state, "exit_code": result.returncode,
+    # Only native hostname and socket syntax may survive rollback, never raw diagnostics.
+    duplicates = sorted({os.fsdecode(name + b" on " + endpoint)
+                         for name, endpoint in re.findall(
+                             rb'conflicting server name "([a-z0-9.*_:\[\]-]+)" on ([0-9a-f.:\[\]]+), ignored',
+                             (result.stderr or b"").lower())})
+    return {"state": state, "exit_code": result.returncode, "duplicate_listeners": duplicates,
             "ignored_server_name": ignored_server, "njs_unavailable": missing_njs,
             "shared_configuration_verified": False}
 

@@ -1624,7 +1624,9 @@ def review_http_redirects(state):
 
 def check_http_redirects(observation, configuration):
     if observation.get("ignored_server_name"):
-        raise InstallError("Nginx ignored a duplicate server_name. Run nginx -t to identify the "
+        affected = ", ".join(observation.get("duplicate_listeners", []))
+        raise InstallError("Nginx ignored a duplicate server_name" + (": " + affected if affected else "") +
+                           ". Inspect nginx -T for the existing route and use nginx -t to verify the "
                            "conflicting hostname and listener. Reconcile the existing virtual host "
                            "with its owner or select external ingress. Retry after nginx -t is clear.")
     # Only the plain wildcard listen directives emitted by http_redirects
@@ -1638,6 +1640,9 @@ def check_http_redirects(observation, configuration):
             remedy = (f"An existing HTTP server relies on the implicit default for {socket_name}. "
                       f"Mark the intended existing default with 'listen {socket_name} default_server;' "
                       "(add default_server to its existing listen directive if present, keeping its options).")
+        elif conflict == "non-http":
+            remedy = (f"A stream or mail service already owns TCP port 80 on {socket_name}. "
+                      "Preserve its listener and route HTTP using external ingress, or coordinate a port change.")
         elif conflict == "socket-options":
             remedy = (f"The existing port 80 listener conflicts with plain HTTP on {socket_name}. "
                       "Check nginx -T for ssl, http2, proxy_protocol or dual-stack ipv6only=off. "
