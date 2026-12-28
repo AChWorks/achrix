@@ -403,7 +403,7 @@ function Editor({p,t}:RequestProps){
         {ctx.can_publish&&!historical&&!invalid&&(alreadySelected&&(!selectionAlreadySaved||!canSave)?<Link className={primary} href={reviewLink}><Send size={16} aria-hidden="true"/>{t('review_publication')}</Link>:<button type="button" className={primary} disabled={!canSave} onClick={()=>void preparePublication()}><Send size={16} aria-hidden="true"/>{t(publishing?'editor_preparing_publication':publishLabel)}</button>)}
       </div>
     </div>
-    {upload&&(!picker||!editable)&&ctx.can_media&&<div className="admin-notice admin-notice-warning">{t('upload_uncertain')} <button type="button" className="admin-text-link" disabled={!editable} onClick={()=>setPicker(true)}>{t('media_resume_upload')}</button></div>}
+    {upload&&(!picker||!editable)&&ctx.can_media&&<div className="admin-notice admin-notice-warning">{t(upload.prepare?'media_preparation_failed':'upload_uncertain')} <button type="button" className="admin-text-link" disabled={!editable} onClick={()=>setPicker(true)}>{t('media_resume_upload')}</button></div>}
     {observationRequired&&(!currentObservation||observationFeedback||invalid)&&<div className="flex flex-wrap items-center gap-2 text-sm">
       {observationFeedback&&<p role="status" className="admin-muted">{t(observationFeedback)}</p>}
       <button className="admin-text-link" type="button" disabled={busy||publishing} onClick={()=>void refreshObservation(draft.content_id,true)}>{t('editor_refresh_status')}</button>

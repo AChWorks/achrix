@@ -31,7 +31,7 @@ function props(screen,locale){
   }
 }
 async function run(browser){
-  const page=await browser.newPage()
+  const page=await browser.newPage({hasTouch:true})
   page.setDefaultTimeout(4000)
   let populated=false
   let stallLibrary=false
@@ -206,10 +206,12 @@ async function run(browser){
       uploadState='stall'
       await page.locator('dialog .admin-primary').click()
       await page.locator('dialog .admin-primary:disabled').waitFor()
-      await page.keyboard.press('Escape')
-      await page.locator('.admin-notice-warning .admin-text-link').click()
+      const retainedIdentity=await page.locator('dialog details bdi').textContent()
+      await page.getByRole('dialog').getByRole('button',{name:locale==='fa'?'بستن':'Close',exact:true}).tap()
+      await page.locator('.admin-notice-warning .admin-text-link').tap()
+      assert.equal(await page.locator('dialog details bdi').textContent(),retainedIdentity)
       uploadState='prepare'
-      await page.locator('dialog .admin-primary').click()
+      await page.locator('dialog .admin-primary').tap()
       await page.locator('dialog form').waitFor()
       await page.keyboard.press('Escape')
       await upload('uncertain')
