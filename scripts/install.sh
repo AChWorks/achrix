@@ -40,10 +40,16 @@ prepare_python() {
 
 [ "$(id -u)" = 0 ] || fail 'Run as an authorized root operator.'
 [ -t 0 ] && [ -t 1 ] || fail 'Open an interactive terminal to review installation.'
+# A private child alone cannot protect its name in an unsafe parent.
+[ -d /tmp ] && [ ! -L /tmp ] && [ "$(stat -c %u /tmp)" = 0 ] ||
+    fail 'Expected a root-owned /tmp directory, not a symlink.'
+mode=$(stat -c %a /tmp)
+[ "$((0$mode & 0022))" -eq 0 ] || [ "$((0$mode & 01000))" -ne 0 ] ||
+    fail 'Writable /tmp needs the sticky bit for protected staging.'
 work=$(mktemp -d /tmp/achrix-launch.XXXXXXXX) || fail 'Cannot prepare temporary launcher directory.'
 launcher=$work/release-source.py
 trap 'rm -f "$launcher"; rmdir "$work"' EXIT
-trap 'exit 1' HUP INT TERM
+trap 'printf "\nCancelled. Check any approved APT changes before retrying.\n" >&2; exit 1' HUP INT TERM
 url=https://raw.githubusercontent.com/AChWorks/achrix/main/scripts/release-source.py
 if command -v curl >/dev/null; then
     curl -qfsSL --proto '=https' --proto-redir '=https' -o "$launcher" "$url"

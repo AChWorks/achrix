@@ -19,7 +19,9 @@ class BootstrapTests(unittest.TestCase):
         self.script.write_text(source.replace("PATH=/usr/sbin:/usr/bin:/sbin:/bin",
                                               'PATH="$PWD"')
                                .replace("[ -t 0 ] && [ -t 1 ]", "test x = x")
-                               .replace("/tmp/achrix-launch.", "./achrix-launch."))
+                               .replace("/tmp", "./stage"))
+        (self.root / "stage").mkdir()
+        self.stub("stat", 'case "$2" in %u) echo "${OWNER:-0}";; %a) echo "${MODE:-700}";; esac')
         for tool in ("rm", "rmdir", "mktemp"):
             (self.root / tool).symlink_to("/usr/bin/" + tool)
         self.stub("id", 'echo "${UID_TEST:-0}"')
@@ -45,14 +47,27 @@ esac""")
                                 cwd=self.root, env=env, input=answers, text=True,
                                 capture_output=True, timeout=5)
         self.assertEqual(result.returncode == 0, success, result)
-        self.assertFalse(list(self.root.glob("achrix-launch.*")))
+        self.assertFalse(list(self.root.glob("stage/achrix-launch.*")))
         calls = (self.root / "calls").read_text()
         self.assertEqual(" install --channel development --tag v-test" in calls, success)
+        self.result = result
         return calls
+
+    def test_unsafe_parent(self):
+        for options in (dict(OWNER="1000"), dict(MODE="777")):
+            self.assertNotIn("curl", self.invoke(**options))
+        (self.root / "stage").rmdir()
+        (self.root / "stage").symlink_to(self.root)
+        self.assertNotIn("curl", self.invoke())
+
+    def test_interrupt(self):
+        self.stub("apt-get", 'kill -INT "$PPID"')
+        self.assertNotIn("apt-get install", self.invoke("y\\n"))
+        self.assertIn("Cancelled", self.result.stderr)
 
     def test_existing(self):
         (self.root / "ready").touch()
-        calls = self.invoke(success=True)
+        calls = self.invoke(success=True, MODE="755")
         self.assertIn("curl -qfsSL --proto =https --proto-redir =https", calls)
         self.assertNotIn("wget", calls)
         self.assertNotIn("apt-get", calls)
