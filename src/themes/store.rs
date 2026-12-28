@@ -124,46 +124,43 @@ fn persist(root: &Path, asset: bundle::StagedAsset) -> Result<AssetRef> {
         }
         Err(error) => return Err(error.error.into()),
     }
-    File::open(root)?.sync_all()?;
     Ok(reference)
 }
-async fn register(tx: &mut db::Transaction<'_>, reference: &AssetRef) -> Result<()> {
-    let digest = &reference.digest;
-    let kind = reference.kind.suffix();
-    let count = reference.byte_count;
-    db::query!(tx,"INSERT INTO theme_assets(digest,kind,byte_count) VALUES({digest},{kind},{count}) ON CONFLICT DO NOTHING").statement().await?;
-    let actual = db::query!(
-        tx,
-        "SELECT byte_count FROM theme_assets WHERE digest={digest} AND kind={kind}"
-    )
-    .scalar::<i64>()
-    .await?;
-    if actual != Some(count) {
-        return Err(Error::msg("Retained Theme asset metadata differs"));
+// Only verified, persisted uploads may add identities. A normal Theme
+// save may reference admitted assets but cannot register arbitrary bytes.
+async fn assets<'a>(
+    tx: &mut db::Transaction<'_>,
+    root: &Path,
+    references: impl Iterator<Item = &'a AssetRef>,
+    register: bool,
+) -> Result<()> {
+    let mut unique = BTreeMap::new();
+    for asset in references {
+        let key = (asset.digest.as_str(), asset.kind.suffix());
+        if unique
+            .insert(key, asset)
+            .is_some_and(|old| old.byte_count != asset.byte_count)
+        {
+            return Err(editorial::invalid("theme_asset_not_admitted"));
+        }
     }
-    Ok(())
-}
-async fn verify_assets(tx: &mut db::Transaction<'_>, root: &Path, theme: &Theme) -> Result<()> {
-    let unique = theme
-        .assets
-        .values()
-        .map(|asset| ((asset.digest.as_str(), asset.kind.suffix()), asset))
-        .collect::<BTreeMap<_, _>>();
-    let selected = serde_json::to_value(
-        unique
-            .values()
-            .map(|asset| {
-                serde_json::json!({
-                    "digest":asset.digest,"kind":asset.kind.suffix(),"byte_count":asset.byte_count
-                })
-            })
-            .collect::<Vec<_>>(),
-    )?;
+    if unique.is_empty() {
+        return Ok(());
+    }
+    let selected = serde_json::Value::Array(
+        unique.iter().map(|((digest,kind),asset)| {
+            serde_json::json!({"digest":digest,"kind":kind,"byte_count":asset.byte_count})
+        }).collect(),
+    );
+    if register {
+        db::query!(tx,"INSERT INTO theme_assets(digest,kind,byte_count) SELECT digest,kind,byte_count FROM jsonb_to_recordset({selected}::jsonb) AS wanted(digest text,kind text,byte_count bigint) ON CONFLICT DO NOTHING").statement().await?;
+    }
+    // A separate statement observes concurrently committed conflicts too.
     let count=db::query!(tx,"SELECT count(*) FROM jsonb_to_recordset({selected}::jsonb) AS wanted(digest text,kind text,byte_count bigint) JOIN theme_assets a USING(digest,kind,byte_count)").scalar::<i64>().await?;
     if count != Some(unique.len() as i64) {
         return Err(editorial::invalid("theme_asset_not_admitted"));
     }
-    for asset in theme.assets.values() {
+    for asset in unique.values() {
         retained_file(root, asset)?;
     }
     Ok(())
@@ -401,16 +398,23 @@ async fn save_inner(
         }
         let actual=head(conn,&theme).await?;
         if actual!=parent{return Ok(outcome("head_conflict"));}
-        for asset in staged{
-            let root=root.clone();
-            let lease=lease.clone();
-            let retained=task::spawn_blocking(move|| {
-                let _lease=lease;
-                persist(&root,asset)
+        if staged.is_empty() {
+            assets(tx,&root,request.source.assets.values(),false).await?;
+        } else {
+            // The bundle reader creates one staged file per declared path
+            // in BTreeMap order. Never promote a descriptor-only reference.
+            if !staged.iter().map(|a|&a.reference).eq(request.source.assets.values()) {
+                return Err(editorial::invalid("theme_asset_not_admitted"));
+            }
+            let staging_lease=lease.clone();
+            let root=task::spawn_blocking(move || -> Result<_> {
+                let _lease=staging_lease;
+                for asset in staged { persist(&root,asset)?; }
+                File::open(&root)?.sync_all()?;
+                Ok(root)
             }).await??;
-            register(tx,&retained).await?;
+            assets(tx,&root,request.source.assets.values(),true).await?;
         }
-        verify_assets(tx,&root,&request.source).await?;
         db::query!(tx,"INSERT INTO themes(id) VALUES({theme}::uuid) ON CONFLICT DO NOTHING").statement().await?;
         db::query!(tx,"INSERT INTO theme_revisions(id,theme_id,parent_revision,actor_key,source,digest) VALUES({revision}::uuid,{theme}::uuid,{parent}::uuid,{key},{source},{digest})").statement().await?;
         db::query!(tx,"UPDATE themes SET head_revision={revision}::uuid WHERE id={theme}::uuid").statement().await?;
@@ -431,15 +435,17 @@ pub async fn import(
     file: UploadedFile,
 ) -> Result<Saved> {
     accounts::authorize_site(actor, site, SiteCapability::AuthorTheme).await?;
+    let work = crate::execution::acquire(site, "theme_import").await;
     let lease = crate::lifecycle::site_operation_lease(site).await?;
     let staging_lease = lease.clone();
     // The returned staged assets remain paired with a lease until the
     // awaiting owner receives them, including cancellation of that await.
-    let (imported, _staging_lease) = task::spawn_blocking(move || -> Result<_> {
-        let imported = bundle::read(File::open(file.path())?, &root(site, true)?)?;
-        Ok((imported, staging_lease))
-    })
-    .await??;
+    let (imported, _staging_lease) = work
+        .run(move || -> Result<_> {
+            let imported = bundle::read(File::open(file.path())?, &root(site, true)?)?;
+            Ok((imported, staging_lease))
+        })
+        .await??;
     save_inner(
         actor,
         site,
@@ -464,23 +470,27 @@ pub async fn upload_asset(
     model::asset_path(path)?;
     let kind = AssetKind::from_path(path)
         .ok_or_else(|| editorial::invalid("unsupported_theme_asset_type"))?;
+    let work = crate::execution::acquire(site, "theme_asset").await;
     let lease = crate::lifecycle::site_operation_lease(site).await?;
     let staging_lease = lease.clone();
-    let (root, asset, _staging_lease) = task::spawn_blocking(move || -> Result<_> {
-        let root = root(site, true)?;
-        let asset = bundle::stage(&root, kind, File::open(file.path())?)?;
-        Ok((root, asset, staging_lease))
-    })
-    .await??;
+    let (root, asset, _staging_lease) = work
+        .run(move || -> Result<_> {
+            let root = root(site, true)?;
+            let asset = bundle::stage(&root, kind, File::open(file.path())?)?;
+            Ok((root, asset, staging_lease))
+        })
+        .await??;
     let conn = accounts::site_connection(site).await?;
     conn.transaction(async |_, tx| {
         accounts::admit_site_mutation(actor, site, SiteCapability::AuthorTheme).await?;
-        let reference = task::spawn_blocking(move || {
+        let (root, reference) = task::spawn_blocking(move || -> Result<_> {
             let _lease = lease;
-            persist(&root, asset)
+            let reference = persist(&root, asset)?;
+            File::open(&root)?.sync_all()?;
+            Ok((root, reference))
         })
         .await??;
-        register(tx, &reference).await?;
+        assets(tx, &root, std::iter::once(&reference), true).await?;
         Ok(reference)
     })
     .await
@@ -491,10 +501,12 @@ pub async fn export(
     revision: Option<&str>,
 ) -> Result<tempfile::NamedTempFile> {
     accounts::authorize_site(actor, site, SiteCapability::AuthorTheme).await?;
+    let work = crate::execution::acquire(site, "theme_export").await;
+    accounts::authorize_site(actor, site, SiteCapability::AuthorTheme).await?;
     let lease = crate::lifecycle::site_operation_lease(site).await?;
     let conn = accounts::site_connection(site).await?;
     let theme = conn.read(async |conn| value(conn, revision).await).await?;
-    task::spawn_blocking(move || {
+    work.run(move || {
         let _lease = lease;
         let root = root(site, true)?;
         // The protected download is not part of the site's durable tree.
