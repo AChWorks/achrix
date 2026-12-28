@@ -103,6 +103,11 @@ impl Queries {
                     && sql.contains("INSERT INTO publication_edges")),
             "one graph write"
         );
+        assert_eq!(
+            self.count("AS changed(id)"),
+            2,
+            "prior routes and Media each read once for dirty content"
+        );
         assert_eq!(revisions, 1, "one native stream for selected revisions");
         assert!(
             representations <= 1,
@@ -615,6 +620,11 @@ pub(super) async fn run() -> Result<()> {
         q.count("WHERE r.content_id=c.id AND r.id=COALESCE"),
         q.count("WHERE r.source_id=s.id AND r.profile="),
         memory()
+    );
+    assert_eq!(
+        q.count("AS changed(id)"),
+        0,
+        "presentation-only rebuild needs no prior dirty owners"
     );
     assert_eq!(q.count("WHERE r.content_id=c.id AND r.id=COALESCE"), 1);
     assert!(q.count("WHERE r.source_id=s.id AND r.profile=") <= 1);

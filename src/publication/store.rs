@@ -859,24 +859,29 @@ async fn plan(
         .collect::<BTreeSet<_>>();
     let ids = serde_json::to_value(&dirty_ids)?;
     let mut entries = Vec::new();
-    // Read the affected old reference/route ownership sets once. Keep
-    // immutable representations shared across every selected document.
-    // Lateral lookups preserve the exact indexed access paths for local
-    // changes despite PostgreSQL's fixed JSON-set cardinality estimate.
-    let old_media:Vec<MediaRefRow>=db::query!(conn,"SELECT DISTINCT m.media_id::text AS media_id,m.source_id::text AS source_revision FROM jsonb_array_elements_text({ids}::jsonb) AS changed(id) CROSS JOIN LATERAL (SELECT p.active_revision FROM publication_content p WHERE p.content_id=changed.id::uuid OFFSET 0) p CROSS JOIN LATERAL (SELECT m.media_id,m.source_id FROM editorial_revision_media m WHERE m.revision_id=p.active_revision OFFSET 0) m").select_as().await?;
-    let mut touched_media = old_media
-        .into_iter()
-        .map(MediaRef::from)
-        .collect::<BTreeSet<_>>();
-    let mut wanted_media = BTreeMap::<MediaRef, String>::new();
-    let old_routes:Vec<Route>=db::query!(conn,"SELECT r.route,r.owner_key,r.status,r.target FROM jsonb_array_elements_text({ids}::jsonb) AS changed(id) CROSS JOIN LATERAL (SELECT r.* FROM publication_routes r WHERE r.owner_key='content:'||changed.id OFFSET 0) r ORDER BY r.route").select_as().await?;
-    let mut by_owner = BTreeMap::<String, Vec<Route>>::new();
-    for route in old_routes {
-        by_owner
-            .entry(route.owner_key.clone())
-            .or_default()
-            .push(route);
+    // A transfer rebuilds history from the complete retained route set
+    // below. Only incremental publication needs the prior dirty owners.
+    let mut prior_media = BTreeSet::new();
+    let mut by_owner = BTreeMap::<String, Vec<String>>::new();
+    if !rebuilding && !dirty_ids.is_empty() {
+        // Preserve indexed lateral lookups. Drain each result directly into
+        // its final index before executing the next query.
+        let media = db::query!(conn,"SELECT DISTINCT m.media_id::text AS media_id,m.source_id::text AS source_revision FROM jsonb_array_elements_text({ids}::jsonb) AS changed(id) CROSS JOIN LATERAL (SELECT p.active_revision FROM publication_content p WHERE p.content_id=changed.id::uuid OFFSET 0) p CROSS JOIN LATERAL (SELECT m.media_id,m.source_id FROM editorial_revision_media m WHERE m.revision_id=p.active_revision OFFSET 0) m").select().await?;
+        for row in media {
+            prior_media.insert(MediaRef {
+                media_id: row.try_get("media_id")?,
+                source_revision: row.try_get("source_revision")?,
+            });
+        }
+        let routes = db::query!(conn,"SELECT r.route,r.owner_key FROM jsonb_array_elements_text({ids}::jsonb) AS changed(id) CROSS JOIN LATERAL (SELECT route,owner_key FROM publication_routes WHERE owner_key='content:'||changed.id OFFSET 0) r ORDER BY r.route").select().await?;
+        for row in routes {
+            by_owner
+                .entry(row.try_get("owner_key")?)
+                .or_default()
+                .push(row.try_get("route")?);
+        }
     }
+    let mut wanted_media = BTreeMap::<MediaRef, String>::new();
     let selected = serde_json::to_value(
         changes
             .iter()
@@ -887,29 +892,24 @@ async fn plan(
     // Read the exact selected reference index, resolve each immutable source
     // in one owning metadata query, then stream the selected documents. No
     // per-article database round trip or corpus-sized document JSON buffer.
-    #[derive(db::FromRow)]
-    struct IndexedReference {
-        revision_id: String,
-        media_id: String,
-        source_revision: String,
-    }
-    let indexed:Vec<IndexedReference>=db::query!(conn,"SELECT m.revision_id::text AS revision_id,m.media_id::text AS media_id,m.source_id::text AS source_revision
+    let indexed=db::query!(conn,"SELECT m.revision_id::text AS revision_id,m.media_id::text AS media_id,m.source_id::text AS source_revision
         FROM jsonb_to_recordset({selected}::jsonb) AS wanted(content_id uuid,revision_id uuid)
-        CROSS JOIN LATERAL (SELECT m.* FROM editorial_revision_media m WHERE m.revision_id=wanted.revision_id OFFSET 0) m").select_as().await?;
+        CROSS JOIN LATERAL (SELECT m.* FROM editorial_revision_media m WHERE m.revision_id=wanted.revision_id OFFSET 0) m").select().await?;
     let mut by_revision = BTreeMap::<String, BTreeSet<MediaRef>>::new();
     let mut references = BTreeSet::new();
     for row in indexed {
         let reference = MediaRef {
-            media_id: row.media_id,
-            source_revision: row.source_revision,
+            media_id: row.try_get("media_id")?,
+            source_revision: row.try_get("source_revision")?,
         };
         references.insert(reference.clone());
         by_revision
-            .entry(row.revision_id)
+            .entry(row.try_get("revision_id")?)
             .or_default()
             .insert(reference);
     }
     let mut representations = media::representations(conn, site, &references).await?;
+    drop(references);
     let mut selected_changes = changes.iter_mut().filter(|c| c.revision_id.is_some());
     editorial::revision_query(conn, &selected)
         .each_as(|revision: Revision| {
@@ -941,10 +941,10 @@ async fn plan(
                 }
                 for reference in document.references() {
                     plan.work.media_references += 1;
-                    touched_media.insert(reference.clone());
                     if wanted_media.contains_key(reference) {
                         continue;
                     }
+                    prior_media.remove(reference);
                     let repr = representations.remove(reference).ok_or_else(|| {
                         Error::msg("Document Media reference differs from retained index")
                     })?;
@@ -981,6 +981,7 @@ async fn plan(
             std::future::ready(result)
         })
         .await?;
+    drop(selected);
     if selected_changes.next().is_some() || !representations.is_empty() || !by_revision.is_empty() {
         return Err(Error::msg(
             "Incomplete selected publication revision or Media index set",
@@ -991,13 +992,8 @@ async fn plan(
         let id = &change.content_id;
         let owner = format!("content:{id}");
         buckets.insert(id[..2].to_owned());
-        for route in by_owner
-            .remove(&owner)
-            .into_iter()
-            .flatten()
-            .filter(|_| !rebuilding)
-        {
-            if change.route.as_ref() == Some(&route.route) {
+        for route in by_owner.remove(&owner).into_iter().flatten() {
+            if change.route.as_ref() == Some(&route) {
                 continue;
             }
             let artifact = if let Some(path) = &change.route {
@@ -1005,17 +1001,14 @@ async fn plan(
             } else {
                 Artifact::Gone
             };
-            plan.add(route.route, owner.clone(), artifact)?;
+            plan.add(route, owner.clone(), artifact)?;
         }
     }
     // One reverse-dependency check for the entire removed-reference set.
     // A source remains public while any unchanged active revision uses it.
-    let removed = touched_media
-        .iter()
-        .filter(|r| !wanted_media.contains_key(*r))
-        .collect::<Vec<_>>();
-    if !rebuilding && !removed.is_empty() {
-        let removed = serde_json::to_value(removed)?;
+    drop(wanted_media);
+    if !prior_media.is_empty() {
+        let removed = serde_json::to_value(prior_media)?;
         let routes:Vec<Route>=db::query!(conn,r#"SELECT r.route,r.owner_key,r.status,r.target
             FROM jsonb_to_recordset({removed}::jsonb) AS removed("mediaId" uuid,"sourceRevision" uuid)
             JOIN publication_routes r ON r.owner_key='media:'||removed."sourceRevision"::text AND r.status='active'
@@ -1089,10 +1082,9 @@ async fn plan(
                 .map(|c| c.bucket.clone()),
         );
     }
-    let rows: Vec<SitemapEntry> = if buckets.is_empty() || settings.discovery.noindex {
-        Vec::new()
-    } else {
-        db::query!(conn,"SELECT p.bucket,p.content_id::text AS content_id,p.active_route AS route,to_char(r.created_at AT TIME ZONE 'UTC','YYYY-MM-DD\"T\"HH24:MI:SS.US\"Z\"') AS modified_at FROM jsonb_array_elements_text({requested_buckets}::jsonb) AS wanted(bucket)
+    let mut retained_buckets = BTreeMap::<String, Vec<SitemapEntry>>::new();
+    if !buckets.is_empty() && !settings.discovery.noindex {
+        let rows = db::query!(conn,"SELECT p.bucket,p.content_id::text AS content_id,p.active_route AS route,to_char(r.created_at AT TIME ZONE 'UTC','YYYY-MM-DD\"T\"HH24:MI:SS.US\"Z\"') AS modified_at FROM jsonb_array_elements_text({requested_buckets}::jsonb) AS wanted(bucket)
             CROSS JOIN LATERAL (
                 SELECT p.bucket,p.content_id,p.active_route,p.active_revision FROM publication_content p
                 WHERE p.active_revision IS NOT NULL AND p.bucket=wanted.bucket
@@ -1100,15 +1092,19 @@ async fn plan(
                 OFFSET 0
             ) p
             CROSS JOIN LATERAL (SELECT r.created_at FROM editorial_revisions r WHERE r.id=p.active_revision OFFSET 0) r
-            ORDER BY p.bucket,p.content_id").select_as().await?
-    };
-    plan.work.sitemap_rows += rows.len();
-    let mut retained_buckets = BTreeMap::<String, Vec<SitemapEntry>>::new();
-    for row in rows {
-        retained_buckets
-            .entry(row.bucket.clone())
-            .or_default()
-            .push(row);
+            ORDER BY p.bucket,p.content_id").select().await?;
+        plan.work.sitemap_rows += rows.len();
+        for row in rows {
+            let bucket: String = row.try_get("bucket")?;
+            retained_buckets
+                .entry(bucket)
+                .or_default()
+                .push(SitemapEntry {
+                    content_id: row.try_get("content_id")?,
+                    route: row.try_get("route")?,
+                    modified_at: row.try_get("modified_at")?,
+                });
+        }
     }
     let mut selected_buckets = BTreeMap::<&str, Vec<&Entry>>::new();
     for e in &entries {
@@ -1276,22 +1272,7 @@ async fn plan(
     Ok((delta, plan.artifacts, plan.work))
 }
 
-#[derive(db::FromRow)]
-struct MediaRefRow {
-    media_id: String,
-    source_revision: String,
-}
-impl From<MediaRefRow> for MediaRef {
-    fn from(v: MediaRefRow) -> Self {
-        Self {
-            media_id: v.media_id,
-            source_revision: v.source_revision,
-        }
-    }
-}
-#[derive(db::FromRow)]
 struct SitemapEntry {
-    bucket: String,
     content_id: String,
     route: String,
     modified_at: String,

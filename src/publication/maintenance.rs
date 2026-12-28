@@ -6,7 +6,11 @@ use crate::{
     config::topology::{Scope, Topology, parse_id},
     sites::{catalog, ownership},
 };
-use laravel::{Error, Result, db, task};
+use laravel::{
+    Error, Result,
+    db::{self, FromRow},
+    task,
+};
 use std::{collections::BTreeMap, fs::File};
 use uuid::Uuid;
 
@@ -70,7 +74,7 @@ async fn verify_graph(
         segment: Option<String>,
         child: Option<String>,
     }
-    let rows: Vec<Live> = db::query!(
+    let rows = db::query!(
         conn,
         "WITH RECURSIVE live(id) AS (
             SELECT root_id FROM publication_generations
@@ -81,10 +85,11 @@ async fn verify_graph(
         ) SELECT l.id::text AS id,e.segment,e.child::text AS child
             FROM live l LEFT JOIN publication_edges e ON e.parent=l.id"
     )
-    .select_as()
+    .select()
     .await?;
     let mut logical = BTreeMap::<Uuid, BTreeMap<String, Uuid>>::new();
     for row in rows {
+        let row = Live::from_row(&row)?;
         let children = logical.entry(parse_id(&row.id)?).or_default();
         match (row.segment, row.child) {
             (Some(segment), Some(child)) => {

@@ -6,7 +6,11 @@ use crate::{
     config::topology::{Scope, Topology},
     sites::{catalog, ownership},
 };
-use laravel::{Error, Result, db, task};
+use laravel::{
+    Error, Result,
+    db::{self, FromRow},
+    task,
+};
 use std::{
     collections::{BTreeMap, BTreeSet},
     fs,
@@ -25,7 +29,7 @@ pub struct Reclaimed {
 }
 #[derive(db::FromRow)]
 struct Retained {
-    source_id: String,
+    source_id: Uuid,
     format: String,
     digest: String,
     profile: Option<String>,
@@ -33,20 +37,17 @@ struct Retained {
 }
 
 async fn retained_entries(connection: &db::Connection) -> Result<Vec<Retained>> {
-    connection.query("SELECT id::text AS source_id,format,digest,NULL::text AS profile,byte_count FROM media_sources UNION ALL SELECT r.source_id::text AS source_id,s.format,r.digest,r.profile,r.byte_count FROM media_representations r JOIN media_sources s ON s.id=r.source_id").select_as().await
+    connection.query("SELECT id AS source_id,format,digest,NULL::text AS profile,byte_count FROM media_sources UNION ALL SELECT r.source_id,s.format,r.digest,r.profile,r.byte_count FROM media_representations r JOIN media_sources s ON s.id=r.source_id")
+        .select().await?.into_iter().map(|row| Retained::from_row(&row)).collect()
 }
 fn retained_key(row: &Retained) -> Result<Option<PathBuf>> {
+    let mut buffer = Uuid::encode_buffer();
+    let source = row.source_id.hyphenated().encode_lower(&mut buffer);
     Ok(match row.profile.as_deref() {
-        None => Some(store::original_key_parts(
-            &row.source_id,
-            &row.format,
-            &row.digest,
-        )?),
-        Some(REPRESENTATION_PROFILE) => Some(store::representation_key(
-            &row.source_id,
-            &row.format,
-            &row.digest,
-        )?),
+        None => Some(store::original_key_parts(source, &row.format, &row.digest)?),
+        Some(REPRESENTATION_PROFILE) => {
+            Some(store::representation_key(source, &row.format, &row.digest)?)
+        }
         Some(_) => None, // a future profile is not a reclamation candidate
     })
 }
