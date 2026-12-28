@@ -195,13 +195,19 @@ def _simulate(packages, observer):
     if state != "available":
         raise PrerequisiteError("Native APT simulation failed; inspect package indexes/dependency availability")
     changes = {"packages": packages, "install": [], "upgrade": [], "remove": [], "summary": text}
+    configurations = []
     for line in text.splitlines():
-        match = re.match(r"^(Inst|Remv|Purg) (\S+)(?: \[([^]]+)\])?", line)
+        match = re.match(r"^(Inst|Remv|Purg|Conf) (\S+)(?: \[([^]]+)\])?", line)
         if match:
             action, name, installed = match.groups()
             if not re.fullmatch(r"[a-z0-9][a-z0-9.+:-]*", name):
                 raise ValueError("Unexpected APT package name. Check repository metadata.")
+            if action == "Conf":
+                configurations.append(name)
+                continue
             changes["remove" if action != "Inst" else "upgrade" if installed else "install"].append(name)
+    installed = set(changes["install"] + changes["upgrade"])
+    changes["configure"] = [name for name in dict.fromkeys(configurations) if name not in installed]
     return changes
 
 

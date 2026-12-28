@@ -705,6 +705,18 @@ class PackageReviewTests(unittest.TestCase):
         with patch.object(installer.select, "select", side_effect=[([stream], [], []), ([stream], [], []), ([], [], [])]):
             self.assertEqual(list(installer.apt_output(stream)), [b"Setting up libexample ...\n", b"Confirm? "])
 
+    def test_configure_only_impact_before_consent(self):
+        summary = "Inst nginx (1 repo)\nConf nginx (1 repo)\nConf unrelated-package (1 repo)"
+        transaction = installer.prerequisites.transaction(["nginx"], observer=lambda _: ("available", summary))
+        self.assertEqual(transaction["configure"], ["unrelated-package"])
+        with patch.object(installer.prerequisites, "transaction", return_value=transaction), \
+                patch.object(installer, "apt_run") as execute, redirect_stdout(StringIO()) as out, \
+                patch("builtins.input", side_effect=[":details", "n"]), self.assertRaises(installer.InstallCancelled):
+            installer.apply_package_changes(["nginx"])
+        execute.assert_not_called()
+        self.assertIn("previously unpacked packages: unrelated-package", out.getvalue())
+        self.assertEqual(out.getvalue().count("unrelated-package"), 2)
+
     def test_details_show_all_dependencies_and_never_approve(self):
         plan = {"packages": ["nginx"], "install": [f"lib{i}" for i in range(12)],
                 "upgrade": ["shared"], "remove": [], "summary": "\033[2J password=hidden"}
@@ -1053,6 +1065,15 @@ class FirstUseTests(unittest.TestCase):
             installer.check_http_redirects(observed, configuration)
         with self.assertRaisesRegex(installer.InstallError, "0.0.0.0:80 default_server.*settings are retained"):
             installer.check_http_redirects(observed, "    listen 0.0.0.0:80;")
+
+    def test_ingress_review_preserves_certificate_identity_without_private_key(self):
+        host = "550e8400-e29b-41d4-a716-446655440000.example.org"
+        chain = "/etc/letsencrypt/live/" + "a" * 64 + "/fullchain.pem"
+        with redirect_stdout(StringIO()) as out:
+            installer.source.show_details(installer.ingress_details({}, {host: (chain, "private-key-material")}))
+        self.assertIn(host, out.getvalue())
+        self.assertIn(chain, out.getvalue())
+        self.assertNotIn("private-key-material", out.getvalue())
 
     def test_summary_separates_native_guest_login_and_publication(self):
         state = dict(self.state, ingress="direct", selection={"tag": "v-fixture"}, password="hidden-fixture")

@@ -61,6 +61,16 @@ esac""")
         (self.root / "stage").symlink_to(self.root)
         self.assertNotIn("curl", self.invoke())
 
+    def test_configuration_only_impact_visible_before_cancellation(self):
+        self.stub("apt-get", """
+echo "Inst python3 (3.13 repo)"
+echo "Conf python3 (3.13 repo)"
+echo "Conf unrelated-package (1 repo)" """)
+        self.assertNotIn("apt-get install", self.invoke(":details\nn\n"))
+        self.assertIn("previously unpacked package: unrelated-package", self.result.stdout)
+        self.assertIn("configure unrelated-package", self.result.stdout)
+        self.assertNotIn("configure python3", self.result.stdout)
+
     def test_native_dependency_substitution_is_visible_before_approval(self):
         self.stub("apt-get", """
 case "$1" in

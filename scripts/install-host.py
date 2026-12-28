@@ -514,6 +514,9 @@ def apply_package_changes(packages):
                           transaction.get("summary", ""), re.MULTILINE)
     if versions:
         details["versions"] = {name: f"{old} → {new}" if old else new for name, old, new in versions}
+    if transaction.get("configure"):
+        details["configure"] = transaction["configure"]
+        print("Also configure previously unpacked packages: " + source.safe_text(", ".join(transaction["configure"])))
     for key in ("install", "upgrade", "remove"):
         changes = transaction[key]
         details[key] = changes
@@ -1698,8 +1701,10 @@ class MissingNjs(InstallError):
     pass
 
 
-def ingress_details(record):
-    return {key: record[key] for key in ("unit", "include", "dropin", "addresses", "profile_sha256") if key in record}
+def ingress_details(record, certificates):
+    details = {key: record[key] for key in ("unit", "include", "dropin", "addresses", "profile_sha256") if key in record}
+    details["certificates"] = [{"hostname": host, "fullchain": str(pair[0])} for host, pair in certificates.items()]
+    return details
 
 
 def review_http_redirects(state):
@@ -2202,11 +2207,11 @@ def finish_direct_ingress(state, state_path, account, helper, archive, selection
         review_http_redirects(state)
         print(f"Nginx: {record['prior_active']}, {record['prior_enabled']}. Install the owned include and start override.")
         print("Listen addresses: " + ", ".join(addresses))
-        for host, pair in certificates.items():
-            print(f"TLS {source.brief(host)}: {source.brief(pair[0])}")
+        for host in certificates:
+            print("TLS certificate for " + source.safe_text(host))
         print("A native service restart may briefly interrupt all its virtual hosts; the prior reviewed configuration will be restored on failure.")
         print("The native service will be enabled for boot if needed.")
-        if not confirm("Activate the reviewed direct HTTPS profile?", details=ingress_details(record)):
+        if not confirm("Activate the reviewed direct HTTPS profile?", details=ingress_details(record, certificates)):
             raise InstallCancelled("Direct HTTPS activation declined; native preparation is retained")
         record["profile_sha256"] = selection.sha256
         record["profile_files"] = source.protected_component_hashes(profile, source.DIRECT_INGRESS_FILES)
@@ -2371,7 +2376,7 @@ def refresh_direct_ingress(receipt=None, *, timeout=source.DEFAULT_NETWORK_TIMEO
         print("Only these reviewed installer-owned files change. The native service will restart or start; sibling virtual hosts may be briefly affected.")
         print("On failure the exact previous files and native service state will be restored. No application update or database change is requested.")
         if not confirm("Apply the reviewed protected ingress refresh?", details={
-                **ingress_details(reviewed), "active_release": selection.record(), "previous_adapter": digest}):
+                **ingress_details(reviewed, certificates), "active_release": selection.record(), "previous_adapter": digest}):
             raise InstallCancelled("Ingress refresh declined; current native ingress retained")
         # The root installer lock does not block ordinary native updates.
         # Reobserve immediately before the host effect, and diagnose drift

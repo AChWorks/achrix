@@ -81,15 +81,23 @@ apt_run() {
 
 apt_plan() {
     installs=0 upgrades=0 removals=0
+    planned=' '
+    while read -r action name rest; do
+        if [ "$action" = Inst ]; then planned="$planned$name "; fi
+    done < "$work/plan"
     while read -r action name version rest; do
         case "$action" in
-            Inst|Remv|Purg) ;;
+            Inst|Remv|Purg|Conf) ;;
             *) continue ;;
         esac
         case "$name" in ''|*[!a-zA-Z0-9.+:-]*) fail 'Unexpected APT package name. Check repository metadata.' ;; esac
         case "$action:$version" in
             Inst:\[*) label=upgrade; upgrades=$((upgrades + 1)) ;;
             Inst:*) label=install; installs=$((installs + 1)) ;;
+            Conf:*)
+                case "$planned" in *" $name "*) continue ;; esac
+                label=configure
+                if [ "$1" = summary ]; then printf 'APT will also configure previously unpacked package: %s\n' "$name"; fi ;;
             *) label=remove; removals=$((removals + 1)) ;;
         esac
         if [ "$1" = details ]; then
