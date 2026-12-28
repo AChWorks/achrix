@@ -128,15 +128,30 @@ async function run(browser){
       if(screen==='editor')Object.assign(current,{new_content_id:'new',schema_version:1,new_document:{type:'doc',content:[{type:'paragraph'}]}})
       await page.goto(management+'?view='+current.screen)
       await page.locator(selector).first().waitFor()
-      for(const width of [1366,1051,800,768,390,375,320]){
+      for(const width of [2560,1920,1366,1051,800,768,390,375,320]){
         await page.setViewportSize({width,height:900})
         assert.equal(await page.evaluate(()=>document.documentElement.dir),current.direction)
         assert.equal(await page.evaluate(()=>document.documentElement.scrollWidth),width,screen+' '+locale+' overflow at '+width)
+        if(screen!=='login')assert.ok(await page.locator('.admin-main').evaluate(el=>
+          el.clientWidth===el.parentElement.clientWidth),screen+' workspace '+width)
+        if(screen==='settings'){
+          assert.ok(await page.locator('.admin-settings').evaluate(el=>{
+            const main=el.closest('main'),style=getComputedStyle(main)
+            return Math.abs(el.offsetWidth-main.clientWidth+parseFloat(style.paddingLeft)+parseFloat(style.paddingRight))<2
+          }),'Settings width '+width)
+        }
         if(screen==='overview')assert.ok(await page.locator('.admin-recent-table').evaluate(el=>el.parentElement.scrollWidth<=el.parentElement.clientWidth),'Recent content must fit '+width)
         if(screen==='accounts')assert.ok(await page.locator('.admin-accounts').evaluate(el=>el.scrollWidth<=el.parentElement.clientWidth),'Mobile accounts must fit')
         if(['posts','pages'].includes(screen)&&width<=680)assert.ok(await page.locator('.admin-content-table').evaluate(el=>el.scrollWidth<=el.parentElement.clientWidth),'Mobile content must not require horizontal scrolling')
         // Owner-approved #176 v2 shell and writing surface, independent of sample copy.
         if(screen==='editor'){
+          const body=page.locator('.editorial-document')
+          await body.focus()
+          assert.ok(await body.evaluate(el=>{
+            const first=el.firstElementChild
+            return getComputedStyle(el,'::before').content!=='none' &&
+              Math.abs(first.getBoundingClientRect().top-el.getBoundingClientRect().top-parseFloat(getComputedStyle(el).paddingTop))<1
+          }),locale+' placeholder and first line '+width)
           const dimensions=await page.evaluate(()=>{
             const css=selector=>getComputedStyle(document.querySelector(selector))
             return ['.admin-main','.admin-writing','.admin-editor-title','.admin-editor-grid','.admin-card'].map((selector,i)=>
