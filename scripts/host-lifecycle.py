@@ -918,7 +918,9 @@ class Installation:
         preview["review_digest"] = hashlib.sha256(json.dumps(
             review,
             sort_keys=True, separators=(",", ":")).encode()).hexdigest()
-        self.report(preview)
+        # Guided installation already displayed and confirmed this exact digest.
+        if plan_only or not (self.human and yes and expected_review is not None):
+            self.report(preview)
         if plan_only:
             return preview
         require(yes, "Review the plan and repeat with --yes to authorize these local effects")

@@ -930,6 +930,37 @@ class FirstUseTests(unittest.TestCase):
             self.assertEqual(installer.certificate_choice("site.test"), ["/chain", "/key"])
         verify.assert_called_once_with("site.test", ["/chain", "/key"])
 
+    def test_native_review_keeps_details_optional_and_permission_separate(self):
+        plan = {"service": "fixture.service", "effects": "Apply migrations",
+                "review_digest": "diagnostic-digest", "native_plan": {"targets": [
+                    {"scope": "control", "pending": ["initial"], "password": "do-not-show"}]}}
+        for answers, approved in ((["y"], True), ([":details", ""], False)):
+            with patch("builtins.input", side_effect=answers), redirect_stdout(StringIO()) as out:
+                self.assertEqual(installer.review_native_plan(plan), approved)
+            self.assertIn("Apply migrations", out.getvalue())
+            self.assertIn("control: 1 pending", out.getvalue())
+            self.assertEqual("diagnostic-digest" in out.getvalue(), ":details" in answers)
+            self.assertNotIn("do-not-show", out.getvalue())
+
+    def test_clean_debian_inventory_is_deferred_and_local_is_private(self):
+        plan = installer.prerequisites.discover(manager=True, observer=lambda argv:
+            ("missing", "") if argv[0] == "pg_lsclusters" else ("available", "--expand-environment"))
+        with patch("builtins.input", return_value=""), redirect_stdout(StringIO()) as out:
+            self.assertFalse(installer.review(self.state, plan))
+        self.assertIn("Package candidates: postgresql", out.getvalue())
+        self.assertIn("checked after package installation", out.getvalue())
+        self.assertNotIn("[ACTION] missing", out.getvalue())
+        self.assertNotIn("Website:", out.getvalue())
+        self.assertIn("Loopback evaluation only", out.getvalue())
+
+    def test_only_affected_redirect_sockets_pause_activation(self):
+        observed = {"http_conflicts": {"0.0.0.0": "implicit-default"}}
+        for configuration in ("    listen [::]:80;", "    listen 0.0.0.0:80 ssl;",
+                              "    listen 0.0.0.0:8443 ssl;"):
+            installer.check_http_redirects(observed, configuration)
+        with self.assertRaisesRegex(installer.InstallError, "0.0.0.0:80 default_server.*settings are retained"):
+            installer.check_http_redirects(observed, "    listen 0.0.0.0:80;")
+
     def test_summary_separates_native_guest_login_and_publication(self):
         state = dict(self.state, ingress="direct", selection={"tag": "v-fixture"}, password="hidden-fixture")
         guest = {"state": "guest-management-verified", "tls_verified": True}
@@ -943,6 +974,7 @@ class FirstUseTests(unittest.TestCase):
             self.assertEqual("[OK] Installation complete" in text, complete)
             self.assertIn("Authenticated login: not verified", text)
             self.assertIn("Published content and Media: not verified", text)
+            self.assertIn("first publication", text)
             self.assertIn("Management: " + state["management_url"], text)
             self.assertNotIn("hidden-fixture", text)
             if not verified:
@@ -1862,6 +1894,18 @@ class FirstPortRecoveryTests(unittest.TestCase):
         self.assertEqual(self.install.configuration_identity()["topology"], self.original_identity["topology"])
         self.assertEqual(self.install.configuration_identity()["environment"], self.original_identity["environment"])
 
+    def test_reviewed_human_apply_rechecks_digest_without_reprinting(self):
+        self.install.human = True
+        with patch.object(self.install, "stage", return_value=(self.tree, self.build)), \
+                patch.object(self.install, "report") as report, patch.object(self.install, "stop") as stop:
+            plan = self.install.apply(None, self.digest, False, 1, plan_only=True)
+            report.assert_called_once_with(plan)
+            self.plan["targets"][0]["pending"].append("drift")
+            with self.assertRaisesRegex(self.host.HostError, "review changed"):
+                self.install.apply(None, self.digest, True, 1, expected_review=plan["review_digest"])
+            stop.assert_not_called()
+            self.assertEqual(report.call_count, 1)
+
     def test_first_port_before_native_transition_is_reviewed_and_idempotent(self):
         review = self.request()
         self.assertEqual(review["state"], "review")
@@ -2203,6 +2247,43 @@ class RefreshActivationTests(unittest.TestCase):
             installer.rollback_direct_activation(self.state, self.path)
             self.assertEqual(self.restarts, 1)
             self.assertEqual(self.state["direct_activation"]["phase"], "rolled-back")
+
+    def test_initial_conflict_before_staging_or_after_owned_write(self):
+        for staged in (False, True):
+            with self.subTest(staged=staged):
+                self.include.unlink(missing_ok=True)
+                self.dropin.unlink(missing_ok=True)
+                self.argv = self.previous["original_argv"]
+                record = dict(self.previous, phase="reviewed", configuration="    listen 0.0.0.0:80;")
+                self.state = {"direct_activation": record, "native_prepared": True}
+                observed = []
+                def check(argv, include):
+                    observed.append(self.include.exists())
+                    return {"shared_configuration_verified": True,
+                            "http_conflicts": {"0.0.0.0": "implicit-default"} if staged == observed[-1] else {}}
+                with patch.object(installer.ingress, "checked_service_configuration", side_effect=check):
+                    with self.assertRaisesRegex(installer.InstallError, "default_server"):
+                        self.apply()
+                self.assertEqual(observed, [False, True] if staged else [False])
+                self.assertFalse(self.include.exists())
+                self.assertFalse(self.dropin.exists())
+                self.assertEqual(self.restarts, 0)
+                self.assertTrue(self.state["native_prepared"])
+                self.assertEqual(self.sibling.read_text(), "unrelated")
+
+    def test_staged_listener_conflict_restores_previous_without_restart(self):
+        self.state["direct_activation"]["configuration"] = "    listen 0.0.0.0:80;"
+        self.state["public_url"] = "https://site.test/news"
+        def check(argv, include):
+            conflict = Path(include).read_text() != self.previous["configuration"]
+            return {"shared_configuration_verified": True,
+                    "http_conflicts": {"0.0.0.0": "address-specific"} if conflict else {}}
+        with patch.object(installer.ingress, "checked_service_configuration", side_effect=check):
+            with self.assertRaisesRegex(installer.InstallError, "address-specific.*nginx -t"):
+                self.apply()
+        self.assert_previous()
+        self.assertEqual(self.restarts, 0)
+        self.assertEqual(json.loads(self.path.read_text())["public_url"], "https://site.test/news")
 
     def test_refresh_activates_once_and_exact_reentry_does_not_restart(self):
         self.assertTrue(self.apply()["complete_inventory_verified"])

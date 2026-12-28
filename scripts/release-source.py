@@ -103,9 +103,14 @@ def show_details(record, indent=""):
             print(prefix, safe_text(value))
 
 
-def confirmation_answer(prompt):
+def confirmation_answer(prompt, *, details=None):
+    if details is not None:
+        prompt += " (:details for full review)"
     while True:
         answer = input(style(prompt + " [y/N] ", "choice")).strip().lower()
+        if answer == ":details" and details is not None:
+            show_details(details)
+            continue
         if answer in ("", "n", "no", "y", "yes", ":back", ":cancel"):
             return answer
         print(style("Choose yes or no, :back or :cancel.", "warning"))

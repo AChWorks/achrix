@@ -507,6 +507,88 @@ def native_nginx_argv(argv, publication=None, launcher=None):
     return args
 
 
+def nginx_directives(files, filename, base, owned):
+    """Follow includes in their original context using only the tested -T snapshot."""
+    if filename == owned:
+        return
+    # Keep quoted/escaped punctuation and ${variables} inside arguments.
+    words = []
+    tokens = re.compile(r"""
+        \#[^\n]* | [{};] |
+        (?: \\. | \$\{[^}]*\} | "(?:[^"\\]|\\.)*" | '(?:[^'\\]|\\.)*' | [^\s{};\#"'\\] )+
+    """, re.VERBOSE | re.DOTALL)
+    for match in tokens.finditer(files[filename]):
+        token = match.group()
+        if token.startswith("#"):
+            continue
+        if token not in (";", "{", "}"):
+            words.append(re.sub(r"\\(.)", r"\1", token.strip("\"'")))
+            continue
+        if token == ";" and len(words) == 2 and words[0] == "include":
+            pattern = os.path.normpath(base / words[1])
+            if pattern in files:
+                yield from nginx_directives(files, pattern, base, owned)
+            else:
+                for path in files:
+                    if Path(path).match(pattern):
+                        yield from nginx_directives(files, path, base, owned)
+        else:
+            yield words, token
+        words = []
+
+
+def http_listener_conflicts(dump, owned=None):
+    """Report only socket facts, never sibling config text or certificate paths."""
+    sections = re.split(rb"(?m)^# configuration file (/[^\n]+):\n", dump)
+    files = {os.path.normpath(os.fsdecode(path)): os.fsdecode(body)
+             for path, body in zip(sections[1::2], sections[2::2])}
+    if not files:
+        return {}
+    main = next(iter(files))
+    stack, wildcard, defaults, conflicts = [], set(), set(), {}
+    has_listen = False
+    for fields, mark in nginx_directives(files, main, Path(main).parent, str(owned)):
+        if mark == "{":
+            stack.append(fields[0] if fields else "")
+            if stack == ["http", "server"]:
+                has_listen = False
+        elif mark == "}":
+            if stack == ["http", "server"] and not has_listen:
+                wildcard.add("0.0.0.0")
+            if stack:
+                stack.pop()
+        elif stack == ["http", "server"] and fields[:1] == ["listen"] and len(fields) >= 2:
+            has_listen = True
+            endpoint = fields[1]
+            if endpoint.startswith("unix:"):
+                continue
+            if re.fullmatch(r"[0-9]+(?:-[0-9]+)?", endpoint):
+                address, port = "*", endpoint
+            elif ":" in endpoint and not endpoint.endswith("]"):
+                address, port = endpoint.rsplit(":", 1)
+            else:
+                address, port = endpoint, "80"
+            start, _, end = port.partition("-")
+            if start.isdecimal() and not int(start) <= 80 <= int(end or start):
+                continue
+            family = "::" if address.startswith("[") else "0.0.0.0"
+            if family == "::":
+                address = f"[{ipaddress.IPv6Address(address[1:-1])}]"
+            if {"ssl", "proxy_protocol", "http2", "ipv6only=off"}.intersection(fields[2:]):
+                conflicts[family] = "socket-options"
+                if "ipv6only=off" in fields[2:]:
+                    conflicts["0.0.0.0"] = "socket-options"
+            elif address not in ("*", "0.0.0.0", "[::]"):
+                conflicts[family] = "address-specific"
+            else:
+                wildcard.add(family)
+                if {"default", "default_server"}.intersection(fields[2:]):
+                    defaults.add(family)
+    for family in wildcard - defaults:
+        conflicts.setdefault(family, "implicit-default")
+    return conflicts
+
+
 def checked_service_configuration(argv, include=None, *, runner=subprocess.run):
     """Check the full observed native configuration and the exact include.
 
@@ -531,7 +613,8 @@ def checked_service_configuration(argv, include=None, *, runner=subprocess.run):
         if not loaded and observation["state"] == "candidate-config-verified":
             observation["state"] = "candidate-include-not-loaded"
     verified = observation["state"] == "candidate-config-verified" and loaded is not False
-    return {**observation, "main_config": main, "include_loaded": loaded, "shared_configuration_verified": verified,
+    return {**observation, "http_conflicts": http_listener_conflicts(result.stdout or b"", include),
+            "main_config": main, "include_loaded": loaded, "shared_configuration_verified": verified,
             "activation_verified": False}
 
 
