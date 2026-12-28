@@ -157,7 +157,7 @@ label > .admin-muted { font-weight: 400; font-size: 12px; }
 .editorial-toolbar { position: sticky; top: 0; z-index: 10; background: white; display: flex; align-items: center; gap: 3px; flex-wrap: wrap; border-block: 1px solid var(--admin-line); padding: 8px 0; margin-bottom: 16px; }
 .admin-editor-details label { font-size: 13px; }
 .admin-editor-details textarea { resize: vertical; }
-.editorial-toolbar [aria-haspopup="dialog"] { margin-inline-start: auto; color: var(--admin-brand); font-weight: 600; }
+.editorial-toolbar [aria-haspopup="dialog"] { padding: 6px 9px; margin-inline-start: auto; color: var(--admin-brand); font-weight: 600; }
 .admin-editor-details > * + * { margin-block-start: 17px; }
 .admin-editor-details .admin-muted { font-weight: 400; font-size: 12px; }
 .admin-permalink { display:flex; align-items:center; border:1px solid var(--admin-field-line); border-radius:.5rem; background:white; min-width:0; }
@@ -202,7 +202,7 @@ label > .admin-muted { font-weight: 400; font-size: 12px; }
 .admin-facts > div + div { border-block-start: 1px solid var(--admin-line); }
 .admin-facts dd { min-width: 0; max-width: 100%; }
 @container (max-width: 48rem) {
-  .admin-table-wrap .admin-accounts, .admin-accounts tbody { display: block; min-width: 0; }
+  .admin-account-table .admin-accounts, .admin-accounts tbody { display: block; min-width: 0; }
   .admin-accounts thead { position: absolute; clip-path: inset(50%); width: 1px; height: 1px; overflow: hidden; }
   .admin-accounts tr { display: grid; padding: 1rem; gap: .5rem; }
   .admin-accounts tr + tr { padding-block-start: 0; }
@@ -272,4 +272,15 @@ label > .admin-muted { font-weight: 400; font-size: 12px; }
   .admin-content-table td .admin-status { white-space: normal; overflow-wrap: anywhere; }
   .admin-content-table td time { overflow-wrap: anywhere; }
   .admin-content-table .admin-actions { justify-content: start; }
+}
+
+.admin-table-wrap:has(.admin-recent-table) { container-type: inline-size; }
+@container (max-width: 680px) {
+  .admin-table-wrap .admin-recent-table { min-width: 0; table-layout: fixed; }
+  .admin-recent-table :is(th,td) { padding: 10px 6px; overflow-wrap: anywhere; white-space: normal; }
+  .admin-recent-table :is(th,td):first-child { width: 36%; padding-inline-start: 12px; }
+  .admin-recent-table :is(.admin-status,time) { white-space: normal; overflow-wrap: anywhere; max-width: 100%; }
+}
+@media (max-width: 680px) {
+  .editorial-toolbar [aria-haspopup="dialog"] { padding: 6px; }
 }

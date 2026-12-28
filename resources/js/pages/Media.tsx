@@ -55,7 +55,7 @@ function MediaWorkspace({p,t,cursor}:{p:Props;t:Translate;cursor:string|null}){
     closeFocus.current=null;lastAsset.current=asset
     if(destination==='resume')resumeUpload.current?.focus()
     else if(destination==='heading'||changed)heading.current?.focus()
-  },[asset,uploadOpen])
+  },[asset,uploadOpen,busy])
 
   async function refreshLibrary(){
     const sequence=++librarySequence.current
@@ -94,7 +94,6 @@ function MediaWorkspace({p,t,cursor}:{p:Props;t:Translate;cursor:string|null}){
     setUploadOpen(true)
   }
   function closeUpload(){
-    if(busy)return
     if(pending)closeFocus.current='resume'
     setUploadOpen(false)
     if(!pending){clearUpload();setMessage('')}
@@ -133,7 +132,7 @@ function MediaWorkspace({p,t,cursor}:{p:Props;t:Translate;cursor:string|null}){
       setMessage(observed?.head_revision!==item.source_id?(imageRepresentation(item)?'media_ready_other_head':'media_failed_other_head'):(imageRepresentation(item)?'media_ready':'media_processing_failed'))
     }catch(error){
       if(alive.current){
-        if(uploadRejected(error)&&!retrying&&!confirmed){setPending(null);setMessage('upload_rejected')}
+        if(uploadRejected(error)&&!retrying&&!confirmed){closeFocus.current='heading';setPending(null);setMessage('upload_rejected')}
         else setMessage(failureMessage(error,'upload_uncertain'))
       }
     }finally{if(alive.current)setBusy(false)}
@@ -201,8 +200,8 @@ function MediaWorkspace({p,t,cursor}:{p:Props;t:Translate;cursor:string|null}){
     {!uploadOpen&&<WorkspaceFeedback message={message} t={t}/>}
     {busy&&!uploadOpen&&<p role="status" className="admin-notice text-sm">{t('loading_editorial')}</p>}
     {pending&&!uploadOpen&&<div className="admin-notice admin-notice-warning space-y-2">
-      <p>{t('upload_uncertain')}</p><p className="break-words font-medium" dir="auto">{pending.filename}</p>
-      <button ref={resumeUpload} className={primary} type="button" disabled={busy} onClick={openUpload}>{t('media_resume_upload')}</button>
+      {!busy&&<p>{t('upload_uncertain')}</p>}<p className="break-words font-medium" dir="auto">{pending.filename}</p>
+      <button ref={resumeUpload} className={primary} type="button" onClick={openUpload}>{t('media_resume_upload')}</button>
     </div>}
     {batch&&<div className="admin-notice admin-notice-warning space-y-2"><p>{t('media_usage_uncertain')}</p><button className={primary} type="button" disabled={busy} onClick={()=>void update(batch)}>{t('retry_exact')}</button></div>}
 
@@ -254,7 +253,7 @@ function MediaWorkspace({p,t,cursor}:{p:Props;t:Translate;cursor:string|null}){
       {cursor&&<Link className={secondary} href={address(ctx,{view:'media'})}>{t('media_first_page')}</Link>}
     </section>}
 
-    {uploadOpen&&<ReviewDialog title={t('upload_media')} busy={busy} close={closeUpload}>
+    {uploadOpen&&<ReviewDialog title={t('upload_media')} close={closeUpload}>
       <p className="admin-muted text-sm">{t('media_help')}</p>
       <WorkspaceFeedback message={message} t={t}/>
       {asset&&history&&!pending&&<fieldset className="space-y-2" disabled={blocked}>
@@ -268,7 +267,7 @@ function MediaWorkspace({p,t,cursor}:{p:Props;t:Translate;cursor:string|null}){
       {pending?<div className="admin-notice admin-notice-warning space-y-2">
         <p className="font-semibold">{t('media_retained_upload')}</p><p className="break-words" dir="auto">{pending.filename}</p><p className="text-xs"><bdi>{fileSize(pending.file.size,locale)}</bdi> · {t('media_mode_'+pending.mode)}</p>
         <details className="text-xs"><summary>{t('details')}</summary><p className="break-all"><bdi>{pending.media_id}</bdi> / <bdi>{pending.source_id}</bdi></p>{pending.expected_head&&<p className="break-all"><bdi>{pending.expected_head}</bdi></p>}</details>
-        <div className="flex flex-wrap justify-end gap-2"><button className={secondary} type="button" disabled={busy} onClick={closeUpload}>{t('close')}</button><button className={primary} type="button" disabled={busy} onClick={()=>void upload(pending)}>{t('retry_exact')}</button></div>
+        <div className="flex flex-wrap justify-end gap-2"><button className={secondary} type="button" onClick={closeUpload}>{t('close')}</button><button className={primary} type="button" disabled={busy} onClick={()=>void upload(pending)}>{t('retry_exact')}</button></div>
       </div>:<form className="space-y-4" onSubmit={submit}>
         <UploadFields t={t} locale={locale} file={file} filename={filename} rename={mode==='independent'} blocked={blocked} close={closeUpload}
           choose={next=>{memory.discard.current=false;setFile(next);setFilename(next?.name||'')}} setFilename={setFilename}/>

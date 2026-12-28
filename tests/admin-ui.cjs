@@ -35,7 +35,7 @@ async function run(browser){
   page.setDefaultTimeout(4000)
   let populated=false
   let stallLibrary=false
-  let quick=false,delayApply
+  let quick=false,delayApply,releaseUpload,signalUpload
   let current,applied,uploaded,uploadState,retained,selection
   const errors=[]
   page.on('pageerror',error=>{errors.push(error);console.error(error)})
@@ -59,6 +59,10 @@ async function run(browser){
     if(action==='media-upload'){
       const data=await new Response(req.postDataBuffer(),{headers:{'Content-Type':req.headers()['content-type']}}).formData()
       uploaded={media_id:data.get('media_id'),source_id:data.get('source_id'),filename:data.get('filename'),format:'png',width:1,height:1}
+      if(uploadState==='delayed'){
+        await new Promise(resolve=>{releaseUpload=resolve;signalUpload()})
+        return route.abort()
+      }
       if(uploadState==='failed')return route.fulfill({json:{...uploaded,width:null,height:null,processing_error:'media_processing_failed'}})
       if(uploadState==='uncertain'){
         retained=uploaded
@@ -114,11 +118,12 @@ async function run(browser){
       if(screen==='editor')Object.assign(current,{new_content_id:'new',schema_version:1,new_document:{type:'doc',content:[{type:'paragraph'}]}})
       await page.goto(management+'?view='+current.screen)
       await page.locator(selector).first().waitFor()
-      for(const width of [1366,800,375,320]){
+      for(const width of [1366,1051,800,768,390,375,320]){
         await page.setViewportSize({width,height:900})
         assert.equal(await page.evaluate(()=>document.documentElement.dir),current.direction)
         assert.equal(await page.evaluate(()=>document.documentElement.scrollWidth),width,screen+' '+locale+' overflow at '+width)
-        if(screen==='accounts'&&width<=680)assert.ok(await page.locator('.admin-accounts').evaluate(el=>el.scrollWidth<=el.parentElement.clientWidth),'Mobile accounts must fit')
+        if(screen==='overview')assert.ok(await page.locator('.admin-recent-table').evaluate(el=>el.parentElement.scrollWidth<=el.parentElement.clientWidth),'Recent content must fit '+width)
+        if(screen==='accounts')assert.ok(await page.locator('.admin-accounts').evaluate(el=>el.scrollWidth<=el.parentElement.clientWidth),'Mobile accounts must fit')
         if(['posts','pages'].includes(screen)&&width<=680)assert.ok(await page.locator('.admin-content-table').evaluate(el=>el.scrollWidth<=el.parentElement.clientWidth),'Mobile content must not require horizontal scrolling')
         // Owner-approved #176 v2 shell and writing surface, independent of sample copy.
         if(screen==='editor'){
@@ -145,6 +150,29 @@ async function run(browser){
         await page.locator('.admin-drawer[open]').waitFor()
         await page.keyboard.press('Escape')
         await page.locator('.admin-drawer[open]').waitFor({state:'hidden'})
+      }
+      if(screen==='media'){
+        uploadState='delayed'
+        const started=new Promise(resolve=>{signalUpload=resolve})
+        await page.locator('.admin-heading .admin-primary').click()
+        await page.locator('dialog input[type=file]').setInputFiles({name:'slow.png',mimeType:'image/png',buffer:Buffer.from('fixture')})
+        await page.locator('dialog form .admin-primary').click()
+        await page.locator('dialog .admin-primary:disabled').waitFor()
+        const ids=await page.locator('dialog details').textContent()
+        await page.getByRole('dialog').getByRole('button',{name:locale==='fa'?'بستن':'Close',exact:true}).tap()
+        const resume=page.locator('.admin-notice-warning .admin-primary')
+        await resume.tap()
+        assert.equal(await page.locator('dialog details').textContent(),ids)
+        assert.ok(await page.locator('dialog .admin-primary').isDisabled())
+        await page.keyboard.press('Escape')
+        await resume.waitFor()
+        await started
+        releaseUpload()
+        await resume.tap()
+        await page.locator('dialog .admin-primary:enabled').waitFor()
+        assert.equal(await page.locator('dialog details').textContent(),ids)
+        await page.keyboard.press('Escape')
+        uploadState=undefined
       }
       if(screen==='posts'){
         await page.locator('.admin-top-actions button[aria-haspopup=dialog]').first().click()
