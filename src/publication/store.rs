@@ -1388,28 +1388,24 @@ async fn persist(
     // Record the changed graph in sets, not one database round trip per
     // node/edge. A genuine broad publication can create thousands of nodes.
     if !stage.nodes.is_empty() {
-        let nodes = serde_json::to_value(stage.nodes.iter().map(|n| n.id).collect::<Vec<_>>())?;
-        db::query!(tx,"INSERT INTO publication_nodes(id) SELECT value::uuid FROM jsonb_array_elements_text({nodes}::jsonb)").statement().await?;
-        #[derive(Serialize)]
-        struct Edge<'a> {
-            parent: Uuid,
-            segment: &'a str,
-            child: Uuid,
-        }
-        let edges = serde_json::to_value(
-            stage
-                .nodes
-                .iter()
-                .flat_map(|n| {
-                    n.children.iter().map(move |(segment, child)| Edge {
-                        parent: n.id,
-                        segment,
-                        child: *child,
-                    })
-                })
-                .collect::<Vec<_>>(),
-        )?;
-        db::query!(tx,"INSERT INTO publication_edges(parent,segment,child) SELECT parent,segment,child FROM jsonb_to_recordset({edges}::jsonb) AS e(parent uuid,segment text,child uuid)").statement().await?;
+        // Each parent appears once on the wire, including leaves. PostgreSQL
+        // checks both site-scoped foreign keys at the statement boundary.
+        let graph = serde_json::to_value(&stage.nodes)?;
+        db::query!(
+            tx,
+            r"WITH staged AS (
+            SELECT id, children FROM jsonb_to_recordset({graph}::jsonb)
+                AS node(id uuid, children jsonb)
+        ), inserted AS (
+            INSERT INTO publication_nodes(id) SELECT id FROM staged RETURNING id
+        )
+        INSERT INTO publication_edges(parent,segment,child)
+        SELECT node.id, edge.key, edge.value::uuid
+        FROM staged node JOIN inserted USING (id)
+        CROSS JOIN LATERAL jsonb_each_text(node.children) edge"
+        )
+        .statement()
+        .await?;
     }
     let root = stage.root.to_string();
     let intent = s.intent_version;
@@ -1706,7 +1702,7 @@ pub async fn apply(actor: &Principal, site: Uuid, request: Apply) -> Result<Appl
         return Ok(result);
     }
     eprintln!(
-        "Publication staged site={site} operation={op} generation={generation} dirs={} entries={} links={} files={} bytes={} articles={} collections={} latest_rows={} archive_rows={} sitemap_rows={} route_checks={} media_references={} media_sources={}",
+        "Publication staged site={site} operation={op} generation={generation} dirs={} entries={} links={} files={} bytes={} articles={} collections={} latest_rows={} archive_rows={} sitemap_rows={} route_checks={} media_references={} media_sources={} reused_records={}",
         stage.work.directories,
         stage.work.entries_read,
         stage.work.links,
@@ -1719,7 +1715,8 @@ pub async fn apply(actor: &Principal, site: Uuid, request: Apply) -> Result<Appl
         projections.sitemap_rows,
         projections.route_checks,
         projections.media_references,
-        projections.media_sources
+        projections.media_sources,
+        stage.work.reused_records
     );
     let tree = tree_for(
         root(site)?.ok_or_else(|| editorial::invalid("publication_serving_not_configured"))?,

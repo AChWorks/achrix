@@ -182,14 +182,7 @@ pub async fn reclaim(site: Uuid) -> Result<Reclaimed> {
         // Keep the exclusive reader lease alive through the last disk effect.
         let _readers = readers;
         let _mutation = _mutation;
-        let mut removed = 0;
-        for id in nodes {
-            if !retained.contains_key(&id) {
-                tree.remove_node(id)?;
-                removed += 1;
-            }
-        }
-        Ok(removed)
+        tree.remove_nodes(nodes.into_iter().filter(|id| !retained.contains_key(id)))
     })
     .await??;
     Ok(Reclaimed {

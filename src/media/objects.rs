@@ -163,6 +163,9 @@ impl Domain {
         let receipt = self.pins().join(key);
         let receipt_path = root.join(&receipt);
         let path = site_root.join(key);
+        if crate::digest::file(staged)? != (digest.to_owned(), bytes) {
+            return Err(Error::msg("Compatible Media admission bytes differ"));
+        }
         // Independent restore/move may have copied an already committed
         // reference without a pool receipt. Preserve that immutable path;
         // never rewrite it merely to improve deduplication.
@@ -170,23 +173,36 @@ impl Domain {
             exact(site_root, key, digest, bytes)?;
             return Ok(());
         }
-        if crate::digest::file(staged)? != (digest.to_owned(), bytes) {
-            return Err(Error::msg("Compatible Media admission bytes differ"));
-        }
         let blob = root.join(&object.blob);
-        store::promote(&root, staged, &object.blob, digest, bytes)?;
+        // One digest per distinct immutable inode within this locked
+        // admission. No digest result survives a retry or another object.
+        store::link_durable(&root, staged, &object.blob, |existing, created| {
+            if created {
+                return Ok(());
+            }
+            if !same_inode(staged, existing)?
+                && crate::digest::file(existing)? != (digest.to_owned(), bytes)
+            {
+                return Err(Error::msg("Retained Media bytes do not match exact source"));
+            }
+            Ok(())
+        })?;
+        // A canonical pin must still name the same regular inode before
+        // syncing, including a newly created link.
+        let pin = |owner: &Path, key: &Path, diagnostic: &'static str| {
+            store::link_durable(owner, &blob, key, |path, _| {
+                if !same_inode(&blob, path)? {
+                    return Err(Error::msg(diagnostic));
+                }
+                Ok(())
+            })
+        };
         // Receipt first, then the site path, and both durably before any
         // DB admission. A crash/rollback leaves owned orphan links, not
         // an admitted logical reference without its receipt.
         dirs(&root, receipt.parent().expect("receipt parent"))?;
-        store::promote(&root, &blob, &receipt, digest, bytes)?;
-        if !same_inode(&blob, &receipt_path)? {
-            return Err(Error::msg("Compatible Media receipt inode differs"));
-        }
-        store::promote(site_root, &blob, key, digest, bytes)?;
-        if !same_inode(&blob, &path)? {
-            return Err(Error::msg("Compatible Media reference inode differs"));
-        }
+        pin(&root, &receipt, "Compatible Media receipt inode differs")?;
+        pin(site_root, key, "Compatible Media reference inode differs")?;
         Ok(())
     }
 
@@ -377,6 +393,18 @@ mod tests {
         let receipt = first.root()?.join(first.pins()).join(&key);
         let canonical = first.root()?.join(&object.blob);
         assert!(same_inode(&receipt, &canonical)?);
+        first.admit(&a, &staged, &key, &digest, bytes)?;
+        // An equal-byte independent copy is not a pool pin.
+        fs::remove_file(&receipt)?;
+        fs::copy(&canonical, &receipt)?;
+        assert!(first.admit(&a, &staged, &key, &digest, bytes).is_err());
+        assert!(!same_inode(&receipt, &canonical)?);
+        fs::remove_file(&receipt)?;
+        fs::hard_link(&canonical, &receipt)?;
+        fs::remove_file(a.join(&key))?;
+        fs::copy(&canonical, a.join(&key))?;
+        assert!(first.admit(&a, &staged, &key, &digest, bytes).is_err());
+        assert!(!same_inode(&canonical, &a.join(&key))?);
         fs::remove_file(a.join(&key))?;
         assert_eq!(Domain::sweep(&pool, id)?, 0);
         assert!(first.reclaim(&a, &BTreeSet::from([key.clone()])).is_err());
