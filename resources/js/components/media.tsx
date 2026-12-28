@@ -159,7 +159,7 @@ export function MediaPicker({ctx,t,locale,onSelect,close,pending,retain,unsent,s
   useEffect(()=>{if(!uploading&&!selected&&!rows&&!error)void load()},[uploading,selected])
   const items=asset?versions?.versions.items:rows?.items
   if(uploading&&ctx.can_media)return <ReviewDialog title={t('upload_media')} close={close}>
-    <div className="flex items-start justify-between gap-3">
+    <div className="grid grid-cols-[minmax(0,1fr)_auto] items-start gap-3">
       <p className="admin-muted">{t('media_help')}</p>
       <button className={secondary} type="button" onClick={close}>{t('close')}</button>
     </div>

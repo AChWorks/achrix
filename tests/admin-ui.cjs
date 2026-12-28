@@ -262,6 +262,16 @@ async function run(browser){
         await page.locator('.editorial-toolbar [aria-haspopup=dialog]').click()
         await page.locator('dialog .admin-empty').waitFor()
         await page.locator('dialog .admin-primary').click()
+        const close=page.getByRole('dialog').getByRole('button',{name:locale==='fa'?'بستن':'Close',exact:true})
+        for(const width of [1366,320]){
+          await page.setViewportSize({width,height:900})
+          assert.ok(await close.evaluate(el=>{
+            const range=document.createRange()
+            range.selectNodeContents(el)
+            const dialog=el.closest('dialog')
+            return range.getClientRects().length===1 && dialog.scrollWidth<=dialog.clientWidth
+          }),locale+' upload close button at '+width)
+        }
         await page.locator('dialog input[type=file]').setInputFiles({name:'image.png',mimeType:'image/png',buffer:Buffer.from('fixture')})
         if(state==='failed'){
           const name=page.locator('dialog form input:not([type])')
