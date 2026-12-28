@@ -738,10 +738,20 @@ class PackageReviewTests(unittest.TestCase):
                                        b"The following NEW packages will be installed:\n  libfoo python3\n"
                                        b"E: real failure\nNative prompt? ")
                 child.wait.return_value = 0
-                installer.apt_run("install", "postgresql", verbose=verbose)
+                installer.apt_run("install", "postgresql", reviewed={"libfoo", "python3"}, verbose=verbose)
                 self.assertEqual(b"pg_lsclusters" in out.buffer.getvalue(), verbose)
                 self.assertEqual(b"libfoo" in out.buffer.getvalue(), verbose)
                 self.assertIn(b"E: real failure\nNative prompt? ", out.buffer.getvalue())
+
+    def test_equal_size_changed_apt_inventory_is_visible_before_native_confirmation(self):
+        from io import BytesIO, TextIOWrapper
+        with patch.object(installer.subprocess, "Popen") as start, redirect_stdout(TextIOWrapper(BytesIO())) as output:
+            child = start.return_value.__enter__.return_value
+            child.stdout = BytesIO(b"The following NEW packages will be installed:\n  postgres libnew\nContinue?\n")
+            child.wait.return_value = 0
+            installer.apt_run("install", "postgres", reviewed={"postgres", "libold"})
+            actual = output.buffer.getvalue()
+            self.assertLess(actual.index(b"Decline and retry: libnew"), actual.index(b"Continue?"))
 
     def test_native_apt_keeps_prompt_and_failure_visible(self):
         from io import BytesIO, TextIOWrapper
@@ -836,7 +846,7 @@ class FirstUseTests(unittest.TestCase):
                 installer.runtime_execution(self.account)
             installer.runtime_execution(self.account)
             execute.assert_called_once_with("install", "--no-install-recommends", "--no-remove",
-                                            "dbus-user-session=1.16.2-2")
+                                            "dbus-user-session=1.16.2-2", reviewed={"dbus-user-session"})
             self.assertEqual(run.call_args_list[-2].args[0][-2:], ["start", "dbus.socket"])
             self.assertEqual(run.call_args_list[-1].args, run.call_args_list[0].args)
 
@@ -1046,6 +1056,7 @@ class FirstUseTests(unittest.TestCase):
 
     def test_summary_separates_native_guest_login_and_publication(self):
         state = dict(self.state, ingress="direct", selection={"tag": "v-fixture"}, password="hidden-fixture")
+        state["management_url"] = "https://550e8400-e29b-41d4-a716-446655440000.example.org/" + "a" * 40
         guest = {"state": "guest-management-verified", "tls_verified": True}
         public = {"state": "public-route-observed", "tls_verified": True}
         for verified, route, complete in ((False, public, False), (True, dict(public, tls_verified=False), False),

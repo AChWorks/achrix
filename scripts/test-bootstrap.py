@@ -61,6 +61,17 @@ esac""")
         (self.root / "stage").symlink_to(self.root)
         self.assertNotIn("curl", self.invoke())
 
+    def test_native_dependency_substitution_is_visible_before_approval(self):
+        self.stub("apt-get", """
+case "$1" in
+ -s) echo "Inst python3 (3.13 repo)"; echo "Inst libold (1 repo)" ;;
+ install) echo "The following NEW packages will be installed:"; echo "  python3 libnew"
+          printf "Continue? "; read -r answer; exit 1 ;;
+esac""")
+        self.invoke("y\nn\n")
+        actual = self.result.stdout
+        self.assertLess(actual.index("Decline and retry: libnew"), actual.index("Continue?"))
+
     def test_default_package_output_preserves_prompt_and_exit_status(self):
         self.stub("apt-get", """
 case "$1" in

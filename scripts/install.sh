@@ -44,6 +44,10 @@ apt_run() {
         env -i PATH="$PATH" LC_ALL=C TERM="$term" ${NO_COLOR+NO_COLOR=1} perl -e '
             use strict;
             $| = 1;
+            my %planned;
+            open(my $plan, "<", shift @ARGV) or exit 1;
+            while (<$plan>) { $planned{$1} = 1 if /^Inst (\S+)/; }
+            close($plan) or exit 1;
             open(my $apt, "-|", "apt-get", @ARGV) or exit 1;
             my ($block, $listing);
             while (1) {
@@ -52,18 +56,24 @@ apt_run() {
                 last unless $n;
                 for (split /(?<=\n)/, $block) {
                     if (/^(?:Suggested packages:|Recommended packages:|The following (?:additional|NEW) packages will be installed:)\r?\n\z/) {
-                        $listing = 1;
+                        $listing = /^The following/ ? 2 : 1;
                         next;
                     }
-                    next if $listing && /^  [a-z0-9.+: -]+\r?\n\z/;
+                    if ($listing && /^  [a-z0-9.+: |\-]+\r?\n\z/) {
+                        next if $listing == 1;
+                        my @extra = grep { !$planned{$_} } split;
+                        print "APT added packages outside the review. Decline and retry: @extra\n" if @extra;
+                        next;
+                    }
                     $listing = 0;
+                    next if /^\r?\n\z/;
                     next if /^(?:Reading package lists|Building dependency tree|Reading state information)\.\.\.\z/;
                     next if /\n\z/ && /^(?:Adding .diversion of \/lib|running python (?:post-)?rtupdate hooks for |Reading (?:package lists|state information)|Building dependency tree|Get:\d+ |Hit:\d+ |Selecting previously unselected package |Preparing to unpack |Unpacking |Setting up |Processing triggers for |\(Reading database )/;
                     print;
                 }
             }
             close($apt) or exit 1;
-        ' -- "$@"
+        ' -- "$work/plan" "$@"
     else
         env -i PATH="$PATH" LC_ALL=C TERM="$term" ${NO_COLOR+NO_COLOR=1} apt-get "$@"
     fi

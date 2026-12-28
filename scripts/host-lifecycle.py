@@ -171,10 +171,25 @@ def disjoint(a, b):
     return not a.is_relative_to(b) and not b.is_relative_to(a)
 
 
-def run(args, *, capture=False, allow_failure=False, quiet=False):
+def run(args, *, capture=False, allow_failure=False, operation=None):
     result = subprocess.run([str(x) for x in args], text=True,
-                            stdout=subprocess.PIPE if capture else None, stderr=subprocess.PIPE if quiet else None, check=False)
+                            stdout=subprocess.PIPE if capture else None, stderr=subprocess.PIPE if operation else None, check=False)
     if not allow_failure and result.returncode:
+        if operation:
+            # Native output can contain credentials and SQL. Only translate
+            # known diagnostic categories, never forward the child payload.
+            message = ((result.stderr or "") + " " + (result.stdout or "")).lower()
+            cause = next((hint for pattern, hint in (
+                ("permission denied", "Check file ownership and database privileges."),
+                ("authentication failed", "Check the configured database credentials."),
+                ("connection refused", "Check database availability and connection settings."),
+                ("no space left", "Free disk space before retrying."),
+                ("timed out", "Check database connectivity and locks."),
+            ) if pattern in message), "Check the service journal and database logs.")
+            stage = "Database migration" if operation == "migrate" else terminal.brief(operation)
+            recovery = (" Keep the retained update. Use Update / install → Resume after correcting the cause."
+                        if operation == "migrate" else " Review Status & diagnostics before retrying.")
+            raise HostError(f"{stage} failed (exit {result.returncode}). {cause}{recovery}")
         raise HostError(f"{Path(args[0]).name}: {args[1]} failed (exit {result.returncode})")
     return result
 
@@ -515,7 +530,7 @@ class Installation:
         return run(["systemd-run", "--user", "--quiet", "--wait", "--collect", "--expand-environment=no",
                     "--pty" if interactive else "--pipe", f"--unit={self.maintenance_unit}",
                     f"--property=EnvironmentFile={self.environment}",
-                    f"--property=WorkingDirectory={tree}", *argv], capture=capture, quiet=self.human and capture)
+                    f"--property=WorkingDirectory={tree}", *argv], capture=capture, operation=args[0] if self.human and capture else None)
 
     def native_plan(self, tree, build):
         result = json.loads(self.native(tree, "achrix:host-plan", capture=True).stdout)
@@ -1928,7 +1943,7 @@ class OperatorMenu:
         if self.observed.get("artifact"):
             try:
                 sites = self.call(lambda: self.install.diagnostics(summary=True))["sites"]
-                labels = {item["id"]: terminal.brief(item["management_address"]) for item in sites}
+                labels = {item["id"]: terminal.safe_text(item["management_address"]) for item in sites}
             except (HostError, OSError, ValueError, KeyError, TypeError):
                 pass
         for index, site in enumerate(configured, 1):
@@ -2022,7 +2037,7 @@ class OperatorMenu:
                             address = "not registered"
                     except (HostError, OSError, ValueError, KeyError, TypeError):
                         pass
-                print(terminal.style("Management address: " + terminal.brief(address), "heading"))
+                print(terminal.style("Management address: " + terminal.safe_text(address), "heading"))
         except (HostError, OSError, ValueError, KeyError, TypeError) as exc:
             self.observed = {}
             print(terminal.style("[ACTION] Status unavailable: " + terminal.diagnostic(exc), "warning"))
@@ -2151,7 +2166,10 @@ class OperatorMenu:
         self.check_start(start, self.observation())
         if candidate.sha256 == start["artifact"]:
             terminal.verify_build(build, candidate)
-            print("Already running this build. No download or service change.")
+            if start.get("running_exact_artifact") and start.get("service_state") == "active":
+                print("Already running this build. No download or service change.")
+            else:
+                print("Already installed. Running version not verified. Check Status & diagnostics before restarting.")
             return
         print(f"Available: {terminal.brief(candidate.tag)}"
               f"  |  Download: {candidate.size:,} bytes")
@@ -2217,8 +2235,8 @@ class OperatorMenu:
         review = native["review_digest"]
         prefix = "" if kind == "capture" else "source_"
         terminal.heading("Review site " + kind)
-        print("Website: " + terminal.brief(native[prefix + "public_address"]))
-        print("Management: " + terminal.brief(native[prefix + "management_address"]))
+        print("Website: " + terminal.safe_text(native[prefix + "public_address"]))
+        print("Management: " + terminal.safe_text(native[prefix + "management_address"]))
         print("Bundle: " + terminal.brief(path))
         if kind == "restore":
             print(f"Destination: {terminal.brief(native['private_root'])}  |  Pending pool migrations: {len(native['pool_pending_migrations'])}")

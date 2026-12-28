@@ -702,6 +702,11 @@ class HostedUpdateTests(unittest.TestCase):
     def test_same_build_never_stages_or_drains(self):
         self.status.update(artifact=self.candidate.sha256, active_release=self.candidate.record())
         self.status["build"]["source_commit"] = SOURCE
+        self.status.update(running_exact_artifact=False, service_state="inactive")
+        self.answer("3")
+        self.assertIn("Already installed", self.output.getvalue())
+        self.assertNotIn("Already running", self.output.getvalue())
+        self.status.update(running_exact_artifact=True, service_state="active")
         self.answer("3")
         self.assertIn("Already running", self.output.getvalue())
         self.assertEqual(self.api.downloads, 0)
@@ -798,6 +803,16 @@ class TerminalTests(unittest.TestCase):
             self.assertNotIn("example.service", out.getvalue())
             for value in (site, digest):
                 self.assertEqual(value in out.getvalue(), details)
+
+    def test_native_failure_explains_recovery_without_echoing_sensitive_stderr(self):
+        install = host.Installation(Path("/fixture"))
+        install.config = {"installation": "fixture", "port": 8080, "topology": "/topology", "environment": "/env"}
+        install.human = True
+        result = SimpleNamespace(returncode=1, stdout="", stderr="permission denied: postgres://user:private@db")
+        with patch.object(install, "maintenance_idle"), patch.object(host.subprocess, "run", return_value=result), \
+                self.assertRaisesRegex(host.HostError, "Database migration failed.*privileges.*Resume") as ctx:
+            install.native(Path("/fixture/tree"), "migrate", "--force", capture=True)
+        self.assertNotIn("private", str(ctx.exception))
 
     def test_plain_terminal_is_preserved_in_native_setup(self):
         install = host.Installation(Path("/fixture"))

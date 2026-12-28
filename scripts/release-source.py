@@ -1058,7 +1058,7 @@ def existing_management(state, github=None, channel=None, tag=None):
     account, helper, retained_helper, status = observe_runtime(state)
     show_status(status)
     if state.get("public_url"):
-        print("Website: " + brief(state["public_url"]))
+        print("Website: " + safe_text(state["public_url"]))
     direct = observe_direct_profile(state, status) if state.get("ingress") == "direct" else None
     downloaded = False
     if direct is not None:
@@ -1086,7 +1086,7 @@ def existing_management(state, github=None, channel=None, tag=None):
     if status.get("running_exact_artifact") and status.get("owned_loopback_listener") and state.get("management_url"):
         management = probe_runtime_management(account, helper, state["management_url"])
     if state.get("management_url"):
-        print(style("Management address: " + brief(state["management_url"]), "heading"))
+        print(style("Management address: " + safe_text(state["management_url"]), "heading"))
         show_endpoint("Management", management)
         print("Administrator sign-in and public content require separate verification.")
     print("First-use provisioning is not repeated. Manage updates, recovery and retained-data reinstall in the native operations menu.")
