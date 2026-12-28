@@ -329,7 +329,7 @@ class RetainedOperatorTests(unittest.TestCase):
             self.host.reinstall_retained(self.state, self.selection)
             self.assertEqual(native.call_count, 1)
             self.host.reinstall_retained(self.state, self.selection)
-            native.assert_called_with("user", "helper", "apply", "--release-receipt", "receipt",
+            native.assert_called_with("user", "helper", "apply", "--human", "--release-receipt", "receipt",
                                       "--yes", "--expected-review", "review")
 
 

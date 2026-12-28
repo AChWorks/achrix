@@ -35,12 +35,135 @@ def port():
 
 
 class RendererTests(unittest.TestCase):
+    def test_http_ranges_and_protocols(self):
+        for value, expected in (("443 quic", {}), ("8000-8010", {}), ("*:8080-8081", {}),
+                                ("79-81", {"0.0.0.0": "implicit-default"}),
+                                ("80 default_server proxy_protocol", {"0.0.0.0": "socket-options"}),
+                                ("[::]:80 default_server ipv6only=off",
+                                 {"0.0.0.0": "socket-options", "::": "socket-options"})):
+            dump = "# configuration file /nginx.conf:\nhttp { server { listen " + value + "; } }"
+            self.assertEqual(ingress.http_listener_conflicts(dump.encode()), expected, value)
+
+    def test_tcp_owners_outside_http(self):
+        for context in ("mail", "stream"):
+            dump = "# configuration file /nginx.conf:\n" + context + " { server { listen 80; } }"
+            self.assertEqual(ingress.http_listener_conflicts(dump.encode()), {"0.0.0.0": "non-http"})
+
+    def test_listener_scope_and_included_listen(self):
+        dump = b"""# configuration file /etc/nginx/nginx.conf:
+stream { server { listen 127.0.0.1:80 udp; } }
+mail { server { listen 25; } }
+http { server { listen 8080; return 301 https://other.test/it's#intro; }
+include sites/*; }
+# configuration file /etc/nginx/sites/site:
+server { include ports; location / { return 200 '}; # listen 80;'; } }
+server { listen unix:/tmp/nginx.sock; }
+server { listen [::]:80; listen 0.0.0.0:80 default_server; }
+# configuration file /etc/nginx/ports:
+listen 8443; # listen 80;
+"""
+        self.assertEqual(ingress.http_listener_conflicts(dump), {"::": "implicit-default"})
+        self.assertEqual(ingress.http_listener_conflicts(dump.replace(b"8443", b"[::]:80 default")), {})
+        self.assertEqual(ingress.http_listener_conflicts(dump.replace(b"8443", b"127.0.0.1")),
+                         {"::": "implicit-default", "0.0.0.0": "address-specific"})
+
+    @unittest.skipUnless(os.environ.get("ACHRIX_TEST_NGINX"), "requires isolated nginx")
+    def test_real_http_defaults_before_and_after_staging(self):
+        nginx = str(Path(os.environ["ACHRIX_TEST_NGINX"]).resolve())
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            main, owned, sibling = (root / name for name in ("nginx.conf", "owned", "10-blog.conf"))
+            args = [nginx, "-p", tmp, "-c", str(main), "-e", "stderr"]
+            globals_dir = root / "global"
+            globals_dir.mkdir()
+            (globals_dir / "pre.conf").write_text("# loaded before the main file")
+            args += ["-q", "-g", f"include {globals_dir}/pre.conf;"]
+            generated, = ingress.http_redirects({("site.test", 443): {"public": "/news"}}, ["0.0.0.0"])
+            # nginx -T actually binds sockets. Use a high port and normalize
+            # just these listen directives in the real dump for the root profile.
+            clear = port()
+            stream = ""
+            stream_port = port()
+            if module := os.environ.get("ACHRIX_TEST_STREAM_MODULE"):
+                stream = (f'load_module "{Path(module).resolve()}"; '
+                          f'stream {{ server {{ listen 127.0.0.1:{stream_port}; return ok; }} }}')
+            def check(command, **kwargs):
+                result = subprocess.run(command, **kwargs)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                result.stdout = ingress.native_dump(result.stdout).replace(f":{clear}".encode(), b":80")
+                if stream:
+                    tcp = result.stdout.replace(f":{stream_port}".encode(), b":80")
+                    self.assertEqual(ingress.http_listener_conflicts(tcp, owned)["0.0.0.0"], "non-http")
+                return result
+
+            for first in (True, False):
+                order = [owned, sibling] if first else [sibling, owned]
+                for listen, risk in ((f"listen *:{clear};", "implicit-default"), ("", "implicit-default"),
+                                     (f"listen *:{clear} default_server;", None),
+                                     (f"listen 127.0.0.1:{clear};", "address-specific"),
+                                     ("listen 8080;", None)):
+                    sibling.write_text("# configuration file /etc/nginx/sites-enabled/blog:\nserver { listen 8081; return 301 https://other.test/it's#intro; }\n"
+                                       "server { " + listen + " server_name sibling.test; return 200 'ok'; }")
+                    for staged in (False, True):
+                        owned.write_text(generated.replace(":80;", f":{clear};") if staged else "# not staged")
+                        includes = " ".join(('include "' + str(path if path == owned else root / "[[:digit:]]*.conf") + '";') for path in order)
+                        main.write_text(f"""{stream}
+events {{}} error_log stderr; pid {root}/pid;
+http {{ access_log off; client_body_temp_path {root}; proxy_temp_path {root};
+fastcgi_temp_path {root}; scgi_temp_path {root}; uwsgi_temp_path {root}; {includes} }}""")
+                        result = ingress.checked_service_configuration(args, owned if staged else None, runner=check, parse_dump=lambda data: data)
+                        self.assertEqual(result["main_config"], str(main))
+                        self.assertTrue(result["shared_configuration_verified"], result)
+                        self.assertEqual(result["http_conflicts"], {"0.0.0.0": risk} if risk else {},
+                                         (first, listen, staged))
+
+    @unittest.skipUnless(os.environ.get("ACHRIX_TEST_NGINX"), "requires isolated nginx")
+    def test_real_sibling_default_routing_in_both_orders(self):
+        nginx = str(Path(os.environ["ACHRIX_TEST_NGINX"]).resolve())
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            clear = port()
+            generated, = ingress.http_redirects({("site.test", 443): {"public": "/news"}}, ["127.0.0.1"])
+            (root / "owned").write_text(generated.replace(":80;", f":{clear};"))
+            def observe(order):
+                includes = " ".join(f"include {name};" for name in order)
+                (root / "nginx.conf").write_text(f"""daemon off; master_process off;
+events {{}} error_log stderr; pid {root}/pid;
+http {{ access_log off; client_body_temp_path {root}; proxy_temp_path {root};
+fastcgi_temp_path {root}; scgi_temp_path {root}; uwsgi_temp_path {root}; {includes} }}""")
+                with subprocess.Popen([nginx, "-p", tmp, "-c", "nginx.conf", "-e", "stderr"]) as child:
+                    try:
+                        def status(host):
+                            conn = http.client.HTTPConnection("127.0.0.1", clear, timeout=2)
+                            try:
+                                conn.request("GET", "/news", headers={"Host": host})
+                                return conn.getresponse().status
+                            finally:
+                                conn.close()
+                        for _ in range(100):
+                            self.assertIsNone(child.poll())
+                            try:
+                                return [status(host) for host in ("unknown.test", "sibling.test", "site.test")]
+                            except ConnectionRefusedError:
+                                time.sleep(.01)
+                        self.fail("Nginx did not start")
+                    finally:
+                        child.terminate()
+
+            for option in ("", " default_server"):
+                (root / "sibling").write_text(
+                    f"server {{ listen 127.0.0.1:{clear}{option}; server_name sibling.test; return 204; }}")
+                self.assertEqual(observe(["sibling"]), [204, 204, 204])
+                self.assertEqual(observe(["sibling", "owned"]), [204, 204, 308])
+                # Demonstrate why implicit defaults cannot be relied on across include orders.
+                self.assertEqual(observe(["owned", "sibling"]), [204 if option else 404, 204, 308])
+
     def test_same_origin_segment_precedence(self):
         value = ingress.render({'public_url': 'https://site.test/',
                                 'management_url': 'https://site.test/admin'},
                                8010, '/fixture/publication', PROFILE,
                                {'site.test': ('/fixture/cert', '/fixture/key')}, ['127.0.0.1'])
-        self.assertEqual(value.count('server {'), 1)
+        self.assertEqual(value.count('server {'), 2)
         self.assertIn('location = "/admin"', value)
         self.assertIn('location ^~ "/admin/"', value)
         self.assertIn('location / {', value)
@@ -53,9 +176,21 @@ class RendererTests(unittest.TestCase):
                                8010, '/fixture/publication', PROFILE,
                                {'site.test': ('/fixture/cert', '/fixture/key'),
                                 'admin.test': ('/fixture/cert2', '/fixture/key2')}, ['127.0.0.1', '::1'])
-        self.assertEqual(value.count('server {'), 2)
-        self.assertEqual(value.count('location / { return 404; }'), 2)
+        self.assertEqual(value.count('server {'), 4)
+        self.assertEqual(value.count('location / { return 404; }'), 4)
         self.assertIn('listen [::1]:443 ssl;', value)
+
+    def test_redirect_scope_and_explicit_tls_ports(self):
+        groups = ingress.binding_groups(dict(public_url="https://site.test/news",
+                                             management_url="https://site.test:8443/manage"))
+        block, = ingress.http_redirects(groups, ["::1"])
+        self.assertIn("listen [::1]:80;", block)
+        self.assertIn('return 308 "https://site.test$request_uri";', block)
+        self.assertNotIn("/manage", block)
+        self.assertNotIn("default_server", block)
+        self.assertNotIn("$host", block)
+        self.assertEqual(ingress.redirect_hosts([("site.test", 8443)]), [])
+        self.assertEqual(ingress.redirect_hosts([("site.test", 80), ("site.test", 443)]), [])
 
     def test_optional_native_gzip_static_observation_and_scope(self):
         def result(args, **kwargs):
@@ -130,6 +265,7 @@ class RendererTests(unittest.TestCase):
             b'nginx: configuration file test is successful\n')
         result = ingress.configuration_observation(conflict)
         self.assertTrue(result["ignored_server_name"])
+        self.assertEqual(result["duplicate_listeners"], ["site.test on 0.0.0.0:443"])
         self.assertFalse(result["shared_configuration_verified"])
         self.assertEqual(result["state"], "candidate-config-conflict")
         harmless = subprocess.CompletedProcess(["nginx", "-t"], 0, b"",
@@ -227,15 +363,15 @@ class RendererTests(unittest.TestCase):
                 return subprocess.CompletedProcess(argv, code, stdout, stderr)
             return run
         observation = ingress.checked_service_configuration(
-            command, include, runner=native(b"# configuration file /fixture/achrix.conf:\n"))
+            command, include, parse_dump=lambda data: data, runner=native(b"# configuration file /fixture/achrix.conf:\n"))
         self.assertTrue(observation["shared_configuration_verified"])
         self.assertFalse(observation["activation_verified"])
         observation = ingress.checked_service_configuration(
-            command, include, runner=native(b"# configuration file /fixture/other.conf:\n"))
+            command, include, parse_dump=lambda data: data, runner=native(b"# configuration file /fixture/other.conf:\n"))
         self.assertEqual(observation["state"], "candidate-include-not-loaded")
         self.assertFalse(observation["shared_configuration_verified"])
         observation = ingress.checked_service_configuration(
-            command, include, runner=native(b"# configuration file /fixture/achrix.conf:\n",
+            command, include, parse_dump=lambda data: data, runner=native(b"# configuration file /fixture/achrix.conf:\n",
                                             b"conflicting server name site.test ignored"))
         self.assertFalse(observation["shared_configuration_verified"])
 
@@ -469,6 +605,13 @@ for route in ('/', '/management', '/management-other', '/gone-fixture', '/redire
             self.assertEqual(review["certificates"][0]["state"], "verified")
             self.assertEqual(review["listeners"][0]["state"], "available-at-probe")
             include = review["configuration"]
+            # Use an unprivileged socket for the real port-80 server block.
+            clear = port()
+            groups = ingress.binding_groups(dict(public_url="https://site.test/news",
+                                                 management_url="https://site.test/manage"))
+            redirect, = ingress.http_redirects(groups, ["127.0.0.1"])
+            redirect = redirect.replace("127.0.0.1:80;", f"127.0.0.1:{clear};")
+            redirect = redirect[:-1] + "location = /.well-known/acme-challenge/check { return 200; } }"
             self.assertEqual(ingress.check_rendered_configuration(include + "\ninvalid_fixture_directive;", nginx, module)["state"], "candidate-config-unverified")
             conf = work / 'nginx.conf'
             include_path = work / "achrix.conf"
@@ -485,6 +628,8 @@ add_header X-Fixture-Revision first always;
 client_body_temp_path "{body}"; proxy_temp_path "{body}"; fastcgi_temp_path "{body}";
 uwsgi_temp_path "{body}"; scgi_temp_path "{body}";
 include "{include_path}";
+{redirect}
+server {{ listen 127.0.0.1:{clear} default_server; server_name sibling.test; return 204; }}
 server {{ listen 127.0.0.1:{tls} ssl; server_name unrelated.test;
 ssl_certificate "{cert}"; ssl_certificate_key "{key}"; location / {{ return 200 "unrelated"; }} }}
 }}''')
@@ -520,6 +665,22 @@ ssl_certificate "{cert}"; ssl_certificate_key "{key}"; location / {{ return 200 
                     time.sleep(.02)
                 else:
                     self.fail('isolated Nginx did not serve the generated profile')
+                def http_status(path, host="site.test", method="GET"):
+                    conn = http.client.HTTPConnection("127.0.0.1", clear, timeout=3)
+                    try:
+                        conn.request(method, path, headers={"Host": host})
+                        response = conn.getresponse()
+                        return response.status, response.getheader("Location")
+                    finally:
+                        conn.close()
+                path = "/news/item%20one?a=1&b=%2F"
+                self.assertEqual(http_status(path, "SITE.TEST:80", "POST"), (308, "https://site.test" + path))
+                self.assertEqual(http_status("/manage"), (308, "https://site.test/manage"))
+                self.assertEqual(http_status("/newsroom"), (404, None))
+                self.assertEqual(http_status("/news", "unknown.test"), (204, None))
+                self.assertEqual(http_status("/news", "sibling.test"), (204, None))
+                self.assertEqual(http_status("/.well-known/acme-challenge/check"), (200, None))
+
                 def reader_snapshot():
                     children_file = Path(f"/proc/{child.pid}/task/{child.pid}/children")
                     readers = [child.pid, *map(int, children_file.read_text().split())]

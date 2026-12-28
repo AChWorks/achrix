@@ -113,8 +113,8 @@ def execute(argv, *, data=None, stream=None, capture=False, confidential=False, 
     return result.stdout if capture else None
 
 
-def confirm(prompt):
-    answer = source.confirmation_answer(prompt)
+def confirm(prompt, *, details=None):
+    answer = source.confirmation_answer(prompt, details=details)
     if answer == ":cancel":
         raise InstallCancelled()
     if answer == ":back":
@@ -350,6 +350,8 @@ def collect(selection, retained=None):
             if key == "database":
                 values[key] = ask_choice(f"Database [local / remote] ({default}): ", ("local", "remote"), default)
             elif key == "ingress":
+                print("Local runs management on this host only. Direct sets up public HTTPS with Nginx.")
+                print("External uses a website and management address served by your own proxy.")
                 previous = default
                 values[key] = ask_choice(f"Ingress [local / direct / external] ({default}): ",
                                          ("local", "direct", "external"), default)
@@ -379,9 +381,21 @@ def collect(selection, retained=None):
     return values
 
 
+def review_native_plan(plan):
+    source.heading("Review native lifecycle plan")
+    fields = ("installation", "service", "active_artifact", "candidate_artifact", "effects", "retained_transition")
+    source.show_details({key: plan[key] for key in fields if key in plan})
+    for target in plan["native_plan"]["targets"]:
+        print(f"  {source.safe_text(target['scope'])}: {len(target['pending'])} pending migrations")
+    return confirm("Apply this exact native lifecycle plan?", details=plan)
+
+
 def review(state, plan):
     source.heading("Preflight / Host tools")
     for capability in plan["capabilities"]:
+        if capability["state"] == "missing" and capability.get("package") == "postgresql":
+            print("Local PostgreSQL: cluster inventory will be checked after package installation.")
+            continue
         available = capability["state"] == "available"
         status = ("[OK] " if available else "[ACTION] ") + capability["state"]
         print(f"{capability['name']}: " + source.style(status, "ok" if available else "warning"))
@@ -392,7 +406,8 @@ def review(state, plan):
     if plan["unresolved"]:
         print(source.style("[ACTION] Unresolved: " + ", ".join(plan["unresolved"]), "warning"))
     print(f"Database: {state['database']}; separate Control and first-site owners")
-    print(f"Website: {state['public_url']}")
+    if state["ingress"] != "local":
+        print(f"Website: {state['public_url']}")
     print(f"Management: {state['management_url']}")
     if state["ingress"] == "external":
         print("External ingress/TLS remains operator-managed; it is not provisioned or claimed here.")
@@ -428,6 +443,9 @@ def apply_package_changes(packages):
         require(not transaction["remove"], "APT proposes removing installed packages; resolve this shared dependency transaction before retry")
         if not confirm("Apply the reviewed native package changes?"):
             raise InstallCancelled("Native package transaction declined")
+        if "postgresql" in transaction["packages"] and not shutil.which("pg_lsclusters"):
+            print("Debian may report pg_lsclusters: not found during package setup. "
+                  "The installer will verify PostgreSQL after APT finishes.")
         # Keep APT's native confirmation and no-removal protection, including
         # its own current dependency resolution/locking. No -y/upgrade.
         execute(["apt-get", "install", "--no-install-recommends", "--no-remove", *transaction["packages"]])
@@ -438,6 +456,8 @@ def provision_packages(state, plan):
     require(not observed["install"] and not observed["update_candidates"] and not observed["unresolved"],
             "Required capabilities are still unresolved: " +
             ", ".join(observed["install"] + observed["update_candidates"] + observed["unresolved"]))
+    if "postgresql" in plan["install"] and observed.get("clusters"):
+        print(source.style("[OK] PostgreSQL cluster inventory verified after package setup.", "ok"))
     return observed
 
 
@@ -1596,6 +1616,74 @@ class MissingNjs(InstallError):
     pass
 
 
+def review_http_redirects(state):
+    bindings = state["native_binding_preview"]
+    for host in ingress.redirect_hosts(ingress.binding_groups(bindings)):
+        print(f"HTTP redirect: {host} on port 80 to HTTPS on port 443 (308, configured paths only)")
+
+
+def check_http_owners(unit, configuration, *, proc=Path("/proc")):
+    """Only the selected master may already own a requested HTTP socket."""
+    listeners = set()
+    try:
+        for address, table in (("0.0.0.0", "tcp"), ("[::]", "tcp6")):
+            if f"    listen {address}:80;" not in configuration.splitlines():
+                continue
+            for line in (proc / "net" / table).read_text().splitlines()[1:]:
+                fields = line.split()
+                if fields[3] == "0A" and fields[1].endswith(":0050"):
+                    listeners.add("socket:[" + fields[9] + "]")
+        if not listeners:
+            return
+        snapshot = ingress.unit_process_snapshot(unit)
+        if snapshot:
+            for fd in (proc / str(snapshot["main_pid"]) / "fd").iterdir():
+                try:
+                    listeners.discard(os.readlink(fd))
+                except FileNotFoundError:
+                    continue
+    except (OSError, IndexError):
+        raise InstallError("Cannot verify port 80 ownership. Check /proc/net and the selected "
+                           "Nginx service before retrying direct activation.") from None
+    require(not listeners, f"TCP port 80 has a listener outside the verified {unit} master. "
+            "Identify it with ss -ltnp 'sport = :80'. Preserve the existing service and use "
+            "external ingress, or coordinate freeing the port before retrying.")
+
+
+def check_http_redirects(observation, configuration):
+    if observation.get("ignored_server_name"):
+        affected = ", ".join(observation.get("duplicate_listeners", []))
+        raise InstallError("Nginx ignored a duplicate server_name" + (": " + affected if affected else "") +
+                           ". Inspect nginx -T for the existing route and use nginx -t to verify the "
+                           "conflicting hostname and listener. Reconcile the existing virtual host "
+                           "with its owner or select external ingress. Retry after nginx -t is clear.")
+    # Only the plain wildcard listen directives emitted by http_redirects
+    # depend on sibling HTTP defaults. TLS :80 and custom ports are separate.
+    listeners = {line.strip() for line in configuration.splitlines()}
+    for family, conflict in observation.get("http_conflicts", {}).items():
+        socket_name = "[::]:80" if family == "::" else "0.0.0.0:80"
+        if f"listen {socket_name};" not in listeners:
+            continue
+        if conflict == "implicit-default":
+            remedy = (f"An existing HTTP server relies on the implicit default for {socket_name}. "
+                      f"Mark the intended existing default with 'listen {socket_name} default_server;' "
+                      "(add default_server to its existing listen directive if present, keeping its options).")
+        elif conflict == "non-http":
+            remedy = (f"A stream or mail service already owns TCP port 80 on {socket_name}. "
+                      "Preserve its listener and route HTTP using external ingress, or coordinate a port change.")
+        elif conflict == "socket-options":
+            remedy = (f"The existing port 80 listener conflicts with plain HTTP on {socket_name}. "
+                      "Check nginx -T for ssl, http2, proxy_protocol or dual-stack ipv6only=off. "
+                      "Keep required socket options and use external ingress for this proxy.")
+        else:
+            remedy = (f"An address-specific HTTP listener takes precedence over {socket_name}. "
+                      "Inspect the HTTP server blocks with nginx -T. Adding default_server alone cannot fix this. "
+                      f"Only if safe, consolidate on listen {socket_name} with one explicit default_server. "
+                      "Otherwise keep address isolation and manage routing separately.")
+        raise InstallError(f"Automatic HTTP redirect activation paused. {remedy} "
+                           "Test with nginx -t and retry the same operation. Installation settings are retained.")
+
+
 def direct_activation_plan(state, profile, certificates, addresses, *, unit="nginx.service",
                            include_dir=Path("/etc/nginx/conf.d"),
                            systemd_dir=Path("/etc/systemd/system"), previous=None):
@@ -1618,6 +1706,7 @@ def direct_activation_plan(state, profile, certificates, addresses, *, unit="ngi
     require(re.fullmatch(r"[A-Za-z0-9_.@:-]+\.service", unit),
             "Cannot represent this native service's drop-in path; use operator-managed ingress")
     original = ingress.checked_service_configuration(native_start, previous["include"] if previous else None)
+    check_http_redirects(original, "")
     require(original["shared_configuration_verified"],
             "Existing native Nginx configuration is not verified; resolve its diagnostic before activation")
     source.protected_root_directory(include_dir)
@@ -1640,6 +1729,8 @@ def direct_activation_plan(state, profile, certificates, addresses, *, unit="ngi
     config = ingress.render(state["native_binding_preview"], state["port"], publication,
                             profile, certificates, addresses,
                             gzip_static=ingress.gzip_static_available(native_start[0]))
+    check_http_redirects(original, config)
+    check_http_owners(unit, config)
     record = {"unit": unit, "original_argv": native_start,
               "wrapped_argv": ingress.systemd_reader_command(native_start, publication, launcher),
               "include": str(include), "configuration": config, "dropin": str(dropin),
@@ -1746,15 +1837,22 @@ def apply_direct_activation(state, state_path):
     require(current in (prior_argv, record["wrapped_argv"]),
             "Native service start changed since review; inspect before activation")
     if record["phase"] == "configured":
-        verify_activation_files(record, candidate_only=True)
-        require(current == record["wrapped_argv"] and
-                ingress.checked_service_configuration(record["original_argv"], include)["shared_configuration_verified"],
-                "Configured native ingress differs from its reviewed start/configuration")
+        def verify_configured_service():
+            verify_activation_files(record, candidate_only=True)
+            checked = ingress.checked_service_configuration(record["original_argv"], include)
+            check_http_redirects(checked, record["configuration"])
+            require(ingress.unit_start_observation(unit)["argv"] == record["wrapped_argv"]
+                    and checked["shared_configuration_verified"],
+                    "Configured native ingress differs from its reviewed start/configuration")
+
+        verify_configured_service()
         observation = direct_reader_observation(record)
         if not observation["complete_inventory_verified"]:
             print("The retained native service is not currently verified; restarting it may affect sibling virtual hosts.")
             if not confirm("Restart the reviewed native service?"):
                 raise InstallCancelled("Native ingress restart declined")
+            verify_configured_service()
+            check_http_owners(unit, record["configuration"])
             execute(["systemctl", "restart", unit])
             observation = service_readers(record)
         require(observation["complete_inventory_verified"],
@@ -1765,12 +1863,19 @@ def apply_direct_activation(state, state_path):
     candidate_was_loaded = current == record["wrapped_argv"] and all(
         path.exists() and path.read_bytes() == candidate for path, candidate, _ in owned)
     try:
+        # A retained review can be resumed long after the original observation.
+        if not include.exists() or include.read_bytes() == owned[0][2]:
+            before = ingress.checked_service_configuration(record["original_argv"], include if previous else None)
+            check_http_redirects(before, record["configuration"])
+            require(before["shared_configuration_verified"], "Existing Nginx configuration failed revalidation")
         root_owned_file(include, owned[0][1], previous=owned[0][2])
         checked = ingress.checked_service_configuration(record["original_argv"], include)
+        check_http_redirects(checked, record["configuration"])
         if checked.get("njs_unavailable"):
             raise MissingNjs("Actual native configuration cannot load the HTTP njs adapter")
         require(checked["shared_configuration_verified"],
                 "Native Nginx candidate or exact include was not verified; no configuration will be activated")
+        check_http_owners(unit, record["configuration"])
         source.protected_root_directory(dropin.parent.parent)
         dropin.parent.mkdir(mode=0o755, exist_ok=True)
         root_owned_file(dropin, owned[1][1], previous=owned[1][2])
@@ -1956,7 +2061,11 @@ def installation_summary(state, account, helper, observation, *, checks, public=
     print(source.style("[OK] Installation complete", "ok") if complete else
           source.style("[ACTION] Installation partially verified", "warning"))
     print("Release: " + source.safe_text(state["selection"]["tag"]))
-    print("Website: " + source.safe_text(state["public_url"]))
+    if state["ingress"] == "local":
+        print("Local evaluation only. Public website serving is not configured.")
+    else:
+        print("Website: " + source.safe_text(state["public_url"]))
+        print("Before the first publication the website may return 404. Sign in and publish your first post or page.")
     print(source.style("Management: " + source.safe_text(state["management_url"]), "heading"))
     if not checks:
         print(source.style("[ACTION] Native readiness unavailable. Inspect status and diagnostics.", "warning"))
@@ -2001,6 +2110,7 @@ def finish_direct_ingress(state, state_path, account, helper, archive, selection
                 pass
         record = direct_activation_plan(state, profile, certificates, addresses)
         source.heading("Review direct HTTPS activation")
+        review_http_redirects(state)
         print(f"Native service: {record['unit']} ({record['prior_active']}, {record['prior_enabled']})")
         print(f"Owned include: {record['include']}")
         print(f"Native start override: {record['dropin']}")
@@ -2164,6 +2274,7 @@ def refresh_direct_ingress(receipt=None, *, timeout=source.DEFAULT_NETWORK_TIMEO
                                           previous=previous)
         reviewed = plan()
         source.heading("Review protected direct ingress refresh")
+        review_http_redirects(state)
         print(f"Exact active release: {selection.tag} ({selection.sha256})")
         print(f"Current protected adapter: {digest}")
         print("Changed adapter components: " + ", ".join(
@@ -2929,9 +3040,7 @@ def install(receipt, *, timeout=source.DEFAULT_NETWORK_TIMEOUT, resume=None):
             plan = json.loads(native(account, helper, "plan", "--release-receipt", admitted_receipt, capture=True))
             if recover_first_port(state, state_path, account, helper, admitted_receipt, selection):
                 continue
-            source.heading("Review native lifecycle plan")
-            source.show_details(plan)
-            if not confirm("Apply this exact native lifecycle plan?"):
+            if not review_native_plan(plan):
                 raise InstallCancelled("Native lifecycle plan declined; resume the retained setup")
             try:
                 native(account, helper, "apply", "--human", "--release-receipt", admitted_receipt, "--yes",
@@ -2998,7 +3107,7 @@ def reinstall_retained(state, selection):
                 plan["active_artifact"] == status["artifact"], "Reinstall plan changed; inspect native state")
         source.show_details(plan)
         if confirm("Apply this exact retained release without repeating site setup?"):
-            native(account, helper, "apply", *args, "--yes", "--expected-review", plan["review_digest"])
+            native(account, helper, "apply", "--human", *args, "--yes", "--expected-review", plan["review_digest"])
 
 
 def operator_menu(*, timeout=source.DEFAULT_NETWORK_TIMEOUT, refresh_channel=None, refresh_tag=None):
