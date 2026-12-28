@@ -93,6 +93,37 @@ def location(path, content):
             f'    location ^~ {literal(path + "/")} {{\n{content}\n    }}']
 
 
+def redirect_hosts(groups):
+    # Do not repurpose an explicit TLS listener on port 80 or infer
+    # an HTTP mapping for nonstandard HTTPS ports.
+    if any(port == 80 for _, port in groups):
+        return []
+    return sorted(host for host, port in groups if port == 443)
+
+
+def http_redirects(groups, addresses):
+    blocks = []
+    for host in redirect_hosts(groups):
+        authority = f'[{host}]' if ':' in host else host
+        require('$' not in authority, "Expected a literal HTTPS authority")
+        target = literal('https://' + authority + '$request_uri')
+        guard = literal('^' + re.escape(authority) + '(?::80)?$')
+        lines = ['server {']
+        for address in addresses:
+            endpoint = f'[{address}]' if ':' in address else address
+            lines.append(f'    listen {endpoint}:80;')
+        lines += [f'    server_name {literal(authority)};',
+                  f'    if ($http_host !~* {guard}) {{ return 404; }}']
+        # Location-level returns let Certbot install exact challenge locations.
+        for path in groups[host, 443].values():
+            lines += location(path, f'        return 308 {target};')
+        if '/' not in groups[host, 443].values():
+            lines.append('    location / { return 404; }')
+        lines.append('}')
+        blocks.append('\n'.join(lines))
+    return blocks
+
+
 def gzip_static_available(nginx, *, runner=subprocess.run):
     """Observe the optional built-in module on the selected native binary.
 
@@ -170,6 +201,7 @@ def render(bindings, backend_port, publication, profile, certificates, listen_ad
             lines.append('    location / { return 404; }')
         lines.append('}')
         result.append('\n'.join(lines))
+    result.extend(http_redirects(groups, addresses))
     return '\n\n'.join(result) + '\n'
 
 
@@ -690,8 +722,11 @@ def plan(bindings, backend_port, publication, profile, certificates, listen_addr
     origins = sorted({binding(bindings[channel + "_url"])[:2]
                       for channel in ("public", "management")})
     dns = [resolve_origin(host, port, expected_dns) for host, port in origins]
+    ports = {p for _, p in origins}
+    if redirect_hosts(origins):
+        ports.add(80)
     listeners = [listen_observation(address, port)
-                 for address in addresses for port in sorted({p for _, p in origins})]
+                 for address in addresses for port in sorted(ports)]
     certificates_review = []
     for host in sorted({h for h, _ in origins}):
         material = certificates.get(host)

@@ -2313,6 +2313,8 @@ class RefreshCoordinatorTests(unittest.TestCase):
         self.review = {**self.previous, "phase": "reviewed", "previous": self.previous,
                        "prior_active": "active", "profile_sha256": self.selected.sha256}
         self.state = {"selection": self.initial.record(), "native_prepared": True, "ingress": "direct",
+                      "native_binding_preview": {"public_url": "https://fixture.test/",
+                                                 "management_url": "https://fixture.test/admin"},
                       "direct_ingress_verified": True, "direct_activation": self.previous,
                       "direct_certificates": {"fixture.test": ["fixture-cert", "fixture-key"]}}
         self.status = {"artifact": self.selected.sha256, "operation_lock": "idle",

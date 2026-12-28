@@ -40,7 +40,7 @@ class RendererTests(unittest.TestCase):
                                 'management_url': 'https://site.test/admin'},
                                8010, '/fixture/publication', PROFILE,
                                {'site.test': ('/fixture/cert', '/fixture/key')}, ['127.0.0.1'])
-        self.assertEqual(value.count('server {'), 1)
+        self.assertEqual(value.count('server {'), 2)
         self.assertIn('location = "/admin"', value)
         self.assertIn('location ^~ "/admin/"', value)
         self.assertIn('location / {', value)
@@ -53,9 +53,21 @@ class RendererTests(unittest.TestCase):
                                8010, '/fixture/publication', PROFILE,
                                {'site.test': ('/fixture/cert', '/fixture/key'),
                                 'admin.test': ('/fixture/cert2', '/fixture/key2')}, ['127.0.0.1', '::1'])
-        self.assertEqual(value.count('server {'), 2)
-        self.assertEqual(value.count('location / { return 404; }'), 2)
+        self.assertEqual(value.count('server {'), 4)
+        self.assertEqual(value.count('location / { return 404; }'), 4)
         self.assertIn('listen [::1]:443 ssl;', value)
+
+    def test_redirect_scope_and_explicit_tls_ports(self):
+        groups = ingress.binding_groups(dict(public_url="https://site.test/news",
+                                             management_url="https://site.test:8443/manage"))
+        block, = ingress.http_redirects(groups, ["::1"])
+        self.assertIn("listen [::1]:80;", block)
+        self.assertIn('return 308 "https://site.test$request_uri";', block)
+        self.assertNotIn("/manage", block)
+        self.assertNotIn("default_server", block)
+        self.assertNotIn("$host", block)
+        self.assertEqual(ingress.redirect_hosts([("site.test", 8443)]), [])
+        self.assertEqual(ingress.redirect_hosts([("site.test", 80), ("site.test", 443)]), [])
 
     def test_optional_native_gzip_static_observation_and_scope(self):
         def result(args, **kwargs):
@@ -469,6 +481,13 @@ for route in ('/', '/management', '/management-other', '/gone-fixture', '/redire
             self.assertEqual(review["certificates"][0]["state"], "verified")
             self.assertEqual(review["listeners"][0]["state"], "available-at-probe")
             include = review["configuration"]
+            # Use an unprivileged socket for the real port-80 server block.
+            clear = port()
+            groups = ingress.binding_groups(dict(public_url="https://site.test/news",
+                                                 management_url="https://site.test/manage"))
+            redirect, = ingress.http_redirects(groups, ["127.0.0.1"])
+            redirect = redirect.replace("127.0.0.1:80;", f"127.0.0.1:{clear};")
+            redirect = redirect[:-1] + "location = /.well-known/acme-challenge/check { return 200; } }"
             self.assertEqual(ingress.check_rendered_configuration(include + "\ninvalid_fixture_directive;", nginx, module)["state"], "candidate-config-unverified")
             conf = work / 'nginx.conf'
             include_path = work / "achrix.conf"
@@ -485,6 +504,8 @@ add_header X-Fixture-Revision first always;
 client_body_temp_path "{body}"; proxy_temp_path "{body}"; fastcgi_temp_path "{body}";
 uwsgi_temp_path "{body}"; scgi_temp_path "{body}";
 include "{include_path}";
+{redirect}
+server {{ listen 127.0.0.1:{clear}; server_name sibling.test; return 204; }}
 server {{ listen 127.0.0.1:{tls} ssl; server_name unrelated.test;
 ssl_certificate "{cert}"; ssl_certificate_key "{key}"; location / {{ return 200 "unrelated"; }} }}
 }}''')
@@ -520,6 +541,22 @@ ssl_certificate "{cert}"; ssl_certificate_key "{key}"; location / {{ return 200 
                     time.sleep(.02)
                 else:
                     self.fail('isolated Nginx did not serve the generated profile')
+                def http_status(path, host="site.test", method="GET"):
+                    conn = http.client.HTTPConnection("127.0.0.1", clear, timeout=3)
+                    try:
+                        conn.request(method, path, headers={"Host": host})
+                        response = conn.getresponse()
+                        return response.status, response.getheader("Location")
+                    finally:
+                        conn.close()
+                path = "/news/item%20one?a=1&b=%2F"
+                self.assertEqual(http_status(path, "SITE.TEST:80", "POST"), (308, "https://site.test" + path))
+                self.assertEqual(http_status("/manage"), (308, "https://site.test/manage"))
+                self.assertEqual(http_status("/newsroom"), (404, None))
+                self.assertEqual(http_status("/news", "unknown.test"), (404, None))
+                self.assertEqual(http_status("/news", "sibling.test"), (204, None))
+                self.assertEqual(http_status("/.well-known/acme-challenge/check"), (200, None))
+
                 def reader_snapshot():
                     children_file = Path(f"/proc/{child.pid}/task/{child.pid}/children")
                     readers = [child.pid, *map(int, children_file.read_text().split())]

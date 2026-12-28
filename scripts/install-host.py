@@ -1596,6 +1596,12 @@ class MissingNjs(InstallError):
     pass
 
 
+def review_http_redirects(state):
+    bindings = state["native_binding_preview"]
+    for host in ingress.redirect_hosts(ingress.binding_groups(bindings)):
+        print(f"HTTP redirect: {host} on port 80 to HTTPS on port 443 (308, configured paths only)")
+
+
 def direct_activation_plan(state, profile, certificates, addresses, *, unit="nginx.service",
                            include_dir=Path("/etc/nginx/conf.d"),
                            systemd_dir=Path("/etc/systemd/system"), previous=None):
@@ -2001,6 +2007,7 @@ def finish_direct_ingress(state, state_path, account, helper, archive, selection
                 pass
         record = direct_activation_plan(state, profile, certificates, addresses)
         source.heading("Review direct HTTPS activation")
+        review_http_redirects(state)
         print(f"Native service: {record['unit']} ({record['prior_active']}, {record['prior_enabled']})")
         print(f"Owned include: {record['include']}")
         print(f"Native start override: {record['dropin']}")
@@ -2164,6 +2171,7 @@ def refresh_direct_ingress(receipt=None, *, timeout=source.DEFAULT_NETWORK_TIMEO
                                           previous=previous)
         reviewed = plan()
         source.heading("Review protected direct ingress refresh")
+        review_http_redirects(state)
         print(f"Exact active release: {selection.tag} ({selection.sha256})")
         print(f"Current protected adapter: {digest}")
         print("Changed adapter components: " + ", ".join(
