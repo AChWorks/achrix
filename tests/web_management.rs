@@ -198,7 +198,7 @@ async fn save_picture(app: &Application, session: &TestResponse, value: &str) ->
     let response = app
         .post(format!("{}?action=avatar", p["address"].as_str().unwrap()))
         .header("accept", "application/json")
-        .header("x-csrf-token", p["csrf"].as_str().unwrap().to_owned())
+        .header("x-csrf-token", p["csrf"].as_str().unwrap())
         .with_cookies_from(session)
         .json(json!({"owner":p["avatar_owner"], "value":value}))
         .await;
