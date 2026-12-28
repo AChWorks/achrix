@@ -1,0 +1,21 @@
+{
+  "repository": "AChWorks/achrix",
+  "pull_request": 194,
+  "base": "0d430fb061bd11a8f3ef2a4196ad8e4f1503d38c",
+  "candidate": "827f2c5f7f10a5c1adafd4db4fe121b7f080c5d5",
+  "tree": "2f0dd46e7725b2ef1419961c46b28157b6865a23",
+  "adapter_sha256": "7a307580ba24ab52660ecd394af3445437cd3516dd7236a4f2c61c4dc0db0b6b",
+  "benchmark_job": "1797359537249640772",
+  "native_job": "1797359749006738011",
+  "native_exit_code": 0,
+  "native_log_bytes": 66622,
+  "native_pass_records": 267,
+  "native_successful_rust_result_records": 37,
+  "ingress_suite": {"total": 20, "passed": 17, "existing_root_systemd_fixture_skips": 3},
+  "archive": "achrix-0.1.0-827f2c5f7f10-x86_64-unknown-linux-gnu-debug.tar.gz",
+  "archive_sha256": "643a699e0e83dd2e15cba41fdfb1ea33ecaa0c6874c7afdc8712ade3611be3bb",
+  "ci_run": "49616621854",
+  "ci_synthetic_merge": "f7086c8e325e116a5f9386059a68c9da67189b11",
+  "qualification_scope": "Actual Dev Nginx/njs 1.26.3/0.8.9, native PostgreSQL, packaged runtime and publication regressions. Test host does not have Nginx/njs; no separate native qualification there. Dev full capture disabled, full capture covered by candidate CI. No new root/systemd installation or OS reboot qualification. Benchmark is synthetic warm loopback HTTP; not a production or capacity claim.",
+  "provenance": "GitHub commit author/committer and CI actor/triggering actor ach1992; separate authenticated push-event receipt unavailable."
+}

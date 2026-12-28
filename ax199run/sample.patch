@@ -1,0 +1,33 @@
+diff --git a/tests/support/publication_growth.rs b/tests/support/publication_growth.rs
+index 8670044..7e8655b 100644
+--- a/tests/support/publication_growth.rs
++++ b/tests/support/publication_growth.rs
+@@ -447,13 +447,14 @@ pub(super) async fn run() -> Result<()> {
+             let draft = json!({"operation_id":Uuid::new_v4().to_string(),"content_id":id,"expected_head":head,
+                 "kind":"post","schema_version":1,"title":format!("Growth {n}"),"description":"Synthetic description",
+                 "route":format!("/growth-{n}"),"language":"en","direction":"ltr","document":replacement_doc});
+-            if index == 0 {
++            if index < 1024 {
+                 *queries.lock().unwrap() = Queries::default();
+             }
+             let saved = editorial_action(&app, &address, &admin, "content-save", draft).await;
+-            if index == 0 {
++            if index < 1024 {
+                 let save_queries = std::mem::take(&mut *queries.lock().unwrap());
+                 save_queries.check_readiness();
++                println!("SAMPLE save {} {} {}", save_queries.total, save_queries.count("DELETE FROM shared_site_switches WHERE expires_at"), save_queries.count("DELETE FROM interactive_sessions WHERE expires_at"));
+                 println!(
+                     "Growth shared save: {label} all_calls={}",
+                     save_queries.total
+@@ -462,9 +463,10 @@ pub(super) async fn run() -> Result<()> {
+             saved.assert_ok();
+             assert_eq!(saved.json()["status"], "saved");
+             let selected=editorial_action(&app,&address,&admin,"publication-select",json!({"content_id":id,"revision_id":saved.json()["receipt"]["revision_id"],"expected_intent":intent,"expected_generation":generation})).await;
+-            if index == 0 {
++            if index < 1024 {
+                 let select_queries = std::mem::take(&mut *queries.lock().unwrap());
+                 select_queries.check_readiness();
++                println!("SAMPLE select {} {} {}", select_queries.total, select_queries.count("DELETE FROM shared_site_switches WHERE expires_at"), select_queries.count("DELETE FROM interactive_sessions WHERE expires_at"));
+                 println!(
+                     "Growth shared select: {label} all_calls={}",
+                     select_queries.total

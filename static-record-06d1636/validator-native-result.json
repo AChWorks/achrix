@@ -1,0 +1,46 @@
+{
+  "commit": "06d1636b3ead234e615616830af678912abe410e",
+  "configuration": "isolated prototype: generation-bound custom ETag assigned in njs before native internal redirect; one fresh nginx process per case; native etag and if_modified_since off; not product code",
+  "cases": {
+    "same_if_none_match": {
+      "status": 200,
+      "body": "AAAA",
+      "etag": "\"7334cfe4-9140-4887-bc4c-cbd46fc7cea6\""
+    },
+    "same_head_if_none_match": {
+      "status": 200,
+      "body": "",
+      "etag": "\"7334cfe4-9140-4887-bc4c-cbd46fc7cea6\""
+    },
+    "same_if_match": {
+      "status": 412,
+      "body": "<html>\r\n<head><title>412 Precondition Failed</title></head>\r\n<body>\r\n<center><h1>412 Precondition Failed</h1></center>\r\n<hr><center>nginx/1.26.3</center>\r\n</body>\r\n</html>\r\n",
+      "etag": null
+    },
+    "same_if_range": {
+      "status": 200,
+      "body": "AAAA",
+      "etag": "\"7334cfe4-9140-4887-bc4c-cbd46fc7cea6\""
+    },
+    "wrong_if_match": {
+      "status": 412,
+      "body": "<html>\r\n<head><title>412 Precondition Failed</title></head>\r\n<body>\r\n<center><h1>412 Precondition Failed</h1></center>\r\n<hr><center>nginx/1.26.3</center>\r\n</body>\r\n</html>\r\n",
+      "etag": null
+    },
+    "wrong_if_range": {
+      "status": 200,
+      "body": "AAAA",
+      "etag": "\"7334cfe4-9140-4887-bc4c-cbd46fc7cea6\""
+    },
+    "changed_if_none_match": {
+      "status": 200,
+      "body": "BBBB",
+      "etag": "\"94531add-d0e8-49ed-813e-ec2b0fcfd31f\""
+    },
+    "withdrawn_if_none_match": {
+      "status": 410,
+      "body": "<html>\r\n<head><title>410 Gone</title></head>\r\n<body>\r\n<center><h1>410 Gone</h1></center>\r\n<hr><center>nginx/1.26.3</center>\r\n</body>\r\n</html>\r\n",
+      "etag": null
+    }
+  }
+}

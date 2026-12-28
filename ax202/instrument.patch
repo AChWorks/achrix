@@ -1,0 +1,338 @@
+diff --git a/src/publication/store.rs b/src/publication/store.rs
+index f4dc2dd..5b17908 100644
+--- a/src/publication/store.rs
++++ b/src/publication/store.rs
+@@ -1387,7 +1387,31 @@ async fn persist(
+ ) -> Result<()> {
+     // Record the changed graph in sets, not one database round trip per
+     // node/edge. A genuine broad publication can create thousands of nodes.
+-    if !stage.nodes.is_empty() {
++let timer=std::time::Instant::now(); if super::tree::MODE.load(std::sync::atomic::Ordering::Relaxed)&2==0 {    if !stage.nodes.is_empty() {
++        let nodes = serde_json::to_value(stage.nodes.iter().map(|n| n.id).collect::<Vec<_>>())?;
++        db::query!(tx,"INSERT INTO publication_nodes(id) SELECT value::uuid FROM jsonb_array_elements_text({nodes}::jsonb)").statement().await?;
++        #[derive(Serialize)]
++        struct Edge<'a> {
++            parent: Uuid,
++            segment: &'a str,
++            child: Uuid,
++        }
++        let edges = serde_json::to_value(
++            stage
++                .nodes
++                .iter()
++                .flat_map(|n| {
++                    n.children.iter().map(move |(segment, child)| Edge {
++                        parent: n.id,
++                        segment,
++                        child: *child,
++                    })
++                })
++                .collect::<Vec<_>>(),
++        )?;
++        db::query!(tx,"INSERT INTO publication_edges(parent,segment,child) SELECT parent,segment,child FROM jsonb_to_recordset({edges}::jsonb) AS e(parent uuid,segment text,child uuid)").statement().await?;
++    }
++} else {    if !stage.nodes.is_empty() {
+         // Each parent appears once on the wire, including leaves. PostgreSQL
+         // checks both site-scoped foreign keys at the statement boundary.
+         let graph = serde_json::to_value(&stage.nodes)?;
+@@ -1407,7 +1431,7 @@ async fn persist(
+         .statement()
+         .await?;
+     }
+-    let root = stage.root.to_string();
++} eprintln!("GRAPH {}",timer.elapsed().as_micros());    let root = stage.root.to_string();
+     let intent = s.intent_version;
+     let previous = &s.active_generation;
+     let settings = &delta.settings_revision;
+diff --git a/src/publication/tree.rs b/src/publication/tree.rs
+index 0a8af87..0ecb864 100644
+--- a/src/publication/tree.rs
++++ b/src/publication/tree.rs
+@@ -273,7 +273,7 @@ fn invalid() -> Error {
+     Error::msg("Invalid retained publication tree identity")
+ }
+ fn sync_directory(path: &Path) -> Result<()> {
+-    fs::File::open(path)?.sync_all()?;
++    let tick=std::time::Instant::now();fs::File::open(path)?.sync_all()?;NS[0].fetch_add(tick.elapsed().as_nanos() as u64,Relaxed);
+     Ok(())
+ }
+ fn node_id(value: &str) -> Result<Uuid> {
+@@ -425,7 +425,7 @@ impl Tree {
+         if let Some(base) = base {
+             self.checked_node(base)?;
+         }
+-        let mut normalized = BTreeMap::new();
++        let begin=std::time::Instant::now(); for x in &NS{x.store(0,Relaxed);} let mut normalized = BTreeMap::new();
+         for (route, artifact) in changes {
+             let (key, hash) = hash_route(&route)?;
+             if normalized
+@@ -449,7 +449,7 @@ impl Tree {
+         match result {
+             Ok(root) => {
+                 sync_directory(&self.objects())?;
+-                Ok(Stage { root, nodes, work })
++                eprintln!("PROFILE mode={} stage={} ns={:?} files={} dirs={} reused={}", MODE.load(Relaxed),begin.elapsed().as_micros(),NS,work.files,work.directories,work.reused_records); Ok(Stage { root, nodes, work })
+             }
+             Err(error) => {
+                 // Only new nodes in this failed stage belong to this call.
+@@ -504,7 +504,7 @@ impl Tree {
+                         return Err(invalid());
+                     }
+                     if !affected.contains(hash) {
+-                        fs::hard_link(entry.path(), path.join(name))?;
++                        let tick=std::time::Instant::now();fs::hard_link(entry.path(), path.join(name))?;NS[2].fetch_add(tick.elapsed().as_nanos() as u64,Relaxed);
+                         work.links += 1;
+                     }
+                 }
+@@ -579,7 +579,7 @@ impl Tree {
+                 children.insert(key, child);
+             }
+             for (key, child) in &children {
+-                symlink(PathBuf::from("..").join(child.to_string()), path.join(key))?;
++                let tick=std::time::Instant::now();symlink(PathBuf::from("..").join(child.to_string()), path.join(key))?;NS[3].fetch_add(tick.elapsed().as_nanos() as u64,Relaxed);
+                 work.links += 1;
+             }
+             nodes[node_index].children = children;
+@@ -693,7 +693,7 @@ fn reuse_record(source: &Path, dest: &Path, key: &[u8], record: &[u8]) -> Result
+     if parse_record(&prior)?.0 != key {
+         return Err(Error::msg("Publication route digest collision"));
+     }
+-    if prior != record {
++    if MODE.load(Relaxed)&1==0 || prior != record {
+         return Ok(false);
+     }
+     let metadata = fs::symlink_metadata(source)?;
+@@ -701,7 +701,7 @@ fn reuse_record(source: &Path, dest: &Path, key: &[u8], record: &[u8]) -> Result
+         return Ok(false);
+     }
+     // A full inode link count is recoverable by writing a fresh record.
+-    match fs::hard_link(source, dest) {
++    let tick=std::time::Instant::now();let res=fs::hard_link(source,dest);NS[4].fetch_add(tick.elapsed().as_nanos() as u64,Relaxed);match res {
+         Ok(()) => Ok(true),
+         Err(e) if e.kind() == io::ErrorKind::TooManyLinks => Ok(false),
+         Err(e) => Err(e.into()),
+@@ -715,7 +715,7 @@ fn write_bytes(path: &Path, data: &[u8], work: &mut Work) -> Result<()> {
+         .open(path)?;
+     file.write_all(data)?;
+     file.set_permissions(fs::Permissions::from_mode(0o644))?;
+-    file.sync_all()?;
++    let tick=std::time::Instant::now();file.sync_all()?;NS[1].fetch_add(tick.elapsed().as_nanos() as u64,Relaxed);
+     work.files += 1;
+     work.bytes += data.len() as u64;
+     Ok(())
+@@ -780,7 +780,7 @@ fn write_gzip(
+         }
+     };
+     file.set_permissions(fs::Permissions::from_mode(0o644))?;
+-    file.sync_all()?;
++    let tick=std::time::Instant::now();file.sync_all()?;NS[1].fetch_add(tick.elapsed().as_nanos() as u64,Relaxed);
+     work.files += 1;
+     work.bytes += compressed;
+     Ok(())
+@@ -1123,3 +1123,7 @@ mod tests {
+         Ok(())
+     }
+ }
++
++use std::sync::atomic::{AtomicU64,Ordering::Relaxed};
++pub static MODE:AtomicU64=AtomicU64::new(3);
++static NS:[AtomicU64;6]=[const {AtomicU64::new(0)};6];
+diff --git a/tests/support/publication_growth.rs b/tests/support/publication_growth.rs
+index 91fb697..ef802f3 100644
+--- a/tests/support/publication_growth.rs
++++ b/tests/support/publication_growth.rs
+@@ -417,157 +417,13 @@ pub(super) async fn run() -> Result<()> {
+         "PASS: growing 168/552/1064-post actual publication, exact shared image reuse, unchanged inode and cross-site isolation"
+     );
+ 
+-    // The same shared source is deliberately superseded, but no reference
+-    // is rewritten by uploading alone. Explicitly save/select a small set,
+-    // then the remaining dependent corpus, using actual product operations.
+-    let original_root = tree.active()?.unwrap();
+-    let replacement = Uuid::new_v4().to_string();
+-    upload_image(
+-        &app,
+-        &address,
+-        &admin,
+-        &media,
+-        &replacement,
+-        Some(&source),
+-        [10, 20, 30, 255, 40, 50, 60, 128],
+-    )
+-    .await;
+-    assert_eq!(tree.active()?, Some(original_root));
+-    let after_upload = app
+-        .get(format!("{address}&action=publication-review"))
+-        .with_cookies_from(&admin)
+-        .await;
+-    after_upload.assert_ok();
+-    assert_eq!(after_upload.json()["pending_count"], 0);
+-    let mut replacement_doc = document;
+-    replacement_doc["content"][1]["attrs"]["sourceRevision"] = json!(replacement);
+-    let mut new_image_route = String::new();
+-    let mut replacement_inode = None;
+-    let mut first_changed_inode = None;
+-    let mut prior = original_root;
+-    for (label, subset) in [
+-        ("shared-subset", &shared_posts[..2]),
+-        ("shared-remainder", &shared_posts[2..]),
+-    ] {
+-        let start = Instant::now();
+-        let mut intent = review["intent_version"].clone();
+-        let generation = review["active_generation"].clone();
+-        for (index, (n, id, head)) in subset.iter().enumerate() {
+-            let draft = json!({"operation_id":Uuid::new_v4().to_string(),"content_id":id,"expected_head":head,
+-                "kind":"post","schema_version":1,"title":format!("Growth {n}"),"description":"Synthetic description",
+-                "route":format!("/growth-{n}"),"language":"en","direction":"ltr","document":replacement_doc});
+-            if index == 0 {
+-                *queries.lock().unwrap() = Queries::default();
+-            }
+-            let saved = editorial_action(&app, &address, &admin, "content-save", draft).await;
+-            if index == 0 {
+-                let save_queries = std::mem::take(&mut *queries.lock().unwrap());
+-                save_queries.check_readiness();
+-                println!(
+-                    "Growth shared save: {label} all_calls={}",
+-                    save_queries.total
+-                );
+-            }
+-            saved.assert_ok();
+-            assert_eq!(saved.json()["status"], "saved");
+-            let selected=editorial_action(&app,&address,&admin,"publication-select",json!({"content_id":id,"revision_id":saved.json()["receipt"]["revision_id"],"expected_intent":intent,"expected_generation":generation})).await;
+-            if index == 0 {
+-                let select_queries = std::mem::take(&mut *queries.lock().unwrap());
+-                select_queries.check_readiness();
+-                println!(
+-                    "Growth shared select: {label} all_calls={}",
+-                    select_queries.total
+-                );
+-                assert_eq!(
+-                    select_queries.count("WHERE r.content_id=c.id AND r.id=COALESCE"),
+-                    1
+-                );
+-                assert_eq!(
+-                    select_queries.count("SELECT kind FROM editorial_content WHERE id="),
+-                    0
+-                );
+-            }
+-            selected.assert_ok();
+-            intent = selected.json()["intent_version"].clone();
+-        }
+-        println!(
+-            "Growth shared changes: {label} selected={} save_select_ms={}",
+-            subset.len(),
+-            start.elapsed().as_millis()
+-        );
+-        let operation=with_review_dependencies(&app,&address,&admin,json!({"operation_id":Uuid::new_v4().to_string(),"expected_intent":intent,"expected_generation":generation})).await;
+-        let stats = PgStats::snapshot()?;
+-        *queries.lock().unwrap() = Queries::default();
+-        let start = Instant::now();
+-        let applied =
+-            editorial_action(&app, &address, &admin, "publication-apply", operation).await;
+-        applied.assert_ok();
+-        assert_eq!(applied.json()["state"], "confirmed");
+-        queries.lock().unwrap().report(label, 1064, subset.len());
+-        println!(
+-            "Growth shared publish: {label} selected={} duration_ms={} {}",
+-            subset.len(),
+-            start.elapsed().as_millis(),
+-            memory()
+-        );
+-        stats.report(label, 1064)?;
+-        let active = tree.active()?.unwrap();
+-        assert_eq!(
+-            inode(prior, "/news/", "html")?,
+-            inode(active, "/news/", "html")?
+-        );
+-        let html = read(active, "/news/growth-1", "html")?;
+-        assert!(html.contains(&replacement) && !html.contains(&source));
+-        if label == "shared-subset" {
+-            let image = html
+-                .split("src=\"")
+-                .nth(1)
+-                .and_then(|s| s.split('"').next())
+-                .unwrap();
+-            new_image_route = url::Url::parse(image).unwrap().path().to_owned();
+-            replacement_inode = Some(inode(active, &new_image_route, "png")?);
+-            first_changed_inode = Some(inode(active, "/news/growth-1", "html")?);
+-            assert_eq!(
+-                inode(prior, "/news/growth-1024", "html")?,
+-                inode(active, "/news/growth-1024", "html")?
+-            );
+-            assert_eq!(Some(inode(active, &image_route, "png")?), image_inode);
+-            if let Some(http) = &public {
+-                assert_eq!(http.request(&image_route, &[]).status, 200);
+-                assert_eq!(http.request(&new_image_route, &[]).status, 200);
+-            }
+-        } else {
+-            assert_eq!(
+-                Some(inode(active, &new_image_route, "png")?),
+-                replacement_inode
+-            );
+-            assert_eq!(
+-                Some(inode(active, "/news/growth-1", "html")?),
+-                first_changed_inode
+-            );
+-            assert!(tree.retained_artifact(active, &image_route)? == RetainedArtifact::Gone);
+-            for (n, _, _) in &shared_posts {
+-                let html = read(active, &format!("/news/growth-{n}"), "html")?;
+-                assert!(html.contains(&replacement) && !html.contains(&source));
+-            }
+-            if let Some(http) = &public {
+-                assert_eq!(http.request(&image_route, &[]).status, 410);
+-                assert_eq!(http.request(&new_image_route, &[]).status, 200);
+-            }
+-        }
+-        assert_eq!(other.active()?, other_root);
+-        let response = app
+-            .get(format!("{address}&action=publication-review"))
+-            .with_cookies_from(&admin)
+-            .await;
+-        response.assert_ok();
+-        review = response.json();
+-        assert_eq!(review["pending_count"], 0);
+-        prior = active;
+-    }
+-    println!(
+-        "PASS: actual shared Media replacement, subset preserves old public bytes, all 1024 explicitly updated dependents use new source and old public route is Gone; unchanged home/previously updated inode retained"
+-    );
++
++    let mut prior=tree.active()?.unwrap();
++    let new_image_route=image_route;
++    let replacement_inode=image_inode;
++    for (i,mode) in [3,0,1,3,2,1,2,0,3,2,3,1,0,3,0,2,1].into_iter().enumerate(){
++    app::publication::tree::MODE.store(mode,std::sync::atomic::Ordering::Relaxed);
++    let title=format!("Growth global site title {i:02}");
+     // Unlike a local revision, a site-wide rendered title affects all
+     // selected articles. No content revisions or Media replacements follow.
+     let previous = app
+@@ -577,7 +433,7 @@ pub(super) async fn run() -> Result<()> {
+     previous.assert_ok();
+     let previous = previous.json();
+     let mut settings = previous["settings"].clone();
+-    settings["title"] = json!("Growth global site title");
++    settings["title"] = json!(title);
+     let revision = Uuid::new_v4().to_string();
+     let saved = editorial_action(&app,&address,&admin,"public-settings-save",json!({"revision_id":revision,"expected_head":previous["head_revision"],"settings":settings})).await;
+     saved.assert_ok();
+@@ -622,7 +478,7 @@ pub(super) async fn run() -> Result<()> {
+     for (n, _, _) in &shared_posts {
+         assert!(
+             read(active, &format!("/news/growth-{n}"), "html")?
+-                .contains("Growth global site title")
++                .contains(&title)
+         );
+     }
+     assert_eq!(date(&read(active, "/news/growth-1", "html")?), prior_date);
+@@ -635,5 +491,11 @@ pub(super) async fn run() -> Result<()> {
+     println!(
+         "PASS: site-wide title update renders selected articles, preserves content date, sitemap, exact Media inode and other site"
+     );
++
++    prior=active;
++    let response=app.get(format!("{address}&action=publication-review")).with_cookies_from(&admin).await;
++    response.assert_ok();
++    review=response.json();
++    }
+     Ok(())
+ }

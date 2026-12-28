@@ -1,0 +1,103 @@
+diff --git a/src/lifecycle/capture/restore.rs b/src/lifecycle/capture/restore.rs
+index 12de33c..67ccf34 100644
+--- a/src/lifecycle/capture/restore.rs
++++ b/src/lifecycle/capture/restore.rs
+@@ -1361,3 +1361,20 @@ mod tests {
+         Ok(())
+     }
+ }
++
++#[cfg(test)]
++#[test]
++#[ignore]
++fn stage_cost() -> Result<()> {
++    let temp = tempfile::tempdir()?;
++    let target = temp.path().join("target");
++    fs::create_dir(&target)?;
++    let source=File::open(std::env::var("ARCHIVE").unwrap())?;
++    let start = std::time::Instant::now();
++    let stage=external_media_stage(&source,Uuid::from_u128(1),target)?;
++    assert_eq!(stage.inventory.len(), std::env::var("COUNT").unwrap().parse::<usize>().unwrap()+2);
++    eprintln!("stage_us={}", start.elapsed().as_micros());
++    eprintln!("{}",fs::read_to_string("/proc/self/io")?);
++    eprintln!("{}",fs::read_to_string("/proc/self/status")?.lines().filter(|s|s.starts_with("Rss") || s.starts_with("VmHWM")).collect::<Vec<_>>().join("\n"));
++    Ok(())
++}
+diff --git a/src/media/maintenance/tests.rs b/src/media/maintenance/tests.rs
+index d4130aa..7cfacd1 100644
+--- a/src/media/maintenance/tests.rs
++++ b/src/media/maintenance/tests.rs
+@@ -51,20 +51,35 @@ async fn mixed_work_cost() -> Result<()> {
+     let app = laravel::Application::configure().create();
+     app.scope(async || {
+         let background = tempfile::tempdir()?;
+-        let rows = fixture(background.path(), 16, 1024 * 1024)?;
++        let param=|key:&str,default:usize|std::env::var(key).ok().map(|s|s.parse::<usize>().unwrap()).unwrap_or(default);
++        let n=param("COUNT",16);
++        let reuse=param("REUSE",16);
++        let bytes=param("BYTES",1048576);
++        let jobs_n=param("JOBS",3);
++        let pages=param("PAGES",128);
++        let rows = fixture(background.path(), n, bytes)?;
++        if reuse<n {
++            for (i,row) in rows.iter().enumerate() {
++                let path=background.path().join(retained_key(row)?.unwrap());
++                fs::remove_file(&path)?;
++                if i%reuse==0 { fs::copy(background.path().join("source"),&path)?; }
++                else { fs::hard_link(background.path().join(retained_key(&rows[i-i%reuse])?.unwrap()),path)?; }
++            }
++        }
++        if jobs_n==0 && pages==0 { return verify_entries(background.path(),&rows); }
+         let image = tempfile::tempdir()?;
+         let source = image.path().join("source.jpg");
+         image::RgbImage::from_pixel(768, 768, image::Rgb([12, 60, 90]))
+             .save(&source)
+             .unwrap();
+         let verify = task::spawn_blocking(move || verify_entries(background.path(), &rows));
+-        let publish = task::spawn(async {
++        let publish = task::spawn(async move { if pages==0 {return Ok::<(),Error>(())}
+             crate::execution::acquire(Uuid::from_u128(2), "publication")
+                 .await
+-                .run(|| -> Result<()> {
++                .run(move || -> Result<()> {
+                     let tmp = tempfile::tempdir()?;
+                     let tree = Tree::new(tmp.path().into())?;
+-                    let changes = (0..128)
++                    let changes = (0..pages)
+                         .map(|n| (format!("/post/{n}"), Artifact::Html(vec![42; 2048])))
+                         .collect();
+                     let stage = tree.stage(None, changes)?;
+@@ -74,7 +89,7 @@ async fn mixed_work_cost() -> Result<()> {
+                 .await?
+         });
+         let mut jobs = Vec::new();
+-        for i in 0..3 {
++        for i in 0..jobs_n as u128 {
+             let source = source.clone();
+             let output = image.path().join(format!("{i}.jpg"));
+             jobs.push(task::spawn(async move {
+diff --git a/src/publication/tree.rs b/src/publication/tree.rs
+index eac5587..145dfe2 100644
+--- a/src/publication/tree.rs
++++ b/src/publication/tree.rs
+@@ -1219,3 +1219,20 @@ mod tests {
+         Ok(())
+     }
+ }
++
++#[test]
++#[ignore]
++fn retained_graph_cost() -> Result<()> {
++    let n=std::env::var("COUNT").unwrap().parse::<usize>().unwrap();
++    let tmp=tempfile::tempdir()?;
++    let tree=Tree::new(tmp.path().into())?;
++    let stage=tree.stage(None,(0..n).map(|i|(format!("/post/{i}"),Artifact::Gone)).collect())?;
++    let expected=stage.nodes.len();
++    let logical=stage.nodes.into_iter().map(|node|(node.id,node.children)).collect::<BTreeMap<_,_>>();
++    let start=std::time::Instant::now();
++    let retained=tree.verify_reachable([stage.root],logical)?;
++    assert_eq!(retained.len(),expected);
++    eprintln!("stage_us={}",start.elapsed().as_micros());
++    eprintln!("{}",fs::read_to_string("/proc/self/status")?.lines().filter(|s|s.starts_with("Rss")||s.starts_with("VmHWM")).collect::<Vec<_>>().join("\n"));
++    Ok(())
++}

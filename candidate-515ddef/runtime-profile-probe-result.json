@@ -1,0 +1,247 @@
+{
+  "qualification": "exploratory same-session alternating EXPLAIN ANALYZE TIMING OFF; simultaneous native jobs; no product candidate change; no acceptance or throughput claim",
+  "original": [
+    {
+      "execution_ms": 1.248,
+      "shared_hits": 288
+    },
+    {
+      "execution_ms": 1.147,
+      "shared_hits": 288
+    },
+    {
+      "execution_ms": 1.121,
+      "shared_hits": 288
+    },
+    {
+      "execution_ms": 1.261,
+      "shared_hits": 288
+    },
+    {
+      "execution_ms": 1.142,
+      "shared_hits": 288
+    },
+    {
+      "execution_ms": 1.193,
+      "shared_hits": 288
+    },
+    {
+      "execution_ms": 1.207,
+      "shared_hits": 288
+    },
+    {
+      "execution_ms": 1.173,
+      "shared_hits": 288
+    },
+    {
+      "execution_ms": 1.11,
+      "shared_hits": 288
+    },
+    {
+      "execution_ms": 1.124,
+      "shared_hits": 288
+    },
+    {
+      "execution_ms": 1.123,
+      "shared_hits": 288
+    },
+    {
+      "execution_ms": 1.245,
+      "shared_hits": 288
+    },
+    {
+      "execution_ms": 1.256,
+      "shared_hits": 288
+    },
+    {
+      "execution_ms": 1.134,
+      "shared_hits": 288
+    },
+    {
+      "execution_ms": 1.199,
+      "shared_hits": 288
+    },
+    {
+      "execution_ms": 1.165,
+      "shared_hits": 288
+    },
+    {
+      "execution_ms": 1.208,
+      "shared_hits": 288
+    },
+    {
+      "execution_ms": 1.26,
+      "shared_hits": 288
+    },
+    {
+      "execution_ms": 1.213,
+      "shared_hits": 288
+    },
+    {
+      "execution_ms": 1.324,
+      "shared_hits": 288
+    },
+    {
+      "execution_ms": 1.2,
+      "shared_hits": 288
+    },
+    {
+      "execution_ms": 1.237,
+      "shared_hits": 288
+    },
+    {
+      "execution_ms": 1.179,
+      "shared_hits": 288
+    },
+    {
+      "execution_ms": 1.285,
+      "shared_hits": 288
+    },
+    {
+      "execution_ms": 1.265,
+      "shared_hits": 288
+    },
+    {
+      "execution_ms": 1.21,
+      "shared_hits": 288
+    },
+    {
+      "execution_ms": 1.154,
+      "shared_hits": 288
+    },
+    {
+      "execution_ms": 1.132,
+      "shared_hits": 288
+    },
+    {
+      "execution_ms": 1.126,
+      "shared_hits": 288
+    },
+    {
+      "execution_ms": 1.2,
+      "shared_hits": 288
+    }
+  ],
+  "alternative": [
+    {
+      "execution_ms": 1.151,
+      "shared_hits": 284
+    },
+    {
+      "execution_ms": 1.491,
+      "shared_hits": 284
+    },
+    {
+      "execution_ms": 1.147,
+      "shared_hits": 284
+    },
+    {
+      "execution_ms": 1.122,
+      "shared_hits": 284
+    },
+    {
+      "execution_ms": 1.13,
+      "shared_hits": 284
+    },
+    {
+      "execution_ms": 1.224,
+      "shared_hits": 284
+    },
+    {
+      "execution_ms": 1.165,
+      "shared_hits": 284
+    },
+    {
+      "execution_ms": 1.192,
+      "shared_hits": 284
+    },
+    {
+      "execution_ms": 1.236,
+      "shared_hits": 284
+    },
+    {
+      "execution_ms": 1.091,
+      "shared_hits": 284
+    },
+    {
+      "execution_ms": 1.343,
+      "shared_hits": 284
+    },
+    {
+      "execution_ms": 1.354,
+      "shared_hits": 284
+    },
+    {
+      "execution_ms": 1.169,
+      "shared_hits": 284
+    },
+    {
+      "execution_ms": 1.302,
+      "shared_hits": 284
+    },
+    {
+      "execution_ms": 1.138,
+      "shared_hits": 284
+    },
+    {
+      "execution_ms": 1.232,
+      "shared_hits": 284
+    },
+    {
+      "execution_ms": 1.161,
+      "shared_hits": 284
+    },
+    {
+      "execution_ms": 1.146,
+      "shared_hits": 284
+    },
+    {
+      "execution_ms": 1.158,
+      "shared_hits": 284
+    },
+    {
+      "execution_ms": 1.238,
+      "shared_hits": 284
+    },
+    {
+      "execution_ms": 1.17,
+      "shared_hits": 284
+    },
+    {
+      "execution_ms": 1.329,
+      "shared_hits": 284
+    },
+    {
+      "execution_ms": 1.279,
+      "shared_hits": 284
+    },
+    {
+      "execution_ms": 1.164,
+      "shared_hits": 284
+    },
+    {
+      "execution_ms": 1.34,
+      "shared_hits": 284
+    },
+    {
+      "execution_ms": 1.233,
+      "shared_hits": 284
+    },
+    {
+      "execution_ms": 1.233,
+      "shared_hits": 284
+    },
+    {
+      "execution_ms": 1.157,
+      "shared_hits": 284
+    },
+    {
+      "execution_ms": 1.183,
+      "shared_hits": 284
+    },
+    {
+      "execution_ms": 1.322,
+      "shared_hits": 284
+    }
+  ]
+}

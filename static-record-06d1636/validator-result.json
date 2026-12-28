@@ -1,0 +1,16 @@
+{
+  "commit": "06d1636b3ead234e615616830af678912abe410e",
+  "configuration": "unchanged candidate adapter; temporary isolated etag on (mtime/size native), if_modified_since off",
+  "first": {
+    "status": 200,
+    "body": "AAAA",
+    "etag": "\"6553f100-4\""
+  },
+  "changed": {
+    "status": 200,
+    "body": "BBBB",
+    "etag": "\"6553f100-4\""
+  },
+  "conditional_after_change": 304,
+  "conditional_after_withdrawal": 410
+}

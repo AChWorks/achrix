@@ -1,0 +1,820 @@
+{
+  "head": "9ea8b589efa01b8aaf4bb7baf00254949a90847b",
+  "adapter_sha256": "a623382728f181017e7fa7d069f3bc3a28c387f450c34bf61a84f52583ffb8d5",
+  "static_sha256": "1d29744225991ded3d3a55b23db5b89ec45e58383db03714642e1208132ad91c",
+  "nginx_sha256": "779c49140d69d6fe7a573a5ca52d8207628fc0acc29c43d0b986aab78fffee50",
+  "module_sha256": "39e97faed2cf541efcc0f88beb70987740291b0b54e93fdd9ed8060d077f1e38",
+  "variants": {
+    "base": "sendfile off; gzip off; gzip_static off;",
+    "sendfile": "sendfile on; gzip off; gzip_static off;",
+    "dynamic": "sendfile on; gzip on; gzip_static off; gzip_vary on; gzip_comp_level 2; gzip_min_length 1024; gzip_types text/css application/javascript application/xml application/json image/svg+xml text/plain;",
+    "precompressed": "sendfile on; gzip off; gzip_static on; gzip_vary on;"
+  },
+  "fixture": "isolated same immutable tree, loopback plain HTTP, one worker/client, warm cache, no live data; actual built app JS/CSS treated as sample compressible public assets, synthetic HTML and PNG; precompressed sidecars are not accepted product format",
+  "samples": {
+    "/article": {
+      "bytes": 15062,
+      "gzip_bytes": 2586,
+      "sha256": "6f27aa663b7a1e836248b397b2cefbe67b999cff87be88e65c6ee1caf591baf7"
+    },
+    "/asset.css": {
+      "bytes": 32712,
+      "gzip_bytes": 7503,
+      "sha256": "86b45817dac1fe0c70e68a78ad102bb716025f591537d78801a7cf9bcd36b50a"
+    },
+    "/asset.js": {
+      "bytes": 441538,
+      "gzip_bytes": 132446,
+      "sha256": "983c8c1195743629a4f6c078f3ce5b74fa8c289e4c4562e7d81ca878ac57070f"
+    },
+    "/icon.svg": {
+      "bytes": 66,
+      "gzip_bytes": 79,
+      "sha256": "e5087e1edb4d2dcf64bc4add9285373b90c823e96ae7d9f16c915036d7e7050e"
+    }
+  },
+  "image_bytes": 787252,
+  "scenarios": {
+    "small_text": [
+      [
+        "/article",
+        "/asset.css"
+      ],
+      500
+    ],
+    "large_text": [
+      [
+        "/asset.js"
+      ],
+      180
+    ],
+    "large_binary": [
+      [
+        "/image.png"
+      ],
+      180
+    ]
+  },
+  "checks": {
+    "base": {
+      "/article identity": {
+        "status": 200,
+        "bytes": 15062,
+        "encoding": null,
+        "vary": null
+      },
+      "/article gzip": {
+        "status": 200,
+        "bytes": 15062,
+        "encoding": null,
+        "vary": null
+      },
+      "/article gzip;q=0": {
+        "status": 200,
+        "bytes": 15062,
+        "encoding": null,
+        "vary": null
+      },
+      "/asset.css identity": {
+        "status": 200,
+        "bytes": 32712,
+        "encoding": null,
+        "vary": null
+      },
+      "/asset.css gzip": {
+        "status": 200,
+        "bytes": 32712,
+        "encoding": null,
+        "vary": null
+      },
+      "/asset.css gzip;q=0": {
+        "status": 200,
+        "bytes": 32712,
+        "encoding": null,
+        "vary": null
+      },
+      "/asset.js identity": {
+        "status": 200,
+        "bytes": 441538,
+        "encoding": null,
+        "vary": null
+      },
+      "/asset.js gzip": {
+        "status": 200,
+        "bytes": 441538,
+        "encoding": null,
+        "vary": null
+      },
+      "/asset.js gzip;q=0": {
+        "status": 200,
+        "bytes": 441538,
+        "encoding": null,
+        "vary": null
+      },
+      "/image.png identity": {
+        "status": 200,
+        "bytes": 787252,
+        "encoding": null,
+        "vary": null
+      },
+      "/image.png gzip": {
+        "status": 200,
+        "bytes": 787252,
+        "encoding": null,
+        "vary": null
+      },
+      "/image.png gzip;q=0": {
+        "status": 200,
+        "bytes": 787252,
+        "encoding": null,
+        "vary": null
+      },
+      "/icon.svg identity": {
+        "status": 200,
+        "bytes": 66,
+        "encoding": null,
+        "vary": null
+      },
+      "/icon.svg gzip": {
+        "status": 200,
+        "bytes": 66,
+        "encoding": null,
+        "vary": null
+      },
+      "/icon.svg gzip;q=0": {
+        "status": 200,
+        "bytes": 66,
+        "encoding": null,
+        "vary": null
+      },
+      "negotiated-range": {
+        "status": 206,
+        "bytes": 38,
+        "encoding": null,
+        "range": "bytes 5-42/441538"
+      }
+    },
+    "sendfile": {
+      "/article identity": {
+        "status": 200,
+        "bytes": 15062,
+        "encoding": null,
+        "vary": null
+      },
+      "/article gzip": {
+        "status": 200,
+        "bytes": 15062,
+        "encoding": null,
+        "vary": null
+      },
+      "/article gzip;q=0": {
+        "status": 200,
+        "bytes": 15062,
+        "encoding": null,
+        "vary": null
+      },
+      "/asset.css identity": {
+        "status": 200,
+        "bytes": 32712,
+        "encoding": null,
+        "vary": null
+      },
+      "/asset.css gzip": {
+        "status": 200,
+        "bytes": 32712,
+        "encoding": null,
+        "vary": null
+      },
+      "/asset.css gzip;q=0": {
+        "status": 200,
+        "bytes": 32712,
+        "encoding": null,
+        "vary": null
+      },
+      "/asset.js identity": {
+        "status": 200,
+        "bytes": 441538,
+        "encoding": null,
+        "vary": null
+      },
+      "/asset.js gzip": {
+        "status": 200,
+        "bytes": 441538,
+        "encoding": null,
+        "vary": null
+      },
+      "/asset.js gzip;q=0": {
+        "status": 200,
+        "bytes": 441538,
+        "encoding": null,
+        "vary": null
+      },
+      "/image.png identity": {
+        "status": 200,
+        "bytes": 787252,
+        "encoding": null,
+        "vary": null
+      },
+      "/image.png gzip": {
+        "status": 200,
+        "bytes": 787252,
+        "encoding": null,
+        "vary": null
+      },
+      "/image.png gzip;q=0": {
+        "status": 200,
+        "bytes": 787252,
+        "encoding": null,
+        "vary": null
+      },
+      "/icon.svg identity": {
+        "status": 200,
+        "bytes": 66,
+        "encoding": null,
+        "vary": null
+      },
+      "/icon.svg gzip": {
+        "status": 200,
+        "bytes": 66,
+        "encoding": null,
+        "vary": null
+      },
+      "/icon.svg gzip;q=0": {
+        "status": 200,
+        "bytes": 66,
+        "encoding": null,
+        "vary": null
+      },
+      "negotiated-range": {
+        "status": 206,
+        "bytes": 38,
+        "encoding": null,
+        "range": "bytes 5-42/441538"
+      }
+    },
+    "dynamic": {
+      "/article identity": {
+        "status": 200,
+        "bytes": 15062,
+        "encoding": null,
+        "vary": "Accept-Encoding"
+      },
+      "/article gzip": {
+        "status": 200,
+        "bytes": 3173,
+        "encoding": "gzip",
+        "vary": "Accept-Encoding"
+      },
+      "/article gzip;q=0": {
+        "status": 200,
+        "bytes": 15062,
+        "encoding": null,
+        "vary": "Accept-Encoding"
+      },
+      "/asset.css identity": {
+        "status": 200,
+        "bytes": 32712,
+        "encoding": null,
+        "vary": "Accept-Encoding"
+      },
+      "/asset.css gzip": {
+        "status": 200,
+        "bytes": 8640,
+        "encoding": "gzip",
+        "vary": "Accept-Encoding"
+      },
+      "/asset.css gzip;q=0": {
+        "status": 200,
+        "bytes": 32712,
+        "encoding": null,
+        "vary": "Accept-Encoding"
+      },
+      "/asset.js identity": {
+        "status": 200,
+        "bytes": 441538,
+        "encoding": null,
+        "vary": "Accept-Encoding"
+      },
+      "/asset.js gzip": {
+        "status": 200,
+        "bytes": 151995,
+        "encoding": "gzip",
+        "vary": "Accept-Encoding"
+      },
+      "/asset.js gzip;q=0": {
+        "status": 200,
+        "bytes": 441538,
+        "encoding": null,
+        "vary": "Accept-Encoding"
+      },
+      "/image.png identity": {
+        "status": 200,
+        "bytes": 787252,
+        "encoding": null,
+        "vary": null
+      },
+      "/image.png gzip": {
+        "status": 200,
+        "bytes": 787252,
+        "encoding": null,
+        "vary": null
+      },
+      "/image.png gzip;q=0": {
+        "status": 200,
+        "bytes": 787252,
+        "encoding": null,
+        "vary": null
+      },
+      "/icon.svg identity": {
+        "status": 200,
+        "bytes": 66,
+        "encoding": null,
+        "vary": null
+      },
+      "/icon.svg gzip": {
+        "status": 200,
+        "bytes": 66,
+        "encoding": null,
+        "vary": null
+      },
+      "/icon.svg gzip;q=0": {
+        "status": 200,
+        "bytes": 66,
+        "encoding": null,
+        "vary": null
+      },
+      "negotiated-range": {
+        "status": 200,
+        "bytes": 151995,
+        "encoding": "gzip",
+        "range": null
+      }
+    },
+    "precompressed": {
+      "/article identity": {
+        "status": 200,
+        "bytes": 15062,
+        "encoding": null,
+        "vary": "Accept-Encoding"
+      },
+      "/article gzip": {
+        "status": 200,
+        "bytes": 2586,
+        "encoding": "gzip",
+        "vary": "Accept-Encoding"
+      },
+      "/article gzip;q=0": {
+        "status": 200,
+        "bytes": 15062,
+        "encoding": null,
+        "vary": "Accept-Encoding"
+      },
+      "/asset.css identity": {
+        "status": 200,
+        "bytes": 32712,
+        "encoding": null,
+        "vary": "Accept-Encoding"
+      },
+      "/asset.css gzip": {
+        "status": 200,
+        "bytes": 7503,
+        "encoding": "gzip",
+        "vary": "Accept-Encoding"
+      },
+      "/asset.css gzip;q=0": {
+        "status": 200,
+        "bytes": 32712,
+        "encoding": null,
+        "vary": "Accept-Encoding"
+      },
+      "/asset.js identity": {
+        "status": 200,
+        "bytes": 441538,
+        "encoding": null,
+        "vary": "Accept-Encoding"
+      },
+      "/asset.js gzip": {
+        "status": 200,
+        "bytes": 132446,
+        "encoding": "gzip",
+        "vary": "Accept-Encoding"
+      },
+      "/asset.js gzip;q=0": {
+        "status": 200,
+        "bytes": 441538,
+        "encoding": null,
+        "vary": "Accept-Encoding"
+      },
+      "/image.png identity": {
+        "status": 200,
+        "bytes": 787252,
+        "encoding": null,
+        "vary": null
+      },
+      "/image.png gzip": {
+        "status": 200,
+        "bytes": 787252,
+        "encoding": null,
+        "vary": null
+      },
+      "/image.png gzip;q=0": {
+        "status": 200,
+        "bytes": 787252,
+        "encoding": null,
+        "vary": null
+      },
+      "/icon.svg identity": {
+        "status": 200,
+        "bytes": 66,
+        "encoding": null,
+        "vary": "Accept-Encoding"
+      },
+      "/icon.svg gzip": {
+        "status": 200,
+        "bytes": 79,
+        "encoding": "gzip",
+        "vary": "Accept-Encoding"
+      },
+      "/icon.svg gzip;q=0": {
+        "status": 200,
+        "bytes": 66,
+        "encoding": null,
+        "vary": "Accept-Encoding"
+      },
+      "negotiated-range": {
+        "status": 206,
+        "bytes": 38,
+        "encoding": "gzip",
+        "range": "bytes 5-42/132446"
+      }
+    }
+  },
+  "results": {
+    "small_text": [
+      {
+        "base": {
+          "cpu_us_per_request": 100.0,
+          "body_bytes_per_request": 23887.0,
+          "median_ms": 0.2526,
+          "wall_seconds": 0.130712748,
+          "gzip_responses": 0
+        },
+        "sendfile": {
+          "cpu_us_per_request": 120.0,
+          "body_bytes_per_request": 23887.0,
+          "median_ms": 0.2428,
+          "wall_seconds": 0.123604994,
+          "gzip_responses": 0
+        },
+        "dynamic": {
+          "cpu_us_per_request": 320.0,
+          "body_bytes_per_request": 5906.5,
+          "median_ms": 0.4848,
+          "wall_seconds": 0.234494745,
+          "gzip_responses": 500
+        },
+        "precompressed": {
+          "cpu_us_per_request": 100.0,
+          "body_bytes_per_request": 5044.5,
+          "median_ms": 0.239,
+          "wall_seconds": 0.124197794,
+          "gzip_responses": 500
+        }
+      },
+      {
+        "sendfile": {
+          "cpu_us_per_request": 100.0,
+          "body_bytes_per_request": 23887.0,
+          "median_ms": 0.2206,
+          "wall_seconds": 0.114462648,
+          "gzip_responses": 0
+        },
+        "dynamic": {
+          "cpu_us_per_request": 300.0,
+          "body_bytes_per_request": 5906.5,
+          "median_ms": 0.4834,
+          "wall_seconds": 0.229458196,
+          "gzip_responses": 500
+        },
+        "precompressed": {
+          "cpu_us_per_request": 100.0,
+          "body_bytes_per_request": 5044.5,
+          "median_ms": 0.2352,
+          "wall_seconds": 0.122197022,
+          "gzip_responses": 500
+        },
+        "base": {
+          "cpu_us_per_request": 120.0,
+          "body_bytes_per_request": 23887.0,
+          "median_ms": 0.2254,
+          "wall_seconds": 0.115530356,
+          "gzip_responses": 0
+        }
+      },
+      {
+        "dynamic": {
+          "cpu_us_per_request": 280.0,
+          "body_bytes_per_request": 5906.5,
+          "median_ms": 0.4817,
+          "wall_seconds": 0.226584829,
+          "gzip_responses": 500
+        },
+        "precompressed": {
+          "cpu_us_per_request": 120.0,
+          "body_bytes_per_request": 5044.5,
+          "median_ms": 0.2264,
+          "wall_seconds": 0.117480136,
+          "gzip_responses": 500
+        },
+        "base": {
+          "cpu_us_per_request": 100.0,
+          "body_bytes_per_request": 23887.0,
+          "median_ms": 0.2246,
+          "wall_seconds": 0.115442625,
+          "gzip_responses": 0
+        },
+        "sendfile": {
+          "cpu_us_per_request": 100.0,
+          "body_bytes_per_request": 23887.0,
+          "median_ms": 0.2327,
+          "wall_seconds": 0.120439284,
+          "gzip_responses": 0
+        }
+      },
+      {
+        "precompressed": {
+          "cpu_us_per_request": 120.0,
+          "body_bytes_per_request": 5044.5,
+          "median_ms": 0.226,
+          "wall_seconds": 0.118289,
+          "gzip_responses": 500
+        },
+        "base": {
+          "cpu_us_per_request": 120.0,
+          "body_bytes_per_request": 23887.0,
+          "median_ms": 0.2293,
+          "wall_seconds": 0.119390527,
+          "gzip_responses": 0
+        },
+        "sendfile": {
+          "cpu_us_per_request": 100.0,
+          "body_bytes_per_request": 23887.0,
+          "median_ms": 0.2413,
+          "wall_seconds": 0.124506469,
+          "gzip_responses": 0
+        },
+        "dynamic": {
+          "cpu_us_per_request": 340.0,
+          "body_bytes_per_request": 5906.5,
+          "median_ms": 0.487,
+          "wall_seconds": 0.24101846,
+          "gzip_responses": 500
+        }
+      }
+    ],
+    "large_text": [
+      {
+        "base": {
+          "cpu_us_per_request": 277.78,
+          "body_bytes_per_request": 441538.0,
+          "median_ms": 0.3736,
+          "wall_seconds": 0.070791551,
+          "gzip_responses": 0
+        },
+        "sendfile": {
+          "cpu_us_per_request": 111.11,
+          "body_bytes_per_request": 441538.0,
+          "median_ms": 0.2713,
+          "wall_seconds": 0.051230018,
+          "gzip_responses": 0
+        },
+        "dynamic": {
+          "cpu_us_per_request": 5888.89,
+          "body_bytes_per_request": 151995.0,
+          "median_ms": 5.8872,
+          "wall_seconds": 1.085690732,
+          "gzip_responses": 180
+        },
+        "precompressed": {
+          "cpu_us_per_request": 111.11,
+          "body_bytes_per_request": 132446.0,
+          "median_ms": 0.2808,
+          "wall_seconds": 0.051934259,
+          "gzip_responses": 180
+        }
+      },
+      {
+        "sendfile": {
+          "cpu_us_per_request": 166.67,
+          "body_bytes_per_request": 441538.0,
+          "median_ms": 0.3229,
+          "wall_seconds": 0.060007518,
+          "gzip_responses": 0
+        },
+        "dynamic": {
+          "cpu_us_per_request": 5888.89,
+          "body_bytes_per_request": 151995.0,
+          "median_ms": 6.0265,
+          "wall_seconds": 1.092426769,
+          "gzip_responses": 180
+        },
+        "precompressed": {
+          "cpu_us_per_request": 166.67,
+          "body_bytes_per_request": 132446.0,
+          "median_ms": 0.3023,
+          "wall_seconds": 0.056239958,
+          "gzip_responses": 180
+        },
+        "base": {
+          "cpu_us_per_request": 500.0,
+          "body_bytes_per_request": 441538.0,
+          "median_ms": 0.5049,
+          "wall_seconds": 0.096207948,
+          "gzip_responses": 0
+        }
+      },
+      {
+        "dynamic": {
+          "cpu_us_per_request": 6111.11,
+          "body_bytes_per_request": 151995.0,
+          "median_ms": 6.136,
+          "wall_seconds": 1.117721533,
+          "gzip_responses": 180
+        },
+        "precompressed": {
+          "cpu_us_per_request": 166.67,
+          "body_bytes_per_request": 132446.0,
+          "median_ms": 0.2881,
+          "wall_seconds": 0.053278231,
+          "gzip_responses": 180
+        },
+        "base": {
+          "cpu_us_per_request": 388.89,
+          "body_bytes_per_request": 441538.0,
+          "median_ms": 0.4543,
+          "wall_seconds": 0.087597027,
+          "gzip_responses": 0
+        },
+        "sendfile": {
+          "cpu_us_per_request": 166.67,
+          "body_bytes_per_request": 441538.0,
+          "median_ms": 0.3134,
+          "wall_seconds": 0.05828577,
+          "gzip_responses": 0
+        }
+      },
+      {
+        "precompressed": {
+          "cpu_us_per_request": 166.67,
+          "body_bytes_per_request": 132446.0,
+          "median_ms": 0.3095,
+          "wall_seconds": 0.05636078,
+          "gzip_responses": 180
+        },
+        "base": {
+          "cpu_us_per_request": 500.0,
+          "body_bytes_per_request": 441538.0,
+          "median_ms": 0.4786,
+          "wall_seconds": 0.092749192,
+          "gzip_responses": 0
+        },
+        "sendfile": {
+          "cpu_us_per_request": 333.33,
+          "body_bytes_per_request": 441538.0,
+          "median_ms": 0.3658,
+          "wall_seconds": 0.070163661,
+          "gzip_responses": 0
+        },
+        "dynamic": {
+          "cpu_us_per_request": 6000.0,
+          "body_bytes_per_request": 151995.0,
+          "median_ms": 6.124,
+          "wall_seconds": 1.10879399,
+          "gzip_responses": 180
+        }
+      }
+    ],
+    "large_binary": [
+      {
+        "base": {
+          "cpu_us_per_request": 722.22,
+          "body_bytes_per_request": 787252.0,
+          "median_ms": 0.7151,
+          "wall_seconds": 0.140138269,
+          "gzip_responses": 0
+        },
+        "sendfile": {
+          "cpu_us_per_request": 277.78,
+          "body_bytes_per_request": 787252.0,
+          "median_ms": 0.3522,
+          "wall_seconds": 0.070078711,
+          "gzip_responses": 0
+        },
+        "dynamic": {
+          "cpu_us_per_request": 222.22,
+          "body_bytes_per_request": 787252.0,
+          "median_ms": 0.3258,
+          "wall_seconds": 0.060032829,
+          "gzip_responses": 0
+        },
+        "precompressed": {
+          "cpu_us_per_request": 222.22,
+          "body_bytes_per_request": 787252.0,
+          "median_ms": 0.3455,
+          "wall_seconds": 0.063380313,
+          "gzip_responses": 0
+        }
+      },
+      {
+        "sendfile": {
+          "cpu_us_per_request": 277.78,
+          "body_bytes_per_request": 787252.0,
+          "median_ms": 0.3497,
+          "wall_seconds": 0.064062314,
+          "gzip_responses": 0
+        },
+        "dynamic": {
+          "cpu_us_per_request": 277.78,
+          "body_bytes_per_request": 787252.0,
+          "median_ms": 0.3619,
+          "wall_seconds": 0.066235668,
+          "gzip_responses": 0
+        },
+        "precompressed": {
+          "cpu_us_per_request": 277.78,
+          "body_bytes_per_request": 787252.0,
+          "median_ms": 0.372,
+          "wall_seconds": 0.068141029,
+          "gzip_responses": 0
+        },
+        "base": {
+          "cpu_us_per_request": 666.67,
+          "body_bytes_per_request": 787252.0,
+          "median_ms": 0.7498,
+          "wall_seconds": 0.139084361,
+          "gzip_responses": 0
+        }
+      },
+      {
+        "dynamic": {
+          "cpu_us_per_request": 277.78,
+          "body_bytes_per_request": 787252.0,
+          "median_ms": 0.3581,
+          "wall_seconds": 0.065691109,
+          "gzip_responses": 0
+        },
+        "precompressed": {
+          "cpu_us_per_request": 277.78,
+          "body_bytes_per_request": 787252.0,
+          "median_ms": 0.3559,
+          "wall_seconds": 0.067430047,
+          "gzip_responses": 0
+        },
+        "base": {
+          "cpu_us_per_request": 611.11,
+          "body_bytes_per_request": 787252.0,
+          "median_ms": 0.6707,
+          "wall_seconds": 0.122307663,
+          "gzip_responses": 0
+        },
+        "sendfile": {
+          "cpu_us_per_request": 222.22,
+          "body_bytes_per_request": 787252.0,
+          "median_ms": 0.3415,
+          "wall_seconds": 0.062206334,
+          "gzip_responses": 0
+        }
+      },
+      {
+        "precompressed": {
+          "cpu_us_per_request": 222.22,
+          "body_bytes_per_request": 787252.0,
+          "median_ms": 0.3427,
+          "wall_seconds": 0.062451418,
+          "gzip_responses": 0
+        },
+        "base": {
+          "cpu_us_per_request": 666.67,
+          "body_bytes_per_request": 787252.0,
+          "median_ms": 0.7169,
+          "wall_seconds": 0.130500944,
+          "gzip_responses": 0
+        },
+        "sendfile": {
+          "cpu_us_per_request": 277.78,
+          "body_bytes_per_request": 787252.0,
+          "median_ms": 0.35,
+          "wall_seconds": 0.063528284,
+          "gzip_responses": 0
+        },
+        "dynamic": {
+          "cpu_us_per_request": 222.22,
+          "body_bytes_per_request": 787252.0,
+          "median_ms": 0.3234,
+          "wall_seconds": 0.059285787,
+          "gzip_responses": 0
+        }
+      }
+    ]
+  }
+}

@@ -1,0 +1,144 @@
+
+running 1 test
+allocation true 231 70301 150821 74045
+stage_us=12293
+VmHWM:	   30736 kB
+RssAnon:	    3864 kB
+RssFile:	   26872 kB
+RssShmem:	       0 kB
+test publication::tree::retained_graph_cost ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 46 filtered out; finished in 0.04s
+
+
+running 1 test
+allocation false 231 70301 80479 11393
+stage_us=12983
+VmHWM:	   30848 kB
+RssAnon:	    3844 kB
+RssFile:	   27004 kB
+RssShmem:	       0 kB
+test publication::tree::retained_graph_cost ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 46 filtered out; finished in 0.04s
+
+
+running 1 test
+allocation false 231 70301 80479 10697
+stage_us=39891
+VmHWM:	   30992 kB
+RssAnon:	    3836 kB
+RssFile:	   27156 kB
+RssShmem:	       0 kB
+test publication::tree::retained_graph_cost ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 46 filtered out; finished in 0.08s
+
+
+running 1 test
+allocation true 231 70301 150821 74045
+stage_us=22807
+VmHWM:	   31192 kB
+RssAnon:	    3868 kB
+RssFile:	   27324 kB
+RssShmem:	       0 kB
+test publication::tree::retained_graph_cost ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 46 filtered out; finished in 0.06s
+
+
+running 1 test
+allocation true 4234 568963 1369929 655387
+stage_us=404680
+VmHWM:	   33584 kB
+RssAnon:	    6328 kB
+RssFile:	   27256 kB
+RssShmem:	       0 kB
+test publication::tree::retained_graph_cost ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 46 filtered out; finished in 1.10s
+
+
+running 1 test
+allocation false 4234 568963 593755 122953
+stage_us=388504
+VmHWM:	   33384 kB
+RssAnon:	    6332 kB
+RssFile:	   27052 kB
+RssShmem:	       0 kB
+test publication::tree::retained_graph_cost ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 46 filtered out; finished in 1.36s
+
+
+running 1 test
+allocation false 4234 568963 593755 122161
+stage_us=568222
+VmHWM:	   33484 kB
+RssAnon:	    6328 kB
+RssFile:	   27156 kB
+RssShmem:	       0 kB
+test publication::tree::retained_graph_cost ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 46 filtered out; finished in 1.36s
+
+
+running 1 test
+allocation true 4234 568963 1365113 652195
+stage_us=867447
+VmHWM:	   33236 kB
+RssAnon:	    6332 kB
+RssFile:	   26904 kB
+RssShmem:	       0 kB
+test publication::tree::retained_graph_cost ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 46 filtered out; finished in 2.00s
+
+
+running 1 test
+allocation true 7985 1005537 2450125 1173849
+stage_us=887047
+VmHWM:	   35556 kB
+RssAnon:	    8584 kB
+RssFile:	   26972 kB
+RssShmem:	       0 kB
+test publication::tree::retained_graph_cost ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 46 filtered out; finished in 2.40s
+
+
+running 1 test
+allocation false 7985 1005537 1030329 230409
+stage_us=1037065
+VmHWM:	   36224 kB
+RssAnon:	    8580 kB
+RssFile:	   27644 kB
+RssShmem:	       0 kB
+test publication::tree::retained_graph_cost ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 46 filtered out; finished in 3.03s
+
+
+running 1 test
+allocation false 7985 1005537 1030329 229305
+stage_us=1136236
+VmHWM:	   35780 kB
+RssAnon:	    8580 kB
+RssFile:	   27200 kB
+RssShmem:	       0 kB
+test publication::tree::retained_graph_cost ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 46 filtered out; finished in 3.06s
+
+
+running 1 test
+allocation true 7985 1005537 2445421 1170825
+stage_us=717345
+VmHWM:	   35956 kB
+RssAnon:	    8580 kB
+RssFile:	   27376 kB
+RssShmem:	       0 kB
+test publication::tree::retained_graph_cost ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 46 filtered out; finished in 2.51s
+

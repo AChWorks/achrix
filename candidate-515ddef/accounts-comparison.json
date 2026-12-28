@@ -1,0 +1,110 @@
+{
+  "a/accounts": {
+    "before": {
+      "median_ms": 11.57,
+      "p95_ms": 13.412,
+      "sql_per_request": 39.0,
+      "sql_ms_per_request": 3.753,
+      "admissions_per_request": 3.0,
+      "pss_kib": 36162
+    },
+    "after": {
+      "median_ms": 9.273,
+      "p95_ms": 9.858,
+      "sql_per_request": 30.0,
+      "sql_ms_per_request": 2.624,
+      "admissions_per_request": 2.0,
+      "pss_kib": 35795
+    }
+  },
+  "b/accounts": {
+    "before": {
+      "median_ms": 12.706,
+      "p95_ms": 16.721,
+      "sql_per_request": 48.0,
+      "sql_ms_per_request": 4.031,
+      "admissions_per_request": 3.0,
+      "pss_kib": 36206
+    },
+    "after": {
+      "median_ms": 10.694,
+      "p95_ms": 11.539,
+      "sql_per_request": 39.0,
+      "sql_ms_per_request": 2.827,
+      "admissions_per_request": 2.0,
+      "pss_kib": 35823
+    }
+  },
+  "b/shared-admin/accounts": {
+    "before": {
+      "median_ms": 14.68,
+      "p95_ms": 16.525,
+      "sql_per_request": 65.067,
+      "sql_ms_per_request": 4.03,
+      "admissions_per_request": 3.0,
+      "pss_kib": 36270
+    },
+    "after": {
+      "median_ms": 11.291,
+      "p95_ms": 12.388,
+      "sql_per_request": 56.067,
+      "sql_ms_per_request": 2.67,
+      "admissions_per_request": 2.0,
+      "pss_kib": 35879
+    }
+  },
+  "c/accounts": {
+    "before": {
+      "median_ms": 12.215,
+      "p95_ms": 13.293,
+      "sql_per_request": 39.0,
+      "sql_ms_per_request": 3.671,
+      "admissions_per_request": 3.0,
+      "pss_kib": 36210
+    },
+    "after": {
+      "median_ms": 9.38,
+      "p95_ms": 9.917,
+      "sql_per_request": 30.0,
+      "sql_ms_per_request": 2.617,
+      "admissions_per_request": 2.0,
+      "pss_kib": 35835
+    }
+  },
+  "control/accounts": {
+    "before": {
+      "median_ms": 7.354,
+      "p95_ms": 8.096,
+      "sql_per_request": 52.0,
+      "sql_ms_per_request": 0.373,
+      "admissions_per_request": 0.0,
+      "pss_kib": 36218
+    },
+    "after": {
+      "median_ms": 5.949,
+      "p95_ms": 6.77,
+      "sql_per_request": 36.067,
+      "sql_ms_per_request": 0.28,
+      "admissions_per_request": 0.0,
+      "pss_kib": 35839
+    }
+  },
+  "control/selected-b/accounts": {
+    "before": {
+      "median_ms": 12.299,
+      "p95_ms": 14.228,
+      "sql_per_request": 73.133,
+      "sql_ms_per_request": 1.886,
+      "admissions_per_request": 1.0,
+      "pss_kib": 36246
+    },
+    "after": {
+      "median_ms": 11.421,
+      "p95_ms": 13.663,
+      "sql_per_request": 65.0,
+      "sql_ms_per_request": 1.981,
+      "admissions_per_request": 1.0,
+      "pss_kib": 35863
+    }
+  }
+}

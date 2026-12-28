@@ -1,0 +1,80 @@
+--- a/src/sites/ownership.rs
++++ b/src/sites/ownership.rs
+@@ -735,6 +735,14 @@
+     })
+ }
+ 
++// Disposable benchmark instrumentation; never intended for production.
++pub static BENCH_OLD_CONTROL: std::sync::atomic::AtomicBool =
++    std::sync::atomic::AtomicBool::new(false);
++pub static BENCH_OLD_CALLS: std::sync::atomic::AtomicUsize =
++    std::sync::atomic::AtomicUsize::new(0);
++pub static BENCH_NEW_CALLS: std::sync::atomic::AtomicUsize =
++    std::sync::atomic::AtomicUsize::new(0);
++
+ pub async fn verify_ready(topology: &Topology, scope: Scope) -> Result<()> {
+     match scope {
+         Scope::Site(site) => {
+@@ -748,7 +756,22 @@
+             let connection = resolved.connection(scope)?;
+             require_ready(&connection, &resolved, scope, epoch).await
+         }
+-        Scope::Control => require_control_ready(&database_connection(scope)?, topology).await,
++        Scope::Control => {
++            use std::sync::atomic::Ordering::Relaxed;
++            if BENCH_OLD_CONTROL.load(Relaxed) {
++                BENCH_OLD_CALLS.fetch_add(1, Relaxed);
++                require_ready(
++                    &database_connection(scope)?,
++                    topology,
++                    scope,
++                    INITIAL_PLACEMENT_EPOCH,
++                )
++                .await
++            } else {
++                BENCH_NEW_CALLS.fetch_add(1, Relaxed);
++                require_control_ready(&database_connection(scope)?, topology).await
++            }
++        }
+     }
+ }
+ 
+--- a/tests/support/publication_growth.rs
++++ b/tests/support/publication_growth.rs
+@@ -443,7 +443,14 @@
+         let start = Instant::now();
+         let mut intent = review["intent_version"].clone();
+         let generation = review["active_generation"].clone();
++        let mut variants = [0usize; 2];
+         for (index, (n, id, head)) in subset.iter().enumerate() {
++            use app::sites::ownership::{BENCH_NEW_CALLS, BENCH_OLD_CALLS, BENCH_OLD_CONTROL};
++            use std::sync::atomic::Ordering::Relaxed;
++            let old = label == "shared-remainder" && matches!((index / 16) % 4, 1 | 2);
++            BENCH_OLD_CONTROL.store(old, Relaxed);
++            let counts_before = (BENCH_NEW_CALLS.load(Relaxed), BENCH_OLD_CALLS.load(Relaxed));
++            let pair_start = Instant::now();
+             let draft = json!({"operation_id":Uuid::new_v4().to_string(),"content_id":id,"expected_head":head,
+                 "kind":"post","schema_version":1,"title":format!("Growth {n}"),"description":"Synthetic description",
+                 "route":format!("/growth-{n}"),"language":"en","direction":"ltr","document":replacement_doc});
+@@ -480,6 +487,21 @@
+             }
+             selected.assert_ok();
+             intent = selected.json()["intent_version"].clone();
++            let elapsed_us = pair_start.elapsed().as_micros();
++            if label == "shared-remainder" {
++                let counts_after = (BENCH_NEW_CALLS.load(Relaxed), BENCH_OLD_CALLS.load(Relaxed));
++                let new_calls = counts_after.0 - counts_before.0;
++                let old_calls = counts_after.1 - counts_before.1;
++                assert!(if old { old_calls > 0 && new_calls == 0 } else { new_calls > 0 && old_calls == 0 });
++                variants[usize::from(old)] += 1;
++                println!("PAIRED index={index} variant={} elapsed_us={elapsed_us} new_checks={new_calls} old_checks={old_calls}", if old { "old" } else { "new" });
++            }
++        }
++        app::sites::ownership::BENCH_OLD_CONTROL.store(false, std::sync::atomic::Ordering::Relaxed);
++        if label == "shared-remainder" {
++            assert_eq!(variants.iter().sum::<usize>(), subset.len());
++            assert!(variants[0].abs_diff(variants[1]) <= 2);
++            println!("PAIRED totals new={} old={}", variants[0], variants[1]);
+         }
+         println!(
+             "Growth shared changes: {label} selected={} save_select_ms={}",

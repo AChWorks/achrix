@@ -1,0 +1,694 @@
+{
+  "build": {
+    "product": "achrix",
+    "profile": "release",
+    "source_commit": "515ddef6f5360f34a4adc4890769daf95eb6093c",
+    "target": "x86_64-unknown-linux-gnu",
+    "version": "0.1.0"
+  },
+  "cpus": 2,
+  "fixture": "three populated synthetic sites; A/B shared DB + Media, C dedicated DB + site-private Media; each one original and one draft; shared admin created and linked to B via HTTP; six warm sequential Accounts scenarios, not load or capacity",
+  "host": "AI-Dev-Server",
+  "idle_before_login": {
+    "connections": {
+      "bench_control": 1
+    },
+    "cpu_ticks": 0,
+    "pss_kib": 26343,
+    "rss_kib": 28104
+  },
+  "measurements": {
+    "a/accounts": {
+      "app_cpu_ms_per_request": 3.0,
+      "connections": {
+        "bench_control": 1,
+        "bench_dedicated": 1,
+        "bench_shared": 1
+      },
+      "median_ms": 9.273,
+      "n": 30,
+      "p95_ms": 9.858,
+      "pss_kib": 35795,
+      "rss_kib": 37616,
+      "sql": {
+        "bench_control/all": {
+          "calls": 360,
+          "exec_ms": 5.568,
+          "hits": 1950,
+          "reads": 0,
+          "rows": 360
+        },
+        "bench_control/catalog": {
+          "calls": 90,
+          "exec_ms": 0.98,
+          "hits": 180,
+          "reads": 0,
+          "rows": 150
+        },
+        "bench_control/current_data_placement": {
+          "calls": 120,
+          "exec_ms": 3.004,
+          "hits": 1320,
+          "reads": 0,
+          "rows": 120
+        },
+        "bench_control/sessions": {
+          "calls": 90,
+          "exec_ms": 1.56,
+          "hits": 450,
+          "reads": 0,
+          "rows": 90
+        },
+        "bench_control/transaction": {
+          "calls": 60,
+          "exec_ms": 0.024,
+          "hits": 0,
+          "reads": 0,
+          "rows": 0
+        },
+        "bench_shared/accounts_credentials": {
+          "calls": 120,
+          "exec_ms": 7.201,
+          "hits": 360,
+          "reads": 0,
+          "rows": 120
+        },
+        "bench_shared/all": {
+          "calls": 540,
+          "exec_ms": 73.15,
+          "hits": 18120,
+          "reads": 0,
+          "rows": 1020
+        },
+        "bench_shared/migration_history": {
+          "calls": 60,
+          "exec_ms": 0.772,
+          "hits": 60,
+          "reads": 0,
+          "rows": 660
+        },
+        "bench_shared/physical_enrollment_fence": {
+          "calls": 60,
+          "exec_ms": 3.659,
+          "hits": 420,
+          "reads": 0,
+          "rows": 60
+        },
+        "bench_shared/runtime_role_rls_profile": {
+          "calls": 60,
+          "exec_ms": 61.112,
+          "hits": 17280,
+          "reads": 0,
+          "rows": 60
+        },
+        "bench_shared/tenant_context": {
+          "calls": 120,
+          "exec_ms": 0.34,
+          "hits": 0,
+          "reads": 0,
+          "rows": 120
+        },
+        "bench_shared/transaction": {
+          "calls": 120,
+          "exec_ms": 0.068,
+          "hits": 0,
+          "reads": 0,
+          "rows": 0
+        }
+      }
+    },
+    "b/accounts": {
+      "app_cpu_ms_per_request": 3.333,
+      "connections": {
+        "bench_control": 1,
+        "bench_dedicated": 1,
+        "bench_shared": 1
+      },
+      "median_ms": 10.694,
+      "n": 30,
+      "p95_ms": 11.539,
+      "pss_kib": 35823,
+      "rss_kib": 37644,
+      "sql": {
+        "bench_control/all": {
+          "calls": 630,
+          "exec_ms": 8.85,
+          "hits": 2340,
+          "reads": 0,
+          "rows": 780
+        },
+        "bench_control/catalog": {
+          "calls": 120,
+          "exec_ms": 1.033,
+          "hits": 180,
+          "reads": 0,
+          "rows": 150
+        },
+        "bench_control/control_owner_role": {
+          "calls": 60,
+          "exec_ms": 0.563,
+          "hits": 60,
+          "reads": 0,
+          "rows": 60
+        },
+        "bench_control/control_ownership": {
+          "calls": 30,
+          "exec_ms": 0.23,
+          "hits": 60,
+          "reads": 0,
+          "rows": 30
+        },
+        "bench_control/current_data_placement": {
+          "calls": 120,
+          "exec_ms": 3.327,
+          "hits": 1320,
+          "reads": 0,
+          "rows": 120
+        },
+        "bench_control/media": {
+          "calls": 30,
+          "exec_ms": 0.026,
+          "hits": 0,
+          "reads": 0,
+          "rows": 0
+        },
+        "bench_control/other": {
+          "calls": 120,
+          "exec_ms": 1.87,
+          "hits": 270,
+          "reads": 0,
+          "rows": 330
+        },
+        "bench_control/sessions": {
+          "calls": 90,
+          "exec_ms": 1.773,
+          "hits": 450,
+          "reads": 0,
+          "rows": 90
+        },
+        "bench_control/transaction": {
+          "calls": 60,
+          "exec_ms": 0.027,
+          "hits": 0,
+          "reads": 0,
+          "rows": 0
+        },
+        "bench_shared/accounts_credentials": {
+          "calls": 120,
+          "exec_ms": 7.798,
+          "hits": 360,
+          "reads": 0,
+          "rows": 150
+        },
+        "bench_shared/all": {
+          "calls": 540,
+          "exec_ms": 75.953,
+          "hits": 18120,
+          "reads": 0,
+          "rows": 1050
+        },
+        "bench_shared/migration_history": {
+          "calls": 60,
+          "exec_ms": 0.8,
+          "hits": 60,
+          "reads": 0,
+          "rows": 660
+        },
+        "bench_shared/physical_enrollment_fence": {
+          "calls": 60,
+          "exec_ms": 4.033,
+          "hits": 420,
+          "reads": 0,
+          "rows": 60
+        },
+        "bench_shared/runtime_role_rls_profile": {
+          "calls": 60,
+          "exec_ms": 62.887,
+          "hits": 17280,
+          "reads": 0,
+          "rows": 60
+        },
+        "bench_shared/tenant_context": {
+          "calls": 120,
+          "exec_ms": 0.388,
+          "hits": 0,
+          "reads": 0,
+          "rows": 120
+        },
+        "bench_shared/transaction": {
+          "calls": 120,
+          "exec_ms": 0.047,
+          "hits": 0,
+          "reads": 0,
+          "rows": 0
+        }
+      }
+    },
+    "b/shared-admin/accounts": {
+      "app_cpu_ms_per_request": 4.0,
+      "connections": {
+        "bench_control": 1,
+        "bench_dedicated": 1,
+        "bench_shared": 1
+      },
+      "median_ms": 11.291,
+      "n": 30,
+      "p95_ms": 12.388,
+      "pss_kib": 35879,
+      "rss_kib": 37700,
+      "sql": {
+        "bench_control/all": {
+          "calls": 1172,
+          "exec_ms": 11.073,
+          "hits": 3211,
+          "reads": 0,
+          "rows": 1620
+        },
+        "bench_control/catalog": {
+          "calls": 180,
+          "exec_ms": 0.97,
+          "hits": 180,
+          "reads": 0,
+          "rows": 150
+        },
+        "bench_control/control_owner_role": {
+          "calls": 180,
+          "exec_ms": 1.317,
+          "hits": 180,
+          "reads": 0,
+          "rows": 180
+        },
+        "bench_control/control_ownership": {
+          "calls": 90,
+          "exec_ms": 0.529,
+          "hits": 180,
+          "reads": 0,
+          "rows": 90
+        },
+        "bench_control/current_data_placement": {
+          "calls": 120,
+          "exec_ms": 2.836,
+          "hits": 1320,
+          "reads": 0,
+          "rows": 120
+        },
+        "bench_control/media": {
+          "calls": 90,
+          "exec_ms": 0.068,
+          "hits": 0,
+          "reads": 0,
+          "rows": 0
+        },
+        "bench_control/other": {
+          "calls": 361,
+          "exec_ms": 3.707,
+          "hits": 870,
+          "reads": 0,
+          "rows": 990
+        },
+        "bench_control/sessions": {
+          "calls": 91,
+          "exec_ms": 1.624,
+          "hits": 481,
+          "reads": 0,
+          "rows": 90
+        },
+        "bench_control/transaction": {
+          "calls": 60,
+          "exec_ms": 0.022,
+          "hits": 0,
+          "reads": 0,
+          "rows": 0
+        },
+        "bench_shared/accounts_credentials": {
+          "calls": 90,
+          "exec_ms": 5.143,
+          "hits": 240,
+          "reads": 0,
+          "rows": 120
+        },
+        "bench_shared/all": {
+          "calls": 510,
+          "exec_ms": 69.034,
+          "hits": 18000,
+          "reads": 0,
+          "rows": 1020
+        },
+        "bench_shared/migration_history": {
+          "calls": 60,
+          "exec_ms": 0.808,
+          "hits": 60,
+          "reads": 0,
+          "rows": 660
+        },
+        "bench_shared/physical_enrollment_fence": {
+          "calls": 60,
+          "exec_ms": 3.37,
+          "hits": 420,
+          "reads": 0,
+          "rows": 60
+        },
+        "bench_shared/runtime_role_rls_profile": {
+          "calls": 60,
+          "exec_ms": 59.314,
+          "hits": 17280,
+          "reads": 0,
+          "rows": 60
+        },
+        "bench_shared/tenant_context": {
+          "calls": 120,
+          "exec_ms": 0.355,
+          "hits": 0,
+          "reads": 0,
+          "rows": 120
+        },
+        "bench_shared/transaction": {
+          "calls": 120,
+          "exec_ms": 0.044,
+          "hits": 0,
+          "reads": 0,
+          "rows": 0
+        }
+      }
+    },
+    "c/accounts": {
+      "app_cpu_ms_per_request": 2.667,
+      "connections": {
+        "bench_control": 1,
+        "bench_dedicated": 1,
+        "bench_shared": 1
+      },
+      "median_ms": 9.38,
+      "n": 30,
+      "p95_ms": 9.917,
+      "pss_kib": 35835,
+      "rss_kib": 37656,
+      "sql": {
+        "bench_control/all": {
+          "calls": 360,
+          "exec_ms": 6.101,
+          "hits": 1719,
+          "reads": 0,
+          "rows": 360
+        },
+        "bench_control/catalog": {
+          "calls": 90,
+          "exec_ms": 1.023,
+          "hits": 180,
+          "reads": 0,
+          "rows": 150
+        },
+        "bench_control/current_data_placement": {
+          "calls": 120,
+          "exec_ms": 3.049,
+          "hits": 1080,
+          "reads": 0,
+          "rows": 120
+        },
+        "bench_control/sessions": {
+          "calls": 90,
+          "exec_ms": 2.0,
+          "hits": 459,
+          "reads": 0,
+          "rows": 90
+        },
+        "bench_control/transaction": {
+          "calls": 60,
+          "exec_ms": 0.029,
+          "hits": 0,
+          "reads": 0,
+          "rows": 0
+        },
+        "bench_dedicated/accounts_credentials": {
+          "calls": 120,
+          "exec_ms": 6.994,
+          "hits": 360,
+          "reads": 0,
+          "rows": 120
+        },
+        "bench_dedicated/all": {
+          "calls": 540,
+          "exec_ms": 72.399,
+          "hits": 18180,
+          "reads": 0,
+          "rows": 1020
+        },
+        "bench_dedicated/migration_history": {
+          "calls": 60,
+          "exec_ms": 0.797,
+          "hits": 60,
+          "reads": 0,
+          "rows": 660
+        },
+        "bench_dedicated/physical_enrollment_fence": {
+          "calls": 60,
+          "exec_ms": 3.735,
+          "hits": 480,
+          "reads": 0,
+          "rows": 60
+        },
+        "bench_dedicated/runtime_role_rls_profile": {
+          "calls": 60,
+          "exec_ms": 60.438,
+          "hits": 17280,
+          "reads": 0,
+          "rows": 60
+        },
+        "bench_dedicated/tenant_context": {
+          "calls": 120,
+          "exec_ms": 0.375,
+          "hits": 0,
+          "reads": 0,
+          "rows": 120
+        },
+        "bench_dedicated/transaction": {
+          "calls": 120,
+          "exec_ms": 0.061,
+          "hits": 0,
+          "reads": 0,
+          "rows": 0
+        }
+      }
+    },
+    "control/accounts": {
+      "app_cpu_ms_per_request": 2.667,
+      "connections": {
+        "bench_control": 1,
+        "bench_dedicated": 1,
+        "bench_shared": 1
+      },
+      "median_ms": 5.949,
+      "n": 30,
+      "p95_ms": 6.77,
+      "pss_kib": 35839,
+      "rss_kib": 37660,
+      "sql": {
+        "bench_control/accounts_credentials": {
+          "calls": 150,
+          "exec_ms": 1.42,
+          "hits": 420,
+          "reads": 0,
+          "rows": 150
+        },
+        "bench_control/all": {
+          "calls": 1082,
+          "exec_ms": 8.404,
+          "hits": 1984,
+          "reads": 0,
+          "rows": 1530
+        },
+        "bench_control/catalog": {
+          "calls": 120,
+          "exec_ms": 0.376,
+          "hits": 30,
+          "reads": 0,
+          "rows": 90
+        },
+        "bench_control/control_owner_role": {
+          "calls": 180,
+          "exec_ms": 1.286,
+          "hits": 180,
+          "reads": 0,
+          "rows": 180
+        },
+        "bench_control/control_ownership": {
+          "calls": 90,
+          "exec_ms": 0.521,
+          "hits": 180,
+          "reads": 0,
+          "rows": 90
+        },
+        "bench_control/media": {
+          "calls": 90,
+          "exec_ms": 0.085,
+          "hits": 0,
+          "reads": 0,
+          "rows": 0
+        },
+        "bench_control/other": {
+          "calls": 301,
+          "exec_ms": 2.975,
+          "hits": 690,
+          "reads": 0,
+          "rows": 930
+        },
+        "bench_control/sessions": {
+          "calls": 91,
+          "exec_ms": 1.717,
+          "hits": 484,
+          "reads": 0,
+          "rows": 90
+        },
+        "bench_control/transaction": {
+          "calls": 60,
+          "exec_ms": 0.024,
+          "hits": 0,
+          "reads": 0,
+          "rows": 0
+        }
+      }
+    },
+    "control/selected-b/accounts": {
+      "app_cpu_ms_per_request": 4.333,
+      "connections": {
+        "bench_control": 1,
+        "bench_dedicated": 1,
+        "bench_shared": 1
+      },
+      "median_ms": 11.421,
+      "n": 30,
+      "p95_ms": 13.663,
+      "pss_kib": 35863,
+      "rss_kib": 37684,
+      "sql": {
+        "bench_control/accounts_credentials": {
+          "calls": 150,
+          "exec_ms": 1.424,
+          "hits": 480,
+          "reads": 0,
+          "rows": 150
+        },
+        "bench_control/all": {
+          "calls": 1710,
+          "exec_ms": 16.076,
+          "hits": 3540,
+          "reads": 0,
+          "rows": 2460
+        },
+        "bench_control/catalog": {
+          "calls": 240,
+          "exec_ms": 0.915,
+          "hits": 150,
+          "reads": 0,
+          "rows": 150
+        },
+        "bench_control/control_owner_role": {
+          "calls": 300,
+          "exec_ms": 2.595,
+          "hits": 300,
+          "reads": 0,
+          "rows": 300
+        },
+        "bench_control/control_ownership": {
+          "calls": 150,
+          "exec_ms": 1.076,
+          "hits": 300,
+          "reads": 0,
+          "rows": 150
+        },
+        "bench_control/current_data_placement": {
+          "calls": 60,
+          "exec_ms": 1.66,
+          "hits": 660,
+          "reads": 0,
+          "rows": 60
+        },
+        "bench_control/media": {
+          "calls": 150,
+          "exec_ms": 0.162,
+          "hits": 0,
+          "reads": 0,
+          "rows": 0
+        },
+        "bench_control/other": {
+          "calls": 510,
+          "exec_ms": 6.15,
+          "hits": 1170,
+          "reads": 0,
+          "rows": 1560
+        },
+        "bench_control/sessions": {
+          "calls": 90,
+          "exec_ms": 2.07,
+          "hits": 480,
+          "reads": 0,
+          "rows": 90
+        },
+        "bench_control/transaction": {
+          "calls": 60,
+          "exec_ms": 0.025,
+          "hits": 0,
+          "reads": 0,
+          "rows": 0
+        },
+        "bench_shared/accounts_credentials": {
+          "calls": 30,
+          "exec_ms": 3.306,
+          "hits": 120,
+          "reads": 0,
+          "rows": 60
+        },
+        "bench_shared/all": {
+          "calls": 240,
+          "exec_ms": 43.349,
+          "hits": 9000,
+          "reads": 0,
+          "rows": 510
+        },
+        "bench_shared/migration_history": {
+          "calls": 30,
+          "exec_ms": 0.455,
+          "hits": 30,
+          "reads": 0,
+          "rows": 330
+        },
+        "bench_shared/physical_enrollment_fence": {
+          "calls": 30,
+          "exec_ms": 2.238,
+          "hits": 210,
+          "reads": 0,
+          "rows": 30
+        },
+        "bench_shared/runtime_role_rls_profile": {
+          "calls": 30,
+          "exec_ms": 37.136,
+          "hits": 8640,
+          "reads": 0,
+          "rows": 30
+        },
+        "bench_shared/tenant_context": {
+          "calls": 60,
+          "exec_ms": 0.189,
+          "hits": 0,
+          "reads": 0,
+          "rows": 60
+        },
+        "bench_shared/transaction": {
+          "calls": 60,
+          "exec_ms": 0.026,
+          "hits": 0,
+          "reads": 0,
+          "rows": 0
+        }
+      }
+    }
+  },
+  "memory_kib": 3917636,
+  "pg_settings": {
+    "max_connections": "100",
+    "pg_stat_statements.track": "top",
+    "shared_buffers": "128MB",
+    "track_io_timing": "off"
+  },
+  "postgres": "17.12 (Debian 17.12-0+deb13u1)"
+}

@@ -1,0 +1,36 @@
+diff --git a/src/lifecycle/capture/restore.rs b/src/lifecycle/capture/restore.rs
+index 3f1fb3a..4ae4c01 100644
+--- a/src/lifecycle/capture/restore.rs
++++ b/src/lifecycle/capture/restore.rs
+@@ -1299,3 +1299,20 @@ mod tests {
+         Ok(())
+     }
+ }
++
++#[cfg(test)]
++#[test]
++#[ignore]
++fn stage_cost() -> Result<()> {
++    let temp = tempfile::tempdir()?;
++    let target = temp.path().join("target");
++    fs::create_dir(&target)?;
++    let source=File::open(std::env::var("ARCHIVE").unwrap())?;
++    let start = std::time::Instant::now();
++    let stage=external_media_stage(&source,Uuid::from_u128(1),target)?;
++    assert_eq!(stage.inventory.len(), std::env::var("COUNT").unwrap().parse::<usize>().unwrap()+2);
++    eprintln!("stage_us={}", start.elapsed().as_micros());
++    eprintln!("{}",fs::read_to_string("/proc/self/io")?);
++    eprintln!("{}",fs::read_to_string("/proc/self/status")?.lines().filter(|s|s.starts_with("Rss") || s.starts_with("VmHWM")).collect::<Vec<_>>().join("\n"));
++    Ok(())
++}
+diff --git a/src/media/maintenance.rs b/src/media/maintenance.rs
+index 5633084..e985026 100644
+--- a/src/media/maintenance.rs
++++ b/src/media/maintenance.rs
+@@ -335,3 +335,6 @@ pub async fn reclaim_pool(pool: Uuid) -> Result<usize> {
+     };
+     task::spawn_blocking(move || super::objects::Domain::sweep(&root, domain)).await?
+ }
++
++#[cfg(test)]
++mod tests;

@@ -1,0 +1,236 @@
+{
+  "a/accounts": {
+    "before": {
+      "median_ms": 12.912,
+      "p95_ms": 15.807,
+      "sql_per_request": 39.0,
+      "sql_ms_per_request": 3.987,
+      "admissions_per_request": 3.0,
+      "pss_kib": 35927
+    },
+    "after": {
+      "median_ms": 9.284,
+      "p95_ms": 10.331,
+      "sql_per_request": 30.0,
+      "sql_ms_per_request": 2.542,
+      "admissions_per_request": 2.0,
+      "pss_kib": 35930
+    }
+  },
+  "a/media": {
+    "before": {
+      "median_ms": 9.795,
+      "p95_ms": 10.997,
+      "sql_per_request": 31.0,
+      "sql_ms_per_request": 2.911,
+      "admissions_per_request": 2.0,
+      "pss_kib": 35875
+    },
+    "after": {
+      "median_ms": 9.493,
+      "p95_ms": 10.646,
+      "sql_per_request": 31.0,
+      "sql_ms_per_request": 2.882,
+      "admissions_per_request": 2.0,
+      "pss_kib": 35922
+    }
+  },
+  "a/operations": {
+    "before": {
+      "median_ms": 12.249,
+      "p95_ms": 15.379,
+      "sql_per_request": 41.0,
+      "sql_ms_per_request": 4.021,
+      "admissions_per_request": 3.0,
+      "pss_kib": 36043
+    },
+    "after": {
+      "median_ms": 13.138,
+      "p95_ms": 15.003,
+      "sql_per_request": 41.0,
+      "sql_ms_per_request": 3.769,
+      "admissions_per_request": 3.0,
+      "pss_kib": 35942
+    }
+  },
+  "a/original": {
+    "before": {
+      "median_ms": 8.389,
+      "p95_ms": 10.143,
+      "sql_per_request": 31.0,
+      "sql_ms_per_request": 2.597,
+      "admissions_per_request": 2.0,
+      "pss_kib": 36051
+    },
+    "after": {
+      "median_ms": 8.795,
+      "p95_ms": 9.508,
+      "sql_per_request": 31.0,
+      "sql_ms_per_request": 2.556,
+      "admissions_per_request": 2.0,
+      "pss_kib": 35962
+    }
+  },
+  "a/overview": {
+    "before": {
+      "median_ms": 14.765,
+      "p95_ms": 15.568,
+      "sql_per_request": 61.0,
+      "sql_ms_per_request": 4.191,
+      "admissions_per_request": 3.0,
+      "pss_kib": 35707
+    },
+    "after": {
+      "median_ms": 13.417,
+      "p95_ms": 14.392,
+      "sql_per_request": 61.0,
+      "sql_ms_per_request": 4.157,
+      "admissions_per_request": 3.0,
+      "pss_kib": 35838
+    }
+  },
+  "a/posts": {
+    "before": {
+      "median_ms": 9.95,
+      "p95_ms": 11.185,
+      "sql_per_request": 31.0,
+      "sql_ms_per_request": 2.731,
+      "admissions_per_request": 2.0,
+      "pss_kib": 35851
+    },
+    "after": {
+      "median_ms": 9.296,
+      "p95_ms": 11.043,
+      "sql_per_request": 31.0,
+      "sql_ms_per_request": 2.889,
+      "admissions_per_request": 2.0,
+      "pss_kib": 35922
+    }
+  },
+  "a/publication": {
+    "before": {
+      "median_ms": 10.451,
+      "p95_ms": 12.097,
+      "sql_per_request": 39.0,
+      "sql_ms_per_request": 3.031,
+      "admissions_per_request": 2.0,
+      "pss_kib": 35899
+    },
+    "after": {
+      "median_ms": 11.646,
+      "p95_ms": 12.054,
+      "sql_per_request": 39.133,
+      "sql_ms_per_request": 2.96,
+      "admissions_per_request": 2.0,
+      "pss_kib": 35926
+    }
+  },
+  "a/settings": {
+    "before": {
+      "median_ms": 13.667,
+      "p95_ms": 15.192,
+      "sql_per_request": 46.133,
+      "sql_ms_per_request": 3.953,
+      "admissions_per_request": 3.0,
+      "pss_kib": 35967
+    },
+    "after": {
+      "median_ms": 14.443,
+      "p95_ms": 14.994,
+      "sql_per_request": 46.0,
+      "sql_ms_per_request": 4.117,
+      "admissions_per_request": 3.0,
+      "pss_kib": 35942
+    }
+  },
+  "a/themes": {
+    "before": {
+      "median_ms": 10.999,
+      "p95_ms": 12.734,
+      "sql_per_request": 33.0,
+      "sql_ms_per_request": 3.239,
+      "admissions_per_request": 2.0,
+      "pss_kib": 35887
+    },
+    "after": {
+      "median_ms": 9.64,
+      "p95_ms": 11.25,
+      "sql_per_request": 33.267,
+      "sql_ms_per_request": 2.743,
+      "admissions_per_request": 2.0,
+      "pss_kib": 35926
+    }
+  },
+  "b/overview": {
+    "before": {
+      "median_ms": 17.698,
+      "p95_ms": 19.52,
+      "sql_per_request": 61.0,
+      "sql_ms_per_request": 5.091,
+      "admissions_per_request": 3.0,
+      "pss_kib": 35763
+    },
+    "after": {
+      "median_ms": 13.418,
+      "p95_ms": 14.466,
+      "sql_per_request": 61.0,
+      "sql_ms_per_request": 4.046,
+      "admissions_per_request": 3.0,
+      "pss_kib": 35846
+    }
+  },
+  "c/overview": {
+    "before": {
+      "median_ms": 16.749,
+      "p95_ms": 22.296,
+      "sql_per_request": 61.0,
+      "sql_ms_per_request": 5.212,
+      "admissions_per_request": 3.0,
+      "pss_kib": 35851
+    },
+    "after": {
+      "median_ms": 14.054,
+      "p95_ms": 14.788,
+      "sql_per_request": 61.133,
+      "sql_ms_per_request": 4.263,
+      "admissions_per_request": 3.0,
+      "pss_kib": 35922
+    }
+  },
+  "control/sites": {
+    "before": {
+      "median_ms": 4.605,
+      "p95_ms": 5.566,
+      "sql_per_request": 26.0,
+      "sql_ms_per_request": 0.214,
+      "admissions_per_request": 0.0,
+      "pss_kib": 36055
+    },
+    "after": {
+      "median_ms": 5.167,
+      "p95_ms": 6.111,
+      "sql_per_request": 26.0,
+      "sql_ms_per_request": 0.254,
+      "admissions_per_request": 0.0,
+      "pss_kib": 35982
+    }
+  },
+  "mixed/overview_round": {
+    "before": {
+      "median_ms": 46.57,
+      "p95_ms": 48.921,
+      "sql_per_request": 183.0,
+      "sql_ms_per_request": 13.904,
+      "admissions_per_request": 9.0,
+      "pss_kib": 36067
+    },
+    "after": {
+      "median_ms": 45.92,
+      "p95_ms": 47.716,
+      "sql_per_request": 183.2,
+      "sql_ms_per_request": 13.951,
+      "admissions_per_request": 9.0,
+      "pss_kib": 36046
+    }
+  }
+}

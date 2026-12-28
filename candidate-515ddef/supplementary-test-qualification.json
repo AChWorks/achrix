@@ -1,0 +1,32 @@
+{
+  "job_id": "1797339624516309658",
+  "exit_code": 0,
+  "source": "515ddef6f5360f34a4adc4890769daf95eb6093c",
+  "tree": "6366923495dc791a1715bdc1b6673c5c151b15f5",
+  "toolchain": "Rust 1.99.1, debug checkout",
+  "output_bytes": 64690,
+  "test_result_ok_lines": 37,
+  "selected": [
+    "PASS: actual native RLS FORCE coverage and independent non-owner role visibility, denied sibling writes, tenant-leading plans for Accounts (10000 rows), Editorial, Media, Publication and Theme (3000 rows each)",
+    "PASS: actual authorized native read and writer coexist; exclusive placement drains reads; stale epochs refused; cancellation releases fence and tenant context",
+    "PASS: one freshly admitted owning read, current local/shared grants and revocation, equal-ID sibling refusal, Control authority, native profile and placement drift refusal",
+    "PASS: cancelled actual account mutation rolls back credential and account, clears tenant context and enrollment gate, exact retry succeeds",
+    "PASS: actual authorized native read and writer coexist; exclusive placement drains reads; stale epochs refused; cancellation releases fence and tenant context",
+    "PASS: one freshly admitted owning read, current local/shared grants and revocation, equal-ID sibling refusal, Control authority, native profile and placement drift refusal",
+    "PASS: cancelled actual account mutation rolls back credential and account, clears tenant context and enrollment gate, exact retry succeeds",
+    "PASS: actual mixed shared/dedicated Accounts, Ingress, Editorial, Media, Themes and Publication, scoped maintenance and retained dedicated sibling",
+    "PASS: actual populated Shared to Dedicated move, interrupted native dump, durable source fence, lost native commit acknowledgement, exact retry and source retention",
+    "PASS: actual populated Shared to Shared pool move with running native session and retained source",
+    "PASS: actual populated Dedicated to Shared move, repeated epoch, retained source refusal, effective host plan and native migration reentry, exact unchanged roots and siblings",
+    "PASS: admitted mixed placement isolates actual unavailable independent Media/private roots, authorized uploads and originals continue, unavailable owners refuse, exact restored paths recover",
+    "PASS: actual Media operations in all four independent DB/Media combinations, overlapping logical IDs, per-site inode reuse, shared-pool namespace isolation and scoped reclamation",
+    "PASS: four populated Media-only directions, independent epochs, exact inode/link relationships, replay and retained former source protection",
+    "PASS: combined durable pending/import recovery, actual sibling operations, source integrity, unrelated target refusal, atomic assignment and publication retention",
+    "PASS: actual compatible-domain original and representation reuse across shared/dedicated DBs, independent private tenant, authorization, orphan receipt reconciliation and retained published historical reference",
+    "PASS: supplementary Test Server PostgreSQL qualification"
+  ],
+  "terminal": [
+    "PASS: supplementary Test Server PostgreSQL qualification",
+    "server stopped"
+  ]
+}

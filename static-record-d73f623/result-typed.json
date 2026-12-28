@@ -1,0 +1,338 @@
+{
+  "commit": "d73f623fc0222439aa3d4c7d211f36fb0e79b01d",
+  "fixture": "synthetic paired native-shaped sparse tree with separate baseline .key and experimental .route records for comparison only; same responses, symlink levels and selected artifact bytes; not CMS publication or capacity qualification",
+  "routes": {
+    "html": 514,
+    "css": 12,
+    "js": 12,
+    "png": 48,
+    "jpeg": 48,
+    "webp": 24,
+    "woff": 8,
+    "woff2": 8,
+    "json": 8,
+    "xml": 8,
+    "txt": 8,
+    "svg": 12,
+    "gone": 24,
+    "redirect": 24,
+    "missing": 64
+  },
+  "nginx": "nginx version: nginx/1.26.3",
+  "nginx_sha256": "779c49140d69d6fe7a573a5ca52d8207628fc0acc29c43d0b986aab78fffee50",
+  "module_sha256": "39e97faed2cf541efcc0f88beb70987740291b0b54e93fdd9ed8060d077f1e38",
+  "profile_sha256": {
+    "base": "7a307580ba24ab52660ecd394af3445437cd3516dd7236a4f2c61c4dc0db0b6b",
+    "typed": "311195500ea7ab8bd82dd430d5fdcb48d99ab57e55ace63f11799eba0e352b60"
+  },
+  "static_conf_sha256": "1d29744225991ded3d3a55b23db5b89ec45e58383db03714642e1208132ad91c",
+  "cpus": 2,
+  "ticks_per_second": 100,
+  "requests_per_scenario_round": 4000,
+  "rounds": 3,
+  "http_parity_checks": 29,
+  "results": {
+    "html": [
+      {
+        "base": {
+          "cpu_seconds": 0.48,
+          "cpu_us_per_request": 120.0,
+          "wall_seconds": 1.0029,
+          "median_ms": 0.2378,
+          "p95_ms": 0.3352,
+          "status_counts": {
+            "200": 4000
+          }
+        },
+        "typed": {
+          "cpu_seconds": 0.48,
+          "cpu_us_per_request": 120.0,
+          "wall_seconds": 0.9877,
+          "median_ms": 0.232,
+          "p95_ms": 0.3303,
+          "status_counts": {
+            "200": 4000
+          }
+        }
+      },
+      {
+        "typed": {
+          "cpu_seconds": 0.44,
+          "cpu_us_per_request": 110.0,
+          "wall_seconds": 0.9578,
+          "median_ms": 0.2292,
+          "p95_ms": 0.2984,
+          "status_counts": {
+            "200": 4000
+          }
+        },
+        "base": {
+          "cpu_seconds": 0.46,
+          "cpu_us_per_request": 115.0,
+          "wall_seconds": 0.988,
+          "median_ms": 0.2343,
+          "p95_ms": 0.3197,
+          "status_counts": {
+            "200": 4000
+          }
+        }
+      },
+      {
+        "base": {
+          "cpu_seconds": 0.47,
+          "cpu_us_per_request": 117.5,
+          "wall_seconds": 0.9678,
+          "median_ms": 0.2308,
+          "p95_ms": 0.3049,
+          "status_counts": {
+            "200": 4000
+          }
+        },
+        "typed": {
+          "cpu_seconds": 0.42,
+          "cpu_us_per_request": 105.0,
+          "wall_seconds": 0.9517,
+          "median_ms": 0.2274,
+          "p95_ms": 0.3008,
+          "status_counts": {
+            "200": 4000
+          }
+        }
+      }
+    ],
+    "assets": [
+      {
+        "base": {
+          "cpu_seconds": 0.55,
+          "cpu_us_per_request": 137.5,
+          "wall_seconds": 1.1183,
+          "median_ms": 0.2669,
+          "p95_ms": 0.3642,
+          "status_counts": {
+            "200": 4000
+          }
+        },
+        "typed": {
+          "cpu_seconds": 0.44,
+          "cpu_us_per_request": 110.0,
+          "wall_seconds": 0.9439,
+          "median_ms": 0.2249,
+          "p95_ms": 0.3064,
+          "status_counts": {
+            "200": 4000
+          }
+        }
+      },
+      {
+        "typed": {
+          "cpu_seconds": 0.41,
+          "cpu_us_per_request": 102.5,
+          "wall_seconds": 0.8319,
+          "median_ms": 0.1988,
+          "p95_ms": 0.2511,
+          "status_counts": {
+            "200": 4000
+          }
+        },
+        "base": {
+          "cpu_seconds": 0.54,
+          "cpu_us_per_request": 135.0,
+          "wall_seconds": 1.0026,
+          "median_ms": 0.2418,
+          "p95_ms": 0.3074,
+          "status_counts": {
+            "200": 4000
+          }
+        }
+      },
+      {
+        "base": {
+          "cpu_seconds": 0.53,
+          "cpu_us_per_request": 132.5,
+          "wall_seconds": 1.0837,
+          "median_ms": 0.2526,
+          "p95_ms": 0.3542,
+          "status_counts": {
+            "200": 4000
+          }
+        },
+        "typed": {
+          "cpu_seconds": 0.42,
+          "cpu_us_per_request": 105.0,
+          "wall_seconds": 0.8504,
+          "median_ms": 0.2042,
+          "p95_ms": 0.255,
+          "status_counts": {
+            "200": 4000
+          }
+        }
+      }
+    ],
+    "mixed": [
+      {
+        "base": {
+          "cpu_seconds": 0.48,
+          "cpu_us_per_request": 120.0,
+          "wall_seconds": 0.9747,
+          "median_ms": 0.2326,
+          "p95_ms": 0.3187,
+          "status_counts": {
+            "410": 106,
+            "308": 110,
+            "200": 3519,
+            "404": 265
+          }
+        },
+        "typed": {
+          "cpu_seconds": 0.42,
+          "cpu_us_per_request": 105.0,
+          "wall_seconds": 0.9156,
+          "median_ms": 0.2163,
+          "p95_ms": 0.2951,
+          "status_counts": {
+            "410": 106,
+            "308": 110,
+            "200": 3519,
+            "404": 265
+          }
+        }
+      },
+      {
+        "typed": {
+          "cpu_seconds": 0.42,
+          "cpu_us_per_request": 105.0,
+          "wall_seconds": 0.863,
+          "median_ms": 0.2067,
+          "p95_ms": 0.267,
+          "status_counts": {
+            "200": 3570,
+            "410": 88,
+            "404": 253,
+            "308": 89
+          }
+        },
+        "base": {
+          "cpu_seconds": 0.49,
+          "cpu_us_per_request": 122.5,
+          "wall_seconds": 0.9569,
+          "median_ms": 0.228,
+          "p95_ms": 0.3171,
+          "status_counts": {
+            "200": 3570,
+            "410": 88,
+            "404": 253,
+            "308": 89
+          }
+        }
+      },
+      {
+        "base": {
+          "cpu_seconds": 0.48,
+          "cpu_us_per_request": 120.0,
+          "wall_seconds": 0.9754,
+          "median_ms": 0.2334,
+          "p95_ms": 0.3207,
+          "status_counts": {
+            "200": 3559,
+            "404": 269,
+            "308": 88,
+            "410": 84
+          }
+        },
+        "typed": {
+          "cpu_seconds": 0.4,
+          "cpu_us_per_request": 100.0,
+          "wall_seconds": 0.8584,
+          "median_ms": 0.2037,
+          "p95_ms": 0.2743,
+          "status_counts": {
+            "200": 3559,
+            "404": 269,
+            "308": 88,
+            "410": 84
+          }
+        }
+      }
+    ],
+    "redirect-gone-missing": [
+      {
+        "base": {
+          "cpu_seconds": 0.34,
+          "cpu_us_per_request": 85.0,
+          "wall_seconds": 0.7512,
+          "median_ms": 0.1792,
+          "p95_ms": 0.2435,
+          "status_counts": {
+            "404": 2256,
+            "410": 877,
+            "308": 867
+          }
+        },
+        "typed": {
+          "cpu_seconds": 0.36,
+          "cpu_us_per_request": 90.0,
+          "wall_seconds": 0.8033,
+          "median_ms": 0.1893,
+          "p95_ms": 0.2726,
+          "status_counts": {
+            "404": 2256,
+            "410": 877,
+            "308": 867
+          }
+        }
+      },
+      {
+        "typed": {
+          "cpu_seconds": 0.36,
+          "cpu_us_per_request": 90.0,
+          "wall_seconds": 0.7862,
+          "median_ms": 0.1892,
+          "p95_ms": 0.2476,
+          "status_counts": {
+            "308": 922,
+            "404": 2179,
+            "410": 899
+          }
+        },
+        "base": {
+          "cpu_seconds": 0.33,
+          "cpu_us_per_request": 82.5,
+          "wall_seconds": 0.7486,
+          "median_ms": 0.1802,
+          "p95_ms": 0.2338,
+          "status_counts": {
+            "308": 922,
+            "404": 2179,
+            "410": 899
+          }
+        }
+      },
+      {
+        "base": {
+          "cpu_seconds": 0.32,
+          "cpu_us_per_request": 80.0,
+          "wall_seconds": 0.777,
+          "median_ms": 0.1847,
+          "p95_ms": 0.2552,
+          "status_counts": {
+            "404": 2261,
+            "410": 820,
+            "308": 919
+          }
+        },
+        "typed": {
+          "cpu_seconds": 0.34,
+          "cpu_us_per_request": 85.0,
+          "wall_seconds": 0.7523,
+          "median_ms": 0.1779,
+          "p95_ms": 0.2493,
+          "status_counts": {
+            "404": 2261,
+            "410": 820,
+            "308": 919
+          }
+        }
+      }
+    ]
+  }
+}

@@ -1,0 +1,7 @@
+AChWorks/achrix #206. Copy this evidence to a new writable private D on ext4. Run from clean sibling worktrees on Dev as aiworker with the existing portable tools referenced in pg.sh. Export D (absolute), CARGO_BUILD_JOBS=1 CARGO_PROFILE_DEV_DEBUG=0 and TMPDIR=$D/tmp (create first). Rust 1.99.0, Node 24.24.0, npm ci and npm run build. Use isolated target directories for each instrumented build and qualification. No existing DB needed.
+On 46f89d1, copy probe.rs to src/sites/data/probe.rs and append #[cfg(test)] mod probe; on a new line in src/sites/data.rs. cargo build --locked and cargo test --locked --lib --no-run. Ensure a single executable app-* test in target/debug/deps. bash "$D/probe.sh" and move results to cursor.jsonl under D. Repeat separately with compact.rs as probe.rs and keep results. Run python3 stats.py cursor.jsonl and python3 stats.py results in D.
+bulk is the paired baseline. stream means cursor in cursor.jsonl and compact row consumption in results. 0 routes, 1 Media, 2 Theme. Metrics in order: elapsed ms, CPU ms, wait4 RSS KiB, sampled anonymous/file/swap KiB, slot times ms.
+On clean 64562f2 with assets built and dependencies cached:
+sed 's/--test web_management postgres_publication_growth/--test ax206_web postgres_publication_growth/' scripts/check-postgres.sh > "$D/full.sh"
+bash "$D/check.sh"
+This creates two untracked disposable test sources for reduced growth in that worktree. Discard temporary worktrees and writable D after checks. The committed growth test retains its full sizes.

@@ -1,0 +1,19 @@
+{
+  "issue": 190,
+  "base": "c37488c705a0012c2382199c1b98c5c80679cdaa",
+  "candidate": "515ddef6f5360f34a4adc4890769daf95eb6093c",
+  "ci_initial_native_job": 152537263071,
+  "ci_initial_native_outcome": "FAIL at unchanged src/lifecycle.rs:280",
+  "ci_retry_native_job": 152540628131,
+  "ci_retry_native_outcome": "SUCCESS",
+  "dev_repeat_job": "1797339356327187028",
+  "dev_repeat_outcome": "nine full parallel suites passed, tenth failed same assertion",
+  "paired_strace_job": "1797339433197676859",
+  "paired_strace_outcome": "120/120 passed; native tar spawn uses clone3 CLONE_VM|CLONE_VFORK and execve",
+  "full_strace_job": "1797339456609461811",
+  "full_strace_outcome": "30/30 passed",
+  "interposed_event_job": "1797339561145553134",
+  "interposed_event_outcome": "40/40 passed",
+  "mechanism_probe": "CLOEXEC shared flock remains inherited across pre-exec child, releases when child exits",
+  "limitation": "Actual failing interleaving not observed under instrumentation; mechanism confirmed but exact cause not established. Production lease behavior unchanged."
+}

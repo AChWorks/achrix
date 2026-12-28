@@ -1,0 +1,20 @@
+diff --git a/tests/support/publication_growth.rs b/tests/support/publication_growth.rs
+index 496157f..5e07882 100644
+--- a/tests/support/publication_growth.rs
++++ b/tests/support/publication_growth.rs
+@@ -410,6 +410,7 @@ pub(super) async fn run() -> Result<()> {
+             let saved = editorial_action(&app, &address, &admin, "content-save", draft).await;
+             if index == 0 {
+                 let save_queries = std::mem::take(&mut *queries.lock().unwrap());
++                for (sql, n) in &save_queries.statements { println!("TRACE save {n} {}", sql.split_whitespace().collect::<Vec<_>>().join(" ")); }
+                 println!(
+                     "Growth shared save: {label} all_calls={}",
+                     save_queries.total
+@@ -420,6 +421,7 @@ pub(super) async fn run() -> Result<()> {
+             let selected=editorial_action(&app,&address,&admin,"publication-select",json!({"content_id":id,"revision_id":saved.json()["receipt"]["revision_id"],"expected_intent":intent,"expected_generation":generation})).await;
+             if index == 0 {
+                 let select_queries = std::mem::take(&mut *queries.lock().unwrap());
++                for (sql, n) in &select_queries.statements { println!("TRACE select {n} {}", sql.split_whitespace().collect::<Vec<_>>().join(" ")); }
+                 println!(
+                     "Growth shared select: {label} all_calls={}",
+                     select_queries.total

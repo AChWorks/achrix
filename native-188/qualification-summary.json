@@ -1,0 +1,30 @@
+{
+  "job_id": "1797336564508027676",
+  "exit_code": 0,
+  "tree": "f29a89b50875bf2ecca8fb34f9d1c5265b7cac83",
+  "source": "working tree unchanged at commit 6ee9e452663c82b58c8a32f64f8e7b470eb5ff3b; debug binary built before commit; exact release and CI separate",
+  "output_bytes": 90641,
+  "pass_lines": 323,
+  "test_result_ok_lines": 53,
+  "retention_truncated": false,
+  "selected": [
+    "PASS: actual authorized native read and writer coexist; exclusive placement drains reads; stale epochs refused; cancellation releases fence and tenant context",
+    "PASS: one freshly admitted owning read, current local/shared grants and revocation, equal-ID sibling refusal, Control authority, native profile and placement drift refusal",
+    "PASS: same-pool and dedicated siblings admit native transactions while selected-site exclusive fence waits",
+    "PASS: actual Nginx+njs native HTTP, Unicode, MIME, HEAD/Range, correction, withdrawal and restart without public CMS HTTP",
+    "PASS: actual mixed shared/dedicated Accounts, Ingress, Editorial, Media, Themes and Publication, scoped maintenance and retained dedicated sibling",
+    "PASS: actual portable capture keeps native selected-site fence through archive and allows sibling work",
+    "PASS: actual populated Shared to Dedicated move, interrupted native dump, durable source fence, lost native commit acknowledgement, exact retry and source retention",
+    "PASS: actual populated Shared to Shared pool move with running native session and retained source",
+    "PASS: actual populated Dedicated to Shared move, repeated epoch, retained source refusal, effective host plan and native migration reentry, exact unchanged roots and siblings",
+    "PASS: admitted mixed placement isolates actual unavailable independent Media/private roots, authorized uploads and originals continue, unavailable owners refuse, exact restored paths recover",
+    "PASS: actual Media operations in all four independent DB/Media combinations, overlapping logical IDs, per-site inode reuse, shared-pool namespace isolation and scoped reclamation",
+    "PASS: four populated Media-only directions, independent epochs, exact inode/link relationships, replay and retained former source protection",
+    "PASS: combined durable pending/import recovery, actual sibling operations, source integrity, unrelated target refusal, atomic assignment and publication retention",
+    "PASS: actual compatible-domain published historical and current Media, scoped and pool reclamation, independent native capture/restore/replay with unavailable source pool, exact rows/roots/publication and unchanged siblings",
+    "PASS: actual isolated PostgreSQL, Nginx/njs, native capture/restore and mixed placement regression"
+  ],
+  "optional_skip": [
+    "SKIP: native local installer transport fixture requires loopback PostgreSQL"
+  ]
+}
