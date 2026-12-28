@@ -1681,11 +1681,22 @@ def rollback_direct_activation(state, state_path):
                          or status["active"] == "active" and not invocation)
     record["rollback_restart_required"] = requested
     record_activation_phase(state, state_path, "rollback-required")
+    removed = []
     for path, content, prior in activation_files(record):
         if prior is not None:
             root_owned_file(path, prior, previous=content)
-        elif path.parent.exists():
+        elif path.exists() or path.is_symlink():
             root_owned_file(path, content, remove=True)
+            removed.append((path, content))
+    if previous is None and requested and record["prior_active"] == "active":
+        # Test the remaining vhosts before changing the loaded unit or stopping workers.
+        try:
+            require(ingress.checked_service_configuration(prior_argv)["shared_configuration_verified"],
+                    "Remaining Nginx configuration failed validation; service left running")
+        except Exception:
+            for path, content in removed:
+                root_owned_file(path, content)
+            raise
     execute(["systemctl", "daemon-reload"])
     require(ingress.unit_start_observation(record["unit"])["argv"] == prior_argv,
             "The reviewed prior native service start was not restored")
@@ -1961,13 +1972,19 @@ def installation_summary(state, account, helper, observation, *, checks, public=
         print("Management command (authorized host operator): " + management_command(account, helper))
 
 
-def finish_direct_ingress(state, state_path, account, helper, archive, selection):
+def retain_ingress_profile(state, state_path, archive, selection):
+    """Record admitted files for uninstall independently of activation approval."""
     profile = source.admit_ingress_profile(archive, selection, STATE)
     hashes = source.protected_component_hashes(profile, source.DIRECT_INGRESS_FILES)
     if state.setdefault("ingress_profiles", {}).get(selection.sha256) != hashes:
         require(selection.sha256 not in state["ingress_profiles"], "Changed ingress profile")
         state["ingress_profiles"][selection.sha256] = hashes
         atomic_json(state_path, state)
+    return profile, hashes
+
+
+def finish_direct_ingress(state, state_path, account, helper, archive, selection):
+    profile, hashes = retain_ingress_profile(state, state_path, archive, selection)
     certificates = obtain_direct_certificates(state, state_path)
     if "direct_activation" not in state:
         addresses = ["0.0.0.0"]
@@ -2128,8 +2145,7 @@ def refresh_direct_ingress(receipt=None, *, timeout=source.DEFAULT_NETWORK_TIMEO
         previous = state["direct_activation"]
         digest, _, files = source.retained_profile(state, previous)
         previous = {**previous, "profile_sha256": digest, "profile_files": files}
-        profile = source.admit_ingress_profile(archive, selection, STATE)
-        candidate_files = source.protected_component_hashes(profile, source.DIRECT_INGRESS_FILES)
+        profile, candidate_files = retain_ingress_profile(state, state_path, archive, selection)
         require(active_profile_matches(status, selection, candidate_files),
                 "The independently verified official adapter differs from the settled active artifact")
         if files == candidate_files:
@@ -2170,7 +2186,7 @@ def refresh_direct_ingress(receipt=None, *, timeout=source.DEFAULT_NETWORK_TIMEO
         tools = source.materialize_verified_files(archive, selection, source.refresh_tools_path(selection),
                                                  source.INSTALLER_TOOLS, purpose="refresh tool")
         hashes = source.protected_component_hashes(tools, source.INSTALLER_TOOLS)
-        state.setdefault("ingress_profiles", {}).update({digest: files, selection.sha256: candidate_files})
+        state["ingress_profiles"][digest] = files
         reviewed.update(profile_sha256=selection.sha256, profile_files=candidate_files,
                         refresh_selection=selection.record(), refresh_tools=hashes)
         atomic_json(state_path, {**state, "direct_activation": reviewed})

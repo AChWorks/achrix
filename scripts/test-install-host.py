@@ -1941,7 +1941,9 @@ class RefreshActivationTests(unittest.TestCase):
             self.assertEqual(argv[0], "systemctl")
             if argv[1] == "daemon-reload":
                 self.reloads += 1
-                if self.dropin.read_text() == self.candidate["override"]:
+                if not self.dropin.exists():
+                    self.argv = self.previous["original_argv"]
+                elif self.dropin.read_text() == self.candidate["override"]:
                     self.argv = self.candidate["wrapped_argv"]
                 else:
                     self.argv = self.previous["wrapped_argv"]
@@ -2002,6 +2004,30 @@ class RefreshActivationTests(unittest.TestCase):
         self.assertNotIn("previous", self.state["direct_activation"])
         self.assertEqual(json.loads(self.path.read_text()), self.state)
         self.assertEqual(self.sibling.read_text(), "unrelated")
+
+    def test_removal_invalid_sibling_restores_files_without_disturbing_service(self):
+        self.state["direct_activation"] = copy.deepcopy(self.previous)
+        self.sibling.write_text("invalid directive")
+
+        def check(argv):
+            self.assertEqual(argv, self.previous["original_argv"])
+            self.assertFalse(self.include.exists())
+            self.assertFalse(self.dropin.exists())
+            return {"shared_configuration_verified": self.sibling.read_text() == "fixed"}
+
+        with patch.object(installer.ingress, "checked_service_configuration", side_effect=check):
+            with self.assertRaisesRegex(installer.InstallError, "failed validation"):
+                installer.rollback_direct_activation(self.state, self.path)
+            self.assertEqual(self.include.read_text(), self.previous["configuration"])
+            self.assertEqual(self.dropin.read_text(), self.previous["override"])
+            self.assertEqual(self.sibling.read_text(), "invalid directive")
+            self.assertEqual((self.active, self.invocation, self.restarts, self.reloads), ("active", "prior", 0, 0))
+            self.state = json.loads(self.path.read_text())
+            self.assertEqual(self.state["direct_activation"]["phase"], "rollback-required")
+            self.sibling.write_text("fixed")
+            installer.rollback_direct_activation(self.state, self.path)
+            self.assertEqual(self.restarts, 1)
+            self.assertEqual(self.state["direct_activation"]["phase"], "rolled-back")
 
     def test_refresh_activates_once_and_exact_reentry_does_not_restart(self):
         self.assertTrue(self.apply()["complete_inventory_verified"])
@@ -2119,7 +2145,7 @@ class RefreshCoordinatorTests(unittest.TestCase):
                        "build": {"product": "achrix", "version": self.selected.version,
                                  "source_commit": self.selected.source_commit, "target": self.selected.target,
                                  "profile": "release"}}
-        self.profile = self.root / "profile"
+        self.profile = self.root / "ingress-profiles" / self.selected.sha256
         self.tools_path = self.root / "tools"
         self.receipt = self.root / "fixture.receipt"
         def mock(obj, name, **options):
@@ -2150,22 +2176,39 @@ class RefreshCoordinatorTests(unittest.TestCase):
         self.rollback = mock(installer, "rollback_direct_activation")
         installer.atomic_json(self.path, self.state)
 
+    def assert_only_profile_retained(self):
+        saved = json.loads(self.path.read_text())
+        self.assertEqual(saved, {**self.state, "ingress_profiles": {self.selected.sha256: self.new_files}})
+        self.materialize.assert_not_called()
+        self.apply.assert_not_called()
+        return saved
+
     def test_declined_host_review_never_publishes_pending_or_applies(self):
         self.confirm.return_value = False
         with redirect_stdout(StringIO()), self.assertRaises(installer.InstallCancelled):
             installer.refresh_direct_ingress(self.receipt)
-        self.assertEqual(json.loads(self.path.read_text()), self.state)
-        self.materialize.assert_not_called()
-        self.apply.assert_not_called()
+        saved = self.assert_only_profile_retained()
+        self.mock(installer, "STATE", new=self.root)
+        self.mock(installer, "operator_files", return_value=[])
+        self.mock(installer.source, "purge_file_identity", side_effect=lambda path: path.read_bytes())
+        old = self.profile.parent / self.initial.sha256
+        old.mkdir(parents=True)
+        self.profile.mkdir()
+        for name in self.new_files:
+            (self.profile / Path(name).name).write_bytes(b"candidate")
+        installer.source.protected_component_hashes.side_effect = lambda path, inventory: (
+            self.old_files if path == old else self.new_files)
+        self.assertEqual(installer.purge_files(saved), {str(p): b"candidate" for p in self.profile.iterdir()})
+        installer.source.protected_component_hashes.side_effect = lambda path, inventory: self.old_files
+        with self.assertRaisesRegex(installer.InstallError, "Changed protected ingress profile"):
+            installer.purge_files(saved)
 
     def test_changed_active_artifact_after_review_does_not_apply(self):
         self.observe.side_effect = [(None, None, None, self.status),
                                     (None, None, None, {**self.status, "artifact": "f" * 64})]
         with redirect_stdout(StringIO()), self.assertRaisesRegex(installer.InstallError, "changed during review"):
             installer.refresh_direct_ingress(self.receipt)
-        self.assertEqual(json.loads(self.path.read_text()), self.state)
-        self.materialize.assert_not_called()
-        self.apply.assert_not_called()
+        self.assert_only_profile_retained()
 
     def test_exact_active_official_profile_must_match_independent_admission(self):
         self.status["direct_profile_files"] = self.old_files

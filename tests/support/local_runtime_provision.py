@@ -156,7 +156,8 @@ def qualify_remote_anchor(urls, role):
     print("PASS: actual Remote pending anchor retains exact private bytes on native authentication failure; publication acknowledgement recovery preserves file identity and never re-prompts")
 
 
-with patch.object(installer, "execute", side_effect=transport):
+with patch.object(installer, "execute", side_effect=transport), tempfile.TemporaryDirectory() as protected:
+    state_path = Path(protected) / "installation.json"
     installation = state()
     urls = installer.local_urls(installation, port)
     pool = installer.initial_topology(installation, urls)["site_data_pools"][0]
@@ -166,8 +167,26 @@ with patch.object(installer, "execute", side_effect=transport):
     assert installer.pg_admin(cluster, f"SELECT count(*) FROM pg_roles WHERE rolname IN ({','.join(repr(x) for x in names)})") == "0"
     assert installer.pg_admin(cluster, f"SELECT count(*) FROM pg_database WHERE datname IN ({','.join(repr(x) for x in dbs)})") == "0"
     try:
-        control = installer.provision_database(installation, cluster, "control", urls["control"], probe)
-        site = installer.provision_database(installation, cluster, "site", urls["site"], probe)
+        admin = installer.pg_admin
+
+        def lose_creation_ack(cluster, sql):
+            result = admin(cluster, sql)
+            if "CREATE DATABASE" in sql:
+                raise InterruptedError
+            return result
+
+        with patch.object(installer, "pg_admin", side_effect=lose_creation_ack):
+            try:
+                installer.provision_database(installation, cluster, "control", urls["control"], probe, state_path)
+            except InterruptedError:
+                installation = json.loads(state_path.read_bytes())
+            else:
+                raise AssertionError("Expected interrupted database creation")
+        oid = installation["database_intent"]["oid"]
+        assert admin(cluster, f"SELECT datallowconn FROM pg_database WHERE oid={oid}") == "f"
+        control = installer.provision_database(installation, cluster, "control", urls["control"], probe, state_path)
+        assert int(control["database_oid"]) == oid and "database_intent" not in installation
+        site = installer.provision_database(installation, cluster, "site", urls["site"], probe, state_path)
         installer.verify_independent_databases(control, site)
         interrupt_runtime = True
         try:
