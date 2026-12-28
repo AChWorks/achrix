@@ -389,13 +389,13 @@ Bootstrap uses the same exact release resolution, byte/inventory verification an
 
 ### Guided one-command installation (installer-capable releases)
 
-For [v0.1.0-dev.3](https://github.com/AChWorks/achrix/releases/tag/v0.1.0-dev.3), start in an interactive root terminal on a fresh evaluation host with trusted CA certificates and curl or GNU Wget. The shell script is pinned to the release commit. It downloads the Python launcher from `main`, then selects the exact published tag.
+For [v0.1.0-dev.3](https://github.com/AChWorks/achrix/releases/tag/v0.1.0-dev.3), use a fresh evaluation host with trusted CA certificates and curl or GNU Wget. In an interactive root terminal, change to a fresh, protected, root-owned directory before downloading the script. The shell script is pinned to the release commit. It downloads the Python launcher from `main`, then selects the exact published tag.
 
 ~~~sh
 (url=https://raw.githubusercontent.com/AChWorks/achrix/622ad53e7b8e264a57426fcd0414806cd26e7987/scripts/install.sh; if command -v curl >/dev/null; then curl -qfsSL --proto '=https' --proto-redir '=https' "$url"; else wget --no-config --https-only --max-redirect=0 -qO- "$url"; fi >achrix-install.sh) && sh achrix-install.sh --tag v0.1.0-dev.3
 ~~~
 
-Use a fresh directory, since the download writes `achrix-install.sh`. The bridge downloads the complete Python launcher into a private temporary directory. It reuses a working system Python 3.11+ with TLS. Otherwise it shows the native APT simulation for `python3` on APT hosts. Review dependencies and upgrades before agreeing. Refreshing indexes after a failed simulation requires its own confirmation. Removals are disallowed. APT may ask again. Declining package installation leaves any previously approved index refresh in place. If the interpreter remains incompatible, resolve the reported prerequisite and retry. The bridge does not change release verification, provision databases or manage the installed service itself.
+The download writes `achrix-install.sh`. The bridge downloads the complete Python launcher into a private temporary directory. It reuses a working system Python 3.11+ with TLS. Otherwise it shows the native APT simulation for `python3` on APT hosts. Review dependencies and upgrades before agreeing. Refreshing indexes after a failed simulation requires its own confirmation. Removals are disallowed. APT may ask again. Declining package installation leaves any previously approved index refresh in place. If the interpreter remains incompatible, resolve the reported prerequisite and retry. The bridge does not change release verification, provision databases or manage the installed service itself.
 
 With Python 3.11+ and curl already available, the direct launcher remains available. The selected release must explicitly include the guided installer tools. Use the pre-provisioned bootstrap for earlier builds.
 

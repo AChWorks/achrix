@@ -19,7 +19,7 @@ Built with Laravel Rust and PostgreSQL. Public content is generated incrementall
 
 Read the [installation guide](docs/operations.md#guided-one-command-installation-installer-capable-releases). For public HTTPS, point your domain at the server and allow inbound TCP ports 80 and 443. For local evaluation, choose local ingress instead.
 
-In an interactive root terminal, use a fresh, protected directory and run this command. It saves the shell launcher, which fetches the official Python launcher from `main` and selects the exact dev.3 release.
+In an interactive root terminal, use a fresh, protected, root-owned directory and run this command. It saves the shell launcher, which fetches the official Python launcher from `main` and selects the exact dev.3 release.
 
 ```sh
 (url=https://raw.githubusercontent.com/AChWorks/achrix/622ad53e7b8e264a57426fcd0414806cd26e7987/scripts/install.sh; if command -v curl >/dev/null; then curl -qfsSL --proto '=https' --proto-redir '=https' "$url"; else wget --no-config --https-only --max-redirect=0 -qO- "$url"; fi >achrix-install.sh) && sh achrix-install.sh --tag v0.1.0-dev.3
