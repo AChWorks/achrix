@@ -416,6 +416,17 @@ class FullUninstallTests(unittest.TestCase):
         self.admin.assert_not_called()
         self.execute.assert_not_called()
 
+    def test_runtime_archive_substitution_refused_even_at_matching_size(self):
+        self.prepare_native()
+        archive = self.home / "downloads" / self.selection.name
+        archive.write_bytes(b"x" * self.selection.size)
+        if os.getuid() == 0:
+            os.chown(archive, self.account.pw_uid, -1)
+        with self.assertRaisesRegex(installer.InstallError, "Runtime archive differs"):
+            self.invoke("UNINSTALL")
+        self.native.assert_not_called()
+        self.assertEqual(archive.read_bytes(), b"x" * self.selection.size)
+
     def test_ingress_rejects_redirected_path_and_preserves_active_shared_service(self):
         identity = self.state["installation"]
         record = {"include": f"/etc/nginx/conf.d/achrix-{identity}.conf",
@@ -430,6 +441,12 @@ class FullUninstallTests(unittest.TestCase):
                 patch.object(installer.ingress, "native_service_state", return_value={"active": "active"}), \
                 patch.object(installer, "verify_activation_files"), patch.object(os.path, "lexists", return_value=False), \
                 patch.object(installer, "rollback_direct_activation") as rollback:
+            installer.purge_ingress(self.state, self.path)
+            self.assertEqual(record["prior_active"], "active")
+            self.assertTrue(record["rollback_restart_required"])
+            record.update(phase="rollback-required", prior_active="inactive", rollback_restart_required=False)
+            installer.ingress.unit_start_observation.side_effect = [{"argv": ["wrapped"]}, {"argv": ["nginx"]}]
+            rollback.reset_mock()
             installer.purge_ingress(self.state, self.path)
             self.assertEqual(record["prior_active"], "active")
             self.assertTrue(record["rollback_restart_required"])

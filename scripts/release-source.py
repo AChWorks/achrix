@@ -1110,6 +1110,12 @@ def purge_file_identity(path):
         os.close(parent)
 
 
+def native_scratch_names(lock):
+    """Two reserved names in the private runtime, bound to its durable lifecycle lock."""
+    suffix = f"{lock.st_dev:x}-{lock.st_ino:x}"
+    return ".achrix-write-" + suffix, ".achrix-link-" + suffix
+
+
 def reconcile_json_stage(path):
     # Under the installer lock the committed file is authoritative. Never
     # promote a proposal, even if the interrupted write looks complete.

@@ -61,15 +61,39 @@ def sync_dir(path):
         os.close(fd)
 
 
+def native_scratch(root):
+    lock = root / ".host.lock"
+    meta = lock.lstat()
+    require(stat.S_ISREG(meta.st_mode) and meta.st_uid == os.getuid() and meta.st_nlink == 1,
+            "Unexpected native lock identity")
+    return tuple(root / name for name in terminal.native_scratch_names(meta))
+
+
 def write_atomic(path, data):
-    with tempfile.NamedTemporaryFile(dir=path.parent, prefix=".achrix-pending-", delete=False) as stream:
+    # All installation writes run under the native lock, including receipt
+    # writes in nested release slots. Never leave temporary files in a slot.
+    root = path.parents[2] if path.name == "receipt.json" and path.parent.parent.name == "releases" else path.parent
+    if os.path.lexists(root / ".host.lock"):
+        temp, _ = native_scratch(root)
+        if os.path.lexists(temp):
+            meta = temp.lstat()
+            require(stat.S_ISREG(meta.st_mode) and meta.st_uid == os.getuid()
+                    and stat.S_IMODE(meta.st_mode) == 0o600 and meta.st_nlink == 1,
+                    "Unsafe pending native write")
+            temp.unlink()
+        stream = os.fdopen(os.open(temp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "wb")
+    else:
+        stream = tempfile.NamedTemporaryFile(dir=path.parent, delete=False)
         temp = Path(stream.name)
+    with stream:
         try:
             stream.write(data)
             stream.flush()
             os.fsync(stream.fileno())
             os.replace(temp, path)
             sync_dir(path.parent)
+            if root != path.parent:
+                sync_dir(root)
         finally:
             temp.unlink(missing_ok=True)
 
@@ -282,7 +306,8 @@ class Installation:
         if self.config_file.exists():
             require(read_json(self.config_file) == config, "Retained host configuration differs; no changes made")
         else:
-            require(set(p.name for p in self.root.iterdir()) <= {".host.lock"},
+            scratch, _ = native_scratch(self.root)
+            require(set(p.name for p in self.root.iterdir()) <= {".host.lock", scratch.name},
                     "Select a dedicated empty host artifact directory; unrelated files are not adopted")
             write_json(self.config_file, config)
         # The durable exact configuration precedes creation of its owned
@@ -623,11 +648,14 @@ class Installation:
 
     def switch(self, digest):
         self.active()
-        with tempfile.TemporaryDirectory(prefix=".achrix-link-", dir=self.root) as tmp:
-            link = Path(tmp) / "current"
-            link.symlink_to(Path("releases") / digest / "tree", target_is_directory=True)
-            os.replace(link, self.current)
-            sync_dir(self.root)
+        _, link = native_scratch(self.root)
+        target = Path("releases") / exact_digest(digest) / "tree"
+        if os.path.lexists(link):
+            require(link.is_symlink() and link.readlink() == target, "Unrecognized pending artifact switch")
+        else:
+            link.symlink_to(target, target_is_directory=True)
+        os.replace(link, self.current)
+        sync_dir(self.root)
 
     def available_port(self):
         try:

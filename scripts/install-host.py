@@ -2241,6 +2241,14 @@ def purge_fd(parent, name, flags=os.O_PATH):
         os.close(fd)
 
 
+def reviewed_first_apply(inventory):
+    for name in ("transition.json", "last-transition.json"):
+        proof = inventory.get(str(HOME / "runtime" / name), [])
+        if len(proof) == 3:
+            return proof[2]
+    return ""
+
+
 def runtime_inventory(state, uid, *, remove=False, reviewed=None):
     """Walk only fixed first-use namespaces, without following a runtime link."""
     selection = source.selection_record(state["selection"])
@@ -2307,6 +2315,8 @@ def runtime_inventory(state, uid, *, remove=False, reviewed=None):
             allowed[HOME].add("publication")
     slots = {HOME / "runtime" / name for name in ("releases", ".removing-releases")}
     inventory = {}
+    transitions = []
+    scratch = {}
 
     def visit(parent, name, path, mount):
         with purge_fd(parent, name) as pin:
@@ -2316,6 +2326,12 @@ def runtime_inventory(state, uid, *, remove=False, reviewed=None):
             staging = path in roots[1:] or path.parent in roots[1:]
             require(meta.st_uid == uid or (staging and meta.st_uid == 0),
                     f"Unexpected owner at {path!r}")
+            if scratch.get(path) == "write":
+                require(stat.S_ISREG(meta.st_mode) and stat.S_IMODE(meta.st_mode) == 0o600 and meta.st_nlink == 1,
+                        "Unsafe pending native write")
+            if scratch.get(path) == "link":
+                require(stat.S_ISLNK(meta.st_mode) and os.readlink(name, dir_fd=parent) ==
+                        f"releases/{selection.sha256}/tree", "Unexpected pending artifact switch")
             if path in stages:
                 target = stages[path]
                 require(stat.S_ISREG(meta.st_mode) and stat.S_IMODE(meta.st_mode) == 0o600
@@ -2382,6 +2398,15 @@ def runtime_inventory(state, uid, *, remove=False, reviewed=None):
             if directory:
                 with purge_fd(pin, ".", os.O_RDONLY | os.O_DIRECTORY) as fd:
                     children = os.listdir(fd)
+                    if path == HOME / "runtime" and ".host.lock" in children:
+                        lock = os.stat(".host.lock", dir_fd=fd, follow_symlinks=False)
+                        require(stat.S_ISREG(lock.st_mode) and lock.st_uid == uid and lock.st_nlink == 1,
+                                "Unexpected native lock identity")
+                        write, link = source.native_scratch_names(lock)
+                        scratch.update({path / write: "write", path / link: "link"})
+                        allowed[path].update((write, link))
+                        children.remove(".host.lock")
+                        children.append(".host.lock")
                     if staging and path.parent in roots[1:] and meta.st_uid == 0:
                         require(not children, "Unadmitted direct publication tree")
                     # Keep each native ownership marker until its last child
@@ -2397,7 +2422,7 @@ def runtime_inventory(state, uid, *, remove=False, reviewed=None):
                         os.fsync(fd)
             elif stat.S_ISLNK(meta.st_mode):
                 require((path.is_relative_to(publication) and name != markers.get(path.parent))
-                        or path == HOME / "runtime/current" or
+                        or path == HOME / "runtime/current" or scratch.get(path) == "link" or
                         (path.name == unit and path.is_relative_to(HOME / ".config")) or
                         (path.name == "storage" and path.parent.name == "tree" and path.parents[2] in slots),
                         f"Unexpected symbolic link at {path!r}")
@@ -2412,6 +2437,11 @@ def runtime_inventory(state, uid, *, remove=False, reviewed=None):
                                     "Media pool ownership differs")
                         else:
                             require(stream.read() == (state["site"] + "\n").encode(), "Site root ownership differs")
+                if path == HOME / "downloads" / selection.name:
+                    with open(f"/proc/self/fd/{pin}", "rb") as stream:
+                        require(meta.st_size == selection.size and
+                                hashlib.file_digest(stream, "sha256").hexdigest() == selection.sha256,
+                                "Runtime archive differs from the retained selection")
                 if path.parent == HOME / "downloads" / tools:
                     with open(f"/proc/self/fd/{pin}", "rb") as stream:
                         inventory[str(path)].append(hashlib.file_digest(stream, "sha256").hexdigest())
@@ -2433,8 +2463,10 @@ def runtime_inventory(state, uid, *, remove=False, reviewed=None):
                                 and record.get("topology") == str(HOME / "config/topology.json")
                                 and record.get("environment") == str(HOME / "config/runtime.env"),
                                 "Native configuration differs from the protected installation")
-                    elif ((name == "transition.json" and record.get("kind") != "remove")
-                          or record.get("phase") == "activation_pending"):
+                    else:
+                        transitions.append(record.get("kind"))
+                    if ((name == "transition.json" and record.get("kind") != "remove")
+                            or (name == "last-transition.json" and record.get("phase") == "activation_pending")):
                         require(not remove and not state.get("native_prepared") and "pending_backend_port" not in state
                                 and record.get("kind") == "apply" and record.get("selected_release") == state["selection"]
                                 and record.get("candidate") == selection.sha256,
@@ -2458,6 +2490,13 @@ def runtime_inventory(state, uid, *, remove=False, reviewed=None):
                 visit(parent, root.name, root, source.mount_id(parent))
         if remove:
             os.fsync(parent)
+    recovery = reviewed_first_apply(inventory)
+    if recovery:
+        require(transitions == ["apply"] and (reviewed is None or recovery == reviewed_first_apply(reviewed))
+                and all(str(HOME / "config" / filename) in inventory for filename in ("topology.json", "runtime.env")),
+                "First-use transition changed or conflicts with other work")
+    elif reviewed and reviewed_first_apply(reviewed):
+        require(transitions == ["remove"], "Reviewed first-use transition changed before removal")
     return inventory
 
 
@@ -2540,18 +2579,16 @@ def purge_ingress(state, path=None):
             "Native ingress service start changed")
     verify_activation_files(record)
     if path is not None:
-        if record.get("previous") is not None:
-            rollback_direct_activation(state, path)
-            return purge_ingress(state, path)
-        # Keep the shared provider in its current state, including when it
-        # acquired other vhosts since the original first-use activation.
+        # A refresh or a previous failed rollback may predate sibling vhosts.
+        # Preserve the state observed now on every level of the rollback.
         if record["phase"] != "rolled-back":
             active = ingress.native_service_state(record["unit"])["active"]
             require(active in ("active", "inactive"), "Wait for Nginx to settle before uninstall")
-            if record["phase"] != "rollback-required":
-                record["prior_active"] = active
-                record["rollback_restart_required"] = active == "active"
+            record["prior_active"] = active
+            record["rollback_restart_required"] = active == "active"
             rollback_direct_activation(state, path)
+            if previous is not None:
+                return purge_ingress(state, path)
         require(all(not os.path.lexists(p) for p, _, _ in activation_files(record))
                 and ingress.unit_start_observation(record["unit"])["argv"] == record["original_argv"],
                 "Ingress rollback is incomplete")
@@ -2604,7 +2641,7 @@ with host.locked():
 def purge_native(state, account, inventory, *, preview=False, current=None):
     root = HOME / "runtime"
     if str(root / "host.json") not in inventory:
-        require(not state.get("native_prepared") and all(Path(p).name == ".host.lock"
+        require(not state.get("native_prepared") and all(Path(p).name == ".host.lock" or Path(p).name.startswith(".achrix-write-")
                 for p in inventory if Path(p).parent == root), "Missing native host identity")
         return
     if not all(str(root / d) in inventory for d in ("storage", "releases")):
@@ -2621,16 +2658,7 @@ def purge_native(state, account, inventory, *, preview=False, current=None):
         if slot.parent in (root / "releases", root / ".removing-releases"):
             require(slot.name not in slots, "Duplicate native release slot")
             slots[slot.name] = identity
-    transitions = [str(root / name) for name in ("transition.json", "last-transition.json")]
-    recovery = ""
-    observed = inventory if current is None else current
-    for key in transitions:
-        if len(observed.get(key, [])) == 3:
-            recovery = observed[key][2]
-            require(sum(p in observed for p in transitions) == 1
-                    and any(inventory.get(p, [])[2:] == [recovery] for p in transitions)
-                    and all(str(HOME / "config" / filename) in observed for filename in ("topology.json", "runtime.env")),
-                    "First-use transition changed or conflicts with other work")
+    recovery = reviewed_first_apply(inventory if current is None else current)
     user_run(account, [sys.executable, "-IB", "-c", USER_REMOVE, helper, root,
                        state["installation"], recovery, json.dumps(slots), "preview" if preview else "remove"], confidential=True)
     if preview:
@@ -2934,9 +2962,14 @@ def reinstallable(status, selection):
     if transition.get("kind") == "remove":
         return (not status.get("pending_transition") and transition["phase"] == "removed"
                 and status.get("artifact") is None)
-    return (transition.get("kind") == "apply" and
-            (transition.get("phase") == "activation_pending" or
-             bool(status.get("pending_transition") and status.get("artifact") is None)))
+    if transition.get("kind") != "apply" or transition.get("operation_id"):
+        return False
+    if transition.get("phase") == "activation_pending":
+        return status.get("artifact") == selection.sha256
+    return bool(status.get("pending_transition") and "previous_artifact" in transition
+                and transition["previous_artifact"] is None and
+                (status.get("artifact") is None or
+                 (transition.get("phase") == "switching" and status["artifact"] == selection.sha256)))
 
 
 def reinstall_retained(state, selection):

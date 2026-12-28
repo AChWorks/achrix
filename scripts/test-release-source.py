@@ -303,6 +303,15 @@ class RetainedOperatorTests(unittest.TestCase):
         self.assertFalse(self.path.exists())
         self.assertFalse(self.command.exists())
 
+    def test_reinstall_resume_after_switch_only_for_retained_release(self):
+        transition = {"kind": "apply", "phase": "switching", "artifact": self.selection.sha256,
+                      "previous_artifact": None}
+        status = {"operation_lock": "idle", "artifact": self.selection.sha256, "pending_transition": transition}
+        self.assertTrue(self.host.reinstallable(status, self.selection))
+        for field, value in (("previous_artifact", "e" * 64), ("operation_id", "web"), ("phase", "migrating")):
+            self.assertFalse(self.host.reinstallable(
+                {**status, "pending_transition": {**transition, field: value}}, self.selection))
+
     def test_ordinary_removal_reinstall_requires_exact_candidate_and_review(self):
         self.deploy()
         status = {"operation_lock": "idle", "artifact": None, "last_transition": {
@@ -329,6 +338,7 @@ class NativeRecoveryTests(unittest.TestCase):
         directory = tempfile.TemporaryDirectory()
         self.addCleanup(directory.cleanup)
         self.install = host.Installation(Path(directory.name))
+        (self.install.root / ".host.lock").touch(mode=0o600)
         self.install.config = {"installation": "fixture"}
         self.install.releases.mkdir()
         self.install.storage.mkdir()
@@ -349,6 +359,33 @@ class NativeRecoveryTests(unittest.TestCase):
                 "selected_release": release.record(), "configuration": {},
                 "plan": {"installation": "fixture", "build": build, "configured_sites": 1,
                          "registered_sites": [], "targets": [{"scope": "control"}]}}
+
+    def test_interrupted_initial_configuration_and_switch(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            root = base / "runtime"
+            root.mkdir()
+            topology = base / "topology"
+            environment = base / "env"
+            topology.write_text(json.dumps({"installation_id": "12345678-1234-4234-8234-123456789012"}))
+            environment.touch(mode=0o600)
+            topology.chmod(0o600)
+            install = host.Installation(root)
+            with install.locked():
+                scratch, link = host.native_scratch(root)
+                scratch.touch(mode=0o600)
+                scratch.write_bytes(b'{"partial":')
+                install.configure(topology, environment, 8000, "localhost")
+                self.assertFalse(scratch.exists())
+                link.symlink_to("unowned")
+                with self.assertRaises(host.HostError):
+                    install.switch(self.digest)
+                self.assertEqual(link.readlink(), Path("unowned"))
+                link.unlink()
+                target = Path("releases") / self.digest / "tree"
+                link.symlink_to(target)
+                install.switch(self.digest)
+                self.assertEqual(install.current.readlink(), target)
 
     def test_full_uninstall_only_reconciles_exact_first_apply(self):
         install = self.install
