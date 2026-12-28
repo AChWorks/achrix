@@ -1623,6 +1623,10 @@ def review_http_redirects(state):
 
 
 def check_http_redirects(observation, configuration):
+    if observation.get("ignored_server_name"):
+        raise InstallError("Nginx ignored a duplicate server_name. Run nginx -t to identify the "
+                           "conflicting hostname and listener. Reconcile the existing virtual host "
+                           "with its owner or select external ingress. Retry after nginx -t is clear.")
     # Only the plain wildcard listen directives emitted by http_redirects
     # depend on sibling HTTP defaults. TLS :80 and custom ports are separate.
     listeners = {line.strip() for line in configuration.splitlines()}
@@ -1669,6 +1673,7 @@ def direct_activation_plan(state, profile, certificates, addresses, *, unit="ngi
     require(re.fullmatch(r"[A-Za-z0-9_.@:-]+\.service", unit),
             "Cannot represent this native service's drop-in path; use operator-managed ingress")
     original = ingress.checked_service_configuration(native_start, previous["include"] if previous else None)
+    check_http_redirects(original, "")
     require(original["shared_configuration_verified"],
             "Existing native Nginx configuration is not verified; resolve its diagnostic before activation")
     source.protected_root_directory(include_dir)

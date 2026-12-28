@@ -67,7 +67,7 @@ listen 8443; # listen 80;
         nginx = str(Path(os.environ["ACHRIX_TEST_NGINX"]).resolve())
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
-            main, owned, sibling = (root / name for name in ("nginx.conf", "owned", "sibling"))
+            main, owned, sibling = (root / name for name in ("nginx.conf", "owned", "10-blog.conf"))
             args = [nginx, "-p", tmp, "-c", str(main), "-e", "stderr"]
             generated, = ingress.http_redirects({("site.test", 443): {"public": "/news"}}, ["0.0.0.0"])
             # nginx -T actually binds sockets. Use a high port and normalize
@@ -96,7 +96,7 @@ listen 8443; # listen 80;
                                        "server { " + listen + " server_name sibling.test; return 200 'ok'; }")
                     for staged in (False, True):
                         owned.write_text(generated.replace(":80;", f":{clear};") if staged else "# not staged")
-                        includes = " ".join(f'include "{path}";' for path in order)
+                        includes = " ".join(('include "' + str(path if path == owned else root / "[[:digit:]]*.conf") + '";') for path in order)
                         main.write_text(f"""{stream}
 events {{}} error_log stderr; pid {root}/pid;
 http {{ access_log off; client_body_temp_path {root}; proxy_temp_path {root};

@@ -507,6 +507,19 @@ def native_nginx_argv(argv, publication=None, launcher=None):
     return args
 
 
+def nginx_glob(pattern, files):
+    # Linux nginx uses libc glob(3), including POSIX character classes.
+    # Match only the native dump. Do not reopen mutable sibling files.
+    import ctypes
+    match = ctypes.CDLL(None).fnmatch
+    match.argtypes = (ctypes.c_char_p, ctypes.c_char_p, ctypes.c_int)
+    match.restype = ctypes.c_int
+    pathname, period = 1, 4  # Linux FNM_PATHNAME | FNM_PERIOD
+    for path in files:
+        if match(os.fsencode(pattern), os.fsencode(path), pathname | period) == 0:
+            yield path
+
+
 def nginx_directives(files, filename, base, owned):
     """Follow includes in their original context using only the tested -T snapshot."""
     if filename == owned:
@@ -530,12 +543,11 @@ def nginx_directives(files, filename, base, owned):
             continue
         if token == ";" and len(words) == 2 and words[0] == "include":
             pattern = os.path.normpath(base / words[1])
-            if pattern in files:
+            if any(c in pattern for c in "*?["):
+                for path in nginx_glob(pattern, files):
+                    yield from nginx_directives(files, path, base, owned)
+            elif pattern in files:
                 yield from nginx_directives(files, pattern, base, owned)
-            else:
-                for path in files:
-                    if Path(path).match(pattern):
-                        yield from nginx_directives(files, path, base, owned)
         else:
             yield words, token
         words = []

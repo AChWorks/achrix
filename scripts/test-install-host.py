@@ -953,6 +953,10 @@ class FirstUseTests(unittest.TestCase):
         self.assertNotIn("Website:", out.getvalue())
         self.assertIn("Loopback evaluation only", out.getvalue())
 
+    def test_duplicate_host_has_native_remedy(self):
+        with self.assertRaisesRegex(installer.InstallError, "duplicate server_name.*nginx -t.*external ingress"):
+            installer.check_http_redirects({"ignored_server_name": True}, "    listen 0.0.0.0:80;")
+
     def test_only_affected_redirect_sockets_pause_activation(self):
         observed = {"http_conflicts": {"0.0.0.0": "implicit-default"}}
         for configuration in ("    listen [::]:80;", "    listen 0.0.0.0:80 ssl;",
