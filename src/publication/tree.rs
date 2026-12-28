@@ -361,11 +361,40 @@ impl Tree {
 
     // Maintenance alone walks the retained graph. The ordinary publish path
     // must not traverse unchanged descendants.
-    pub(crate) fn reachable(
+    pub(super) fn verify_reachable(
         &self,
         roots: impl IntoIterator<Item = Uuid>,
-    ) -> Result<BTreeMap<Uuid, BTreeMap<String, Uuid>>> {
-        let mut graph = BTreeMap::new();
+        mut logical: BTreeMap<Uuid, BTreeMap<String, Uuid>>,
+    ) -> Result<BTreeMap<Uuid, u8>> {
+        let mismatch = || {
+            Error::msg(
+                "Retained publication graph differs from filesystem; no reclamation performed",
+            )
+        };
+        // Consume each matching SQL node once. Only visited depths survive
+        // verification, including shared descendants reached by several roots.
+        let depths = self.walk(roots, |id, children| {
+            if logical.remove(&id).as_ref() != Some(children) {
+                return Err(mismatch());
+            }
+            Ok(())
+        })?;
+        if !logical.is_empty() {
+            return Err(mismatch());
+        }
+        Ok(depths)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn reachable(&self, roots: impl IntoIterator<Item = Uuid>) -> Result<()> {
+        self.walk(roots, |_, _| Ok(())).map(|_| ())
+    }
+
+    fn walk(
+        &self,
+        roots: impl IntoIterator<Item = Uuid>,
+        mut visit: impl FnMut(Uuid, &BTreeMap<String, Uuid>) -> Result<()>,
+    ) -> Result<BTreeMap<Uuid, u8>> {
         let mut depths = BTreeMap::new();
         let mut verified = VerifiedEncodings::new();
         let mut pending = roots.into_iter().map(|id| (id, 0)).collect::<Vec<_>>();
@@ -384,9 +413,9 @@ impl Tree {
                 verify_leaf(&self.checked_node(id)?, &mut verified)?;
                 BTreeMap::new()
             };
-            graph.insert(id, children);
+            visit(id, &children)?;
         }
-        Ok(graph)
+        Ok(depths)
     }
 
     pub(crate) fn owned_nodes(&self) -> Result<Vec<Uuid>> {
@@ -839,6 +868,32 @@ mod gzip_tests;
 mod tests {
     use super::*;
     use std::os::unix::fs::MetadataExt;
+    #[test]
+    fn verification_requires_exact_reachable_nodes_and_edges() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let tree = Tree::new(tmp.path().into())?;
+        let stage = tree.stage(None, BTreeMap::from([("/gone".into(), Artifact::Gone)]))?;
+        let root = stage.root;
+        let mut logical: BTreeMap<_, _> = stage
+            .nodes
+            .into_iter()
+            .map(|n| (n.id, n.children))
+            .collect();
+        let visited = tree.verify_reachable([root, root], logical.clone())?;
+        assert!(visited.keys().eq(logical.keys()));
+        let extra = Uuid::new_v4();
+        logical.insert(extra, BTreeMap::new());
+        assert!(tree.verify_reachable([root], logical.clone()).is_err());
+        logical.remove(&extra);
+        let child = *logical[&root].values().next().unwrap();
+        let edges = logical.remove(&child).unwrap();
+        assert!(tree.verify_reachable([root], logical.clone()).is_err());
+        logical.insert(child, edges);
+        *logical.get_mut(&root).unwrap().values_mut().next().unwrap() = extra;
+        assert!(tree.verify_reachable([root], logical).is_err());
+        Ok(())
+    }
+
     #[test]
     fn compact_record_and_verified_leaf() -> Result<()> {
         let tmp = tempfile::tempdir()?;

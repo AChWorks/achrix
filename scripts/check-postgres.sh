@@ -755,6 +755,19 @@ test "$(admin -At -d "${prefix}_control" -c "SELECT count(*) FROM shared_site_ca
 echo 'PASS: exact registration retry reconstructs retained shared membership discovery'
 if [[ "${ACHRIX_TEST_CAPTURE:-}" = 1 ]]; then
     bash scripts/check-site-capture.sh "$app"
+    # The transfer fixture leaves a real prepared generation beside the
+    # active one on this disposable source. A missing root must fail closed.
+    prepared="SELECT generation FROM publication_operations WHERE state='prepared'"
+    roots="SELECT root_id FROM publication_generations WHERE id IN (($prepared), (SELECT active_generation FROM publication_state)) ORDER BY id"
+    before="$(admin -At -d "${prefix}_a" -c "$roots")"
+    prepared_root="$(admin -At -d "${prefix}_a" -c "SELECT root_id FROM publication_generations WHERE id=($prepared)")"
+    test -n "$prepared_root"
+    admin -d "${prefix}_a" -c "UPDATE publication_generations SET root_id=NULL WHERE id=($prepared)" >/dev/null
+    expect_failure missing-prepared-root "Prepared generation has no retained root" "$app" achrix:reclaim-publication --site "$a"
+    admin -d "${prefix}_a" -c "UPDATE publication_generations SET root_id='$prepared_root' WHERE id=($prepared)" >/dev/null
+    "$app" achrix:reclaim-publication --site "$a"
+    test "$(admin -At -d "${prefix}_a" -c "$roots")" = "$before"
+    echo 'PASS: publication reclamation preserves active and prepared roots'
 fi
 "$app" achrix:status --site "$a" >"$work/retained-status.log" 2>&1
 grep -Fq 'Site registration: enabled' "$work/retained-status.log"

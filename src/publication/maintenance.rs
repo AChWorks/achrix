@@ -22,26 +22,40 @@ async fn verify_graph(
     conn: &db::Connection,
     tree: &Tree,
     include_retired: bool,
-) -> Result<BTreeMap<Uuid, BTreeMap<String, Uuid>>> {
-    let state = store::state(conn).await?;
-    let active = state.root_id.as_deref().map(parse_id).transpose()?;
-    if state.active_generation.is_some() != active.is_some() {
+) -> Result<BTreeMap<Uuid, u8>> {
+    // Each site has one state row and at most one prepared operation.
+    // Observe both pointers together, including missing generation roots.
+    #[derive(db::FromRow)]
+    struct Pointers {
+        active: bool,
+        active_root: Option<String>,
+        prepared: bool,
+        prepared_root: Option<String>,
+    }
+    let pointers: Pointers = conn
+        .query(
+            "SELECT s.active_generation IS NOT NULL AS active, a.root_id::text AS active_root,
+                o.id IS NOT NULL AS prepared, p.root_id::text AS prepared_root
+         FROM publication_state s
+         LEFT JOIN publication_generations a ON a.site_id=s.site_id AND a.id=s.active_generation
+         LEFT JOIN publication_operations o ON o.site_id=s.site_id AND o.state='prepared'
+         LEFT JOIN publication_generations p ON p.site_id=s.site_id AND p.id=o.generation",
+        )
+        .select_one_as()
+        .await?
+        .ok_or_else(|| Error::msg("Missing site publication state"))?;
+    let active = pointers.active_root.as_deref().map(parse_id).transpose()?;
+    let prepared = pointers
+        .prepared_root
+        .as_deref()
+        .map(parse_id)
+        .transpose()?;
+    if pointers.active != active.is_some() {
         return Err(Error::msg("Active generation has no retained root"));
     }
-    #[derive(db::FromRow)]
-    struct Prepared {
-        root_id: Option<String>,
+    if pointers.prepared != prepared.is_some() {
+        return Err(Error::msg("Prepared generation has no retained root"));
     }
-    let prepared: Option<Prepared> = conn.query("SELECT g.root_id::text AS root_id FROM publication_operations o JOIN publication_generations g ON g.id=o.generation WHERE o.state='prepared'").select_one_as().await?;
-    let prepared = prepared
-        .map(|row| {
-            parse_id(
-                row.root_id
-                    .as_deref()
-                    .ok_or_else(|| Error::msg("Prepared generation has no retained root"))?,
-            )
-        })
-        .transpose()?;
     let actual = tree.active()?;
     if actual != active && (actual.is_none() || actual != prepared) {
         return Err(Error::msg(
@@ -91,13 +105,7 @@ async fn verify_graph(
     } else {
         active.into_iter().chain(prepared).collect()
     };
-    let retained = tree.reachable(roots)?;
-    if retained != logical {
-        return Err(Error::msg(
-            "Retained publication graph differs from filesystem; no reclamation performed",
-        ));
-    }
-    Ok(retained)
+    tree.verify_reachable(roots, logical)
 }
 
 pub(crate) async fn verify_capture(site: Uuid) -> Result<()> {
