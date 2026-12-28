@@ -542,12 +542,17 @@ async fn migrate(
             DatabaseTarget::SitePool(catalog::effective_pool(topology, site).await?)
         }
     };
-    console.step(format!("Applying native migrations: {}", target.key()));
-    lifecycle::migrate_physical(context, topology, target, None, false).await?;
-    console.success(format!(
-        "{}: native migration command completed",
+    let label = if console.verbosity() == laravel::console::Verbosity::Normal {
+        match target {
+            DatabaseTarget::Control => "Control database".to_owned(),
+            DatabaseTarget::SitePool(_) => "Site database".to_owned(),
+        }
+    } else {
         target.key()
-    ));
+    };
+    console.step(format!("{label}: applying migrations"));
+    lifecycle::migrate_physical(context, topology, target, None, false).await?;
+    console.success(format!("{label}: migrations completed"));
     Ok(())
 }
 

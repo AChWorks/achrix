@@ -202,6 +202,10 @@ async fn postgres_guided_setup() -> Result<()> {
     plan(true)
         .await
         .assert_successful()
+        .assert_error_output_contains("Control database: migrations completed")
+        .assert_error_output_contains("Site database: migrations completed")
+        .assert_output_missing("site-pool:")
+        .assert_error_output_missing("site-pool:")
         .assert_error_output_contains(
             "Database, registration, private root and management resources verified",
         )
