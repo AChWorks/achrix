@@ -2317,6 +2317,7 @@ def runtime_inventory(state, uid, *, remove=False, reviewed=None):
     inventory = {}
     transitions = []
     scratch = {}
+    private_roots = set()
 
     def visit(parent, name, path, mount):
         with purge_fd(parent, name) as pin:
@@ -2345,7 +2346,15 @@ def runtime_inventory(state, uid, *, remove=False, reviewed=None):
                         require(hashlib.sha256(raw).hexdigest() == state.get(key + "_digest")
                                 and raw.startswith(stream.read(len(raw) + 1)), "Runtime staging file differs")
             if directory:
-                require(not meta.st_mode & 0o022, f"Shared writable directory at {path!r}")
+                # A systemd user manager may use umask 0002. Directories
+                # created below the site's 0700 boundary remain private.
+                if path in (site_media, private) and stat.S_IMODE(meta.st_mode) == 0o700:
+                    private_roots.add(path)
+                if meta.st_mode & 0o022:
+                    owner = state.get("runtime_identity", [])
+                    require(not meta.st_mode & 0o002 and owner[:2] == [uid, meta.st_gid]
+                            and any(root in path.parents for root in private_roots),
+                            f"Shared writable directory at {path!r}")
             if name == markers.get(path.parent):
                 require(stat.S_ISREG(meta.st_mode), f"Invalid native marker at {path!r}")
             if path in roots[1:]:

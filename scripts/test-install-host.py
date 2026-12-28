@@ -446,6 +446,32 @@ class FullUninstallTests(unittest.TestCase):
         self.admin.assert_not_called()
         self.execute.assert_not_called()
 
+    def test_user_manager_umask_inside_private_media_boundary(self):
+        self.prepare_native()
+        pool = self.home / "media"
+        site = pool / "sites" / self.state["site"]
+        media = site / "media"
+        for directory in (pool, pool / "sites", site, media):
+            directory.mkdir(mode=0o700)
+        self.state["media_pool_id"] = "02345678-1234-4234-8234-123456789013"
+        (pool / ".achrix-media-pool").write_text(json.dumps({
+            "installation": self.state["installation"], "pool": self.state["media_pool_id"], "placement": "shared"}))
+        (site / ".achrix-media-owner").write_text(self.state["site"] + "\n")
+        uid = self.account.pw_uid
+        if os.getuid() == 0:
+            for path in (pool, *pool.rglob("*")):
+                os.chown(path, uid, -1)
+        gid = media.stat().st_gid
+        self.state["runtime_identity"] = [uid, gid]
+        media.chmod(0o775)
+        self.assertIn(str(media), installer.runtime_inventory(self.state, uid))
+        for parent, child, group in ((0o750, 0o775, gid), (0o700, 0o777, gid), (0o700, 0o775, gid + 1)):
+            site.chmod(parent)
+            media.chmod(child)
+            self.state["runtime_identity"] = [uid, group]
+            with self.assertRaisesRegex(installer.InstallError, "Shared writable"):
+                installer.runtime_inventory(self.state, uid)
+
     def test_runtime_archive_substitution_refused_even_at_matching_size(self):
         self.prepare_native()
         archive = self.home / "downloads" / self.selection.name
