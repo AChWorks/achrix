@@ -106,6 +106,7 @@ jobs:
           cargo test --locked
           python3 scripts/test-artifact.py
           python3 scripts/test-release-source.py
+          python3 scripts/test-bootstrap.py
           python3 scripts/test-installer-prerequisites.py
           python3 scripts/test-install-host.py
           python3 scripts/test-installer-ingress.py

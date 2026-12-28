@@ -389,7 +389,15 @@ Bootstrap uses the same exact release resolution, byte/inventory verification an
 
 ### Guided one-command installation (installer-capable releases)
 
-This workflow requires a release that explicitly includes the guided installer tools. The currently documented pre-provisioned bootstrap remains the supported path for earlier releases; an installer-capable candidate or successful local build is not a published release. After the release notes identify a qualified installer-capable channel/tag, an authorized root operator can run the following one-line form in a protected operator-owned directory, with Python 3.11+ and curl available. It saves the complete official launcher before executing it:
+The development shell entrypoint for an authorized root operator starts from a protected, root-owned working directory with a terminal, trusted CA certificates and either curl or GNU Wget. This is a source qualification command. It follows `main` for both launchers and **still selects the published Development artifact**, which may predate these instructions. Do not use it to qualify an unpublished build or replace a retained installation.
+
+~~~sh
+(url=https://raw.githubusercontent.com/AChWorks/achrix/main/scripts/install.sh; if command -v curl >/dev/null; then curl -qfsSL --proto '=https' --proto-redir '=https' "$url"; else wget --no-config --https-only --max-redirect=0 -qO- "$url"; fi >achrix-install.sh) && sh achrix-install.sh
+~~~
+
+Use a fresh directory, since the download writes `achrix-install.sh`. The bridge downloads the complete Python launcher into a private temporary directory. It reuses a working system Python 3.11+ with TLS. Otherwise it shows the native APT simulation for `python3` on APT hosts. Review dependencies and upgrades before agreeing. Refreshing indexes after a failed simulation requires its own confirmation. Removals are disallowed. APT may ask again. Declining package installation leaves any previously approved index refresh in place. If the interpreter remains incompatible, resolve the reported prerequisite and retry. The bridge does not change release verification, provision databases or manage the installed service itself.
+
+With Python 3.11+ and curl already available, the direct launcher remains available. The selected release must explicitly include the guided installer tools. Use the pre-provisioned bootstrap for earlier builds.
 
 ~~~sh
 curl --fail --silent --show-error --location --proto '=https' --proto-redir '=https' https://raw.githubusercontent.com/AChWorks/achrix/main/scripts/release-source.py -o achrix-install.py && python3 -I achrix-install.py install --channel development
