@@ -621,7 +621,28 @@ def http_listener_conflicts(dump, owned=None, main=None):
     return conflicts
 
 
-def checked_service_configuration(argv, include=None, *, runner=subprocess.run):
+def native_dump(dump):
+    """Validate nginx -T boundaries by byte length, without reading sibling files.
+
+    Nginx emits each file verbatim followed by one extra newline. A copied
+    '# configuration file ...:' comment in a body must not become an include.
+    """
+    header = re.compile(rb"(?m)^# configuration file (/[^\n]+):\n")
+    position, parts = 0, []
+    while position < len(dump):
+        marker = header.match(dump, position)
+        if not marker:
+            raise ValueError("Invalid configuration boundary")
+        end = marker.end() + os.stat(marker[1]).st_size
+        if dump[end:end+1] != b"\n":
+            raise ValueError("Configuration changed during inspection")
+        parts.append(marker[0])
+        parts.append(header.sub(b"# copied configuration comment\n", dump[marker.end():end+1]))
+        position = end + 1
+    return b"".join(parts)
+
+
+def checked_service_configuration(argv, include=None, *, runner=subprocess.run, parse_dump=native_dump):
     """Check the full observed native configuration and the exact include.
 
     The complete nginx -T output stays local; unrelated vhosts can contain
@@ -642,6 +663,12 @@ def checked_service_configuration(argv, include=None, *, runner=subprocess.run):
         return {"state": "check-unavailable", "include_loaded": False,
                 "shared_configuration_verified": False, "activation_verified": False}
     observation = configuration_observation(result)
+    if observation["state"] == "candidate-config-verified":
+        try:
+            result.stdout = parse_dump(result.stdout)
+        except (OSError, ValueError):
+            return {**observation, "state": "configuration-changed", "include_loaded": False,
+                    "activation_verified": False}
     main = next((os.fsdecode(line[len(b"# configuration file "):-1])
                  for line in (result.stdout or b"").splitlines()
                  if line.startswith(b"# configuration file /") and line.endswith(b":")), None)

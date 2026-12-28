@@ -90,7 +90,7 @@ listen 8443; # listen 80;
             def check(command, **kwargs):
                 result = subprocess.run(command, **kwargs)
                 self.assertEqual(result.returncode, 0, result.stderr)
-                result.stdout = result.stdout.replace(f":{clear}".encode(), b":80")
+                result.stdout = ingress.native_dump(result.stdout).replace(f":{clear}".encode(), b":80")
                 if stream:
                     tcp = result.stdout.replace(f":{stream_port}".encode(), b":80")
                     self.assertEqual(ingress.http_listener_conflicts(tcp, owned)["0.0.0.0"], "non-http")
@@ -102,7 +102,7 @@ listen 8443; # listen 80;
                                      (f"listen *:{clear} default_server;", None),
                                      (f"listen 127.0.0.1:{clear};", "address-specific"),
                                      ("listen 8080;", None)):
-                    sibling.write_text("server { listen 8081; return 301 https://other.test/it's#intro; }\n"
+                    sibling.write_text("# configuration file /etc/nginx/sites-enabled/blog:\nserver { listen 8081; return 301 https://other.test/it's#intro; }\n"
                                        "server { " + listen + " server_name sibling.test; return 200 'ok'; }")
                     for staged in (False, True):
                         owned.write_text(generated.replace(":80;", f":{clear};") if staged else "# not staged")
@@ -111,7 +111,7 @@ listen 8443; # listen 80;
 events {{}} error_log stderr; pid {root}/pid;
 http {{ access_log off; client_body_temp_path {root}; proxy_temp_path {root};
 fastcgi_temp_path {root}; scgi_temp_path {root}; uwsgi_temp_path {root}; {includes} }}""")
-                        result = ingress.checked_service_configuration(args, owned if staged else None, runner=check)
+                        result = ingress.checked_service_configuration(args, owned if staged else None, runner=check, parse_dump=lambda data: data)
                         self.assertEqual(result["main_config"], str(main))
                         self.assertTrue(result["shared_configuration_verified"], result)
                         self.assertEqual(result["http_conflicts"], {"0.0.0.0": risk} if risk else {},
@@ -363,15 +363,15 @@ fastcgi_temp_path {root}; scgi_temp_path {root}; uwsgi_temp_path {root}; {includ
                 return subprocess.CompletedProcess(argv, code, stdout, stderr)
             return run
         observation = ingress.checked_service_configuration(
-            command, include, runner=native(b"# configuration file /fixture/achrix.conf:\n"))
+            command, include, parse_dump=lambda data: data, runner=native(b"# configuration file /fixture/achrix.conf:\n"))
         self.assertTrue(observation["shared_configuration_verified"])
         self.assertFalse(observation["activation_verified"])
         observation = ingress.checked_service_configuration(
-            command, include, runner=native(b"# configuration file /fixture/other.conf:\n"))
+            command, include, parse_dump=lambda data: data, runner=native(b"# configuration file /fixture/other.conf:\n"))
         self.assertEqual(observation["state"], "candidate-include-not-loaded")
         self.assertFalse(observation["shared_configuration_verified"])
         observation = ingress.checked_service_configuration(
-            command, include, runner=native(b"# configuration file /fixture/achrix.conf:\n",
+            command, include, parse_dump=lambda data: data, runner=native(b"# configuration file /fixture/achrix.conf:\n",
                                             b"conflicting server name site.test ignored"))
         self.assertFalse(observation["shared_configuration_verified"])
 
