@@ -443,6 +443,9 @@ def apply_package_changes(packages):
         require(not transaction["remove"], "APT proposes removing installed packages; resolve this shared dependency transaction before retry")
         if not confirm("Apply the reviewed native package changes?"):
             raise InstallCancelled("Native package transaction declined")
+        if "postgresql" in transaction["packages"] and not shutil.which("pg_lsclusters"):
+            print("Debian may report pg_lsclusters: not found during package setup. "
+                  "The installer will verify PostgreSQL after APT finishes.")
         # Keep APT's native confirmation and no-removal protection, including
         # its own current dependency resolution/locking. No -y/upgrade.
         execute(["apt-get", "install", "--no-install-recommends", "--no-remove", *transaction["packages"]])
@@ -453,6 +456,8 @@ def provision_packages(state, plan):
     require(not observed["install"] and not observed["update_candidates"] and not observed["unresolved"],
             "Required capabilities are still unresolved: " +
             ", ".join(observed["install"] + observed["update_candidates"] + observed["unresolved"]))
+    if "postgresql" in plan["install"] and observed.get("clusters"):
+        print(source.style("[OK] PostgreSQL cluster inventory verified after package setup.", "ok"))
     return observed
 
 

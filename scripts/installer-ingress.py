@@ -511,19 +511,22 @@ def nginx_directives(files, filename, base, owned):
     """Follow includes in their original context using only the tested -T snapshot."""
     if filename == owned:
         return
-    # A hash starts a comment only at a token boundary, never in a URL fragment.
-    # Keep quoted/escaped punctuation and ${variables} inside arguments.
+    # Nginx recognizes comments and opening quotes only between arguments.
+    # Inside a bare argument quotes, hashes and closing braces are literal.
     words = []
     tokens = re.compile(r"""
         \#[^\n]* | [{};] |
-        (?: \\. | \$\{[^}]*\} | "(?:[^"\\]|\\.)*" | '(?:[^'\\]|\\.)*' | [^\s{};"'\\] )+
+        "(?:[^"\\]|\\.)*" | '(?:[^'\\]|\\.)*' |
+        (?: \\. | \$\{ | [^\s{;\\] )+
     """, re.VERBOSE | re.DOTALL)
     for match in tokens.finditer(files[filename]):
         token = match.group()
         if token.startswith("#"):
             continue
         if token not in (";", "{", "}"):
-            words.append(re.sub(r"\\(.)", r"\1", token.strip("\"'")))
+            if token[0] in ("'", '"'):
+                token = token[1:-1]
+            words.append(re.sub(r"\\([\\'\"])", r"\1", token))
             continue
         if token == ";" and len(words) == 2 and words[0] == "include":
             pattern = os.path.normpath(base / words[1])
