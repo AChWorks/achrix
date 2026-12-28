@@ -2,6 +2,7 @@
 # SPDX-License-Identifier: MPL-2.0
 """Exercise the shell bridge without host packages, elevation or network."""
 from pathlib import Path
+import signal
 import subprocess
 import tempfile
 import unittest
@@ -64,6 +65,23 @@ esac""")
         self.stub("apt-get", 'kill -INT "$PPID"')
         self.assertNotIn("apt-get install", self.invoke("y\\n"))
         self.assertIn("Cancelled", self.result.stderr)
+
+    def test_handoff_keeps_pid_and_terminal_input(self):
+        self.stub("python3", """
+[ "$2" = -c ] && exit 0
+test -s "$2" || exit 3
+echo "$$"
+read -r answer && echo applied >> calls""")
+        with subprocess.Popen(["/bin/sh", self.script], cwd=self.root, env={},
+                              text=True, stdin=subprocess.PIPE, stdout=subprocess.PIPE) as child:
+            try:
+                self.assertEqual(child.stdout.readline().strip(), str(child.pid))
+                self.assertFalse(list(self.root.glob("stage/achrix-launch.*")))
+                child.terminate()
+                self.assertEqual(child.wait(timeout=5), -signal.SIGTERM)
+                self.assertNotIn("applied", (self.root / "calls").read_text())
+            finally:
+                child.stdin.close()
 
     def test_existing(self):
         (self.root / "ready").touch()

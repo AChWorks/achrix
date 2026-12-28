@@ -48,7 +48,8 @@ mode=$(stat -c %a /tmp)
     fail 'Writable /tmp needs the sticky bit for protected staging.'
 work=$(mktemp -d /tmp/achrix-launch.XXXXXXXX) || fail 'Cannot prepare temporary launcher directory.'
 launcher=$work/release-source.py
-trap 'rm -f "$launcher"; rmdir "$work"' EXIT
+cleanup() { rm -f "$launcher"; rmdir "$work"; }
+trap cleanup EXIT
 trap 'printf "\nCancelled. Check any approved APT changes before retrying.\n" >&2; exit 1' HUP INT TERM
 url=https://raw.githubusercontent.com/AChWorks/achrix/main/scripts/release-source.py
 if command -v curl >/dev/null; then
@@ -62,4 +63,9 @@ fi
 if ! ready; then
     prepare_python
 fi
-python3 -I "$launcher" install --channel development "$@"
+# Hand off this terminal and PID directly, with no staging pathname left
+# to clean up on cancellation. Linux procfs exposes the already open file.
+exec 3<"$launcher"
+cleanup
+trap - EXIT HUP INT TERM
+exec python3 -I /proc/self/fd/3 install --channel development "$@"
