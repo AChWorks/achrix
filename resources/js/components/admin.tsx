@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MPL-2.0
-import {useLayoutEffect,useRef,type ReactNode} from 'react'
+import {createPortal} from 'react-dom'
+import {createContext,useContext,useLayoutEffect,useRef,type ReactNode} from 'react'
 import { CircleCheck, CircleAlert, CircleMinus, CircleX } from 'lucide-react'
 import type { Translate } from '../language'
 import {contentState,type ContentStateInput} from './content-state'
@@ -10,6 +11,13 @@ export const primary = 'admin-button admin-primary'
 export const secondary = 'admin-button admin-secondary'
 export const panel = 'admin-card admin-card-pad'
 export const inputClass = 'admin-input'
+
+// Keep the heading and navigation focus stable while each page owns its actions.
+export const ActionTarget=createContext<HTMLDivElement|null>(null)
+export function PageActions({children}:{children:ReactNode}){
+  const target=useContext(ActionTarget)
+  return target?createPortal(children,target):null
+}
 
 export type Tone = 'neutral' | 'success' | 'warning' | 'danger'
 export function Status({tone='neutral',children}:{tone?:Tone;children:ReactNode}) {
@@ -29,7 +37,7 @@ export function Empty({children}:{children:ReactNode}) {
 }
 
 export function WorkspaceFeedback({message,t}:{message:string;t:Translate}) {
-  return message?<p role="status" className="rounded-lg border border-slate-200 bg-slate-50 p-3 text-sm">{t(message)}</p>:null
+  return message?<p role="status" className="admin-notice admin-notice-info">{t(message)}</p>:null
 }
 
 export function Loading({t}:{t:Translate}) {
@@ -39,7 +47,7 @@ export function Loading({t}:{t:Translate}) {
 
 // Native modal semantics: a review requires a deliberate action, not an
 // automatic mutation when opening, closing or visiting the next screen.
-export function ReviewDialog({title,children,close,busy=false}:{title:string;children:ReactNode;close:()=>void;busy?:boolean}) {
+export function ReviewDialog({title,children,close,busy=false,wide=false}:{title:string;children:ReactNode;close:()=>void;busy?:boolean;wide?:boolean}) {
   const ref=useRef<HTMLDialogElement>(null)
   // Close while the dialog is still connected so the native focus-return
   // algorithm can run. A removed/disabled opener must not steal focus from
@@ -53,7 +61,7 @@ export function ReviewDialog({title,children,close,busy=false}:{title:string;chi
       if(opener?.isConnected&&!opener.matches(':disabled')&&(document.activeElement===document.body||document.activeElement===document.documentElement||dialog?.contains(document.activeElement)))opener.focus({preventScroll:true})
     }
   },[])
-  return <dialog ref={ref} className="admin-review-dialog" aria-label={title} onCancel={e=>{e.preventDefault();if(!busy)close()}}>
+  return <dialog ref={ref} className={'admin-review-dialog'+(wide?' admin-picker':'')} aria-label={title} onCancel={e=>{e.preventDefault();if(!busy)close()}}>
     <h2 className="text-lg font-semibold">{title}</h2>
     {children}
   </dialog>

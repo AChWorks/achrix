@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MPL-2.0
-import { primary, secondary, Status, Section } from '../components/admin'
+import { PageActions, primary, secondary, Status, Section } from '../components/admin'
 import {Link, router} from '@inertiajs/react'
 import {RefreshCw, ShieldCheck} from 'lucide-react'
 import {useEffect, useRef, useState, type ReactNode} from 'react'
@@ -172,15 +172,15 @@ export default function Operations({value:v,t,back,publication,ctx}:{value:Opera
   const service=v.host?.service_state
   const recovery=v.publication_state==='recovery'
   return <div className="space-y-4">
-    <div className="admin-editor-actions">
+    <PageActions>
       <Link href={back} className="admin-text-link text-sm">{t('operations_back')}</Link>
       <button type="button" className={secondary} disabled={refreshing} onClick={refresh}>
         <RefreshCw size={16} aria-hidden="true"/>{t(refreshing?'operations_refreshing':'operations_refresh')}
       </button>
-    </div>
+    </PageActions>
     {failed&&<p role="alert" className="admin-notice admin-notice-warning">{t('operations_refresh_failed')}</p>}
     {recovery&&<p role="status" className="admin-notice admin-notice-warning">{t('operations_recovery_note')}</p>}
-    <div className="grid min-w-0 items-start gap-5 xl:grid-cols-2" aria-busy={refreshing}>
+    <div className="admin-overview-grid" aria-busy={refreshing}>
       <section className="admin-card" aria-labelledby="operations-status">
         <h2 id="operations-status" className="admin-card-head font-semibold">{t('operations_system_status')}</h2>
         <div className="admin-card-pad space-y-4">

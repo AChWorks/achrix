@@ -189,7 +189,16 @@ pub(super) async fn show(
             } else if actor.grants().can_read() {
                 page = page.with(
                     "content_rows",
-                    content::list(actor, site, kind, q.after.as_deref(), 30).await?,
+                    content::filtered_list(
+                        actor,
+                        site,
+                        kind,
+                        q.after.as_deref(),
+                        30,
+                        q.search.as_deref().unwrap_or_default(),
+                        q.status.as_deref().unwrap_or_default(),
+                    )
+                    .await?,
                 );
             } else {
                 accounts::authorize_site(actor, site, SiteCapability::EditDraft).await?;

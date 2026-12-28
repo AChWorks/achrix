@@ -342,25 +342,50 @@ pub async fn list(
     after: Option<&str>,
     size: i64,
 ) -> Result<Page<Summary>> {
+    filtered_list(actor, site, kind, after, size, "", "").await
+}
+
+pub async fn filtered_list(
+    actor: &Principal,
+    site: Uuid,
+    kind: Kind,
+    after: Option<&str>,
+    size: i64,
+    search: &str,
+    status: &str,
+) -> Result<Page<Summary>> {
     accounts::read_site(actor, site, SiteCapability::ReadContent, async |conn| {
-    let kind = kind.as_str();
-    let fetch = page_fetch(size)?;
-    let rows: Vec<Summary> = if let Some(after) = after {
-        let cursor = uuid(after)?;
-        if !db::query!(
+        let kind = kind.as_str();
+        let fetch = page_fetch(size)?;
+        let search = search.trim();
+        if !matches!(status, "" | "published" | "draft" | "pending") {
+            return Err(invalid("invalid_content_status"));
+        }
+        let cursor = after.map(uuid).transpose()?.unwrap_or_default();
+        if after.is_some() && !db::query!(
             conn,
             "SELECT EXISTS(SELECT 1 FROM editorial_content WHERE id={cursor}::uuid AND kind={kind})"
-        )
-        .scalar::<bool>()
-        .await?
-        .unwrap_or(false)
-        {
+        ).scalar::<bool>().await?.unwrap_or(false) {
             return Err(invalid("invalid_content_cursor"));
         }
-        db::query!(conn,"SELECT c.id::text AS id,c.kind,c.head_revision::text AS head_revision,r.title,r.route,c.created_at::text AS created_at,to_char(r.created_at AT TIME ZONE 'UTC','YYYY-MM-DD\"T\"HH24:MI:SS.US\"Z\"') AS modified_at,p.intended_revision::text AS intended_revision,p.active_revision::text AS active_revision FROM editorial_content c JOIN editorial_revisions r ON r.id=c.head_revision LEFT JOIN publication_content p ON p.content_id=c.id WHERE c.kind={kind} AND (c.created_at,c.id)<(SELECT created_at,id FROM editorial_content WHERE id={cursor}::uuid) ORDER BY c.created_at DESC,c.id DESC LIMIT {fetch}").select_as().await?
-    } else {
-        db::query!(conn,"SELECT c.id::text AS id,c.kind,c.head_revision::text AS head_revision,r.title,r.route,c.created_at::text AS created_at,to_char(r.created_at AT TIME ZONE 'UTC','YYYY-MM-DD\"T\"HH24:MI:SS.US\"Z\"') AS modified_at,p.intended_revision::text AS intended_revision,p.active_revision::text AS active_revision FROM editorial_content c JOIN editorial_revisions r ON r.id=c.head_revision LEFT JOIN publication_content p ON p.content_id=c.id WHERE c.kind={kind} ORDER BY c.created_at DESC,c.id DESC LIMIT {fetch}").select_as().await?
-    };
+        // Classify the selected revision separately from any unselected head edits.
+        // Search literally, before keyset pagination, including percent and underscore.
+        let rows: Vec<Summary> = db::query!(conn, r#"
+            SELECT c.id::text AS id,c.kind,c.head_revision::text AS head_revision,
+                   r.title,r.route,c.created_at::text AS created_at,
+                   to_char(r.created_at AT TIME ZONE 'UTC','YYYY-MM-DD"T"HH24:MI:SS.US"Z"') AS modified_at,
+                   p.intended_revision::text AS intended_revision,p.active_revision::text AS active_revision
+            FROM editorial_content c JOIN editorial_revisions r ON r.id=c.head_revision
+            LEFT JOIN publication_content p ON p.content_id=c.id
+            WHERE c.kind={kind}
+            AND ({cursor}::text='' OR (c.created_at,c.id)<(
+                SELECT created_at,id FROM editorial_content WHERE id=NULLIF({cursor}::text,'')::uuid))
+            AND ({search}::text='' OR strpos(lower(r.title),lower({search}::text))>0
+                                   OR strpos(lower(r.route),lower({search}::text))>0)
+            AND ({status}::text='' OR {status}::text=CASE
+                WHEN p.intended_revision IS DISTINCT FROM p.active_revision THEN 'pending'
+                WHEN p.active_revision IS NULL THEN 'draft' ELSE 'published' END)
+            ORDER BY c.created_at DESC,c.id DESC LIMIT {fetch}"#).select_as().await?;
     Ok(page(rows, size, |r| &r.id))
     }).await
 }

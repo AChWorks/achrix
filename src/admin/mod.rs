@@ -64,6 +64,8 @@ struct Selection {
     revision: Option<String>,
     history_after: Option<String>,
     after: Option<String>,
+    search: Option<String>,
+    status: Option<String>,
     new: Option<String>,
     media: Option<String>,
     source: Option<String>,

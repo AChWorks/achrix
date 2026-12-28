@@ -1,0 +1,198 @@
+// SPDX-License-Identifier: MPL-2.0
+// Run after npm run build with Playwright and its Chromium available.
+// All navigation, API responses and assets are intercepted locally.
+const {chromium}=require('playwright')
+const assert=require('node:assert/strict')
+const {readFileSync}=require('node:fs')
+const manifest=JSON.parse(readFileSync('public/build/.vite/manifest.json'))
+const script=manifest['resources/js/app.tsx'].file
+const css=Object.values(manifest).find(asset=>asset.file.endsWith('.css')).file
+const management='https://admin.test/manage'
+const public_address='https://site.test/blog'
+const ctx={management_address:management,public_address,actor_key:'actor',site:'site',can_read:true,can_edit:true,can_media:true,can_theme:true,can_publish:true}
+const empty={items:[],next:null}
+const row={id:'post',title:'A saved post',route:'/one',kind:'post',head_revision:'head',active_revision:null,intended_revision:null,modified_at:'2026-01-01'}
+const robots={origin:public_address,base_path:'/blog',excluded_bindings:[],opt_out_agents:[]}
+const publication={generation_status:'unpublished',public_address,active_generation:null,serving_configured:true,pending_count:1,
+  pending:{...empty,items:[{...row,content_id:'post',intended_revision:'head',proposed_route:row.route}]},intent_version:'intent',dependency_digest:'dependencies'}
+function props(screen,locale){
+  const actor={id:'actor',login:'Admin',kind:'local',grants:{administrator:true}}
+  return {
+    actor,screen,locale,direction:locale==='fa'?'rtl':'ltr',scope:'site',target_kind:'site',address:management,
+    languages:[{code:'en',name:'English'},{code:'fa',name:'فارسی'}],
+    language_sources:[{locale,source:readFileSync('resources/lang/'+locale+'.ftl','utf8')}],
+    navigation:{home:management,settings:management+'?view=settings',accounts:management+'?view=accounts',save_settings:management},
+    editorial_context:ctx,content_rows:{...empty,items:[row]},media_rows:empty,accounts:[{...actor,enabled:true,credential_enabled:true}],
+    overview:{content:{counts:[{kind:'post',total:1,active:0}],recent:[row]},publication:{status:'unpublished',pending_count:0,pending:[]}},
+    theme_view:{themes:empty,history:empty,active_generation:null,builtin:{name:'Theme',sources:{},settings:{},external_resources:{}}},
+    operations:{...ctx,build:{version:'test'},publication_state:'unpublished'},
+    publication_review:publication,policy:{default_minutes:60,effective_minutes:60,override_minutes:null},
+    public_settings:{settings:{title:'Title',description:'',language:'en',direction:'auto',navigation:[],discovery:{}},history:empty,draft_robots:robots,active_robots:robots},
+  }
+}
+async function run(browser){
+  const page=await browser.newPage()
+  page.setDefaultTimeout(4000)
+  let current,applied,uploaded,uploadState,retained,selection
+  const errors=[]
+  page.on('pageerror',error=>{errors.push(error);console.error(error)})
+  await page.route('**/*',async route=>{
+    const req=route.request(),url=new URL(req.url()),action=url.searchParams.get('action')
+    if(Object.values(manifest).some(asset=>'/'+asset.file===url.pathname))
+      return route.fulfill({path:'public/build'+url.pathname})
+    if(action==='workspace-session')return route.fulfill({json:{csrf:'test'}})
+    if(action==='media-ready-list')return route.fulfill({json:empty})
+    if(action==='media-upload'){
+      const data=await new Response(req.postDataBuffer(),{headers:{'Content-Type':req.headers()['content-type']}}).formData()
+      uploaded={media_id:data.get('media_id'),source_id:data.get('source_id'),filename:data.get('filename'),format:'png',width:1,height:1}
+      if(uploadState==='failed')return route.fulfill({json:{...uploaded,width:null,height:null,processing_error:'media_processing_failed'}})
+      if(uploadState==='uncertain'){
+        retained=uploaded
+        uploadState='retry'
+        return route.abort()
+      }
+      if(uploadState==='retry')assert.deepEqual(uploaded,retained)
+      return route.fulfill({json:uploaded})
+    }
+    if(action==='media-image')return route.fulfill({contentType:'image/png',body:Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=','base64')})
+    if(action==='publication-apply'){
+      applied=JSON.parse(req.postDataJSON().draft_json)
+      return route.fulfill({json:{operation_id:applied.operation_id,state:'confirmed'}})
+    }
+    if(action==='content-revision')return route.fulfill({json:current.open_revision})
+    if(action==='publication-select'){
+      selection=JSON.parse(req.postDataJSON().draft_json)
+      return route.fulfill({json:{intent_version:'new'}})
+    }
+    if(req.headers()['x-inertia']&&url.searchParams.get('view')==='posts'){
+      const match=url.searchParams.get('search')==='/one'&&!url.searchParams.get('status')
+      const result={...current,content_rows:match?current.content_rows:empty}
+      return route.fulfill({headers:{'X-Inertia':'true'},json:{component:'Management',props:result,url:url.pathname+url.search,version:'test'}})
+    }
+    if(req.headers()['x-inertia']&&url.searchParams.get('view')==='publication'){
+      return route.fulfill({headers:{'X-Inertia':'true'},json:{component:'Management',props:props('publication',current.locale),url:url.pathname+url.search,version:'test'}})
+    }
+    if(action==='publication-review')return route.fulfill({json:publication})
+    if(req.resourceType()!=='document')return route.abort()
+    const initial={component:'Management',props:current,url:url.pathname+url.search,version:'test'}
+    return route.fulfill({contentType:'text/html',body:`<!doctype html><meta charset="utf-8"><link rel="stylesheet" href="/${css}"><script data-page="app" type="application/json">${JSON.stringify(initial)}</script><div id="app"></div><script type="module" src="/${script}"></script>`})
+  })
+  for(const locale of ['en','fa']){
+    for(const [screen,selector] of Object.entries({login:'.admin-login',sites:'.admin-main .admin-card',overview:'.admin-metrics',accounts:'.admin-accounts',settings:'.admin-settings-groups',operations:'.admin-facts',themes:'.admin-overview-grid',media:'.admin-main h3',publication:'.admin-publication',posts:'.admin-content-table',pages:'.admin-content-table',editor:'.editorial-document'})){
+      current=props(screen==='editor'?'posts':screen,locale)
+      if(screen==='login')delete current.actor
+      if(screen==='sites'){
+        delete current.editorial_context
+        current.scope='control'
+        current.sites=[{...ctx,id:'site',enabled:true,manage_url:management}]
+      }
+      if(screen==='editor')Object.assign(current,{new_content_id:'new',schema_version:1,new_document:{type:'doc',content:[{type:'paragraph'}]}})
+      await page.goto(management+'?view='+current.screen)
+      await page.locator(selector).first().waitFor()
+      for(const width of [1366,800,375,320]){
+        await page.setViewportSize({width,height:900})
+        assert.equal(await page.evaluate(()=>document.documentElement.dir),current.direction)
+        assert.equal(await page.evaluate(()=>document.documentElement.scrollWidth),width,screen+' '+locale+' overflow at '+width)
+        if(process.env.ADMIN_SCREENSHOTS&&[1366,375].includes(width))await page.screenshot({path:process.env.ADMIN_SCREENSHOTS+'/'+screen+'-'+locale+'-'+width+'.png'})
+      }
+      if(screen==='overview'){
+        await page.locator('.admin-menu-toggle').click()
+        await page.locator('.admin-drawer[open]').waitFor()
+        await page.keyboard.press('Escape')
+        await page.locator('.admin-drawer[open]').waitFor({state:'hidden'})
+      }
+      if(screen==='posts'){
+        await page.locator('.admin-filter input').fill('absent')
+        await page.locator('.admin-filter input').press('Enter')
+        await page.locator('.admin-empty').waitFor()
+        await page.locator('.admin-filter input').fill('/one')
+        await page.locator('.admin-filter input').press('Enter')
+        await page.locator('.admin-content-table').waitFor()
+        await page.locator('.admin-filter select').selectOption('pending')
+        await page.locator('.admin-empty').waitFor()
+      }
+      if(screen==='publication'){
+        assert.match(await page.locator('.admin-publication-status').innerText(),/404|۴۰۴/)
+        await page.locator('.admin-publication-status .admin-primary').click()
+        assert.equal(applied,undefined)
+        await page.keyboard.press('Escape')
+        assert.equal(applied,undefined)
+        await page.locator('.admin-publication-status .admin-primary').click()
+        await page.locator('dialog[open] .admin-primary').click()
+        await page.locator('dialog[open]').waitFor({state:'hidden'})
+        await page.locator('.admin-publication-status [role=status]').waitFor()
+        assert.equal(applied.expected_dependencies,'dependencies')
+        assert.equal(applied.expected_intent,'intent')
+        assert.equal(applied.expected_generation,null)
+        applied=undefined
+      }
+      if(screen!=='editor')continue
+      const title=page.locator('.admin-editor-title')
+      assert.equal(await title.evaluate(el=>getComputedStyle(el).borderWidth),'0px')
+      await title.fill('Draft title')
+      await page.locator('.editorial-document').fill('Unsaved text')
+      async function upload(state){
+        uploadState=state
+        await page.locator('.editorial-toolbar [aria-haspopup=dialog]').click()
+        await page.locator('dialog .admin-empty').waitFor()
+        await page.locator('dialog .admin-primary').click()
+        await page.locator('dialog input[type=file]').setInputFiles({name:'image.png',mimeType:'image/png',buffer:Buffer.from('fixture')})
+        await page.locator('dialog .admin-primary').click()
+      }
+      await upload('failed')
+      await page.locator('dialog .admin-notice[role=status]').waitFor()
+      assert.equal(await page.locator('dialog form').count(),0)
+      await page.keyboard.press('Escape')
+      await upload('uncertain')
+      await page.locator('dialog .admin-primary:not(:disabled)').waitFor()
+      await page.keyboard.press('Escape')
+      await page.locator('.admin-notice-warning .admin-text-link').click()
+      await page.locator('dialog .admin-primary').click()
+      await page.locator('dialog form input:not([type])').fill('Image description')
+      await page.locator('dialog .admin-primary').click()
+      const image=page.locator('.editorial-document img')
+      await image.waitFor()
+      assert.equal(await image.getAttribute('alt'),'Image description')
+      assert.equal(new URL(await image.getAttribute('src')).searchParams.get('source'),uploaded.source_id)
+      assert.equal(await title.inputValue(),'Draft title')
+      assert.match(await page.locator('.editorial-document').innerText(),/Unsaved text/)
+      assert.equal(await page.locator('#editorial-route').inputValue(),'draft-title')
+    }
+    const saved=props('posts',locale)
+    saved.open_revision={...row,content_id:'post',revision_id:'head',document:{type:'doc',content:[{type:'paragraph'}]},
+      publication:{active_revision:null,intended_revision:null},language:'en',direction:'auto',description:'',created_at:row.modified_at}
+    current={...saved,editorial_context:{...ctx,can_media:false,can_edit:false,can_publish:false}}
+    await page.goto(management+'?view=posts&content=post')
+    await page.locator('.editorial-document').waitFor()
+    assert.equal(await page.locator('.admin-editor-title').isDisabled(),true)
+    assert.equal(await page.locator('.editorial-toolbar').count(),0)
+    current=saved
+    selection=undefined
+    await page.goto(management+'?view=posts&content=post')
+    await page.locator('.admin-editor-actions .admin-primary').click()
+    await page.locator('dialog[open]').waitFor()
+    assert.equal(selection,undefined)
+    await page.locator('dialog[open] .admin-primary').click()
+    await page.locator('.admin-publication').waitFor()
+    assert.equal(selection.revision_id,'head')
+    assert.equal(selection.expected_intent,'intent')
+    assert.equal(applied,undefined)
+    current={...saved,open_revision:{...saved.open_revision,publication:{active_revision:null,intended_revision:'head'}}}
+    await page.goto(management+'?view=posts&content=post')
+    const reviewLink=page.locator('.admin-editor-actions a.admin-primary')
+    await reviewLink.waitFor()
+    const url=new URL(await reviewLink.getAttribute('href'))
+    assert.equal(url.searchParams.get('view'),'publication')
+    assert.equal(url.searchParams.get('revision'),'head')
+    current={...props('publication',locale),publication_review:{...publication,renderer_pending:true,robots,affected_articles:1}}
+    await page.goto(management+'?view=publication')
+    const applyAll=page.locator('.admin-publication-status .admin-primary')
+    assert.match(await applyAll.innerText(),/all|همه/)
+    await applyAll.click()
+    await page.keyboard.press('Escape')
+    assert.equal(applied,undefined)
+    console.log(locale,'admin layouts and workflows passed')
+  }
+  assert.deepEqual(errors,[])
+}
+chromium.launch().then(async browser=>{try{await run(browser)}finally{await browser.close()}})

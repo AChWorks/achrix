@@ -1,10 +1,10 @@
 // SPDX-License-Identifier: MPL-2.0
 import {useEffect,useRef,useState,type ReactNode} from 'react'
-import {Download,File,ImageOff,Layers,RefreshCw} from 'lucide-react'
-import {Empty,Status,primary,secondary,panel,inputClass,WorkspaceFeedback} from './admin'
+import {Download,File,FilePlus,Upload,ImageOff,Layers,RefreshCw} from 'lucide-react'
+import {ReviewDialog,Empty,Status,primary,secondary,inputClass,WorkspaceFeedback} from './admin'
 import {formattedDate} from './content-state'
 import {useAlive} from './admin-hooks'
-import {action,request,failureMessage,appendCursorRows,type Workspace} from '../workspace'
+import {action,request,RequestFailure,sessionIssue,failureMessage,appendCursorRows,type Workspace} from '../workspace'
 import type {Translate} from '../language'
 
 export type MediaItem={media_id:string;source_id:string;filename:string;format:string;byte_count:number;created_at:string;processing_error:string|null;width:number|null;height:number|null}
@@ -26,7 +26,7 @@ export async function readMediaHistory(ctx:Workspace,media:string,previous:Media
 }
 export const supportedMediaAccept='image/png,image/jpeg'
 export function imageRepresentation(item:MediaItem){
-  return (item.format==='png'||item.format==='jpeg')&&item.width!==null&&item.height!==null
+  return (item.format==='png'||item.format==='jpeg')&&item.width!=null&&item.height!=null
 }
 export function mediaUrl(ctx:Workspace,item:MediaItem,kind='media-image'){
   return action(ctx,kind,{media:item.media_id,source:item.source_id})
@@ -58,7 +58,7 @@ export function MediaStatus({item,t}:{item:MediaItem;t:Translate}){
     item.processing_error?<Status tone="danger">{t('media_preparation_failed')}</Status>:<Status tone="warning">{t('media_pending')}</Status>
 }
 export function MediaTile({ctx,item,t,locale,detail=false,current=false,children}:{ctx:Workspace;item:MediaItem;t:Translate;locale:string;detail?:boolean;current?:boolean;children?:ReactNode}){
-  return <article aria-label={item.filename} className="admin-card flex min-w-0 flex-col gap-3 p-3 sm:p-4">
+  return <article aria-label={item.filename} className="admin-card admin-asset">
     <MediaPreview key={item.source_id} ctx={ctx} item={item} t={t}/>
     <div className="min-w-0 space-y-1.5">
       <h3 dir="auto" className="break-words text-sm font-semibold">{item.filename}</h3>
@@ -84,12 +84,55 @@ export function OriginalDownload({ctx,item,t}:{ctx:Workspace;item:MediaItem;t:Tr
   return <a className={secondary} href={mediaUrl(ctx,item,'media-original')}><Download size={16} aria-hidden="true"/>{t('download_original')}</a>
 }
 
+export type MediaUpload={media_id:string;source_id:string;expected_head:string|null;file:File;filename:string}
+export function uploadRejected(error:unknown){return error instanceof RequestFailure&&!sessionIssue(error)&&[400,409,413,422].includes(error.status)}
+export async function uploadMedia(ctx:Workspace,exact:MediaUpload){
+  const data=new FormData()
+  data.append('media_id',exact.media_id)
+  data.append('source_id',exact.source_id)
+  data.append('file',exact.file)
+  data.append('filename',exact.filename)
+  if(exact.expected_head)data.append('expected_head',exact.expected_head)
+  const item=await request<MediaItem>(action(ctx,'media-upload'),ctx,data)
+  if(item.media_id!==exact.media_id||item.source_id!==exact.source_id)throw new Error('unknown_upload')
+  return item
+}
+export function UploadFields({t,locale,file,filename,rename,blocked,choose,setFilename,close}:{
+  t:Translate;locale:string;file:File|null;filename:string;rename:boolean;blocked:boolean
+  choose:(file:File|null)=>void;setFilename:(name:string)=>void;close:()=>void
+}){
+  return <>
+    <label className="block space-y-1.5 text-sm font-medium">{t('media_choose_file')}<input type="file" accept={supportedMediaAccept} disabled={blocked} className={inputClass} onChange={e=>choose(e.target.files?.[0]||null)}/></label>
+    {file&&<div className="admin-notice space-y-1 text-sm"><p className="admin-muted text-xs">{t('media_selected_file')}</p><p className="break-words" dir="auto">{file.name} · <bdi>{fileSize(file.size,locale)}</bdi></p></div>}
+    {rename&&file&&<label className="block space-y-1.5 text-sm font-medium">{t('media_filename')}<input className={inputClass} dir="auto" required disabled={blocked} value={filename} onChange={e=>setFilename(e.target.value)}/></label>}
+    <div className="flex flex-wrap justify-end gap-2"><button className={secondary} type="button" disabled={blocked} onClick={close}>{t('editor_cancel')}</button><button className={primary} disabled={!file||blocked||(rename&&!filename.trim())}><FilePlus size={17} aria-hidden="true"/>{t('upload_media')}</button></div>
+  </>
+}
+
 // The editor picker is intentionally image-specific. It proposes an exact
 // ready reference without making the document or a publication mutation.
-export function MediaPicker({ctx,t,locale,onSelect,close}:{ctx:Workspace;t:Translate;locale:string;onSelect:(item:MediaItem,alt:string)=>void;close:()=>void}){
+export function MediaPicker({ctx,t,locale,onSelect,close,pending,retain}:{pending:MediaUpload|null;retain:(upload:MediaUpload|null)=>void;ctx:Workspace;t:Translate;locale:string;onSelect:(item:MediaItem,alt:string)=>void;close:()=>void}){
   const alive=useAlive()
   const [rows,setRows]=useState<CursorPage<MediaItem>|null>(null),[selected,setSelected]=useState<MediaItem|null>(null),[alt,setAlt]=useState(''),[error,setError]=useState('')
   const [busy,setBusy]=useState(false),[versions,setVersions]=useState<MediaHistory|null>(null),[asset,setAsset]=useState<string|null>(null)
+  const [uploading,setUploading]=useState(!!pending)
+  const [file,setFile]=useState<File|null>(null),[filename,setFilename]=useState('')
+  async function upload(exact:MediaUpload){
+    if(busy||!ctx.can_media)return
+    setBusy(true);setError('');retain(exact)
+    try{
+      const item=await uploadMedia(ctx,exact)
+      if(!alive.current)return
+      retain(null);setFile(null);setFilename('');setUploading(false)
+      if(!imageRepresentation(item)){setError('media_processing_failed');return}
+      setRows(old=>({items:[item,...(old?.items||[]).filter(row=>row.media_id!==item.media_id)],next:old?.next??null}))
+      setSelected(item);setAlt('')
+    }catch(error){
+      if(!alive.current)return
+      if(!pending&&uploadRejected(error)){retain(null);setError('upload_rejected')}
+      else setError(failureMessage(error,'upload_uncertain'))
+    }finally{if(alive.current)setBusy(false)}
+  }
   async function load(after?:string){
     setBusy(true);setError('')
     try{const result=await request<CursorPage<MediaItem>>(action(ctx,'media-ready-list',{after}),ctx)
@@ -104,23 +147,46 @@ export function MediaPicker({ctx,t,locale,onSelect,close}:{ctx:Workspace;t:Trans
   }
   useEffect(()=>{void load()},[])
   const items=asset?versions?.versions.items:rows?.items
-  return <section className={panel+' space-y-3'} aria-label={t('select_media')}>
-    <div className="flex flex-wrap items-center justify-between gap-2"><h2 className="font-semibold">{t('select_media')}</h2><button className={secondary} type="button" onClick={close}>{t('close')}</button></div>
+  if(uploading&&ctx.can_media)return <ReviewDialog title={t('upload_media')} busy={busy} close={close}>
+    <p className="admin-muted">{t('media_help')}</p>
+    {error!=='upload_uncertain'&&<WorkspaceFeedback message={error} t={t}/>}
+    {pending?<div className="space-y-3">
+      <p dir="auto">{pending.filename} · <bdi>{fileSize(pending.file.size,locale)}</bdi></p>
+      <details><summary>{t('details')}</summary><bdi>{pending.media_id} / {pending.source_id}</bdi></details>
+      <p role="status">{t(busy?'loading_editorial':'upload_uncertain')}</p>
+      <div className="admin-actions"><button type="button" className={secondary} disabled={busy} onClick={()=>{setUploading(false);setError('')}}>{t('back_to_media')}</button>
+        <button type="button" className={primary} disabled={busy} onClick={()=>void upload(pending)}>{t('retry_exact')}</button></div>
+    </div>:<form className="space-y-4" onSubmit={event=>{
+      event.preventDefault()
+      if(file&&filename.trim())void upload({media_id:crypto.randomUUID(),source_id:crypto.randomUUID(),expected_head:null,file,filename})
+    }}>
+      <UploadFields t={t} locale={locale} file={file} filename={filename} rename blocked={busy}
+        choose={next=>{setFile(next);setFilename(next?.name||'')}} setFilename={setFilename} close={()=>{setFile(null);setFilename('');setUploading(false);setError('')}}/>
+    </form>}
+  </ReviewDialog>
+  return <ReviewDialog wide title={t('select_media')} close={close}>
+    <div className="admin-actions">
+      {!selected&&!asset&&ctx.can_media&&<button type="button" className={primary} disabled={busy} onClick={()=>{setError('');setUploading(true)}}><Upload size={17} aria-hidden="true"/>{t(pending?'media_resume_upload':'upload_media')}</button>}
+      <button className={secondary} type="button" onClick={close}>{t('close')}</button>
+    </div>
     <WorkspaceFeedback message={error} t={t}/>
-    {asset&&<button type="button" className={secondary} disabled={busy} onClick={()=>{setVersions(null);setAsset(null);setError('')}}>{t('back_to_media')}</button>}
+    {!selected&&asset&&<button type="button" className={secondary} disabled={busy} onClick={()=>{setVersions(null);setAsset(null);setError('')}}>{t('back_to_media')}</button>}
     {busy&&<p role="status" className="admin-muted text-sm">{t('loading_editorial')}</p>}
     {error&&<button type="button" className={secondary} disabled={busy} onClick={()=>void (asset?loadVersions(asset):load())}>{t('overview_refresh')}</button>}
-    {items&&<div className="grid grid-cols-1 gap-3 sm:grid-cols-2 xl:grid-cols-3">{items.map(item=><MediaTile key={item.source_id} ctx={ctx} item={item} t={t} locale={locale} detail={!!asset} current={!!asset&&item.source_id===versions?.head_revision}>
-      <button type="button" className={secondary} disabled={!imageRepresentation(item)||busy} aria-pressed={selected?.source_id===item.source_id} onClick={()=>{setSelected(item);setAlt('')}}>{t('select_media')}</button>
+    {!selected&&items&&<div className="admin-media-grid">{items.map(item=><MediaTile key={item.source_id} ctx={ctx} item={item} t={t} locale={locale} detail={!!asset} current={!!asset&&item.source_id===versions?.head_revision}>
+      <button type="button" className={secondary} disabled={!imageRepresentation(item)||busy} onClick={()=>{setSelected(item);setAlt('')}}>{t('select_media')}</button>
       {!asset&&<button type="button" className={secondary} disabled={busy} onClick={()=>{setVersions(null);void loadVersions(item.media_id)}}><Layers size={16} aria-hidden="true"/>{t('media_versions')}</button>}
     </MediaTile>)}</div>}
-    {!busy&&!error&&items?.length===0&&<Empty>{t('no_ready_media')}</Empty>}
-    {asset?versions?.versions.next&&<button type="button" disabled={busy} className={secondary} onClick={()=>void loadVersions(asset,versions.versions.next!)}>{t('next_page')}</button>:rows?.next&&<button type="button" disabled={busy} className={secondary} onClick={()=>void load(rows.next!)}>{t('next_page')}</button>}
-    {selected&&<form className="space-y-3 border-t border-slate-200 pt-3" onSubmit={e=>{e.preventDefault();onSelect(selected,alt)}}>
+    {!selected&&!busy&&!error&&items?.length===0&&<Empty>{t('no_ready_media')}</Empty>}
+    {!selected&&(asset?versions?.versions.next&&<button type="button" disabled={busy} className={secondary} onClick={()=>void loadVersions(asset,versions.versions.next!)}>{t('next_page')}</button>:rows?.next&&<button type="button" disabled={busy} className={secondary} onClick={()=>void load(rows.next!)}>{t('next_page')}</button>)}
+    {selected&&<form className="space-y-3 border-t border-slate-200 pt-3" onSubmit={e=>{e.preventDefault();if(!busy&&imageRepresentation(selected))onSelect(selected,alt)}}>
+      <div className="max-w-48"><MediaPreview ctx={ctx} item={selected} t={t}/></div>
       <p className="text-sm font-semibold" dir="auto">{selected.filename}</p>
       <details className="text-xs admin-muted"><summary>{t('details')}</summary><bdi className="break-all">{selected.source_id}</bdi></details>
-      <label className="block space-y-1 text-sm">{t('alt_text')}<input className={inputClass} dir="auto" value={alt} onChange={e=>setAlt(e.target.value)}/></label>
-      <p className="admin-muted text-xs">{t('alt_help')}</p><button className={primary}>{t('insert_media')}</button>
+      <label className="block space-y-1 text-sm">{t('alt_text')}<input autoFocus className={inputClass} dir="auto" value={alt} onChange={e=>setAlt(e.target.value)}/></label>
+      <p className="admin-muted text-xs">{t('alt_help')}</p>
+      <div className="admin-actions"><button type="button" className={secondary} onClick={()=>setSelected(null)}>{t('back_to_media')}</button>
+        <button className={primary} disabled={busy||!imageRepresentation(selected)}>{t('insert_media')}</button></div>
     </form>}
-  </section>
+  </ReviewDialog>
 }
