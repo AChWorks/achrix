@@ -2,7 +2,11 @@
 use super::{Principal, Request, Response, Result, Scope};
 use base64::{Engine, engine::general_purpose::STANDARD};
 use laravel::http::{IntoResponse, Json};
-use std::{io::Write, path::PathBuf};
+use std::{
+    fs,
+    io::{ErrorKind, Write},
+    path::PathBuf,
+};
 
 #[laravel::input]
 #[validate(anyone)]
@@ -14,24 +18,60 @@ struct Selection {
 pub(super) fn owner(scope: Scope, id: &str) -> String {
     format!("{}:{id}", scope.key())
 }
-fn path(scope: Scope, id: i64) -> PathBuf {
-    laravel::config()
-        .app
-        .base_path
-        .join("storage/avatars")
-        .join(scope.key())
-        .join(id.to_string())
+pub(super) struct Pictures {
+    scope: Scope,
+    dir: PathBuf,
 }
-pub(super) fn read(scope: Scope, id: &str) -> Result<String> {
-    let id = id.parse::<i64>().map_err(|_| laravel::abort(500))?;
-    match std::fs::read_to_string(path(scope, id)) {
-        Ok(value) => Ok(value),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-            use sha2::{Digest, Sha256};
-            let seed = Sha256::digest(owner(scope, &id.to_string()));
-            Ok((u16::from_be_bytes([seed[0], seed[1]]) % 24).to_string())
+
+impl Pictures {
+    pub(super) fn open(scope: Scope) -> Result<Self> {
+        let config = laravel::config();
+        let dir = match scope {
+            Scope::Control => config.app.base_path.join("storage/avatars/control"),
+            Scope::Site(site) => {
+                let topology = config.section::<crate::config::topology::Topology>();
+                crate::sites::private_root::verify(topology, site)?;
+                topology
+                    .private_root(site, &config.app.public_path(""))?
+                    .join("avatars")
+            }
+        };
+        check_entry(&dir, fs::Metadata::is_dir)?;
+        Ok(Self { scope, dir })
+    }
+
+    pub(super) fn read(&self, id: &str) -> Result<String> {
+        let id = id.parse::<i64>().map_err(|_| laravel::abort(500))?;
+        let path = self.dir.join(id.to_string());
+        if check_entry(&path, fs::Metadata::is_file)? {
+            return Ok(fs::read_to_string(path)?);
         }
-        Err(_) => Err(laravel::abort(500)),
+        use sha2::{Digest, Sha256};
+        let seed = Sha256::digest(owner(self.scope, &id.to_string()));
+        Ok((u16::from_be_bytes([seed[0], seed[1]]) % 24).to_string())
+    }
+
+    fn write(&self, id: i64, value: &str) -> Result<()> {
+        fs::create_dir_all(&self.dir)?;
+        check_entry(&self.dir, fs::Metadata::is_dir)?;
+        let target = self.dir.join(id.to_string());
+        check_entry(&target, fs::Metadata::is_file)?;
+        let mut tmp = tempfile::NamedTempFile::new_in(&self.dir)?;
+        tmp.write_all(value.as_bytes())?;
+        tmp.as_file().sync_all()?;
+        tmp.persist(target).map_err(|e| e.error)?;
+        fs::File::open(&self.dir)?.sync_all()?;
+        Ok(())
+    }
+}
+
+// A restored link must never redirect an account lookup or write.
+fn check_entry(path: &std::path::Path, valid: fn(&fs::Metadata) -> bool) -> Result<bool> {
+    match fs::symlink_metadata(path) {
+        Ok(meta) if valid(&meta) => Ok(true),
+        Ok(_) => Err(laravel::Error::msg("Invalid account picture storage entry")),
+        Err(e) if e.kind() == ErrorKind::NotFound => Ok(false),
+        Err(e) => Err(e.into()),
     }
 }
 
@@ -63,13 +103,11 @@ pub(super) async fn save(actor: &Principal, request: Request) -> Result<Response
         return Err(laravel::abort(409));
     }
     let value = normalize(input.value)?;
-    let target = path(actor.scope(), id);
-    let dir = target.parent().unwrap();
-    std::fs::create_dir_all(dir).map_err(|_| laravel::abort(500))?;
-    let mut tmp = tempfile::NamedTempFile::new_in(dir).map_err(|_| laravel::abort(500))?;
-    tmp.write_all(value.as_bytes())
-        .map_err(|_| laravel::abort(500))?;
-    tmp.persist(target).map_err(|_| laravel::abort(500))?;
+    let _lease = match actor.scope() {
+        Scope::Site(site) => Some(crate::lifecycle::site_operation_lease(site).await?),
+        Scope::Control => None,
+    };
+    Pictures::open(actor.scope())?.write(id, &value)?;
     Ok(Json(serde_json::json!({"value":value}))
         .into_response()
         .with_header("cache-control", "private, no-store"))

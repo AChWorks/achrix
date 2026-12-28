@@ -334,7 +334,7 @@ async fn show(auth: Auth<Principal>, session: Session, request: Request) -> Resu
         .with("selected_address", selected_address)
         .with("target_kind", target.kind())
         .with("avatar_owner",avatars::owner(actor.scope(),&actor.account_id().to_string()))
-        .with("avatar",avatars::read(actor.scope(),&actor.account_id().to_string())?)
+        .with("avatar",avatars::Pictures::open(actor.scope())?.read(&actor.account_id().to_string())?)
         .with("actor", serde_json::json!({"id":actor.account_id().to_string(),"login":actor.login(),"grants":actor.grants(),"kind":if actor.is_shared_site() {"shared"} else {"local"}}));
     if control && administrator {
         let rows = catalog::inventory(&actor)
@@ -369,12 +369,10 @@ async fn show(auth: Auth<Principal>, session: Session, request: Request) -> Resu
         "sites" => return Err(laravel::abort(403)),
         "accounts" => {
             let rows = accounts::list_accounts(&actor, target).await?;
+            let pictures = avatars::Pictures::open(target)?;
             let mut icons = std::collections::BTreeMap::new();
             for row in &rows {
-                icons.insert(
-                    avatars::owner(target, &row.id),
-                    avatars::read(target, &row.id)?,
-                );
+                icons.insert(avatars::owner(target, &row.id), pictures.read(&row.id)?);
             }
             page = page.with("account_avatars",icons)
                 .with("accounts", rows)

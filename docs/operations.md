@@ -230,7 +230,12 @@ Use `ACHRIX_TEST_HTTPS=browser` instead of `check` with an available Playwright/
 
 Control administrators can use the sidebar selector to open an enabled site in Control. Shared sign-ins switch through the authenticated site transfer flow, with destination permissions rechecked. Local sign-ins and users with only one available site have no dropdown. The selector uses the published title when available and keeps the address visible. The Control site directory remains available separately.
 
-Select the account picture in the header or Overview to choose a preset or a photo. The browser crops a square thumbnail and the server stores a normalized 128 × 128 JPEG or a preset number under private `storage/avatars/<scope>/<account-id>`. Keep the persistent storage directory private and writable by the runtime. Include it in protected backups. Account pictures are outside public Media. Verify retention and scope mapping separately before moving a site to another installation.
+Select the account picture in the header or Overview to choose a preset or a photo. The browser crops a square thumbnail. The server stores a preset number or a normalized 128 × 128 JPEG outside public Media.
+
+- Local and shared site accounts use `<private_root>/avatars/<site-account-id>`. Native site capture and restore include this directory. Explicitly reassociating a transferred account preserves its site ID and picture.
+- Control uses `storage/avatars/control/<account-id>`. Include persistent storage in protected installation backups. Control pictures stay with the installation.
+
+**Retained #218 preview only.** Before changing that preview, stop writers and preserve the original installation storage, site roots and matching database backup. For each original site, match its UUID in the protected topology to the site's `.achrix-site-owner` marker and confirm the accounts still belong to that database. Copy the contents of `storage/avatars/site:<UUID>` into a new private `avatars` directory under that site's private root as the runtime user. Copy only regular numeric account files, preserving private permissions. Stop on links, a mismatched identity or an existing destination. Compare names and hashes, then verify account pictures and an independent capture/restore before retiring the protected copy. An earlier site bundle alone cannot recover these files. For rollback before reopening writes, restore the matching preview and retained snapshot together.
 
 ### Installed interface languages
 
