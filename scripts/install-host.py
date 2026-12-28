@@ -1622,6 +1622,34 @@ def review_http_redirects(state):
         print(f"HTTP redirect: {host} on port 80 to HTTPS on port 443 (308, configured paths only)")
 
 
+def check_http_owners(unit, configuration, *, proc=Path("/proc")):
+    """Only the selected master may already own a requested HTTP socket."""
+    listeners = set()
+    try:
+        for address, table in (("0.0.0.0", "tcp"), ("[::]", "tcp6")):
+            if f"    listen {address}:80;" not in configuration.splitlines():
+                continue
+            for line in (proc / "net" / table).read_text().splitlines()[1:]:
+                fields = line.split()
+                if fields[3] == "0A" and fields[1].endswith(":0050"):
+                    listeners.add("socket:[" + fields[9] + "]")
+        if not listeners:
+            return
+        snapshot = ingress.unit_process_snapshot(unit)
+        if snapshot:
+            for fd in (proc / str(snapshot["main_pid"]) / "fd").iterdir():
+                try:
+                    listeners.discard(os.readlink(fd))
+                except FileNotFoundError:
+                    continue
+    except (OSError, IndexError):
+        raise InstallError("Cannot verify port 80 ownership. Check /proc/net and the selected "
+                           "Nginx service before retrying direct activation.") from None
+    require(not listeners, f"TCP port 80 has a listener outside the verified {unit} master. "
+            "Identify it with ss -ltnp 'sport = :80'. Preserve the existing service and use "
+            "external ingress, or coordinate freeing the port before retrying.")
+
+
 def check_http_redirects(observation, configuration):
     if observation.get("ignored_server_name"):
         affected = ", ".join(observation.get("duplicate_listeners", []))
@@ -1702,6 +1730,7 @@ def direct_activation_plan(state, profile, certificates, addresses, *, unit="ngi
                             profile, certificates, addresses,
                             gzip_static=ingress.gzip_static_available(native_start[0]))
     check_http_redirects(original, config)
+    check_http_owners(unit, config)
     record = {"unit": unit, "original_argv": native_start,
               "wrapped_argv": ingress.systemd_reader_command(native_start, publication, launcher),
               "include": str(include), "configuration": config, "dropin": str(dropin),
@@ -1840,6 +1869,7 @@ def apply_direct_activation(state, state_path):
             raise MissingNjs("Actual native configuration cannot load the HTTP njs adapter")
         require(checked["shared_configuration_verified"],
                 "Native Nginx candidate or exact include was not verified; no configuration will be activated")
+        check_http_owners(unit, record["configuration"])
         source.protected_root_directory(dropin.parent.parent)
         dropin.parent.mkdir(mode=0o755, exist_ok=True)
         root_owned_file(dropin, owned[1][1], previous=owned[1][2])

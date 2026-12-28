@@ -584,9 +584,9 @@ def http_listener_conflicts(dump, owned=None, main=None):
                 stack.pop()
         elif (len(stack) == 2 and stack[0] in ("http", "stream", "mail") and stack[1] == "server"
               and fields[:1] == ["listen"] and len(fields) >= 2):
+            has_listen = True
             if "udp" in fields[2:] or "quic" in fields[2:]:
                 continue
-            has_listen = True
             endpoint = fields[1]
             if endpoint.startswith("unix:"):
                 continue

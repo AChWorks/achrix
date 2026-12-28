@@ -36,7 +36,7 @@ def port():
 
 class RendererTests(unittest.TestCase):
     def test_http_ranges_and_protocols(self):
-        for value, expected in (("8000-8010", {}), ("*:8080-8081", {}),
+        for value, expected in (("443 quic", {}), ("8000-8010", {}), ("*:8080-8081", {}),
                                 ("79-81", {"0.0.0.0": "implicit-default"}),
                                 ("80 default_server proxy_protocol", {"0.0.0.0": "socket-options"}),
                                 ("[::]:80 default_server ipv6only=off",

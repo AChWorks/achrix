@@ -953,6 +953,21 @@ class FirstUseTests(unittest.TestCase):
         self.assertNotIn("Website:", out.getvalue())
         self.assertIn("Loopback evaluation only", out.getvalue())
 
+    def test_only_selected_master_may_hold_redirect_port(self):
+        with tempfile.TemporaryDirectory() as folder, patch.object(
+                installer.ingress, "unit_process_snapshot", return_value={"main_pid": 20}):
+            proc = Path(folder)
+            (proc / "net").mkdir()
+            (proc / "20/fd").mkdir(parents=True)
+            table = proc / "net/tcp"
+            table.write_text("header\n0: 00000000:0050 remote 0A 0 0 0 0 0 123\n")
+            config = "    listen 0.0.0.0:80;"
+            with self.assertRaisesRegex(installer.InstallError, "TCP port 80.*ss -ltnp"):
+                installer.check_http_owners("nginx.service", config, proc=proc)
+            (proc / "20/fd/6").symlink_to("socket:[123]")
+            installer.check_http_owners("nginx.service", config, proc=proc)
+            installer.check_http_owners("nginx.service", "    listen 0.0.0.0:443 ssl;", proc=proc)
+
     def test_duplicate_host_has_native_remedy(self):
         with self.assertRaisesRegex(installer.InstallError, "duplicate server_name.*nginx -t.*external ingress"):
             installer.check_http_redirects({"ignored_server_name": True}, "    listen 0.0.0.0:80;")
