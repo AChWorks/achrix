@@ -35,7 +35,7 @@ async function run(browser){
   page.setDefaultTimeout(4000)
   let populated=false
   let stallLibrary=false
-  let quick=false
+  let quick=false,delayApply
   let current,applied,uploaded,uploadState,retained,selection
   const errors=[]
   page.on('pageerror',error=>{errors.push(error);console.error(error)})
@@ -75,6 +75,7 @@ async function run(browser){
     if(action==='media-image')return route.fulfill({contentType:'image/png',body:Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=','base64')})
     if(action==='publication-apply'){
       applied=JSON.parse(req.postDataJSON().draft_json)
+      if(delayApply)await delayApply
       return route.fulfill({json:{operation_id:applied.operation_id,state:'confirmed'}})
     }
     if(action==='content-revision')return route.fulfill({json:current.open_revision})
@@ -289,6 +290,27 @@ async function run(browser){
     assert.equal(applied.expected_dependencies,'dependencies')
     assert.equal(applied.expected_generation,null)
     await page.waitForFunction(()=>!Object.keys(sessionStorage).some(k=>k.startsWith('["achrix.publication"')))
+    // A response arriving after another request owns the recovery slot
+    // must leave that newer request intact, including after reload.
+    selection=undefined;applied=undefined
+    await page.goto(management+'?view=posts&content=post')
+    await page.locator('.admin-editor-actions .admin-primary').click()
+    let release
+    delayApply=new Promise(resolve=>{release=resolve})
+    const sent=page.waitForRequest(r=>new URL(r.url()).searchParams.get('action')==='publication-apply')
+    await page.locator('dialog[open] .admin-primary').click()
+    const original=JSON.parse((await sent).postDataJSON().draft_json)
+    const key=JSON.stringify(['achrix.publication',ctx.site,ctx.actor_key])
+    const newer={...original,operation_id:'later-request'}
+    assert.deepEqual(await page.evaluate(k=>JSON.parse(sessionStorage.getItem(k)),key),original)
+    await page.evaluate(([k,v])=>sessionStorage.setItem(k,JSON.stringify(v)),[key,newer])
+    const refreshed=page.waitForResponse(r=>new URL(r.url()).searchParams.get('action')==='content-observation')
+    release()
+    await refreshed
+    delayApply=undefined
+    await page.reload()
+    assert.deepEqual(await page.evaluate(k=>JSON.parse(sessionStorage.getItem(k)),key),newer)
+    await page.evaluate(k=>sessionStorage.removeItem(k),key)
     quick=false;selection=undefined;applied=undefined
     console.log(locale,'admin layouts and workflows passed')
   }

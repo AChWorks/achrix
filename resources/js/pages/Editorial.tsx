@@ -356,7 +356,7 @@ function Editor({p,t}:RequestProps){
         const result=await request<{operation_id:string;state:string}>(action(ctx,'publication-apply'),ctx,operation)
         if(result.operation_id!==operation.operation_id)throw new Error('unknown_publication')
         if(['confirmed','stale','not_started'].includes(result.state)){
-          sessionStorage.removeItem(key)
+          clearPublicationRecovery(key,operation)
           if(!alive.current)return
           if(result.state==='confirmed'){
             setMessage('publication_confirmed')
@@ -365,7 +365,7 @@ function Editor({p,t}:RequestProps){
           }
         }
       }catch(error){
-        if(known(error))sessionStorage.removeItem(key)
+        if(known(error))clearPublicationRecovery(key,operation)
         if(alive.current)setMessage(failureMessage(error,'publication_uncertain'))
       }
       if(alive.current)setGoReview(destination)
@@ -720,6 +720,12 @@ function readPublicationRecovery(key:string):ApplyIntent|null{
   }catch{/* Browser storage is best effort. */}
   return null
 }
+// A delayed response from a previous editor must not clear a newer retry.
+function clearPublicationRecovery(key:string,completed:ApplyIntent){
+  try{
+    if(readPublicationRecovery(key)?.operation_id===completed.operation_id)sessionStorage.removeItem(key)
+  }catch{/* Keeping the exact retry is safer than losing an unresolved operation. */}
+}
 function Publication({p,t}:RequestProps){
   const historyRestore=useHistoryRestoration()
   const ctx=p.editorial_context!,key=publicationRecoveryKey(ctx),alive=useAlive(),[review,setReview]=useState(p.publication_review!),[pending,setPending]=useState<ApplyIntent|null>(()=>readPublicationRecovery(key)||p.publication_review!.resume_operation),[busy,setBusy]=useState(false),[message,setMessage]=useState('')
@@ -736,9 +742,9 @@ function Publication({p,t}:RequestProps){
   const single=review.pending_count===1&&review.pending.items.length===1&&!review.pending.next&&!afterCursor&&!dependencyChanges&&!review.prepared_operation&&review.pending.items[0].intended_revision!==null&&(!focus||focusMatches&&review.pending.items[0].content_id===focus)?review.pending.items[0]:null
   const applyLabel=single?(single.active_revision?'editor_update_now':'editor_publish_now'):'editor_publish_all'
   const applyConfirmation=single?t(single.active_revision?'editor_confirm_update':'editor_confirm_publish',{title:single.title||single.proposed_route||''}):t('editor_confirm_all',{count:review.pending_count})
-  function remember(exact:ApplyIntent|null){
+  function remember(exact:ApplyIntent|null,completed?:ApplyIntent){
     setPending(exact)
-    try{if(exact)sessionStorage.setItem(key,JSON.stringify(exact));else sessionStorage.removeItem(key)}catch{/* The current workspace retains the request. */}
+    try{if(exact)sessionStorage.setItem(key,JSON.stringify(exact));else if(completed)clearPublicationRecovery(key,completed)}catch{/* The current workspace retains the request. */}
   }
   useLeaveGuard(!!pending,t)
   async function refresh(after?:string,settled=false,restoring=false){
@@ -767,9 +773,9 @@ function Publication({p,t}:RequestProps){
   async function apply(exact:ApplyIntent){const retrying=!!pending;remember(exact);setBusy(true);try{const result=await request<{operation_id:string;generation:string|null;state:string}>(action(ctx,'publication-apply'),ctx,exact)
     if(!alive.current)return
     if(result.operation_id!==exact.operation_id)throw new Error('unknown_publication')
-    if(result.state==='confirmed'||result.state==='stale'||result.state==='not_started'){remember(null);setMessage(result.state==='confirmed'?'publication_confirmed':'publication_review_required');await refresh(undefined,true)}
+    if(result.state==='confirmed'||result.state==='stale'||result.state==='not_started'){remember(null,exact);setMessage(result.state==='confirmed'?'publication_confirmed':'publication_review_required');await refresh(undefined,true)}
     else setMessage('publication_uncertain')
-  }catch(error){if(alive.current){if(known(error)&&!retrying){remember(null);setMessage('publication_review_required');await refresh(undefined,true)}else setMessage(failureMessage(error,'publication_uncertain'))}}finally{if(alive.current)setBusy(false)}}
+  }catch(error){if(alive.current){if(known(error)&&!retrying){remember(null,exact);setMessage('publication_review_required');await refresh(undefined,true)}else setMessage(failureMessage(error,'publication_uncertain'))}}finally{if(alive.current)setBusy(false)}}
   if(!reviewFresh||historyRestore!==null&&observedRestore.current!==historyRestore)return <section className={panel+' space-y-3'}>
     <p role="status">{t(busy?'editor_observation_refreshing':'editor_observation_unknown')}</p>
     <Feedback message={message} t={t}/>
