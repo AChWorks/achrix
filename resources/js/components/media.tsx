@@ -111,27 +111,35 @@ export function UploadFields({t,locale,file,filename,rename,blocked,choose,setFi
 
 // The editor picker is intentionally image-specific. It proposes an exact
 // ready reference without making the document or a publication mutation.
+export async function prepareMedia(ctx:Workspace,item:Pick<MediaItem,'media_id'|'source_id'>){
+  const prepared=await request<MediaItem>(action(ctx,'media-prepare'),ctx,{media_id:item.media_id,source_id:item.source_id})
+  if(prepared.media_id!==item.media_id||prepared.source_id!==item.source_id)throw new Error('unknown_preparation')
+  return prepared
+}
+export type PickerUpload=MediaUpload & {prepare?:boolean}
 export type UploadDraft=Pick<MediaUpload,'file'|'filename'>
-export function MediaPicker({ctx,t,locale,onSelect,close,pending,retain,unsent,stage}:{unsent:UploadDraft|null;stage:(draft:UploadDraft|null)=>void;pending:MediaUpload|null;retain:(upload:MediaUpload|null)=>void;ctx:Workspace;t:Translate;locale:string;onSelect:(item:MediaItem,alt:string)=>void;close:()=>void}){
+export function MediaPicker({ctx,t,locale,onSelect,close,pending,retain,unsent,stage}:{unsent:UploadDraft|null;stage:(draft:UploadDraft|null)=>void;pending:PickerUpload|null;retain:(upload:PickerUpload|null)=>void;ctx:Workspace;t:Translate;locale:string;onSelect:(item:MediaItem,alt:string)=>void;close:()=>void}){
   const alive=useAlive()
   const [rows,setRows]=useState<CursorPage<MediaItem>|null>(null),[selected,setSelected]=useState<MediaItem|null>(null),[alt,setAlt]=useState(''),[error,setError]=useState('')
   const [busy,setBusy]=useState(false),[versions,setVersions]=useState<MediaHistory|null>(null),[asset,setAsset]=useState<string|null>(null)
   const [uploading,setUploading]=useState(!!pending||!!unsent)
   const file=unsent?.file??null,filename=unsent?.filename??''
-  async function upload(exact:MediaUpload){
+  async function upload(exact:PickerUpload){
     if(busy||!ctx.can_media)return
     setBusy(true);setError('');retain(exact)
     try{
-      const item=await uploadMedia(ctx,exact)
+      const item=exact.prepare?await prepareMedia(ctx,exact):await uploadMedia(ctx,exact)
       if(!alive.current)return
+      if(!imageRepresentation(item)){
+        retain({...exact,prepare:true});stage(null);setError('media_processing_failed');return
+      }
       retain(null);stage(null);setUploading(false)
-      if(!imageRepresentation(item)){setError('media_processing_failed');return}
       setRows(null)
       setSelected(item);setAlt('')
     }catch(error){
       if(!alive.current)return
       if(!pending&&uploadRejected(error)){retain(null);setError('upload_rejected')}
-      else setError(failureMessage(error,'upload_uncertain'))
+      else setError(failureMessage(error,exact.prepare?'media_prepare_unconfirmed':'upload_uncertain'))
     }finally{if(alive.current)setBusy(false)}
   }
   async function load(after?:string){
@@ -150,15 +158,16 @@ export function MediaPicker({ctx,t,locale,onSelect,close,pending,retain,unsent,s
   // Escape, cancel and exact retry remain available while offline.
   useEffect(()=>{if(!uploading&&!selected&&!rows&&!error)void load()},[uploading,selected])
   const items=asset?versions?.versions.items:rows?.items
-  if(uploading&&ctx.can_media)return <ReviewDialog title={t('upload_media')} busy={busy} close={close}>
+  if(uploading&&ctx.can_media)return <ReviewDialog title={t('upload_media')} close={close}>
     <p className="admin-muted">{t('media_help')}</p>
     {error!=='upload_uncertain'&&<WorkspaceFeedback message={error} t={t}/>}
     {pending?<div className="space-y-3">
       <p dir="auto">{pending.filename} · <bdi>{fileSize(pending.file.size,locale)}</bdi></p>
       <details><summary>{t('details')}</summary><bdi>{pending.media_id} / {pending.source_id}</bdi></details>
-      <p role="status">{t(busy?'loading_editorial':'upload_uncertain')}</p>
+      <p role="status">{t(busy?'loading_editorial':pending.prepare?'media_preparation_failed':'upload_uncertain')}</p>
       <div className="admin-actions"><button type="button" className={secondary} disabled={busy} onClick={()=>{setUploading(false);setError('')}}>{t('back_to_media')}</button>
-        <button type="button" className={primary} disabled={busy} onClick={()=>void upload(pending)}>{t('retry_exact')}</button></div>
+        <button type="button" className={primary} disabled={busy} onClick={()=>void upload(pending)}>{t(pending.prepare?'prepare_media':'retry_exact')}</button>
+        {pending.prepare&&<button type="button" className={secondary} disabled={busy} onClick={()=>{retain(null);setError('')}}>{t('editor_cancel')}</button>}</div>
     </div>:<form className="space-y-4" onSubmit={event=>{
       event.preventDefault()
       if(file&&filename.trim())void upload({media_id:crypto.randomUUID(),source_id:crypto.randomUUID(),expected_head:null,file,filename})

@@ -8,7 +8,7 @@ import type {JSONContent} from '@tiptap/core'
 import type {Translate} from '../language'
 const RichDocument=lazy(()=>import('./RichDocument'))
 const Media=lazy(()=>import('./Media'))
-import {MediaPicker,type MediaUpload,type UploadDraft,type MediaItem} from '../components/media'
+import {MediaPicker,type PickerUpload,type UploadDraft,type MediaItem} from '../components/media'
 
 import {address,action,request,known,failureMessage,RequestFailure,type Workspace} from '../workspace'
 import {useAlive,useLeaveGuard} from '../components/admin-hooks'
@@ -75,7 +75,7 @@ function Comparison({p,t,left,right,leftRevision}:{p:Props;t:T;left:Draft;right:
   </div>
 }
 type EditorSnapshot={
-  unsent:UploadDraft|null;upload:MediaUpload|null;draft:Draft;confirmed:string|null;pending:Draft|null;dirty:boolean;invalid:boolean;
+  unsent:UploadDraft|null;upload:PickerUpload|null;draft:Draft;confirmed:string|null;pending:Draft|null;dirty:boolean;invalid:boolean;
   restoreSource:string|null;conflicted:boolean;routeEdited:boolean;historical:boolean;
   message:string;saveDiagnostic:string;selectionUncertain:boolean
 }
@@ -86,7 +86,7 @@ function Editor({p,t}:RequestProps){
   const memory=useHistoryWorkspace<EditorSnapshot>(JSON.stringify(['achrix.editor',ctx.site,ctx.actor_key,p.screen,saved?.content_id||'new',revisionParam]))
   const restored=memory.restored,historyRestore=useHistoryRestoration()
   const [draft,setDraft]=useState(restored?.draft||initial),[confirmed,setConfirmed]=useState(restored?restored.confirmed:saved?.revision_id||null),[pending,setPending]=useState<Draft|null>(restored?.pending||null),[dirty,setDirty]=useState(restored?.dirty||false),[busy,setBusy]=useState(false),[message,setMessage]=useState(restored&&(restored.pending||restored.conflicted||restored.selectionUncertain)?restored.message:''),[invalid,setInvalid]=useState(restored?.invalid??!!saved?.document_error)
-  const [upload,setUpload]=useState<MediaUpload|null>(ctx.can_media?restored?.upload??null:null)
+  const [upload,setUpload]=useState<PickerUpload|null>(ctx.can_media?restored?.upload??null:null)
   const [unsent,setUnsent]=useState<UploadDraft|null>(ctx.can_media?restored?.unsent??null:null)
   const [picker,setPicker]=useState(!!unsent),[selection,setSelection]=useState<{item:MediaItem;alt:string}|null>(null)
   const [history,setHistory]=useState(p.revision_history),[current,setCurrent]=useState<Revision|null>(null),[lock,setLock]=useState<EditLock|null>(restored||historyRestore?null:saved?.edit_lock||null),[editorGeneration,setEditorGeneration]=useState(0),[restoreSource,setRestoreSource]=useState<string|null>(restored?.restoreSource||null)

@@ -3,7 +3,7 @@ import {Link,router,usePage} from '@inertiajs/react'
 import {useEffect,useLayoutEffect,useRef,useState,type FormEvent} from 'react'
 import {ArrowLeft,Images,Layers,RefreshCw,Upload} from 'lucide-react'
 import {PageActions,Empty,Status,ReviewDialog,WorkspaceFeedback,panel,primary,secondary,inputClass} from '../components/admin'
-import {MediaTile,OriginalDownload,MediaStatus,MediaPreview,fileSize,UploadFields,uploadRejected,uploadMedia,type MediaUpload,imageRepresentation,readMediaHistory,type MediaItem,type MediaHistory,type CursorPage} from '../components/media'
+import {MediaTile,OriginalDownload,MediaStatus,MediaPreview,fileSize,UploadFields,uploadRejected,prepareMedia,uploadMedia,type MediaUpload,imageRepresentation,readMediaHistory,type MediaItem,type MediaHistory,type CursorPage} from '../components/media'
 import type {SaveResult} from '../components/content-state'
 import {useAlive,useLeaveGuard} from '../components/admin-hooks'
 import {useHistoryWorkspace,useHistoryRestoration} from '../components/workspace-memory'
@@ -147,8 +147,7 @@ function MediaWorkspace({p,t,cursor}:{p:Props;t:Translate;cursor:string|null}){
   async function retry(item:MediaItem){
     setBusy(true);setMessage('')
     try{
-      const prepared=await request<MediaItem>(action(ctx,'media-prepare'),ctx,{media_id:item.media_id,source_id:item.source_id})
-      if(prepared.media_id!==item.media_id||prepared.source_id!==item.source_id)throw new Error('unknown_preparation')
+      const prepared=await prepareMedia(ctx,item)
       if(!alive.current)return
       await loadHistory(item.media_id)
       if(alive.current)setMessage(imageRepresentation(prepared)?'media_ready':'media_processing_failed')

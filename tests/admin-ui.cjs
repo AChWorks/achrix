@@ -50,6 +50,11 @@ async function run(browser){
       return route.fulfill({json:more?{items:[item],next:null}:{items:[{...uploaded,byte_count:42}],next:'more'}})
     }
     if(action==='media-ready-list')return route.fulfill({json:empty})
+    if(action==='media-prepare'){
+      assert.deepEqual(JSON.parse(req.postDataJSON().draft_json),{media_id:uploaded.media_id,source_id:uploaded.source_id})
+      if(uploadState==='stall')return
+      return route.fulfill({json:uploaded})
+    }
     if(action==='media-upload'){
       const data=await new Response(req.postDataBuffer(),{headers:{'Content-Type':req.headers()['content-type']}}).formData()
       uploaded={media_id:data.get('media_id'),source_id:data.get('source_id'),filename:data.get('filename'),format:'png',width:1,height:1}
@@ -167,6 +172,16 @@ async function run(browser){
       await upload('failed')
       await page.locator('dialog .admin-notice[role=status]').waitFor()
       assert.equal(await page.locator('dialog form').count(),0)
+      await page.keyboard.press('Escape')
+      await page.locator('.admin-notice-warning .admin-text-link').click()
+      uploadState='stall'
+      await page.locator('dialog .admin-primary').click()
+      await page.locator('dialog .admin-primary:disabled').waitFor()
+      await page.keyboard.press('Escape')
+      await page.locator('.admin-notice-warning .admin-text-link').click()
+      uploadState='prepare'
+      await page.locator('dialog .admin-primary').click()
+      await page.locator('dialog form').waitFor()
       await page.keyboard.press('Escape')
       await upload('uncertain')
       await page.locator('dialog .admin-primary:not(:disabled)').waitFor()

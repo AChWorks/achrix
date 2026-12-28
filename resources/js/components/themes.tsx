@@ -37,6 +37,7 @@ export function ThemeLibrary({view,t,locale,busy,observed,open,copy,importBundle
   open:(theme:string|null,revision?:string|null)=>void;copy:()=>void;importBundle:()=>void;refresh:()=>void;more:()=>void;
 }){
   return <>
+    <h2 tabIndex={-1} className="sr-only">{t('theme_library')}</h2>
     <PageActions>
           <button type="button" className={secondary} disabled={busy} onClick={refresh}><RefreshCw size={16} aria-hidden="true"/>{t('overview_refresh')}</button>
           <button type="button" className={secondary} disabled={busy} onClick={importBundle}><Upload size={16} aria-hidden="true"/>{t('theme_import_title')}</button>
