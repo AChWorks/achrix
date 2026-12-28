@@ -23,7 +23,7 @@ class BootstrapTests(unittest.TestCase):
                                .replace("/tmp", "./stage"))
         (self.root / "stage").mkdir()
         self.stub("stat", 'case "$2" in %u) echo "${OWNER:-0}";; %a) echo "${MODE:-700}";; esac')
-        for tool in ("rm", "rmdir", "mktemp"):
+        for tool in ("rm", "rmdir", "mktemp", "env", "perl"):
             (self.root / tool).symlink_to("/usr/bin/" + tool)
         self.stub("id", 'echo "${UID_TEST:-0}"')
         self.stub("curl", 'echo launcher > "$7"; exit "${FETCH_RC:-0}"')
@@ -34,7 +34,7 @@ if [ "$2" = -c ]; then test -f ready; else test -s "$2"; fi""")
 case "$1" in
  -s) test -f indexes ;;
  update) : > indexes ;;
- install) test -z "${BROKEN:-}" && : > ready; exit 0 ;;
+ install) test ! -f broken && : > ready; exit 0 ;;
  *) exit 2 ;;
 esac""")
 
@@ -60,6 +60,65 @@ esac""")
         (self.root / "stage").rmdir()
         (self.root / "stage").symlink_to(self.root)
         self.assertNotIn("curl", self.invoke())
+
+    def test_configuration_only_impact_visible_before_cancellation(self):
+        self.stub("apt-get", """
+echo "Inst python3 (3.13 repo)"
+echo "Conf python3 (3.13 repo)"
+echo "Conf unrelated-package (1 repo)" """)
+        self.assertNotIn("apt-get install", self.invoke(":details\nn\n"))
+        self.assertIn("previously unpacked package: unrelated-package", self.result.stdout)
+        self.assertIn("configure unrelated-package", self.result.stdout)
+        self.assertNotIn("configure python3", self.result.stdout)
+
+    def test_native_dependency_substitution_is_visible_before_approval(self):
+        self.stub("apt-get", """
+case "$1" in
+ -s) echo "Inst python3 (3.13 repo)"; echo "Inst libold (1 repo)" ;;
+ install) echo "The following NEW packages will be installed:"; echo "  python3 libnew"
+          printf "Continue? "; read -r answer; exit 1 ;;
+esac""")
+        self.invoke("y\nn\n")
+        actual = self.result.stdout
+        self.assertLess(actual.index("Decline and retry: libnew"), actual.index("Continue?"))
+
+    def test_default_package_output_preserves_prompt_and_exit_status(self):
+        self.stub("apt-get", """
+case "$1" in
+ -s) echo 'Inst python3 (3.13 repo)' ;;
+ install) echo 'Unpacking python3 ...'; printf "Native prompt? "; read -r answer
+          echo "E: native failure"; exit 8 ;;
+esac""")
+        self.invoke("y\nn\n")
+        self.assertNotIn("Unpacking", self.result.stdout)
+        self.assertIn("Native prompt? ", self.result.stdout)
+        self.assertIn("E: native failure", self.result.stdout)
+
+    def test_apt_review_is_compact_and_does_not_consume_native_input(self):
+        self.stub("apt-get", """
+test -z "$APT_CONFIG$DEBIAN_FRONTEND" || exit 6
+case "$1" in
+ -s) echo 'Inst python3 (3.13 repo)'
+     echo 'Inst python3-minimal [3.11] (3.13 repo)'
+     echo 'Conf python3 password=private' ;;
+ install) printf "Native approval? "; read -r approval
+          test "$approval" = exact || exit 3
+          : > ready ;;
+esac""")
+        calls = self.invoke(":details\ny\nexact\n", success=True, APT_CONFIG="bad", DEBIAN_FRONTEND="noninteractive")
+        self.assertIn("install 1, upgrade 1, remove 0", self.result.stdout)
+        self.assertIn("upgrade python3-minimal", self.result.stdout)
+        self.assertIn("Native approval?", self.result.stdout)
+        self.assertNotIn("private", self.result.stdout)
+        self.assertIn("--no-remove", calls)
+        self.assertIn("Assume-Yes=false", calls)
+        self.assertNotIn(" -y", calls)
+
+    def test_apt_removal_is_blocked_even_on_yes(self):
+        self.stub("apt-get", "echo 'Remv sibling [1]'")
+        self.assertNotIn("apt-get install", self.invoke("yes\n"))
+        self.assertIn("remove 1", self.result.stdout)
+        self.assertIn("sibling", self.result.stdout)
 
     def test_interrupt(self):
         self.stub("apt-get", 'kill -INT "$PPID"')
@@ -108,7 +167,8 @@ read -r answer && echo applied >> calls""")
 
     def test_unresolved(self):
         (self.root / "indexes").touch()
-        self.assertEqual(self.invoke("y\n", BROKEN="1").count("python3 -I -c"), 2)
+        (self.root / "broken").touch()
+        self.assertEqual(self.invoke("y\n").count("python3 -I -c"), 2)
 
     def test_download_failure(self):
         self.assertNotIn("python3 -I", self.invoke(FETCH_RC="22"))

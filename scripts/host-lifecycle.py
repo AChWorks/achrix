@@ -4,7 +4,7 @@
 
 Native AChrix owns schema, setup and account/data operations. This adapter
 owns artifact staging, the selected service, durable transition intent and
-activation. It never downloads or authenticates a release by itself.
+activation. Explicit menu downloads use the official release adapter.
 """
 import argparse
 from contextlib import contextmanager, redirect_stdout
@@ -33,6 +33,7 @@ spec = importlib.util.spec_from_file_location("artifact_check", Path(__file__).w
 artifact_check = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(artifact_check)
 terminal = artifact_check.release_source
+UPDATE_PARENT = Path("/var/tmp")
 
 
 class HostError(Exception):
@@ -170,10 +171,25 @@ def disjoint(a, b):
     return not a.is_relative_to(b) and not b.is_relative_to(a)
 
 
-def run(args, *, capture=False, allow_failure=False):
+def run(args, *, capture=False, allow_failure=False, operation=None):
     result = subprocess.run([str(x) for x in args], text=True,
-                            stdout=subprocess.PIPE if capture else None, check=False)
+                            stdout=subprocess.PIPE if capture else None, stderr=subprocess.PIPE if operation else None, check=False)
     if not allow_failure and result.returncode:
+        if operation:
+            # Native output can contain credentials and SQL. Only translate
+            # known diagnostic categories, never forward the child payload.
+            message = ((result.stderr or "") + " " + (result.stdout or "")).lower()
+            cause = next((hint for pattern, hint in (
+                ("permission denied", "Check file ownership and database privileges."),
+                ("authentication failed", "Check the configured database credentials."),
+                ("connection refused", "Check database availability and connection settings."),
+                ("no space left", "Free disk space before retrying."),
+                ("timed out", "Check database connectivity and locks."),
+            ) if pattern in message), "Check the service journal and database logs.")
+            stage = "Database migration" if operation == "migrate" else terminal.brief(operation)
+            recovery = (" Keep the retained operation. After correction reopen achrix. For first setup choose Resume exact setup, for updates choose Native management → Update / install → Resume."
+                        if operation == "migrate" else " Review Status & diagnostics before retrying.")
+            raise HostError(f"{stage} failed (exit {result.returncode}). {cause}{recovery}")
         raise HostError(f"{Path(args[0]).name}: {args[1]} failed (exit {result.returncode})")
     return result
 
@@ -514,7 +530,7 @@ class Installation:
         return run(["systemd-run", "--user", "--quiet", "--wait", "--collect", "--expand-environment=no",
                     "--pty" if interactive else "--pipe", f"--unit={self.maintenance_unit}",
                     f"--property=EnvironmentFile={self.environment}",
-                    f"--property=WorkingDirectory={tree}", *argv], capture=capture)
+                    f"--property=WorkingDirectory={tree}", *argv], capture=capture, operation=args[0] if self.human and capture else None)
 
     def native_plan(self, tree, build):
         result = json.loads(self.native(tree, "achrix:host-plan", capture=True).stdout)
@@ -556,7 +572,7 @@ class Installation:
             # Unit metadata is non-secret and may be read by the user manager.
             self.unit_path.chmod(0o644)
         if state["LoadState"] == "not-found" or state["UnitFileState"] not in ("enabled", "enabled-runtime"):
-            systemctl("enable", str(self.unit_path))
+            systemctl("enable", *(["--quiet"] if self.human else []), str(self.unit_path))
         systemctl("daemon-reload")
         state = self.owned_unit()
         require(state["UnitFileState"] == "enabled", "Persistent user service was not enabled")
@@ -803,7 +819,12 @@ class Installation:
 
     def report(self, record):
         if self.human:
-            terminal.show_details(record)
+            if "native_plan" in record:
+                terminal.show_plan(record)
+            elif "review" not in record:
+                print(terminal.brief(f"{record.get('kind', 'capture').capitalize()}: {record.get('phase', 'already verified')}"))
+                if "capture_result" in record:
+                    print("Keep the private bundle and its SHA-256 from Status & diagnostics for restore.")
         else:
             print(json.dumps(record, indent=2), flush=True)
 
@@ -867,7 +888,8 @@ class Installation:
                 "Protected installation changed during update activation")
         receipt["phase"] = "verified"
         write_json(self.last, receipt)
-        print(f"Verified active artifact {digest}; registered database/root readiness and local service health passed. External ingress and administrator login require separate verification.")
+        label = terminal.build_label({**receipt["plan"], "selected_release": receipt.get("selected_release")}) if self.human else digest
+        print(f"Verified active artifact {label}; registered database/root readiness and local service health passed. External ingress and administrator login require separate verification.")
 
     def apply(self, archive, digest, yes, timeout, plan_only=False, release=None, expected_review=None, prepare_web=None):
         digest = exact_digest(digest)
@@ -986,7 +1008,7 @@ class Installation:
             if target["pending"]:
                 require(self.configuration_identity() == configuration, "Protected configuration changed during migration")
                 self.native(tree, "migrate", "--force", migration=target["scope"],
-                            topology_revision=configuration["topology"], database_identity=target["database_identity"])
+                            topology_revision=configuration["topology"], database_identity=target["database_identity"], capture=self.human)
         ready = self.native_plan(tree, build)
         self.validate_update_plan(receipt, ready, complete=True)
         require(self.configuration_identity() == configuration,
@@ -1519,7 +1541,7 @@ class Installation:
         # The same pending-operation condition prevents accidental restart.
         state = self.stop()
         if state["LoadState"] != "not-found":
-            systemctl("disable", self.unit)
+            systemctl("disable", *(["--quiet"] if self.human else []), self.unit)
         self.unit_path.unlink(missing_ok=True)
         systemctl("daemon-reload")
         require(unit_state(self.unit)["LoadState"] == "not-found", "Service removal was not confirmed")
@@ -1875,6 +1897,15 @@ class ReturnToMenu(Exception):
     pass
 
 
+def version_order(value):
+    # A release tag can advance while the compiled Cargo version stays fixed.
+    match = re.fullmatch(r"v?(\d+)\.(\d+)\.(\d+)(?:-([A-Za-z0-9.-]+))?(?:\+[A-Za-z0-9.-]+)?", value)
+    require(match, "Cannot establish release order. Review the exact release using a local receipt.")
+    pre = match[4]
+    parts = tuple((0, int(x)) if x.isdecimal() else (1, x) for x in pre.split(".")) if pre else ()
+    return tuple(map(int, match.groups()[:3])), pre is None, parts
+
+
 class OperatorMenu:
     """Keyboard-first protected terminal over the same installation owner.
 
@@ -1908,10 +1939,18 @@ class OperatorMenu:
         if not configured:
             print("No sites configured. Prepare the protected topology first.")
             return
+        labels = {}
+        if self.observed.get("artifact"):
+            try:
+                sites = self.call(lambda: self.install.diagnostics(summary=True))["sites"]
+                labels = {item["id"]: terminal.safe_text(item["management_address"]) for item in sites}
+            except (HostError, OSError, ValueError, KeyError, TypeError):
+                pass
         for index, site in enumerate(configured, 1):
-            print(f"  {index}. {site}" + (" (selected)" if site == self.site else ""))
-        answer = self.choice("Site number (Enter to keep / back): ",
-                             [str(i) for i in range(1, len(configured) + 1)])
+            label = labels.get(site, f"Configured site {index}")
+            print(f"  {index}. {label}" + (" (selected)" if site == self.site else ""))
+        answer = self.choice("Site number (:details for IDs, Enter to keep / back): ",
+                             [str(i) for i in range(1, len(configured) + 1)], configured)
         if answer:
             self.site = configured[int(answer) - 1]
 
@@ -1923,11 +1962,14 @@ class OperatorMenu:
         return self.site
 
     @staticmethod
-    def choice(prompt, choices):
+    def choice(prompt, choices, details=None):
         while True:
             answer = input(terminal.style(prompt, "choice")).strip().lower()
             if answer in (":back", ":cancel"):
                 raise ReturnToMenu()
+            if answer == ":details" and details is not None:
+                terminal.show_details(details)
+                continue
             if not answer or answer in choices:
                 return answer
             print(terminal.style("Choose one of the listed tasks.", "warning"))
@@ -1935,7 +1977,7 @@ class OperatorMenu:
     def field(self, name, label, *, digest=False, output=False, staged=False):
         prior = self.inputs.get(name)
         while True:
-            prompt = label + (f" [{terminal.safe_text(prior)}]" if prior else "") + " (:back to return): "
+            prompt = label + (f" [{terminal.brief(prior)}]" if prior else "") + " (:back to return): "
             answer = input(terminal.style(prompt, "choice"))
             if answer.strip() == ":back" and digest:
                 return None
@@ -1958,8 +2000,8 @@ class OperatorMenu:
             self.inputs[name] = value
             return value
 
-    def confirm(self, prompt):
-        answer = terminal.confirmation_answer(prompt)
+    def confirm(self, prompt, details=None):
+        answer = terminal.confirmation_answer(prompt, details=details)
         if answer in (":back", ":cancel"):
             raise ReturnToMenu()
         return answer in ("y", "yes")
@@ -1971,9 +2013,7 @@ class OperatorMenu:
                 self.install.load()
                 observed = self.install.observe(stable)
                 self.observed = observed
-                build = observed.get("build") or {}
-                print(f"Installation: {observed['installation']}")
-                print(f"Version: {terminal.safe_text(build.get('version', 'not observed'))}  |  Service: {terminal.safe_text(observed['service_state'])}")
+                terminal.show_status(observed)
                 health = "not verified"
                 if stable and observed.get("owned_loopback_listener"):
                     try:
@@ -1982,15 +2022,10 @@ class OperatorMenu:
                     except HostError:
                         pass
                 print(terminal.style(f"Local health: {health}", "ok" if health.startswith("verified") else "warning"))
-                transition = observed.get("pending_transition") or observed.get("last_transition")
-                if transition:
-                    print(f"Latest operation: {terminal.safe_text(transition['kind'])} / {terminal.safe_text(transition['phase'])}")
-                if not stable:
-                    print("Lifecycle busy; status is not an atomic observation of the active build.")
                 configured = [str(uuid.UUID(x["id"])) for x in self.install.topology().get("sites", [])]
                 if self.site not in configured:
                     self.site = configured[0] if len(configured) == 1 else None
-                print(f"Selected site: {self.site or 'none'}")
+                print(f"Sites: {len(configured)}  |  Selected: {configured.index(self.site) + 1 if self.site else 'none'}")
                 address = "not observed"
                 if stable and observed.get("artifact") and self.site:
                     try:
@@ -2013,8 +2048,16 @@ class OperatorMenu:
         print(terminal.style("  0. Exit", "choice"))
 
     def update(self):
-        choice = self.choice("1. Trusted local release receipt  2. Local artifact and digest  (Enter to return): ", ("1", "2"))
-        if choice not in ("1", "2"):
+        choice = self.choice(
+            "1. Trusted local release receipt\n2. Local artifact and digest\n"
+            "3. Check for updates (official GitHub releases)\n"
+            "4. Resume pending update or review a staged release offline\n"
+            "Choose an update source (Enter to return): ", ("1", "2", "3", "4"))
+        if choice == "3":
+            return self.check_updates()
+        if choice == "4":
+            return self.resume_update()
+        if not choice:
             return
         if choice == "1":
             while True:
@@ -2035,12 +2078,127 @@ class OperatorMenu:
                     break
                 print("No staged release for this digest. Choose an existing artifact file.")
             release = None
+        self.review_update(archive, digest, release)
+
+    def review_update(self, archive, digest, release, start=None):
+        def apply(approved=False, review=None):
+            if archive is None:
+                require((self.install.releases / digest).is_dir(), "Staged build disappeared. Review status again.")
+            if start is not None:
+                self.check_start(start, self.install.observe())
+            return self.install.apply(archive, digest, approved, 30, not approved, release, review)
+
         terminal.heading("Review update / installation")
-        preview = self.call(lambda: self.install.apply(archive, digest, False, 30, True, release))
-        if self.confirm("Apply this exact update plan (drains the installation)"):
-            self.call(lambda: self.install.apply(archive, digest, True, 30, False, release, preview["review_digest"]))
+        preview = self.call(apply)
+        if start is not None:
+            require(preview["active_artifact"] == start["artifact"] and preview["candidate_artifact"] == digest,
+                    "Update preview changed. Check for updates again.")
+        print("Back up all sites first. Protected ingress requires separate review after updating.")
+        if self.confirm("Apply this update and restart the service?", preview):
+            self.call(lambda: apply(True, preview["review_digest"]))
+            print("Reopen management to check ingress, then verify sign-in and published pages.")
         else:
-            print("Apply not requested. The admitted artifact may remain staged.")
+            print("Apply declined. Use option 4 to review the staged release offline.")
+
+    def resume_update(self):
+        def inventory():
+            pending = (read_transition(self.install.pending) if self.install.pending.exists()
+                       else self.install.pending_activation())
+            if pending:
+                require(pending["kind"] == "apply", "Resume the other retained operation first. Check status.")
+                return [(pending["candidate"], pending.get("selected_release"), "pending")]
+            active = self.install.active()
+            slots = []
+            for slot in sorted(self.install.releases.iterdir()):
+                if slot.name != active and re.fullmatch(terminal.DIGEST, slot.name):
+                    _, build = self.install.release(slot.name, verify=False)
+                    slots.append((slot.name, self.install.active_release_locator(slot.name, build), build["version"]))
+            return slots
+
+        slots = self.call(inventory)
+        if not slots:
+            print("No pending update or other staged release. Use Check for updates or select a local file.")
+            return
+        print("Offline recovery can select an older local build. Verify the exact identity and database compatibility.")
+        for index, (_, record, version) in enumerate(slots, 1):
+            print(f"  {index}. {terminal.brief((record or {}).get('tag', version))}")
+        choice = self.choice("Review release number (:details for identities, Enter to return): ",
+                             [str(i + 1) for i in range(len(slots))],
+                             [record or {"artifact": digest} for digest, record, _ in slots])
+        if choice:
+            digest, record, _ = slots[int(choice) - 1]
+            self.review_update(None, digest, terminal.selection_record(record) if record else None)
+
+    @staticmethod
+    def check_start(start, current):
+        require(current["operation_lock"] == "idle", "Lifecycle busy. Retry when the operation finishes.")
+        require(not current.get("pending_transition") and
+                (current.get("last_transition") or {}).get("phase") != "activation_pending",
+                "Resume the pending operation first. For an update use option 4 offline.")
+        require(current.get("artifact"), "No active build. Use local installation or retained reinstall.")
+        require(all(current.get(key) == start.get(key) for key in
+                    ("installation", "artifact", "build", "active_release")),
+                "Active installation changed. Check for updates again.")
+
+    def check_updates(self):
+        require(os.getuid() == os.geteuid() != 0, "Check for updates as the non-root runtime account.")
+        start = self.observation()
+        self.check_start(start, start)
+        target = terminal.host_target()
+        build = start["build"]
+        require(build["target"] == target, "Active build differs from the native host target.")
+        current = start.get("active_release")
+        if current:
+            retained = terminal.selection_record(current)
+            terminal.verify_build(build, retained)
+            require(retained.sha256 == start["artifact"], "Active release identity changed. Inspect status.")
+            channel = retained.channel
+        else:
+            print("No official channel recorded. The local build may be newer than a published release.")
+            answer = self.choice("1. Stable (full releases)  2. Development (prereleases)  Enter to cancel: ", ("1", "2"))
+            if not answer:
+                return
+            channel = "stable" if answer == "1" else "development"
+        label = "Stable (full releases)" if channel == "stable" else "Development (prereleases)"
+        print(f"Checking {label} on GitHub / {terminal.REPOSITORY} for {terminal.build_label(start)}…", flush=True)
+        github = terminal.GitHub(terminal.DEFAULT_NETWORK_TIMEOUT)
+        candidate = terminal.resolve(github, channel, None, target)
+        latest = self.observation()
+        self.check_start(start, latest)
+        if candidate.sha256 == start["artifact"]:
+            terminal.verify_build(build, candidate)
+            if latest.get("running_exact_artifact") and latest.get("service_state") == "active":
+                print("Already running this build. No download or service change.")
+            else:
+                print("Already installed. Running version not verified. Check Status & diagnostics before restarting.")
+            return
+        print(f"Available: {terminal.brief(candidate.tag)}"
+              f"  |  Download: {candidate.size:,} bytes")
+        if channel == "stable":
+            require(version_order(candidate.tag)[1] and version_order(candidate.version)[1],
+                    "Stable metadata identifies a prerelease. Verify the official publication before retrying.")
+        require(version_order(candidate.version) >= version_order(build["version"]),
+                "Published build is older. Keeping the installed version.")
+        if current:
+            require(version_order(candidate.tag) > version_order(retained.tag),
+                    "Published tag is not newer. Keeping the installed release.")
+        elif candidate.version == build["version"]:
+            print("Same version, different package. Without a recorded tag the release order is unknown.")
+        details = {"installed": current or build, "available": candidate.record()}
+        if not self.confirm("Download and verify this release for review (no service change)", details):
+            return
+        print("Downloading and verifying…", flush=True)
+        parent = UPDATE_PARENT
+        info = parent.lstat()
+        require(stat.S_ISDIR(info.st_mode) and info.st_uid in (0, os.getuid()) and
+                (not info.st_mode & 0o022 or info.st_mode & stat.S_ISVTX),
+                "Check ownership and sticky permissions on /var/tmp before downloading.")
+        with tempfile.TemporaryDirectory(prefix="achrix-update-", dir=parent) as tmp:
+            directory = Path(tmp).resolve()
+            require(disjoint(directory, self.install.root) and disjoint(directory, terminal.RUNTIME_HOME)
+                    and disjoint(directory, terminal.INSTALLER_STATE.parent), "Choose a separate private download area.")
+            result = terminal.fetch(github, candidate, directory)
+            self.review_update(Path(result["artifact"]), candidate.sha256, candidate, start)
 
     def transfer(self):
         choice = self.choice("1. Capture site  2. Restore independent site  (Enter to return): ", ("1", "2"))
@@ -2053,8 +2211,8 @@ class OperatorMenu:
                       (observed.get("pending_transition") or retained["phase"] == "activation_pending"))
         if recovering:
             terminal.heading("Retained operation")
-            terminal.show_details(retained)
-            if not self.confirm("Review the exact retained operation"):
+            print(f"{kind.capitalize()} / {terminal.brief(retained['phase'])}")
+            if not self.confirm("Review the exact retained operation", retained):
                 return
             site, operation = retained["site"], retained["operation_id"]
             path = Path(retained["output" if kind == "capture" else "bundle"])
@@ -2074,13 +2232,22 @@ class OperatorMenu:
             operation = self.operation_ids.setdefault(key, str(uuid.uuid4()))
         self.site = site
         preview = self.call(lambda: self.install.site_operation(kind, site, path, operation, "plan", 30, digest))
-        review = preview["review"]["review_digest"]
+        native = preview["review"]
+        review = native["review_digest"]
+        prefix = "" if kind == "capture" else "source_"
+        terminal.heading("Review site " + kind)
+        print("Website: " + terminal.safe_text(native[prefix + "public_address"]))
+        print("Management: " + terminal.safe_text(native[prefix + "management_address"]))
+        print("Bundle: " + terminal.brief(path))
+        if kind == "restore":
+            print(f"Destination: {terminal.brief(native['private_root'])}  |  Pending pool migrations: {len(native['pool_pending_migrations'])}")
+        print(terminal.brief(preview.get("effects", "Resume the retained site operation and reconcile service activation.")))
         answer = self.choice("Apply / resume [a]" + (" or cancel retained intent [c]" if recovering else "")
                              + " (Enter to return): ", ("a", "c") if recovering else ("a",))
-        if answer == "a" and self.confirm("Apply the exact reviewed site operation (drains the installation)"):
+        if answer == "a" and self.confirm("Apply the exact reviewed site operation (drains the installation)", preview):
             self.call(lambda: self.install.site_operation(kind, site, path, operation, "apply", 30, digest, review))
             self.operation_ids.pop((kind, site, str(path), digest), None)
-        elif answer == "c" and recovering and self.confirm("Cancel only if the native retained state permits it"):
+        elif answer == "c" and recovering and self.confirm("Cancel only if the native retained state permits it", preview):
             self.call(lambda: self.install.site_operation(kind, site, path, operation, "cancel", 30, digest, review))
 
     def run(self):
@@ -2097,8 +2264,14 @@ class OperatorMenu:
                 elif choice == "2":
                     self.choose_site()
                 elif choice == "3":
-                    terminal.show_details(self.observation())
-                    self.call(lambda: self.install.diagnostics(self.site))
+                    observed = self.observation()
+                    terminal.show_status(observed)
+                    print("Running exact build: " + ("yes" if observed.get("running_exact_artifact") else "not verified"))
+                    print("Owned local listener: " + ("yes" if observed.get("owned_loopback_listener") else "not verified"))
+                    if self.choice("Enter to return or :details for diagnostics: ", (":details",)):
+                        terminal.show_details(observed)
+                        if observed.get("artifact"):
+                            self.call(lambda: self.install.diagnostics(self.site))
                 elif choice == "4":
                     self.update()
                 elif choice == "5":
@@ -2109,8 +2282,8 @@ class OperatorMenu:
                         return (self.install.active(), self.install.configuration_identity())
                     identity = self.call(restart_review)
                     require(identity[0] is not None, "No managed artifact is installed")
-                    print(f"Restart {self.install.unit} | artifact {identity[0]}")
-                    if self.confirm("Restart this exact owned service"):
+                    print("Restart the application for all sites. Management will briefly go offline.")
+                    if self.confirm("Restart this exact owned service", {"unit": self.install.unit, "artifact": identity[0]}):
                         def restart():
                             require(restart_review() == identity, "Active installation changed; review again")
                             self.install.restart(30)
@@ -2118,8 +2291,9 @@ class OperatorMenu:
                 elif choice == "7":
                     preview = self.call(self.install.removal_plan)
                     terminal.heading("Review application removal")
-                    terminal.show_details(preview)
-                    if self.confirm("Remove the reviewed owned artifacts from this installation"):
+                    print(f"Executable releases: {len(preview.get('owned_artifacts', []))}. " + terminal.brief(preview["effects"]))
+                    print("All sites lose application service. Reinstall a compatible release to resume.")
+                    if self.confirm("Remove the reviewed owned artifacts from this installation", preview):
                         self.call(lambda: self.install.remove(True, preview["review_digest"]))
                 elif choice:
                     print("Choose one of the listed tasks.")
@@ -2129,10 +2303,12 @@ class OperatorMenu:
                 print("\nTerminal input ended. Inspect retained status before retrying any unconfirmed operation.")
                 return
             except KeyboardInterrupt:
-                print("\nInterrupted. Inspect the retained operation and actual service before retrying; no automatic retry.")
-            except (HostError, OSError, ValueError, KeyError, TypeError, tarfile.TarError) as exc:
+                print("\nInterrupted. Inspect the retained operation and actual service before retrying. Update option 4 reopens staged releases offline.")
+            except http.client.HTTPException:
+                print("Official release transfer interrupted. Check connectivity and retry, or use a local receipt.")
+            except (HostError, OSError, ValueError, KeyError, TypeError, tarfile.TarError, AttributeError) as exc:
                 print(terminal.style("[FAILED] Operation not confirmed: " + terminal.diagnostic(exc), "error"))
-                print("Review Status & diagnostics before retrying. Previous inputs remain available.")
+                print("Review Status & diagnostics before retrying. For staged or pending updates use option 4 offline.")
 
 
 def main():

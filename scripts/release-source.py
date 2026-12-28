@@ -24,6 +24,7 @@ import sys
 import subprocess
 import tarfile
 import tempfile
+import time
 from urllib.error import HTTPError, URLError
 from urllib.parse import quote, urlsplit
 from urllib.request import HTTPRedirectHandler, Request, build_opener
@@ -51,7 +52,7 @@ def host_environment():
     result = dict(HOST_ENV)
     if "NO_COLOR" in os.environ:
         result["NO_COLOR"] = "1"
-    if os.environ.get("TERM"):
+    if re.fullmatch(r"[a-zA-Z0-9+._-]+", os.environ.get("TERM", "")):
         result["TERM"] = os.environ["TERM"]
     return result
 
@@ -76,12 +77,57 @@ def safe_text(value):
     return "".join(c if c.isprintable() else ascii(c)[1:-1] for c in text)
 
 
+def brief(value):
+    """Keep exact machine identities in the explicit review."""
+    return re.sub(r"(?i)[0-9a-f]{40,}|[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}|[\w@.-]+\.service\b",
+                  "[see details]", safe_text(value))
+
+
+def build_label(record):
+    locator = record.get("active_release") or record.get("selected_release") or {}
+    build = record.get("build") or {}
+    return brief((locator.get("tag") if isinstance(locator, dict) else None)
+                 or (build.get("version") if isinstance(build, dict) else None) or "not observed")
+
+
+def show_status(status, *, first_setup=False):
+    print(f"Active version: {build_label(status)}  |  Service: {brief(status['service_state'])}")
+    transition = status.get("pending_transition") or status.get("last_transition")
+    if transition:
+        kind, phase = transition["kind"], transition["phase"]
+        print(f"Latest operation: {brief(kind)} / {brief(phase)}")
+        if status.get("pending_transition") or phase == "activation_pending":
+            action = {"apply": "Resume exact setup" if first_setup else "Update / install → Resume", "remove": "Remove application",
+                      "first-port": "Resume exact setup"}.get(kind, "Capture / restore")
+            print(style("Resume the retained operation from " + action + " before other changes.", "warning"))
+    if status.get("operation_lock") == "busy":
+        print("Lifecycle busy. Check again when the current operation finishes.")
+
+
+def show_plan(plan):
+    native = plan.get("native_plan", {})
+    targets = native.get("targets", [])
+    label = build_label({**native, "selected_release": plan.get("selected_release")})
+    print(f"Candidate: {label}  |  Registered sites: {len(native.get('registered_sites', []))}")
+    print(f"Databases: {len(targets)}  |  Pending migrations: {sum(len(t['pending']) for t in targets)}")
+    for target in targets:
+        if target["scope"] == "control" and target["pending"]:
+            print(f"  control: {len(target['pending'])} pending migrations")
+    if plan.get("retained_transition"):
+        print("Resume from " + brief(plan["retained_transition"]["phase"]))
+    if plan.get("effects") == "Stage selected artifact; stop owned service; apply listed native migrations; activate and probe loopback. Retain external configuration and site data.":
+        print("The service will stop briefly. Apply database changes, start the selected version and check service health.")
+        print("Your configuration and site data will be kept.")
+    else:
+        print(brief(plan.get("effects", "Start the selected version and check service health.")))
+
+
 def diagnostic(exc):
     if isinstance(exc, OSError):
         return f"{type(exc).__name__}: {os.strerror(exc.errno) if exc.errno else 'system operation failed'}"
     if isinstance(exc, (KeyError, TypeError, UnicodeError, json.JSONDecodeError)):
         return "Invalid or incomplete response (" + type(exc).__name__ + ")"
-    return safe_text(exc)
+    return brief(exc)
 
 
 def show_details(record, indent=""):
@@ -109,7 +155,10 @@ def confirmation_answer(prompt, *, details=None):
     while True:
         answer = input(style(prompt + " [y/N] ", "choice")).strip().lower()
         if answer == ":details" and details is not None:
-            show_details(details)
+            if callable(details):
+                details()
+            else:
+                show_details(details)
             continue
         if answer in ("", "n", "no", "y", "yes", ":back", ":cancel"):
             return answer
@@ -280,6 +329,13 @@ class GitHub:
             return self.opener.open(request, timeout=self.timeout)
         except HTTPError as exc:
             # Do not print a CDN URL containing temporary delivery credentials.
+            headers = exc.headers or {}
+            if exc.code in (403, 429) and (exc.code == 429 or headers.get("X-RateLimit-Remaining") == "0"):
+                reset = headers.get("X-RateLimit-Reset", "")
+                retry = "later"
+                if re.fullmatch(r"[0-9]{10}", reset):
+                    retry = time.strftime("after %Y-%m-%d %H:%M:%S UTC", time.gmtime(int(reset)))
+                raise ValueError(f"GitHub request limit reached. Retry {retry}.") from None
             raise ValueError(f"Official GitHub release request failed: HTTP {exc.code}") from None
         except URLError as exc:
             raise ValueError(f"Official GitHub release connection failed: {type(exc.reason).__name__}") from None
@@ -974,8 +1030,8 @@ def resume_ingress_refresh(state):
     require(result.returncode == 0, "Retained ingress refresh did not complete; inspect its exact state")
 
 
-def management_confirm(prompt):
-    answer = confirmation_answer(prompt)
+def management_confirm(prompt, *, details=None):
+    answer = confirmation_answer(prompt, details=details)
     if answer == ":cancel":
         raise EOFError
     return answer in ("y", "yes")
@@ -1000,14 +1056,9 @@ def existing_management(state, github=None, channel=None, tag=None):
             print(f"Ingress refresh not confirmed: {diagnostic(exc)}")
         state = read_installer_state(INSTALLER_STATE)
     account, helper, retained_helper, status = observe_runtime(state)
-    print(f"Existing AChrix installation: {state['installation']}")
-    print("Native service: " + safe_text(status["service_state"]))
-    if status.get("build"):
-        print("Active version: " + safe_text(status["build"].get("version", "not observed")))
+    show_status(status)
     if state.get("public_url"):
         print("Website: " + safe_text(state["public_url"]))
-    if status.get("artifact") is not None:
-        print("Active artifact: " + safe_text(status["artifact"]))
     direct = observe_direct_profile(state, status) if state.get("ingress") == "direct" else None
     downloaded = False
     if direct is not None:
@@ -1039,14 +1090,14 @@ def existing_management(state, github=None, channel=None, tag=None):
         show_endpoint("Management", management)
         print("Administrator sign-in and public content require separate verification.")
     print("First-use provisioning is not repeated. Manage updates, recovery and retained-data reinstall in the native operations menu.")
-    print("Offline management command (authorized host operator): " +
-          operator_command(account, helper, "--root", RUNTIME_HOME / "runtime", "menu"))
+    details = {"status": status, "offline management command":
+               operator_command(account, helper, "--root", RUNTIME_HOME / "runtime", "menu")}
     if helper != retained_helper:
-        print("Retained recovery command (after ordinary removal): " +
-              operator_command(account, retained_helper, "--root", RUNTIME_HOME / "runtime", "menu"))
+        details["retained recovery command"] = operator_command(
+            account, retained_helper, "--root", RUNTIME_HOME / "runtime", "menu")
     opened = False
     try:
-        if management_confirm("Open native installation operations?"):
+        if management_confirm("Open native installation operations?", details=details):
             runtime_action(account, helper, "menu")
             opened = True
     except (EOFError, KeyboardInterrupt):
@@ -1179,6 +1230,19 @@ def finish_uninstall(files):
     print("Full uninstall verified.")
 
 
+def uninstall_confirm(details):
+    while True:
+        answer = input(style("Type UNINSTALL to confirm, :details to inspect targets or Enter to cancel: ", "choice"))
+        if answer == ":details":
+            show_details(details)
+        elif answer == "UNINSTALL":
+            return True
+        elif answer.strip().lower() in ("", "back", "cancel", ":cancel", ":back", "q", "no", "n"):
+            return False
+        else:
+            print("Confirmation does not match. Your review is retained.")
+
+
 def resume_retirement(state):
     # At this checkpoint some of the verified tools may already be gone.
     # Both the original and installed launchers can finish without importing them.
@@ -1186,12 +1250,10 @@ def resume_retirement(state):
     with os.fdopen(os.open(INSTALLER_STATE.parent / ".lock", os.O_RDWR | os.O_NOFOLLOW), "rb+") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
         require(read_installer_state(INSTALLER_STATE) == state, "Uninstall state changed. Reopen the installer.")
-        print("Finish full uninstall for", safe_text(state["installation"]))
         files = state["purge"]["files"]
-        for path in [*files, str(INSTALLER_STATE)]:
-            if os.path.lexists(path):
-                print("  Remove", ascii(path))
-        if input("Type UNINSTALL to confirm, or Enter to cancel: ") == "UNINSTALL":
+        remaining = [p for p in [*files, str(INSTALLER_STATE)] if os.path.lexists(p)]
+        print(f"Finish full uninstall. Permanently remove {len(remaining)} remaining recovery files and state.")
+        if uninstall_confirm({"installation": state["installation"], "remove": remaining}):
             finish_uninstall(files)
         else:
             print("Cancelled. No further resources removed.")
@@ -1327,7 +1389,7 @@ def installed_main():
                     "Installed command differs from retained installation")
         run_operator(state, purge=args.purge)
     except (OSError, ValueError, KeyError, TypeError) as exc:
-        raise SystemExit(f"AChrix: {exc}") from None
+        raise SystemExit(f"AChrix: {diagnostic(exc)}") from None
 
 
 def launch_install(github, channel, tag, target=None):

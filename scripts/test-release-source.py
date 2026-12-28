@@ -247,6 +247,19 @@ class RetainedOperatorTests(unittest.TestCase):
                 path.write_bytes(data)
         self.assertEqual(self.host.operator_files({}), [])
 
+    def test_first_use_pending_migration_points_to_the_available_recovery(self):
+        self.state.update(environment_digest="a" * 64, native_prepared=False)
+        self.deploy()
+        status = {"installation": self.state["installation"], "service_state": "inactive",
+                  "pending_transition": {"kind": "apply", "phase": "migrating"}}
+        with patch.object(self.source, "existing_runtime_account", return_value="user"), \
+                patch.object(self.source, "runtime_action", return_value=status), \
+                patch("builtins.input", return_value="0"), redirect_stdout(io.StringIO()) as out:
+            self.host.operator_menu()
+        self.assertIn("operation from Resume exact setup", out.getvalue())
+        self.assertIn("2. Resume exact setup", out.getvalue())
+        self.assertNotIn("Update / install", out.getvalue())
+
     def test_offline_direct_resume_keeps_exact_release_and_never_reprovisions(self):
         self.state.update(native_prepared=True, ingress="direct")
         self.deploy()
@@ -610,7 +623,223 @@ class RemovalTests(unittest.TestCase):
                 self.assertEqual(host.read_transition(install.last)["phase"], "removed")
 
 
+class TransportLimitTests(unittest.TestCase):
+    def test_limit_reports_retry_time_without_temporary_url(self):
+        api = release_source.GitHub(5)
+        error = release_source.HTTPError("https://example.invalid/private", 403, "denied",
+                                        {"X-RateLimit-Remaining": "0", "X-RateLimit-Reset": "1798482856"}, None)
+        with patch.object(api.opener, "open", side_effect=error), self.assertRaisesRegex(ValueError, "18:34:16 UTC") as ctx:
+            api.metadata("/releases")
+        self.assertNotIn("private", str(ctx.exception))
+
+
+class HostedUpdateTests(unittest.TestCase):
+    def setUp(self):
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        self.install = host.Installation(root / "runtime")
+        self.install.root.mkdir()
+        self.install.releases.mkdir()
+        self.install.storage.mkdir()
+        self.install.config = {"installation": str(host.uuid.uuid4())}
+        self.menu = host.OperatorMenu(self.install)
+        self.api = FixtureGitHub()
+        self.api.items[-1]["tag_name"] = "v0.1.0-dev.10"
+        self.candidate = host.terminal.resolve(self.api, "development", None, TARGET)
+        self.api.resolve_count = 0
+        self.current = dict(self.candidate.record(), source_commit="b" * 40, sha256="d" * 64,
+                            name=NAME.replace(SOURCE[:12], "b" * 12), tag="v0.1.0-dev.9")
+        self.status = {"installation": self.install.config["installation"], "operation_lock": "idle",
+                       "artifact": self.current["sha256"], "active_release": self.current,
+                       "build": {"version": VERSION, "profile": "release", "target": TARGET, "source_commit": "b" * 40}}
+        def mock(owner, name, **options):
+            return self.enterContext(patch.object(owner, name, **options))
+        mock(host, "UPDATE_PARENT", new=root)
+        mock(host.terminal, "host_target", return_value=TARGET)
+        self.github = mock(host.terminal, "GitHub", return_value=self.api)
+        mock(host.terminal, "native_build_info")
+        mock(self.install, "load")
+        self.observe = mock(self.install, "observe", return_value=self.status)
+        mock(self.install, "active", side_effect=lambda: self.status["artifact"])
+        mock(self.install, "owned_unit")
+        mock(self.install, "configuration_identity", return_value={})
+        mock(self.install, "native_plan", side_effect=lambda tree, build: {
+            "installation": self.status["installation"], "configured_sites": 1, "registered_sites": [],
+            "build": build, "targets": [{"scope": "control", "database_identity": "fixture", "pending": ["migration"]}]})
+        self.apply = mock(self.install, "apply", wraps=self.install.apply)
+        self.stop = mock(self.install, "stop", side_effect=KeyboardInterrupt)
+        self.output = self.enterContext(redirect_stdout(io.StringIO()))
+        self.addCleanup(lambda: self.assertEqual(list(root.glob("achrix-update-*")), []))
+
+    def answer(self, *answers):
+        def read(prompt):
+            with self.install.observation_lock() as stable:
+                self.assertTrue(stable)
+            return next(inputs)
+        inputs = iter(answers)
+        with patch("builtins.input", side_effect=read):
+            self.menu.update()
+
+    def test_completed_update_preserves_official_locator(self):
+        def plan(tree, build):
+            return {"installation": self.status["installation"], "build": build,
+                    "configured_sites": 1, "registered_sites": [], "targets": []}
+        self.stop.side_effect = None
+        self.install.native_plan.side_effect = plan
+        with patch.object(self.install, "available_port"), patch.object(self.install, "maintenance_idle"), \
+                patch.object(self.install, "ensure_unit"), patch.object(self.install, "start_owned") as start, \
+                patch.object(self.install, "switch", side_effect=lambda digest: self.status.update(artifact=digest)):
+            self.answer("3", "y", "y")
+        start.assert_called_once_with(self.candidate.sha256, 30)
+        receipt = host.read_transition(self.install.last)
+        self.assertEqual(receipt["phase"], "verified")
+        self.assertEqual(receipt["previous"], self.current["sha256"])
+        self.assertEqual(self.install.active_release_locator(self.candidate.sha256, receipt["plan"]["build"]),
+                         self.candidate.record())
+        self.assertNotIn(self.candidate.sha256, self.output.getvalue())
+
+    def test_stable_rejects_mislabeled_prerelease(self):
+        self.current.update(channel="stable", tag="v0.0.9")
+        self.api.items[0]["tag_name"] = "v0.1.0-rc.1"
+        with self.assertRaisesRegex(host.HostError, "prerelease"):
+            self.answer("3")
+        self.assertEqual(self.api.downloads, 0)
+
+    def test_same_source_different_archive_is_not_installed_identity(self):
+        self.status["build"]["source_commit"] = SOURCE
+        self.current.update(source_commit=SOURCE, name=NAME)
+        self.answer("3", "n")
+        self.assertNotIn("Already running", self.output.getvalue())
+        self.assertIn("Available:", self.output.getvalue())
+        self.apply.assert_not_called()
+
+    def test_same_release_reports_post_network_state_in_both_directions(self):
+        self.status.update(artifact=self.candidate.sha256, active_release=self.candidate.record())
+        self.status["build"]["source_commit"] = SOURCE
+        active = dict(self.status, service_state="active", running_exact_artifact=True)
+        stopped = dict(self.status, service_state="inactive", running_exact_artifact=False)
+        self.observe.side_effect = [active, stopped, stopped, active]
+        self.answer("3")
+        self.assertIn("Already installed", self.output.getvalue())
+        self.assertNotIn("Already running", self.output.getvalue())
+        self.answer("3")
+        self.assertIn("Already running", self.output.getvalue())
+        self.apply.assert_not_called()
+
+    def test_same_build_never_stages_or_drains(self):
+        self.status.update(artifact=self.candidate.sha256, active_release=self.candidate.record())
+        self.status["build"]["source_commit"] = SOURCE
+        self.status.update(running_exact_artifact=False, service_state="inactive")
+        self.answer("3")
+        self.assertIn("Already installed", self.output.getvalue())
+        self.assertNotIn("Already running", self.output.getvalue())
+        self.status.update(running_exact_artifact=True, service_state="active")
+        self.answer("3")
+        self.assertIn("Already running", self.output.getvalue())
+        self.assertEqual(self.api.downloads, 0)
+        self.apply.assert_not_called()
+
+    def test_upgrade_verifies_real_archive_and_resumes_offline_after_interrupt(self):
+        with self.assertRaises(KeyboardInterrupt):
+            self.answer("3", "yes", "yes")
+        preview, apply = self.apply.call_args_list
+        self.assertFalse(preview.args[0].exists())
+        self.assertEqual(apply.args[5], self.candidate)
+        self.assertRegex(apply.args[6], "^[a-f0-9]{64}$")
+        self.assertEqual(host.read_transition(self.install.pending)["selected_release"], self.candidate.record())
+        self.assertIn("Pending migrations: 1", self.output.getvalue())
+        self.assertNotIn(self.candidate.sha256, self.output.getvalue())
+        self.assertNotIn(self.status["installation"], self.output.getvalue())
+        self.answer("4", "1", ":details", "n")
+        self.assertIn(self.candidate.sha256, self.output.getvalue())
+        self.assertEqual(self.api.downloads, 1)
+        self.stop.assert_called_once()
+
+    def test_cancel_before_and_after_staging(self):
+        self.answer("3", "n")
+        self.assertEqual(self.api.downloads, 0)
+        self.assertIn(f"{self.candidate.size:,} bytes", self.output.getvalue())
+        self.answer("3", "y", "n")
+        self.answer("4", "1", "n")
+        self.assertEqual(self.api.downloads, 1)
+        self.assertFalse(self.install.pending.exists())
+        self.stop.assert_not_called()
+
+    def test_no_provenance_requires_choice_and_no_channel_fallback(self):
+        self.status["active_release"] = None
+        self.answer("3", "")
+        self.github.assert_not_called()
+        self.answer("3", "1", "n")
+        self.assertIn("Stable (full releases)", self.output.getvalue())
+        self.api.items = self.api.items[1:]
+        with self.assertRaisesRegex(ValueError, "No published stable"):
+            self.answer("3", "1")
+        self.assertEqual(self.api.downloads, 0)
+
+    def test_pinned_newer_and_pending_are_preserved(self):
+        self.current["tag"] = "v0.1.0-dev.11"
+        with self.assertRaisesRegex(host.HostError, "not newer"):
+            self.answer("3")
+        self.status["last_transition"] = {"kind": "restore", "phase": "activation_pending"}
+        with self.assertRaisesRegex(host.HostError, "pending"):
+            self.answer("3")
+        self.assertEqual(self.api.resolve_count, 1)
+        self.apply.assert_not_called()
+
+    def test_bad_download_and_active_drift_do_not_stage(self):
+        self.api.data += b"bad"
+        with self.assertRaisesRegex(ValueError, "byte count"):
+            self.answer("3", "y")
+        self.api.data = self.api.data[:-3]
+        for index in (1, 2, 3):
+            self.observe.side_effect = [self.status] * index + [dict(self.status, artifact="e" * 64)]
+            with self.assertRaisesRegex(host.HostError, "changed"):
+                self.answer("3", "y", "y")
+            self.assertEqual(self.apply.call_count, int(index == 3))
+        self.stop.assert_not_called()
+
+    def test_runtime_only_and_busy(self):
+        with patch.object(host.os, "geteuid", return_value=0), self.assertRaises(host.HostError):
+            self.answer("3")
+        self.status["operation_lock"] = "busy"
+        with self.assertRaisesRegex(host.HostError, "busy"):
+            self.answer("3")
+        self.github.assert_not_called()
+
+
 class TerminalTests(unittest.TestCase):
+    def test_status_and_transfer_reviews_reserve_identities_for_details(self):
+        site = str(host.uuid.uuid4())
+        digest = "f" * 64
+        status = {"artifact": digest, "installation": site, "service_state": "active",
+                  "build": {"version": VERSION}, "unit": "example.service"}
+        install = host.Installation(Path("/fixture"))
+        menu = host.OperatorMenu(install, site)
+        preview = {"review": {"management_address": "https://example.test/admin", "public_address": "https://example.test/",
+                              "review_digest": digest, "site": site}, "effects": "Drain all writers."}
+        for details in (False, True):
+            with patch.object(menu, "observation", return_value=status), \
+                    patch.object(menu, "call", return_value=preview), \
+                    patch.object(menu, "field", return_value="/private/" + digest), \
+                    patch("builtins.input", side_effect=["1", "a", ":details", "n"] if details else ["1", "a", "n"]), \
+                    redirect_stdout(io.StringIO()) as out:
+                host.terminal.show_status(status)
+                menu.transfer()
+            self.assertIn("https://example.test/admin", out.getvalue())
+            self.assertIn("Drain all writers", out.getvalue())
+            self.assertNotIn("example.service", out.getvalue())
+            for value in (site, digest):
+                self.assertEqual(value in out.getvalue(), details)
+
+    def test_native_failure_explains_recovery_without_echoing_sensitive_stderr(self):
+        install = host.Installation(Path("/fixture"))
+        install.config = {"installation": "fixture", "port": 8080, "topology": "/topology", "environment": "/env"}
+        install.human = True
+        result = SimpleNamespace(returncode=1, stdout="", stderr="permission denied: postgres://user:private@db")
+        with patch.object(install, "maintenance_idle"), patch.object(host.subprocess, "run", return_value=result), \
+                self.assertRaisesRegex(host.HostError, "Database migration failed.*privileges.*Resume") as ctx:
+            install.native(Path("/fixture/tree"), "migrate", "--force", capture=True)
+        self.assertNotIn("private", str(ctx.exception))
+
     def test_plain_terminal_is_preserved_in_native_setup(self):
         install = host.Installation(Path("/fixture"))
         install.config = {"installation": "fixture", "port": 8080, "topology": "/topology", "environment": "/env"}
@@ -637,7 +866,7 @@ class TerminalTests(unittest.TestCase):
         menu = host.OperatorMenu(install)
         digest = "a" * 64
         answers = ["4", "wrong", "2", str(Path(__file__)), "", "invalid", ":back", "", digest, "typo", "n",
-                   "4", "2", "", "", ":cancel", "7", "?", EOFError()]
+                   "4", "2", "", "", ":cancel", "7", "?", ":details", EOFError()]
         with patch.object(menu, "home"), patch.object(menu, "call", side_effect=lambda action: action()), \
                 patch.object(install, "apply", return_value={"review_digest": digest}) as apply, \
                 patch.object(install, "removal_plan", return_value={"effects": "retain data", "review_digest": digest}), \

@@ -169,7 +169,7 @@ class FullUninstallTests(unittest.TestCase):
                 self.invoke(refusal)
             self.assertEqual(self.path.read_bytes(), original)
             self.assertTrue(self.tool.exists())
-        output = self.invoke("uninstall", "UNINSTALL")
+        output = self.invoke("uninstall", ":details", "UNINSTALL")
         self.assertIn("Confirmation does not match", output)
         self.assertIn(str(self.tool), output)
         self.assertFalse(self.path.exists())
@@ -697,6 +697,92 @@ class FullUninstallTests(unittest.TestCase):
             installer.prepare_config(self.state, self.account, {}, self.path, None)
         self.assertNotIn(urls["control"], self.path.read_text())
 
+class PackageReviewTests(unittest.TestCase):
+    def test_split_package_lines_and_unterminated_prompt(self):
+        from unittest.mock import Mock
+        stream = Mock()
+        stream.read1.side_effect = [b"Setting up lib", b"example ...", b"\nConfirm? ", b""]
+        with patch.object(installer.select, "select", side_effect=[([stream], [], []), ([stream], [], []), ([], [], [])]):
+            self.assertEqual(list(installer.apt_output(stream)), [b"Setting up libexample ...\n", b"Confirm? "])
+
+    def test_configure_only_impact_before_consent(self):
+        summary = "Inst nginx (1 repo)\nConf nginx (1 repo)\nConf unrelated-package (1 repo)"
+        transaction = installer.prerequisites.transaction(["nginx"], observer=lambda _: ("available", summary))
+        self.assertEqual(transaction["configure"], ["unrelated-package"])
+        with patch.object(installer.prerequisites, "transaction", return_value=transaction), \
+                patch.object(installer, "apt_run") as execute, redirect_stdout(StringIO()) as out, \
+                patch("builtins.input", side_effect=[":details", "n"]), self.assertRaises(installer.InstallCancelled):
+            installer.apply_package_changes(["nginx"])
+        execute.assert_not_called()
+        self.assertIn("previously unpacked packages: unrelated-package", out.getvalue())
+        self.assertEqual(out.getvalue().count("unrelated-package"), 2)
+
+    def test_details_show_all_dependencies_and_never_approve(self):
+        plan = {"packages": ["nginx"], "install": [f"lib{i}" for i in range(12)],
+                "upgrade": ["shared"], "remove": [], "summary": "\033[2J password=hidden"}
+        for details in (False, True):
+            with patch.object(installer.prerequisites, "transaction", return_value=plan), \
+                    patch.object(installer, "apt_run") as execute, redirect_stdout(StringIO()) as out, \
+                    patch("builtins.input", side_effect=[":details", "n"] if details else ["n"]), \
+                    self.assertRaises(installer.InstallCancelled):
+                installer.apply_package_changes(["nginx"])
+            execute.assert_not_called()
+            self.assertEqual("lib11" in out.getvalue(), details)
+            self.assertIn("upgrade (1): shared", out.getvalue())
+            self.assertNotIn("hidden", out.getvalue())
+            self.assertNotIn("\033", out.getvalue())
+        plan["remove"] = ["other"]
+        with patch.object(installer.prerequisites, "transaction", return_value=plan), \
+                patch.object(installer, "apt_run") as execute, redirect_stdout(StringIO()) as out, \
+                self.assertRaisesRegex(installer.InstallError, "removals"):
+            installer.apply_package_changes(["nginx"])
+        self.assertIn("remove (1): other", out.getvalue())
+        execute.assert_not_called()
+
+    def test_first_postgres_bootstrap_noise_is_optional_but_diagnostics_survive(self):
+        from io import BytesIO, TextIOWrapper
+        self.enterContext(patch.object(installer.select, "select", return_value=([], [], [])))
+        for verbose in (False, True):
+            with patch.object(installer.shutil, "which", return_value=None), \
+                    patch.object(installer.subprocess, "Popen") as start, redirect_stdout(TextIOWrapper(BytesIO())) as out:
+                child = start.return_value.__enter__.return_value
+                child.stdout = BytesIO(b"/var/cache/debconf/tmp.ci/postgresql.config.abc: 12: pg_lsclusters: not found\n"
+                                       b"The following NEW packages will be installed:\n  libfoo python3\n"
+                                       b"E: real failure\nNative prompt? ")
+                child.wait.return_value = 0
+                installer.apt_run("install", "postgresql", reviewed={"libfoo", "python3"}, verbose=verbose)
+                self.assertEqual(b"pg_lsclusters" in out.buffer.getvalue(), verbose)
+                self.assertEqual(b"libfoo" in out.buffer.getvalue(), verbose)
+                self.assertIn(b"E: real failure\nNative prompt? ", out.buffer.getvalue())
+
+    def test_equal_size_changed_apt_inventory_is_visible_before_native_confirmation(self):
+        from io import BytesIO, TextIOWrapper
+        with patch.object(installer.subprocess, "Popen") as start, redirect_stdout(TextIOWrapper(BytesIO())) as output:
+            child = start.return_value.__enter__.return_value
+            child.stdout = BytesIO(b"The following NEW packages will be installed:\n  postgres libnew\nContinue?\n")
+            child.wait.return_value = 0
+            installer.apt_run("install", "postgres", reviewed={"postgres", "libold"})
+            actual = output.buffer.getvalue()
+            self.assertLess(actual.index(b"Decline and retry: libnew"), actual.index(b"Continue?"))
+
+    def test_native_apt_keeps_prompt_and_failure_visible(self):
+        from io import BytesIO, TextIOWrapper
+        self.enterContext(patch.object(installer.select, "select", return_value=([], [], [])))
+        with patch.object(installer.subprocess, "Popen") as start, redirect_stdout(TextIOWrapper(BytesIO())) as output:
+            child = start.return_value.__enter__.return_value
+            child.stdout = BytesIO(b"Setting up libexample (3.1) ...\nInstall these packages? ")
+            child.wait.return_value = 100
+            with self.assertRaisesRegex(installer.InstallError, "dpkg --audit"):
+                installer.apt_run("install", "--no-remove", "nginx")
+            self.assertEqual(output.buffer.getvalue(), b"Install these packages? ")
+            self.assertNotIn("stdin", start.call_args.kwargs)
+            self.assertNotIn("DEBIAN_FRONTEND", start.call_args.kwargs["env"])
+            args = start.call_args.args[0]
+            self.assertIn("--no-remove", args)
+            self.assertIn("APT::Get::Assume-Yes=false", args)
+            self.assertNotIn("-y", args)
+
+
 class FirstUseTests(unittest.TestCase):
     def test_retained_install_stops_before_database_and_native_effects(self):
         selection = SimpleNamespace(record=lambda: {"tag": "fixture"})
@@ -759,7 +845,7 @@ class FirstUseTests(unittest.TestCase):
         with patch.object(Path, "lstat", side_effect=FileNotFoundError), \
                 patch.object(installer.prerequisites, "apt_manager", return_value=True), \
                 patch.object(installer.prerequisites, "observe", side_effect=observe), \
-                patch.object(installer, "execute") as execute, redirect_stdout(StringIO()), \
+                patch.object(installer, "apt_run") as execute, redirect_stdout(StringIO()), \
                 patch.object(installer, "confirm", side_effect=[False, True]), \
                 patch.object(installer.subprocess, "run", side_effect=[
                     missing, ok, absent, absent,
@@ -771,8 +857,8 @@ class FirstUseTests(unittest.TestCase):
             with self.assertRaisesRegex(installer.InstallError, "failed again"):
                 installer.runtime_execution(self.account)
             installer.runtime_execution(self.account)
-            execute.assert_called_once_with(["apt-get", "install", "--no-install-recommends", "--no-remove",
-                                             "dbus-user-session=1.16.2-2"])
+            execute.assert_called_once_with("install", "--no-install-recommends", "--no-remove",
+                                            "dbus-user-session=1.16.2-2", reviewed={"dbus-user-session"})
             self.assertEqual(run.call_args_list[-2].args[0][-2:], ["start", "dbus.socket"])
             self.assertEqual(run.call_args_list[-1].args, run.call_args_list[0].args)
 
@@ -980,13 +1066,23 @@ class FirstUseTests(unittest.TestCase):
         with self.assertRaisesRegex(installer.InstallError, "0.0.0.0:80 default_server.*settings are retained"):
             installer.check_http_redirects(observed, "    listen 0.0.0.0:80;")
 
+    def test_ingress_review_preserves_certificate_identity_without_private_key(self):
+        host = "550e8400-e29b-41d4-a716-446655440000.example.org"
+        chain = "/etc/letsencrypt/live/" + "a" * 64 + "/fullchain.pem"
+        with redirect_stdout(StringIO()) as out:
+            installer.source.show_details(installer.ingress_details({}, {host: (chain, "private-key-material")}))
+        self.assertIn(host, out.getvalue())
+        self.assertIn(chain, out.getvalue())
+        self.assertNotIn("private-key-material", out.getvalue())
+
     def test_summary_separates_native_guest_login_and_publication(self):
         state = dict(self.state, ingress="direct", selection={"tag": "v-fixture"}, password="hidden-fixture")
+        state["management_url"] = "https://550e8400-e29b-41d4-a716-446655440000.example.org/" + "a" * 40
         guest = {"state": "guest-management-verified", "tls_verified": True}
         public = {"state": "public-route-observed", "tls_verified": True}
         for verified, route, complete in ((False, public, False), (True, dict(public, tls_verified=False), False),
                                           (True, public, True)):
-            with patch.object(installer, "management_command", return_value="fixture-menu"), redirect_stdout(StringIO()) as out:
+            with redirect_stdout(StringIO()) as out:
                 checks = {"Administrator account": verified, "Control database": True}
                 installer.installation_summary(state, None, None, guest, checks=checks, public=route)
             text = out.getvalue()
@@ -1630,7 +1726,7 @@ class FirstUseTests(unittest.TestCase):
                        "upgrade": [], "remove": []}
         with patch.object(installer.prerequisites, "transaction", return_value=transaction), \
                 patch.object(installer, "confirm", return_value=False), \
-                patch.object(installer, "execute") as execute, \
+                patch.object(installer, "apt_run") as execute, \
                 patch.object(installer.prerequisites, "discover") as discover, redirect_stdout(StringIO()):
             with self.assertRaisesRegex(installer.InstallCancelled, "transaction declined"):
                 installer.provision_packages(self.state, plan)
@@ -1642,7 +1738,7 @@ class FirstUseTests(unittest.TestCase):
         with patch.object(installer.prerequisites, "transaction",
                           side_effect=installer.prerequisites.PrerequisiteError("index unavailable")), \
                 patch.object(installer, "confirm", return_value=False), \
-                patch.object(installer, "execute") as execute:
+                patch.object(installer, "apt_run") as execute:
             with self.assertRaisesRegex(installer.InstallCancelled, "refresh declined"):
                 installer.provision_packages(self.state, plan)
         execute.assert_not_called()

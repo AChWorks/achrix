@@ -13,7 +13,7 @@ No binary, setup or maintenance command runs as root.
 import argparse
 import base64
 import errno
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 import fcntl
 import getpass
 import hashlib
@@ -23,6 +23,7 @@ import os
 from pathlib import Path
 import pwd
 import re
+import select
 import secrets
 import shutil
 import socket
@@ -88,7 +89,7 @@ def execute(argv, *, data=None, stream=None, capture=False, confidential=False, 
         options["stdin"] = stream
     if detached:
         options["start_new_session"] = True
-    if capture or confidential:
+    if capture or confidential or argv[0] == "systemctl":
         options["stdout"] = subprocess.PIPE
         options["stderr"] = subprocess.PIPE
     result = subprocess.run([str(a) for a in argv], **options)
@@ -330,7 +331,7 @@ def ask_address(prompt, default=None, *, https=False):
 
 def collect(selection, retained=None):
     source.heading("AChrix / Installation")
-    print(f"Release: {source.safe_text(selection.tag)} ({selection.channel})")
+    print(f"Release: {source.brief(selection.tag)} ({selection.channel})")
     print("Use :back to review the previous input or :cancel to stop.")
     values = dict(retained or {})
     values.setdefault("database", "local")
@@ -383,32 +384,31 @@ def collect(selection, retained=None):
 
 def review_native_plan(plan):
     source.heading("Review native lifecycle plan")
-    fields = ("installation", "service", "active_artifact", "candidate_artifact", "effects", "retained_transition")
-    source.show_details({key: plan[key] for key in fields if key in plan})
-    for target in plan["native_plan"]["targets"]:
-        print(f"  {source.safe_text(target['scope'])}: {len(target['pending'])} pending migrations")
+    source.show_plan(plan)
     return confirm("Apply this exact native lifecycle plan?", details=plan)
 
 
 def review(state, plan):
     source.heading("Preflight / Host tools")
+    ready = sum(cap["state"] == "available" for cap in plan["capabilities"])
+    print(f"{ready} of {len(plan['capabilities'])} host checks passed.")
     for capability in plan["capabilities"]:
+        if capability["state"] == "available":
+            continue
         if capability["state"] == "missing" and capability.get("package") == "postgresql":
             print("Local PostgreSQL: cluster inventory will be checked after package installation.")
             continue
-        available = capability["state"] == "available"
-        status = ("[OK] " if available else "[ACTION] ") + capability["state"]
-        print(f"{capability['name']}: " + source.style(status, "ok" if available else "warning"))
+        print(source.style("[ACTION] " + source.brief(capability["name"]) + ": " + source.brief(capability["state"]), "warning"))
     source.heading("Review prerequisite changes")
     print(f"Runtime: dedicated {USER} user, persistent systemd user manager; home {HOME}")
-    print("Test transient user execution. If the user bus is missing, reload user units and start dbus.socket after any reviewed package repair.")
+    print("Test transient user execution. If the user bus is missing, reload user units and start the user bus socket after any reviewed package repair.")
     print("Package candidates: " + (", ".join(plan["install"] + plan["update_candidates"]) or "none"))
     if plan["unresolved"]:
         print(source.style("[ACTION] Unresolved: " + ", ".join(plan["unresolved"]), "warning"))
     print(f"Database: {state['database']}; separate Control and first-site owners")
     if state["ingress"] != "local":
-        print(f"Website: {state['public_url']}")
-    print(f"Management: {state['management_url']}")
+        print("Website: " + source.safe_text(state["public_url"]))
+    print("Management: " + source.safe_text(state["management_url"]))
     if state["ingress"] == "external":
         print("External ingress/TLS remains operator-managed; it is not provisioned or claimed here.")
     elif state["ingress"] == "direct":
@@ -418,37 +418,129 @@ def review(state, plan):
         print("Loopback evaluation only; public static serving is not configured.")
     print("No unrelated packages, roles, databases or services will be adopted.")
     print("Native migrations and first-site setup will use the existing lifecycle.")
-    return confirm("Prepare this installation?")
+    return confirm("Prepare this installation?", details={
+        "installation": state.get("installation"), "site": state.get("site"),
+        "host checks": {cap["name"]: cap["state"] for cap in plan["capabilities"]}})
+
+
+def apt_output(stream):
+    # dpkg and debconf can write a message and newline separately. Join those
+    # writes, but flush unterminated prompts promptly even while APT waits.
+    pending = b""
+    while True:
+        if pending and not select.select([stream], [], [], 0.08)[0]:
+            yield pending
+            pending = b""
+        data = stream.read1(65536)
+        if not data:
+            if pending:
+                yield pending
+            return
+        lines = (pending + data).splitlines(keepends=True)
+        pending = b""
+        if not lines[-1].endswith((b"\r", b"\n")) and len(lines[-1]) < 65536:
+            pending = lines.pop()
+        yield from lines
+
+
+def apt_run(action, *args, reviewed=(), verbose=False):
+    # Preserve native input, unknown messages and failure status.
+    args = ["apt-get", action, *args, "-q=1", "-o", "APT::Get::Assume-Yes=false", "-o", "quiet::NoUpdate=true", "-o", "Dpkg::Use-Pty=false"]
+    listing = None
+    bootstrap = "postgresql" in args and not shutil.which("pg_lsclusters")
+    native = re.compile(
+        rb"^(?:Adding 'diversion of |update-alternatives: using |Created symlink '|Creating config file |"
+        rb"Building PostgreSQL dictionaries |Removing obsolete dictionary files:|Moving old data out of the way|"
+        rb"/usr/lib/postgresql/\d+/bin/initdb |The files belonging to this database |This user must also own |"
+        rb"The database cluster will be initialized |The default (?:database encoding|text search configuration) |"
+        rb"Data page checksums are |selecting (?:default|dynamic) |.* \.\.\. ok$|Preconfiguring packages \.\.\.)")
+
+    progress = re.compile(rb"^(?:Reading (?:package lists|state information)|Building dependency tree|Get:\d+ |Hit:\d+ |Selecting previously unselected package |Preparing to unpack |"
+                          rb"Unpacking |Setting up |Processing triggers for |\(Reading database )")
+    with subprocess.Popen(args, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, env={**ENV, "LC_ALL": "C"}) as process:
+        waiting_for_result = False
+        for line in apt_output(process.stdout):
+            if not verbose and line.rstrip() in (b"running bootstrap script ...", b"performing post-bootstrap initialization ...",
+                                                 b"syncing data to disk ...", b"creating subdirectories ..."):
+                waiting_for_result = True
+                continue
+            if waiting_for_result:
+                waiting_for_result = False
+                if line.strip() == b"ok":
+                    continue
+            if not verbose and line in (b"Reading package lists...", b"Building dependency tree...", b"Reading state information..."):
+                continue
+            if not verbose and line.endswith((b"\r", b"\n")):
+                if line.rstrip() in (b"Suggested packages:", b"Recommended packages:",
+                                     b"The following additional packages will be installed:",
+                                     b"The following NEW packages will be installed:"):
+                    listing = "transaction" if line.startswith(b"The following") else "suggestions"
+                    continue
+                if listing and re.fullmatch(rb"  [a-z0-9.+: |\-]+\r?\n", line):
+                    if listing == "transaction":
+                        extra = [name for name in line.decode("ascii").split() if name not in reviewed]
+                        if extra:
+                            print("APT added packages outside the review. Decline and retry: " + ", ".join(extra), flush=True)
+                    continue
+                listing = None
+                if bootstrap and re.fullmatch(rb"/var/cache/debconf/tmp\.ci/postgresql\.config\.\w+: \d+: pg_lsclusters: not found\r?\n", line):
+                    continue
+                if progress.match(line) or native.match(line.rstrip()) or not line.strip():
+                    continue
+            sys.stdout.buffer.write(line)
+            sys.stdout.buffer.flush()
+        if process.wait():
+            raise InstallError(f"APT {action} declined or failed (exit {process.returncode}). "
+                               "Check package sources, locks and dpkg --audit before retrying.")
 
 
 def apply_package_changes(packages):
-    # This is the accepted native manager path, not a universal package
-    # installer. Never silently substitute an OS upgrade.
-    if packages:
-        try:
-            transaction = prerequisites.transaction(packages)
-        except prerequisites.PrerequisiteError:
-            if not confirm("APT simulation could not resolve packages. Refresh package indexes and retry?"):
-                raise InstallCancelled("Package index refresh declined")
-            execute(["apt-get", "update"])
-            transaction = prerequisites.transaction(packages)
-        source.heading("Native APT transaction")
-        if packages == ["dbus-user-session"]:
-            print("  requested: " + transaction["packages"][0])
-        for key in ("install", "upgrade", "remove"):
-            changes = transaction[key]
-            role = {"install": "choice", "upgrade": "warning", "remove": "error"}[key]
-            line = f"  {key} ({len(changes)}): " + (", ".join(changes) or "none")
-            print(source.style(line, role) if changes else line)
-        require(not transaction["remove"], "APT proposes removing installed packages; resolve this shared dependency transaction before retry")
-        if not confirm("Apply the reviewed native package changes?"):
-            raise InstallCancelled("Native package transaction declined")
-        if "postgresql" in transaction["packages"] and not shutil.which("pg_lsclusters"):
-            print("Debian may report pg_lsclusters: not found during package setup. "
-                  "The installer will verify PostgreSQL after APT finishes.")
-        # Keep APT's native confirmation and no-removal protection, including
-        # its own current dependency resolution/locking. No -y/upgrade.
-        execute(["apt-get", "install", "--no-install-recommends", "--no-remove", *transaction["packages"]])
+    if not packages:
+        return
+    source.heading("Review APT prerequisites")
+    print("Checking dependencies…", flush=True)
+    try:
+        transaction = prerequisites.transaction(packages)
+    except prerequisites.PrerequisiteError:
+        if not confirm("APT simulation failed. Refresh package indexes and retry?"):
+            raise InstallCancelled("Package index refresh declined")
+        print("Refreshing package indexes…", flush=True)
+        apt_run("update")
+        transaction = prerequisites.transaction(packages)
+    print("Requested: " + source.brief(", ".join(transaction["packages"])))
+    details = {"requested": transaction["packages"]}
+    # Expose versions without echoing repository URLs or maintainer output.
+    versions = re.findall(r"^Inst ([a-z0-9.+:-]+) (?:\[([a-zA-Z0-9.+:~-]+)\] )?\(([a-zA-Z0-9.+:~-]+)",
+                          transaction.get("summary", ""), re.MULTILINE)
+    if versions:
+        details["versions"] = {name: f"{old} → {new}" if old else new for name, old, new in versions}
+    if transaction.get("configure"):
+        details["configure"] = transaction["configure"]
+        print("Also configure previously unpacked packages: " + source.safe_text(", ".join(transaction["configure"])))
+    for key in ("install", "upgrade", "remove"):
+        changes = transaction[key]
+        details[key] = changes
+        if key == "install":
+            print(f"  New packages: {len(changes)} (including dependencies)")
+            continue
+        names = ", ".join(changes[:6]) + (" …" if len(changes) > 6 else "")
+        line = f"  {key} ({len(changes)}): " + source.brief(names or "none")
+        print(source.style(line, "warning" if key != "install" else "choice") if changes else line)
+    require(not transaction["remove"], "APT proposes removals. Resolve shared dependencies before retrying.")
+    print("Check the totals if APT asks again. Full review includes the package log.")
+    output = {"reviewed": set(transaction["install"] + transaction["upgrade"])}
+
+    def show_packages():
+        output["verbose"] = True
+        source.show_details(details)
+
+    if not confirm("Continue to APT?", details=show_packages):
+        raise InstallCancelled("Native package transaction declined")
+    if "postgresql" in transaction["packages"] and not shutil.which("pg_lsclusters"):
+        print("The installer will verify PostgreSQL cluster inventory after APT finishes.")
+    print("Starting native APT installation…", flush=True)
+    apt_run("install", "--no-install-recommends", "--no-remove", *transaction["packages"], **output)
+
 
 def provision_packages(state, plan):
     apply_package_changes(plan["install"] + plan["update_candidates"])
@@ -1189,7 +1281,7 @@ def validated_binding_preview(state, preview, *, correct=False):
         except source.InvalidBindings as exc:
             if not correct or "topology_digest" in state or state["ingress"] == "local":
                 raise
-            print(source.style(str(exc), "warning"))
+            print(source.style(source.diagnostic(exc), "warning"))
             direct = state["ingress"] == "direct"
             while True:
                 state["public_url"] = ask_address(f"Website URL ({state['public_url']}): ", state["public_url"], https=direct)
@@ -1209,7 +1301,7 @@ def validated_binding_preview(state, preview, *, correct=False):
         except ingress.DirectBindingError as exc:
             if not correct or "topology_digest" in state:
                 raise InstallError(str(exc)) from None
-            print(f"Direct HTTPS binding: {exc}. Correct the unresolved address.")
+            print(f"Direct HTTPS binding: {source.diagnostic(exc)}. Correct the unresolved address.")
             field = exc.field
         while True:
             label = "Website URL" if field == "public_url" else "Management URL"
@@ -1233,7 +1325,7 @@ def preview_installation(account, helper, receipt, selection, state, state_path,
             account, helper, receipt, selection, values["public_url"], values["management_url"]),
         correct=correct_direct)
     if correct_direct and previous != (state["public_url"], state["management_url"]):
-        print(f"Website: {binding['public_url']}\nManagement: {binding['management_url']}")
+        print(f"Website: {source.safe_text(binding['public_url'])}\nManagement: {source.safe_text(binding['management_url'])}")
         if not confirm("Use these corrected addresses?"):
             raise InstallCancelled("Corrected addresses declined; retained preparation can be resumed")
     if "native_binding_preview" in state:
@@ -1360,7 +1452,7 @@ def recover_first_port(state, state_path, account, helper, receipt, selection):
     require(re.fullmatch(r"[0-9a-f]{64}", review.get("review_digest", "")),
             "Native first-use port review is unavailable")
     print(f"Backend port {state['port']} is occupied by another listener.")
-    print(f"Proposed backend port: {port}; management: {binding['management_url']}")
+    print(f"Proposed backend port: {port}; management: {source.safe_text(binding['management_url'])}")
     print("Retain the reviewed installation, configuration, databases and artifact. The unrelated listener is not changed.")
     if not confirm("Review and use the new first-use backend port?"):
         raise InstallCancelled("Backend port change declined; retained installation can be resumed")
@@ -1482,13 +1574,6 @@ def resolve_receipt(path, *, timeout=source.DEFAULT_NETWORK_TIMEOUT):
     archive = source.protected_root_artifact(path.parent / selection.name)
     source.verify_selection(archive, selection)
     return archive, selection
-
-
-operator_command = source.operator_command
-
-
-def management_command(account, helper):
-    return operator_command(account, helper, "--root", HOME / "runtime", "menu")
 
 
 def observe_management(account, helper, url):
@@ -1614,6 +1699,12 @@ def service_readers(record, *, different_from=None):
 
 class MissingNjs(InstallError):
     pass
+
+
+def ingress_details(record, certificates):
+    details = {key: record[key] for key in ("unit", "include", "dropin", "addresses", "profile_sha256") if key in record}
+    details["certificates"] = [{"hostname": host, "fullchain": str(pair[0])} for host, pair in certificates.items()]
+    return details
 
 
 def review_http_redirects(state):
@@ -1956,7 +2047,7 @@ def certificate_choice(host):
             label = ("Certificate fullchain path", "Certificate private key path")[index]
             prior = pair[index]
             try:
-                value = field_input(label + (f" [{source.safe_text(prior)}]" if prior else "") + ": ") or prior
+                value = field_input(label + (f" [{source.brief(prior)}]" if prior else "") + ": ") or prior
                 if not Path(value).is_absolute() or not Path(value).is_file():
                     print("Enter an absolute path to an existing file.")
                     continue
@@ -2060,7 +2151,7 @@ def installation_summary(state, account, helper, observation, *, checks, public=
     print()
     print(source.style("[OK] Installation complete", "ok") if complete else
           source.style("[ACTION] Installation partially verified", "warning"))
-    print("Release: " + source.safe_text(state["selection"]["tag"]))
+    print("Release: " + source.brief(state["selection"]["tag"]))
     if state["ingress"] == "local":
         print("Local evaluation only. Public website serving is not configured.")
     else:
@@ -2069,9 +2160,12 @@ def installation_summary(state, account, helper, observation, *, checks, public=
     print(source.style("Management: " + source.safe_text(state["management_url"]), "heading"))
     if not checks:
         print(source.style("[ACTION] Native readiness unavailable. Inspect status and diagnostics.", "warning"))
-    for label, observed in checks.items():
-        result = source.style("[OK] Verified", "ok") if observed is True else source.style("[ACTION] Not confirmed", "warning")
-        print(f"{label}: {result}")
+    elif native_verified:
+        print(source.style(f"[OK] All {len(checks)} native readiness checks passed.", "ok"))
+    else:
+        for label, observed in checks.items():
+            result = source.style("[OK] Verified", "ok") if observed is True else source.style("[ACTION] Not confirmed", "warning")
+            print(f"{label}: {result}")
     source.show_endpoint("Management", observation)
     if public:
         source.show_endpoint("Public route", public)
@@ -2082,7 +2176,7 @@ def installation_summary(state, account, helper, observation, *, checks, public=
     if "operator" in state:
         print("Manage this installation as root: achrix")
     else:
-        print("Management command (authorized host operator): " + management_command(account, helper))
+        print("Reopen the original launcher for management and offline command details.")
 
 
 def retain_ingress_profile(state, state_path, archive, selection):
@@ -2111,15 +2205,13 @@ def finish_direct_ingress(state, state_path, account, helper, archive, selection
         record = direct_activation_plan(state, profile, certificates, addresses)
         source.heading("Review direct HTTPS activation")
         review_http_redirects(state)
-        print(f"Native service: {record['unit']} ({record['prior_active']}, {record['prior_enabled']})")
-        print(f"Owned include: {record['include']}")
-        print(f"Native start override: {record['dropin']}")
+        print(f"Nginx: {record['prior_active']}, {record['prior_enabled']}. Install the owned include and start override.")
         print("Listen addresses: " + ", ".join(addresses))
-        for host, pair in certificates.items():
-            print(f"TLS {host}: {pair[0]}")
+        for host in certificates:
+            print("TLS certificate for " + source.safe_text(host))
         print("A native service restart may briefly interrupt all its virtual hosts; the prior reviewed configuration will be restored on failure.")
         print("The native service will be enabled for boot if needed.")
-        if not confirm("Activate the reviewed direct HTTPS profile?"):
+        if not confirm("Activate the reviewed direct HTTPS profile?", details=ingress_details(record, certificates)):
             raise InstallCancelled("Direct HTTPS activation declined; native preparation is retained")
         record["profile_sha256"] = selection.sha256
         record["profile_files"] = source.protected_component_hashes(profile, source.DIRECT_INGRESS_FILES)
@@ -2209,7 +2301,8 @@ def report_refreshed_ingress(state, selection):
 def refresh_direct_ingress(receipt=None, *, timeout=source.DEFAULT_NETWORK_TIMEOUT):
     """Explicit host-operator refresh; ordinary runtime updates remain independent."""
     require(os.geteuid() == 0, "Direct ingress refresh needs an authorized root operator")
-    with state_lock() as state_path:
+    with ExitStack() as locks:
+        state_path = locks.enter_context(state_lock())
         state = read_state(state_path)
         require(not state or "purge" not in state, "Full uninstall pending; resume uninstall first")
         require(source.first_use_complete(state) and state.get("ingress") == "direct",
@@ -2275,16 +2368,15 @@ def refresh_direct_ingress(receipt=None, *, timeout=source.DEFAULT_NETWORK_TIMEO
         reviewed = plan()
         source.heading("Review protected direct ingress refresh")
         review_http_redirects(state)
-        print(f"Exact active release: {selection.tag} ({selection.sha256})")
-        print(f"Current protected adapter: {digest}")
+        print("Active release: " + source.brief(selection.tag))
+        print("Management: " + source.safe_text(state["native_binding_preview"]["management_url"]))
         print("Changed adapter components: " + ", ".join(
             name for name in sorted(candidate_files) if candidate_files[name] != files[name]))
-        print(f"Native service: {reviewed['unit']} ({reviewed['prior_active']})")
-        print(f"Owned include: {reviewed['include']}")
-        print(f"Owned start override: {reviewed['dropin']}")
+        print(f"Nginx: {reviewed['prior_active']}. Refresh the owned include and start override.")
         print("Only these reviewed installer-owned files change. The native service will restart or start; sibling virtual hosts may be briefly affected.")
         print("On failure the exact previous files and native service state will be restored. No application update or database change is requested.")
-        if not confirm("Apply the reviewed protected ingress refresh?"):
+        if not confirm("Apply the reviewed protected ingress refresh?", details={
+                **ingress_details(reviewed, certificates), "active_release": selection.record(), "previous_adapter": digest}):
             raise InstallCancelled("Ingress refresh declined; current native ingress retained")
         # The root installer lock does not block ordinary native updates.
         # Reobserve immediately before the host effect, and diagnose drift
@@ -2848,30 +2940,36 @@ def purge_installation():
         phases = ("native", "ingress", "databases", "runtime", "account", "recovery")
         require(plan["phase"] in phases, "Unknown uninstall checkpoint")
         uid = plan["uid"]
-        print("\nReview full uninstall", state["installation"], "site", state["site"])
+        source.heading("Review full uninstall")
+        print("Management: " + source.safe_text(state.get("management_url", "not configured")))
+        print("First-use release: " + source.brief(state["selection"]["tag"]))
         print("Permanent removal from phase", plan["phase"], "including configuration, keys, Media and publication data")
         if uid is not None:
-            print(f"Dedicated account {USER} (uid {uid}), linger, user@{uid}.service and achrix-{state['installation']}.service")
+            print(f"Remove dedicated account {USER}, linger, user manager and application service.")
         if plan["ingress"]:
             print("Restore Nginx start and remove owned configuration. Restarting active Nginx briefly affects all vhosts.")
         if plan["databases"]:
-            print("Local PostgreSQL", state["cluster"], "system", state["local_inventory"]["system"])
-            for target, oid in plan["databases"].items():
-                print("  Drop", target, "OID", oid)
-        for item in [*plan["runtime"], *plan["ingress"], *plan["files"], str(path)]:
-            print("  Remove", ascii(item))
+            cluster = state["cluster"]
+            print(f"Local PostgreSQL {source.brief(cluster['version'])} / {source.brief(cluster['name'])} / port {cluster['port']}")
+            databases = sum(target.startswith("DATABASE ") for target in plan["databases"])
+            roles = len(plan["databases"]) - databases
+            print(f"Permanently delete {databases} owned databases and {roles} database roles. Use :details for names.")
+        paths = [*plan["runtime"], *plan["ingress"], *plan["files"], str(path)]
+        print(f"Remove {len(paths)} reviewed entries including owned runtime data under {HOME} and recovery files under {STATE}.")
+        if str(source.OPERATOR) in plan["files"]:
+            print("Remove the achrix management command.")
         print("Shared providers, external databases, DNS, certificates and independent backups remain.")
         print("Recovery files and installer state are removed last.")
-        while True:
-            try:
-                answer = input("Type UNINSTALL to confirm, or Enter to cancel: ")
-            except (EOFError, KeyboardInterrupt):
-                raise InstallCancelled("Full uninstall cancelled") from None
-            if answer == "UNINSTALL":
-                break
-            if answer.strip().lower() in ("", "back", "cancel", "q", "no", "n"):
-                raise InstallCancelled("Full uninstall cancelled")
-            print("Confirmation does not match. Your review is retained.")
+        details = {"installation": state["installation"], "site": state["site"],
+                   "remove": paths, "databases": plan["databases"],
+                   "database_system": state.get("local_inventory", {}).get("system"),
+                   "cluster": state.get("cluster"), "runtime_uid": uid}
+        try:
+            approved = source.uninstall_confirm(details)
+        except (EOFError, KeyboardInterrupt):
+            raise InstallCancelled("Full uninstall cancelled") from None
+        if not approved:
+            raise InstallCancelled("Full uninstall cancelled")
 
         def checkpoint(phase):
             plan["phase"] = phase
@@ -2926,7 +3024,8 @@ def purge_installation():
 
 def install(receipt, *, timeout=source.DEFAULT_NETWORK_TIMEOUT, resume=None):
     require(os.geteuid() == 0, "Host provisioning requires an authorized root operator; native runtime remains non-root")
-    with state_lock() as state_path:
+    with ExitStack() as locks:
+        state_path = locks.enter_context(state_lock())
         state = read_state(state_path)
         require(not state or "purge" not in state, "Full uninstall pending; resume uninstall first")
         if resume is not None:
@@ -2937,13 +3036,14 @@ def install(receipt, *, timeout=source.DEFAULT_NETWORK_TIMEOUT, resume=None):
             source.verify_selection(archive, selection)
         else:
             if source.first_use_complete(state):
+                locks.close()
                 source.existing_management(state)
                 return
             archive, selection = resolve_receipt(receipt, timeout=timeout)
         if state is not None:
             source.heading("AChrix / Resume installation")
-            print("Installation: " + source.safe_text(state["installation"]))
-            print("Retained release: " + source.safe_text(state["selection"]["tag"]))
+            print("Management: " + source.safe_text(state.get("management_url", "not configured")))
+            print("Retained release: " + source.brief(state["selection"]["tag"]))
             print("Native preparation: " + ("previously verified" if state.get("native_prepared") else "incomplete"))
             print("Use :cancel to stop. Retained identity and configuration will be checked before reuse.")
         if state is not None and state.get("native_prepared") is True:
@@ -3035,7 +3135,7 @@ def install(receipt, *, timeout=source.DEFAULT_NETWORK_TIMEOUT, resume=None):
         if "pending_backend_port" in state:
             resume_first_port(state, state_path, account, helper, selection)
         native(account, helper, "configure", "--topology", topology, "--environment", environment,
-               "--port", str(state["port"]))
+               "--port", str(state["port"]), capture=True)
         while True:
             plan = json.loads(native(account, helper, "plan", "--release-receipt", admitted_receipt, capture=True))
             if recover_first_port(state, state_path, account, helper, admitted_receipt, selection):
@@ -3068,8 +3168,7 @@ def install(receipt, *, timeout=source.DEFAULT_NETWORK_TIMEOUT, resume=None):
         installation_summary(state, account, helper, observation, checks=checks)
         if observation["state"] != "guest-management-verified":
             print("Native preparation is retained. Check the selected ingress.")
-            print("Retry the guest endpoint check: " + operator_command(
-                account, helper.with_name("installer-ingress.py"), "probe-management", state["management_url"]))
+            print("Reopen achrix and choose Native management to check the guest endpoint again.")
 
 
 def reinstallable(status, selection):
@@ -3105,8 +3204,13 @@ def reinstall_retained(state, selection):
                 plan["candidate_artifact"] == selection.sha256 and
                 plan["selected_release"] == selection.record() and
                 plan["active_artifact"] == status["artifact"], "Reinstall plan changed; inspect native state")
-        source.show_details(plan)
-        if confirm("Apply this exact retained release without repeating site setup?"):
+    source.heading("Review retained reinstall")
+    print("Management: " + source.safe_text(state.get("management_url", "not configured")))
+    source.show_plan(plan)
+    if confirm("Apply this exact retained release without repeating site setup?", details=plan):
+        with state_lock() as path:
+            require(read_state(path) == state, "Retained installation changed; reopen achrix")
+            operator_files(state)
             native(account, helper, "apply", "--human", *args, "--yes", "--expected-review", plan["review_digest"])
 
 
@@ -3131,9 +3235,8 @@ def operator_menu(*, timeout=source.DEFAULT_NETWORK_TIMEOUT, refresh_channel=Non
                 "Retained installation changed; reopen achrix")
         require("purge" not in state, "Full uninstall pending. Reopen achrix to review remaining work.")
         source.heading("AChrix / Management")
-        print("Installation: " + identity)
-        print("First-use release: " + source.safe_text(selection.tag))
-        print("Management address: " + state["management_url"])
+        print("First-use release: " + source.brief(selection.tag))
+        print("Management address: " + source.safe_text(state["management_url"]))
         prepared = state.get("native_prepared") is True
         status = None
         if prepared or "environment_digest" in state:
@@ -3146,11 +3249,7 @@ def operator_menu(*, timeout=source.DEFAULT_NETWORK_TIMEOUT, refresh_channel=Non
                     helper = HOME / "downloads" / ("tools-" + selection.sha256) / "host-lifecycle.py"
                     status = source.runtime_action(account, helper, "status", capture=True)
                     source.validate_runtime_status(status, identity)
-                print("Native service: " + status["service_state"])
-                print("Active artifact: " + (status.get("artifact") or "none observed"))
-                transition = status.get("pending_transition") or status.get("last_transition")
-                if transition:
-                    print(f"Native transition: {transition['kind']} / {transition['phase']}")
+                source.show_status(status, first_setup=not prepared)
             except (OSError, ValueError, KeyError, TypeError) as exc:
                 status = None
                 print(f"Native status unavailable: {source.diagnostic(exc)}")
@@ -3170,9 +3269,12 @@ def operator_menu(*, timeout=source.DEFAULT_NETWORK_TIMEOUT, refresh_channel=Non
             print("3. Review reinstall or activation of the retained release")
         print("4. Review full uninstall of verified owned resources")
         print("0. Exit")
-        choice = input(source.style("Choose an operation: ", "choice")).strip()
+        choice = input(source.style("Choose an operation (:details for status): ", "choice")).strip()
         if choice in ("", "0"):
             return
+        if choice == ":details":
+            source.show_details({"installation": identity, "first_use": selection.record(), "status": status})
+            continue
         if choice == "4":
             return purge_installation()
         if choice == "1" and prepared:
