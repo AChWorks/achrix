@@ -148,6 +148,17 @@ class RetainedOperatorTests(unittest.TestCase):
             self.assertEqual(self.api.downloads, 0)
         self.assertEqual(len(self.host.operator_files(self.state)), len(self.source.INSTALLER_TOOLS) + 3)
 
+    def test_exact_tag_during_retirement_does_not_forward_refresh_options(self):
+        self.deploy()
+        with patch.object(subprocess, "run", return_value=SimpleNamespace(returncode=0)) as run:
+            for phase in ("native", "ingress", "databases", "runtime", "account"):
+                with self.subTest(phase=phase):
+                    self.state["purge"] = {"phase": phase}
+                    self.source.run_operator(self.state, channel="development", tag="v0.1.0-dev.2")
+                    argv = run.call_args.args[0]
+                    self.assertIn("--purge", argv)
+                    self.assertFalse(any(str(arg).startswith("--refresh-") for arg in argv))
+
     def test_collision_and_lost_publication_acknowledgement(self):
         self.command.symlink_to(self.root / "missing")
         with self.assertRaisesRegex(ValueError, "Unowned command"):
@@ -234,9 +245,9 @@ class RetainedOperatorTests(unittest.TestCase):
         with (patch.object(sys.stdin, "isatty", return_value=True),
               patch.object(sys.stdout, "isatty", return_value=True),
               patch("builtins.input", side_effect=["", "UNINSTALL"])):
-            self.source.run_operator(self.state)
+            self.source.run_operator(self.state, channel="development", tag="v0.1.0-dev.2")
             self.assertTrue(self.command.exists())
-            self.source.run_operator(self.state)
+            self.source.run_operator(self.state, channel="development", tag="v0.1.0-dev.2")
         self.assertFalse(self.path.exists())
         self.assertFalse(self.command.exists())
 

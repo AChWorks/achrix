@@ -1158,7 +1158,7 @@ def run_operator(state, *, purge=False, timeout=DEFAULT_NETWORK_TIMEOUT, channel
     options = ["--purge" if purge else "--operator", "--timeout", str(timeout)]
     # Only an explicitly reviewed ingress refresh may need an active release
     # locator. This never selects the coordinator or changes first-use identity.
-    if tag is not None:
+    if tag is not None and not purge:
         options.extend([f"--refresh-channel={channel}", f"--refresh-tag={tag}"])
     result = subprocess.run([sys.executable, "-I", "-B", tools / "install-host.py", *options],
                             check=False, env=host_environment())
