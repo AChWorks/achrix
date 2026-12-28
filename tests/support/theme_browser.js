@@ -480,7 +480,7 @@ async function checkReadGrantTransition(browser,ownerContext,ownerPage,saved,scr
   const screenshot=async name=>{if(evidence)await member.screenshot({path:evidence+"/"+name+".jpg",type:"jpeg",quality:76})};
   const actionResponse=(name)=>member.waitForResponse(r=>r.request().method()==="POST"&&new URL(r.url()).searchParams.get("action")===name);
   const grant=async(allowed,author=true)=>{
-    const row=admin.locator("div.py-3").filter({has:admin.getByText(username,{exact:true})});
+    const row=admin.locator("tbody").filter({has:admin.getByText(username,{exact:true})});
     await row.getByRole("button",{name:"Edit permissions",exact:true}).click();
     const form=row.locator("form");
     await form.getByLabel("Read content",{exact:true}).setChecked(allowed);
@@ -495,6 +495,7 @@ async function checkReadGrantTransition(browser,ownerContext,ownerPage,saved,scr
   try{
     const accounts=new URL(ownerPage.url());accounts.search="";accounts.searchParams.set("view","accounts");
     await admin.goto(accounts.href);
+    await admin.getByRole("button",{name:"Create account",exact:true,expanded:false}).click();
     const form=admin.locator("form").filter({has:admin.locator("#local-create-login")});
     await admin.locator("#local-create-login").fill(username);
     await admin.locator("#local-create-password").fill(password);

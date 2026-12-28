@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MPL-2.0
 import { ContentStatuses, primary, secondary, panel, inputClass as input, Status, Empty, ReviewDialog, WorkspaceFeedback as Feedback } from '../components/admin'
 import {Link,router,usePage} from '@inertiajs/react'
-import {Fragment,lazy,Suspense,useEffect,useRef,useState} from 'react'
+import {type ReactNode,Fragment,lazy,Suspense,useEffect,useRef,useState} from 'react'
 import {Eye, ImagePlus, Plus, Save, Send} from 'lucide-react'
 import {formattedDate,routeInput,routeFromInput,routeValue,suggestSlug,publicUrl,unpublishedContent,type ContentPublication,type SaveReceipt as Receipt,type SaveResult} from '../components/content-state'
 import type {JSONContent} from '@tiptap/core'
@@ -397,7 +397,9 @@ function SettingsChanges({before,after,t}:{before:PublicSettingsValue;after:Publ
   </div>
 }
 type SettingsSave={revision_id:string;expected_head:string|null;settings:PublicSettingsValue}
-function PublicSettings({p,t}:RequestProps){
+type SettingsProps=RequestProps&{sessions?:ReactNode}
+function PublicSettings({p,t,sessions}:SettingsProps){
+  const [group,setGroup]=useState('general')
   const ctx=p.editorial_context!,alive=useAlive()
   const [view,setView]=useState(p.public_settings!),[draft,setDraft]=useState(p.public_settings!.settings),[pending,setPending]=useState<SettingsSave|null>(null),[busy,setBusy]=useState(false),[message,setMessage]=useState(''),[conflict,setConflict]=useState<PublicSettingsView|null>(null)
   const dirty=JSON.stringify(draft)!==JSON.stringify(view.settings)
@@ -437,26 +439,110 @@ function PublicSettings({p,t}:RequestProps){
   const blocked=busy||!!pending
   function setField<K extends keyof PublicSettingsValue>(key:K,value:PublicSettingsValue[K]){setDraft(old=>({...old,[key]:value}))}
   function move(index:number,delta:number){const next=[...draft.navigation];[next[index],next[index+delta]]=[next[index+delta],next[index]];setField('navigation',next)}
-  return <section className={panel+' space-y-4'}><h2 className="text-lg font-semibold">{t('public_settings')}</h2><p className="text-sm text-slate-600">{t('public_settings_help')}</p>
-    <dl className="grid gap-2 rounded-lg bg-slate-50 p-3 text-sm">{([['saved_revision',view.selected_revision],['settings_intended',view.intended_revision],['settings_active',view.active_revision]] as const).map(([label,id])=><div key={label}><dt className="text-slate-600">{t(label)}</dt><dd className="break-all"><bdi>{id||t('settings_builtin')}</bdi></dd></div>)}</dl>
-    {historical&&<p className="text-sm">{t('historical_revision')}</p>}
-    <form className="space-y-4" onSubmit={e=>{e.preventDefault();if(editable&&dirty)void save({revision_id:crypto.randomUUID(),expected_head:view.head_revision,settings:draft})}}>
-    <fieldset disabled={!editable} className="space-y-3">
-      <label className="block space-y-1 text-sm">{t('public_title')}<input className={input} dir="auto" value={draft.title} onChange={e=>setField('title',e.target.value)}/></label>
-      <label className="block space-y-1 text-sm">{t('public_description')}<textarea className={input} dir="auto" rows={3} value={draft.description} onChange={e=>setField('description',e.target.value)}/></label>
-      <div className="grid gap-3 sm:grid-cols-2"><label className="block space-y-1 text-sm">{t('public_language')}<input className={input} dir="ltr" required value={draft.language} onChange={e=>setField('language',e.target.value)}/></label><label className="block space-y-1 text-sm">{t('public_direction')}<select className={input} value={draft.direction} onChange={e=>setField('direction',e.target.value as PublicSettingsValue['direction'])}><option value="ltr">LTR</option><option value="rtl">RTL</option><option value="auto">Auto</option></select></label></div>
-      <fieldset className="space-y-2"><legend className="font-medium">{t('public_navigation')}</legend>{draft.navigation.map((link,i)=><div key={i} className="space-y-2 rounded-lg border border-slate-200 p-3"><div className="grid gap-2 sm:grid-cols-2"><label className="block space-y-1 text-sm">{t('nav_label')}<input required dir="auto" className={input} value={link.label} onChange={e=>setField('navigation',draft.navigation.map((l,j)=>j===i?{...l,label:e.target.value}:l))}/></label><label className="block space-y-1 text-sm">{t('nav_href')}<input required dir="ltr" className={input} value={link.href} onChange={e=>setField('navigation',draft.navigation.map((l,j)=>j===i?{...l,href:e.target.value}:l))}/></label></div><div className="flex flex-wrap gap-2"><button type="button" className={secondary} disabled={i===0} onClick={()=>move(i,-1)}>{t('move_up')}</button><button type="button" className={secondary} disabled={i===draft.navigation.length-1} onClick={()=>move(i,1)}>{t('move_down')}</button><button type="button" className={secondary} onClick={()=>setField('navigation',draft.navigation.filter((_,j)=>j!==i))}>{t('remove')}</button></div></div>)}<button type="button" className={secondary} onClick={()=>setField('navigation',[...draft.navigation,{label:'',href:''}])}>{t('nav_add')}</button></fieldset>
-      <fieldset className="space-y-2"><legend className="font-medium">{t('discovery_settings')}</legend><p className="text-sm text-slate-600">{t('discovery_help')}</p>{discoveryKeys.map(key=><label key={key} className="flex items-start gap-2 text-sm"><input className="mt-1 size-4 accent-slate-800" type="checkbox" checked={draft.discovery[key]} onChange={e=>setField('discovery',{...draft.discovery,[key]:e.target.checked})}/><span>{t('discovery_'+key)}</span></label>)}</fieldset>
-    </fieldset>
-    {!historical&&<button className={primary} disabled={!editable||!dirty}>{t('save_public_settings')}</button>}
-    </form>
-    {pending&&<button className={secondary} disabled={busy} onClick={()=>void save(pending)}>{t('retry_exact')}</button>}
-    {conflict&&<div className="space-y-2"><h3 className="font-medium">{t('compare_current')}</h3><SettingsChanges before={draft} after={conflict.settings} t={t}/><div className="flex flex-wrap gap-2"><button className={secondary} onClick={()=>{if(window.confirm(t('use_current_confirm'))){setView(conflict);setDraft(conflict.settings);setConflict(null)}}}>{t('use_current')}</button><button className={secondary} onClick={()=>{if(window.confirm(t('reconcile_confirm'))){setView(conflict);setConflict(null)}}}>{t('reconcile_manually')}</button></div></div>}
-    <Feedback message={message} t={t}/>
-    <div className="space-y-2"><h3 className="font-semibold">{t('robots_saved_scope')}</h3><RobotsSummary value={view.draft_robots} t={t}/><details><summary>{t('robots_active_scope')}</summary><RobotsSummary value={view.active_robots} t={t}/></details></div>
-    <div className="flex flex-wrap gap-2"><button className={secondary} disabled={blocked||dirty||!!conflict||view.selected_revision===view.intended_revision} onClick={()=>void select(view.selected_revision)}>{t('select_revision')}</button><button className={secondary} disabled={blocked||dirty||!!conflict||view.intended_revision===null} onClick={()=>void select(null)}>{t('settings_select_builtin')}</button><Link className={secondary} href={address(ctx,{view:'publication'})}>{t('review_publication')}</Link></div>
-    <div className="space-y-2"><h3 className="font-semibold">{t('history')}</h3>{historical&&<button className={secondary} disabled={blocked} onClick={()=>void open()}>{t('use_current')}</button>}{view.history.items.map(row=><div key={row.id} className="flex flex-wrap items-center justify-between gap-2 border-t border-slate-200 py-2"><p className="min-w-0 break-all text-xs"><bdi>{row.id}</bdi> · <bdi>{row.actor_key}</bdi> · <bdi>{row.created_at}</bdi></p><button className={secondary} disabled={blocked||view.selected_revision===row.id} onClick={()=>void open(row.id)}>{t('open_revision')}</button></div>)}{view.history.next&&<button className={secondary} disabled={blocked} onClick={()=>void open(view.selected_revision,view.history.next!)}>{t('next_page')}</button>}</div>
-  </section>
+  const selected=view.selected_revision===view.intended_revision
+  const recorded=view.selected_revision===view.active_revision
+  return <div className="admin-card">
+    <div role="group" aria-label={t('settings')} className="admin-card-head admin-settings-groups">
+      {['general','navigation','discovery',...(sessions?['sessions']:[])].map(name=>
+        <button key={name} type="button" className="admin-button" aria-pressed={name===group}
+          onClick={()=>setGroup(name)}>{t('settings_'+name)}</button>)}
+    </div>
+    <div hidden={group!=='sessions'}>
+      {(dirty||pending||conflict)&&<p className="admin-notice admin-notice-warning mx-4 mt-4">
+        {t('public_settings')} · {t(pending?(busy?'saving':'public_settings_uncertain'):conflict?'compare_current':'unsaved')}
+      </p>}
+      {sessions}
+    </div>
+    <section hidden={group==='sessions'} className="admin-card-pad space-y-4">
+      <div className="admin-editor-actions">
+        <h2 className="text-lg font-semibold">{t('public_settings')}</h2>
+        <div className="flex flex-wrap gap-2">
+          {dirty&&<Status tone="warning">{t('unsaved')}</Status>}
+          {view.selected_revision?<>
+            <Status tone={selected?'success':'neutral'}>{t(selected?'settings_intended':'settings_not_selected')}</Status>
+            <Status tone={recorded?'success':'neutral'}>{t(recorded?'settings_active':'settings_inactive')}</Status>
+          </>:<Status>{t('settings_builtin')}</Status>}
+        </div>
+      </div>
+      <p className="admin-muted text-sm">{t('public_settings_help')}</p>
+      {historical&&<p className="admin-notice admin-notice-warning">{t('historical_revision')}</p>}
+      <form className="space-y-4" noValidate onSubmit={event=>{
+        event.preventDefault()
+        if(!editable||!dirty)return
+        // All groups save one revision. Reveal the first invalid native
+        // control before asking the browser to focus and explain it.
+        const invalid=event.currentTarget.querySelector<HTMLInputElement|HTMLTextAreaElement|HTMLSelectElement>('input:invalid,textarea:invalid,select:invalid')
+        if(invalid){
+          setGroup(invalid.closest('[data-navigation]')?'navigation':'general')
+          requestAnimationFrame(()=>invalid.reportValidity())
+          return
+        }
+        void save({revision_id:crypto.randomUUID(),expected_head:view.head_revision,settings:draft})
+      }}>
+        <fieldset disabled={!editable} className="min-w-0">
+          <div hidden={group!=='general'} className="space-y-3">
+            <label className="block space-y-1 text-sm">{t('public_title')}<input className={input} dir="auto" value={draft.title} onChange={e=>setField('title',e.target.value)}/></label>
+            <label className="block space-y-1 text-sm">{t('public_description')}<textarea className={input} dir="auto" rows={3} value={draft.description} onChange={e=>setField('description',e.target.value)}/></label>
+            <div className="grid gap-3 sm:grid-cols-2"><label className="block space-y-1 text-sm">{t('public_language')}<input className={input} dir="ltr" required value={draft.language} onChange={e=>setField('language',e.target.value)}/></label><label className="block space-y-1 text-sm">{t('public_direction')}<select className={input} value={draft.direction} onChange={e=>setField('direction',e.target.value as PublicSettingsValue['direction'])}><option value="ltr">{t('settings_ltr')}</option><option value="rtl">{t('settings_rtl')}</option><option value="auto">{t('direction_auto')}</option></select></label></div>
+          </div>
+          <fieldset data-navigation hidden={group!=='navigation'} className="min-w-0 space-y-3">
+            <legend className="font-medium">{t('public_navigation')}</legend>
+            {draft.navigation.map((link,i)=><div key={i} className="space-y-3 rounded-lg border border-slate-200 p-3">
+              <div className="grid gap-3 sm:grid-cols-2">
+                <label className="block space-y-1 text-sm">{t('nav_label')}
+                  <input required dir="auto" className={input} value={link.label} onChange={e=>setField('navigation',draft.navigation.map((l,j)=>j===i?{...l,label:e.target.value}:l))}/>
+                </label>
+                <label className="block space-y-1 text-sm">{t('nav_href')}
+                  <input required dir="ltr" className={input} value={link.href} onChange={e=>setField('navigation',draft.navigation.map((l,j)=>j===i?{...l,href:e.target.value}:l))}/>
+                </label>
+              </div>
+              <div className="flex flex-wrap gap-2">
+                <button type="button" className={secondary} disabled={i===0} onClick={()=>move(i,-1)}>{t('move_up')}</button>
+                <button type="button" className={secondary} disabled={i===draft.navigation.length-1} onClick={()=>move(i,1)}>{t('move_down')}</button>
+                <button type="button" className={secondary} onClick={()=>setField('navigation',draft.navigation.filter((_,j)=>j!==i))}>{t('remove')}</button>
+              </div>
+            </div>)}
+            <button type="button" className={secondary} onClick={()=>setField('navigation',[...draft.navigation,{label:'',href:''}])}>{t('nav_add')}</button>
+          </fieldset>
+          <fieldset hidden={group!=='discovery'} className="min-w-0 space-y-2">
+            <legend className="font-medium">{t('discovery_settings')}</legend>
+            <p className="admin-muted text-sm">{t('discovery_help')}</p>
+            {['directives','crawlers'].map(scope=><fieldset key={scope} className="min-w-0">
+              <legend className="py-2 text-sm font-semibold">{t('settings_'+scope)}</legend>
+              {discoveryKeys.filter(key=>(key==='noindex'||key==='nosnippet')===(scope==='directives')).map(key=>
+                <label key={key} className="flex items-start gap-3 border-t border-slate-100 py-3 text-sm">
+                  <input className="mt-0.5 size-4 shrink-0 accent-[var(--admin-brand)]" type="checkbox" checked={draft.discovery[key]} onChange={e=>setField('discovery',{...draft.discovery,[key]:e.target.checked})}/>
+                  <span>{t('discovery_'+key)}</span>
+                </label>)}
+            </fieldset>)}
+          </fieldset>
+        </fieldset>
+        {!historical&&<button className={primary} disabled={!editable||!dirty}>{t('save_public_settings')}</button>}
+      </form>
+      {busy&&<p role="status" className="admin-muted text-sm">{t(pending?'saving':'loading_editorial')}</p>}
+      {pending&&!busy&&<button className={secondary} onClick={()=>void save(pending)}>{t('retry_exact')}</button>}
+      {conflict&&<div className="admin-notice admin-notice-warning space-y-2"><h3 className="font-medium">{t('compare_current')}</h3><SettingsChanges before={draft} after={conflict.settings} t={t}/><div className="flex flex-wrap gap-2"><button className={secondary} onClick={()=>{if(window.confirm(t('use_current_confirm'))){setView(conflict);setDraft(conflict.settings);setConflict(null)}}}>{t('use_current')}</button><button className={secondary} onClick={()=>{if(window.confirm(t('reconcile_confirm'))){setView(conflict);setConflict(null)}}}>{t('reconcile_manually')}</button></div></div>}
+      <Feedback message={message} t={t}/>
+      <div hidden={group!=='discovery'} className="space-y-2"><h3 className="font-semibold">{t('robots_saved_scope')}</h3><RobotsSummary value={view.draft_robots} t={t}/><details><summary>{t('robots_active_scope')}</summary><RobotsSummary value={view.active_robots} t={t}/></details></div>
+      <div className="flex flex-wrap gap-2"><button className={secondary} disabled={blocked||dirty||!!conflict||selected} onClick={()=>void select(view.selected_revision)}>{t('select_revision')}</button><button className={secondary} disabled={blocked||dirty||!!conflict||view.intended_revision===null} onClick={()=>void select(null)}>{t('settings_select_builtin')}</button><Link className={secondary} href={address(ctx,{view:'publication'})}>{t('review_publication')}</Link></div>
+      <details className="text-sm">
+        <summary className="cursor-pointer font-semibold">{t('details')}</summary>
+        <dl className="mt-2 grid gap-2 rounded-lg bg-slate-50 p-3">
+          {([['saved_revision',view.selected_revision],['settings_intended',view.intended_revision],['settings_active',view.active_revision]] as const).map(([label,id])=>
+            <div key={label} className="flex flex-wrap justify-between gap-2"><dt className="admin-muted">{t(label)}</dt><dd className="break-all"><bdi>{id||t('settings_builtin')}</bdi></dd></div>)}
+        </dl>
+      </details>
+      <details className="space-y-2 text-sm">
+        <summary className="cursor-pointer font-semibold">{t('history')}</summary>
+        {historical&&<button className={secondary} disabled={blocked} onClick={()=>void open()}>{t('use_current')}</button>}
+        {view.history.items.map(row=><div key={row.id} className="flex flex-wrap items-center justify-between gap-2 border-t border-slate-200 py-2">
+          <p className="min-w-0 break-all"><bdi>{row.created_at}</bdi><br/><span className="admin-muted text-xs"><bdi>{row.id}</bdi> · <bdi>{row.actor_key}</bdi></span></p>
+          <button className={secondary} disabled={blocked||view.selected_revision===row.id} onClick={()=>void open(row.id)}>{t('open_revision')}</button>
+        </div>)}
+        {view.history.next&&<button className={secondary} disabled={blocked} onClick={()=>void open(view.selected_revision,view.history.next!)}>{t('next_page')}</button>}
+      </details>
+    </section>
+  </div>
 }
 // Only exact, non-secret request identity is retained across browser reloads.
 // This is not an acknowledgement, authorization or stored content.
@@ -559,8 +645,8 @@ function Publication({p,t}:RequestProps){
   </div>
 
 }
-export default function Editorial({p,t}:RequestProps){
-  if(p.screen==='settings'&&p.public_settings)return <PublicSettings p={p} t={t}/>
+export default function Editorial({p,t,sessions}:SettingsProps){
+  if(p.screen==='settings'&&p.public_settings)return <PublicSettings p={p} t={t} sessions={sessions}/>
   if(p.screen==='media')return <Suspense fallback={<p role="status">{t('loading_editorial')}</p>}><Media p={p} t={t}/></Suspense>
   if(p.screen==='publication'&&p.publication_review)return <Publication p={p} t={t}/>
   return p.open_revision||p.new_content_id?<Editor p={p} t={t}/>:<CurrentHistoryView t={t}><ContentList p={p} t={t}/></CurrentHistoryView>
