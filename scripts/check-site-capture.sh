@@ -486,7 +486,10 @@ if [[ -n "${bindings[2]}" ]]; then args+=(--preview-origin "${bindings[2]%/}"); 
 # Model a returning historical link using only the disposable restored
 # fixture. The capture stays intact; registration must not treat provenance
 # matching the destination installation as current authority.
-returning_account="$(admin -At -d "$new_site" -c "SELECT min(id) FROM accounts WHERE shared_installation_id='$CONTROL_ID'::uuid")"
+# Reserve the avatar fixture for explicit foreign-account reassociation below.
+picture_account="$(cat "$FIXTURE_DIR/expected-shared-id")"
+[[ "$picture_account" =~ ^[0-9]+$ ]]
+returning_account="$(admin -At -d "$new_site" -c "SELECT min(id) FROM accounts WHERE shared_installation_id='$CONTROL_ID'::uuid AND id<>$picture_account")"
 test -n "$returning_account"
 admin -d "$new_site" -v account="$returning_account" <<'SQL' >/dev/null
 UPDATE accounts SET shared_installation_id='40000000-0000-4000-8000-000000000001'::uuid WHERE id=:'account'::bigint;
