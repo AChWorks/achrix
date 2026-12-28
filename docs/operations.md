@@ -464,10 +464,10 @@ python3 scripts/host-lifecycle.py --root /protected/achrix-runtime remove --yes
 
 Running the quick start on a prepared installation reopens management. It does not replace the installed release. Keep the original protected installer state, archive and operator command. Back up the databases, configuration, private files and Media first. Resolve any unfinished operation before selecting another release.
 
-1. As the dedicated runtime account, use the [official release helper](#official-release-source-and-standalone-bootstrap-development-adapter) to fetch the exact tag into a private directory. For this release, use `fetch --channel development --tag v0.1.0-dev.4 --output-dir /var/lib/achrix/downloads` on the standard guided profile. Keep the verified archive and its matching receipt together.
+1. As the dedicated runtime account, use the [official release helper](#official-release-source-and-standalone-bootstrap-development-adapter) to fetch the exact tag into a fresh private directory outside the managed installation tree. Do not add files to the original installer downloads. Set `stage=$(mktemp -d /var/tmp/achrix-update.XXXXXXXX)` as the runtime account and use `fetch --channel development --tag v0.1.0-dev.4 --output-dir "$stage"`. Keep the verified archive and its matching receipt together.
 2. From an interactive root terminal run `achrix`, choose **Native management**, then **Update / install** and **Trusted local release receipt**. Enter the full receipt path. Check the intended installation, artifact, migrations and service interruption before confirming.
 3. For direct HTTPS, reopen **Native management** after the update. Review the protected ingress refresh separately when offered. Standard HTTPS on port 443 can add port 80 redirects. If activation pauses, resolve the displayed listener or virtual host conflict without displacing another site, then retry the review.
-4. Check the active artifact and management sign-in. Verify an existing published route and its assets. For standard direct HTTPS, confirm the matching HTTP URL redirects to the configured HTTPS address with the path and query preserved.
+4. Check the active artifact and management sign-in. For public deployments, verify an existing published route and its assets. Local evaluation serves management only. For standard direct HTTPS, confirm the matching HTTP URL redirects to the configured HTTPS address with the path and query preserved.
 
 ### Resuming or removing an installation
 

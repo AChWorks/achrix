@@ -26,7 +26,7 @@ In an interactive root terminal, use a fresh, protected, root-owned directory an
 (url=https://raw.githubusercontent.com/AChWorks/achrix/f2fd19833217f7279fec1cf9e4f3ab4d4894e172/scripts/install.sh; if command -v curl >/dev/null; then curl -qfsSL --proto '=https' --proto-redir '=https' "$url"; else wget --no-config --https-only --max-redirect=0 -qO- "$url"; fi >achrix-install.sh) && sh achrix-install.sh --tag v0.1.0-dev.4
 ```
 
-Choose **local** for evaluation on the same machine, **direct** for public HTTPS with Nginx, or **external** for a proxy you manage. Review each change. APT may ask for its own confirmation. Create the first administrator and open the printed management URL. Publish your first post or page before checking the public site.
+Choose **local** for evaluation on the same machine, **direct** for public HTTPS with Nginx, or **external** for a proxy you manage. Review each change. APT may ask for its own confirmation. Create the first administrator and open the printed management URL. For public setups, publish your first post or page before checking the website. Local mode serves management only.
 
 Run `achrix` to manage the installation or resume after the command has been installed. See [recovery and removal](docs/operations.md#resuming-or-removing-an-installation) before changing an existing installation. For an [in-place update](docs/operations.md#updating-an-existing-guided-installation), use the managed update workflow.
 
