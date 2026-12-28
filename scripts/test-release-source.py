@@ -617,10 +617,11 @@ class TerminalTests(unittest.TestCase):
         for env, plain in (({"TERM": "xterm", "NO_COLOR": "1"}, True), ({"TERM": "dumb"}, True),
                            ({"TERM": "xterm"}, False)):
             with patch.dict(os.environ, env, clear=True), patch.object(install, "maintenance_idle"), patch.object(host, "run") as run:
-                install.native(Path("/fixture/tree"), "achrix:setup", interactive=True)
-                argv = run.call_args.args[0]
-                for item in ("NO_COLOR=1", "CLICOLOR=0", "CLICOLOR_FORCE=0"):
-                    self.assertEqual(item in argv, plain)
+                for command, interactive in (("achrix:setup", True), ("migrate", False)):
+                    install.native(Path("/fixture/tree"), command, interactive=interactive)
+                    argv = run.call_args.args[0]
+                    for item in ("NO_COLOR=1", "CLICOLOR=0", "CLICOLOR_FORCE=0"):
+                        self.assertEqual(item in argv, plain)
 
     def test_untrusted_native_status_fields_cannot_control_the_operator_terminal(self):
         valid = {"installation": "fixture", "service_state": "active", "artifact": "a" * 64}

@@ -506,7 +506,7 @@ class Installation:
             argv += [f"ACHRIX_MIGRATION_TARGET={migration}", "ACHRIX_OFFLINE_MIGRATION=1",
                      f"ACHRIX_EXPECT_TOPOLOGY_REVISION={topology_revision}",
                      f"ACHRIX_EXPECT_DATABASE_IDENTITY={database_identity}"]
-        if interactive and ("NO_COLOR" in os.environ or os.environ.get("TERM") in (None, "", "dumb")):
+        if "NO_COLOR" in os.environ or os.environ.get("TERM") in (None, "", "dumb"):
             # Native messages and interactive prompt widgets use different
             # color controls. Neither inherits the caller's environment via systemd.
             argv += ["NO_COLOR=1", "CLICOLOR=0", "CLICOLOR_FORCE=0"]
