@@ -461,9 +461,9 @@ async function checkLinkedBrowser(page, context, a, b, control) {
     const switchTo=async(address)=>{
         const selector=page.locator(".admin-shell > .admin-sidebar button.admin-site");
         await selector.press("Enter");
-        check(await page.locator("#switch-sites h2").evaluate(el=>el===document.activeElement),"Site selector focuses authorized destinations");
-        const destination=page.locator("form").filter({has:page.getByText(address,{exact:true})});
-        await destination.getByRole("button",{name:"Switch site",exact:true}).click();
+        check(await selector.getAttribute("aria-expanded")==="true","Authorized destinations are expanded");
+        const destination=page.locator("#switch-sites form").filter({has:page.getByTitle(address,{exact:true})});
+        await destination.getByRole("button").click();
         await page.waitForURL(u=>u.origin===new URL(address).origin&&u.pathname===new URL(address).pathname&&!u.searchParams.has("action")&&!u.hash);
         await page.getByRole("button",{name:"Sign out",exact:true}).waitFor();
     };

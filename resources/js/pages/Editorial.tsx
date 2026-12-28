@@ -393,7 +393,7 @@ function Editor({p,t}:RequestProps){
     <div className="admin-editor-actions">
       <div>
         <h2 className="admin-draft-heading">{t(stateLabel)}</h2>
-        <p className="admin-muted" role="status">{t(busy&&pending?'saving':dirty?'unsaved':stateLabel)}</p>
+        <p className="admin-muted" role="status">{busy&&pending?t('saving'):dirty?t('unsaved'):null}</p>
       </div>
       <div className="admin-actions">
         {ctx.can_edit&&!historical&&!invalid&&<button type="button" className={ctx.can_publish?secondary:primary} disabled={!canSave} onClick={()=>void send({...draft,operation_id:crypto.randomUUID()},null)}><Check size={16} aria-hidden="true"/>{t('save_draft')}</button>}
@@ -603,7 +603,7 @@ function PublicSettings({p,t,sessions}:SettingsProps){
   function move(index:number,delta:number){const next=[...draft.navigation];[next[index],next[index+delta]]=[next[index+delta],next[index]];setField('navigation',next)}
   const selected=view.selected_revision===view.intended_revision
   const recorded=view.selected_revision===view.active_revision
-  return <div className="admin-card admin-settings max-w-[850px]">
+  return <div className="admin-card admin-settings">
     <div role="group" aria-label={t('settings')} className="admin-card-head admin-settings-groups">
       {['general','navigation','discovery',...(sessions?['sessions']:[])].map(name=>
         <button key={name} type="button" className="admin-button" aria-pressed={name===group}
@@ -642,7 +642,7 @@ function PublicSettings({p,t,sessions}:SettingsProps){
         void save({revision_id:crypto.randomUUID(),expected_head:view.head_revision,settings:draft})
       }}>
         <fieldset disabled={!editable} className="min-w-0">
-          <div hidden={group!=='general'} className="space-y-3">
+          <div hidden={group!=='general'} className="admin-settings-general">
             <label className="block space-y-1 text-sm">{t('public_title')}<input className={input} dir="auto" value={draft.title} onChange={e=>setField('title',e.target.value)}/></label>
             <label className="block space-y-1 text-sm">{t('public_description')}<textarea className={input} dir="auto" rows={3} value={draft.description} onChange={e=>setField('description',e.target.value)}/></label>
             <LanguageField site locale={p.locale} t={t} value={draft.language} disabled={!editable} change={value=>setField('language',value)}/>

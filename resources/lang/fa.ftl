@@ -642,3 +642,9 @@ overview_chart_empty = برای مشاهدهٔ وضعیت انتشار، محت�
 overview_read_only = می‌توانید محتوا را بخوانید، اما امکان ویرایش یا انتشار آن را ندارید.
 site_open = باز کردن
 operations_diagnostics = عیب‌یابی
+
+avatar_change = تغییر تصویر حساب
+avatar_upload = انتخاب عکس
+avatar_option = تصویر
+avatar_invalid = این تصویر باز نشد. عکس دیگری انتخاب کنید.
+avatar_failed = تصویر ذخیره نشد. اتصال و وضعیت ورود خود را بررسی کنید و دوباره تلاش کنید.

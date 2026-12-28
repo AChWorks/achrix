@@ -2,6 +2,7 @@
 //! Native Inertia management surface at the verified binding address.
 //! Site context is never selected by a client-provided actor.
 mod assets;
+mod avatars;
 mod editorial;
 mod language;
 mod operations;
@@ -165,6 +166,40 @@ fn navigation(binding: &Binding, selected: Option<&str>) -> Navigation {
     }
 }
 
+// Only query published titles on demand, for server-authorized destinations.
+// A missing title or temporarily unavailable publication falls back to the binding.
+async fn switch_titles(actor: &Principal) -> Result<Response> {
+    let ids: Vec<String> = match actor.scope() {
+        Scope::Control => catalog::inventory(actor)
+            .await?
+            .into_iter()
+            .filter(|s| s.enabled)
+            .map(|s| s.id)
+            .collect(),
+        Scope::Site(site) if actor.is_shared_site() => {
+            let mut ids: Vec<_> = accounts::switch_destinations(actor)
+                .await?
+                .into_iter()
+                .map(|s| s.id)
+                .collect();
+            ids.push(site.to_string());
+            ids
+        }
+        _ => return Err(laravel::abort(403)),
+    };
+    let mut titles = std::collections::BTreeMap::new();
+    for id in ids {
+        if let Ok(title) = crate::publication::settings::published_title(parse_id(&id)?).await
+            && !title.trim().is_empty()
+        {
+            titles.insert(id, title);
+        }
+    }
+    Ok(laravel::http::Json(titles)
+        .into_response()
+        .with_header("cache-control", "private, no-store"))
+}
+
 async fn get_dispatch(
     auth: Auth<Principal>,
     session: Session,
@@ -175,6 +210,10 @@ async fn get_dispatch(
         return Err(laravel::abort(404));
     }
     let q: Selection = request.query().await?;
+    if q.action.as_deref() == Some("switch-titles") {
+        let actor = auth.user().await?.ok_or_else(|| laravel::abort(401))?;
+        return switch_titles(&actor).await;
+    }
     if q.action.as_deref().is_some_and(editorial::is_action) {
         let actor = auth.user().await?.ok_or_else(|| laravel::abort(401))?;
         return editorial::get(&actor, &resolved.binding, &q, &request, &session).await;
@@ -187,6 +226,16 @@ async fn post_dispatch(
     request: Request,
 ) -> Result<Response> {
     let q: Selection = request.query().await?;
+    if q.action.as_deref() == Some("avatar") {
+        if !current_management()?
+            .binding
+            .is_address_path(request.path())?
+        {
+            return Err(laravel::abort(404));
+        }
+        let actor = auth.user().await?.ok_or_else(|| laravel::abort(401))?;
+        return avatars::save(&actor, request).await;
+    }
     if q.action.as_deref().is_some_and(editorial::is_action) {
         if !current_management()?
             .binding
@@ -284,7 +333,22 @@ async fn show(auth: Auth<Principal>, session: Session, request: Request) -> Resu
         .with("navigation", navigation(&resolved.binding, selected_id))
         .with("selected_address", selected_address)
         .with("target_kind", target.kind())
+        .with("avatar_owner",avatars::owner(actor.scope(),&actor.account_id().to_string()))
+        .with("avatar",avatars::read(actor.scope(),&actor.account_id().to_string())?)
         .with("actor", serde_json::json!({"id":actor.account_id().to_string(),"login":actor.login(),"grants":actor.grants(),"kind":if actor.is_shared_site() {"shared"} else {"local"}}));
+    if control && administrator {
+        let rows = catalog::inventory(&actor)
+            .await?
+            .into_iter()
+            .map(|site| site_view(site, &resolved.binding))
+            .collect::<Result<Vec<_>>>()?;
+        page = page.with("sites", rows);
+    } else if !control {
+        page = page.with(
+            "switch_destinations",
+            accounts::switch_destinations(&actor).await?,
+        );
+    }
     if let Scope::Site(site) = target {
         page = editorial::workspace(&actor, site, &resolved.binding, &q, page).await?;
         if editorial::is_screen(screen) {
@@ -296,27 +360,23 @@ async fn show(auth: Auth<Principal>, session: Session, request: Request) -> Resu
             if let Scope::Site(site) = target {
                 page = page.with("overview", overview::view(&actor, site).await?);
             }
-            page = page
-                .with(
-                    "can_associate",
-                    accounts::association_available(&actor).await?,
-                )
-                .with(
-                    "switch_destinations",
-                    accounts::switch_destinations(&actor).await?,
-                );
+            page = page.with(
+                "can_associate",
+                accounts::association_available(&actor).await?,
+            );
         }
-        "sites" if control => {
-            let rows = catalog::inventory(&actor)
-                .await?
-                .into_iter()
-                .map(|site| site_view(site, &resolved.binding))
-                .collect::<Result<Vec<_>>>()?;
-            page = page.with("sites", rows);
-        }
+        "sites" if control && administrator => {}
+        "sites" => return Err(laravel::abort(403)),
         "accounts" => {
             let rows = accounts::list_accounts(&actor, target).await?;
-            page = page
+            let mut icons = std::collections::BTreeMap::new();
+            for row in &rows {
+                icons.insert(
+                    avatars::owner(target, &row.id),
+                    avatars::read(target, &row.id)?,
+                );
+            }
+            page = page.with("account_avatars",icons)
                 .with("accounts", rows)
                 .with("creation_result", session.get::<serde_json::Value>("admin.creation_result"))
                 .with("creation_context", serde_json::json!({
