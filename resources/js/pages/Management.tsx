@@ -1,11 +1,11 @@
-import { primary, secondary, panel, inputClass, Loading, Status, Empty, Section } from '../components/admin'
+import { ReviewDialog, ActionTarget, PageActions, primary, secondary, panel, inputClass, Loading, Status, Empty, Section } from '../components/admin'
 import { Head, Link, router, useForm, usePage } from '@inertiajs/react'
 import { lazy, Suspense, useEffect, useMemo, useRef, useState, type FormEvent, type ReactNode } from 'react'
 
-import type { EditorialProps } from './Editorial'
-import {address} from '../workspace'
+import type { EditorialProps, Review } from './Editorial'
+import {address,action,request,failureMessage,type Workspace} from '../workspace'
 import {WorkspaceMemory,HistoryRestoration,CurrentHistoryView} from '../components/workspace-memory'
-import { Activity, Eye, EyeOff, Plus, ChevronDown, ExternalLink, FileText, Files, Globe, Images, LayoutDashboard, LogOut, Menu, Palette, Settings as SettingsIcon, Users, ListChecks, X, type LucideIcon } from 'lucide-react'
+import { Activity, Eye, EyeOff, Plus, ChevronRight, ChevronDown, ExternalLink, FileText, Files, Globe, Images, LayoutDashboard, LogOut, Menu, Palette, Settings as SettingsIcon, Users, ListChecks, X, type LucideIcon } from 'lucide-react'
 import Overview, { type OverviewView } from './Overview'
 import Operations, { type OperationsView } from './Operations'
 import { translator, type Translate, type LanguageSource } from '../language'
@@ -54,7 +54,7 @@ function Feedback({ p, t }: { p: Props; t: Translate }) {
 function LanguageSelect({ p, t }: { p: Props; t: Translate }) {
   return <div className="flex items-center gap-2">
     <label htmlFor="interface-language" className="sr-only sm:not-sr-only text-sm text-slate-600">{t('language')}</label>
-    <select id="interface-language" className="max-w-32 rounded-lg border admin-field-boundary bg-white px-2 py-1.5 text-sm" value={p.locale} onChange={(event) => {
+    <select id="interface-language" aria-label={t('language')} className="max-w-32 rounded-lg border admin-field-boundary bg-white px-2 py-1.5 text-sm" value={p.locale} onChange={(event) => {
       const url = new URL(window.location.href)
       url.searchParams.set('lang', event.target.value)
       router.get(url.toString(), {}, { preserveState: true, preserveScroll: true, replace: true })
@@ -69,13 +69,13 @@ function Login({ p, t }: { p: Props; t: Translate }) {
     event.preventDefault()
     form.post(p.navigation.sign_in, { headers: headers(p), preserveScroll: true, onFinish: () => form.reset('password') })
   }
-  return <main className="flex min-h-dvh flex-col items-center justify-center gap-5 p-4 sm:p-8">
+  return <main className="admin-login">
     <div className="w-full max-w-md space-y-5">
       <Head title={t('sign_in')+' · AChrix'}/>
       <div className="admin-brand admin-auth-brand justify-center" dir="ltr"><span className="admin-mark" aria-hidden="true">A</span>AChrix</div>
       <section className={panel + ' space-y-5'}>
-        <header className="text-center">
-          <h1 className="text-xl font-semibold">{t(p.scope==='control'?'sign_in_to_control':'sign_in_to_site')}</h1>
+        <header className="text-center admin-login-heading">
+          <h1 className="text-xl font-semibold">{t(p.scope==='control'?'sign_in_to_control':'sign_in')}</h1>
           <p className="admin-muted mt-1 text-sm [overflow-wrap:anywhere]" dir="ltr">{p.address}</p>
         </header>
         <Feedback p={p} t={t} />
@@ -186,8 +186,8 @@ function AccountList({ p, t }: { p: Props; t: Translate }) {
   }
   return <Section title={t('accounts')}>
     {!p.accounts?.length?<Empty>{t('no_accounts')}</Empty>:
-      <table className="admin-table admin-accounts" aria-label={t('accounts')}>
-        <thead><tr>{['username','account_type','permissions','status','account_actions'].map(key=><th key={key} scope="col">{t(key)}</th>)}</tr></thead>
+      <div className="admin-account-table"><table className="admin-table admin-accounts" aria-label={t('accounts')}>
+        <thead><tr>{['username','account_type','permissions','status','account_actions'].map(key=><th key={key} scope="col"><span className={key==='account_actions'?'sr-only':''}>{t(key)}</span></th>)}</tr></thead>
         {p.accounts.map(account=>{
           const edit=editing===account.id
           const recover=recovering===account.id&&account.kind==='unlinked'
@@ -209,11 +209,11 @@ function AccountList({ p, t }: { p: Props; t: Translate }) {
                 {!account.credential_enabled&&<Status tone="warning">{t('credential_disabled')}</Status>}
               </div></td>
               <td><div className="flex flex-wrap gap-2">
-                <button type="button" className={secondary} aria-expanded={edit} onClick={event=>{
+                <button type="button" className="admin-button admin-ghost" aria-expanded={edit} onClick={event=>{
                   opener.current=event.currentTarget
                   setRecovering(null)
                   setEditing(edit?null:account.id)
-                }}>{t('edit_grants')}</button>
+                }}>{t(edit?'close':'manage')}</button>
                 {account.kind==='unlinked'&&p.scope==='control'&&p.target_kind==='site'&&
                   <button type="button" className={secondary} aria-expanded={recover} onClick={event=>{
                     opener.current=event.currentTarget
@@ -228,7 +228,7 @@ function AccountList({ p, t }: { p: Props; t: Translate }) {
             </td></tr>}
           </tbody>
         })}
-      </table>}
+      </table></div>}
   </Section>
 }
 
@@ -459,16 +459,13 @@ function Accounts({p,t}:{p:Props;t:Translate}) {
   // Keep each form mounted. More than one kind can have an unresolved receipt.
   const [expanded,setExpanded]=useState(()=>actions.filter(kind=>readPending(creationKey(p,kind)!)))
   return <div className="admin-account-workspace space-y-4">
-    <div className="admin-editor-actions">
-      <p className="admin-muted text-sm">{t(site?'accounts_site_help':'accounts_control_help')}</p>
-      <div className="flex flex-wrap gap-2">
+    <PageActions>
         {actions.map(kind=><button type="button" key={kind} aria-expanded={expanded.includes(kind)}
           aria-controls={'create-'+kind} className={kind==='local'?primary:secondary}
           onClick={()=>setExpanded(old=>old.includes(kind)?old.filter(item=>item!==kind):[...old,kind])}>
           {kind==='local'&&<Plus size={17} aria-hidden="true"/>}{t(labels[kind])}
         </button>)}
-      </div>
-    </div>
+    </PageActions>
     {actions.map(kind=><div key={kind} id={'create-'+kind} hidden={!expanded.includes(kind)}>
       {kind==='linked'?<LinkIdentity p={p} t={t}/>:<CreateAccount p={p} t={t} shared={kind==='shared'}/>}
     </div>)}
@@ -499,7 +496,6 @@ function SessionSettings({p,t}:{p:Props;t:Translate}) {
 function Sites({p,t}:{p:Props;t:Translate}) {
   const [failed,setFailed]=useState('')
   return <>
-    <p className="admin-muted text-sm">{t('choose_site')}</p>
     {failed&&<p role="alert" className="admin-notice admin-notice-warning">{t(failed)}</p>}
     <Section title={t('sites')}>
       {!p.sites?.length?<Empty>{t('no_sites')}</Empty>:<div className="divide-y divide-slate-200 px-4">
@@ -510,7 +506,7 @@ function Sites({p,t}:{p:Props;t:Translate}) {
             <p className="admin-muted">{t('management_address')} · <bdi dir="ltr">{site.management_address}</bdi></p>
           </div>
           <Status tone={site.enabled?'success':'neutral'}>{t(site.enabled?'active':'disabled')}</Status>
-          {site.enabled&&<Link className={secondary} href={site.manage_url}
+          {site.enabled&&<Link className={primary} href={site.manage_url}
             onStart={()=>setFailed('')}
             onHttpException={({status})=>{
               if(status!==403&&status!==404)return
@@ -519,7 +515,7 @@ function Sites({p,t}:{p:Props;t:Translate}) {
             }}
             onNetworkError={()=>{setFailed('nav_disconnected');return false}}
             onSuccess={()=>{requestAnimationFrame(()=>document.querySelector<HTMLElement>('.admin-heading h1')?.focus({preventScroll:true}))}}
-          >{t('manage')}</Link>}
+          >{t('site_open')}<ChevronRight size={16} className="rtl:rotate-180" aria-hidden="true"/></Link>}
         </div>)}
       </div>}
     </Section>
@@ -577,6 +573,36 @@ function siteLabel(address:string) {
     return url.host+(url.pathname==='/'?'':url.pathname)
   } catch { return address }
 }
+function ViewSite({ctx,t,confirmed}:{ctx:Workspace;t:Translate;confirmed:boolean}){
+  const [message,setMessage]=useState('')
+  const sequence=useRef(0)
+  function close(){sequence.current++;setMessage('')}
+  const checking=message==='loading_editorial'
+  const label=t('nav_view_site')
+  const icon=<><ExternalLink size={19} aria-hidden="true"/><span className="max-[760px]:hidden">{label}</span></>
+  const link=<a className="admin-button admin-ghost" aria-label={label} href={ctx.public_address} target="_blank" rel="noopener noreferrer" title={ctx.public_address}>{icon}</a>
+  if(confirmed||!ctx.can_publish)return link
+  async function check(){
+    const current=++sequence.current
+    setMessage('loading_editorial')
+    try{
+      const review=await request<Review>(action(ctx,'publication-review'),ctx)
+      if(sequence.current!==current)return
+      setMessage(!review.serving_configured?'serving_not_configured':review.generation_status==='unpublished'?'first_publication_help':'overview_publication_'+review.generation_status)
+    }catch(error){if(sequence.current===current)setMessage(failureMessage(error,'overview_publication_unavailable'))}
+  }
+  return <>
+    <button type="button" className="admin-button admin-ghost" aria-haspopup="dialog" aria-label={label} title={ctx.public_address} onClick={()=>void check()}>{icon}</button>
+    {message&&<ReviewDialog title={label} close={close}>
+      <p dir="ltr" className="admin-muted break-all">{ctx.public_address}</p>
+      <p role="status">{t(message)}</p>
+      <div className="admin-actions justify-end">
+        <button type="button" autoFocus className={secondary} onClick={close}>{t('close')}</button>
+        {message==='overview_publication_confirmed'?<a className={primary} href={ctx.public_address} target="_blank" rel="noopener noreferrer" onClick={close}>{label}</a>:!checking&&<Link className={primary} href={address(ctx,{view:'publication'})} onSuccess={()=>setMessage('')}>{t('review_publication')}</Link>}
+      </div>
+    </ReviewDialog>}
+  </>
+}
 function Shell({p,t,children}:{p:Props;t:Translate;children:ReactNode}) {
   const actor=p.actor!
   const ctx=p.editorial_context
@@ -602,6 +628,16 @@ function Shell({p,t,children}:{p:Props;t:Translate;children:ReactNode}) {
       ...(ctx?[{name:'operations',href:editorialUrl('operations'),icon:Activity}]:[])
     ]:[]},
   ]
+  const [actions,setActions]=useState<HTMLDivElement|null>(null)
+  const editing=!!(p.open_revision||p.new_content_id)
+  const introductions:Record<string,string|undefined>={
+    overview:ctx?'overview_intro':undefined,sites:'choose_site',
+    posts:editing?undefined:'editor_posts_intro',pages:editing?undefined:'editor_pages_intro',
+    accounts:p.target_kind==='site'?'accounts_site_help':'accounts_control_help',
+    operations:'operations_intro',settings:ctx&&p.public_settings?'settings_intro':'settings_sessions',publication:'publication_help',
+    themes:'themes_intro',media:'media_intro',
+  }
+  const intro=introductions[p.screen]
   const drawer=useRef<HTMLDialogElement>(null)
   const heading=useRef<HTMLHeadingElement>(null)
   const pageUrl=usePage().url
@@ -640,11 +676,11 @@ function Shell({p,t,children}:{p:Props;t:Translate;children:ReactNode}) {
       previousRoute.current=routeKey
       setNavigationError('')
       drawer.current?.close()
-      heading.current?.focus({preventScroll:true})
+      if(!document.activeElement?.closest('.admin-filter'))heading.current?.focus({preventScroll:true})
     }
   },[routeKey])
   useEffect(()=>{
-    const wide=window.matchMedia('(min-width: 64rem)')
+    const wide=window.matchMedia('(width > 760px)')
     const close=()=>{if(wide.matches)drawer.current?.close()}
     wide.addEventListener('change',close)
     return ()=>wide.removeEventListener('change',close)
@@ -652,10 +688,10 @@ function Shell({p,t,children}:{p:Props;t:Translate;children:ReactNode}) {
   function navigation(mobile:boolean) {
     const switchHere=!!p.switch_destinations?.length
     const siteTitle=t(control&&!ctx?'control':'current_site')
-    const siteContent=<><span className="admin-icon-tile"><Globe size={19} aria-hidden="true"/></span>
+    const siteContent=<><span className="admin-icon-tile admin-site-avatar" aria-hidden="true">{Array.from(siteLabel(target))[0]?.toLocaleUpperCase(p.locale)}</span>
       <span className="min-w-0 flex-1">
-        <span className="admin-muted block text-xs">{switchHere?t('switch_site'):siteTitle}</span>
-        <bdi dir="ltr" className="block truncate text-sm font-semibold">{siteLabel(target)}</bdi>
+        <strong className="block truncate">{switchHere?t('switch_site'):siteTitle}</strong>
+        <bdi dir="ltr" className="admin-muted block truncate text-xs">{siteLabel(target)}</bdi>
       </span>
       {(switchHere||control&&admin)&&<ChevronDown size={15} aria-hidden="true" className="shrink-0"/>}
     </>
@@ -688,23 +724,31 @@ function Shell({p,t,children}:{p:Props;t:Translate;children:ReactNode}) {
     <div className="admin-workspace">
       <header className="admin-topbar">
         <div className="admin-topbar-context flex min-w-0 items-center gap-3">
-          <button className={secondary+' admin-menu-toggle'} type="button" aria-label={t('nav_open')} onClick={()=>drawer.current?.showModal()}><Menu size={20} aria-hidden="true"/></button>
-          <div className="min-w-0"><span className="admin-muted block truncate text-sm">{control&&t('control')+' / '}{t(p.screen)}</span><span className="admin-mobile-site" title={target}><bdi dir="ltr">{siteLabel(target)}</bdi></span></div>
+          <button className="admin-button admin-ghost admin-menu-toggle" type="button" aria-label={t('nav_open')} onClick={()=>drawer.current?.showModal()}><Menu size={20} aria-hidden="true"/></button>
+          <span className="admin-crumb">{t(control?'control':'nav_site')}<ChevronRight size={19} className="rtl:rotate-180" aria-hidden="true"/></span>
+          <div className="min-w-0"><strong className="block truncate">{t(p.screen)}</strong><span className="admin-mobile-site" title={target}><bdi dir="ltr">{siteLabel(target)}</bdi></span></div>
         </div>
-        <div className="flex min-w-0 flex-wrap items-center gap-2 sm:gap-3">
-          {ctx&&<a className="admin-button admin-secondary" href={ctx.public_address} target="_blank" rel="noopener noreferrer" title={ctx.public_address}><ExternalLink size={16} aria-hidden="true"/><span className="hidden sm:inline">{t('nav_view_site')}</span><span className="sr-only sm:hidden">{t('nav_view_site')}</span></a>}
+        <div className="admin-top-actions">
+          {ctx&&<ViewSite key={JSON.stringify([ctx.site,ctx.actor_key,routeKey])} ctx={ctx} t={t} confirmed={p.overview?.publication?.status==='confirmed'}/>}
           <LanguageSelect p={p} t={t}/>
-          <bdi title={actor.login} className="max-w-32 truncate text-sm font-medium">{actor.login}</bdi>
-          <form onSubmit={e=>{e.preventDefault();logout.post(p.navigation.sign_out,{headers:headers(p)})}}><button className={secondary} disabled={logout.processing}><LogOut size={16} aria-hidden="true"/>{t('sign_out')}</button></form>
+          <span className="admin-user"><span className="admin-icon-tile" aria-hidden="true">{Array.from(actor.login)[0]}</span><bdi title={actor.login} className="max-w-32 truncate">{actor.login}</bdi></span>
+          <form onSubmit={e=>{e.preventDefault();logout.post(p.navigation.sign_out,{headers:headers(p)})}}><button className="admin-button admin-ghost" aria-label={t('sign_out')} title={t('sign_out')} disabled={logout.processing}><LogOut size={18} aria-hidden="true"/></button></form>
         </div>
       </header>
       <main className="admin-main" aria-busy={visiting}>
-        <div className="admin-heading"><h1 ref={heading} tabIndex={-1}>{t(p.screen)}</h1>{p.selected_address&&<p className="admin-muted mt-1 text-sm [overflow-wrap:anywhere]">{t('management_address')} · <bdi dir="ltr">{p.selected_address}</bdi></p>}</div>
+        <div className="admin-heading">
+          <div className="min-w-0">
+            <h1 ref={heading} tabIndex={-1}>{t(p.screen)}</h1>
+            {intro&&<p className="admin-muted">{t(intro)}</p>}
+            {p.selected_address&&<p className="admin-muted text-sm">{t('management_address')} · <bdi dir="ltr">{p.selected_address}</bdi></p>}
+          </div>
+          <div className="admin-actions" ref={setActions}/>
+        </div>
         {visiting&&<p role="status" className="sr-only">{t('loading_editorial')}</p>}
         <div className="space-y-5">
           {navigationError&&<p ref={navigationAlert} role="alert" tabIndex={-1} className="admin-notice admin-notice-warning">{t(navigationError)}</p>}
           <Feedback p={p} t={t}/>
-          <WorkspaceMemory scope={JSON.stringify([p.scope,actor.id,actor.kind,actor.grants,ctx?.site,ctx?.actor_key,p.address])} themeAuthority={ctx}>{children}</WorkspaceMemory>
+          <ActionTarget.Provider value={actions}><WorkspaceMemory scope={JSON.stringify([p.scope,actor.id,actor.kind,actor.grants,ctx?.site,ctx?.actor_key,p.address])} themeAuthority={ctx}>{children}</WorkspaceMemory></ActionTarget.Provider>
         </div>
       </main>
     </div>

@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MPL-2.0
-import { primary, secondary, Status, Section } from '../components/admin'
+import { PageActions, primary, secondary, Status, Section } from '../components/admin'
 import {Link, router} from '@inertiajs/react'
 import {RefreshCw, ShieldCheck} from 'lucide-react'
 import {useEffect, useRef, useState, type ReactNode} from 'react'
@@ -172,15 +172,14 @@ export default function Operations({value:v,t,back,publication,ctx}:{value:Opera
   const service=v.host?.service_state
   const recovery=v.publication_state==='recovery'
   return <div className="space-y-4">
-    <div className="admin-editor-actions">
-      <Link href={back} className="admin-text-link text-sm">{t('operations_back')}</Link>
+    <PageActions>
       <button type="button" className={secondary} disabled={refreshing} onClick={refresh}>
         <RefreshCw size={16} aria-hidden="true"/>{t(refreshing?'operations_refreshing':'operations_refresh')}
       </button>
-    </div>
+    </PageActions>
     {failed&&<p role="alert" className="admin-notice admin-notice-warning">{t('operations_refresh_failed')}</p>}
     {recovery&&<p role="status" className="admin-notice admin-notice-warning">{t('operations_recovery_note')}</p>}
-    <div className="grid min-w-0 items-start gap-5 xl:grid-cols-2" aria-busy={refreshing}>
+    <div className="admin-overview-grid admin-operations" aria-busy={refreshing}>
       <section className="admin-card" aria-labelledby="operations-status">
         <h2 id="operations-status" className="admin-card-head font-semibold">{t('operations_system_status')}</h2>
         <div className="admin-card-pad space-y-4">
@@ -201,7 +200,7 @@ export default function Operations({value:v,t,back,publication,ctx}:{value:Opera
           </dl>
           <p className="admin-muted text-sm">{t('operations_readiness_note')}</p>
           <details className="rounded-lg bg-slate-50 p-3 text-sm">
-            <summary className="cursor-pointer font-medium">{t('details')}</summary>
+            <summary className="cursor-pointer font-medium">{t('operations_diagnostics')}</summary>
             <dl className="mt-3 grid gap-3 sm:grid-cols-2">
               <Fact label={t('operations_site_id')} value={v.site} technical/>
               <Fact label={t('operations_source')} value={v.build.source_commit??t('operations_unknown')} technical={!!v.build.source_commit}/>
@@ -211,11 +210,12 @@ export default function Operations({value:v,t,back,publication,ctx}:{value:Opera
               {v.prepared_operation&&<Fact label={t('operations_receipt')} value={v.prepared_operation} technical/>}
             </dl>
           </details>
-          {ctx.can_publish&&<Link href={publication} className={recovery?primary:secondary}>{t('operations_publication_open')}</Link>}
+          <Link href={back} className="admin-text-link text-sm">{t('operations_back')}</Link>
         </div>
       </section>
       <Section title={t('operations_host_tasks')}>
         <div className="admin-card-pad space-y-4">
+          {ctx.can_publish&&<div className="flex flex-wrap items-center justify-between gap-2"><h3>{t('publication')}</h3><Link href={publication} className={recovery?primary:'admin-text-link text-sm'}>{t('operations_publication_open')}</Link></div>}
           {v.host?<HostMaintenance key={pendingKey(v.host,ctx)} host={v.host} ctx={ctx} t={t} refresh={refresh}/>:<>
             <Status tone={v.host_unavailable?'warning':'neutral'}>{t(v.host_unavailable?'operations_unknown':'not_available')}</Status>
             <p className="admin-muted text-sm">{t(v.host_unavailable?'operations_host_unavailable':'operations_host_note')}</p>

@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MPL-2.0
 import {useEffect, useState} from 'react'
-import {Bold, Heading2, Heading3, Heading4, Italic, Link as LinkIcon, List, ListOrdered, Pilcrow, Quote, Redo2, Undo2, type LucideIcon} from 'lucide-react'
+import {ImagePlus, Bold, Heading2, Heading3, Heading4, Italic, Link as LinkIcon, List, ListOrdered, Pilcrow, Quote, Redo2, Undo2, type LucideIcon} from 'lucide-react'
 import {action} from '../workspace'
 import {Node, mergeAttributes, type JSONContent} from '@tiptap/core'
 import {useEditor, EditorContent} from '@tiptap/react'
@@ -8,7 +8,7 @@ import StarterKit from '@tiptap/starter-kit'
 import type {MediaItem} from '../components/media'
 import type {Workspace} from '../workspace'
 
-type Props={initial:JSONContent; editable:boolean; direction:string; context:Workspace; revision?:{content_id:string;revision_id:string}; selected:MediaItem|null; selectedAlt:string; clearSelection:()=>void; onUpdate:(value:JSONContent)=>void; onInvalid:()=>void; t:(key:string)=>string}
+type Props={openPicker:()=>void;initial:JSONContent; editable:boolean; direction:string; context:Workspace; revision?:{content_id:string;revision_id:string}; selected:MediaItem|null; selectedAlt:string; clearSelection:()=>void; onUpdate:(value:JSONContent)=>void; onInvalid:()=>void; t:(key:string)=>string}
 export default function RichDocument(p:Props){
   const [link,setLink]=useState('')
   const [showLink,setShowLink]=useState(false)
@@ -37,7 +37,7 @@ export default function RichDocument(p:Props){
   const editor=useEditor({
     extensions:[StarterKit.configure({code:false,codeBlock:false,strike:false,underline:false,horizontalRule:false,link:{openOnClick:false,autolink:false,HTMLAttributes:{target:null,rel:null,class:null}}}),mediaNode],
     content:p.initial,editable:p.editable,enableContentCheck:true,textDirection:'auto',
-    editorProps:{attributes:{class:'editorial-document',role:'textbox','aria-label':p.t('document'),'aria-multiline':'true'}},
+    editorProps:{attributes:{class:'editorial-document','data-hint':p.t('editor_start_writing'),'aria-placeholder':p.t('editor_start_writing'),role:'textbox','aria-label':p.t('document'),'aria-multiline':'true'}},
     onUpdate:({editor})=>p.onUpdate(editor.getJSON()),
     onTransaction:()=>setVersion(v=>v+1),
     onContentError:()=>p.onInvalid(),
@@ -45,9 +45,9 @@ export default function RichDocument(p:Props){
   useEffect(()=>{editor?.setEditable(p.editable,false)},[editor,p.editable])
   useEffect(()=>{if(editor&&p.selected&&p.editable){editor.chain().focus().insertContent({type:'mediaReference',attrs:{mediaId:p.selected.media_id,sourceRevision:p.selected.source_id,alt:p.selectedAlt}}).run();p.clearSelection()}},[editor,p.selected,p.selectedAlt,p.editable])
   if(!editor)return <p role="status">{p.t('loading_editorial')}</p>
-  const button=(label:string,Icon:LucideIcon,active:boolean|undefined,execute:()=>void)=><button type="button" key={label} aria-label={p.t(label)} title={p.t(label)} aria-pressed={active} className={'editorial-tool '+(active?'editorial-tool-active':'')} onMouseDown={e=>e.preventDefault()} onClick={execute}><Icon size={18} strokeWidth={1.8} aria-hidden="true"/></button>
-  return <div dir={p.direction} data-editor-state={version} className="min-w-0 overflow-clip rounded-xl border border-slate-200 bg-white">
-    {p.editable&&<div className="editorial-toolbar sticky top-0 z-10 flex flex-wrap items-center gap-1 border-b border-slate-200 bg-slate-50 p-2" role="group" aria-label={p.t('formatting')}>
+  const button=(label:string,Icon:LucideIcon,active:boolean|undefined,execute:()=>void)=><button type="button" key={label} aria-label={p.t(label)} title={p.t(label)} disabled={label==='undo'?!editor.can().undo():label==='redo'?!editor.can().redo():false} aria-pressed={active} className={'editorial-tool '+(active?'editorial-tool-active':'')} onMouseDown={e=>e.preventDefault()} onClick={execute}><Icon size={18} strokeWidth={1.8} aria-hidden="true"/></button>
+  return <div data-editor-state={version} className="min-w-0">
+    {p.editable&&<div className="editorial-toolbar" role="group" aria-label={p.t('formatting')}>
       <div className="editorial-tool-group">
         {button('paragraph',Pilcrow,editor.isActive('paragraph'),()=>editor.chain().focus().setParagraph().run())}
         {([2,3,4] as const).map(level=>button('heading_'+level,({2:Heading2,3:Heading3,4:Heading4})[level],editor.isActive('heading',{level}),()=>editor.chain().focus().toggleHeading({level}).run()))}
@@ -66,11 +66,14 @@ export default function RichDocument(p:Props){
         {button('undo',Undo2,undefined,()=>editor.chain().focus().undo().run())}
         {button('redo',Redo2,undefined,()=>editor.chain().focus().redo().run())}
       </div>
+      {p.context.can_media&&<button type="button" className="editorial-tool editorial-insert" onMouseDown={e=>e.preventDefault()} aria-haspopup="dialog" onClick={p.openPicker}>
+        <ImagePlus size={18} aria-hidden="true"/>{p.t('insert_media')}
+      </button>}
       {showLink&&<form className="flex w-full flex-wrap gap-2 p-1" onSubmit={e=>{e.preventDefault();if(link)editor.chain().focus().extendMarkRange('link').setLink({href:link}).run();else editor.chain().focus().unsetLink().run();setShowLink(false)}}>
         <label className="flex flex-1 items-center gap-2 text-sm">{p.t('link_url')}<input dir="ltr" autoFocus className="min-w-0 flex-1 rounded border border-slate-300 bg-white px-2 py-1" value={link} onChange={e=>setLink(e.target.value)}/></label>
         <button className="editorial-tool">{p.t('save')}</button><button type="button" className="editorial-tool" onClick={()=>setShowLink(false)}>{p.t('close')}</button>
       </form>}
     </div>}
-    <EditorContent editor={editor}/>
+    <EditorContent className={editor.isEmpty?'editorial-empty':''} dir={p.direction} editor={editor}/>
   </div>
 }

@@ -1,17 +1,17 @@
 // SPDX-License-Identifier: MPL-2.0
 import {Link,router,usePage} from '@inertiajs/react'
 import {useEffect,useLayoutEffect,useRef,useState,type FormEvent} from 'react'
-import {ArrowLeft,FilePlus,Images,Layers,RefreshCw,Upload} from 'lucide-react'
-import {Empty,Status,ReviewDialog,WorkspaceFeedback,panel,primary,secondary,inputClass} from '../components/admin'
-import {MediaTile,OriginalDownload,MediaStatus,MediaPreview,fileSize,supportedMediaAccept,imageRepresentation,readMediaHistory,type MediaItem,type MediaHistory,type CursorPage} from '../components/media'
+import {ArrowLeft,Images,Layers,RefreshCw,Plus} from 'lucide-react'
+import {PageActions,Empty,Status,ReviewDialog,WorkspaceFeedback,panel,primary,secondary,inputClass} from '../components/admin'
+import {MediaTile,OriginalDownload,MediaStatus,MediaPreview,fileSize,UploadFields,uploadRejected,prepareMedia,uploadMedia,type MediaUpload,imageRepresentation,readMediaHistory,type MediaItem,type MediaHistory,type CursorPage} from '../components/media'
 import type {SaveResult} from '../components/content-state'
 import {useAlive,useLeaveGuard} from '../components/admin-hooks'
 import {useHistoryWorkspace,useHistoryRestoration} from '../components/workspace-memory'
-import {address,action,request,failureMessage,sessionIssue,RequestFailure,appendCursorRows,type Workspace} from '../workspace'
+import {address,action,request,failureMessage,appendCursorRows,type Workspace} from '../workspace'
 import type {Translate} from '../language'
 
 type UploadMode='version'|'usages'|'independent'
-type UploadRequest={media_id:string;source_id:string;expected_head:string|null;file:File;filename:string;mode:UploadMode;previous:MediaItem|null}
+type UploadRequest=MediaUpload & {mode:UploadMode;previous:MediaItem|null}
 type Usage={content_id:string;expected_head:string;title:string;kind:'post'|'page';route:string;active_revision:string|null;lock_owner:string|null}
 type UsageSelection={operation_id:string;content_id:string;expected_head:string}
 type UsageRequest={media_id:string;from_source:string;to_source:string;selections:UsageSelection[]}
@@ -20,7 +20,6 @@ type UsageReview={from:MediaItem;to:MediaItem;rows:CursorPage<Usage>}
 type Props={editorial_context?:Workspace;locale:string;media_rows?:CursorPage<MediaItem>}
 type Snapshot={asset:string|null;history:MediaHistory|null;file:File|null;filename:string;mode:UploadMode;uploadOpen:boolean;pending:UploadRequest|null;review:UsageReview|null;selected:UsageSelection[];batch:UsageRequest|null;results:UsageResult[];message:string}
 
-function uploadRejected(error:unknown){return error instanceof RequestFailure&&!sessionIssue(error)&&[400,409,413,422].includes(error.status)}
 export default function Media({p,t}:{p:Props;t:Translate}){
   const cursor=new URL(usePage().url,window.location.origin).searchParams.get('after')
   return <MediaWorkspace key={cursor||''} p={p} t={t} cursor={cursor}/>
@@ -56,7 +55,7 @@ function MediaWorkspace({p,t,cursor}:{p:Props;t:Translate;cursor:string|null}){
     closeFocus.current=null;lastAsset.current=asset
     if(destination==='resume')resumeUpload.current?.focus()
     else if(destination==='heading'||changed)heading.current?.focus()
-  },[asset,uploadOpen])
+  },[asset,uploadOpen,busy])
 
   async function refreshLibrary(){
     const sequence=++librarySequence.current
@@ -95,10 +94,12 @@ function MediaWorkspace({p,t,cursor}:{p:Props;t:Translate;cursor:string|null}){
     setUploadOpen(true)
   }
   function closeUpload(){
-    if(busy)return
     if(pending)closeFocus.current='resume'
     setUploadOpen(false)
-    if(!pending){clearUpload();setMessage('')}
+    // Only the exact pending request owns a dismissed upload. Its File
+    // survives an uncertain response, but a rejection cannot prefill another asset.
+    clearUpload()
+    if(!pending)setMessage('')
   }
   function backToLibrary(){
     if(selected.length&&!window.confirm(t('discard_unsaved')))return
@@ -121,12 +122,8 @@ function MediaWorkspace({p,t,cursor}:{p:Props;t:Translate;cursor:string|null}){
     memory.discard.current=false
     setPending(exact);setBusy(true);setMessage('')
     try{
-      const data=new FormData()
-      data.append('media_id',exact.media_id);data.append('source_id',exact.source_id);data.append('file',exact.file);data.append('filename',exact.filename)
-      if(exact.expected_head)data.append('expected_head',exact.expected_head)
-      const item=await request<MediaItem>(action(ctx,'media-upload'),ctx,data)
+      const item=await uploadMedia(ctx,exact)
       if(!alive.current)return
-      if(item.media_id!==exact.media_id||item.source_id!==exact.source_id)throw new Error('unknown_upload')
       confirmed=true
       const observed=await loadHistory(item.media_id)
       if(!alive.current)return
@@ -138,7 +135,7 @@ function MediaWorkspace({p,t,cursor}:{p:Props;t:Translate;cursor:string|null}){
       setMessage(observed?.head_revision!==item.source_id?(imageRepresentation(item)?'media_ready_other_head':'media_failed_other_head'):(imageRepresentation(item)?'media_ready':'media_processing_failed'))
     }catch(error){
       if(alive.current){
-        if(uploadRejected(error)&&!retrying&&!confirmed){setPending(null);setMessage('upload_rejected')}
+        if(uploadRejected(error)&&!retrying&&!confirmed){closeFocus.current='heading';setPending(null);setMessage('upload_rejected')}
         else setMessage(failureMessage(error,'upload_uncertain'))
       }
     }finally{if(alive.current)setBusy(false)}
@@ -152,8 +149,7 @@ function MediaWorkspace({p,t,cursor}:{p:Props;t:Translate;cursor:string|null}){
   async function retry(item:MediaItem){
     setBusy(true);setMessage('')
     try{
-      const prepared=await request<MediaItem>(action(ctx,'media-prepare'),ctx,{media_id:item.media_id,source_id:item.source_id})
-      if(prepared.media_id!==item.media_id||prepared.source_id!==item.source_id)throw new Error('unknown_preparation')
+      const prepared=await prepareMedia(ctx,item)
       if(!alive.current)return
       await loadHistory(item.media_id)
       if(alive.current)setMessage(imageRepresentation(prepared)?'media_ready':'media_processing_failed')
@@ -174,7 +170,7 @@ function MediaWorkspace({p,t,cursor}:{p:Props;t:Translate;cursor:string|null}){
   const blocked=busy||!!pending||!!batch
   const number=(value:number)=>new Intl.NumberFormat(locale).format(value)
   const arrow=<ArrowLeft size={16} aria-hidden="true" className="rtl:rotate-180"/>
-  const uploadButton=<button type="button" className={primary} disabled={blocked} onClick={openUpload}><Upload size={17} aria-hidden="true"/>{t('upload_media')}</button>
+  const uploadButton=<button type="button" className={primary} disabled={blocked} onClick={openUpload}><Plus size={17} aria-hidden="true"/>{t('upload_media')}</button>
   const preparation=(item:MediaItem)=>!imageRepresentation(item)&&<button type="button" className={secondary} disabled={blocked} onClick={()=>void retry(item)}><RefreshCw size={15} aria-hidden="true"/>{t('prepare_media')}</button>
   const versionTile=(item:MediaItem)=><MediaTile key={item.source_id} ctx={ctx} item={item} t={t} locale={locale} detail>
     <OriginalDownload ctx={ctx} item={item} t={t}/>{preparation(item)}
@@ -200,15 +196,15 @@ function MediaWorkspace({p,t,cursor}:{p:Props;t:Translate;cursor:string|null}){
           <details className="text-xs admin-muted"><summary>{t('details')}</summary><dl className="mt-2 space-y-1"><dt>{t('media_asset_id')}</dt><dd className="break-all"><bdi>{head.media_id}</bdi></dd><dt>{t('media_source_id')}</dt><dd className="break-all"><bdi>{head.source_id}</bdi></dd></dl></details>
         </div>
       </div>}
-    </section>:<section className={panel+' flex flex-wrap items-center justify-between gap-3'}>
-      <div className="min-w-0 space-y-1"><h2 ref={heading} tabIndex={-1} className="text-xl font-semibold">{t('media_library')}</h2><p className="admin-muted text-sm">{t('media_help')}</p></div>
-      <div className="flex flex-wrap items-center gap-2">{uploadButton}<button type="button" className={secondary} disabled={libraryBusy} onClick={()=>void refreshLibrary()}><RefreshCw size={16} aria-hidden="true"/>{t('overview_refresh')}</button></div>
-    </section>}
+    </section>:<>
+      <PageActions>{uploadButton}<button type="button" className={secondary} disabled={libraryBusy} onClick={()=>void refreshLibrary()}><RefreshCw size={16} aria-hidden="true"/>{t('overview_refresh')}</button></PageActions>
+      <h2 ref={heading} tabIndex={-1} className="sr-only">{t('media_library')}</h2>
+    </>}
     {!uploadOpen&&<WorkspaceFeedback message={message} t={t}/>}
     {busy&&!uploadOpen&&<p role="status" className="admin-notice text-sm">{t('loading_editorial')}</p>}
     {pending&&!uploadOpen&&<div className="admin-notice admin-notice-warning space-y-2">
-      <p>{t('upload_uncertain')}</p><p className="break-words font-medium" dir="auto">{pending.filename}</p>
-      <button ref={resumeUpload} className={primary} type="button" disabled={busy} onClick={openUpload}>{t('media_resume_upload')}</button>
+      {!busy&&<p>{t('upload_uncertain')}</p>}<p className="break-words font-medium" dir="auto">{pending.filename}</p>
+      <button ref={resumeUpload} className={primary} type="button" onClick={openUpload}>{t('media_resume_upload')}</button>
     </div>}
     {batch&&<div className="admin-notice admin-notice-warning space-y-2"><p>{t('media_usage_uncertain')}</p><button className={primary} type="button" disabled={busy} onClick={()=>void update(batch)}>{t('retry_exact')}</button></div>}
 
@@ -248,19 +244,19 @@ function MediaWorkspace({p,t,cursor}:{p:Props;t:Translate;cursor:string|null}){
       <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 xl:grid-cols-3">{history.versions.items.filter(item=>item.source_id!==history.head_revision).map(versionTile)}</div>
       {history.versions.items.every(item=>item.source_id===history.head_revision)&&!history.versions.next&&<Empty>{t('media_no_earlier_versions')}</Empty>}
       {history.versions.next&&<button type="button" className={secondary} disabled={blocked} onClick={()=>void refreshVersions(history.versions.next!)}>{t('next_page')}</button>}
-    </section>:!asset&&<section className="space-y-3" aria-label={t('media_library')}>
+    </section>:!asset&&<section className="admin-library space-y-3" aria-label={t('media_library')}>
       {libraryBusy&&<p role="status" className="admin-notice text-sm">{t('loading_editorial')}</p>}
       {libraryError&&<div className="admin-notice admin-notice-warning space-y-2" role="status"><p>{t(libraryError)}</p>{library&&<p>{t('media_previous_list')}</p>}<button type="button" className={secondary} disabled={libraryBusy} onClick={()=>void refreshLibrary()}>{t('overview_refresh')}</button></div>}
-      {library&&library.items.length>0&&<div className="grid grid-cols-1 gap-3 sm:grid-cols-2 xl:grid-cols-3 2xl:grid-cols-4">{library.items.map(item=><MediaTile key={item.media_id} ctx={ctx} item={item} t={t} locale={locale}>
+      {library&&library.items.length>0&&<div className="admin-media-grid">{library.items.map(item=><MediaTile key={item.media_id} ctx={ctx} item={item} t={t} locale={locale}>
         <button type="button" className={secondary} disabled={blocked} onClick={()=>void openAsset(item)}><Layers size={16} aria-hidden="true"/>{t('media_manage')}</button>
         <OriginalDownload ctx={ctx} item={item} t={t}/>{preparation(item)}
       </MediaTile>)}</div>}
-      {!libraryBusy&&!libraryError&&library?.items.length===0&&<div className={panel+' flex flex-col items-center gap-3 py-10 text-center'}><Images size={32} className="admin-muted" aria-hidden="true"/><h3 className="font-semibold">{t('media_empty')}</h3><p className="admin-muted text-sm">{t('media_help')}</p></div>}
+      {!libraryBusy&&!libraryError&&library?.items.length===0&&<div className={panel+' flex flex-col items-center gap-3 py-10 text-center'}><Images size={32} className="admin-muted" aria-hidden="true"/><h3 className="font-semibold">{t('media_empty')}</h3><p className="admin-muted text-sm">{t('media_help')}</p><button type="button" className={primary} disabled={blocked} onClick={openUpload}><Plus size={17} aria-hidden="true"/>{t('upload_media')}<span className="sr-only"> · {t('media_library')}</span></button></div>}
       {library?.next&&<Link className={secondary} href={address(ctx,{view:'media',after:library.next})}>{t('next_page')}</Link>}
       {cursor&&<Link className={secondary} href={address(ctx,{view:'media'})}>{t('media_first_page')}</Link>}
     </section>}
 
-    {uploadOpen&&<ReviewDialog title={t('upload_media')} busy={busy} close={closeUpload}>
+    {uploadOpen&&<ReviewDialog title={t('upload_media')} close={closeUpload}>
       <p className="admin-muted text-sm">{t('media_help')}</p>
       <WorkspaceFeedback message={message} t={t}/>
       {asset&&history&&!pending&&<fieldset className="space-y-2" disabled={blocked}>
@@ -274,12 +270,10 @@ function MediaWorkspace({p,t,cursor}:{p:Props;t:Translate;cursor:string|null}){
       {pending?<div className="admin-notice admin-notice-warning space-y-2">
         <p className="font-semibold">{t('media_retained_upload')}</p><p className="break-words" dir="auto">{pending.filename}</p><p className="text-xs"><bdi>{fileSize(pending.file.size,locale)}</bdi> · {t('media_mode_'+pending.mode)}</p>
         <details className="text-xs"><summary>{t('details')}</summary><p className="break-all"><bdi>{pending.media_id}</bdi> / <bdi>{pending.source_id}</bdi></p>{pending.expected_head&&<p className="break-all"><bdi>{pending.expected_head}</bdi></p>}</details>
-        <div className="flex flex-wrap justify-end gap-2"><button className={secondary} type="button" disabled={busy} onClick={closeUpload}>{t('close')}</button><button className={primary} type="button" disabled={busy} onClick={()=>void upload(pending)}>{t('retry_exact')}</button></div>
+        <div className="flex flex-wrap justify-end gap-2"><button className={secondary} type="button" onClick={closeUpload}>{t('close')}</button><button className={primary} type="button" disabled={busy} onClick={()=>void upload(pending)}>{t('retry_exact')}</button></div>
       </div>:<form className="space-y-4" onSubmit={submit}>
-        <label className="block space-y-1.5 text-sm font-medium">{t('media_choose_file')}<input type="file" accept={supportedMediaAccept} disabled={blocked} className={inputClass} onChange={e=>{const next=e.target.files?.[0]||null;memory.discard.current=false;setFile(next);setFilename(next?.name||'')}}/></label>
-        {file&&<div className="admin-notice space-y-1 text-sm"><p className="admin-muted text-xs">{t('media_selected_file')}</p><p className="break-words" dir="auto">{file.name} · <bdi>{fileSize(file.size,locale)}</bdi></p></div>}
-        {mode==='independent'&&file&&<label className="block space-y-1.5 text-sm font-medium">{t('media_filename')}<input className={inputClass} dir="auto" required disabled={blocked} value={filename} onChange={e=>setFilename(e.target.value)}/></label>}
-        <div className="flex flex-wrap justify-end gap-2"><button className={secondary} type="button" disabled={busy} onClick={closeUpload}>{t('editor_cancel')}</button><button className={primary} disabled={!file||blocked||(mode==='independent'&&!filename.trim())}><FilePlus size={17} aria-hidden="true"/>{t('upload_media')}</button></div>
+        <UploadFields t={t} locale={locale} file={file} filename={filename} rename={mode==='independent'} blocked={blocked} close={closeUpload}
+          choose={next=>{memory.discard.current=false;setFile(next);setFilename(next?.name||'')}} setFilename={setFilename}/>
       </form>}
       {busy&&<p role="status" className="admin-muted text-sm">{t('loading_editorial')}</p>}
     </ReviewDialog>}

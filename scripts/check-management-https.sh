@@ -254,7 +254,7 @@ if [[ "$mode" = browser || "$mode" = host-browser ]]; then
     ACHRIX_TEST_CERT_SPKI="$(openssl x509 -in "$d/cert.pem" -pubkey -noout | openssl pkey -pubin -outform DER | openssl dgst -sha256 -binary | base64 -w0)"
 fi
 if [[ "$mode" = browser ]]; then
-    node tests/support/management_browser.js
+    NODE_EXTRA_CA_CERTS="$d/cert.pem" node tests/support/management_browser.js
     echo 'PASS: repository-owned isolated Chromium management and recovery journeys'
     # This change is limited to the synthetic retained fixture. Exercise
     # the second site on a genuinely separate origin after same-host tests.

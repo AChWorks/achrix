@@ -2082,6 +2082,23 @@ async fn postgres_editorial_publication() -> Result<()> {
         json!([{"kind":"post","total":1,"active":0}])
     );
     assert_eq!(overview["content"]["recent"][0]["id"], id);
+    for (query, count) in [
+        ("search=EDITORIAL&status=draft", 1),
+        ("search=fixture-publication", 1),
+        ("search=%25", 0),
+        ("status=pending", 0),
+        ("status=published", 0),
+    ] {
+        let listing = page(&app, &format!("{A}?view=posts&{query}"), Some(&a)).await;
+        assert_eq!(
+            props(&listing)["content_rows"]["items"]
+                .as_array()
+                .unwrap()
+                .len(),
+            count,
+            "{query}"
+        );
+    }
     assert_eq!(overview["publication"]["pending_count"], 0);
     Box::pin(check_content_observation(&app, &a, &b, id, revision, false)).await?;
 

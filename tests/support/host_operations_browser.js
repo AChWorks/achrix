@@ -25,7 +25,7 @@ try{
     await page.getByRole('link',{name:'Settings',exact:true}).click()
     await page.getByRole('link',{name:'Open operations',exact:true}).focus()
     await page.keyboard.press('Enter')
-    await page.getByRole('heading',{name:'Host maintenance',exact:true}).waitFor()
+    await page.getByRole('heading',{name:'Installation scope',exact:true}).waitFor()
     const task=page.getByRole('button',{name:'Review operation',exact:true})
     await task.focus()
     await task.press('Enter')
