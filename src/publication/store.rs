@@ -66,25 +66,30 @@ fn tree_for(path: PathBuf) -> Result<Tree> {
     Tree::new(path)
 }
 pub(super) struct FileMutation {
-    _lock: File,
+    lock: File,
     _site: std::sync::Arc<File>,
 }
 pub(super) async fn file_lock(site: Uuid, path: PathBuf) -> Result<FileMutation> {
     let site_lease = crate::lifecycle::site_operation_lease(site).await?;
-    task::spawn_blocking(move || -> Result<FileMutation> {
-        let f = OpenOptions::new()
+    lock_publication(path, site_lease).await
+}
+
+async fn lock_publication(path: PathBuf, site_lease: std::sync::Arc<File>) -> Result<FileMutation> {
+    let mutation = task::spawn_blocking(move || -> Result<FileMutation> {
+        let file = OpenOptions::new()
             .create(true)
             .truncate(false)
             .write(true)
             .read(true)
             .open(path.join(".achrix-publication.lock"))?;
-        f.lock()?;
         Ok(FileMutation {
-            _lock: f,
+            lock: file,
             _site: site_lease,
         })
     })
-    .await?
+    .await??;
+    crate::execution::wait_for_lock(|| mutation.lock.try_lock()).await?;
+    Ok(mutation)
 }
 
 #[derive(Debug, Clone, Serialize, db::FromRow)]
@@ -1728,4 +1733,57 @@ pub async fn apply(actor: &Principal, site: Uuid, request: Apply) -> Result<Appl
         .await?
         .ok_or_else(|| Error::msg("Missing persisted publication operation"))?;
     Ok(outcome(&retained))
+}
+
+#[cfg(test)]
+mod contention {
+    use super::*;
+    use laravel::time::ToSpan;
+    use std::sync::Arc;
+
+    #[test]
+    fn queued_publishers_leave_the_only_blocking_worker_available() -> Result<()> {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .max_blocking_threads(1)
+            .build()?
+            .block_on(async {
+                let app = laravel::Application::configure().create();
+                app.scope(async || {
+                    let root = tempfile::tempdir()?;
+                    let lease = Arc::new(File::open(root.path())?);
+                    let holder = lock_publication(root.path().into(), lease.clone()).await?;
+                    let mut followers = Vec::new();
+                    for _ in 0..3 {
+                        let path = root.path().to_owned();
+                        let lease = lease.clone();
+                        let (starting, ready) = tokio::sync::oneshot::channel();
+                        followers.push(task::spawn(async move {
+                            starting.send(()).unwrap();
+                            drop(lock_publication(path, lease).await?);
+                            Ok::<(), Error>(())
+                        }));
+                        // On this single-thread runtime the follower reaches its
+                        // first await (open submitted) before we can resume.
+                        ready.await.unwrap();
+                    }
+                    let sibling = task::spawn_blocking(|| 42);
+                    assert_eq!(task::timeout(5.seconds(), sibling).await??, 42);
+                    for follower in &followers {
+                        assert!(!follower.is_finished());
+                    }
+                    let cancelled = followers.pop().unwrap();
+                    cancelled.abort();
+                    assert!(matches!(cancelled.await, Err(e) if e.is_cancelled()));
+                    let work = crate::execution::acquire(Uuid::from_u128(1), "publication").await;
+                    task::timeout(5.seconds(), work.run(move || drop(holder))).await??;
+                    for follower in followers {
+                        task::timeout(5.seconds(), follower).await???;
+                    }
+                    assert_eq!(Arc::strong_count(&lease), 1);
+                    Ok::<(), Error>(())
+                })
+                .await
+            })
+    }
 }

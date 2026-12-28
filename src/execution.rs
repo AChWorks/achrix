@@ -5,6 +5,21 @@ use std::{io::Write, sync::LazyLock, time::Instant};
 use tokio::sync::{Semaphore, SemaphorePermit};
 use uuid::Uuid;
 
+// Lock contention must never park a blocking worker needed by the holder.
+// A cancelled future drops its open file instead of leaving a waiting task.
+pub(crate) async fn wait_for_lock(
+    mut attempt: impl FnMut() -> std::result::Result<(), std::fs::TryLockError>,
+) -> laravel::Result<()> {
+    use laravel::time::ToSpan;
+    loop {
+        match attempt() {
+            Ok(()) => return Ok(()),
+            Err(std::fs::TryLockError::WouldBlock) => laravel::task::sleep(25.milliseconds()).await,
+            Err(std::fs::TryLockError::Error(error)) => return Err(error.into()),
+        }
+    }
+}
+
 static CAPACITY: LazyLock<Semaphore> =
     LazyLock::new(|| Semaphore::new(std::thread::available_parallelism().map_or(1, usize::from)));
 

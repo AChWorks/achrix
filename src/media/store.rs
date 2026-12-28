@@ -22,7 +22,6 @@ use laravel::{
     http::UploadedFile,
     storage::{self, Disk},
     task,
-    time::ToSpan,
 };
 use serde::{Deserialize, Serialize};
 use std::{
@@ -185,16 +184,7 @@ async fn stage_dir(site_lease: std::sync::Arc<File>, root: &Path) -> Result<Stag
         Ok((root, lease, site_lease))
     })
     .await??;
-    // Do not occupy the blocking pool while deliberate maintenance owns
-    // the exclusive lease. Ordinary request cancellation stops this wait.
-    // The poll interval is not an operation timeout or admission ceiling.
-    loop {
-        match lease.try_lock_shared() {
-            Ok(()) => break,
-            Err(TryLockError::WouldBlock) => task::sleep(25.milliseconds()).await,
-            Err(TryLockError::Error(e)) => return Err(e.into()),
-        }
-    }
+    crate::execution::wait_for_lock(|| lease.try_lock_shared()).await?;
     task::spawn_blocking(move || {
         let staging = root.join("media/staging");
         fs::create_dir_all(&staging)?;
