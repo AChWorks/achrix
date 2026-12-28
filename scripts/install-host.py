@@ -2389,8 +2389,9 @@ def runtime_inventory(state, uid, *, remove=False, reviewed=None):
                 inventory[key] = [meta.st_dev, meta.st_ino]
                 if reviewed is not None:
                     native_change = (state.get("purge", {}).get("phase") == "native" and
-                                     (path.parent == HOME / "runtime" and name in
-                                      (".host.lock", ".removing-releases", "transition.json", "last-transition.json")
+                                     (scratch.get(path) == "write"
+                                      or path.parent == HOME / "runtime" and name in
+                                      (".removing-releases", "transition.json", "last-transition.json")
                                       or path.parent.name == ".removing-releases" and
                                       reviewed.get(str(HOME / "runtime/releases" / name)) == inventory[key]))
                     require(native_change or reviewed.get(key, [])[:2] == inventory[key],

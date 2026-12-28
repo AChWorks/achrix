@@ -241,6 +241,36 @@ class FullUninstallTests(unittest.TestCase):
                 os.chown(path, self.account.pw_uid, -1, follow_symlinks=False)
         return runtime
 
+    def test_purge_retry_reconciles_only_native_write_under_original_lock(self):
+        runtime = self.prepare_native()
+        lock = runtime / ".host.lock"
+        lock.touch(mode=0o600)
+        uid = self.account.pw_uid
+        if os.getuid() == 0:
+            os.chown(lock, uid, -1)
+        before = installer.runtime_inventory(self.state, uid)
+        scratch = runtime / installer.source.native_scratch_names(lock.stat())[0]
+        scratch.touch(mode=0o600)
+        scratch.write_bytes(b'{"kind":"remo')
+        if os.getuid() == 0:
+            os.chown(scratch, uid, -1)
+        with self.assertRaisesRegex(installer.InstallError, "Reviewed object changed"):
+            installer.runtime_inventory(self.state, uid, reviewed=before)
+        self.state["purge"] = {"phase": "native"}
+        current = installer.runtime_inventory(self.state, uid, reviewed=before)
+        self.assertIn(str(scratch), current)
+        self.assertTrue(scratch.exists())
+        scratch.chmod(0o644)
+        with self.assertRaisesRegex(installer.InstallError, "Unsafe pending"):
+            installer.runtime_inventory(self.state, uid, reviewed=before)
+        scratch.unlink()
+        lock.rename(self.home.parent / "original-lock")
+        lock.touch(mode=0o600)
+        if os.getuid() == 0:
+            os.chown(lock, uid, -1)
+        with self.assertRaisesRegex(installer.InstallError, "Reviewed object changed"):
+            installer.runtime_inventory(self.state, uid, reviewed=before)
+
     def test_first_apply_uninstall_pins_reviewed_receipt(self):
         runtime = self.prepare_native()
         pending = runtime / "transition.json"
