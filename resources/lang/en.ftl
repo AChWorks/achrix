@@ -645,3 +645,9 @@ overview_chart_empty = Create content to see its publication status.
 overview_read_only = You can read content but cannot edit or publish it.
 site_open = Open
 operations_diagnostics = Diagnostics
+
+avatar_change = Change avatar
+avatar_upload = Choose photo
+avatar_option = Avatar
+avatar_invalid = This image could not be opened. Choose another photo.
+avatar_failed = Your avatar could not be saved. Check your connection and sign-in, then try again.

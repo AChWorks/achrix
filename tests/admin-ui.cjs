@@ -163,7 +163,25 @@ async function run(browser){
         }
         if(process.env.ADMIN_SCREENSHOTS&&[1366,375].includes(width))await page.screenshot({path:process.env.ADMIN_SCREENSHOTS+'/'+screen+'-'+locale+'-'+width+'.png'})
       }
+      if(screen==='sites'){
+        assert.equal(await page.locator('button.admin-site').count(),0,'Single site has no dropdown')
+        current.sites.push({...ctx,id:'other',public_address:'https://site.test/journal',enabled:true,manage_url:management+'?site=other'})
+        await page.reload()
+        await page.locator('.admin-menu-toggle').click()
+        const trigger=page.locator('dialog[open] button.admin-site')
+        await trigger.press('Enter')
+        assert.equal(await page.locator('#mobile-switch-sites a').count(),2)
+        await page.keyboard.press('Escape')
+        assert.equal(await trigger.getAttribute('aria-expanded'),'false')
+        await page.keyboard.press('Escape')
+      }
       if(screen==='overview'){
+        assert.equal(await page.locator('button.admin-site').count(),0)
+        await page.locator('.admin-user .avatar-trigger').click()
+        assert.equal(await page.locator('.avatar-grid button').count(),24)
+        await page.locator('.avatar-grid button').last().click()
+        assert.equal(await page.locator('.avatar-grid button').last().getAttribute('aria-pressed'),'true')
+        await page.keyboard.press('Escape')
         assert.ok(await page.locator('.admin-mobile-site').evaluate(el=>{
           const child=el.querySelector('bdi'),original=child.textContent
           child.textContent='site.test/'+'nested/'.repeat(12)+'final'

@@ -167,6 +167,15 @@ pub(crate) async fn value(conn: &db::Connection, id: Option<&str>) -> Result<Set
         None => Ok(Settings::default()),
     }
 }
+pub(crate) async fn published_title(site: Uuid) -> Result<String> {
+    crate::sites::data::Data::registered(crate::config::topology::Scope::Site(site))
+        .await?
+        .read(async |conn| {
+            let state = store::state(conn).await?;
+            Ok(value(conn, state.settings_revision.as_deref()).await?.title)
+        })
+        .await
+}
 pub(crate) async fn binding(site: Uuid) -> Result<Binding> {
     catalog::find(&site.to_string())
         .await?

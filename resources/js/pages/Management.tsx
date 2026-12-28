@@ -1,3 +1,4 @@
+import {AvatarContext,AvatarEditor,MyAvatar,AccountAvatar} from '../components/avatar'
 import { ReviewDialog, ActionTarget, PageActions, primary, secondary, panel, inputClass, Loading, Status, Empty, Section } from '../components/admin'
 import { Head, Link, router, useForm, usePage } from '@inertiajs/react'
 import { lazy, Suspense, useEffect, useMemo, useRef, useState, type FormEvent, type ReactNode } from 'react'
@@ -5,7 +6,7 @@ import { lazy, Suspense, useEffect, useMemo, useRef, useState, type FormEvent, t
 import type { EditorialProps, Review } from './Editorial'
 import {address,action,request,failureMessage,type Workspace} from '../workspace'
 import {WorkspaceMemory,HistoryRestoration,CurrentHistoryView} from '../components/workspace-memory'
-import { Activity, Eye, EyeOff, Plus, ChevronRight, ChevronDown, ExternalLink, FileText, Files, Globe, Images, LayoutDashboard, LogOut, Menu, Palette, Settings as SettingsIcon, Users, ListChecks, X, type LucideIcon } from 'lucide-react'
+import { Check, Activity, Eye, EyeOff, Plus, ChevronRight, ChevronDown, ExternalLink, FileText, Files, Globe, Images, LayoutDashboard, LogOut, Menu, Palette, Settings as SettingsIcon, Users, ListChecks, X, type LucideIcon } from 'lucide-react'
 import Overview, { type OverviewView } from './Overview'
 import Operations, { type OperationsView } from './Operations'
 import { translator, type Translate, type LanguageSource } from '../language'
@@ -21,6 +22,7 @@ type Navigation = { home: string; accounts: string; settings: string; sign_in: s
 type Props = EditorialProps & {
   locale: string; direction: 'ltr' | 'rtl'; languages: { code: string; name: string }[]; language_sources: LanguageSource[]
   address: string; scope: 'control' | 'site'; screen: string; csrf: string
+  avatar?:string; avatar_owner?:string; account_avatars?:Record<string,string>
   actor?: Actor; selected_address?: string | null; target_kind?: 'control' | 'site'
   navigation: Navigation; login_options?: ('local' | 'shared')[]
   accounts?: Account[]; sites?: Site[]; shared_identities?: Identity[]; creation_id?: string; shared_creation_id?: string; link_creation_id?: string
@@ -194,8 +196,9 @@ function AccountList({ p, t }: { p: Props; t: Translate }) {
           return <tbody key={account.id}>
             <tr>
               <td>
+                <div className="flex items-center gap-2"><AccountAvatar p={p} id={account.id}/>
                 {account.login?<bdi className="whitespace-pre-wrap font-semibold">{account.login}</bdi>:
-                  <span className="font-semibold">{t('account_id')} <bdi>{account.id}</bdi></span>}
+                  <span className="font-semibold">{t('account_id')} <bdi>{account.id}</bdi></span>}</div>
                 <details className="admin-muted mt-1 text-xs">
                   <summary className="cursor-pointer py-1">{t('details')}</summary>
                   {account.login&&<p>{t('account_id')} <bdi>{account.id}</bdi></p>}
@@ -553,18 +556,71 @@ function Switching({p,t}:{p:Props;t:Translate}) {
     <a className={secondary} href={p.navigation.home}>{t('overview')}</a>
   </section></main>
 }
-function SwitchDestinations({p,t}:{p:Props;t:Translate}) {
-  if (!p.switch_destinations?.length) return null
-  return <section className={panel+' space-y-4'} id="switch-sites">
-    <h2 tabIndex={-1} className="scroll-mt-8 text-lg font-semibold">{t('switch_site')}</h2>
-    <div className="divide-y divide-slate-200">{p.switch_destinations.map(site=>
-      <form className="flex flex-wrap items-center justify-between gap-3 py-3" key={site.id} method="post" action={p.navigation.switch_begin}>
-        <input type="hidden" name="_token" value={p.csrf}/><input type="hidden" name="site" value={site.id}/>
-        <span className="admin-icon-tile"><Globe size={18} aria-hidden="true"/></span>
-        <span className="min-w-0 grow basis-48 text-sm [overflow-wrap:anywhere]"><bdi dir="ltr">{site.address}</bdi></span>
-        <button className={secondary} type="submit">{t('switch_site')}</button>
-      </form>)}</div>
-  </section>
+function SiteSwitcher({p,t,mobile,events}:{p:Props;t:Translate;mobile:boolean;events:Pick<React.ComponentProps<typeof Link>,'onSuccess'|'onHttpException'|'onNetworkError'>}){
+  const ctx=p.editorial_context
+  const control=p.scope==='control'
+  const target=ctx?.public_address||p.selected_address||p.address
+  const title=t(control&&!ctx?'control':'current_site')
+  const active=ctx?.site
+  const sites=(p.sites||[]).filter(site=>site.enabled)
+  const shared=p.switch_destinations||[]
+  const enabled=control?sites.length>1:shared.length>0
+  const [open,setOpen]=useState(false)
+  const [titles,setTitles]=useState<Record<string,string>>({})
+  const box=useRef<HTMLDivElement>(null)
+  const trigger=useRef<HTMLButtonElement>(null)
+  const id=mobile?'mobile-switch-sites':'switch-sites'
+  useEffect(()=>{
+    if(!open)return
+    const outside=(e:Event)=>{if(!box.current?.contains(e.target as Node))setOpen(false)}
+    const close=()=>setOpen(false)
+    const drawer=box.current?.closest('dialog')
+    drawer?.addEventListener('close',close)
+    document.addEventListener('pointerdown',outside)
+    document.addEventListener('focusin',outside)
+    const abort=new AbortController()
+    const url=new URL(p.address)
+    url.searchParams.set('action','switch-titles')
+    fetch(url,{signal:abort.signal,cache:'no-store',redirect:'error',headers:{Accept:'application/json'}})
+      .then(r=>r.ok?r.json():{}).then(data=>{if(!abort.signal.aborted)setTitles(data)}).catch(()=>{})
+    return ()=>{
+      abort.abort()
+      drawer?.removeEventListener('close',close)
+      document.removeEventListener('pointerdown',outside)
+      document.removeEventListener('focusin',outside)
+    }
+  },[open,p.address])
+  const label=active&&titles[active]||title
+  const face=<><span className="admin-icon-tile"><Globe size={17} aria-hidden="true"/></span>
+    <span className="min-w-0 flex-1"><strong className="block truncate"><bdi>{label}</bdi></strong>
+    <bdi dir="ltr" className="admin-muted block truncate text-xs">{siteLabel(target)}</bdi></span></>
+  if(!enabled)return <Link {...events} className="admin-site" title={target} href={control||!ctx?p.navigation.home:address(ctx,{view:'overview'})}>{face}</Link>
+  function item(key:string,url:string,current:boolean){
+    const [host,...path]=siteLabel(url).split('/')
+    return <><Globe size={16} aria-hidden="true"/><span className="min-w-0 grow">
+      {titles[key]&&<strong className="block"><bdi>{titles[key]}</bdi></strong>}
+      <bdi className="admin-destination-url" title={url} dir="ltr"><span className="block">{host}</span>{path.length>0&&<span className="block">/{path.join('/')}</span>}</bdi></span>{current&&<Check size={16} aria-hidden="true"/>}</>
+  }
+  return <div className="admin-switch" ref={box} onKeyDown={e=>{
+    if(open&&e.key==='Escape'){e.preventDefault();e.stopPropagation();setOpen(false);trigger.current?.focus()}
+  }}>
+    <button ref={trigger} className="admin-site text-start" title={target} type="button" aria-controls={id} aria-expanded={open}
+      aria-label={t('switch_site')+': '+target} onClick={()=>setOpen(!open)}>
+      {face}<ChevronDown size={15} aria-hidden="true" className={open?'rotate-180':''}/>
+    </button>
+    {open&&<div id={id} className="admin-destinations" role="group" aria-label={t('switch_site')}>
+      {control?sites.map(site=>site.id===active?
+        <div key={site.id} aria-current="true">{item(site.id,site.public_address,true)}</div>:
+        <Link key={site.id} {...events} onClick={()=>setOpen(false)} href={site.manage_url}>{item(site.id,site.public_address,false)}</Link>):
+        <>
+          <div aria-current="true">{item(active!,p.address,true)}</div>
+          {shared.map(site=><form key={site.id} method="post" action={p.navigation.switch_begin}>
+            <input type="hidden" name="_token" value={p.csrf}/><input type="hidden" name="site" value={site.id}/>
+            <button type="submit" aria-label={t('switch_site')+': '+site.address}>{item(site.id,site.address,false)}</button>
+          </form>)}
+        </>}
+    </div>}
+  </div>
 }
 type NavItem = {name:string;href:string;icon:LucideIcon}
 function siteLabel(address:string) {
@@ -686,27 +742,12 @@ function Shell({p,t,children}:{p:Props;t:Translate;children:ReactNode}) {
     return ()=>wide.removeEventListener('change',close)
   },[])
   function navigation(mobile:boolean) {
-    const switchHere=!!p.switch_destinations?.length
-    const siteTitle=t(control&&!ctx?'control':'current_site')
-    const siteContent=<><span className="admin-icon-tile admin-site-avatar" aria-hidden="true">{Array.from(siteLabel(target))[0]?.toLocaleUpperCase(p.locale)}</span>
-      <span className="min-w-0 flex-1">
-        <strong className="block truncate">{switchHere?t('switch_site'):siteTitle}</strong>
-        <bdi dir="ltr" className="admin-muted block truncate text-xs">{siteLabel(target)}</bdi>
-      </span>
-      {(switchHere||control&&admin)&&<ChevronDown size={15} aria-hidden="true" className="shrink-0"/>}
-    </>
     return <aside className="admin-sidebar">
       <div className="flex items-start justify-between gap-2">
         <Link {...navigationEvents} href={p.navigation.home} className="admin-brand"><span className="admin-mark" aria-hidden="true">A</span>AChrix</Link>
         {mobile&&<button type="button" autoFocus className="admin-button admin-secondary" aria-label={t('close')} onClick={()=>drawer.current?.close()}><X size={19} aria-hidden="true"/></button>}
       </div>
-      {switchHere?<button className="admin-site text-start" title={target} type="button" aria-controls="switch-sites"
-        aria-label={t('switch_site')+': '+target} onClick={()=>{
-          drawer.current?.close()
-          document.querySelector<HTMLElement>('#switch-sites h2')?.focus()
-        }}>{siteContent}</button>:
-        <Link {...navigationEvents} className="admin-site" title={target} href={control&&admin?p.navigation.home:overviewUrl}
-          aria-label={siteTitle+': '+target+(control&&admin?' · '+t('sites'):'')}>{siteContent}</Link>}
+      <SiteSwitcher key={routeKey} p={p} t={t} mobile={mobile} events={navigationEvents}/>
       <nav aria-label={t('management')} className="admin-nav">
         {groups.filter(group=>group.items.length>0).map((group,i)=><div key={group.label||i} className="admin-nav-group">
           {group.label&&<p className="admin-nav-label">{t(group.label)}</p>}
@@ -716,7 +757,12 @@ function Shell({p,t,children}:{p:Props;t:Translate;children:ReactNode}) {
       {control&&ctx&&<div className="mt-auto pt-6"><Link {...navigationEvents} className="admin-nav-link" href={p.navigation.home}><Globe size={19} aria-hidden="true"/>{t('back_to_sites')}</Link></div>}
     </aside>
   }
-  return <div className="admin-shell">
+  const [avatar,setAvatar]=useState(p.avatar||'0')
+  const [editingAvatar,editAvatar]=useState(false)
+  useEffect(()=>setAvatar(p.avatar||'0'),[p.avatar])
+  return <AvatarContext.Provider value={{value:avatar,open:()=>editAvatar(true)}}>
+    {editingAvatar&&<AvatarEditor p={p} t={t} initial={avatar} close={()=>editAvatar(false)} save={next=>{setAvatar(next);editAvatar(false)}}/>}
+    <div className="admin-shell">
     {navigation(false)}
     <dialog ref={drawer} className="admin-drawer" aria-label={t('management')} onClick={event=>{if(event.target===event.currentTarget)drawer.current?.close()}}>
       {navigation(true)}
@@ -731,7 +777,7 @@ function Shell({p,t,children}:{p:Props;t:Translate;children:ReactNode}) {
         <div className="admin-top-actions">
           {ctx&&<ViewSite key={JSON.stringify([ctx.site,ctx.actor_key,routeKey])} ctx={ctx} t={t} confirmed={p.overview?.publication?.status==='confirmed'}/>}
           <LanguageSelect p={p} t={t}/>
-          <span className="admin-user"><span className="admin-icon-tile" aria-hidden="true">{Array.from(actor.login)[0]}</span><bdi title={actor.login} className="max-w-32 truncate">{actor.login}</bdi></span>
+          <span className="admin-user"><MyAvatar t={t}/><bdi title={actor.login} className="max-w-32 truncate">{actor.login}</bdi></span>
           <form onSubmit={e=>{e.preventDefault();logout.post(p.navigation.sign_out,{headers:headers(p)})}}><button className="admin-button admin-ghost" aria-label={t('sign_out')} title={t('sign_out')} disabled={logout.processing}><LogOut size={18} aria-hidden="true"/></button></form>
         </div>
       </header>
@@ -752,7 +798,7 @@ function Shell({p,t,children}:{p:Props;t:Translate;children:ReactNode}) {
         </div>
       </main>
     </div>
-  </div>
+  </div></AvatarContext.Provider>
 }
 function Management(p:Props) {
   const query=new URL(usePage().url,window.location.origin).searchParams
@@ -767,9 +813,8 @@ function Management(p:Props) {
     <Head title={t(p.screen)+' · AChrix'}/>
     {p.screen==='overview'&&p.scope==='control'&&!ctx&&!actor.grants.administrator&&<p className="admin-notice">{t('control_limited')}</p>}
     {p.screen==='overview'&&ctx&&p.overview&&<CurrentHistoryView t={t}><Overview ctx={ctx} value={p.overview} locale={p.locale} t={t}/></CurrentHistoryView>}
-    {p.screen==='overview'&&<SwitchDestinations p={p} t={t}/>}
     {p.screen==='overview'&&p.can_associate&&<AssociateAccount p={p} t={t}/>}
-    {p.screen==='overview'&&<details className={panel}><summary className="cursor-pointer font-medium">{t('account')}</summary><div className="mt-3 space-y-2"><p className="text-sm text-slate-600">{t('signed_in_as')}</p><p className="text-lg font-semibold"><bdi className="whitespace-pre-wrap break-all">{actor.login}</bdi></p><p className="text-sm text-slate-600">{t('account_id')} <bdi>{actor.id}</bdi> · {t(actor.kind)}</p><GrantSummary grants={actor.grants} t={t}/></div></details>}
+    {p.screen==='overview'&&<details className={panel}><summary className="cursor-pointer font-medium">{t('account')}</summary><div className="mt-3 space-y-2"><MyAvatar t={t} large/><p className="text-sm text-slate-600">{t('signed_in_as')}</p><p className="text-lg font-semibold"><bdi className="whitespace-pre-wrap break-all">{actor.login}</bdi></p><p className="text-sm text-slate-600">{t('account_id')} <bdi>{actor.id}</bdi> · {t(actor.kind)}</p><GrantSummary grants={actor.grants} t={t}/></div></details>}
     {p.screen==='sites'&&<Sites p={p} t={t}/>}
     {p.screen==='accounts'&&<Accounts key={creationKey(p,'local')??target} p={p} t={t}/>}
     {p.screen==='operations'&&p.operations&&ctx&&<Operations key={[p.operations.site,ctx.actor_key].join(':')} ctx={ctx} value={p.operations} t={t} back={p.navigation.settings} publication={editorialUrl('publication')} />}
