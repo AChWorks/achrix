@@ -93,6 +93,37 @@ def location(path, content):
             f'    location ^~ {literal(path + "/")} {{\n{content}\n    }}']
 
 
+def redirect_hosts(groups):
+    # Do not repurpose an explicit TLS listener on port 80 or infer
+    # an HTTP mapping for nonstandard HTTPS ports.
+    if any(port == 80 for _, port in groups):
+        return []
+    return sorted(host for host, port in groups if port == 443)
+
+
+def http_redirects(groups, addresses):
+    blocks = []
+    for host in redirect_hosts(groups):
+        authority = f'[{host}]' if ':' in host else host
+        require('$' not in authority, "Expected a literal HTTPS authority")
+        target = literal('https://' + authority + '$request_uri')
+        guard = literal('^' + re.escape(authority) + '(?::80)?$')
+        lines = ['server {']
+        for address in addresses:
+            endpoint = f'[{address}]' if ':' in address else address
+            lines.append(f'    listen {endpoint}:80;')
+        lines += [f'    server_name {literal(authority)};',
+                  f'    if ($http_host !~* {guard}) {{ return 404; }}']
+        # Location-level returns let Certbot install exact challenge locations.
+        for path in groups[host, 443].values():
+            lines += location(path, f'        return 308 {target};')
+        if '/' not in groups[host, 443].values():
+            lines.append('    location / { return 404; }')
+        lines.append('}')
+        blocks.append('\n'.join(lines))
+    return blocks
+
+
 def gzip_static_available(nginx, *, runner=subprocess.run):
     """Observe the optional built-in module on the selected native binary.
 
@@ -170,6 +201,7 @@ def render(bindings, backend_port, publication, profile, certificates, listen_ad
             lines.append('    location / { return 404; }')
         lines.append('}')
         result.append('\n'.join(lines))
+    result.extend(http_redirects(groups, addresses))
     return '\n\n'.join(result) + '\n'
 
 
@@ -475,7 +507,142 @@ def native_nginx_argv(argv, publication=None, launcher=None):
     return args
 
 
-def checked_service_configuration(argv, include=None, *, runner=subprocess.run):
+def nginx_glob(pattern, files):
+    # Linux nginx uses libc glob(3), including POSIX character classes.
+    # Match only the native dump. Do not reopen mutable sibling files.
+    import ctypes
+    match = ctypes.CDLL(None).fnmatch
+    match.argtypes = (ctypes.c_char_p, ctypes.c_char_p, ctypes.c_int)
+    match.restype = ctypes.c_int
+    pathname, period = 1, 4  # Linux FNM_PATHNAME | FNM_PERIOD
+    for path in files:
+        if match(os.fsencode(pattern), os.fsencode(path), pathname | period) == 0:
+            yield path
+
+
+def nginx_directives(files, filename, base, owned, visited):
+    """Follow includes in their original context using only the tested -T snapshot."""
+    visited.add(filename)
+    if filename == owned:
+        return
+    # Nginx recognizes comments and opening quotes only between arguments.
+    # Inside a bare argument quotes, hashes and closing braces are literal.
+    words = []
+    tokens = re.compile(r"""
+        \#[^\n]* | [{};] |
+        "(?:[^"\\]|\\.)*" | '(?:[^'\\]|\\.)*' |
+        (?: \\. | \$\{ | [^\s{;\\] )+
+    """, re.VERBOSE | re.DOTALL)
+    for match in tokens.finditer(files[filename]):
+        token = match.group()
+        if token.startswith("#"):
+            continue
+        if token not in (";", "{", "}"):
+            if token[0] in ("'", '"'):
+                token = token[1:-1]
+            words.append(re.sub(r"\\([\\'\"])", r"\1", token))
+            continue
+        if token == ";" and len(words) == 2 and words[0] == "include":
+            pattern = os.path.normpath(base / words[1])
+            if any(c in pattern for c in "*?["):
+                for path in nginx_glob(pattern, files):
+                    yield from nginx_directives(files, path, base, owned, visited)
+            elif pattern in files:
+                yield from nginx_directives(files, pattern, base, owned, visited)
+        else:
+            yield words, token
+        words = []
+
+
+def http_listener_conflicts(dump, owned=None, main=None):
+    """Report only socket facts, never sibling config text or certificate paths."""
+    sections = re.split(rb"(?m)^# configuration file (/[^\n]+):\n", dump)
+    files = {os.path.normpath(os.fsdecode(path)): os.fsdecode(body)
+             for path, body in zip(sections[1::2], sections[2::2])}
+    if not files:
+        return {}
+    # -g can preload configuration files before the main configuration.
+    # Resolve all relative includes against the native configuration prefix.
+    base = Path(main or next(iter(files))).parent
+    def directives():
+        visited = set()
+        for filename in files:
+            if filename not in visited:
+                yield from nginx_directives(files, filename, base, str(owned), visited)
+
+    stack, wildcard, defaults, conflicts = [], set(), set(), {}
+    has_listen = False
+    for fields, mark in directives():
+        if mark == "{":
+            stack.append(fields[0] if fields else "")
+            if stack == ["http", "server"]:
+                has_listen = False
+        elif mark == "}":
+            if stack == ["http", "server"] and not has_listen:
+                wildcard.add("0.0.0.0")
+            if stack:
+                stack.pop()
+        elif (len(stack) == 2 and stack[0] in ("http", "stream", "mail") and stack[1] == "server"
+              and fields[:1] == ["listen"] and len(fields) >= 2):
+            has_listen = True
+            if "udp" in fields[2:] or "quic" in fields[2:]:
+                continue
+            endpoint = fields[1]
+            if endpoint.startswith("unix:"):
+                continue
+            if re.fullmatch(r"[0-9]+(?:-[0-9]+)?", endpoint):
+                address, port = "*", endpoint
+            elif ":" in endpoint and not endpoint.endswith("]"):
+                address, port = endpoint.rsplit(":", 1)
+            else:
+                address, port = endpoint, "80"
+            start, _, end = port.partition("-")
+            if start.isdecimal() and not int(start) <= 80 <= int(end or start):
+                continue
+            family = "::" if address.startswith("[") else "0.0.0.0"
+            if family == "::":
+                address = f"[{ipaddress.IPv6Address(address[1:-1])}]"
+            if stack[0] != "http":
+                conflicts[family] = "non-http"
+                if "ipv6only=off" in fields[2:]:
+                    conflicts["0.0.0.0"] = "non-http"
+            elif {"ssl", "proxy_protocol", "http2", "ipv6only=off"}.intersection(fields[2:]):
+                conflicts[family] = "socket-options"
+                if "ipv6only=off" in fields[2:]:
+                    conflicts["0.0.0.0"] = "socket-options"
+            elif address not in ("*", "0.0.0.0", "[::]"):
+                conflicts.setdefault(family, "address-specific")
+            else:
+                wildcard.add(family)
+                if {"default", "default_server"}.intersection(fields[2:]):
+                    defaults.add(family)
+    for family in wildcard - defaults:
+        conflicts.setdefault(family, "implicit-default")
+    return conflicts
+
+
+def native_dump(dump):
+    """Validate nginx -T boundaries by byte length, without reading sibling files.
+
+    Nginx emits each file verbatim followed by one extra newline. A copied
+    '# configuration file ...:' comment in a body must not become an include.
+    """
+    header = re.compile(rb"(?m)^# configuration file (/[^\n]+):\n")
+    position, parts = 0, []
+    while position < len(dump):
+        marker = header.match(dump, position)
+        if not marker:
+            raise ValueError("Invalid configuration boundary")
+        end = marker.end() + os.stat(marker[1]).st_size
+        if dump[end:end+1] != b"\n":
+            raise ValueError("Configuration changed during inspection")
+        parts.append(marker[0])
+        parts.append(header.sub(b"# copied configuration comment\n", dump[marker.end():end+1]))
+        position = end + 1
+    return b"".join(parts)
+
+
+def checked_service_configuration(argv, include=None, *, runner=subprocess.run, parse_dump=native_dump):
     """Check the full observed native configuration and the exact include.
 
     The complete nginx -T output stays local; unrelated vhosts can contain
@@ -483,14 +650,31 @@ def checked_service_configuration(argv, include=None, *, runner=subprocess.run):
     """
     argv = native_nginx_argv(argv)
     try:
-        result = runner([*argv, "-T"], capture_output=True, check=False)
+        # Keep native syntax diagnostics so the root is available even with -g includes.
+        flags = []
+        options = iter(argv)
+        for option in options:
+            if option != "-q":
+                flags.append(option)
+                if option in ("-p", "-c", "-g", "-e"):
+                    flags.append(next(options))
+        result = runner([*flags, "-T"], capture_output=True, check=False)
     except OSError:
         return {"state": "check-unavailable", "include_loaded": False,
                 "shared_configuration_verified": False, "activation_verified": False}
     observation = configuration_observation(result)
+    if observation["state"] == "candidate-config-verified":
+        try:
+            result.stdout = parse_dump(result.stdout)
+        except (OSError, ValueError):
+            return {**observation, "state": "configuration-changed", "include_loaded": False,
+                    "activation_verified": False}
     main = next((os.fsdecode(line[len(b"# configuration file "):-1])
                  for line in (result.stdout or b"").splitlines()
                  if line.startswith(b"# configuration file /") and line.endswith(b":")), None)
+    root = re.search(rb"(?m)^nginx: the configuration file (/[^\n]+) syntax is ok$", result.stderr or b"")
+    if root:
+        main = os.fsdecode(root[1])
     loaded = None
     if include is not None:
         expected = os.fsencode(str(Path(include).absolute()))
@@ -499,7 +683,8 @@ def checked_service_configuration(argv, include=None, *, runner=subprocess.run):
         if not loaded and observation["state"] == "candidate-config-verified":
             observation["state"] = "candidate-include-not-loaded"
     verified = observation["state"] == "candidate-config-verified" and loaded is not False
-    return {**observation, "main_config": main, "include_loaded": loaded, "shared_configuration_verified": verified,
+    return {**observation, "http_conflicts": http_listener_conflicts(result.stdout or b"", include, main) if verified else {},
+            "main_config": main, "include_loaded": loaded, "shared_configuration_verified": verified,
             "activation_verified": False}
 
 
@@ -640,7 +825,12 @@ def configuration_observation(result):
     missing_njs = any(b'unknown directive "js_import"' in line or
                       b'unknown directive "js_var"' in line or b'unknown directive "js_content"' in line
                       for line in diagnostics)
-    return {"state": state, "exit_code": result.returncode,
+    # Only native hostname and socket syntax may survive rollback, never raw diagnostics.
+    duplicates = sorted({os.fsdecode(name + b" on " + endpoint)
+                         for name, endpoint in re.findall(
+                             rb'conflicting server name "([a-z0-9.*_:\[\]-]+)" on ([0-9a-f.:\[\]]+), ignored',
+                             (result.stderr or b"").lower())})
+    return {"state": state, "exit_code": result.returncode, "duplicate_listeners": duplicates,
             "ignored_server_name": ignored_server, "njs_unavailable": missing_njs,
             "shared_configuration_verified": False}
 
@@ -690,8 +880,11 @@ def plan(bindings, backend_port, publication, profile, certificates, listen_addr
     origins = sorted({binding(bindings[channel + "_url"])[:2]
                       for channel in ("public", "management")})
     dns = [resolve_origin(host, port, expected_dns) for host, port in origins]
+    ports = {p for _, p in origins}
+    if redirect_hosts(origins):
+        ports.add(80)
     listeners = [listen_observation(address, port)
-                 for address in addresses for port in sorted({p for _, p in origins})]
+                 for address in addresses for port in sorted(ports)]
     certificates_review = []
     for host in sorted({h for h, _ in origins}):
         material = certificates.get(host)
