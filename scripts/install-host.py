@@ -1847,6 +1847,7 @@ def apply_direct_activation(state, state_path):
             print("The retained native service is not currently verified; restarting it may affect sibling virtual hosts.")
             if not confirm("Restart the reviewed native service?"):
                 raise InstallCancelled("Native ingress restart declined")
+            check_http_owners(unit, record["configuration"])
             execute(["systemctl", "restart", unit])
             observation = service_readers(record)
         require(observation["complete_inventory_verified"],

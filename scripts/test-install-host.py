@@ -2304,6 +2304,17 @@ class RefreshActivationTests(unittest.TestCase):
         self.assertEqual(self.restarts, 0)
         self.assertEqual(json.loads(self.path.read_text())["public_url"], "https://site.test/news")
 
+    def test_configured_recovery_rechecks_ownership_after_consent(self):
+        self.assertTrue(self.apply()["complete_inventory_verified"])
+        restarts = self.restarts
+        with patch.object(installer, "direct_reader_observation", return_value={"complete_inventory_verified": False}), \
+                patch.object(installer, "confirm", return_value=True), \
+                patch.object(installer, "check_http_owners", side_effect=installer.InstallError("port taken")):
+            with self.assertRaisesRegex(installer.InstallError, "port taken"):
+                self.apply()
+        self.assertEqual(self.restarts, restarts)
+        self.assert_candidate()
+
     def test_refresh_activates_once_and_exact_reentry_does_not_restart(self):
         self.assertTrue(self.apply()["complete_inventory_verified"])
         self.assert_candidate()
