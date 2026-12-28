@@ -159,3 +159,26 @@ button:disabled { cursor: not-allowed; opacity: .65; }
 .admin-theme-workspace { grid-template-columns: minmax(0,1fr); }
 .admin-theme-tab[aria-pressed="true"] { background:var(--admin-brand-soft);color:var(--admin-brand);border-color:#bddbcc; }
 @media(min-width:80rem) { .admin-theme-workspace-with-sidebar { grid-template-columns:minmax(0,1fr) minmax(16rem,20rem); } }
+
+/* Account rows, settings groups and observed site status */
+.admin-auth-brand { padding-block-end: 0; }
+.admin-account-workspace { container-type: inline-size; }
+.admin-accounts { table-layout: fixed; overflow-wrap: anywhere; }
+.admin-accounts tbody + tbody { border-block-start: 1px solid var(--admin-line); }
+.admin-accounts th:first-child { width: 23%; }
+.admin-accounts th:nth-child(2) { width: 16%; }
+.admin-accounts th:last-child { width: 21%; }
+.admin-settings-groups { justify-content: flex-start; gap: .25rem; padding-block: .625rem; }
+.admin-settings-groups button:hover { background: var(--admin-canvas); }
+.admin-settings-groups button[aria-pressed=true] { background: var(--admin-brand-soft); color: var(--admin-brand); border-color: var(--admin-brand); }
+.admin-facts > div { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: .5rem; padding-block: .75rem; }
+.admin-facts > div:first-child { padding-block-start: 0; }
+.admin-facts > div + div { border-block-start: 1px solid var(--admin-line); }
+.admin-facts dd { min-width: 0; max-width: 100%; }
+@container (max-width: 48rem) {
+  .admin-accounts, .admin-accounts tbody { display: block; }
+  .admin-accounts thead { position: absolute; clip-path: inset(50%); width: 1px; height: 1px; overflow: hidden; }
+  .admin-accounts tr { display: grid; padding: 1rem; gap: .5rem; }
+  .admin-accounts tr + tr { padding-block-start: 0; }
+  .admin-accounts td { min-width: 0; padding: 0; border: 0; }
+}

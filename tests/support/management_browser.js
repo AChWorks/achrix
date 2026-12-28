@@ -256,6 +256,9 @@ async function checkManagementBrowser(page, context, { management, control, publ
     await checkPublicSettingsBrowser(page);
 
     await page.getByRole("link",{name:"Accounts",exact:true}).click();
+    const create=page.getByRole("button",{name:"Create account",exact:true,expanded:false});
+    await create.focus();
+    await page.keyboard.press("Enter");
     const local=accountForm("local-create");
     const localPassword="  synthetic browser local password  ";
     const localName="browser-recovery-local";
@@ -308,7 +311,7 @@ async function checkManagementBrowser(page, context, { management, control, publ
     await fillPassword("local-create",localPassword);
     await interrupted("create-local",local,"Create account");
     await remount(local);
-    const driftRow=accountRows().locator("div.py-3").filter({has:page.getByText(driftName,{exact:true})});
+    const driftRow=accountRows().locator("tbody").filter({has:page.getByText(driftName,{exact:true})});
     await driftRow.getByRole("button",{name:"Edit permissions",exact:true}).click();
     await driftRow.getByLabel("Edit drafts",{exact:true}).check();
     await driftRow.getByRole("button",{name:"Save",exact:true}).click();
@@ -374,6 +377,7 @@ async function checkManagementBrowser(page, context, { management, control, publ
     console.log("PASS: mobile selected-site identity, long addresses and actual field/focus contrast in both locales");
     console.log("PASS: actual nested login, member navigation, separate Control login and one selected-site view");
 
+    await page.getByRole("button",{name:"Create shared identity",exact:true,expanded:false}).click();
     const shared=accountForm("shared-create");
     const sharedName="browser-recovery-shared";
     const sharedPassword="synthetic browser shared password";
@@ -396,6 +400,7 @@ async function checkManagementBrowser(page, context, { management, control, publ
     check(await page.locator("#link-identity option").filter({hasText:sharedName}).count()===1,"No duplicate shared identity");
     console.log("PASS: browser shared identity interrupted acknowledgement, installation scope, remount, exact password retry and retained identity");
 
+    await page.getByRole("button",{name:"Link a shared identity to this site",exact:true,expanded:false}).click();
     const linked=linkForm();
     await page.locator("#link-identity").selectOption(sharedId);
     const linkId=await interrupted("create-linked",linked,"Link a shared identity to this site");
@@ -454,6 +459,9 @@ async function checkLinkedBrowser(page, context, a, b, control) {
         await page.getByRole("button",{name:"Sign out",exact:true}).waitFor();
     };
     const switchTo=async(address)=>{
+        const selector=page.locator(".admin-shell > .admin-sidebar button.admin-site");
+        await selector.press("Enter");
+        check(await page.locator("#switch-sites h2").evaluate(el=>el===document.activeElement),"Site selector focuses authorized destinations");
         const destination=page.locator("form").filter({has:page.getByText(address,{exact:true})});
         await destination.getByRole("button",{name:"Switch site",exact:true}).click();
         await page.waitForURL(u=>u.origin===new URL(address).origin&&u.pathname===new URL(address).pathname&&!u.searchParams.has("action")&&!u.hash);
@@ -530,8 +538,28 @@ async function checkPublicSettingsBrowser(page) {
     // The textarea's retained default text can participate in the label
     // text read by getByLabel. Locate the associated accessible textbox.
     await page.getByRole("textbox",{name:/^Site description/}).fill("Versioned public description");
+    const visits=[];
+    const observe=request=>{if(request.isNavigationRequest()||request.headers()["x-inertia"])visits.push(request.method())};
+    page.on("request",observe);
+    await button("Sessions").focus();
+    await page.keyboard.press("Enter");
+    await page.getByLabel("Use installation default",{exact:true}).waitFor();
+    page.off("request",observe);
+    check(!visits.length,"Switching to Sessions stays local");
+    await button("Save").click();
+    await page.getByText("Settings saved.",{exact:true}).waitFor();
+    page.on("request",observe);
+    await button("General").click();
+    check(await page.getByLabel("Site title",{exact:true}).inputValue()==="Browser public settings","Session policy is separate and retains the public draft");
+    await button("Discovery").click();
     await page.getByLabel("Opt out of GPTBot training crawling",{exact:true}).check();
+    await button("Navigation").click();
     await button("Add link").click();
+    await button("General").click();
+    await button("Save settings draft").click();
+    await page.waitForFunction(()=>document.activeElement?.closest("[data-navigation]"));
+    page.off("request",observe);
+    check(!visits.length,"Settings groups and validation stay local");
     await page.getByLabel("Link label",{exact:true}).last().fill("Sample navigation");
     await page.getByLabel("Link address",{exact:true}).last().fill("/fixture-publication");
     await button("Save settings draft").click();

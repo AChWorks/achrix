@@ -1,11 +1,11 @@
-import { primary, secondary, panel, inputClass, Loading } from '../components/admin'
+import { primary, secondary, panel, inputClass, Loading, Status, Empty, Section } from '../components/admin'
 import { Head, Link, router, useForm, usePage } from '@inertiajs/react'
 import { lazy, Suspense, useEffect, useMemo, useRef, useState, type FormEvent, type ReactNode } from 'react'
 
 import type { EditorialProps } from './Editorial'
 import {address} from '../workspace'
 import {WorkspaceMemory,HistoryRestoration,CurrentHistoryView} from '../components/workspace-memory'
-import { Activity, ChevronDown, ExternalLink, FileText, Files, Globe, Images, LayoutDashboard, LogOut, Menu, Palette, Settings as SettingsIcon, Users, ListChecks, X, type LucideIcon } from 'lucide-react'
+import { Activity, Eye, EyeOff, Plus, ChevronDown, ExternalLink, FileText, Files, Globe, Images, LayoutDashboard, LogOut, Menu, Palette, Settings as SettingsIcon, Users, ListChecks, X, type LucideIcon } from 'lucide-react'
 import Overview, { type OverviewView } from './Overview'
 import Operations, { type OperationsView } from './Operations'
 import { translator, type Translate, type LanguageSource } from '../language'
@@ -37,10 +37,11 @@ function Field({ id, label, children }: { id: string; label: string; children: R
 }
 function PasswordField({ id, label, value, change, t, autoComplete }: { id: string; label: string; value: string; change: (s: string) => void; t: Translate; autoComplete: string }) {
   const [visible, setVisible] = useState(false)
+  const Icon=visible?EyeOff:Eye
   return <Field id={id} label={label}>
-    <div className="flex items-stretch rounded-lg border admin-field-boundary bg-white shadow-sm focus-within:ring-1 focus-within:ring-slate-500">
-      <input className="min-w-0 flex-1 rounded-s-lg px-3 py-2.5 text-slate-900" id={id} type={visible ? 'text' : 'password'} dir="auto" autoComplete={autoComplete} value={value} onChange={(event) => change(event.target.value)} required />
-      <button className="shrink-0 rounded-e-lg px-3 text-xs font-medium text-slate-700 hover:bg-slate-100" type="button" aria-pressed={visible} aria-label={t(visible ? 'hide_password' : 'show_password')} onClick={() => setVisible(!visible)}>{t(visible ? 'hide_password' : 'show_password')}</button>
+    <div className="flex items-stretch rounded-lg border admin-field-boundary bg-white focus-within:border-[var(--admin-focus)]">
+      <input className="min-w-0 flex-1 rounded-s-lg px-3 py-2.5 text-sm text-slate-900" id={id} type={visible ? 'text' : 'password'} dir="auto" autoComplete={autoComplete} value={value} onChange={(event) => change(event.target.value)} required />
+      <button className="shrink-0 rounded-e-lg px-3 text-xs font-medium text-slate-700 hover:bg-slate-100" type="button" title={t(visible ? 'hide_password' : 'show_password')} aria-label={t(visible ? 'hide_password' : 'show_password')} onClick={() => setVisible(!visible)}><Icon size={18} aria-hidden="true"/></button>
     </div>
   </Field>
 }
@@ -70,19 +71,19 @@ function Login({ p, t }: { p: Props; t: Translate }) {
   }
   return <main className="flex min-h-dvh flex-col items-center justify-center gap-5 p-4 sm:p-8">
     <div className="w-full max-w-md space-y-5">
-      <header className="text-center">
-        <div className="admin-mark mx-auto mb-3" aria-hidden="true">A</div>
-        <p className="text-2xl font-semibold tracking-tight">AChrix</p>
-        <h1 className="mt-2 text-lg font-medium">{t(p.scope === 'control' ? 'sign_in_to_control' : 'sign_in_to_site')}</h1>
-        <p className="mt-1 break-all text-sm text-slate-500" dir="ltr">{p.address}</p>
-      </header>
+      <Head title={t('sign_in')+' · AChrix'}/>
+      <div className="admin-brand admin-auth-brand justify-center" dir="ltr"><span className="admin-mark" aria-hidden="true">A</span>AChrix</div>
       <section className={panel + ' space-y-5'}>
+        <header className="text-center">
+          <h1 className="text-xl font-semibold">{t(p.scope==='control'?'sign_in_to_control':'sign_in_to_site')}</h1>
+          <p className="admin-muted mt-1 text-sm [overflow-wrap:anywhere]" dir="ltr">{p.address}</p>
+        </header>
         <Feedback p={p} t={t} />
         <form onSubmit={submit} className="space-y-5">
+          {options.length > 1 && <Field id="login-type" label={t('account_type')}><select className={inputClass} id="login-type" required value={form.data.namespace} onChange={(e) => form.setData('namespace', e.target.value)}><option value="">{t('select_account_type')}</option>{options.map((option) => <option key={option} value={option}>{t(option)}</option>)}</select></Field>}
           <Field id="login-username" label={t('username')}><input id="login-username" className={inputClass} dir="auto" autoComplete="username" value={form.data.login} onChange={(e) => form.setData('login', e.target.value)} required /></Field>
           <PasswordField id="login-password" label={t('password')} value={form.data.password} change={(value) => form.setData('password', value)} t={t} autoComplete="current-password" />
-          {options.length > 1 && <Field id="login-type" label={t('account_type')}><select className={inputClass} id="login-type" required value={form.data.namespace} onChange={(e) => form.setData('namespace', e.target.value)}><option value="">{t('select_account_type')}</option>{options.map((option) => <option key={option} value={option}>{t(option)}</option>)}</select></Field>}
-          <button disabled={form.processing} type="submit" className={primary + ' w-full'}>{t('sign_in')}</button>
+          <button disabled={form.processing} type="submit" className={primary + ' w-full'}>{t(form.processing?'signing_in':'sign_in')}</button>
         </form>
       </section>
       <div className="flex justify-center"><LanguageSelect p={p} t={t}/></div>
@@ -90,9 +91,9 @@ function Login({ p, t }: { p: Props; t: Translate }) {
   </main>
 }
 function GrantFields({ prefix, value, change, t, disabled, site }: { prefix: string; value: Grants; change: (g: Grants) => void; t: Translate; disabled?: boolean; site: boolean }) {
-  return <fieldset className="space-y-2" disabled={disabled}>
+  return <fieldset className="grid min-w-0 gap-2 sm:grid-cols-2" disabled={disabled}>
     <legend className="mb-1 text-sm font-medium">{t('permissions')}</legend>
-    {(['administrator','content_read','draft_edit','theme_author'] as const).filter(key=>site||key!=='theme_author').map((key) => <label className="flex items-center gap-2 text-sm" key={key} htmlFor={prefix + '-' + key}><input type="checkbox" id={prefix + '-' + key} className="size-4 accent-slate-800" checked={key !== 'administrator' && value.administrator ? true : value[key]} disabled={key !== 'administrator' && value.administrator} onChange={(event) => change({...value, [key]:event.target.checked})} />{t(key === 'content_read' ? 'read_content' : key === 'draft_edit' ? 'edit_drafts' : key)}</label>)}
+    {(['administrator','content_read','draft_edit','theme_author'] as const).filter(key=>site||key!=='theme_author').map((key) => <label className="flex items-center gap-2 text-sm" key={key} htmlFor={prefix + '-' + key}><input type="checkbox" id={prefix + '-' + key} className="size-4 shrink-0 accent-[var(--admin-brand)]" checked={key !== 'administrator' && value.administrator ? true : value[key]} disabled={key !== 'administrator' && value.administrator} onChange={(event) => change({...value, [key]:event.target.checked})} />{t(key === 'content_read' ? 'read_content' : key === 'draft_edit' ? 'edit_drafts' : key)}</label>)}
   </fieldset>
 }
 function GrantSummary({ grants, t }: { grants: Grants; t: Translate }) {
@@ -102,19 +103,19 @@ function GrantSummary({ grants, t }: { grants: Grants; t: Translate }) {
 const member: Grants = {administrator:false,content_read:true,draft_edit:false,theme_author:false}
 function AccountEditor({ p, t, account, close }: { p: Props; t: Translate; account: Account; close: () => void }) {
   const form = useForm({account_id: account.id, ...account.grants})
-  return <form className="mt-3 space-y-3 rounded-lg bg-slate-50 p-4" onSubmit={(e) => {
+  return <form className="space-y-3 rounded-lg bg-slate-50 p-4" onSubmit={(e) => {
     e.preventDefault()
     form.post(p.navigation.set_grants, { headers: headers(p), preserveScroll:true, onSuccess: (page) => { if (page.props.notice === 'grants_saved') close() } })
   }}>
     <GrantFields site={p.target_kind==='site'} prefix={'grant-'+account.id} value={form.data} change={(g) => form.setData({...form.data,...g})} t={t} />
-    <div className="flex flex-wrap gap-2"><button className={primary} disabled={form.processing}>{t('save')}</button><button className={secondary} type="button" onClick={close}>{t('close')}</button></div>
+    <div className="flex flex-wrap gap-2"><button className={primary} disabled={form.processing}>{t(form.processing?'saving':'save')}</button><button className={secondary} type="button" onClick={close}>{t('close')}</button></div>
   </form>
 }
 function RecoverAccount({p,t,account,close}:{p:Props;t:Translate;account:Account;close:()=>void}) {
   const identities=(p.shared_identities||[]).filter(i=>i.enabled&&!p.accounts?.some(a=>a.kind==='shared'&&a.credential_id===i.id))
   const form=useForm({account_id:account.id,epoch:account.epoch,shared_id:'',confirmed:false})
   const [uncertain,setUncertain]=useState(false)
-  return <form className="mt-4 rounded-lg border border-slate-200 bg-slate-50 p-4 space-y-4" onSubmit={e=>{
+  return <form className="rounded-lg border border-slate-200 bg-slate-50 p-4 space-y-4" onSubmit={e=>{
     e.preventDefault()
     if(uncertain||!form.data.confirmed)return
     form.post(p.navigation.recover_shared,{
@@ -134,7 +135,7 @@ function RecoverAccount({p,t,account,close}:{p:Props;t:Translate;account:Account
     <p className="text-sm text-slate-600">{t('recovery_help')}</p>
     {uncertain?<><p role="status" className="text-sm">{t('request_failed')}</p><button type="button" className={secondary} onClick={()=>router.get(p.navigation.accounts,{}, {preserveScroll:true,preserveState:false})}>{t('review_accounts')}</button></>:
       identities.length?<><Field id={'recover-'+account.id} label={t('shared_identities')}><select id={'recover-'+account.id} className={inputClass} required value={form.data.shared_id} onChange={e=>form.setData({...form.data,shared_id:e.target.value,confirmed:false})}><option value="">{t('choose_identity')}</option>{identities.map(i=><option key={i.id} value={i.id}>{i.login}</option>)}</select></Field>
-      <label className="flex items-start gap-2 text-sm"><input className="mt-1 size-4 accent-slate-800" type="checkbox" checked={form.data.confirmed} onChange={e=>form.setData('confirmed',e.target.checked)} required/>{t('confirm_recovery')}</label>
+      <label className="flex items-start gap-2 text-sm"><input className="mt-1 size-4 shrink-0 accent-[var(--admin-brand)]" type="checkbox" checked={form.data.confirmed} onChange={e=>form.setData('confirmed',e.target.checked)} required/>{t('confirm_recovery')}</label>
       <button type="submit" className={primary} disabled={form.processing||!form.data.confirmed||!form.data.shared_id}>{t('recover_account')}</button></>:<p className="text-sm">{t('no_identities')}</p>}
     <button type="button" className={secondary} onClick={close} disabled={form.processing}>{t('close')}</button>
   </form>
@@ -167,7 +168,7 @@ function AssociateAccount({p,t}:{p:Props;t:Translate}) {
         <><PasswordField id="associate-current" label={t('local_password')} value={form.data.current_password} change={s=>form.setData('current_password',s)} t={t} autoComplete="current-password"/>
         <Field id="associate-login" label={t('shared_username')}><input id="associate-login" className={inputClass} dir="auto" required autoComplete="username" value={form.data.login} onChange={e=>form.setData({...form.data,login:e.target.value,confirmed:false})}/></Field>
         <PasswordField id="associate-password" label={t('shared_password')} value={form.data.password} change={s=>form.setData('password',s)} t={t} autoComplete="current-password"/>
-        <label className="flex items-start gap-2 text-sm"><input type="checkbox" className="mt-1 size-4 accent-slate-800" required checked={form.data.confirmed} onChange={e=>form.setData('confirmed',e.target.checked)}/>{t('confirm_association')}</label>
+        <label className="flex items-start gap-2 text-sm"><input type="checkbox" className="mt-1 size-4 shrink-0 accent-[var(--admin-brand)]" required checked={form.data.confirmed} onChange={e=>form.setData('confirmed',e.target.checked)}/>{t('confirm_association')}</label>
         <p className="text-xs text-slate-600">{t('association_uncertain')}</p>
         <button type="submit" className={primary} disabled={form.processing||!form.data.confirmed}>{t('associate_account')}</button></>}
         <button type="button" className={secondary} disabled={form.processing} onClick={()=>{form.reset();setOpen(false);setUncertain(false)}}>{t('close')}</button>
@@ -177,24 +178,60 @@ function AssociateAccount({p,t}:{p:Props;t:Translate}) {
 function AccountList({ p, t }: { p: Props; t: Translate }) {
   const [editing,setEditing] = useState<string|null>(null)
   const [recovering,setRecovering] = useState<string|null>(null)
-  return <section className={panel}>
-    <h2 className="mb-4 text-lg font-semibold">{t('accounts')}</h2>
-    {!p.accounts?.length ? <p className="text-slate-500">{t('no_accounts')}</p> : <div className="divide-y divide-slate-200">
-      {p.accounts.map((account) => <div className="py-3" key={account.id}>
-        <div className="flex flex-wrap items-center justify-between gap-3">
-          <div className="min-w-0"><p className="font-medium"><bdi className="whitespace-pre-wrap break-all">{account.login || t('unlinked')}</bdi></p><p className="text-sm text-slate-500">{t(account.kind)} · {t('account_id')} <bdi>{account.id}</bdi></p></div>
-          <div className="text-sm text-slate-700"><p>{t(account.enabled ? 'active':'disabled')}{!account.credential_enabled && ' · '+t('credential_disabled')}</p><GrantSummary grants={account.grants} t={t} /></div>
-          <div className="flex flex-wrap gap-2">
-            <button type="button" className={secondary+' text-sm'} onClick={() => {setRecovering(null);setEditing(editing===account.id?null:account.id)}} aria-expanded={editing===account.id}>{t('edit_grants')}</button>
-            {account.kind==='unlinked'&&p.scope==='control'&&p.target_kind==='site'&&<button type="button" className={secondary+' text-sm'} onClick={()=>{setEditing(null);setRecovering(recovering===account.id?null:account.id)}} aria-expanded={recovering===account.id}>{t('recover_account')}</button>}
-          </div>
-        </div>
-        {editing===account.id && <AccountEditor p={p} t={t} account={account} close={()=>setEditing(null)}/>}
-        {recovering===account.id&&account.kind==='unlinked'&&<RecoverAccount key={account.id+':'+account.epoch} p={p} t={t} account={account} close={()=>setRecovering(null)}/>}
-      </div>)}
-    </div>}
-  </section>
+  const opener=useRef<HTMLButtonElement|null>(null)
+  function close(){
+    setEditing(null)
+    setRecovering(null)
+    opener.current?.focus()
+  }
+  return <Section title={t('accounts')}>
+    {!p.accounts?.length?<Empty>{t('no_accounts')}</Empty>:
+      <table className="admin-table admin-accounts" aria-label={t('accounts')}>
+        <thead><tr>{['username','account_type','permissions','status','account_actions'].map(key=><th key={key} scope="col">{t(key)}</th>)}</tr></thead>
+        {p.accounts.map(account=>{
+          const edit=editing===account.id
+          const recover=recovering===account.id&&account.kind==='unlinked'
+          return <tbody key={account.id}>
+            <tr>
+              <td>
+                {account.login?<bdi className="whitespace-pre-wrap font-semibold">{account.login}</bdi>:
+                  <span className="font-semibold">{t('account_id')} <bdi>{account.id}</bdi></span>}
+                <details className="admin-muted mt-1 text-xs">
+                  <summary className="cursor-pointer py-1">{t('details')}</summary>
+                  {account.login&&<p>{t('account_id')} <bdi>{account.id}</bdi></p>}
+                  <p>{t('account_epoch')} <bdi>{account.epoch}</bdi></p>
+                </details>
+              </td>
+              <td>{t(account.kind)}</td>
+              <td><GrantSummary grants={account.grants} t={t}/></td>
+              <td><div className="flex flex-wrap gap-1">
+                <Status tone={account.enabled&&account.credential_enabled?'success':'neutral'}>{t(account.enabled?'active':'disabled')}</Status>
+                {!account.credential_enabled&&<Status tone="warning">{t('credential_disabled')}</Status>}
+              </div></td>
+              <td><div className="flex flex-wrap gap-2">
+                <button type="button" className={secondary} aria-expanded={edit} onClick={event=>{
+                  opener.current=event.currentTarget
+                  setRecovering(null)
+                  setEditing(edit?null:account.id)
+                }}>{t('edit_grants')}</button>
+                {account.kind==='unlinked'&&p.scope==='control'&&p.target_kind==='site'&&
+                  <button type="button" className={secondary} aria-expanded={recover} onClick={event=>{
+                    opener.current=event.currentTarget
+                    setEditing(null)
+                    setRecovering(recover?null:account.id)
+                  }}>{t('recover_account')}</button>}
+              </div></td>
+            </tr>
+            {(edit||recover)&&<tr><td colSpan={5}>
+              {edit?<AccountEditor p={p} t={t} account={account} close={close}/>:
+                <RecoverAccount key={account.id+':'+account.epoch} p={p} t={t} account={account} close={close}/>}
+            </td></tr>}
+          </tbody>
+        })}
+      </table>}
+  </Section>
 }
+
 type CreationKind = 'local' | 'shared' | 'linked'
 type CreationIntent = Grants & {creation_id:string; login:string; shared_id:string}
 type CreationDraft = CreationIntent & {password:string; password_confirmation:string}
@@ -369,10 +406,10 @@ function useCreation(p:Props,kind:CreationKind) {
   return {data,change,processing,pending,message,submit,startNew}
 }
 function CreationFeedback({form,t,kind}:{form:ReturnType<typeof useCreation>;t:Translate;kind:CreationKind}) {
-  if(form.processing)return null
+  if(form.processing)return <p role="status" className="admin-muted text-sm">{t('saving')}</p>
   return <>
     {form.message&&form.message!=='request_failed'&&<p role="alert" className="text-sm text-red-900">{t(form.message)}</p>}
-    {form.pending&&<p role="status" className="text-sm text-slate-700">{t('request_failed')}{kind!=='linked'&&' '+t('retry_password')}</p>}
+    {form.pending&&<p role="status" className="admin-notice admin-notice-warning">{t('request_failed')}{kind!=='linked'&&' '+t('retry_password')}</p>}
   </>
 }
 function CreationButtons({form,t,label}:{form:ReturnType<typeof useCreation>;t:Translate;label:string}) {
@@ -391,9 +428,11 @@ function CreateAccount({ p,t,shared=false }: { p:Props;t:Translate;shared?:boole
     <CreationFeedback form={form} t={t} kind={kind}/>
     <form className="space-y-4" onSubmit={form.submit}>
       <Field id={prefix+'-login'} label={t('username')}><input className={inputClass} dir="auto" autoComplete="off" id={prefix+'-login'} required disabled={form.processing||!!form.pending} value={form.data.login} onChange={(e)=>form.change({login:e.target.value})}/></Field>
-      <PasswordField id={prefix+'-password'} label={t('password')} value={form.data.password} change={(s)=>form.change({password:s})} t={t} autoComplete="new-password"/>
+      <div className="grid gap-4 md:grid-cols-2">
+        <PasswordField id={prefix+'-password'} label={t('password')} value={form.data.password} change={(s)=>form.change({password:s})} t={t} autoComplete="new-password"/>
+        <PasswordField id={prefix+'-confirm'} label={t('confirm_password')} value={form.data.password_confirmation} change={(s)=>form.change({password_confirmation:s})} t={t} autoComplete="new-password"/>
+      </div>
       <p className="text-xs text-slate-600">{t('password_requirements')}</p>
-      <PasswordField id={prefix+'-confirm'} label={t('confirm_password')} value={form.data.password_confirmation} change={(s)=>form.change({password_confirmation:s})} t={t} autoComplete="new-password"/>
       {!shared&&<GrantFields site={p.target_kind==='site'} prefix={prefix} value={form.data} change={form.change} t={t} disabled={form.processing||!!form.pending}/>}
       <CreationButtons form={form} t={t} label={shared?'create_shared_identity':'create_account'}/>
     </form>
@@ -414,40 +453,77 @@ function LinkIdentity({ p,t }: { p:Props;t:Translate }) {
   </section>
 }
 function Accounts({p,t}:{p:Props;t:Translate}) {
-  return <div className="space-y-5">
+  const site=p.target_kind==='site'
+  const actions:CreationKind[]=p.scope!=='control'?['local']:site?['local','linked','shared']:['local','shared']
+  const labels={local:'create_account',linked:'link_shared_identity',shared:'create_shared_identity'}
+  // Keep each form mounted. More than one kind can have an unresolved receipt.
+  const [expanded,setExpanded]=useState(()=>actions.filter(kind=>readPending(creationKey(p,kind)!)))
+  return <div className="admin-account-workspace space-y-4">
+    <div className="admin-editor-actions">
+      <p className="admin-muted text-sm">{t(site?'accounts_site_help':'accounts_control_help')}</p>
+      <div className="flex flex-wrap gap-2">
+        {actions.map(kind=><button type="button" key={kind} aria-expanded={expanded.includes(kind)}
+          aria-controls={'create-'+kind} className={kind==='local'?primary:secondary}
+          onClick={()=>setExpanded(old=>old.includes(kind)?old.filter(item=>item!==kind):[...old,kind])}>
+          {kind==='local'&&<Plus size={17} aria-hidden="true"/>}{t(labels[kind])}
+        </button>)}
+      </div>
+    </div>
+    {actions.map(kind=><div key={kind} id={'create-'+kind} hidden={!expanded.includes(kind)}>
+      {kind==='linked'?<LinkIdentity p={p} t={t}/>:<CreateAccount p={p} t={t} shared={kind==='shared'}/>}
+    </div>)}
     <AccountList p={p} t={t}/>
-    <div className="grid gap-5 xl:grid-cols-2"><CreateAccount p={p} t={t}/>{p.scope==='control'&&p.target_kind==='site'&&<LinkIdentity p={p} t={t}/>}</div>
-    {p.scope==='control'&&<CreateAccount p={p} t={t} shared/>}
   </div>
 }
-function Settings({p,t}:{p:Props;t:Translate}) {
+function SessionSettings({p,t}:{p:Props;t:Translate}) {
   const policy=p.policy!
   const site=p.target_kind==='site'
   const form=useForm({minutes:String(policy.effective_minutes),inherit:site&&policy.override_minutes===null})
   useEffect(()=>{form.setData({minutes:String(policy.effective_minutes),inherit:site&&policy.override_minutes===null})},[policy.effective_minutes,policy.override_minutes,site])
-  return <section className={panel+' max-w-xl space-y-5'}>
-    <h2 className="text-lg font-semibold">{t('settings')}</h2>
+  return <section className="admin-card-pad space-y-4">
+    <h2 className="text-lg font-semibold">{t('settings_sessions')}</h2>
+    <p className="admin-notice">{t('session_immediate')}</p>
     <dl className="grid gap-2 rounded-lg bg-slate-50 p-4 text-sm"><div className="flex flex-wrap justify-between gap-2"><dt>{t('effective_idle')}</dt><dd className="font-medium">{new Intl.NumberFormat(p.locale).format(policy.effective_minutes)}</dd></div>{site&&<div className="flex flex-wrap justify-between gap-2"><dt>{t('default_idle')}</dt><dd>{new Intl.NumberFormat(p.locale).format(policy.default_minutes)}</dd></div>}</dl>
     <p className="text-sm text-slate-600">{t('settings_help')}</p>
     <form className="space-y-4" onSubmit={(e)=>{
       e.preventDefault()
       form.transform((data)=>({inherit:data.inherit,minutes:data.inherit?null:Number(data.minutes)}))
-      form.post(p.navigation.save_settings,{headers:headers(p),preserveScroll:true})
+      form.post(p.navigation.save_settings,{headers:headers(p),preserveScroll:true,preserveState:true})
     }}>
-      <label className="flex items-center gap-2"><input type="checkbox" className="size-4 accent-slate-800" checked={form.data.inherit} onChange={(e)=>form.setData('inherit',e.target.checked)}/>{t(site?'inherit':'restore_default')}</label>
+      <label className="flex items-center gap-2 text-sm"><input type="checkbox" className="size-4 shrink-0 accent-[var(--admin-brand)]" checked={form.data.inherit} onChange={(e)=>form.setData('inherit',e.target.checked)}/>{t(site?'inherit':'restore_default')}</label>
       {!form.data.inherit&&<Field id="session-minutes" label={t('session_idle')}><input className={inputClass} id="session-minutes" type="number" inputMode="numeric" min={1} step={1} required value={form.data.minutes} onChange={(e)=>form.setData('minutes',e.target.value)}/></Field>}
-      <button className={primary} disabled={form.processing}>{t('save')}</button>
+      <button className={primary} disabled={form.processing}>{t(form.processing?'saving':'save')}</button>
     </form>
   </section>
 }
 function Sites({p,t}:{p:Props;t:Translate}) {
-  return <section className={panel}>
-    <h2 className="text-lg font-semibold">{t('sites')}</h2><p className="mt-1 text-sm text-slate-600">{t('choose_site')}</p>
-    {!p.sites?.length?<p className="mt-4 text-sm">{t('no_sites')}</p>:<div className="mt-4 divide-y divide-slate-200">{p.sites.map((site)=><div className="flex flex-wrap items-center justify-between gap-4 py-4" key={site.id}>
-      <div className="min-w-0 space-y-1"><p className="break-all font-medium"><bdi>{site.public_address}</bdi></p><p className="break-all text-sm text-slate-600"><bdi>{site.management_address}</bdi></p><p className="text-sm text-slate-500">{t(site.enabled?'active':'disabled')}</p></div>
-      {site.enabled&&<Link className={secondary} href={site.manage_url}>{t('manage')}</Link>}
-    </div>)}</div>}
-  </section>
+  const [failed,setFailed]=useState('')
+  return <>
+    <p className="admin-muted text-sm">{t('choose_site')}</p>
+    {failed&&<p role="alert" className="admin-notice admin-notice-warning">{t(failed)}</p>}
+    <Section title={t('sites')}>
+      {!p.sites?.length?<Empty>{t('no_sites')}</Empty>:<div className="divide-y divide-slate-200 px-4">
+        {p.sites.map(site=><div className="flex flex-wrap items-center gap-3 py-4" key={site.id}>
+          <span className="admin-icon-tile"><Globe size={19} aria-hidden="true"/></span>
+          <div className="min-w-0 basis-56 grow space-y-1 text-sm [overflow-wrap:anywhere]">
+            <p className="font-semibold"><bdi dir="ltr">{site.public_address}</bdi></p>
+            <p className="admin-muted">{t('management_address')} · <bdi dir="ltr">{site.management_address}</bdi></p>
+          </div>
+          <Status tone={site.enabled?'success':'neutral'}>{t(site.enabled?'active':'disabled')}</Status>
+          {site.enabled&&<Link className={secondary} href={site.manage_url}
+            onStart={()=>setFailed('')}
+            onHttpException={({status})=>{
+              if(status!==403&&status!==404)return
+              setFailed(status===403?'nav_forbidden':'nav_unavailable')
+              return false
+            }}
+            onNetworkError={()=>{setFailed('nav_disconnected');return false}}
+            onSuccess={()=>{requestAnimationFrame(()=>document.querySelector<HTMLElement>('.admin-heading h1')?.focus({preventScroll:true}))}}
+          >{t('manage')}</Link>}
+        </div>)}
+      </div>}
+    </Section>
+  </>
 }
 // Capture only the transient correlation value on a full-page handoff.
 // Never put it in Inertia state, persistent browser storage or a URL query.
@@ -469,7 +545,10 @@ function Switching({p,t}:{p:Props;t:Translate}) {
     }
   }, [])
   return <main className="flex min-h-dvh items-center justify-center p-4"><section className={panel+' w-full max-w-md space-y-4'}>
-    <h1 className="text-xl font-semibold">{t(switchLocator?'switching_site':'switch_unavailable')}</h1>
+    <Head title={t('switch_site')+' · AChrix'}/>
+    <div className="admin-brand admin-auth-brand" dir="ltr"><span className="admin-mark" aria-hidden="true">A</span>AChrix</div>
+    <h1 className="text-xl font-semibold">{t(switchLocator?'switching_site':'switch_site')}</h1>
+    {!switchLocator&&<p role="alert" className="admin-notice admin-notice-warning">{t('switch_unavailable')}</p>}
     <p className="break-all text-sm text-slate-600"><bdi>{p.address}</bdi></p>
     {switchLocator&&<form ref={form} method="post" action={p.switch_action}>
       <input type="hidden" name="_token" value={p.csrf}/><input type="hidden" name="flow" value={switchLocator}/>
@@ -480,12 +559,13 @@ function Switching({p,t}:{p:Props;t:Translate}) {
 }
 function SwitchDestinations({p,t}:{p:Props;t:Translate}) {
   if (!p.switch_destinations?.length) return null
-  return <section className={panel+' space-y-4'}>
-    <h2 className="text-lg font-semibold">{t('switch_site')}</h2>
+  return <section className={panel+' space-y-4'} id="switch-sites">
+    <h2 tabIndex={-1} className="scroll-mt-8 text-lg font-semibold">{t('switch_site')}</h2>
     <div className="divide-y divide-slate-200">{p.switch_destinations.map(site=>
       <form className="flex flex-wrap items-center justify-between gap-3 py-3" key={site.id} method="post" action={p.navigation.switch_begin}>
         <input type="hidden" name="_token" value={p.csrf}/><input type="hidden" name="site" value={site.id}/>
-        <span className="min-w-0 break-all text-sm"><bdi>{site.address}</bdi></span>
+        <span className="admin-icon-tile"><Globe size={18} aria-hidden="true"/></span>
+        <span className="min-w-0 grow basis-48 text-sm [overflow-wrap:anywhere]"><bdi dir="ltr">{site.address}</bdi></span>
         <button className={secondary} type="submit">{t('switch_site')}</button>
       </form>)}</div>
   </section>
@@ -532,6 +612,24 @@ function Shell({p,t,children}:{p:Props;t:Translate;children:ReactNode}) {
   },[pageUrl])
   const previousRoute=useRef(routeKey)
   const [visiting,setVisiting]=useState(false)
+  const [navigationError,setNavigationError]=useState('')
+  const navigationAlert=useRef<HTMLParagraphElement>(null)
+  function failedVisit(message:string){
+    drawer.current?.close()
+    setNavigationError(message)
+    requestAnimationFrame(()=>navigationAlert.current?.focus())
+    return false
+  }
+  // Apply only to navigation. Mutation and recovery handlers own their
+  // responses, including an unconfirmed session transition.
+  const navigationEvents={
+    onHttpException:({status}:{status:number})=>{
+      if(status===403)return failedVisit('nav_forbidden')
+      if(status===404)return failedVisit('nav_unavailable')
+    },
+    onNetworkError:()=>failedVisit('nav_disconnected'),
+    onSuccess:()=>{drawer.current?.close();setNavigationError('')},
+  }
   useEffect(()=>{
     const start=router.on('start',event=>{if(event.detail.visit.method==='get')setVisiting(true)})
     const finish=router.on('finish',event=>{if(event.detail.visit.method==='get')setVisiting(false)})
@@ -540,6 +638,7 @@ function Shell({p,t,children}:{p:Props;t:Translate;children:ReactNode}) {
   useEffect(()=>{
     if(previousRoute.current!==routeKey){
       previousRoute.current=routeKey
+      setNavigationError('')
       drawer.current?.close()
       heading.current?.focus({preventScroll:true})
     }
@@ -551,26 +650,34 @@ function Shell({p,t,children}:{p:Props;t:Translate;children:ReactNode}) {
     return ()=>wide.removeEventListener('change',close)
   },[])
   function navigation(mobile:boolean) {
+    const switchHere=!!p.switch_destinations?.length
+    const siteTitle=t(control&&!ctx?'control':'current_site')
+    const siteContent=<><span className="admin-icon-tile"><Globe size={19} aria-hidden="true"/></span>
+      <span className="min-w-0 flex-1">
+        <span className="admin-muted block text-xs">{switchHere?t('switch_site'):siteTitle}</span>
+        <bdi dir="ltr" className="block truncate text-sm font-semibold">{siteLabel(target)}</bdi>
+      </span>
+      {(switchHere||control&&admin)&&<ChevronDown size={15} aria-hidden="true" className="shrink-0"/>}
+    </>
     return <aside className="admin-sidebar">
       <div className="flex items-start justify-between gap-2">
-        <Link href={p.navigation.home} className="admin-brand"><span className="admin-mark" aria-hidden="true">A</span>AChrix</Link>
+        <Link {...navigationEvents} href={p.navigation.home} className="admin-brand"><span className="admin-mark" aria-hidden="true">A</span>AChrix</Link>
         {mobile&&<button type="button" autoFocus className="admin-button admin-secondary" aria-label={t('close')} onClick={()=>drawer.current?.close()}><X size={19} aria-hidden="true"/></button>}
       </div>
-      <Link className="admin-site" title={target} href={control&&admin?p.navigation.home:overviewUrl} aria-label={t(control&&!ctx?'control':'current_site')+': '+target}>
-        <span className="admin-icon-tile"><Globe size={19} aria-hidden="true"/></span>
-        <span className="min-w-0 flex-1">
-          <span className="admin-muted block text-xs">{t(control&&!ctx?'control':'current_site')}</span>
-          <bdi dir="ltr" className="block truncate text-sm font-semibold">{siteLabel(target)}</bdi>
-        </span>
-        {control&&admin&&<ChevronDown size={15} aria-hidden="true" className="shrink-0"/>}
-      </Link>
+      {switchHere?<button className="admin-site text-start" title={target} type="button" aria-controls="switch-sites"
+        aria-label={t('switch_site')+': '+target} onClick={()=>{
+          drawer.current?.close()
+          document.querySelector<HTMLElement>('#switch-sites h2')?.focus()
+        }}>{siteContent}</button>:
+        <Link {...navigationEvents} className="admin-site" title={target} href={control&&admin?p.navigation.home:overviewUrl}
+          aria-label={siteTitle+': '+target+(control&&admin?' · '+t('sites'):'')}>{siteContent}</Link>}
       <nav aria-label={t('management')} className="admin-nav">
         {groups.filter(group=>group.items.length>0).map((group,i)=><div key={group.label||i} className="admin-nav-group">
           {group.label&&<p className="admin-nav-label">{t(group.label)}</p>}
-          {group.items.map(({name,href,icon:Icon})=><Link key={name} href={href} onSuccess={()=>{if(mobile)drawer.current?.close()}} aria-current={p.screen===name?'page':undefined} className="admin-nav-link"><Icon size={19} strokeWidth={1.8} aria-hidden="true"/>{t(name)}</Link>)}
+          {group.items.map(({name,href,icon:Icon})=><Link key={name} href={href} {...navigationEvents} aria-current={p.screen===name?'page':undefined} className="admin-nav-link"><Icon size={19} strokeWidth={1.8} aria-hidden="true"/>{t(name)}</Link>)}
         </div>)}
       </nav>
-      {control&&ctx&&<div className="mt-auto pt-6"><Link className="admin-nav-link" href={p.navigation.home}><Globe size={19} aria-hidden="true"/>{t('back_to_sites')}</Link></div>}
+      {control&&ctx&&<div className="mt-auto pt-6"><Link {...navigationEvents} className="admin-nav-link" href={p.navigation.home}><Globe size={19} aria-hidden="true"/>{t('back_to_sites')}</Link></div>}
     </aside>
   }
   return <div className="admin-shell">
@@ -582,7 +689,7 @@ function Shell({p,t,children}:{p:Props;t:Translate;children:ReactNode}) {
       <header className="admin-topbar">
         <div className="admin-topbar-context flex min-w-0 items-center gap-3">
           <button className={secondary+' admin-menu-toggle'} type="button" aria-label={t('nav_open')} onClick={()=>drawer.current?.showModal()}><Menu size={20} aria-hidden="true"/></button>
-          <div className="min-w-0"><span className="admin-muted block truncate text-sm">{t(p.screen)}</span><span className="admin-mobile-site" title={target}><bdi dir="ltr">{siteLabel(target)}</bdi></span></div>
+          <div className="min-w-0"><span className="admin-muted block truncate text-sm">{control&&t('control')+' / '}{t(p.screen)}</span><span className="admin-mobile-site" title={target}><bdi dir="ltr">{siteLabel(target)}</bdi></span></div>
         </div>
         <div className="flex min-w-0 flex-wrap items-center gap-2 sm:gap-3">
           {ctx&&<a className="admin-button admin-secondary" href={ctx.public_address} target="_blank" rel="noopener noreferrer" title={ctx.public_address}><ExternalLink size={16} aria-hidden="true"/><span className="hidden sm:inline">{t('nav_view_site')}</span><span className="sr-only sm:hidden">{t('nav_view_site')}</span></a>}
@@ -592,9 +699,10 @@ function Shell({p,t,children}:{p:Props;t:Translate;children:ReactNode}) {
         </div>
       </header>
       <main className="admin-main" aria-busy={visiting}>
-        <div className="admin-heading"><h1 ref={heading} tabIndex={-1}>{t(p.screen)}</h1>{p.selected_address&&<p className="admin-muted mt-1 break-all text-sm"><bdi dir="ltr">{p.selected_address}</bdi></p>}</div>
+        <div className="admin-heading"><h1 ref={heading} tabIndex={-1}>{t(p.screen)}</h1>{p.selected_address&&<p className="admin-muted mt-1 text-sm [overflow-wrap:anywhere]">{t('management_address')} · <bdi dir="ltr">{p.selected_address}</bdi></p>}</div>
         {visiting&&<p role="status" className="sr-only">{t('loading_editorial')}</p>}
         <div className="space-y-5">
+          {navigationError&&<p ref={navigationAlert} role="alert" tabIndex={-1} className="admin-notice admin-notice-warning">{t(navigationError)}</p>}
           <Feedback p={p} t={t}/>
           <WorkspaceMemory scope={JSON.stringify([p.scope,actor.id,actor.kind,actor.grants,ctx?.site,ctx?.actor_key,p.address])} themeAuthority={ctx}>{children}</WorkspaceMemory>
         </div>
@@ -613,19 +721,22 @@ function Management(p:Props) {
   const editorialUrl=(view:string)=>ctx?address(ctx,{view}):p.navigation.home
   return <>
     <Head title={t(p.screen)+' · AChrix'}/>
+    {p.screen==='overview'&&p.scope==='control'&&!ctx&&!actor.grants.administrator&&<p className="admin-notice">{t('control_limited')}</p>}
     {p.screen==='overview'&&ctx&&p.overview&&<CurrentHistoryView t={t}><Overview ctx={ctx} value={p.overview} locale={p.locale} t={t}/></CurrentHistoryView>}
     {p.screen==='overview'&&<SwitchDestinations p={p} t={t}/>}
     {p.screen==='overview'&&p.can_associate&&<AssociateAccount p={p} t={t}/>}
     {p.screen==='overview'&&<details className={panel}><summary className="cursor-pointer font-medium">{t('account')}</summary><div className="mt-3 space-y-2"><p className="text-sm text-slate-600">{t('signed_in_as')}</p><p className="text-lg font-semibold"><bdi className="whitespace-pre-wrap break-all">{actor.login}</bdi></p><p className="text-sm text-slate-600">{t('account_id')} <bdi>{actor.id}</bdi> · {t(actor.kind)}</p><GrantSummary grants={actor.grants} t={t}/></div></details>}
     {p.screen==='sites'&&<Sites p={p} t={t}/>}
     {p.screen==='accounts'&&<Accounts key={creationKey(p,'local')??target} p={p} t={t}/>}
-    {p.screen==='settings'&&ctx&&actor.grants.administrator&&<section className={panel+' flex flex-wrap items-center justify-between gap-4'}>
-      <div className="min-w-0 space-y-1"><h2 className="font-semibold">{t('operations')}</h2><p className="text-sm text-slate-600">{t('operations_intro')}</p></div>
-      <Link href={editorialUrl('operations')} className={secondary}>{t('operations_open')}</Link>
-    </section>}
     {p.screen==='operations'&&p.operations&&ctx&&<Operations key={[p.operations.site,ctx.actor_key].join(':')} ctx={ctx} value={p.operations} t={t} back={p.navigation.settings} publication={editorialUrl('publication')} />}
-    {p.screen==='settings'&&p.policy&&<Settings key={target} p={p} t={t}/>}
-    {p.screen==='settings'&&ctx&&p.public_settings&&<Suspense fallback={<Loading t={t}/>}><Editorial key={[ctx.site,ctx.actor_key,'settings'].join(':')} p={p} t={t}/></Suspense>}
+    {p.screen==='settings'&&(ctx&&p.public_settings?
+      <Suspense fallback={<Loading t={t}/>}>
+        <Editorial key={[ctx.site,ctx.actor_key,'settings'].join(':')} p={p} t={t} sessions={p.policy&&<SessionSettings p={p} t={t}/>}/>
+      </Suspense>:p.policy&&<div className="admin-card"><SessionSettings key={target} p={p} t={t}/></div>)}
+    {p.screen==='settings'&&ctx&&actor.grants.administrator&&<div className="admin-editor-actions">
+      <p className="admin-muted text-sm">{t('operations_intro')}</p>
+      <Link href={editorialUrl('operations')} className={secondary}><Activity size={17} aria-hidden="true"/>{t('operations_open')}</Link>
+    </div>}
     {ctx&&p.screen==='themes'&&p.theme_view&&<Suspense fallback={<Loading t={t}/>}><Themes key={JSON.stringify([ctx.site,ctx.actor_key])} p={p} t={t}/></Suspense>}
     {ctx&&['posts','pages','media','publication'].includes(p.screen)&&<Suspense fallback={<Loading t={t}/>}><Editorial key={[ctx.site,ctx.actor_key,p.screen,p.open_revision?.content_id,query.get('revision'),p.new_content_id?'new':''].join(':')} p={p} t={t}/></Suspense>}
   </>
