@@ -77,7 +77,7 @@ fn validate_link(path: &Path, link: &Path, hard: bool) -> Result<()> {
 
 /// Inspect archive metadata before using the maintained streaming tar
 /// extractor; do not normalize away a rejected path or skip an entry.
-fn validate_tar(file: &File) -> Result<()> {
+fn validate_tar(file: &File, media: bool) -> Result<()> {
     let mut file = file;
     file.rewind()?;
     let mut archive = tar::Archive::new(MultiGzDecoder::new(file));
@@ -86,21 +86,34 @@ fn validate_tar(file: &File) -> Result<()> {
         let entry = item?;
         let path = normal_path(&entry.path()?)?;
         let kind = entry.header().entry_type();
-        if !seen.insert(path.clone()) {
-            return Err(Error::msg("Capture archive contains duplicate paths"));
-        }
         if path.as_os_str().is_empty() && !kind.is_dir() {
             return Err(Error::msg("Invalid capture root entry"));
+        }
+        // Media can be restored into a private root. Admit only its own
+        // namespace and never let a link reach another component.
+        if media
+            && (kind.is_symlink()
+                || !(path.starts_with("media")
+                    || (path == Path::new(".achrix-media.lock") && kind.is_file()))
+                || (path == Path::new("media") && !kind.is_dir()))
+        {
+            return Err(Error::msg("Invalid portable Media component path or link"));
         }
         if kind.is_symlink() || kind.is_hard_link() {
             let link = entry
                 .link_name()?
                 .ok_or_else(|| Error::msg("Capture archive link has no target"))?;
             validate_link(&path, &link, kind.is_hard_link())?;
+            if media && !normal_path(&link)?.starts_with("media") {
+                return Err(Error::msg("Media hard link leaves its component"));
+            }
         } else if !kind.is_dir() && !kind.is_file() {
             return Err(Error::msg(
                 "Capture archive contains a non-portable filesystem entry; inspect source root",
             ));
+        }
+        if !seen.insert(path) {
+            return Err(Error::msg("Capture archive contains duplicate paths"));
         }
     }
     Ok(())
@@ -115,8 +128,10 @@ enum Item {
         mode: u32,
         sha256: String,
         bytes: i64,
-        first_link: PathBuf,
     },
+    // Sorted traversal fixes the first path independently of host inode
+    // numbers. Only that entry stores the shared digest, size and mode.
+    HardLink(PathBuf),
     Link(PathBuf),
 }
 
@@ -133,22 +148,24 @@ fn inventory_selected(
         root: &Path,
         relative: &Path,
         entries: &mut BTreeMap<PathBuf, Item>,
-        links: &mut BTreeMap<(u64, u64), (PathBuf, String, i64)>,
+        links: &mut BTreeMap<(u64, u64), PathBuf>,
         sync: bool,
         selected: Option<&[&str]>,
     ) -> Result<()> {
         let dir = root.join(relative);
-        let mut children = fs::read_dir(&dir)?.collect::<io::Result<Vec<_>>>()?;
-        children.sort_by_key(|entry| entry.file_name());
+        let mut children = fs::read_dir(&dir)?
+            .map(|entry| entry.map(|e| e.file_name()))
+            .collect::<io::Result<Vec<_>>>()?;
+        children.sort_unstable();
         for child in children {
             if relative.as_os_str().is_empty()
-                && selected
-                    .is_some_and(|names| !names.iter().any(|name| child.file_name() == *name))
+                && selected.is_some_and(|names| !names.iter().any(|name| child == *name))
             {
                 continue;
             }
-            let path = relative.join(child.file_name());
-            let meta = fs::symlink_metadata(child.path())?;
+            let path = relative.join(&child);
+            let full = dir.join(child);
+            let meta = fs::symlink_metadata(&full)?;
             let kind = meta.file_type();
             let mode = meta.permissions().mode() & 0o777;
             let item = if kind.is_dir() {
@@ -156,30 +173,29 @@ fn inventory_selected(
                 Item::Directory(mode)
             } else if kind.is_file() {
                 let id = (meta.dev(), meta.ino());
-                let (first_link, sha256, bytes) = if let Some(observed) = links.get(&id) {
-                    observed.clone()
+                if let Some(first) = links.get(&id) {
+                    Item::HardLink(first.clone())
                 } else {
-                    let mut file = File::open(child.path())?;
+                    let mut file = File::open(&full)?;
                     let (sha256, bytes) = digest::copy(&mut file, io::sink())?;
                     if sync {
                         file.sync_all()?;
                     }
-                    let value = (path.clone(), sha256, bytes);
-                    links.insert(id, value.clone());
-                    value
-                };
-                Item::File {
-                    mode,
-                    sha256,
-                    bytes,
-                    first_link,
+                    if meta.nlink() > 1 {
+                        links.insert(id, path.clone());
+                    }
+                    Item::File {
+                        mode,
+                        sha256,
+                        bytes,
+                    }
                 }
             } else if kind.is_symlink() {
-                let link = fs::read_link(child.path())?;
+                let link = fs::read_link(&full)?;
                 validate_link(&path, &link, false)?;
                 // Existing links must resolve within this private stage, not
                 // through a chain of links into an external root.
-                match child.path().canonicalize() {
+                match full.canonicalize() {
                     Ok(real) if real.starts_with(root) => {}
                     Err(e) if e.kind() == io::ErrorKind::NotFound => {}
                     _ => {
@@ -214,6 +230,11 @@ fn inventory_selected(
     Ok(entries)
 }
 
+enum StageKind {
+    Owned(&'static str, Uuid),
+    Media { external_owner: Option<Uuid> },
+}
+
 struct RootStage {
     _stage: TempDir,
     root: PathBuf,
@@ -223,8 +244,8 @@ struct RootStage {
 }
 
 impl RootStage {
-    fn prepare(file: &File, target: PathBuf, marker: Option<(&str, Uuid)>) -> Result<Self> {
-        validate_tar(file)?;
+    fn prepare(file: &File, target: PathBuf, kind: StageKind) -> Result<Self> {
+        validate_tar(file, matches!(kind, StageKind::Media { .. }))?;
         let parent = target
             .parent()
             .ok_or_else(|| Error::msg("Restore target has no parent directory"))?;
@@ -240,17 +261,36 @@ impl RootStage {
         let mut archive = tar::Archive::new(MultiGzDecoder::new(input));
         archive.set_overwrite(false);
         archive.unpack(&root)?;
-        if let Some((marker, site)) = marker {
-            let marker = root.join(marker);
-            if !fs::symlink_metadata(&marker)?.is_file()
-                || fs::read_to_string(marker)? != format!("{site}\n")
-            {
-                return Err(Error::msg(
-                    "Capture filesystem ownership marker differs from selected site",
-                ));
+        match kind {
+            StageKind::Owned(marker, site) => {
+                let marker = root.join(marker);
+                if !fs::symlink_metadata(&marker)?.is_file()
+                    || fs::read_to_string(marker)? != format!("{site}\n")
+                {
+                    return Err(Error::msg(
+                        "Capture filesystem ownership marker differs from selected site",
+                    ));
+                }
             }
+            StageKind::Media {
+                external_owner: Some(site),
+            } => {
+                use std::io::Write;
+                use std::os::unix::fs::OpenOptionsExt;
+                let mut marker = fs::OpenOptions::new()
+                    .write(true)
+                    .create_new(true)
+                    .mode(0o600)
+                    .open(root.join(crate::media::placement::SITE_MARKER))?;
+                writeln!(marker, "{site}")?;
+                marker.sync_all()?;
+            }
+            StageKind::Media {
+                external_owner: None,
+            } => {}
         }
         fs::set_permissions(&root, fs::metadata(&target)?.permissions())?;
+        // Sync the complete stage, including any new destination marker.
         let inventory = inventory(&root, true)?;
         Ok(Self {
             _stage: stage,
@@ -360,38 +400,8 @@ fn validate_manifest(
     Ok(())
 }
 
-/// Media has the same logical names in both placement profiles. Reject
-/// an archive that attempts to replace private/physical ownership state.
-fn validate_media_tar(file: &File) -> Result<()> {
-    validate_tar(file)?;
-    let mut input = file;
-    input.rewind()?;
-    let mut archive = tar::Archive::new(MultiGzDecoder::new(input));
-    for item in archive.entries()? {
-        let entry = item?;
-        let path = normal_path(&entry.path()?)?;
-        let valid = path.starts_with("media")
-            || (path == Path::new(".achrix-media.lock") && entry.header().entry_type().is_file());
-        if !valid
-            || entry.header().entry_type().is_symlink()
-            || (path == Path::new("media") && !entry.header().entry_type().is_dir())
-        {
-            return Err(Error::msg("Invalid portable Media component path or link"));
-        }
-        if entry.header().entry_type().is_hard_link() {
-            let link = entry
-                .link_name()?
-                .ok_or_else(|| Error::msg("Missing Media hard-link target"))?;
-            if !normal_path(&link)?.starts_with("media") {
-                return Err(Error::msg("Media hard link leaves its component"));
-            }
-        }
-    }
-    Ok(())
-}
-
 fn unpack_media(file: &File, root: &Path) -> Result<()> {
-    validate_media_tar(file)?;
+    validate_tar(file, true)?;
     for name in ["media", ".achrix-media.lock"] {
         if fs::symlink_metadata(root.join(name)).is_ok() {
             return Err(Error::msg(
@@ -410,19 +420,13 @@ fn unpack_media(file: &File, root: &Path) -> Result<()> {
 const MEDIA_ENTRIES: &[&str] = &["media", ".achrix-media.lock"];
 
 fn external_media_stage(file: &File, site: Uuid, target: PathBuf) -> Result<RootStage> {
-    validate_media_tar(file)?;
-    let mut stage = RootStage::prepare(file, target, None)?;
-    use std::io::Write;
-    use std::os::unix::fs::OpenOptionsExt;
-    let mut marker = fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .mode(0o600)
-        .open(stage.root.join(crate::media::placement::SITE_MARKER))?;
-    marker.write_all(format!("{site}\n").as_bytes())?;
-    marker.sync_all()?;
-    stage.refresh_inventory()?;
-    Ok(stage)
+    RootStage::prepare(
+        file,
+        target,
+        StageKind::Media {
+            external_owner: Some(site),
+        },
+    )
 }
 
 /// The pending Control operation and exclusive local site lease own this
@@ -444,10 +448,15 @@ pub(super) fn relocate_media(site: Uuid, plan: &crate::media::placement::MovePla
         )));
     }
     archive.as_file().sync_all()?;
-    validate_media_tar(archive.as_file())?;
     if plan.target.external() {
         let mut stage = external_media_stage(archive.as_file(), site, target.clone())?;
-        if inventory_selected(&stage.root, false, Some(MEDIA_ENTRIES))? != expected {
+        // The freshly created destination marker is the only extra entry.
+        let marker = Path::new(crate::media::placement::SITE_MARKER);
+        let staged_media = stage
+            .inventory
+            .iter()
+            .filter(|(path, _)| path.as_path() != marker);
+        if !stage.inventory.contains_key(marker) || !staged_media.eq(expected.iter()) {
             return Err(Error::msg(
                 "Staged Media component differs from retained source",
             ));
@@ -461,26 +470,27 @@ pub(super) fn relocate_media(site: Uuid, plan: &crate::media::placement::MovePla
         // top-level portable entries is either entirely installed or absent.
         // On interruption verify already installed entries before adding
         // missing ones; no unrelated target bytes are overwritten.
-        let stage = RootStage::prepare(archive.as_file(), target.clone(), None)?;
+        let stage = RootStage::prepare(
+            archive.as_file(),
+            target.clone(),
+            StageKind::Media {
+                external_owner: None,
+            },
+        )?;
         if stage.inventory != expected {
             return Err(Error::msg(
                 "Staged Media component differs from retained source",
             ));
         }
         let present = inventory_selected(target, false, Some(MEDIA_ENTRIES))?;
-        let expected_present: BTreeMap<_, _> = expected
-            .iter()
-            .filter(|(path, _)| {
-                MEDIA_ENTRIES
-                    .iter()
-                    .any(|name| path.starts_with(name) && present.contains_key(Path::new(name)))
-            })
-            .collect();
-        if present.len() != expected_present.len()
-            || present
+        // Both inventories are ordered. Compare exactly the already
+        // installed top-level components without building a third index.
+        let expected_present = expected.iter().filter(|(path, _)| {
+            MEDIA_ENTRIES
                 .iter()
-                .any(|(path, item)| expected_present.get(path) != Some(&item))
-        {
+                .any(|name| path.starts_with(name) && present.contains_key(Path::new(name)))
+        });
+        if !present.iter().eq(expected_present) {
             return Err(Error::msg(
                 "Media move target contains unrelated or changed retained entries",
             ));
@@ -545,7 +555,7 @@ fn prepare(
     let mut private = RootStage::prepare(
         private_bytes.as_file(),
         private,
-        Some((".achrix-site-owner", site)),
+        StageKind::Owned(".achrix-site-owner", site),
     )?;
     drop(private_bytes);
     for name in ["media", ".achrix-media.lock"] {
@@ -573,7 +583,7 @@ fn prepare(
             Some(RootStage::prepare(
                 bytes.as_file(),
                 target,
-                Some((".achrix-publication-owner", site)),
+                StageKind::Owned(".achrix-publication-owner", site),
             )?)
         }
         None => None,
@@ -1182,6 +1192,58 @@ pub(crate) async fn restore(
 mod tests {
     use super::*;
 
+    #[test]
+    fn inventory_distinguishes_links_copies_and_changed_content() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let root = temp.path();
+        let first = root.join("a");
+        let alias = root.join("b");
+        fs::write(&first, b"same")?;
+        fs::hard_link(&first, &alias)?;
+        let expected = inventory(root, true)?;
+        fs::remove_file(&alias)?;
+        fs::copy(&first, &alias)?;
+        assert_ne!(inventory(root, false)?, expected);
+        fs::remove_file(&first)?;
+        fs::hard_link(&alias, &first)?;
+        assert_eq!(inventory(root, false)?, expected);
+        fs::write(&alias, b"diff")?;
+        assert_ne!(inventory(root, false)?, expected);
+        Ok(())
+    }
+
+    #[test]
+    fn media_validation_precedes_extraction() -> Result<()> {
+        use flate2::{Compression, write::GzEncoder};
+        use tar::EntryType;
+        for (name, kind, link) in [
+            ("media/body", EntryType::Regular, None),
+            (".achrix-media-owner", EntryType::Regular, None),
+            ("media/alias", EntryType::Symlink, Some("body")),
+            ("media/alias", EntryType::Link, Some(".achrix-media.lock")),
+            ("media", EntryType::Regular, None),
+        ] {
+            let temp = tempfile::tempdir()?;
+            let file = tempfile::tempfile()?;
+            let mut archive = tar::Builder::new(GzEncoder::new(&file, Compression::fast()));
+            for (path, ty, target) in [("media/body", EntryType::Regular, None), (name, kind, link)]
+            {
+                let mut header = tar::Header::new_gnu();
+                header.set_entry_type(ty);
+                header.set_size(0);
+                header.set_mode(0o600);
+                if let Some(to) = target {
+                    header.set_link_name(to)?;
+                }
+                archive.append_data(&mut header, path, io::empty())?;
+            }
+            archive.into_inner()?.finish()?;
+            assert!(unpack_media(&file, temp.path()).is_err());
+            assert!(fs::read_dir(temp.path())?.next().is_none());
+        }
+        Ok(())
+    }
+
     // Exercise the actual native component writer, validator and destination
     // stage, not an independent tar implementation. No DB or host setup is
     // required for this filesystem-level portability invariant.
@@ -1248,7 +1310,7 @@ mod tests {
             .stderr(Stdio::piped())
             .output()?;
         assert!(output.status.success(), "{:?}", output.stderr);
-        validate_media_tar(archive.as_file())?;
+        validate_tar(archive.as_file(), true)?;
 
         // All pool paths become unavailable before destination preparation.
         // Publication remains active on its original immutable bytes.
