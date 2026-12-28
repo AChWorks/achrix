@@ -8,8 +8,9 @@ use crate::{
 };
 use laravel::{Error, Result, db, task};
 use std::{
-    collections::BTreeSet,
+    collections::{BTreeMap, BTreeSet},
     fs,
+    os::unix::fs::MetadataExt,
     path::{Path, PathBuf},
 };
 use uuid::Uuid;
@@ -96,21 +97,52 @@ pub(crate) async fn verify_relocation(
     .await?
 }
 
+// Scope to a single leased, immutable root and one verification pass.
+// Keep no state across sites, roots, relocations or operations. Every
+// reference still resolves its own path and must match its own metadata.
+#[derive(Default)]
+struct Verification<'a> {
+    linked: BTreeMap<(u64, u64), (&'a str, i64)>,
+}
+
+impl<'a> Verification<'a> {
+    fn check(&mut self, root: &Path, key: &Path, row: &'a Retained) -> Result<()> {
+        let path = store::verified_file(root, key)?;
+        let file = fs::File::open(path)?;
+        let meta = file.metadata()?;
+        let identity = (meta.dev(), meta.ino());
+        let expected = (row.digest.as_str(), row.byte_count);
+        let mismatch = || Error::msg(format!("Retained Media bytes differ: {}", key.display()));
+        if !meta.is_file() || i64::try_from(meta.len()).ok() != Some(row.byte_count) {
+            return Err(mismatch());
+        }
+        if let Some(previous) = self.linked.get(&identity) {
+            return if *previous == expected {
+                Ok(())
+            } else {
+                Err(mismatch())
+            };
+        }
+        let (digest, bytes) = crate::digest::copy(file, std::io::sink())?;
+        if (digest.as_str(), bytes) != expected {
+            return Err(mismatch());
+        }
+        if meta.nlink() > 1 {
+            self.linked.insert(identity, expected);
+        }
+        Ok(())
+    }
+}
+
 fn verify_entries(root: &Path, rows: &[Retained]) -> Result<()> {
+    let mut verification = Verification::default();
     for row in rows {
         let key = retained_key(row)?.ok_or_else(|| {
             Error::msg(
                 "Cannot verify retained Media representation profile; use a compatible build",
             )
         })?;
-        let path = store::verified_file(root, &key)?;
-        let (digest, bytes) = crate::digest::file(&path)?;
-        if digest != row.digest || bytes != row.byte_count {
-            return Err(Error::msg(format!(
-                "Retained Media bytes differ: {}",
-                key.display()
-            )));
-        }
+        verification.check(root, &key, row)?;
     }
     Ok(())
 }
@@ -256,31 +288,25 @@ pub async fn reclaim(site: Uuid) -> Result<Reclaimed> {
     })
     .await??;
     let conn = crate::sites::data::Data::lifecycle(site)?;
-    let mut retained = BTreeSet::new();
     let rows = conn.read(async |conn| retained_entries(conn).await).await?;
-    for row in &rows {
-        if let Some(key) = retained_key(row)? {
-            retained.insert(key);
-        }
-    }
     task::spawn_blocking(move || {
         let _site_lease = site_lease;
         let _lease = lease;
-        // Missing/foreign retained bytes are an operator problem, not
-        // evidence that other files are safe to delete.
-        for key in &retained {
-            store::verified_file(&root, key)?;
-        }
-        if domain.is_some() {
-            for row in &rows {
-                if let Some(key) = retained_key(row)? {
-                    let path = store::verified_file(&root, &key)?;
-                    if crate::digest::file(&path)? != (row.digest.clone(), row.byte_count) {
-                        return Err(Error::msg("Retained compatible Media object bytes differ"));
-                    }
+        // Finish every required check before admitting any deletion.
+        let mut retained = BTreeSet::new();
+        let mut verification = Verification::default();
+        for row in &rows {
+            if let Some(key) = retained_key(row)? {
+                if domain.is_some() {
+                    verification.check(&root, &key, row)?;
+                } else {
+                    store::verified_file(&root, &key)?;
                 }
+                retained.insert(key);
             }
         }
+        drop(verification);
+        drop(rows);
         let mut files = list_files(&root, &retained, false)?;
         files.extend(list_files(&root, &retained, true)?);
         let stages = list_stages(&root)?;
@@ -335,3 +361,6 @@ pub async fn reclaim_pool(pool: Uuid) -> Result<usize> {
     };
     task::spawn_blocking(move || super::objects::Domain::sweep(&root, domain)).await?
 }
+
+#[cfg(test)]
+mod tests;

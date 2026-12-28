@@ -461,6 +461,7 @@ pub(super) async fn run(app: &Application) -> Result<()> {
     let earlier = app.get(url).await;
     assert_eq!(earlier.status().as_u16(), 200);
     assert!(!earlier.text().contains("Second revision"));
+    import_assets(app, &view).await?;
     let logout = props(&author)["navigation"]["sign_out"]
         .as_str()
         .unwrap()
@@ -481,5 +482,71 @@ pub(super) async fn run(app: &Application) -> Result<()> {
     println!(
         "PASS: executable profile refusal and reservation, exact isolated temporary preview, source retention, logout revocation, static JS, unchanged asset reuse and builtin republish"
     );
+    Ok(())
+}
+
+async fn import_assets(app: &Application, session: &TestResponse) -> Result<()> {
+    use std::{
+        io::{Cursor, Write},
+        sync::{Arc, Mutex},
+    };
+    use zip::{ZipWriter, write::SimpleFileOptions};
+    let mut archive = ZipWriter::new(Cursor::new(Vec::new()));
+    let options = SimpleFileOptions::default();
+    archive.start_file("theme.json", options).unwrap();
+    serde_json::to_writer(
+        &mut archive,
+        &json!({"format_version":1,"name":"Batch fixture","assets":{"assets/a.css":"css","assets/b.css":"css","assets/c.css":"css"}}),
+    )?;
+    for (name, body) in Theme::builtin().sources.files().into_iter().chain([
+        ("assets/a.css", "a{}"),
+        ("assets/b.css", "b{}"),
+        ("assets/c.css", "a{}"),
+    ]) {
+        archive.start_file(name, options).unwrap();
+        archive.write_all(body.as_bytes())?;
+    }
+    let bytes = archive.finish().unwrap().into_inner();
+    let queries = Arc::new(Mutex::new((0, 0)));
+    let observe = queries.clone();
+    app.scope(async move || {
+        laravel::db::listen(move |q| {
+            if q.sql.contains("INSERT INTO theme_assets") {
+                observe.lock().unwrap().0 += 1;
+            }
+            if q.sql.contains("JOIN theme_assets") {
+                observe.lock().unwrap().1 += 1;
+            }
+        });
+    })
+    .await;
+    let p = props(session);
+    for _ in 0..2 {
+        let imported = app
+            .post(format!("{A}?action=theme-import"))
+            .header("accept", "application/json")
+            .header("x-csrf-token", p["csrf"].as_str().unwrap())
+            .header(
+                "x-achrix-workspace-actor",
+                p["editorial_context"]["actor_key"].as_str().unwrap(),
+            )
+            .header(
+                "x-achrix-workspace-site",
+                p["editorial_context"]["site"].as_str().unwrap(),
+            )
+            .with_cookies_from(session)
+            .attach(
+                "file",
+                laravel::http::client::Attachment::from_data(bytes.clone(), "fixture.zip"),
+            )
+            .form([
+                ("theme_id", Uuid::new_v4().to_string()),
+                ("revision_id", Uuid::new_v4().to_string()),
+            ])
+            .await;
+        imported.assert_ok();
+        assert_eq!(imported.json()["status"], "saved");
+    }
+    assert_eq!(*queries.lock().unwrap(), (2, 2));
     Ok(())
 }
