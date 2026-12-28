@@ -272,6 +272,56 @@ class RetainedOperatorTests(unittest.TestCase):
                                       "--yes", "--expected-review", "review")
 
 
+class RemovalTests(unittest.TestCase):
+    def test_interruption_after_slot_deletion_and_review_of_survivors(self):
+        with tempfile.TemporaryDirectory() as directory:
+            install = host.Installation(Path(directory))
+            install.config = {"installation": "fixture"}
+            install.releases.mkdir()
+            first, second = "a" * 64, "b" * 64
+            for name in (first, second):
+                (install.releases / name).mkdir()
+            delete = host.shutil.rmtree
+
+            def interrupt(slot):
+                delete(slot)
+                raise InterruptedError
+
+            with patch.object(host, "unit_state", return_value={"LoadState": "not-found", "ActiveState": "inactive"}), \
+                    patch.object(host, "systemctl"), patch.object(install, "release"), \
+                    patch.object(install, "configuration_identity", return_value={}), redirect_stdout(io.StringIO()):
+                with patch.object(host.shutil, "rmtree", side_effect=interrupt), self.assertRaises(InterruptedError):
+                    install.remove(True)
+                receipt = host.read_transition(install.pending)
+                self.assertEqual(set(receipt["slots"]), {first, second})
+                survivor = next(install.releases.iterdir())
+                reviewed = {survivor.name: receipt["slots"][survivor.name]}
+                self.assertEqual(install.removal_plan(reviewed)["owned_artifacts"], [survivor.name])
+                with self.assertRaises(host.HostError):
+                    install.removal_plan({})
+                receipt["phase"] = "prepared"
+                host.write_json(install.pending, receipt)
+                with self.assertRaises(host.HostError):
+                    install.removal_plan(reviewed)
+                receipt["phase"] = "removing"
+                host.write_json(install.pending, receipt)
+                staged = install.root / ".removing-releases" / survivor.name
+                survivor.rename(staged)
+                survivor.mkdir()
+                with self.assertRaises(host.HostError):
+                    install.removal_plan(reviewed)
+                detached = staged.rename(install.root / "detached")
+                with self.assertRaisesRegex(host.HostError, "identity changed"):
+                    install.removal_plan(reviewed)
+                survivor.rmdir()
+                detached.rename(staged)
+                plan = install.removal_plan(reviewed)
+                install.remove(True, plan["review_digest"])
+                self.assertFalse(install.pending.exists())
+                self.assertFalse(staged.parent.exists())
+                self.assertEqual(host.read_transition(install.last)["phase"], "removed")
+
+
 class TerminalTests(unittest.TestCase):
     def test_menu_retries_nested_input_without_replaying_an_operation(self):
         install = host.Installation(Path("/fixture"))

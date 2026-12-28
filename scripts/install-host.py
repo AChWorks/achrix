@@ -444,25 +444,42 @@ def pg_admin(cluster, sql):
     return execute(argv, data=(sql + "\n").encode(), capture=True, confidential=True).decode().strip()
 
 
-def local_inventory(state, cluster, drop=None):
+def local_inventory_query(state):
     """Bind the generated names to the local cluster, ownership markers and catalog OIDs."""
     prefix = "achrix_" + uuid.UUID(state["installation"]).hex[:20]
     control, site = prefix + "_control", prefix + "_site"
     runtime = site + "_runtime"
     marker = "AChrix installation " + str(uuid.UUID(state["installation"]))
+    pending = "FALSE"
+    if "database_intent" in state:
+        intent = state["database_intent"]
+        prior = state["local_inventory"]
+        name, oid, owner = intent["name"], intent["oid"], intent["owner"]
+        require(name in (control, site) and type(oid) is int and 16384 <= oid < 2**32
+                and type(owner) is int and owner == prior["objects"].get("ROLE " + name)
+                and intent["system"] == prior["system"] and prior["system"].isdigit(),
+                "Invalid PostgreSQL creation intent")
+        # CREATE DATABASE cannot share a transaction with COMMENT. Only the
+        # exact preselected, closed database can bridge that commit boundary.
+        pending = f"""datname='{name}' AND oid={oid}::oid AND datdba={owner}::oid
+            AND (pg_control_system()).system_identifier::text='{prior["system"]}'
+            AND NOT datallowconn AND datacl IS NULL
+            AND shobj_description(oid,'pg_database') IS NULL"""
     # Reject shared roles, foreign grants, templates and privilege drift. Never
     # terminate other sessions, reassign objects or cascade into other databases.
-    query = f"""
+    return f"""
     WITH roles AS (
       SELECT oid, rolname, rolcanlogin AND NOT (rolsuper OR rolcreatedb OR rolcreaterole
         OR rolreplication OR rolbypassrls) AND
         shobj_description(oid,'pg_authid') = '{marker}' ||
-          CASE WHEN rolname='{runtime}' THEN ' site runtime' ELSE '' END
+          CASE WHEN rolname='{runtime}' THEN ' site runtime'
+          ELSE ' ' || (pg_control_system()).system_identifier::text || ' ' || oid::text END
         AND NOT EXISTS (SELECT FROM pg_auth_members WHERE member=r.oid OR roleid=r.oid)
         AS owned FROM pg_roles r WHERE rolname IN ('{control}','{site}','{runtime}')
     ), dbs AS (
       SELECT oid, datname, NOT datistemplate AND pg_get_userbyid(datdba)=datname
-        AND shobj_description(oid,'pg_database')='{marker}'
+        AND ((datallowconn AND shobj_description(oid,'pg_database')='{marker}')
+             OR ({pending}))
         AND NOT EXISTS (SELECT FROM aclexplode(datacl) a
           WHERE a.grantee<>datdba AND NOT (datname='{site}' AND
             a.grantee IS NOT DISTINCT FROM (SELECT oid FROM roles WHERE rolname='{runtime}'))
@@ -479,7 +496,14 @@ def local_inventory(state, cluster, drop=None):
     SELECT jsonb_build_object('system', (pg_control_system()).system_identifier::text,
         'objects', coalesce(jsonb_object_agg(target, CASE WHEN owned THEN oid::bigint END),
                             '{{}}'::jsonb)) AS inventory FROM objects"""
+
+
+def local_inventory(state, cluster, drop=None):
+    query = local_inventory_query(state)
     if drop is not None:
+        prefix = "achrix_" + uuid.UUID(state["installation"]).hex[:20]
+        control, site = prefix + "_control", prefix + "_site"
+        runtime = site + "_runtime"
         # Re-evaluate the whole reviewed predicate on the very connection
         # performing DDL. Identifiers come only from the fixed UUID grammar.
         target, expected = drop
@@ -492,6 +516,20 @@ def local_inventory(state, cluster, drop=None):
     require(inventory["system"].isdigit() and all(type(oid) is int and oid > 0
             for oid in inventory["objects"].values()),
             "Unmarked, changed or shared PostgreSQL resource; reconcile local ownership first")
+    intent = state.get("database_intent")
+    recorded = state.get("local_inventory", {}).get("objects", {})
+    for key in inventory["objects"]:
+        if key.startswith("DATABASE ") and key not in recorded:
+            require(intent and key == "DATABASE " + intent["name"],
+                    "Unexpected PostgreSQL database without creation intent")
+    if intent:
+        objects = inventory["objects"]
+        target = "DATABASE " + intent["name"]
+        require(inventory["system"] == intent["system"]
+                and (target not in objects or
+                     (objects[target] == intent["oid"] and
+                      objects.get("ROLE " + intent["name"]) == intent["owner"])),
+                "PostgreSQL creation identity changed")
     return inventory
 
 
@@ -509,7 +547,7 @@ def record_local_inventory(state, cluster, path):
         atomic_json(path, state)
 
 
-def provision_database(state, cluster, label, dsn, probe):
+def provision_database(state, cluster, label, dsn, probe, path):
     url = urlsplit(dsn)
     role = url.username
     password = url.password
@@ -519,35 +557,63 @@ def provision_database(state, cluster, label, dsn, probe):
             and password and re.fullmatch(r"[A-Za-z0-9_-]+", password)
             and url.hostname == "127.0.0.1" and url.port == cluster["port"],
             "Retained local database identity differs from the reviewed target")
-    marker = "AChrix installation " + state["installation"]
-    role_query = (f"SELECT coalesce(shobj_description(oid,'pg_authid'),'') || '|' || "
-                  f"(rolcanlogin AND NOT rolsuper AND NOT rolcreatedb AND NOT rolcreaterole "
-                  f"AND NOT rolreplication AND NOT rolbypassrls)::text FROM pg_roles WHERE rolname='{role}';")
-    existing = pg_admin(cluster, role_query)
-    if not existing:
-        # The role and ownership comment commit atomically; no passwords
-        # are placed in argv, terminal transcript or returned diagnostics.
-        pg_admin(cluster, f"BEGIN; CREATE ROLE {role} LOGIN; "
-                          f"COMMENT ON ROLE {role} IS '{marker}'; COMMIT;")
-    require(pg_admin(cluster, role_query) == marker + "|true",
-            "Existing database role does not match this installation")
-    database_query = f"SELECT pg_get_userbyid(datdba) FROM pg_database WHERE datname='{name}';"
-    existing = pg_admin(cluster, database_query)
-    if not existing:
-        # psql's native password command sends an encrypted verifier, not
-        # a plaintext SQL password. The two hidden answers are supplied on
-        # private stdin with no controlling terminal or command-line secret.
-        # Only a positively owned role without its target DB may be set on
-        # reentry; never reset an already-created database owner's password.
-        execute(["runuser", "-u", cluster["owner"], "--", "psql", "-X", "-q",
+    marker = "AChrix installation " + str(uuid.UUID(state["installation"]))
+    target = "DATABASE " + name
+    owner = "ROLE " + role
+    record_local_inventory(state, cluster, path)
+    prior = state["local_inventory"]
+    if owner not in prior["objects"]:
+        # Commit the password and a marker bound to the creating cluster
+        # and role OID together. A lost acknowledgement needs no reset.
+        execute(["runuser", "-u", cluster["owner"], "--", "psql", "-X", "-q", "-w",
                  "-h", "/var/run/postgresql", "-p", str(cluster["port"]),
-                 "-d", "postgres", "-v", "ON_ERROR_STOP=1", "-c", f"\\password {role}"],
+                 "-d", "postgres", "-v", "ON_ERROR_STOP=1",
+                 "-c", f"""BEGIN; DO $$ BEGIN
+                    IF (pg_control_system()).system_identifier::text <> '{prior["system"]}' THEN
+                        RAISE EXCEPTION 'PostgreSQL cluster changed';
+                    END IF;
+                    END $$; CREATE ROLE {role} LOGIN;""",
+                 "-c", f"\\password {role}",
+                 "-c", f"""DO $$ BEGIN
+                    EXECUTE format('COMMENT ON ROLE {role} IS %L',
+                        '{marker} ' || (pg_control_system()).system_identifier::text || ' ' ||
+                        ('{role}'::regrole)::oid::text);
+                    END $$; COMMIT;"""],
                 data=(password + "\n" + password + "\n").encode(),
                 confidential=True, detached=True)
-        pg_admin(cluster, f"CREATE DATABASE {name} OWNER {role}; "
-                          f"COMMENT ON DATABASE {name} IS '{marker}';")
-    require(pg_admin(cluster, database_query) == role, "Existing database has an unrelated owner")
-    pg_admin(cluster, f"REVOKE CONNECT ON DATABASE {name} FROM PUBLIC;")
+        record_local_inventory(state, cluster, path)
+        prior = state["local_inventory"]
+    require(owner in prior["objects"], "Cannot verify local PostgreSQL owner")
+    intent = state.get("database_intent")
+    if target not in prior["objects"] and intent is None:
+        intent = {"name": name, "system": prior["system"], "owner": prior["objects"][owner],
+                  "oid": 16384 + secrets.randbelow(2**32 - 16384)}
+        state["database_intent"] = intent
+        atomic_json(path, state)
+    if intent and intent["name"] == name:
+        # Keep the inventory predicate on the DDL connection as for DROP.
+        query = local_inventory_query(state)
+        if target not in prior["objects"]:
+            pg_admin(cluster, f"SELECT 'CREATE DATABASE {name} OWNER {role} OID {intent['oid']} "
+                              f"ALLOW_CONNECTIONS false' FROM ({query}) q WHERE inventory = "
+                              f"'{json.dumps(prior)}'::jsonb \\gexec")
+            record_local_inventory(state, cluster, path)
+            prior = state["local_inventory"]
+        require(prior["objects"].get(target) == intent["oid"], "Cannot verify created database")
+        # A single generated statement group commits all three effects or
+        # none. Reentry after commit skips an already marked database.
+        pg_admin(cluster, f"""SELECT 'REVOKE CONNECT ON DATABASE {name} FROM PUBLIC;
+            COMMENT ON DATABASE {name} IS ''{marker}'';
+            ALTER DATABASE {name} ALLOW_CONNECTIONS true'
+            FROM ({query}) q WHERE inventory = '{json.dumps(prior)}'::jsonb
+            AND EXISTS (SELECT FROM pg_database WHERE datname='{name}' AND NOT datallowconn)
+            \\gexec""")
+        completed = state.copy()
+        del completed["database_intent"]
+        require(local_inventory(completed, cluster) == prior, "Cannot verify database ownership marker")
+        del state["database_intent"]
+        atomic_json(path, state)
+    require(target in prior["objects"], "Unexpected pending PostgreSQL creation")
     # Check actual authentication as the intended owner, not merely the
     # presence of the client binary. Native host-plan checks schema/identity.
     return probe(dsn)
@@ -897,9 +963,9 @@ def prepare_config(state, account, cluster, state_path, probe):
     prepare_site_roots(state, account, topology)
     if state["database"] == "local":
         pool = next(p for p in topology["site_data_pools"] if p["id"] == topology["sites"][0]["data_pool_id"])
-        control = provision_database(state, cluster, "control", topology["control_database_url"], probe)
+        control = provision_database(state, cluster, "control", topology["control_database_url"], probe, state_path)
         record_local_inventory(state, cluster, state_path)
-        site = provision_database(state, cluster, "site", pool["database_url"], probe)
+        site = provision_database(state, cluster, "site", pool["database_url"], probe, state_path)
         verify_independent_databases(control, site)
         record_local_inventory(state, cluster, state_path)
         for identity in (control, site):
@@ -2160,6 +2226,7 @@ def runtime_inventory(state, uid, *, remove=False, reviewed=None):
     selection = source.selection_record(state["selection"])
     unit = "achrix-" + state["installation"] + ".service"
     tools = "tools-" + selection.sha256
+    storage = HOME / "runtime/storage"
     allowed = {
         HOME: {"downloads", ".bashrc", ".bash_logout", ".profile", ".config"},
         HOME / ".config": {"systemd"},
@@ -2172,12 +2239,29 @@ def runtime_inventory(state, uid, *, remove=False, reviewed=None):
                           ".achrix-site-" + state["site"] + ".lock"},
         HOME / "runtime": {".host.lock", "host.json", "storage", "current", unit, "releases",
                            ".removing-releases", "transition.json", "last-transition.json", "web-operations.json"},
+        # Laravel may create its local disk roots. AChrix stores site data
+        # separately and owns no files on these default disks.
+        storage: {"app"},
+        storage / "app": {"private", "public"},
+        storage / "app/private": set(),
+        storage / "app/public": set(),
     }
     publication = publication_root(state)
     media = HOME / "media"
     site_media = media / "sites" / state["site"]
     markers = {HOME / "private": ".achrix-site-owner", publication: ".achrix-publication-owner",
                media: ".achrix-media-pool", site_media: ".achrix-media-owner"}
+    # A site marker proves the root, not arbitrary files placed under it.
+    private = HOME / "private"
+    assets = private / "themes/assets"
+    objects = publication / "objects-v3"
+    content = site_media / "media"
+    allowed[private] = {markers[private], "themes"}
+    allowed[private / "themes"] = {"assets"}
+    allowed[publication] = {markers[publication], ".achrix-publication.lock", "current", objects.name}
+    allowed[site_media] = {markers[site_media], ".achrix-media.lock", "media"}
+    allowed[content] = {"originals", "representations", "staging"}
+    allowed[content / "staging"] = set()
     allowed[media] = {markers[media], "sites"}
     allowed[media / "sites"] = {state["site"]}
     roots = [HOME]
@@ -2206,13 +2290,36 @@ def runtime_inventory(state, uid, *, remove=False, reviewed=None):
                 require(stat.S_ISREG(meta.st_mode), f"Invalid native marker at {path!r}")
             if path in roots[1:]:
                 require(meta.st_uid == 0, "Direct publication container ownership changed")
-            if path in roots or path in allowed or path in slots or path in (
-                    *markers, HOME / "runtime/storage"):
+            if path in roots or path in allowed or path in slots or path in (assets, objects,
+                    content / "originals", content / "representations"):
                 require(directory, f"Unsafe managed directory {path!r}")
             elif path.parent in allowed:
                 require(not directory, f"Unexpected directory at {path!r}")
             if path.parent in allowed:
                 require(name in allowed[path.parent], f"Unrecognized entry {path!r}; preserve it separately first")
+            if path.parent == assets:
+                require(stat.S_ISREG(meta.st_mode) and re.fullmatch(source.DIGEST, name),
+                        f"Unknown Theme asset at {path!r}")
+            if objects in path.parents:
+                parts = path.relative_to(objects).parts
+                require(str(uuid.UUID(parts[0])) == parts[0] and (
+                        (len(parts) == 1 and directory) or
+                        (len(parts) == 2 and (
+                            (stat.S_ISLNK(meta.st_mode) and re.fullmatch(r"[0-9a-f]{2}", name)) or
+                            (stat.S_ISREG(meta.st_mode) and re.fullmatch(
+                                source.DIGEST + r"\.(record|html|xml|txt|css|js|png|jpeg|svg|webp|woff2?|json)(\.gz)?", name))))),
+                        f"Unknown publication object at {path!r}")
+            if content in path.parents and path.parent != content:
+                parts = path.relative_to(content).parts
+                depth = 3 if parts[0] == "originals" else 4
+                require(str(uuid.UUID(parts[1])) == parts[1] and
+                        (depth == 3 or len(parts) == 2 or parts[2] == "clean-image-v1") and
+                        ((len(parts) < depth and directory) or
+                         (len(parts) == depth and stat.S_ISREG(meta.st_mode)
+                          and re.fullmatch(source.DIGEST + r"\.(png|jpeg)", name))),
+                        f"Unknown Media object at {path!r}")
+            if path == publication / "current":
+                require(stat.S_ISLNK(meta.st_mode), "Unknown publication pointer")
             if path.parent in slots:
                 require(directory and re.fullmatch(source.DIGEST, name), "Unknown native release slot")
             if path in roots or path.parent in allowed or path.parent in slots:
@@ -2326,6 +2433,9 @@ def purge_account(state, *, home=True):
 
 
 def purge_databases(state, path=None):
+    if "database_intent" in state:
+        require(state["database"] == "local" and "local_inventory" in state,
+                "Missing local PostgreSQL creation proof")
     if state["database"] == "remote":
         require("local_inventory" not in state, "Conflicting database ownership")
         return {}
@@ -2423,7 +2533,7 @@ def purge_files(state):
 # Use the existing lifecycle lock, transition reconciliation, exact release
 # validation and owned-unit checks. All native imports run after dropping root.
 USER_REMOVE = """import importlib.util, json, pathlib, sys
-helper, root, installation, slots = sys.argv[1:]
+helper, root, installation, slots, action = sys.argv[1:]
 spec = importlib.util.spec_from_file_location('lifecycle', helper)
 module = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(module)
@@ -2431,14 +2541,15 @@ host = module.Installation(pathlib.Path(root))
 with host.locked():
     host.load()
     host.maintenance_idle()
-    plan = host.removal_plan()
-    if plan['installation'] != installation or not set(plan['owned_artifacts']) <= set(json.loads(slots)):
+    plan = host.removal_plan(json.loads(slots))
+    if plan['installation'] != installation:
         raise SystemExit('Native removal differs from reviewed installation')
-    host.remove(True, plan['review_digest'])
+    if action == 'remove':
+        host.remove(True, plan['review_digest'])
 """
 
 
-def purge_native(state, account, inventory):
+def purge_native(state, account, inventory, *, preview=False, current=None):
     root = HOME / "runtime"
     if str(root / "host.json") not in inventory:
         require(not state.get("native_prepared") and all(Path(p).name == ".host.lock"
@@ -2451,12 +2562,20 @@ def purge_native(state, account, inventory):
                 "Incomplete native configuration with unexpected artifacts")
         return
     helper = HOME / "downloads" / ("tools-" + state["selection"]["sha256"]) / "host-lifecycle.py"
-    slots = [Path(p).name for p in inventory if Path(p).parent in (root / "releases", root / ".removing-releases")]
+    slots = {}
+    # On retry the checked inventory may omit already deleted slots.
+    for path, identity in (inventory if current is None else current).items():
+        slot = Path(path)
+        if slot.parent in (root / "releases", root / ".removing-releases"):
+            require(slot.name not in slots, "Duplicate native release slot")
+            slots[slot.name] = identity
     user_run(account, [sys.executable, "-IB", "-c", USER_REMOVE, helper, root,
-                       state["installation"], json.dumps(slots)], confidential=True)
+                       state["installation"], json.dumps(slots), "preview" if preview else "remove"], confidential=True)
+    if preview:
+        return
     observed = runtime_inventory(state, account.pw_uid, reviewed=inventory)
-    require(not any(Path(p).parent == root / "releases" or Path(p).name in
-                    ("current", "transition.json", ".removing-releases", f"achrix-{state['installation']}.service")
+    require(not any(Path(p).parent == root / "releases" or Path(p) == root / "current" or Path(p).name in
+                    ("transition.json", ".removing-releases", f"achrix-{state['installation']}.service")
                     for p in observed), "Native service or artifact removal was not verified")
     return observed
 
@@ -2497,6 +2616,8 @@ def purge_review(state):
         require(all(str(p) in runtime for p in (HOME / "runtime/host.json", HOME / "config/topology.json",
                                               HOME / "config/runtime.env")),
                 "Prepared native configuration is missing; reconcile the installation first")
+    if account:
+        purge_native(state, account, runtime, preview=True)
     return {"uid": uid, "runtime": runtime,
             "ingress": purge_ingress(state), "databases": purge_databases(state),
             "files": files, "phase": "native"}
@@ -2555,10 +2676,10 @@ def purge_installation():
         if uid is not None and plan["phase"] not in ("account", "recovery"):
             account = purge_account(state, home=plan["phase"] != "runtime")
             require(account and account.pw_uid == uid, "Runtime account changed")
-            runtime_inventory(state, uid, reviewed=plan["runtime"])
+            current_runtime = runtime_inventory(state, uid, reviewed=plan["runtime"])
         if plan["phase"] == "native":
             if uid is not None:
-                observed = purge_native(state, account, plan["runtime"])
+                observed = purge_native(state, account, plan["runtime"], current=current_runtime)
                 if observed is not None:
                     plan["runtime"] = observed
             checkpoint("ingress")

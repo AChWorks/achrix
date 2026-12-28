@@ -1283,15 +1283,49 @@ class Installation:
                        "phase": "prepared"}
         return receipt
 
-    def removal_plan(self):
+    def remaining_slots(self, receipt):
+        slots = receipt.get("slots")
+        phase = receipt.get("phase")
+        require(isinstance(slots, dict) and phase in ("prepared", "removing", "removed"),
+                "Invalid removal receipt")
+        for digest, identity in slots.items():
+            exact_digest(digest)
+            require(isinstance(identity, list) and len(identity) == 2
+                    and all(type(value) is int and value >= 0 for value in identity),
+                    "Invalid removal slot identity")
+        retired = self.root / ".removing-releases"
+        remaining = {}
+        for directory in (self.releases, retired):
+            if directory == retired:
+                if not os.path.lexists(retired):
+                    continue
+                require(phase == "removing", "Unexpected removal stage")
+                owned_dir(retired)
+            for slot in directory.iterdir():
+                require(slot.name in slots and slot.name not in remaining and phase != "removed",
+                        "Unexpected release during removal")
+                owned_dir(slot)
+                meta = slot.stat()
+                require([meta.st_dev, meta.st_ino] == slots[slot.name],
+                        "Owned release identity changed during removal")
+                if directory == self.releases:
+                    self.release(slot.name)
+                remaining[slot.name] = slots[slot.name]
+        require(phase != "prepared" or remaining == slots, "Missing release before removal")
+        return remaining
+
+    def removal_plan(self, reviewed_slots=None):
         self.owned_unit()
         receipt = self.removal_receipt()
+        remaining = self.remaining_slots(receipt) if self.pending.exists() else receipt["slots"]
+        if reviewed_slots is not None:
+            require(remaining == reviewed_slots, "Native releases differ from reviewed inventory")
         preview = {"installation": self.config["installation"], "unit": self.unit,
                    "phase": receipt["phase"], "candidate": receipt["candidate"],
-                   "owned_artifacts": sorted(receipt["slots"]),
+                   "owned_artifacts": sorted(remaining),
                    "effects": "Remove owned executable releases and service; retain all configuration, keys, databases, storage and site roots. No purge."}
         preview["review_digest"] = hashlib.sha256(json.dumps(
-            {"receipt": receipt, "configuration": self.configuration_identity()},
+            {"receipt": receipt, "remaining": remaining, "configuration": self.configuration_identity()},
             sort_keys=True, separators=(",", ":")).encode()).hexdigest()
         return preview
 

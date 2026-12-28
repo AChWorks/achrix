@@ -138,7 +138,7 @@ class FullUninstallTests(unittest.TestCase):
         self.assertEqual(self.backup.read_bytes(), b"independent")
         self.assertNotIn("purge", json.loads(self.path.read_text()))
 
-    def test_complete_native_removal_and_retry_after_lost_userdel_ack(self):
+    def prepare_native(self):
         self.prepare_home()
         self.state.update(native_prepared=True, topology_digest=hashlib.sha256(b"topology").hexdigest(),
                           environment_digest=hashlib.sha256(b"secret").hexdigest())
@@ -146,6 +146,8 @@ class FullUninstallTests(unittest.TestCase):
         runtime = self.home / "runtime"
         for directory in (runtime, runtime / "storage", runtime / "releases", self.home / "publication"):
             directory.mkdir(mode=0o700)
+        for disk in ("private", "public"):
+            (runtime / "storage/app" / disk).mkdir(mode=0o700, parents=True)
         tools = self.home / "downloads" / ("tools-" + self.selection.sha256)
         tools.mkdir(mode=0o700, parents=True)
         for name in installer.source.BOOTSTRAP_TOOLS:
@@ -164,6 +166,46 @@ class FullUninstallTests(unittest.TestCase):
         if os.getuid() == 0:
             for path in self.home.rglob("*"):
                 os.chown(path, self.account.pw_uid, -1, follow_symlinks=False)
+        return runtime
+
+    def test_native_preview_failure_precedes_confirmation_and_checkpoint(self):
+        self.prepare_native()
+        self.native.side_effect = installer.InstallError("invalid native receipt")
+        with self.assertRaisesRegex(installer.InstallError, "invalid native receipt"):
+            self.invoke()
+        self.assertEqual(self.native.call_args.args[1][-1], "preview")
+        self.assertNotIn("purge", json.loads(self.path.read_text()))
+        self.stop.assert_not_called()
+
+    def test_native_retry_checks_only_surviving_reviewed_slots(self):
+        runtime = self.prepare_native()
+        first, second = (runtime / "releases" / (letter * 64) for letter in "ab")
+        for slot in (first, second):
+            slot.mkdir(mode=0o700)
+            if os.getuid() == 0:
+                os.chown(slot, self.account.pw_uid, -1)
+        def native(account, argv, **kwargs):
+            if argv[-1] == "preview":
+                self.assertEqual(set(json.loads(argv[-2])), {first.name, second.name})
+                return
+            if first.exists():
+                first.rmdir()
+                raise InterruptedError
+            meta = second.stat()
+            self.assertEqual(json.loads(argv[-2]), {second.name: [meta.st_dev, meta.st_ino]})
+            second.rmdir()
+        self.native.side_effect = native
+        with self.assertRaises(InterruptedError):
+            self.invoke("UNINSTALL")
+        self.assertIn(str(first), json.loads(self.path.read_text())["purge"]["runtime"])
+        self.stop.side_effect = InterruptedError
+        with self.assertRaises(InterruptedError):
+            self.invoke("UNINSTALL")
+        self.assertEqual(json.loads(self.path.read_text())["purge"]["phase"], "databases")
+        self.assertFalse(second.exists())
+
+    def test_complete_native_removal_and_retry_after_lost_userdel_ack(self):
+        self.prepare_native()
         def native(account, argv, **kwargs):
             self.assertIs(account, self.account)
             self.assertIn("host.remove(", argv[3])
@@ -183,7 +225,8 @@ class FullUninstallTests(unittest.TestCase):
         self.assertFalse(self.path.exists())
         self.assertFalse(self.tool.exists())
         self.assertEqual(self.backup.read_bytes(), b"independent")
-        self.native.assert_called_once()
+        self.assertEqual([call.args[1][-1] for call in self.native.call_args_list],
+                         ["preview", "preview", "remove"])
         self.execute.assert_called_once()
         self.admin.assert_not_called()
 
@@ -215,11 +258,61 @@ class FullUninstallTests(unittest.TestCase):
         if os.getuid() == 0:
             for path in (storage.parent, storage, capture):
                 os.chown(path, self.account.pw_uid, -1)
-        with self.assertRaisesRegex(installer.InstallError, "archive"):
+        with self.assertRaisesRegex(installer.InstallError, "Unrecognized entry.*external"):
             self.invoke()
         self.assertTrue(capture.exists())
         self.native.assert_not_called()
         self.assertNotIn("purge", json.loads(self.path.read_text()))
+
+    def test_owned_site_roots_do_not_authorize_independent_backups(self):
+        self.prepare_home()
+        self.state["topology_digest"] = "d" * 64
+        self.save()
+        for folder, marker in (("private", ".achrix-site-owner"), ("publication", ".achrix-publication-owner")):
+            root = self.home / folder
+            root.mkdir(mode=0o700)
+            (root / marker).write_text(self.state["site"] + "\n")
+            backup = root / "snapshot"
+            backup.write_bytes(b"PGDMP")
+            if os.getuid() == 0:
+                for path in (root, root / marker, backup):
+                    os.chown(path, self.account.pw_uid, -1)
+            with self.assertRaisesRegex(installer.InstallError, "Unrecognized entry.*snapshot"):
+                self.invoke("UNINSTALL")
+            self.assertEqual(backup.read_bytes(), b"PGDMP")
+            backup.unlink()
+        self.execute.assert_not_called()
+
+    def test_storage_requires_known_directories_before_purge(self):
+        self.prepare_home()
+        self.state["topology_digest"] = "d" * 64
+        self.save()
+        original = self.path.read_bytes()
+        storage = self.home / "runtime/storage"
+        for disk in ("private", "public"):
+            (storage / "app" / disk).mkdir(mode=0o700, parents=True)
+        if os.getuid() == 0:
+            for path in self.home.rglob("*"):
+                os.chown(path, self.account.pw_uid, -1)
+        for name, data in (("database.backup", b"PGDMP\x01"),
+                           ("app/private/snapshot", b"PGDMP\x01"),
+                           ("app/public/notes", b"unknown contents"),
+                           ("app/other", b"unrelated")):
+            with self.subTest(name=name):
+                path = storage / name
+                path.write_bytes(data)
+                if os.getuid() == 0:
+                    os.chown(path, self.account.pw_uid, -1)
+                with self.assertRaisesRegex(installer.InstallError, "Unrecognized entry") as error:
+                    self.invoke("UNINSTALL")
+                self.assertIn(str(path), str(error.exception))
+                self.assertEqual(path.read_bytes(), data)
+                self.assertEqual(self.path.read_bytes(), original)
+                path.unlink()
+        self.native.assert_not_called()
+        self.stop.assert_not_called()
+        self.admin.assert_not_called()
+        self.execute.assert_not_called()
 
     def test_ingress_rejects_redirected_path_and_preserves_active_shared_service(self):
         identity = self.state["installation"]
@@ -280,6 +373,112 @@ class FullUninstallTests(unittest.TestCase):
             with self.assertRaisesRegex(installer.InstallError, "identity changed"):
                 installer.record_local_inventory(self.state, {}, self.path)
 
+    def interrupted_database(self, label="control"):
+        cluster = {"owner": "postgres", "name": "main", "version": "17", "port": 5432, "status": "online"}
+        self.state.update(database="local", cluster=cluster, local_inventory={"system": "42", "objects": {}})
+        dsn = installer.local_urls(self.state, cluster["port"])[label]
+        name = installer.urlsplit(dsn).username
+        objects = {}
+        def create_role(argv, **kwargs):
+            sql = " ".join(argv)
+            self.assertIn("BEGIN;", sql)
+            self.assertIn("CREATE ROLE " + name, sql)
+            self.assertIn("COMMENT ON ROLE " + name, sql)
+            self.assertIn("pg_control_system()", sql)
+            self.assertIn("::regrole", sql)
+            self.assertIn("COMMIT", sql)
+            self.assertNotIn(installer.urlsplit(dsn).password, sql)
+            objects["ROLE " + name] = 77
+        def admin(_, sql):
+            if "CREATE DATABASE" in sql:
+                saved = json.loads(self.path.read_text())
+                self.assertEqual(saved["local_inventory"]["objects"], objects)
+                intent = saved["database_intent"]
+                self.assertEqual((intent["name"], intent["owner"], intent["system"]), (name, 77, "42"))
+                self.assertIn(f"OID {intent['oid']} ALLOW_CONNECTIONS false", sql)
+                objects["DATABASE " + name] = intent["oid"]
+                raise OSError("lost create acknowledgement")
+            return json.dumps({"system": "42", "objects": objects})
+        self.execute.side_effect = create_role
+        self.admin.side_effect = admin
+        with self.assertRaisesRegex(OSError, "lost create"):
+            installer.provision_database(self.state, cluster, label, dsn, None, self.path)
+        self.state = json.loads(self.path.read_text())
+        self.execute.side_effect = AssertionError("owner must not be reset")
+        return cluster, dsn, name, objects
+
+    def test_resume_closed_database_and_lost_marker_commit(self):
+        cluster, dsn, name, objects = self.interrupted_database("site")
+        marked = False
+        def admin(_, sql):
+            nonlocal marked
+            self.assertNotIn("CREATE DATABASE", sql)
+            if not marked:
+                self.assertIn("NOT datallowconn AND datacl IS NULL", sql)
+                self.assertIn("shobj_description(oid,'pg_database') IS NULL", sql)
+                self.assertIn("datdba=77::oid", sql)
+                self.assertIn(f"oid={objects['DATABASE ' + name]}::oid", sql)
+            if "COMMENT ON DATABASE" in sql:
+                self.assertIn("REVOKE CONNECT", sql)
+                self.assertIn("ALLOW_CONNECTIONS true", sql)
+                self.assertIn("AND NOT datallowconn)", sql)
+                if not marked:
+                    marked = True
+                    raise OSError("lost marker acknowledgement")
+                return ""
+            return json.dumps({"system": "42", "objects": objects})
+        self.admin.side_effect = admin
+        installer.record_local_inventory(self.state, cluster, self.path)
+        with self.assertRaisesRegex(OSError, "lost marker"):
+            installer.provision_database(self.state, cluster, "site", dsn, None, self.path)
+        self.state = json.loads(self.path.read_text())
+        self.assertIn("database_intent", self.state)
+        self.assertEqual(installer.provision_database(self.state, cluster, "site", dsn,
+                                                     lambda _: "verified", self.path), "verified")
+        saved = json.loads(self.path.read_text())
+        self.assertNotIn("database_intent", saved)
+        self.assertEqual(saved["local_inventory"]["objects"], objects)
+
+    def test_closed_database_purge_review_and_interrupted_drop(self):
+        cluster, _, name, objects = self.interrupted_database()
+        def admin(_, sql):
+            self.assertNotIn("COMMENT ON DATABASE", sql)
+            if "DROP DATABASE" in sql:
+                self.assertIn("NOT datallowconn", sql)
+                self.assertIn("datdba=77::oid", sql)
+                del objects["DATABASE " + name]
+                raise OSError("lost drop")
+            if "DROP ROLE" in sql:
+                del objects["ROLE " + name]
+                return ""
+            return json.dumps({"system": "42", "objects": objects})
+        self.admin.side_effect = admin
+        with patch.object(installer.prerequisites, "local_clusters", return_value=("available", [cluster])):
+            reviewed = installer.purge_databases(self.state)
+            self.assertEqual(reviewed, objects)
+            self.assertEqual(self.state, json.loads(self.path.read_text()))
+            self.state["purge"] = {"databases": reviewed}
+            with self.assertRaisesRegex(OSError, "lost drop"):
+                installer.purge_databases(self.state, self.path)
+            installer.purge_databases(json.loads(self.path.read_text()), self.path)
+            self.assertEqual(objects, {})
+
+    def test_pending_database_refuses_replacements_before_resume_or_purge(self):
+        cluster, _, name, objects = self.interrupted_database()
+        self.admin.side_effect = None
+        with patch.object(installer.prerequisites, "local_clusters", return_value=("available", [cluster])):
+            for system, changes in (("43", {}), ("42", {"ROLE " + name: 78}),
+                                    ("42", {"DATABASE " + name: 1}), ("42", {"DATABASE " + name: None})):
+                self.admin.return_value = json.dumps({"system": system, "objects": objects | changes})
+                with self.assertRaises(installer.InstallError):
+                    installer.record_local_inventory(self.state, cluster, self.path)
+                with self.assertRaises(installer.InstallError):
+                    installer.purge_databases(self.state)
+            del self.state["database_intent"]
+            self.admin.return_value = json.dumps({"system": "42", "objects": objects})
+            with self.assertRaisesRegex(installer.InstallError, "without creation intent"):
+                installer.purge_databases(self.state)
+
     def test_local_retry_checks_each_oid_and_never_forces_connections(self):
         cluster = {"owner": "postgres", "name": "main", "version": "17", "port": 5432, "status": "online"}
         name = "achrix_12345678123442348234_control"
@@ -306,7 +505,7 @@ class FullUninstallTests(unittest.TestCase):
         urls = installer.local_urls(self.state, 5432)
         topology = installer.initial_topology(self.state, urls)
         objects = {}
-        def create(state, cluster, label, dsn, probe):
+        def create(state, cluster, label, dsn, probe, path):
             saved = json.loads(self.path.read_text())
             self.assertEqual(saved["local_inventory"], {"system": "42", "objects": objects})
             name = installer.urlsplit(dsn).username
