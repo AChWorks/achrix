@@ -465,6 +465,7 @@ pub(crate) async fn prepare_transferred_publication(
         Ok(())
     })
     .await?;
+    let work = crate::execution::acquire(site, "transfer").await;
     let (s,mut delta,artifacts) = conn.read(async |conn| {
     let s = state(conn).await?;
     if s.active_generation.as_deref() != Some(expected.as_str()) {
@@ -513,10 +514,9 @@ pub(crate) async fn prepare_transferred_publication(
     Ok((s,delta,artifacts))
     }).await?;
     delta.transfer_target = Some(admitted.bindings);
-    let (_lock, _readers, stage) = task::spawn_blocking(move || -> Result<_> {
-        Ok((_lock, readers, tree.stage(None, artifacts)?))
-    })
-    .await??;
+    let (_lock, _readers, stage) = work
+        .run(move || -> Result<_> { Ok((_lock, readers, tree.stage(None, artifacts)?)) })
+        .await??;
     let generation = Uuid::new_v4().to_string();
     conn.transaction(async |conn, tx| {
         let current = state(conn).await?;

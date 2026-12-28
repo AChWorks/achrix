@@ -552,3 +552,48 @@ fn generated_icc_profile_is_independent_of_wall_clock() -> R<()> {
     assert!(parsed.cicp.is_none());
     Ok(())
 }
+
+#[cfg(test)]
+#[laravel::test]
+#[ignore = "focused shared execution probe, run each mode in a fresh process"]
+async fn shared_decode_cost() {
+    let shared = std::env::var("ACHRIX_TEST_SHARED")
+        .unwrap()
+        .parse::<bool>()
+        .unwrap();
+    let app = laravel::Application::configure().create();
+    app.scope(async || {
+        let dir = tempfile::tempdir().unwrap();
+        let source = dir.path().join("source.jpg");
+        image::RgbImage::from_pixel(1024, 1024, image::Rgb([90, 40, 150]))
+            .save(&source)
+            .unwrap();
+        let mut jobs = Vec::new();
+        for i in 0..6 {
+            let source = source.clone();
+            let out = dir.path().join(format!("{i}.jpg"));
+            jobs.push(laravel::task::spawn(async move {
+                let decode = move || {
+                    let info = clean(&source, &out, Format::Jpeg).unwrap();
+                    assert_eq!((info.width, info.height), (1024, 1024));
+                    crate::digest::bytes(&std::fs::read(out).unwrap())
+                };
+                if shared {
+                    crate::execution::acquire(uuid::Uuid::from_u128(i % 2 + 1), "media")
+                        .await
+                        .run(decode)
+                        .await
+                        .unwrap()
+                } else {
+                    laravel::task::spawn_blocking(decode).await.unwrap()
+                }
+            }));
+        }
+        let mut outputs = std::collections::BTreeSet::new();
+        for job in jobs {
+            outputs.insert(job.await.unwrap());
+        }
+        assert_eq!(outputs.len(), 1);
+    })
+    .await;
+}
