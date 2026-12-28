@@ -101,7 +101,10 @@ async fn native_tenant_admission() -> Result<()> {
     assert_eq!(database.connections.len(), 2);
     // One backend makes physical reuse and cleanup deterministic. This is
     // test instrumentation, not a product pool size or resource restriction.
-    database.connections.get_mut(&name).unwrap().max_connections = 1;
+    let runtime = database.connections.get_mut(&name).unwrap();
+    assert_eq!(runtime.idle_timeout.as_deref().unwrap().as_secs(), 60);
+    runtime.max_connections = 1;
+    runtime.idle_timeout = Some(1.seconds().into());
     let app = Application::configure()
         .replace_env(Env::from_process())
         .with_config(move |config, _| {
@@ -114,6 +117,9 @@ async fn native_tenant_admission() -> Result<()> {
         let sibling=db::connection(&name)?;
         let owner=db::connection("control")?;
         assert_eq!(conn.name(),sibling.name());
+        // The isolated fixture has exactly one non-owner runtime role.
+        let backends = "SELECT count(*) FROM pg_stat_activity WHERE datname=current_database() AND usename<>current_user AND backend_type='client backend'";
+        assert_eq!(owner.query(backends).scalar::<i64>().await?, Some(0));
         assert_eq!(conn.query("SELECT NOT rolsuper AND NOT rolbypassrls FROM pg_roles WHERE rolname=current_user").scalar::<bool>().await?,Some(true));
         assert_eq!(conn.query("SELECT pg_get_userbyid(datdba)<>current_user FROM pg_database WHERE datname=current_database()").scalar::<bool>().await?,Some(true));
         assert_eq!(conn.query("SELECT count(*) FROM fixture_items").scalar::<i64>().await?,Some(0));
@@ -125,6 +131,18 @@ async fn native_tenant_admission() -> Result<()> {
         assert_eq!(pid,other);
         assert_eq!(a_items,["a"]);
         assert_eq!(b_items,["b"]);
+        assert_eq!(owner.query(backends).scalar::<i64>().await?, Some(1));
+        task::timeout(10.seconds(), async {
+            while owner.query(backends).scalar::<i64>().await? != Some(0) {
+                task::sleep(100.milliseconds()).await;
+            }
+            Ok::<(), Error>(())
+        }).await??;
+        let (fresh, rows)=tenant_items(&sibling,B,1).await?;
+        assert_ne!(fresh,pid);
+        assert_eq!(rows,["b"]);
+        assert_eq!(tenant_items(&conn,A,1).await?.1,["a"]);
+        println!("PASS: cold runtime 0, shared 1, idle 0, fresh backend with isolated sibling reads");
         // Both explicit context and native ambient transaction joining use
         // the same backend. A nested re-admission must not change its tenant.
         conn.transaction(async |tx| {

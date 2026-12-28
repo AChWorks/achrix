@@ -1621,6 +1621,7 @@ pub async fn apply(actor: &Principal, site: Uuid, request: Apply) -> Result<Appl
         Ready(State, Vec<Change>, Box<PresentationSelection>),
         Terminal(Applied),
     }
+    let work = crate::execution::acquire(site, "publication").await;
     let admitted=conn.transaction(async |conn, tx|{
         accounts::admit_site_mutation(actor,site,SiteCapability::Publish).await?;
         let s=state(conn).await?;
@@ -1661,9 +1662,9 @@ pub async fn apply(actor: &Principal, site: Uuid, request: Apply) -> Result<Appl
         .await?;
     // A disconnected HTTP caller must not release the publication lock while
     // the blocking stage still writes its unregistered immutable nodes.
-    let (_lock, stage) =
-        task::spawn_blocking(move || -> Result<_> { Ok((_lock, tree.stage(base, artifacts)?)) })
-            .await??;
+    let (_lock, stage) = work
+        .run(move || -> Result<_> { Ok((_lock, tree.stage(base, artifacts)?)) })
+        .await??;
     let generation = Uuid::new_v4().to_string();
     let rejected = conn
         .transaction(async |conn, tx| {

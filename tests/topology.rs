@@ -373,3 +373,42 @@ fn native_ingress_configuration_accepts_operator_networks() {
     invalid["trusted_proxies"] = json!(["not-a-network"]);
     assert!(Topology::from_json(&serde_json::to_vec(&invalid).unwrap()).is_err());
 }
+
+#[test]
+#[ignore = "focused topology cost probe, no live database"]
+fn sparse_topology_cost() -> laravel::Result<()> {
+    use std::{hint::black_box, time::Instant};
+    for count in [32, 128] {
+        let d = tempfile::tempdir()?;
+        let protected = d.path().join("topology.json");
+        std::fs::write(&protected, "fixture")?;
+        let mut config = laravel::config::Config::default();
+        config.app.base_path = d.path().to_owned();
+        let sites: Vec<_> = (0..count)
+            .map(|i| {
+                json!({
+                    "id":Uuid::from_u128(0x10000000000040008000000000001000+i).to_string(),
+                    "data_pool_id":POOL_A,
+                    "private_root":d.path().join(format!("private-{i}")),
+                    "publication_root":d.path().join(format!("published-{i}"))
+                })
+            })
+            .collect();
+        let t = topology(json!(sites))?.serving();
+        let start = Instant::now();
+        for _ in 0..10 {
+            t.validate_serving_layout(&protected, &config)?;
+        }
+        let layout = start.elapsed();
+        let start = Instant::now();
+        for _ in 0..1000 {
+            black_box(t.clone());
+        }
+        println!(
+            "sites={count} layouts_us={} clones_us={}",
+            layout.as_micros(),
+            start.elapsed().as_micros()
+        );
+    }
+    Ok(())
+}

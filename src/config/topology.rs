@@ -124,9 +124,11 @@ pub struct Topology {
     control_management: Option<Binding>,
     trusted_proxies: Vec<String>,
     trusted_hosts: Option<Vec<String>>,
-    site_data_pools: BTreeMap<Uuid, DataPool>,
-    media_pools: BTreeMap<Uuid, MediaPool>,
-    sites: BTreeMap<Uuid, SiteBinding>,
+    site_data_pools: Arc<BTreeMap<Uuid, DataPool>>,
+    media_pools: Arc<BTreeMap<Uuid, MediaPool>>,
+    sites: Arc<BTreeMap<Uuid, SiteBinding>>,
+    // Only explicit lifecycle resolutions differ from the protected proposal.
+    resolved_pools: BTreeMap<Uuid, Uuid>,
     // Immutable filesystem layout admitted at composition boot. Clones
     // used by the application and protected DB binding views share it.
     // This is not a cache of current ownership or placement authority.
@@ -382,9 +384,10 @@ impl Topology {
             control_management,
             trusted_proxies: raw.trusted_proxies,
             trusted_hosts: raw.trusted_hosts,
-            site_data_pools,
-            media_pools,
-            sites,
+            site_data_pools: Arc::new(site_data_pools),
+            media_pools: Arc::new(media_pools),
+            sites: Arc::new(sites),
+            resolved_pools: BTreeMap::new(),
             admitted_roots: Arc::new(OnceLock::new()),
         })
     }
@@ -485,7 +488,12 @@ impl Topology {
     }
 
     pub fn site_data_pool(&self, site: Uuid) -> Result<Uuid> {
-        Ok(self.site(site)?.data_pool_id)
+        let configured = self.site(site)?.data_pool_id;
+        Ok(self
+            .resolved_pools
+            .get(&site)
+            .copied()
+            .unwrap_or(configured))
     }
 
     /// None is the site's ordinary dedicated, co-located private storage
@@ -520,12 +528,13 @@ impl Topology {
     /// supplies this pool; the protected proposal on disk is unchanged.
     pub(crate) fn bound_to_pool(&self, site: Uuid, pool: Uuid) -> Result<Self> {
         self.target_identity(DatabaseTarget::SitePool(pool))?;
+        let configured = self.site(site)?.data_pool_id;
         let mut topology = self.clone();
-        topology
-            .sites
-            .get_mut(&site)
-            .ok_or_else(|| Error::msg("Missing configured site roots"))?
-            .data_pool_id = pool;
+        if pool == configured {
+            topology.resolved_pools.remove(&site);
+        } else {
+            topology.resolved_pools.insert(site, pool);
+        }
         Ok(topology)
     }
 
@@ -552,7 +561,10 @@ impl Topology {
             .site_data_pools
             .get(&pool)
             .ok_or_else(|| Error::msg(format!("Unknown configured data pool {pool}")))?;
-        Ok(ConnectionConfig::new(target.runtime_url.clone()))
+        // A physical runtime pool may serve many sites or remain cold after
+        // a short burst. The native reaper closes idle sockets only.
+        Ok(ConnectionConfig::new(target.runtime_url.clone())
+            .idle_timeout(std::time::Duration::from_secs(60)))
     }
 
     fn runtime_connection_name(pool: Uuid) -> String {
@@ -586,7 +598,7 @@ impl Topology {
     /// readable by the trusted installation OS identity; this is not an
     /// OS-process sandbox or a substitute for native role enforcement.
     pub fn serving(mut self) -> Self {
-        for pool in self.site_data_pools.values_mut() {
+        for pool in Arc::make_mut(&mut self.site_data_pools).values_mut() {
             pool.owner_url = None;
         }
         self
@@ -610,7 +622,7 @@ impl Topology {
             _ => None,
         };
         if migration_target != Some(DatabaseTarget::Control) {
-            for (id, pool) in &self.site_data_pools {
+            for (id, pool) in self.site_data_pools.iter() {
                 if selected.is_none_or(|selected| selected == *id) {
                     if let Some(url) = &pool.owner_url {
                         database.add_connection(
@@ -625,7 +637,7 @@ impl Topology {
                     if migration_target.is_none() {
                         database.add_connection(
                             Self::runtime_connection_name(*id),
-                            ConnectionConfig::new(pool.runtime_url.clone()),
+                            self.runtime_config(*id)?,
                         );
                     }
                 }
@@ -647,9 +659,7 @@ impl Topology {
                 std::iter::once(&binding.private_root).chain(binding.publication_root.iter())
             {
                 let resolved = resolve_path(path)?;
-                if site_roots.iter().any(|other: &PathBuf| {
-                    resolved.starts_with(other) || other.starts_with(&resolved)
-                }) {
+                if overlaps(&site_roots, &resolved) {
                     return Err(Error::msg("Private or publication site roots overlap"));
                 }
                 if resolved.starts_with(&topology_path) || topology_path.starts_with(&resolved) {
@@ -661,9 +671,7 @@ impl Topology {
         }
         for pool in self.media_pools.values() {
             let resolved = resolve_path(&pool.root)?;
-            if site_roots
-                .iter()
-                .any(|other: &PathBuf| resolved.starts_with(other) || other.starts_with(&resolved))
+            if overlaps(&site_roots, &resolved)
                 || resolved.starts_with(&topology_path)
                 || topology_path.starts_with(&resolved)
             {
@@ -761,6 +769,19 @@ impl Topology {
         }
         Ok(root)
     }
+}
+
+// Path ordering groups descendants after their parent. The admitted set
+// is already disjoint, so only the two neighbors can overlap a new root.
+fn overlaps(roots: &BTreeSet<PathBuf>, path: &Path) -> bool {
+    roots
+        .range::<Path, _>((std::ops::Bound::Unbounded, std::ops::Bound::Excluded(path)))
+        .next_back()
+        .is_some_and(|p| path.starts_with(p))
+        || roots
+            .range::<Path, _>((std::ops::Bound::Included(path), std::ops::Bound::Unbounded))
+            .next()
+            .is_some_and(|p| p.starts_with(path))
 }
 
 fn check_served_path(path: &Path, protected: &[PathBuf]) -> Result<()> {
@@ -890,6 +911,40 @@ fn resolve_path(path: &Path) -> Result<PathBuf> {
                     .ok_or_else(|| Error::msg("Cannot resolve filesystem path"))?;
             }
             Err(e) => return Err(Error::msg(format!("Cannot resolve filesystem path: {e}"))),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn resolved_root_neighbors_match_exhaustive_overlap() {
+        let roots = BTreeSet::from([
+            PathBuf::from("/a/site"),
+            PathBuf::from("/a/site-b"),
+            PathBuf::from("/b/c"),
+        ]);
+        for path in [
+            "/",
+            "/a",
+            "/a/site",
+            "/a/site/child",
+            "/a/site-a",
+            "/b",
+            "/b/c",
+            "/c",
+        ] {
+            let path = Path::new(path);
+            assert_eq!(
+                overlaps(&roots, path),
+                roots
+                    .iter()
+                    .any(|p| p.starts_with(path) || path.starts_with(p)),
+                "{}",
+                path.display()
+            );
         }
     }
 }

@@ -23,6 +23,7 @@ dependencies = [
  "sha2",
  "tar",
  "tempfile",
+ "tokio",
  "unic-langid",
  "url",
  "uuid",

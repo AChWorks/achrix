@@ -493,6 +493,7 @@ pub async fn prepare(
             .await;
     }
     let stage = stage_dir(site_lease, &root).await?;
+    let work = crate::execution::acquire(site, "media").await;
     // A ready representation of exactly the same original bytes in this
     // site and profile is already qualified. Reuse it without re-decoding.
     // Concurrent first preparations may both compute; the owning admission
@@ -514,41 +515,43 @@ pub async fn prepare(
     let format = format(&original.format)?;
     let expected = original.digest.clone();
     let bytes = original.byte_count;
-    let (_stage, result) = task::spawn_blocking(move || {
-        let result = (|| -> Result<(Prepared, Option<PathBuf>)> {
-            if digest_file(&source_path)? != (expected, bytes) {
-                return Err(Error::msg("Retained original digest mismatch"));
-            }
-            if let Some(reusable) = reusable {
-                let key = representation_key(&reusable.source_id, format.name(), &reusable.digest)?;
-                let ready = Prepared {
-                    digest: reusable.digest,
-                    byte_count: reusable.byte_count,
-                    width: reusable.width,
-                    height: reusable.height,
-                };
-                return Ok((ready, Some(key)));
-            }
-            let info = codec::clean(&source_path, &destination, format)
-                .map_err(|e| Error::msg(format!("Image representation preparation: {e}")))?;
-            let (digest, byte_count) = digest_file(&destination)?;
-            let width = i32::try_from(info.width)
-                .map_err(|_| Error::msg("Image width cannot be stored"))?;
-            let height = i32::try_from(info.height)
-                .map_err(|_| Error::msg("Image height cannot be stored"))?;
-            Ok((
-                Prepared {
-                    digest,
-                    byte_count,
-                    width,
-                    height,
-                },
-                None,
-            ))
-        })();
-        (stage, result)
-    })
-    .await?;
+    let (_stage, result) = work
+        .run(move || {
+            let result = (|| -> Result<(Prepared, Option<PathBuf>)> {
+                if digest_file(&source_path)? != (expected, bytes) {
+                    return Err(Error::msg("Retained original digest mismatch"));
+                }
+                if let Some(reusable) = reusable {
+                    let key =
+                        representation_key(&reusable.source_id, format.name(), &reusable.digest)?;
+                    let ready = Prepared {
+                        digest: reusable.digest,
+                        byte_count: reusable.byte_count,
+                        width: reusable.width,
+                        height: reusable.height,
+                    };
+                    return Ok((ready, Some(key)));
+                }
+                let info = codec::clean(&source_path, &destination, format)
+                    .map_err(|e| Error::msg(format!("Image representation preparation: {e}")))?;
+                let (digest, byte_count) = digest_file(&destination)?;
+                let width = i32::try_from(info.width)
+                    .map_err(|_| Error::msg("Image width cannot be stored"))?;
+                let height = i32::try_from(info.height)
+                    .map_err(|_| Error::msg("Image height cannot be stored"))?;
+                Ok((
+                    Prepared {
+                        digest,
+                        byte_count,
+                        width,
+                        height,
+                    },
+                    None,
+                ))
+            })();
+            (stage, result)
+        })
+        .await?;
     conn.transaction(async |conn, tx|{
         accounts::admit_site_mutation(actor,site,SiteCapability::ManageMedia).await?;
         // Another admitted request may have prepared the same profile.
