@@ -488,7 +488,7 @@ function SessionSettings({p,t}:{p:Props;t:Translate}) {
     <form className="space-y-4" onSubmit={(e)=>{
       e.preventDefault()
       form.transform((data)=>({inherit:data.inherit,minutes:data.inherit?null:Number(data.minutes)}))
-      form.post(p.navigation.save_settings,{headers:headers(p),preserveScroll:true})
+      form.post(p.navigation.save_settings,{headers:headers(p),preserveScroll:true,preserveState:true})
     }}>
       <label className="flex items-center gap-2 text-sm"><input type="checkbox" className="size-4 shrink-0 accent-[var(--admin-brand)]" checked={form.data.inherit} onChange={(e)=>form.setData('inherit',e.target.checked)}/>{t(site?'inherit':'restore_default')}</label>
       {!form.data.inherit&&<Field id="session-minutes" label={t('session_idle')}><input className={inputClass} id="session-minutes" type="number" inputMode="numeric" min={1} step={1} required value={form.data.minutes} onChange={(e)=>form.setData('minutes',e.target.value)}/></Field>}

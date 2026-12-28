@@ -544,6 +544,11 @@ async function checkPublicSettingsBrowser(page) {
     await button("Sessions").focus();
     await page.keyboard.press("Enter");
     await page.getByLabel("Use installation default",{exact:true}).waitFor();
+    page.off("request",observe);
+    check(!visits.length,"Switching to Sessions stays local");
+    await button("Save").click();
+    await page.getByText("Settings saved.",{exact:true}).waitFor();
+    page.on("request",observe);
     await button("General").click();
     check(await page.getByLabel("Site title",{exact:true}).inputValue()==="Browser public settings","Session policy is separate and retains the public draft");
     await button("Discovery").click();
