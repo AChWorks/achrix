@@ -458,7 +458,16 @@ def apt_run(action, *args, reviewed=(), verbose=False):
     progress = re.compile(rb"^(?:Reading (?:package lists|state information)|Building dependency tree|Get:\d+ |Hit:\d+ |Selecting previously unselected package |Preparing to unpack |"
                           rb"Unpacking |Setting up |Processing triggers for |\(Reading database )")
     with subprocess.Popen(args, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, env={**ENV, "LC_ALL": "C"}) as process:
+        waiting_for_result = False
         for line in apt_output(process.stdout):
+            if not verbose and line.rstrip() in (b"running bootstrap script ...", b"performing post-bootstrap initialization ...",
+                                                 b"syncing data to disk ...", b"creating subdirectories ..."):
+                waiting_for_result = True
+                continue
+            if waiting_for_result:
+                waiting_for_result = False
+                if line.strip() == b"ok":
+                    continue
             if not verbose and line in (b"Reading package lists...", b"Building dependency tree...", b"Reading state information..."):
                 continue
             if not verbose and line.endswith((b"\r", b"\n")):
@@ -2931,14 +2940,15 @@ def purge_installation():
         print("First-use release: " + source.brief(state["selection"]["tag"]))
         print("Permanent removal from phase", plan["phase"], "including configuration, keys, Media and publication data")
         if uid is not None:
-            print(f"Remove dedicated account {USER} (uid {uid}), linger, user manager and application service.")
+            print(f"Remove dedicated account {USER}, linger, user manager and application service.")
         if plan["ingress"]:
             print("Restore Nginx start and remove owned configuration. Restarting active Nginx briefly affects all vhosts.")
         if plan["databases"]:
             cluster = state["cluster"]
             print(f"Local PostgreSQL {source.brief(cluster['version'])} / {source.brief(cluster['name'])} / port {cluster['port']}")
-            for target in plan["databases"]:
-                print("  Drop", source.brief(target))
+            databases = sum(target.startswith("DATABASE ") for target in plan["databases"])
+            roles = len(plan["databases"]) - databases
+            print(f"Permanently delete {databases} owned databases and {roles} database roles. Use :details for names.")
         paths = [*plan["runtime"], *plan["ingress"], *plan["files"], str(path)]
         print(f"Remove {len(paths)} reviewed entries including owned runtime data under {HOME} and recovery files under {STATE}.")
         if str(source.OPERATOR) in plan["files"]:
@@ -3234,7 +3244,7 @@ def operator_menu(*, timeout=source.DEFAULT_NETWORK_TIMEOUT, refresh_channel=Non
                     helper = HOME / "downloads" / ("tools-" + selection.sha256) / "host-lifecycle.py"
                     status = source.runtime_action(account, helper, "status", capture=True)
                     source.validate_runtime_status(status, identity)
-                source.show_status(status)
+                source.show_status(status, first_setup=not prepared)
             except (OSError, ValueError, KeyError, TypeError) as exc:
                 status = None
                 print(f"Native status unavailable: {source.diagnostic(exc)}")

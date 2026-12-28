@@ -187,7 +187,7 @@ def run(args, *, capture=False, allow_failure=False, operation=None):
                 ("timed out", "Check database connectivity and locks."),
             ) if pattern in message), "Check the service journal and database logs.")
             stage = "Database migration" if operation == "migrate" else terminal.brief(operation)
-            recovery = (" Keep the retained update. Use Update / install → Resume after correcting the cause."
+            recovery = (" Keep the retained operation. After correction reopen achrix. For first setup choose Resume exact setup, for updates choose Native management → Update / install → Resume."
                         if operation == "migrate" else " Review Status & diagnostics before retrying.")
             raise HostError(f"{stage} failed (exit {result.returncode}). {cause}{recovery}")
         raise HostError(f"{Path(args[0]).name}: {args[1]} failed (exit {result.returncode})")
@@ -2163,10 +2163,11 @@ class OperatorMenu:
         print(f"Checking {label} on GitHub / {terminal.REPOSITORY} for {terminal.build_label(start)}…", flush=True)
         github = terminal.GitHub(terminal.DEFAULT_NETWORK_TIMEOUT)
         candidate = terminal.resolve(github, channel, None, target)
-        self.check_start(start, self.observation())
+        latest = self.observation()
+        self.check_start(start, latest)
         if candidate.sha256 == start["artifact"]:
             terminal.verify_build(build, candidate)
-            if start.get("running_exact_artifact") and start.get("service_state") == "active":
+            if latest.get("running_exact_artifact") and latest.get("service_state") == "active":
                 print("Already running this build. No download or service change.")
             else:
                 print("Already installed. Running version not verified. Check Status & diagnostics before restarting.")

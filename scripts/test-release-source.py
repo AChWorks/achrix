@@ -247,6 +247,19 @@ class RetainedOperatorTests(unittest.TestCase):
                 path.write_bytes(data)
         self.assertEqual(self.host.operator_files({}), [])
 
+    def test_first_use_pending_migration_points_to_the_available_recovery(self):
+        self.state.update(environment_digest="a" * 64, native_prepared=False)
+        self.deploy()
+        status = {"installation": self.state["installation"], "service_state": "inactive",
+                  "pending_transition": {"kind": "apply", "phase": "migrating"}}
+        with patch.object(self.source, "existing_runtime_account", return_value="user"), \
+                patch.object(self.source, "runtime_action", return_value=status), \
+                patch("builtins.input", return_value="0"), redirect_stdout(io.StringIO()) as out:
+            self.host.operator_menu()
+        self.assertIn("operation from Resume exact setup", out.getvalue())
+        self.assertIn("2. Resume exact setup", out.getvalue())
+        self.assertNotIn("Update / install", out.getvalue())
+
     def test_offline_direct_resume_keeps_exact_release_and_never_reprovisions(self):
         self.state.update(native_prepared=True, ingress="direct")
         self.deploy()
@@ -697,6 +710,19 @@ class HostedUpdateTests(unittest.TestCase):
         self.answer("3", "n")
         self.assertNotIn("Already running", self.output.getvalue())
         self.assertIn("Available:", self.output.getvalue())
+        self.apply.assert_not_called()
+
+    def test_same_release_reports_post_network_state_in_both_directions(self):
+        self.status.update(artifact=self.candidate.sha256, active_release=self.candidate.record())
+        self.status["build"]["source_commit"] = SOURCE
+        active = dict(self.status, service_state="active", running_exact_artifact=True)
+        stopped = dict(self.status, service_state="inactive", running_exact_artifact=False)
+        self.observe.side_effect = [active, stopped, stopped, active]
+        self.answer("3")
+        self.assertIn("Already installed", self.output.getvalue())
+        self.assertNotIn("Already running", self.output.getvalue())
+        self.answer("3")
+        self.assertIn("Already running", self.output.getvalue())
         self.apply.assert_not_called()
 
     def test_same_build_never_stages_or_drains(self):

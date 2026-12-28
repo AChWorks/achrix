@@ -90,14 +90,14 @@ def build_label(record):
                  or (build.get("version") if isinstance(build, dict) else None) or "not observed")
 
 
-def show_status(status):
+def show_status(status, *, first_setup=False):
     print(f"Active version: {build_label(status)}  |  Service: {brief(status['service_state'])}")
     transition = status.get("pending_transition") or status.get("last_transition")
     if transition:
         kind, phase = transition["kind"], transition["phase"]
         print(f"Latest operation: {brief(kind)} / {brief(phase)}")
         if status.get("pending_transition") or phase == "activation_pending":
-            action = {"apply": "Update / install → Resume", "remove": "Remove application",
+            action = {"apply": "Resume exact setup" if first_setup else "Update / install → Resume", "remove": "Remove application",
                       "first-port": "Resume exact setup"}.get(kind, "Capture / restore")
             print(style("Resume the retained operation from " + action + " before other changes.", "warning"))
     if status.get("operation_lock") == "busy":
