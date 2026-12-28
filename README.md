@@ -13,29 +13,21 @@ Built with Laravel Rust and PostgreSQL. Public content is generated incrementall
 - English and Persian administration, including right-to-left layouts.
 - Managed updates, site capture and independent restore, with retained-data removal and recovery tools.
 
-## Getting started
+## Quick start
 
-AChrix is currently available as a **Development prerelease** for evaluation. See [official releases](https://github.com/AChWorks/achrix/releases) for available builds.
+[AChrix v0.1.0-dev.3](https://github.com/AChWorks/achrix/releases/tag/v0.1.0-dev.3) is a Development prerelease for evaluation. Start on a fresh Linux x86_64 GNU host with systemd, trusted CA certificates and curl or GNU Wget. On Debian 13 the installer can prepare Python 3.11+, PostgreSQL and direct HTTPS prerequisites after review. No Rust, Node.js or PHP build tools are needed.
 
-The qualified installation profile is Linux x86_64 GNU with Python 3.11+, a persistent systemd user manager and compatible PostgreSQL. Use Nginx/njs for the documented public-serving profile. Rust, Node.js and PHP are not required to run the prebuilt application.
+Read the [installation guide](docs/operations.md#guided-one-command-installation-installer-capable-releases). For public HTTPS, point your domain at the server and allow inbound TCP ports 80 and 443. For local evaluation, choose local ingress instead.
 
-Installer-capable Development releases include guided first-use provisioning. To evaluate the guided installer, use the exact command and prerequisites in the selected [official release notes](https://github.com/AChWorks/achrix/releases) and [guided installation guide](docs/operations.md#guided-one-command-installation-installer-capable-releases). The published `v0.1.0-dev.2` needed a user bus repair on the observed host. The newer `achrix` command, offline resume and reviewed full uninstall described in the guide require an artifact built with those features. They are not in dev.2.
-
-For the qualified pre-provisioned installation path, download the standalone bootstrap:
+In an interactive root terminal, use a fresh, protected, root-owned directory and run this command. It saves the shell launcher, which fetches the official Python launcher from `main` and selects the exact dev.3 release.
 
 ```sh
-curl -fL https://raw.githubusercontent.com/AChWorks/achrix/main/scripts/release-source.py -o achrix-install.py
+(url=https://raw.githubusercontent.com/AChWorks/achrix/622ad53e7b8e264a57426fcd0414806cd26e7987/scripts/install.sh; if command -v curl >/dev/null; then curl -qfsSL --proto '=https' --proto-redir '=https' "$url"; else wget --no-config --https-only --max-redirect=0 -qO- "$url"; fi >achrix-install.sh) && sh achrix-install.sh --tag v0.1.0-dev.3
 ```
 
-Inspect the downloaded source, then run:
+Review the proposed changes, create the first administrator and open the printed management URL. Run `achrix` to manage the installation or resume after the command has been installed. See [recovery and removal](docs/operations.md#resuming-or-removing-an-installation) before changing an existing installation.
 
-```sh
-python3 achrix-install.py bootstrap --channel development --output-dir "$HOME/achrix-downloads"
-```
-
-The bootstrap verifies the selected release, downloads its exact artifact and prepares matching operator tools. For a reproducible selection use the source from the selected release's exact commit and pass its tag with `--tag`.
-
-Bootstrap alone does not install the service. Follow the [installation guide](docs/operations.md#direct-linux-managed-service-development-profile) for configuration, reviewed installation and guided first-site setup. Use the [operations guide](docs/operations.md#selected-site-operations-and-protected-terminal) for ongoing management, updates and site recovery.
+For an already provisioned host, see the [standalone bootstrap](docs/operations.md#official-release-source-and-standalone-bootstrap-development-adapter). Bootstrapping alone does not install the service.
 
 ## Development
 
