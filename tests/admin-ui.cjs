@@ -56,11 +56,21 @@ async function run(browser){
       if(uploadState==='stall')return
       return route.fulfill({json:uploaded})
     }
+    if(action==='media-list')return route.fulfill({json:current.media_rows})
+    if(action==='media-history'){
+      const item=current.media_rows.items.find(row=>row.media_id===url.searchParams.get('media'))
+      return route.fulfill({json:{head_revision:item.source_id,versions:{items:[item],next:null}}})
+    }
     if(action==='media-upload'){
       const data=await new Response(req.postDataBuffer(),{headers:{'Content-Type':req.headers()['content-type']}}).formData()
       uploaded={media_id:data.get('media_id'),source_id:data.get('source_id'),filename:data.get('filename'),format:'png',width:1,height:1}
-      if(uploadState==='delayed'){
+      if(uploadState==='delayed'||uploadState==='conflict'){
         await new Promise(resolve=>{releaseUpload=resolve;signalUpload()})
+        if(uploadState==='conflict'){
+          assert.equal(data.get('media_id'),'A')
+          assert.equal(data.get('expected_head'),'A-head')
+          return route.fulfill({status:409,json:{error:'media_head_conflict'}})
+        }
         return route.abort()
       }
       if(uploadState==='failed')return route.fulfill({json:{...uploaded,width:null,height:null,processing_error:'media_processing_failed'}})
@@ -171,6 +181,30 @@ async function run(browser){
         await resume.tap()
         await page.locator('dialog .admin-primary:enabled').waitFor()
         assert.equal(await page.locator('dialog details').textContent(),ids)
+        await page.keyboard.press('Escape')
+        // A rejected version must never be submitted as a version of another asset.
+        current.media_rows={items:['A','B'].map(id=>({media_id:id,source_id:id+'-head',filename:id+'.png',format:'png',width:1,height:1,byte_count:10})),next:null}
+        await page.reload()
+        const manage=page.getByRole('button',{name:locale==='fa'?'مدیریت':'Manage',exact:true})
+        const add=page.getByRole('button',{name:locale==='fa'?'بارگذاری تصویر':'Upload image',exact:true})
+        await manage.first().click()
+        await page.getByRole('heading',{name:'A.png'}).waitFor()
+        await add.click()
+        uploadState='conflict'
+        const conflict=new Promise(resolve=>{signalUpload=resolve})
+        await page.locator('dialog input[type=file]').setInputFiles({name:'only-a.png',mimeType:'image/png',buffer:Buffer.from('fixture')})
+        await page.locator('dialog form .admin-primary').click()
+        await conflict
+        await page.keyboard.press('Escape')
+        await resume.waitFor()
+        releaseUpload()
+        await page.getByRole('button',{name:locale==='fa'?'بازگشت به رسانه‌ها':'Back to Media'}).click()
+        await manage.last().click()
+        await page.getByRole('heading',{name:'B.png'}).waitFor()
+        await add.click()
+        await page.locator('dialog form .admin-primary').waitFor()
+        assert.ok(await page.locator('dialog form .admin-primary').isDisabled(),'Asset B must require a fresh file')
+        assert.ok(!(await page.locator('dialog[open]').innerText()).includes('only-a.png'))
         await page.keyboard.press('Escape')
         uploadState=undefined
       }

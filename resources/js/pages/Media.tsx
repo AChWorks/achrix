@@ -96,7 +96,10 @@ function MediaWorkspace({p,t,cursor}:{p:Props;t:Translate;cursor:string|null}){
   function closeUpload(){
     if(pending)closeFocus.current='resume'
     setUploadOpen(false)
-    if(!pending){clearUpload();setMessage('')}
+    // Only the exact pending request owns a dismissed upload. Its File
+    // survives an uncertain response, but a rejection cannot prefill another asset.
+    clearUpload()
+    if(!pending)setMessage('')
   }
   function backToLibrary(){
     if(selected.length&&!window.confirm(t('discard_unsaved')))return
