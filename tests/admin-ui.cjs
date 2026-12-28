@@ -137,6 +137,14 @@ async function run(browser){
         await page.locator('dialog .admin-empty').waitFor()
         await page.locator('dialog .admin-primary').click()
         await page.locator('dialog input[type=file]').setInputFiles({name:'image.png',mimeType:'image/png',buffer:Buffer.from('fixture')})
+        if(state==='failed'){
+          const name=page.locator('dialog form input:not([type])')
+          await name.fill('renamed.png')
+          await page.keyboard.press('Escape')
+          await page.locator('.editorial-toolbar [aria-haspopup=dialog]').click()
+          assert.equal(await name.inputValue(),'renamed.png')
+          await page.locator('dialog .admin-primary:not(:disabled)').waitFor()
+        }
         await page.locator('dialog .admin-primary').click()
       }
       await upload('failed')

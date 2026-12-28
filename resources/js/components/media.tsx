@@ -111,19 +111,20 @@ export function UploadFields({t,locale,file,filename,rename,blocked,choose,setFi
 
 // The editor picker is intentionally image-specific. It proposes an exact
 // ready reference without making the document or a publication mutation.
-export function MediaPicker({ctx,t,locale,onSelect,close,pending,retain}:{pending:MediaUpload|null;retain:(upload:MediaUpload|null)=>void;ctx:Workspace;t:Translate;locale:string;onSelect:(item:MediaItem,alt:string)=>void;close:()=>void}){
+export type UploadDraft=Pick<MediaUpload,'file'|'filename'>
+export function MediaPicker({ctx,t,locale,onSelect,close,pending,retain,unsent,stage}:{unsent:UploadDraft|null;stage:(draft:UploadDraft|null)=>void;pending:MediaUpload|null;retain:(upload:MediaUpload|null)=>void;ctx:Workspace;t:Translate;locale:string;onSelect:(item:MediaItem,alt:string)=>void;close:()=>void}){
   const alive=useAlive()
   const [rows,setRows]=useState<CursorPage<MediaItem>|null>(null),[selected,setSelected]=useState<MediaItem|null>(null),[alt,setAlt]=useState(''),[error,setError]=useState('')
   const [busy,setBusy]=useState(false),[versions,setVersions]=useState<MediaHistory|null>(null),[asset,setAsset]=useState<string|null>(null)
-  const [uploading,setUploading]=useState(!!pending)
-  const [file,setFile]=useState<File|null>(null),[filename,setFilename]=useState('')
+  const [uploading,setUploading]=useState(!!pending||!!unsent)
+  const file=unsent?.file??null,filename=unsent?.filename??''
   async function upload(exact:MediaUpload){
     if(busy||!ctx.can_media)return
     setBusy(true);setError('');retain(exact)
     try{
       const item=await uploadMedia(ctx,exact)
       if(!alive.current)return
-      retain(null);setFile(null);setFilename('');setUploading(false)
+      retain(null);stage(null);setUploading(false)
       if(!imageRepresentation(item)){setError('media_processing_failed');return}
       setRows(old=>({items:[item,...(old?.items||[]).filter(row=>row.media_id!==item.media_id)],next:old?.next??null}))
       setSelected(item);setAlt('')
@@ -161,7 +162,7 @@ export function MediaPicker({ctx,t,locale,onSelect,close,pending,retain}:{pendin
       if(file&&filename.trim())void upload({media_id:crypto.randomUUID(),source_id:crypto.randomUUID(),expected_head:null,file,filename})
     }}>
       <UploadFields t={t} locale={locale} file={file} filename={filename} rename blocked={busy}
-        choose={next=>{setFile(next);setFilename(next?.name||'')}} setFilename={setFilename} close={()=>{setFile(null);setFilename('');setUploading(false);setError('')}}/>
+        choose={next=>stage(next?{file:next,filename:next.name}:null)} setFilename={value=>{if(file)stage({file,filename:value})}} close={()=>{stage(null);setUploading(false);setError('')}}/>
     </form>}
   </ReviewDialog>
   return <ReviewDialog wide title={t('select_media')} close={close}>

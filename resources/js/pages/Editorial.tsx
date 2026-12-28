@@ -8,7 +8,7 @@ import type {JSONContent} from '@tiptap/core'
 import type {Translate} from '../language'
 const RichDocument=lazy(()=>import('./RichDocument'))
 const Media=lazy(()=>import('./Media'))
-import {MediaPicker,type MediaUpload,type MediaItem} from '../components/media'
+import {MediaPicker,type MediaUpload,type UploadDraft,type MediaItem} from '../components/media'
 
 import {address,action,request,known,failureMessage,RequestFailure,type Workspace} from '../workspace'
 import {useAlive,useLeaveGuard} from '../components/admin-hooks'
@@ -75,7 +75,7 @@ function Comparison({p,t,left,right,leftRevision}:{p:Props;t:T;left:Draft;right:
   </div>
 }
 type EditorSnapshot={
-  upload:MediaUpload|null;draft:Draft;confirmed:string|null;pending:Draft|null;dirty:boolean;invalid:boolean;
+  unsent:UploadDraft|null;upload:MediaUpload|null;draft:Draft;confirmed:string|null;pending:Draft|null;dirty:boolean;invalid:boolean;
   restoreSource:string|null;conflicted:boolean;routeEdited:boolean;historical:boolean;
   message:string;saveDiagnostic:string;selectionUncertain:boolean
 }
@@ -87,7 +87,8 @@ function Editor({p,t}:RequestProps){
   const restored=memory.restored,historyRestore=useHistoryRestoration()
   const [draft,setDraft]=useState(restored?.draft||initial),[confirmed,setConfirmed]=useState(restored?restored.confirmed:saved?.revision_id||null),[pending,setPending]=useState<Draft|null>(restored?.pending||null),[dirty,setDirty]=useState(restored?.dirty||false),[busy,setBusy]=useState(false),[message,setMessage]=useState(restored&&(restored.pending||restored.conflicted||restored.selectionUncertain)?restored.message:''),[invalid,setInvalid]=useState(restored?.invalid??!!saved?.document_error)
   const [upload,setUpload]=useState<MediaUpload|null>(ctx.can_media?restored?.upload??null:null)
-  const [picker,setPicker]=useState(false),[selection,setSelection]=useState<{item:MediaItem;alt:string}|null>(null)
+  const [unsent,setUnsent]=useState<UploadDraft|null>(ctx.can_media?restored?.unsent??null:null)
+  const [picker,setPicker]=useState(!!unsent),[selection,setSelection]=useState<{item:MediaItem;alt:string}|null>(null)
   const [history,setHistory]=useState(p.revision_history),[current,setCurrent]=useState<Revision|null>(null),[lock,setLock]=useState<EditLock|null>(restored||historyRestore?null:saved?.edit_lock||null),[editorGeneration,setEditorGeneration]=useState(0),[restoreSource,setRestoreSource]=useState<string|null>(restored?.restoreSource||null)
   const [conflicted,setConflicted]=useState(restored?.conflicted||false)
   const [observation,setObservation]=useState<ContentObservation|null>(()=>
@@ -112,8 +113,8 @@ function Editor({p,t}:RequestProps){
   // Later observations describe the server, not the user's viewing intent.
   // Keep that intent even for clean explicit entries restored by Back/Forward.
   const [historical,setHistorical]=useState(restored?.historical??(!!saved&&revisionParam!==null&&saved.revision_id!==saved.head_revision))
-  memory.latest.current=upload||dirty||pending||confirmed!==(saved?.revision_id||null)||selectionUncertain||conflicted||(revisionParam!==null&&!historical)
-    ?{upload,draft,confirmed,pending,dirty,invalid,restoreSource,conflicted,routeEdited,historical,message,saveDiagnostic,selectionUncertain}:undefined
+  memory.latest.current=unsent||upload||dirty||pending||confirmed!==(saved?.revision_id||null)||selectionUncertain||conflicted||(revisionParam!==null&&!historical)
+    ?{unsent,upload,draft,confirmed,pending,dirty,invalid,restoreSource,conflicted,routeEdited,historical,message,saveDiagnostic,selectionUncertain}:undefined
   const locked=!restoring&&!!lock&&lock.actor_key!==ctx.actor_key
   const editable=ctx.can_edit&&!historical&&!invalid&&!pending&&!busy&&!locked&&!publishing&&!publicationReview
   function acceptObservation(value:ContentObservation){
@@ -199,7 +200,7 @@ function Editor({p,t}:RequestProps){
     else{setDraft({...draft,operation_id:'',expected_head:current.revision_id,schema_version:current.schema_version,title:current.title,description:current.description,route:current.route,language:current.language,direction:current.direction,document:current.document});setInvalid(!!current.document_error);setEditorGeneration(v=>v+1);setDirty(false)}
     if(!keepInput){setHistorical(false);setConfirmed(current.revision_id);setRouteEdited(true);setCurrent(null)}setConflicted(false);setRestoreSource(null);setMessage(keepInput?'manual_reconciliation':'current_loaded')
   }
-  useLeaveGuard(!!upload||dirty||!!pending||publishing,t,()=>{memory.discard.current=true})
+  useLeaveGuard(!!unsent||!!upload||dirty||!!pending||publishing,t,()=>{memory.discard.current=true})
   useEffect(()=>router.on('finish',()=>{if(alive.current)memory.discard.current=false}),[])
   useEffect(()=>{
     if(goReview&&!publishing&&!dirty&&!pending){
@@ -344,7 +345,7 @@ function Editor({p,t}:RequestProps){
       <div className="admin-card admin-writing">
         <input aria-label={t('title')} placeholder={t('editor_add_title')} className="admin-editor-title" dir={draft.title?'auto':undefined} value={draft.title} disabled={!editable} onChange={e=>changeTitle(e.target.value)}/>
         <Suspense fallback={<p role="status">{t('loading_editorial')}</p>}><RichDocument openPicker={()=>setPicker(true)} key={editorGeneration} initial={draft.document} editable={editable} direction={draft.direction} context={ctx} revision={confirmed?{content_id:draft.content_id,revision_id:confirmed}:undefined} selected={selection?.item||null} selectedAlt={selection?.alt||''} clearSelection={()=>setSelection(null)} onUpdate={value=>change('document',value)} onInvalid={()=>setInvalid(true)} t={t}/></Suspense>
-        {picker&&editable&&ctx.can_media&&<MediaPicker ctx={ctx} pending={upload} retain={value=>{memory.discard.current=false;setUpload(value)}} locale={p.locale} t={t} close={()=>setPicker(false)} onSelect={(item,alt)=>{setSelection({item,alt});setPicker(false)}}/>}
+        {picker&&editable&&ctx.can_media&&<MediaPicker ctx={ctx} unsent={unsent} stage={value=>{memory.discard.current=false;setUnsent(value)}} pending={upload} retain={value=>{memory.discard.current=false;setUpload(value)}} locale={p.locale} t={t} close={()=>setPicker(false)} onSelect={(item,alt)=>{setSelection({item,alt});setPicker(false)}}/>}
       </div>
       <section className={panel+' admin-editor-details'}>
         <h2>{t('details')}</h2>
@@ -408,8 +409,7 @@ function ContentList({p,t}:RequestProps){
           <Link className="admin-button admin-ghost" href={address(ctx,{view:p.screen,content:row.id})}>
             {ctx.can_edit?<Pencil size={16} aria-hidden="true"/>:<Eye size={16} aria-hidden="true"/>}{t(ctx.can_edit?'edit_content':'view_content')}<bdi className="sr-only">{row.title}</bdi>
           </Link>
-          {row.active_revision===row.head_revision&&<a className="admin-button admin-ghost" href={publicUrl(ctx.public_address,row.route)} target="_blank" rel="noopener">{t('content_live')}<bdi className="sr-only">{row.title}</bdi></a>}
-          <a className="admin-button admin-ghost" target="_blank" rel="noopener" href={action(ctx,'content-preview' ,{content:row.id,revision:row.head_revision})} title={t('preview_saved')}>
+          <a className="admin-button admin-ghost" target="_blank" rel="noopener" href={action(ctx,'content-preview',{content:row.id,revision:row.head_revision})} title={t('preview_saved')}>
             <Eye size={16} aria-hidden="true"/>{t('preview_content')}<bdi className="sr-only">{row.title}</bdi>
           </a>
         </div></td>

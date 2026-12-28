@@ -625,4 +625,3 @@ all_statuses = همهٔ وضعیت‌ها
 no_page_matches = نتیجه‌ای پیدا نشد.
 content_find = جست‌وجو
 content_clear = پاک کردن فیلترها
-content_live = نمایش در سایت

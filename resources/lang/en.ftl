@@ -628,4 +628,3 @@ all_statuses = All statuses
 no_page_matches = No matching content.
 content_find = Search
 content_clear = Clear filters
-content_live = View live
