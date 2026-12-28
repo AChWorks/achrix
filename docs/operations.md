@@ -65,6 +65,8 @@ Named site runtime connections open on use and share a pool by physical identity
 
 Publication planning and staging, offline transfer reprojection, Media representation preparation, Theme ZIP import/export and Theme asset staging share one FIFO semaphore per process sized at first use from available parallelism. Waiting does not reserve a database checkout or blocking thread. Already acquired site and filesystem leases can remain held. This is scheduling within a process, without durable queueing or per-site quotas. A disconnected caller can leave blocking work running until its leases and slot drop. The protected log line `Shared work` attributes wait and held wall microseconds to the site and operation class. It includes interruptions and failures, so use operation receipts for outcomes. It cannot measure per-site CPU, RAM or physical I/O.
 
+Publication consumes prior route and Media rows directly into the indexes used by the selected site. Presentation-only changes with no dirty content skip both prior-owner reads. Transfer uses its complete retained route history. Media and Theme verification finish reading metadata before blocking filesystem work. These reads still buffer a result set and retain the required site inventory, so overlapping operations can increase total memory. No per-site capacity is implied.
+
 During protected capture, relocation and compatible Media reclamation, verification checks each retained path and length. Within one immutable root and one pass it hashes linked bytes once per device and inode, matching every reference against the verified digest. A new pass or another root always starts fresh. Separate files with the same expected digest still require separate reads.
 
 **Credential provisioning and rotation**

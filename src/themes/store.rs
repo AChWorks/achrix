@@ -12,7 +12,12 @@ use crate::{
     editorial::store::{self as editorial, Page},
     sites::private_root,
 };
-use laravel::{Error, Result, db, http::UploadedFile, task};
+use laravel::{
+    Error, Result,
+    db::{self, FromRow},
+    http::UploadedFile,
+    task,
+};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::BTreeMap,
@@ -79,8 +84,11 @@ pub(crate) async fn verify_capture(site: Uuid) -> Result<()> {
     let rows: Vec<Retained> = crate::sites::data::Data::lifecycle(site)?
         .read(async |conn| {
             conn.query("SELECT digest,kind,byte_count FROM theme_assets")
-                .select_as()
-                .await
+                .select()
+                .await?
+                .into_iter()
+                .map(|row| Retained::from_row(&row))
+                .collect()
         })
         .await?;
     if rows.is_empty() {

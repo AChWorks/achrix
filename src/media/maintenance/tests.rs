@@ -11,7 +11,7 @@ fn fixture(root: &Path, count: usize, bytes: usize) -> Result<Vec<Retained>> {
     (0..count)
         .map(|_| {
             let row = Retained {
-                source_id: Uuid::new_v4().to_string(),
+                source_id: Uuid::new_v4(),
                 format: "png".into(),
                 digest: digest.clone(),
                 profile: None,
