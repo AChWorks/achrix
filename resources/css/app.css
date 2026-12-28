@@ -8,7 +8,7 @@
   --admin-ink: #172231;
   --admin-muted: #627083;
   --admin-line: #e1e6eb;
-  --admin-field-line: #d5dde4;
+  --admin-field-line: #778594;
   --admin-focus: #2d8b6d;
   --admin-brand: #196851;
   --admin-brand-hover: #12513e;
@@ -74,7 +74,7 @@ label[for]:not(:has(input)):not([for=interface-language]), .admin-editor-details
 label:has(> .admin-input) { display: block; font-size: 13px; font-weight: 600; line-height: 1.5; }
 label > .admin-input { margin-block-start: 7px; }
 label > .admin-muted { font-weight: 400; font-size: 12px; }
-.admin-input:focus { border-color: #669d8a; }
+.admin-input:focus { border-color: var(--admin-focus); }
 .admin-input[type=file]::file-selector-button { cursor: pointer; font-weight: 600; margin-inline-end: 10px; color: var(--admin-brand); }
 .admin-field-boundary { border-color: var(--admin-field-line); }
 .admin-text-link { color: var(--admin-brand); font-weight: 600; text-underline-offset: .2em; }

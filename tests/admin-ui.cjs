@@ -33,6 +33,7 @@ function props(screen,locale){
 async function run(browser){
   const page=await browser.newPage()
   page.setDefaultTimeout(4000)
+  let stallLibrary=false
   let current,applied,uploaded,uploadState,retained,selection
   const errors=[]
   page.on('pageerror',error=>{errors.push(error);console.error(error)})
@@ -41,6 +42,7 @@ async function run(browser){
     if(Object.values(manifest).some(asset=>'/'+asset.file===url.pathname))
       return route.fulfill({path:'public/build'+url.pathname})
     if(action==='workspace-session')return route.fulfill({json:{csrf:'test'}})
+    if(action==='media-ready-list'&&stallLibrary)return
     if(action==='media-ready-list')return route.fulfill({json:empty})
     if(action==='media-upload'){
       const data=await new Response(req.postDataBuffer(),{headers:{'Content-Type':req.headers()['content-type']}}).formData()
@@ -139,11 +141,13 @@ async function run(browser){
         await page.locator('dialog input[type=file]').setInputFiles({name:'image.png',mimeType:'image/png',buffer:Buffer.from('fixture')})
         if(state==='failed'){
           const name=page.locator('dialog form input:not([type])')
+          stallLibrary=true
           await name.fill('renamed.png')
           await page.keyboard.press('Escape')
           await page.locator('.editorial-toolbar [aria-haspopup=dialog]').click()
           assert.equal(await name.inputValue(),'renamed.png')
           await page.locator('dialog .admin-primary:not(:disabled)').waitFor()
+          stallLibrary=false
         }
         await page.locator('dialog .admin-primary').click()
       }

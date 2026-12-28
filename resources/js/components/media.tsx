@@ -146,7 +146,9 @@ export function MediaPicker({ctx,t,locale,onSelect,close,pending,retain,unsent,s
       if(alive.current)setVersions(value)
     }catch(error){if(alive.current)setError(failureMessage(error,'media_read_failed'))}finally{if(alive.current)setBusy(false)}
   }
-  useEffect(()=>{void load()},[])
+  // A retained upload must not depend on a library request. In particular,
+  // Escape, cancel and exact retry remain available while offline.
+  useEffect(()=>{if(!uploading&&!rows&&!error)void load()},[uploading])
   const items=asset?versions?.versions.items:rows?.items
   if(uploading&&ctx.can_media)return <ReviewDialog title={t('upload_media')} busy={busy} close={close}>
     <p className="admin-muted">{t('media_help')}</p>

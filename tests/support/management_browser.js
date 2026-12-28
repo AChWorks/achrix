@@ -574,8 +574,8 @@ async function checkPublicSettingsBrowser(page) {
     await link("Review publication").click();
     await page.getByRole("heading",{name:"Public settings and dependency changes",exact:true}).waitFor();
     check(await page.getByText("Browser public settings",{exact:true}).count()>0,"Review presents the selected settings difference");
-    page.once("dialog",dialog=>dialog.accept());
     await page.getByRole("button",{name:/^(Publish now|Update now|Publish all reviewed changes)$/}).click();
+    await page.locator("dialog[open] .admin-primary").click();
     await status("Generation activation confirmed.");
     await link("Settings").click();
     await page.getByRole("heading",{name:"Public site settings",exact:true}).waitFor();
@@ -583,8 +583,8 @@ async function checkPublicSettingsBrowser(page) {
     await button("Select built-in defaults").click();
     await status("Publication intent saved.");
     await link("Review publication").click();
-    page.once("dialog",dialog=>dialog.accept());
     await page.getByRole("button",{name:/^(Publish now|Update now|Publish all reviewed changes)$/}).click();
+    await page.locator("dialog[open] .admin-primary").click();
     await status("Generation activation confirmed.");
     await link("Settings").click();
     await page.getByRole("heading",{name:"Public site settings",exact:true}).waitFor();
@@ -675,7 +675,7 @@ async function checkExplicitRevisionEditing(page, context) {
         await editor.click();await editor.press("ControlOrMeta+a");await tab.keyboard.insertText(value);
         check((await editor.innerText()).trim()===value,"Exact body replacement: "+await editor.innerText());
     };
-    const preview=()=>page.locator(".admin-editor-actions").getByRole("link",{name:"Preview saved revision",exact:true}).getAttribute("href");
+    const preview=()=>page.locator(".admin-editor-actions").getByRole("link",{name:"Preview",exact:true}).getAttribute("href");
     const revision=async()=>new URL(await preview()).searchParams.get("revision");
     const saveRequest=tab=>tab.waitForRequest(r=>r.method()==="POST"&&new URL(r.url()).searchParams.get("action")==="content-save");
     const payload=async req=>JSON.parse((await req).postDataJSON().draft_json);
@@ -718,7 +718,7 @@ async function checkExplicitRevisionEditing(page, context) {
         await replaceBody(other,"External newer body");
         await other.getByRole("button",{name:"Save draft",exact:true}).click();
         await other.getByRole("status").filter({hasText:"Draft revision saved."}).waitFor();
-        const b=new URL(await other.getByRole("link",{name:"Preview saved revision",exact:true}).getAttribute("href")).searchParams.get("revision");
+        const b=new URL(await other.getByRole("link",{name:"Preview",exact:true}).getAttribute("href")).searchParams.get("revision");
         // Force the supported current observation read rather than depending
         // on background-tab visibility scheduling in headless Chromium.
         await button("Refresh publication status").click();
@@ -1077,7 +1077,7 @@ async function checkEditorialBrowser(page, context) {
     check(await page.evaluate(()=>window.getSelection().isCollapsed),"Keyboard caret after formatting");
 
 
-    const picker=page.getByRole("region",{name:"Choose image",exact:true});
+    const picker=page.getByRole("dialog",{name:"Choose image",exact:true});
     const card=picker.getByRole("article",{name:"editorial-browser-fixture.png",exact:true});
     await recoverPreview(card,originalDownload,"picker",()=>button("Insert image").click());
     // The exact source remains selectable even if the visual preview failed.
@@ -1102,7 +1102,7 @@ async function checkEditorialBrowser(page, context) {
         await status("Draft revision saved.");
         console.log("PASS: actual native session termination and same-actor reentry reconcile exact committed save without remount");
     }finally{await authTab.close();}
-    const preview=await link("Preview saved revision").getAttribute("href");
+    const preview=await link("Preview").getAttribute("href");
     const response=await page.evaluate(async url=>{const r=await fetch(url);return {status:r.status,text:await r.text(),robots:r.headers.get("x-robots-tag")}},preview);
     check(response.status===200&&response.text.includes("متن فارسی")&&response.robots?.includes("noindex"),"Exact private preview: status="+response.status+" contains-text="+response.text.includes("متن فارسی")+" noindex="+!!response.robots?.includes("noindex"));
     const readReview=content=>page.evaluate(async content=>{
@@ -1113,9 +1113,9 @@ async function checkEditorialBrowser(page, context) {
     // The editor had been restored before its first save. Its successful
     // receipt must now reveal the current observation, not a permanent
     // history-refresh placeholder.
-    await page.locator(".admin-editor-actions").getByText("Draft",{exact:true}).waitFor();
+    await page.locator(".admin-editor-details").getByText("Draft",{exact:true}).waitFor();
     await button("Publish").click();
-    const selectionDialog=page.getByRole("dialog",{name:"Review revision selection"});
+    const selectionDialog=page.getByRole("dialog",{name:"Publish your saved revision"});
     await selectionDialog.waitFor();
     if(evidence)await page.screenshot({path:evidence+"/editor-select.jpg",type:"jpeg",quality:76});
     await selectionDialog.getByRole("button",{name:"Cancel",exact:true}).click();
@@ -1134,14 +1134,14 @@ async function checkEditorialBrowser(page, context) {
     if(evidence)await page.screenshot({path:evidence+"/publication-review.jpg",type:"jpeg",quality:76});
     await page.goBack();
     await doc.waitFor();
-    const actions=page.locator(".admin-editor-actions");
+    const actions=page.locator(".admin-editor-details");
     await actions.getByText("Publication pending",{exact:true}).waitFor();
-    check(new URL(await link("Preview saved revision").getAttribute("href")).searchParams.get("revision")===chosenRevision,"History preserves exact saved revision after selection");
+    check(new URL(await link("Preview").getAttribute("href")).searchParams.get("revision")===chosenRevision,"History preserves exact saved revision after selection");
     await page.goForward();
     await status("The selected revision is pending publication.");
     check((await readReview(exactSave.content_id)).active_generation===beforeSelection.active_generation,"Back/Forward does not publish selection");
-    page.once("dialog",dialog=>dialog.accept());
     await page.getByRole("button",{name:/^(Publish now|Update now|Publish all reviewed changes)$/}).click();
+    await page.locator("dialog[open] .admin-primary").click();
     await status("Generation activation confirmed.");
     const published=await readReview(exactSave.content_id);
     check(published.focused_content.active_revision===chosenRevision,"Explicit apply activates chosen revision");
@@ -1154,7 +1154,7 @@ async function checkEditorialBrowser(page, context) {
     check(await actions.getByText("Publication pending",{exact:true}).count()===0,"Failed refresh must not present historical selection as current");
     check(await page.getByLabel("Title",{exact:true}).inputValue()==="Browser editorial fixture","Failed history read retains editor input");
     check(await button("Save draft").isEnabled(),"Read failure does not disable normal save");
-    check(new URL(await link("Preview saved revision").getAttribute("href")).searchParams.get("revision")===chosenRevision,"Failed history read retains exact preview");
+    check(new URL(await link("Preview").getAttribute("href")).searchParams.get("revision")===chosenRevision,"Failed history read retains exact preview");
     await doc.evaluate(el=>window.achrixHistoryEditor=el);
     await page.unroute(observationRead);
     await button("Refresh publication status").click();
@@ -1188,11 +1188,11 @@ async function checkEditorialBrowser(page, context) {
     const multi=await readReview(exactSave.content_id);
     check(multi.pending_count===2,"Site-wide review includes both explicit selections");
     await button("Publish all reviewed changes").waitFor();
-    page.once("dialog",dialog=>dialog.dismiss());
     await button("Publish all reviewed changes").click();
+    await page.getByRole("dialog").getByRole("button",{name:"Cancel",exact:true}).click();
     check((await readReview(exactSave.content_id)).active_generation===published.active_generation,"Declining site-wide apply preserves generation");
-    page.once("dialog",dialog=>dialog.accept());
     await button("Publish all reviewed changes").click();
+    await page.locator("dialog[open] .admin-primary").click();
     await status("Generation activation confirmed.");
     check((await readReview(pageContent)).focused_content.active_revision!==null,"Reviewed page activated only by explicit site-wide apply");
     await link("Posts").click();
@@ -1204,8 +1204,8 @@ async function checkEditorialBrowser(page, context) {
     await selectionDialog.getByRole("button",{name:"Select and review",exact:true}).click();
     await page.getByRole("heading",{name:"Publication",exact:true}).waitFor();
     await button("Update now").waitFor();
-    page.once("dialog",dialog=>dialog.accept());
-    const exactApply=await interrupted("publication-apply",()=>button("Update now").click());
+    await button("Update now").click();
+    const exactApply=await interrupted("publication-apply",()=>page.locator("dialog[open] .admin-primary").click());
     page.once("dialog",dialog=>dialog.accept());
     await page.reload();
     await button("Retry exact request").waitFor();
@@ -1254,7 +1254,7 @@ async function checkEditorialBrowser(page, context) {
     await status("Draft revision saved.");
     const saveMs=Date.now()-saveAt;
     check(exactLarge.document.content.length>=1002,"Large document semantic block count");
-    const savedPreview=await link("Preview saved revision").getAttribute("href");
+    const savedPreview=await link("Preview").getAttribute("href");
     const savedAddress=new URL(page.url());savedAddress.searchParams.delete("new");savedAddress.searchParams.set("content",exactLarge.content_id);
     await link("Back to content").click();
     await page.getByText("Browser large document",{exact:true}).waitFor();
@@ -1306,7 +1306,7 @@ async function checkEditorialBrowser(page, context) {
         await button("Restore as new draft").click();
         await status("Draft revision saved.");
         check(await page.getByLabel("Title",{exact:true}).inputValue()==="Browser large document","Restore exact historical draft");
-        check(new URL(await link("Preview saved revision").getAttribute("href")).searchParams.get("revision")!==historical.searchParams.get("revision"),"Restore creates new immutable revision");
+        check(new URL(await link("Preview").getAttribute("href")).searchParams.get("revision")!==historical.searchParams.get("revision"),"Restore creates new immutable revision");
         await other.goto(savedAddress.toString());
         await other.getByRole("textbox",{name:"Document",exact:true}).waitFor();
         await page.getByLabel("Title",{exact:true}).fill("Reconciled local title");
@@ -1483,7 +1483,7 @@ async function checkPublicationDivergence(page,fixture) {
         await listRow.getByText("Unselected saved edits",{exact:true}).waitFor();
         await listRow.getByRole("link",{name:title,exact:true}).click();
         await page.getByRole("textbox",{name:"Document",exact:true}).waitFor();
-        const editor=page.locator(".admin-editor-actions");
+        const editor=page.locator(".admin-editor-details");
         await editor.getByText(primary,{exact:true}).waitFor();
         await editor.getByText("Unselected saved edits",{exact:true}).waitFor();
     };
@@ -1502,7 +1502,7 @@ async function checkPublicationDivergence(page,fixture) {
     const input=page.getByLabel("Description",{exact:true});
     const retained="Unsaved local input during external change";
     await input.fill(retained);
-    const preview=page.getByRole("link",{name:"Preview saved revision",exact:true});
+    const preview=page.getByRole("link",{name:"Preview",exact:true});
     if(new URL(await preview.getAttribute("href")).searchParams.get("revision")!==c)throw new Error("Unexpected saved preview");
     await page.goBack();
     await page.getByRole("row").filter({hasText:title}).waitFor();
@@ -1513,7 +1513,7 @@ async function checkPublicationDivergence(page,fixture) {
         const d=await save(c,"Newer external-tab head",tab);
         await page.goForward();
         await input.waitFor();
-        const editor=page.locator(".admin-editor-actions");
+        const editor=page.locator(".admin-editor-details");
         await editor.getByText("Withdrawal pending",{exact:true}).waitFor();
         await editor.getByText("Unselected saved edits",{exact:true}).waitFor();
         await page.getByText("A different saved head now exists.",{exact:false}).waitFor();
@@ -1610,7 +1610,7 @@ async function checkEditorialRoles(context,address,editorial,users) {
         await save.focus();
         await save.press("Enter");
         await page.getByRole("status").filter({hasText:"Draft revision saved."}).waitFor();
-        check(await link("Preview saved revision").count()===0,"Draft-only member has no read/preview grant");
+        check(await link("Preview").count()===0,"Draft-only member has no read/preview grant");
         check(await page.getByRole("button",{name:"Publish",exact:true}).count()===0,"Draft-only member has no publication grant");
         await link("Back to content").click();
         await page.getByText("Your grant allows creating drafts, but does not grant browsing saved content.",{exact:true}).waitFor();
