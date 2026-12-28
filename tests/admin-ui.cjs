@@ -33,6 +33,7 @@ function props(screen,locale){
 async function run(browser){
   const page=await browser.newPage()
   page.setDefaultTimeout(4000)
+  let populated=false
   let stallLibrary=false
   let current,applied,uploaded,uploadState,retained,selection
   const errors=[]
@@ -43,6 +44,11 @@ async function run(browser){
       return route.fulfill({path:'public/build'+url.pathname})
     if(action==='workspace-session')return route.fulfill({json:{csrf:'test'}})
     if(action==='media-ready-list'&&stallLibrary)return
+    if(action==='media-ready-list'&&populated){
+      const more=url.searchParams.has('after')
+      const item={...uploaded,byte_count:42,filename:'other.png',source_id:'other',media_id:'other'}
+      return route.fulfill({json:more?{items:[item],next:null}:{items:[{...uploaded,byte_count:42}],next:'more'}})
+    }
     if(action==='media-ready-list')return route.fulfill({json:empty})
     if(action==='media-upload'){
       const data=await new Response(req.postDataBuffer(),{headers:{'Content-Type':req.headers()['content-type']}}).formData()
@@ -98,6 +104,13 @@ async function run(browser){
         if(process.env.ADMIN_SCREENSHOTS&&[1366,375].includes(width))await page.screenshot({path:process.env.ADMIN_SCREENSHOTS+'/'+screen+'-'+locale+'-'+width+'.png'})
       }
       if(screen==='overview'){
+        assert.ok(await page.locator('.admin-mobile-site').evaluate(el=>{
+          const child=el.querySelector('bdi'),original=child.textContent
+          child.textContent='site.test/'+'nested/'.repeat(12)+'final'
+          const fits=el.scrollWidth<=el.clientWidth&&document.documentElement.scrollWidth===innerWidth
+          child.textContent=original
+          return fits
+        }))
         await page.locator('.admin-menu-toggle').click()
         await page.locator('.admin-drawer[open]').waitFor()
         await page.keyboard.press('Escape')
@@ -160,6 +173,13 @@ async function run(browser){
       await page.keyboard.press('Escape')
       await page.locator('.admin-notice-warning .admin-text-link').click()
       await page.locator('dialog .admin-primary').click()
+      populated=true
+      await page.locator('dialog form .admin-secondary').click()
+      await page.locator('dialog article').first().waitFor()
+      await page.locator('dialog .admin-media-grid + button').click()
+      await page.locator('dialog article[aria-label="other.png"]').waitFor()
+      await page.locator('dialog article').first().locator('button.admin-secondary').first().click()
+      populated=false
       await page.locator('dialog form input:not([type])').fill('Image description')
       await page.locator('dialog .admin-primary').click()
       const image=page.locator('.editorial-document img')

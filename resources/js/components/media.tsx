@@ -126,7 +126,7 @@ export function MediaPicker({ctx,t,locale,onSelect,close,pending,retain,unsent,s
       if(!alive.current)return
       retain(null);stage(null);setUploading(false)
       if(!imageRepresentation(item)){setError('media_processing_failed');return}
-      setRows(old=>({items:[item,...(old?.items||[]).filter(row=>row.media_id!==item.media_id)],next:old?.next??null}))
+      setRows(null)
       setSelected(item);setAlt('')
     }catch(error){
       if(!alive.current)return
@@ -148,7 +148,7 @@ export function MediaPicker({ctx,t,locale,onSelect,close,pending,retain,unsent,s
   }
   // A retained upload must not depend on a library request. In particular,
   // Escape, cancel and exact retry remain available while offline.
-  useEffect(()=>{if(!uploading&&!rows&&!error)void load()},[uploading])
+  useEffect(()=>{if(!uploading&&!selected&&!rows&&!error)void load()},[uploading,selected])
   const items=asset?versions?.versions.items:rows?.items
   if(uploading&&ctx.can_media)return <ReviewDialog title={t('upload_media')} busy={busy} close={close}>
     <p className="admin-muted">{t('media_help')}</p>

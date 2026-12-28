@@ -108,7 +108,6 @@ label > .admin-muted { font-weight: 400; font-size: 12px; }
 }
 .admin-topbar { justify-content: space-between; min-height: 65px; padding: 0 30px; background: white; border-block-end: 1px solid var(--admin-line); }
 .admin-topbar label, .admin-menu-toggle, .admin-mobile-site, .admin-actions:empty { display: none; }
-.admin-topbar .admin-field-boundary { border-color: transparent; }
 .admin-crumb { color: var(--admin-muted); gap: 10px; }
 .admin-user { font-size: 12px; font-weight: 550; }
 .admin-user .admin-icon-tile { width: 30px; height: 30px; border-radius: 50%; }
@@ -227,7 +226,7 @@ label > .admin-muted { font-weight: 400; font-size: 12px; }
   .admin-shell { grid-template-columns: minmax(0,1fr); }
   .admin-shell > .admin-sidebar, .admin-crumb, .admin-top-actions a span { display: none; }
   .admin-menu-toggle { display: inline-flex; flex: none; }
-  .admin-mobile-site { display: block; font-size: 11px; color: var(--admin-muted); overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
+  .admin-mobile-site { display: block; font-size: 11px; color: var(--admin-muted); white-space: normal; overflow-wrap: anywhere; }
   .admin-topbar { min-height: 56px; padding: 0 12px; }
   .admin-topbar .admin-button { padding: 7px; }
   .admin-topbar select { max-width: 24vw; padding-inline: 3px; }
