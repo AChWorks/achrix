@@ -48,7 +48,8 @@ class RendererTests(unittest.TestCase):
         dump = b"""# configuration file /etc/nginx/nginx.conf:
 stream { server { listen 127.0.0.1:80; } }
 mail { server { listen 80; } }
-http { include sites/*; }
+http { server { listen 8080; return 301 https://other.test/#intro; }
+include sites/*; }
 # configuration file /etc/nginx/sites/site:
 server { include ports; location / { return 200 '}; # listen 80;'; } }
 server { listen unix:/tmp/nginx.sock; }
@@ -91,7 +92,8 @@ listen 8443; # listen 80;
                                      (f"listen *:{clear} default_server;", None),
                                      (f"listen 127.0.0.1:{clear};", "address-specific"),
                                      ("listen 8080;", None)):
-                    sibling.write_text("server { " + listen + " server_name sibling.test; return 204; }")
+                    sibling.write_text("server { listen 8081; return 301 https://other.test/#intro; }\n"
+                                       "server { " + listen + " server_name sibling.test; return 204; }")
                     for staged in (False, True):
                         owned.write_text(generated.replace(":80;", f":{clear};") if staged else "# not staged")
                         includes = " ".join(f'include "{path}";' for path in order)

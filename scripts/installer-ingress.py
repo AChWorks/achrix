@@ -511,11 +511,12 @@ def nginx_directives(files, filename, base, owned):
     """Follow includes in their original context using only the tested -T snapshot."""
     if filename == owned:
         return
+    # A hash starts a comment only at a token boundary, never in a URL fragment.
     # Keep quoted/escaped punctuation and ${variables} inside arguments.
     words = []
     tokens = re.compile(r"""
         \#[^\n]* | [{};] |
-        (?: \\. | \$\{[^}]*\} | "(?:[^"\\]|\\.)*" | '(?:[^'\\]|\\.)*' | [^\s{};\#"'\\] )+
+        (?: \\. | \$\{[^}]*\} | "(?:[^"\\]|\\.)*" | '(?:[^'\\]|\\.)*' | [^\s{};"'\\] )+
     """, re.VERBOSE | re.DOTALL)
     for match in tokens.finditer(files[filename]):
         token = match.group()
