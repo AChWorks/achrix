@@ -1837,16 +1837,21 @@ def apply_direct_activation(state, state_path):
     require(current in (prior_argv, record["wrapped_argv"]),
             "Native service start changed since review; inspect before activation")
     if record["phase"] == "configured":
-        verify_activation_files(record, candidate_only=True)
-        checked = ingress.checked_service_configuration(record["original_argv"], include)
-        check_http_redirects(checked, record["configuration"])
-        require(current == record["wrapped_argv"] and checked["shared_configuration_verified"],
-                "Configured native ingress differs from its reviewed start/configuration")
+        def verify_configured_service():
+            verify_activation_files(record, candidate_only=True)
+            checked = ingress.checked_service_configuration(record["original_argv"], include)
+            check_http_redirects(checked, record["configuration"])
+            require(ingress.unit_start_observation(unit)["argv"] == record["wrapped_argv"]
+                    and checked["shared_configuration_verified"],
+                    "Configured native ingress differs from its reviewed start/configuration")
+
+        verify_configured_service()
         observation = direct_reader_observation(record)
         if not observation["complete_inventory_verified"]:
             print("The retained native service is not currently verified; restarting it may affect sibling virtual hosts.")
             if not confirm("Restart the reviewed native service?"):
                 raise InstallCancelled("Native ingress restart declined")
+            verify_configured_service()
             check_http_owners(unit, record["configuration"])
             execute(["systemctl", "restart", unit])
             observation = service_readers(record)

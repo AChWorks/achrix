@@ -2304,6 +2304,20 @@ class RefreshActivationTests(unittest.TestCase):
         self.assertEqual(self.restarts, 0)
         self.assertEqual(json.loads(self.path.read_text())["public_url"], "https://site.test/news")
 
+    def test_recovery_rechecks_sibling_routing_after_prompt(self):
+        self.state["direct_activation"]["configuration"] = "    listen 0.0.0.0:80;"
+        with patch.object(installer, "check_http_owners"):
+            self.assertTrue(self.apply()["complete_inventory_verified"])
+        restarts = self.restarts
+        good = {"shared_configuration_verified": True}
+        bad = {**good, "http_conflicts": {"0.0.0.0": "address-specific"}}
+        with patch.object(installer, "direct_reader_observation", return_value={"complete_inventory_verified": False}), \
+                patch.object(installer, "confirm", return_value=True), \
+                patch.object(installer.ingress, "checked_service_configuration", side_effect=[good, bad]):
+            with self.assertRaisesRegex(installer.InstallError, "address-specific"):
+                self.apply()
+        self.assertEqual(self.restarts, restarts)
+
     def test_configured_recovery_rechecks_ownership_after_consent(self):
         self.assertTrue(self.apply()["complete_inventory_verified"])
         restarts = self.restarts
