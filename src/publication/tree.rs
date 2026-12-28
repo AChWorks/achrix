@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MPL-2.0
 //! Sparse immutable filesystem generations. Only touched hash-prefix nodes
-//! are copied; untouched subtrees and files retain their identity. The caller
+//! are copied; untouched files share inodes where link counts permit. The caller
 //! owns SQL intent/activation/reclamation and the verified public root.
 use crate::digest::bytes as digest_bytes;
 use flate2::{Compression, bufread::GzDecoder, write::GzEncoder};
@@ -504,8 +504,13 @@ impl Tree {
                         return Err(invalid());
                     }
                     if !affected.contains(hash) {
-                        fs::hard_link(entry.path(), path.join(name))?;
-                        work.links += 1;
+                        let source = entry.path();
+                        let dest = path.join(name);
+                        if link_public(&source, &dest)? {
+                            work.links += 1;
+                        } else {
+                            copy_saturated(&source, &dest, work)?;
+                        }
                     }
                 }
             }
@@ -700,12 +705,40 @@ fn reuse_record(source: &Path, dest: &Path, key: &[u8], record: &[u8]) -> Result
     if !metadata.is_file() || metadata.mode() & 0o7777 != 0o644 {
         return Ok(false);
     }
-    // A full inode link count is recoverable by writing a fresh record.
+    link_public(source, dest)
+}
+
+// Only link-count exhaustion permits materializing an independent public file.
+fn link_public(source: &Path, dest: &Path) -> Result<bool> {
     match fs::hard_link(source, dest) {
         Ok(()) => Ok(true),
         Err(e) if e.kind() == io::ErrorKind::TooManyLinks => Ok(false),
         Err(e) => Err(e.into()),
     }
+}
+
+// Unchanged neighbors in a touched leaf may be large. Stream the immutable
+// public file into the new stage and sync it before publishing its directory.
+fn copy_saturated(source: &Path, dest: &Path, work: &mut Work) -> Result<()> {
+    let metadata = fs::symlink_metadata(source)?;
+    if !metadata.is_file() || metadata.mode() & 0o7777 != 0o644 {
+        return Err(invalid());
+    }
+    let mut input = fs::File::open(source)?;
+    let mut output = fs::File::create_new(dest)?;
+    let bytes = io::copy(&mut input, &mut output)?;
+    if bytes != metadata.len() {
+        return Err(invalid());
+    }
+    finish_public_file(output, bytes, work)
+}
+
+fn finish_public_file(file: fs::File, bytes: u64, work: &mut Work) -> Result<()> {
+    file.set_permissions(fs::Permissions::from_mode(0o644))?;
+    file.sync_all()?;
+    work.files += 1;
+    work.bytes += bytes;
+    Ok(())
 }
 
 fn write_bytes(path: &Path, data: &[u8], work: &mut Work) -> Result<()> {
@@ -714,11 +747,7 @@ fn write_bytes(path: &Path, data: &[u8], work: &mut Work) -> Result<()> {
         .create_new(true)
         .open(path)?;
     file.write_all(data)?;
-    file.set_permissions(fs::Permissions::from_mode(0o644))?;
-    file.sync_all()?;
-    work.files += 1;
-    work.bytes += data.len() as u64;
-    Ok(())
+    finish_public_file(file, data.len() as u64, work)
 }
 // This is a codec selection heuristic, not a request/content size limit.
 // Avoid adding an inode and fsync for marginal savings or duplicating a
@@ -779,11 +808,7 @@ fn write_gzip(
             file
         }
     };
-    file.set_permissions(fs::Permissions::from_mode(0o644))?;
-    file.sync_all()?;
-    work.files += 1;
-    work.bytes += compressed;
-    Ok(())
+    finish_public_file(file, compressed, work)
 }
 
 fn copy_verified_file(
@@ -804,11 +829,7 @@ fn copy_verified_file(
     if actual != digest || count != bytes {
         return Err(Error::msg("Publication source file digest mismatch"));
     }
-    output.set_permissions(fs::Permissions::from_mode(0o644))?;
-    output.sync_all()?;
-    work.files += 1;
-    work.bytes += count as u64;
-    Ok(())
+    finish_public_file(output, count as u64, work)
 }
 
 #[cfg(test)]
@@ -871,6 +892,26 @@ mod tests {
         fs::write(&record, "html\n/فارسی/")?;
         fs::remove_file(body)?;
         assert!(tree.reachable([stage.root]).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn saturated_public_copy_is_independent_and_exclusive() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let src = tmp.path().join("body");
+        let dest = tmp.path().join("copy");
+        let mut work = Work::default();
+        write_bytes(&src, b"public", &mut Work::default())?;
+        copy_saturated(&src, &dest, &mut work)?;
+        assert_ne!(fs::metadata(&src)?.ino(), fs::metadata(&dest)?.ino());
+        assert_eq!(fs::metadata(&dest)?.mode() & 0o7777, 0o644);
+        assert!(copy_saturated(&src, &dest, &mut work).is_err());
+        let alias = tmp.path().join("alias");
+        symlink(&src, &alias)?;
+        assert!(copy_saturated(&alias, &tmp.path().join("bad"), &mut work).is_err());
+        fs::remove_file(src)?;
+        assert_eq!(fs::read(dest)?, b"public");
+        assert_eq!((work.files, work.bytes, work.links), (1, 6, 0));
         Ok(())
     }
 
