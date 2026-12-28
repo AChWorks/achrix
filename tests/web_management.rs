@@ -3607,12 +3607,13 @@ async fn postgres_transfer_source() -> Result<()> {
     assert_eq!(save_picture(&app, &shared, "17").await, "17");
     let photo = save_picture(&app, &signed, &STANDARD.encode(vec![91u8; 128 * 128 * 3])).await;
     assert!(photo.starts_with("data:image/jpeg;base64,"));
-    let root = PathBuf::from(std::env::var("FIXTURE_DIR").unwrap()).join("a/avatars");
+    let fixture = PathBuf::from(std::env::var("FIXTURE_DIR").unwrap());
+    let root = fixture.join("a/avatars");
+    let shared_id = props(&shared)["actor"]["id"].as_str().unwrap().to_owned();
+    // Keep the expected identity outside the portable tree. Several shared accounts exist.
+    std::fs::write(fixture.join("expected-shared-id"), &shared_id)?;
     assert_eq!(std::fs::read_to_string(root.join("1"))?, photo);
-    assert_eq!(
-        std::fs::read_to_string(root.join(props(&shared)["actor"]["id"].as_str().unwrap()))?,
-        "17"
-    );
+    assert_eq!(std::fs::read_to_string(root.join(&shared_id))?, "17");
     assert_eq!(
         props(&page(&app, CONTROL, Some(&control)).await)["avatar"],
         "21"
@@ -4036,9 +4037,12 @@ async fn postgres_transferred_site() -> Result<()> {
         .unwrap()
         .to_owned();
     let selected = page(&app, &target, Some(&control)).await;
+    let expected_id = std::fs::read_to_string(
+        PathBuf::from(std::env::var("FIXTURE_DIR").unwrap()).join("expected-shared-id"),
+    )?;
     let original = app.scope(async || {
         let conn=fixture_connection(app::config::topology::Scope::parse("site:10000000-0000-4000-8000-000000000002")?)?;
-        conn.query("SELECT jsonb_build_object('id',id::text,'epoch',epoch::text,'installation',shared_installation_id::text,'credential',shared_credential_id::text) FROM accounts WHERE enabled AND local_credential_id IS NULL AND shared_installation_id IS NOT NULL ORDER BY id LIMIT 1").scalar::<Value>().await?.ok_or_else(|| laravel::Error::msg("Missing retained foreign account fixture"))
+        db::query!(conn, "SELECT jsonb_build_object('id',id::text,'epoch',epoch::text,'installation',shared_installation_id::text,'credential',shared_credential_id::text) FROM accounts WHERE enabled AND local_credential_id IS NULL AND shared_installation_id IS NOT NULL AND id={expected_id}::bigint").scalar::<Value>().await?.ok_or_else(|| laravel::Error::msg("Missing retained foreign account fixture"))
     }).await?;
     let account = props(&selected)["accounts"]
         .as_array()
