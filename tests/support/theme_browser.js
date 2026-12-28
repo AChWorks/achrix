@@ -106,7 +106,7 @@ try {
     await page.keyboard.press("Escape");
     await importDialog.waitFor({state:"hidden"});
     check(await importOpener.evaluate(el=>el===document.activeElement),"Ordinary import cancellation returns focus");
-    await button("Create copy").first().click();
+    await button("Create copy · Built-in theme").click();
     await page.getByLabel("Theme name",{exact:true}).fill("Browser Theme fixture");
     await page.getByRole("button",{name:"JS",exact:true}).click();
     const editor=page.locator('.cm-content[aria-label="site.js"]');
@@ -224,7 +224,7 @@ try {
     await openTheme("Built-in theme");
     await button("JS").click();
     await waitCode("");
-    await button("Create copy").first().click();
+    await button("Create copy").click();
     await page.waitForURL(u=>u.searchParams.get("new")==="1");
     await button("JS").click();
     await waitCode("");
