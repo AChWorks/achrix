@@ -134,10 +134,54 @@ def transaction(packages, *, observer=None):
     packages = sorted(set(packages))
     if not packages:
         return {"packages": [], "install": [], "upgrade": [], "remove": [], "summary": ""}
-    # Names originate only from the native capability mapping, not a command
-    # supplied by a browser or remote caller.
-    if any(not re.fullmatch(r"[a-z0-9][a-z0-9+.-]*", p) for p in packages):
-        raise PrerequisiteError("Invalid native package name")
+    if any(p not in {"systemd", "passwd", "util-linux", "tar", "postgresql-client",
+                     "postgresql", "openssl", "nginx", "libnginx-mod-http-js",
+                     "python3-certbot-nginx", "dbus-user-session"} for p in packages):
+        raise ValueError("Invalid native package name")
+    if "dbus-user-session" not in packages:
+        return _simulate(packages, observer)
+    if packages != ["dbus-user-session"]:
+        raise ValueError("Review user bus recovery separately")
+
+    # Debian builds the user socket and daemon together. Only use an exact
+    # version from configured native packages, never a caller's APT selector.
+    state, inventory = (observer or observe)([
+        "dpkg-query", "-W", "-f=${Package} ${Status} ${Version}\n", "dbus*"])
+    if state != "available":
+        raise ValueError("Cannot verify installed D-Bus packages; inspect dpkg before retry")
+    version = None
+    for line in inventory.splitlines():
+        fields = line.split()
+        if not fields or fields[0] not in ("dbus-daemon", "dbus-user-session"):
+            continue
+        if fields[1:4] in (["deinstall", "ok", "config-files"], ["unknown", "ok", "not-installed"]):
+            continue
+        if (len(fields) != 5 or fields[1] not in ("install", "hold") or fields[2:4] != ["ok", "installed"]
+                or not re.fullmatch(r"(?:[0-9]+:)?[0-9][A-Za-z0-9.+~-]*", fields[4])):
+            raise ValueError("Uncertain D-Bus package state; inspect dpkg before retry")
+        if fields[0] == "dbus-user-session":
+            raise ValueError("User session package already installed; inspect missing user units before retry")
+        version = fields[4]
+
+    requests = [packages]
+    if version:
+        requests.insert(0, [f"dbus-user-session={version}"])
+    candidates = []
+    for request in requests:
+        try:
+            plan = _simulate(request, observer)
+        except PrerequisiteError:
+            continue
+        if plan["remove"] or "dbus-user-session" in plan["install"]:
+            if not plan["remove"] and not plan["upgrade"]:
+                return plan
+            candidates.append(plan)
+    if not candidates:
+        raise PrerequisiteError("No installable user bus transaction without removals; inspect APT dependencies")
+    return min(candidates, key=lambda plan: (bool(plan["remove"]), len(plan["upgrade"]), len(plan["install"])))
+
+
+def _simulate(packages, observer):
     argv = ["apt-get", "-s", "install", "--no-install-recommends", *packages]
     # Dependency solving is not a short capability probe. Let the native
     # read-only simulation finish (or be interrupted by the operator) rather

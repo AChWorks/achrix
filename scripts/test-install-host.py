@@ -26,6 +26,96 @@ spec.loader.exec_module(installer)
 
 
 class FirstUseTests(unittest.TestCase):
+    def test_retained_install_stops_before_database_and_native_effects(self):
+        selection = SimpleNamespace(record=lambda: {"tag": "fixture"})
+        self.state.update(selection=selection.record(), database="remote")
+        with patch.object(installer.os, "geteuid", return_value=0), \
+                patch.object(installer, "state_lock") as lock, \
+                patch.object(Path, "exists", return_value=True), \
+                patch.object(installer, "read_state", return_value=self.state), \
+                patch.object(installer, "resolve_receipt", return_value=(Path("/fixture/archive"), selection)), \
+                patch.object(installer, "confirm", return_value=False), \
+                patch.object(installer, "early_native_preview", return_value=self.state.copy()), \
+                patch.object(installer.prerequisites, "discover", return_value={}), \
+                patch.object(installer, "review", return_value=True), \
+                patch.object(installer, "provision_packages"), \
+                patch.object(installer, "service_account", return_value=self.account), \
+                patch.object(installer, "admit_runtime", return_value=("helper", "receipt")), \
+                patch.object(installer, "preview_installation"), \
+                patch.object(installer, "execute", return_value=b"yes"), \
+                patch.object(installer, "runtime_execution", side_effect=installer.InstallError("probe failed")), \
+                patch.object(installer, "prepare_config") as prepare, \
+                patch.object(installer, "native") as native, redirect_stdout(StringIO()):
+            lock.return_value.__enter__.return_value = self.state_path
+            with self.assertRaisesRegex(installer.InstallError, "probe failed"):
+                installer.install(Path("/fixture/receipt"))
+        prepare.assert_not_called()
+        native.assert_not_called()
+
+    def test_runtime_execution_reuses_provider_under_native_identity(self):
+        with patch.object(installer.subprocess, "run", return_value=subprocess.CompletedProcess([], 0, b"")) as run, \
+                patch.object(installer, "apply_package_changes") as packages:
+            installer.runtime_execution(self.account)
+        run.assert_called_once_with(["runuser", "-u", "fixture", "--", "systemd-run", "--user", "--quiet",
+                                     "--wait", "--collect", "--expand-environment=no", "--pipe", "/usr/bin/true"],
+                                    env=installer.source.runtime_environment(self.account),
+                                    capture_output=True, timeout=30, check=False)
+        packages.assert_not_called()
+
+    def test_runtime_failure_is_private_and_never_prompts_for_unrelated_repair(self):
+        with patch.object(installer, "execute", return_value=b"yes"), \
+                patch.object(installer.subprocess, "run", return_value=subprocess.CompletedProcess(
+                    [], 1, b"", b"Permission denied: postgres://secret No such file or directory")) as run, \
+                patch.object(installer, "apply_package_changes") as packages:
+            with self.assertRaisesRegex(installer.InstallError, "transient execution failed .*exit 1") as error:
+                installer.runtime_manager(self.account)
+        self.assertNotIn("secret", str(error.exception))
+        run.assert_called_once()
+        packages.assert_not_called()
+
+    def test_missing_user_bus_review_failure_and_reentry(self):
+        missing = subprocess.CompletedProcess([], 1, b"", b"Failed to connect to user scope bus via local transport: No such file or directory\n")
+        ok = subprocess.CompletedProcess([], 0, b"")
+        absent = subprocess.CompletedProcess([], 4, b"not-found\n", b"")
+        loaded = subprocess.CompletedProcess([], 0, b"loaded\n")
+        def observe(argv, **kwargs):
+            if argv[0] == "dpkg-query":
+                return "available", "dbus-daemon install ok installed 1.16.2-2"
+            self.assertEqual(argv[-1], "dbus-user-session=1.16.2-2")
+            return "available", "Inst dbus-user-session (1.16.2-2 repo)"
+        with patch.object(Path, "lstat", side_effect=FileNotFoundError), \
+                patch.object(installer.prerequisites, "apt_manager", return_value=True), \
+                patch.object(installer.prerequisites, "observe", side_effect=observe), \
+                patch.object(installer, "execute") as execute, redirect_stdout(StringIO()), \
+                patch.object(installer, "confirm", side_effect=[False, True]), \
+                patch.object(installer.subprocess, "run", side_effect=[
+                    missing, ok, absent, absent,
+                    missing, ok, absent, absent, ok, loaded, ok, missing,
+                    missing, ok, loaded, ok, ok]) as run:
+            with self.assertRaises(installer.InstallCancelled):
+                installer.runtime_execution(self.account)
+            execute.assert_not_called()
+            with self.assertRaisesRegex(installer.InstallError, "failed again"):
+                installer.runtime_execution(self.account)
+            installer.runtime_execution(self.account)
+            execute.assert_called_once_with(["apt-get", "install", "--no-install-recommends", "--no-remove",
+                                             "dbus-user-session=1.16.2-2"])
+            self.assertEqual(run.call_args_list[-2].args[0][-2:], ["start", "dbus.socket"])
+            self.assertEqual(run.call_args_list[-1].args, run.call_args_list[0].args)
+
+    def test_existing_bus_path_or_masked_socket_blocks_package_recovery(self):
+        missing = subprocess.CompletedProcess([], 1, b"", b"Failed to connect to user scope bus via local transport: No such file or directory")
+        with patch.object(installer, "apply_package_changes") as packages, redirect_stdout(StringIO()), \
+                patch.object(installer.subprocess, "run", side_effect=[
+                    missing, missing, subprocess.CompletedProcess([], 0, b""),
+                    subprocess.CompletedProcess([], 0, b"masked")]), \
+                patch.object(Path, "lstat", side_effect=[object(), FileNotFoundError]):
+            with self.assertRaisesRegex(installer.InstallError, "path exists"):
+                installer.runtime_execution(self.account)
+            with self.assertRaisesRegex(installer.InstallError, "masking"):
+                installer.runtime_execution(self.account)
+        packages.assert_not_called()
+
     def setUp(self):
         self.state = {'installation': '10000000-0000-4000-8000-000000000001',
                       'site': '10000000-0000-4000-8000-000000000002',

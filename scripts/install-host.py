@@ -323,6 +323,7 @@ def collect(selection, retained=None):
 def review(state, plan):
     print("\nReview host preparation")
     print(f"Runtime: dedicated {USER} user, persistent systemd user manager; home {HOME}")
+    print("Test transient user execution. If the user bus is missing, reload user units and start dbus.socket after any reviewed package repair.")
     print("Prerequisites: " + (", ".join(plan["install"] + plan["update_candidates"]) or "reuse available tools"))
     print(f"Database: {state['database']}; separate Control and first-site owners")
     print(f"Website: {state['public_url']}")
@@ -351,6 +352,8 @@ def apply_package_changes(packages):
             execute(["apt-get", "update"])
             transaction = prerequisites.transaction(packages)
         print("Native APT transaction:")
+        if packages == ["dbus-user-session"]:
+            print("  requested: " + transaction["packages"][0])
         for key in ("install", "upgrade", "remove"):
             print(f"  {key}: " + (", ".join(transaction[key]) or "none"))
         require(not transaction["remove"], "APT proposes removing installed packages; resolve this shared dependency transaction before retry")
@@ -783,13 +786,75 @@ def prepare_config(state, account, cluster, state_path, probe):
     return topology_path, environment_path
 
 
+def runtime_check(account, argv, *, missing_unit=False):
+    # Keep stderr private even for a failed runuser/PAM invocation. Only the
+    # specific local transport failure can lead to user bus provisioning.
+    phase = "transient execution" if argv[0] == "systemd-run" else argv[2]
+    try:
+        result = subprocess.run(source.runtime_argv(account, argv), env=source.runtime_environment(account),
+                                capture_output=True, timeout=30, check=False)
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        raise InstallError(f"Runtime {argv[0]} {phase}: {type(exc).__name__}; inspect the user manager before retry") from None
+    if missing_unit and result.returncode == 4 and result.stdout.strip() == b"not-found" and not result.stderr:
+        return b"not-found"
+    if result.returncode:
+        reason = "check runtime permissions and user manager logs"
+        if (argv[0] == "systemd-run" and result.returncode == 1 and
+                result.stderr.strip() == b"Failed to connect to user scope bus via local transport: No such file or directory"):
+            try:
+                Path(f"/run/user/{account.pw_uid}/bus").lstat()
+            except FileNotFoundError:
+                return None
+            reason = "user bus path exists but connection failed; inspect the user bus"
+        raise InstallError(f"Runtime {argv[0]} {phase} failed (exit {result.returncode}); {reason} before retry")
+    return result.stdout.strip()
+
+
+def runtime_execution(account):
+    # Match the lifecycle's noninteractive maintenance path. Let systemd
+    # allocate a fresh unit name, independent of any pending native operation.
+    probe = ["systemd-run", "--user", "--quiet", "--wait", "--collect",
+             "--expand-environment=no", "--pipe", "/usr/bin/true"]
+    if runtime_check(account, probe) is not None:
+        return
+    print("Runtime systemd-run transient execution failed (exit 1). The runtime user bus is missing.")
+
+    def control(*args, **options):
+        return runtime_check(account, ["systemctl", "--user", *args], **options)
+
+    def load_state(unit):
+        return control("show", "--property=LoadState", "--value", unit, missing_unit=True)
+
+    # Reentry after APT may only need a reload and socket start.
+    control("daemon-reload")
+    socket_state = load_state("dbus.socket")
+    if socket_state == b"not-found" and load_state("dbus.service") == b"not-found":
+        require(prerequisites.apt_manager(),
+                "Missing runtime user bus; provision a compatible user bus provider and retry")
+        apply_package_changes(["dbus-user-session"])
+        control("daemon-reload")
+        socket_state = load_state("dbus.socket")
+    require(socket_state == b"loaded",
+            "Runtime dbus.socket unavailable; inspect existing user units and masking before retry")
+    control("start", "dbus.socket")
+    require(runtime_check(account, probe) is not None,
+            "Runtime systemd-run failed again (exit 1); inspect the missing user bus after socket start before retry")
+
+
 def runtime_manager(account):
     linger = execute(["loginctl", "show-user", str(account.pw_uid), "-p", "Linger", "--value"],
                      capture=True) if Path(f"/run/user/{account.pw_uid}").exists() else b""
     if linger.strip() != b"yes":
         execute(["loginctl", "enable-linger", account.pw_name])
     execute(["systemctl", "start", f"user@{account.pw_uid}.service"])
-    user_run(account, ["systemctl", "--user", "show", "--property=Version", "--value"], capture=True)
+    require(execute(["loginctl", "show-user", str(account.pw_uid), "-p", "Linger", "--value"],
+                    capture=True).strip() == b"yes", "Runtime linger unavailable; inspect logind before retry")
+    try:
+        runtime_execution(account)
+    except (ValueError, OSError) as exc:
+        reason = type(exc).__name__ if isinstance(exc, OSError) else str(exc)
+        raise InstallError(f"Runtime preparation: {reason}. Reviewed host changes may remain. "
+                           "Inspect the runtime user manager and retry the same release before database setup.") from None
 
 
 def admit_runtime(account, archive, selection):

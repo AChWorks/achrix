@@ -27,6 +27,32 @@ def fixture(*, missing=(), incompatible=(), failure=(), clusters="17 main 5432 o
 
 
 class DiscoveryTests(unittest.TestCase):
+    def test_bus_version_is_internal_and_must_be_installed(self):
+        for package in ("dbus-user-session=1.2", "--allow-downgrades", "unrelated"):
+            with self.assertRaises(ValueError):
+                prerequisites.transaction([package], observer=lambda argv: self.fail(argv))
+        for record in ("dbus-daemon install ok installed 1.2/unstable",
+                       "dbus-daemon install ok installed 1.2 --option",
+                       "dbus-daemon install ok unpacked 1.2",
+                       "dbus-user-session install ok installed 1.2"):
+            with self.assertRaises(ValueError):
+                prerequisites.transaction(["dbus-user-session"],
+                                          observer=lambda argv: ("available", record) if argv[0] == "dpkg-query" else self.fail(argv))
+
+    def test_bus_solver_fallback_and_minimum_shared_upgrades(self):
+        install = "Inst dbus-user-session (1.2 repo)\n"
+        shared = "Inst dbus [1.1] (1.2 repo)\n"
+        for exact, default, chosen in (
+                (("unusable", ""), install + shared, "dbus-user-session"),
+                (("available", install + shared), install, "dbus-user-session"),
+                (("available", install + shared), install + shared * 2, "dbus-user-session=1:1.2~rc+3"),
+                (("available", install + "Remv shared [1]"), install + shared, "dbus-user-session")):
+            def observe(argv):
+                if argv[0] == "dpkg-query":
+                    return "available", "dbus-daemon install ok installed 1:1.2~rc+3"
+                return exact if "=" in argv[-1] else ("available", default)
+            self.assertEqual(prerequisites.transaction(["dbus-user-session"], observer=observe)["packages"], [chosen])
+
     def test_reuse_existing_tools_and_cluster(self):
         result = prerequisites.discover(observer=fixture(), manager=True)
         self.assertEqual(result["install"], [])
