@@ -1163,7 +1163,7 @@ async function checkEditorialBrowser(page, context) {
     await page.goBack();
     await doc.waitFor();
     await status("Current publication state could not be read.");
-    await actions.getByText("Current publication state not confirmed",{exact:true}).waitFor();
+    await actions.locator('span.admin-status').filter({hasText:/^Current publication state not confirmed$/}).waitFor();
     check(await actions.getByText("Publication pending",{exact:true}).count()===0,"Failed refresh must not present historical selection as current");
     check(await page.getByLabel("Title",{exact:true}).inputValue()==="Browser editorial fixture","Failed history read retains editor input");
     check(await button("Save draft").isEnabled(),"Read failure does not disable normal save");
