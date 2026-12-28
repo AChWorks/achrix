@@ -199,9 +199,45 @@ async fn postgres_guided_setup() -> Result<()> {
     .assert_successful()
     .assert_error_output_contains("Cancelled");
     assert_empty(&app).await?;
+    // A failed child can echo a physical connection key even in ordinary setup.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let child = dir.path().join("failed-migration");
+        std::fs::write(
+            &child,
+            format!("#!/bin/sh\necho 'permission denied: site-pool:{SITE}' >&2\nexit 1\n"),
+        )
+        .unwrap();
+        std::fs::set_permissions(&child, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let (path, topology) = configuration("GUIDED_TOPOLOGY_FILE");
+        let failed =
+            app::app::configure_setup(Env::from_process(), topology, path, child)?.create();
+        failed
+            .command(&format!(
+                "achrix:setup --public-url {PUBLIC} --management-url {MANAGEMENT}"
+            ))
+            .expects_question("Administrator username", LOGIN)
+            .expects_password("Administrator password", PASSWORD)
+            .expects_password("Confirm password", PASSWORD)
+            .expects_confirmation("Apply this setup plan?", true)
+            .await
+            .assert_failed()
+            .assert_error_output_contains(
+                "Control database: migration incomplete. Check database permissions.",
+            )
+            .assert_error_output_missing("site-pool:")
+            .assert_output_missing("site-pool:");
+        assert_empty(&app).await?;
+    }
     plan(true)
         .await
         .assert_successful()
+        .assert_error_output_contains("Control database: migrations completed")
+        .assert_error_output_contains("Site database: migrations completed")
+        .assert_output_missing("site-pool:")
+        .assert_error_output_missing("site-pool:")
         .assert_error_output_contains(
             "Database, registration, private root and management resources verified",
         )

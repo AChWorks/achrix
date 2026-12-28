@@ -542,12 +542,36 @@ async fn migrate(
             DatabaseTarget::SitePool(catalog::effective_pool(topology, site).await?)
         }
     };
-    console.step(format!("Applying native migrations: {}", target.key()));
-    lifecycle::migrate_physical(context, topology, target, None, false).await?;
-    console.success(format!(
-        "{}: native migration command completed",
+    let normal = console.verbosity() == laravel::console::Verbosity::Normal;
+    let label = if normal {
+        match target {
+            DatabaseTarget::Control => "Control database".to_owned(),
+            DatabaseTarget::SitePool(_) => "Site database".to_owned(),
+        }
+    } else {
         target.key()
-    ));
+    };
+    console.step(format!("{label}: applying migrations"));
+    if let Err(error) = lifecycle::migrate_physical(context, topology, target, None, false).await {
+        if !normal {
+            return Err(error);
+        }
+        // The child may repeat the physical target or include database diagnostics.
+        let message = error.to_string().to_ascii_lowercase();
+        let action = if message.contains("permission denied") {
+            "Check database permissions."
+        } else if message.contains("connection refused") {
+            "Check database availability and connection settings."
+        } else if message.contains("no space left") {
+            "Free disk space before retrying."
+        } else {
+            "Check the database logs."
+        };
+        return Err(Error::msg(format!(
+            "{label}: migration incomplete. {action} Resume setup after correcting the problem. Use verbose setup for technical details."
+        )));
+    }
+    console.success(format!("{label}: migrations completed"));
     Ok(())
 }
 
