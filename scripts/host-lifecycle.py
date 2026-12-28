@@ -369,8 +369,12 @@ class Installation:
         if os.path.lexists(slot):
             owned_dir(slot)
             meta = slot.lstat()
-            require([meta.st_dev, meta.st_ino] == record.get("identity")
-                    and stat.S_IMODE(meta.st_mode) == 0o700, "Native staging identity changed")
+            creating = "identity" not in record
+            require(stat.S_IMODE(meta.st_mode) == 0o700 and
+                    (not any(slot.iterdir()) if creating else [meta.st_dev, meta.st_ino] == record["identity"]),
+                    "Native staging identity changed")
+            if creating:
+                record["identity"] = [meta.st_dev, meta.st_ino]
             # Only extraction paths from the admitted archive may survive.
             entries = release_inventory(slot)
             files = set(record.get("files", []))
@@ -418,6 +422,8 @@ class Installation:
                     write_json(receipt_path, receipt)
             return tree, build
         slot = self.releases / (".achrix-stage-" + uuid.uuid4().hex)
+        require(not os.path.lexists(slot), "Staging path already occupied")
+        write_json(self.staging, {"name": slot.name})
         slot.mkdir(mode=0o700)
         meta = slot.lstat()
         try:
@@ -475,6 +481,8 @@ class Installation:
             argv += [f"ACHRIX_MIGRATION_TARGET={migration}", "ACHRIX_OFFLINE_MIGRATION=1",
                      f"ACHRIX_EXPECT_TOPOLOGY_REVISION={topology_revision}",
                      f"ACHRIX_EXPECT_DATABASE_IDENTITY={database_identity}"]
+        if interactive and ("NO_COLOR" in os.environ or os.environ.get("TERM") in (None, "", "dumb")):
+            argv += ["NO_COLOR=1"]
         argv += [str(tree / "achrix"), *args]
         return run(["systemd-run", "--user", "--quiet", "--wait", "--collect", "--expand-environment=no",
                     "--pty" if interactive else "--pipe", f"--unit={self.maintenance_unit}",
@@ -1348,12 +1356,41 @@ class Installation:
         self.start_owned(digest, timeout, restart=True)
         print("Verified restart and local service health")
 
-    def removal_receipt(self):
+    def check_first_apply(self, expected):
+        # Full uninstall only. A failed migration may make a fresh SQL plan impossible.
+        pending = os.path.lexists(self.pending)
+        path = self.pending if pending else self.last
+        require(pending != os.path.lexists(self.last) and not os.path.lexists(self.staging),
+                "Conflicting first-use lifecycle work")
+        record = read_transition(path)
+        plan = record.get("plan", {})
+        digest = record.get("candidate")
+        phase = record.get("phase")
+        active = self.active()
+        require(sha(path) == expected and record["kind"] == "apply" and "web" not in record
+                and "previous" in record and record["previous"] is None
+                and record.get("configuration") == self.configuration_identity()
+                and record.get("selected_release", {}).get("sha256") == digest
+                and plan.get("installation") == self.config["installation"]
+                and plan.get("registered_sites") == [] and plan.get("configured_sites") == 1
+                and [t["scope"] for t in plan.get("targets", [])] == ["control"]
+                and ((pending and phase in ("prepared", "migrating") and active is None)
+                     or (pending and phase == "switching" and active in (None, digest))
+                     or (phase == "activation_pending" and active == digest))
+                and {p.name for p in self.releases.iterdir()} == {digest}
+                and plan.get("build") == self.release(digest, verify=False)[1]
+                and read_json(self.releases / digest / "receipt.json").get("selected_release") == record["selected_release"],
+                "Reconcile ambiguous first-use apply before uninstall")
+
+    def removal_receipt(self, *, first_apply=None):
         staging = self.recover_stage(preview=True)
-        activation = self.pending_activation()
-        require(not activation, self.activation_message(activation) if activation else "")
+        if first_apply is not None:
+            self.check_first_apply(first_apply)
+        else:
+            activation = self.pending_activation()
+            require(not activation, self.activation_message(activation) if activation else "")
         retired = self.root / ".removing-releases"
-        if self.pending.exists():
+        if self.pending.exists() and first_apply is None:
             receipt = read_transition(self.pending)
             require(receipt.get("kind") == "remove", "A different lifecycle transition is pending; reconcile its recovery state first")
         else:
@@ -1371,6 +1408,8 @@ class Installation:
                 inventories[slot.name] = release_inventory(slot)
             receipt = {"kind": "remove", "candidate": self.active(), "slots": slots,
                        "inventories": inventories, "staging": staging, "phase": "prepared"}
+            if first_apply is not None:
+                receipt["first_apply"] = first_apply
         return receipt
 
     def remaining_slots(self, receipt):
@@ -1407,9 +1446,9 @@ class Installation:
         require(phase != "prepared" or remaining == slots, "Missing release before removal")
         return remaining
 
-    def removal_plan(self, reviewed_slots=None):
+    def removal_plan(self, reviewed_slots=None, *, first_apply=None):
         self.owned_unit()
-        receipt = self.removal_receipt()
+        receipt = self.removal_receipt(first_apply=first_apply)
         remaining = self.remaining_slots(receipt) if self.pending.exists() else receipt["slots"]
         if reviewed_slots is not None:
             staged = receipt.get("staging")
@@ -1425,15 +1464,23 @@ class Installation:
             sort_keys=True, separators=(",", ":")).encode()).hexdigest()
         return preview
 
-    def remove(self, yes, expected_review=None):
+    def remove(self, yes, expected_review=None, *, first_apply=None):
         require(yes, "Ordinary removal retains all configuration/data; repeat with --yes")
-        receipt = self.removal_receipt()
+        require(first_apply is None or expected_review is not None, "Review first-use uninstall before removal")
+        receipt = self.removal_receipt(first_apply=first_apply)
         if expected_review is not None:
-            require(self.removal_plan()["review_digest"] == expected_review,
+            require(self.removal_plan(first_apply=first_apply)["review_digest"] == expected_review,
                     "Removal review changed; inspect the current plan")
         self.recover_stage()
         retired = self.root / ".removing-releases"
-        if self.pending.exists():
+        if first_apply is not None:
+            # Reverse the activation rename first. A crash leaves either the
+            # exact pending apply or a resumable remove, never both receipts.
+            if self.last.exists():
+                os.replace(self.last, self.pending)
+                sync_dir(self.root)
+            write_json(self.pending, receipt)
+        elif self.pending.exists():
             self.remaining_slots(receipt)
         else:
             write_json(self.pending, receipt)
@@ -1894,7 +1941,7 @@ class OperatorMenu:
                 self.observed = observed
                 build = observed.get("build") or {}
                 print(f"Installation: {observed['installation']}")
-                print(f"Version: {terminal.safe_text(build.get('version', 'not observed'))}  |  Service: {observed['service_state']}")
+                print(f"Version: {terminal.safe_text(build.get('version', 'not observed'))}  |  Service: {terminal.safe_text(observed['service_state'])}")
                 health = "not verified"
                 if stable and observed.get("owned_loopback_listener"):
                     try:
@@ -1905,7 +1952,7 @@ class OperatorMenu:
                 print(terminal.style(f"Local health: {health}", "ok" if health.startswith("verified") else "warning"))
                 transition = observed.get("pending_transition") or observed.get("last_transition")
                 if transition:
-                    print(f"Latest operation: {transition['kind']} / {transition['phase']}")
+                    print(f"Latest operation: {terminal.safe_text(transition['kind'])} / {terminal.safe_text(transition['phase'])}")
                 if not stable:
                     print("Lifecycle busy; status is not an atomic observation of the active build.")
                 configured = [str(uuid.UUID(x["id"])) for x in self.install.topology().get("sites", [])]

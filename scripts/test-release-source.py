@@ -148,6 +148,58 @@ class RetainedOperatorTests(unittest.TestCase):
             self.assertEqual(self.api.downloads, 0)
         self.assertEqual(len(self.host.operator_files(self.state)), len(self.source.INSTALLER_TOOLS) + 3)
 
+    def test_explicit_recovery_restores_only_missing_files_from_original_tag(self):
+        self.deploy()
+        directory = self.source.operator_directory(self.state)
+        files = self.host.operator_files(self.state)
+        missing = [directory / NAME, directory / (NAME + ".release.json"),
+                   directory / "tools/install-host.py", directory / "tools/release-source.py", self.command]
+        retained = {p: (p.stat().st_ino, p.read_bytes()) for p in [self.path, *files] if p not in missing}
+        for path in missing:
+            path.unlink()
+        self.api.items.append(dict(self.api.items[-1], id=5, tag_name="newer",
+                                   published_at="2026-12-06T00:00:00Z"))
+        with patch.object(subprocess, "run", side_effect=AssertionError), redirect_stdout(io.StringIO()):
+            with self.assertRaises(ValueError):
+                self.source.launch_install(self.api, "development", None)
+            self.assertEqual(self.api.downloads, 0)
+            self.source.recover_operator(self.api, "development", None, None)
+        self.assertEqual(self.api.downloads, 1)
+        self.assertEqual(self.host.operator_files(self.state), files)
+        for path, original in retained.items():
+            self.assertEqual((path.stat().st_ino, path.read_bytes()), original)
+
+    def test_recovery_refuses_conflicts_before_publication(self):
+        self.deploy()
+        directory = self.source.operator_directory(self.state)
+        archive = directory / NAME
+        archive.unlink()
+        tool = directory / "tools/install-host.py"
+        original = tool.read_bytes()
+        tool.write_bytes(b"changed")
+        with self.assertRaisesRegex(ValueError, "file changed"):
+            self.source.recover_operator(self.api, "development", None, None)
+        self.assertEqual(tool.read_bytes(), b"changed")
+        tool.unlink()
+        tool.symlink_to(self.root / "absent")
+        with self.assertRaises(ValueError):
+            self.source.recover_operator(self.api, "development", None, None)
+        self.assertTrue(tool.is_symlink())
+        tool.unlink()
+        tool.write_bytes(original)
+        self.api.asset["id"] += 1
+        with self.assertRaisesRegex(ValueError, "identity has changed"):
+            self.source.recover_operator(self.api, "development", None, None)
+        self.assertEqual(self.api.downloads, 0)
+        self.api.asset["id"] -= 1
+        tool.unlink()
+        self.state["operator"]["tools"]["scripts/install-host.py"] = "0" * 64
+        self.host.atomic_json(self.path, self.state)
+        with self.assertRaisesRegex(ValueError, "differ from retained"):
+            self.source.recover_operator(self.api, "development", None, None)
+        self.assertFalse(archive.exists())
+        self.assertFalse(tool.exists())
+
     def test_exact_tag_during_retirement_does_not_forward_refresh_options(self):
         self.deploy()
         with patch.object(subprocess, "run", return_value=SimpleNamespace(returncode=0)) as run:
@@ -289,6 +341,61 @@ class NativeRecoveryTests(unittest.TestCase):
         self.enterContext(patch.object(self.install, "configuration_identity", return_value={}))
         self.enterContext(redirect_stdout(io.StringIO()))
 
+    def first_apply(self, phase):
+        release = release_source.Selection("stable", "v0.1.0", 1, 81, NAME, TARGET, VERSION,
+                                           SOURCE, self.digest, self.archive.stat().st_size)
+        _, build = self.install.stage(self.archive, self.digest, release)
+        return {"kind": "apply", "previous": None, "candidate": self.digest, "phase": phase,
+                "selected_release": release.record(), "configuration": {},
+                "plan": {"installation": "fixture", "build": build, "configured_sites": 1,
+                         "registered_sites": [], "targets": [{"scope": "control"}]}}
+
+    def test_full_uninstall_only_reconciles_exact_first_apply(self):
+        install = self.install
+        record = self.first_apply("prepared")
+        for phase in ("prepared", "migrating", "switching"):
+            record["phase"] = phase
+            host.write_json(install.pending, record)
+            with self.assertRaises(host.HostError):
+                install.remove(True)
+            install.removal_plan(first_apply=host.sha(install.pending))
+        install.switch(self.digest)
+        install.removal_plan(first_apply=host.sha(install.pending))
+        record["phase"] = "activation_pending"
+        host.write_json(install.pending, record)
+        digest = host.sha(install.pending)
+        install.removal_plan(first_apply=digest)
+        install.pending.rename(install.last)
+        with self.assertRaises(host.HostError):
+            install.removal_plan()
+        plan = install.removal_plan(first_apply=digest)
+        self.assertEqual(host.read_json(install.last), record)
+        with patch.object(host, "write_json", side_effect=InterruptedError), self.assertRaises(InterruptedError):
+            install.remove(True, plan["review_digest"], first_apply=digest)
+        self.assertEqual(host.read_json(install.pending), record)
+        install.remove(True, plan["review_digest"], first_apply=digest)
+        self.assertEqual(host.read_json(install.last)["phase"], "removed")
+        self.assertFalse(list(install.releases.iterdir()))
+
+    def test_uninstall_refuses_ambiguous_first_apply_before_stop(self):
+        install = self.install
+        record = self.first_apply("migrating")
+        with patch.object(install, "stop") as stop:
+            for change in ({"previous": self.digest}, {"web": {}}, {"configuration": {"host": "drift"}},
+                           {"phase": "activation_pending"}, {"phase": "verified"}, {"kind": "restore"},
+                           {"plan": {**record["plan"], "registered_sites": ["existing"]}},
+                           {"selected_release": {**record["selected_release"], "tag": "other"}}):
+                host.write_json(install.pending, {**record, **change})
+                with self.subTest(change=change), self.assertRaises(host.HostError):
+                    install.removal_plan(first_apply=host.sha(install.pending))
+            host.write_json(install.pending, record)
+            with self.assertRaises(host.HostError):
+                install.removal_plan(first_apply="0" * 64)
+            host.write_json(install.last, {**record, "phase": "verified"})
+            with self.assertRaises(host.HostError):
+                install.removal_plan(first_apply=host.sha(install.pending))
+            stop.assert_not_called()
+
     def test_partial_detachment_requires_exact_surviving_paths_and_identities(self):
         install = self.install
         install.stage(self.archive, self.digest)
@@ -346,6 +453,28 @@ class NativeRecoveryTests(unittest.TestCase):
                 self.assertRaises(InterruptedError):
             install.stage(self.archive, self.digest)
         return install.releases / host.read_json(install.staging)["name"]
+
+    def test_empty_stage_and_unfinished_extraction_reconcile_without_sweeping_files(self):
+        install = self.install
+        slot = install.releases / (".achrix-stage-" + "e" * 32)
+        host.write_json(install.staging, {"name": slot.name})
+        slot.mkdir(mode=0o700)
+        extra = slot / "other"
+        extra.write_bytes(b"preserve")
+        with self.assertRaises(host.HostError):
+            install.recover_stage()
+        self.assertEqual(extra.read_bytes(), b"preserve")
+        extra.unlink()
+        install.recover_stage()
+        self.assertFalse(slot.exists())
+        slot.mkdir(mode=0o700)
+        meta = slot.stat()
+        host.write_json(install.staging, {"name": slot.name, "identity": [meta.st_dev, meta.st_ino],
+                                          "temporary": ".extract", "files": ["achrix"]})
+        (slot / ".extract").mkdir()
+        (slot / ".extract/achrix").write_bytes(b"partial")
+        install.recover_stage()
+        self.assertFalse(slot.exists())
 
     def test_stage_retry_and_purge_preflight(self):
         install = self.install
@@ -445,6 +574,15 @@ class RemovalTests(unittest.TestCase):
 
 
 class TerminalTests(unittest.TestCase):
+    def test_untrusted_native_status_fields_cannot_control_the_operator_terminal(self):
+        valid = {"installation": "fixture", "service_state": "active", "artifact": "a" * 64}
+        release_source.validate_runtime_status(valid, "fixture")
+        for change in ({"service_state": "active\x1b[2J"}, {"artifact": []},
+                       {"last_transition": {"kind": "apply", "phase": "verified\rhidden"}},
+                       {"pending_transition": ["bogus"]}):
+            with self.assertRaises(ValueError):
+                release_source.validate_runtime_status({**valid, **change}, "fixture")
+
     def test_menu_retries_nested_input_without_replaying_an_operation(self):
         install = host.Installation(Path("/fixture"))
         menu = host.OperatorMenu(install)

@@ -133,16 +133,13 @@ def secret_input(prompt):
 
 
 def atomic_json(path, value):
-    with tempfile.NamedTemporaryFile(dir=path.parent, prefix=".pending-", delete=False) as tmp:
-        temp = Path(tmp.name)
-        try:
-            tmp.write((json.dumps(value, indent=2, sort_keys=True) + "\n").encode())
-            tmp.flush()
-            os.fsync(tmp.fileno())
-            os.replace(temp, path)
-            source.sync_dir(path.parent)
-        finally:
-            temp.unlink(missing_ok=True)
+    temp = source.reconcile_json_stage(path)
+    with os.fdopen(os.open(temp, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600), "wb") as tmp:
+        tmp.write((json.dumps(value, indent=2, sort_keys=True) + "\n").encode())
+        tmp.flush()
+        os.fsync(tmp.fileno())
+    os.replace(temp, path)
+    source.sync_dir(path.parent)
 
 
 @contextmanager
@@ -154,7 +151,9 @@ def state_lock():
     fd = os.open(STATE / ".lock", os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
     with os.fdopen(fd, "rb+") as stream:
         fcntl.flock(stream, fcntl.LOCK_EX)
-        yield STATE / "installation.json"
+        path = STATE / "installation.json"
+        source.reconcile_json_stage(path)
+        yield path
 
 
 def read_state(path):
@@ -191,7 +190,11 @@ def user_run(account, argv, *, extra_env=None, **options):
 
 # This fixed helper runs ONLY as the dedicated non-root service user.
 # It publishes exact immutable input once and refuses differing retained bytes.
-USER_FILE = """import hashlib, os, pathlib, stat, sys, tempfile
+def runtime_stage(path):
+    return path.with_name(f".{path.name}.achrix-pending")
+
+
+USER_FILE = """import hashlib, os, pathlib, stat, sys
 os.umask(0o077)
 path = pathlib.Path(sys.argv[1])
 for parent in reversed(path.parents):
@@ -200,32 +203,53 @@ for parent in reversed(path.parents):
         info = parent.lstat()
         if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.getuid() or info.st_mode & 0o022:
             raise SystemExit('Unsafe owned directory')
-with tempfile.NamedTemporaryFile(dir=path.parent, delete=False) as f:
-    temp = pathlib.Path(f.name)
+temp = pathlib.Path(sys.argv[2])
+try:
+    fd = os.open(temp, os.O_RDWR | os.O_CREAT | os.O_EXCL, 0o600)
+except FileExistsError:
+    fd = os.open(temp, os.O_RDWR | os.O_NOFOLLOW | os.O_NONBLOCK)
+with os.fdopen(fd, 'r+b') as f:
+    info = os.fstat(fd)
+    linked = info.st_nlink == 2 and os.path.samestat(info, path.lstat())
+    if (not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid()
+            or stat.S_IMODE(info.st_mode) != 0o600 or not (info.st_nlink == 1 or linked)):
+        raise SystemExit('Unsafe runtime staging file')
+    # Resume only a prefix of the same input. A crash after link leaves
+    # two names for the complete file, which must never be extended.
+    while chunk := f.read(1024 * 1024):
+        if sys.stdin.buffer.read(len(chunk)) != chunk:
+            raise SystemExit('Runtime staging file differs')
+    while chunk := sys.stdin.buffer.read(1024 * 1024):
+        if linked:
+            raise SystemExit('Retained file differs')
+        f.write(chunk)
+    # Loss of the coordinator also closes stdin. Never publish short input.
+    if f.tell() != int(sys.argv[3]):
+        raise SystemExit('Incomplete runtime input')
+    f.flush()
+    os.fsync(fd)
     try:
-        while chunk := sys.stdin.buffer.read(1024 * 1024):
-            f.write(chunk)
-        f.flush()
-        os.fsync(f.fileno())
-        try:
-            os.link(temp, path)
-        except FileExistsError:
-            info = path.lstat()
-            if not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid() or info.st_mode & 0o077:
-                raise SystemExit('Unsafe retained file')
-            with path.open('rb') as a, temp.open('rb') as b:
-                if hashlib.file_digest(a, 'sha256').digest() != hashlib.file_digest(b, 'sha256').digest():
-                    raise SystemExit('Retained file differs')
-        fd = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY)
-        try: os.fsync(fd)
-        finally: os.close(fd)
-    finally:
-        temp.unlink(missing_ok=True)
+        os.link(temp, path)
+    except FileExistsError:
+        retained = path.lstat()
+        if not stat.S_ISREG(retained.st_mode) or retained.st_uid != os.getuid() or retained.st_mode & 0o077:
+            raise SystemExit('Unsafe retained file')
+        f.seek(0)
+        with path.open('rb') as a:
+            if hashlib.file_digest(a, 'sha256').digest() != hashlib.file_digest(f, 'sha256').digest():
+                raise SystemExit('Retained file differs')
+    if not os.path.samestat(info, temp.lstat()):
+        raise SystemExit('Runtime staging file changed')
+    temp.unlink()
+    parent = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY)
+    try: os.fsync(parent)
+    finally: os.close(parent)
 """
 
 
 def user_file(account, path, data=None, *, stream=None):
-    user_run(account, [sys.executable, "-c", USER_FILE, path], data=data,
+    size = len(data) if stream is None else os.fstat(stream.fileno()).st_size
+    user_run(account, [sys.executable, "-c", USER_FILE, path, runtime_stage(path), str(size)], data=data,
              stream=stream, confidential=True)
 
 
@@ -829,7 +853,7 @@ def anchored_config(state, account, state_path, path, key, generate, *, validate
     digest_key, pending_key = key + "_digest", "pending_" + key
     reentry = digest_key in state
     if not reentry:
-        require(not user_exists(account, path),
+        require(not user_exists(account, path) and not user_exists(account, runtime_stage(path)),
                 f"Unowned first-use {key}; inspect retained configuration before proceeding")
         raw = generate()
         state[pending_key] = base64.b64encode(raw).decode("ascii")
@@ -1327,28 +1351,8 @@ def recover_first_port(state, state_path, account, helper, receipt, selection):
     return True
 
 
-def launcher_bytes(directory):
-    # Use the exact standalone verifier admitted from this archive. A distinct
-    # installation marker prevents adopting an identical release's command.
-    script = (directory / "tools/release-source.py").read_bytes()
-    return (f"#!/usr/bin/python3 -I\n# AChrix {directory.name}\n".encode() +
-            script.partition(b"\n")[2])
-
-
-def publish_launcher(directory):
-    path = source.OPERATOR
-    source.protected_root_directory(path.parent)
-    with tempfile.NamedTemporaryFile(dir=path.parent, prefix=f".{directory.name}-", delete=False) as out:
-        temp = Path(out.name)
-        try:
-            out.write(launcher_bytes(directory))
-            out.flush()
-            os.fchmod(out.fileno(), 0o755)
-            os.fsync(out.fileno())
-            os.link(temp, path)  # Atomic no-replace, including dangling links.
-        finally:
-            temp.unlink(missing_ok=True)
-    source.sync_dir(path.parent)
+launcher_bytes = source.launcher_bytes
+publish_launcher = source.publish_launcher
 
 
 def operator_files(state):
@@ -2262,6 +2266,18 @@ def runtime_inventory(state, uid, *, remove=False, reviewed=None):
         storage / "app/private": set(),
         storage / "app/public": set(),
     }
+    # Reserve only destinations of user_file for this release or a
+    # protected, still-pending configuration publication.
+    stages = {}
+    for directory in (HOME / "downloads", HOME / "downloads" / tools):
+        for name in allowed[directory] - {tools}:
+            stages[runtime_stage(directory / name)] = directory / name
+    for name, key in (("topology.json", "topology"), ("runtime.env", "environment")):
+        if "pending_" + key in state:
+            target = HOME / "config" / name
+            stages[runtime_stage(target)] = target
+    for stage in stages:
+        allowed[stage.parent].add(stage.name)
     publication = publication_root(state)
     media = HOME / "media"
     site_media = media / "sites" / state["site"]
@@ -2300,6 +2316,18 @@ def runtime_inventory(state, uid, *, remove=False, reviewed=None):
             staging = path in roots[1:] or path.parent in roots[1:]
             require(meta.st_uid == uid or (staging and meta.st_uid == 0),
                     f"Unexpected owner at {path!r}")
+            if path in stages:
+                target = stages[path]
+                require(stat.S_ISREG(meta.st_mode) and stat.S_IMODE(meta.st_mode) == 0o600
+                        and (meta.st_nlink == 1 or (meta.st_nlink == 2 and os.path.samestat(
+                            meta, os.stat(target.name, dir_fd=parent, follow_symlinks=False)))),
+                        "Unsafe runtime staging file")
+                if target.parent == HOME / "config":
+                    key = "topology" if target.name == "topology.json" else "environment"
+                    raw = base64.b64decode(state["pending_" + key], validate=True)
+                    with open(f"/proc/self/fd/{pin}", "rb") as stream:
+                        require(hashlib.sha256(raw).hexdigest() == state.get(key + "_digest")
+                                and raw.startswith(stream.read(len(raw) + 1)), "Runtime staging file differs")
             if directory:
                 require(not meta.st_mode & 0o022, f"Shared writable directory at {path!r}")
             if name == markers.get(path.parent):
@@ -2398,16 +2426,21 @@ def runtime_inventory(state, uid, *, remove=False, reviewed=None):
                         require(stream.read(4) != b"PK\x03\x04", f"Retain the archive at {path!r} separately first")
                 if path.parent == HOME / "runtime" and name in ("host.json", "transition.json", "last-transition.json"):
                     with open(f"/proc/self/fd/{pin}", "rb") as stream:
-                        record = json.load(stream)
+                        data = stream.read()
+                        record = json.loads(data)
                     if name == "host.json":
                         require(record.get("installation") == state["installation"]
                                 and record.get("topology") == str(HOME / "config/topology.json")
                                 and record.get("environment") == str(HOME / "config/runtime.env"),
                                 "Native configuration differs from the protected installation")
-                    elif name == "transition.json":
-                        require(record.get("kind") == "remove", "Reconcile pending native work before uninstall")
-                    else:
-                        require(record.get("phase") != "activation_pending", "Reconcile pending activation first")
+                    elif ((name == "transition.json" and record.get("kind") != "remove")
+                          or record.get("phase") == "activation_pending"):
+                        require(not remove and not state.get("native_prepared") and "pending_backend_port" not in state
+                                and record.get("kind") == "apply" and record.get("selected_release") == state["selection"]
+                                and record.get("candidate") == selection.sha256,
+                                "Reconcile pending native work before uninstall")
+                        # Bind the locked native review to these exact first-use bytes.
+                        inventory[str(path)].append(hashlib.sha256(data).hexdigest())
                 digest = {"topology.json": "topology_digest", "runtime.env": "environment_digest"}.get(name)
                 if digest and path.parent == HOME / "config":
                     with open(f"/proc/self/fd/{pin}", "rb") as stream:
@@ -2551,7 +2584,7 @@ def purge_files(state):
 # Use the existing lifecycle lock, transition reconciliation, exact release
 # validation and owned-unit checks. All native imports run after dropping root.
 USER_REMOVE = """import importlib.util, json, pathlib, sys
-helper, root, installation, slots, action = sys.argv[1:]
+helper, root, installation, recovery, slots, action = sys.argv[1:]
 spec = importlib.util.spec_from_file_location('lifecycle', helper)
 module = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(module)
@@ -2559,11 +2592,12 @@ host = module.Installation(pathlib.Path(root))
 with host.locked():
     host.load()
     host.maintenance_idle()
-    plan = host.removal_plan(json.loads(slots))
+    recovery = recovery or None
+    plan = host.removal_plan(json.loads(slots), first_apply=recovery)
     if plan['installation'] != installation:
         raise SystemExit('Native removal differs from reviewed installation')
     if action == 'remove':
-        host.remove(True, plan['review_digest'])
+        host.remove(True, plan['review_digest'], first_apply=recovery)
 """
 
 
@@ -2587,8 +2621,18 @@ def purge_native(state, account, inventory, *, preview=False, current=None):
         if slot.parent in (root / "releases", root / ".removing-releases"):
             require(slot.name not in slots, "Duplicate native release slot")
             slots[slot.name] = identity
+    transitions = [str(root / name) for name in ("transition.json", "last-transition.json")]
+    recovery = ""
+    observed = inventory if current is None else current
+    for key in transitions:
+        if len(observed.get(key, [])) == 3:
+            recovery = observed[key][2]
+            require(sum(p in observed for p in transitions) == 1
+                    and any(inventory.get(p, [])[2:] == [recovery] for p in transitions)
+                    and all(str(HOME / "config" / filename) in observed for filename in ("topology.json", "runtime.env")),
+                    "First-use transition changed or conflicts with other work")
     user_run(account, [sys.executable, "-IB", "-c", USER_REMOVE, helper, root,
-                       state["installation"], json.dumps(slots), "preview" if preview else "remove"], confidential=True)
+                       state["installation"], recovery, json.dumps(slots), "preview" if preview else "remove"], confidential=True)
     if preview:
         return
     observed = runtime_inventory(state, account.pw_uid, reviewed=inventory)
@@ -2650,6 +2694,7 @@ def purge_installation():
         require(state and all(str(uuid.UUID(state[k])) == state[k] for k in ("installation", "site"))
                 and state["database"] in ("remote", "local") and state["ingress"] in ("local", "external", "direct"),
                 "No verified first-use installation")
+        source.check_legacy_stages(path.parent)
         plan = state.get("purge") or purge_review(state)
         phases = ("native", "ingress", "databases", "runtime", "account", "recovery")
         require(plan["phase"] in phases, "Unknown uninstall checkpoint")
@@ -2948,14 +2993,15 @@ def operator_menu(*, timeout=source.DEFAULT_NETWORK_TIMEOUT, refresh_channel=Non
                     account = source.existing_runtime_account(state)
                     helper = HOME / "downloads" / ("tools-" + selection.sha256) / "host-lifecycle.py"
                     status = source.runtime_action(account, helper, "status", capture=True)
-                    require(status["installation"] == identity, "Native installation identity differs")
+                    source.validate_runtime_status(status, identity)
                 print("Native service: " + status["service_state"])
                 print("Active artifact: " + (status.get("artifact") or "none observed"))
                 transition = status.get("pending_transition") or status.get("last_transition")
                 if transition:
                     print(f"Native transition: {transition['kind']} / {transition['phase']}")
             except (OSError, ValueError, KeyError, TypeError) as exc:
-                print(f"Native status unavailable: {exc}")
+                status = None
+                print(f"Native status unavailable: {source.diagnostic(exc)}")
         if prepared:
             print("1. Native management (diagnostics, setup, sites, updates, capture, restore, restart, retained-data removal)")
         if not source.first_use_complete(state):

@@ -25,6 +25,31 @@ installer = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(installer)
 
 
+class RuntimePublicationTests(unittest.TestCase):
+    def test_retry_after_partial_write_and_after_link(self):
+        with tempfile.TemporaryDirectory() as root:
+            target = Path(root) / "runtime.env"
+            stage = installer.runtime_stage(target)
+            raw = b"APP_KEY=original"
+            def publish(data, size=None):
+                args = [sys.executable, "-IB", "-c", installer.USER_FILE, target, stage,
+                        str(len(data) if size is None else size)]
+                return subprocess.run(args,
+                                      input=data, capture_output=True, env={**os.environ, "HOME": root})
+            self.assertNotEqual(publish(raw[:5], len(raw)).returncode, 0)
+            self.assertFalse(target.exists())
+            self.assertNotEqual(publish(b"unknown").returncode, 0)
+            self.assertEqual(stage.read_bytes(), raw[:5])
+            publish(raw).check_returncode()
+            self.assertFalse(stage.exists())
+            os.link(target, stage)
+            self.assertNotEqual(publish(raw + b"extra").returncode, 0)
+            self.assertEqual(target.read_bytes(), raw)
+            publish(raw).check_returncode()
+            self.assertFalse(stage.exists())
+            self.assertEqual(target.read_bytes(), raw)
+
+
 class FullUninstallTests(unittest.TestCase):
     def setUp(self):
         temp = tempfile.TemporaryDirectory(dir=Path.cwd())
@@ -88,6 +113,54 @@ class FullUninstallTests(unittest.TestCase):
         self.lookup.return_value = self.account
         if os.getuid() == 0:
             os.chown(self.home, self.account.pw_uid, -1)
+
+    def test_interrupted_state_replace_reconciles_only_reserved_file(self):
+        original = self.path.read_bytes()
+        with patch.object(os, "replace", side_effect=OSError("interrupted")), self.assertRaises(OSError):
+            installer.atomic_json(self.path, {"pending_environment": "secret"})
+        stage = self.path.with_name(".installation.json.achrix-pending")
+        self.assertIn(b"secret", stage.read_bytes())
+        self.assertEqual(self.path.read_bytes(), original)
+        unknown = self.state_dir / ".pending-unowned"
+        unknown.write_bytes(b"keep")
+        with self.assertRaisesRegex(ValueError, "Unidentified pending"):
+            installer.source.finish_uninstall({})
+        self.assertEqual(unknown.read_bytes(), b"keep")
+        unknown.unlink()
+        installer.source.finish_uninstall({})
+        self.assertFalse(stage.exists())
+        self.assertFalse(self.path.exists())
+
+    def test_state_stage_refuses_alias(self):
+        stage = self.path.with_name(".installation.json.achrix-pending")
+        stage.symlink_to(self.backup)
+        with self.assertRaisesRegex(ValueError, "Unsafe protected"):
+            self.save()
+        self.assertTrue(stage.is_symlink())
+        self.assertEqual(self.backup.read_bytes(), b"independent")
+
+    def test_runtime_purge_reconciles_partial_and_linked_credentials(self):
+        raw = b"APP_KEY=credential"
+        self.state.update(topology_digest="a" * 64, pending_environment=base64.b64encode(raw).decode(),
+                          environment_digest=hashlib.sha256(raw).hexdigest())
+        target = self.home / "config/runtime.env"
+        stage = installer.runtime_stage(target)
+        for linked in (False, True):
+            target.parent.mkdir(parents=True, mode=0o700)
+            stage.write_bytes(raw if linked else raw[:6])
+            stage.chmod(0o600)
+            if linked:
+                os.link(stage, target)
+            unknown = stage.with_suffix(".achrix-pending-extra")
+            unknown.write_bytes(b"keep")
+            with self.assertRaisesRegex(installer.InstallError, "Unrecognized entry"):
+                installer.runtime_inventory(self.state, os.getuid())
+            self.assertEqual(unknown.read_bytes(), b"keep")
+            unknown.unlink()
+            reviewed = installer.runtime_inventory(self.state, os.getuid())
+            self.assertIn(str(stage), reviewed)
+            installer.runtime_inventory(self.state, os.getuid(), reviewed=reviewed, remove=True)
+            self.assertFalse(self.home.exists())
 
     def test_partial_before_account_refusal_and_exact_confirmation(self):
         original = self.path.read_bytes()
@@ -167,6 +240,35 @@ class FullUninstallTests(unittest.TestCase):
             for path in self.home.rglob("*"):
                 os.chown(path, self.account.pw_uid, -1, follow_symlinks=False)
         return runtime
+
+    def test_first_apply_uninstall_pins_reviewed_receipt(self):
+        runtime = self.prepare_native()
+        pending = runtime / "transition.json"
+        record = {"kind": "apply", "phase": "migrating", "candidate": self.selection.sha256,
+                  "selected_release": self.selection.record()}
+        pending.write_text(json.dumps(record))
+        if os.getuid() == 0:
+            os.chown(pending, self.account.pw_uid, -1)
+        with self.assertRaises(installer.InstallError):
+            self.invoke()
+        del self.state["native_prepared"]
+        self.save()
+        pending.write_text(json.dumps({**record, "candidate": "c" * 64}))
+        with self.assertRaises(installer.InstallError):
+            self.invoke()
+        self.native.assert_not_called()
+        pending.write_text(json.dumps(record))
+        digest = hashlib.sha256(pending.read_bytes()).hexdigest()
+        def native(account, argv, **kwargs):
+            self.assertEqual(argv[-3], digest)
+            if argv[-1] == "remove":
+                raise InterruptedError
+        self.native.side_effect = native
+        with self.assertRaises(InterruptedError):
+            self.invoke("UNINSTALL")
+        pending.write_text(json.dumps({**record, "phase": "switching"}))
+        with self.assertRaisesRegex(installer.InstallError, "transition changed"):
+            self.invoke("UNINSTALL")
 
     def test_native_preview_failure_precedes_confirmation_and_checkpoint(self):
         self.prepare_native()

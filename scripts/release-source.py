@@ -8,7 +8,7 @@ The local host lifecycle remains the owner of installation and updates.
 Resolve/fetch/bootstrap/prepare-install do not provision a host.
 """
 import argparse
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from dataclasses import asdict, dataclass
 import hashlib
 import fcntl
@@ -188,10 +188,15 @@ def verify(artifact, expected, output=None, source=None, *, extract_files=None, 
             parent = output.parent if output is not None else None
             if parent is not None:
                 parent.mkdir(parents=True, exist_ok=True)
-            with tempfile.TemporaryDirectory(prefix=".achrix-verified-", dir=parent) as tmp:
+            # The native slot already has a private, journaled parent. Its
+            # recovery owns this directory even if extraction is interrupted.
+            workspace = (nullcontext(parent / ".extract") if before_extract is not None else
+                         tempfile.TemporaryDirectory(prefix=".achrix-verified-", dir=parent))
+            with workspace as tmp:
                 stage = Path(tmp)
                 if before_extract is not None:
                     before_extract(stage.name, names)
+                    stage.mkdir(mode=0o700)
                 for member in members:
                     name = member.name
                     mode = 0o755 if name == "achrix" else 0o644
@@ -226,6 +231,8 @@ def verify(artifact, expected, output=None, source=None, *, extract_files=None, 
                     try:
                         for child in stage.iterdir():
                             os.rename(child, output / child.name)
+                        if before_extract is not None:
+                            stage.rmdir()
                     except Exception:
                         shutil.rmtree(output)
                         raise
@@ -880,6 +887,22 @@ def runtime_action(account, helper, action, capture=False):
     return json.loads(result.stdout) if capture else None
 
 
+def validate_runtime_status(status, installation):
+    require(isinstance(status, dict) and status.get("installation") == installation,
+            "Native installation does not match retained first-use ownership")
+    require(isinstance(status.get("service_state"), str) and
+            re.fullmatch(r"[a-z][a-z-]*", status["service_state"]), "Invalid native service state")
+    artifact = status.get("artifact")
+    require(artifact is None or isinstance(artifact, str) and re.fullmatch(DIGEST, artifact),
+            "Native service returned an invalid active artifact identity")
+    for key in ("pending_transition", "last_transition"):
+        transition = status.get(key)
+        if transition is not None:
+            require(isinstance(transition, dict) and all(
+                isinstance(transition.get(field), str) and re.fullmatch(r"[a-z][a-z_-]*", transition[field])
+                for field in ("kind", "phase")), "Invalid native transition status")
+
+
 def observe_runtime(state):
     require(state.get("native_prepared") is True, "First-use installation is not prepared")
     account = existing_runtime_account(state)
@@ -887,15 +910,13 @@ def observe_runtime(state):
     retained_helper = RUNTIME_HOME / "downloads" / ("tools-" + digest) / "host-lifecycle.py"
     helper = retained_helper
     status = runtime_action(account, helper, "status", capture=True)
-    require(status["installation"] == state["installation"],
-            "Native installation does not match retained first-use ownership")
+    validate_runtime_status(status, state["installation"])
     active = status.get("artifact")
     if active is not None:
-        require(isinstance(active, str) and re.fullmatch(DIGEST, active),
-                "Native service returned an invalid active artifact identity")
         helper = RUNTIME_HOME / "runtime" / "releases" / active / "tree" / "scripts" / "host-lifecycle.py"
         current = runtime_action(account, helper, "status", capture=True)
-        require(current["installation"] == state["installation"] and current.get("artifact") == active,
+        validate_runtime_status(current, state["installation"])
+        require(current.get("artifact") == active,
                 "Native installation changed while selecting its operations helper; reopen the installer")
         status = current
     return account, helper, retained_helper, status
@@ -1089,6 +1110,25 @@ def purge_file_identity(path):
         os.close(parent)
 
 
+def reconcile_json_stage(path):
+    # Under the installer lock the committed file is authoritative. Never
+    # promote a proposal, even if the interrupted write looks complete.
+    stage = path.with_name(f".{path.name}.achrix-pending")
+    if os.path.lexists(stage):
+        info = stage.lstat()
+        require(stat.S_ISREG(info.st_mode) and info.st_uid == os.getuid()
+                and stat.S_IMODE(info.st_mode) == 0o600 and info.st_nlink == 1,
+                "Unsafe protected installer staging file")
+        stage.unlink()
+        sync_dir(path.parent)
+    return stage
+
+
+def check_legacy_stages(directory):
+    require(not any(directory.glob(".pending-*")),
+            "Unidentified pending installer files. Inspect them before uninstall.")
+
+
 def retire_purge_files(files):
     # The protected receipt outlives every unlink. Reentry accepts absence
     # only in this final phase, never a changed or newly occupied path.
@@ -1119,6 +1159,8 @@ def retire_purge_files(files):
 
 
 def finish_uninstall(files):
+    check_legacy_stages(INSTALLER_STATE.parent)
+    reconcile_json_stage(INSTALLER_STATE)
     retire_purge_files(files)
     INSTALLER_STATE.unlink()
     sync_dir(INSTALLER_STATE.parent)
@@ -1142,6 +1184,98 @@ def resume_retirement(state):
             finish_uninstall(files)
         else:
             print("Cancelled. No further resources removed.")
+
+
+def launcher_bytes(directory):
+    # Use the exact standalone verifier admitted from this archive. A distinct
+    # installation marker prevents adopting an identical release's command.
+    script = (directory / "tools/release-source.py").read_bytes()
+    return (f"#!/usr/bin/python3 -I\n# AChrix {directory.name}\n".encode() +
+            script.partition(b"\n")[2])
+
+
+def publish_launcher(directory):
+    path = OPERATOR
+    protected_root_directory(path.parent)
+    with tempfile.NamedTemporaryFile(dir=path.parent, prefix=f".{directory.name}-", delete=False) as out:
+        temp = Path(out.name)
+        try:
+            out.write(launcher_bytes(directory))
+            out.flush()
+            os.fchmod(out.fileno(), 0o755)
+            os.fsync(out.fileno())
+            os.link(temp, path)  # Atomic no-replace, including dangling links.
+        finally:
+            temp.unlink(missing_ok=True)
+    sync_dir(path.parent)
+
+
+def recover_operator(github, channel, tag, target):
+    """Repair only missing files under the retained installation lock."""
+    require(os.geteuid() == 0, "Operator recovery requires an authorized root operator")
+    native = host_target()
+    require(target is None or target == native, "Installer target differs from this native host")
+    protected_root_directory(INSTALLER_STATE.parent)
+    with os.fdopen(os.open(INSTALLER_STATE.parent / ".lock", os.O_RDWR | os.O_NOFOLLOW), "rb+") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        state = read_installer_state(INSTALLER_STATE)
+        require(state and "operator" in state and "purge" not in state,
+                "Recovery requires a retained operator outside full uninstall")
+        selection = retained_selection(channel, tag, native, state)
+        record = state["operator"]
+        require(re.fullmatch(r"operator-[a-f0-9]{32}", record["directory"]), "Unknown retained operator directory")
+        directory = INSTALLER_STATE.parent / record["directory"]
+        if os.path.lexists(directory):
+            operator_directory(state)
+        tools = directory / "tools"
+        archive = directory / selection.name
+        receipt = directory / (selection.name + ".release.json")
+        require((not directory.exists() or set(directory.iterdir()) <= {archive, receipt, tools}) and
+                set(record["tools"]) == INSTALLER_TOOLS, "Unexpected retained operator inventory")
+        if os.path.lexists(tools):
+            protected_root_directory(tools)
+            require({p.name for p in tools.iterdir()} <= {Path(n).name for n in INSTALLER_TOOLS},
+                    "Unexpected retained operator tools")
+        protected_root_directory(OPERATOR.parent)
+        expected = {archive: selection.sha256, receipt: record["receipt"], OPERATOR: record["launcher"]}
+        expected.update({tools / Path(n).name: digest for n, digest in record["tools"].items()})
+        missing = []
+        for path, digest in expected.items():
+            if not os.path.lexists(path):
+                missing.append(path)
+                continue
+            info = protected_root_artifact(path).stat()
+            with path.open("rb") as stream:
+                require(info.st_nlink == 1 and (path != OPERATOR or stat.S_IMODE(info.st_mode) == 0o755)
+                        and hashlib.file_digest(stream, "sha256").hexdigest() == digest,
+                        f"Retained operator file changed: {path.name}")
+        require(missing, "No missing operator files to recover")
+
+        # Admit the entire replacement set before linking even one missing file.
+        installer_selection(github, channel, tag, native, state)
+        with tempfile.TemporaryDirectory(dir=INSTALLER_STATE.parent) as tmp:
+            stage = Path(tmp) / directory.name
+            result = bootstrap(github, selection, stage, installer=True)
+            Path(result["tools"]).rename(stage / "tools")
+            require(protected_component_hashes(stage / "tools", INSTALLER_TOOLS) == record["tools"]
+                    and hashlib.sha256(Path(result["receipt"]).read_bytes()).hexdigest() == record["receipt"]
+                    and hashlib.sha256(launcher_bytes(stage)).hexdigest() == record["launcher"],
+                    "Official files differ from retained operator identity")
+            directory.mkdir(mode=0o700, exist_ok=True)
+            sync_dir(directory.parent)
+            tools.mkdir(mode=0o700, exist_ok=True)
+            for path in missing:
+                if path == OPERATOR:
+                    continue
+                candidate = stage / path.relative_to(directory)
+                os.link(candidate, path)
+                candidate.unlink()
+            sync_dir(tools)
+            sync_dir(directory)
+            if OPERATOR in missing:
+                publish_launcher(directory)
+        print("Recovered missing operator files. Reopen the installer to continue.")
+        return {"state": "operator-recovered", "installation": state["installation"]}
 
 
 def run_operator(state, *, purge=False, timeout=DEFAULT_NETWORK_TIMEOUT, channel=None, tag=None):
@@ -1247,6 +1381,8 @@ def main():
         cmd.add_argument("--target", help="exact download target; defaults to observed GNU/Linux host")
         cmd.add_argument("--timeout", type=float, default=DEFAULT_NETWORK_TIMEOUT, help="network inactivity timeout in seconds")
         if operation == "install":
+            cmd.add_argument("--recover-operator", action="store_true",
+                             help="re-fetch the recorded exact release to restore missing operator files only")
             cmd.add_argument("--json", action="store_true", help="write the result to stdout and interactive output to stderr")
         if operation in ("fetch", "bootstrap", "prepare-install"):
             cmd.add_argument("--output-dir", type=Path, required=True)
@@ -1263,7 +1399,8 @@ def main():
         github = GitHub(args.timeout)
         if args.operation == "install":
             with install_output(args.json):
-                result = launch_install(github, args.channel, args.tag, args.target)
+                operation = recover_operator if args.recover_operator else launch_install
+                result = operation(github, args.channel, args.tag, args.target)
             if args.json:
                 print(json.dumps(result, sort_keys=True, indent=2))
             return
