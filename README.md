@@ -16,14 +16,14 @@ Built with Laravel Rust and PostgreSQL. Public content is generated incrementall
 
 ## Quick start
 
-[AChrix v0.1.0-dev.5](https://github.com/AChWorks/achrix/releases/tag/v0.1.0-dev.5) is a Development prerelease for evaluation. Start on a fresh Linux x86_64 GNU host with systemd, trusted CA certificates and curl or GNU Wget. On Debian 13 the installer can prepare Python 3.11+, PostgreSQL and direct HTTPS prerequisites after review. No Rust, Node.js or PHP build tools are needed.
+[AChrix v0.1.0-dev.6](https://github.com/AChWorks/achrix/releases/tag/v0.1.0-dev.6) is a Development prerelease for evaluation. Start on a fresh Linux x86_64 GNU host with systemd, trusted CA certificates and curl or GNU Wget. On Debian 13 the installer can prepare Python 3.11+, PostgreSQL and direct HTTPS prerequisites after review. No Rust, Node.js or PHP build tools are needed.
 
 Read the [installation guide](docs/operations.md#guided-one-command-installation-installer-capable-releases). For public HTTPS, point your domain at the server and allow inbound TCP ports 80 and 443. For local evaluation, choose local ingress instead.
 
-In an interactive root terminal, use a fresh, protected, root-owned directory and run this command. It saves the shell launcher, which fetches the official Python launcher from `main` and selects the exact dev.5 release.
+In an interactive root terminal, use a fresh, protected, root-owned directory and run this command. It saves the shell launcher, which fetches the official Python launcher from `main` and selects the exact dev.6 release.
 
 ```sh
-(url=https://raw.githubusercontent.com/AChWorks/achrix/10c2fa5da3362bd8f3fb5d2b5d5eb505fbb771b4/scripts/install.sh; if command -v curl >/dev/null; then curl -qfsSL --proto '=https' --proto-redir '=https' "$url"; else wget --no-config --https-only --max-redirect=0 -qO- "$url"; fi >achrix-install.sh) && sh achrix-install.sh --tag v0.1.0-dev.5
+(url=https://raw.githubusercontent.com/AChWorks/achrix/d69ab08f01a07c2c5b9a67faea879db4ffeef861/scripts/install.sh; if command -v curl >/dev/null; then curl -qfsSL --proto '=https' --proto-redir '=https' "$url"; else wget --no-config --https-only --max-redirect=0 -qO- "$url"; fi >achrix-install.sh) && sh achrix-install.sh --tag v0.1.0-dev.6
 ```
 
 Choose **local** for evaluation on the same machine, **direct** for public HTTPS with Nginx, or **external** for a proxy you manage. Review each change. APT may ask for its own confirmation. Create the first administrator and open the printed management URL. For public setups, publish your first post or page before checking the website. Local mode serves management only.
