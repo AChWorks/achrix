@@ -111,6 +111,37 @@ def owned_dir(path):
             f"Directory must be controlled by the selected service user: {path}")
 
 
+def release_inventory(slot):
+    """Record exact relative names without following the external storage link."""
+    entries = {}
+
+    def visit(directory):
+        for path in directory.iterdir():
+            name = path.relative_to(slot).as_posix()
+            meta = path.lstat()
+            identity = [meta.st_dev, meta.st_ino, meta.st_mode]
+            if stat.S_ISDIR(meta.st_mode):
+                visit(path)
+            elif stat.S_ISREG(meta.st_mode):
+                identity.append(sha(path))
+            else:
+                require(stat.S_ISLNK(meta.st_mode) and name == "tree/storage",
+                        f"Unexpected release entry: {path}")
+                identity.append(os.readlink(path))
+            entries[name] = identity
+
+    visit(slot)
+    return entries
+
+
+def check_release_inventory(slot, expected, *, detached):
+    observed = release_inventory(slot)
+    require(isinstance(expected, dict) and (detached or observed == expected)
+            and all(expected.get(name) == identity for name, identity in observed.items()),
+            f"Release contents changed during removal: {slot}")
+    return observed
+
+
 def disjoint(a, b):
     return not a.is_relative_to(b) and not b.is_relative_to(a)
 
@@ -161,6 +192,7 @@ class Installation:
         self.releases = root / "releases"
         self.storage = root / "storage"
         self.current = root / "current"
+        self.staging = root / "staging.json"
         self.pending = root / "transition.json"
         self.last = root / "last-transition.json"
         self.config = None
@@ -325,8 +357,51 @@ class Installation:
         self.release(digest, verify=False)
         return digest
 
+    def recover_stage(self, *, preview=False):
+        """Under the native lock, reclaim only the recorded private extraction workspace."""
+        if not os.path.lexists(self.staging):
+            return
+        record = read_json(private_file(self.staging))
+        require(isinstance(record, dict) and isinstance(record.get("name"), str)
+                and re.fullmatch(r"\.achrix-stage-[a-f0-9]{32}", record["name"]),
+                "Invalid native staging journal")
+        slot = self.releases / record["name"]
+        if os.path.lexists(slot):
+            owned_dir(slot)
+            meta = slot.lstat()
+            require([meta.st_dev, meta.st_ino] == record.get("identity")
+                    and stat.S_IMODE(meta.st_mode) == 0o700, "Native staging identity changed")
+            # Only extraction paths from the admitted archive may survive.
+            entries = release_inventory(slot)
+            files = set(record.get("files", []))
+            folders = {str(parent) for name in files for parent in Path(name).parents}
+            for name, identity in entries.items():
+                head, _, tail = name.partition("/")
+                if head in ("tree", record.get("temporary")):
+                    valid = (tail in files if stat.S_ISREG(identity[2]) else
+                             stat.S_ISDIR(identity[2]) and (tail in folders or not tail))
+                    valid |= name == "tree/storage" and stat.S_ISLNK(identity[2]) and identity[3] == str(self.storage)
+                else:
+                    valid = stat.S_ISREG(identity[2]) and (name == "receipt.json" or
+                            re.fullmatch(r"\.achrix-pending-[a-z0-9_]{8}", name))
+                require(valid, f"Unexpected staging material: {name}")
+            if preview:
+                return record
+            for name, identity in entries.items():
+                path = slot / name
+                path.rmdir() if stat.S_ISDIR(identity[2]) else path.unlink()
+            slot.rmdir()
+        if preview:
+            return record
+        # A completed rename leaves only the journal. Never clean the
+        # published digest path, even if it has the recorded inode.
+        sync_dir(self.releases)
+        self.staging.unlink()
+        sync_dir(self.root)
+
     def stage(self, archive, digest, release=None):
         digest = exact_digest(digest)
+        self.recover_stage()
         destination = self.releases / digest
         if destination.exists() or destination.is_symlink():
             tree, build = self.release(digest)
@@ -342,11 +417,20 @@ class Installation:
                     receipt["selected_release"] = release.record()
                     write_json(receipt_path, receipt)
             return tree, build
-        with tempfile.TemporaryDirectory(prefix=".achrix-stage-", dir=self.releases) as tmp:
-            slot = Path(tmp) / "slot"
-            slot.mkdir(mode=0o700)
+        slot = self.releases / (".achrix-stage-" + uuid.uuid4().hex)
+        slot.mkdir(mode=0o700)
+        meta = slot.lstat()
+        try:
+            record = {"name": slot.name, "identity": [meta.st_dev, meta.st_ino]}
+            write_json(self.staging, record)
+        except Exception:
+            slot.rmdir()
+            raise
+        try:
             tree = slot / "tree"
-            build = artifact_check.verify(archive, digest, tree)
+            def admit(temporary, names):
+                write_json(self.staging, {**record, "temporary": temporary, "files": sorted(names)})
+            build = artifact_check.verify(archive, digest, tree, before_extract=admit)
             if release is not None:
                 release_module().verify_build(build, release)
                 require(release.sha256 == digest, "Selected release differs from staged artifact")
@@ -367,7 +451,8 @@ class Installation:
             write_json(slot / "receipt.json", receipt)
             require(not destination.exists(), "Release appeared during staging; inspect the retained target")
             os.rename(slot, destination)
-            sync_dir(self.releases)
+        finally:
+            self.recover_stage()
         return self.release(digest, verify=False)
 
     def argv(self, tree, *, port=None):
@@ -1264,6 +1349,7 @@ class Installation:
         print("Verified restart and local service health")
 
     def removal_receipt(self):
+        staging = self.recover_stage(preview=True)
         activation = self.pending_activation()
         require(not activation, self.activation_message(activation) if activation else "")
         retired = self.root / ".removing-releases"
@@ -1274,19 +1360,25 @@ class Installation:
             require(not retired.exists() and not retired.is_symlink(),
                     "Unrecognized retained removal stage; inspect it before removal")
             slots = {}
+            inventories = {}
             # Preflight every owned release before stopping any service.
             for slot in self.releases.iterdir():
+                if staging and slot.name == staging["name"]:
+                    continue
                 self.release(slot.name)
                 meta = slot.stat()
                 slots[slot.name] = [meta.st_dev, meta.st_ino]
+                inventories[slot.name] = release_inventory(slot)
             receipt = {"kind": "remove", "candidate": self.active(), "slots": slots,
-                       "phase": "prepared"}
+                       "inventories": inventories, "staging": staging, "phase": "prepared"}
         return receipt
 
     def remaining_slots(self, receipt):
         slots = receipt.get("slots")
         phase = receipt.get("phase")
-        require(isinstance(slots, dict) and phase in ("prepared", "removing", "removed"),
+        inventories = receipt.get("inventories")
+        require(isinstance(slots, dict) and isinstance(inventories, dict) and inventories.keys() == slots.keys()
+                and phase in ("prepared", "removing", "removed"),
                 "Invalid removal receipt")
         for digest, identity in slots.items():
             exact_digest(digest)
@@ -1310,6 +1402,7 @@ class Installation:
                         "Owned release identity changed during removal")
                 if directory == self.releases:
                     self.release(slot.name)
+                check_release_inventory(slot, inventories[slot.name], detached=directory == retired)
                 remaining[slot.name] = slots[slot.name]
         require(phase != "prepared" or remaining == slots, "Missing release before removal")
         return remaining
@@ -1319,6 +1412,9 @@ class Installation:
         receipt = self.removal_receipt()
         remaining = self.remaining_slots(receipt) if self.pending.exists() else receipt["slots"]
         if reviewed_slots is not None:
+            staged = receipt.get("staging")
+            if staged and staged["name"] in reviewed_slots:
+                require(reviewed_slots.pop(staged["name"]) == staged["identity"], "Staging identity changed")
             require(remaining == reviewed_slots, "Native releases differ from reviewed inventory")
         preview = {"installation": self.config["installation"], "unit": self.unit,
                    "phase": receipt["phase"], "candidate": receipt["candidate"],
@@ -1335,8 +1431,11 @@ class Installation:
         if expected_review is not None:
             require(self.removal_plan()["review_digest"] == expected_review,
                     "Removal review changed; inspect the current plan")
+        self.recover_stage()
         retired = self.root / ".removing-releases"
-        if not self.pending.exists():
+        if self.pending.exists():
+            self.remaining_slots(receipt)
+        else:
             write_json(self.pending, receipt)
         # The same pending-operation condition prevents accidental restart.
         state = self.stop()
@@ -1370,10 +1469,16 @@ class Installation:
                 owned_dir(stage)
                 meta = stage.stat()
                 require([meta.st_dev, meta.st_ino] == identity, "Removal stage identity changed")
-                # The exact verified release was atomically detached before
-                # deletion; a partial deletion resumes only that same inode.
-                # Its external storage link is not traversed by rmtree.
-                shutil.rmtree(stage)
+                # Validate the entire surviving subset before deleting even one
+                # entry. Postorder removal never sweeps up unlisted children.
+                entries = check_release_inventory(stage, receipt["inventories"][digest], detached=True)
+                for name, identity in entries.items():
+                    path = stage / name
+                    if stat.S_ISDIR(identity[2]):
+                        path.rmdir()
+                    else:
+                        path.unlink()
+                stage.rmdir()
                 sync_dir(retired)
         retired.rmdir()
         receipt["phase"] = "removed"

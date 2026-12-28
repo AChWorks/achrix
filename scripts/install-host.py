@@ -2254,7 +2254,7 @@ def runtime_inventory(state, uid, *, remove=False, reviewed=None):
         HOME / "config": {"topology.json", "runtime.env", ".achrix-lifecycle.lock",
                           ".achrix-site-" + state["site"] + ".lock"},
         HOME / "runtime": {".host.lock", "host.json", "storage", "current", unit, "releases",
-                           ".removing-releases", "transition.json", "last-transition.json", "web-operations.json"},
+                           ".removing-releases", "transition.json", "last-transition.json", "web-operations.json", "staging.json"},
         # Laravel may create its local disk roots. AChrix stores site data
         # separately and owns no files on these default disks.
         storage: {"app"},
@@ -2337,7 +2337,9 @@ def runtime_inventory(state, uid, *, remove=False, reviewed=None):
             if path == publication / "current":
                 require(stat.S_ISLNK(meta.st_mode), "Unknown publication pointer")
             if path.parent in slots:
-                require(directory and re.fullmatch(source.DIGEST, name), "Unknown native release slot")
+                require(directory and (re.fullmatch(source.DIGEST, name) or
+                        (path.parent.name == "releases" and re.fullmatch(r"\.achrix-stage-[a-f0-9]{32}", name))),
+                        "Unknown native release slot")
             if path in roots or path.parent in allowed or path.parent in slots:
                 key = str(path)
                 inventory[key] = [meta.st_dev, meta.st_ino]
@@ -2591,7 +2593,7 @@ def purge_native(state, account, inventory, *, preview=False, current=None):
         return
     observed = runtime_inventory(state, account.pw_uid, reviewed=inventory)
     require(not any(Path(p).parent == root / "releases" or Path(p) == root / "current" or Path(p).name in
-                    ("transition.json", ".removing-releases", f"achrix-{state['installation']}.service")
+                    ("staging.json", "transition.json", ".removing-releases", f"achrix-{state['installation']}.service")
                     for p in observed), "Native service or artifact removal was not verified")
     return observed
 

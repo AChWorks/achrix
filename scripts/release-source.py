@@ -144,7 +144,7 @@ def valid_name(name):
             and "\\" not in name and "\x00" not in name)
 
 
-def verify(artifact, expected, output=None, source=None, *, extract_files=None):
+def verify(artifact, expected, output=None, source=None, *, extract_files=None, before_extract=None):
     if not re.fullmatch(r"[0-9a-f]{64}", expected):
         raise ValueError("Expected an exact SHA-256 build identity")
     if output is not None and (output.exists() or output.is_symlink()):
@@ -190,6 +190,8 @@ def verify(artifact, expected, output=None, source=None, *, extract_files=None):
                 parent.mkdir(parents=True, exist_ok=True)
             with tempfile.TemporaryDirectory(prefix=".achrix-verified-", dir=parent) as tmp:
                 stage = Path(tmp)
+                if before_extract is not None:
+                    before_extract(stage.name, names)
                 for member in members:
                     name = member.name
                     mode = 0o755 if name == "achrix" else 0o644

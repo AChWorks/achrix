@@ -272,6 +272,128 @@ class RetainedOperatorTests(unittest.TestCase):
                                       "--yes", "--expected-review", "review")
 
 
+class NativeRecoveryTests(unittest.TestCase):
+    def setUp(self):
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.install = host.Installation(Path(directory.name))
+        self.install.config = {"installation": "fixture"}
+        self.install.releases.mkdir()
+        self.install.storage.mkdir()
+        self.archive = self.install.root / NAME
+        self.archive.write_bytes(archive_bytes())
+        self.digest = host.sha(self.archive)
+        self.enterContext(patch.object(host.release_module(), "native_build_info"))
+        self.enterContext(patch.object(host, "unit_state", return_value={"LoadState": "not-found", "ActiveState": "inactive"}))
+        self.enterContext(patch.object(host, "systemctl"))
+        self.enterContext(patch.object(self.install, "configuration_identity", return_value={}))
+        self.enterContext(redirect_stdout(io.StringIO()))
+
+    def test_partial_detachment_requires_exact_surviving_paths_and_identities(self):
+        install = self.install
+        install.stage(self.archive, self.digest)
+        receipt = install.removal_receipt()
+        receipt["phase"] = "removing"
+        host.write_json(install.pending, receipt)
+        detached = install.root / ".removing-releases" / self.digest
+        detached.parent.mkdir()
+        (install.releases / self.digest).rename(detached)
+        (detached / "receipt.json").unlink()
+        tree = detached / "tree"
+        (tree / "artifact.json").unlink()
+        external = install.storage / "keep"
+        external.write_text("data")
+        original = tree / "notices/NOTICES.txt"
+        backup = original.with_name("backup.sql")
+        backup.write_text("independent")
+        with patch.object(install, "stop") as stop:
+            with self.assertRaises(host.HostError):
+                install.removal_plan(receipt["slots"])
+            with self.assertRaises(host.HostError):
+                install.remove(True)
+            stop.assert_not_called()
+        self.assertEqual(backup.read_text(), "independent")
+        backup.unlink()
+        saved = original.rename(install.root / "saved")
+        original.write_bytes(saved.read_bytes())
+        with self.assertRaises(host.HostError):
+            install.remove(True)
+        original.unlink()
+        saved.rename(original)
+        original.write_text("changed in place")
+        with self.assertRaises(host.HostError):
+            install.removal_plan()
+        original.write_bytes(FILES["notices/NOTICES.txt"])
+        plan = install.removal_plan(receipt["slots"])
+        install.remove(True, plan["review_digest"])
+        self.assertFalse(detached.exists())
+        self.assertEqual(external.read_text(), "data")
+
+    def interrupt_stage(self):
+        install = self.install
+
+        def interrupt(archive, digest, tree, *, before_extract):
+            before_extract(".achrix-verified-example", {"achrix"})
+            record = host.read_json(install.staging)
+            self.assertEqual(record["name"], tree.parent.name)
+            tree.mkdir()
+            (tree / "achrix").write_bytes(b"partial")
+            raise InterruptedError
+
+        # Simulate process loss before the finally block can reclaim the slot.
+        with patch.object(host.artifact_check, "verify", interrupt), \
+                patch.object(install, "recover_stage", side_effect=[None, InterruptedError]), \
+                self.assertRaises(InterruptedError):
+            install.stage(self.archive, self.digest)
+        return install.releases / host.read_json(install.staging)["name"]
+
+    def test_stage_retry_and_purge_preflight(self):
+        install = self.install
+        stage = self.interrupt_stage()
+        backup = stage / "tree" / "snapshot"
+        backup.write_bytes(b"PGDMP")
+        with self.assertRaises(host.HostError):
+            install.removal_plan()
+        self.assertEqual(backup.read_bytes(), b"PGDMP")
+        backup.unlink()
+        install.removal_plan()
+        self.assertTrue(stage.exists())
+        install.stage(self.archive, self.digest)
+        self.assertFalse(stage.exists())
+        self.assertFalse(install.staging.exists())
+        install.release(self.digest)
+        self.digest = "b" * 64
+        stage = self.interrupt_stage()
+        install.recover_stage()
+        self.assertFalse(stage.exists())
+        self.assertEqual(len(install.removal_plan()["owned_artifacts"]), 1)
+
+    def test_stage_replacement_and_unjournaled_directory_are_preserved(self):
+        install = self.install
+        stage = self.interrupt_stage()
+        saved = stage.rename(install.root / "saved")
+        stage.mkdir(mode=0o700)
+        backup = stage / "backup"
+        backup.write_text("keep")
+        with self.assertRaises(host.HostError):
+            install.recover_stage()
+        self.assertEqual(backup.read_text(), "keep")
+        unknown = stage.rename(install.releases / (".achrix-stage-" + "f" * 32))
+        saved.rename(stage)
+        with self.assertRaises(host.HostError):
+            install.removal_plan()
+        self.assertTrue(stage.exists())
+        self.assertEqual((unknown / "backup").read_text(), "keep")
+
+    def test_interruption_after_publish_only_clears_journal(self):
+        install = self.install
+        with patch.object(install, "recover_stage", side_effect=[None, InterruptedError]), \
+                self.assertRaises(InterruptedError):
+            install.stage(self.archive, self.digest)
+        install.recover_stage()
+        self.assertFalse(install.staging.exists())
+        install.release(self.digest)
+
 class RemovalTests(unittest.TestCase):
     def test_interruption_after_slot_deletion_and_review_of_survivors(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -281,7 +403,7 @@ class RemovalTests(unittest.TestCase):
             first, second = "a" * 64, "b" * 64
             for name in (first, second):
                 (install.releases / name).mkdir()
-            delete = host.shutil.rmtree
+            delete = Path.rmdir
 
             def interrupt(slot):
                 delete(slot)
@@ -290,7 +412,7 @@ class RemovalTests(unittest.TestCase):
             with patch.object(host, "unit_state", return_value={"LoadState": "not-found", "ActiveState": "inactive"}), \
                     patch.object(host, "systemctl"), patch.object(install, "release"), \
                     patch.object(install, "configuration_identity", return_value={}), redirect_stdout(io.StringIO()):
-                with patch.object(host.shutil, "rmtree", side_effect=interrupt), self.assertRaises(InterruptedError):
+                with patch.object(Path, "rmdir", interrupt), self.assertRaises(InterruptedError):
                     install.remove(True)
                 receipt = host.read_transition(install.pending)
                 self.assertEqual(set(receipt["slots"]), {first, second})
