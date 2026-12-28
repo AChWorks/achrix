@@ -8,8 +8,10 @@ The local host lifecycle remains the owner of installation and updates.
 Resolve/fetch/bootstrap/prepare-install do not provision a host.
 """
 import argparse
+from contextlib import contextmanager
 from dataclasses import asdict, dataclass
 import hashlib
+import fcntl
 import json
 import os
 from pathlib import Path, PurePosixPath
@@ -31,6 +33,7 @@ API = f"https://api.github.com/repos/{REPOSITORY}"
 API_VERSION = "2022-11-28"
 DEFAULT_NETWORK_TIMEOUT = 30
 INSTALLER_STATE = Path("/var/lib/achrix-installer/installation.json")
+OPERATOR = Path("/usr/local/bin/achrix")
 RUNTIME_HOME = Path("/var/lib/achrix")
 RUNTIME_USER = "achrix"
 HOST_ENV = {"PATH": "/usr/sbin:/usr/bin:/sbin:/bin", "LC_ALL": "C.UTF-8"}
@@ -46,9 +49,87 @@ def host_environment():
     # minimal host environment. APT/debconf and the native systemd-run PTY
     # use TERM; do not inherit arbitrary caller environment or terminfo paths.
     result = dict(HOST_ENV)
+    if "NO_COLOR" in os.environ:
+        result["NO_COLOR"] = "1"
     if os.environ.get("TERM"):
         result["TERM"] = os.environ["TERM"]
     return result
+
+
+# Already shipped with both the standalone launcher and the native tools.
+def style(text, role):
+    if not sys.stdout.isatty() or os.environ.get("TERM") in (None, "", "dumb") or "NO_COLOR" in os.environ:
+        return text
+    code = {"heading": "1;36", "choice": "36", "ok": "32", "warning": "33", "error": "31"}[role]
+    return f"\033[{code}m{text}\033[0m"
+
+
+def heading(title):
+    print("\n" + style(title, "heading"), flush=True)
+
+
+def safe_text(value):
+    text = str(value)
+    if re.search(r"(?i)(?:postgres(?:ql)?://|://[^/\s]*@|(?:password|passwd|secret|token|app_key|dsn)\s*[:=]|"
+                 r"-----BEGIN .*PRIVATE KEY|\b(?:CREATE|ALTER) (?:ROLE|USER)\b)", text):
+        return "[protected detail omitted]"
+    return "".join(c if c.isprintable() else ascii(c)[1:-1] for c in text)
+
+
+def diagnostic(exc):
+    if isinstance(exc, OSError):
+        return f"{type(exc).__name__}: {os.strerror(exc.errno) if exc.errno else 'system operation failed'}"
+    if isinstance(exc, (KeyError, TypeError, UnicodeError, json.JSONDecodeError)):
+        return "Invalid or incomplete response (" + type(exc).__name__ + ")"
+    return safe_text(exc)
+
+
+def show_details(record, indent=""):
+    """Render the reviewed values without changing the machine contract."""
+    entries = record.items() if isinstance(record, dict) else enumerate(record, 1)
+    for key, value in entries:
+        label = safe_text(key).replace("_", " ")
+        if re.search(r"password|passwd|secret|token|dsn|app.key|private.key|database.url", label, re.I):
+            value = "[hidden]"
+        prefix = indent + label[:1].upper() + label[1:] + ":"
+        if isinstance(value, (dict, list)) and value:
+            print(prefix)
+            show_details(value, indent + "  ")
+        else:
+            if isinstance(value, bool):
+                value = "yes" if value else "no"
+            elif value is None or value == [] or value == {}:
+                value = "none"
+            print(prefix, safe_text(value))
+
+
+def confirmation_answer(prompt):
+    while True:
+        answer = input(style(prompt + " [y/N] ", "choice")).strip().lower()
+        if answer in ("", "n", "no", "y", "yes", ":back", ":cancel"):
+            return answer
+        print(style("Choose yes or no, :back or :cancel.", "warning"))
+
+
+@contextmanager
+def install_output(machine):
+    # Keep prompts and inherited child output together, including native PTYs.
+    require(sys.stdin.isatty() and (sys.stderr if machine else sys.stdout).isatty(),
+            "Installation requires a visible interactive terminal. Use prepare-install for automation.")
+    if not machine:
+        yield
+        return
+    sys.stdout.flush()
+    saved = os.dup(1)
+    try:
+        os.dup2(2, 1)
+        yield
+    finally:
+        try:
+            sys.stdout.flush()
+        finally:
+            os.dup2(saved, 1)
+            os.close(saved)
 
 
 def require(condition, message):
@@ -390,14 +471,24 @@ def native_build_info(binary, expected, *, runner=None):
                                              capture_output=True, check=False)
     except OSError as exc:
         raise ValueError(f"Selected native executable cannot run on this host: {exc.strerror}") from None
-    require(result.returncode == 0,
-            f"Selected native executable failed its compatibility probe (exit {result.returncode}): {result.stderr.strip()}")
+    if result.returncode:
+        # Keep loader evidence without passing through arbitrary process output.
+        detail = "inspect the native loader and required libraries"
+        for line in result.stderr.splitlines():
+            if "GLIBC" in line and "not found" in line:
+                detail = safe_text(line)
+                break
+        raise ValueError(f"Selected native executable failed its compatibility probe (exit {result.returncode}): {detail}")
     try:
         actual = json.loads(result.stdout)
     except (ValueError, TypeError):
         raise ValueError("Selected executable did not return native build identity") from None
     require(actual == expected, "Compiled artifact identity differs from manifest")
     return actual
+
+
+class InvalidBindings(ValueError):
+    pass
 
 
 def native_preview(binary, expected, *, bindings=None, database_dsn=None, runtime_probe=False, runner=None):
@@ -407,8 +498,9 @@ def native_preview(binary, expected, *, bindings=None, database_dsn=None, runtim
     if bindings is not None:
         completed = run([str(binary), "--validate-install-bindings", *bindings],
                         text=True, capture_output=True, check=False)
-        require(completed.returncode == 0,
-                "Native binding validation failed; review the website and management addresses")
+        if completed.returncode == 1:
+            raise InvalidBindings("Native binding validation failed (exit 1). Review both addresses.")
+        require(completed.returncode == 0, f"Native address preview stopped (exit {completed.returncode})")
         try:
             result["bindings"] = json.loads(completed.stdout)
         except (ValueError, TypeError):
@@ -749,6 +841,15 @@ def management_observation(raw):
             "administrator_login_verified": False}
 
 
+def show_endpoint(label, observation):
+    state = observation["state"]
+    message = {"guest-management-verified": "Guest endpoint reachable",
+               "public-route-observed": "Route observed"}.get(state, state.replace("-", " "))
+    status = observation.get("http_status")
+    print(f"{label}: {message}" + (f" (HTTP {status})" if status else ""))
+    print(f"{label} HTTPS: " + ("Certificate verified" if observation["tls_verified"] else "Not verified"))
+
+
 def unobserved_management(state="not-observed"):
     return {"state": state, "http_status": None, "tls_verified": False,
             "administrator_login_verified": False}
@@ -845,6 +946,13 @@ def resume_ingress_refresh(state):
     require(result.returncode == 0, "Retained ingress refresh did not complete; inspect its exact state")
 
 
+def management_confirm(prompt):
+    answer = confirmation_answer(prompt)
+    if answer == ":cancel":
+        raise EOFError
+    return answer in ("y", "yes")
+
+
 def existing_management(state, github=None, channel=None, tag=None):
     """Open the native menu offline; offer a separate reviewed host effect when needed.
 
@@ -853,22 +961,25 @@ def existing_management(state, github=None, channel=None, tag=None):
     """
     # A retained root operation can restore its reviewed predecessor even
     # if the ordinary native runtime cannot currently be observed.
+    heading("AChrix / Management")
     recovering = pending_ingress_refresh(state) is not None
     if recovering and github is not None:
         print("A reviewed ingress refresh is retained; recover its exact state before reviewing another.")
         try:
-            if input("Resume retained ingress refresh? [y/N] ").strip().lower() in ("y", "yes"):
+            if management_confirm("Resume retained ingress refresh?"):
                 resume_ingress_refresh(state)
         except (OSError, ValueError, KeyError, TypeError, tarfile.TarError) as exc:
-            print(f"Ingress refresh not confirmed: {exc}")
-        except (EOFError, KeyboardInterrupt):
-            print("\nIngress refresh interrupted; inspect retained state before retry.")
+            print(f"Ingress refresh not confirmed: {diagnostic(exc)}")
         state = read_installer_state(INSTALLER_STATE)
     account, helper, retained_helper, status = observe_runtime(state)
     print(f"Existing AChrix installation: {state['installation']}")
-    print(f"Native service: {status['service_state']}")
+    print("Native service: " + safe_text(status["service_state"]))
+    if status.get("build"):
+        print("Active version: " + safe_text(status["build"].get("version", "not observed")))
+    if state.get("public_url"):
+        print("Website: " + safe_text(state["public_url"]))
     if status.get("artifact") is not None:
-        print(f"Active artifact: {status['artifact']}")
+        print("Active artifact: " + safe_text(status["artifact"]))
     direct = observe_direct_profile(state, status) if state.get("ingress") == "direct" else None
     downloaded = False
     if direct is not None:
@@ -876,14 +987,12 @@ def existing_management(state, github=None, channel=None, tag=None):
         try:
             if direct["state"] == "profile-refresh-needed" and not recovering:
                 print("Native update does not replace privileged files. The exact active official release can be reviewed separately.")
-                if github is not None and input("Review the protected ingress refresh? [y/N] ").strip().lower() in ("y", "yes"):
+                if github is not None and management_confirm("Review the protected ingress refresh?"):
                     selection = active_official_selection(github, state, status, channel, tag)
                     run_verified_coordinator(github, selection, "--refresh-ingress")
                     downloaded = True
         except (OSError, ValueError, KeyError, TypeError, tarfile.TarError) as exc:
-            print(f"Ingress refresh not confirmed: {exc}")
-        except (EOFError, KeyboardInterrupt):
-            print("\nIngress refresh interrupted; inspect retained state before retry.")
+            print(f"Ingress refresh not confirmed: {diagnostic(exc)}")
         # Reobserve after an attempted host review, including a failed or
         # interrupted refresh. A different active build is not a success claim.
         if github is not None and not recovering and direct["state"] == "profile-refresh-needed":
@@ -898,9 +1007,9 @@ def existing_management(state, github=None, channel=None, tag=None):
     if status.get("running_exact_artifact") and status.get("owned_loopback_listener") and state.get("management_url"):
         management = probe_runtime_management(account, helper, state["management_url"])
     if state.get("management_url"):
-        print("Management address: " + state["management_url"])
-        print("Current management endpoint: " + management["state"])
-        print("Administrator sign-in requires separate verification.")
+        print(style("Management address: " + safe_text(state["management_url"]), "heading"))
+        show_endpoint("Management", management)
+        print("Administrator sign-in and public content require separate verification.")
     print("First-use provisioning is not repeated. Manage updates, recovery and retained-data reinstall in the native operations menu.")
     print("Offline management command (authorized host operator): " +
           operator_command(account, helper, "--root", RUNTIME_HOME / "runtime", "menu"))
@@ -909,7 +1018,7 @@ def existing_management(state, github=None, channel=None, tag=None):
               operator_command(account, retained_helper, "--root", RUNTIME_HOME / "runtime", "menu"))
     opened = False
     try:
-        if input("Open native installation operations? [y/N] ").strip().lower() in ("y", "yes"):
+        if management_confirm("Open native installation operations?"):
             runtime_action(account, helper, "menu")
             opened = True
     except (EOFError, KeyboardInterrupt):
@@ -944,6 +1053,136 @@ def run_verified_coordinator(github, selection, *options):
                 f"Native host installer stopped (exit {completed.returncode}); inspect the reported stage and resume the exact selection")
 
 
+def operator_directory(state):
+    name = state["operator"]["directory"]
+    require(re.fullmatch(r"operator-[a-f0-9]{32}", name), "Unknown retained operator directory")
+    directory = INSTALLER_STATE.parent / name
+    protected_root_directory(directory)
+    require(not directory.stat().st_mode & 0o077, "Retained operator directory must be private")
+    return directory
+
+
+def mount_id(fd):
+    # st_dev alone misses bind mounts. Check the opened object, never a
+    # pathname previously examined by resolve(), ismount() or os.walk().
+    for line in Path(f"/proc/self/fdinfo/{fd}").read_text().splitlines():
+        if line.startswith("mnt_id:"):
+            return int(line.split()[1])
+    raise ValueError("Cannot verify mount boundaries")
+
+
+def purge_file_identity(path):
+    require(path.is_absolute() and ".." not in path.parts and
+            ((path.is_relative_to(INSTALLER_STATE.parent) and path.name not in (".lock", "installation.json"))
+             or path == OPERATOR), "Unexpected protected uninstall path")
+    protected_root_artifact(path)
+    anchor = INSTALLER_STATE.parent if path.is_relative_to(INSTALLER_STATE.parent) else path.parent
+    parent = os.open(anchor, os.O_PATH | os.O_NOFOLLOW | os.O_DIRECTORY)
+    try:
+        with path.open("rb") as stream:
+            meta = os.fstat(stream.fileno())
+            require(mount_id(stream.fileno()) == mount_id(parent), "Unexpected mount in protected inventory")
+            return [meta.st_dev, meta.st_ino, hashlib.file_digest(stream, "sha256").hexdigest()]
+    finally:
+        os.close(parent)
+
+
+def retire_purge_files(files):
+    # The protected receipt outlives every unlink. Reentry accepts absence
+    # only in this final phase, never a changed or newly occupied path.
+    remaining = [Path(p) for p in files if os.path.lexists(p)]
+    for path in remaining:
+        require(purge_file_identity(path) == files[str(path)], "Protected recovery inventory changed")
+    launcher = OPERATOR
+
+    def retire(path):
+        require(purge_file_identity(path) == files[str(path)], "Protected recovery file changed")
+        path.unlink()
+        sync_dir(path.parent)
+        require(not os.path.lexists(path), "Recovery file removal was not verified")
+
+    for path in sorted(remaining, key=lambda p: (p.name == "install-host.py", p.suffix == ".py")):
+        if path != launcher:
+            retire(path)
+    directories = {Path(p).parent for p in files if Path(p).parent.is_relative_to(INSTALLER_STATE.parent)}
+    for directory in sorted(directories - {INSTALLER_STATE.parent}, key=lambda p: -len(p.parts)):
+        if directory.exists():
+            protected_root_directory(directory)
+            if not any(directory.iterdir()):
+                directory.rmdir()
+                sync_dir(directory.parent)
+    if launcher in remaining:
+        retire(launcher)
+
+
+
+def finish_uninstall(files):
+    retire_purge_files(files)
+    INSTALLER_STATE.unlink()
+    sync_dir(INSTALLER_STATE.parent)
+    require(not os.path.lexists(INSTALLER_STATE), "Installer state removal was not verified")
+    print("Full uninstall verified.")
+
+
+def resume_retirement(state):
+    # At this checkpoint some of the verified tools may already be gone.
+    # Both the original and installed launchers can finish without importing them.
+    require(sys.stdin.isatty() and sys.stdout.isatty(), "Full uninstall requires an interactive terminal")
+    with os.fdopen(os.open(INSTALLER_STATE.parent / ".lock", os.O_RDWR | os.O_NOFOLLOW), "rb+") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        require(read_installer_state(INSTALLER_STATE) == state, "Uninstall state changed. Reopen the installer.")
+        print("Finish full uninstall for", safe_text(state["installation"]))
+        files = state["purge"]["files"]
+        for path in [*files, str(INSTALLER_STATE)]:
+            if os.path.lexists(path):
+                print("  Remove", ascii(path))
+        if input("Type UNINSTALL to confirm, or Enter to cancel: ") == "UNINSTALL":
+            finish_uninstall(files)
+        else:
+            print("Cancelled. No further resources removed.")
+
+
+def run_operator(state, *, purge=False, timeout=DEFAULT_NETWORK_TIMEOUT, channel=None, tag=None):
+    """Check all privileged imports before starting the retained coordinator."""
+    require(os.geteuid() == 0, "AChrix management requires an authorized root operator")
+    require(state and "operator" in state, "No retained AChrix operator installation")
+    selection = selection_record(state["selection"])
+    require(selection.target == host_target(), "Retained installation target differs from this host")
+    if "purge" in state:
+        if state["purge"]["phase"] == "recovery":
+            return resume_retirement(state)
+        purge = True
+    tools = operator_directory(state) / "tools"
+    require(protected_component_hashes(tools, INSTALLER_TOOLS) == state["operator"]["tools"],
+            "Retained installer tools changed; inspect the protected installation")
+    options = ["--purge" if purge else "--operator", "--timeout", str(timeout)]
+    # Only an explicitly reviewed ingress refresh may need an active release
+    # locator. This never selects the coordinator or changes first-use identity.
+    if tag is not None:
+        options.extend([f"--refresh-channel={channel}", f"--refresh-tag={tag}"])
+    result = subprocess.run([sys.executable, "-I", "-B", tools / "install-host.py", *options],
+                            check=False, env=host_environment())
+    require(result.returncode == 0, "Retained AChrix operation stopped; inspect the reported stage")
+
+
+def installed_main():
+    parser = argparse.ArgumentParser(description="Manage the retained AChrix installation", allow_abbrev=False)
+    parser.add_argument("--purge", action="store_true", help="review full uninstall for confirmation")
+    args = parser.parse_args()
+    try:
+        require(os.geteuid() == 0, "AChrix management requires an authorized root operator")
+        protected_root_directory(INSTALLER_STATE.parent)
+        state = read_installer_state(INSTALLER_STATE)
+        require(state and "operator" in state, "No retained AChrix operator installation")
+        path = protected_root_artifact(OPERATOR)
+        with path.open("rb") as stream:
+            require(hashlib.file_digest(stream, "sha256").hexdigest() == state["operator"]["launcher"],
+                    "Installed command differs from retained installation")
+        run_operator(state, purge=args.purge)
+    except (OSError, ValueError, KeyError, TypeError) as exc:
+        raise SystemExit(f"AChrix: {exc}") from None
+
+
 def launch_install(github, channel, tag, target=None):
     """Explicit operator launch, not implicit elevation or a generic shell bridge.
 
@@ -957,6 +1196,10 @@ def launch_install(github, channel, tag, target=None):
     native_target = host_target()
     require(target is None or target == native_target, "Installer target differs from this native host")
     state = read_installer_state(INSTALLER_STATE)
+    if state is not None and "operator" in state:
+        # Neither channel defaults nor a newer tag may replace retained authority.
+        run_operator(state, timeout=github.timeout, channel=channel, tag=tag)
+        return {"state": "operator-exited", "installation": state["installation"]}
     if first_use_complete(state):
         # Channel/tag selects new or unfinished first-use provisioning.
         # Existing management must work offline even when the operator
@@ -991,6 +1234,8 @@ def launch_install(github, channel, tag, target=None):
 
 def main():
     os.umask(0o077)
+    if Path(__file__).resolve() == OPERATOR:
+        return installed_main()
     parser = argparse.ArgumentParser(description=__doc__)
     sub = parser.add_subparsers(dest="operation", required=True)
     for operation in ("resolve", "fetch", "bootstrap", "prepare-install", "install"):
@@ -999,6 +1244,8 @@ def main():
         cmd.add_argument("--tag", help="exact published release tag; defaults to latest selected channel")
         cmd.add_argument("--target", help="exact download target; defaults to observed GNU/Linux host")
         cmd.add_argument("--timeout", type=float, default=DEFAULT_NETWORK_TIMEOUT, help="network inactivity timeout in seconds")
+        if operation == "install":
+            cmd.add_argument("--json", action="store_true", help="write the result to stdout and interactive output to stderr")
         if operation in ("fetch", "bootstrap", "prepare-install"):
             cmd.add_argument("--output-dir", type=Path, required=True)
         if operation == "prepare-install":
@@ -1013,8 +1260,10 @@ def main():
             require(os.geteuid() != 0, "Run native compatibility preview as an unprivileged operator")
         github = GitHub(args.timeout)
         if args.operation == "install":
-            result = launch_install(github, args.channel, args.tag, args.target)
-            print(json.dumps(result, sort_keys=True, indent=2))
+            with install_output(args.json):
+                result = launch_install(github, args.channel, args.tag, args.target)
+            if args.json:
+                print(json.dumps(result, sort_keys=True, indent=2))
             return
         selection = resolve(github, args.channel, args.tag, args.target or host_target())
         if args.operation == "resolve":
@@ -1029,7 +1278,9 @@ def main():
                     selection.sha256, selection=selection, bindings=args.bindings)
         print(json.dumps(result, sort_keys=True, indent=2))
     except (OSError, ValueError, KeyError, TypeError, tarfile.TarError) as exc:
-        raise SystemExit(f"AChrix release source: {exc}") from None
+        raise SystemExit(f"[FAILED] AChrix release source: {diagnostic(exc)}") from None
+    except (EOFError, KeyboardInterrupt):
+        raise SystemExit("Cancelled. Inspect retained state before retrying.") from None
 
 
 if __name__ == "__main__":

@@ -5,6 +5,7 @@ import hashlib
 import importlib.util
 import io
 import json
+import os
 from pathlib import Path
 import subprocess
 import sys
@@ -85,6 +86,255 @@ class FixtureGitHub:
         assert asset_id == self.asset["id"]
         self.downloads += 1
         return io.BytesIO(self.data)
+
+
+class RetainedOperatorTests(unittest.TestCase):
+    def setUp(self):
+        spec = importlib.util.spec_from_file_location("installer", Path(__file__).with_name("install-host.py"))
+        self.host = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(self.host)
+        self.source = self.host.source
+        self.root = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
+        self.path = self.root / "installation.json"
+        self.command = self.root / "achrix"
+        self.enterContext(patch.object(self.host, "STATE", self.root))
+        self.enterContext(patch.object(self.source, "INSTALLER_STATE", self.path))
+        self.enterContext(patch.object(self.source, "OPERATOR", self.command))
+        # Simulate root metadata only. Real verification, publication, hashing,
+        # locking and interrupted recovery run against a private fixture.
+        lstat = Path.lstat
+        def owned(path):
+            values = list(lstat(path))
+            values[4] = 0
+            return os.stat_result(values)
+        self.enterContext(patch.object(Path, "lstat", owned))
+        self.enterContext(patch.object(os, "geteuid", return_value=0))
+        self.enterContext(patch.object(self.source, "host_target", return_value=TARGET))
+        scripts = {name: Path(__file__).with_name(Path(name).name).read_bytes()
+                   for name in self.source.INSTALLER_TOOLS}
+        with patch.dict(FILES, scripts):
+            self.api = FixtureGitHub()
+        self.selection = self.source.resolve(self.api, "development", None, TARGET)
+        self.state = {"format": "achrix-first-use-v1", "installation": "fixture",
+                      "selection": self.selection.record(), "management_url": "http://localhost/",
+                      "ingress": "local"}
+        self.archive = self.root / "original"
+        self.archive.write_bytes(self.api.data)
+
+    def deploy(self):
+        with self.host.state_lock() as path:
+            self.host.retain_operator(self.state, path, self.archive, self.selection)
+
+    def test_partial_publication_and_both_offline_entrypoints(self):
+        with patch.object(self.host, "publish_launcher", side_effect=OSError("interrupted")), \
+                self.assertRaisesRegex(OSError, "interrupted"):
+            self.deploy()
+        self.archive.unlink()
+        self.assertTrue(self.host.read_state(self.path)["operator"]["pending"])
+        with patch.object(self.source, "resolve", side_effect=AssertionError), \
+                patch.object(subprocess, "run", return_value=SimpleNamespace(returncode=0)) as run:
+            self.source.launch_install(self.api, "stable", None)
+            argv = run.call_args.args[0]
+            self.assertEqual(argv[1:3], ["-I", "-B"])
+            self.assertIn("--operator", argv)
+            self.assertEqual(argv[3], self.source.operator_directory(self.state) / "tools/install-host.py")
+            with patch("builtins.input", return_value="0"), redirect_stdout(io.StringIO()):
+                self.host.operator_menu()
+            self.assertEqual(self.command.stat().st_mode & 0o777, 0o755)
+            self.assertFalse(self.host.read_state(self.path)["operator"]["pending"])
+            with patch.object(sys, "argv", ["achrix", "--purge"]):
+                self.source.installed_main()
+            self.assertIn("--purge", run.call_args.args[0])
+            self.assertEqual(self.api.downloads, 0)
+        self.assertEqual(len(self.host.operator_files(self.state)), len(self.source.INSTALLER_TOOLS) + 3)
+
+    def test_collision_and_lost_publication_acknowledgement(self):
+        self.command.symlink_to(self.root / "missing")
+        with self.assertRaisesRegex(ValueError, "Unowned command"):
+            self.deploy()
+        self.assertTrue(self.command.is_symlink())
+        self.command.unlink()
+        publish = self.host.publish_launcher
+        def interrupted(directory):
+            publish(directory)
+            raise OSError("lost acknowledgement")
+        with patch.object(self.host, "publish_launcher", interrupted), self.assertRaises(OSError):
+            self.deploy()
+        inode = self.command.stat().st_ino
+        alias = self.root / ("." + self.state["operator"]["directory"] + "-interrupted")
+        alias.hardlink_to(self.command)
+        self.host.complete_operator(self.host.read_state(self.path), self.path)
+        self.assertFalse(alias.exists())
+        self.assertEqual(self.command.stat().st_ino, inode)
+        self.assertFalse(self.host.read_state(self.path)["operator"]["pending"])
+
+    def test_every_owned_file_is_verified_before_purge_and_tools_before_execution(self):
+        self.deploy()
+        for path in self.host.operator_files(self.state):
+            self.assertTrue(path.is_absolute())
+            with self.subTest(path=path):
+                data = path.read_bytes()
+                path.write_bytes(data + b"drift")
+                with self.assertRaises(ValueError):
+                    self.host.operator_files(self.state)
+                if path.suffix == ".py":
+                    with patch.object(subprocess, "run") as run, self.assertRaises(ValueError):
+                        self.source.launch_install(self.api, "development", None)
+                    run.assert_not_called()
+                path.write_bytes(data)
+        self.assertEqual(self.host.operator_files({}), [])
+
+    def test_offline_direct_resume_keeps_exact_release_and_never_reprovisions(self):
+        self.state.update(native_prepared=True, ingress="direct")
+        self.deploy()
+        self.archive.unlink()
+        with patch.object(self.host, "resolve_receipt", side_effect=AssertionError), \
+                patch.object(self.source, "resolve", side_effect=AssertionError), \
+                patch.object(self.source, "observe_runtime", side_effect=ValueError("offline")), \
+                patch.object(self.host, "service_account", return_value="user") as account, \
+                patch.object(self.host, "finish_direct_ingress") as finish, \
+                patch.object(self.host, "provision_packages", side_effect=AssertionError), \
+                patch("builtins.input", side_effect=["2", "0"]), redirect_stdout(io.StringIO()):
+            self.host.operator_menu()
+        account.assert_called_once_with(self.state, create=False)
+        self.assertEqual(finish.call_args.args[-2:],
+                         (self.source.operator_directory(self.state) / self.selection.name, self.selection))
+
+    def test_retained_dispatch_preserves_explicit_ingress_locator_only(self):
+        self.deploy()
+        with patch.object(subprocess, "run", return_value=SimpleNamespace(returncode=0)) as run:
+            self.source.launch_install(self.api, "stable", "v2")
+        argv = run.call_args.args[0]
+        self.assertIn("--refresh-channel=stable", argv)
+        self.assertIn("--refresh-tag=v2", argv)
+        self.assertEqual(self.host.read_state(self.path)["selection"], self.selection.record())
+
+    def test_incomplete_resume_and_purge_dispatch_do_not_hold_the_host_lock(self):
+        self.deploy()
+        def verify_unlocked():
+            with (self.root / ".lock").open("rb") as stream:
+                self.host.fcntl.flock(stream, self.host.fcntl.LOCK_EX | self.host.fcntl.LOCK_NB)
+        with patch.object(self.host, "install") as resume, \
+                patch("builtins.input", side_effect=["2", "4"]), redirect_stdout(io.StringIO()), \
+                patch.object(self.host, "purge_installation", create=True, side_effect=verify_unlocked) as purge:
+            self.host.operator_menu()
+            resume.assert_called_once_with(None, timeout=self.source.DEFAULT_NETWORK_TIMEOUT, resume=self.state)
+            purge.assert_called_once_with()
+            with (patch.object(sys, "argv", ["install-host.py", "--purge"]), patch.object(os, "umask"),
+                  patch.object(sys.stdin, "isatty", return_value=True), patch.object(sys.stdout, "isatty", return_value=True)):
+                self.host.main()
+            self.assertEqual(purge.call_count, 2)
+
+    def test_final_retirement_after_tool_removal_needs_no_coordinator(self):
+        self.deploy()
+        files = self.host.purge_files(self.state)
+        self.state["purge"] = {"phase": "recovery", "files": files}
+        self.host.atomic_json(self.path, self.state)
+        (self.source.operator_directory(self.state) / "tools/install-host.py").unlink()
+        with (patch.object(sys.stdin, "isatty", return_value=True),
+              patch.object(sys.stdout, "isatty", return_value=True),
+              patch("builtins.input", side_effect=["", "UNINSTALL"])):
+            self.source.run_operator(self.state)
+            self.assertTrue(self.command.exists())
+            self.source.run_operator(self.state)
+        self.assertFalse(self.path.exists())
+        self.assertFalse(self.command.exists())
+
+    def test_ordinary_removal_reinstall_requires_exact_candidate_and_review(self):
+        self.deploy()
+        status = {"operation_lock": "idle", "artifact": None, "last_transition": {
+            "kind": "remove", "phase": "removed", "artifact": self.selection.sha256}}
+        self.assertTrue(self.host.reinstallable(status, self.selection))
+        self.assertFalse(self.host.reinstallable({**status, "operation_lock": "busy"}, self.selection))
+        self.assertFalse(self.host.reinstallable({**status, "last_transition": {
+            **status["last_transition"], "artifact": "c" * 64}}, self.selection))
+        plan = {"installation": "fixture", "candidate_artifact": self.selection.sha256,
+                "selected_release": self.selection.record(), "active_artifact": None, "review_digest": "review"}
+        with patch.object(self.source, "observe_runtime", return_value=("user", None, None, status)), \
+                patch.object(self.host, "admit_runtime", return_value=("helper", "receipt")), \
+                patch.object(self.host, "native", return_value=json.dumps(plan)) as native, \
+                patch.object(self.host, "confirm", side_effect=[False, True]), redirect_stdout(io.StringIO()):
+            self.host.reinstall_retained(self.state, self.selection)
+            self.assertEqual(native.call_count, 1)
+            self.host.reinstall_retained(self.state, self.selection)
+            native.assert_called_with("user", "helper", "apply", "--release-receipt", "receipt",
+                                      "--yes", "--expected-review", "review")
+
+
+class TerminalTests(unittest.TestCase):
+    def test_menu_retries_nested_input_without_replaying_an_operation(self):
+        install = host.Installation(Path("/fixture"))
+        menu = host.OperatorMenu(install)
+        digest = "a" * 64
+        answers = ["4", "wrong", "2", str(Path(__file__)), "", "invalid", ":back", "", digest, "typo", "n",
+                   "4", "2", "", "", ":cancel", "7", "?", EOFError()]
+        with patch.object(menu, "home"), patch.object(menu, "call", side_effect=lambda action: action()), \
+                patch.object(install, "apply", return_value={"review_digest": digest}) as apply, \
+                patch.object(install, "removal_plan", return_value={"effects": "retain data", "review_digest": digest}), \
+                patch.object(install, "remove") as remove, patch("builtins.input", side_effect=answers), \
+                redirect_stdout(io.StringIO()) as out:
+            menu.run()
+        self.assertEqual(apply.call_count, 2)
+        for call in apply.call_args_list:
+            self.assertEqual(call.args[:3], (Path(__file__), digest, False))
+        remove.assert_not_called()
+        self.assertIn("Terminal input ended", out.getvalue())
+        self.assertIn("Review digest: " + digest, out.getvalue())
+        self.assertNotIn('{"', out.getvalue())
+
+    def test_cancel_during_retained_refresh_does_not_open_another_prompt(self):
+        with patch.object(release_source, "pending_ingress_refresh", return_value={}), \
+                patch.object(release_source, "resume_ingress_refresh") as resume, \
+                patch.object(release_source, "observe_runtime") as observe, \
+                patch("builtins.input", side_effect=["invalid", ":cancel"]), redirect_stdout(io.StringIO()), \
+                self.assertRaises(EOFError):
+            release_source.existing_management({}, FixtureGitHub())
+        resume.assert_not_called()
+        observe.assert_not_called()
+
+    def test_site_selection_retries_and_back_does_not_run_setup(self):
+        sites = [{"id": str(host.uuid.uuid4())} for _ in range(2)]
+        install = host.Installation(Path("/fixture"))
+        menu = host.OperatorMenu(install)
+        with patch.object(menu, "home"), patch.object(menu, "call", side_effect=lambda action: action()), \
+                patch.object(install, "topology", return_value={"sites": sites}), patch.object(install, "setup") as setup, \
+                patch("builtins.input", side_effect=["1", ":back", "2", "wrong", "3", "2", "0"]), redirect_stdout(io.StringIO()):
+            menu.run()
+        setup.assert_not_called()
+        self.assertEqual(menu.site, sites[1]["id"])
+
+    def test_plain_output_and_nested_redaction(self):
+        with patch.dict(release_source.os.environ, {"TERM": "xterm", "NO_COLOR": ""}), \
+                redirect_stdout(io.StringIO()) as out, patch.object(out, "isatty", return_value=True):
+            release_source.heading("Review")
+            release_source.show_details({"nested": [{"password": "private-fixture", "cause": "postgres://private-fixture",
+                                                     "effects": "retain data", "path": "/test\x1b[2J"}]})
+            self.assertIn("NO_COLOR", release_source.host_environment())
+        self.assertNotIn("private-fixture", out.getvalue())
+        self.assertNotIn("\x1b", out.getvalue())
+        self.assertIn("Effects: retain data", out.getvalue())
+
+    def test_install_json_separates_child_output_and_human_prompts(self):
+        script = """
+import os, runpy, sys
+entry = runpy.run_path("release-source.py")["main"]
+def launch(*args):
+    print("Human summary")
+    os.write(1, b"Child progress\\n")
+    return {"state": "fixture"}
+entry.__globals__["launch_install"] = launch
+sys.stdin.isatty = sys.stdout.isatty = sys.stderr.isatty = lambda: True
+entry()
+"""
+        for options in ([], ["--json"]):
+            result = subprocess.run([sys.executable, "-B", "-c", script, "install", "--channel", "development", *options],
+                                    cwd=Path(__file__).parent, capture_output=True, check=True, text=True)
+            human = result.stderr if options else result.stdout
+            self.assertIn("Human summary", human)
+            self.assertIn("Child progress", human)
+            self.assertNotIn('"state"', human)
+            if options:
+                self.assertEqual(json.loads(result.stdout), {"state": "fixture"})
 
 
 class ReleaseTests(unittest.TestCase):

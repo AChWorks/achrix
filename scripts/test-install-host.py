@@ -25,6 +25,304 @@ installer = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(installer)
 
 
+class FullUninstallTests(unittest.TestCase):
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory(dir=Path.cwd())
+        self.addCleanup(temp.cleanup)
+        root = Path(temp.name)
+        self.home, self.state_dir = root / "achrix", root / "protected"
+        self.state_dir.mkdir()
+        self.path = self.state_dir / "installation.json"
+        self.tool = self.state_dir / "install-host.py"
+        self.tool.write_bytes(b"fixture")
+        self.backup = root / "backup"
+        self.backup.write_bytes(b"independent")
+        self.selection = installer.source.Selection(
+            "development", "fixture", 1, 2, "achrix-0.1.0-bbbbbbbbbbbb-x86_64-release.tar.gz",
+            "x86_64", "0.1.0", "b" * 40, "a" * 64, 123)
+        self.state = {"installation": "12345678-1234-4234-8234-123456789012",
+                      "site": "02345678-1234-4234-8234-123456789012",
+                      "selection": self.selection.record(), "database": "remote", "ingress": "external"}
+        self.account = SimpleNamespace(pw_name=installer.USER, pw_uid=os.getuid() or 987,
+                                       pw_dir=str(self.home), pw_shell="/usr/sbin/nologin",
+                                       pw_gecos="AChrix installation " + self.state["installation"])
+        def mock(owner, name, **options):
+            handle = patch.object(owner, name, **options)
+            self.addCleanup(handle.stop)
+            return handle.start()
+        mock(installer, "HOME", new=self.home)
+        mock(installer, "STATE", new=self.state_dir)
+        mock(installer.source, "INSTALLER_STATE", new=self.path)
+        mock(installer.os, "geteuid", return_value=0)
+        mock(installer.sys.stdin, "isatty", return_value=True)
+        mock(installer.sys.stdout, "isatty", return_value=True)
+        mock(installer.source, "protected_root_directory")
+        mock(installer.source, "protected_root_artifact")
+        mock(installer.source, "validate_runtime_account")
+        self.files = mock(installer, "operator_files", create=True, return_value=[self.tool])
+        self.lock = mock(installer, "state_lock")
+        self.lock.return_value.__enter__.return_value = self.path
+        mock(installer, "read_state", side_effect=lambda path: json.loads(path.read_text()))
+        self.lookup = mock(installer.pwd, "getpwnam", side_effect=KeyError)
+        mock(installer.pwd, "getpwall", return_value=[self.account])
+        self.stop = mock(installer, "stop_runtime")
+        self.execute = mock(installer, "execute", side_effect=AssertionError("unexpected host effect"))
+        self.admin = mock(installer, "pg_admin", side_effect=AssertionError("unexpected SQL"))
+        self.native = mock(installer, "user_run", side_effect=AssertionError("unexpected native command"))
+        mock(installer.subprocess, "run", side_effect=AssertionError("real subprocess forbidden"))
+        self.save()
+
+    def save(self):
+        installer.atomic_json(self.path, self.state)
+
+    def invoke(self, *answers):
+        output = StringIO()
+        with redirect_stdout(output), patch.object(output, "isatty", return_value=True), \
+                patch("builtins.input", side_effect=answers):
+            installer.purge_installation()
+        return output.getvalue()
+
+    def prepare_home(self):
+        self.home.mkdir(mode=0o700)
+        self.lookup.side_effect = None
+        self.lookup.return_value = self.account
+        if os.getuid() == 0:
+            os.chown(self.home, self.account.pw_uid, -1)
+
+    def test_partial_before_account_refusal_and_exact_confirmation(self):
+        original = self.path.read_bytes()
+        for refusal in ("", "cancel", EOFError, KeyboardInterrupt):
+            with self.assertRaises(installer.InstallCancelled):
+                self.invoke(refusal)
+            self.assertEqual(self.path.read_bytes(), original)
+            self.assertTrue(self.tool.exists())
+        output = self.invoke("uninstall", "UNINSTALL")
+        self.assertIn("Confirmation does not match", output)
+        self.assertIn(str(self.tool), output)
+        self.assertFalse(self.path.exists())
+        self.assertFalse(self.tool.exists())
+        self.assertEqual(self.backup.read_bytes(), b"independent")
+        self.execute.assert_not_called()
+        self.admin.assert_not_called()
+        self.lock.assert_called_with()
+
+    def test_unowned_account_and_changed_operator_refused_before_effect(self):
+        self.prepare_home()
+        self.account.pw_gecos = "somebody else"
+        with self.assertRaisesRegex(installer.InstallError, "identity"):
+            self.invoke()
+        self.lookup.side_effect = KeyError
+        self.home.rmdir()
+        def replace(prompt):
+            self.tool.write_bytes(b"changed")
+            return "UNINSTALL"
+        with redirect_stdout(StringIO()) as output, patch.object(output, "isatty", return_value=True), \
+                patch("builtins.input", side_effect=replace), self.assertRaisesRegex(installer.InstallError, "changed"):
+            installer.purge_installation()
+        self.assertNotIn("purge", json.loads(self.path.read_text()))
+        self.execute.assert_not_called()
+
+    def test_no_traversal_or_backup_adoption(self):
+        self.prepare_home()
+        self.state["topology_digest"] = "d" * 64
+        self.save()
+        for name in ("media", "backups"):
+            path = self.home / name
+            path.symlink_to(self.backup)
+            with self.assertRaises(installer.InstallError):
+                self.invoke()
+            path.unlink()
+        with patch.object(installer.source, "mount_id", side_effect=[1, 2]), self.assertRaisesRegex(
+                installer.InstallError, "mount"):
+            self.invoke()
+        self.assertEqual(self.backup.read_bytes(), b"independent")
+        self.assertNotIn("purge", json.loads(self.path.read_text()))
+
+    def test_complete_native_removal_and_retry_after_lost_userdel_ack(self):
+        self.prepare_home()
+        self.state.update(native_prepared=True, topology_digest=hashlib.sha256(b"topology").hexdigest(),
+                          environment_digest=hashlib.sha256(b"secret").hexdigest())
+        self.save()
+        runtime = self.home / "runtime"
+        for directory in (runtime, runtime / "storage", runtime / "releases", self.home / "publication"):
+            directory.mkdir(mode=0o700)
+        tools = self.home / "downloads" / ("tools-" + self.selection.sha256)
+        tools.mkdir(mode=0o700, parents=True)
+        for name in installer.source.BOOTSTRAP_TOOLS:
+            protected = self.state_dir / Path(name).name
+            protected.write_bytes(b"fixture")
+            self.files.return_value.append(protected)
+            (tools / protected.name).write_bytes(b"fixture")
+        (self.home / "config").mkdir(mode=0o700)
+        (self.home / "config/topology.json").write_bytes(b"topology")
+        (self.home / "config/runtime.env").write_bytes(b"secret")
+        (self.home / "publication/.achrix-publication-owner").write_text(self.state["site"] + "\n")
+        (self.home / "publication/current").symlink_to(self.backup)
+        (runtime / "host.json").write_text(json.dumps({
+            "installation": self.state["installation"], "topology": str(self.home / "config/topology.json"),
+            "environment": str(self.home / "config/runtime.env")}))
+        if os.getuid() == 0:
+            for path in self.home.rglob("*"):
+                os.chown(path, self.account.pw_uid, -1, follow_symlinks=False)
+        def native(account, argv, **kwargs):
+            self.assertIs(account, self.account)
+            self.assertIn("host.remove(", argv[3])
+            self.assertTrue(self.tool.exists())
+        self.native.side_effect = native
+        def delete(argv):
+            self.assertEqual(argv, ["userdel", installer.USER])
+            self.assertFalse(self.home.exists())
+            self.lookup.side_effect = KeyError
+            raise OSError("lost response")
+        self.execute.side_effect = delete
+        with self.assertRaisesRegex(OSError, "lost response"):
+            self.invoke("UNINSTALL")
+        self.assertEqual(json.loads(self.path.read_text())["purge"]["phase"], "account")
+        self.assertTrue(self.tool.exists())
+        self.invoke("UNINSTALL")
+        self.assertFalse(self.path.exists())
+        self.assertFalse(self.tool.exists())
+        self.assertEqual(self.backup.read_bytes(), b"independent")
+        self.native.assert_called_once()
+        self.execute.assert_called_once()
+        self.admin.assert_not_called()
+
+    def test_terminal_and_root_are_required_before_lock(self):
+        with patch.object(installer.os, "geteuid", return_value=123), self.assertRaises(installer.InstallError):
+            self.invoke("UNINSTALL")
+        with patch.object(installer.sys.stdin, "isatty", return_value=False), self.assertRaises(installer.InstallError):
+            self.invoke("UNINSTALL")
+        self.lock.assert_not_called()
+
+    def test_marker_and_capture_drift_stop_before_native_effects(self):
+        self.prepare_home()
+        self.state["topology_digest"] = "d" * 64
+        self.save()
+        private = self.home / "private"
+        private.mkdir(mode=0o700)
+        marker = private / ".achrix-site-owner"
+        marker.write_text("unrelated\n")
+        if os.getuid() == 0:
+            for path in (private, marker):
+                os.chown(path, self.account.pw_uid, -1)
+        with self.assertRaisesRegex(installer.InstallError, "ownership"):
+            self.invoke()
+        marker.write_text(self.state["site"] + "\n")
+        storage = self.home / "runtime/storage"
+        storage.mkdir(mode=0o700, parents=True)
+        capture = storage / "external"
+        capture.write_bytes(b"PK\x03\x04backup")
+        if os.getuid() == 0:
+            for path in (storage.parent, storage, capture):
+                os.chown(path, self.account.pw_uid, -1)
+        with self.assertRaisesRegex(installer.InstallError, "archive"):
+            self.invoke()
+        self.assertTrue(capture.exists())
+        self.native.assert_not_called()
+        self.assertNotIn("purge", json.loads(self.path.read_text()))
+
+    def test_ingress_rejects_redirected_path_and_preserves_active_shared_service(self):
+        identity = self.state["installation"]
+        record = {"include": f"/etc/nginx/conf.d/achrix-{identity}.conf",
+                  "dropin": f"/etc/systemd/system/nginx.service.d/90-achrix-{identity}.conf",
+                  "publication": str(installer.direct_publication_root(self.state)),
+                  "unit": "nginx.service", "phase": "configured", "prior_active": "inactive",
+                  "original_argv": ["nginx"], "wrapped_argv": ["wrapped"],
+                  "configuration": "fixture", "override": "fixture"}
+        self.state.update(ingress="direct", direct_activation=record)
+        with patch.object(installer.ingress, "unit_start_observation", side_effect=[
+                {"argv": ["wrapped"]}, {"argv": ["nginx"]}]), \
+                patch.object(installer.ingress, "native_service_state", return_value={"active": "active"}), \
+                patch.object(installer, "verify_activation_files"), patch.object(os.path, "lexists", return_value=False), \
+                patch.object(installer, "rollback_direct_activation") as rollback:
+            installer.purge_ingress(self.state, self.path)
+            self.assertEqual(record["prior_active"], "active")
+            self.assertTrue(record["rollback_restart_required"])
+            record["include"] = str(self.backup)
+            with self.assertRaisesRegex(installer.InstallError, "identity"):
+                installer.purge_ingress(self.state, self.path)
+            rollback.assert_called_once_with(self.state, self.path)
+
+    def test_final_cleanup_rechecks_remaining_files_after_interruption(self):
+        archive = self.state_dir / "archive"
+        archive.write_bytes(b"archive")
+        self.files.return_value.append(archive)
+        unlink = Path.unlink
+        def interrupt(path, **options):
+            if path == self.tool:
+                raise OSError("interrupted")
+            return unlink(path, **options)
+        with patch.object(Path, "unlink", interrupt), self.assertRaises(OSError):
+            self.invoke("UNINSTALL")
+        self.assertEqual(json.loads(self.path.read_text())["purge"]["phase"], "recovery")
+        self.assertFalse(archive.exists())
+        self.tool.write_bytes(b"changed")
+        with self.assertRaisesRegex(installer.InstallError, "inventory changed"):
+            self.invoke("UNINSTALL")
+        self.tool.write_bytes(b"fixture")
+        self.files.side_effect = AssertionError("Partially retired inventory must use the final receipt")
+        self.invoke("UNINSTALL")
+        self.assertFalse(self.path.exists())
+        self.assertFalse(self.tool.exists())
+
+    def test_local_replacement_and_unmarked_objects_refused(self):
+        self.state.update(database="local", environment_digest="a" * 64)
+        with self.assertRaisesRegex(installer.InstallError, "proof"):
+            installer.purge_databases(self.state)
+        self.admin.side_effect = None
+        self.admin.return_value = '{"system":"1","objects":{"ROLE other":null}}'
+        with self.assertRaisesRegex(installer.InstallError, "Unmarked"):
+            installer.record_local_inventory(self.state, {}, self.path)
+        self.state["local_inventory"] = {"system": "1", "objects": {"ROLE example": 42}}
+        for observed in ({"system": "2", "objects": {"ROLE example": 42}},
+                         {"system": "1", "objects": {"ROLE example": 43}}):
+            self.admin.return_value = json.dumps(observed)
+            with self.assertRaisesRegex(installer.InstallError, "identity changed"):
+                installer.record_local_inventory(self.state, {}, self.path)
+
+    def test_local_retry_checks_each_oid_and_never_forces_connections(self):
+        cluster = {"owner": "postgres", "name": "main", "version": "17", "port": 5432, "status": "online"}
+        name = "achrix_12345678123442348234_control"
+        objects = {"DATABASE " + name: 123, "ROLE " + name: 456}
+        self.state.update(database="local", cluster=cluster, local_inventory={"system": "1", "objects": objects},
+                          purge={"databases": objects.copy()})
+        def catalog(remaining):
+            return json.dumps({"system": "1", "objects": remaining})
+        role = {"ROLE " + name: 456}
+        self.admin.side_effect = [catalog(objects), "", catalog(role), OSError("interrupted"),
+                                  catalog(role), "", catalog({})]
+        with patch.object(installer.prerequisites, "local_clusters", return_value=("available", [cluster])):
+            with self.assertRaises(OSError):
+                installer.purge_databases(self.state, self.path)
+            installer.purge_databases(self.state, self.path)
+        drops = [c.args[1] for c in self.admin.call_args_list if "DROP " in c.args[1]]
+        self.assertEqual(sum("DROP DATABASE" in sql for sql in drops), 1)
+        self.assertTrue(all("pg_control_system()" in sql and "FORCE" not in sql and
+                            "CASCADE" not in sql and "\\gexec" in sql for sql in drops))
+
+
+    def test_provisioning_anchors_cluster_before_creation_and_checks_native_oid(self):
+        self.state.update(database="local", public_url="https://example.test", management_url="https://example.test/admin")
+        urls = installer.local_urls(self.state, 5432)
+        topology = installer.initial_topology(self.state, urls)
+        objects = {}
+        def create(state, cluster, label, dsn, probe):
+            saved = json.loads(self.path.read_text())
+            self.assertEqual(saved["local_inventory"], {"system": "42", "objects": objects})
+            name = installer.urlsplit(dsn).username
+            oid = len(objects) + 10
+            objects["DATABASE " + name] = oid
+            return {"database": name, "role": name, "database_oid": str(oid if label == "control" else 999),
+                    "address": "127.0.0.1", "port": 5432}
+        with patch.object(installer, "prepare_topology", return_value=topology), \
+                patch.object(installer, "prepare_environment"), patch.object(installer, "prepare_site_roots"), \
+                patch.object(installer, "local_inventory", side_effect=lambda *args: {
+                    "system": "42", "objects": objects.copy()}), \
+                patch.object(installer, "provision_database", side_effect=create), \
+                self.assertRaisesRegex(installer.InstallError, "Native connection"):
+            installer.prepare_config(self.state, self.account, {}, self.path, None)
+        self.assertNotIn(urls["control"], self.path.read_text())
+
 class FirstUseTests(unittest.TestCase):
     def test_retained_install_stops_before_database_and_native_effects(self):
         selection = SimpleNamespace(record=lambda: {"tag": "fixture"})
@@ -37,6 +335,7 @@ class FirstUseTests(unittest.TestCase):
                 patch.object(installer, "confirm", return_value=False), \
                 patch.object(installer, "early_native_preview", return_value=self.state.copy()), \
                 patch.object(installer.prerequisites, "discover", return_value={}), \
+                patch.object(installer, "retain_operator"), \
                 patch.object(installer, "review", return_value=True), \
                 patch.object(installer, "provision_packages"), \
                 patch.object(installer, "service_account", return_value=self.account), \
@@ -225,6 +524,74 @@ class FirstUseTests(unittest.TestCase):
         self.assertEqual(self.files[env], original)
         self.assertNotIn('pending_environment', self.durable)
 
+    def test_review_typos_back_cancel_and_eof_never_authorize(self):
+        for final, error in ((":back", installer.PreviousInput), (":cancel", installer.InstallCancelled),
+                             (EOFError(), EOFError), (KeyboardInterrupt(), KeyboardInterrupt)):
+            with self.subTest(final=final), patch("builtins.input", side_effect=["maybe", "ye", final]), \
+                    redirect_stdout(StringIO()), self.assertRaises(error):
+                installer.confirm("Proceed?")
+        with patch("builtins.input", side_effect=["?", "", "Y"]), redirect_stdout(StringIO()):
+            self.assertFalse(installer.confirm("Proceed?"))
+            self.assertTrue(installer.confirm("Proceed?"))
+
+    def test_native_binding_retry_keeps_identity_and_other_choices(self):
+        state = dict(self.state, ingress="external", database="remote", public_url="https://site.test/",
+                     management_url="https://site.test/a%2Fb")
+        original = state.copy()
+        def preview(values):
+            if values["management_url"].endswith("a%2Fb"):
+                raise installer.source.InvalidBindings("Invalid addresses")
+            return values.copy()
+        with patch("builtins.input", side_effect=["", ":back", "", "https://site.test/admin"]), redirect_stdout(StringIO()):
+            result = installer.validated_binding_preview(state, preview, correct=True)
+        self.assertEqual(result, dict(original, management_url="https://site.test/admin"))
+        with patch("builtins.input") as ask, self.assertRaises(installer.source.InvalidBindings):
+            installer.validated_binding_preview(dict(original, topology_digest="retained"), preview, correct=True)
+        ask.assert_not_called()
+
+    def test_certificate_path_retry_and_back_keep_the_accepted_chain(self):
+        with patch("builtins.input", side_effect=["existing", "", "relative", "/chain", ":back", "",
+                                                 "relative", "/key"]), patch.object(Path, "is_file", return_value=True), \
+                patch.object(installer, "verified_direct_certificate", return_value=True) as verify, redirect_stdout(StringIO()):
+            self.assertEqual(installer.certificate_choice("site.test"), ["/chain", "/key"])
+        verify.assert_called_once_with("site.test", ["/chain", "/key"])
+
+    def test_summary_separates_native_guest_login_and_publication(self):
+        state = dict(self.state, ingress="direct", selection={"tag": "v-fixture"}, password="hidden-fixture")
+        guest = {"state": "guest-management-verified", "tls_verified": True}
+        public = {"state": "public-route-observed", "tls_verified": True}
+        for verified, route, complete in ((False, public, False), (True, dict(public, tls_verified=False), False),
+                                          (True, public, True)):
+            with patch.object(installer, "management_command", return_value="fixture-menu"), redirect_stdout(StringIO()) as out:
+                checks = {"Administrator account": verified, "Control database": True}
+                installer.installation_summary(state, None, None, guest, checks=checks, public=route)
+            text = out.getvalue()
+            self.assertEqual("[OK] Installation complete" in text, complete)
+            self.assertIn("Authenticated login: not verified", text)
+            self.assertIn("Published content and Media: not verified", text)
+            self.assertIn("Management: " + state["management_url"], text)
+            self.assertNotIn("hidden-fixture", text)
+            if not verified:
+                self.assertIn("Administrator account: [ACTION] Not confirmed", text)
+                self.assertIn("Control database: [OK] Verified", text)
+
+    def test_native_failure_reports_phase_and_exit_without_arbitrary_stderr(self):
+        failure = subprocess.CompletedProcess([], 9, b"", b"Permission denied: private-fixture")
+        with patch.object(installer.subprocess, "run", return_value=failure):
+            with self.assertRaisesRegex(installer.InstallError, "Native plan: .*exit 9.*Permission denied") as error:
+                installer.native(self.account, Path("/helper"), "plan", capture=True)
+            self.assertNotIn("private-fixture", str(error.exception))
+            with self.assertRaises(installer.InstallError) as error:
+                installer.execute(["psql", "private-fixture"], confidential=True)
+            self.assertNotIn("private-fixture", str(error.exception))
+
+    def test_noninteractive_coordinator_stops_before_provisioning(self):
+        with patch.object(installer.sys, "argv", ["install-host.py", "--receipt", "/fixture"]), \
+                patch.object(installer.os, "umask"), patch.object(installer.sys.stdin, "isatty", return_value=False), \
+                patch.object(installer, "install") as install, self.assertRaisesRegex(SystemExit, "visible interactive"):
+            installer.main()
+        install.assert_not_called()
+
     def test_input_retries_preserve_previously_accepted_choices(self):
         selection = SimpleNamespace(tag='v-fixture', channel='development', record=lambda: {})
         with patch('builtins.input', side_effect=['invalid', 'remote', 'external',
@@ -296,6 +663,8 @@ class FirstUseTests(unittest.TestCase):
             with self.subTest(action=action), \
                     patch.object(installer.sys, "argv", ["install-host.py", "--receipt", str(receipt),
                                                          "--timeout", "125.5", *mode]), \
+                    patch.object(installer.sys.stdin, "isatty", return_value=True), \
+                    patch.object(installer.sys.stdout, "isatty", return_value=True), \
                     patch.object(installer.os, "umask"), patch.object(installer, action) as execute:
                 installer.main()
             execute.assert_called_once_with(receipt, timeout=125.5)

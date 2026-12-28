@@ -29,6 +29,7 @@ import socket
 import stat
 import subprocess
 import sys
+import tarfile
 import tempfile
 import time
 from urllib.parse import urlsplit
@@ -59,6 +60,13 @@ class InstallError(ValueError):
     pass
 
 
+class IncompleteSetup(InstallError):
+    def __init__(self, checks):
+        self.checks = checks
+        missing = [label for label, observed in checks.items() if observed is not True]
+        super().__init__("Native setup is incomplete. Check " + ", ".join(missing) + " and resume setup.")
+
+
 class InstallCancelled(Exception):
     pass
 
@@ -86,13 +94,32 @@ def execute(argv, *, data=None, stream=None, capture=False, confidential=False, 
     result = subprocess.run([str(a) for a in argv], **options)
     if result.returncode:
         # SQL, DSNs and protected config input must never enter diagnostics.
-        raise InstallError(f"{Path(argv[0]).name}: {argv[1]} failed (exit {result.returncode})"
-                           + ("; inspect the protected target or credentials" if confidential else ""))
+        command = Path(argv[0]).name
+        if confidential:
+            raise InstallError(f"{command} failed (exit {result.returncode}). Inspect the protected target or credentials")
+        reason = ""
+        if capture and result.stderr:
+            # Do not forward arbitrary child stderr across the privilege boundary.
+            if (b"Artifact verification failed: Native binding validation failed" in result.stderr
+                    and "--bindings" in argv):
+                raise source.InvalidBindings("Native binding validation failed. Review both addresses.")
+            if b"Failed to connect to user scope bus" in result.stderr:
+                reason = " Check the runtime user session bus."
+            elif b"Permission denied" in result.stderr:
+                reason = " Permission denied. Inspect ownership and access."
+            elif b"Host lifecycle:" in result.stderr:
+                reason = " Inspect native status and the retained operation."
+        raise InstallError(f"{command} failed (exit {result.returncode}).{reason}")
     return result.stdout if capture else None
 
 
 def confirm(prompt):
-    return input(prompt + " [y/N] ").strip().lower() in ("y", "yes")
+    answer = source.confirmation_answer(prompt)
+    if answer == ":cancel":
+        raise InstallCancelled()
+    if answer == ":back":
+        raise PreviousInput()
+    return answer in ("y", "yes")
 
 
 def secret_input(prompt):
@@ -134,7 +161,7 @@ def read_state(path):
     return source.read_installer_state(path)
 
 
-def service_account(state, *, create=True):
+def service_account(state, *, create=True, state_path=None):
     marker = "AChrix installation " + state["installation"]
     try:
         account = pwd.getpwnam(USER)
@@ -145,7 +172,15 @@ def service_account(state, *, create=True):
         execute(["useradd", "--system", "--create-home", "--home-dir", HOME,
                  "--shell", "/usr/sbin/nologin", "--comment", marker, USER])
         account = pwd.getpwnam(USER)
-    return source.validate_runtime_account(state, account)
+    account = source.validate_runtime_account(state, account)
+    if state_path is not None:
+        home = HOME.lstat()
+        identity = [account.pw_uid, account.pw_gid, home.st_dev, home.st_ino]
+        if "runtime_identity" not in state:
+            state["runtime_identity"] = identity
+            atomic_json(state_path, state)
+        require(state["runtime_identity"] == identity, "Retained runtime identity changed")
+    return account
 
 
 def user_run(account, argv, *, extra_env=None, **options):
@@ -241,7 +276,7 @@ def address(value):
 
 
 def field_input(prompt):
-    value = input(prompt).strip()
+    value = input(source.style(prompt, "choice")).strip()
     if value == ":cancel":
         raise InstallCancelled()
     if value == ":back":
@@ -270,8 +305,8 @@ def ask_address(prompt, default=None, *, https=False):
 
 
 def collect(selection, retained=None):
-    print("AChrix / First installation")
-    print(f"Release: {selection.tag} ({selection.channel})")
+    source.heading("AChrix / Installation")
+    print(f"Release: {source.safe_text(selection.tag)} ({selection.channel})")
     print("Use :back to review the previous input or :cancel to stop.")
     values = dict(retained or {})
     values.setdefault("database", "local")
@@ -321,10 +356,17 @@ def collect(selection, retained=None):
 
 
 def review(state, plan):
-    print("\nReview host preparation")
+    source.heading("Preflight / Host tools")
+    for capability in plan["capabilities"]:
+        available = capability["state"] == "available"
+        status = ("[OK] " if available else "[ACTION] ") + capability["state"]
+        print(f"{capability['name']}: " + source.style(status, "ok" if available else "warning"))
+    source.heading("Review prerequisite changes")
     print(f"Runtime: dedicated {USER} user, persistent systemd user manager; home {HOME}")
     print("Test transient user execution. If the user bus is missing, reload user units and start dbus.socket after any reviewed package repair.")
-    print("Prerequisites: " + (", ".join(plan["install"] + plan["update_candidates"]) or "reuse available tools"))
+    print("Package candidates: " + (", ".join(plan["install"] + plan["update_candidates"]) or "none"))
+    if plan["unresolved"]:
+        print(source.style("[ACTION] Unresolved: " + ", ".join(plan["unresolved"]), "warning"))
     print(f"Database: {state['database']}; separate Control and first-site owners")
     print(f"Website: {state['public_url']}")
     print(f"Management: {state['management_url']}")
@@ -351,11 +393,14 @@ def apply_package_changes(packages):
                 raise InstallCancelled("Package index refresh declined")
             execute(["apt-get", "update"])
             transaction = prerequisites.transaction(packages)
-        print("Native APT transaction:")
+        source.heading("Native APT transaction")
         if packages == ["dbus-user-session"]:
             print("  requested: " + transaction["packages"][0])
         for key in ("install", "upgrade", "remove"):
-            print(f"  {key}: " + (", ".join(transaction[key]) or "none"))
+            changes = transaction[key]
+            role = {"install": "choice", "upgrade": "warning", "remove": "error"}[key]
+            line = f"  {key} ({len(changes)}): " + (", ".join(changes) or "none")
+            print(source.style(line, role) if changes else line)
         require(not transaction["remove"], "APT proposes removing installed packages; resolve this shared dependency transaction before retry")
         if not confirm("Apply the reviewed native package changes?"):
             raise InstallCancelled("Native package transaction declined")
@@ -399,6 +444,71 @@ def pg_admin(cluster, sql):
     return execute(argv, data=(sql + "\n").encode(), capture=True, confidential=True).decode().strip()
 
 
+def local_inventory(state, cluster, drop=None):
+    """Bind the generated names to the local cluster, ownership markers and catalog OIDs."""
+    prefix = "achrix_" + uuid.UUID(state["installation"]).hex[:20]
+    control, site = prefix + "_control", prefix + "_site"
+    runtime = site + "_runtime"
+    marker = "AChrix installation " + str(uuid.UUID(state["installation"]))
+    # Reject shared roles, foreign grants, templates and privilege drift. Never
+    # terminate other sessions, reassign objects or cascade into other databases.
+    query = f"""
+    WITH roles AS (
+      SELECT oid, rolname, rolcanlogin AND NOT (rolsuper OR rolcreatedb OR rolcreaterole
+        OR rolreplication OR rolbypassrls) AND
+        shobj_description(oid,'pg_authid') = '{marker}' ||
+          CASE WHEN rolname='{runtime}' THEN ' site runtime' ELSE '' END
+        AND NOT EXISTS (SELECT FROM pg_auth_members WHERE member=r.oid OR roleid=r.oid)
+        AS owned FROM pg_roles r WHERE rolname IN ('{control}','{site}','{runtime}')
+    ), dbs AS (
+      SELECT oid, datname, NOT datistemplate AND pg_get_userbyid(datdba)=datname
+        AND shobj_description(oid,'pg_database')='{marker}'
+        AND NOT EXISTS (SELECT FROM aclexplode(datacl) a
+          WHERE a.grantee<>datdba AND NOT (datname='{site}' AND
+            a.grantee IS NOT DISTINCT FROM (SELECT oid FROM roles WHERE rolname='{runtime}'))
+          AND (a.grantee<>0 OR a.privilege_type='CONNECT')) AS owned
+      FROM pg_database WHERE datname IN ('{control}','{site}')
+    ), objects AS (
+      SELECT 'DATABASE '||datname AS target, oid, owned FROM dbs
+      UNION ALL SELECT 'ROLE '||rolname, oid, owned AND NOT EXISTS (
+        SELECT FROM pg_shdepend s WHERE s.refclassid='pg_authid'::regclass
+          AND s.refobjid=roles.oid AND NOT (s.dbid IN (SELECT oid FROM dbs)
+          OR (s.classid='pg_database'::regclass AND s.objid IN (SELECT oid FROM dbs))))
+      FROM roles
+    )
+    SELECT jsonb_build_object('system', (pg_control_system()).system_identifier::text,
+        'objects', coalesce(jsonb_object_agg(target, CASE WHEN owned THEN oid::bigint END),
+                            '{{}}'::jsonb)) AS inventory FROM objects"""
+    if drop is not None:
+        # Re-evaluate the whole reviewed predicate on the very connection
+        # performing DDL. Identifiers come only from the fixed UUID grammar.
+        target, expected = drop
+        require(target in {f"DATABASE {control}", f"DATABASE {site}", f"ROLE {control}",
+                           f"ROLE {site}", f"ROLE {runtime}"}, "Unexpected PostgreSQL target")
+        pg_admin(cluster, f"SELECT 'DROP {target}' FROM ({query}) q WHERE inventory = "
+                          f"'{json.dumps(expected)}'::jsonb \\gexec")
+        return
+    inventory = json.loads(pg_admin(cluster, query + ";"))
+    require(inventory["system"].isdigit() and all(type(oid) is int and oid > 0
+            for oid in inventory["objects"].values()),
+            "Unmarked, changed or shared PostgreSQL resource; reconcile local ownership first")
+    return inventory
+
+
+def record_local_inventory(state, cluster, path):
+    observed = local_inventory(state, cluster)
+    prior = state.get("local_inventory")
+    if prior is None:
+        require(not observed["objects"], "Local PostgreSQL names already in use; cannot establish ownership")
+    else:
+        require(observed["system"] == prior["system"]
+                and prior["objects"].items() <= observed["objects"].items(),
+                "Retained PostgreSQL cluster or object identity changed")
+    if prior != observed:
+        state["local_inventory"] = observed
+        atomic_json(path, state)
+
+
 def provision_database(state, cluster, label, dsn, probe):
     url = urlsplit(dsn)
     role = url.username
@@ -434,7 +544,8 @@ def provision_database(state, cluster, label, dsn, probe):
                  "-d", "postgres", "-v", "ON_ERROR_STOP=1", "-c", f"\\password {role}"],
                 data=(password + "\n" + password + "\n").encode(),
                 confidential=True, detached=True)
-        pg_admin(cluster, f"CREATE DATABASE {name} OWNER {role};")
+        pg_admin(cluster, f"CREATE DATABASE {name} OWNER {role}; "
+                          f"COMMENT ON DATABASE {name} IS '{marker}';")
     require(pg_admin(cluster, database_query) == role, "Existing database has an unrelated owner")
     pg_admin(cluster, f"REVOKE CONNECT ON DATABASE {name} FROM PUBLIC;")
     # Check actual authentication as the intended owner, not merely the
@@ -775,14 +886,28 @@ def prepare_config(state, account, cluster, state_path, probe):
     topology_path = config / "topology.json"
     environment_path = config / "runtime.env"
     topology = prepare_topology(state, account, cluster, state_path, topology_path, probe)
+    media_id = topology["sites"][0]["media_pool_id"]
+    if "media_pool_id" not in state:
+        state["media_pool_id"] = media_id
+        atomic_json(state_path, state)
+    require(state["media_pool_id"] == media_id, "Protected Media placement changed")
+    if state["database"] == "local":
+        record_local_inventory(state, cluster, state_path)
     prepare_environment(state, account, state_path, environment_path)
     prepare_site_roots(state, account, topology)
     if state["database"] == "local":
         pool = next(p for p in topology["site_data_pools"] if p["id"] == topology["sites"][0]["data_pool_id"])
         control = provision_database(state, cluster, "control", topology["control_database_url"], probe)
+        record_local_inventory(state, cluster, state_path)
         site = provision_database(state, cluster, "site", pool["database_url"], probe)
         verify_independent_databases(control, site)
+        record_local_inventory(state, cluster, state_path)
+        for identity in (control, site):
+            require(identity["database"] == identity["role"] and
+                    str(state["local_inventory"]["objects"]["DATABASE " + identity["database"]]) == str(identity["database_oid"]),
+                    "Native connection differs from the provisioned local database")
         provision_site_runtime(state, cluster, pool, site, probe)
+        record_local_inventory(state, cluster, state_path)
     return topology_path, environment_path
 
 
@@ -819,7 +944,7 @@ def runtime_execution(account):
              "--expand-environment=no", "--pipe", "/usr/bin/true"]
     if runtime_check(account, probe) is not None:
         return
-    print("Runtime systemd-run transient execution failed (exit 1). The runtime user bus is missing.")
+    print(source.style("[ACTION] Runtime systemd-run transient execution failed (exit 1). The runtime user bus is missing.", "warning"))
 
     def control(*args, **options):
         return runtime_check(account, ["systemctl", "--user", *args], **options)
@@ -940,6 +1065,8 @@ def native_binding_preview(account, helper, receipt, selection, public_url, mana
                                 "--check-native", "--bindings", public_url, management_url], capture=True)
         result = json.loads(raw)
         return checked_binding_preview(result, selection)
+    except source.InvalidBindings:
+        raise
     except (InstallError, ValueError, KeyError, TypeError):
         raise InstallError("Native executable or binding preview failed; inspect the exact artifact/addresses. No new database setup was started in this step.") from None
 
@@ -947,7 +1074,23 @@ def native_binding_preview(account, helper, receipt, selection, public_url, mana
 def validated_binding_preview(state, preview, *, correct=False):
     """Use the same canonical claim validation as the eventual renderer."""
     while True:
-        binding = preview(state)
+        try:
+            binding = preview(state)
+        except source.InvalidBindings as exc:
+            if not correct or "topology_digest" in state or state["ingress"] == "local":
+                raise
+            print(source.style(str(exc), "warning"))
+            direct = state["ingress"] == "direct"
+            while True:
+                state["public_url"] = ask_address(f"Website URL ({state['public_url']}): ", state["public_url"], https=direct)
+                try:
+                    state["management_url"] = ask_address(f"Management URL ({state['management_url']}): ",
+                                                          state["management_url"], https=direct)
+                    break
+                except PreviousInput:
+                    continue
+            state.pop("native_binding_preview", None)
+            continue
         if binding is None or state["ingress"] != "direct":
             return binding
         try:
@@ -981,7 +1124,7 @@ def preview_installation(account, helper, receipt, selection, state, state_path,
         correct=correct_direct)
     if correct_direct and previous != (state["public_url"], state["management_url"]):
         print(f"Website: {binding['public_url']}\nManagement: {binding['management_url']}")
-        if not confirm("Use these corrected direct HTTPS addresses?"):
+        if not confirm("Use these corrected addresses?"):
             raise InstallCancelled("Corrected addresses declined; retained preparation can be resumed")
     if "native_binding_preview" in state:
         require(state["native_binding_preview"] == binding,
@@ -996,7 +1139,10 @@ def preview_installation(account, helper, receipt, selection, state, state_path,
 
 
 def native(account, helper, *args, capture=False):
-    return user_run(account, [sys.executable, helper, "--root", HOME / "runtime", *args], capture=capture)
+    try:
+        return user_run(account, [sys.executable, helper, "--root", HOME / "runtime", *args], capture=capture)
+    except InstallError as exc:
+        raise InstallError(f"Native {args[0]}: {exc}") from None
 
 
 def port_busy(port):
@@ -1113,6 +1259,128 @@ def recover_first_port(state, state_path, account, helper, receipt, selection):
     atomic_json(state_path, state)
     resume_first_port(state, state_path, account, helper, selection, fresh_review=True)
     return True
+
+
+def launcher_bytes(directory):
+    # Use the exact standalone verifier admitted from this archive. A distinct
+    # installation marker prevents adopting an identical release's command.
+    script = (directory / "tools/release-source.py").read_bytes()
+    return (f"#!/usr/bin/python3 -I\n# AChrix {directory.name}\n".encode() +
+            script.partition(b"\n")[2])
+
+
+def publish_launcher(directory):
+    path = source.OPERATOR
+    source.protected_root_directory(path.parent)
+    with tempfile.NamedTemporaryFile(dir=path.parent, prefix=f".{directory.name}-", delete=False) as out:
+        temp = Path(out.name)
+        try:
+            out.write(launcher_bytes(directory))
+            out.flush()
+            os.fchmod(out.fileno(), 0o755)
+            os.fsync(out.fileno())
+            os.link(temp, path)  # Atomic no-replace, including dangling links.
+        finally:
+            temp.unlink(missing_ok=True)
+    source.sync_dir(path.parent)
+
+
+def operator_files(state):
+    """Exact purge inventory. Never infer ownership from a conventional name."""
+    if "operator" not in state:
+        return []
+    record = state["operator"]
+    selection = source.selection_record(state["selection"])
+    directory = source.operator_directory(state)
+    tools = directory / "tools"
+    archive = directory / selection.name
+    receipt = directory / (selection.name + ".release.json")
+    require(set(directory.iterdir()) == {archive, receipt, tools},
+            "Unexpected retained operator inventory")
+    require(source.protected_component_hashes(tools, source.INSTALLER_TOOLS) == record["tools"],
+            "Retained operator tools changed")
+    source.protected_root_artifact(receipt)
+    require(hashlib.sha256(receipt.read_bytes()).hexdigest() == record["receipt"] and
+            source.read_receipt(receipt) == selection, "Retained operator receipt changed")
+    source.protected_root_artifact(archive)
+    with archive.open("rb") as stream:
+        require(archive.stat().st_size == selection.size and
+                hashlib.file_digest(stream, "sha256").hexdigest() == selection.sha256,
+                "Retained operator archive changed")
+    files = [archive, receipt, *sorted(tools.iterdir())]
+    require(all(path.stat().st_nlink == 1 for path in files), "Unexpected operator file hard link")
+    launcher = source.OPERATOR
+    if launcher.exists() or launcher.is_symlink():
+        source.protected_root_artifact(launcher)
+        require(stat.S_IMODE(launcher.stat().st_mode) == 0o755 and
+                hashlib.sha256(launcher.read_bytes()).hexdigest() == record["launcher"],
+                f"Unowned or changed command at {launcher}")
+        # A power loss between link and unlink can leave both names. Only
+        # accept this installation's staging name pointing at that same inode.
+        if record["pending"] and launcher.stat().st_nlink == 2:
+            aliases = [path for path in launcher.parent.glob(f".{directory.name}-*")
+                       if stat.S_ISREG(path.lstat().st_mode) and path.samefile(launcher)]
+            require(len(aliases) == 1, "Unexpected operator command hard link")
+            files.append(aliases[0])
+        else:
+            require(launcher.stat().st_nlink == 1, "Unexpected operator command hard link")
+        files.append(launcher)
+    else:
+        require(record["pending"], f"Missing installed command at {launcher}")
+    return files
+
+
+def retain_operator(state, state_path, archive, selection):
+    """Publish a complete private bundle, then journal command creation before linking."""
+    if "operator" not in state:
+        path = source.OPERATOR
+        source.protected_root_directory(path.parent)
+        require(not path.exists() and not path.is_symlink(), f"Unowned command at {path}; left unchanged")
+        source.protected_root_directory(STATE)
+        # Preserve the reviewed identity even if copying the archive fails.
+        atomic_json(state_path, state)
+        with tempfile.TemporaryDirectory(prefix=".operator-", dir=STATE) as tmp:
+            directory = STATE / ("operator-" + secrets.token_hex(16))
+            stage = Path(tmp) / directory.name
+            stage.mkdir(mode=0o700)
+            retained = stage / selection.name
+            with archive.open("rb") as src, retained.open("xb") as dst:
+                shutil.copyfileobj(src, dst)
+                dst.flush()
+                os.fsync(dst.fileno())
+            tools = source.materialize_verified_files(retained, selection, stage / "tools", source.INSTALLER_TOOLS)
+            receipt = stage / (selection.name + ".release.json")
+            atomic_json(receipt, selection.record())
+            state["operator"] = {"directory": directory.name, "pending": True,
+                                 "receipt": hashlib.sha256(receipt.read_bytes()).hexdigest(),
+                                 "tools": source.protected_component_hashes(tools, source.INSTALLER_TOOLS),
+                                 "launcher": hashlib.sha256(launcher_bytes(stage)).hexdigest()}
+            require(not directory.exists() and not directory.is_symlink(), "Operator directory collision")
+            stage.rename(directory)
+            source.sync_dir(STATE)
+    atomic_json(state_path, state)
+    if state["operator"]["pending"]:
+        complete_operator(state, state_path)
+
+
+def complete_operator(state, state_path):
+    record = state["operator"]
+    files = operator_files(state)
+    if record["pending"]:
+        directory = source.operator_directory(state)
+        if source.OPERATOR not in files:
+            require(hashlib.sha256(launcher_bytes(directory)).hexdigest() == record["launcher"],
+                    "Retained operator command identity changed")
+            publish_launcher(directory)
+            operator_files(state)
+        else:
+            for path in files:
+                if path.parent == source.OPERATOR.parent and path.name.startswith(f".{directory.name}-"):
+                    require(path.samefile(source.OPERATOR), "Command staging identity changed")
+                    path.unlink()
+            source.sync_dir(source.OPERATOR.parent)
+        record["pending"] = False
+        atomic_json(state_path, state)
 
 
 def resolve_receipt(path, *, timeout=source.DEFAULT_NETWORK_TIMEOUT):
@@ -1454,7 +1722,8 @@ def apply_direct_activation(state, state_path):
         try:
             rollback_direct_activation(state, state_path)
         except (InstallError, OSError, ValueError, KeyError, TypeError) as rollback:
-            raise InstallError(f"Direct activation failed: {exc}; recovery is unresolved: {rollback}") from None
+            raise InstallError(f"Direct activation failed: {source.diagnostic(exc)}. "
+                               f"Recovery is unresolved: {source.diagnostic(rollback)}") from None
         raise
     # Activation already happened. If the durable acknowledgement is lost,
     # the retained start-requested phase and invocation evidence can reconcile
@@ -1489,6 +1758,38 @@ def trusted_existing_certificates(hosts):
             if verified_direct_certificate(host, pair)}
 
 
+def certificate_choice(host):
+    pair = ["", ""]
+    while True:
+        choice = ask_choice(f"Certificate for {host} [obtain / existing] (obtain): ",
+                            ("obtain", "existing"), "obtain")
+        if choice == "obtain":
+            return None
+        index = 0
+        while index >= 0:
+            label = ("Certificate fullchain path", "Certificate private key path")[index]
+            prior = pair[index]
+            try:
+                value = field_input(label + (f" [{source.safe_text(prior)}]" if prior else "") + ": ") or prior
+                if not Path(value).is_absolute() or not Path(value).is_file():
+                    print("Enter an absolute path to an existing file.")
+                    continue
+            except PreviousInput:
+                index -= 1
+                continue
+            except (OSError, ValueError):
+                print("Cannot inspect that path. Check the file and permissions.")
+                continue
+            pair[index] = value
+            if index == 0:
+                index += 1
+            elif verified_direct_certificate(host, pair):
+                return pair
+            else:
+                print("Certificate/key, name or system trust not verified. Check both paths or use :back.")
+                index = 0
+
+
 def obtain_direct_certificates(state, state_path):
     """Reuse actual trusted certificates or delegate issuance to native Certbot."""
     hosts = sorted({ingress.binding(state["native_binding_preview"][key])[0]
@@ -1506,16 +1807,9 @@ def obtain_direct_certificates(state, state_path):
         for host in hosts:
             if host in certificates:
                 continue
-            choice = ask_choice(f"Certificate for {host} [obtain / existing] (obtain): ",
-                                ("obtain", "existing"), "obtain")
-            if choice == "existing":
-                while True:
-                    pair = [field_input("Certificate fullchain path: "),
-                            field_input("Certificate private key path: ")]
-                    if verified_direct_certificate(host, pair):
-                        certificates[host] = pair
-                        break
-                    print("The selected root-controlled certificate/key, name or system trust is not verified.")
+            pair = certificate_choice(host)
+            if pair:
+                certificates[host] = pair
             else:
                 obtain.append(host)
     else:
@@ -1570,8 +1864,44 @@ def obtain_direct_certificates(state, state_path):
     return certificates
 
 
+def installation_summary(state, account, helper, observation, *, checks, public=None):
+    native_verified = bool(checks) and all(value is True for value in checks.values())
+    guest = observation["state"] == "guest-management-verified"
+    tls = observation["tls_verified"]
+    complete = native_verified and guest and (not state["management_url"].startswith("https:") or tls)
+    if state["ingress"] == "direct":
+        complete = complete and tls and public and public["state"] == "public-route-observed" and public["tls_verified"]
+    print()
+    print(source.style("[OK] Installation complete", "ok") if complete else
+          source.style("[ACTION] Installation partially verified", "warning"))
+    print("Release: " + source.safe_text(state["selection"]["tag"]))
+    print("Website: " + source.safe_text(state["public_url"]))
+    print(source.style("Management: " + source.safe_text(state["management_url"]), "heading"))
+    if not checks:
+        print(source.style("[ACTION] Native readiness unavailable. Inspect status and diagnostics.", "warning"))
+    for label, observed in checks.items():
+        result = source.style("[OK] Verified", "ok") if observed is True else source.style("[ACTION] Not confirmed", "warning")
+        print(f"{label}: {result}")
+    source.show_endpoint("Management", observation)
+    if public:
+        source.show_endpoint("Public route", public)
+    print(source.style("[ACTION] Authenticated login: not verified", "warning"))
+    print(source.style("[ACTION] Published content and Media: not verified", "warning"))
+    if guest and native_verified:
+        print("Sign in with your administrator account. Your password is never included in this summary.")
+    if "operator" in state:
+        print("Manage this installation as root: achrix")
+    else:
+        print("Management command (authorized host operator): " + management_command(account, helper))
+
+
 def finish_direct_ingress(state, state_path, account, helper, archive, selection):
     profile = source.admit_ingress_profile(archive, selection, STATE)
+    hashes = source.protected_component_hashes(profile, source.DIRECT_INGRESS_FILES)
+    if state.setdefault("ingress_profiles", {}).get(selection.sha256) != hashes:
+        require(selection.sha256 not in state["ingress_profiles"], "Changed ingress profile")
+        state["ingress_profiles"][selection.sha256] = hashes
+        atomic_json(state_path, state)
     certificates = obtain_direct_certificates(state, state_path)
     if "direct_activation" not in state:
         addresses = ["0.0.0.0"]
@@ -1583,7 +1913,7 @@ def finish_direct_ingress(state, state_path, account, helper, archive, selection
             except OSError:
                 pass
         record = direct_activation_plan(state, profile, certificates, addresses)
-        print("\nReview direct HTTPS activation")
+        source.heading("Review direct HTTPS activation")
         print(f"Native service: {record['unit']} ({record['prior_active']}, {record['prior_enabled']})")
         print(f"Owned include: {record['include']}")
         print(f"Native start override: {record['dropin']}")
@@ -1619,12 +1949,18 @@ def finish_direct_ingress(state, state_path, account, helper, archive, selection
     state["direct_ingress_verified"] = (observation["state"] == "guest-management-verified" and observation["tls_verified"]
                                         and public["state"] == "public-route-observed" and public["tls_verified"])
     atomic_json(state_path, state)
-    print("Direct HTTPS management: " + observation["state"])
-    print("Direct HTTPS publication: " + public["state"])
+    # Ingress work can span a separate invocation. A retained flag is not a
+    # current observation of the service, database, site or administrator.
+    try:
+        checks = observe_native_preparation(state, selection, account, helper)
+    except IncompleteSetup as exc:
+        checks = exc.checks
+    except (OSError, ValueError, KeyError, TypeError) as exc:
+        checks = {}
+        print(source.style("[ACTION] Native recheck: " + source.diagnostic(exc), "warning"))
+    installation_summary(state, account, helper, observation, checks=checks, public=public)
     if not state["direct_ingress_verified"]:
-        print("Native ingress is retained; check DNS, public routing and certificate trust, then repeat the exact installation.")
-    print("Administrator sign-in and actual published content require separate verification.")
-    print("Management command (authorized host operator): " + management_command(account, helper))
+        print("Native ingress is retained. Check DNS, public routing and certificate trust, then repeat the exact installation.")
 
 
 def active_profile_matches(status, selection, files):
@@ -1666,8 +2002,8 @@ def report_refreshed_ingress(state, selection):
             return
         observation = observe_management(account, helper, state["management_url"])
         public = observe_publication(account, helper, state["public_url"])
-        print("Direct HTTPS management: " + observation["state"])
-        print("Direct HTTPS publication: " + public["state"])
+        source.show_endpoint("Management", observation)
+        source.show_endpoint("Public route", public)
         print("Administrator sign-in and published content require separate verification.")
     except (OSError, ValueError, KeyError, TypeError):
         print("Protected native ingress was activated; current application reachability was not verified.")
@@ -1678,6 +2014,7 @@ def refresh_direct_ingress(receipt=None, *, timeout=source.DEFAULT_NETWORK_TIMEO
     require(os.geteuid() == 0, "Direct ingress refresh needs an authorized root operator")
     with state_lock() as state_path:
         state = read_state(state_path)
+        require(not state or "purge" not in state, "Full uninstall pending; resume uninstall first")
         require(source.first_use_complete(state) and state.get("ingress") == "direct",
                 "No completed installer-owned direct ingress")
         pending = source.pending_ingress_refresh(state)
@@ -1740,7 +2077,7 @@ def refresh_direct_ingress(receipt=None, *, timeout=source.DEFAULT_NETWORK_TIMEO
                                           systemd_dir=Path(previous["dropin"]).parent.parent,
                                           previous=previous)
         reviewed = plan()
-        print("\nReview protected direct ingress refresh")
+        source.heading("Review protected direct ingress refresh")
         print(f"Exact active release: {selection.tag} ({selection.sha256})")
         print(f"Current protected adapter: {digest}")
         print("Changed adapter components: " + ", ".join(
@@ -1767,6 +2104,7 @@ def refresh_direct_ingress(receipt=None, *, timeout=source.DEFAULT_NETWORK_TIMEO
         tools = source.materialize_verified_files(archive, selection, source.refresh_tools_path(selection),
                                                  source.INSTALLER_TOOLS, purpose="refresh tool")
         hashes = source.protected_component_hashes(tools, source.INSTALLER_TOOLS)
+        state.setdefault("ingress_profiles", {}).update({digest: files, selection.sha256: candidate_files})
         reviewed.update(profile_sha256=selection.sha256, profile_files=candidate_files,
                         refresh_selection=selection.record(), refresh_tools=hashes)
         atomic_json(state_path, {**state, "direct_activation": reviewed})
@@ -1785,27 +2123,496 @@ def verify_native_preparation(state, selection, status, diagnostics):
     require(status.get("installation") == state["installation"] and
             status.get("artifact") == selection.sha256,
             "Observed native installation or artifact differs from the reviewed first-use target; inspect native status")
-    require(status["running_exact_artifact"] and status["owned_loopback_listener"]
-            and status["enabled"] == "enabled", "Native service or boot registration not verified")
     source.verify_build(status["build"], selection)
     site = diagnostics["selected_site"]
     require(diagnostics["installation"] == state["installation"] and
             diagnostics["build"] == status["build"] and isinstance(site, dict) and
             site.get("id") == state["site"],
             "Native diagnostics differ from the reviewed installation, build or site; inspect native status")
-    require(diagnostics["control_ready"] and all(site[key] for key in
-            ("site_ready", "private_root_owned", "registered", "enabled", "administrator_observed")),
-            "Native setup is incomplete; resume setup before claiming installation readiness")
+    checks = {"Control database": diagnostics["control_ready"], "Site database": site["site_ready"],
+              "Private root ownership": site["private_root_owned"], "Site registration": site["registered"],
+              "Site enabled": site["enabled"], "Administrator account": site["administrator_observed"],
+              "Service running exact artifact": status["running_exact_artifact"],
+              "Owned loopback listener": status["owned_loopback_listener"], "Start at boot": status["enabled"] == "enabled"}
+    if any(value is not True for value in checks.values()):
+        raise IncompleteSetup(checks)
+    return checks
 
 
-def install(receipt, *, timeout=source.DEFAULT_NETWORK_TIMEOUT):
+def observe_native_preparation(state, selection, account, helper):
+    status = json.loads(native(account, helper, "status", capture=True))
+    diagnostics = json.loads(native(account, helper, "diagnostics", "--site", state["site"],
+                                    "--summary-json", capture=True))
+    return verify_native_preparation(state, selection, status, diagnostics)
+
+
+@contextmanager
+def purge_fd(parent, name, flags=os.O_PATH):
+    fd = os.open(name, flags | os.O_NOFOLLOW, dir_fd=parent)
+    try:
+        yield fd
+    finally:
+        os.close(fd)
+
+
+def runtime_inventory(state, uid, *, remove=False, reviewed=None):
+    """Walk only fixed first-use namespaces, without following a runtime link."""
+    selection = source.selection_record(state["selection"])
+    unit = "achrix-" + state["installation"] + ".service"
+    tools = "tools-" + selection.sha256
+    allowed = {
+        HOME: {"downloads", ".bashrc", ".bash_logout", ".profile", ".config"},
+        HOME / ".config": {"systemd"},
+        HOME / ".config/systemd": {"user"},
+        HOME / ".config/systemd/user": {unit, "default.target.wants"},
+        HOME / ".config/systemd/user/default.target.wants": {unit},
+        HOME / "downloads": {selection.name, selection.name + ".release.json", tools},
+        HOME / "downloads" / tools: {Path(p).name for p in source.BOOTSTRAP_TOOLS | {"scripts/installer-ingress.py"}},
+        HOME / "config": {"topology.json", "runtime.env", ".achrix-lifecycle.lock",
+                          ".achrix-site-" + state["site"] + ".lock"},
+        HOME / "runtime": {".host.lock", "host.json", "storage", "current", unit, "releases",
+                           ".removing-releases", "transition.json", "last-transition.json", "web-operations.json"},
+    }
+    publication = publication_root(state)
+    media = HOME / "media"
+    site_media = media / "sites" / state["site"]
+    markers = {HOME / "private": ".achrix-site-owner", publication: ".achrix-publication-owner",
+               media: ".achrix-media-pool", site_media: ".achrix-media-owner"}
+    allowed[media] = {markers[media], "sites"}
+    allowed[media / "sites"] = {state["site"]}
+    roots = [HOME]
+    if "topology_digest" in state:
+        allowed[HOME].update(("config", "media", "private", "runtime"))
+        if state["ingress"] == "direct":
+            roots.append(publication.parent.parent)
+            allowed[roots[-1]] = {"site"}
+            allowed[publication.parent] = {"publication"}
+        else:
+            allowed[HOME].add("publication")
+    slots = {HOME / "runtime" / name for name in ("releases", ".removing-releases")}
+    inventory = {}
+
+    def visit(parent, name, path, mount):
+        with purge_fd(parent, name) as pin:
+            meta = os.fstat(pin)
+            directory = stat.S_ISDIR(meta.st_mode)
+            require(source.mount_id(pin) == mount, f"Unexpected mount at {path!r}")
+            staging = path in roots[1:] or path.parent in roots[1:]
+            require(meta.st_uid == uid or (staging and meta.st_uid == 0),
+                    f"Unexpected owner at {path!r}")
+            if directory:
+                require(not meta.st_mode & 0o022, f"Shared writable directory at {path!r}")
+            if name == markers.get(path.parent):
+                require(stat.S_ISREG(meta.st_mode), f"Invalid native marker at {path!r}")
+            if path in roots[1:]:
+                require(meta.st_uid == 0, "Direct publication container ownership changed")
+            if path in roots or path in allowed or path in slots or path in (
+                    *markers, HOME / "runtime/storage"):
+                require(directory, f"Unsafe managed directory {path!r}")
+            elif path.parent in allowed:
+                require(not directory, f"Unexpected directory at {path!r}")
+            if path.parent in allowed:
+                require(name in allowed[path.parent], f"Unrecognized entry {path!r}; preserve it separately first")
+            if path.parent in slots:
+                require(directory and re.fullmatch(source.DIGEST, name), "Unknown native release slot")
+            if path in roots or path.parent in allowed or path.parent in slots:
+                key = str(path)
+                inventory[key] = [meta.st_dev, meta.st_ino]
+                if reviewed is not None:
+                    native_change = (state.get("purge", {}).get("phase") == "native" and
+                                     (path.parent == HOME / "runtime" and name in
+                                      (".host.lock", ".removing-releases", "transition.json", "last-transition.json")
+                                      or path.parent.name == ".removing-releases" and
+                                      reviewed.get(str(HOME / "runtime/releases" / name)) == inventory[key]))
+                    require(native_change or reviewed.get(key, [])[:2] == inventory[key],
+                            f"Reviewed object changed at {path!r}")
+            if directory:
+                with purge_fd(pin, ".", os.O_RDONLY | os.O_DIRECTORY) as fd:
+                    children = os.listdir(fd)
+                    if staging and path.parent in roots[1:] and meta.st_uid == 0:
+                        require(not children, "Unadmitted direct publication tree")
+                    # Keep each native ownership marker until its last child
+                    # is gone, including after a partially completed walk.
+                    marker = markers.get(path)
+                    if marker and children:
+                        require(marker in children, f"Unmarked nonempty root at {path!r}")
+                        children.remove(marker)
+                        children.append(marker)
+                    for child in children:
+                        visit(fd, child, path / child, mount)
+                    if remove:
+                        os.fsync(fd)
+            elif stat.S_ISLNK(meta.st_mode):
+                require((path.is_relative_to(publication) and name != markers.get(path.parent))
+                        or path == HOME / "runtime/current" or
+                        (path.name == unit and path.is_relative_to(HOME / ".config")) or
+                        (path.name == "storage" and path.parent.name == "tree" and path.parents[2] in slots),
+                        f"Unexpected symbolic link at {path!r}")
+            else:
+                require(stat.S_ISREG(meta.st_mode), f"Unexpected special file at {path!r}")
+                if name == markers.get(path.parent):
+                    with open(f"/proc/self/fd/{pin}", "rb") as stream:
+                        if path.parent == media:
+                            owner = json.load(stream)
+                            require(owner["installation"] == state["installation"]
+                                    and owner["pool"] == state.get("media_pool_id") and owner["placement"] == "shared",
+                                    "Media pool ownership differs")
+                        else:
+                            require(stream.read() == (state["site"] + "\n").encode(), "Site root ownership differs")
+                if path.parent == HOME / "downloads" / tools:
+                    with open(f"/proc/self/fd/{pin}", "rb") as stream:
+                        inventory[str(path)].append(hashlib.file_digest(stream, "sha256").hexdigest())
+                    require(reviewed is None or reviewed.get(str(path)) == inventory[str(path)],
+                            "Retained runtime tools changed")
+                if not any(path.is_relative_to(root) for root in slots) and path != HOME / "downloads" / selection.name:
+                    require(not name.lower().endswith((".zip", ".dump", ".sql", ".sql.gz", ".bak", ".tar.gz")),
+                            f"Possible independent backup at {path!r}; retain it separately first")
+                if not any(path.is_relative_to(root) for root in slots | set(markers)):
+                    # Capture outputs may be named without a ZIP extension.
+                    with open(f"/proc/self/fd/{pin}", "rb") as stream:
+                        require(stream.read(4) != b"PK\x03\x04", f"Retain the archive at {path!r} separately first")
+                if path.parent == HOME / "runtime" and name in ("host.json", "transition.json", "last-transition.json"):
+                    with open(f"/proc/self/fd/{pin}", "rb") as stream:
+                        record = json.load(stream)
+                    if name == "host.json":
+                        require(record.get("installation") == state["installation"]
+                                and record.get("topology") == str(HOME / "config/topology.json")
+                                and record.get("environment") == str(HOME / "config/runtime.env"),
+                                "Native configuration differs from the protected installation")
+                    elif name == "transition.json":
+                        require(record.get("kind") == "remove", "Reconcile pending native work before uninstall")
+                    else:
+                        require(record.get("phase") != "activation_pending", "Reconcile pending activation first")
+                digest = {"topology.json": "topology_digest", "runtime.env": "environment_digest"}.get(name)
+                if digest and path.parent == HOME / "config":
+                    with open(f"/proc/self/fd/{pin}", "rb") as stream:
+                        require(hashlib.file_digest(stream, "sha256").hexdigest() == state.get(digest),
+                                "Retained configuration changed; reconcile ownership first")
+            if remove:
+                require(os.path.samestat(meta, os.stat(name, dir_fd=parent, follow_symlinks=False)),
+                        "Managed object changed during removal")
+                (os.rmdir if directory else os.unlink)(name, dir_fd=parent)
+
+    source.protected_root_directory(HOME.parent)
+    with purge_fd(None, HOME.parent, os.O_RDONLY | os.O_DIRECTORY) as parent:
+        for root in roots:
+            if os.path.lexists(root):
+                visit(parent, root.name, root, source.mount_id(parent))
+        if remove:
+            os.fsync(parent)
+    return inventory
+
+
+def purge_account(state, *, home=True):
+    try:
+        account = pwd.getpwnam(USER)
+    except KeyError:
+        require(not os.path.lexists(HOME), "Runtime home has no verified account")
+        return None
+    require(account.pw_name == USER and account.pw_uid > 0 and account.pw_dir == str(HOME)
+            and account.pw_gecos == "AChrix installation " + state["installation"]
+            and account.pw_shell == "/usr/sbin/nologin"
+            and [p.pw_name for p in pwd.getpwall() if p.pw_uid == account.pw_uid] == [USER],
+            "Unverified or shared runtime identity")
+    if "runtime_identity" in state:
+        identity = state["runtime_identity"]
+        require(identity[:2] == [account.pw_uid, account.pw_gid], "Retained account changed")
+        if os.path.lexists(HOME):
+            meta = HOME.lstat()
+            require(identity[2:] == [meta.st_dev, meta.st_ino], "Retained home changed")
+    if home:
+        source.validate_runtime_account(state, account)
+    return account
+
+
+def purge_databases(state, path=None):
+    if state["database"] == "remote":
+        require("local_inventory" not in state, "Conflicting database ownership")
+        return {}
+    if "local_inventory" not in state:
+        require("environment_digest" not in state and not state.get("native_prepared"),
+                "No protected proof of local provisioning; reconcile PostgreSQL ownership first")
+        return {}
+    require("cluster" in state, "Missing local cluster identity")
+    cluster = cluster_for(state, {"clusters": prerequisites.local_clusters()[1]})
+    current = local_inventory(state, cluster)
+    prior = state["local_inventory"]
+    require(current["system"] == prior["system"], "PostgreSQL system identifier changed")
+    if path is None:
+        require(prior["objects"].items() <= current["objects"].items(),
+                "Provisioned PostgreSQL objects changed")
+        return dict(current["objects"])
+    plan = state["purge"]
+    remaining = plan["databases"]
+    # Only the single in-flight DROP may already be absent after a lost
+    # acknowledgement. Refuse unexplained disappearances of later targets.
+    pending = plan.get("dropping")
+    if pending and pending not in current["objects"]:
+        del remaining[pending]
+    require(current["objects"] == remaining, "Reviewed PostgreSQL identity changed")
+    for target in sorted(remaining):
+        plan["dropping"] = target
+        atomic_json(path, state)
+        local_inventory(state, cluster, (target, current))
+        del current["objects"][target]
+        require(local_inventory(state, cluster) == current, f"Could not verify removal of {target}")
+        del remaining[target]
+    plan.pop("dropping", None)
+    return {}
+
+
+def purge_ingress(state, path=None):
+    record = state.get("direct_activation")
+    if record is None:
+        return []
+    identity = state["installation"]
+    require(state["ingress"] == "direct" and record["unit"] == "nginx.service"
+            and record["include"] == f"/etc/nginx/conf.d/achrix-{identity}.conf"
+            and record["dropin"] == f"/etc/systemd/system/nginx.service.d/90-achrix-{identity}.conf"
+            and record["publication"] == str(direct_publication_root(state)),
+            "Unexpected direct ingress identity")
+    require(record["phase"] in ("reviewed", "configured", "start-requested", "rollback-required", "rolled-back"),
+            "Unknown ingress recovery phase")
+    previous = record.get("previous")
+    prior = previous["wrapped_argv"] if previous else record["original_argv"]
+    require(ingress.unit_start_observation(record["unit"])["argv"] in (prior, record["wrapped_argv"]),
+            "Native ingress service start changed")
+    verify_activation_files(record)
+    if path is not None:
+        if record.get("previous") is not None:
+            rollback_direct_activation(state, path)
+            return purge_ingress(state, path)
+        # Keep the shared provider in its current state, including when it
+        # acquired other vhosts since the original first-use activation.
+        if record["phase"] != "rolled-back":
+            active = ingress.native_service_state(record["unit"])["active"]
+            require(active in ("active", "inactive"), "Wait for Nginx to settle before uninstall")
+            if record["phase"] != "rollback-required":
+                record["prior_active"] = active
+                record["rollback_restart_required"] = active == "active"
+            rollback_direct_activation(state, path)
+        require(all(not os.path.lexists(p) for p, _, _ in activation_files(record))
+                and ingress.unit_start_observation(record["unit"])["argv"] == record["original_argv"],
+                "Ingress rollback is incomplete")
+    return [record["include"], record["dropin"]]
+
+
+def purge_files(state):
+    paths = list(map(Path, operator_files(state)))
+    profiles = dict(state.get("ingress_profiles", {}))
+    record = state.get("direct_activation")
+    while record:
+        digest, directory, hashes = source.retained_profile(state, record)
+        profiles[digest] = hashes
+        if "refresh_selection" in record:
+            tools = source.refresh_tools_path(source.selection_record(record["refresh_selection"]))
+            require(source.protected_component_hashes(tools, source.INSTALLER_TOOLS) == record["refresh_tools"],
+                    "Changed ingress recovery tools")
+            paths.extend(tools.iterdir())
+        record = record.get("previous")
+    for digest, expected in profiles.items():
+        require(re.fullmatch(source.DIGEST, digest), "Invalid ingress profile identity")
+        directory = STATE / "ingress-profiles" / digest
+        require(source.protected_component_hashes(directory, source.DIRECT_INGRESS_FILES) == expected,
+                "Changed protected ingress profile")
+        paths.extend(directory.iterdir())
+    return {str(p): source.purge_file_identity(p) for p in paths}
+
+
+
+# Use the existing lifecycle lock, transition reconciliation, exact release
+# validation and owned-unit checks. All native imports run after dropping root.
+USER_REMOVE = """import importlib.util, json, pathlib, sys
+helper, root, installation, slots = sys.argv[1:]
+spec = importlib.util.spec_from_file_location('lifecycle', helper)
+module = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(module)
+host = module.Installation(pathlib.Path(root))
+with host.locked():
+    host.load()
+    host.maintenance_idle()
+    plan = host.removal_plan()
+    if plan['installation'] != installation or not set(plan['owned_artifacts']) <= set(json.loads(slots)):
+        raise SystemExit('Native removal differs from reviewed installation')
+    host.remove(True, plan['review_digest'])
+"""
+
+
+def purge_native(state, account, inventory):
+    root = HOME / "runtime"
+    if str(root / "host.json") not in inventory:
+        require(not state.get("native_prepared") and all(Path(p).name == ".host.lock"
+                for p in inventory if Path(p).parent == root), "Missing native host identity")
+        return
+    if not all(str(root / d) in inventory for d in ("storage", "releases")):
+        require(not state.get("native_prepared") and all(Path(p).name in
+                ("host.json", ".host.lock", "storage", "releases") for p in inventory if Path(p).parent == root)
+                and not any(Path(p).parent == root / "releases" for p in inventory),
+                "Incomplete native configuration with unexpected artifacts")
+        return
+    helper = HOME / "downloads" / ("tools-" + state["selection"]["sha256"]) / "host-lifecycle.py"
+    slots = [Path(p).name for p in inventory if Path(p).parent in (root / "releases", root / ".removing-releases")]
+    user_run(account, [sys.executable, "-IB", "-c", USER_REMOVE, helper, root,
+                       state["installation"], json.dumps(slots)], confidential=True)
+    observed = runtime_inventory(state, account.pw_uid, reviewed=inventory)
+    require(not any(Path(p).parent == root / "releases" or Path(p).name in
+                    ("current", "transition.json", ".removing-releases", f"achrix-{state['installation']}.service")
+                    for p in observed), "Native service or artifact removal was not verified")
+    return observed
+
+
+def stop_runtime(uid):
+    linger = Path("/var/lib/systemd/linger") / USER
+    if os.path.lexists(linger):
+        execute(["loginctl", "disable-linger", USER])
+    require(not os.path.lexists(linger), "Runtime linger removal was not verified")
+    manager = f"user@{uid}.service"
+    execute(["systemctl", "stop", manager])
+    require(execute(["systemctl", "show", manager, "-p", "ActiveState", "--value"],
+                    capture=True).strip() == b"inactive", "Runtime user manager still active")
+    for task in Path("/proc").glob("[0-9]*/status"):
+        try:
+            line = next(line for line in task.read_text(errors="replace").splitlines() if line.startswith("Uid:"))
+        except (FileNotFoundError, ProcessLookupError):
+            continue
+        require(str(uid) not in line.split()[1:], "Runtime processes remain; stop owned work before retry")
+
+
+def purge_review(state):
+    account = purge_account(state)
+    uid = account.pw_uid if account else None
+    require(account or not (state.get("native_prepared") or "topology_digest" in state or "runtime_identity" in state),
+            "Prepared installation has no verified runtime identity")
+    runtime = runtime_inventory(state, uid) if account else {}
+    files = purge_files(state)
+    if str(HOME / "runtime/host.json") in runtime:
+        tools = HOME / "downloads" / ("tools-" + state["selection"]["sha256"])
+        for name in source.BOOTSTRAP_TOOLS:
+            filename = Path(name).name
+            identity = runtime.get(str(tools / filename))
+            require(identity and any(Path(p).name == filename and proof[-1] == identity[-1]
+                                     for p, proof in files.items()),
+                    f"Recover the exact admitted runtime tool {filename} before uninstall")
+    if state.get("native_prepared"):
+        require(all(str(p) in runtime for p in (HOME / "runtime/host.json", HOME / "config/topology.json",
+                                              HOME / "config/runtime.env")),
+                "Prepared native configuration is missing; reconcile the installation first")
+    return {"uid": uid, "runtime": runtime,
+            "ingress": purge_ingress(state), "databases": purge_databases(state),
+            "files": files, "phase": "native"}
+
+
+def purge_installation():
+    require(os.geteuid() == 0, "Full uninstall requires an authorized root operator")
+    require(sys.stdin.isatty() and sys.stdout.isatty(), "Full uninstall requires an interactive terminal")
+    source.protected_root_directory(STATE)
+    with state_lock() as path:
+        state = read_state(path)
+        require(state and all(str(uuid.UUID(state[k])) == state[k] for k in ("installation", "site"))
+                and state["database"] in ("remote", "local") and state["ingress"] in ("local", "external", "direct"),
+                "No verified first-use installation")
+        plan = state.get("purge") or purge_review(state)
+        phases = ("native", "ingress", "databases", "runtime", "account", "recovery")
+        require(plan["phase"] in phases, "Unknown uninstall checkpoint")
+        uid = plan["uid"]
+        print("\nReview full uninstall", state["installation"], "site", state["site"])
+        print("Permanent removal from phase", plan["phase"], "including configuration, keys, Media and publication data")
+        if uid is not None:
+            print(f"Dedicated account {USER} (uid {uid}), linger, user@{uid}.service and achrix-{state['installation']}.service")
+        if plan["ingress"]:
+            print("Restore Nginx start and remove owned configuration. Restarting active Nginx briefly affects all vhosts.")
+        if plan["databases"]:
+            print("Local PostgreSQL", state["cluster"], "system", state["local_inventory"]["system"])
+            for target, oid in plan["databases"].items():
+                print("  Drop", target, "OID", oid)
+        for item in [*plan["runtime"], *plan["ingress"], *plan["files"], str(path)]:
+            print("  Remove", ascii(item))
+        print("Shared providers, external databases, DNS, certificates and independent backups remain.")
+        print("Recovery files and installer state are removed last.")
+        while True:
+            try:
+                answer = input("Type UNINSTALL to confirm, or Enter to cancel: ")
+            except (EOFError, KeyboardInterrupt):
+                raise InstallCancelled("Full uninstall cancelled") from None
+            if answer == "UNINSTALL":
+                break
+            if answer.strip().lower() in ("", "back", "cancel", "q", "no", "n"):
+                raise InstallCancelled("Full uninstall cancelled")
+            print("Confirmation does not match. Your review is retained.")
+
+        def checkpoint(phase):
+            plan["phase"] = phase
+            state["purge"] = plan
+            atomic_json(path, state)
+
+        require(read_state(path) == state, "Protected installation changed during review")
+        if "purge" not in state:
+            require(purge_review(state) == plan, "Removal inventory changed; review again")
+            checkpoint("native")
+        if plan["phase"] != "recovery":
+            for file, identity in plan["files"].items():
+                require(source.purge_file_identity(Path(file)) == identity, "Protected recovery inventory changed")
+        if uid is not None and plan["phase"] not in ("account", "recovery"):
+            account = purge_account(state, home=plan["phase"] != "runtime")
+            require(account and account.pw_uid == uid, "Runtime account changed")
+            runtime_inventory(state, uid, reviewed=plan["runtime"])
+        if plan["phase"] == "native":
+            if uid is not None:
+                observed = purge_native(state, account, plan["runtime"])
+                if observed is not None:
+                    plan["runtime"] = observed
+            checkpoint("ingress")
+        if plan["phase"] == "ingress":
+            purge_ingress(state, path)
+            checkpoint("databases")
+        if plan["phase"] in ("databases", "runtime"):
+            if uid is not None:
+                stop_runtime(uid)
+                runtime_inventory(state, uid, reviewed=plan["runtime"])
+            if plan["phase"] == "databases":
+                purge_databases(state, path)
+                checkpoint("runtime")
+            if uid is not None:
+                runtime_inventory(state, uid, remove=True, reviewed=plan["runtime"])
+                require(not runtime_inventory(state, uid), "Runtime removal was not verified")
+            checkpoint("account")
+        if plan["phase"] == "account":
+            if uid is not None:
+                require(not runtime_inventory(state, uid), "Unexpected runtime material before deleting account")
+                account = purge_account(state, home=False)
+                if account:
+                    require(account.pw_uid == uid and not os.path.lexists(HOME), "Runtime ownership changed")
+                    execute(["userdel", USER])
+                require(purge_account(state, home=False) is None, "Runtime account removal was not verified")
+            checkpoint("recovery")
+        try:
+            source.finish_uninstall(plan["files"])
+        except ValueError as exc:
+            raise InstallError(str(exc)) from None
+
+
+def install(receipt, *, timeout=source.DEFAULT_NETWORK_TIMEOUT, resume=None):
     require(os.geteuid() == 0, "Host provisioning requires an authorized root operator; native runtime remains non-root")
     with state_lock() as state_path:
         state = read_state(state_path)
-        if source.first_use_complete(state):
-            source.existing_management(state)
-            return
-        archive, selection = resolve_receipt(receipt, timeout=timeout)
+        require(not state or "purge" not in state, "Full uninstall pending; resume uninstall first")
+        if resume is not None:
+            require(state == resume, "Retained installation changed; reopen achrix")
+            selection = source.selection_record(state["selection"])
+            archive = source.operator_directory(state) / selection.name
+            operator_files(state)
+            source.verify_selection(archive, selection)
+        else:
+            if source.first_use_complete(state):
+                source.existing_management(state)
+                return
+            archive, selection = resolve_receipt(receipt, timeout=timeout)
+        if state is not None:
+            source.heading("AChrix / Resume installation")
+            print("Installation: " + source.safe_text(state["installation"]))
+            print("Retained release: " + source.safe_text(state["selection"]["tag"]))
+            print("Native preparation: " + ("previously verified" if state.get("native_prepared") else "incomplete"))
+            print("Use :cancel to stop. Retained identity and configuration will be checked before reuse.")
         if state is not None and state.get("native_prepared") is True:
             require(state["selection"] == selection.record() and state.get("ingress") == "direct",
                     "Retained direct preparation differs from the selected release")
@@ -1816,24 +2623,33 @@ def install(receipt, *, timeout=source.DEFAULT_NETWORK_TIMEOUT):
         if state is not None:
             require(state["selection"] == selection.record(),
                     f"Retained installation uses {state['selection']['tag']}; resume with that exact tag or use native management")
-            print(f"Retained installation: {state['installation']}")
             if "topology_digest" not in state and confirm("Edit retained first-use inputs?"):
                 state = collect(selection, state)
         else:
             state = collect(selection)
-        early = validated_binding_preview(
-            state, lambda values: early_native_preview(archive, selection, values), correct=True)
-        if early is not None:
-            if "native_binding_preview" in state:
-                require(state["native_binding_preview"] == early,
-                        "Native binding preview changed; review retained configuration")
-            else:
-                require("topology_digest" not in state,
-                        "Existing prepared topology needs its original native configuration review")
-                state["native_binding_preview"] = early
-                state.update(public_url=early["public_url"], management_url=early["management_url"])
-        plan = prerequisites.discover(state["database"], state["ingress"])
-        if not review(state, plan):
+        while True:
+            early = validated_binding_preview(
+                state, lambda values: early_native_preview(archive, selection, values), correct=True)
+            if early is not None:
+                if "native_binding_preview" in state:
+                    require(state["native_binding_preview"] == early,
+                            "Native binding preview changed; review retained configuration")
+                else:
+                    require("topology_digest" not in state,
+                            "Existing prepared topology needs its original native configuration review")
+                    state["native_binding_preview"] = early
+                    state.update(public_url=early["public_url"], management_url=early["management_url"])
+            plan = prerequisites.discover(state["database"], state["ingress"])
+            if "operator" not in state:
+                print(f"Retain verified installer and release in {STATE} and install {source.OPERATOR}")
+            try:
+                approved = review(state, plan)
+                break
+            except PreviousInput:
+                if "topology_digest" in state:
+                    raise InstallCancelled("Prepared topology is anchored. Use native management to inspect it") from None
+                state = collect(selection, state)
+        if not approved:
             print("Cancelled; no package, account, database or service changes requested.")
             return
         if not state_path.exists():
@@ -1845,11 +2661,8 @@ def install(receipt, *, timeout=source.DEFAULT_NETWORK_TIMEOUT):
                 pass
             else:
                 raise InstallError(f"Account {USER} already exists without this installation's ownership")
-            # Protect exact identity/selection before creating any resources.
-            atomic_json(state_path, state)
-        else:
-            # Persist reviewed edits only before any topology is anchored.
-            atomic_json(state_path, state)
+        retain_operator(state, state_path, archive, selection)
+        print(f"Resume or manage this installation with {source.OPERATOR}")
         # When a transient unprivileged preview was unavailable, create only
         # the reviewed dedicated account and admit its exact inputs before
         # other package/database effects, if native account tools exist.
@@ -1864,7 +2677,7 @@ def install(receipt, *, timeout=source.DEFAULT_NETWORK_TIMEOUT):
                 plan = prerequisites.discover(state["database"], state["ingress"])
             require(all(shutil.which(tool, path=ENV["PATH"]) for tool in account_tools),
                     "Native compatibility preview needs the available non-root runtime account tools; resolve those prerequisites first")
-            account = service_account(state)
+            account = service_account(state, state_path=state_path)
             helper, admitted_receipt = admit_runtime(account, archive, selection)
             preview_installation(account, helper, admitted_receipt, selection, state, state_path,
                                  correct_direct=True)
@@ -1876,10 +2689,13 @@ def install(receipt, *, timeout=source.DEFAULT_NETWORK_TIMEOUT):
                 state["cluster"] = {key: cluster[key] for key in ("name", "version", "port", "owner")}
                 atomic_json(state_path, state)
         if account is None:
-            account = service_account(state)
+            account = service_account(state, state_path=state_path)
             helper, admitted_receipt = admit_runtime(account, archive, selection)
             preview_installation(account, helper, admitted_receipt, selection, state, state_path)
+        source.heading("Prerequisite verification / Runtime user manager")
         runtime_manager(account)
+        print(source.style("[OK] Transient user unit executed and collected", "ok"))
+        source.heading("Database and protected configuration")
         def probe(dsn, *, runtime=False):
             return test_db(account, helper, admitted_receipt, selection, dsn, runtime=runtime)
         topology, environment = prepare_config(state, account, cluster, state_path, probe)
@@ -1891,69 +2707,190 @@ def install(receipt, *, timeout=source.DEFAULT_NETWORK_TIMEOUT):
             plan = json.loads(native(account, helper, "plan", "--release-receipt", admitted_receipt, capture=True))
             if recover_first_port(state, state_path, account, helper, admitted_receipt, selection):
                 continue
-            print(json.dumps(plan, indent=2))
+            source.heading("Review native lifecycle plan")
+            source.show_details(plan)
             if not confirm("Apply this exact native lifecycle plan?"):
                 raise InstallCancelled("Native lifecycle plan declined; resume the retained setup")
             try:
-                native(account, helper, "apply", "--release-receipt", admitted_receipt, "--yes",
+                native(account, helper, "apply", "--human", "--release-receipt", admitted_receipt, "--yes",
                        "--expected-review", plan["review_digest"])
                 break
             except InstallError:
                 if not recover_first_port(state, state_path, account, helper, admitted_receipt, selection):
                     raise
+        source.heading("First site and administrator setup")
         native(account, helper, "setup", "--site", state["site"], "--public-url", state["public_url"],
                "--management-url", state["management_url"])
-        status = json.loads(native(account, helper, "status", capture=True))
-        diagnostics = json.loads(native(account, helper, "diagnostics", "--site", state["site"],
-                                        "--summary-json", capture=True))
-        verify_native_preparation(state, selection, status, diagnostics)
+        try:
+            checks = observe_native_preparation(state, selection, account, helper)
+        except IncompleteSetup as exc:
+            installation_summary(state, account, helper, source.unobserved_management(), checks=exc.checks)
+            raise
         state["native_prepared"] = True
         atomic_json(state_path, state)
-        print(f"Native service is running. Management: {state['management_url']}")
         if state["ingress"] == "direct":
             finish_direct_ingress(state, state_path, account, helper, archive, selection)
             return
         observation = observe_management(account, helper, state["management_url"])
         state["last_management_observation"] = observation
         atomic_json(state_path, state)
-        print("Management endpoint: " + observation["state"])
+        installation_summary(state, account, helper, observation, checks=checks)
         if observation["state"] != "guest-management-verified":
-            print("The management page could not be verified. Native service preparation is retained; check the selected ingress.")
+            print("Native preparation is retained. Check the selected ingress.")
             print("Retry the guest endpoint check: " + operator_command(
                 account, helper.with_name("installer-ingress.py"), "probe-management", state["management_url"]))
-        elif observation["tls_verified"]:
-            print("The exact guest management page and HTTPS certificate were observed.")
+
+
+def reinstallable(status, selection):
+    if not status or status.get("operation_lock") != "idle":
+        return False
+    transition = status.get("pending_transition") or status.get("last_transition") or {}
+    if transition.get("artifact") != selection.sha256:
+        return False  # Never silently downgrade an installation updated since first use.
+    if transition.get("kind") == "remove":
+        return (not status.get("pending_transition") and transition["phase"] == "removed"
+                and status.get("artifact") is None)
+    return (transition.get("kind") == "apply" and
+            (transition.get("phase") == "activation_pending" or
+             bool(status.get("pending_transition") and status.get("artifact") is None)))
+
+
+def reinstall_retained(state, selection):
+    with state_lock() as path:
+        require(read_state(path) == state, "Retained installation changed; reopen achrix")
+        operator_files(state)
+        account, _, _, status = source.observe_runtime(state)
+        require(reinstallable(status, selection), "Native removal or recovery state changed; reopen achrix")
+        archive = source.operator_directory(state) / selection.name
+        helper, receipt = admit_runtime(account, archive, selection)
+        args = ("--release-receipt", receipt)
+        plan = json.loads(native(account, helper, "plan", *args, capture=True))
+        require(plan["installation"] == state["installation"] and
+                plan["candidate_artifact"] == selection.sha256 and
+                plan["selected_release"] == selection.record() and
+                plan["active_artifact"] == status["artifact"], "Reinstall plan changed; inspect native state")
+        source.show_details(plan)
+        if confirm("Apply this exact retained release without repeating site setup?"):
+            native(account, helper, "apply", *args, "--yes", "--expected-review", plan["review_digest"])
+
+
+def operator_menu(*, timeout=source.DEFAULT_NETWORK_TIMEOUT, refresh_channel=None, refresh_tag=None):
+    require(os.geteuid() == 0, "AChrix management requires an authorized root operator")
+    with state_lock() as path:
+        state = read_state(path)
+        require(state and "operator" in state, "No retained operator installation")
+        selection = source.selection_record(state["selection"])
+        require(selection.target == source.host_target(), "Retained target differs from this host")
+        identity = state["installation"]
+        require("purge" not in state, "Full uninstall pending. Run achrix --purge to review remaining work.")
+        complete_operator(state, path)
+    # No lock across interactive dispatch. Each privileged operation takes
+    # its own lock and rechecks the retained state before performing effects.
+    while True:
+        state = read_state(path)
+        if not state:
+            return
+        require(state.get("selection") == selection.record() and state.get("installation") == identity
+                and "operator" in state,
+                "Retained installation changed; reopen achrix")
+        require("purge" not in state, "Full uninstall pending. Reopen achrix to review remaining work.")
+        source.heading("AChrix / Management")
+        print("Installation: " + identity)
+        print("First-use release: " + source.safe_text(selection.tag))
+        print("Management address: " + state["management_url"])
+        prepared = state.get("native_prepared") is True
+        status = None
+        if prepared or "environment_digest" in state:
+            try:
+                if prepared:
+                    _, _, _, status = source.observe_runtime(state)
+                else:
+                    # Configuration may have succeeded before apply or site setup.
+                    account = source.existing_runtime_account(state)
+                    helper = HOME / "downloads" / ("tools-" + selection.sha256) / "host-lifecycle.py"
+                    status = source.runtime_action(account, helper, "status", capture=True)
+                    require(status["installation"] == identity, "Native installation identity differs")
+                print("Native service: " + status["service_state"])
+                print("Active artifact: " + (status.get("artifact") or "none observed"))
+                transition = status.get("pending_transition") or status.get("last_transition")
+                if transition:
+                    print(f"Native transition: {transition['kind']} / {transition['phase']}")
+            except (OSError, ValueError, KeyError, TypeError) as exc:
+                print(f"Native status unavailable: {exc}")
+        if prepared:
+            print("1. Native management (diagnostics, setup, sites, updates, capture, restore, restart, retained-data removal)")
+        if not source.first_use_complete(state):
+            if prepared:
+                print("Direct ingress pending")
+            elif "environment_digest" in state:
+                print("Configuration retained. Native activation or site setup is unconfirmed.")
+            elif "topology_digest" in state:
+                print("Database topology recorded. Configuration is incomplete.")
+            else:
+                print("First-use host preparation incomplete")
+            print("2. Resume exact setup")
+        if prepared and reinstallable(status, selection):
+            print("3. Review reinstall or activation of the retained release")
+        print("4. Review full uninstall of verified owned resources")
+        print("0. Exit")
+        choice = input(source.style("Choose an operation: ", "choice")).strip()
+        if choice in ("", "0"):
+            return
+        if choice == "4":
+            return purge_installation()
+        if choice == "1" and prepared:
+            source.existing_management(state, source.GitHub(timeout), refresh_channel or selection.channel, refresh_tag)
+        elif choice == "2" and not source.first_use_complete(state):
+            install(None, timeout=timeout, resume=state)
+        elif choice == "3" and prepared and reinstallable(status, selection):
+            reinstall_retained(state, selection)
         else:
-            print("The exact guest management page was observed; public HTTPS is not verified.")
-        print("Administrator sign-in and public site serving require separate verification.")
-        print("Management command (authorized host operator): " + management_command(account, helper))
+            print("Choose a displayed operation.")
 
 
 def main():
     os.umask(0o077)
-    parser = argparse.ArgumentParser(description=__doc__)
+    parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
     parser.add_argument("--receipt", type=Path)
+    parser.add_argument("--refresh-channel", choices=("development", "stable"))
+    parser.add_argument("--refresh-tag")
     parser.add_argument("--timeout", type=float, default=source.DEFAULT_NETWORK_TIMEOUT,
                         help="official release network inactivity timeout in seconds")
     mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--operator", action="store_true")
+    mode.add_argument("--purge", action="store_true")
     mode.add_argument("--refresh-ingress", action="store_true")
     mode.add_argument("--resume-ingress", action="store_true")
     args = parser.parse_args()
-    if args.resume_ingress and args.receipt is not None:
-        parser.error("A retained ingress recovery does not select another receipt")
-    if not args.resume_ingress and args.receipt is None:
+    if (args.refresh_channel is not None or args.refresh_tag is not None) and not (
+            args.operator and args.refresh_channel and args.refresh_tag):
+        parser.error("An explicit ingress locator requires operator mode, channel and tag")
+    retained = args.resume_ingress or args.operator or args.purge
+    if retained and args.receipt is not None:
+        parser.error("Retained operations do not select another receipt")
+    if not retained and args.receipt is None:
         parser.error("--receipt is required")
     try:
+        require(sys.stdin.isatty() and sys.stdout.isatty(), "Host preparation requires a visible interactive terminal")
         require(0 < args.timeout < float("inf"), "Choose a positive finite network timeout")
-        if args.resume_ingress or args.refresh_ingress:
+        if args.purge:
+            require(os.geteuid() == 0, "Full uninstall requires an authorized root operator")
+            purge_installation()
+        elif args.operator:
+            operator_menu(timeout=args.timeout, refresh_channel=args.refresh_channel, refresh_tag=args.refresh_tag)
+        elif args.resume_ingress or args.refresh_ingress:
             refresh_direct_ingress(args.receipt.absolute() if args.receipt else None, timeout=args.timeout)
         else:
             install(args.receipt.absolute(), timeout=args.timeout)
     except (InstallCancelled, PreviousInput) as exc:
-        print("Cancelled" + (f": {exc}" if str(exc) else "") +
-              "; retained preparation, if any, can be resumed.")
-    except (InstallError, OSError, ValueError, KeyError, TypeError, EOFError, KeyboardInterrupt) as exc:
-        raise SystemExit(f"AChrix installer: {exc}") from None
+        print("Cancelled" + (f": {source.diagnostic(exc)}" if str(exc) else "") +
+              ". Inspect retained preparation before resuming the same selection.")
+    except (EOFError, KeyboardInterrupt):
+        raise SystemExit("\nCancelled. Inspect retained state and any in-progress effects before resuming the exact release.") from None
+    except (OSError, ValueError, KeyError, TypeError, tarfile.TarError) as exc:
+        print(source.style("[FAILED] Installation paused", "error"), file=sys.stderr)
+        raise SystemExit(f"AChrix installer: {source.diagnostic(exc)}\n"
+                         "Inspect retained state and any partial effects before retrying the same selection.") from None
 
 
 if __name__ == "__main__":

@@ -32,6 +32,7 @@ sys.dont_write_bytecode = True
 spec = importlib.util.spec_from_file_location("artifact_check", Path(__file__).with_name("check-artifact.py"))
 artifact_check = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(artifact_check)
+terminal = artifact_check.release_source
 
 
 class HostError(Exception):
@@ -155,6 +156,7 @@ def systemd_path(value):
 class Installation:
     def __init__(self, root):
         self.root = root
+        self.human = False
         self.config_file = root / "host.json"
         self.releases = root / "releases"
         self.storage = root / "storage"
@@ -676,6 +678,12 @@ class Installation:
             sync_dir(self.root)
         print(json.dumps({**request, "installation": self.config["installation"], "state": "configured"}))
 
+    def report(self, record):
+        if self.human:
+            terminal.show_details(record)
+        else:
+            print(json.dumps(record, indent=2), flush=True)
+
     def preview(self, digest, plan):
         return {"installation": self.config["installation"], "service": self.unit,
                 "active_artifact": self.active(), "candidate_artifact": digest,
@@ -787,7 +795,7 @@ class Installation:
         preview["review_digest"] = hashlib.sha256(json.dumps(
             review,
             sort_keys=True, separators=(",", ":")).encode()).hexdigest()
-        print(json.dumps(preview, indent=2), flush=True)
+        self.report(preview)
         if plan_only:
             return preview
         require(yes, "Review the plan and repeat with --yes to authorize these local effects")
@@ -988,7 +996,7 @@ class Installation:
             self.start_owned(receipt["candidate"], timeout)
         receipt["phase"] = outcome
         write_json(self.last, receipt)
-        print(json.dumps(self.transition_summary(receipt), indent=2))
+        self.report(self.transition_summary(receipt))
 
     def site_operation(self, kind, site, path, operation_id, mode, timeout, sha256=None, expected_review=None, prepare_web=None):
         site, operation_id = str(uuid.UUID(site)), str(uuid.UUID(operation_id))
@@ -1036,7 +1044,7 @@ class Installation:
                 return self.transition_summary(receipt)
             if mode in ("plan", "review"):
                 preview = {**self.transition_summary(receipt), "review": receipt["review"]}
-                print(json.dumps(preview, indent=2))
+                self.report(preview)
                 if mode == "review":
                     raise HostError("Review the retained operation and repeat with --yes or --cancel")
                 return preview
@@ -1074,7 +1082,7 @@ class Installation:
                     self.finish_site_operation(receipt, timeout, "verified")
                 else:
                     require(receipt.get("outcome") == "verified", f"Retained {kind} result is not terminal")
-                    print(json.dumps(self.transition_summary(receipt), indent=2))
+                    self.report(self.transition_summary(receipt))
                 return
             require(pending, f"Retained {kind} has no verified result; inspect status")
         require(mode != "cancel", f"No exact pending {kind} to cancel")
@@ -1106,7 +1114,7 @@ class Installation:
             require(receipt["review"]["review_digest"] == review["review_digest"],
                     f"Reviewed {kind} source/target changed; inspect the retained operation")
         preview = {**self.transition_summary(receipt), "review": receipt["review"], "effects": effects}
-        print(json.dumps(preview, indent=2), flush=True)
+        self.report(preview)
         if mode == "plan":
             return preview
         require(mode == "apply", f"Review the plan and repeat with --yes to authorize the local {kind}/drain")
@@ -1115,7 +1123,7 @@ class Installation:
             require(observed["site"] == site and observed["source_installation"] == self.config["installation"]
                     and observed["capture_operation"] == operation_id and observed["path"] == str(path),
                     "Retained capture identity differs")
-            print(json.dumps({"capture_result": observed, "new_capture": False, "service_changed": False}, indent=2))
+            self.report({"capture_result": observed, "new_capture": False, "service_changed": False})
             if prepare_web is not None:
                 receipt.update({"web": prepare_web, "result": observed, "phase": "verified", "outcome": "verified"})
                 write_json(self.last, receipt)
@@ -1645,6 +1653,10 @@ class WebOperations:
             raise HostError("Unsupported retained web operation")
 
 
+class ReturnToMenu(Exception):
+    pass
+
+
 class OperatorMenu:
     """Keyboard-first protected terminal over the same installation owner.
 
@@ -1654,6 +1666,7 @@ class OperatorMenu:
 
     def __init__(self, install, site=None):
         self.install = install
+        self.install.human = True
         self.site = str(uuid.UUID(site)) if site else None
         self.inputs = {}
         self.operation_ids = {}
@@ -1679,42 +1692,70 @@ class OperatorMenu:
             return
         for index, site in enumerate(configured, 1):
             print(f"  {index}. {site}" + (" (selected)" if site == self.site else ""))
-        answer = input("Site number (Enter to keep / back): ").strip()
+        answer = self.choice("Site number (Enter to keep / back): ",
+                             [str(i) for i in range(1, len(configured) + 1)])
         if answer:
-            require(answer.isdecimal() and 1 <= int(answer) <= len(configured), "Choose a listed site number")
             self.site = configured[int(answer) - 1]
 
     def selected_site(self):
         if self.site is None:
             self.choose_site()
-        require(self.site is not None, "Select a configured site first")
+        if self.site is None:
+            raise ReturnToMenu()
         return self.site
 
-    def field(self, name, label, default=None):
-        prior = self.inputs.get(name, default)
-        answer = input(label + (f" [{prior}]" if prior else "") + " (:back to return): ")
-        if answer == ":back":
-            return None
-        value = answer or prior
-        if not value:
-            print("No value selected; returning to menu.")
-            return None
-        self.inputs[name] = value
-        return value
+    @staticmethod
+    def choice(prompt, choices):
+        while True:
+            answer = input(terminal.style(prompt, "choice")).strip().lower()
+            if answer in (":back", ":cancel"):
+                raise ReturnToMenu()
+            if not answer or answer in choices:
+                return answer
+            print(terminal.style("Choose one of the listed tasks.", "warning"))
+
+    def field(self, name, label, *, digest=False, output=False, staged=False):
+        prior = self.inputs.get(name)
+        while True:
+            prompt = label + (f" [{terminal.safe_text(prior)}]" if prior else "") + " (:back to return): "
+            answer = input(terminal.style(prompt, "choice"))
+            if answer.strip() == ":back" and digest:
+                return None
+            if answer.strip() in (":back", ":cancel"):
+                raise ReturnToMenu()
+            value = answer or prior
+            try:
+                require(value and value.strip(), "Enter a value or use :back.")
+                if digest:
+                    value = exact_digest(value.strip())
+                else:
+                    path = Path(value)
+                    if output:
+                        require(path.parent.is_dir() and not path.is_dir(), "Enter a capture file path in an existing directory.")
+                    elif not staged:
+                        require(path.is_file(), "Choose an existing file.")
+            except (HostError, OSError, ValueError) as exc:
+                print(terminal.style(terminal.diagnostic(exc), "warning"))
+                continue
+            self.inputs[name] = value
+            return value
 
     def confirm(self, prompt):
-        return input(prompt + " [y/N]: ").strip().lower() in ("y", "yes")
+        answer = terminal.confirmation_answer(prompt)
+        if answer in (":back", ":cancel"):
+            raise ReturnToMenu()
+        return answer in ("y", "yes")
 
     def home(self):
-        print("\nAChrix | Installation operations")
+        terminal.heading("AChrix / Management")
         try:
             with self.install.observation_lock() as stable:
                 self.install.load()
                 observed = self.install.observe(stable)
                 self.observed = observed
-                build = observed.get("build", {})
+                build = observed.get("build") or {}
                 print(f"Installation: {observed['installation']}")
-                print(f"Version: {build.get('version', 'not observed')}  |  Service: {observed['service_state']}")
+                print(f"Version: {terminal.safe_text(build.get('version', 'not observed'))}  |  Service: {observed['service_state']}")
                 health = "not verified"
                 if stable and observed.get("owned_loopback_listener"):
                     try:
@@ -1722,7 +1763,7 @@ class OperatorMenu:
                         health = "verified (local only)"
                     except HostError:
                         pass
-                print(f"Local health: {health}")
+                print(terminal.style(f"Local health: {health}", "ok" if health.startswith("verified") else "warning"))
                 transition = observed.get("pending_transition") or observed.get("last_transition")
                 if transition:
                     print(f"Latest operation: {transition['kind']} / {transition['phase']}")
@@ -1743,34 +1784,40 @@ class OperatorMenu:
                             address = "not registered"
                     except (HostError, OSError, ValueError, KeyError, TypeError):
                         pass
-                print(f"Management address: {address}")
+                print(terminal.style("Management address: " + terminal.safe_text(address), "heading"))
         except (HostError, OSError, ValueError, KeyError, TypeError) as exc:
             self.observed = {}
-            print(f"Status unavailable: {exc}")
-        print("  1. Setup\n  2. Sites\n  3. Status & diagnostics\n  4. Update / install")
-        print("  5. Capture / restore / transfer\n  6. Restart service\n  7. Remove (retain data)\n  0. Exit")
+            print(terminal.style("[ACTION] Status unavailable: " + terminal.diagnostic(exc), "warning"))
+        tasks = ("Setup / continue setup", "Select site", "Status & diagnostics", "Update / install",
+                 "Capture / restore / transfer", "Restart service", "Remove application (retain data and recovery)")
+        for number, task in enumerate(tasks, 1):
+            print(terminal.style(f"  {number}. ", "choice") + task)
+        print(terminal.style("  0. Exit", "choice"))
 
     def update(self):
-        choice = input("1. Trusted local release receipt  2. Local artifact and digest  (Enter to return): ").strip()
+        choice = self.choice("1. Trusted local release receipt  2. Local artifact and digest  (Enter to return): ", ("1", "2"))
         if choice not in ("1", "2"):
             return
-        archive = digest = receipt = None
         if choice == "1":
-            value = self.field("update_receipt", "Trusted release receipt")
-            if not value:
-                return
-            receipt = Path(value)
+            while True:
+                receipt = Path(self.field("update_receipt", "Trusted release receipt"))
+                try:
+                    archive, digest, release = selected_artifact(None, None, receipt)
+                    break
+                except (ValueError, KeyError, TypeError, OSError) as exc:
+                    print(terminal.style(terminal.diagnostic(exc), "warning"))
         else:
-            value = self.field("update_artifact", "Trusted local artifact")
-            if not value:
-                return
-            archive = Path(value)
-            digest = self.field("update_digest", "Expected SHA256")
-            if not digest:
-                return
-        # Read the receipt once for the reviewed candidate. The native
-        # adapter checks its actual artifact and protected configuration.
-        archive, digest, release = selected_artifact(archive, digest, receipt)
+            # A staged digest remains resumable without the original archive.
+            while True:
+                archive = Path(self.field("update_artifact", "Trusted local artifact", staged=True))
+                digest = self.field("update_digest", "Expected SHA256", digest=True)
+                if digest is None:
+                    continue
+                if (self.install.releases / digest).exists() or archive.is_file():
+                    break
+                print("No staged release for this digest. Choose an existing artifact file.")
+            release = None
+        terminal.heading("Review update / installation")
         preview = self.call(lambda: self.install.apply(archive, digest, False, 30, True, release))
         if self.confirm("Apply this exact update plan (drains the installation)"):
             self.call(lambda: self.install.apply(archive, digest, True, 30, False, release, preview["review_digest"]))
@@ -1778,7 +1825,7 @@ class OperatorMenu:
             print("Apply not requested. The admitted artifact may remain staged.")
 
     def transfer(self):
-        choice = input("1. Capture site  2. Restore independent site  (Enter to return): ").strip()
+        choice = self.choice("1. Capture site  2. Restore independent site  (Enter to return): ", ("1", "2"))
         if choice not in ("1", "2"):
             return
         kind = "capture" if choice == "1" else "restore"
@@ -1787,7 +1834,8 @@ class OperatorMenu:
         recovering = (retained and retained.get("kind") == kind and
                       (observed.get("pending_transition") or retained["phase"] == "activation_pending"))
         if recovering:
-            print("Retained operation: " + json.dumps(retained, indent=2))
+            terminal.heading("Retained operation")
+            terminal.show_details(retained)
             if not self.confirm("Review the exact retained operation"):
                 return
             site, operation = retained["site"], retained["operation_id"]
@@ -1795,19 +1843,22 @@ class OperatorMenu:
             digest = retained.get("sha256") if kind == "restore" else None
         else:
             site = self.selected_site()
-            value = self.field(f"{kind}:{site}:path", "Private capture output" if kind == "capture" else "Trusted capture bundle")
-            if not value:
-                return
-            path = Path(value).absolute()
-            digest = self.field(f"{kind}:{site}:sha", "Expected bundle SHA256") if kind == "restore" else None
-            if kind == "restore" and not digest:
-                return
+            digest = None
+            while True:
+                label = "Private capture output" if kind == "capture" else "Trusted capture bundle"
+                path = Path(self.field(f"{kind}:{site}:path", label, output=kind == "capture")).absolute()
+                if kind == "capture":
+                    break
+                digest = self.field(f"{kind}:{site}:sha", "Expected bundle SHA256", digest=True)
+                if digest:
+                    break
             key = (kind, site, str(path), digest)
             operation = self.operation_ids.setdefault(key, str(uuid.uuid4()))
         self.site = site
         preview = self.call(lambda: self.install.site_operation(kind, site, path, operation, "plan", 30, digest))
         review = preview["review"]["review_digest"]
-        answer = input("Apply / resume [a]" + (" or cancel retained intent [c]" if recovering else "") + " (Enter to return): ").strip().lower()
+        answer = self.choice("Apply / resume [a]" + (" or cancel retained intent [c]" if recovering else "")
+                             + " (Enter to return): ", ("a", "c") if recovering else ("a",))
         if answer == "a" and self.confirm("Apply the exact reviewed site operation (drains the installation)"):
             self.call(lambda: self.install.site_operation(kind, site, path, operation, "apply", 30, digest, review))
             self.operation_ids.pop((kind, site, str(path), digest), None)
@@ -1815,12 +1866,12 @@ class OperatorMenu:
             self.call(lambda: self.install.site_operation(kind, site, path, operation, "cancel", 30, digest, review))
 
     def run(self):
-        print("Protected local operator. Direct CLI commands remain available. Enter 0 to exit.")
+        print("Protected local operator. Direct CLI commands remain available. Enter 0 to exit. Use :back or :cancel to leave a task.")
         while True:
             try:
                 self.home()
-                choice = input("Choose task: ").strip()
-                if choice == "0":
+                choice = input(terminal.style("Choose task: ", "choice")).strip()
+                if choice in ("0", ":back", ":cancel"):
                     return
                 if choice == "1":
                     site = self.selected_site()
@@ -1828,7 +1879,7 @@ class OperatorMenu:
                 elif choice == "2":
                     self.choose_site()
                 elif choice == "3":
-                    print(json.dumps(self.observation(), indent=2))
+                    terminal.show_details(self.observation())
                     self.call(lambda: self.install.diagnostics(self.site))
                 elif choice == "4":
                     self.update()
@@ -1848,18 +1899,22 @@ class OperatorMenu:
                         self.call(restart)
                 elif choice == "7":
                     preview = self.call(self.install.removal_plan)
-                    print(json.dumps(preview, indent=2))
+                    terminal.heading("Review application removal")
+                    terminal.show_details(preview)
                     if self.confirm("Remove the reviewed owned artifacts from this installation"):
                         self.call(lambda: self.install.remove(True, preview["review_digest"]))
                 elif choice:
                     print("Choose one of the listed tasks.")
+            except ReturnToMenu:
+                print("Returned to management. No further changes requested.")
             except EOFError:
                 print("\nTerminal input ended. Inspect retained status before retrying any unconfirmed operation.")
                 return
             except KeyboardInterrupt:
                 print("\nInterrupted. Inspect the retained operation and actual service before retrying; no automatic retry.")
             except (HostError, OSError, ValueError, KeyError, TypeError, tarfile.TarError) as exc:
-                print(f"Operation not confirmed: {exc}\nReview Status & diagnostics; previous inputs remain available for exact retry.")
+                print(terminal.style("[FAILED] Operation not confirmed: " + terminal.diagnostic(exc), "error"))
+                print("Review Status & diagnostics before retrying. Previous inputs remain available.")
 
 
 def main():
@@ -1888,6 +1943,7 @@ def main():
         identity.add_argument("--release-receipt", type=Path,
                               help="operator-trusted receipt from official release-source fetch")
         if name == "apply":
+            operation.add_argument("--human", action="store_true", help="show a readable review")
             operation.add_argument("--yes", action="store_true")
             operation.add_argument("--expected-review", help="exact digest returned by the reviewed plan")
             operation.add_argument("--health-timeout", type=float, default=30)
@@ -1956,6 +2012,9 @@ def main():
             root.mkdir(mode=0o700, parents=True, exist_ok=True)
         root = root.resolve(strict=True)
         install = Installation(root)
+        install.human = getattr(args, "human", False)
+        if args.command in ("menu", "setup"):
+            require(sys.stdin.isatty() and sys.stdout.isatty(), "Use a visible interactive terminal for this task")
         if args.command == "menu":
             OperatorMenu(install, args.site).run()
             return
@@ -2028,7 +2087,7 @@ def main():
         print(f"AChrix: {exc}", file=sys.stderr)
         raise SystemExit(3)
     except (HostError, OSError, ValueError, KeyError, TypeError, tarfile.TarError) as exc:
-        raise SystemExit(f"Host lifecycle: {exc}") from None
+        raise SystemExit(f"Host lifecycle: {terminal.diagnostic(exc)}") from None
 
 
 if __name__ == "__main__":
