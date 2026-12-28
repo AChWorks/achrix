@@ -389,10 +389,10 @@ Bootstrap uses the same exact release resolution, byte/inventory verification an
 
 ### Guided one-command installation (installer-capable releases)
 
-For [v0.1.0-dev.3](https://github.com/AChWorks/achrix/releases/tag/v0.1.0-dev.3), use a fresh evaluation host with trusted CA certificates and curl or GNU Wget. In an interactive root terminal, change to a fresh, protected, root-owned directory before downloading the script. The shell script is pinned to the release commit. It downloads the Python launcher from `main`, then selects the exact published tag.
+For [v0.1.0-dev.4](https://github.com/AChWorks/achrix/releases/tag/v0.1.0-dev.4), use a fresh evaluation host with trusted CA certificates and curl or GNU Wget. In an interactive root terminal, change to a fresh, protected, root-owned directory before downloading the script. The shell script is pinned to the release commit. It downloads the Python launcher from `main`, then selects the exact published tag.
 
 ~~~sh
-(url=https://raw.githubusercontent.com/AChWorks/achrix/622ad53e7b8e264a57426fcd0414806cd26e7987/scripts/install.sh; if command -v curl >/dev/null; then curl -qfsSL --proto '=https' --proto-redir '=https' "$url"; else wget --no-config --https-only --max-redirect=0 -qO- "$url"; fi >achrix-install.sh) && sh achrix-install.sh --tag v0.1.0-dev.3
+(url=https://raw.githubusercontent.com/AChWorks/achrix/f2fd19833217f7279fec1cf9e4f3ab4d4894e172/scripts/install.sh; if command -v curl >/dev/null; then curl -qfsSL --proto '=https' --proto-redir '=https' "$url"; else wget --no-config --https-only --max-redirect=0 -qO- "$url"; fi >achrix-install.sh) && sh achrix-install.sh --tag v0.1.0-dev.4
 ~~~
 
 The download writes `achrix-install.sh`. The bridge downloads the complete Python launcher into a private temporary directory. It reuses a working system Python 3.11+ with TLS. Otherwise it shows the native APT simulation for `python3` on APT hosts. Review dependencies and upgrades before agreeing. Refreshing indexes after a failed simulation requires its own confirmation. Removals are disallowed. APT may ask again. Declining package installation leaves any previously approved index refresh in place. If the interpreter remains incompatible, resolve the reported prerequisite and retry. The bridge does not change release verification, provision databases or manage the installed service itself.
@@ -459,6 +459,15 @@ A failed or interrupted apply retains its exact intent; correct the diagnosed pr
 ~~~sh
 python3 scripts/host-lifecycle.py --root /protected/achrix-runtime remove --yes
 ~~~
+
+### Updating an existing guided installation
+
+Running the quick start on a prepared installation reopens management. It does not replace the installed release. Keep the original protected installer state, archive and operator command. Back up the databases, configuration, private files and Media first. Resolve any unfinished operation before selecting another release.
+
+1. As the dedicated runtime account, use the [official release helper](#official-release-source-and-standalone-bootstrap-development-adapter) to fetch the exact tag into a fresh private directory outside the managed installation tree. Do not add files to the original installer downloads. Set `stage=$(mktemp -d /var/tmp/achrix-update.XXXXXXXX)` as the runtime account and use `fetch --channel development --tag v0.1.0-dev.4 --output-dir "$stage"`. Keep the verified archive and its matching receipt together.
+2. From an interactive root terminal run `achrix`, choose **Native management**, then **Update / install** and **Trusted local release receipt**. Enter the full receipt path. Check the intended installation, artifact, migrations and service interruption before confirming.
+3. For direct HTTPS, reopen **Native management** after the update. Review the protected ingress refresh separately when offered. Standard HTTPS on port 443 can add port 80 redirects. If activation pauses, resolve the displayed listener or virtual host conflict without displacing another site, then retry the review.
+4. Check the active artifact and management sign-in. For public deployments, verify an existing published route and its assets. Local evaluation serves management only. For standard direct HTTPS, confirm the matching HTTP URL redirects to the configured HTTPS address with the path and query preserved.
 
 ### Resuming or removing an installation
 
