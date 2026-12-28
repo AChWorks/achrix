@@ -486,7 +486,10 @@ if [[ -n "${bindings[2]}" ]]; then args+=(--preview-origin "${bindings[2]%/}"); 
 # Model a returning historical link using only the disposable restored
 # fixture. The capture stays intact; registration must not treat provenance
 # matching the destination installation as current authority.
-returning_account="$(admin -At -d "$new_site" -c "SELECT min(id) FROM accounts WHERE shared_installation_id='$CONTROL_ID'::uuid")"
+# Reserve the avatar fixture for explicit foreign-account reassociation below.
+picture_account="$(cat "$FIXTURE_DIR/expected-shared-id")"
+[[ "$picture_account" =~ ^[0-9]+$ ]]
+returning_account="$(admin -At -d "$new_site" -c "SELECT min(id) FROM accounts WHERE shared_installation_id='$CONTROL_ID'::uuid AND id<>$picture_account")"
 test -n "$returning_account"
 admin -d "$new_site" -v account="$returning_account" <<'SQL' >/dev/null
 UPDATE accounts SET shared_installation_id='40000000-0000-4000-8000-000000000001'::uuid WHERE id=:'account'::bigint;
@@ -611,7 +614,13 @@ test "$(admin -At -d "$new_control" -c "SELECT session_idle_minutes FROM sites W
 test "$(admin -At -d "$new_control" -c 'SELECT count(*) FROM interactive_sessions')" = 0
 test "$(admin -At -d "$new_control" -c 'SELECT count(*) FROM shared_credentials')" = 0
 test "$(admin -At -d "$new_control" -c 'SELECT count(*) FROM shared_site_candidates')" = 0
+# The destination must resolve pictures without access to either source namespace.
+mv "$FIXTURE_DIR/a/avatars" "$d/source-pictures"
+mv "$APP_BASE_PATH/storage/avatars" "$d/source-installation-pictures"
 cargo test --locked --test web_management postgres_transferred_site -- --ignored --nocapture
+mv "$d/source-pictures" "$FIXTURE_DIR/a/avatars"
+mv "$d/source-installation-pictures" "$APP_BASE_PATH/storage/avatars"
+echo 'PASS: independent local photo, reassociated shared preset and sibling isolation'
 expect_failure restore-registered "Restore target is already registered" restore
 test "$(admin -At -d "$new_unpublished" -c 'SELECT active_generation IS NULL FROM publication_state')" = t
 test "$(admin -At -d "$new_unpublished" -c 'SELECT count(*) FROM publication_operations')" = 0

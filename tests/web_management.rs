@@ -193,6 +193,19 @@ async fn action(app: &Application, url: &str, session: &TestResponse, data: Valu
         .await
 }
 
+async fn save_picture(app: &Application, session: &TestResponse, value: &str) -> String {
+    let p = props(session);
+    let response = app
+        .post(format!("{}?action=avatar", p["address"].as_str().unwrap()))
+        .header("accept", "application/json")
+        .header("x-csrf-token", p["csrf"].as_str().unwrap())
+        .with_cookies_from(session)
+        .json(json!({"owner":p["avatar_owner"], "value":value}))
+        .await;
+    response.assert_ok();
+    response.json()["value"].as_str().unwrap().to_owned()
+}
+
 async fn login(
     app: &Application,
     address: &str,
@@ -3573,6 +3586,38 @@ async fn postgres_transfer_source() -> Result<()> {
     use uuid::Uuid;
     let app = application();
     let signed = login(&app, A, "owner", "synthetic-local-a-password", "local").await;
+    use base64::{Engine, engine::general_purpose::STANDARD};
+    let control = login(
+        &app,
+        CONTROL,
+        "owner",
+        "synthetic-control-password",
+        "local",
+    )
+    .await;
+    assert_eq!(save_picture(&app, &control, "21").await, "21");
+    let shared = login(
+        &app,
+        A,
+        "web-fixture-shared",
+        "synthetic UI shared password",
+        "shared",
+    )
+    .await;
+    assert_eq!(save_picture(&app, &shared, "17").await, "17");
+    let photo = save_picture(&app, &signed, &STANDARD.encode(vec![91u8; 128 * 128 * 3])).await;
+    assert!(photo.starts_with("data:image/jpeg;base64,"));
+    let fixture = PathBuf::from(std::env::var("FIXTURE_DIR").unwrap());
+    let root = fixture.join("a/avatars");
+    let shared_id = props(&shared)["actor"]["id"].as_str().unwrap().to_owned();
+    // Keep the expected identity outside the portable tree. Several shared accounts exist.
+    std::fs::write(fixture.join("expected-shared-id"), &shared_id)?;
+    assert_eq!(std::fs::read_to_string(root.join("1"))?, photo);
+    assert_eq!(std::fs::read_to_string(root.join(&shared_id))?, "17");
+    assert_eq!(
+        props(&page(&app, CONTROL, Some(&control)).await)["avatar"],
+        "21"
+    );
     let settings = page(
         &app,
         props(&signed)["navigation"]["settings"].as_str().unwrap(),
@@ -3819,6 +3864,11 @@ async fn postgres_transferred_site() -> Result<()> {
     )
     .await;
     assert_eq!(props(&signed)["actor"]["id"], "1");
+    let pictures = PathBuf::from(std::env::var("FIXTURE_DIR").unwrap())
+        .join("capture-proof/destination/private/avatars");
+    let photo = std::fs::read_to_string(pictures.join("1"))?;
+    assert!(photo.starts_with("data:image/jpeg;base64,"));
+    assert_eq!(props(&signed)["avatar"], photo);
     let recovered = login(
         &app,
         destination,
@@ -3947,6 +3997,7 @@ async fn postgres_transferred_site() -> Result<()> {
         "local",
     )
     .await;
+    assert_ne!(props(&sibling_admin)["avatar"], photo);
     assert_eq!(props(&sibling_admin)["actor"]["id"], "1");
 
     // No source Shared credential may be admitted merely because an old
@@ -3986,9 +4037,12 @@ async fn postgres_transferred_site() -> Result<()> {
         .unwrap()
         .to_owned();
     let selected = page(&app, &target, Some(&control)).await;
+    let expected_id = std::fs::read_to_string(
+        PathBuf::from(std::env::var("FIXTURE_DIR").unwrap()).join("expected-shared-id"),
+    )?;
     let original = app.scope(async || {
         let conn=fixture_connection(app::config::topology::Scope::parse("site:10000000-0000-4000-8000-000000000002")?)?;
-        conn.query("SELECT jsonb_build_object('id',id::text,'epoch',epoch::text,'installation',shared_installation_id::text,'credential',shared_credential_id::text) FROM accounts WHERE enabled AND local_credential_id IS NULL AND shared_installation_id IS NOT NULL ORDER BY id LIMIT 1").scalar::<Value>().await?.ok_or_else(|| laravel::Error::msg("Missing retained foreign account fixture"))
+        db::query!(conn, "SELECT jsonb_build_object('id',id::text,'epoch',epoch::text,'installation',shared_installation_id::text,'credential',shared_credential_id::text) FROM accounts WHERE enabled AND local_credential_id IS NULL AND shared_installation_id IS NOT NULL AND id={expected_id}::bigint").scalar::<Value>().await?.ok_or_else(|| laravel::Error::msg("Missing retained foreign account fixture"))
     }).await?;
     let account = props(&selected)["accounts"]
         .as_array()
@@ -4029,6 +4083,7 @@ async fn postgres_transferred_site() -> Result<()> {
     let retry = action(&app, &recovery_url, &associated, form).await;
     assert_eq!(props(&retry)["notice"], "association_retained");
     let member = login(&app, destination, new_login, password, "shared").await;
+    assert_eq!(props(&member)["avatar"], "17");
     assert_eq!(props(&member)["actor"]["id"], account["id"]);
     assert_eq!(props(&member)["actor"]["grants"], account["grants"]);
     app.scope(async || {
