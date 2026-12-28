@@ -799,6 +799,8 @@ def runtime_check(account, argv, *, missing_unit=False):
         return b"not-found"
     if result.returncode:
         reason = "check runtime permissions and user manager logs"
+        if result.stderr.strip().endswith(b": Permission denied"):
+            reason = "permission denied; check runtime permissions"
         if (argv[0] == "systemd-run" and result.returncode == 1 and
                 result.stderr.strip() == b"Failed to connect to user scope bus via local transport: No such file or directory"):
             try:

@@ -147,12 +147,14 @@ def transaction(packages, *, observer=None):
     # version from configured native packages, never a caller's APT selector.
     state, inventory = (observer or observe)([
         "dpkg-query", "-W", "-f=${Package} ${Status} ${Version}\n", "dbus*"])
-    if state != "available":
+    if state != "available" or not inventory.strip():
         raise ValueError("Cannot verify installed D-Bus packages; inspect dpkg before retry")
     version = None
     for line in inventory.splitlines():
         fields = line.split()
-        if not fields or fields[0] not in ("dbus-daemon", "dbus-user-session"):
+        if not fields or not fields[0].startswith("dbus") or len(fields) < 4:
+            raise ValueError("Cannot interpret D-Bus package inventory; inspect dpkg before retry")
+        if fields[0] not in ("dbus-daemon", "dbus-user-session"):
             continue
         if fields[1:4] in (["deinstall", "ok", "config-files"], ["unknown", "ok", "not-installed"]):
             continue
@@ -161,6 +163,8 @@ def transaction(packages, *, observer=None):
             raise ValueError("Uncertain D-Bus package state; inspect dpkg before retry")
         if fields[0] == "dbus-user-session":
             raise ValueError("User session package already installed; inspect missing user units before retry")
+        if version is not None:
+            raise ValueError("Ambiguous installed D-Bus daemon; inspect dpkg before retry")
         version = fields[4]
 
     requests = [packages]
