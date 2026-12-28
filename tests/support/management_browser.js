@@ -143,10 +143,10 @@ async function checkManagementBrowser(page, context, { management, control, publ
 
     await login(a, "synthetic-local-a-password");
     await page.getByRole("heading",{name:"Overview",exact:true}).waitFor();
-    await page.getByRole("heading",{name:"Active content",exact:true}).waitFor();
+    await page.getByRole("heading",{name:/^(Live content|Last recorded content)$/}).waitFor();
     await page.setViewportSize({width:1280,height:844});
     await page.getByRole("heading",{name:"Content by type",exact:true}).waitFor();
-    await page.getByRole("heading",{name:"Recently modified content",exact:true}).waitFor();
+    await page.getByRole("heading",{name:"Recent content",exact:true}).waitFor();
     const evidence=process.env.ACHRIX_TEST_UI_EVIDENCE_DIR;
     if(evidence)await page.screenshot({path:evidence+"/overview-en.jpg",type:"jpeg",quality:76});
     await page.locator("#interface-language").selectOption("fa");
@@ -200,19 +200,19 @@ async function checkManagementBrowser(page, context, { management, control, publ
     await page.keyboard.press("Enter");
     await page.getByRole("heading",{name:"Operations",exact:true}).waitFor();
     await page.locator("#operations-status").locator("..").getByText("Responded to this request",{exact:true}).waitFor();
-    await page.getByRole("heading",{name:"Host maintenance",exact:true}).waitFor();
-    await page.getByRole("button",{name:"Refresh status",exact:true}).click();
-    await page.getByRole("button",{name:"Refresh status",exact:true}).waitFor();
+    await page.getByRole("heading",{name:"Installation scope",exact:true}).waitFor();
+    await page.getByRole("button",{name:"Refresh",exact:true}).click();
+    await page.getByRole("button",{name:"Refresh",exact:true}).waitFor();
     const operationsPattern = url => url.searchParams.get("view")==="operations";
     const abortObservation = route => route.abort("internetdisconnected");
     await page.route(operationsPattern,abortObservation);
-    await page.getByRole("button",{name:"Refresh status",exact:true}).click();
+    await page.getByRole("button",{name:"Refresh",exact:true}).click();
     await page.getByRole("alert").filter({hasText:"Refresh was not confirmed."}).waitFor();
     await page.unroute(operationsPattern,abortObservation);
-    await page.getByRole("button",{name:"Refresh status",exact:true}).click();
-    await page.getByRole("button",{name:"Refresh status",exact:true}).waitFor();
+    await page.getByRole("button",{name:"Refresh",exact:true}).click();
+    await page.getByRole("button",{name:"Refresh",exact:true}).waitFor();
     check(await page.getByRole("alert").filter({hasText:"Refresh was not confirmed."}).count()===0,"Reconnection clears stale observation warning");
-    await page.locator("summary").filter({hasText:"Details"}).focus();
+    await page.locator("summary").filter({hasText:"Diagnostics"}).focus();
     await page.keyboard.press("Enter");
     check(await page.getByText("Site identity",{exact:true}).isVisible(),"Keyboard expands operation details");
     await page.locator("#interface-language").selectOption("fa");
@@ -312,7 +312,7 @@ async function checkManagementBrowser(page, context, { management, control, publ
     await interrupted("create-local",local,"Create account");
     await remount(local);
     const driftRow=accountRows().locator("tbody").filter({has:page.getByText(driftName,{exact:true})});
-    await driftRow.getByRole("button",{name:"Edit permissions",exact:true}).click();
+    await driftRow.getByRole("button",{name:"Manage",exact:true}).click();
     await driftRow.getByLabel("Edit drafts",{exact:true}).check();
     await driftRow.getByRole("button",{name:"Save",exact:true}).click();
     await page.getByRole("status").filter({hasText:"Permissions saved."}).waitFor();
@@ -348,7 +348,7 @@ async function checkManagementBrowser(page, context, { management, control, publ
         "Member navigation must not display administrator controls");
     await login(control, "synthetic-control-password");
     await page.getByRole("heading", {name:"Sites",exact:true}).first().waitFor();
-    const manage = page.getByRole("link", {name:"Manage",exact:true});
+    const manage = page.getByRole("link", {name:"Open",exact:true});
     check(await manage.count() === 2, "Control inventory");
     const selectSite = async index => {
         const target = await manage.nth(index).getAttribute("href");
@@ -505,7 +505,7 @@ async function checkLinkedBrowser(page, context, a, b, control) {
     await page.goto(control);
     await login(control,"owner","synthetic-control-password","local");
     const selected=page.locator("div.py-4").filter({has:page.getByText(b,{exact:true})});
-    await selected.getByRole("link",{name:"Manage",exact:true}).click();
+    await selected.getByRole("link",{name:"Open",exact:true}).click();
     await page.getByRole("button",{name:"Recover account",exact:true}).waitFor();
     await page.getByRole("button",{name:"Recover account",exact:true}).click();
     const recovery=page.locator("form").filter({has:page.getByLabel("I confirm this exact account should be connected to the selected shared identity.")});
@@ -572,7 +572,7 @@ async function checkPublicSettingsBrowser(page) {
     const selected=await state();
     check(selected.intended_revision===saved.head_revision&&selected.active_revision===before.active_revision,"Selection must not activate settings");
     await link("Review publication").click();
-    await page.getByRole("heading",{name:"Public settings and dependency changes",exact:true}).waitFor();
+    await page.getByRole("heading",{name:"Other changes",exact:true}).waitFor();
     check(await page.getByText("Browser public settings",{exact:true}).count()>0,"Review presents the selected settings difference");
     await page.getByRole("button",{name:/^(Publish now|Update now|Publish all reviewed changes)$/}).click();
     await page.locator("dialog[open] .admin-primary").click();
@@ -617,11 +617,11 @@ async function checkWorkspaceRecovery(page,context,address,replacement,password)
     base.searchParams.set("view","posts");
     base.searchParams.set("new","1");
     await page.goto(base.toString());
-    const doc=page.getByRole("textbox",{name:"Document",exact:true});
+    const doc=page.getByRole("textbox",{name:"Content",exact:true});
     await doc.waitFor();
     const title=page.getByLabel("Title",{exact:true});
     await title.fill("Workspace recovery fixture");
-    await page.getByLabel("Public route",{exact:true}).fill("/workspace-recovery-fixture");
+    await page.getByLabel("Permalink",{exact:true}).fill("/workspace-recovery-fixture");
     await doc.fill("Retained input متن فارسی");
     const tab=await context.newPage();
     try{
@@ -666,12 +666,12 @@ async function checkExplicitRevisionEditing(page, context) {
     const link=name=>page.getByRole("link",{name,exact:true});
     const button=name=>page.getByRole("button",{name,exact:true});
     const status=text=>page.getByRole("status").filter({hasText:text}).waitFor();
-    const title=page.getByLabel("Title",{exact:true}),description=page.getByLabel("Description",{exact:true});
-    const doc=page.getByRole("textbox",{name:"Document",exact:true});
+    const title=page.getByLabel("Title",{exact:true}),description=page.getByLabel("Summary",{exact:true});
+    const doc=page.getByRole("textbox",{name:"Content",exact:true});
     // Existing Tiptap text must be selected/replaced with a real keyboard
     // interaction; locator.fill can insert before the existing paragraph.
     const replaceBody=async(tab,value)=>{
-        const editor=tab.getByRole("textbox",{name:"Document",exact:true});
+        const editor=tab.getByRole("textbox",{name:"Content",exact:true});
         await editor.click();await editor.press("ControlOrMeta+a");await tab.keyboard.insertText(value);
         check((await editor.innerText()).trim()===value,"Exact body replacement: "+await editor.innerText());
     };
@@ -714,7 +714,7 @@ async function checkExplicitRevisionEditing(page, context) {
         await description.fill("Retained local description");
         await replaceBody(page,"Retained local body");
         await other.goto(address.toString());
-        await other.getByLabel("Description",{exact:true}).fill("External newer description");
+        await other.getByLabel("Summary",{exact:true}).fill("External newer description");
         await replaceBody(other,"External newer body");
         await other.getByRole("button",{name:"Save draft",exact:true}).click();
         await other.getByRole("status").filter({hasText:"Draft revision saved."}).waitFor();
@@ -756,14 +756,14 @@ async function checkExplicitRevisionEditing(page, context) {
         check(c!==a&&c!==b,"Reconciliation creates a fresh immutable revision");
         await verifyPreview("Retained local body","Original immutable body");
         await other.goto(address.toString());
-        check(await other.getByLabel("Description",{exact:true}).inputValue()==="Retained local description"&&(await other.getByRole("textbox",{name:"Document",exact:true}).innerText()).trim()==="Retained local body","Persisted reconciled input matches editor");
+        check(await other.getByLabel("Summary",{exact:true}).inputValue()==="Retained local description"&&(await other.getByRole("textbox",{name:"Content",exact:true}).innerText()).trim()==="Retained local body","Persisted reconciled input matches editor");
         // A fresh opening of the very same explicit URL is now genuinely
         // historical: it cannot edit until an explicit Restore.
         await page.goto(explicit.toString());
         await doc.waitFor();
         await page.getByText("Viewing an immutable historical revision.",{exact:false}).waitFor();
         check(await description.isDisabled()&&await button("Save draft").count()===0&&await revision()===a,"Genuine historical view is read-only");
-        await page.getByText("Advanced editing and publication",{exact:true}).click();
+        await page.getByText("Advanced",{exact:true}).click();
         await compare().click();
         await button("Restore as new draft").waitFor();
         await captureState("historical");
@@ -808,7 +808,7 @@ async function checkExplicitRevisionEditing(page, context) {
         await verifyPreview("Original immutable body","Retained local body");
         await captureState("restored");
         await other.goto(address.toString());
-        check(await other.getByLabel("Description",{exact:true}).inputValue()==="Original immutable description"&&(await other.getByRole("textbox",{name:"Document",exact:true}).innerText()).trim()==="Original immutable body","Persisted restore matches acknowledgement");
+        check(await other.getByLabel("Summary",{exact:true}).inputValue()==="Original immutable description"&&(await other.getByRole("textbox",{name:"Content",exact:true}).innerText()).trim()==="Original immutable body","Persisted restore matches acknowledgement");
         await link("Back to content").click();
         await link("Explicit revision editing fixture").waitFor();
     }finally{await other.close()}
@@ -922,19 +922,19 @@ async function checkEditorialBrowser(page, context) {
         check(JSON.stringify(await exactMediaSnapshot(original))===JSON.stringify(before),"Preview recovery preserves source history, original bytes and publication state: "+surface);
     };
     const libraryHeading=page.getByRole("heading",{name:"Media library",exact:true});
-    const uploadDialog=page.getByRole("dialog",{name:"Upload media",exact:true});
-    const openUpload=async()=>{await button("Upload media").click();await uploadDialog.waitFor()};
+    const uploadDialog=page.getByRole("dialog",{name:"Upload image",exact:true});
+    const openUpload=async()=>{await button("Upload image").click();await uploadDialog.waitFor()};
     const chooseFile=(name,bytes=Buffer.from(image,"base64"))=>uploadDialog.locator('input[type="file"]').setInputFiles({name,mimeType:"image/png",buffer:bytes});
-    const submitUpload=()=>uploadDialog.getByRole("button",{name:"Upload media",exact:true}).click();
+    const submitUpload=()=>uploadDialog.getByRole("button",{name:"Upload image",exact:true}).click();
     await libraryHeading.waitFor();
-    const opener=button("Upload media");
+    const opener=button("Upload image");
     await opener.focus();
     await opener.press("Enter");
     await uploadDialog.waitFor();
     check(await uploadDialog.evaluate(el=>el.contains(document.activeElement)),"Upload dialog contains keyboard focus");
     await page.keyboard.press("Escape");
     await uploadDialog.waitFor({state:"hidden"});
-    await page.waitForFunction(()=>document.activeElement?.textContent?.trim()==="Upload media");
+    await page.waitForFunction(()=>document.activeElement?.textContent?.trim()==="Upload image");
     check(await opener.evaluate(el=>el===document.activeElement),"Cancelling an empty upload returns focus");
     await openUpload();
     await chooseFile("editorial-browser-fixture.png");
@@ -980,8 +980,8 @@ async function checkEditorialBrowser(page, context) {
     await page.setViewportSize({width:390,height:844});
     check(await page.evaluate(()=>document.documentElement.scrollWidth<=window.innerWidth),"Media library RTL mobile overflow");
     if(mediaEvidence)await page.screenshot({path:mediaEvidence+"/media-library-fa-mobile.jpg",type:"jpeg",quality:76});
-    await page.getByRole("button",{name:"بارگذاری رسانه",exact:true}).click();
-    const faUpload=page.getByRole("dialog",{name:"بارگذاری رسانه",exact:true});
+    await page.getByRole("button",{name:"بارگذاری تصویر",exact:true}).click();
+    const faUpload=page.getByRole("dialog",{name:"بارگذاری تصویر",exact:true});
     await faUpload.waitFor();
     // A file input is a button-like native control: pointer-induced
     // programmatic focus need not match :focus-visible. Exercise actual
@@ -1002,7 +1002,7 @@ async function checkEditorialBrowser(page, context) {
     console.log("PASS: Media library native upload history, private exact source, stale-read recovery, keyboard dialog focus and Persian mobile");
     await link("Posts").click();
     await link("New post").click();
-    const doc=page.getByRole("textbox",{name:"Document",exact:true});
+    const doc=page.getByRole("textbox",{name:"Content",exact:true});
     try{await doc.waitFor({timeout:10000})}catch(error){
         console.error("Editor opening failed:",page.url(),(await page.locator("body").innerText()).slice(0,2000));
         const evidence=process.env.ACHRIX_TEST_UI_EVIDENCE_DIR;
@@ -1010,17 +1010,17 @@ async function checkEditorialBrowser(page, context) {
         throw error;
     }
     const permalink=page.locator(".admin-permalink");
-    const permalinkInput=page.getByLabel("Public route",{exact:true});
+    const permalinkInput=page.getByLabel("Permalink",{exact:true});
     await checkFieldBoundary(permalink,permalinkInput,true);
     check(await permalinkInput.inputValue()==="","Empty permalink is available");
     await page.getByLabel("Title",{exact:true}).fill("Browser editorial fixture");
-    const route=page.getByLabel("Public route",{exact:true});
+    const route=page.getByLabel("Permalink",{exact:true});
     check(await route.inputValue()==="browser-editorial-fixture","New Latin title suggests a slug");
     await route.fill("browser-editorial-fixture");
     check(await route.inputValue()==="browser-editorial-fixture","Permalink omits mandatory leading slash");
     await checkFieldBoundary(permalink,permalinkInput,true);
-    await page.getByLabel("Content language",{exact:true}).fill("fa");
-    await page.getByLabel("Content direction",{exact:true}).selectOption("rtl");
+    await page.getByLabel("Content language",{exact:true}).selectOption("fa");
+    await page.getByLabel("Text direction",{exact:true}).selectOption("rtl");
     await doc.fill("متن فارسی with English");
     const evidence=process.env.ACHRIX_TEST_UI_EVIDENCE_DIR;
     await doc.evaluate(el=>{window.achrixEditorMarker=el});
@@ -1030,7 +1030,7 @@ async function checkEditorialBrowser(page, context) {
     try{
         await page.locator("#interface-language").selectOption("fa");
         await page.waitForFunction(()=>document.documentElement.dir==="rtl");
-        const faDoc=page.getByRole("textbox",{name:"سند",exact:true});
+        const faDoc=page.getByRole("textbox",{name:"محتوا",exact:true});
         await faDoc.waitFor();
         await checkFieldBoundary(permalink,page.locator("#editorial-route"),true);
         check(await faDoc.evaluate(el=>el===window.achrixEditorMarker),"Locale change retains editor DOM");
@@ -1057,7 +1057,7 @@ async function checkEditorialBrowser(page, context) {
     await page.setViewportSize({width:390,height:844});
     check(await page.evaluate(()=>document.documentElement.scrollWidth<=window.innerWidth),"Editorial RTL content mobile overflow");
     check(await doc.getAttribute("aria-multiline")==="true","Editor accessible multiline semantics");
-    const details=page.locator("details").filter({has:page.getByLabel("Public route",{exact:true})});
+    const details=page.locator("details").filter({has:page.getByLabel("Permalink",{exact:true})});
     const summary=details.locator("summary");
     await summary.focus();
     await summary.press("Enter");
@@ -1115,18 +1115,31 @@ async function checkEditorialBrowser(page, context) {
     // history-refresh placeholder.
     await page.locator(".admin-editor-details").getByText("Draft",{exact:true}).waitFor();
     await button("Publish").click();
-    const selectionDialog=page.getByRole("dialog",{name:"Publish your saved revision"});
+    const selectionDialog=page.getByRole("dialog",{name:/^(Publish your saved revision|Publish|Update)$/});
+    // Exercise full review when dependencies drift between selection and apply.
+    // Only the post-selection read is intercepted. All mutations hit the real service.
+    const selectForReview=async()=>{
+        const select=selectionDialog.getByRole("button",{name:"Select and review",exact:true});
+        if(await select.isVisible()){await select.click();return}
+        const read=url=>url.searchParams.get("action")==="publication-review";
+        await page.route(read,async route=>{
+            const response=await route.fetch();
+            const value=await response.json();
+            await route.fulfill({response,json:{...value,dependency_digest:"changed-after-confirmation"}});
+        },{times:1});
+        await selectionDialog.locator(".admin-primary").click();
+    };
     await selectionDialog.waitFor();
     if(evidence)await page.screenshot({path:evidence+"/editor-select.jpg",type:"jpeg",quality:76});
     await selectionDialog.getByRole("button",{name:"Cancel",exact:true}).click();
     const afterCancel=await readReview(exactSave.content_id);
     check(afterCancel.intent_version===beforeSelection.intent_version&&afterCancel.active_generation===beforeSelection.active_generation,"Cancel does not select or publish");
-    await page.getByLabel("Description",{exact:true}).fill("Edited description before publication");
+    await page.getByLabel("Summary",{exact:true}).fill("Edited description before publication");
     await button("Publish").click();
     await selectionDialog.waitFor();
     const chosenRevision=new URL(await page.locator("a[href*='action=content-preview']").first().getAttribute("href")).searchParams.get("revision");
     check(chosenRevision!==new URL(preview).searchParams.get("revision"),"Publish saves unsaved changes as a new exact revision");
-    await selectionDialog.getByRole("button",{name:"Select and review",exact:true}).click();
+    await selectForReview();
     await page.getByRole("heading",{name:"Publication",exact:true}).waitFor();
     await status("The selected revision is pending publication.");
     const selected=await readReview(exactSave.content_id);
@@ -1169,21 +1182,21 @@ async function checkEditorialBrowser(page, context) {
     await link("New page").click();
     await doc.waitFor();
     await page.getByLabel("Title",{exact:true}).fill("Browser review scope page");
-    await page.getByLabel("Public route",{exact:true}).fill("browser-review-scope/page");
+    await page.getByLabel("Permalink",{exact:true}).fill("browser-review-scope/page");
     await doc.fill("A separately selected page");
     await button("Publish").click();
     await selectionDialog.waitFor();
-    await selectionDialog.getByRole("button",{name:"Select and review",exact:true}).click();
+    await selectForReview();
     await page.getByRole("heading",{name:"Publication",exact:true}).waitFor();
     const pageContent=new URL(page.url()).searchParams.get("content");
     check(!!pageContent,"Page selection carries exact navigation context");
     await link("Posts").click();
     await link("Browser editorial fixture").click();
     await doc.waitFor();
-    await page.getByLabel("Description",{exact:true}).fill("Updated alongside reviewed page");
+    await page.getByLabel("Summary",{exact:true}).fill("Updated alongside reviewed page");
     await button("Update").click();
     await selectionDialog.waitFor();
-    await selectionDialog.getByRole("button",{name:"Select and review",exact:true}).click();
+    await selectForReview();
     await page.getByRole("heading",{name:"Publication",exact:true}).waitFor();
     const multi=await readReview(exactSave.content_id);
     check(multi.pending_count===2,"Site-wide review includes both explicit selections");
@@ -1198,13 +1211,11 @@ async function checkEditorialBrowser(page, context) {
     await link("Posts").click();
     await link("Browser editorial fixture").click();
     await doc.waitFor();
-    await page.getByLabel("Description",{exact:true}).fill("Single content update");
+    await page.getByLabel("Summary",{exact:true}).fill("Single content update");
     await button("Update").click();
     await selectionDialog.waitFor();
-    await selectionDialog.getByRole("button",{name:"Select and review",exact:true}).click();
-    await page.getByRole("heading",{name:"Publication",exact:true}).waitFor();
-    await button("Update now").waitFor();
-    await button("Update now").click();
+    await selectionDialog.getByRole("button",{name:"Update now",exact:true}).waitFor();
+    check((await readReview(exactSave.content_id)).pending_count===0,"Opening a quick update must not select content");
     const exactApply=await interrupted("publication-apply",()=>page.locator("dialog[open] .admin-primary").click());
     page.once("dialog",dialog=>dialog.accept());
     await page.reload();
@@ -1222,7 +1233,7 @@ async function checkEditorialBrowser(page, context) {
     await link("New post").click();
     await doc.waitFor();
     await page.getByLabel("Title",{exact:true}).fill("Browser large document");
-    await page.getByLabel("Public route",{exact:true}).fill("/browser-large-document");
+    await page.getByLabel("Permalink",{exact:true}).fill("/browser-large-document");
     await doc.fill("Keyboard prefix");
     await doc.press("End");
     await doc.press("Enter");
@@ -1271,7 +1282,7 @@ async function checkEditorialBrowser(page, context) {
     const other=await context.newPage();
     try{
         await other.goto(savedAddress.toString());
-        await other.getByRole("textbox",{name:"Document",exact:true}).waitFor();
+        await other.getByRole("textbox",{name:"Content",exact:true}).waitFor();
         await page.getByLabel("Title",{exact:true}).fill("Uncommitted local title");
         await other.getByLabel("Title",{exact:true}).fill("Concurrent saved title");
         await other.getByRole("button",{name:"Save draft",exact:true}).click();
@@ -1288,7 +1299,7 @@ async function checkEditorialBrowser(page, context) {
         await page.getByRole("link",{name:"Concurrent saved title",exact:true}).waitFor();
         await page.goto(savedAddress.toString());
         await doc.waitFor();
-        await page.getByText("Advanced editing and publication",{exact:true}).click();
+        await page.getByText("Advanced",{exact:true}).click();
         await button("Lock editing").click();
         await status("Editing lock state updated.");
         check(await page.getByText("You hold the editing lock.",{exact:false}).count()===1,"Explicit lock ownership");
@@ -1298,7 +1309,7 @@ async function checkEditorialBrowser(page, context) {
         const historical=new URL(savedAddress);historical.searchParams.set("revision",new URL(savedPreview).searchParams.get("revision"));
         await page.goto(historical.toString());
         await doc.waitFor();
-        await page.getByText("Advanced editing and publication",{exact:true}).click();
+        await page.getByText("Advanced",{exact:true}).click();
         await button("Compare with current revision").click();
         await page.getByRole("heading",{name:"Compare with current revision",exact:true}).waitFor();
         check(await page.getByText("Current saved revision",{exact:true}).count()===1,"Comparison current snapshot");
@@ -1308,7 +1319,7 @@ async function checkEditorialBrowser(page, context) {
         check(await page.getByLabel("Title",{exact:true}).inputValue()==="Browser large document","Restore exact historical draft");
         check(new URL(await link("Preview").getAttribute("href")).searchParams.get("revision")!==historical.searchParams.get("revision"),"Restore creates new immutable revision");
         await other.goto(savedAddress.toString());
-        await other.getByRole("textbox",{name:"Document",exact:true}).waitFor();
+        await other.getByRole("textbox",{name:"Content",exact:true}).waitFor();
         await page.getByLabel("Title",{exact:true}).fill("Reconciled local title");
         await other.getByLabel("Title",{exact:true}).fill("Later concurrent title");
         await other.getByRole("button",{name:"Save draft",exact:true}).click();
@@ -1333,8 +1344,8 @@ async function checkEditorialBrowser(page, context) {
     await page.getByRole("heading",{name:"editorial-browser-fixture.png",exact:true}).waitFor();
     // The history read can render the heading before the upload button
     // becomes enabled. Keyboard input must target the settled control.
-    await page.waitForFunction(()=>Array.from(document.querySelectorAll("button")).some(b=>b.textContent?.trim()==="Upload media"&&!b.disabled));
-    await button("Upload media").focus();
+    await page.waitForFunction(()=>Array.from(document.querySelectorAll("button")).some(b=>b.textContent?.trim()==="Upload image"&&!b.disabled));
+    await button("Upload image").focus();
     await page.keyboard.press("Enter");
     await uploadDialog.waitFor();
     check(await uploadDialog.evaluate(el=>el.contains(document.activeElement)),"R179-02 keyboard opens existing asset upload");
@@ -1482,7 +1493,7 @@ async function checkPublicationDivergence(page,fixture) {
         await listRow.getByText(primary,{exact:true}).waitFor();
         await listRow.getByText("Unselected saved edits",{exact:true}).waitFor();
         await listRow.getByRole("link",{name:title,exact:true}).click();
-        await page.getByRole("textbox",{name:"Document",exact:true}).waitFor();
+        await page.getByRole("textbox",{name:"Content",exact:true}).waitFor();
         const editor=page.locator(".admin-editor-details");
         await editor.getByText(primary,{exact:true}).waitFor();
         await editor.getByText("Unselected saved edits",{exact:true}).waitFor();
@@ -1499,7 +1510,7 @@ async function checkPublicationDivergence(page,fixture) {
     await select(b);
     const c=await save(b,"Third saved revision");
     await inspect(a,b,c,"Pending update");
-    const input=page.getByLabel("Description",{exact:true});
+    const input=page.getByLabel("Summary",{exact:true});
     const retained="Unsaved local input during external change";
     await input.fill(retained);
     const preview=page.getByRole("link",{name:"Preview",exact:true});
@@ -1570,7 +1581,7 @@ async function checkEditorialRoles(context,address,editorial,users) {
         const target=new URL(address);target.searchParams.set("view","posts");target.searchParams.set("content",editorial.content);
         const response=await page.goto(target.toString());
         check(response.status()===200,"Reader can open the saved document");
-        const doc=page.getByRole("textbox",{name:"Document",exact:true});
+        const doc=page.getByRole("textbox",{name:"Content",exact:true});
         await doc.waitFor();
         check(await doc.getAttribute("contenteditable")==="false","Reader document is not editable");
         check(await page.getByRole("group",{name:"Document formatting",exact:true}).count()===0,"Reader has no editing toolbar");
@@ -1593,7 +1604,7 @@ async function checkEditorialRoles(context,address,editorial,users) {
         const create=link("New post");
         await create.focus();
         check(await create.evaluate(el=>document.activeElement===el),"Draft-only creation receives keyboard focus");
-        const doc=page.getByRole("textbox",{name:"Document",exact:true});
+        const doc=page.getByRole("textbox",{name:"Content",exact:true});
         try {
             await create.press("Enter");
             await page.waitForURL(url=>url.searchParams.get("view")==="posts"&&url.searchParams.get("new")==="1");
@@ -1604,7 +1615,7 @@ async function checkEditorialRoles(context,address,editorial,users) {
         }
         check(await page.getByRole("button",{name:"Insert image",exact:true}).count()===0,"Draft-only member has no Media picker");
         await page.getByLabel("Title",{exact:true}).fill("Browser draft-only fixture");
-        await page.getByLabel("Public route",{exact:true}).fill("/browser-draft-only-fixture");
+        await page.getByLabel("Permalink",{exact:true}).fill("/browser-draft-only-fixture");
         await doc.fill("Draft-only keyboard workflow");
         const save=page.getByRole("button",{name:"Save draft",exact:true});
         await save.focus();

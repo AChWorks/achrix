@@ -356,7 +356,7 @@ export default function Themes({p,t}:{p:{theme_view?:ThemeView;editorial_context
     {!observed&&<div className="admin-notice admin-notice-warning flex flex-wrap items-center justify-between gap-2"><p role="status">{t(observation==='refreshing'?'theme_observation_refreshing':'theme_observation_failed')}</p>{observation==='failed'&&<button type="button" className={secondary} disabled={busy} onClick={()=>void refresh()}>{t('overview_refresh')}</button>}</div>}
     {importPending&&!importOpen&&<div className="admin-notice admin-notice-warning space-y-2"><p role="status">{t('theme_uncertain')}</p><p className="break-words font-medium" dir="auto">{importPending.file.name}</p><button ref={resumeImport} type="button" className={primary} disabled={busy} onClick={()=>setImportOpen(true)}>{t('theme_resume_import')}</button></div>}
     {!workspaceOpen?<div className="space-y-4">
-      <ThemeLibrary view={view} t={t} locale={locale} busy={blocked} observed={observed} open={(theme,revision)=>void load(theme,revision??null)} copy={create} importBundle={()=>{resetFeedback();setImportOpen(true)}} refresh={()=>void refresh()} more={()=>void more(false)}/>
+      <ThemeLibrary view={view} t={t} locale={locale} busy={blocked} observed={observed} open={(theme,revision)=>void load(theme,revision??null)} copy={(theme,revision)=>navigate(destination(theme??null,revision??null,true,true))} importBundle={()=>{resetFeedback();setImportOpen(true)}} refresh={()=>void refresh()} more={()=>void more(false)}/>
     </div>:<>
       <section className={panel}>
         <button type="button" className={secondary} disabled={blocked} onClick={()=>void load(null,null,false)}><ArrowLeft size={16} className="rtl:rotate-180" aria-hidden="true"/>{t('theme_back_library')}</button>
@@ -391,7 +391,7 @@ export default function Themes({p,t}:{p:{theme_view?:ThemeView;editorial_context
           </div>
           <div className="space-y-2">
             <h3 className="font-semibold">{t('theme_files')}</h3>
-            <nav className="flex flex-wrap gap-1.5" aria-label={t('theme_files')}>{[...slots,'assets','settings'].map(file=><button key={file} type="button" aria-pressed={tab===file} className={secondary+' admin-theme-tab'} onClick={()=>setTab(file as Tab)}>{file==='assets'?t('theme_assets'):file==='settings'?t('settings'):<bdi>{file}</bdi>}</button>)}</nav>
+            <nav className="flex flex-wrap gap-1.5" aria-label={t('theme_files')}>{[...slots,'assets','settings'].map(file=><button key={file} type="button" title={file} aria-pressed={tab===file} className={secondary+' admin-theme-tab'} onClick={()=>setTab(file as Tab)}>{file==='assets'?t('theme_assets'):file==='settings'?t('settings'):<bdi dir="ltr">{file==='site.css'?'CSS':file==='site.js'?'JS':file[0].toUpperCase()+file.slice(1,-5)}</bdi>}</button>)}</nav>
           </div>
           {tab==='assets'?<div className="space-y-3">
             <p className="admin-muted text-sm">{t('theme_asset_help')}</p>

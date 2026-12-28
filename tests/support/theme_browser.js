@@ -68,7 +68,7 @@ try {
     check(await page.evaluate(()=>window.__themeNavigationMarker==="retained"),"Themes navigation preserves native document");
     check(await page.locator(".cm-editor").count()===0,"Library does not mount source editor");
     const initialAppearance=await readAppearance();
-    const active=page.getByRole("region",{name:"Recorded active appearance",exact:true});
+    const active=page.getByRole("region",{name:"Active theme",exact:true});
     if(initialAppearance.active_generation){
       const name=initialAppearance.active_revision?initialAppearance.active_theme_name:"Built-in theme";
       check((await active.innerText()).includes(name),"Library identifies exact recorded appearance");
@@ -106,9 +106,9 @@ try {
     await page.keyboard.press("Escape");
     await importDialog.waitFor({state:"hidden"});
     check(await importOpener.evaluate(el=>el===document.activeElement),"Ordinary import cancellation returns focus");
-    await button("Create draft from built-in theme").click();
+    await button("Create copy").first().click();
     await page.getByLabel("Theme name",{exact:true}).fill("Browser Theme fixture");
-    await page.getByRole("button",{name:"site.js",exact:true}).click();
+    await page.getByRole("button",{name:"JS",exact:true}).click();
     const editor=page.locator('.cm-content[aria-label="site.js"]');
     await editor.waitFor();
     check(await editor.getAttribute("dir")==="ltr","Code editor LTR");
@@ -128,7 +128,7 @@ try {
     await screenshot("themes-workspace-en");
     await button("Settings").click();
     await page.getByLabel("External resource origins",{exact:false}).fill(JSON.stringify({image:[externalOrigin]}));
-    await button("site.js").click();
+    await button("JS").click();
     await waitCode(originalScript);
     await page.getByRole("button",{name:"Assets",exact:true}).click();
     await page.getByLabel("Declared relative path").fill("assets/fixture.txt");
@@ -143,7 +143,7 @@ try {
     const first=await (await firstResponse).json();
     await waitSaved();
     await assertSaved(first);
-    await button("site.js").click();
+    await button("JS").click();
     await waitCode(originalScript);
     // A deliberate saved revision transition must create a fresh document
     // state, while ordinary edits retain CodeMirror's own history.
@@ -168,15 +168,15 @@ try {
     const direct=await context.newPage();
     try{
       check((await direct.goto(page.url())).status()===200,"Exact Theme URL direct entry");
-      await direct.getByRole("button",{name:"site.js",exact:true}).click();
+      await direct.getByRole("button",{name:"JS",exact:true}).click();
       check(await direct.locator('.cm-content[aria-label="site.js"]').textContent()===originalScript+' /* second revision */',"Direct entry resolves exact advertised revision");
       check((await direct.reload()).status()===200,"Exact Theme URL reload");
-      await direct.getByRole("button",{name:"site.js",exact:true}).click();
+      await direct.getByRole("button",{name:"JS",exact:true}).click();
       check(await direct.locator('.cm-content[aria-label="site.js"]').textContent()===originalScript+' /* second revision */',"Reload resolves same advertised revision");
     }finally{await direct.close()}
     await page.getByRole("button",{name:"Open revision",exact:true}).last().click();
     await assertSaved(first);
-    await button("site.js").click();
+    await button("JS").click();
     await waitCode(originalScript);
     await editor.press("Control+z");
     check(await readCode()===originalScript,"Historical revision cannot undo into another revision");
@@ -214,7 +214,7 @@ try {
     await openLibrary();
     await openTheme("Browser Theme fixture");
     await assertSaved(restoredRevision);
-    await button("site.js").click();
+    await button("JS").click();
     await waitCode(originalScript);
     check(await page.evaluate(()=>window.__themeNavigationMarker==="retained"),"Within-Theme destinations keep the native document");
     await screenshot("r18101-exact-destination-en");
@@ -222,17 +222,17 @@ try {
     await editor.fill("/* discarded source from previous Theme */");
     await openLibrary();
     await openTheme("Built-in theme");
-    await button("site.js").click();
+    await button("JS").click();
     await waitCode("");
-    await button("Create a draft from this theme").click();
+    await button("Create copy").first().click();
     await page.waitForURL(u=>u.searchParams.get("new")==="1");
-    await button("site.js").click();
+    await button("JS").click();
     await waitCode("");
     await editor.press("Control+z");
     check(await readCode()==="","New draft cannot undo into discarded Theme");
     await openLibrary();
     await openTheme("Browser Theme fixture");
-    await button("site.js").click();
+    await button("JS").click();
     await waitCode(originalScript);
 
     // Reuse the actual native save and exact retry flow, not a mock
@@ -297,7 +297,7 @@ try {
       address.searchParams.set("view","themes");address.searchParams.set("theme",first.theme_id);
       await other.goto(address.toString());
       await other.waitForURL(u=>u.searchParams.get("revision")===lost.revision_id);
-      await other.getByRole("button",{name:"site.js",exact:true}).click();
+      await other.getByRole("button",{name:"JS",exact:true}).click();
       await other.locator('.cm-content[aria-label="site.js"]').fill(originalScript+" /* other editor */");
       await other.getByRole("button",{name:"Save draft",exact:true}).click();
       await other.getByRole("status").filter({hasText:"Theme revision saved."}).waitFor();
@@ -481,7 +481,7 @@ async function checkReadGrantTransition(browser,ownerContext,ownerPage,saved,scr
   const actionResponse=(name)=>member.waitForResponse(r=>r.request().method()==="POST"&&new URL(r.url()).searchParams.get("action")===name);
   const grant=async(allowed,author=true)=>{
     const row=admin.locator("tbody").filter({has:admin.getByText(username,{exact:true})});
-    await row.getByRole("button",{name:"Edit permissions",exact:true}).click();
+    await row.getByRole("button",{name:"Manage",exact:true}).click();
     const form=row.locator("form");
     await form.getByLabel("Read content",{exact:true}).setChecked(allowed);
     await form.getByLabel("Author themes",{exact:true}).setChecked(author);
@@ -534,7 +534,7 @@ async function checkReadGrantTransition(browser,ownerContext,ownerPage,saved,scr
     await memberButton("Assets").click();
     await member.getByLabel("Declared relative path").fill("assets/retained-grant.txt");
     await member.getByLabel("Asset file",{exact:true}).setInputFiles({name:"retained-grant.txt",mimeType:"text/plain",buffer:Buffer.from("synthetic retained file")});
-    await memberButton("site.js").click();
+    await memberButton("JS").click();
     const changed=script+" /* retained grant transition */";
     await code().fill(changed);
     let exact,committed,interceptionFailed=false;
@@ -586,7 +586,7 @@ async function checkReadGrantTransition(browser,ownerContext,ownerPage,saved,scr
     check(JSON.parse(await member.getByLabel("Typed appearance settings",{exact:false}).inputValue()).grant_fixture==="retained","R181-03 retained unsaved settings survive history");
     await memberButton("Assets").click();
     check(await member.getByLabel("Declared relative path").inputValue()==="assets/retained-grant.txt"&&await member.getByText("retained-grant.txt",{exact:true}).isVisible(),"R181-03 retained unsubmitted File/path survive history");
-    await memberButton("site.js").click();
+    await memberButton("JS").click();
     await screenshot("r18103-save-history-en");
     const revokedPreview=await memberContext.newPage();
     try{
@@ -686,7 +686,7 @@ async function checkReadGrantTransition(browser,ownerContext,ownerPage,saved,scr
     await dialog.waitFor({state:"hidden"});
     check(await member.getByRole("heading",{name:"Browser Theme fixture",exact:true}).evaluate(el=>el===document.activeElement),"Exact import recovery focuses workspace heading");
     const importedUrl=member.url();
-    await memberButton("site.js").click();
+    await memberButton("JS").click();
     const importedSource=await code().textContent();
     await code().fill(importedSource+" /* retained only while Theme authority remains */");
     await restoreCurrent("goBack",importLibraryUrl,false);
@@ -705,7 +705,7 @@ async function checkReadGrantTransition(browser,ownerContext,ownerPage,saved,scr
     check((await (await reauthorized).json()).props.editorial_context.can_theme,"Current Theme authority deliberately restored");
     await member.getByText("Refreshing theme inventory and recorded appearance…",{exact:true}).waitFor({state:"hidden"});
     await restoreCurrent("goForward",importedUrl,false);
-    await memberButton("site.js").click();
+    await memberButton("JS").click();
     check(await code().textContent()===importedSource,"Actual Theme-author loss retires previously retained work");
     console.log("PASS R181-03: actual stale-grant history Back/Forward retains exact Save and Import, source/settings/parent/File, no stale private preview, immutable replay and actual Theme-author loss retires old retained work");
   }finally{await memberContext.close();await admin.close()}

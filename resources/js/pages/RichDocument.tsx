@@ -37,7 +37,7 @@ export default function RichDocument(p:Props){
   const editor=useEditor({
     extensions:[StarterKit.configure({code:false,codeBlock:false,strike:false,underline:false,horizontalRule:false,link:{openOnClick:false,autolink:false,HTMLAttributes:{target:null,rel:null,class:null}}}),mediaNode],
     content:p.initial,editable:p.editable,enableContentCheck:true,textDirection:'auto',
-    editorProps:{attributes:{class:'editorial-document',role:'textbox','aria-label':p.t('document'),'aria-multiline':'true'}},
+    editorProps:{attributes:{class:'editorial-document','data-hint':p.t('editor_start_writing'),'aria-placeholder':p.t('editor_start_writing'),role:'textbox','aria-label':p.t('document'),'aria-multiline':'true'}},
     onUpdate:({editor})=>p.onUpdate(editor.getJSON()),
     onTransaction:()=>setVersion(v=>v+1),
     onContentError:()=>p.onInvalid(),
@@ -45,7 +45,7 @@ export default function RichDocument(p:Props){
   useEffect(()=>{editor?.setEditable(p.editable,false)},[editor,p.editable])
   useEffect(()=>{if(editor&&p.selected&&p.editable){editor.chain().focus().insertContent({type:'mediaReference',attrs:{mediaId:p.selected.media_id,sourceRevision:p.selected.source_id,alt:p.selectedAlt}}).run();p.clearSelection()}},[editor,p.selected,p.selectedAlt,p.editable])
   if(!editor)return <p role="status">{p.t('loading_editorial')}</p>
-  const button=(label:string,Icon:LucideIcon,active:boolean|undefined,execute:()=>void)=><button type="button" key={label} aria-label={p.t(label)} title={p.t(label)} aria-pressed={active} className={'editorial-tool '+(active?'editorial-tool-active':'')} onMouseDown={e=>e.preventDefault()} onClick={execute}><Icon size={18} strokeWidth={1.8} aria-hidden="true"/></button>
+  const button=(label:string,Icon:LucideIcon,active:boolean|undefined,execute:()=>void)=><button type="button" key={label} aria-label={p.t(label)} title={p.t(label)} disabled={label==='undo'?!editor.can().undo():label==='redo'?!editor.can().redo():false} aria-pressed={active} className={'editorial-tool '+(active?'editorial-tool-active':'')} onMouseDown={e=>e.preventDefault()} onClick={execute}><Icon size={18} strokeWidth={1.8} aria-hidden="true"/></button>
   return <div data-editor-state={version} className="min-w-0">
     {p.editable&&<div className="editorial-toolbar" role="group" aria-label={p.t('formatting')}>
       <div className="editorial-tool-group">
@@ -66,7 +66,7 @@ export default function RichDocument(p:Props){
         {button('undo',Undo2,undefined,()=>editor.chain().focus().undo().run())}
         {button('redo',Redo2,undefined,()=>editor.chain().focus().redo().run())}
       </div>
-      {p.context.can_media&&<button type="button" className="editorial-tool" aria-haspopup="dialog" onClick={p.openPicker}>
+      {p.context.can_media&&<button type="button" className="editorial-tool editorial-insert" onMouseDown={e=>e.preventDefault()} aria-haspopup="dialog" onClick={p.openPicker}>
         <ImagePlus size={18} aria-hidden="true"/>{p.t('insert_media')}
       </button>}
       {showLink&&<form className="flex w-full flex-wrap gap-2 p-1" onSubmit={e=>{e.preventDefault();if(link)editor.chain().focus().extendMarkRange('link').setLink({href:link}).run();else editor.chain().focus().unsetLink().run();setShowLink(false)}}>
@@ -74,6 +74,6 @@ export default function RichDocument(p:Props){
         <button className="editorial-tool">{p.t('save')}</button><button type="button" className="editorial-tool" onClick={()=>setShowLink(false)}>{p.t('close')}</button>
       </form>}
     </div>}
-    <EditorContent dir={p.direction} editor={editor}/>
+    <EditorContent className={editor.isEmpty?'editorial-empty':''} dir={p.direction} editor={editor}/>
   </div>
 }

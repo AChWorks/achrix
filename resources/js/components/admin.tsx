@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MPL-2.0
 import {createPortal} from 'react-dom'
 import {createContext,useContext,useLayoutEffect,useRef,type ReactNode} from 'react'
-import { CircleCheck, CircleAlert, CircleMinus, CircleX } from 'lucide-react'
+import { FolderOpen, CircleCheck, CircleAlert, CircleMinus, CircleX } from 'lucide-react'
 import type { Translate } from '../language'
 import {contentState,type ContentStateInput} from './content-state'
 
@@ -33,7 +33,21 @@ export function Section({title,action,children}:{title:string;action?:ReactNode;
 }
 
 export function Empty({children}:{children:ReactNode}) {
-  return <p className="admin-empty">{children}</p>
+  return <div className="admin-empty flex flex-col items-center gap-2"><FolderOpen aria-hidden="true" size={30}/>{children}</div>
+}
+
+export function Updated({value,locale}:{value:string;locale:string}){
+  const date=new Date(value)
+  if(Number.isNaN(date.getTime()))return <time dateTime={value}>{value}</time>
+  const now=new Date(),yesterday=new Date(now)
+  yesterday.setDate(now.getDate()-1)
+  const relative=new Intl.RelativeTimeFormat(locale,{numeric:'auto'})
+  const label=date.toDateString()===now.toDateString()
+    ?relative.format(0,'day')+' · '+date.toLocaleTimeString(locale,{timeStyle:'short'})
+    :date.toDateString()===yesterday.toDateString()?relative.format(-1,'day')
+    :date.toLocaleDateString(locale,{month:'short',day:'numeric',year:date.getFullYear()===now.getFullYear()?undefined:'numeric'})
+  const full=date.toLocaleString(locale,{dateStyle:'long',timeStyle:'long'})
+  return <time dateTime={value} title={full} aria-label={full}>{label}</time>
 }
 
 export function WorkspaceFeedback({message,t}:{message:string;t:Translate}) {

@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MPL-2.0
-import {ArrowRight,FilePlus,Layers,Palette,RefreshCw,Upload} from 'lucide-react'
+import {ArrowRight,Plus,Layers,Palette,RefreshCw} from 'lucide-react'
 import {PageActions,Empty,Status,primary,secondary,panel} from './admin'
 import {formattedDate} from './content-state'
 import type {Translate} from '../language'
@@ -34,29 +34,33 @@ export function ThemeRevisionStatuses({view,theme,revision,t,head=false,observed
 
 export function ThemeLibrary({view,t,locale,busy,observed,open,copy,importBundle,refresh,more}:{
   view:ThemeView;t:Translate;locale:string;busy:boolean;observed:boolean;
-  open:(theme:string|null,revision?:string|null)=>void;copy:()=>void;importBundle:()=>void;refresh:()=>void;more:()=>void;
+  open:(theme:string|null,revision?:string|null)=>void;copy:(theme?:string|null,revision?:string|null)=>void;importBundle:()=>void;refresh:()=>void;more:()=>void;
 }){
   return <>
     <h2 tabIndex={-1} className="sr-only">{t('theme_library')}</h2>
     <PageActions>
-          <button type="button" className={secondary} disabled={busy} onClick={refresh}><RefreshCw size={16} aria-hidden="true"/>{t('overview_refresh')}</button>
-          <button type="button" className={secondary} disabled={busy} onClick={importBundle}><Upload size={16} aria-hidden="true"/>{t('theme_import_title')}</button>
-          <button type="button" className={primary} disabled={busy} onClick={copy}><FilePlus size={16} aria-hidden="true"/>{t('theme_create_builtin_copy')}</button>
+          <button type="button" className={secondary} disabled={busy} onClick={importBundle}><Plus size={16} aria-hidden="true"/>{t('theme_import_title')}</button>
+          <button type="button" className={primary} disabled={busy} onClick={()=>copy()}><Plus size={16} aria-hidden="true"/>{t('theme_create_builtin_copy')}<span className="sr-only"> · {t('theme_builtin')}</span></button>
     </PageActions>
-    <div className="admin-overview-grid">
-      <section className={panel+' space-y-3'} aria-label={t('theme_active')}>
-        <div className="flex items-start gap-3">
-          <span className="admin-icon-tile"><Palette size={20} aria-hidden="true"/></span>
-          <div className="min-w-0 space-y-1">
-            <h2 className="font-semibold">{t('theme_active')}</h2>
-            <p className="admin-muted text-sm">{t('theme_recorded_help')}</p>
+    <div className="admin-overview-grid admin-theme-library">
+      <div className="min-w-0 space-y-4">
+      <section className="admin-card" aria-label={t('theme_active')}>
+        <header className="admin-card-head"><h2>{t('theme_active')}</h2></header>
+        <div className="admin-card-pad space-y-3">
+        {observed&&view.active_generation&&<div aria-hidden="true" className="admin-theme-visual rounded-lg bg-slate-100 p-6">
+          <div className="mx-auto max-w-xs rounded bg-white p-5 shadow-sm">
+            <strong dir="auto" className="block truncate">{view.active_theme_name||t('theme_builtin')}</strong>
+            <hr className="my-3 border-slate-200"/><div className="h-2 rounded bg-slate-200"/><div className="mt-2 h-2 w-3/5 rounded bg-slate-200"/>
           </div>
-        </div>
+        </div>}
         {observed?(view.active_generation?<div className="space-y-2">
           <p className="break-words text-lg font-semibold" dir="auto">{view.active_revision===null?t('theme_builtin'):view.active_theme_name}</p>
           <Status>{t('theme_recorded_revision')}</Status>
-          <div><button type="button" className={secondary} disabled={busy} onClick={()=>open(view.active_theme_id,view.active_revision)}>{t(view.active_revision===null?'theme_open_builtin':'theme_open_recorded')}<ArrowRight size={16} aria-hidden="true" className="rtl:rotate-180"/></button></div>
+          <p className="admin-muted text-sm">{t('theme_recorded_help')}</p>
+          <div className="admin-actions"><button type="button" className={secondary} disabled={busy} onClick={()=>open(view.active_theme_id,view.active_revision)}>{t(view.active_revision===null?'theme_open_builtin':'theme_open_recorded')}<ArrowRight size={16} aria-hidden="true" className="rtl:rotate-180"/></button>
+            <button type="button" className={primary} disabled={busy} onClick={()=>copy(view.active_theme_id,view.active_revision)}><Plus size={16} aria-hidden="true"/>{t('theme_create_copy')}<span className="sr-only"> · {t('theme_active')}</span></button></div>
         </div>:<p className="admin-muted text-sm">{t('theme_no_generation')}</p>):<p className="admin-muted text-sm">{t('editor_observation_unknown')}</p>}
+        </div>
       </section>
       <section className={panel+' space-y-3'} aria-label={t('theme_selected')}>
         <div className="flex items-start gap-3">
@@ -71,7 +75,7 @@ export function ThemeLibrary({view,t,locale,busy,observed,open,copy,importBundle
       </section>
     </div>
     <section className="admin-card">
-      <header className="admin-card-head"><h2>{t('theme_saved_themes')}</h2></header>
+      <header className="admin-card-head"><h2>{t('themes')}</h2><button type="button" className="admin-button admin-ghost" disabled={busy} onClick={refresh}><RefreshCw size={16} aria-hidden="true"/>{t('overview_refresh')}</button></header>
       <ul className="divide-y divide-slate-200">
         <li className="flex flex-wrap items-center justify-between gap-3 px-4 py-4 sm:px-5">
           <div className="flex min-w-0 flex-1 items-start gap-3"><span className="admin-icon-tile"><Palette size={18} aria-hidden="true"/></span><div className="min-w-0 space-y-1"><p className="font-medium">{t('theme_builtin')}</p><ThemeRevisionStatuses view={view} theme={null} revision={null} t={t} observed={observed}/></div></div>
@@ -85,5 +89,6 @@ export function ThemeLibrary({view,t,locale,busy,observed,open,copy,importBundle
       {view.themes.items.length===0&&observed&&<Empty>{t('theme_no_custom')}</Empty>}
       {view.themes.next&&<div className="p-4"><button type="button" className={secondary} disabled={busy} onClick={more}>{t('next_page')}</button></div>}
     </section>
+    </div>
   </>
 }

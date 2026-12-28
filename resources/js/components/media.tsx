@@ -167,7 +167,7 @@ export function MediaPicker({ctx,t,locale,onSelect,close,pending,retain,unsent,s
       <p role="status">{t(busy?'loading_editorial':pending.prepare?'media_preparation_failed':'upload_uncertain')}</p>
       <div className="admin-actions"><button type="button" className={secondary} disabled={busy} onClick={()=>{setUploading(false);setError('')}}>{t('back_to_media')}</button>
         <button type="button" className={primary} disabled={busy} onClick={()=>void upload(pending)}>{t(pending.prepare?'prepare_media':'retry_exact')}</button>
-        {pending.prepare&&<button type="button" className={secondary} disabled={busy} onClick={()=>{retain(null);setError('')}}>{t('editor_cancel')}</button>}</div>
+        <button type="button" className={secondary} disabled={busy} onClick={()=>{retain(null);stage(null);setError('')}}>{t('editor_cancel')}</button></div>
     </div>:<form className="space-y-4" onSubmit={event=>{
       event.preventDefault()
       if(file&&filename.trim())void upload({media_id:crypto.randomUUID(),source_id:crypto.randomUUID(),expected_head:null,file,filename})

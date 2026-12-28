@@ -35,6 +35,7 @@ async function run(browser){
   page.setDefaultTimeout(4000)
   let populated=false
   let stallLibrary=false
+  let quick=false
   let current,applied,uploaded,uploadState,retained,selection
   const errors=[]
   page.on('pageerror',error=>{errors.push(error);console.error(error)})
@@ -64,6 +65,10 @@ async function run(browser){
         uploadState='retry'
         return route.abort()
       }
+      if(uploadState==='rejected-replay'){
+        assert.deepEqual(uploaded,retained)
+        return route.fulfill({status:422,json:{error:'invalid_upload'}})
+      }
       if(uploadState==='retry')assert.deepEqual(uploaded,retained)
       return route.fulfill({json:uploaded})
     }
@@ -85,13 +90,19 @@ async function run(browser){
     if(req.headers()['x-inertia']&&url.searchParams.get('view')==='publication'){
       return route.fulfill({headers:{'X-Inertia':'true'},json:{component:'Management',props:props('publication',current.locale),url:url.pathname+url.search,version:'test'}})
     }
-    if(action==='publication-review')return route.fulfill({json:publication})
+    if(quick&&action==='publication-review'){
+      const first={...publication,pointer_matches:true,intended_theme:null,intended_settings:null}
+      return route.fulfill({json:selection?{...first,intent_version:'new',focused_content:publication.pending.items[0]}:{...first,pending_count:0,pending:empty}})
+    }
+    if(quick&&action==='content-observation')return route.fulfill({json:{content_id:'post',head_revision:'head',publication:{active_revision:'head',intended_revision:'head',active_route:'/one'}}})
+    if(action==='publication-review')return route.fulfill({json:current.open_revision?.publication?.intended_revision?
+      {...publication,focused_content:publication.pending.items[0]}:publication})
     if(req.resourceType()!=='document')return route.abort()
     const initial={component:'Management',props:current,url:url.pathname+url.search,version:'test'}
     return route.fulfill({contentType:'text/html',body:`<!doctype html><meta charset="utf-8"><link rel="stylesheet" href="/${css}"><script data-page="app" type="application/json">${JSON.stringify(initial)}</script><div id="app"></div><script type="module" src="/${script}"></script>`})
   })
   for(const locale of ['en','fa']){
-    for(const [screen,selector] of Object.entries({login:'.admin-login',sites:'.admin-main .admin-card',overview:'.admin-metrics',accounts:'.admin-accounts',settings:'.admin-settings-groups',operations:'.admin-facts',themes:'.admin-overview-grid',media:'.admin-main h3',publication:'.admin-publication',posts:'.admin-content-table',pages:'.admin-content-table',editor:'.editorial-document'})){
+    for(const [screen,selector] of Object.entries({login:'.admin-login',sites:'.admin-main .admin-card',overview:'.admin-metrics',accounts:'.admin-accounts',settings:'.admin-settings-groups',operations:'.admin-facts',themes:'.admin-overview-grid',media:'.admin-library',publication:'.admin-publication',posts:'.admin-content-table',pages:'.admin-content-table',editor:'.editorial-document'})){
       current=props(screen==='editor'?'posts':screen,locale)
       if(screen==='login')delete current.actor
       if(screen==='sites'){
@@ -106,6 +117,19 @@ async function run(browser){
         await page.setViewportSize({width,height:900})
         assert.equal(await page.evaluate(()=>document.documentElement.dir),current.direction)
         assert.equal(await page.evaluate(()=>document.documentElement.scrollWidth),width,screen+' '+locale+' overflow at '+width)
+        if(screen==='accounts'&&width<=680)assert.ok(await page.locator('.admin-accounts').evaluate(el=>el.scrollWidth<=el.parentElement.clientWidth),'Mobile accounts must fit')
+        if(['posts','pages'].includes(screen)&&width<=680)assert.ok(await page.locator('.admin-content-table').evaluate(el=>el.scrollWidth<=el.parentElement.clientWidth),'Mobile content must not require horizontal scrolling')
+        // Owner-approved #176 v2 shell and writing surface, independent of sample copy.
+        if(screen==='editor'){
+          const dimensions=await page.evaluate(()=>{
+            const css=selector=>getComputedStyle(document.querySelector(selector))
+            return ['.admin-main','.admin-writing','.admin-editor-title','.admin-editor-grid','.admin-card'].map((selector,i)=>
+              parseFloat(css(selector)[['paddingLeft','paddingLeft','fontSize','columnGap','borderRadius'][i]]))
+          })
+          const mobile=width<=760
+          const expected=[mobile?12:width<=1050?23:30,mobile?16:32,Math.max(24,Math.min(34,width*.022)),mobile?12:18,12]
+          assert.ok(dimensions.every((x,i)=>Math.abs(x-expected[i])<.1),locale+' '+width+' editor metrics '+dimensions)
+        }
         if(process.env.ADMIN_SCREENSHOTS&&[1366,375].includes(width))await page.screenshot({path:process.env.ADMIN_SCREENSHOTS+'/'+screen+'-'+locale+'-'+width+'.png'})
       }
       if(screen==='overview'){
@@ -122,6 +146,10 @@ async function run(browser){
         await page.locator('.admin-drawer[open]').waitFor({state:'hidden'})
       }
       if(screen==='posts'){
+        await page.locator('.admin-top-actions button[aria-haspopup=dialog]').first().click()
+        await page.locator('dialog [role=status]').filter({hasText:/first publication|اولین انتشار/}).waitFor()
+        await page.keyboard.press('Escape')
+        assert.equal(applied,undefined)
         await page.locator('.admin-filter input').fill('absent')
         await page.locator('.admin-filter input').press('Enter')
         await page.locator('.admin-empty').waitFor()
@@ -132,7 +160,7 @@ async function run(browser){
         await page.locator('.admin-empty').waitFor()
       }
       if(screen==='publication'){
-        assert.match(await page.locator('.admin-publication-status').innerText(),/404|۴۰۴/)
+        assert.match(await page.locator('.admin-publication-status').innerText(),/first publication|اولین انتشار/)
         await page.locator('.admin-publication-status .admin-primary').click()
         assert.equal(applied,undefined)
         await page.keyboard.press('Escape')
@@ -185,6 +213,15 @@ async function run(browser){
       await page.keyboard.press('Escape')
       await upload('uncertain')
       await page.locator('dialog .admin-primary:not(:disabled)').waitFor()
+      uploadState='rejected-replay'
+      await page.locator('dialog .admin-primary').click()
+      await page.locator('dialog .admin-actions button:last-child:not(:disabled)').click()
+      await page.locator('dialog input[type=file]').setInputFiles({name:'replacement.png',mimeType:'image/png',buffer:Buffer.from('replacement')})
+      assert.equal(await title.inputValue(),'Draft title')
+      assert.match(await page.locator('.editorial-document').innerText(),/Unsaved text/)
+      uploadState='uncertain'
+      await page.locator('dialog .admin-primary').click()
+      await page.locator('dialog .admin-primary:not(:disabled)').waitFor()
       await page.keyboard.press('Escape')
       await page.locator('.admin-notice-warning .admin-text-link').click()
       await page.locator('dialog .admin-primary').click()
@@ -211,7 +248,7 @@ async function run(browser){
     current={...saved,editorial_context:{...ctx,can_media:false,can_edit:false,can_publish:false}}
     await page.goto(management+'?view=posts&content=post')
     await page.locator('.editorial-document').waitFor()
-    assert.equal(await page.locator('.admin-editor-title').isDisabled(),true)
+    assert.equal(await page.locator('.admin-editor-title').isEditable(),false)
     assert.equal(await page.locator('.editorial-toolbar').count(),0)
     current=saved
     selection=undefined
@@ -226,9 +263,9 @@ async function run(browser){
     assert.equal(applied,undefined)
     current={...saved,open_revision:{...saved.open_revision,publication:{active_revision:null,intended_revision:'head'}}}
     await page.goto(management+'?view=posts&content=post')
-    const reviewLink=page.locator('.admin-editor-actions a.admin-primary')
-    await reviewLink.waitFor()
-    const url=new URL(await reviewLink.getAttribute('href'))
+    await page.locator('.admin-editor-actions .admin-primary').click()
+    await page.locator('.admin-publication').waitFor()
+    const url=new URL(page.url())
     assert.equal(url.searchParams.get('view'),'publication')
     assert.equal(url.searchParams.get('revision'),'head')
     current={...props('publication',locale),publication_review:{...publication,renderer_pending:true,robots,affected_articles:1}}
@@ -238,6 +275,21 @@ async function run(browser){
     await applyAll.click()
     await page.keyboard.press('Escape')
     assert.equal(applied,undefined)
+    quick=true;current=saved;selection=undefined
+    await page.goto(management+'?view=posts&content=post')
+    await page.locator('.admin-editor-actions .admin-primary').click()
+    await page.locator('dialog[open] .admin-primary').waitFor()
+    assert.equal(selection,undefined)
+    assert.equal(applied,undefined)
+    const finished=page.waitForResponse(r=>new URL(r.url()).searchParams.get('action')==='publication-apply')
+    await page.locator('dialog[open] .admin-primary').click()
+    await finished
+    assert.equal(selection.revision_id,'head')
+    assert.equal(applied.expected_intent,'new')
+    assert.equal(applied.expected_dependencies,'dependencies')
+    assert.equal(applied.expected_generation,null)
+    await page.waitForFunction(()=>!Object.keys(sessionStorage).some(k=>k.startsWith('["achrix.publication"')))
+    quick=false;selection=undefined;applied=undefined
     console.log(locale,'admin layouts and workflows passed')
   }
   assert.deepEqual(errors,[])

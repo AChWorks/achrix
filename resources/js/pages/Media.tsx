@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MPL-2.0
 import {Link,router,usePage} from '@inertiajs/react'
 import {useEffect,useLayoutEffect,useRef,useState,type FormEvent} from 'react'
-import {ArrowLeft,Images,Layers,RefreshCw,Upload} from 'lucide-react'
+import {ArrowLeft,Images,Layers,RefreshCw,Plus} from 'lucide-react'
 import {PageActions,Empty,Status,ReviewDialog,WorkspaceFeedback,panel,primary,secondary,inputClass} from '../components/admin'
 import {MediaTile,OriginalDownload,MediaStatus,MediaPreview,fileSize,UploadFields,uploadRejected,prepareMedia,uploadMedia,type MediaUpload,imageRepresentation,readMediaHistory,type MediaItem,type MediaHistory,type CursorPage} from '../components/media'
 import type {SaveResult} from '../components/content-state'
@@ -168,7 +168,7 @@ function MediaWorkspace({p,t,cursor}:{p:Props;t:Translate;cursor:string|null}){
   const blocked=busy||!!pending||!!batch
   const number=(value:number)=>new Intl.NumberFormat(locale).format(value)
   const arrow=<ArrowLeft size={16} aria-hidden="true" className="rtl:rotate-180"/>
-  const uploadButton=<button type="button" className={primary} disabled={blocked} onClick={openUpload}><Upload size={17} aria-hidden="true"/>{t('upload_media')}</button>
+  const uploadButton=<button type="button" className={primary} disabled={blocked} onClick={openUpload}><Plus size={17} aria-hidden="true"/>{t('upload_media')}</button>
   const preparation=(item:MediaItem)=>!imageRepresentation(item)&&<button type="button" className={secondary} disabled={blocked} onClick={()=>void retry(item)}><RefreshCw size={15} aria-hidden="true"/>{t('prepare_media')}</button>
   const versionTile=(item:MediaItem)=><MediaTile key={item.source_id} ctx={ctx} item={item} t={t} locale={locale} detail>
     <OriginalDownload ctx={ctx} item={item} t={t}/>{preparation(item)}
@@ -242,14 +242,14 @@ function MediaWorkspace({p,t,cursor}:{p:Props;t:Translate;cursor:string|null}){
       <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 xl:grid-cols-3">{history.versions.items.filter(item=>item.source_id!==history.head_revision).map(versionTile)}</div>
       {history.versions.items.every(item=>item.source_id===history.head_revision)&&!history.versions.next&&<Empty>{t('media_no_earlier_versions')}</Empty>}
       {history.versions.next&&<button type="button" className={secondary} disabled={blocked} onClick={()=>void refreshVersions(history.versions.next!)}>{t('next_page')}</button>}
-    </section>:!asset&&<section className="space-y-3" aria-label={t('media_library')}>
+    </section>:!asset&&<section className="admin-library space-y-3" aria-label={t('media_library')}>
       {libraryBusy&&<p role="status" className="admin-notice text-sm">{t('loading_editorial')}</p>}
       {libraryError&&<div className="admin-notice admin-notice-warning space-y-2" role="status"><p>{t(libraryError)}</p>{library&&<p>{t('media_previous_list')}</p>}<button type="button" className={secondary} disabled={libraryBusy} onClick={()=>void refreshLibrary()}>{t('overview_refresh')}</button></div>}
       {library&&library.items.length>0&&<div className="admin-media-grid">{library.items.map(item=><MediaTile key={item.media_id} ctx={ctx} item={item} t={t} locale={locale}>
         <button type="button" className={secondary} disabled={blocked} onClick={()=>void openAsset(item)}><Layers size={16} aria-hidden="true"/>{t('media_manage')}</button>
         <OriginalDownload ctx={ctx} item={item} t={t}/>{preparation(item)}
       </MediaTile>)}</div>}
-      {!libraryBusy&&!libraryError&&library?.items.length===0&&<div className={panel+' flex flex-col items-center gap-3 py-10 text-center'}><Images size={32} className="admin-muted" aria-hidden="true"/><h3 className="font-semibold">{t('media_empty')}</h3><p className="admin-muted text-sm">{t('media_help')}</p></div>}
+      {!libraryBusy&&!libraryError&&library?.items.length===0&&<div className={panel+' flex flex-col items-center gap-3 py-10 text-center'}><Images size={32} className="admin-muted" aria-hidden="true"/><h3 className="font-semibold">{t('media_empty')}</h3><p className="admin-muted text-sm">{t('media_help')}</p><button type="button" className={primary} disabled={blocked} onClick={openUpload}><Plus size={17} aria-hidden="true"/>{t('upload_media')}<span className="sr-only"> · {t('media_library')}</span></button></div>}
       {library?.next&&<Link className={secondary} href={address(ctx,{view:'media',after:library.next})}>{t('next_page')}</Link>}
       {cursor&&<Link className={secondary} href={address(ctx,{view:'media'})}>{t('media_first_page')}</Link>}
     </section>}
