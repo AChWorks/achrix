@@ -220,6 +220,25 @@ pub(super) fn promote(
     expected: &str,
     size: i64,
 ) -> Result<()> {
+    link_durable(root, staged, key, |actual, created| {
+        if created {
+            return Ok(());
+        }
+        let (digest, count) = digest_file(actual)?;
+        if digest != expected || count != size {
+            return Err(Error::msg("Retained Media bytes do not match exact source"));
+        }
+        Ok(())
+    })
+}
+
+/// Reconcile a pre-existing name before syncing the file and its ancestors.
+pub(super) fn link_durable(
+    root: &Path,
+    staged: &Path,
+    key: &Path,
+    verify: impl FnOnce(&Path, bool) -> Result<()>,
+) -> Result<()> {
     let path = root.join(key);
     let parent = path
         .parent()
@@ -229,13 +248,9 @@ pub(super) fn promote(
         return Err(Error::msg("Invalid Media destination root"));
     }
     match fs::hard_link(staged, &path) {
-        Ok(()) => {}
+        Ok(()) => verify(&path, true)?,
         Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
-            let actual = verified_file(root, key)?;
-            let (digest, count) = digest_file(&actual)?;
-            if digest != expected || count != size {
-                return Err(Error::msg("Retained Media bytes do not match exact source"));
-            }
+            verify(&verified_file(root, key)?, false)?;
         }
         Err(e) => return Err(e.into()),
     }
@@ -283,7 +298,8 @@ fn reuse_existing(
     size: i64,
 ) -> Result<()> {
     let path = verified_file(root, candidate)?;
-    if digest_file(&path)? != (digest.to_owned(), size) {
+    // Compatible admission verifies this candidate under the object lock.
+    if domain.is_none() && digest_file(&path)? != (digest.to_owned(), size) {
         return Err(Error::msg("Retained Media reuse candidate digest mismatch"));
     }
     admit(domain, root, &path, key, digest, size)

@@ -94,6 +94,15 @@ impl Queries {
             self.total,
             self.statements.len()
         );
+        assert_eq!(self.count("INSERT INTO publication_nodes"), 1);
+        assert_eq!(self.count("INSERT INTO publication_edges"), 1);
+        assert!(
+            self.statements
+                .keys()
+                .any(|sql| sql.contains("INSERT INTO publication_nodes")
+                    && sql.contains("INSERT INTO publication_edges")),
+            "one graph write"
+        );
         assert_eq!(revisions, 1, "one native stream for selected revisions");
         assert!(
             representations <= 1,

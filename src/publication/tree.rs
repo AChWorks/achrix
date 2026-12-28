@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MPL-2.0
 //! Sparse immutable filesystem generations. Only touched hash-prefix nodes
-//! are copied; untouched subtrees and files retain their identity. The caller
+//! are copied; untouched files share inodes where link counts permit. The caller
 //! owns SQL intent/activation/reclamation and the verified public root.
 use crate::digest::bytes as digest_bytes;
 use flate2::{Compression, bufread::GzDecoder, write::GzEncoder};
@@ -245,10 +245,11 @@ pub struct Work {
     pub directories: u64,
     pub entries_read: u64,
     pub links: u64,
+    pub reused_records: u64,
     pub files: u64,
     pub bytes: u64,
 }
-#[derive(Debug)]
+#[derive(Debug, serde::Serialize)]
 pub struct Node {
     pub id: Uuid,
     pub children: BTreeMap<String, Uuid>,
@@ -455,8 +456,9 @@ impl Tree {
                 // An interruption may still leave unrecorded nodes for safe
                 // host maintenance; never guess at active/other stage nodes.
                 for node in nodes.iter().rev() {
-                    let _ = self.remove_node(node.id);
+                    let _ = self.unlink_node(node.id);
                 }
+                let _ = sync_directory(&self.objects());
                 Err(error)
             }
         }
@@ -502,29 +504,36 @@ impl Tree {
                         return Err(invalid());
                     }
                     if !affected.contains(hash) {
-                        fs::hard_link(entry.path(), path.join(name))?;
-                        work.links += 1;
-                    }
-                }
-                for change in changes {
-                    let key = old.join(format!("{}.record", change.hash));
-                    match fs::read(&key) {
-                        Ok(bytes) => {
-                            if parse_record(&bytes)?.0 != change.key {
-                                return Err(Error::msg("Publication route digest collision"));
-                            }
+                        let source = entry.path();
+                        let dest = path.join(name);
+                        if link_public(&source, &dest)? {
+                            work.links += 1;
+                        } else {
+                            copy_saturated(&source, &dest, work)?;
                         }
-                        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-                        Err(e) => return Err(e.into()),
                     }
                 }
             }
             for change in changes {
-                write_bytes(
-                    &path.join(format!("{}.record", change.hash)),
-                    &record_bytes(change)?,
-                    work,
-                )?;
+                let name = format!("{}.record", change.hash);
+                let record = record_bytes(change)?;
+                let destination = path.join(&name);
+                let reused = if let Some(old) = old {
+                    reuse_record(
+                        &self.node(old).join(name),
+                        &destination,
+                        &change.key,
+                        &record,
+                    )?
+                } else {
+                    false
+                };
+                if reused {
+                    work.links += 1;
+                    work.reused_records += 1;
+                } else {
+                    write_bytes(&destination, &record, work)?;
+                }
                 let suffix = change.artifact.suffix()?;
                 let dest = path.join(format!("{}.{suffix}", change.hash));
                 match &change.artifact {
@@ -611,7 +620,23 @@ impl Tree {
 
     /// Only called for nodes with no remaining owning references after
     /// serving readers have been quiesced. Never follows subtree symlinks.
-    pub(crate) fn remove_node(&self, id: Uuid) -> Result<()> {
+    pub(crate) fn remove_nodes(&self, ids: impl IntoIterator<Item = Uuid>) -> Result<usize> {
+        let mut removed = 0;
+        let result = ids.into_iter().try_for_each(|id| {
+            self.unlink_node(id)?;
+            removed += 1;
+            Ok::<_, Error>(())
+        });
+        // A crash before this barrier leaves only unreferenced nodes for
+        // the next offline sweep. Flush prior removals even on partial error.
+        if removed > 0 {
+            sync_directory(&self.objects())?;
+        }
+        result?;
+        Ok(removed)
+    }
+
+    fn unlink_node(&self, id: Uuid) -> Result<()> {
         let path = self.node(id);
         match fs::symlink_metadata(&path) {
             Ok(meta) if meta.is_dir() && !meta.file_type().is_symlink() => {
@@ -623,7 +648,6 @@ impl Tree {
                     fs::remove_file(entry.path())?;
                 }
                 fs::remove_dir(&path)?;
-                sync_directory(&self.objects())?;
                 Ok(())
             }
             Ok(_) => Err(invalid()),
@@ -663,17 +687,67 @@ impl Tree {
     }
 }
 
+// The immutable record contains the exact route, type and optional policy
+// or redirect, independent of its body. Never infer equality from its hash.
+fn reuse_record(source: &Path, dest: &Path, key: &[u8], record: &[u8]) -> Result<bool> {
+    let prior = match fs::read(source) {
+        Ok(bytes) => bytes,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(false),
+        Err(e) => return Err(e.into()),
+    };
+    if parse_record(&prior)?.0 != key {
+        return Err(Error::msg("Publication route digest collision"));
+    }
+    if prior != record {
+        return Ok(false);
+    }
+    let metadata = fs::symlink_metadata(source)?;
+    if !metadata.is_file() || metadata.mode() & 0o7777 != 0o644 {
+        return Ok(false);
+    }
+    link_public(source, dest)
+}
+
+// Only link-count exhaustion permits materializing an independent public file.
+fn link_public(source: &Path, dest: &Path) -> Result<bool> {
+    match fs::hard_link(source, dest) {
+        Ok(()) => Ok(true),
+        Err(e) if e.kind() == io::ErrorKind::TooManyLinks => Ok(false),
+        Err(e) => Err(e.into()),
+    }
+}
+
+// Unchanged neighbors in a touched leaf may be large. Stream the immutable
+// public file into the new stage and sync it before publishing its directory.
+fn copy_saturated(source: &Path, dest: &Path, work: &mut Work) -> Result<()> {
+    let metadata = fs::symlink_metadata(source)?;
+    if !metadata.is_file() || metadata.mode() & 0o7777 != 0o644 {
+        return Err(invalid());
+    }
+    let mut input = fs::File::open(source)?;
+    let mut output = fs::File::create_new(dest)?;
+    let bytes = io::copy(&mut input, &mut output)?;
+    if bytes != metadata.len() {
+        return Err(invalid());
+    }
+    finish_public_file(output, bytes, work)
+}
+
+fn finish_public_file(file: fs::File, bytes: u64, work: &mut Work) -> Result<()> {
+    file.set_permissions(fs::Permissions::from_mode(0o644))?;
+    file.sync_all()?;
+    work.files += 1;
+    work.bytes += bytes;
+    Ok(())
+}
+
 fn write_bytes(path: &Path, data: &[u8], work: &mut Work) -> Result<()> {
     let mut file = fs::OpenOptions::new()
         .write(true)
         .create_new(true)
         .open(path)?;
     file.write_all(data)?;
-    file.set_permissions(fs::Permissions::from_mode(0o644))?;
-    file.sync_all()?;
-    work.files += 1;
-    work.bytes += data.len() as u64;
-    Ok(())
+    finish_public_file(file, data.len() as u64, work)
 }
 // This is a codec selection heuristic, not a request/content size limit.
 // Avoid adding an inode and fsync for marginal savings or duplicating a
@@ -734,11 +808,7 @@ fn write_gzip(
             file
         }
     };
-    file.set_permissions(fs::Permissions::from_mode(0o644))?;
-    file.sync_all()?;
-    work.files += 1;
-    work.bytes += compressed;
-    Ok(())
+    finish_public_file(file, compressed, work)
 }
 
 fn copy_verified_file(
@@ -759,11 +829,7 @@ fn copy_verified_file(
     if actual != digest || count != bytes {
         return Err(Error::msg("Publication source file digest mismatch"));
     }
-    output.set_permissions(fs::Permissions::from_mode(0o644))?;
-    output.sync_all()?;
-    work.files += 1;
-    work.bytes += count as u64;
-    Ok(())
+    finish_public_file(output, count as u64, work)
 }
 
 #[cfg(test)]
@@ -830,6 +896,57 @@ mod tests {
     }
 
     #[test]
+    fn saturated_public_copy_is_independent_and_exclusive() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let src = tmp.path().join("body");
+        let dest = tmp.path().join("copy");
+        let mut work = Work::default();
+        write_bytes(&src, b"public", &mut Work::default())?;
+        copy_saturated(&src, &dest, &mut work)?;
+        assert_ne!(fs::metadata(&src)?.ino(), fs::metadata(&dest)?.ino());
+        assert_eq!(fs::metadata(&dest)?.mode() & 0o7777, 0o644);
+        assert!(copy_saturated(&src, &dest, &mut work).is_err());
+        let alias = tmp.path().join("alias");
+        symlink(&src, &alias)?;
+        assert!(copy_saturated(&alias, &tmp.path().join("bad"), &mut work).is_err());
+        fs::remove_file(src)?;
+        assert_eq!(fs::read(dest)?, b"public");
+        assert_eq!((work.files, work.bytes, work.links), (1, 6, 0));
+        Ok(())
+    }
+
+    #[test]
+    fn record_reuse_requires_exact_payload_and_survives_retirement() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let tree = Tree::new(tmp.path().into())?;
+        let changes = |url: &str| {
+            BTreeMap::from([
+                ("/page".into(), Artifact::Html(b"body".to_vec())),
+                ("/alias".into(), Artifact::Redirect(url.into())),
+            ])
+        };
+        let first = tree.stage(None, changes("https://example.org/a"))?;
+        let next = tree.stage(Some(first.root), changes("https://example.org/b"))?;
+        assert_eq!(next.work.reused_records, 1);
+        assert_eq!(
+            tree.retained_artifact(first.root, "/alias")?,
+            RetainedArtifact::Redirect("https://example.org/a".into())
+        );
+        assert_eq!(
+            tree.retained_artifact(next.root, "/alias")?,
+            RetainedArtifact::Redirect("https://example.org/b".into())
+        );
+        let retired = first.nodes.iter().map(|node| node.id).collect::<Vec<_>>();
+        assert_eq!(tree.remove_nodes(retired.iter().copied())?, retired.len());
+        tree.reachable([next.root])?;
+        assert_eq!(
+            fs::read(tree.artifact_path(next.root, "/page", "html")?)?,
+            b"body"
+        );
+        Ok(())
+    }
+
+    #[test]
     fn optional_gzip_is_exact_incremental_and_verified() -> Result<()> {
         let tmp = tempfile::tempdir()?;
         let tree = Tree::new(tmp.path().into())?;
@@ -892,6 +1009,12 @@ mod tests {
             BTreeMap::from([("/article".into(), Artifact::Html(changed.clone()))]),
         )?;
         let second_body = tree.artifact_path(second.root, "/article", "html")?;
+        assert_eq!(second.work.reused_records, 1);
+        assert_eq!(second.work.files, 2);
+        assert_eq!(
+            fs::metadata(first_body.with_extension("record"))?.ino(),
+            fs::metadata(second_body.with_extension("record"))?.ino()
+        );
         let second_gzip = gzip_path(&second_body, "html");
         assert_ne!(
             fs::metadata(&first_gzip)?.ino(),
