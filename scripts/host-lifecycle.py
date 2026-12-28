@@ -32,6 +32,7 @@ sys.dont_write_bytecode = True
 spec = importlib.util.spec_from_file_location("artifact_check", Path(__file__).with_name("check-artifact.py"))
 artifact_check = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(artifact_check)
+terminal = artifact_check.release_source
 
 
 class HostError(Exception):
@@ -60,15 +61,39 @@ def sync_dir(path):
         os.close(fd)
 
 
+def native_scratch(root):
+    lock = root / ".host.lock"
+    meta = lock.lstat()
+    require(stat.S_ISREG(meta.st_mode) and meta.st_uid == os.getuid() and meta.st_nlink == 1,
+            "Unexpected native lock identity")
+    return tuple(root / name for name in terminal.native_scratch_names(meta))
+
+
 def write_atomic(path, data):
-    with tempfile.NamedTemporaryFile(dir=path.parent, prefix=".achrix-pending-", delete=False) as stream:
+    # All installation writes run under the native lock, including receipt
+    # writes in nested release slots. Never leave temporary files in a slot.
+    root = path.parents[2] if path.name == "receipt.json" and path.parent.parent.name == "releases" else path.parent
+    if os.path.lexists(root / ".host.lock"):
+        temp, _ = native_scratch(root)
+        if os.path.lexists(temp):
+            meta = temp.lstat()
+            require(stat.S_ISREG(meta.st_mode) and meta.st_uid == os.getuid()
+                    and stat.S_IMODE(meta.st_mode) == 0o600 and meta.st_nlink == 1,
+                    "Unsafe pending native write")
+            temp.unlink()
+        stream = os.fdopen(os.open(temp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "wb")
+    else:
+        stream = tempfile.NamedTemporaryFile(dir=path.parent, delete=False)
         temp = Path(stream.name)
+    with stream:
         try:
             stream.write(data)
             stream.flush()
             os.fsync(stream.fileno())
             os.replace(temp, path)
             sync_dir(path.parent)
+            if root != path.parent:
+                sync_dir(root)
         finally:
             temp.unlink(missing_ok=True)
 
@@ -108,6 +133,37 @@ def owned_dir(path):
     meta = path.stat()
     require(meta.st_uid == os.getuid() and not meta.st_mode & 0o022,
             f"Directory must be controlled by the selected service user: {path}")
+
+
+def release_inventory(slot):
+    """Record exact relative names without following the external storage link."""
+    entries = {}
+
+    def visit(directory):
+        for path in directory.iterdir():
+            name = path.relative_to(slot).as_posix()
+            meta = path.lstat()
+            identity = [meta.st_dev, meta.st_ino, meta.st_mode]
+            if stat.S_ISDIR(meta.st_mode):
+                visit(path)
+            elif stat.S_ISREG(meta.st_mode):
+                identity.append(sha(path))
+            else:
+                require(stat.S_ISLNK(meta.st_mode) and name == "tree/storage",
+                        f"Unexpected release entry: {path}")
+                identity.append(os.readlink(path))
+            entries[name] = identity
+
+    visit(slot)
+    return entries
+
+
+def check_release_inventory(slot, expected, *, detached):
+    observed = release_inventory(slot)
+    require(isinstance(expected, dict) and (detached or observed == expected)
+            and all(expected.get(name) == identity for name, identity in observed.items()),
+            f"Release contents changed during removal: {slot}")
+    return observed
 
 
 def disjoint(a, b):
@@ -155,10 +211,12 @@ def systemd_path(value):
 class Installation:
     def __init__(self, root):
         self.root = root
+        self.human = False
         self.config_file = root / "host.json"
         self.releases = root / "releases"
         self.storage = root / "storage"
         self.current = root / "current"
+        self.staging = root / "staging.json"
         self.pending = root / "transition.json"
         self.last = root / "last-transition.json"
         self.config = None
@@ -248,7 +306,8 @@ class Installation:
         if self.config_file.exists():
             require(read_json(self.config_file) == config, "Retained host configuration differs; no changes made")
         else:
-            require(set(p.name for p in self.root.iterdir()) <= {".host.lock"},
+            scratch, _ = native_scratch(self.root)
+            require(set(p.name for p in self.root.iterdir()) <= {".host.lock", scratch.name},
                     "Select a dedicated empty host artifact directory; unrelated files are not adopted")
             write_json(self.config_file, config)
         # The durable exact configuration precedes creation of its owned
@@ -323,8 +382,55 @@ class Installation:
         self.release(digest, verify=False)
         return digest
 
+    def recover_stage(self, *, preview=False):
+        """Under the native lock, reclaim only the recorded private extraction workspace."""
+        if not os.path.lexists(self.staging):
+            return
+        record = read_json(private_file(self.staging))
+        require(isinstance(record, dict) and isinstance(record.get("name"), str)
+                and re.fullmatch(r"\.achrix-stage-[a-f0-9]{32}", record["name"]),
+                "Invalid native staging journal")
+        slot = self.releases / record["name"]
+        if os.path.lexists(slot):
+            owned_dir(slot)
+            meta = slot.lstat()
+            creating = "identity" not in record
+            require(stat.S_IMODE(meta.st_mode) == 0o700 and
+                    (not any(slot.iterdir()) if creating else [meta.st_dev, meta.st_ino] == record["identity"]),
+                    "Native staging identity changed")
+            if creating:
+                record["identity"] = [meta.st_dev, meta.st_ino]
+            # Only extraction paths from the admitted archive may survive.
+            entries = release_inventory(slot)
+            files = set(record.get("files", []))
+            folders = {str(parent) for name in files for parent in Path(name).parents}
+            for name, identity in entries.items():
+                head, _, tail = name.partition("/")
+                if head in ("tree", record.get("temporary")):
+                    valid = (tail in files if stat.S_ISREG(identity[2]) else
+                             stat.S_ISDIR(identity[2]) and (tail in folders or not tail))
+                    valid |= name == "tree/storage" and stat.S_ISLNK(identity[2]) and identity[3] == str(self.storage)
+                else:
+                    valid = stat.S_ISREG(identity[2]) and (name == "receipt.json" or
+                            re.fullmatch(r"\.achrix-pending-[a-z0-9_]{8}", name))
+                require(valid, f"Unexpected staging material: {name}")
+            if preview:
+                return record
+            for name, identity in entries.items():
+                path = slot / name
+                path.rmdir() if stat.S_ISDIR(identity[2]) else path.unlink()
+            slot.rmdir()
+        if preview:
+            return record
+        # A completed rename leaves only the journal. Never clean the
+        # published digest path, even if it has the recorded inode.
+        sync_dir(self.releases)
+        self.staging.unlink()
+        sync_dir(self.root)
+
     def stage(self, archive, digest, release=None):
         digest = exact_digest(digest)
+        self.recover_stage()
         destination = self.releases / digest
         if destination.exists() or destination.is_symlink():
             tree, build = self.release(digest)
@@ -340,11 +446,22 @@ class Installation:
                     receipt["selected_release"] = release.record()
                     write_json(receipt_path, receipt)
             return tree, build
-        with tempfile.TemporaryDirectory(prefix=".achrix-stage-", dir=self.releases) as tmp:
-            slot = Path(tmp) / "slot"
-            slot.mkdir(mode=0o700)
+        slot = self.releases / (".achrix-stage-" + uuid.uuid4().hex)
+        require(not os.path.lexists(slot), "Staging path already occupied")
+        write_json(self.staging, {"name": slot.name})
+        slot.mkdir(mode=0o700)
+        meta = slot.lstat()
+        try:
+            record = {"name": slot.name, "identity": [meta.st_dev, meta.st_ino]}
+            write_json(self.staging, record)
+        except Exception:
+            slot.rmdir()
+            raise
+        try:
             tree = slot / "tree"
-            build = artifact_check.verify(archive, digest, tree)
+            def admit(temporary, names):
+                write_json(self.staging, {**record, "temporary": temporary, "files": sorted(names)})
+            build = artifact_check.verify(archive, digest, tree, before_extract=admit)
             if release is not None:
                 release_module().verify_build(build, release)
                 require(release.sha256 == digest, "Selected release differs from staged artifact")
@@ -365,7 +482,8 @@ class Installation:
             write_json(slot / "receipt.json", receipt)
             require(not destination.exists(), "Release appeared during staging; inspect the retained target")
             os.rename(slot, destination)
-            sync_dir(self.releases)
+        finally:
+            self.recover_stage()
         return self.release(digest, verify=False)
 
     def argv(self, tree, *, port=None):
@@ -388,6 +506,10 @@ class Installation:
             argv += [f"ACHRIX_MIGRATION_TARGET={migration}", "ACHRIX_OFFLINE_MIGRATION=1",
                      f"ACHRIX_EXPECT_TOPOLOGY_REVISION={topology_revision}",
                      f"ACHRIX_EXPECT_DATABASE_IDENTITY={database_identity}"]
+        if "NO_COLOR" in os.environ or os.environ.get("TERM") in (None, "", "dumb"):
+            # Native messages and interactive prompt widgets use different
+            # color controls. Neither inherits the caller's environment via systemd.
+            argv += ["NO_COLOR=1", "CLICOLOR=0", "CLICOLOR_FORCE=0"]
         argv += [str(tree / "achrix"), *args]
         return run(["systemd-run", "--user", "--quiet", "--wait", "--collect", "--expand-environment=no",
                     "--pty" if interactive else "--pipe", f"--unit={self.maintenance_unit}",
@@ -528,11 +650,14 @@ class Installation:
 
     def switch(self, digest):
         self.active()
-        with tempfile.TemporaryDirectory(prefix=".achrix-link-", dir=self.root) as tmp:
-            link = Path(tmp) / "current"
-            link.symlink_to(Path("releases") / digest / "tree", target_is_directory=True)
-            os.replace(link, self.current)
-            sync_dir(self.root)
+        _, link = native_scratch(self.root)
+        target = Path("releases") / exact_digest(digest) / "tree"
+        if os.path.lexists(link):
+            require(link.is_symlink() and link.readlink() == target, "Unrecognized pending artifact switch")
+        else:
+            link.symlink_to(target, target_is_directory=True)
+        os.replace(link, self.current)
+        sync_dir(self.root)
 
     def available_port(self):
         try:
@@ -676,6 +801,12 @@ class Installation:
             sync_dir(self.root)
         print(json.dumps({**request, "installation": self.config["installation"], "state": "configured"}))
 
+    def report(self, record):
+        if self.human:
+            terminal.show_details(record)
+        else:
+            print(json.dumps(record, indent=2), flush=True)
+
     def preview(self, digest, plan):
         return {"installation": self.config["installation"], "service": self.unit,
                 "active_artifact": self.active(), "candidate_artifact": digest,
@@ -787,7 +918,7 @@ class Installation:
         preview["review_digest"] = hashlib.sha256(json.dumps(
             review,
             sort_keys=True, separators=(",", ":")).encode()).hexdigest()
-        print(json.dumps(preview, indent=2), flush=True)
+        self.report(preview)
         if plan_only:
             return preview
         require(yes, "Review the plan and repeat with --yes to authorize these local effects")
@@ -988,7 +1119,7 @@ class Installation:
             self.start_owned(receipt["candidate"], timeout)
         receipt["phase"] = outcome
         write_json(self.last, receipt)
-        print(json.dumps(self.transition_summary(receipt), indent=2))
+        self.report(self.transition_summary(receipt))
 
     def site_operation(self, kind, site, path, operation_id, mode, timeout, sha256=None, expected_review=None, prepare_web=None):
         site, operation_id = str(uuid.UUID(site)), str(uuid.UUID(operation_id))
@@ -1036,7 +1167,7 @@ class Installation:
                 return self.transition_summary(receipt)
             if mode in ("plan", "review"):
                 preview = {**self.transition_summary(receipt), "review": receipt["review"]}
-                print(json.dumps(preview, indent=2))
+                self.report(preview)
                 if mode == "review":
                     raise HostError("Review the retained operation and repeat with --yes or --cancel")
                 return preview
@@ -1074,7 +1205,7 @@ class Installation:
                     self.finish_site_operation(receipt, timeout, "verified")
                 else:
                     require(receipt.get("outcome") == "verified", f"Retained {kind} result is not terminal")
-                    print(json.dumps(self.transition_summary(receipt), indent=2))
+                    self.report(self.transition_summary(receipt))
                 return
             require(pending, f"Retained {kind} has no verified result; inspect status")
         require(mode != "cancel", f"No exact pending {kind} to cancel")
@@ -1106,7 +1237,7 @@ class Installation:
             require(receipt["review"]["review_digest"] == review["review_digest"],
                     f"Reviewed {kind} source/target changed; inspect the retained operation")
         preview = {**self.transition_summary(receipt), "review": receipt["review"], "effects": effects}
-        print(json.dumps(preview, indent=2), flush=True)
+        self.report(preview)
         if mode == "plan":
             return preview
         require(mode == "apply", f"Review the plan and repeat with --yes to authorize the local {kind}/drain")
@@ -1115,7 +1246,7 @@ class Installation:
             require(observed["site"] == site and observed["source_installation"] == self.config["installation"]
                     and observed["capture_operation"] == operation_id and observed["path"] == str(path),
                     "Retained capture identity differs")
-            print(json.dumps({"capture_result": observed, "new_capture": False, "service_changed": False}, indent=2))
+            self.report({"capture_result": observed, "new_capture": False, "service_changed": False})
             if prepare_web is not None:
                 receipt.update({"web": prepare_web, "result": observed, "phase": "verified", "outcome": "verified"})
                 write_json(self.last, receipt)
@@ -1255,46 +1386,133 @@ class Installation:
         self.start_owned(digest, timeout, restart=True)
         print("Verified restart and local service health")
 
-    def removal_receipt(self):
-        activation = self.pending_activation()
-        require(not activation, self.activation_message(activation) if activation else "")
+    def check_first_apply(self, expected):
+        # Full uninstall only. A failed migration may make a fresh SQL plan impossible.
+        pending = os.path.lexists(self.pending)
+        path = self.pending if pending else self.last
+        require(pending != os.path.lexists(self.last) and not os.path.lexists(self.staging),
+                "Conflicting first-use lifecycle work")
+        record = read_transition(path)
+        plan = record.get("plan", {})
+        digest = record.get("candidate")
+        phase = record.get("phase")
+        active = self.active()
+        require(sha(path) == expected and record["kind"] == "apply" and "web" not in record
+                and "previous" in record and record["previous"] is None
+                and record.get("configuration") == self.configuration_identity()
+                and record.get("selected_release", {}).get("sha256") == digest
+                and plan.get("installation") == self.config["installation"]
+                and plan.get("registered_sites") == [] and plan.get("configured_sites") == 1
+                and [t["scope"] for t in plan.get("targets", [])] == ["control"]
+                and ((pending and phase in ("prepared", "migrating") and active is None)
+                     or (pending and phase == "switching" and active in (None, digest))
+                     or (phase == "activation_pending" and active == digest))
+                and {p.name for p in self.releases.iterdir()} == {digest}
+                and plan.get("build") == self.release(digest, verify=False)[1]
+                and read_json(self.releases / digest / "receipt.json").get("selected_release") == record["selected_release"],
+                "Reconcile ambiguous first-use apply before uninstall")
+
+    def removal_receipt(self, *, first_apply=None):
+        staging = self.recover_stage(preview=True)
+        if first_apply is not None:
+            self.check_first_apply(first_apply)
+        else:
+            activation = self.pending_activation()
+            require(not activation, self.activation_message(activation) if activation else "")
         retired = self.root / ".removing-releases"
-        if self.pending.exists():
+        if self.pending.exists() and first_apply is None:
             receipt = read_transition(self.pending)
             require(receipt.get("kind") == "remove", "A different lifecycle transition is pending; reconcile its recovery state first")
         else:
             require(not retired.exists() and not retired.is_symlink(),
                     "Unrecognized retained removal stage; inspect it before removal")
             slots = {}
+            inventories = {}
             # Preflight every owned release before stopping any service.
             for slot in self.releases.iterdir():
+                if staging and slot.name == staging["name"]:
+                    continue
                 self.release(slot.name)
                 meta = slot.stat()
                 slots[slot.name] = [meta.st_dev, meta.st_ino]
+                inventories[slot.name] = release_inventory(slot)
             receipt = {"kind": "remove", "candidate": self.active(), "slots": slots,
-                       "phase": "prepared"}
+                       "inventories": inventories, "staging": staging, "phase": "prepared"}
+            if first_apply is not None:
+                receipt["first_apply"] = first_apply
         return receipt
 
-    def removal_plan(self):
+    def remaining_slots(self, receipt):
+        slots = receipt.get("slots")
+        phase = receipt.get("phase")
+        inventories = receipt.get("inventories")
+        require(isinstance(slots, dict) and isinstance(inventories, dict) and inventories.keys() == slots.keys()
+                and phase in ("prepared", "removing", "removed"),
+                "Invalid removal receipt")
+        for digest, identity in slots.items():
+            exact_digest(digest)
+            require(isinstance(identity, list) and len(identity) == 2
+                    and all(type(value) is int and value >= 0 for value in identity),
+                    "Invalid removal slot identity")
+        retired = self.root / ".removing-releases"
+        remaining = {}
+        for directory in (self.releases, retired):
+            if directory == retired:
+                if not os.path.lexists(retired):
+                    continue
+                require(phase == "removing", "Unexpected removal stage")
+                owned_dir(retired)
+            for slot in directory.iterdir():
+                require(slot.name in slots and slot.name not in remaining and phase != "removed",
+                        "Unexpected release during removal")
+                owned_dir(slot)
+                meta = slot.stat()
+                require([meta.st_dev, meta.st_ino] == slots[slot.name],
+                        "Owned release identity changed during removal")
+                if directory == self.releases:
+                    self.release(slot.name)
+                check_release_inventory(slot, inventories[slot.name], detached=directory == retired)
+                remaining[slot.name] = slots[slot.name]
+        require(phase != "prepared" or remaining == slots, "Missing release before removal")
+        return remaining
+
+    def removal_plan(self, reviewed_slots=None, *, first_apply=None):
         self.owned_unit()
-        receipt = self.removal_receipt()
+        receipt = self.removal_receipt(first_apply=first_apply)
+        remaining = self.remaining_slots(receipt) if self.pending.exists() else receipt["slots"]
+        if reviewed_slots is not None:
+            staged = receipt.get("staging")
+            if staged and staged["name"] in reviewed_slots:
+                require(reviewed_slots.pop(staged["name"]) == staged["identity"], "Staging identity changed")
+            require(remaining == reviewed_slots, "Native releases differ from reviewed inventory")
         preview = {"installation": self.config["installation"], "unit": self.unit,
                    "phase": receipt["phase"], "candidate": receipt["candidate"],
-                   "owned_artifacts": sorted(receipt["slots"]),
+                   "owned_artifacts": sorted(remaining),
                    "effects": "Remove owned executable releases and service; retain all configuration, keys, databases, storage and site roots. No purge."}
         preview["review_digest"] = hashlib.sha256(json.dumps(
-            {"receipt": receipt, "configuration": self.configuration_identity()},
+            {"receipt": receipt, "remaining": remaining, "configuration": self.configuration_identity()},
             sort_keys=True, separators=(",", ":")).encode()).hexdigest()
         return preview
 
-    def remove(self, yes, expected_review=None):
+    def remove(self, yes, expected_review=None, *, first_apply=None):
         require(yes, "Ordinary removal retains all configuration/data; repeat with --yes")
-        receipt = self.removal_receipt()
+        require(first_apply is None or expected_review is not None, "Review first-use uninstall before removal")
+        receipt = self.removal_receipt(first_apply=first_apply)
         if expected_review is not None:
-            require(self.removal_plan()["review_digest"] == expected_review,
+            require(self.removal_plan(first_apply=first_apply)["review_digest"] == expected_review,
                     "Removal review changed; inspect the current plan")
+        self.recover_stage()
         retired = self.root / ".removing-releases"
-        if not self.pending.exists():
+        if first_apply is not None:
+            # Reverse the activation rename first. A crash leaves either the
+            # exact pending apply or a resumable remove, never both receipts.
+            if self.last.exists():
+                os.replace(self.last, self.pending)
+                sync_dir(self.root)
+            write_json(self.pending, receipt)
+        elif self.pending.exists():
+            self.remaining_slots(receipt)
+        else:
             write_json(self.pending, receipt)
         # The same pending-operation condition prevents accidental restart.
         state = self.stop()
@@ -1328,10 +1546,16 @@ class Installation:
                 owned_dir(stage)
                 meta = stage.stat()
                 require([meta.st_dev, meta.st_ino] == identity, "Removal stage identity changed")
-                # The exact verified release was atomically detached before
-                # deletion; a partial deletion resumes only that same inode.
-                # Its external storage link is not traversed by rmtree.
-                shutil.rmtree(stage)
+                # Validate the entire surviving subset before deleting even one
+                # entry. Postorder removal never sweeps up unlisted children.
+                entries = check_release_inventory(stage, receipt["inventories"][digest], detached=True)
+                for name, identity in entries.items():
+                    path = stage / name
+                    if stat.S_ISDIR(identity[2]):
+                        path.rmdir()
+                    else:
+                        path.unlink()
+                stage.rmdir()
                 sync_dir(retired)
         retired.rmdir()
         receipt["phase"] = "removed"
@@ -1645,6 +1869,10 @@ class WebOperations:
             raise HostError("Unsupported retained web operation")
 
 
+class ReturnToMenu(Exception):
+    pass
+
+
 class OperatorMenu:
     """Keyboard-first protected terminal over the same installation owner.
 
@@ -1654,6 +1882,7 @@ class OperatorMenu:
 
     def __init__(self, install, site=None):
         self.install = install
+        self.install.human = True
         self.site = str(uuid.UUID(site)) if site else None
         self.inputs = {}
         self.operation_ids = {}
@@ -1679,42 +1908,70 @@ class OperatorMenu:
             return
         for index, site in enumerate(configured, 1):
             print(f"  {index}. {site}" + (" (selected)" if site == self.site else ""))
-        answer = input("Site number (Enter to keep / back): ").strip()
+        answer = self.choice("Site number (Enter to keep / back): ",
+                             [str(i) for i in range(1, len(configured) + 1)])
         if answer:
-            require(answer.isdecimal() and 1 <= int(answer) <= len(configured), "Choose a listed site number")
             self.site = configured[int(answer) - 1]
 
     def selected_site(self):
         if self.site is None:
             self.choose_site()
-        require(self.site is not None, "Select a configured site first")
+        if self.site is None:
+            raise ReturnToMenu()
         return self.site
 
-    def field(self, name, label, default=None):
-        prior = self.inputs.get(name, default)
-        answer = input(label + (f" [{prior}]" if prior else "") + " (:back to return): ")
-        if answer == ":back":
-            return None
-        value = answer or prior
-        if not value:
-            print("No value selected; returning to menu.")
-            return None
-        self.inputs[name] = value
-        return value
+    @staticmethod
+    def choice(prompt, choices):
+        while True:
+            answer = input(terminal.style(prompt, "choice")).strip().lower()
+            if answer in (":back", ":cancel"):
+                raise ReturnToMenu()
+            if not answer or answer in choices:
+                return answer
+            print(terminal.style("Choose one of the listed tasks.", "warning"))
+
+    def field(self, name, label, *, digest=False, output=False, staged=False):
+        prior = self.inputs.get(name)
+        while True:
+            prompt = label + (f" [{terminal.safe_text(prior)}]" if prior else "") + " (:back to return): "
+            answer = input(terminal.style(prompt, "choice"))
+            if answer.strip() == ":back" and digest:
+                return None
+            if answer.strip() in (":back", ":cancel"):
+                raise ReturnToMenu()
+            value = answer or prior
+            try:
+                require(value and value.strip(), "Enter a value or use :back.")
+                if digest:
+                    value = exact_digest(value.strip())
+                else:
+                    path = Path(value)
+                    if output:
+                        require(path.parent.is_dir() and not path.is_dir(), "Enter a capture file path in an existing directory.")
+                    elif not staged:
+                        require(path.is_file(), "Choose an existing file.")
+            except (HostError, OSError, ValueError) as exc:
+                print(terminal.style(terminal.diagnostic(exc), "warning"))
+                continue
+            self.inputs[name] = value
+            return value
 
     def confirm(self, prompt):
-        return input(prompt + " [y/N]: ").strip().lower() in ("y", "yes")
+        answer = terminal.confirmation_answer(prompt)
+        if answer in (":back", ":cancel"):
+            raise ReturnToMenu()
+        return answer in ("y", "yes")
 
     def home(self):
-        print("\nAChrix | Installation operations")
+        terminal.heading("AChrix / Management")
         try:
             with self.install.observation_lock() as stable:
                 self.install.load()
                 observed = self.install.observe(stable)
                 self.observed = observed
-                build = observed.get("build", {})
+                build = observed.get("build") or {}
                 print(f"Installation: {observed['installation']}")
-                print(f"Version: {build.get('version', 'not observed')}  |  Service: {observed['service_state']}")
+                print(f"Version: {terminal.safe_text(build.get('version', 'not observed'))}  |  Service: {terminal.safe_text(observed['service_state'])}")
                 health = "not verified"
                 if stable and observed.get("owned_loopback_listener"):
                     try:
@@ -1722,10 +1979,10 @@ class OperatorMenu:
                         health = "verified (local only)"
                     except HostError:
                         pass
-                print(f"Local health: {health}")
+                print(terminal.style(f"Local health: {health}", "ok" if health.startswith("verified") else "warning"))
                 transition = observed.get("pending_transition") or observed.get("last_transition")
                 if transition:
-                    print(f"Latest operation: {transition['kind']} / {transition['phase']}")
+                    print(f"Latest operation: {terminal.safe_text(transition['kind'])} / {terminal.safe_text(transition['phase'])}")
                 if not stable:
                     print("Lifecycle busy; status is not an atomic observation of the active build.")
                 configured = [str(uuid.UUID(x["id"])) for x in self.install.topology().get("sites", [])]
@@ -1743,34 +2000,40 @@ class OperatorMenu:
                             address = "not registered"
                     except (HostError, OSError, ValueError, KeyError, TypeError):
                         pass
-                print(f"Management address: {address}")
+                print(terminal.style("Management address: " + terminal.safe_text(address), "heading"))
         except (HostError, OSError, ValueError, KeyError, TypeError) as exc:
             self.observed = {}
-            print(f"Status unavailable: {exc}")
-        print("  1. Setup\n  2. Sites\n  3. Status & diagnostics\n  4. Update / install")
-        print("  5. Capture / restore / transfer\n  6. Restart service\n  7. Remove (retain data)\n  0. Exit")
+            print(terminal.style("[ACTION] Status unavailable: " + terminal.diagnostic(exc), "warning"))
+        tasks = ("Setup / continue setup", "Select site", "Status & diagnostics", "Update / install",
+                 "Capture / restore / transfer", "Restart service", "Remove application (retain data and recovery)")
+        for number, task in enumerate(tasks, 1):
+            print(terminal.style(f"  {number}. ", "choice") + task)
+        print(terminal.style("  0. Exit", "choice"))
 
     def update(self):
-        choice = input("1. Trusted local release receipt  2. Local artifact and digest  (Enter to return): ").strip()
+        choice = self.choice("1. Trusted local release receipt  2. Local artifact and digest  (Enter to return): ", ("1", "2"))
         if choice not in ("1", "2"):
             return
-        archive = digest = receipt = None
         if choice == "1":
-            value = self.field("update_receipt", "Trusted release receipt")
-            if not value:
-                return
-            receipt = Path(value)
+            while True:
+                receipt = Path(self.field("update_receipt", "Trusted release receipt"))
+                try:
+                    archive, digest, release = selected_artifact(None, None, receipt)
+                    break
+                except (ValueError, KeyError, TypeError, OSError) as exc:
+                    print(terminal.style(terminal.diagnostic(exc), "warning"))
         else:
-            value = self.field("update_artifact", "Trusted local artifact")
-            if not value:
-                return
-            archive = Path(value)
-            digest = self.field("update_digest", "Expected SHA256")
-            if not digest:
-                return
-        # Read the receipt once for the reviewed candidate. The native
-        # adapter checks its actual artifact and protected configuration.
-        archive, digest, release = selected_artifact(archive, digest, receipt)
+            # A staged digest remains resumable without the original archive.
+            while True:
+                archive = Path(self.field("update_artifact", "Trusted local artifact", staged=True))
+                digest = self.field("update_digest", "Expected SHA256", digest=True)
+                if digest is None:
+                    continue
+                if (self.install.releases / digest).exists() or archive.is_file():
+                    break
+                print("No staged release for this digest. Choose an existing artifact file.")
+            release = None
+        terminal.heading("Review update / installation")
         preview = self.call(lambda: self.install.apply(archive, digest, False, 30, True, release))
         if self.confirm("Apply this exact update plan (drains the installation)"):
             self.call(lambda: self.install.apply(archive, digest, True, 30, False, release, preview["review_digest"]))
@@ -1778,7 +2041,7 @@ class OperatorMenu:
             print("Apply not requested. The admitted artifact may remain staged.")
 
     def transfer(self):
-        choice = input("1. Capture site  2. Restore independent site  (Enter to return): ").strip()
+        choice = self.choice("1. Capture site  2. Restore independent site  (Enter to return): ", ("1", "2"))
         if choice not in ("1", "2"):
             return
         kind = "capture" if choice == "1" else "restore"
@@ -1787,7 +2050,8 @@ class OperatorMenu:
         recovering = (retained and retained.get("kind") == kind and
                       (observed.get("pending_transition") or retained["phase"] == "activation_pending"))
         if recovering:
-            print("Retained operation: " + json.dumps(retained, indent=2))
+            terminal.heading("Retained operation")
+            terminal.show_details(retained)
             if not self.confirm("Review the exact retained operation"):
                 return
             site, operation = retained["site"], retained["operation_id"]
@@ -1795,19 +2059,22 @@ class OperatorMenu:
             digest = retained.get("sha256") if kind == "restore" else None
         else:
             site = self.selected_site()
-            value = self.field(f"{kind}:{site}:path", "Private capture output" if kind == "capture" else "Trusted capture bundle")
-            if not value:
-                return
-            path = Path(value).absolute()
-            digest = self.field(f"{kind}:{site}:sha", "Expected bundle SHA256") if kind == "restore" else None
-            if kind == "restore" and not digest:
-                return
+            digest = None
+            while True:
+                label = "Private capture output" if kind == "capture" else "Trusted capture bundle"
+                path = Path(self.field(f"{kind}:{site}:path", label, output=kind == "capture")).absolute()
+                if kind == "capture":
+                    break
+                digest = self.field(f"{kind}:{site}:sha", "Expected bundle SHA256", digest=True)
+                if digest:
+                    break
             key = (kind, site, str(path), digest)
             operation = self.operation_ids.setdefault(key, str(uuid.uuid4()))
         self.site = site
         preview = self.call(lambda: self.install.site_operation(kind, site, path, operation, "plan", 30, digest))
         review = preview["review"]["review_digest"]
-        answer = input("Apply / resume [a]" + (" or cancel retained intent [c]" if recovering else "") + " (Enter to return): ").strip().lower()
+        answer = self.choice("Apply / resume [a]" + (" or cancel retained intent [c]" if recovering else "")
+                             + " (Enter to return): ", ("a", "c") if recovering else ("a",))
         if answer == "a" and self.confirm("Apply the exact reviewed site operation (drains the installation)"):
             self.call(lambda: self.install.site_operation(kind, site, path, operation, "apply", 30, digest, review))
             self.operation_ids.pop((kind, site, str(path), digest), None)
@@ -1815,12 +2082,12 @@ class OperatorMenu:
             self.call(lambda: self.install.site_operation(kind, site, path, operation, "cancel", 30, digest, review))
 
     def run(self):
-        print("Protected local operator. Direct CLI commands remain available. Enter 0 to exit.")
+        print("Protected local operator. Direct CLI commands remain available. Enter 0 to exit. Use :back or :cancel to leave a task.")
         while True:
             try:
                 self.home()
-                choice = input("Choose task: ").strip()
-                if choice == "0":
+                choice = input(terminal.style("Choose task: ", "choice")).strip()
+                if choice in ("0", ":back", ":cancel"):
                     return
                 if choice == "1":
                     site = self.selected_site()
@@ -1828,7 +2095,7 @@ class OperatorMenu:
                 elif choice == "2":
                     self.choose_site()
                 elif choice == "3":
-                    print(json.dumps(self.observation(), indent=2))
+                    terminal.show_details(self.observation())
                     self.call(lambda: self.install.diagnostics(self.site))
                 elif choice == "4":
                     self.update()
@@ -1848,18 +2115,22 @@ class OperatorMenu:
                         self.call(restart)
                 elif choice == "7":
                     preview = self.call(self.install.removal_plan)
-                    print(json.dumps(preview, indent=2))
+                    terminal.heading("Review application removal")
+                    terminal.show_details(preview)
                     if self.confirm("Remove the reviewed owned artifacts from this installation"):
                         self.call(lambda: self.install.remove(True, preview["review_digest"]))
                 elif choice:
                     print("Choose one of the listed tasks.")
+            except ReturnToMenu:
+                print("Returned to management. No further changes requested.")
             except EOFError:
                 print("\nTerminal input ended. Inspect retained status before retrying any unconfirmed operation.")
                 return
             except KeyboardInterrupt:
                 print("\nInterrupted. Inspect the retained operation and actual service before retrying; no automatic retry.")
             except (HostError, OSError, ValueError, KeyError, TypeError, tarfile.TarError) as exc:
-                print(f"Operation not confirmed: {exc}\nReview Status & diagnostics; previous inputs remain available for exact retry.")
+                print(terminal.style("[FAILED] Operation not confirmed: " + terminal.diagnostic(exc), "error"))
+                print("Review Status & diagnostics before retrying. Previous inputs remain available.")
 
 
 def main():
@@ -1888,6 +2159,7 @@ def main():
         identity.add_argument("--release-receipt", type=Path,
                               help="operator-trusted receipt from official release-source fetch")
         if name == "apply":
+            operation.add_argument("--human", action="store_true", help="show a readable review")
             operation.add_argument("--yes", action="store_true")
             operation.add_argument("--expected-review", help="exact digest returned by the reviewed plan")
             operation.add_argument("--health-timeout", type=float, default=30)
@@ -1956,6 +2228,9 @@ def main():
             root.mkdir(mode=0o700, parents=True, exist_ok=True)
         root = root.resolve(strict=True)
         install = Installation(root)
+        install.human = getattr(args, "human", False)
+        if args.command in ("menu", "setup"):
+            require(sys.stdin.isatty() and sys.stdout.isatty(), "Use a visible interactive terminal for this task")
         if args.command == "menu":
             OperatorMenu(install, args.site).run()
             return
@@ -2028,7 +2303,7 @@ def main():
         print(f"AChrix: {exc}", file=sys.stderr)
         raise SystemExit(3)
     except (HostError, OSError, ValueError, KeyError, TypeError, tarfile.TarError) as exc:
-        raise SystemExit(f"Host lifecycle: {exc}") from None
+        raise SystemExit(f"Host lifecycle: {terminal.diagnostic(exc)}") from None
 
 
 if __name__ == "__main__":

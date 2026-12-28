@@ -733,11 +733,16 @@ async fn setup(
     console.step("Verifying site registration and owned private root");
     lifecycle::register_site(topology, id, &public, &management,None).await
         .map_err(|e| e.context("Native migrations retained; site registration not confirmed. Inspect the error and run setup again."))?;
-    if let Some((login, password)) = credentials {
+    let initialized_login = if let Some((login, password)) = credentials {
         console.step("Initializing the first site administrator");
         initialize_admin(scope, &login, &password).await
             .map_err(|e| e.context("Site registration retained; initial administrator not confirmed. Inspect current account state and run setup again."))?;
-    }
+        // Display only this invocation's confirmed input. Reentry never
+        // fetches existing login names or stores a credential summary.
+        (login != password.as_str()).then_some(login)
+    } else {
+        None
+    };
     ownership::verify_ready(topology, Scope::Control).await?;
     ownership::verify_ready(topology, scope).await?;
     private_root::verify(topology, id)?;
@@ -763,9 +768,13 @@ async fn setup(
         let state = accounts::inspect_initial_accounts(id, true).await?;
         show_administrator_state(console, state);
         match state {
-            InitialAccountState::AdministratorObserved => console.info(
-                "Start or restart the configured service and verify administrator sign-in at this URL."
-            ),
+            InitialAccountState::AdministratorObserved => {
+                if let Some(login) = initialized_login {
+                    console.info(format!("Administrator username: {login:?}"));
+                    console.info("Sign in with the password you chose during setup.");
+                }
+                console.info("Start or restart the configured service and verify administrator sign-in at this URL.");
+            }
             InitialAccountState::Empty => console.warn(
                 "Initial administrator is missing. Run guided setup again to inspect and initialize the empty account scope."
             ),

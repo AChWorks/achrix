@@ -202,6 +202,7 @@ async fn postgres_guided_setup() -> Result<()> {
             "Database, registration, private root and management resources verified",
         )
         .assert_error_output_contains(MANAGEMENT)
+        .assert_error_output_contains(&format!("Administrator username: {LOGIN:?}"))
         .assert_error_output_contains("Enabled administrator and credential observed")
         .assert_error_output_contains("Live service and login have not been verified")
         .assert_output_missing(PASSWORD)
@@ -236,7 +237,8 @@ async fn postgres_guided_setup() -> Result<()> {
         .expects_confirmation("Apply this setup plan?", true)
         .await
         .assert_successful()
-        .assert_error_output_contains("Existing accounts retained");
+        .assert_error_output_contains("Existing accounts retained")
+        .assert_error_output_missing("Administrator username:");
     assert_eq!(retained(&regular(), 1).await?, original);
     guided("GUIDED_TOPOLOGY_FILE")
         .command(&format!(
