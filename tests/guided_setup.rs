@@ -181,6 +181,10 @@ async fn postgres_guided_setup() -> Result<()> {
         .await
         .assert_successful()
         .assert_error_output_contains("Cancelled")
+        .assert_error_output_missing("Installation: ")
+        .assert_error_output_missing("Site: ")
+        .assert_error_output_missing("Control database (")
+        .assert_error_output_missing("Site database (")
         .assert_output_missing(PASSWORD)
         .assert_error_output_missing(PASSWORD);
     assert_empty(&app).await?;

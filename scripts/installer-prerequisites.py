@@ -30,8 +30,9 @@ class Capability:
 
 def observe(argv, *, timeout=10):
     try:
+        env = {"PATH": "/usr/sbin:/usr/bin:/sbin:/bin"} if argv[0] in ("apt-get", "dpkg-query") else os.environ
         result = subprocess.run(argv, text=True, capture_output=True, timeout=timeout,
-                                check=False, env={**os.environ, "LC_ALL": "C"})
+                                check=False, env={**env, "LC_ALL": "C"})
     except FileNotFoundError:
         return "missing", ""
     except (OSError, subprocess.TimeoutExpired) as exc:
@@ -195,10 +196,12 @@ def _simulate(packages, observer):
         raise PrerequisiteError("Native APT simulation failed; inspect package indexes/dependency availability")
     changes = {"packages": packages, "install": [], "upgrade": [], "remove": [], "summary": text}
     for line in text.splitlines():
-        match = re.match(r"^(Inst|Remv) (\S+)(?: \[([^]]+)\])?", line)
+        match = re.match(r"^(Inst|Remv|Purg) (\S+)(?: \[([^]]+)\])?", line)
         if match:
             action, name, installed = match.groups()
-            changes["remove" if action == "Remv" else "upgrade" if installed else "install"].append(name)
+            if not re.fullmatch(r"[a-z0-9][a-z0-9.+:-]*", name):
+                raise ValueError("Unexpected APT package name. Check repository metadata.")
+            changes["remove" if action != "Inst" else "upgrade" if installed else "install"].append(name)
     return changes
 
 

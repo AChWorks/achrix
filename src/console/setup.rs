@@ -167,26 +167,41 @@ async fn selected_site(
         [id] => Ok(*id),
         _ => {
             console.info("Multiple sites are configured. Choose the site to set up:");
-            let options: Vec<_> = ids
-                .iter()
-                .map(|id| {
-                    laravel::console::Choice::new(
-                        id.to_string(),
-                        format!(
-                            "{}  ({})",
-                            id,
-                            topology
-                                .site(*id)
-                                .expect("configured site")
-                                .private_root
-                                .display()
-                        ),
-                    )
-                })
-                .collect();
-            // Native choice retains keyboard navigation and avoids copying UUIDs.
-            let id = console.choice("Site", options).await?;
-            parse_id(&id)
+            let mut details = console.verbosity() != laravel::console::Verbosity::Normal;
+            loop {
+                let mut options: Vec<_> = ids
+                    .iter()
+                    .enumerate()
+                    .map(|(index, id)| {
+                        let label = if details {
+                            format!(
+                                "Site {} — {} ({})",
+                                index + 1,
+                                id,
+                                topology
+                                    .site(*id)
+                                    .expect("configured site")
+                                    .private_root
+                                    .display()
+                            )
+                        } else {
+                            format!("Site {}", index + 1)
+                        };
+                        laravel::console::Choice::new(id.to_string(), label)
+                    })
+                    .collect();
+                if !details {
+                    options.push(laravel::console::Choice::new(
+                        "details".to_owned(),
+                        "Details (site identifiers and private roots)".to_owned(),
+                    ));
+                }
+                let id = console.choice("Site", options).await?;
+                if id != "details" {
+                    return parse_id(&id);
+                }
+                details = true;
+            }
         }
     }
 }
@@ -564,30 +579,40 @@ async fn setup(
     crate::admin::verify_setup_resources()?;
 
     console.markup("<fg=cyan;options=bold>AChrix / Guided setup</>");
-    console.info(format!(
-        "Installation: {}",
-        topology.identity(Scope::Control)
-    ));
     let id = selected_site(topology, site, console).await?;
     let scope = Scope::Site(id);
-    console.info(format!("Site: {id}"));
-    console.info(format!(
-        "Private root: {}",
-        topology.site(id)?.private_root.display()
-    ));
+    let details = console.verbosity() != laravel::console::Verbosity::Normal;
+    if details {
+        console.info(format!(
+            "Installation: {}",
+            topology.identity(Scope::Control)
+        ));
+        console.info(format!("Site: {id}"));
+        console.info(format!(
+            "Private root: {}",
+            topology.site(id)?.private_root.display()
+        ));
+    }
     let lock = lifecycle::lock(&context.topology_path)?;
     ensure_topology(context, topology)?;
     let observed = Observed::read(topology, id).await?;
     console.new_line();
     console.markup("<options=bold>Current state</>");
+    let database_label = |name: &str, database: &str| {
+        if details {
+            format!("{name} database ({database})")
+        } else {
+            format!("{name} database")
+        }
+    };
     show_progress(
         console,
-        &format!("Control database ({})", observed.control_database),
+        &database_label("Control", &observed.control_database),
         &observed.control,
     );
     show_progress(
         console,
-        &format!("Site database ({})", observed.site_database),
+        &database_label("Site", &observed.site_database),
         &observed.site,
     );
     console.info(if observed.root_owned {
