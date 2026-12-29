@@ -253,6 +253,7 @@ impl Graph {
 
 #[derive(db::FromRow)]
 struct Member {
+    content_id: String,
     revision_id: String,
     term_id: String,
     is_primary: bool,
@@ -263,7 +264,8 @@ struct Member {
 pub(super) struct Projection {
     graph: Graph,
     pub(super) revisions: BTreeMap<String, String>,
-    affected: Ids,
+    pub(super) affected: Ids,
+    stable: bool,
     selected: BTreeMap<String, Vec<Member>>,
     pub(super) removed_images: BTreeSet<MediaRef>,
     paths: BTreeMap<String, String>,
@@ -346,11 +348,11 @@ impl Projection {
         let memberships:Vec<Member>=db::query!(conn,"WITH selected AS (
                 SELECT key::uuid AS content_id,value::uuid AS revision_id FROM jsonb_each_text({requested}::jsonb)
             ), revisions AS (
-                SELECT revision_id,true AS selected FROM selected
-                UNION ALL SELECT p.active_revision,false FROM selected s JOIN publication_content p ON p.content_id=s.content_id
+                SELECT content_id,revision_id,true AS selected FROM selected
+                UNION ALL SELECT p.content_id,p.active_revision,false FROM selected s JOIN publication_content p ON p.content_id=s.content_id
                 WHERE p.active_revision IS DISTINCT FROM s.revision_id
             )
-            SELECT m.revision_id::text AS revision_id,m.term_id::text AS term_id,m.is_primary,r.selected
+            SELECT r.content_id::text AS content_id,m.revision_id::text AS revision_id,m.term_id::text AS term_id,m.is_primary,r.selected
             FROM revisions r JOIN editorial_revision_terms m ON m.revision_id=r.revision_id
             ORDER BY m.revision_id,m.is_primary DESC,m.term_id").select_as().await?;
         let roots = memberships
@@ -363,11 +365,20 @@ impl Projection {
         if refresh {
             result.affected.extend(result.graph.0.keys().cloned());
         } else if !heads {
-            for id in &roots {
-                result
-                    .affected
-                    .extend(result.graph.path(id)?.iter().map(|t| t.id.clone()));
+            let mut before = BTreeSet::new();
+            let mut after = BTreeSet::new();
+            for member in &memberships {
+                let set = if member.selected {
+                    &mut after
+                } else {
+                    &mut before
+                };
+                for term in result.graph.path(&member.term_id)? {
+                    result.affected.insert(term.id.clone());
+                    set.insert((&member.content_id, &term.id));
+                }
             }
+            result.stable = before == after;
         }
         for member in memberships.into_iter().filter(|m| m.selected) {
             result
@@ -429,22 +440,30 @@ impl Projection {
             body.content
                 .push_str(&format!(r#"<ul class="achrix-terms">{links}</ul>"#));
         }
+        // Preserve the single-root content fragment contract for split
+        // article Themes, including their required-markup verification.
+        if !seen.is_empty() {
+            body.content = format!(r#"<div class="achrix-classified">{}</div>"#, body.content);
+        }
         Ok(())
     }
 }
 
-type Listings = BTreeMap<String, BTreeMap<String, Entry>>;
+#[derive(Default)]
+struct Listing {
+    pages: BTreeMap<i32, Vec<Entry>>,
+    changed: BTreeSet<i32>,
+}
+type Listings = BTreeMap<String, Listing>;
 type Collections = BTreeMap<(String, String), Collection>;
 
 impl Projection {
     /// Resolve descendants and replacement sources in one set read, excluding
     /// the pre-edit versions. DISTINCT removes direct + inherited duplicates.
-    async fn listings(
-        &self,
-        conn: &db::Connection,
-        ids: &Value,
-        entries: &[Entry],
-    ) -> Result<Listings> {
+    async fn listings(&self, plan: &Plan<'_>, ids: &Value, entries: &[Entry]) -> Result<Listings> {
+        let conn = plan.conn;
+        let stable = self.stable;
+        let page_size = collections::ARCHIVE_PAGE_SIZE as i64;
         let roots = serde_json::to_value(
             self.affected
                 .iter()
@@ -462,14 +481,29 @@ impl Projection {
             SELECT DISTINCT s.root,p.content_id,p.active_revision,p.active_route,p.kind,p.first_published_at
             FROM sources s JOIN editorial_revision_terms m ON m.term_id=s.id
             JOIN publication_content p ON p.active_revision=m.revision_id
-            WHERE p.content_id NOT IN (SELECT value::uuid FROM jsonb_array_elements_text({ids}::jsonb))
+            WHERE {stable} OR p.content_id NOT IN (SELECT value::uuid FROM jsonb_array_elements_text({ids}::jsonb))
+        ), numbered AS (
+            SELECT m.*,((row_number() OVER (PARTITION BY root ORDER BY first_published_at DESC,content_id DESC)-1)/{page_size}::bigint+1)::integer AS page
+            FROM members m WHERE {stable}
+        ), selected AS (
+            SELECT m.*,0 AS page FROM members m WHERE NOT {stable}
+            UNION ALL
+            SELECT n.* FROM numbered n WHERE (root,page) IN (
+                SELECT root,page FROM numbered WHERE content_id IN (SELECT value::uuid FROM jsonb_array_elements_text({ids}::jsonb))
+            )
         )
-        SELECT p.root::text AS root,p.content_id::text AS content_id,p.active_revision::text AS revision_id,
+        SELECT p.page,p.root::text AS root,p.content_id::text AS content_id,p.active_revision::text AS revision_id,
             r.title,r.description,p.active_route AS route,p.kind,
             to_char(p.first_published_at AT TIME ZONE 'UTC','YYYY-MM-DD"T"HH24:MI:SS.US"Z"') AS published_at,
             to_char(r.created_at AT TIME ZONE 'UTC','YYYY-MM-DD"T"HH24:MI:SS.US"Z"') AS modified_at
-        FROM members p JOIN editorial_revisions r ON r.id=p.active_revision"#).select().await?;
+        FROM selected p JOIN editorial_revisions r ON r.id=p.active_revision"#).select().await?;
         let mut listings = Listings::new();
+        let edits = entries
+            .iter()
+            .map(|item| (item.content_id.as_str(), item))
+            .collect::<BTreeMap<_, _>>();
+        // Corrections preserve publication order. Fetch only the affected
+        // pages and skip rendering when the exposed listing fields match.
         for row in rows {
             let item = Entry {
                 content_id: row.try_get("content_id")?,
@@ -481,21 +515,49 @@ impl Projection {
                 published_at: row.try_get("published_at")?,
                 modified_at: row.try_get("modified_at")?,
             };
-            listings
-                .entry(row.try_get("root")?)
-                .or_default()
-                .insert(item.content_id.clone(), item);
+            let listing = listings.entry(row.try_get("root")?).or_default();
+            let page: i32 = row.try_get("page")?;
+            let entry = if let Some(&new) = edits.get(item.content_id.as_str()) {
+                if !same_listing(
+                    std::slice::from_ref(&item),
+                    std::slice::from_ref(new),
+                    plan.presentation.custom_markup(),
+                ) {
+                    listing.changed.insert(page);
+                }
+                new.clone()
+            } else {
+                item
+            };
+            listing.pages.entry(page).or_default().push(entry);
         }
-        for item in entries {
-            if let Some(members) = self.selected.get(&item.revision_id) {
-                for member in members {
-                    for term in self.graph.path(&member.term_id)? {
-                        listings
-                            .entry(term.id.clone())
-                            .or_default()
-                            .insert(item.content_id.clone(), item.clone());
+        if !self.stable {
+            for item in entries {
+                if let Some(members) = self.selected.get(&item.revision_id) {
+                    let mut seen = BTreeSet::new();
+                    for member in members {
+                        for term in self.graph.path(&member.term_id)? {
+                            if seen.insert(&term.id) {
+                                listings
+                                    .entry(term.id.clone())
+                                    .or_default()
+                                    .pages
+                                    .entry(0)
+                                    .or_default()
+                                    .push(item.clone());
+                            }
+                        }
                     }
                 }
+            }
+        }
+        for listing in listings.values_mut() {
+            for items in listing.pages.values_mut() {
+                items.sort_unstable_by(|a, b| {
+                    b.published_at
+                        .cmp(&a.published_at)
+                        .then_with(|| b.content_id.cmp(&a.content_id))
+                });
             }
         }
         Ok(listings)
@@ -552,34 +614,39 @@ impl Projection {
         if self.affected.is_empty() {
             return Ok(());
         }
-        let mut listings = self.listings(plan.conn, ids, entries).await?;
+        let mut listings = self.listings(plan, ids, entries).await?;
         let mut page_counts_changed = false;
+        let mut removed_owners = Vec::new();
         for id in &self.affected {
             let key = ("taxonomy".to_owned(), id.clone());
             let previous = collections.get(&key).map_or(0, |c| c.pages);
             let mut count = 0;
             if let Some(path) = self.paths.get(id) {
-                let mut listing = listings
-                    .remove(id)
-                    .unwrap_or_default()
-                    .into_values()
-                    .collect::<Vec<_>>();
-                listing.sort_unstable_by(|a, b| {
-                    b.published_at
-                        .cmp(&a.published_at)
-                        .then_with(|| b.content_id.cmp(&a.content_id))
-                });
-                count = collections::count_pages(listing.len())?.max(1);
+                let listing = listings.remove(id).unwrap_or_default();
+                let whole = listing.pages.get(&0).map_or(&[][..], Vec::as_slice);
+                count = if self.stable {
+                    previous
+                } else {
+                    collections::count_pages(whole.len())?.max(1)
+                };
                 let term = &self.graph.0[id];
                 let crumbs = self.crumbs(&plan.binding, &self.graph.path(id)?[1..]);
                 let image = term
                     .image()
                     .and_then(|reference| images.get(&reference))
                     .map(String::as_str);
-                for number in 1..=count {
-                    let start = (number as usize - 1) * collections::ARCHIVE_PAGE_SIZE;
-                    let page =
-                        &listing[start..listing.len().min(start + collections::ARCHIVE_PAGE_SIZE)];
+                let changed = if self.stable {
+                    listing.changed
+                } else {
+                    (1..=count).collect()
+                };
+                for number in changed {
+                    let page = if self.stable {
+                        listing.pages[&number].as_slice()
+                    } else {
+                        let start = (number as usize - 1) * collections::ARCHIVE_PAGE_SIZE;
+                        &whole[start..whole.len().min(start + collections::ARCHIVE_PAGE_SIZE)]
+                    };
                     let route = page_path(path, number);
                     let mut navigation = Vec::new();
                     if number > 1 {
@@ -647,11 +714,26 @@ impl Projection {
                 && let Some(path) = self.paths.get(id)
             {
                 for number in count + 1..=previous {
+                    removed_owners.push(owner(id, number));
                     plan.add(page_path(path, number), owner(id, number), Artifact::Gone)?;
                 }
             }
         }
-        if plan.base.is_some() && (self.refresh || self.heads || page_counts_changed) {
+        if !removed_owners.is_empty() {
+            let removed = serde_json::to_value(removed_owners)?;
+            let previous: Vec<Route> = db::query!(
+                plan.conn,
+                "SELECT r.route,r.owner_key,r.status,r.target
+                FROM jsonb_array_elements_text({removed}::jsonb) i
+                JOIN publication_routes r ON r.owner_key=i.value WHERE r.status='redirect'"
+            )
+            .select_as()
+            .await?;
+            for route in previous {
+                plan.add(route.route, route.owner_key, Artifact::Gone)?;
+            }
+        }
+        if plan.base.is_some() && (self.refresh || self.heads) {
             self.history(plan, collections).await?;
         }
         if self.refresh || self.heads || page_counts_changed {
@@ -681,6 +763,11 @@ impl Projection {
                 .and_then(|n| n.parse().ok())
                 .ok_or_else(|| Error::msg("Missing term route number"))?;
             let artifact = match self.graph.path(id)?.first() {
+                // A merged source page has no meaningful page-number
+                // correspondence to a differently ordered target archive.
+                Some(target) if target.id != id => {
+                    Artifact::Redirect(absolute(&plan.binding, &self.paths[&target.id]))
+                }
                 Some(target)
                     if collections
                         .get(&("taxonomy".into(), target.id.clone()))
@@ -690,9 +777,6 @@ impl Projection {
                         &plan.binding,
                         &page_path(&self.paths[&target.id], page),
                     ))
-                }
-                Some(target) if target.id != id => {
-                    Artifact::Redirect(absolute(&plan.binding, &self.paths[&target.id]))
                 }
                 _ => Artifact::Gone,
             };
@@ -709,21 +793,31 @@ impl Projection {
     ) -> Result<()> {
         let mut routes = Vec::new();
         if !plan.presentation.settings().discovery.noindex {
-            // Page-count changes can touch a previously unknown archive.
-            // One metadata-only scan replaces per-term lookups.
-            let inventory;
-            let graph = if self.refresh || self.heads {
-                &self.graph
-            } else {
-                inventory = Graph::load(plan.conn, false, None).await?;
-                &inventory
-            };
-            for term in graph.0.values().filter(|t| !t.retired && !t.noindex) {
-                if let Some(c) = collections.get(&("taxonomy".into(), term.id.clone())) {
-                    let base = term.path(&plan.binding, plan.presentation.settings())?;
-                    for n in 1..=c.pages {
-                        routes.push(page_path(&base, n));
+            // On page-count changes the partition also needs unaffected
+            // canonical paths. Read only the indexed page-one routes and
+            // counts, without loading every term revision or description.
+            let mut inventory = BTreeMap::<String, (String, i32)>::new();
+            if !self.refresh && !self.heads {
+                let retained=plan.conn.query("SELECT c.bucket,c.pages,r.route
+                    FROM publication_collections c JOIN taxonomy_terms t ON t.id=CASE WHEN c.kind='taxonomy' THEN c.bucket::uuid END
+                    JOIN taxonomy_revisions v ON v.id=t.active_revision
+                    JOIN publication_routes r ON r.owner_key='taxonomy:'||c.bucket||':1' AND r.status='active'
+                    WHERE c.kind='taxonomy' AND NOT v.noindex AND NOT v.retired").select().await?;
+                for row in retained {
+                    let id: String = row.try_get("bucket")?;
+                    if !self.affected.contains(&id) {
+                        inventory.insert(id, (row.try_get("route")?, row.try_get("pages")?));
                     }
+                }
+            }
+            for term in self.graph.0.values().filter(|t| !t.retired && !t.noindex) {
+                if let Some(c) = collections.get(&("taxonomy".into(), term.id.clone())) {
+                    inventory.insert(term.id.clone(), (self.paths[&term.id].clone(), c.pages));
+                }
+            }
+            for (base, count) in inventory.into_values() {
+                for n in 1..=count {
+                    routes.push(page_path(&base, n));
                 }
             }
         }
@@ -813,6 +907,7 @@ mod tests {
             ["merged", "child", "topic", "removed"]
                 .into_iter()
                 .map(|id| Member {
+                    content_id: "article".into(),
                     revision_id: "post".into(),
                     term_id: id.into(),
                     is_primary: id == "merged",

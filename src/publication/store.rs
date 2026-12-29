@@ -1342,10 +1342,13 @@ async fn plan(
     // an ordinary local edit. Each XML document honors sitemap protocol size
     // and entry boundaries, not a product/content-count restriction.
     let mut collections = BTreeMap::<(String, String), Collection>::new();
-    let retained_collections: Vec<Collection> = conn
-        .query("SELECT kind,bucket,pages FROM publication_collections ORDER BY kind,bucket")
-        .select_as()
-        .await?;
+    let all_terms = plan.refresh_archives || plan.base.is_none() || selection.publish_terms;
+    let touched = serde_json::to_value(&terms.affected)?;
+    let retained_collections: Vec<Collection> = db::query!(conn,"SELECT kind,bucket,pages
+        FROM publication_collections WHERE kind IN ('sitemap','archive') OR ({all_terms} AND kind='taxonomy')
+        UNION ALL SELECT c.kind,c.bucket,c.pages FROM jsonb_array_elements_text({touched}::jsonb) i
+        JOIN publication_collections c ON c.kind='taxonomy' AND c.bucket=i.value WHERE NOT {all_terms}")
+        .select_as().await?;
     for c in retained_collections {
         collections.insert((c.kind.clone(), c.bucket.clone()), c);
     }
