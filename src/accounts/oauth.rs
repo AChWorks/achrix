@@ -814,7 +814,9 @@ impl Access {
 }
 
 impl SiteAccess<'_> {
-    pub(crate) fn schedule_target(&self)->(&Principal,Uuid){(self.actor,self.site)}
+    pub(crate) fn schedule_target(&self) -> (&Principal, Uuid) {
+        (self.actor, self.site)
+    }
     pub(crate) async fn taxonomy(
         &self,
         op: &str,

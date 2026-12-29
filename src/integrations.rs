@@ -137,7 +137,8 @@ fn problem(error: laravel::Error) -> String {
     if status == 409
         && matches!(
             error.to_string().as_str(),
-            "schedule_conflict" | "taxonomy_head_conflict"
+            "schedule_conflict"
+                | "taxonomy_head_conflict"
                 | "taxonomy_slug_conflict"
                 | "taxonomy_operation_conflict"
                 | "taxonomy_not_published"

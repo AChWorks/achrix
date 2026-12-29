@@ -31,7 +31,8 @@ pub(super) fn is_screen(view: &str) -> bool {
         )
 }
 pub(super) fn is_action(action: &str) -> bool {
-    action.starts_with("schedule/") || action.starts_with("taxonomy/")
+    action.starts_with("schedule/")
+        || action.starts_with("taxonomy/")
         || matches!(
             action,
             "workspace-session"
@@ -482,7 +483,13 @@ pub(super) async fn post(
     workspace_matches(actor, site, &request, true)?;
     match require(&q.action)? {
         action if action.starts_with("schedule/") => Ok(json(
-            crate::schedule::panel(actor,site,&action["schedule/".len()..],payload(&request).await?).await?,
+            crate::schedule::panel(
+                actor,
+                site,
+                &action["schedule/".len()..],
+                payload(&request).await?,
+            )
+            .await?,
         )),
         action if action.starts_with("taxonomy/") => Ok(json(
             crate::integrations::taxonomy_operation(
