@@ -46,11 +46,18 @@ fn main() {
                 }
             }
         }
-        assert_eq!(
-            names.len(),
-            1,
-            "one atomic native initial schema per database kind before Stable"
-        );
+        names.sort();
+        assert_eq!(names.first(), Some(&format!("0001_{set}_schema")));
+        for (index, name) in names.iter().enumerate().skip(1) {
+            let prefix = format!("{:04}_physical_", index + 1);
+            assert!(
+                name.strip_prefix(&prefix).is_some_and(|key| !key.is_empty()
+                    && key
+                        .bytes()
+                        .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == b'_')),
+                "expected ordered compatible physical step {prefix}<name>"
+            );
+        }
         generated.push_str(&format!(
             "laravel::db::migrations!(fn {set} = {directory:?});\n"
         ));

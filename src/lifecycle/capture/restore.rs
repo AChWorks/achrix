@@ -8,9 +8,7 @@ use super::{
     DATABASE, MEDIA, Manifest, PRIVATE, PUBLICATION, Postgres, open_capture, projection, zip_error,
 };
 use crate::{
-    config::topology::{
-        DatabaseTarget, PoolPlacement, SchemaKind, Scope, Topology, database_connection,
-    },
+    config::topology::{DatabaseTarget, PoolPlacement, Scope, Topology, database_connection},
     digest,
     lifecycle::{self, RestoreContext},
     sites::{catalog, migrations, ownership, private_root},
@@ -389,7 +387,7 @@ fn validate_manifest(
             "Capture does not identify this site in an independent source installation",
         ));
     }
-    if manifest.migrations != migrations::expected(SchemaKind::Site) {
+    if !migrations::compatible_site_capture(&manifest.migrations) {
         return Err(Error::msg(
             "Capture native migration history differs from this build; select a compatible build",
         ));

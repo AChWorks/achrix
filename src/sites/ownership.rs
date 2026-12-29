@@ -282,7 +282,7 @@ pub(crate) async fn inspect_at_epoch(
     )
     .await?;
     if let Scope::Site(site) = scope
-        && progress.ready()
+        && progress.initialized()
     {
         let pool = topology.site_data_pool(site)?;
         verify_selected_pool_claim(connection, topology, pool).await?;
@@ -377,7 +377,7 @@ pub(crate) async fn inspect_site_preparation(
         allow_initial && !registered && retained.is_none(),
     )
     .await?;
-    let enrolled = if progress.ready() {
+    let enrolled = if progress.initialized() {
         verify_pool_claim(connection, topology, pool, retained.as_ref()).await?;
         inspect_enrollment(
             connection,
@@ -504,7 +504,7 @@ pub(crate) async fn inspect_pool_migration(
         allow_initial && retained.is_none() && claims.is_empty(),
     )
     .await?;
-    if !progress.ready() {
+    if !progress.initialized() {
         return Ok(progress);
     }
     verify_pool_claim(connection, topology, pool, retained.as_ref()).await?;
@@ -589,7 +589,7 @@ pub(crate) async fn inspect_physical(
     }
     verify_ownership(connection, topology, target).await?;
     let progress = migrations::progress(connection, target.schema()).await?;
-    if progress.ready() && target == DatabaseTarget::Control {
+    if progress.initialized() && target == DatabaseTarget::Control {
         migrations::inspect_control_catalog(connection).await?;
     }
     Ok(progress)

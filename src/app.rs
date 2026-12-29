@@ -200,7 +200,10 @@ fn configure_inner(
                     // unrelated site database is a native migration target.
                     let control = boot_topology.migration_control_connection()?;
                     let progress = ownership::inspect(&control, &boot_topology, Scope::Control, false).await?;
-                    ownership::inspect_pool_migration(&connection, &control, &boot_topology, pool, progress.ready(), allow_initial).await?;
+                    if progress.initialized() && !progress.ready() {
+                        return Err(laravel::Error::msg("Complete Control migration before updating site pools"));
+                    }
+                    ownership::inspect_pool_migration(&connection, &control, &boot_topology, pool, progress.initialized(), allow_initial).await?;
                     crate::sites::runtime::preflight(&boot_topology, pool, &connection).await
                 } else {
                     ownership::verify(&connection, &boot_topology, Scope::Control, allow_initial).await.map(|_| ())

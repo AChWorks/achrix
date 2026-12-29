@@ -44,7 +44,7 @@ impl Observed {
         inventory: Vec<catalog::Site>,
     ) -> Result<Self> {
         let scope = Scope::Site(id);
-        let placement = if control.ready() {
+        let placement = if control.initialized() {
             catalog::data_placement(topology, id).await?
         } else {
             None
@@ -430,7 +430,7 @@ async fn verify_site_runtime(
     owner: &db::Connection,
     progress: &Progress,
 ) -> Result<()> {
-    if progress.ready() {
+    if progress.initialized() {
         runtime::verify_profile(topology, site, owner).await
     } else {
         runtime::preflight(topology, topology.site_data_pool(site)?, owner).await

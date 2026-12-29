@@ -563,7 +563,7 @@ pub async fn register(
 
 // Only guided first-use may observe an uninitialized Control database.
 pub(crate) async fn setup_inventory(progress: &super::migrations::Progress) -> Result<Vec<Site>> {
-    if progress.ready() {
+    if progress.initialized() {
         all().await
     } else {
         Ok(Vec::new())

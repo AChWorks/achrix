@@ -58,7 +58,7 @@ impl Queries {
                 &[
                     "public.site_placement_moves",
                     "SELECT migration, batch FROM public.migrations LEFT JOIN (",
-                    "AS catalog_shape ON true ORDER BY batch, migration",
+                    "AS catalog_shape ON true ORDER BY public.migrations.id",
                 ][..],
             ),
         ] {

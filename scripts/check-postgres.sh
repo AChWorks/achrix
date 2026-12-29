@@ -35,6 +35,10 @@ trap cleanup EXIT
 scopes=(control a b guided_control guided_site guided_resume unowned_target placement_control placement_a placement_b mixed_control mixed_shared mixed_dedicated mixed_rebound mixed_move_dedicated mixed_move_shared mixed_fourth mixed_combined)
 if [[ -n "${ACHRIX_TEST_HOST_ARTIFACT:-}" ]]; then scopes+=(host_control host_site); fi
 if [[ "${ACHRIX_TEST_CAPTURE:-}" = 1 ]]; then scopes+=(mixed_copy_control mixed_copy_site); fi
+if [[ "${ACHRIX_TEST_EVOLUTION:-}" = 1 ]]; then
+    test "${ACHRIX_TEST_CAPTURE:-}" = 1
+    scopes+=(fresh_control fresh_site)
+fi
 for scope in "${scopes[@]}"; do
     role="${prefix}_$scope"; db="$role"
     admin -d postgres -v role="$role" -v password="$pw" <<'SQL' >/dev/null
@@ -53,6 +57,7 @@ done
 runtime_scopes=(a b guided_site guided_resume placement_a placement_b unowned_target mixed_shared mixed_dedicated mixed_rebound mixed_move_dedicated mixed_move_shared mixed_fourth mixed_combined)
 if [[ -n "${ACHRIX_TEST_HOST_ARTIFACT:-}" ]]; then runtime_scopes+=(host_site); fi
 if [[ "${ACHRIX_TEST_CAPTURE:-}" = 1 ]]; then runtime_scopes+=(mixed_copy_site); fi
+if [[ "${ACHRIX_TEST_EVOLUTION:-}" = 1 ]]; then runtime_scopes+=(fresh_site); fi
 for scope in "${runtime_scopes[@]}"; do
     role="${prefix}_${scope}_runtime"
     admin -d postgres -v role="$role" -v password="$runtime_pw" -v db="${prefix}_$scope" <<'SQL' >/dev/null
@@ -219,6 +224,12 @@ add_site(guided,'20000000-0000-4000-8000-000000000002','guided_site','guided-sit
 (root/'guided.json').write_text(json.dumps(guided))
 add_site(guided,'20000000-0000-4000-8000-000000000003','guided_resume','guided-resume')
 (root/'guided-expanded.json').write_text(json.dumps(guided))
+if e.get('ACHRIX_TEST_EVOLUTION')=='1':
+    fresh={'installation_id':str(uuid.uuid4()),'control_database_url':url('fresh_control'),
+           'trusted_hosts':data['trusted_hosts'],'trusted_proxies':['127.0.0.1']}
+    for path in ['fresh-private','fresh-publication']:(root/path).mkdir(mode=0o700)
+    add_site(fresh,e['SITE_A'],'fresh_site','fresh-private','fresh-publication')
+    (root/'fresh.json').write_text(json.dumps(fresh))
 if e.get('ACHRIX_TEST_HOST_ARTIFACT'):
     (root/'host-site').mkdir(mode=0o700)
     host={'installation_id':'30000000-0000-4000-8000-000000000001',
@@ -972,3 +983,9 @@ if [[ -n "${ACHRIX_TEST_HOST_ARTIFACT:-}" && "${ACHRIX_TEST_HTTPS:-}" != host-br
 fi
 
 )
+
+if [[ "${ACHRIX_TEST_EVOLUTION:-}" = 1 ]]; then
+    # Last on the original disposable databases. The one-step build must not
+    # serve a database after the fixture extension has committed.
+    ( source tests/support/schema-evolution.sh )
+fi
