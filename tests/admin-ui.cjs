@@ -36,7 +36,7 @@ async function run(browser){
   let populated=false
   let stallLibrary=false
   let delayApply,releaseUpload,signalUpload
-  let current,applied,uploaded,uploadState,retained,selection
+  let current,applied,uploaded,uploadState,retained,selection,savedDocument
   const errors=[]
   page.on('pageerror',error=>{errors.push(error);console.error(error)})
   await page.route('**/*',async route=>{
@@ -91,6 +91,11 @@ async function run(browser){
       applied=JSON.parse(req.postDataJSON().draft_json)
       if(delayApply)await delayApply
       return route.fulfill({json:{operation_id:applied.operation_id,state:'confirmed'}})
+    }
+    if(action==='content-save'){
+      const draft=JSON.parse(req.postDataJSON().draft_json)
+      savedDocument=draft.document
+      return route.fulfill({json:{status:'saved',receipt:{operation_id:draft.operation_id,content_id:draft.content_id,revision_id:'head'}}})
     }
     if(action==='content-revision')return route.fulfill({json:current.open_revision})
     if(action==='publication-select'){
@@ -347,6 +352,45 @@ async function run(browser){
       assert.match(await page.locator('.editorial-document').innerText(),/Unsaved text/)
       assert.equal(await page.locator('#editorial-route').inputValue(),'draft-title')
     }
+    current={...props('pages',locale),new_content_id:'page',schema_version:1,new_document:{type:'doc',content:[{type:'paragraph'}]},page_templates:{wide:'Wide'}}
+    await page.goto(management+'?view=pages&new=1')
+    await page.locator('.admin-editor-title').fill('A new page')
+    await page.locator('#editorial-template').selectOption('wide')
+    await page.locator('#editorial-byline').fill('نام نویسنده')
+    populated=true
+    await page.locator('.admin-editor-details button[aria-haspopup=dialog]').click()
+    await page.locator('dialog article').first().locator('button.admin-secondary').first().click()
+    await page.locator('dialog form input:not([type])').fill('Cover')
+    await page.locator('dialog .admin-primary').click()
+    await page.locator('.admin-editor-details img[alt=Cover]').waitFor()
+    populated=false
+    await page.locator('.editorial-document').fill('After selection')
+    const save=page.waitForResponse(r=>new URL(r.url()).searchParams.get('action')==='content-save')
+    await page.locator('.admin-editor-actions button').first().click()
+    await save
+    assert.equal(savedDocument.attrs.pageTemplate,'wide')
+    assert.equal(savedDocument.attrs.byline,'نام نویسنده')
+    assert.equal(savedDocument.attrs.featuredImage.sourceRevision,uploaded.source_id)
+    assert.equal(savedDocument.attrs.featuredImage.alt,'Cover')
+    assert.match(JSON.stringify(savedDocument.content),/After selection/)
+    assert.doesNotMatch(JSON.stringify(savedDocument.content),/mediaReference/)
+    current={...props('pages',locale),page_templates:{wide:'Wide'},open_revision:{...row,kind:'page',content_id:'page',revision_id:'head',document:savedDocument,
+      publication:{active_revision:null,intended_revision:null},language:'en',direction:'auto',description:'',created_at:row.modified_at}}
+    await page.goto(management+'?view=pages&content=page')
+    await page.locator('.editorial-document').waitFor()
+    assert.equal(await page.locator('#editorial-template').inputValue(),'wide')
+    assert.equal(await page.locator('#editorial-byline').inputValue(),'نام نویسنده')
+    await page.locator('.admin-editor-details img[alt=Cover]').waitFor()
+    await page.locator('.editorial-document').fill('Edited again')
+    const secondSave=page.waitForResponse(r=>new URL(r.url()).searchParams.get('action')==='content-save')
+    await page.locator('.admin-editor-actions button').first().click()
+    await secondSave
+    assert.equal(savedDocument.attrs.pageTemplate,'wide')
+    assert.equal(savedDocument.attrs.byline,'نام نویسنده')
+    assert.equal(savedDocument.attrs.featuredImage.sourceRevision,uploaded.source_id)
+    assert.match(JSON.stringify(savedDocument.content),/Edited again/)
+    await page.locator('.admin-editor-details button.admin-text-link').filter({hasText:locale==='fa'?'حذف تصویر شاخص':'Remove featured image'}).click()
+    assert.equal(await page.locator('.admin-editor-details img').count(),0)
     const saved=props('posts',locale)
     saved.open_revision={...row,content_id:'post',revision_id:'head',document:{type:'doc',content:[{type:'paragraph'}]},
       publication:{active_revision:null,intended_revision:null},language:'en',direction:'auto',description:'',created_at:row.modified_at}

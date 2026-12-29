@@ -105,6 +105,23 @@ pub(super) struct State {
 pub(super) async fn state(conn: &db::Connection) -> Result<State> {
     db::query!(conn,"SELECT s.intent_version,s.active_generation::text AS active_generation,g.root_id::text AS root_id,g.settings_revision::text AS settings_revision,g.theme_revision::text AS theme_revision,g.renderer_digest,g.claim_identity FROM publication_state s LEFT JOIN publication_generations g ON g.site_id=s.site_id AND g.id=s.active_generation").select_one_as().await?.ok_or_else(||Error::msg("Missing site publication state"))
 }
+/// Only declared labels from the active public Theme enter the page editor.
+pub(crate) async fn page_templates(
+    actor: &Principal,
+    site: Uuid,
+) -> Result<std::collections::BTreeMap<String, String>> {
+    accounts::read_site(actor, site, SiteCapability::EditDraft, async |conn| {
+        let Some(revision) = state(conn).await?.theme_revision else {
+            return Ok(Default::default());
+        };
+        let theme = crate::themes::store::value(conn, Some(&revision)).await?;
+        Ok(theme
+            .page_templates()
+            .map(|(key, label)| (key.to_owned(), label.to_owned()))
+            .collect())
+    })
+    .await
+}
 async fn active_binding(conn: &db::Connection, generation: &str) -> Result<Binding> {
     let origin = db::query!(
         conn,

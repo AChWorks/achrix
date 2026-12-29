@@ -275,6 +275,24 @@ The built-in Theme is the same renderer profile as custom Themes. In a selected 
 
 The portable ZIP v1 format uses the JSON descriptor and six UTF-8 files defined by `src/themes/bundle.rs` and `src/themes/model.rs`. It contains declared relative files under `assets/`, with matching CSS, JavaScript, PNG, JPEG, SVG, WebP, WOFF, WOFF2, JSON or text type. Settings are JSON boolean, number or string values. Import admits exact declared assets to site-owned private storage; archive paths are logical names, not filesystem extraction targets. Exports contain the selected immutable revision and its assets, not accounts, sessions or private content. Template bindings are documented in the editor: `site`, `page`, `entries`, `settings`, `assets` and the authoritative rendered `body`. No application helpers or arbitrary server-side execution are available. Correct malformed draft sources before preview/publication. The code editor uses a distinct undo state for each deliberately opened or copied draft/revision; ordinary edits and uncertain-save retries retain their current input. Unchanged asset identity permits reuse across presentation revisions; changes that affect all pages may legitimately regenerate them. The existing publication review displays the proposed exact revision's resource declarations and links to that revision.
 
+**Article and page layouts.** In Details, enter a public byline only if you want that credit on the site. Use the Media picker for a featured image and its alternative text. Removing the featured image from a draft does not delete the Media original. In the Theme settings JSON, a string such as `"page_template.wide": "Wide"` declares a selectable page layout. After activating the Theme, select it in the page editor. The built-in markup exposes `article[data-template="wide"]` for CSS. This works with the existing code-free profile. Content-only Preview uses the default presentation. Use Theme preview with a saved page to check its layout. If the active Theme lacks that key the page keeps its selection and renders with the default layout.
+
+For custom markup, use `page.kind` and `page.template` to vary the layout. Keep `{{ body }}` for listings. Posts and pages can render either that complete body or all their generated article parts once, in any order. Optional parts render empty when absent. For example, in `body.html`
+
+```html
+<main>
+{% if page.kind == "post" or page.kind == "page" %}
+  <article{% if page.template %} data-template="{{ page.template }}"{% endif %}>
+    {{ article.featured }}
+    <header>{{ article.title }}{{ article.byline }}{{ article.date }}</header>
+    {{ article.content }}
+  </article>
+{% else %}
+  {{ body }}
+{% endif %}
+</main>
+```
+
 A code-free profile with built-in HTML slots and non-executable assets may retain its verified shared-origin arrangement. Modified HTML slots, JavaScript and SVG are treated as executable-capable. For these Themes, the site's public hostname and reserved preview hostname must be distinct from management/Control and from the other site's bindings; different paths or ports are not a browser trust boundary. Reserve a preview origin during exact site registration, or add it to an existing matching registration using `--preview-origin https://preview.example.test`. This does not rebind existing public or management addresses. Configure the HTTPS host, trusted ingress and dedicated public static serving consistently; route the preview host to the CMS, not the public static root. No management session middleware is mounted for preview requests.
 
 A preview is temporary and bound to the exact saved Theme, settings and optionally authorized content revision. Its opaque URL is a bearer locator: do not log, share or cache it. Configure proxy/access logging to avoid preview locators. Expiry is bounded by the source session, which preview use does not renew; logout, revoked authority or disabled site prevents further access. Only exact referenced Media representations and declared Theme files are available. Responses are non-cacheable, non-indexable, and use a no-referrer policy. External resource classes/origins must be explicitly declared; public custom presentation applies the declaration policy even for code-free modified CSS and non-executable assets. Preview external requests are off by default and require explicit opt-in. Executable Themes are trusted author code, not an arbitrary-script confidentiality sandbox: review sources before using private content or enabling external requests. The actual separate-host browser fixture qualifies the implemented development profile, not all possible proxy configurations.

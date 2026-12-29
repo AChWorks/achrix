@@ -28,7 +28,7 @@ type SettingsHistory={id:string;parent_revision:string|null;actor_key:string;cre
 type RobotsPlan={origin:string;base_path:string;owner:'site'|'host';excluded_bindings:string[];opt_out_agents:string[];sitemap:string|null}
 type PublicSettingsView={head_revision:string|null;selected_revision:string|null;intended_revision:string|null;active_revision:string|null;settings:PublicSettingsValue;history:Page<SettingsHistory>;draft_robots:RobotsPlan;active_robots:RobotsPlan}
 export type Review={theme_pending:boolean;intended_theme:string|null;active_theme:string|null;proposed_theme_name:string;previous_theme_name:string;theme_digest:string;intended_theme_id:string|null;proposed_theme_resources:Record<string,string[]>;settings_pending:boolean;intended_settings:string|null;active_settings:string|null;renderer_pending:boolean;origin_pending:boolean;robots:RobotsPlan;dependency_digest:string;proposed_settings:PublicSettingsValue;previous_settings:PublicSettingsValue;affected_articles:number|null;intent_version:string;active_generation:string|null;serving_configured:boolean;pointer_matches:boolean;generation_status:'confirmed'|'unpublished'|'unknown'|'recovery';confirmed_public_address:string|null;public_address:string;prepared_operation:string|null;resume_operation:ApplyIntent|null;pending_count:number;pending:Page<Pending>;focused_content:Pending|null}
-export type EditorialProps={theme_view?:import("./Themes").ThemeView;public_settings?:PublicSettingsView;editorial_context?:Workspace;content_rows?:Page<Summary>;open_revision?:Revision;revision_history?:Page<History>;new_content_id?:string;new_document?:JSONContent;schema_version?:number;media_rows?:Page<MediaItem>;publication_review?:Review}
+export type EditorialProps={page_templates?:Record<string,string>;theme_view?:import("./Themes").ThemeView;public_settings?:PublicSettingsView;editorial_context?:Workspace;content_rows?:Page<Summary>;open_revision?:Revision;revision_history?:Page<History>;new_content_id?:string;new_document?:JSONContent;schema_version?:number;media_rows?:Page<MediaItem>;publication_review?:Review}
 type Props=EditorialProps&{navigation:{save_settings:string};screen:string;csrf:string;locale:string}
 type T=Translate
 type RequestProps={p:Props;t:T}
@@ -65,6 +65,10 @@ function Comparison({p,t,left,right,leftRevision}:{p:Props;t:T;left:Draft;right:
   const canonical=(value:unknown):string=>JSON.stringify(value,(_key,v)=>v&&typeof v==='object'&&!Array.isArray(v)?Object.fromEntries(Object.keys(v).sort().map(k=>[k,v[k]])):v)
   const sameDocument=canonical(left.document)===canonical(right.document)
   function blocks(node:JSONContent,revision:string|null):React.ReactNode {
+    if(node.type==='doc'&&node.attrs){
+      const {byline,pageTemplate,featuredImage}=node.attrs
+      return <div dir={node.attrs.dir||'auto'}>{byline&&<p>{t('editor_byline')} · {byline}</p>}{pageTemplate&&<p>{t('editor_template')} · {pageTemplate}</p>}{featuredImage&&<>{t('editor_featured')}{blocks({type:'mediaReference',attrs:featuredImage},revision)}</>}{blocks({...node,attrs:undefined},revision)}</div>
+    }
     if(node.type==='text')return <span>{node.text}</span>
     if(node.type==='hardBreak')return <br/>
     if(node.type==='mediaReference')return <span className="block rounded border border-slate-200 p-2 text-xs" dir="auto">{(revision||ctx.can_media)&&<img loading="lazy" alt={String(node.attrs?.alt||'')} src={action(ctx,revision?'revision-image':'media-image',{content:left.content_id,revision,media:String(node.attrs?.mediaId||''),source:String(node.attrs?.sourceRevision||'')})} className="max-h-40 max-w-full object-contain"/>}{t('media')} · {String(node.attrs?.alt||'')}<span className="block break-all"><bdi>{String(node.attrs?.mediaId||'')}</bdi> / <bdi>{String(node.attrs?.sourceRevision||'')}</bdi></span></span>
@@ -104,7 +108,7 @@ function LanguageField({locale,t,value,disabled,change,site=false}:{
   </div>
 }
 type EditorSnapshot={
-  unsent:UploadDraft|null;upload:PickerUpload|null;draft:Draft;confirmed:string|null;pending:Draft|null;dirty:boolean;invalid:boolean;
+  featuredPicker:boolean;unsent:UploadDraft|null;upload:PickerUpload|null;draft:Draft;confirmed:string|null;pending:Draft|null;dirty:boolean;invalid:boolean;
   restoreSource:string|null;conflicted:boolean;routeEdited:boolean;historical:boolean;
   message:string;saveDiagnostic:string
 }
@@ -118,6 +122,7 @@ function Editor({p,t}:RequestProps){
   const [upload,setUpload]=useState<PickerUpload|null>(ctx.can_media?restored?.upload??null:null)
   const [unsent,setUnsent]=useState<UploadDraft|null>(ctx.can_media?restored?.unsent??null:null)
   const [previewReady,setPreviewReady]=useState(false)
+  const [featuredPicker,setFeaturedPicker]=useState(restored?.featuredPicker??false)
   const [picker,setPicker]=useState(!!unsent),[selection,setSelection]=useState<{item:MediaItem;alt:string}|null>(null)
   const [history,setHistory]=useState(p.revision_history),[current,setCurrent]=useState<Revision|null>(null),[lock,setLock]=useState<EditLock|null>(restored||historyRestore?null:saved?.edit_lock||null),[editorGeneration,setEditorGeneration]=useState(0),[restoreSource,setRestoreSource]=useState<string|null>(restored?.restoreSource||null)
   const [conflicted,setConflicted]=useState(restored?.conflicted||false)
@@ -146,7 +151,7 @@ function Editor({p,t}:RequestProps){
   // Keep that intent even for clean explicit entries restored by Back/Forward.
   const [historical,setHistorical]=useState(restored?.historical??(!!saved&&revisionParam!==null&&saved.revision_id!==saved.head_revision))
   memory.latest.current=unsent||upload||dirty||pending||confirmed!==(saved?.revision_id||null)||conflicted||(revisionParam!==null&&!historical)
-    ?{unsent,upload,draft,confirmed,pending,dirty,invalid,restoreSource,conflicted,routeEdited,historical,message,saveDiagnostic}:undefined
+    ?{featuredPicker,unsent,upload,draft,confirmed,pending,dirty,invalid,restoreSource,conflicted,routeEdited,historical,message,saveDiagnostic}:undefined
   const locked=!restoring&&!!lock&&lock.actor_key!==ctx.actor_key
   const editable=ctx.can_edit&&!historical&&!invalid&&!pending&&!busy&&!locked&&!publishing
   function acceptObservation(value:ContentObservation){
@@ -235,6 +240,16 @@ function Editor({p,t}:RequestProps){
   useLeaveGuard(!!unsent||!!upload||dirty||!!pending||publishing,t,()=>{memory.discard.current=true})
   useEffect(()=>router.on('finish',()=>{if(alive.current)memory.discard.current=false}),[])
   function change<K extends keyof Draft>(field:K,value:Draft[K]){memory.discard.current=false;setDraft(d=>({...d,[field]:value}));setDirty(true)}
+  const attrs=draft.document.attrs||{}
+  const featured=attrs.featuredImage
+  const templates=Object.entries(p.page_templates||{})
+  const unavailable=attrs.pageTemplate&&!templates.some(([key])=>key===attrs.pageTemplate)
+  function changeAttribute(name:string,value:unknown){
+    const next={...attrs}
+    if(value===undefined||value==='')delete next[name]
+    else next[name]=value
+    change('document',{...draft.document,attrs:next})
+  }
   function changeTitle(value:string){
     memory.discard.current=false
     setDraft(d=>({...d,title:value,...(!routeEdited&&!d.expected_head?{route:routeValue(suggestSlug(value))}:{})}))
@@ -364,8 +379,12 @@ function Editor({p,t}:RequestProps){
       {invalid?<section className={panel+' space-y-2'}><p role="alert">{t('unsupported_document')}</p><textarea className={input+' min-h-64 font-mono'} dir="ltr" readOnly value={JSON.stringify(draft.document,null,2)} aria-label={t('retained_document')}/></section>:
       <div className="admin-card admin-writing">
         <input id="titleinput" autoComplete="off" aria-label={t('title')} placeholder={t('editor_add_title')} className="admin-editor-title" dir={draft.title?'auto':undefined} value={draft.title} readOnly={!editable} onChange={e=>changeTitle(e.target.value)}/>
-        <Suspense fallback={<p role="status">{t('loading_editorial')}</p>}><RichDocument openPicker={()=>setPicker(true)} key={editorGeneration} initial={draft.document} editable={editable} direction={draft.direction} context={ctx} revision={confirmed?{content_id:draft.content_id,revision_id:confirmed}:undefined} selected={selection?.item||null} selectedAlt={selection?.alt||''} clearSelection={()=>setSelection(null)} onUpdate={value=>change('document',value)} onInvalid={()=>setInvalid(true)} t={t}/></Suspense>
-        {picker&&editable&&ctx.can_media&&<MediaPicker ctx={ctx} unsent={unsent} stage={value=>{memory.discard.current=false;setUnsent(value)}} pending={upload} retain={value=>{memory.discard.current=false;setUpload(value)}} locale={p.locale} t={t} close={()=>setPicker(false)} onSelect={(item,alt)=>{setSelection({item,alt});setPicker(false)}}/>}
+        <Suspense fallback={<p role="status">{t('loading_editorial')}</p>}><RichDocument openPicker={()=>{setFeaturedPicker(false);setPicker(true)}} key={editorGeneration} initial={draft.document} editable={editable} direction={draft.direction} context={ctx} revision={confirmed?{content_id:draft.content_id,revision_id:confirmed}:undefined} selected={selection?.item||null} selectedAlt={selection?.alt||''} clearSelection={()=>setSelection(null)} onUpdate={value=>change('document',{...value,attrs:{...draft.document.attrs,...value.attrs}})} onInvalid={()=>setInvalid(true)} t={t}/></Suspense>
+        {picker&&editable&&ctx.can_media&&<MediaPicker ctx={ctx} unsent={unsent} stage={value=>{memory.discard.current=false;setUnsent(value)}} pending={upload} retain={value=>{memory.discard.current=false;setUpload(value)}} locale={p.locale} t={t} close={()=>setPicker(false)} onSelect={(item,alt)=>{
+          if(featuredPicker)changeAttribute('featuredImage',{mediaId:item.media_id,sourceRevision:item.source_id,alt})
+          else setSelection({item,alt})
+          setPicker(false)
+        }}/>}
       </div>}
       <details open className={panel+' admin-editor-details'}>
         <summary className="cursor-pointer font-semibold">{t('details')}</summary>
@@ -381,6 +400,32 @@ function Editor({p,t}:RequestProps){
           {editable&&suggestedSlug&&routeInput(draft.route)!==suggestedSlug&&<button type="button" className="admin-text-link text-xs" onClick={()=>{setRouteEdited(true);change('route',routeValue(suggestedSlug))}}>{t('editor_suggest_slug')} <bdi dir="ltr">{suggestedSlug}</bdi></button>}
         </div>
         <div className="space-y-1 text-sm"><label htmlFor="editorial-description">{t('editor_summary')}</label><textarea id="editorial-description" className={input} rows={3} dir="auto" value={draft.description} disabled={!editable} onChange={e=>change('description',e.target.value)}/></div>
+        {!invalid&&<>
+          <div className="space-y-1 text-sm">
+            <label htmlFor="editorial-byline">{t('editor_byline')}</label>
+            <input id="editorial-byline" className={input} autoComplete="off" dir="auto" disabled={!editable} value={attrs.byline??''} onChange={e=>changeAttribute('byline',e.target.value)}/>
+          </div>
+          {(featured||ctx.can_media&&editable)&&<div className="space-y-2 text-sm">
+            <h3>{t('editor_featured')}</h3>
+            {featured&&<figure className="space-y-1">
+              {(ctx.can_media||confirmed)&&<img className="max-h-40 max-w-full rounded object-contain" alt={featured.alt} src={action(ctx,ctx.can_media?'media-image':'revision-image',{media:featured.mediaId,source:featured.sourceRevision,...(ctx.can_media?{}:{content:draft.content_id,revision:confirmed})})}/>}
+              <figcaption dir="auto" className="admin-muted break-words">{featured.alt}</figcaption>
+            </figure>}
+            <div className="flex flex-wrap gap-2">
+              {editable&&ctx.can_media&&<button type="button" className={secondary} aria-haspopup="dialog" onClick={()=>{setFeaturedPicker(true);setPicker(true)}}>{t(featured?'editor_change_featured':'editor_choose_featured')}</button>}
+              {editable&&featured&&<button type="button" className="admin-text-link" onClick={()=>changeAttribute('featuredImage',undefined)}>{t('editor_remove_featured')}</button>}
+            </div>
+          </div>}
+          {draft.kind==='page'&&(templates.length>0||!!attrs.pageTemplate)&&<div className="space-y-1 text-sm">
+            <label htmlFor="editorial-template">{t('editor_template')}</label>
+            <select id="editorial-template" className={input} value={attrs.pageTemplate??''} disabled={!editable} onChange={e=>changeAttribute('pageTemplate',e.target.value)}>
+              <option value="">{t('editor_default_template')}</option>
+              {unavailable&&<option value={attrs.pageTemplate}>{attrs.pageTemplate}</option>}
+              {templates.map(([key,label])=><option key={key} value={key}>{label}</option>)}
+            </select>
+            {unavailable&&editable&&<p className="admin-muted">{t('editor_template_missing')}</p>}
+          </div>}
+        </>}
         <LanguageField locale={p.locale} t={t} value={draft.language} disabled={!editable} change={value=>change('language',value)}/>
         <div className="space-y-1 text-sm"><label htmlFor="editorial-content-direction">{t('content_direction')}</label><select id="editorial-content-direction" className={input} value={draft.direction} disabled={!editable} onChange={e=>change('direction',e.target.value as Draft['direction'])}><option value="auto">{t('direction_auto')}</option><option value="ltr">{t('settings_ltr')}</option><option value="rtl">{t('settings_rtl')}</option></select></div>
         {confirmed&&<details className="admin-advanced space-y-3" open={locked||undefined}><summary className="cursor-pointer font-semibold">{t('editor_advanced')}</summary>

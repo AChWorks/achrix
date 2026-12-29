@@ -204,6 +204,9 @@ impl Draft {
         }
         let document = Document::parse(self.schema_version, &self.document)
             .map_err(|e| invalid(&e.to_string()))?;
+        if self.kind != Kind::Page && document.template().is_some() {
+            return Err(invalid("unsupported_document_structure"));
+        }
         let canonical = canonical_json(&serde_json::to_value(&self)?);
         let digest = crate::digest::bytes(&serde_json::to_vec(&canonical)?);
         Ok((self, document, digest))
@@ -693,8 +696,12 @@ pub(crate) async fn replace_media_usage(
     }
     let mut draft = draft_from_revision(revision, selection.operation_id, selection.expected_head)?;
     fn replace(value: &mut Value, from: &MediaRef, to: &MediaRef) {
-        if value.get("type").and_then(Value::as_str) == Some("mediaReference")
-            && let Some(attrs) = value.get_mut("attrs").and_then(Value::as_object_mut)
+        let image = match value.get("type").and_then(Value::as_str) {
+            Some("mediaReference") => value.get_mut("attrs"),
+            Some("doc") => value.pointer_mut("/attrs/featuredImage"),
+            _ => None,
+        };
+        if let Some(attrs) = image.and_then(Value::as_object_mut)
             && attrs
                 .get("mediaId")
                 .and_then(Value::as_str)

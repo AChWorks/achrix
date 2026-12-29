@@ -41,6 +41,15 @@ struct DirAttrs {
     dir: Option<Direction>,
 }
 
+#[derive(Debug, Default, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct DocumentAttrs {
+    dir: Option<Direction>,
+    byline: Option<String>,
+    featured_image: Option<MediaAttrs>,
+    page_template: Option<String>,
+}
+
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct HeadingAttrs {
@@ -113,7 +122,7 @@ enum Mark {
 enum Node {
     Doc {
         #[serde(default)]
-        attrs: DirAttrs,
+        attrs: DocumentAttrs,
         content: Vec<Node>,
     },
     Paragraph {
@@ -193,6 +202,14 @@ enum Context {
     FirstItem,
 }
 
+#[derive(Default, Debug, PartialEq)]
+pub(crate) struct Rendered {
+    pub content: String,
+    pub byline: Option<String>,
+    pub featured: String,
+    pub template: Option<String>,
+}
+
 pub struct Document {
     root: Node,
     references: BTreeSet<MediaRef>,
@@ -212,15 +229,37 @@ impl Document {
     pub fn references(&self) -> &BTreeSet<MediaRef> {
         &self.references
     }
+    fn attrs(&self) -> &DocumentAttrs {
+        let Node::Doc { attrs, .. } = &self.root else {
+            unreachable!("validated document root")
+        };
+        attrs
+    }
+    pub(crate) fn template(&self) -> Option<&str> {
+        self.attrs().page_template.as_deref()
+    }
     /// Both preview and publication use this renderer, with an owning
     /// operation resolving the exact authorized representation URL.
-    pub fn render(
+    pub(crate) fn render(
         &self,
         canonical: &Url,
         mut resolve: impl FnMut(&MediaRef) -> Option<String>,
-    ) -> R<String> {
-        let mut html = String::new();
-        render_node(&self.root, canonical, &mut resolve, &mut html)?;
+    ) -> R<Rendered> {
+        let attrs = self.attrs();
+        let mut html = Rendered {
+            byline: attrs
+                .byline
+                .as_deref()
+                .map(str::trim)
+                .filter(|x| !x.is_empty())
+                .map(str::to_owned),
+            template: attrs.page_template.clone(),
+            ..Default::default()
+        };
+        if let Some(image) = &attrs.featured_image {
+            render_image(image, canonical, &mut resolve, &mut html.featured)?;
+        }
+        render_node(&self.root, canonical, &mut resolve, &mut html.content)?;
         Ok(html)
     }
 }
@@ -299,7 +338,21 @@ fn validate(node: &Node, context: Context, references: &mut BTreeSet<MediaRef>) 
         Ok(())
     };
     match (context, node) {
-        (Context::Root, Node::Doc { content, .. }) if !content.is_empty() => {
+        (Context::Root, Node::Doc { attrs, content }) if !content.is_empty() => {
+            if attrs
+                .byline
+                .iter()
+                .chain(&attrs.page_template)
+                .any(|s| !text_valid(s))
+            {
+                return Err(invalid);
+            }
+            if let Some(image) = &attrs.featured_image {
+                if !text_valid(&image.alt) {
+                    return Err(invalid);
+                }
+                references.insert(reference(image)?);
+            }
             children(content, Context::Block, references)
         }
         (Context::Block | Context::FirstItem, Node::Paragraph { content, .. }) => {
@@ -430,6 +483,26 @@ fn render_marks(
     Ok(())
 }
 
+fn render_image(
+    attrs: &MediaAttrs,
+    base: &Url,
+    resolve: &mut impl FnMut(&MediaRef) -> Option<String>,
+    out: &mut String,
+) -> R<()> {
+    let url = resolve(&reference(attrs)?).ok_or(DocumentError::MissingRepresentation)?;
+    let url = link_url(base, &url)?;
+    if !matches!(url.scheme(), "http" | "https") {
+        return Err(DocumentError::InvalidReference);
+    }
+    out.push_str("<figure");
+    direction(out, attrs.dir);
+    out.push_str("><img");
+    attribute(out, "src", url.as_str());
+    attribute(out, "alt", &attrs.alt);
+    out.push_str("></figure>");
+    Ok(())
+}
+
 fn render_node(
     node: &Node,
     base: &Url,
@@ -481,20 +554,7 @@ fn render_node(
             block("ol", attrs.dir, content, &extra, resolve, out)
         }
         Node::ListItem { attrs, content } => block("li", attrs.dir, content, &[], resolve, out),
-        Node::MediaReference { attrs } => {
-            let url = resolve(&reference(attrs)?).ok_or(DocumentError::MissingRepresentation)?;
-            let url = link_url(base, &url)?;
-            if !matches!(url.scheme(), "http" | "https") {
-                return Err(DocumentError::InvalidReference);
-            }
-            out.push_str("<figure");
-            direction(out, attrs.dir);
-            out.push_str("><img");
-            attribute(out, "src", url.as_str());
-            attribute(out, "alt", &attrs.alt);
-            out.push_str("></figure>");
-            Ok(())
-        }
+        Node::MediaReference { attrs } => render_image(attrs, base, resolve, out),
         Node::Text { text, marks } => {
             render_marks(marks, base, out, |out| out.push_str(&escape(text)))
         }
@@ -529,7 +589,8 @@ mod tests {
                 assert_eq!(r.source_revision, source);
                 Some("/site/assets/image.png".into())
             })
-            .unwrap();
+            .unwrap()
+            .content;
         assert!(html.contains("<h2 dir=\"rtl\">عنوان English</h2>"));
         assert!(html.contains("https://example.test/site/item"));
         assert!(html.contains("rel=\"sponsored noopener\""));
