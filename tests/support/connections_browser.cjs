@@ -48,7 +48,7 @@ async function test(browser,network){
     return response.json()
   }
   const full='content:read draft:write media:manage content:publish theme:author theme:publish taxonomy:manage taxonomy:publish'
-  async function connect(channel,signIn,scope=full){
+  async function connect(channel,signIn,scope=full,credentials=false){
     const resource=base+'/'+channel
     const metadata=await get('/.well-known/oauth-protected-resource'+prefix+'/'+channel)
     assert.equal(metadata.resource,resource)
@@ -78,7 +78,7 @@ async function test(browser,network){
     assert.equal(token.status,200)
     const result=await token.json()
     assert.equal(result.scope,scope)
-    return result.access_token
+    return credentials?result:result.access_token
   }
   const api=await connect('api',true)
   const mcp=await connect('mcp',false)
@@ -329,6 +329,8 @@ async function test(browser,network){
   assert.equal((await request('content_list',{kind:'post'})).status,401)
   assert.equal((await fetch(previewUrl)).status,410)
   console.log('PASS: disconnect invalidates the bearer and its preview')
+  const server=await get('/.well-known/oauth-authorization-server'+prefix+'/oauth')
+  await require('./refresh.cjs')({connect,base,client_id,server,spec,request,argsFor})
   for(const scope of ['content:read draft:write','media:manage','content:publish','theme:author','theme:publish','taxonomy:manage','taxonomy:publish']){
     const token=await connect('api',false,scope)
     const probe=async(name,input={})=>request(name,argsFor(input),token)
@@ -366,4 +368,4 @@ async function main(){
   const browser=await chromium.launch({args:['--ignore-certificate-errors-spki-list='+process.env.ACHRIX_TEST_CERT_SPKI]})
   try{await test(browser,true);await test(browser,false)}finally{await browser.close()}
 }
-main().catch(e=>{console.error(e.name, e.stack.split('\n').filter(l=>/connections_browser|taxonomy_panel|taxonomy_connections/.test(l)).map(l=>l.split('/').pop()),String(e.message).split('\n')[0].replace(/\?.*/,'').slice(0,130));process.exitCode=1})
+main().catch(e=>{console.error(e.name, e.stack.split('\n').filter(l=>/connections_browser|taxonomy_panel|taxonomy_connections|refresh.cjs/.test(l)).map(l=>l.split('/').pop()),String(e.message).split('\n')[0].replace(/\?.*/,'').slice(0,130));process.exitCode=1})

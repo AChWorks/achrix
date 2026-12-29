@@ -430,15 +430,35 @@ fn error(status: u16, key: &str) -> Response {
     Response::new(Json(json!({"error":key}))).with_status(status)
 }
 
-async fn token(owner: Scope, mut request: Request) -> Result<Response> {
+async fn credentials(owner: Scope, path: &str, mut request: Request) -> Result<Response> {
     request.load_input().await?;
     let form = fields(request.content().ok_or_else(|| laravel::abort(400))?)?;
-    if form["grant_type"] != "authorization_code" {
-        return Ok(error(400, "unsupported_grant_type"));
+    let required = |key: &str| {
+        form[key]
+            .as_str()
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| laravel::abort(400))
+    };
+    if path == "/oauth/revoke" {
+        oauth::revoke(owner, required("client_id")?, required("token")?).await?;
+        return Ok(Response::new(""));
     }
-    let exchange = serde_json::from_value(form).map_err(|_| laravel::abort(400))?;
-    match oauth::exchange(owner, &exchange).await {
+    let result = match required("grant_type")? {
+        "authorization_code" => {
+            let exchange = serde_json::from_value(form).map_err(|_| laravel::abort(400))?;
+            oauth::exchange(owner, &exchange).await
+        }
+        "refresh_token" => {
+            let refresh = serde_json::from_value(form).map_err(|_| laravel::abort(400))?;
+            oauth::refresh(owner, &refresh).await
+        }
+        _ => return Ok(error(400, "unsupported_grant_type")),
+    };
+    match result {
         Ok(token) => Ok(Response::new(Json(token)).with_header("pragma", "no-cache")),
+        Err(e) if e.status().as_u16() == 400 && e.to_string() == "invalid_scope" => {
+            Ok(error(400, "invalid_scope"))
+        }
         Err(e) if e.status().is_client_error() => Ok(error(400, "invalid_grant")),
         Err(e) => Err(e),
     }
@@ -467,7 +487,7 @@ pub(crate) fn endpoint<'a>(path: &'a str, binding: &Binding) -> Option<&'a str> 
         return Some("issuer");
     }
     let relative = path.strip_prefix(base)?;
-    (matches!(relative, "/mcp" | "/oauth/token") || relative.starts_with("/api/"))
+    (matches!(relative, "/mcp" | "/oauth/token" | "/oauth/revoke") || relative.starts_with("/api/"))
         .then_some(relative)
 }
 pub(crate) async fn serve(
@@ -505,7 +525,8 @@ async fn dispatch(
         let document = match path {
             "issuer" => {
                 json!({"issuer":issuer,"authorization_endpoint":authorize,"token_endpoint":token_url,
-            "response_types_supported":["code"],"grant_types_supported":["authorization_code"],"token_endpoint_auth_methods_supported":["none"],
+            "revocation_endpoint":format!("{issuer}/revoke"),"revocation_endpoint_auth_methods_supported":["none"],
+            "response_types_supported":["code"],"grant_types_supported":["authorization_code","refresh_token"],"token_endpoint_auth_methods_supported":["none"],
             "scopes_supported":scopes,"code_challenge_methods_supported":["S256"],"authorization_response_iss_parameter_supported":true})
             }
             "api" | "mcp" => {
@@ -515,7 +536,7 @@ async fn dispatch(
                 json!({"openapi":"3.1.0","info":{"title":"AChrix","version":"1"},
             "servers":[{"url":format!("{base}/api")}],"paths":(if owner==Scope::Control{network_paths()}else{paths()}),
             "components":{"securitySchemes":{"oauth":{"type":"oauth2","flows":{"authorizationCode":{
-            "authorizationUrl":authorize,"tokenUrl":token_url,"scopes":(oauth::SCOPES.iter().map(|(s,_,desc)|(*s,*desc)).collect::<std::collections::BTreeMap<_,_>>())}}}}}})
+            "authorizationUrl":authorize,"tokenUrl":token_url,"refreshUrl":token_url,"scopes":(oauth::SCOPES.iter().map(|(s,_,desc)|(*s,*desc)).collect::<std::collections::BTreeMap<_,_>>())}}}}}})
             }
             _ => return Ok(error(405, "method_not_allowed").with_header("allow", "POST")),
         };
@@ -531,13 +552,13 @@ async fn dispatch(
         .next()
         .unwrap_or_default()
         .trim();
-    if path == "/oauth/token" {
+    if matches!(path, "/oauth/token" | "/oauth/revoke") {
         if !content_type.eq_ignore_ascii_case("application/x-www-form-urlencoded")
             || request.header("authorization").is_some()
         {
             return Err(laravel::abort(400));
         }
-        return token(owner, request).await;
+        return credentials(owner, path, request).await;
     }
     let (channel, resource) = if path == "/mcp" {
         (Channel::Mcp, "mcp")
