@@ -18,19 +18,19 @@ Built with Laravel Rust and PostgreSQL. Public content is generated incrementall
 
 ## Quick start
 
-[AChrix v0.1.0-rc.1](https://github.com/AChWorks/achrix/releases/tag/v0.1.0-rc.1) is a Development prerelease for evaluation. Start on a fresh Linux x86_64 GNU host with systemd, trusted CA certificates and curl. On Debian 13 the installer can prepare Python 3.11+, PostgreSQL and direct HTTPS prerequisites after review. No Rust, Node.js or PHP build tools are needed.
+[AChrix v0.1.0-rc.2](https://github.com/AChWorks/achrix/releases/tag/v0.1.0-rc.2) is a Development prerelease for evaluation. Start on a fresh Linux x86_64 GNU host with systemd, trusted CA certificates and curl. On Debian 13 the installer can prepare Python 3.11+, PostgreSQL and direct HTTPS prerequisites after review. No Rust, Node.js or PHP build tools are needed.
 
 Read the [installation guide](docs/operations.md#guided-one-command-installation-installer-capable-releases). For public HTTPS, point your domain at the server and allow inbound TCP ports 80 and 443. For local evaluation, choose local ingress instead.
 
 In an interactive root terminal, use a fresh, protected, root-owned directory and run this command. It saves the shell launcher, which fetches the official Python launcher from `main` and selects the exact RC on the Development channel.
 
 ```sh
-curl -qfsSL --proto =https --proto-redir =https https://raw.githubusercontent.com/AChWorks/achrix/c7c233087d82e3c502a648d3b6c034f2e35bc8cd/scripts/install.sh >achrix-install.sh && sh achrix-install.sh --tag v0.1.0-rc.1
+curl -qfsSL --proto =https --proto-redir =https https://raw.githubusercontent.com/AChWorks/achrix/4f31fa4e2dd973a79bd328cb2e920a49d01f4092/scripts/install.sh >achrix-install.sh && sh achrix-install.sh --tag v0.1.0-rc.2
 ```
 
 Choose **local** for evaluation on the same machine, **direct** for public HTTPS with Nginx, or **external** for a proxy you manage. Review each change. APT may ask for its own confirmation. Create the first administrator and open the printed management URL. For public setups, publish your first post or page before checking the website. Local mode serves management only.
 
-Run `achrix` to manage the installation or resume after the command has been installed. See [recovery and removal](docs/operations.md#resuming-or-removing-an-installation) before changing an existing installation. Choose **Native management → Update / install → Check for updates** to check the recorded release channel. A Development installation stays on Development. Review the update before applying it. For older installations or a deliberate change of channel, follow the [guided upgrade and recovery instructions](docs/operations.md#updating-an-existing-guided-installation).
+Run `achrix` to manage the installation or resume after the command has been installed. See [recovery and removal](docs/operations.md#resuming-or-removing-an-installation) before changing an existing installation. Choose **Native management → Update / install → Check for updates** to check the recorded release channel. A Development installation stays on Development. Review the update before applying it. After upgrading from rc.1, exit and reopen `achrix` to load the updated management tools. For older installations or a deliberate change of channel, follow the [guided upgrade and recovery instructions](docs/operations.md#updating-an-existing-guided-installation).
 
 For an already provisioned host, see the [standalone bootstrap](docs/operations.md#official-release-source-and-standalone-bootstrap-development-adapter). Bootstrapping alone does not install the service.
 
