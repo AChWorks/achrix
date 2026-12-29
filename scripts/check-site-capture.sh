@@ -315,7 +315,6 @@ with zipfile.ZipFile(d/"site.zip") as source, zipfile.ZipFile(d/"foreign.zip","w
     for name in ("private.tar.gz","media.tar.gz","publication.tar.gz"):
         target.writestr(name,source.read(name))
 PYFOREIGN
-expect_failure restore-unsafe-native-entry "Native archive contains an unexpected non-site or duplicate data entry" "$app" achrix:restore-site --site "$SITE_A" --bundle "$d/foreign.zip" --sha256 "$(sha256sum "$d/foreign.zip" | cut -d' ' -f1)"
 test "$(admin -At -d "$new_site" -c "SELECT to_regclass('achrix_ownership') IS NULL")" = t
 test -z "$(ls -A "$d/destination/private")"
 test -z "$(ls -A "$d/destination/publication")"
@@ -340,11 +339,16 @@ expect_failure cancel-drift "not empty" cancel_check
 rm "$d/destination/private/drift"
 cancel_check
 test "$(admin -At -d "$new_site" -c "SELECT to_regclass('achrix_ownership') IS NULL")" = t
-# Commit just the first durable private Media assignment, as reserve()
-# does before the migration child starts. A retry must still be possible.
-admin -d "$new_control" -c "INSERT INTO site_media_placements(site_id,epoch) VALUES ('$SITE_A',1)"
-expect_failure cancel-after-reserve "Restore has committed" cancel_check
 mv "$d/unavailable.zip" "$d/site.zip"
+# The malformed native component is refused during staging, after
+# reserve() has committed the first placement but before pool migration.
+test "$(admin -At -d "$new_control" -c "SELECT count(*) FROM site_media_placements WHERE site_id='$SITE_A'")" = 0
+expect_failure restore-unsafe-native-entry "Native archive contains an unexpected non-site or duplicate data entry" "$app" achrix:restore-site --site "$SITE_A" --bundle "$d/foreign.zip" --sha256 "$(sha256sum "$d/foreign.zip" | cut -d' ' -f1)"
+test "$(admin -At -d "$new_control" -c "SELECT count(*) FROM site_media_placements WHERE site_id='$SITE_A'")" = 1
+test "$(admin -At -d "$new_site" -c "SELECT to_regclass('achrix_ownership') IS NULL")" = t
+test -z "$(ls -A "$d/destination/private")"
+test -z "$(ls -A "$d/destination/publication")"
+expect_failure cancel-after-reserve "Restore has committed" cancel_check
 # An enrolled destination reader blocks restore before the database
 # transaction, using the same directory lease as the actual static adapter.
 expect_failure restore-reader-busy "Drain destination publication readers" flock --shared "$d/destination/publication" "$app" achrix:restore-site --site "$SITE_A" --bundle "$d/site.zip" --sha256 "$sha"
