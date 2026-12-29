@@ -373,6 +373,10 @@ for index in editorial_one_edit_lock publication_one_prepared; do
     test "$(admin -At -d "$new_site" -c 'SELECT count(*) FROM site_enrollments')" = 0
     test -z "$(ls -A "$d/destination/private")"
 done
+# The first registration below commits only the Control pool claim
+# before the competing receipt prevents logical enrollment.
+cancel_digest="$("$app" achrix:restore-site --site "$SITE_A" --bundle "$d/site.zip" --sha256 "$sha" --plan | python3 -c 'import json,sys; print(json.load(sys.stdin)["cancellation_digest"])')"
+cancel_check
 # Model the durable receipt arriving after registration's initial review:
 # wait until the actual CLI is blocked by the physical owner gate, commit
 # a pending enrollment, and ensure it cannot claim either filesystem root.
@@ -419,6 +423,7 @@ finally:
         if process is not None and process.poll() is None:
             process.kill(); process.wait(timeout=10)
 PYLATE
+expect_failure cancel-after-pool-claim "Restore has committed" cancel_check
 pool_before="$(pool_state)"
 "$app" achrix:restore-site --site "$SITE_A" --bundle "$d/site.zip" --sha256 "$sha" --expected-review "$restore_review" --json >"$d/restore-result.json"
 test "$(pool_state)" = "$pool_before"

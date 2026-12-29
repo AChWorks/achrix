@@ -890,10 +890,15 @@ async fn destination(site: Uuid, bundle: &Path, expected: &str) -> Result<Destin
     // Ordinary retries must survive our own preparation. Cancellation
     // additionally requires the pre-effect migration and reservation state.
     let reservation = crate::media::placement::reservation_state(topology, site, &media).await?;
+    let pool_claim =
+        catalog::pool_claim_on(&db::connection("control")?, topology.site_data_pool(site)?)
+            .await?
+            .map(|claim| (claim.instance, claim.placement));
     let cancellation_digest = digest::bytes(&serde_json::to_vec(&(
         &review_digest,
         progress.pending(),
         reservation,
+        pool_claim,
     ))?);
     Ok(Destination {
         installation,
