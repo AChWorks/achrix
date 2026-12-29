@@ -444,6 +444,15 @@ class Installation:
         self.staging.unlink()
         sync_dir(self.root)
 
+    def record_selection(self, digest, selection):
+        if selection is None:
+            return
+        path = self.releases / digest / "receipt.json"
+        receipt = read_json(path)
+        if receipt.get("selected_release") != selection:
+            receipt["selected_release"] = selection
+            write_json(path, receipt)
+
     def stage(self, archive, digest, release=None):
         digest = exact_digest(digest)
         self.recover_stage()
@@ -453,14 +462,10 @@ class Installation:
             if release is not None:
                 release_module().verify_build(build, release)
                 require(release.sha256 == digest, "Selected release differs from staged artifact")
-                # The slot, not the replaceable last-operation record, owns
-                # the exact release locator. It is a hint for an independently
-                # authenticated host-operator review, not privileged authority.
-                receipt_path = destination / "receipt.json"
-                receipt = read_json(receipt_path)
-                if receipt.get("selected_release") != release.record():
-                    receipt["selected_release"] = release.record()
-                    write_json(receipt_path, receipt)
+                # Offline candidates can be staged before approval. An active
+                # slot also determines the live channel, even for identical bytes.
+                if digest != self.active():
+                    self.record_selection(digest, release.record())
             return tree, build
         slot = self.releases / (".achrix-stage-" + uuid.uuid4().hex)
         require(not os.path.lexists(slot), "Staging path already occupied")
@@ -886,6 +891,7 @@ class Installation:
         self.start_owned(digest, timeout)
         require(self.active() == digest and self.configuration_identity() == receipt["configuration"],
                 "Protected installation changed during update activation")
+        self.record_selection(digest, receipt.get("selected_release"))
         receipt["phase"] = "verified"
         write_json(self.last, receipt)
         label = terminal.build_label({**receipt["plan"], "selected_release": receipt.get("selected_release")}) if self.human else digest
@@ -964,19 +970,24 @@ class Installation:
                     # Do not drain/restart from the admission request.
                     try:
                         self.health(digest, 0)
+                    except HostError:
+                        pass
+                    else:
                         verified = {"kind": "apply", "candidate": digest, "previous": digest,
                                     "configuration": configuration, "plan": plan, "phase": "verified",
                                     "web": prepare_web}
                         if release is not None:
                             verified["selected_release"] = release.record()
+                        self.record_selection(digest, selection)
                         write_json(self.last, verified)
                         return {"phase": "verified", "artifact": digest}
-                    except HostError:
-                        pass
                 else:
                     self.ensure_unit()
                     self.start_owned(digest, timeout)
+                    self.record_selection(digest, selection)
                     if receipt["kind"] == "apply":
+                        if selection is not None:
+                            receipt["selected_release"] = selection
                         receipt["phase"] = "verified"
                         write_json(self.last, receipt)
                     print("Exact active artifact and local service health reverified without another migration or restart")

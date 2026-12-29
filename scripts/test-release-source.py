@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: MPL-2.0
 """Deterministic official-source protocol and exact local admission checks."""
+from dataclasses import replace
 import hashlib
 import importlib.util
 import io
@@ -754,7 +755,7 @@ class HostedUpdateTests(unittest.TestCase):
         with patch("builtins.input", side_effect=read):
             self.menu.update()
 
-    def test_completed_update_preserves_official_locator(self):
+    def complete_update(self):
         def plan(tree, build):
             return {"installation": self.status["installation"], "build": build,
                     "configured_sites": 1, "registered_sites": [], "targets": []}
@@ -771,6 +772,9 @@ class HostedUpdateTests(unittest.TestCase):
         self.assertEqual(self.install.active_release_locator(self.candidate.sha256, receipt["plan"]["build"]),
                          self.candidate.record())
         self.assertNotIn(self.candidate.sha256, self.output.getvalue())
+
+    def test_completed_update_preserves_official_locator(self):
+        self.complete_update()
 
     def test_stable_rejects_mislabeled_prerelease(self):
         self.current.update(channel="stable", tag="v0.0.9")
@@ -799,6 +803,73 @@ class HostedUpdateTests(unittest.TestCase):
         self.answer("3")
         self.assertIn("Already running", self.output.getvalue())
         self.apply.assert_not_called()
+
+    def active_fixture(self):
+        self.complete_update()
+        self.stop.reset_mock()
+        self.build = self.install.release(self.candidate.sha256)[1]
+        self.stable = replace(self.candidate, channel="stable", tag="v0.1.0", release_id=222, asset_id=333)
+        self.choice_path = self.install.root / "selection.json"
+        host.write_json(self.choice_path, self.stable.record())
+
+    def assert_locator(self, selected):
+        self.assertEqual(self.install.active_release_locator(selected.sha256, self.build), selected.record())
+
+    def test_active_channel_review_cancel_failure_and_confirm(self):
+        self.active_fixture()
+        self.answer("1", str(self.choice_path), "n")
+        self.assert_locator(self.candidate)
+        with patch.object(self.install, "ensure_unit"), patch.object(self.install, "start_owned") as start:
+            start.side_effect = host.HostError("offline")
+            with self.assertRaisesRegex(host.HostError, "offline"):
+                self.answer("1", str(self.choice_path), "y")
+            self.assert_locator(self.candidate)
+            start.side_effect = None
+            self.answer("1", str(self.choice_path), "y")
+            self.assert_locator(self.stable)
+            host.write_json(self.choice_path, self.candidate.record())
+            self.answer("1", str(self.choice_path), "n")
+            self.assert_locator(self.stable)
+            self.answer("1", str(self.choice_path), "y")
+            self.assert_locator(self.candidate)
+        self.stop.assert_not_called()
+
+    def test_web_same_digest_review_and_confirmation(self):
+        self.active_fixture()
+        args = (None, self.candidate.sha256)
+        preview = self.install.apply(*args, False, 30, True, self.stable)
+        self.assert_locator(self.candidate)
+        with self.assertRaisesRegex(host.HostError, "review changed"):
+            self.install.apply(*args, True, 30, False, self.stable, "0" * 64)
+        self.assert_locator(self.candidate)
+        with patch.object(self.install, "health"):
+            self.install.apply(*args, True, 30, False, self.stable, preview["review_digest"],
+                               prepare_web={"operation_id": str(host.uuid.uuid4())})
+        self.assert_locator(self.stable)
+        self.stop.assert_not_called()
+
+    def test_same_digest_offline_activation_retry(self):
+        self.active_fixture()
+        digest = self.candidate.sha256
+        with patch.object(self.install, "health", side_effect=host.HostError("offline")):
+            state = self.install.apply(None, digest, True, 30, release=self.stable,
+                                       prepare_web={"operation_id": str(host.uuid.uuid4())})
+        self.assertEqual(state["phase"], "prepared")
+        self.assert_locator(self.candidate)
+        self.choice_path.unlink()
+        with patch.object(self.install, "available_port"), patch.object(self.install, "maintenance_idle"), \
+                patch.object(self.install, "ensure_unit"), patch.object(self.install, "switch"), \
+                patch.object(self.install, "start_owned") as start:
+            start.side_effect = host.HostError("offline")
+            with self.assertRaisesRegex(host.HostError, "offline"):
+                self.install.apply(None, digest, True, 30)
+            self.assert_locator(self.candidate)
+            self.assertIsNotNone(self.install.pending_activation())
+            start.side_effect = None
+            self.install.apply(None, digest, True, 30)
+        self.assert_locator(self.stable)
+        self.assertIsNone(self.install.pending_activation())
+        self.stop.assert_called_once()
 
     def test_same_build_never_stages_or_drains(self):
         self.status.update(artifact=self.candidate.sha256, active_release=self.candidate.record())
