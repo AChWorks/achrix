@@ -116,7 +116,7 @@ pub(crate) async fn site_operation_lease(site: Uuid) -> Result<std::sync::Arc<Fi
 /// Compiled identity is available even without installation configuration.
 /// Source is supplied by the exact-source packaging build, not guessed from
 /// an installed directory, a tag, or the mutable latest release.
-#[derive(serde::Serialize,schemars::JsonSchema)]
+#[derive(serde::Serialize, schemars::JsonSchema)]
 pub struct BuildInfo {
     pub product: &'static str,
     pub version: &'static str,

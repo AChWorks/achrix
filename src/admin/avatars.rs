@@ -98,12 +98,12 @@ fn normalize(value: String) -> Result<String> {
 }
 pub(super) async fn save(actor: &Principal, request: Request) -> Result<Response> {
     let input: Selection = request.validate().await?;
-    let value=update(actor,input.owner,input.value).await?;
+    let value = update(actor, input.owner, input.value).await?;
     Ok(Json(serde_json::json!({"value":value}))
         .into_response()
         .with_header("cache-control", "private, no-store"))
 }
-pub(super) async fn update(actor:&Principal, expected:String, raw:String)->Result<String>{
+pub(super) async fn update(actor: &Principal, expected: String, raw: String) -> Result<String> {
     let id = actor.account_id();
     if expected != owner(actor.scope(), &id.to_string()) {
         return Err(laravel::abort(409));
@@ -113,7 +113,8 @@ pub(super) async fn update(actor:&Principal, expected:String, raw:String)->Resul
         Scope::Site(site) => Some(crate::lifecycle::site_operation_lease(site).await?),
         Scope::Control => None,
     };
-    crate::accounts::oauth::owner_permission(actor,crate::accounts::SiteCapability::ManageProfile).await?;
+    crate::accounts::oauth::owner_permission(actor, crate::accounts::SiteCapability::ManageProfile)
+        .await?;
     Pictures::open(actor.scope())?.write(id, &value)?;
     Ok(value)
 }

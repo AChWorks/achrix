@@ -466,14 +466,14 @@ pub(crate) async fn filtered_list(
 
 /// A bounded selected-site inventory, independent of list pagination. Count
 /// active revisions separately from saved heads: a live article can have edits.
-#[derive(Debug, Serialize, db::FromRow,schemars::JsonSchema)]
+#[derive(Debug, Serialize, db::FromRow, schemars::JsonSchema)]
 pub(crate) struct InventoryCount {
     pub kind: String,
     pub total: i64,
     pub active: i64,
 }
 
-#[derive(Debug, Serialize,schemars::JsonSchema)]
+#[derive(Debug, Serialize, schemars::JsonSchema)]
 pub(crate) struct Inventory {
     pub counts: Vec<InventoryCount>,
     pub recent: Vec<Summary>,

@@ -662,7 +662,7 @@ avatar_failed = Your avatar could not be saved. Check your connection and sign-i
 
 oauth_network = Network API and MCP connections
 oauth_full = Full access
-oauth_publication_manage = Review and apply pending publication, site settings and withdrawals
+oauth_publication_manage = Review and publish entire batches, including Themes, public settings and withdrawals
 oauth_locks_recover = Recover other editors’ locks
 oauth_media_read = Read private originals and prepared Media
 oauth_theme_archive = Import and export Theme code and assets, including executable scripts

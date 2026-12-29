@@ -66,9 +66,13 @@ pub(super) async fn show(
             accounts::login_options(resolved.scope).await?,
         ));
     };
-    let available=oauth::available(actor);
-    if p.request.scope=="full" {p.request.scope=available.join(" ");}
-    let full=available.iter().all(|s|p.request.scope.split(' ').any(|x|x==*s));
+    let available = oauth::available(actor);
+    if p.request.scope == "full" {
+        p.request.scope = available.join(" ");
+    }
+    let full = available
+        .iter()
+        .all(|s| p.request.scope.split(' ').any(|x| x == *s));
     p.id = oauth::review(actor, &p.request).await?;
     p.reviewed = true;
     session.put(PENDING, &p);
@@ -121,7 +125,10 @@ pub(super) async fn decide(
         "deny" => false,
         _ => return Err(invalid_input()),
     };
-    let code = oauth::decide(actor, &p.request, &p.id, allow,form.selected.as_deref()).await?;
+    if allow && form.selected.as_deref().is_none_or(str::is_empty) {
+        return Err(invalid_input());
+    }
+    let code = oauth::decide(actor, &p.request, &p.id, allow, form.selected.as_deref()).await?;
     session.forget(PENDING);
     let mut url = url::Url::parse(&p.request.redirect_uri).map_err(|_| invalid_input())?;
     if let Some(code) = code {
@@ -170,7 +177,11 @@ fn public_client(data: &str) -> Result<Client> {
     if !public || object.get("client_secret").is_some() {
         return Err(invalid_input());
     }
-    serde_json::from_value(object).map_err(|_| invalid_input())
+    // Metadata may contain standard discovery fields beyond the saved pair.
+    serde_json::from_value(
+        json!({"client_id":object["client_id"],"redirect_uris":object["redirect_uris"]}),
+    )
+    .map_err(|_| invalid_input())
 }
 
 impl Change {

@@ -10,7 +10,7 @@ use laravel::Result;
 use serde::Serialize;
 use uuid::Uuid;
 
-#[derive(Serialize,schemars::JsonSchema)]
+#[derive(Serialize, schemars::JsonSchema)]
 pub(crate) struct Overview {
     // Distinguish a permission-limited summary from an unavailable observation
     // and an authorized empty inventory. Omitted fields carry no private data.
@@ -20,7 +20,7 @@ pub(crate) struct Overview {
     publication: Option<Option<Publication>>,
 }
 
-#[derive(Serialize,schemars::JsonSchema)]
+#[derive(Serialize, schemars::JsonSchema)]
 struct Publication {
     status: &'static str,
     pending_count: i64,
@@ -47,9 +47,13 @@ fn observation<T>(site: Uuid, operation: &str, result: Result<T>) -> Result<Opti
 }
 
 pub(super) async fn view(actor: &Principal, site: Uuid) -> Result<Overview> {
-    projection(actor,site,true).await
+    projection(actor, site, true).await
 }
-pub(super) async fn projection(actor:&Principal,site:Uuid,include_publication:bool)->Result<Overview>{
+pub(super) async fn projection(
+    actor: &Principal,
+    site: Uuid,
+    include_publication: bool,
+) -> Result<Overview> {
     let grants = actor.grants();
     let content = if grants.can_read() {
         Some(observation(

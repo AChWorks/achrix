@@ -7,8 +7,8 @@ mod connections;
 mod editorial;
 mod language;
 pub(crate) mod operations;
-pub(crate) mod remote;
 pub(crate) mod overview;
+pub(crate) mod remote;
 pub use assets::serve_asset;
 
 pub(crate) fn verify_setup_resources() -> Result<()> {

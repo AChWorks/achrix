@@ -17,11 +17,11 @@ Built with Laravel Rust and PostgreSQL. Public content is generated incrementall
 - Switch between authorized sites from the sidebar. Choose a preset or a photo for your account. Site account pictures travel with site backups.
 - English and Persian administration, including right-to-left layouts.
 - Managed updates, site capture and independent restore, with retained-data removal and recovery tools.
-- Enable [opt-in OAuth connections](docs/operations.md#site-connections) for HTTP/OpenAPI and MCP. Connect one site or enable Control for all current and future active sites. Authorize reading, saving drafts, managing Media, publishing individual posts or pages, editing and previewing Themes, and activating a new or previous Theme revision separately. See [#226](https://github.com/AChWorks/achrix/issues/226) for tested profiles and provider qualification.
+- Enable [opt-in OAuth connections](docs/operations.md#site-connections) for HTTP/OpenAPI and MCP. Connect a site or Control. Approve individual permissions or choose **Full access** for the signed-in account. Work with drafts, Media, Themes, publication, accounts and settings, or review an enrolled host task. See [#226](https://github.com/AChWorks/achrix/issues/226) for provider qualification.
 
 ## Quick start
 
-The commands below install the published Development candidate. The [taxonomy](docs/operations.md#categories-and-tags), [scheduling](docs/operations.md#one-time-post-scheduling) and renewable connection features require the current source and matching migrations. They are absent from the published candidate.
+The commands below install the published Development candidate. The [taxonomy](docs/operations.md#categories-and-tags), [scheduling](docs/operations.md#one-time-post-scheduling) and expanded [connection permissions](docs/operations.md#site-connections) including renewal require the current source and matching migrations. They are absent from the published candidate.
 
 [AChrix v0.1.0-rc.2](https://github.com/AChWorks/achrix/releases/tag/v0.1.0-rc.2) is a Development prerelease for evaluation. Start on a fresh Linux x86_64 GNU host with systemd, trusted CA certificates and curl. On Debian 13 the installer can prepare Python 3.11+, PostgreSQL and direct HTTPS prerequisites after review. No Rust, Node.js or PHP build tools are needed.
 
