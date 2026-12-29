@@ -36,8 +36,10 @@ use std::{
 use uuid::Uuid;
 
 mod collections;
+pub(crate) mod terms;
 mod transfer;
 use collections::{archive_navigation, archives, latest_entries, same_listing};
+pub use terms::taxonomy;
 pub(crate) use transfer::{
     prepare_transferred_publication, status_on, transfer_status, verify_transferred_projection,
 };
@@ -667,6 +669,8 @@ struct Delta {
     preserve_intent: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     direct: Option<Direct>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    term_revisions: BTreeMap<String, String>,
     settings_revision: Option<String>,
     expected_dependencies: String,
     renderer_digest: String,
@@ -730,7 +734,7 @@ pub struct Apply {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub expected_dependencies: Option<String>,
 }
-#[derive(schemars::JsonSchema, Debug, Serialize)]
+#[derive(schemars::JsonSchema, Debug, Deserialize, Serialize)]
 pub struct Applied {
     pub operation_id: String,
     pub generation: Option<String>,
@@ -739,6 +743,9 @@ pub struct Applied {
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(untagged, deny_unknown_fields)]
 enum Direct {
+    Taxonomy {
+        taxonomy_digest: String,
+    },
     Content {
         content_id: String,
         revision_id: String,
@@ -752,6 +759,7 @@ impl Direct {
         match self {
             Self::Content { .. } => SiteCapability::PublishContent,
             Self::Theme { .. } => SiteCapability::PublishTheme,
+            Self::Taxonomy { .. } => SiteCapability::TaxonomyPublish,
         }
     }
     fn bind(&self, dependencies: &str) -> String {
@@ -761,6 +769,7 @@ impl Direct {
                 revision_id,
             } => format!("direct:{content_id}:{revision_id}"),
             Self::Theme { theme_revision } => format!("theme:{theme_revision}"),
+            Self::Taxonomy { taxonomy_digest } => format!("taxonomy:{taxonomy_digest}"),
         };
         crate::digest::bytes(format!("{target}:{dependencies}").as_bytes())
     }
@@ -771,6 +780,9 @@ impl Direct {
         }
     }
     async fn current(&self, conn: &db::Connection) -> Result<bool> {
+        if let Self::Taxonomy { taxonomy_digest } = self {
+            return terms::current(conn, taxonomy_digest).await;
+        }
         let Self::Content {
             content_id: content,
             revision_id: revision,
@@ -1035,6 +1047,7 @@ impl Plan<'_> {
 }
 
 struct PresentationSelection {
+    publish_terms: bool,
     revision: Option<String>,
     prior: Settings,
     refresh_renderer: bool,
@@ -1112,6 +1125,8 @@ async fn plan(
     if selection.refresh_assets || base.is_none() {
         plan.project_theme_assets(&selection, rebuilding).await?;
     }
+    let terms =
+        terms::Projection::prepare(&plan, &settings, selection.publish_terms, &mut changes).await?;
     let dirty_ids = changes
         .iter()
         .filter(|c| c.dirty)
@@ -1121,7 +1136,7 @@ async fn plan(
     let mut entries = Vec::new();
     // A transfer rebuilds history from the complete retained route set
     // below. Only incremental publication needs the prior dirty owners.
-    let mut prior_media = BTreeSet::new();
+    let mut prior_media = terms.removed_images.clone();
     let mut by_owner = BTreeMap::<String, Vec<String>>::new();
     if !rebuilding && !dirty_ids.is_empty() {
         // Preserve indexed lateral lookups. Drain each result directly into
@@ -1141,6 +1156,7 @@ async fn plan(
                 .push(row.try_get("route")?);
         }
     }
+    let taxonomy_images = terms.images(&mut plan, &mut prior_media).await?;
     let mut wanted_media = BTreeMap::<MediaRef, String>::new();
     let selected = serde_json::to_value(
         changes
@@ -1225,9 +1241,10 @@ async fn plan(
                         },
                     )?;
                 }
-                let body = document
+                let mut body = document
                     .render(&canonical, |reference| wanted_media.get(reference).cloned())
                     .map_err(|err| editorial::invalid(&err.to_string()))?;
+                terms.decorate(&binding, &revision.revision_id, &mut body)?;
                 plan.work.articles += 1;
                 let html = render::article(&revision, &e, &canonical, body, &plan.presentation)?;
                 plan.add(
@@ -1268,11 +1285,15 @@ async fn plan(
     // A source remains public while any unchanged active revision uses it.
     drop(wanted_media);
     if !prior_media.is_empty() {
+        let use_heads = selection.publish_terms;
         let removed = serde_json::to_value(prior_media)?;
         let routes:Vec<Route>=db::query!(conn,r#"SELECT r.route,r.owner_key,r.status,r.target
             FROM jsonb_to_recordset({removed}::jsonb) AS removed("mediaId" uuid,"sourceRevision" uuid)
             JOIN publication_routes r ON r.owner_key='media:'||removed."sourceRevision"::text AND r.status='active'
-            WHERE NOT EXISTS(
+            WHERE NOT EXISTS (
+                SELECT 1 FROM taxonomy_terms t JOIN taxonomy_revisions tr ON tr.id=CASE WHEN {use_heads} THEN t.head_revision ELSE t.active_revision END
+                WHERE NOT tr.retired AND tr.image_id=removed."mediaId" AND tr.image_revision=removed."sourceRevision"
+            ) AND NOT EXISTS(
                 SELECT 1 FROM editorial_revision_media m JOIN publication_content p ON p.active_revision=m.revision_id
                 WHERE m.media_id=removed."mediaId" AND m.source_id=removed."sourceRevision"
                 AND p.content_id NOT IN (SELECT value::uuid FROM jsonb_array_elements_text({ids}::jsonb))
@@ -1338,6 +1359,16 @@ async fn plan(
         &mut updated,
     )
     .await?;
+    terms
+        .archives(
+            &mut plan,
+            &entries,
+            &ids,
+            &taxonomy_images,
+            &mut collections,
+            &mut updated,
+        )
+        .await?;
     // Resolve all affected sitemap partitions in a single set read. The
     // active partial bucket index remains the selective local-edit path.
     // A genuinely broad change can legitimately read most active entries.
@@ -1522,6 +1553,7 @@ async fn plan(
         None
     };
     let delta = Delta {
+        term_revisions: terms.revisions,
         previous_intent: None,
         preserve_intent: false,
         direct: None,
@@ -1712,6 +1744,7 @@ async fn not_started(
 
 async fn finish(tx: &mut db::Transaction<'_>, op: &Operation) -> Result<()> {
     let delta: Delta = serde_json::from_value(op.delta.clone())?;
+    terms::finish(tx, &delta.term_revisions).await?;
     if !delta.preserve_intent && matches!(delta.direct, Some(Direct::Theme { .. })) {
         let revision = &delta.theme_revision;
         db::query!(
@@ -1915,7 +1948,7 @@ pub async fn apply(actor: &Principal, site: Uuid, mut request: Apply) -> Result<
         Some(Direct::Theme { theme_revision }) => {
             theme_id(theme_revision)?;
         }
-        None => {}
+        None | Some(Direct::Taxonomy { .. }) => {}
     }
     let op = identity(&request.operation_id)?;
     let expected_intent = intent_version(&request.expected_intent)?;
@@ -1989,7 +2022,7 @@ pub async fn apply(actor: &Principal, site: Uuid, mut request: Apply) -> Result<
                 Some(Direct::Theme { theme_revision }) => {
                     ThemeChoice::for_revision(conn, site, theme_id(theme_revision)?).await?
                 }
-                Some(Direct::Content { .. }) => {
+                Some(Direct::Content { .. } | Direct::Taxonomy { .. }) => {
                     ThemeChoice::for_revision(conn, site, s.theme_revision.clone()).await?
                 }
                 None => ThemeChoice::load(conn, site).await?,
@@ -2038,6 +2071,7 @@ pub async fn apply(actor: &Principal, site: Uuid, mut request: Apply) -> Result<
                 s,
                 changes,
                 Box::new(PresentationSelection {
+                    publish_terms: matches!(request.direct, Some(Direct::Taxonomy { .. })),
                     revision: settings_revision,
                     prior,
                     refresh_renderer,

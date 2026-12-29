@@ -65,7 +65,23 @@ pub(super) fn retain_route_history(
         if verify_route(plan.site, &plan.claims, &path).is_err() {
             continue;
         }
-        let artifact = if route.status == "redirect" {
+        let artifact = if route.status == "redirect" && route.owner_key.starts_with("taxonomy:") {
+            let previous_path = route
+                .target
+                .as_deref()
+                .and_then(|v| v.strip_prefix(previous.origin()))
+                .filter(|v| v.starts_with('/'))
+                .ok_or_else(|| Error::msg("Missing local taxonomy redirect"))?;
+            let next = moved_path(previous, &plan.binding, previous_path)?;
+            if !plan
+                .routes
+                .get(&next)
+                .is_some_and(|r| r.status == "active" && r.owner_key.starts_with("taxonomy:"))
+            {
+                return Err(Error::msg("Missing transferred taxonomy archive"));
+            }
+            Artifact::Redirect(absolute(&plan.binding, &next))
+        } else if route.status == "redirect" {
             let canonical = active
                 .get(&route.owner_key)
                 .ok_or_else(|| Error::msg("Retained redirect has no active content owner"))?;
@@ -488,6 +504,7 @@ pub(crate) async fn prepare_transferred_publication(
         "SELECT p.content_id::text AS content_id,p.kind,p.active_revision::text AS revision_id,NULL::text AS route,to_char(p.first_published_at AT TIME ZONE 'UTC','YYYY-MM-DD\"T\"HH24:MI:SS.US\"Z\"') AS published_at,p.archive_month,p.archive_page AS previous_page,true AS dirty FROM publication_content p WHERE active_revision IS NOT NULL ORDER BY content_id"
     ).select_as().await?;
     let selection = PresentationSelection {
+        publish_terms:false,
         revision: s.settings_revision.clone(),
         prior,
         refresh_renderer: true,

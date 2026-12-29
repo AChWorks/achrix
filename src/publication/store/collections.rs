@@ -9,7 +9,7 @@ use laravel::{Error, Result, db};
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
 
-const ARCHIVE_PAGE_SIZE: usize = 20;
+pub(super) const ARCHIVE_PAGE_SIZE: usize = 20;
 type Collections = BTreeMap<(String, String), Collection>;
 
 pub(super) async fn latest_entries(conn: &db::Connection, excluded: &Value) -> Result<Vec<Entry>> {
@@ -163,7 +163,7 @@ fn merged(
     current
 }
 
-fn count_pages(len: usize) -> Result<i32> {
+pub(super) fn count_pages(len: usize) -> Result<i32> {
     i32::try_from(len.div_ceil(ARCHIVE_PAGE_SIZE))
         .map_err(|_| Error::msg("Archive page identity exceeds database representation"))
 }

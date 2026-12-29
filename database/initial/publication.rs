@@ -104,7 +104,7 @@ pub(super) async fn initialize(tx: &mut Transaction<'_>) -> laravel::Result<()> 
     tx.query(r"
         CREATE TABLE publication_collections(
             site_id uuid NOT NULL DEFAULT public.achrix_current_site() REFERENCES public.site_enrollments(site_id),
-            kind text NOT NULL CHECK(kind IN ('sitemap','archive')),
+            kind text NOT NULL CHECK(kind IN ('sitemap','archive','taxonomy')),
             bucket text NOT NULL,
             pages integer NOT NULL CHECK(pages>0),
             PRIMARY KEY (site_id,kind,bucket)
