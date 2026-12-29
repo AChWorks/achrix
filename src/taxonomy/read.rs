@@ -6,11 +6,15 @@ struct TermRow {
     data: Value,
 }
 
-pub(super) async fn terms(
-    conn: &db::Connection,
-    query: List,
-    one: Option<String>,
-) -> Result<Terms> {
+pub(super) async fn terms(conn: &db::Connection, query: List) -> Result<Terms> {
+    let selected_ids = query.term_ids.is_some();
+    let ids = query
+        .term_ids
+        .unwrap_or_default()
+        .iter()
+        .map(|s| id(s))
+        .collect::<Result<Vec<_>>>()?;
+    let ids = serde_json::to_value(ids)?;
     let size = query.size.unwrap_or(50);
     let fetch = page_fetch(size)?;
     let kind = query.kind.map(Kind::label).unwrap_or_default();
@@ -35,7 +39,9 @@ pub(super) async fn terms(
             SELECT t.id, r.name, CASE WHEN {search}::text=ANY(string_to_array(r.search_key,chr(10)))
                 THEN 0 ELSE 1 END AS rank
             FROM taxonomy_terms t JOIN taxonomy_revisions r ON r.id=t.head_revision
-            WHERE (t.id={one}::uuid OR ({one}::uuid IS NULL AND NOT r.retired))
+            WHERE CASE WHEN {selected_ids}::boolean THEN
+                t.id IN (SELECT jsonb_array_elements_text({ids}::jsonb)::uuid)
+                ELSE NOT r.retired END
             AND ({kind}::text='' OR t.kind={kind})
             AND ({all_parents}::boolean OR r.parent_id IS NOT DISTINCT FROM {parent}::uuid)
             AND ({search}::text='' OR strpos(r.search_key,{search})>0)

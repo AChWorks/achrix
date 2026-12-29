@@ -51,6 +51,9 @@ impl Kind {
 #[derive(Serialize, Deserialize, JsonSchema, Default)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct List {
+    /// Select only these site-local identities, including retired terms.
+    /// Omit for ordinary discovery. An empty array selects nothing.
+    term_ids: Option<Vec<String>>,
     kind: Option<Kind>,
     /// Literal substring of the name, alias or slug. Persian and Arabic
     /// variants, whitespace, zero-width joiners and case are folded.
@@ -225,11 +228,12 @@ pub(crate) async fn run(actor: &Principal, site: Uuid, op: &str, input: Value) -
                     if op == "taxonomy_resolve" && query.search.as_deref().is_none_or(|s| fold(s).is_empty()) {
                         return Err(invalid("taxonomy_invalid_request"));
                     }
-                    Ok(serde_json::to_value(read::terms(conn, query, None).await?)?)
+                    Ok(serde_json::to_value(read::terms(conn, query).await?)?)
                 }
                 "taxonomy_open" => {
-                    let term = id(&parse::<Open>(input)?.term_id)?;
-                    let mut result = read::terms(conn, List::default(), Some(term)).await?;
+                    let term = parse::<Open>(input)?.term_id;
+                    let query = List { term_ids: Some(vec![term]), ..List::default() };
+                    let mut result = read::terms(conn, query).await?;
                     let item = result.items.pop().ok_or_else(|| laravel::abort(404))?;
                     Ok(serde_json::to_value(item)?)
                 }
