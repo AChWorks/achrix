@@ -449,7 +449,7 @@ migration_names() {
 }
 control_history="$(migration_names control | paste -sd, -)"
 site_history="$(migration_names site | paste -sd, -)"
-export ACHRIX_TEST_CONTROL_HISTORY="$control_history"
+export ACHRIX_TEST_CONTROL_HISTORY="$control_history" ACHRIX_TEST_SITE_HISTORY="$site_history"
 python3 - "$work/initial-host-plan.json" "$control_history" <<'PYTHON'
 import json,sys
 p=json.load(open(sys.argv[1]))
@@ -782,7 +782,7 @@ test "$(admin -At -d "${prefix}_b" -c 'SELECT identity FROM achrix_ownership')" 
 admin -d "${prefix}_a" -c 'ALTER TABLE migrations RENAME TO migrations_saved' >/dev/null
 expect_failure missing-native-history "incompatible migration history" "$app" achrix:ready --site "$a"
 test "$(admin -At -d "${prefix}_a" -c "SELECT to_regclass('public.migrations') IS NULL")" = t
-test "$(admin -At -d "${prefix}_a" -c 'SELECT count(*) FROM migrations_saved')" = 1
+test "$(admin -At -d "${prefix}_a" -c "SELECT string_agg(migration,',' ORDER BY id) FROM migrations_saved")" = "$site_history"
 expect_failure owned-missing-history-migration "incompatible migration history" env ACHRIX_MIGRATION_TARGET="site-pool:$pool_a" "$app" migrate --force
 admin -d "${prefix}_a" -c 'ALTER TABLE migrations_saved RENAME TO migrations' >/dev/null
 admin -d "${prefix}_b" -c "UPDATE migrations SET migration='0001_database_ownership' WHERE migration='0001_site_schema'" >/dev/null
