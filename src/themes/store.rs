@@ -385,6 +385,7 @@ async fn save_inner(
     request: Save,
     lease: std::sync::Arc<File>,
     staged: Vec<bundle::StagedAsset>,
+    capability: SiteCapability,
 ) -> Result<Saved> {
     let theme = id(&request.theme_id)?;
     let revision = id(&request.revision_id)?;
@@ -401,7 +402,7 @@ async fn save_inner(
     let key = accounts::site_actor_key(actor);
     let conn = accounts::site_connection(site).await?;
     conn.transaction(async |conn, tx|{
-        accounts::admit_site_mutation(actor,site,SiteCapability::AuthorTheme).await?;
+        accounts::admit_site_mutation(actor,site,capability).await?;
         let outcome=|status|Saved{status,theme_id:theme.clone(),revision_id:revision.clone()};
         if let Some(existing)=row(conn,&revision).await?{
             return Ok(outcome(if existing.theme_id==theme&&existing.parent_revision==parent&&
@@ -435,7 +436,15 @@ async fn save_inner(
 pub async fn save(actor: &Principal, site: Uuid, request: Save) -> Result<Saved> {
     accounts::authorize_site(actor, site, SiteCapability::AuthorTheme).await?;
     let lease = crate::lifecycle::site_operation_lease(site).await?;
-    save_inner(actor, site, request, lease, vec![]).await
+    save_inner(
+        actor,
+        site,
+        request,
+        lease,
+        vec![],
+        SiteCapability::AuthorTheme,
+    )
+    .await
 }
 pub async fn import(
     actor: &Principal,
@@ -445,7 +454,25 @@ pub async fn import(
     expected_head: Option<String>,
     file: UploadedFile,
 ) -> Result<Saved> {
-    accounts::authorize_site(actor, site, SiteCapability::AuthorTheme).await?;
+    import_reader(
+        actor,
+        site,
+        theme_id,
+        revision_id,
+        expected_head,
+        move || Ok(File::open(file.path())?),
+    )
+    .await
+}
+pub(crate) async fn import_reader<R: std::io::Read + std::io::Seek>(
+    actor: &Principal,
+    site: Uuid,
+    theme_id: String,
+    revision_id: String,
+    expected_head: Option<String>,
+    open: impl FnOnce() -> Result<R> + Send + 'static,
+) -> Result<Saved> {
+    accounts::authorize_site(actor, site, SiteCapability::ThemeArchive).await?;
     let work = crate::execution::acquire(site, "theme_import").await;
     let lease = crate::lifecycle::site_operation_lease(site).await?;
     let staging_lease = lease.clone();
@@ -453,7 +480,7 @@ pub async fn import(
     // awaiting owner receives them, including cancellation of that await.
     let (imported, _staging_lease) = work
         .run(move || -> Result<_> {
-            let imported = bundle::read(File::open(file.path())?, &root(site, true)?)?;
+            let imported = bundle::read(open()?, &root(site, true)?)?;
             Ok((imported, staging_lease))
         })
         .await??;
@@ -468,6 +495,7 @@ pub async fn import(
         },
         lease,
         imported.staged,
+        SiteCapability::ThemeArchive,
     )
     .await
 }
@@ -519,9 +547,9 @@ pub async fn export(
     site: Uuid,
     revision: Option<&str>,
 ) -> Result<tempfile::NamedTempFile> {
-    accounts::authorize_site(actor, site, SiteCapability::AuthorTheme).await?;
+    accounts::authorize_site(actor, site, SiteCapability::ThemeArchive).await?;
     let work = crate::execution::acquire(site, "theme_export").await;
-    accounts::authorize_site(actor, site, SiteCapability::AuthorTheme).await?;
+    accounts::authorize_site(actor, site, SiteCapability::ThemeArchive).await?;
     let lease = crate::lifecycle::site_operation_lease(site).await?;
     let conn = accounts::site_connection(site).await?;
     let theme = conn.read(async |conn| value(conn, revision).await).await?;

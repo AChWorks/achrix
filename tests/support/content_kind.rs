@@ -220,7 +220,7 @@ async fn native_connections(
     );
     let spec = app.get(format!("{base}/api/openapi.json")).await.json();
     let paths = spec["paths"].as_object().unwrap();
-    assert_eq!(paths.len(), 41);
+    assert_eq!(paths.len(), 80);
     for name in ["list", "zones", "timezone", "save", "cancel", "publish_now"] {
         assert!(paths.contains_key(&format!("/schedule_{name}")));
     }
@@ -269,10 +269,23 @@ async fn native_connections(
         let page = review.assert_inertia();
         let consent = page.prop("consent").unwrap();
         assert_eq!(consent["client"], "fixture");
+        if decision == "allow" {
+            for selected in ["", "accounts:manage", "content:read theme:publish"] {
+                let refused = app
+                    .post(consent["action"].as_str().unwrap())
+                    .with_cookies_from(&review)
+                    .form(
+                        json!({"_token":page.prop("csrf"),"decision":"allow","selected":selected}),
+                    )
+                    .await;
+                assert!(matches!(refused.status().as_u16(), 400 | 403 | 422));
+                assert!(refused.header("location").is_none());
+            }
+        }
         let submit = async || {
             app.post(consent["action"].as_str().unwrap())
                 .with_cookies_from(&review)
-                .form(json!({"_token":page.prop("csrf"),"decision":decision}))
+                .form(json!({"_token":page.prop("csrf"),"decision":decision,"selected":consent["scope"]}))
                 .await
         };
         // Two real requests can race with the same browser session.

@@ -60,7 +60,8 @@ async fn address(owner: Scope) -> Result<String> {
     Ok(binding.address())
 }
 
-#[derive(Serialize, Deserialize, db::FromRow)]
+#[derive(Serialize, Deserialize, db::FromRow, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
 pub struct Client {
     pub client_id: String,
     #[db(json)]
@@ -89,6 +90,7 @@ pub async fn enable(actor: &Principal, owner: Scope, enabled: bool) -> Result<()
         .await?
         .transaction(async |_, tx| {
             super::management::admit(actor, owner, owner).await?;
+            super::management::delegated(actor, owner, SiteCapability::ManageConnections).await?;
             let key = owner.key();
             let site = match owner {
                 Scope::Control => None,
@@ -124,6 +126,7 @@ pub async fn register(actor: &Principal, owner: Scope, client: &Client) -> Resul
     connection(Scope::Control).await?.transaction(async |_, tx| {
 
         super::management::admit(actor, owner, owner).await?;
+            super::management::delegated(actor,owner,SiteCapability::ManageConnections).await?;
         let key = owner.key();
         let inserted=db::query!(tx,"INSERT INTO oauth_clients(owner_key,client_id,redirect_uris)
                 SELECT owner_key,{id},{uris}::jsonb FROM oauth_owners WHERE owner_key={key} AND enabled
@@ -138,6 +141,7 @@ pub async fn unregister(actor: &Principal, owner: Scope, id: &str) -> Result<()>
         .await?
         .transaction(async |_, tx| {
             super::management::admit(actor, owner, owner).await?;
+            super::management::delegated(actor, owner, SiteCapability::ManageConnections).await?;
             let key = owner.key();
             db::query!(
                 tx,
@@ -175,7 +179,7 @@ pub struct Authorization {
 pub(crate) mod operations;
 
 // One vocabulary for OAuth discovery, consent, token exchange and admission.
-// A delegated grant never includes batch publication or edit-lock recovery.
+// Owner operations and site operations both require their explicit grants.
 pub(crate) const SCOPES: &[(&str, SiteCapability, &str)] = &[
     (
         "content:read",
@@ -217,7 +221,92 @@ pub(crate) const SCOPES: &[(&str, SiteCapability, &str)] = &[
         SiteCapability::TaxonomyPublish,
         "Publish reviewed category and tag changes",
     ),
+    (
+        "publication:manage",
+        SiteCapability::Publish,
+        "Review and publish entire batches, including Themes, public settings and withdrawals",
+    ),
+    (
+        "locks:manage",
+        SiteCapability::ManageEditLock,
+        "Acquire and release editing locks",
+    ),
+    (
+        "locks:recover",
+        SiteCapability::RecoverEditLock,
+        "Recover other editors’ locks",
+    ),
+    (
+        "media:read",
+        SiteCapability::ReadMedia,
+        "Read private originals and prepared Media",
+    ),
+    (
+        "theme:archive",
+        SiteCapability::ThemeArchive,
+        "Import and export Theme code and assets, including executable scripts",
+    ),
+    (
+        "accounts:manage",
+        SiteCapability::ManageAccounts,
+        "Manage accounts and permissions, including administrators and recovery",
+    ),
+    (
+        "settings:manage",
+        SiteCapability::ManageSettings,
+        "Manage session lifetimes",
+    ),
+    (
+        "profile:manage",
+        SiteCapability::ManageProfile,
+        "Read my profile and change my picture",
+    ),
+    (
+        "profile:associate",
+        SiteCapability::AssociateIdentity,
+        "Link my local account using proof of both logins",
+    ),
+    (
+        "connections:own",
+        SiteCapability::OwnConnections,
+        "Inspect and disconnect my connections",
+    ),
+    (
+        "connections:manage",
+        SiteCapability::ManageConnections,
+        "Enable or disable connections and manage OAuth clients",
+    ),
+    (
+        "operations:read",
+        SiteCapability::ReadOperations,
+        "Inspect site health and available host tasks",
+    ),
+    (
+        "operations:run",
+        SiteCapability::RunOperations,
+        "Review and execute enrolled host tasks, including installation-wide changes",
+    ),
 ];
+
+pub(crate) fn scopes(
+    owner: Scope,
+) -> impl Iterator<Item = &'static (&'static str, SiteCapability, &'static str)> {
+    SCOPES
+        .iter()
+        .filter(move |(_, c, _)| *c != SiteCapability::AssociateIdentity || owner != Scope::Control)
+}
+pub(crate) fn available(actor: &Principal) -> Vec<&'static str> {
+    scopes(actor.scope())
+        .filter(|(s, _, _)| can_consent(actor, s))
+        .map(|(s, _, _)| *s)
+        .collect()
+}
+pub(crate) async fn owner_permission(actor: &Principal, capability: SiteCapability) -> Result<()> {
+    if let Some(grant) = &actor.delegation {
+        grant.admit_owner(actor, capability).await?;
+    }
+    Ok(())
+}
 
 fn parse_scope(scope: &str) -> Result<String> {
     let mut names = Vec::new();
@@ -269,7 +358,7 @@ fn verify(method: String, verifier: &str) -> Result<()> {
 /// Called only after interactive consent to this exact request.
 pub async fn consent(actor: &Principal, request: &Authorization) -> Result<String> {
     let review = review(actor, request).await?;
-    decide(actor, request, &review, true)
+    decide(actor, request, &review, true, None)
         .await?
         .ok_or_else(denied)
 }
@@ -285,12 +374,21 @@ pub(crate) async fn enabled(owner: Scope) -> Result<bool> {
     .unwrap_or(false))
 }
 
-pub(crate) async fn settings(actor: &Principal, owner: Scope) -> Result<serde_json::Value> {
+#[derive(Serialize, schemars::JsonSchema)]
+pub(crate) struct Settings {
+    pub(crate) enabled: bool,
+    clients: Vec<Client>,
+}
+pub(crate) async fn settings(actor: &Principal, owner: Scope) -> Result<Settings> {
     super::authorize_management(actor, owner).await?;
+    super::management::delegated(actor, owner, SiteCapability::ManageConnections).await?;
     let active = enabled(owner).await?;
     let key = owner.key();
     let clients=db::query!(control_connection().await?, "SELECT client_id, redirect_uris FROM oauth_clients WHERE owner_key={key} ORDER BY client_id").select_as::<Client>().await?;
-    Ok(serde_json::json!({"enabled":active,"clients":clients}))
+    Ok(Settings {
+        enabled: active,
+        clients,
+    })
 }
 
 fn can_consent(actor: &Principal, scope: &str) -> bool {
@@ -298,7 +396,9 @@ fn can_consent(actor: &Principal, scope: &str) -> bool {
     (actor.scope() != Scope::Control || grants.administrator)
         && scope.split(' ').all(|name| {
             SCOPES.iter().any(|(known, cap, _)| {
-                *known == name && super::require_capability(grants, *cap).is_ok()
+                *known == name
+                    && (*cap != SiteCapability::AssociateIdentity || actor.is_local_site())
+                    && super::require_capability(grants, *cap).is_ok()
             })
         })
 }
@@ -353,9 +453,21 @@ pub(crate) async fn decide(
     request: &Authorization,
     id: &str,
     allow: bool,
+    selection: Option<&str>,
 ) -> Result<Option<String>> {
     let owner = actor.scope();
     let scope = parse_scope(&request.scope)?;
+    let selected = if allow {
+        parse_scope(selection.unwrap_or(&scope))?
+    } else {
+        scope.clone()
+    };
+    if !selected
+        .split(' ')
+        .all(|s| scope.split(' ').any(|v| v == s))
+    {
+        return Err(denied());
+    }
     let challenge = challenge(&request.code_challenge_method, &request.code_challenge)?;
     let resource = &request.resource;
     let client = &request.client_id;
@@ -364,7 +476,7 @@ pub(crate) async fn decide(
         let address=address(owner).await?;
         if ![Channel::Api,Channel::Mcp].iter().any(|c|c.resource(&address)==*resource){return Err(denied())}
         let current=actor.current().await?.ok_or_else(denied)?;
-        if allow && !can_consent(&current,&scope){return Err(denied())}
+        if allow && !can_consent(&current,&selected){return Err(denied())}
         let identity=identity(&current);
         let key = owner.key();
         db::query!(tx,"SELECT enabled FROM oauth_owners WHERE owner_key={key} AND enabled FOR SHARE").scalar::<bool>().await?.ok_or_else(denied)?;
@@ -379,7 +491,7 @@ pub(crate) async fn decide(
         }
         let code=secret()?;
         let hash=digest::bytes(code.as_bytes());
-        db::query!(tx,"UPDATE oauth_connections SET code_digest={hash}, expires_at=clock_timestamp()+interval '5 minutes' WHERE id={id}::uuid").statement().await?;
+        db::query!(tx,"UPDATE oauth_connections SET scope={selected},code_digest={hash}, expires_at=clock_timestamp()+interval '5 minutes' WHERE id={id}::uuid").statement().await?;
         Ok(Some(code))
     }).await
 }
@@ -584,7 +696,7 @@ pub(crate) async fn revoke(owner: Scope, client: &str, token: &str) -> Result<()
     Ok(())
 }
 
-#[derive(Serialize, db::FromRow)]
+#[derive(Serialize, db::FromRow, schemars::JsonSchema)]
 pub struct Connection {
     pub id: String,
     pub client_id: String,
@@ -618,6 +730,9 @@ pub async fn disconnect(actor: &Principal, id: Uuid) -> Result<()> {
     let id = id.to_string();
     let key = owner.key();
     connection(Scope::Control).await?.transaction(async |_, tx|{
+        // A queued disconnect must lose authority if its own bearer was
+        // rotated or revoked before entering the Control mutation gate.
+        owner_permission(actor, SiteCapability::OwnConnections).await?;
         let current = actor.current().await?.ok_or_else(denied)?;
         let account = current.account_id();
         let identity = identity(&current);
@@ -691,6 +806,20 @@ async fn lookup(owner: Scope, proof: &Proof) -> Result<Grant> {
 }
 
 impl Delegation {
+    pub(super) async fn admit_owner(
+        &self,
+        actor: &Principal,
+        capability: SiteCapability,
+    ) -> Result<()> {
+        let current = actor.current().await?.ok_or_else(unauthorized)?;
+        if !matches!(self.proof, Proof::Bearer { .. })
+            || !permits(&self.current(&current).await?.scope, capability)
+        {
+            return Err(denied());
+        }
+        super::require_capability(current.grants(), capability)
+    }
+
     async fn current(&self, actor: &Principal) -> Result<Grant> {
         let grant = lookup(actor.scope(), &self.proof).await?;
         if grant.account_id != actor.account_id() || !valid_account(actor, &grant.identity_digest) {
@@ -743,6 +872,10 @@ pub struct SiteAccess<'a> {
 }
 
 impl Access {
+    pub(crate) fn owner(&self) -> &Principal {
+        &self.actor
+    }
+
     pub async fn authenticate(owner: Scope, channel: Channel, bearer: &str) -> Result<Self> {
         let resource = channel.resource(&address(owner).await?);
         let token = digest::bytes(bearer.as_bytes());
@@ -815,7 +948,7 @@ impl Access {
 }
 
 impl SiteAccess<'_> {
-    pub(crate) fn schedule_target(&self) -> (&Principal, Uuid) {
+    pub(crate) fn target_actor(&self) -> (&Principal, Uuid) {
         (self.actor, self.site)
     }
     pub(crate) async fn taxonomy(

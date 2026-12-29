@@ -4,7 +4,7 @@
 use super::store;
 use crate::{
     accounts::{self, Principal, SiteCapability},
-    config::topology::{Topology, parse_id},
+    config::topology::Topology,
     editorial::{document::Direction, store as editorial},
     sites::{binding::Binding, catalog, ingress::OriginClaims},
 };
@@ -12,14 +12,14 @@ use laravel::{Error, Result, db};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
-#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(schemars::JsonSchema, Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct NavLink {
     pub label: String,
     pub href: String,
 }
 
-#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(schemars::JsonSchema, Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(default, deny_unknown_fields)]
 pub struct Discovery {
     pub noindex: bool,
@@ -55,7 +55,7 @@ impl Discovery {
     }
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(schemars::JsonSchema, Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(default, deny_unknown_fields)]
 pub struct Settings {
     pub title: String,
@@ -169,7 +169,7 @@ pub(crate) async fn heads(conn: &db::Connection) -> Result<Heads> {
     conn.query("SELECT head_revision::text AS head_revision,intended_revision::text AS intended_revision FROM public_settings_state").select_one_as().await?.ok_or_else(||Error::msg("Missing public settings state"))
 }
 async fn revision(conn: &db::Connection, id: &str) -> Result<Revision> {
-    let id = parse_id(id)?.to_string();
+    let id = store::identity(id)?;
     db::query!(conn,"SELECT id::text AS id,parent_revision::text AS parent_revision,actor_key,created_at::text AS created_at,settings FROM public_settings_revisions WHERE id={id}::uuid").select_one_as().await?.ok_or_else(||laravel::abort(404))
 }
 pub(crate) async fn value(conn: &db::Connection, id: Option<&str>) -> Result<Settings> {
@@ -194,7 +194,7 @@ pub(crate) async fn binding(site: Uuid) -> Result<Binding> {
         .ok_or_else(|| laravel::abort(404))?
         .public_binding()
 }
-#[derive(Clone, Debug, Serialize)]
+#[derive(schemars::JsonSchema, Clone, Debug, Serialize)]
 pub struct RobotsPlan {
     pub origin: String,
     pub base_path: String,
@@ -235,14 +235,14 @@ impl RobotsPlan {
         Some(out.into_bytes())
     }
 }
-#[derive(Debug, Serialize, db::FromRow)]
+#[derive(schemars::JsonSchema, Debug, Serialize, db::FromRow)]
 pub struct RevisionSummary {
     pub id: String,
     pub parent_revision: Option<String>,
     pub actor_key: String,
     pub created_at: String,
 }
-#[derive(Debug, Serialize)]
+#[derive(schemars::JsonSchema, Debug, Serialize)]
 pub struct View {
     pub head_revision: Option<String>,
     pub intended_revision: Option<String>,
@@ -266,13 +266,12 @@ pub async fn view(
     let claims =
         OriginClaims::load(laravel::config().section::<Topology>(), binding.origin()).await?;
     let selected_revision = selected
-        .map(parse_id)
+        .map(store::identity)
         .transpose()?
-        .map(|id| id.to_string())
         .or_else(|| h.head_revision.clone());
     let settings = value(conn, selected_revision.as_deref()).await?;
     let active = value(conn, state.settings_revision.as_deref()).await?;
-    let after = after.map(parse_id).transpose()?.map(|id| id.to_string());
+    let after = after.map(store::identity).transpose()?;
     if let Some(id) = &after {
         revision(conn, id).await?;
     }
@@ -293,27 +292,26 @@ pub async fn view(
     })
     }).await
 }
-#[derive(Deserialize)]
+#[derive(schemars::JsonSchema, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Save {
     pub revision_id: String,
     pub expected_head: Option<String>,
     pub settings: Settings,
 }
-#[derive(Serialize)]
+#[derive(schemars::JsonSchema, Serialize)]
 pub struct Saved {
     pub status: &'static str,
     pub revision_id: String,
 }
 pub async fn save(actor: &Principal, site: Uuid, request: Save) -> Result<Saved> {
     accounts::authorize_site(actor, site, SiteCapability::Publish).await?;
-    let id = parse_id(&request.revision_id)?.to_string();
+    let id = store::identity(&request.revision_id)?;
     let parent = request
         .expected_head
         .as_deref()
-        .map(parse_id)
-        .transpose()?
-        .map(|v| v.to_string());
+        .map(store::identity)
+        .transpose()?;
     let key = accounts::site_actor_key(actor);
     request.settings.validate(&binding(site).await?)?;
     let data = serde_json::to_value(request.settings)?;
@@ -344,9 +342,8 @@ pub async fn select(actor: &Principal, site: Uuid, request: Select) -> Result<St
     let revision_id = request
         .revision_id
         .as_deref()
-        .map(parse_id)
-        .transpose()?
-        .map(|v| v.to_string());
+        .map(store::identity)
+        .transpose()?;
     let conn = accounts::site_connection(site).await?;
     conn.transaction(async |conn, tx|{
         accounts::admit_site_mutation(actor,site,SiteCapability::Publish).await?;

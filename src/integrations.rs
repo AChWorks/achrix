@@ -13,6 +13,12 @@ use crate::{
     taxonomy as tax,
     themes::{model, preview, store as themes},
 };
+use crate::{
+    admin::{access as admin, operations, overview, remote},
+    editorial::access as content_ops,
+    media::access as assets,
+    publication::settings as public_settings,
+};
 use laravel::{
     Result,
     axum::{Json, body::Body},
@@ -138,11 +144,15 @@ fn problem(error: laravel::Error) -> String {
         && matches!(
             error.to_string().as_str(),
             "schedule_conflict"
+                | "host_operation_review_required"
                 | "taxonomy_head_conflict"
                 | "taxonomy_slug_conflict"
                 | "taxonomy_operation_conflict"
                 | "taxonomy_not_published"
                 | "publication_operation_conflict"
+                | "publication_review_changed"
+                | "publication_prepared_exists"
+                | "publication_generation_unknown"
                 | "taxonomy_cycle"
         )
     {
@@ -163,6 +173,10 @@ fn problem(error: laravel::Error) -> String {
                     | "taxonomy_invalid_request"
                     | "invalid_taxonomy_publication"
                     | "invalid_content_cursor"
+                    | "invalid_history_cursor"
+                    | "invalid_navigation_link"
+                    | "invalid_public_settings"
+                    | "publication_serving_not_configured"
                     | "invalid_content_direction"
                     | "invalid_content_kind"
                     | "invalid_content_status"
@@ -182,8 +196,13 @@ fn problem(error: laravel::Error) -> String {
             return reason;
         }
     }
-    if status == 503 && error.to_string() == "media_preparation_unconfirmed" {
-        return "media_preparation_unconfirmed".to_owned();
+    if status == 503
+        && matches!(
+            error.to_string().as_str(),
+            "media_preparation_unconfirmed" | "host_operation_unconfirmed"
+        )
+    {
+        return error.to_string();
     }
     if status >= 500 {
         laravel::report(error);
@@ -360,9 +379,13 @@ macro_rules! taxonomy_calls {
 macro_rules! operations {
     (taxonomy { $($op:ident($request:ty)->$response:ty,$permission:literal,$desc:literal;)+ } $($rest:tt)*)=>{
         taxonomy_calls!{$($op($request)->$response;)+}
-        operations!{$($op($request)->$response,$permission,$desc;)+ $($rest)*}
+        operations!{$($rest)* $($op($request)->$response,$permission,$desc;)+}
     };
-    ($($name:ident($input:ty) -> $output:ty, $scope:literal, $description:literal;)+)=>{
+    (owner { $($owner:ident($ownerin:ty)->$ownerout:ty,$ownerscope:literal,$ownerdesc:literal;)+ }
+        direct { $($direct:ident($directin:ty)->$directout:ty,$directscope:literal,$directdesc:literal;)+ }
+        control { $($control:ident($controlin:ty)->$controlout:ty,$controlscope:literal,$controldesc:literal;)+ }
+        network { $($network:ident($networkin:ty)->$networkout:ty,$networkscope:literal,$networkdesc:literal;)+ }
+        $($name:ident($input:ty) -> $output:ty, $scope:literal, $description:literal;)+)=>{
         $(
         impl $input {
             async fn execute(self,a:&Access)->Result<$output>{
@@ -376,11 +399,37 @@ macro_rules! operations {
             }
         }
         )+
+        $(impl $ownerin{
+            async fn execute(self,a:&Access)->Result<$ownerout>{
+                self.run_owner(a.owner()).await
+            }
+        })+
+        $(impl $directin{
+            async fn execute(self,a:&Access)->Result<$directout>{
+                self.run_owner(a.owner()).await
+            }
+        })+
+        $(impl $controlin{
+            async fn execute(self,a:&Access)->Result<$controlout>{
+                self.run_owner(a.owner()).await
+            }
+        })+
+        $(impl Targeted<$networkin>{
+            async fn execute(self,a:&Access)->Result<$networkout>{
+                let id=parse_id(&self.site_id).map_err(|_|laravel::abort(400))?;
+                self.input.run(a.target(Some(id))?).await
+            }
+        })+
         surface!{Bridge,call,paths;
+            $($owner($ownerin)->$ownerout,json!([{"oauth":[$ownerscope]}]),$ownerdesc;)+
+            $($direct($directin)->$directout,json!([{"oauth":[$directscope]}]),$directdesc;)+
             $($name($input)->$output,json!([{"oauth":$scope.split_ascii_whitespace().collect::<Vec<_>>()}]),$description;)+
         }
         surface!{Network,network_call,network_paths;
-            sites_list(Sites)->Inventory,oauth::SCOPES.iter().map(|(name,_,_)|json!({"oauth":[name]})).collect::<Vec<_>>(),"List active sites and their target IDs.";
+            $($owner($ownerin)->$ownerout,json!([{"oauth":[$ownerscope]}]),$ownerdesc;)+
+            $($control($controlin)->$controlout,json!([{"oauth":[$controlscope]}]),$controldesc;)+
+            $($network(Targeted<$networkin>)->$networkout,json!([{"oauth":[$networkscope]}]),$networkdesc;)+
+            sites_list(Sites)->Inventory,oauth::scopes(Scope::Control).map(|(name,_,_)|json!({"oauth":[name]})).collect::<Vec<_>>(),"List active sites and their target IDs.";
             $($name(Targeted<$input>)->$output,json!([{"oauth":$scope.split_ascii_whitespace().collect::<Vec<_>>()}]),$description;)+
         }
     }
@@ -402,6 +451,66 @@ operations! {
     taxonomy_publish(activation::Publish)->publication::Applied,"taxonomy:publish","Activate reviewed taxonomy changes only. Retry with identical operation ID and preconditions.";
     taxonomy_publish_receipt(activation::Lookup)->Receipt<publication::Applied>,"taxonomy:publish","Recover the result of a taxonomy activation by this connection.";
     }
+    owner {
+        profile_view(remote::ProfileView)->remote::Profile,"profile:manage","Read the connected human account profile. Account grants do not override connection permissions.";
+        profile_avatar(remote::Avatar)->remote::Updated,"profile:manage","Update your own picture. Supply owner from profile_view and preset 0–23 or base64 of a 128x128 RGB raster.";
+        connections_list(remote::ConnectionsList)->remote::Connections,"connections:own","Inspect your own grants on this binding, including the current connection ID.";
+        connection_disconnect(remote::Disconnect)->remote::Updated,"connections:own","Confirm disconnecting one of your grants, including the current connection. This also ends renewal.";
+    }
+    direct {
+        profile_associate(admin::Associate)->admin::Updated,"profile:associate","Replace your local site login with an existing shared identity. Requires both passwords and confirmation. Invalidates old access. Sign in again to reconcile uncertain results.";
+    }
+    control {
+        control_accounts_list(admin::ControlList)->admin::Accounts,"accounts:manage","List Control accounts and their grants.";
+        control_accounts_create_local(admin::ControlCreate)->admin::Created,"accounts:manage","Create a Control account, distinct from a shared credential. Retry with identical creation UUID and input.";
+        control_accounts_set_grants(admin::ControlGrants)->admin::Updated,"accounts:manage","Replace grants for a Control account. Removing your own administrator rights also ends network access.";
+        shared_identities_list(admin::SharedList)->admin::Identities,"accounts:manage","List installation-owned shared identities and status.";
+        shared_identity_create(admin::CreateShared)->admin::Created,"accounts:manage","Create a shared identity without site membership or Control access. Retry with identical creation UUID and input.";
+        control_session_policy(admin::ControlPolicy)->crate::sessions::IdlePolicy,"settings:manage","Read the installation default interactive session lifetime in minutes.";
+        control_session_policy_set(admin::ControlSetPolicy)->admin::Updated,"settings:manage","Change or reset the network default lifetime, including current sessions on inheriting sites.";
+        control_connection_settings(remote::ControlSettings)->oauth::Settings,"connections:manage","Control connections. Read connection availability and registered clients.";
+        control_connections_enable(remote::ControlEnable)->remote::Updated,"connections:manage","Control connections. Enable or disable connections. Disabling requires confirm=true and revokes existing grants.";
+        control_client_register(remote::ControlRegister)->remote::Updated,"connections:manage","Control connections. Register a public client with exact callback URLs.";
+        control_client_unregister(remote::ControlUnregister)->remote::Updated,"connections:manage","Control connections. Confirm removal of a registered client and its grants.";
+    }
+    network {
+        accounts_create_linked(admin::CreateLinked)->admin::Created,"accounts:manage","Create one membership for an enabled shared identity. Retry with the same creation UUID and grants.";
+        accounts_recover_shared(admin::Recover)->admin::Recovered,"accounts:manage","Confirm re-association of an unlinked site account with the selected shared identity using the observed account epoch.";
+    }
+    accounts_list(admin::List)->admin::Accounts,"accounts:manage","List accounts, credential status, current grants and account pictures.";
+    accounts_create_local(admin::CreateLocal)->admin::Created,"accounts:manage","Create a local site account. Reuse the same creation UUID and input to check retained state on retry.";
+    accounts_set_grants(admin::SetGrants)->admin::Updated,"accounts:manage","Replace grants on one account. Removing your own administrator rights takes effect immediately.";
+    session_policy(admin::Policy)->crate::sessions::IdlePolicy,"settings:manage","Read the default, override and effective interactive session lifetime in minutes.";
+    session_policy_set(admin::SetPolicy)->admin::Updated,"settings:manage","Change the site's interactive session lifetime, including current sessions. Reset to inherit the Control default.";
+    content_history(content_ops::History)->Page<store::RevisionInfo>,"content:read","List saved revisions newest first. Continue with the next cursor.";
+    content_observation(content_ops::Observe)->store::ContentObservation,"content:read","Read the current head, lock, pending selection and active revision without the document body.";
+    content_preview(content_ops::Preview)->content_ops::PreviewResult,"content:read","Render a private saved revision as HTML. Resolve image placeholders with revision_image. Keep the preview private.";
+    page_templates(content_ops::Templates)->content_ops::TemplateList,"draft:write","List active Theme layout keys and labels for page drafts.";
+    content_restore(store::Restore)->store::SaveOutcome,"content:read draft:write","Copy a saved revision to a fresh draft at expected_head. Reuse the same operation UUID on retry. Does not publish.";
+    content_lock(store::LockChange)->store::LockOutcome,"content:read draft:write locks:manage","Acquire with a fresh lock UUID or release the exact observed lock. Releasing another actor’s lock also requires locks:recover.";
+    public_settings_view(content_ops::SettingsView)->public_settings::View,"publication:manage","Read public settings, history and robots plans. Omit revision_id for the current draft.";
+    public_settings_save(public_settings::Save)->public_settings::Saved,"publication:manage","Save complete public settings privately. Use a new revision UUID and the observed head. Replay exactly after uncertain delivery.";
+    public_settings_select(content_ops::SettingsSelect)->content_ops::Intent,"publication:manage","Queue a public settings revision for batch publication. Null selects defaults.";
+    theme_select(content_ops::ThemeSelect)->content_ops::Intent,"publication:manage","Queue a retained Theme revision for batch publication. Null selects the built-in Theme.";
+    publication_select(content_ops::Selection)->content_ops::Intent,"publication:manage","Queue an exact post or page revision. Null queues withdrawal or cancels an unpublished selection.";
+    publication_review(content_ops::Review)->publication::Review,"publication:manage","Review the whole pending batch, dependencies and recovery state. Inspect every pending page before applying.";
+    publication_apply(content_ops::Batch)->publication::Applied,"publication:manage","Activate all reviewed content, withdrawals, settings and Theme changes. Retry the identical batch, including operation UUID, to recover.";
+    publication_receipt(content_ops::BatchStatus)->Receipt<publication::Applied>,"publication:manage","Inspect this connection’s batch operation by UUID, including prepared or terminal outcomes.";
+    connection_settings(remote::Settings)->oauth::Settings,"connections:manage","Site connections. Read connection availability and registered clients.";
+    connections_enable(remote::Enable)->remote::Updated,"connections:manage","Site connections. Enable or disable connections. Disabling requires confirm=true and revokes existing grants.";
+    client_register(remote::Register)->remote::Updated,"connections:manage","Site connections. Register a public client with exact callback URLs.";
+    client_unregister(remote::Unregister)->remote::Updated,"connections:manage","Site connections. Confirm removal of a registered client and its grants.";
+    site_overview(remote::Summary)->overview::Overview,"content:read","Read the selected site inventory. Includes pending publication when publication:manage is granted.";
+    operations_status(remote::Status)->operations::OperationsView,"operations:read","Inspect site health and enrolled host operations with their current status.";
+    host_operation_review(remote::Review)->operations::HostReview,"operations:run","Review an enrolled host task for this site with a fresh operation UUID before dispatch.";
+    host_operation_apply(remote::Apply)->operations::HostReview,"operations:run","Dispatch the reviewed host task using its exact digest, task and operation UUID. Check status after uncertain responses.";
+    media_ready_list(assets::ReadyList)->Page<media::MediaItem>,"media:read","List the latest selectable prepared version per Media item.";
+    media_original(assets::Original)->assets::Download,"media:read","Download the exact private Media original as base64.";
+    media_image(assets::Image)->assets::Download,"media:read","Download the clean prepared image for one exact Media source as base64.";
+    revision_image(assets::RevisionImage)->assets::Download,"content:read","Download a prepared image referenced by this exact saved content revision as base64.";
+    theme_export(assets::ThemeExport)->assets::Download,"theme:archive","Download an exact Theme revision and assets as a base64 ZIP. Omit revision_id for the built-in Theme.";
+    theme_import(assets::ThemeImport)->themes::Saved,"theme:archive","Import a base64 Theme ZIP as an inactive revision. Use a fresh revision UUID and observed head. Repeat unchanged on retry.";
+    theme_asset_download(assets::ThemeAssetDownload)->assets::Download,"theme:archive","Download one declared Theme asset by exact revision_id and path as base64.";
     schedule_list(sched::List)->sched::Page,"content:read content:publish","List upcoming and unresolved posts or query a schedule_id including terminal states. Returns the site zone.";
     schedule_zones(sched::ZoneList)->sched::Zones,"content:publish","List supported time zones.";
     schedule_timezone(sched::SetZone)->sched::Zone,"content:publish","Set the site zone for future scheduling. Existing instants stay fixed.";
@@ -586,7 +695,7 @@ async fn dispatch(
     let issuer = format!("{base}/oauth");
     let authorize = format!("{address}?view=authorize");
     let token_url = format!("{issuer}/token");
-    let scopes = oauth::SCOPES.iter().map(|(s, _, _)| *s).collect::<Vec<_>>();
+    let scopes = oauth::scopes(owner).map(|(s, _, _)| *s).collect::<Vec<_>>();
     if matches!(*request.method(), Method::GET | Method::HEAD) {
         let document = match path {
             "issuer" => {
@@ -607,7 +716,7 @@ async fn dispatch(
                 json!({"openapi":"3.1.0","info":{"title":"AChrix","version":"1"},
             "servers":[{"url":format!("{base}/api")}],"paths":paths,
             "components":{"schemas":schemas,"securitySchemes":{"oauth":{"type":"oauth2","flows":{"authorizationCode":{
-            "authorizationUrl":authorize,"tokenUrl":token_url,"refreshUrl":token_url,"scopes":(oauth::SCOPES.iter().map(|(s,_,desc)|(*s,*desc)).collect::<std::collections::BTreeMap<_,_>>())}}}}}})
+            "authorizationUrl":authorize,"tokenUrl":token_url,"refreshUrl":token_url,"scopes":(oauth::scopes(owner).map(|(s,_,desc)|(*s,*desc)).collect::<std::collections::BTreeMap<_,_>>())}}}}}})
             }
             _ => return Ok(error(405, "method_not_allowed").with_header("allow", "POST")),
         };
@@ -670,5 +779,15 @@ async fn dispatch(
         network_call(name, body, &access).await
     } else {
         call(name, body, &access).await
+    }
+}
+
+#[test]
+fn safe_host_recovery_codes_survive_transport_mapping() {
+    for (status, code) in [
+        (409, "host_operation_review_required"),
+        (503, "host_operation_unconfirmed"),
+    ] {
+        assert_eq!(problem(laravel::abort_with(status, code)), code);
     }
 }

@@ -5,10 +5,7 @@ use super::{Selection, link, selected_target};
 use crate::{
     accounts::{self, Principal, SiteCapability},
     config::topology::Scope,
-    editorial::{
-        document::{Document, MediaRef},
-        store as content,
-    },
+    editorial::{document::MediaRef, store as content},
     media::store as media,
     publication::{settings, store as publication},
     sites::{binding::Binding, catalog},
@@ -402,16 +399,8 @@ pub(super) async fn get(
         "content-preview" => {
             let id = require(&q.content)?;
             let revision = require(&q.revision)?;
-            let saved = content::open(actor, site, id, Some(revision))
-                .await?
-                .revision;
-            let doc = Document::parse(saved.schema_version, &saved.document)
-                .map_err(|e| content::invalid(&e.to_string()))?;
-            let canonical = content::canonical(site, &saved.route).await?;
-            let mut urls = std::collections::BTreeMap::new();
-            media::revision_images(actor, site, id, revision, doc.references()).await?;
-            for reference in doc.references() {
-                let url = action_url(
+            let html = content::preview(actor, site, id, revision, |reference| {
+                action_url(
                     binding,
                     q,
                     "revision-image",
@@ -421,13 +410,9 @@ pub(super) async fn get(
                         ("media", &reference.media_id),
                         ("source", &reference.source_revision),
                     ],
-                );
-                urls.insert(reference.clone(), url);
-            }
-            let body = doc
-                .render(&canonical, |reference| urls.get(reference).cloned())
-                .map_err(|e| content::invalid(&e.to_string()))?;
-            let html = crate::publication::render::preview(&saved, &canonical, body)?;
+                )
+            })
+            .await?;
             Ok(laravel::axum::response::Html(html).with_header("cache-control","private, no-store").with_header("x-robots-tag","noindex, nofollow, noarchive")
                 .with_header("referrer-policy","no-referrer").with_header("content-security-policy","default-src 'none'; img-src 'self'; style-src 'unsafe-inline'; base-uri 'none'; form-action 'none'").with_header("x-content-type-options","nosniff"))
         }

@@ -20,7 +20,7 @@ fn decode(data: &str) -> Result<Vec<u8>> {
 
 #[derive(JsonSchema, Serialize, Deserialize)]
 pub(crate) struct Receipt<T> {
-    receipt: Option<T>,
+    pub(crate) receipt: Option<T>,
 }
 #[derive(JsonSchema, Serialize)]
 pub(crate) struct Updated {

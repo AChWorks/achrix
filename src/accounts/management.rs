@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MPL-2.0
 use super::{
-    Account, Grants, Principal, conflict, connection, credentials, installation,
+    Account, Grants, Principal, SiteCapability, conflict, connection, credentials, installation,
     validate_new_password,
 };
 use crate::config::topology::{Scope, parse_id};
@@ -53,6 +53,41 @@ pub(super) async fn admit(actor: &Principal, target: Scope, authority: Scope) ->
         return Err(laravel::abort(404));
     }
     authorize(actor, authority).await
+}
+
+// Management authority is shared with unrelated operations. Check the
+// capability of this particular action separately, including after waits.
+pub(super) async fn delegated(
+    actor: &Principal,
+    target: Scope,
+    capability: SiteCapability,
+) -> Result<()> {
+    if let Some(grant) = &actor.delegation {
+        match target {
+            Scope::Site(site) => grant.admit(actor, site, capability).await?,
+            Scope::Control => grant.admit_owner(actor, capability).await?,
+        }
+    }
+    Ok(())
+}
+
+pub(crate) async fn authorize_settings(actor: &Principal, target: Scope) -> Result<()> {
+    authorize(actor, target).await?;
+    delegated(actor, target, SiteCapability::ManageSettings).await
+}
+
+pub(super) async fn authorize_accounts(actor: &Principal, target: Scope) -> Result<()> {
+    authorize(actor, target).await?;
+    delegated(actor, target, SiteCapability::ManageAccounts).await
+}
+
+pub(super) async fn admit_accounts(
+    actor: &Principal,
+    target: Scope,
+    authority: Scope,
+) -> Result<()> {
+    admit(actor, target, authority).await?;
+    delegated(actor, target, SiteCapability::ManageAccounts).await
 }
 
 // The snapshot is taken under the owner gate. Expensive verification runs
@@ -195,7 +230,7 @@ pub async fn create_local(
     target: Scope,
     creation: CreateAccount<'_>,
 ) -> Result<CreationOutcome<i64>> {
-    authorize(actor, target).await?;
+    authorize_accounts(actor, target).await?;
     create_local_inner(target, creation, LocalAdmission::Current(actor)).await
 }
 
@@ -229,7 +264,7 @@ async fn create_local_inner(
     };
     let (identity, retained) = conn.transaction(async |_, tx| {
         if let LocalAdmission::Current(actor) = admission {
-            admit(actor, target, target).await?;
+            admit_accounts(actor, target, target).await?;
         }
         if let Some(account) = created_account(tx, &key).await? {
             let existing: Option<credentials::Credential> = db::query!(tx, "SELECT id::text AS id, login, password_hash, hash_revision, enabled, epoch FROM credentials WHERE id={key}::uuid").select_one_as().await?;
@@ -266,7 +301,7 @@ pub async fn create_shared_identity(
     login: &str,
     password: &Password,
 ) -> Result<CreationOutcome<Uuid>> {
-    authorize(actor, Scope::Control).await?;
+    authorize_accounts(actor, Scope::Control).await?;
     validate_new_password(password)?;
     if login.is_empty() {
         return Err(laravel::abort(422));
@@ -274,7 +309,7 @@ pub async fn create_shared_identity(
     let key = valid_id(id)?;
     let password_hash = hash::make(password).await?;
     let retained = connection(Scope::Control).await?.transaction(async |_, tx| {
-        admit(actor, Scope::Control, Scope::Control).await?;
+        admit_accounts(actor, Scope::Control, Scope::Control).await?;
         let id = &key;
         let inserted = db::query!(tx, "INSERT INTO credentials(id, login, password_hash) VALUES({id}::uuid, {login}, {password_hash}) ON CONFLICT DO NOTHING RETURNING id::text AS id").select_one().await?;
         if inserted.is_some() { return Ok(None); }
@@ -297,7 +332,7 @@ pub async fn create_linked(
     shared_id: Uuid,
     grants: Grants,
 ) -> Result<CreationOutcome<i64>> {
-    authorize(actor, Scope::Control).await?;
+    authorize_accounts(actor, Scope::Control).await?;
     let target = Scope::Site(site);
     let credential_id = shared_id;
     let installation = installation().to_string();
@@ -308,7 +343,7 @@ pub async fn create_linked(
     let draft_edit = grants.draft_edit;
     let theme_author = grants.theme_author;
     connection(target).await?.transaction(async |_, tx| {
-        admit(actor, target, Scope::Control).await?;
+        admit_accounts(actor, target, Scope::Control).await?;
         // Read the required credential after all target admission waits.
         // A later disablement prevents use of the linked account; it
         // cannot retroactively undo an already admitted creation.
@@ -335,7 +370,7 @@ pub async fn set_grants(
     account: i64,
     grants: Grants,
 ) -> Result<()> {
-    authorize(actor, target).await?;
+    authorize_accounts(actor, target).await?;
     let conn = connection(target).await?;
     let grants = grants.for_scope(target);
     let administrator = grants.administrator;
@@ -343,7 +378,7 @@ pub async fn set_grants(
     let draft_edit = grants.draft_edit;
     let theme_author = grants.theme_author;
     conn.transaction(async |_, tx| {
-        admit(actor, target, target).await?;
+        admit_accounts(actor, target, target).await?;
         let updated = db::query!(tx, "UPDATE accounts SET administrator={administrator}, content_read={content_read}, draft_edit={draft_edit}, theme_author={theme_author} WHERE id={account}").update().await?;
         if updated != 1 {
             return Err(laravel::abort(404));
@@ -358,10 +393,10 @@ pub async fn set_account_enabled(
     account: i64,
     enabled: bool,
 ) -> Result<()> {
-    authorize(actor, target).await?;
+    authorize_accounts(actor, target).await?;
     let conn = connection(target).await?;
     conn.transaction(async |_, tx| {
-        admit(actor, target, target).await?;
+        admit_accounts(actor, target, target).await?;
         let updated = db::query!(tx, "UPDATE accounts SET epoch=epoch+CASE WHEN enabled<>{enabled} THEN 1 ELSE 0 END, enabled={enabled} WHERE id={account}").update().await?;
         if updated != 1 {
             return Err(laravel::abort(404));
@@ -372,12 +407,12 @@ pub async fn set_account_enabled(
 
 pub async fn unlink_shared(actor: &Principal, site: Uuid, account: i64) -> Result<()> {
     let target = Scope::Site(site);
-    authorize(actor, target).await?;
+    authorize_accounts(actor, target).await?;
     let conn = connection(target).await?;
     // Preserve stable site account, attribution and grants. Do not touch
     // the shared credential or memberships in any other database.
     conn.transaction(async |_, tx| {
-        admit(actor, target, target).await?;
+        admit_accounts(actor, target, target).await?;
         super::transfer::retain_link(tx, account, "explicit_unlink").await?;
         let updated = db::query!(tx, "UPDATE accounts SET epoch=epoch+1, shared_installation_id=NULL, shared_credential_id=NULL WHERE id={account} AND shared_credential_id IS NOT NULL").update().await?;
         if updated != 1 {
@@ -393,11 +428,11 @@ pub async fn set_credential_enabled(
     credential: Uuid,
     enabled: bool,
 ) -> Result<()> {
-    authorize(actor, source).await?;
+    authorize_accounts(actor, source).await?;
     let conn = connection(source).await?;
     let id = valid_id(credential)?;
     conn.transaction(async |_, tx| {
-        admit(actor, source, source).await?;
+        admit_accounts(actor, source, source).await?;
         let updated = db::query!(tx, "UPDATE credentials SET epoch=epoch+CASE WHEN enabled<>{enabled} THEN 1 ELSE 0 END, enabled={enabled} WHERE id={id}::uuid").update().await?;
         if updated != 1 {
             return Err(laravel::abort(404));
@@ -407,7 +442,7 @@ pub async fn set_credential_enabled(
 }
 
 /// Account presentation without credential hashes or session identifiers.
-#[derive(serde::Serialize)]
+#[derive(serde::Serialize, schemars::JsonSchema)]
 pub struct AccountSummary {
     pub id: String,
     pub creation_id: String,
@@ -437,7 +472,7 @@ struct ListedAccount {
     theme_author: bool,
 }
 
-#[derive(db::FromRow, serde::Serialize)]
+#[derive(db::FromRow, serde::Serialize, schemars::JsonSchema)]
 pub struct SharedIdentitySummary {
     pub id: String,
     pub login: String,
@@ -463,6 +498,7 @@ async fn read_accounts<T>(
             if actor.scope() == target && !actor.administrator_current_on(conn).await? {
                 return Err(laravel::abort(403));
             }
+            delegated(actor, target, SiteCapability::ManageAccounts).await?;
             callback(conn).await
         })
         .await

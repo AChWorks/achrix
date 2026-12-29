@@ -97,7 +97,7 @@ pub struct Summary {
     pub active_revision: Option<String>,
 }
 
-#[derive(Debug, db::FromRow, Serialize)]
+#[derive(schemars::JsonSchema, Debug, db::FromRow, Serialize)]
 pub struct RevisionInfo {
     pub id: String,
     pub parent_revision: Option<String>,
@@ -129,7 +129,7 @@ pub struct Revision {
 }
 
 /// Recorded editorial publication state, not a network reachability claim.
-#[derive(Debug, Default, Serialize, db::FromRow)]
+#[derive(schemars::JsonSchema, Debug, Default, Serialize, db::FromRow)]
 pub struct ContentPublication {
     pub intended_revision: Option<String>,
     pub active_revision: Option<String>,
@@ -138,7 +138,7 @@ pub struct ContentPublication {
 
 /// A lightweight, current read of the owning content head, intent, active
 /// revision and lock. No document body is transferred for reconciliation.
-#[derive(Debug, Serialize)]
+#[derive(schemars::JsonSchema, Debug, Serialize)]
 pub struct ContentObservation {
     pub content_id: String,
     pub head_revision: String,
@@ -466,14 +466,14 @@ pub(crate) async fn filtered_list(
 
 /// A bounded selected-site inventory, independent of list pagination. Count
 /// active revisions separately from saved heads: a live article can have edits.
-#[derive(Debug, Serialize, db::FromRow)]
+#[derive(Debug, Serialize, db::FromRow, schemars::JsonSchema)]
 pub(crate) struct InventoryCount {
     pub kind: String,
     pub total: i64,
     pub active: i64,
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Serialize, schemars::JsonSchema)]
 pub(crate) struct Inventory {
     pub counts: Vec<InventoryCount>,
     pub recent: Vec<Summary>,
@@ -591,6 +591,27 @@ pub async fn open(
     .await
 }
 
+/// Render one exact private revision. The transport supplies image locations,
+/// but only for the retained pairs checked under current read authority.
+pub(crate) async fn preview(
+    actor: &Principal,
+    site: Uuid,
+    content: &str,
+    revision: &str,
+    mut image_url: impl FnMut(&MediaRef) -> String,
+) -> Result<String> {
+    let saved = open(actor, site, content, Some(revision)).await?.revision;
+    let document = Document::parse(saved.schema_version, &saved.document)
+        .map_err(|e| invalid(&e.to_string()))?;
+    let canonical = canonical(site, &saved.route).await?;
+    crate::media::store::revision_images(actor, site, content, revision, document.references())
+        .await?;
+    let body = document
+        .render(&canonical, |reference| Some(image_url(reference)))
+        .map_err(|e| invalid(&e.to_string()))?;
+    crate::publication::render::preview(&saved, &canonical, body)
+}
+
 pub async fn history(
     actor: &Principal,
     site: Uuid,
@@ -626,20 +647,20 @@ pub async fn history(
 
 /// A lock identity is never reused. Retained acquisition/release metadata
 /// records actual effects; a stale unlock cannot remove a newer lock.
-#[derive(Debug, Clone, Serialize, db::FromRow)]
+#[derive(schemars::JsonSchema, Debug, Clone, Serialize, db::FromRow)]
 pub struct EditLock {
     pub id: String,
     pub actor_key: String,
     pub acquired_at: String,
 }
-#[derive(Debug, Deserialize)]
+#[derive(schemars::JsonSchema, Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct LockChange {
     pub content_id: String,
     pub lock_id: String,
     pub acquire: bool,
 }
-#[derive(Debug, Serialize)]
+#[derive(schemars::JsonSchema, Debug, Serialize)]
 pub struct LockOutcome {
     pub status: &'static str,
     pub edit_lock: Option<EditLock>,
@@ -648,12 +669,14 @@ pub async fn change_lock(actor: &Principal, site: Uuid, change: LockChange) -> R
     accounts::authorize_site(actor, site, SiteCapability::ReadContent).await?;
     accounts::authorize_site(actor, site, SiteCapability::EditDraft).await?;
     let id = uuid(&change.content_id)?;
+    accounts::authorize_site(actor, site, SiteCapability::ManageEditLock).await?;
     let lock_id = uuid(&change.lock_id)?;
     let key = accounts::site_actor_key(actor);
     let conn = accounts::site_connection(site).await?;
     conn.transaction(async |_, tx| {
         accounts::admit_site_mutation(actor, site, SiteCapability::EditDraft).await?;
         accounts::authorize_site(actor, site, SiteCapability::ReadContent).await?;
+        accounts::authorize_site(actor, site, SiteCapability::ManageEditLock).await?;
         if !db::query!(tx,"SELECT EXISTS(SELECT 1 FROM editorial_content WHERE id={id}::uuid)").scalar::<bool>().await?.unwrap_or(false) {
             return Err(laravel::abort(404));
         }
@@ -685,7 +708,7 @@ pub async fn change_lock(actor: &Principal, site: Uuid, change: LockChange) -> R
     }).await
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(schemars::JsonSchema, Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Restore {
     pub operation_id: String,

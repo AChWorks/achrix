@@ -4,7 +4,7 @@ import {useState} from 'react'
 import type {Translate} from '../language'
 import {inputClass, panel, primary, secondary} from './admin'
 
-type Consent={refresh_minutes:number;network:boolean;client:string;callback:string;resource:string;scope:string;action:string;login:string}
+type Consent={full:boolean;refresh_minutes:number;network:boolean;client:string;callback:string;resource:string;scope:string;action:string;login:string}
 type Client={client_id:string;redirect_uris:string[]}
 type Grant={id:string;client_id:string;resource:string;expires_at:string;pending:boolean;scope:string}
 export type ConnectionProps={
@@ -24,7 +24,20 @@ const permissions=[
   ['content:read','oauth_read'],['draft:write','oauth_write'],
   ['media:manage','oauth_media'],['content:publish','oauth_publish'],
   ['taxonomy:manage','oauth_taxonomy_manage'],['taxonomy:publish','oauth_taxonomy_publish'],
-  ['theme:author','oauth_theme_author'],['theme:publish','oauth_theme_publish']
+  ['theme:author','oauth_theme_author'],['theme:publish','oauth_theme_publish'],
+  ['publication:manage','oauth_publication_manage'],
+  ['locks:manage','oauth_locks_manage'],
+  ['locks:recover','oauth_locks_recover'],
+  ['media:read','oauth_media_read'],
+  ['theme:archive','oauth_theme_archive'],
+  ['accounts:manage','oauth_accounts_manage'],
+  ['settings:manage','oauth_settings_manage'],
+  ['profile:manage','oauth_profile_manage'],
+  ['profile:associate','oauth_profile_associate'],
+  ['connections:own','oauth_connections_own'],
+  ['connections:manage','oauth_connections_manage'],
+  ['operations:read','oauth_operations_read'],
+  ['operations:run','oauth_operations_run']
 ] as const
 
 function Permissions({scope,t}:{scope:string;t:Translate}){
@@ -36,21 +49,37 @@ function Permissions({scope,t}:{scope:string;t:Translate}){
 
 export function ConsentPage({p,t}:Params){
   const c=p.consent!
-  return <main className="admin-login">
+  const offered=c.scope.split(' ')
+  const [chosen,setChosen]=useState(offered)
+  const selected=offered.filter(key=>chosen.includes(key))
+  return <main className="admin-login" style={{maxWidth:760}}>
     <Head title={t('oauth_review')+' · AChrix'}/>
-    <section className={panel+' w-full max-w-lg space-y-4 [overflow-wrap:anywhere]'}>
+    <section className={panel+' w-full space-y-4 [overflow-wrap:anywhere]'}>
       <h1 className="text-xl font-semibold">{t('oauth_review')}</h1>
       <dl className="text-sm space-y-2">
         {[[t('account'),c.login],[t('oauth_client'),c.client],[t('oauth_resource'),c.resource],[t('oauth_callback'),c.callback]].map(([label,value])=>
           <div key={label}><dt className="admin-muted">{label}</dt><dd dir="ltr" className="font-medium">{value}</dd></div>)}
       </dl>
       {c.network&&<p className="text-sm font-medium">{t('oauth_network_intro')}</p>}
-      <Permissions scope={c.scope} t={t}/>
+      {c.full&&<label className="flex items-center gap-2 font-semibold">
+        <input type="checkbox" checked={selected.length===offered.length}
+          onChange={e=>setChosen(e.target.checked?offered:[])}/>{t('oauth_full')}
+      </label>}
+      <ul className="grid gap-x-5 gap-y-2 text-sm sm:grid-cols-2">
+        {permissions.map(([key,label])=>offered.includes(key)&&<li key={key}>
+          <label className="flex items-start gap-2">
+            <input className="mt-1" type="checkbox" value={key} checked={chosen.includes(key)}
+              onChange={e=>setChosen(e.target.checked?[...chosen,key]:chosen.filter(k=>k!==key))}/>
+            {t(label)}
+          </label>
+        </li>)}
+      </ul>
       <p className="admin-muted text-sm">{t(c.network?'oauth_network_duration':'oauth_duration',{minutes:c.refresh_minutes})}</p>
       <form method="post" action={c.action} className="flex flex-wrap gap-3">
         <input type="hidden" name="_token" value={p.csrf}/>
+        <input type="hidden" name="selected" value={selected.join(' ')}/>
         <button type="submit" className={secondary} name="decision" value="deny">{t('oauth_deny')}</button>
-        <button type="submit" className={primary} name="decision" value="allow">{t('oauth_allow')}</button>
+        <button type="submit" className={primary} disabled={!selected.length} name="decision" value="allow">{t('oauth_allow')}</button>
       </form>
     </section>
   </main>

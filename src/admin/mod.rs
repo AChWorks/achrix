@@ -6,8 +6,9 @@ mod avatars;
 mod connections;
 mod editorial;
 mod language;
-mod operations;
-mod overview;
+pub(crate) mod operations;
+pub(crate) mod overview;
+pub(crate) mod remote;
 pub use assets::serve_asset;
 
 pub(crate) fn verify_setup_resources() -> Result<()> {
@@ -426,7 +427,7 @@ async fn show(auth: Auth<Principal>, session: Session, request: Request) -> Resu
                 .starts_with("https://")
             {
                 let settings = accounts::oauth::settings(&actor, target).await?;
-                if target == Scope::Control && settings["enabled"] == true {
+                if target == Scope::Control && settings.enabled {
                     page = page.with("connections", accounts::oauth::connections(&actor).await?);
                 }
                 page = page.with("integration_settings", settings);
@@ -969,3 +970,5 @@ async fn submit(auth: Auth<Principal>, session: Session, request: Request) -> Re
         _ => Err(laravel::abort(404)),
     }
 }
+
+pub(crate) mod access;

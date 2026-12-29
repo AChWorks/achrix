@@ -7,3 +7,5 @@ pub mod maintenance;
 mod objects;
 pub(crate) mod placement;
 pub mod store;
+
+pub(crate) mod access;

@@ -248,6 +248,8 @@ For one network connection, open **Control → Settings → Network API and MCP 
 
 Let `B` be the exact site or Control management URL without its final slash. Use `B/api/openapi.json` for the OpenAPI 3.1 contract and `B/mcp` for stateless MCP Streamable HTTP. Use OAuth authorization code with PKCE S256, the registered client ID, the same exact callback and one resource (`B/api` or `B/mcp`) at authorization and exchange. Follow the advertised authorization endpoint including its existing query. Verify issuer and state on return. Codes expire in five minutes. Exchange once. Reuse invalidates the issued bearer. Access tokens last one hour and are confined to the granting account, site or Control binding, client, resource and permissions.
 
+Request space-separated scopes or use `scope=full` at authorization to offer **Full access** for the signed-in account. The consent page shows the requested permissions and permits a smaller selection. Read `scope` in the token response. It contains the explicit approved list. Full access does not add future permissions or update previous connections. Grant broad administration only to a trusted client. Account management can create other administrators, batch publication can activate pending code, and approved host tasks can affect the installation.
+
 Earlier grants retain direct publication through expiry. Scheduling requires the new consent that includes the site publication time zone. For a new consent, keep the returned refresh token in the client’s protected credential store. Renew at the same token endpoint with form fields `grant_type=refresh_token`, `client_id` and `refresh_token`. An optional resource must match. An optional scope can narrow the bearer. The renewal window follows the effective idle setting of the site or Control at issue and refresh, with a minimum of one hour. Use `refresh_token_expires_in` in seconds. Serialize refreshes and atomically replace both credentials. Reuse disables this connection, including its previews. After an uncertain rotation with no new credential, repeat consent. Revoke with the advertised endpoint or Disconnect in Settings.
 
 | Scope | POST under `B/api` or MCP tool | Effect |
@@ -265,8 +267,26 @@ Earlier grants retain direct publication through expiry. Scheduling requires the
 | `content:publish` + `content:read` | `schedule_list` | Inspect schedules, titles and the default time zone. |
 | `theme:author` | `theme_view`, `theme_asset`, `theme_save`, `theme_receipt`, `theme_preview` | Read history, author trusted code and preview an exact revision. A private content snapshot also requires `content:read`. |
 | `theme:publish` | `theme_publish_review`, `theme_publish`, `theme_publish_receipt` | Activate a specific saved Theme revision, including an older one, or `builtin`. |
+| `content:read` | `site_overview`, `content_history`, `content_observation`, `content_preview`, `revision_image` | Inspect inventory, locks, history, private previews and exact referenced images. Publication totals require batch permission. |
+| `draft:write` | `page_templates` | List active page layouts. |
+| `content:read` + `draft:write` | `content_restore`, `content_lock` | Restore to a new draft. Acquiring or releasing a lock requires an additional `locks:manage` grant. Recovering another editor’s lock also needs `locks:recover`. |
+| `media:read` | `media_ready_list`, `media_original`, `media_image` | Select prepared versions or download private bytes. |
+| `theme:archive` | `theme_import`, `theme_export`, `theme_asset_download` | Exchange trusted code, assets and ZIP archives. Import creates an inactive revision. |
+| `publication:manage` | `public_settings_view`, `public_settings_save`, `public_settings_select`, `theme_select`, `publication_select`, `publication_review`, `publication_apply`, `publication_receipt` | Queue, review and activate a whole pending batch, including withdrawals, settings and Theme changes. |
+| `accounts:manage` | `accounts_list`, `accounts_create_local`, `accounts_set_grants` | Site and Control accounts. Control also has `shared_identities_list`, `shared_identity_create`, and two targeted tools `accounts_create_linked` and `accounts_recover_shared`. |
+| `settings:manage` | `session_policy`, `session_policy_set` | Site and Control session lifetimes. |
+| `profile:manage` | `profile_view`, `profile_avatar` | Read your account and update its picture using the returned owner. |
+| `profile:associate` | `profile_associate` | Direct local site accounts only. Confirm with both passwords. Sign in again after association. |
+| `connections:own` | `connections_list`, `connection_disconnect` | Inspect and revoke your own grants. |
+| `connections:manage` | `connection_settings`, `connections_enable`, `client_register`, `client_unregister` | Site and Control enrollment. Confirm disabling or removal. |
+| `operations:read` | `operations_status` | Inspect health, available tasks and host receipts. |
+| `operations:run` | `host_operation_review`, `host_operation_apply` | Use the existing local enrollment and exact review for the same task and operation. |
 
-With a Control token, call `sites_list` with `{}` using any granted scope. Pick the exact `site_id` by public URL. Pass that UUID alongside the normal input for each operation, for example `{"site_id":"<UUID>","input":{"kind":"post"}}` for `content_list`. Keep the same target on retries and receipt checks. A direct site connection takes the original input alone, such as `{"kind":"post"}`. It cannot list or select other sites.
+For Control-level administration prefix the listed `accounts_*` (list, create local and set grants), session policy and connection management names with `control_`. Use the plain input for those Control-level calls, shared identities, your profile and your own connections. Use the selected-site wrapper for site work, including linked membership and recovery. Keep passwords, private previews, tokens and downloaded originals out of prompts and logs. Use a client with protected credential input for password-bearing operations.
+
+With a Control token, call `sites_list` with `{}` using any granted scope. Pick the exact `site_id` by public URL. Pass that UUID alongside the normal input for each site operation, for example `{"site_id":"<UUID>","input":{"kind":"post"}}` for `content_list`. Keep the same target on retries and receipt checks. A direct site connection takes the original input alone, such as `{"kind":"post"}`. It cannot list or select other sites.
+
+For a batch, select specific saved revisions. Send an explicit null revision to withdraw content or reset a Theme or settings choice. Inspect all pages of `publication_review` and use the reviewed intent, generation and dependency values plus a fresh operation UUID for `publication_apply`. Check `publication_receipt` on the same connection and replay identical inputs when reconciling a prepared operation. For a single post or Theme use the separate exact-target tools to preserve unrelated edits.
 
 Use the recursive document definition in the OpenAPI or MCP input for `draft_save` to construct blocks and marks. For a rejected input, inspect the error code and any hint before correcting the field. Confirmed single-content publication returns `public_url` from that activation, including on replay.
 

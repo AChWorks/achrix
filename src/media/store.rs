@@ -680,7 +680,7 @@ pub async fn ready_list(
     after: Option<&str>,
     size: i64,
 ) -> Result<Page<MediaItem>> {
-    accounts::read_site(actor, site, SiteCapability::ManageMedia, async |conn| {
+    accounts::read_site(actor, site, SiteCapability::ReadMedia, async |conn| {
     let after = after.map(id).transpose()?;
     let fetch = editorial::page_fetch(size)?;
     let rows:Vec<MediaItem>=db::query!(conn,"SELECT s.media_id::text AS media_id,s.id::text AS source_id,s.filename,s.format,s.byte_count,s.created_at::text AS created_at,s.processing_error,s.width,s.height FROM media_assets a JOIN LATERAL (SELECT s.*,r.width,r.height FROM media_sources s JOIN media_representations r ON r.source_id=s.id AND r.profile={REPRESENTATION_PROFILE} WHERE s.media_id=a.id ORDER BY s.created_at DESC,s.id DESC LIMIT 1) s ON true WHERE ({after}::uuid IS NULL OR (a.created_at,a.id)<(SELECT created_at,id FROM media_assets WHERE id={after}::uuid)) ORDER BY a.created_at DESC,a.id DESC LIMIT {fetch}").select_as().await?;
@@ -875,7 +875,7 @@ pub(crate) async fn library_image(
     site: Uuid,
     reference: &MediaRef,
 ) -> Result<Representation> {
-    accounts::read_site(actor, site, SiteCapability::ManageMedia, async |conn| {
+    accounts::read_site(actor, site, SiteCapability::ReadMedia, async |conn| {
         representation(conn, site, reference).await
     })
     .await
@@ -951,10 +951,33 @@ pub(crate) async fn original_file(
     site: Uuid,
     reference: &MediaRef,
 ) -> Result<(PathBuf, String, &'static str)> {
-    accounts::read_site(actor, site, SiteCapability::ManageMedia, async |conn| {
+    let file = original_download(actor, site, reference).await?;
+    Ok((file.path, file.filename, file.mime))
+}
+
+pub(super) struct OriginalDownload {
+    pub path: PathBuf,
+    pub filename: String,
+    pub mime: &'static str,
+    pub digest: String,
+    pub byte_count: i64,
+}
+
+pub(super) async fn original_download(
+    actor: &Principal,
+    site: Uuid,
+    reference: &MediaRef,
+) -> Result<OriginalDownload> {
+    accounts::read_site(actor, site, SiteCapability::ReadMedia, async |conn| {
         let original = source(conn, &reference.media_id, &reference.source_revision).await?;
         let path = verified_file(&root(site).await?, &original_key(&original)?)?;
-        Ok((path, original.filename, format(&original.format)?.mime()))
+        Ok(OriginalDownload {
+            path,
+            filename: original.filename,
+            mime: format(&original.format)?.mime(),
+            digest: original.digest,
+            byte_count: original.byte_count,
+        })
     })
     .await
 }
