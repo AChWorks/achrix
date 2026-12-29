@@ -80,12 +80,7 @@ async fn create(
     accounts::authorize_site(actor, site, SiteCapability::AuthorTheme).await?;
     let (_public, preview) = reserved(site).await?;
     let conn = accounts::site_connection(site).await?;
-    let revision = request
-        .revision_id
-        .as_deref()
-        .map(parse_id)
-        .transpose()?
-        .map(|v| v.to_string());
+    let revision = request.revision_id.as_deref().map(store::id).transpose()?;
     let (theme, settings_revision) = conn
         .read(async |conn| {
             Ok((

@@ -609,6 +609,10 @@ pub async fn select_theme(actor: &Principal, site: Uuid, request: ThemeSelect) -
         theme_profile::identity(site,&theme).await?;
         let changed=db::query!(tx,"UPDATE theme_state SET intended_revision={revision}::uuid WHERE site_id=public.achrix_current_site() AND intended_revision IS DISTINCT FROM {revision}::uuid RETURNING true").scalar::<bool>().await?;
         if changed.is_none(){return Ok(current.intent_version.to_string());}
+        // An explicit choice supersedes a prepared activation's automatic
+        // baseline update, even if the user later selects the old value again.
+        tx.query("UPDATE publication_operations SET delta=delta-'advance_theme'
+                  WHERE state='prepared' AND delta->>'advance_theme'='true'").statement().await?;
         let next=db::query!(tx,"UPDATE publication_state SET intent_version=intent_version+1 WHERE site_id=public.achrix_current_site() RETURNING intent_version").scalar::<i64>().await?.ok_or_else(||Error::msg("Missing publication intent"))?;
         Ok(next.to_string())
     }).await
@@ -642,6 +646,8 @@ struct Collection {
 struct Delta {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     previous_intent: Option<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    advance_theme: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     direct: Option<Direct>,
     settings_revision: Option<String>,
@@ -1500,6 +1506,7 @@ async fn plan(
     };
     let delta = Delta {
         previous_intent: None,
+        advance_theme: false,
         direct: None,
         settings_revision: selection.revision,
         expected_dependencies: selection.expected_dependencies,
@@ -1688,12 +1695,15 @@ async fn not_started(
 
 async fn finish(tx: &mut db::Transaction<'_>, op: &Operation) -> Result<()> {
     let delta: Delta = serde_json::from_value(op.delta.clone())?;
-    if let Some(Direct::Theme { .. }) = &delta.direct {
-        // Only advance the live baseline. Leave an unrelated queued Theme intact.
-        let previous = &delta.previous_intent;
+    if delta.advance_theme && matches!(delta.direct, Some(Direct::Theme { .. })) {
         let revision = &delta.theme_revision;
-        db::query!(tx,"UPDATE theme_state SET intended_revision={revision}::uuid
-            WHERE site_id=public.achrix_current_site() AND intended_revision IS NOT DISTINCT FROM {previous}::uuid").statement().await?;
+        db::query!(
+            tx,
+            "UPDATE theme_state SET intended_revision={revision}::uuid
+            WHERE site_id=public.achrix_current_site()"
+        )
+        .statement()
+        .await?;
     }
     if let Some(Direct::Content {
         content_id: content,
@@ -2091,7 +2101,12 @@ pub async fn apply(actor: &Principal, site: Uuid, mut request: Apply) -> Result<
                 ));
             }
             if let Some(Direct::Theme{..})=&request.direct {
-                delta.previous_intent=s.theme_revision.clone();
+                // Only an initially clean Theme selection can follow the live
+                // revision. Content and settings edits never clear this flag.
+                let live = &s.theme_revision;
+                delta.advance_theme = db::query!(tx,"SELECT intended_revision IS NOT DISTINCT FROM {live}::uuid
+                    FROM theme_state WHERE site_id=public.achrix_current_site()")
+                    .scalar::<bool>().await?.ok_or_else(||Error::msg("Missing Theme state"))?;
             }
             if let Some(Direct::Content{content_id:content,..}) = &request.direct {
                 let bucket = &content[..2];

@@ -26,7 +26,7 @@ use std::{
 };
 use uuid::Uuid;
 
-fn id(value: &str) -> Result<String> {
+pub(super) fn id(value: &str) -> Result<String> {
     Ok(parse_id(value)
         .map_err(|_| editorial::invalid("invalid_theme_identity"))?
         .to_string())
