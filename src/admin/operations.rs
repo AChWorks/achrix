@@ -13,8 +13,8 @@ use serde::{Deserialize, Serialize};
 use std::{ffi::OsString, path::PathBuf};
 use uuid::Uuid;
 
-#[derive(Serialize)]
-pub(super) struct OperationsView {
+#[derive(Serialize,schemars::JsonSchema)]
+pub(crate) struct OperationsView {
     site: String,
     public_address: String,
     management_address: String,
@@ -96,26 +96,32 @@ pub(super) async fn view(actor: &Principal, site: Uuid) -> Result<OperationsView
     Ok(result)
 }
 
-#[derive(Deserialize, Serialize)]
+#[derive(Deserialize,Serialize,schemars::JsonSchema)]
 struct HostTask {
+    #[schemars(with="String")]
     id: Uuid,
     kind: String,
+    #[schemars(with="Option<String>")]
     target_site: Option<Uuid>,
 }
 
-#[derive(Deserialize, Serialize)]
+#[derive(Deserialize,Serialize,schemars::JsonSchema)]
 struct HostReceipt {
     kind: String,
     artifact: Option<String>,
     phase: String,
+    #[schemars(with="Option<String>")]
     site: Option<Uuid>,
     outcome: Option<String>,
+    #[schemars(with="String")]
     operation_id: Uuid,
+    #[schemars(with="String")]
     task: Uuid,
 }
 
-#[derive(Deserialize, Serialize)]
+#[derive(Deserialize,Serialize,schemars::JsonSchema)]
 struct HostView {
+    #[schemars(with="String")]
     installation: Uuid,
     service_state: String,
     artifact: Option<String>,
@@ -131,19 +137,23 @@ struct HostView {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct HostRequest {
-    task: Uuid,
-    operation_id: Uuid,
-    review_digest: Option<String>,
+    pub(super) task: Uuid,
+    pub(super) operation_id: Uuid,
+    pub(super) review_digest: Option<String>,
 }
 
-#[derive(Deserialize, Serialize)]
-pub(super) struct HostReview {
+#[derive(Deserialize,Serialize,schemars::JsonSchema)]
+pub(crate) struct HostReview {
     kind: String,
     phase: String,
+    #[schemars(with="String")]
     task: Uuid,
+    #[schemars(with="String")]
     operation_id: Uuid,
+    #[schemars(with="Option<String>")]
     site: Option<Uuid>,
     artifact: Option<String>,
+    #[schemars(with="Option<String>")]
     installation: Option<Uuid>,
     drains_installation: Option<bool>,
     previous_artifact: Option<String>,
@@ -151,6 +161,7 @@ pub(super) struct HostReview {
     candidate_source: Option<String>,
     registered_sites: Option<usize>,
     pending_migrations: Option<usize>,
+    #[schemars(with="Option<String>")]
     source_installation: Option<Uuid>,
     bundle_sha256: Option<String>,
     public_address: Option<String>,
@@ -219,6 +230,7 @@ impl HostContext {
         // remain authoritative. A protected local enrollment is additional
         // explicit host authority, never a new account or OS privilege.
         accounts::authorize_management(actor, Scope::Site(site)).await?;
+        accounts::admit_site_mutation(actor,site,if intent.is_some(){accounts::SiteCapability::RunOperations}else{accounts::SiteCapability::ReadOperations}).await?;
         let mut args = vec![
             OsString::from("python3"),
             self.helper.as_os_str().to_owned(),

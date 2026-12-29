@@ -8,7 +8,7 @@ mod editorial;
 mod language;
 pub(crate) mod operations;
 pub(crate) mod remote;
-mod overview;
+pub(crate) mod overview;
 pub use assets::serve_asset;
 
 pub(crate) fn verify_setup_resources() -> Result<()> {
@@ -427,7 +427,7 @@ async fn show(auth: Auth<Principal>, session: Session, request: Request) -> Resu
                 .starts_with("https://")
             {
                 let settings = accounts::oauth::settings(&actor, target).await?;
-                if target == Scope::Control && settings["enabled"] == true {
+                if target == Scope::Control && settings.enabled {
                     page = page.with("connections", accounts::oauth::connections(&actor).await?);
                 }
                 page = page.with("integration_settings", settings);

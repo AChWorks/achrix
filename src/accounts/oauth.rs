@@ -90,6 +90,7 @@ pub async fn enable(actor: &Principal, owner: Scope, enabled: bool) -> Result<()
         .await?
         .transaction(async |_, tx| {
             super::management::admit(actor, owner, owner).await?;
+            super::management::delegated(actor,owner,SiteCapability::ManageConnections).await?;
             let key = owner.key();
             let site = match owner {
                 Scope::Control => None,
@@ -125,6 +126,7 @@ pub async fn register(actor: &Principal, owner: Scope, client: &Client) -> Resul
     connection(Scope::Control).await?.transaction(async |_, tx| {
 
         super::management::admit(actor, owner, owner).await?;
+            super::management::delegated(actor,owner,SiteCapability::ManageConnections).await?;
         let key = owner.key();
         let inserted=db::query!(tx,"INSERT INTO oauth_clients(owner_key,client_id,redirect_uris)
                 SELECT owner_key,{id},{uris}::jsonb FROM oauth_owners WHERE owner_key={key} AND enabled
@@ -139,6 +141,7 @@ pub async fn unregister(actor: &Principal, owner: Scope, id: &str) -> Result<()>
         .await?
         .transaction(async |_, tx| {
             super::management::admit(actor, owner, owner).await?;
+            super::management::delegated(actor,owner,SiteCapability::ManageConnections).await?;
             let key = owner.key();
             db::query!(
                 tx,
@@ -309,12 +312,15 @@ pub(crate) async fn enabled(owner: Scope) -> Result<bool> {
     .unwrap_or(false))
 }
 
-pub(crate) async fn settings(actor: &Principal, owner: Scope) -> Result<serde_json::Value> {
+#[derive(Serialize,schemars::JsonSchema)]
+pub(crate) struct Settings { pub(crate) enabled: bool, clients:Vec<Client> }
+pub(crate) async fn settings(actor: &Principal, owner: Scope) -> Result<Settings> {
     super::authorize_management(actor, owner).await?;
+    super::management::delegated(actor,owner,SiteCapability::ManageConnections).await?;
     let active = enabled(owner).await?;
     let key = owner.key();
     let clients=db::query!(control_connection().await?, "SELECT client_id, redirect_uris FROM oauth_clients WHERE owner_key={key} ORDER BY client_id").select_as::<Client>().await?;
-    Ok(serde_json::json!({"enabled":active,"clients":clients}))
+    Ok(Settings{enabled:active,clients})
 }
 
 fn can_consent(actor: &Principal, scope: &str) -> bool {

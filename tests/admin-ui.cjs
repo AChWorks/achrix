@@ -454,7 +454,7 @@ async function run(browser){
     await disconnect.waitFor()
     const networkHelp=await page.locator('main').innerText()
     assert.match(networkHelp,locale==='fa'?/همهٔ سایت‌های فعال فعلی و آینده.*اتصال مستقیم سایت خاموش/:/discover all current and future active sites.*direct site connections are off/)
-    assert.match(networkHelp,locale==='fa'?/فقط مدیران Control.*یکجا تأیید یا رد/:/Only Control administrators.*approve or deny.*as a set/)
+    assert.match(networkHelp,locale==='fa'?/فقط مدیران Control.*مجوزهای دلخواه شبکه/:/Only Control administrators.*choose and approve/)
     await disconnect.press('Enter')
     await page.locator('main [role=alert]').waitFor()
     const cancel=page.getByRole('button',{name:locale==='fa'?'انصراف':'Cancel',exact:true})

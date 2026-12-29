@@ -10,8 +10,8 @@ use laravel::Result;
 use serde::Serialize;
 use uuid::Uuid;
 
-#[derive(Serialize)]
-pub(super) struct Overview {
+#[derive(Serialize,schemars::JsonSchema)]
+pub(crate) struct Overview {
     // Distinguish a permission-limited summary from an unavailable observation
     // and an authorized empty inventory. Omitted fields carry no private data.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -20,7 +20,7 @@ pub(super) struct Overview {
     publication: Option<Option<Publication>>,
 }
 
-#[derive(Serialize)]
+#[derive(Serialize,schemars::JsonSchema)]
 struct Publication {
     status: &'static str,
     pending_count: i64,
@@ -47,6 +47,9 @@ fn observation<T>(site: Uuid, operation: &str, result: Result<T>) -> Result<Opti
 }
 
 pub(super) async fn view(actor: &Principal, site: Uuid) -> Result<Overview> {
+    projection(actor,site,true).await
+}
+pub(super) async fn projection(actor:&Principal,site:Uuid,include_publication:bool)->Result<Overview>{
     let grants = actor.grants();
     let content = if grants.can_read() {
         Some(observation(
@@ -57,7 +60,7 @@ pub(super) async fn view(actor: &Principal, site: Uuid) -> Result<Overview> {
     } else {
         None
     };
-    let publication = if grants.administrator {
+    let publication = if grants.administrator && include_publication {
         // Reuse the owning review's dependency and root observation; do not
         // independently reinterpret the publication state or transfer host data.
         let review = observation(
