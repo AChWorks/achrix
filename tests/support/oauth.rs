@@ -100,6 +100,12 @@ async fn verify() -> Result<()> {
         .await
         .is_err()
     );
+    let cancelled = approved(&owner, &both).await?;
+    let pending = connections(&owner).await?;
+    assert_eq!(pending.len(), 1);
+    assert!(pending[0].pending);
+    disconnect(&owner, pending[0].id.parse().unwrap()).await?;
+    assert!(exchange(a, &cancelled).await.is_err());
     let mut req = approved(&owner, &both).await?;
     assert!(exchange(b, &req).await.is_err());
     req.resource = API.into();
@@ -178,6 +184,7 @@ async fn verify() -> Result<()> {
     let conn = db::connection("control")?;
     let mine = connections(&owner).await?;
     assert_eq!(mine.len(), 3);
+    assert!(mine.iter().all(|c| !c.pending));
     assert_eq!(connections(&sibling).await?.len(), 1);
     let id = mine
         .iter()
@@ -222,7 +229,29 @@ async fn verify() -> Result<()> {
     accounts::set_grants(&owner, site(A), member.account_id(), EDITOR).await?;
     assert!(grant.open(&draft.content_id, None).await.is_err());
     assert!(grant.save(draft.clone()).await.is_err());
+    let grant = connect(&member, &request(MCP, "draft:write"), Channel::Mcp).await?;
+    assert_eq!(grant.receipt(&receipt.operation_id).await?, None);
+    let mut own = draft.clone();
+    own.operation_id = Uuid::new_v4().to_string();
+    own.content_id = Uuid::new_v4().to_string();
+    own.expected_head = None;
+    own.route = "/oauth-recovery".to_owned();
+    let SaveOutcome::Saved { receipt: saved } = grant.save(own.clone()).await? else {
+        panic!("member draft not committed")
+    };
+    accounts::set_account_enabled(&owner, site(A), member.account_id(), false).await?;
+    accounts::set_account_enabled(&owner, site(A), member.account_id(), true).await?;
+    assert!(grant.receipt(&own.operation_id).await.is_err());
+    let member = fixture_principal(site(A), LoginNamespace::Local, "delegated").await;
+    let renewed = connect(&member, &request(MCP, "draft:write"), Channel::Mcp).await?;
+    assert_eq!(
+        renewed.receipt(&own.operation_id).await?,
+        Some(saved.clone())
+    );
+    assert!(matches!(renewed.save(own).await?,SaveOutcome::Replayed{receipt} if receipt==saved));
     accounts::set_grants(&owner, site(A), member.account_id(), MEMBER).await?;
+    assert!(grant.open(&draft.content_id, None).await.is_err());
+    let grant = connect(&member, &request(MCP, "content:read"), Channel::Mcp).await?;
     grant.open(&draft.content_id, None).await?;
     accounts::set_account_enabled(&owner, site(A), member.account_id(), false).await?;
     accounts::set_account_enabled(&owner, site(A), member.account_id(), true).await?;

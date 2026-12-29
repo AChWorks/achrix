@@ -337,6 +337,7 @@ pub struct Connection {
     pub content_read: bool,
     pub draft_edit: bool,
     pub expires_at: String,
+    pub pending: bool,
 }
 
 pub async fn connections(actor: &Principal) -> Result<Vec<Connection>> {
@@ -350,10 +351,10 @@ pub async fn connections(actor: &Principal) -> Result<Vec<Connection>> {
     let identity = identity(&current);
     db::query!(
         control_connection().await?,
-        r#"SELECT id::text AS id,client_id,resource,content_read,draft_edit,
+        r#"SELECT id::text AS id,client_id,resource,content_read,draft_edit,token_digest IS NULL AS pending,
         to_char(expires_at AT TIME ZONE 'UTC','YYYY-MM-DD"T"HH24:MI:SS"Z"') AS expires_at
         FROM oauth_connections WHERE site_id={site}::uuid AND account_id={account}
-        AND identity_digest={identity} AND expires_at>clock_timestamp() AND token_digest IS NOT NULL
+        AND identity_digest={identity} AND expires_at>clock_timestamp()
         ORDER BY client_id,resource,id"#
     )
     .select_as()
@@ -444,10 +445,11 @@ impl Access {
             .ok_or_else(unauthorized)?;
         // Same account/client/resource can reconcile an ambiguous save after
         // reauthorization, without opening browser or other clients' receipts.
+        // Credential revisions and account epochs invalidate grants, not effects.
         let key = digest::bytes(&serde_json::to_vec(&(
             &grant.registration,
             &resource,
-            &grant.identity_digest,
+            actor.creation_id(),
         ))?);
         actor.delegation = Some(Delegation {
             token,
