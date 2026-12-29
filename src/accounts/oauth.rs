@@ -172,16 +172,60 @@ pub struct Authorization {
     pub code_challenge_method: String,
 }
 
-fn parse_scope(scope: &str) -> Result<(bool, bool)> {
-    let (mut read, mut edit) = (false, false);
+pub(crate) mod operations;
+
+// One vocabulary for OAuth discovery, consent, token exchange and admission.
+// A delegated grant never includes batch publication or edit-lock recovery.
+pub(crate) const SCOPES: &[(&str, SiteCapability, &str)] = &[
+    (
+        "content:read",
+        SiteCapability::ReadContent,
+        "Read private content",
+    ),
+    (
+        "draft:write",
+        SiteCapability::EditDraft,
+        "Save drafts and inspect own receipts",
+    ),
+    (
+        "media:manage",
+        SiteCapability::ManageMedia,
+        "Manage site Media",
+    ),
+    (
+        "content:publish",
+        SiteCapability::PublishContent,
+        "Publish one exact content revision",
+    ),
+    (
+        "theme:author",
+        SiteCapability::AuthorTheme,
+        "Read, author and preview Themes",
+    ),
+    (
+        "theme:publish",
+        SiteCapability::PublishTheme,
+        "Activate one exact Theme revision",
+    ),
+];
+
+fn parse_scope(scope: &str) -> Result<String> {
+    let mut names = Vec::new();
     for name in scope.split(' ') {
-        match name {
-            "content:read" => read = true,
-            "draft:write" => edit = true,
-            _ => return Err(invalid()),
+        if !SCOPES.iter().any(|(known, _, _)| *known == name) {
+            return Err(invalid());
+        }
+        if !names.contains(&name) {
+            names.push(name)
         }
     }
-    Ok((read, edit))
+    Ok(names.join(" "))
+}
+
+fn permits(scope: &str, capability: SiteCapability) -> bool {
+    SCOPES
+        .iter()
+        .any(|(name, cap, _)| *cap == capability && scope.split(' ').any(|s| s == *name))
 }
 
 fn challenge(method: &str, value: &str) -> Result<String> {
@@ -239,16 +283,19 @@ pub(crate) async fn settings(actor: &Principal, owner: Scope) -> Result<serde_js
     Ok(serde_json::json!({"enabled":active,"clients":clients}))
 }
 
-fn can_consent(actor: &Principal, read: bool, edit: bool) -> bool {
+fn can_consent(actor: &Principal, scope: &str) -> bool {
     let grants = actor.grants();
     (actor.scope() != Scope::Control || grants.administrator)
-        && (!read || grants.can_read())
-        && (!edit || grants.can_edit_draft())
+        && scope.split(' ').all(|name| {
+            SCOPES.iter().any(|(known, cap, _)| {
+                *known == name && super::require_capability(grants, *cap).is_ok()
+            })
+        })
 }
 
 pub(crate) async fn review(actor: &Principal, request: &Authorization) -> Result<String> {
     let owner = actor.scope();
-    let (read, edit) = parse_scope(&request.scope)?;
+    let scope = parse_scope(&request.scope)?;
     let challenge = challenge(&request.code_challenge_method, &request.code_challenge)?;
 
     let client = &request.client_id;
@@ -263,7 +310,7 @@ pub(crate) async fn review(actor: &Principal, request: &Authorization) -> Result
             return Err(invalid());
         }
         let current = actor.current().await?.ok_or_else(denied)?;
-        if !can_consent(&current,read,edit) {
+        if !can_consent(&current,&scope) {
             return Err(denied());
         }
         let account = current.account_id();
@@ -280,8 +327,8 @@ pub(crate) async fn review(actor: &Principal, request: &Authorization) -> Result
         .statement()
         .await?;
         db::query!(tx,"INSERT INTO oauth_connections(id,owner_key,client_id,resource,account_id,identity_digest,
-                    content_read,draft_edit,redirect_uri,code_digest,challenge,expires_at)
-                SELECT {id}::uuid,s.owner_key,c.client_id,{resource},{account},{identity},{read},{edit},{redirect},NULL,{challenge},clock_timestamp()+interval '5 minutes'
+                    scope,redirect_uri,code_digest,challenge,expires_at)
+                SELECT {id}::uuid,s.owner_key,c.client_id,{resource},{account},{identity},{scope},{redirect},NULL,{challenge},clock_timestamp()+interval '5 minutes'
                 FROM oauth_owners s JOIN oauth_clients c USING(owner_key)
                 WHERE s.owner_key={key} AND s.enabled AND c.client_id={client}
                 AND jsonb_exists(c.redirect_uris,{redirect}) RETURNING true").scalar::<bool>().await?.ok_or_else(denied)?;
@@ -298,7 +345,7 @@ pub(crate) async fn decide(
     allow: bool,
 ) -> Result<Option<String>> {
     let owner = actor.scope();
-    let (read, edit) = parse_scope(&request.scope)?;
+    let scope = parse_scope(&request.scope)?;
     let challenge = challenge(&request.code_challenge_method, &request.code_challenge)?;
     let resource = &request.resource;
     let client = &request.client_id;
@@ -307,13 +354,13 @@ pub(crate) async fn decide(
         let address=address(owner).await?;
         if ![Channel::Api,Channel::Mcp].iter().any(|c|c.resource(&address)==*resource){return Err(denied())}
         let current=actor.current().await?.ok_or_else(denied)?;
-        if allow && !can_consent(&current,read,edit){return Err(denied())}
+        if allow && !can_consent(&current,&scope){return Err(denied())}
         let identity=identity(&current);
         let key = owner.key();
         db::query!(tx,"SELECT enabled FROM oauth_owners WHERE owner_key={key} AND enabled FOR SHARE").scalar::<bool>().await?.ok_or_else(denied)?;
         db::query!(tx,"SELECT true FROM oauth_connections WHERE id={id}::uuid AND owner_key={key}
             AND identity_digest={identity} AND client_id={client} AND redirect_uri={redirect}
-            AND resource={resource} AND content_read={read} AND draft_edit={edit} AND challenge={challenge}
+            AND resource={resource} AND scope={scope} AND challenge={challenge}
             AND code_digest IS NULL AND expires_at>clock_timestamp() FOR UPDATE")
             .scalar::<bool>().await?.ok_or_else(super::conflict)?;
         if !allow{
@@ -350,8 +397,7 @@ struct Code {
     used: bool,
     account_id: i64,
     identity_digest: String,
-    content_read: bool,
-    draft_edit: bool,
+    scope: String,
 }
 
 pub async fn exchange(owner: Scope, request: &Exchange) -> Result<Token> {
@@ -359,57 +405,63 @@ pub async fn exchange(owner: Scope, request: &Exchange) -> Result<Token> {
     let client = &request.client_id;
     let redirect = &request.redirect_uri;
     let resource = &request.resource;
-    control_connection().await?.transaction(async |tx| {
-        let key = owner.key();
-        let grant:Code=db::query!(tx,"SELECT challenge,token_digest IS NOT NULL AS used,account_id,identity_digest,content_read,draft_edit
+    control_connection()
+        .await?
+        .transaction(async |tx| {
+            let key = owner.key();
+            let grant: Code = db::query!(
+                tx,
+                "SELECT challenge,token_digest IS NOT NULL AS used,account_id,identity_digest,scope
                 FROM oauth_connections WHERE owner_key={key} AND code_digest={hash}
                 AND client_id={client} AND redirect_uri={redirect} AND resource={resource}
-                AND expires_at>clock_timestamp() FOR UPDATE").select_one_as().await?.ok_or_else(invalid)?;
-        verify(grant.challenge, &request.code_verifier)?;
-        if grant.used {
-            db::query!(tx, "DELETE FROM oauth_connections WHERE code_digest={hash}")
-                .statement()
-                .await?;
-            return Ok(None);
-        }
-        let address = address(owner).await?;
-        if ![Channel::Api, Channel::Mcp]
-            .iter()
-            .any(|c| c.resource(&address) == *resource)
-        {
-            return Err(invalid());
-        }
-        provider::resolve(owner, grant.account_id)
+                AND expires_at>clock_timestamp() FOR UPDATE"
+            )
+            .select_one_as()
             .await?
-            .filter(|p| valid_account(p, &grant.identity_digest))
             .ok_or_else(invalid)?;
-        let access_token = secret()?;
-        let token = digest::bytes(access_token.as_bytes());
-        let expires_in = 3600;
-        db::query!(
-            tx,
-            "UPDATE oauth_connections SET token_digest={token},
+            verify(grant.challenge, &request.code_verifier)?;
+            if grant.used {
+                db::query!(tx, "DELETE FROM oauth_connections WHERE code_digest={hash}")
+                    .statement()
+                    .await?;
+                return Ok(None);
+            }
+            let address = address(owner).await?;
+            if ![Channel::Api, Channel::Mcp]
+                .iter()
+                .any(|c| c.resource(&address) == *resource)
+            {
+                return Err(invalid());
+            }
+            provider::resolve(owner, grant.account_id)
+                .await?
+                .filter(|p| {
+                    valid_account(p, &grant.identity_digest) && can_consent(p, &grant.scope)
+                })
+                .ok_or_else(invalid)?;
+            let access_token = secret()?;
+            let token = digest::bytes(access_token.as_bytes());
+            let expires_in = 3600;
+            db::query!(
+                tx,
+                "UPDATE oauth_connections SET token_digest={token},
                     expires_at=clock_timestamp()+make_interval(secs=>{expires_in}::int)
                 WHERE code_digest={hash} AND expires_at>clock_timestamp()
                 RETURNING true"
-        )
-        .scalar::<bool>()
+            )
+            .scalar::<bool>()
+            .await?
+            .ok_or_else(invalid)?;
+            let scope = parse_scope(&grant.scope)?;
+            Ok(Some(Token {
+                access_token,
+                token_type: "Bearer",
+                expires_in,
+                scope,
+            }))
+        })
         .await?
-        .ok_or_else(invalid)?;
-        let scope = match (grant.content_read, grant.draft_edit) {
-            (true, true) => "content:read draft:write",
-            (true, false) => "content:read",
-            (false, true) => "draft:write",
-            _ => return Err(invalid()),
-        }
-        .to_owned();
-        Ok(Some(Token {
-            access_token,
-            token_type: "Bearer",
-            expires_in,
-            scope,
-        }))
-    }).await?.ok_or_else(invalid)
+        .ok_or_else(invalid)
 }
 
 #[derive(Serialize, db::FromRow)]
@@ -417,8 +469,7 @@ pub struct Connection {
     pub id: String,
     pub client_id: String,
     pub resource: String,
-    pub content_read: bool,
-    pub draft_edit: bool,
+    pub scope: String,
     pub expires_at: String,
     pub pending: bool,
 }
@@ -432,7 +483,7 @@ pub async fn connections(actor: &Principal) -> Result<Vec<Connection>> {
     let identity = identity(&current);
     db::query!(
         control_connection().await?,
-        r#"SELECT id::text AS id,client_id,resource,content_read,draft_edit,token_digest IS NULL AS pending,
+        r#"SELECT id::text AS id,client_id,resource,scope,token_digest IS NULL AS pending,
         to_char(expires_at AT TIME ZONE 'UTC','YYYY-MM-DD"T"HH24:MI:SS"Z"') AS expires_at
         FROM oauth_connections WHERE owner_key={key} AND account_id={account}
         AND identity_digest={identity} AND code_digest IS NOT NULL AND expires_at>clock_timestamp()
@@ -458,6 +509,7 @@ pub async fn disconnect(actor: &Principal, id: Uuid) -> Result<()> {
 
 #[derive(Clone)]
 pub(super) struct Delegation {
+    connection_id: String,
     token: String,
     resource: String,
     pub(super) key: String,
@@ -465,11 +517,11 @@ pub(super) struct Delegation {
 
 #[derive(db::FromRow)]
 struct Grant {
+    connection_id: String,
     account_id: i64,
     identity_digest: String,
     registration: String,
-    content_read: bool,
-    draft_edit: bool,
+    scope: String,
 }
 
 fn valid_account(actor: &Principal, expected: &str) -> bool {
@@ -480,7 +532,7 @@ async fn lookup(owner: Scope, resource: &str, token: &str) -> Result<Grant> {
     let key = owner.key();
     db::query!(
         control_connection().await?,
-        "SELECT g.account_id,g.identity_digest,c.registration::text AS registration,g.content_read,g.draft_edit
+        "SELECT g.id::text AS connection_id,g.account_id,g.identity_digest,c.registration::text AS registration,g.scope
         FROM oauth_connections g JOIN oauth_clients c USING(owner_key,client_id) JOIN oauth_owners o USING(owner_key) LEFT JOIN sites s ON s.id=o.site_id
         WHERE o.owner_key={key} AND o.enabled AND g.token_digest={token}
         AND g.resource={resource} AND g.expires_at>clock_timestamp()
@@ -515,10 +567,10 @@ impl Delegation {
             return Err(laravel::abort(404));
         }
         let grant = self.current(actor).await?;
-        match capability {
-            SiteCapability::ReadContent if grant.content_read => Ok(()),
-            SiteCapability::EditDraft if grant.draft_edit => Ok(()),
-            _ => Err(denied()),
+        if permits(&grant.scope, capability) {
+            Ok(())
+        } else {
+            Err(denied())
         }
     }
 }
@@ -543,6 +595,10 @@ impl Access {
     pub async fn authenticate(owner: Scope, channel: Channel, bearer: &str) -> Result<Self> {
         let resource = channel.resource(&address(owner).await?);
         let token = digest::bytes(bearer.as_bytes());
+        Self::from_digest(owner, resource, token).await
+    }
+
+    async fn from_digest(owner: Scope, resource: String, token: String) -> Result<Self> {
         let grant = lookup(owner, &resource, &token).await?;
         let mut actor = provider::resolve(owner, grant.account_id)
             .await?
@@ -557,6 +613,7 @@ impl Access {
             actor.creation_id(),
         ))?);
         actor.delegation = Some(Delegation {
+            connection_id: grant.connection_id,
             token,
             resource,
             key,
@@ -629,4 +686,32 @@ impl SiteAccess<'_> {
     pub async fn receipt(&self, operation: &str) -> Result<Option<store::Receipt>> {
         store::receipt(self.actor, self.site, operation).await
     }
+}
+
+pub(crate) fn connection_id(actor: &Principal) -> Option<&str> {
+    actor.delegation.as_ref().map(|g| g.connection_id.as_str())
+}
+
+// Resolve only a retained preview's grant. Never elevate it to a login.
+pub(crate) async fn preview_principal(owner: Scope, site: Uuid, id: &str) -> Result<Principal> {
+    if owner != Scope::Control && owner != Scope::Site(site) {
+        return Err(denied());
+    }
+    let key = owner.key();
+    #[derive(db::FromRow)]
+    struct Source {
+        resource: String,
+        token: String,
+    }
+    let row:Source=db::query!(control_connection().await?,"SELECT resource,token_digest AS token FROM oauth_connections WHERE id={id}::uuid AND owner_key={key} AND token_digest IS NOT NULL AND expires_at>clock_timestamp()").select_one_as().await?.ok_or_else(||laravel::abort(410))?;
+    let binding = address(owner).await?;
+    if ![Channel::Api, Channel::Mcp]
+        .iter()
+        .any(|c| c.resource(&binding) == row.resource)
+    {
+        return Err(denied());
+    }
+    Ok(Access::from_digest(owner, row.resource, row.token)
+        .await?
+        .actor)
 }

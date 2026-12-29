@@ -47,7 +47,8 @@ async function test(browser,network){
     assert.equal(response.status,200,path)
     return response.json()
   }
-  async function connect(channel,signIn){
+  const full='content:read draft:write media:manage content:publish theme:author theme:publish'
+  async function connect(channel,signIn,scope=full){
     const resource=base+'/'+channel
     const metadata=await get('/.well-known/oauth-protected-resource'+prefix+'/'+channel)
     assert.equal(metadata.resource,resource)
@@ -60,11 +61,12 @@ async function test(browser,network){
     const url=new URL(server.authorization_endpoint)
     const state=randomUUID()
     for(const [key,value] of Object.entries({response_type:'code',client_id,redirect_uri:callback,resource,state,
-        scope:'content:read draft:write',code_challenge_method:'S256',code_challenge:challenge}))url.searchParams.set(key,value)
+        scope,code_challenge_method:'S256',code_challenge:challenge}))url.searchParams.set(key,value)
     await page.goto(url.href)
     if(signIn)await login()
     await page.getByText(client_id,{exact:true}).waitFor()
     if(network)await page.getByText(/current and future active sites/).waitFor()
+    assert.equal(await page.locator('main ul li').count(),scope.split(' ').length)
     await button('Allow access').click()
     await page.waitForURL(url=>url.origin+'/'===callback&&url.searchParams.has('code'))
     const response=new URL(page.url()).searchParams
@@ -74,14 +76,17 @@ async function test(browser,network){
       grant_type:'authorization_code',client_id,redirect_uri:callback,resource,code:response.get('code'),code_verifier:verifier
     })})
     assert.equal(token.status,200)
-    return (await token.json()).access_token
+    const result=await token.json()
+    assert.equal(result.scope,scope)
+    return result.access_token
   }
   const api=await connect('api',true)
   const mcp=await connect('mcp',false)
   console.log('PASS: discovery, login continuation, consent and PKCE over TLS')
   const spec=await get(prefix+'/api/openapi.json')
   const paths=Object.fromEntries(Object.entries(spec.paths).map(([path,value])=>[value.post.operationId,path]))
-  let site_id
+  let site_id,previewUrl,revision,themeId,single
+  assert.deepEqual(Object.keys(spec.components.securitySchemes.oauth.flows.authorizationCode.scopes).sort(),full.split(' ').sort())
   const argsFor=input=>network?{site_id,input}:input
   const request=(name,input,token=api)=>fetch(spec.servers[0].url+paths[name],{
     method:'POST',headers:{authorization:'Bearer '+token,'content-type':'application/json'},body:JSON.stringify(input)})
@@ -92,7 +97,7 @@ async function test(browser,network){
     const {tools}=await client.listTools()
     assert.deepEqual(tools.map(t=>t.name).sort(),Object.keys(paths).sort())
     if(network){
-      assert.deepEqual(Object.keys(paths).sort(),['content_list','content_open','draft_receipt','draft_save','sites_list'])
+      assert.ok(paths.sites_list)
       const inventory=await client.callTool({name:'sites_list',arguments:{}})
       assert.deepEqual(inventory.structuredContent,await (await request('sites_list',{})).json())
       const sites=inventory.structuredContent.sites
@@ -111,7 +116,7 @@ async function test(browser,network){
     }
     const call=async(name,args)=>{
       const result=await client.callTool({name,arguments:argsFor(args)})
-      assert.ok(!result.isError,name)
+      assert.ok(!result.isError,name+' '+(result.isError?result.content[0]?.text:''))
       return result.structuredContent
     }
     const draft={content_id:randomUUID(),operation_id:randomUUID(),expected_head:null,kind:'post',schema_version:1,
@@ -120,6 +125,8 @@ async function test(browser,network){
     const saved=await call('draft_save',{draft})
     assert.equal(saved.status,'saved')
     assert.equal((await call('draft_save',{draft})).status,'replayed')
+    const another={...draft,content_id:randomUUID(),operation_id:randomUUID(),route:'/single-'+randomUUID()}
+    single={content_id:another.content_id,revision_id:(await call('draft_save',{draft:another})).receipt.revision_id}
     const lookup={operation_id:draft.operation_id}
     assert.deepEqual((await call('draft_receipt',lookup)).receipt,saved.receipt)
     assert.equal((await (await request('draft_receipt',argsFor(lookup))).json()).receipt,null)
@@ -128,6 +135,188 @@ async function test(browser,network){
     assert.equal(opened.title,draft.title)
     assert.deepEqual(await (await request('content_open',argsFor(target))).json(),opened)
     assert.ok((await call('content_list',{kind:'post',search:draft.title})).items.some(row=>row.id===draft.content_id))
+    const http=async(name,input)=>{
+      const response=await request(name,argsFor(input))
+      assert.equal(response.status,200,name)
+      return response.json()
+    }
+    const original={media_id:randomUUID(),source_id:randomUUID(),expected_head:null,filename:'pixel.png',
+      base64:await page.evaluate(()=>document.createElement('canvas').toDataURL('image/png').split(',')[1])}
+    const media=await call('media_upload',original)
+    assert.equal(media.source_id,original.source_id)
+    assert.equal(media.width,300)
+    assert.equal((await call('media_upload',original)).source_id,media.source_id)
+    const source={media_id:media.media_id,source_id:media.source_id}
+    assert.equal((await call('media_receipt',source)).receipt.source_id,source.source_id)
+    assert.equal((await http('media_receipt',source)).receipt,null)
+    assert.equal((await http('media_prepare',source)).width,300)
+    assert.ok((await http('media_list',{})).items.some(m=>m.source_id===source.source_id))
+    const replacement={...original,source_id:randomUUID(),expected_head:source.source_id}
+    assert.equal((await http('media_upload',replacement)).source_id,replacement.source_id)
+    assert.equal((await call('media_history',{media_id:source.media_id})).versions.items.length,2)
+    assert.equal((await request('media_upload',argsFor({...replacement,filename:'other.png'}))).status,409)
+    const usage={...draft,operation_id:randomUUID(),content_id:randomUUID(),route:'/other-'+randomUUID(),
+      document:{...draft.document,attrs:{featuredImage:{mediaId:media.media_id,sourceRevision:media.source_id,alt:'pixel'}}}}
+    const pending=(await call('draft_save',{draft:usage})).receipt
+    assert.ok((await call('media_usages',source)).items.some(u=>u.content_id===pending.content_id))
+    const edit={media_id:source.media_id,from_source:source.source_id,to_source:replacement.source_id,
+      selections:[{content_id:pending.content_id,expected_head:pending.revision_id,operation_id:randomUUID()}]}
+    const updated=(await call('media_update_usages',edit)).results[0].outcome
+    assert.equal(updated.status,'saved')
+    assert.equal((await call('media_update_usages',edit)).results[0].outcome.status,'replayed')
+    console.log('PASS: Media upload, preparation, independent receipts, versions, usage and exact draft replacement')
+
+    const initial=await call('theme_view',{})
+    const asset={path:'assets/notes.txt',base64:Buffer.from('Example').toString('base64')}
+    const ref=await call('theme_asset',asset)
+    assert.deepEqual(await call('theme_asset',asset),ref)
+    const theme={theme_id:randomUUID(),revision_id:randomUUID(),expected_head:null,
+      source:{...initial.builtin,name:'Probe',assets:{[asset.path]:ref}}}
+    themeId=theme.theme_id
+    revision=theme.revision_id
+    assert.equal((await call('theme_save',theme)).status,'saved')
+    assert.equal((await call('theme_save',theme)).status,'replayed')
+    const exact={theme_id:themeId,revision_id:revision}
+    assert.equal((await call('theme_receipt',exact)).receipt.revision_id,revision)
+    assert.equal((await http('theme_receipt',exact)).receipt,null)
+    const newer={...theme,revision_id:randomUUID(),expected_head:revision,source:{...theme.source,name:'Next'}}
+    assert.equal((await http('theme_save',newer)).status,'saved')
+    const view=await http('theme_view',exact)
+    assert.equal(view.revision.id,revision)
+    assert.equal(view.head_revision,newer.revision_id)
+    assert.equal(view.history.items.length,2)
+    const bad=await request('theme_preview',argsFor({revision_id:'invalid',allow_external:false}))
+    assert.equal(bad.status,422)
+    assert.equal((await bad.json()).error,'invalid_theme_identity')
+    const ticket=await http('theme_preview',{revision_id:revision,content_id:draft.content_id,
+      content_revision:saved.receipt.revision_id,allow_external:false})
+    previewUrl=ticket.url
+    assert.equal(new URL(previewUrl).origin,process.env.PREVIEW_URL)
+    assert.equal((await fetch(previewUrl)).status,200)
+    console.log('PASS: Theme source, assets, history, receipts and grant-bound exact preview')
+
+    const selected=network?'&site='+site_id:''
+    await page.goto(base+'?view=overview'+selected)
+    const admin=async(action,body)=>page.evaluate(async({action,body,selected})=>{
+      const url=location.origin+location.pathname
+      const html=await (await fetch(url+'?view=overview'+selected)).text()
+      const doc=new DOMParser().parseFromString(html,'text/html')
+      const {props}=JSON.parse(doc.querySelector('script[type="application/json"]')?.textContent||doc.querySelector('#app').dataset.page)
+      const headers={'Accept':'application/json','Content-Type':'application/json','X-CSRF-TOKEN':props.csrf,
+        'X-AChrix-Workspace-Actor':props.editorial_context.actor_key,'X-AChrix-Workspace-Site':props.editorial_context.site}
+      const r=await fetch(url+'?action='+action+selected,{headers,method:body?'POST':'GET',body:body?JSON.stringify({draft_json:JSON.stringify(body)}):undefined})
+      if(!r.ok)throw Error(action+' '+r.status)
+      return r.json()
+    },{action,body,selected})
+    const queue=async(action,input)=>{
+      const before=await admin('publication-review')
+      await admin(action,{...input,expected_intent:before.intent_version,expected_generation:before.active_generation})
+    }
+    await queue('publication-select',{content_id:usage.content_id,revision_id:updated.receipt.revision_id})
+    const settings=await admin('publication-review')
+    const settingsId=randomUUID()
+    await admin('public-settings-save',{revision_id:settingsId,expected_head:settings.intended_settings,
+      settings:{...settings.proposed_settings,title:'Pending '+settingsId}})
+    await queue('public-settings-select',{revision_id:settingsId})
+    await queue('theme-select',{revision_id:newer.revision_id})
+    const content={content_id:draft.content_id,revision_id:saved.receipt.revision_id}
+    const publish={...content,conditions:await http('content_publish_review',content),operation_id:randomUUID()}
+    const applied=await call('content_publish',publish)
+    assert.equal(applied.state,'confirmed')
+    assert.deepEqual(await call('content_publish',publish),applied)
+    assert.deepEqual((await call('content_publish_receipt',{operation_id:publish.operation_id})).receipt,applied)
+    assert.equal((await http('content_publish_receipt',{operation_id:publish.operation_id})).receipt,null)
+    assert.equal((await call('theme_publish_receipt',{operation_id:publish.operation_id})).receipt,null)
+    const queued=await admin('publication-review')
+    assert.equal(queued.active_theme,initial.active_revision)
+    assert.ok(queued.settings_pending&&queued.theme_pending)
+    assert.ok(queued.pending.items.some(item=>item.content_id===usage.content_id))
+    const selectTheme=async revision_id=>{
+      const {conditions}=await call('theme_publish_review',{revision_id})
+      const change={operation_id:randomUUID(),revision_id,conditions}
+      const outcome=await call('theme_publish',change)
+      assert.equal(outcome.state,'confirmed')
+      assert.deepEqual(await call('theme_publish',change),outcome)
+      assert.deepEqual((await call('theme_publish_receipt',{operation_id:change.operation_id})).receipt,outcome)
+      const live=await admin('publication-review')
+      assert.equal(live.active_theme,revision_id==='builtin'?null:revision_id)
+      assert.ok(live.settings_pending&&live.intended_settings===settingsId)
+      assert.ok(live.pending.items.some(item=>item.content_id===usage.content_id))
+      assert.equal(live.intended_theme,newer.revision_id)
+    }
+    const stale=await http('theme_publish_review',{revision_id:revision})
+    await selectTheme(revision)
+    assert.equal((await http('theme_publish',{revision_id:revision,conditions:stale.conditions,operation_id:randomUUID()})).state,'not_started')
+    await selectTheme('builtin')
+    // Fail confirmation after the public pointer moves. Exercise both
+    // intervening choices for the same target and unrelated edits.
+    const {execFileSync}=require('node:child_process')
+    assert.match(process.env.FIXTURE_PREFIX,/^achrixt_[0-9a-f]{12}$/)
+    const sql=query=>execFileSync('psql',['-X','-v','ON_ERROR_STOP=1','-d',process.env.FIXTURE_PREFIX+'_kind_site','-c',query])
+    const interrupt=async(action,target,whilePrepared)=>{
+      const review=await http(action+'_review',target)
+      const interrupted={...target,operation_id:randomUUID(),conditions:review.conditions??review}
+      sql(`CREATE FUNCTION fixture_stop_confirmation() RETURNS trigger LANGUAGE plpgsql AS $$
+        BEGIN RAISE EXCEPTION 'fixture acknowledgement interrupted'; END $$;
+        CREATE TRIGGER fixture_stop_confirmation BEFORE UPDATE OF active_generation ON publication_state
+        FOR EACH ROW EXECUTE FUNCTION fixture_stop_confirmation()`)
+      try{
+        assert.equal((await request(action,argsFor(interrupted))).status,500)
+      }finally{
+        sql('DROP TRIGGER fixture_stop_confirmation ON publication_state; DROP FUNCTION fixture_stop_confirmation()')
+      }
+      const id={operation_id:interrupted.operation_id}
+      const prepared=(await http(action+'_receipt',id)).receipt
+      assert.equal(prepared.state,'prepared')
+      await whilePrepared()
+      const recovered=await http(action,interrupted)
+      assert.equal(recovered.state,'confirmed')
+      assert.equal(recovered.generation,prepared.generation)
+      assert.deepEqual(await http(action,interrupted),recovered)
+      assert.deepEqual((await http(action+'_receipt',id)).receipt,recovered)
+      const after=await admin('publication-review')
+      assert.equal(after.active_generation,prepared.generation)
+      assert.ok(after.settings_pending&&after.pending.items.some(item=>item.content_id===usage.content_id))
+      return after
+    }
+    const recover=async(revision_id,whilePrepared,intended)=>{
+      const after=await interrupt('theme_publish',{revision_id},whilePrepared)
+      assert.equal(after.active_theme,revision_id==='builtin'?null:revision_id)
+      assert.equal(after.intended_theme,intended,'Recovery changed an independent Theme choice')
+      assert.equal(after.theme_pending,after.active_theme!==intended)
+    }
+    const choose=revision_id=>queue('theme-select',{revision_id})
+    await recover(revision,()=>choose(null),null)
+    await choose(revision)
+    await recover('builtin',async()=>{
+      await queue('publication-select',{content_id:usage.content_id,revision_id:null})
+      await queue('publication-select',{content_id:usage.content_id,revision_id:updated.receipt.revision_id})
+    },null)
+    await recover(revision,async()=>{await choose(newer.revision_id);await choose(null)},null)
+    for(const choice of ['select-and-withdraw','withdraw','sibling']){
+      const sameItem=choice!=='sibling'
+      const copy={...draft,operation_id:randomUUID(),content_id:randomUUID(),route:'/recover-'+randomUUID()}
+      const result=await call('draft_save',{draft:copy})
+      const target={content_id:copy.content_id,revision_id:result.receipt.revision_id}
+      const after=await interrupt('content_publish',target,async()=>{
+        if(sameItem){
+          if(choice==='select-and-withdraw')await queue('publication-select',target)
+          await queue('publication-select',{content_id:target.content_id,revision_id:null})
+        }else{
+          await queue('publication-select',{content_id:usage.content_id,revision_id:null})
+          await queue('publication-select',{content_id:usage.content_id,revision_id:updated.receipt.revision_id})
+        }
+      })
+      const pending=after.pending.items.find(item=>item.content_id===target.content_id)
+      if(sameItem){
+        assert.ok(pending,'Recovery discarded an explicit withdrawal')
+        assert.equal(pending.active_revision,target.revision_id)
+        assert.equal(pending.intended_revision,null)
+      }else assert.equal(pending,undefined)
+    }
+    console.log('PASS: interrupted content recovery preserves same-item withdrawal and isolates sibling edits')
+    console.log('PASS: interrupted activation preserves explicit Theme choices and isolates sibling edits')
+    console.log('PASS: exact publication, retry and prior Theme activation keep pending content, settings and Theme separate')
     console.log('PASS: TypeScript MCP and HTTP/OpenAPI draft, replay, lookup isolation, exact head and search')
   }finally{await client.close()}
   await page.goto(network?base+'?view=settings':base)
@@ -136,7 +325,36 @@ async function test(browser,network){
   await grant.getByRole('button',{name:'Disconnect'}).click()
   await page.getByText(base+'/api',{exact:true}).waitFor({state:'hidden'})
   assert.equal((await request('content_list',{kind:'post'})).status,401)
-  console.log('PASS: user disconnect invalidates the bearer')
+  assert.equal((await fetch(previewUrl)).status,410)
+  console.log('PASS: disconnect invalidates the bearer and its preview')
+  for(const scope of ['content:read draft:write','media:manage','content:publish','theme:author','theme:publish']){
+    const token=await connect('api',false,scope)
+    const probe=async(name,input={})=>request(name,argsFor(input),token)
+    const check=async(required,name,input={})=>{
+      const response=await probe(name,input)
+      assert.equal(response.status,scope.includes(required)?200:403,scope+' / '+name)
+    }
+    await check('content:read','content_list',{kind:'post'})
+    await check('draft:write','draft_receipt',{operation_id:randomUUID()})
+    await check('media:manage','media_list')
+    await check('content:publish','content_publish_receipt',{operation_id:randomUUID()})
+    await check('theme:author','theme_view',{theme_id:themeId,revision_id:revision})
+    await check('theme:publish','theme_publish_review',{revision_id:revision})
+    assert.equal((await probe('theme_preview',{revision_id:revision,content_id:randomUUID(),content_revision:randomUUID(),allow_external:false})).status,403)
+    assert.equal((await probe('media_usages',{media_id:randomUUID(),source_id:randomUUID()})).status,403)
+    if(scope==='theme:author')assert.equal((await probe('theme_preview',{revision_id:revision,allow_external:false})).status,200)
+    const action=scope==='content:publish'?'content_publish':'theme_publish'
+    if(scope==='content:publish'||scope==='theme:publish'){
+      const input=scope==='content:publish'?single:{revision_id:revision}
+      const review=await (await probe(action+'_review',input)).json()
+      const change={...input,conditions:review.conditions??review,operation_id:randomUUID()}
+      const result=await (await probe(action,change)).json()
+      assert.equal(result.state,'confirmed')
+      assert.deepEqual((await (await probe(action+'_receipt',{operation_id:change.operation_id})).json()).receipt,result)
+    }
+    if(network)assert.equal((await request('sites_list',{},token)).status,200)
+  }
+  console.log('PASS: narrowed scopes, independent grants, preview and usage authorization')
 }
 
 async function main(){

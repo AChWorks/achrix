@@ -25,7 +25,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use uuid::Uuid;
 
-#[derive(Deserialize)]
+#[derive(schemars::JsonSchema, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct Issue {
     pub revision_id: Option<String>,
@@ -33,7 +33,7 @@ pub(crate) struct Issue {
     pub content_revision: Option<String>,
     pub allow_external: bool,
 }
-#[derive(Serialize)]
+#[derive(schemars::JsonSchema, Serialize)]
 pub(crate) struct Issued {
     url: String,
     theme_revision: Option<String>,
@@ -64,15 +64,23 @@ pub(crate) async fn issue(
     session: &Session,
     request: Issue,
 ) -> Result<Issued> {
+    create(actor, site, Some(session), request).await
+}
+
+pub(crate) async fn delegated(actor: &Principal, site: Uuid, request: Issue) -> Result<Issued> {
+    create(actor, site, None, request).await
+}
+
+async fn create(
+    actor: &Principal,
+    site: Uuid,
+    session: Option<&Session>,
+    request: Issue,
+) -> Result<Issued> {
     accounts::authorize_site(actor, site, SiteCapability::AuthorTheme).await?;
     let (_public, preview) = reserved(site).await?;
     let conn = accounts::site_connection(site).await?;
-    let revision = request
-        .revision_id
-        .as_deref()
-        .map(parse_id)
-        .transpose()?
-        .map(|v| v.to_string());
+    let revision = request.revision_id.as_deref().map(store::id).transpose()?;
     let (theme, settings_revision) = conn
         .read(async |conn| {
             Ok((
@@ -99,7 +107,7 @@ pub(crate) async fn issue(
     let scope = actor.scope().key();
     let account = actor.account_id();
     let (auth, hash_revision) = accounts::preview_identity(actor);
-    let source_session = session.id();
+
     let allow_external = request.allow_external;
     // A preview never extends the management session. Expired tickets are
     // collected on issuance; session deletion cascades independently.
@@ -107,8 +115,23 @@ pub(crate) async fn issue(
         .query("DELETE FROM theme_previews WHERE expires_at<=statement_timestamp()")
         .statement()
         .await?;
-    let expires_at=db::query!(control,"INSERT INTO theme_previews(token_digest,site_id,source_session,source_scope,source_account,source_auth,source_revision,theme_revision,settings_revision,content_id,content_revision,allow_external,expires_at) SELECT {digest},{site_id}::uuid,s.id,{scope},{account},{auth},{hash_revision},{revision}::uuid,{settings_revision}::uuid,{content_id}::uuid,{content_revision}::uuid,{allow_external},s.expires_at FROM interactive_sessions s WHERE s.id={source_session} AND s.scope={scope} AND s.expires_at>statement_timestamp() RETURNING expires_at::text").scalar::<String>().await?.ok_or_else(||laravel::abort(410))?;
-    crate::sessions::require_retained_response();
+    let expires_at = if let Some(session) = session {
+        let source_session = session.id();
+        let expires_at=db::query!(control,"INSERT INTO theme_previews(token_digest,site_id,source_session,source_scope,source_account,source_auth,source_revision,theme_revision,settings_revision,content_id,content_revision,allow_external,expires_at) SELECT {digest},{site_id}::uuid,s.id,{scope},{account},{auth},{hash_revision},{revision}::uuid,{settings_revision}::uuid,{content_id}::uuid,{content_revision}::uuid,{allow_external},s.expires_at FROM interactive_sessions s WHERE s.id={source_session} AND s.scope={scope} AND s.expires_at>statement_timestamp() RETURNING expires_at::text").scalar::<String>().await?.ok_or_else(||laravel::abort(410))?;
+        crate::sessions::require_retained_response();
+        expires_at
+    } else {
+        let connection =
+            accounts::oauth::connection_id(actor).ok_or_else(|| laravel::abort(403))?;
+        accounts::authorize_site(actor, site, SiteCapability::AuthorTheme).await?;
+        if content_id.is_some() {
+            accounts::authorize_site(actor, site, SiteCapability::ReadContent).await?;
+        }
+        db::query!(control,"INSERT INTO theme_previews(token_digest,site_id,connection_id,source_scope,source_account,source_auth,source_revision,theme_revision,settings_revision,content_id,content_revision,allow_external,expires_at)
+           SELECT {digest},{site_id}::uuid,g.id,{scope},{account},{auth},{hash_revision},{revision}::uuid,{settings_revision}::uuid,{content_id}::uuid,{content_revision}::uuid,{allow_external},g.expires_at
+           FROM oauth_connections g WHERE g.id={connection}::uuid AND g.owner_key={scope} AND g.account_id={account} AND g.token_digest IS NOT NULL AND g.expires_at>statement_timestamp()
+           RETURNING expires_at::text").scalar::<String>().await?.ok_or_else(||laravel::abort(410))?
+    };
     Ok(Issued {
         url: format!("{}/p/{token}/", preview.origin()),
         theme_revision: revision,
@@ -119,6 +142,7 @@ pub(crate) async fn issue(
 
 #[derive(db::FromRow)]
 struct Ticket {
+    connection_id: Option<String>,
     source_scope: String,
     source_account: i64,
     source_auth: String,
@@ -160,14 +184,26 @@ pub(crate) async fn serve(site: Uuid, origin: &Binding, request: &Request) -> Re
     }
     let digest = crate::digest::bytes(token.as_bytes());
     let site_id = site.to_string();
-    let ticket: Ticket=db::query!(db::connection("control")?,"SELECT p.source_scope,p.source_account,p.source_auth,p.source_revision,p.theme_revision::text AS theme_revision,p.settings_revision::text AS settings_revision,p.content_id::text AS content_id,p.content_revision::text AS content_revision,p.allow_external FROM theme_previews p JOIN interactive_sessions s ON s.id=p.source_session AND s.scope=p.source_scope WHERE p.token_digest={digest} AND p.site_id={site_id}::uuid AND p.expires_at>statement_timestamp() AND s.expires_at>statement_timestamp()").select_one_as().await?.ok_or_else(||laravel::abort(410))?;
-    let actor = accounts::preview_actor(
-        Scope::parse(&ticket.source_scope)?,
-        ticket.source_account,
-        &ticket.source_auth,
-        ticket.source_revision,
-    )
-    .await?;
+    let ticket: Ticket=db::query!(db::connection("control")?,"SELECT p.connection_id::text AS connection_id,p.source_scope,p.source_account,p.source_auth,p.source_revision,p.theme_revision::text AS theme_revision,p.settings_revision::text AS settings_revision,p.content_id::text AS content_id,p.content_revision::text AS content_revision,p.allow_external FROM theme_previews p LEFT JOIN interactive_sessions s ON s.id=p.source_session AND s.scope=p.source_scope WHERE p.token_digest={digest} AND p.site_id={site_id}::uuid AND p.expires_at>statement_timestamp() AND (p.connection_id IS NOT NULL OR s.expires_at>statement_timestamp())").select_one_as().await?.ok_or_else(||laravel::abort(410))?;
+    let actor = if let Some(id) = &ticket.connection_id {
+        let current =
+            accounts::oauth::preview_principal(Scope::parse(&ticket.source_scope)?, site, id)
+                .await?;
+        if current.account_id() != ticket.source_account
+            || accounts::preview_identity(&current) != (ticket.source_auth, ticket.source_revision)
+        {
+            return Err(laravel::abort(410));
+        }
+        current
+    } else {
+        accounts::preview_actor(
+            Scope::parse(&ticket.source_scope)?,
+            ticket.source_account,
+            &ticket.source_auth,
+            ticket.source_revision,
+        )
+        .await?
+    };
     accounts::authorize_site(&actor, site, SiteCapability::AuthorTheme).await?;
     if ticket.content_id.is_some() {
         accounts::authorize_site(&actor, site, SiteCapability::ReadContent).await?;

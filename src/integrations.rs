@@ -1,10 +1,14 @@
 // SPDX-License-Identifier: MPL-2.0
 //! Bearer-only transports. Neither protocol can construct a browser identity.
 use crate::{
+    accounts::oauth::operations::*,
     accounts::oauth::{self, Access, Channel, Destination, SiteAccess},
     config::topology::{Scope, parse_id},
-    editorial::store,
+    editorial::store::{self, Page},
+    media::store as media,
+    publication::store as publication,
     sites::binding::Binding,
+    themes::{model, preview, store as themes},
 };
 use laravel::{
     Result,
@@ -148,10 +152,25 @@ fn problem(error: laravel::Error) -> String {
                 | "unsupported_document_structure"
                 | "invalid_document_link"
                 | "invalid_media_reference"
+                | "invalid_media_identity"
+                | "invalid_media_cursor"
+                | "invalid_media_filename"
+                | "unsupported_media_format"
+                | "same_media_version"
+                | "invalid_publication_identity"
+                | "invalid_publication_intent_version"
+                | "invalid_theme_identity"
+                | "invalid_theme_asset_identity"
+                | "theme_asset_not_admitted"
+                | "unsupported_theme_asset_type"
+                | "theme_identity_required"
                 | "media_representation_unavailable"
         ) {
             return reason;
         }
+    }
+    if status == 503 && error.to_string() == "media_preparation_unconfirmed" {
+        return "media_preparation_unconfirmed".to_owned();
     }
     if status >= 500 {
         laravel::report(error);
@@ -233,11 +252,11 @@ macro_rules! operations {
         }
         )+
         surface!{Bridge,call,paths;
-            $($name($input)->$output,json!([{"oauth":[$scope]}]),$description;)+
+            $($name($input)->$output,json!([{"oauth":$scope.split_ascii_whitespace().collect::<Vec<_>>()}]),$description;)+
         }
         surface!{Network,network_call,network_paths;
-            sites_list(Sites)->Inventory,json!([{"oauth":["content:read"]},{"oauth":["draft:write"]}]),"List active sites and their target IDs.";
-            $($name(Targeted<$input>)->$output,json!([{"oauth":[$scope]}]),$description;)+
+            sites_list(Sites)->Inventory,oauth::SCOPES.iter().map(|(name,_,_)|json!({"oauth":[name]})).collect::<Vec<_>>(),"List active sites and their target IDs.";
+            $($name(Targeted<$input>)->$output,json!([{"oauth":$scope.split_ascii_whitespace().collect::<Vec<_>>()}]),$description;)+
         }
     }
 }
@@ -246,6 +265,24 @@ operations! {
     content_list(List)->store::Page<store::Summary>, "content:read","List content by kind, optionally filtering by search text or status.";
     content_open(Open)->store::Revision,"content:read","Read one revision or the current head.";
     draft_save(Save)->store::SaveOutcome,"draft:write","Save a draft without publishing. Use a new UUID per operation. Replay the same operation on uncertain delivery.";
+    media_list(MediaList)->Page<media::MediaItem>,"media:manage","List current Media originals and preparation status.";
+    media_history(MediaHistory)->media::MediaHistory,"media:manage","List immutable source versions and the current Media head.";
+    media_upload(MediaUpload)->media::MediaItem,"media:manage","Upload a base64 original or replace an observed head. Reuse the exact source UUID and bytes on retry.";
+    media_prepare(MediaPrepare)->media::MediaItem,"media:manage","Prepare or reuse a representation from the exact retained original.";
+    media_receipt(MediaReceipt)->Receipt<media::MediaItem>,"media:manage","Check this client's committed original and current preparation status.";
+    media_usages(MediaUsages)->Page<media::Usage>,"media:manage content:read","List drafts referencing one source. Requires content read access.";
+    media_update_usages(media::UpdateUsages)->Updated,"media:manage content:read draft:write","Update exact selected draft heads only. Reuse each operation UUID on retry.";
+    theme_view(ThemeView)->themes::View,"theme:author","List Themes and read a head, history or exact revision. Omit theme_id for the built-in source.";
+    theme_save(themes::Save)->themes::Saved,"theme:author","Save Theme source without activating it. Use a fresh revision UUID and the observed head.";
+    theme_asset(ThemeAsset)->model::AssetRef,"theme:author","Upload base64 Theme asset bytes using a path such as assets/logo.png. Repeating the same bytes returns the same reference.";
+    theme_receipt(ThemeReceipt)->Receipt<themes::Saved>,"theme:author","Check this client's exact committed Theme draft.";
+    theme_preview(preview::Issue)->preview::Issued,"theme:author","Create a private preview tied to this grant. A content snapshot also requires content:read. Keep the URL private.";
+    content_publish_review(ContentReview)->publication::Preconditions,"content:publish","Review dependencies for one exact content head using active settings and Theme.";
+    content_publish(PublishContent)->publication::Applied,"content:publish","Publish only the reviewed content head. Retry with the identical operation UUID and conditions.";
+    content_publish_receipt(ContentStatus)->Receipt<publication::Applied>,"content:publish","Inspect this client's single-content publication operation.";
+    theme_publish_review(ThemeReview)->publication::ThemeReview,"theme:publish","Review a retained Theme revision UUID or builtin for activation on live content.";
+    theme_publish(PublishTheme)->publication::Applied,"theme:publish","Activate only the reviewed Theme revision or builtin. Keep pending content and settings unchanged.";
+    theme_publish_receipt(ThemeStatus)->Receipt<publication::Applied>,"theme:publish","Inspect this client's exact Theme activation operation.";
     draft_receipt(Lookup)->LookupResult,"draft:write","Look up a committed draft operation for this connection.";
 }
 
@@ -379,7 +416,7 @@ async fn dispatch(
     let issuer = format!("{base}/oauth");
     let authorize = format!("{address}?view=authorize");
     let token_url = format!("{issuer}/token");
-    let scopes = ["content:read", "draft:write"];
+    let scopes = oauth::SCOPES.iter().map(|(s, _, _)| *s).collect::<Vec<_>>();
     if matches!(*request.method(), Method::GET | Method::HEAD) {
         let document = match path {
             "issuer" => {
@@ -394,7 +431,7 @@ async fn dispatch(
                 json!({"openapi":"3.1.0","info":{"title":"AChrix","version":"1"},
             "servers":[{"url":format!("{base}/api")}],"paths":(if owner==Scope::Control{network_paths()}else{paths()}),
             "components":{"securitySchemes":{"oauth":{"type":"oauth2","flows":{"authorizationCode":{
-            "authorizationUrl":authorize,"tokenUrl":token_url,"scopes":{"content:read":"Read private content","draft:write":"Save drafts and inspect own receipts"}}}}}}})
+            "authorizationUrl":authorize,"tokenUrl":token_url,"scopes":(oauth::SCOPES.iter().map(|(s,_,desc)|(*s,*desc)).collect::<std::collections::BTreeMap<_,_>>())}}}}}})
             }
             _ => return Ok(error(405, "method_not_allowed").with_header("allow", "POST")),
         };

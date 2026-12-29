@@ -26,7 +26,7 @@ use std::{
 };
 use uuid::Uuid;
 
-fn id(value: &str) -> Result<String> {
+pub(super) fn id(value: &str) -> Result<String> {
     Ok(parse_id(value)
         .map_err(|_| editorial::invalid("invalid_theme_identity"))?
         .to_string())
@@ -184,7 +184,7 @@ struct Row {
     digest: String,
     created_at: String,
 }
-#[derive(Clone, Debug, Serialize)]
+#[derive(schemars::JsonSchema, Clone, Debug, Serialize)]
 pub struct Revision {
     pub id: String,
     pub theme_id: String,
@@ -248,14 +248,14 @@ async fn head(conn: &db::Connection, theme: &str) -> Result<Option<String>> {
     .await
     .map(Option::flatten)
 }
-#[derive(Debug, Serialize, db::FromRow)]
+#[derive(schemars::JsonSchema, Debug, Serialize, db::FromRow)]
 pub struct Summary {
     pub theme_id: String,
     pub head_revision: String,
     pub name: String,
     pub created_at: String,
 }
-#[derive(Debug, Serialize, db::FromRow)]
+#[derive(schemars::JsonSchema, Debug, Serialize, db::FromRow)]
 pub struct History {
     pub id: String,
     pub parent_revision: Option<String>,
@@ -265,7 +265,7 @@ pub struct History {
 }
 /// A lightweight selected-site appearance observation for Theme authors.
 /// These are recorded identities, not a public serving-health assertion.
-#[derive(Debug, Serialize, db::FromRow)]
+#[derive(schemars::JsonSchema, Debug, Serialize, db::FromRow)]
 pub struct Appearance {
     pub active_generation: Option<String>,
     pub active_revision: Option<String>,
@@ -275,7 +275,7 @@ pub struct Appearance {
     pub intended_theme_id: Option<String>,
     pub intended_theme_name: String,
 }
-#[derive(Debug, Serialize)]
+#[derive(schemars::JsonSchema, Debug, Serialize)]
 pub struct View {
     /// Lossless editor input across Inertia and browser history.
     pub settings_json: String,
@@ -365,7 +365,7 @@ pub async fn view(
     })
     }).await
 }
-#[derive(Clone, Debug, Deserialize, Serialize)]
+#[derive(schemars::JsonSchema, Clone, Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct Save {
     pub theme_id: String,
@@ -373,7 +373,7 @@ pub struct Save {
     pub expected_head: Option<String>,
     pub source: Theme,
 }
-#[derive(Debug, Serialize)]
+#[derive(schemars::JsonSchema, Debug, Serialize)]
 pub struct Saved {
     pub status: &'static str,
     pub theme_id: String,
@@ -477,6 +477,14 @@ pub async fn upload_asset(
     path: &str,
     file: UploadedFile,
 ) -> Result<AssetRef> {
+    upload_reader(actor, site, path, move || File::open(file.path())).await
+}
+pub(crate) async fn upload_reader<R: std::io::Read>(
+    actor: &Principal,
+    site: Uuid,
+    path: &str,
+    open: impl FnOnce() -> std::io::Result<R> + Send + 'static,
+) -> Result<AssetRef> {
     accounts::authorize_site(actor, site, SiteCapability::AuthorTheme).await?;
     model::asset_path(path)?;
     let kind = AssetKind::from_path(path)
@@ -487,7 +495,7 @@ pub async fn upload_asset(
     let (root, asset, _staging_lease) = work
         .run(move || -> Result<_> {
             let root = root(site, true)?;
-            let asset = bundle::stage(&root, kind, File::open(file.path())?)?;
+            let asset = bundle::stage(&root, kind, open()?)?;
             Ok((root, asset, staging_lease))
         })
         .await??;
@@ -530,4 +538,18 @@ pub async fn export(
         Ok(file)
     })
     .await?
+}
+
+pub(crate) async fn save_receipt(
+    actor: &Principal,
+    site: Uuid,
+    theme: &str,
+    revision: &str,
+) -> Result<Option<Saved>> {
+    accounts::read_site(actor,site,SiteCapability::AuthorTheme,async |conn|{
+        let theme_id=id(theme)?;
+        let revision_id=id(revision)?;
+        let key=accounts::site_actor_key(actor);
+        Ok(db::query!(conn,"SELECT true FROM theme_revisions WHERE theme_id={theme_id}::uuid AND id={revision_id}::uuid AND actor_key={key}").scalar::<bool>().await?.map(|_|Saved{theme_id,revision_id,status:"saved"}))
+    }).await
 }

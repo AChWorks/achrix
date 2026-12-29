@@ -665,7 +665,7 @@ fn draft_from_revision(
     })
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(schemars::JsonSchema, Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct UsageSelection {
     pub operation_id: String,

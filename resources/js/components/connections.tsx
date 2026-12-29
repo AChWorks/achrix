@@ -6,7 +6,7 @@ import {inputClass, panel, primary, secondary} from './admin'
 
 type Consent={network:boolean;client:string;callback:string;resource:string;scope:string;action:string;login:string}
 type Client={client_id:string;redirect_uris:string[]}
-type Grant={id:string;client_id:string;resource:string;expires_at:string;pending:boolean;content_read:boolean;draft_edit:boolean}
+type Grant={id:string;client_id:string;resource:string;expires_at:string;pending:boolean;scope:string}
 export type ConnectionProps={
   target_kind?:string
   consent?:Consent
@@ -19,16 +19,21 @@ export type ConnectionProps={
 }
 type Params={p:ConnectionProps;t:Translate}
 
-function Permissions({read,write,t}:{read:boolean;write:boolean;t:Translate}){
+const permissions=[
+  ['content:read','oauth_read'],['draft:write','oauth_write'],
+  ['media:manage','oauth_media'],['content:publish','oauth_publish'],
+  ['theme:author','oauth_theme_author'],['theme:publish','oauth_theme_publish']
+] as const
+
+function Permissions({scope,t}:{scope:string;t:Translate}){
+  const granted=new Set(scope.split(' '))
   return <ul className="list-disc ps-5 text-sm space-y-1">
-    {read&&<li>{t('oauth_read')}</li>}
-    {write&&<li>{t('oauth_write')}</li>}
+    {permissions.map(([key,label])=>granted.has(key)&&<li key={key}>{t(label)}</li>)}
   </ul>
 }
 
 export function ConsentPage({p,t}:Params){
   const c=p.consent!
-  const scopes=c.scope.split(' ')
   return <main className="admin-login">
     <Head title={t('oauth_review')+' · AChrix'}/>
     <section className={panel+' w-full max-w-lg space-y-4 [overflow-wrap:anywhere]'}>
@@ -38,7 +43,7 @@ export function ConsentPage({p,t}:Params){
           <div key={label}><dt className="admin-muted">{label}</dt><dd dir="ltr" className="font-medium">{value}</dd></div>)}
       </dl>
       {c.network&&<p className="text-sm font-medium">{t('oauth_network_intro')}</p>}
-      <Permissions read={scopes.includes('content:read')} write={scopes.includes('draft:write')} t={t}/>
+      <Permissions scope={c.scope} t={t}/>
       <p className="admin-muted text-sm">{t(c.network?'oauth_network_duration':'oauth_duration')}</p>
       <form method="post" action={c.action} className="flex flex-wrap gap-3">
         <input type="hidden" name="_token" value={p.csrf}/>
@@ -79,7 +84,7 @@ export function Connections({p,t}:Params){
     {p.connections.map(g=><div key={g.id} className="space-y-2 border-t pt-3 [overflow-wrap:anywhere]">
       <h3 className="font-medium" dir="ltr">{g.client_id}</h3>
       <p dir="ltr" className="text-sm">{g.resource}</p>
-      <Permissions read={g.content_read} write={g.draft_edit} t={t}/>
+      <Permissions scope={g.scope} t={t}/>
       <p className="admin-muted text-sm">{t(g.pending?'oauth_pending':'oauth_expiry')} <bdi>{new Date(g.expires_at).toLocaleString()}</bdi></p>
       {control('disconnect','oauth_disconnect',{connection:g.id})}
     </div>)}
