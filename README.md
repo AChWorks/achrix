@@ -7,7 +7,7 @@ Built with Laravel Rust and PostgreSQL. Public content is generated incrementall
 ## Features
 
 - Search posts and pages by title or route. Write in the visual editor, insert images, save drafts and preview revisions.
-- Publish a single eligible revision with one confirmation. Review the full site when other changes are involved.
+- Publish or update the open post or page in one click without leaving the editor. Use Publication to review queued changes and withdrawals together.
 - Private media library and separately published image assets.
 - Custom themes written in HTML, CSS and JavaScript, with preview and revision history.
 - Independent site data and permissions, with optional shared sign-in across sites.
@@ -17,14 +17,14 @@ Built with Laravel Rust and PostgreSQL. Public content is generated incrementall
 
 ## Quick start
 
-[AChrix v0.1.0-dev.8](https://github.com/AChWorks/achrix/releases/tag/v0.1.0-dev.8) is a Development prerelease for evaluation. Start on a fresh Linux x86_64 GNU host with systemd, trusted CA certificates and curl or GNU Wget. On Debian 13 the installer can prepare Python 3.11+, PostgreSQL and direct HTTPS prerequisites after review. No Rust, Node.js or PHP build tools are needed.
+[AChrix v0.1.0-dev.9](https://github.com/AChWorks/achrix/releases/tag/v0.1.0-dev.9) is a Development prerelease for evaluation. Start on a fresh Linux x86_64 GNU host with systemd, trusted CA certificates and curl or GNU Wget. On Debian 13 the installer can prepare Python 3.11+, PostgreSQL and direct HTTPS prerequisites after review. No Rust, Node.js or PHP build tools are needed.
 
 Read the [installation guide](docs/operations.md#guided-one-command-installation-installer-capable-releases). For public HTTPS, point your domain at the server and allow inbound TCP ports 80 and 443. For local evaluation, choose local ingress instead.
 
-In an interactive root terminal, use a fresh, protected, root-owned directory and run this command. It saves the shell launcher, which fetches the official Python launcher from `main` and selects the exact dev.8 release.
+In an interactive root terminal, use a fresh, protected, root-owned directory and run this command. It saves the shell launcher, which fetches the official Python launcher from `main` and selects the exact dev.9 release.
 
 ```sh
-(url=https://raw.githubusercontent.com/AChWorks/achrix/de765ebd692d581ba0b57632c4eac7c4e0b0d7f2/scripts/install.sh; if command -v curl >/dev/null; then curl -qfsSL --proto '=https' --proto-redir '=https' "$url"; else wget --no-config --https-only --max-redirect=0 -qO- "$url"; fi >achrix-install.sh) && sh achrix-install.sh --tag v0.1.0-dev.8
+(url=https://raw.githubusercontent.com/AChWorks/achrix/d6dd56a303510b560dc9ff7f2343906428923d81/scripts/install.sh; if command -v curl >/dev/null; then curl -qfsSL --proto '=https' --proto-redir '=https' "$url"; else wget --no-config --https-only --max-redirect=0 -qO- "$url"; fi >achrix-install.sh) && sh achrix-install.sh --tag v0.1.0-dev.9
 ```
 
 Choose **local** for evaluation on the same machine, **direct** for public HTTPS with Nginx, or **external** for a proxy you manage. Review each change. APT may ask for its own confirmation. Create the first administrator and open the printed management URL. For public setups, publish your first post or page before checking the website. Local mode serves management only.
