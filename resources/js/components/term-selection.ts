@@ -73,7 +73,7 @@ export function editAssignments(original:Assignment[],targets:Map<string,string|
   const kept:Assignment[]=[]
   const covered=new Set<string>()
   const previous=original.find(row=>row.is_primary)
-  const keepPrimary=previous&&targets.get(previous.term_id)===primary
+  const keepPrimary=primary!==undefined&&previous&&(targets.get(previous.term_id)??previous.term_id)===primary
   for(const row of original){
     const target=targets.get(row.term_id)??row.term_id
     if(targets.get(row.term_id)===null&&!wanted.has(row.term_id))continue

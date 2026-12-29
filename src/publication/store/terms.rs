@@ -66,10 +66,56 @@ async fn route_conflicts(
     claims: &OriginClaims,
     rows: &[PendingTerm],
 ) -> Result<Vec<RouteConflict>> {
-    let mut proposed = BTreeMap::<String, Vec<&str>>::new();
-    for row in rows.iter().filter(|r| !r.retired) {
-        let path = archive_base(&row.kind, &row.slug, binding, settings)?;
-        proposed.entry(path).or_default().push(&row.term_id);
+    if rows.is_empty() {
+        return Ok(Vec::new());
+    }
+    // Vocabulary activation keeps the exact live post set. Only changed
+    // terms, successors and their new ancestors can gain archive pages.
+    let graph = Graph::load(conn, true, None).await?;
+    let mut roots = BTreeSet::new();
+    for row in rows {
+        roots.extend(
+            graph
+                .path(&row.term_id)?
+                .into_iter()
+                .map(|term| term.id.as_str()),
+        );
+    }
+    let ids = serde_json::to_value(&roots)?;
+    #[derive(db::FromRow)]
+    struct Size {
+        id: String,
+        posts: i64,
+    }
+    let sizes: Vec<Size> = db::query!(
+        conn,
+        r"WITH RECURSIVE sources(root,id) AS (
+        SELECT value::uuid,value::uuid FROM jsonb_array_elements_text({ids}::jsonb)
+        UNION
+        SELECT s.root,r.term_id FROM sources s JOIN taxonomy_revisions r
+          ON (NOT r.retired AND r.parent_id=s.id) OR (r.retired AND r.replacement_id=s.id)
+        JOIN taxonomy_terms t ON t.id=r.term_id AND r.id=t.head_revision
+    )
+    SELECT s.root::text AS id,count(DISTINCT p.content_id) AS posts
+    FROM sources s JOIN editorial_revision_terms m ON m.term_id=s.id
+    JOIN publication_content p ON p.active_revision=m.revision_id GROUP BY s.root"
+    )
+    .select_as()
+    .await?;
+    let sizes = sizes
+        .into_iter()
+        .map(|row| (row.id, row.posts))
+        .collect::<BTreeMap<_, _>>();
+    let mut proposed = BTreeMap::<String, Vec<(&str, i32)>>::new();
+    for id in roots {
+        let path = graph.0[id].path(binding, settings)?;
+        let posts = sizes.get(id).copied().unwrap_or_default() as usize;
+        for page in 1..=collections::count_pages(posts)?.max(1) {
+            proposed
+                .entry(page_path(&path, page))
+                .or_default()
+                .push((id, page));
+        }
     }
     let paths = serde_json::to_value(proposed.keys().collect::<Vec<_>>())?;
     let existing: Vec<Route> = db::query!(
@@ -87,9 +133,9 @@ async fn route_conflicts(
     let mut conflicts = Vec::new();
     for (path, ids) in proposed {
         let duplicate = ids.len() > 1;
-        for id in ids {
+        for (id, page) in ids {
             if duplicate
-                || owners.get(&path).is_some_and(|v| *v != owner(id, 1))
+                || owners.get(&path).is_some_and(|v| *v != owner(id, page))
                 || verify_route(site, claims, &path).is_err()
             {
                 conflicts.push(RouteConflict {

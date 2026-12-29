@@ -130,6 +130,22 @@ module.exports=async function panel({page,base,selected,network,button,admin}){
   await button('Remove · '+extra).waitFor()
   if(network)assert.equal(await primary.inputValue(),twin.term_id)
   else assert.equal(await primary.count(),0)
+  await go('posts&new=1')
+  await page.getByLabel('Title',{exact:true}).fill('Optional primary '+suffix)
+  await page.getByRole('textbox',{name:'Content',exact:true}).fill('Optional primary')
+  await button('Choose categories').click()
+  await check('/other-'+suffix)
+  await primary.selectOption(twin.term_id)
+  await primary.selectOption('')
+  const [cleared]=await Promise.all([
+    page.waitForResponse(r=>new URL(r.url()).searchParams.get('action')==='content-save'),
+    button('Save draft').click()
+  ])
+  assert.equal(cleared.status(),200)
+  assert.deepEqual(JSON.parse(cleared.request().postDataJSON().draft_json).terms,[{term_id:twin.term_id,is_primary:false}])
+  await go('posts&content='+(await cleared.json()).receipt.content_id)
+  assert.equal(await primary.inputValue(),'')
+  console.log('PASS: cleared primary preserved in draft and reopened editor')
   console.log('PASS: identical names and independent post edits across pending '+(network?'merge':'retirement'))
   console.log('PASS: '+(network?'Control':'Direct')+' panel nested categories, aliases, primary, quick tag, publication and related posts')
 }

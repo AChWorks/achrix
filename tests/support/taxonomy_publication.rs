@@ -160,6 +160,32 @@ pub(super) async fn exercise(
     assert!(
         matches!(tree.retained_artifact(corrected,"/category/science/models")?,RetainedArtifact::Redirect(to) if to.ends_with("/category/new-models"))
     );
+    save(
+        Uuid::new_v4(),
+        "category",
+        "Nested",
+        "taken/page/2",
+        None,
+        Value::Null,
+    )
+    .await;
+    let before = activate().await;
+    let head =
+        action("taxonomy/taxonomy_open", json!({"term_id":child})).await["head_revision"].clone();
+    let next = save(child, "category", "New models", "taken", None, head).await;
+    let r = action("taxonomy/taxonomy_publish_review", json!({})).await;
+    assert_eq!(
+        r["conflicts"],
+        json!([{"term_id":child,"path":"/category/taken/page/2"}])
+    );
+    let op = json!({"operation_id":Uuid::new_v4(),"conditions":r["conditions"],"taxonomy_digest":r["taxonomy_digest"]});
+    let blocked = action("taxonomy/taxonomy_publish", op.clone()).await;
+    assert_eq!(blocked["state"], "not_started");
+    assert_eq!(action("taxonomy/taxonomy_publish", op).await, blocked);
+    assert_eq!(tree.active()?, Some(before));
+    save(child, "category", "New models", "new-models", None, next).await;
+    let after = activate().await;
+    assert!(read(after, "/category/taken/page/2", "html")?.contains("Nested"));
     let body = read(removed, "/item-0", "html")?;
     assert!(body.contains("/category/new-models") && !body.contains("/category/research"));
     for (op, term, slug, add_tag) in [

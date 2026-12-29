@@ -57,3 +57,13 @@ test('unrelated tag edits keep the original primary before and after a reviewed 
     }
   }
 })
+
+test('clearing primary on a category added after initial resolution persists',()=>{
+  const targets=new Map()
+  const chosen=assign([],'category',true)
+  const added=editAssignments([],targets,chosen)
+  const primary=editAssignments(added,targets,primaryCategory(chosen,'category'))
+  assert.equal(primary[0].is_primary,true)
+  const cleared=editAssignments(primary,targets,primaryCategory(primary,null))
+  assert.deepEqual(cleared,chosen)
+})
