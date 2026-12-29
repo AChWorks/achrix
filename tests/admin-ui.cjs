@@ -128,12 +128,14 @@ async function run(browser){
         current.sites=[{...ctx,id:'site',enabled:true,manage_url:management}]
       }
       if(screen==='editor')Object.assign(current,{new_content_id:'new',schema_version:1,new_document:{type:'doc',content:[{type:'paragraph'}]}})
-      if(screen==='publication'){
+      if(screen==='publication'||screen==='overview'){
         const item=publication.pending.items[0]
-        current.publication_review={...publication,pending_count:2,pending:{...empty,items:[
+        const items=[
           {...item,title:'A'.repeat(100)},
           {...item,content_id:'withdraw',title:null,active_route:'/'+'b'.repeat(120),active_revision:'live',intended_revision:null,proposed_route:null},
-        ]}}
+        ]
+        if(screen==='publication')current.publication_review={...publication,pending_count:items.length,pending:{...empty,items}}
+        else Object.assign(current.overview.publication,{pending_count:items.length,pending:items})
       }
       if(['posts','pages','overview'].includes(screen)){
         const long={...row,title:'عنوان '+ 'A'.repeat(100),route:'/'+'a'.repeat(100),active_revision:'live'}
@@ -441,6 +443,10 @@ async function run(browser){
         scope:'content:read',expires_at:expiry,pending:false}]}
     await page.goto(management+'?view=settings')
     const disconnect=page.getByRole('button',{name:locale==='fa'?'قطع اتصال':'Disconnect',exact:true})
+    await disconnect.waitFor()
+    const networkHelp=await page.locator('main').innerText()
+    assert.match(networkHelp,locale==='fa'?/همهٔ سایت‌های فعال فعلی و آینده.*اتصال مستقیم سایت خاموش/:/discover all current and future active sites.*direct site connections are off/)
+    assert.match(networkHelp,locale==='fa'?/فقط مدیران Control.*یکجا تأیید یا رد/:/Only Control administrators.*approve or deny.*as a set/)
     await disconnect.press('Enter')
     await page.locator('main [role=alert]').waitFor()
     const cancel=page.getByRole('button',{name:locale==='fa'?'انصراف':'Cancel',exact:true})

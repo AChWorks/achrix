@@ -92,8 +92,8 @@ export default function Overview({ctx,value,locale,t}:{ctx:Workspace;value:Overv
               </li>
               <li className="flex items-center gap-3"><Activity size={19} aria-hidden="true"/><div><strong>{t('operations_management')}</strong><p className="admin-muted text-xs">{t('operations_responding')}</p></div></li>
               <li className="flex items-center gap-3"><Palette size={19} aria-hidden="true"/><div className="min-w-0 flex-1"><strong>{t(pub.status==='confirmed'?'overview_active_theme':'overview_recorded_theme')}</strong>
-                <p className="admin-muted text-xs break-words"><bdi>{pub.active_theme_name||t('not_published')}</bdi></p>
-                {pub.theme_pending&&<p className="break-words">{t('overview_selected_theme')} <bdi>{pub.proposed_theme_name}</bdi></p>}
+                <p className="admin-muted text-xs"><bdi>{pub.active_theme_name||t('not_published')}</bdi></p>
+                {pub.theme_pending&&<p>{t('overview_selected_theme')} <bdi>{pub.proposed_theme_name}</bdi></p>}
               </div>{ctx.can_theme&&<Link className="admin-text-link" href={href(ctx,'themes')}>{t('manage')}</Link>}</li>
             </ul>}
             {ctx.can_publish&&<Link href={href(ctx,'operations')} className="admin-text-link inline-flex items-center text-sm">{t('details')}<ChevronRight size={16} className="rtl:rotate-180" aria-hidden="true"/></Link>}
@@ -105,7 +105,7 @@ export default function Overview({ctx,value,locale,t}:{ctx:Workspace;value:Overv
               {pub.pending_count>0?<ul className="admin-item-list">{pub.pending.map(item=>{
                 const Icon=!item.intended_revision?Clock:item.active_revision?Pencil:contentKinds[item.kind].icon
                 return <li className="flex flex-wrap items-center gap-2" key={item.content_id}>
-                  <Icon aria-hidden="true" size={17}/><Link className="min-w-0 flex-1 break-words font-semibold" href={href(ctx,'publication')}><bdi>{item.title||item.active_route||t('withdraw_pending')}</bdi></Link>
+                  <Icon aria-hidden="true" size={17}/><Link className="min-w-0 flex-1 font-semibold" href={href(ctx,'publication')}><bdi>{item.title||item.active_route||t('withdraw_pending')}</bdi></Link>
                   <Status tone="warning">{t(!item.intended_revision?'withdraw_pending':item.active_revision?'overview_pending_update':'publication_pending')}</Status>
                 </li>
               })}</ul>:<p className="admin-muted text-sm">{t('overview_no_pending')}</p>}

@@ -661,7 +661,7 @@ avatar_invalid = This image could not be opened. Choose another photo.
 avatar_failed = Your avatar could not be saved. Check your connection and sign-in, then try again.
 
 oauth_network = Network API and MCP connections
-oauth_network_settings_help = Network connections cover all current and future active sites, even when direct site connections are off. Each account chooses which permissions to grant.
+oauth_network_settings_help = Register trusted public clients and their exact callbacks. Only Control administrators can approve or deny the requested network permissions as a set.
 oauth_network_intro = This client can discover all current and future active sites and use the approved permissions on each, even when direct site connections are off.
 oauth_network_enable = Enable for the network
 oauth_network_disable = Disable for the network

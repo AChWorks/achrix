@@ -94,8 +94,8 @@ export function Connections({p,t}:Params){
   if(!settings)return mine
   return <><section className={panel+' space-y-4 [overflow-wrap:anywhere]'}>
     <h2 className="font-semibold">{t(network?'oauth_network':'oauth_settings')}</h2>
-    {network&&<p className="text-sm">{t('oauth_network_settings_help')}</p>}
-    <p className="admin-muted text-sm">{t('oauth_intro')}</p>
+    {network&&<p className="text-sm">{t('oauth_network_intro')}</p>}
+    <p className="admin-muted text-sm">{t(network?'oauth_network_settings_help':'oauth_intro')}</p>
     {settings.enabled?control('disable',network?'oauth_network_disable':'oauth_disable'):<button type="button" className={secondary} disabled={busy} onClick={()=>send('enable')}>{t(network?'oauth_network_enable':'oauth_enable')}</button>}
     {settings.enabled&&<>
       <dl className="text-sm space-y-2">{['/mcp','/api/openapi.json'].map(path=>

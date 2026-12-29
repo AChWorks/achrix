@@ -151,7 +151,7 @@ label > .admin-muted { font-weight: 400; font-size: 12px; }
 .admin-table th,.admin-table td { text-align: start; vertical-align: middle; padding: 13px 18px; border-block-end: 1px solid var(--admin-line); }
 .admin-table th { color: var(--admin-muted); font-weight: 600; background: #f9fafb; font-size: .75rem; }
 .admin-table tbody tr:last-child td { border: 0; }
-.admin-item-list { display: grid; gap: .5rem; }
+.admin-item-list { display: grid; grid-template-columns: minmax(0,1fr); gap: .5rem; }
 .admin-item-list li { padding-block: .625rem; border-block-end: 1px solid var(--admin-line); font-size: .875rem; }
 .admin-item-list li:last-child { border: 0; }
 /* Writing workspace and review surfaces */
