@@ -71,10 +71,10 @@ export default function Overview({ctx,value,locale,t}:{ctx:Workspace;value:Overv
           </div>}
         </Section>}
         <Section title={t('overview_recent')} action={<Link className="admin-text-link inline-flex items-center gap-1 text-sm" aria-label={t('overview_all_posts')} href={href(ctx,'posts')}>{t('posts')}<ChevronRight className="rtl:rotate-180" size={15} aria-hidden="true"/></Link>}>
-          {value.content.recent.length===0?<Empty><strong>{t('no_content')}</strong>{t('overview_chart_empty')}{ctx.can_edit&&<Link className={primary} href={href(ctx,'posts',{new:'1'})}><Plus size={16} aria-hidden="true"/>{t('overview_new_post')}<span className="sr-only"> · {t('editor_first_post')}</span></Link>}</Empty>:<div className="admin-table-wrap"><table className="admin-table admin-recent-table">
+          {value.content.recent.length===0?<Empty><strong>{t('no_content')}</strong>{t('overview_recent_empty')}</Empty>:<div className="admin-table-wrap"><table className="admin-table admin-recent-table">
             <thead><tr><th scope="col">{t('title')}</th><th scope="col">{t('status')}</th><th scope="col">{t('overview_modified')}</th></tr></thead>
             <tbody>{value.content.recent.map(row=><tr key={row.id}>
-              <td><Link className="admin-row-link break-words font-semibold" href={href(ctx,contentKinds[row.kind].view,{content:row.id})}><bdi>{row.title}</bdi></Link></td>
+              <td><Link className="admin-row-link font-semibold" href={href(ctx,contentKinds[row.kind].view,{content:row.id})}><bdi>{row.title}</bdi></Link></td>
               <td><ContentStatuses value={row} t={t}/></td>
               <td className="admin-muted"><Updated value={row.modified_at} locale={locale}/></td>
             </tr>)}</tbody>
@@ -92,8 +92,8 @@ export default function Overview({ctx,value,locale,t}:{ctx:Workspace;value:Overv
               </li>
               <li className="flex items-center gap-3"><Activity size={19} aria-hidden="true"/><div><strong>{t('operations_management')}</strong><p className="admin-muted text-xs">{t('operations_responding')}</p></div></li>
               <li className="flex items-center gap-3"><Palette size={19} aria-hidden="true"/><div className="min-w-0 flex-1"><strong>{t(pub.status==='confirmed'?'overview_active_theme':'overview_recorded_theme')}</strong>
-                <p className="admin-muted text-xs break-words"><bdi>{pub.active_theme_name||t('not_published')}</bdi></p>
-                {pub.theme_pending&&<p className="break-words">{t('overview_selected_theme')} <bdi>{pub.proposed_theme_name}</bdi></p>}
+                <p className="admin-muted text-xs"><bdi>{pub.active_theme_name||t('not_published')}</bdi></p>
+                {pub.theme_pending&&<p>{t('overview_selected_theme')} <bdi>{pub.proposed_theme_name}</bdi></p>}
               </div>{ctx.can_theme&&<Link className="admin-text-link" href={href(ctx,'themes')}>{t('manage')}</Link>}</li>
             </ul>}
             {ctx.can_publish&&<Link href={href(ctx,'operations')} className="admin-text-link inline-flex items-center text-sm">{t('details')}<ChevronRight size={16} className="rtl:rotate-180" aria-hidden="true"/></Link>}
@@ -105,7 +105,7 @@ export default function Overview({ctx,value,locale,t}:{ctx:Workspace;value:Overv
               {pub.pending_count>0?<ul className="admin-item-list">{pub.pending.map(item=>{
                 const Icon=!item.intended_revision?Clock:item.active_revision?Pencil:contentKinds[item.kind].icon
                 return <li className="flex flex-wrap items-center gap-2" key={item.content_id}>
-                  <Icon aria-hidden="true" size={17}/><Link className="min-w-0 flex-1 break-words font-semibold" href={href(ctx,'publication')}><bdi>{item.title||item.active_route||t('withdraw_pending')}</bdi></Link>
+                  <Icon aria-hidden="true" size={17}/><Link className="min-w-0 flex-1 font-semibold" href={href(ctx,'publication')}><bdi>{item.title||item.active_route||t('withdraw_pending')}</bdi></Link>
                   <Status tone="warning">{t(!item.intended_revision?'withdraw_pending':item.active_revision?'overview_pending_update':'publication_pending')}</Status>
                 </li>
               })}</ul>:<p className="admin-muted text-sm">{t('overview_no_pending')}</p>}

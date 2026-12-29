@@ -128,9 +128,23 @@ async function run(browser){
         current.sites=[{...ctx,id:'site',enabled:true,manage_url:management}]
       }
       if(screen==='editor')Object.assign(current,{new_content_id:'new',schema_version:1,new_document:{type:'doc',content:[{type:'paragraph'}]}})
+      if(screen==='publication'||screen==='overview'){
+        const item=publication.pending.items[0]
+        const items=[
+          {...item,title:'A'.repeat(100)},
+          {...item,content_id:'withdraw',title:null,active_route:'/'+'b'.repeat(120),active_revision:'live',intended_revision:null,proposed_route:null},
+        ]
+        if(screen==='publication')current.publication_review={...publication,pending_count:items.length,pending:{...empty,items}}
+        else Object.assign(current.overview.publication,{pending_count:items.length,pending:items})
+      }
+      if(['posts','pages','overview'].includes(screen)){
+        const long={...row,title:'عنوان '+ 'A'.repeat(100),route:'/'+'a'.repeat(100),active_revision:'live'}
+        current.content_rows={...empty,items:[long]}
+        current.overview.content.recent=[long]
+      }
       await page.goto(management+'?view='+current.screen)
       await page.locator(selector).first().waitFor()
-      for(const width of [2560,1920,1366,1051,800,768,390,375,320]){
+      for(const width of [2560,1920,1366,1051,1024,800,768,390,375,320]){
         await page.setViewportSize({width,height:900})
         assert.equal(await page.evaluate(()=>document.documentElement.dir),current.direction)
         assert.equal(await page.evaluate(()=>document.documentElement.scrollWidth),width,screen+' '+locale+' overflow at '+width)
@@ -144,7 +158,14 @@ async function run(browser){
         }
         if(screen==='overview')assert.ok(await page.locator('.admin-recent-table').evaluate(el=>el.parentElement.scrollWidth<=el.parentElement.clientWidth),'Recent content must fit '+width)
         if(screen==='accounts')assert.ok(await page.locator('.admin-accounts').evaluate(el=>el.scrollWidth<=el.parentElement.clientWidth),'Mobile accounts must fit')
-        if(['posts','pages'].includes(screen)&&width<=680)assert.ok(await page.locator('.admin-content-table').evaluate(el=>el.scrollWidth<=el.parentElement.clientWidth),'Mobile content must not require horizontal scrolling')
+        if(['posts','pages'].includes(screen))assert.ok(await page.locator('.admin-table-wrap').evaluate(el=>
+          el.scrollWidth<=el.clientWidth),locale+' content actions must fit '+width)
+        if(screen==='publication'){
+          const titles=page.locator('.admin-changes p[dir=auto]')
+          assert.equal(await titles.count(),2)
+          assert.ok(await titles.evaluateAll(rows=>rows.every(el=>el.scrollWidth<=el.parentElement.clientWidth)),
+            locale+' publication title and withdrawal route must fit '+width)
+        }
         // Owner-approved #176 v2 shell and writing surface, independent of sample copy.
         if(screen==='editor'){
           const body=page.locator('.editorial-document')
@@ -154,6 +175,10 @@ async function run(browser){
             return getComputedStyle(el,'::before').content!=='none' &&
               Math.abs(first.getBoundingClientRect().top-el.getBoundingClientRect().top-parseFloat(getComputedStyle(el).paddingTop))<1
           }),locale+' placeholder and first line '+width)
+          assert.ok(await body.evaluate(el=>getComputedStyle(el).direction===document.documentElement.dir &&
+            getComputedStyle(el.firstElementChild).direction===document.documentElement.dir),locale+' empty editor direction')
+          assert.ok(await body.evaluate(el=>el.clientWidth>=Math.min(360,innerWidth-60)),
+            locale+' writing space '+width)
           const dimensions=await page.evaluate(()=>{
             const css=selector=>getComputedStyle(document.querySelector(selector))
             return ['.admin-main','.admin-writing','.admin-editor-title','.admin-editor-grid','.admin-card'].map((selector,i)=>
@@ -164,6 +189,10 @@ async function run(browser){
           assert.ok(dimensions.every((x,i)=>Math.abs(x-expected[i])<.1),locale+' '+width+' editor metrics '+dimensions)
         }
         if(process.env.ADMIN_SCREENSHOTS&&[1366,375].includes(width))await page.screenshot({path:process.env.ADMIN_SCREENSHOTS+'/'+screen+'-'+locale+'-'+width+'.png'})
+      }
+      if(screen==='settings'){
+        const buttons=await page.locator('.admin-settings-groups button').evaluateAll(items=>items.map(el=>el.offsetTop))
+        assert.ok(buttons.length===4&&buttons[0]===buttons[1]&&buttons[1]<buttons[2]&&buttons[2]===buttons[3])
       }
       if(screen==='sites'){
         assert.equal(await page.locator('button.admin-site').count(),0,'Single site has no dropdown')
@@ -273,10 +302,17 @@ async function run(browser){
         applied=undefined
       }
       if(screen!=='editor')continue
+      for(const dir of ['rtl','ltr','auto']){
+        await page.locator('#editorial-content-direction').selectOption(dir)
+        const expected=dir==='auto'?current.direction:dir
+        assert.deepEqual(await page.locator('.editorial-document').evaluate(el=>
+          [getComputedStyle(el,'::before').direction,getComputedStyle(el.firstElementChild).direction]),[expected,expected])
+      }
       const title=page.locator('.admin-editor-title')
       assert.equal(await title.evaluate(el=>getComputedStyle(el).borderWidth),'0px')
       await title.fill('Draft title')
       await page.locator('.editorial-document').fill('Unsaved text')
+      assert.equal(await page.locator('.editorial-document p').first().evaluate(el=>getComputedStyle(el).direction),'ltr')
       async function upload(state){
         uploadState=state
         await page.locator('.editorial-toolbar [aria-haspopup=dialog]').click()
@@ -391,6 +427,36 @@ async function run(browser){
     assert.match(JSON.stringify(savedDocument.content),/Edited again/)
     await page.locator('.admin-editor-details button.admin-text-link').filter({hasText:locale==='fa'?'حذف تصویر شاخص':'Remove featured image'}).click()
     assert.equal(await page.locator('.admin-editor-details img').count(),0)
+    const image={media_id:'a',source_id:'v1',format:'png',filename:'a.png',byte_count:1024}
+    current={...props('media',locale),media_rows:{...empty,items:[
+      {...image,width:12,height:10},{...image,media_id:'b',filename:'b.png',processing_error:'media_preparation_failed'},
+    ]}}
+    await page.goto(management+'?view=media')
+    await page.locator('.admin-asset img').waitFor()
+    const heights=await page.locator('.admin-asset > [role=group]').evaluateAll(items=>items.map(el=>el.clientHeight))
+    assert.ok(heights.length===2&&heights[0]>0&&heights[0]===heights[1],locale+' media tile alignment')
+
+    // Keep the keyboard on the non-destructive choice during inline confirmation.
+    const expiry='2027-01-02T03:04:05Z'
+    current={...props('settings',locale),scope:'control',target_kind:'control',editorial_context:null,
+      integration_settings:{enabled:true,clients:[]},connections:[{id:'one',client_id:'client',resource:management+'/mcp',
+        scope:'content:read',expires_at:expiry,pending:false}]}
+    await page.goto(management+'?view=settings')
+    const disconnect=page.getByRole('button',{name:locale==='fa'?'قطع اتصال':'Disconnect',exact:true})
+    await disconnect.waitFor()
+    const networkHelp=await page.locator('main').innerText()
+    assert.match(networkHelp,locale==='fa'?/همهٔ سایت‌های فعال فعلی و آینده.*اتصال مستقیم سایت خاموش/:/discover all current and future active sites.*direct site connections are off/)
+    assert.match(networkHelp,locale==='fa'?/فقط مدیران Control.*یکجا تأیید یا رد/:/Only Control administrators.*approve or deny.*as a set/)
+    await disconnect.press('Enter')
+    await page.locator('main [role=alert]').waitFor()
+    const cancel=page.getByRole('button',{name:locale==='fa'?'انصراف':'Cancel',exact:true})
+    assert.ok(await cancel.evaluate(el=>el===document.activeElement))
+    await page.keyboard.press('Enter')
+    assert.ok(await disconnect.evaluate(el=>el===document.activeElement))
+    const time=page.locator('time')
+    assert.equal(await time.getAttribute('datetime'),expiry)
+    assert.equal(await time.innerText(),await page.evaluate(({locale,expiry})=>
+      new Date(expiry).toLocaleString(locale,{dateStyle:'medium',timeStyle:'long'}),{locale,expiry}))
     const saved=props('posts',locale)
     saved.open_revision={...row,content_id:'post',revision_id:'head',document:{type:'doc',content:[{type:'paragraph'}]},
       publication:{active_revision:null,intended_revision:null},language:'en',direction:'auto',description:'',created_at:row.modified_at}

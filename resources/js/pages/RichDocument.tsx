@@ -2,6 +2,7 @@
 import {useEffect, useState} from 'react'
 import {ImagePlus, Bold, Heading2, Heading3, Heading4, Italic, Link as LinkIcon, List, ListOrdered, Pilcrow, Quote, Redo2, Undo2, type LucideIcon} from 'lucide-react'
 import {action} from '../workspace'
+import {inputClass} from '../components/admin'
 import {Node, mergeAttributes, type JSONContent} from '@tiptap/core'
 import {useEditor, EditorContent} from '@tiptap/react'
 import StarterKit from '@tiptap/starter-kit'
@@ -70,10 +71,10 @@ export default function RichDocument(p:Props){
         <ImagePlus size={18} aria-hidden="true"/>{p.t('insert_media')}
       </button>}
       {showLink&&<form className="flex w-full flex-wrap gap-2 p-1" onSubmit={e=>{e.preventDefault();if(link)editor.chain().focus().extendMarkRange('link').setLink({href:link}).run();else editor.chain().focus().unsetLink().run();setShowLink(false)}}>
-        <label className="flex flex-1 items-center gap-2 text-sm">{p.t('link_url')}<input dir="ltr" autoFocus className="min-w-0 flex-1 rounded border border-slate-300 bg-white px-2 py-1" value={link} onChange={e=>setLink(e.target.value)}/></label>
+        <label className="min-w-0 basis-48 grow text-sm">{p.t('link_url')}<input dir="ltr" autoFocus className={inputClass} value={link} onChange={e=>setLink(e.target.value)}/></label>
         <button className="editorial-tool">{p.t('save')}</button><button type="button" className="editorial-tool" onClick={()=>setShowLink(false)}>{p.t('close')}</button>
       </form>}
     </div>}
-    <EditorContent className={editor.isEmpty?'editorial-empty':''} dir={p.direction} editor={editor}/>
+    <EditorContent className={editor.isEmpty?'editorial-empty':''} dir={editor.isEmpty&&p.direction==='auto'?undefined:p.direction} editor={editor}/>
   </div>
 }

@@ -484,7 +484,7 @@ function ContentList({p,t}:RequestProps){
     {!ctx.can_read?<Empty>{t('draft_only_help')}</Empty>:rows?.items.length===0?<Empty>{search||status?t('no_page_matches'):<><strong>{t('no_content')}</strong>{ctx.can_edit&&<><span>{t(contentForView(p.screen).first)}</span><Link className={primary} href={address(ctx,{view:p.screen,new:'1'})}><Plus size={17} aria-hidden="true"/>{t(contentForView(p.screen).create)}<span className="sr-only"> · {t(contentForView(p.screen).first)}</span></Link></>}</>}</Empty>:<div className="admin-table-wrap"><table className="admin-table admin-content-table">
       <thead><tr><th scope="col">{t('title')}</th><th scope="col">{t('status')}</th><th scope="col">{t('overview_modified')}</th><th scope="col"><span className="sr-only">{t('content_actions')}</span></th></tr></thead>
       <tbody>{rows?.items.map(row=><tr key={row.id}>
-        <td><Link className="admin-row-link break-words font-semibold" href={address(ctx,{view:p.screen,content:row.id})}><bdi>{row.title}</bdi></Link><p className="admin-muted text-xs break-all mt-1" dir="ltr">{row.route}</p></td>
+        <td><Link className="admin-row-link font-semibold" href={address(ctx,{view:p.screen,content:row.id})}><bdi>{row.title}</bdi></Link><p className="admin-muted text-xs break-all mt-1" dir="ltr">{row.route}</p></td>
         <td><ContentStatuses value={row} t={t}/></td>
         <td className="admin-muted"><Updated value={row.modified_at} locale={p.locale}/></td>
         <td><div className="admin-actions admin-post-actions">
@@ -676,7 +676,7 @@ function PublicSettings({p,t,sessions}:SettingsProps){
         <summary className="cursor-pointer font-semibold">{t('history')}</summary>
         {historical&&<button className={secondary} disabled={blocked} onClick={()=>void open()}>{t('use_current')}</button>}
         {view.history.items.map(row=><div key={row.id} className="flex flex-wrap items-center justify-between gap-2 border-t border-slate-200 py-2">
-          <p className="min-w-0 break-all"><bdi>{row.created_at}</bdi><br/><span className="admin-muted text-xs"><bdi>{row.id}</bdi> · <bdi>{row.actor_key}</bdi></span></p>
+          <p className="min-w-0 break-all"><time dateTime={row.created_at}>{formattedDate(row.created_at,p.locale)}</time><br/><span className="admin-muted text-xs"><bdi>{row.id}</bdi> · <bdi>{row.actor_key}</bdi></span></p>
           <button className={secondary} disabled={blocked||view.selected_revision===row.id} onClick={()=>void open(row.id)}>{t('open_revision')}</button>
         </div>)}
         {view.history.next&&<button className={secondary} disabled={blocked} onClick={()=>void open(view.selected_revision,view.history.next!)}>{t('next_page')}</button>}
@@ -712,7 +712,7 @@ function Publication({p,t}:RequestProps){
         {review.prepared_operation&&<div className="admin-notice admin-notice-warning"><p>{t('overview_publication_recovery')}</p><details><summary className="cursor-pointer text-xs">{t('details')}</summary><p className="break-all text-xs"><bdi>{review.prepared_operation}</bdi></p></details></div>}
         {review.pending.items.length===0?<Empty>{t('overview_no_pending')}</Empty>:<div className="divide-y divide-slate-200">
           {review.pending.items.map(item=><div key={item.content_id} className="space-y-2 py-3">
-            <div className="flex flex-wrap items-center justify-between gap-2"><p className="font-medium break-words" dir="auto">{item.title||item.active_route||t('withdraw_pending')}</p><Status tone="warning">{t(!item.intended_revision?'withdraw_pending':item.active_revision?'overview_pending_update':'publication_pending')}</Status></div>
+            <div className="flex flex-wrap items-center justify-between gap-2"><p className="font-medium" dir="auto">{item.title||item.active_route||t('withdraw_pending')}</p><Status tone="warning">{t(!item.intended_revision?'withdraw_pending':item.active_revision?'overview_pending_update':'publication_pending')}</Status></div>
             <div className="grid gap-2 sm:grid-cols-2">
               <div className="min-w-0"><p className="admin-muted text-xs">{t('editor_current_public_address')}</p><p className="break-all text-sm" dir="ltr">{item.active_route?(review.confirmed_public_address?new URL(review.confirmed_public_address).origin+item.active_route:item.active_route):'—'}</p></div>
               <div className="min-w-0"><p className="admin-muted text-xs">{t('editor_proposed_public_address')}</p><p className="break-all text-sm" dir="ltr">{item.proposed_route?publicUrl(review.public_address,item.proposed_route):'—'}</p></div>
