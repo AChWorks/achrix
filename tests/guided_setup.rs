@@ -534,7 +534,7 @@ async fn verify_login(serving: &Application) {
 }
 
 #[laravel::test]
-#[ignore = "requires protected one-step guided topology and the disposable evolution binary"]
+#[ignore = "requires the protected guided topology and the disposable evolution binary"]
 async fn postgres_guided_evolution() -> Result<()> {
     assert!(option_env!("CARGO_BIN_EXE_achrix-evolution").is_some());
     let setup = guided("GUIDED_TOPOLOGY_FILE");
