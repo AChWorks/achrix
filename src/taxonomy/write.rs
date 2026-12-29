@@ -15,6 +15,7 @@ fn conflict(reason: &str) -> laravel::Error {
     laravel::abort_with(409, reason.to_owned())
 }
 
+#[derive(Serialize)]
 enum Change {
     Save(Box<Save>),
     Move(Move),
@@ -333,36 +334,52 @@ async fn retire(
 
 pub(super) async fn mutate(actor: &Principal, site: Uuid, op: &str, input: Value) -> Result<Value> {
     accounts::authorize_site(actor, site, SiteCapability::TaxonomyManage).await?;
-    let digest = crate::digest::bytes(&serde_json::to_vec(&(op, &input))?);
     let change = Change::parse(op, input)?;
+    // Hash the typed operation. The transport's object field order and
+    // spelling out a default must not turn a retry into a distinct request.
+    let digest = crate::digest::bytes(&serde_json::to_vec(&change)?);
     let (operation, term, expected) = change.keys();
     let operation = id(operation)?;
     let term = id(term)?;
     let expected = expected.map(id).transpose()?;
     let key = accounts::site_actor_key(actor);
-    accounts::site_connection(site).await?.transaction(async |_,tx|{
-        accounts::admit_site_mutation(actor,site,SiteCapability::TaxonomyManage).await?;
-        let retained:Option<Record>=db::query!(tx,"SELECT request_digest,response FROM taxonomy_receipts WHERE actor_key={key} AND operation_id={operation}::uuid").select_one_as().await?;
-        if let Some(record)=retained{
-            return if record.request_digest==digest{Ok(record.response)}else{Err(conflict("taxonomy_operation_conflict"))};
+    let connection = accounts::site_connection(site).await?;
+    connection.transaction(async |_, tx| {
+        accounts::admit_site_mutation(actor, site, SiteCapability::TaxonomyManage).await?;
+        let retained: Option<Record> = db::query!(tx,
+            "SELECT request_digest,response FROM taxonomy_receipts WHERE actor_key={key} AND operation_id={operation}::uuid"
+        ).select_one_as().await?;
+        if let Some(record) = retained {
+            return if record.request_digest == digest {
+                Ok(record.response)
+            } else {
+                Err(conflict("taxonomy_operation_conflict"))
+            };
         }
-        let old=get(tx,&term).await?;
-        if old.as_ref().map(|h|&h.head_revision)!=expected.as_ref()||old.as_ref().is_some_and(|h|h.retired){
+        let old = get(tx, &term).await?;
+        if old.as_ref().map(|h| &h.head_revision) != expected.as_ref() || old.as_ref().is_some_and(|h| h.retired) {
             return Err(conflict("taxonomy_head_conflict"));
         }
-        let head=match change {
-            Change::Save(s)=>save(tx,actor,site,&term,*s,old).await?,
-            Change::Move(m)=>{
-                let mut h=old.ok_or_else(||conflict("taxonomy_head_conflict"))?;
-                if h.kind!="category"{return Err(invalid("taxonomy_invalid_parent"));}
-                h.parent_id=parent(tx,&term,&h.kind,m.parent_id.as_deref()).await?;
+        let head = match change {
+            Change::Save(s) => save(tx, actor, site, &term, *s, old).await?,
+            Change::Move(m) => {
+                let mut h = old.ok_or_else(|| conflict("taxonomy_head_conflict"))?;
+                if h.kind != "category" { return Err(invalid("taxonomy_invalid_parent")); }
+                h.parent_id = parent(tx, &term, &h.kind, m.parent_id.as_deref()).await?;
                 h
             }
-            Change::Retire(d,merge)=>retire(tx,old.ok_or_else(||conflict("taxonomy_head_conflict"))?,d,merge,&key).await?,
+            Change::Retire(d, merge) => {
+                let h = old.ok_or_else(|| conflict("taxonomy_head_conflict"))?;
+                retire(tx, h, d, merge, &key).await?
+            }
         };
-        let revision_id=write(tx,head,&key).await?;
-        let response=serde_json::to_value(Saved{operation_id:operation.clone(),term_id:term,revision_id})?;
-        db::query!(tx,"INSERT INTO taxonomy_receipts(actor_key,operation_id,request_digest,response) VALUES({key},{operation}::uuid,{digest},{response}::jsonb)").statement().await?;
+        let revision_id = write(tx, head, &key).await?;
+        let saved = Saved { operation_id: operation.clone(), term_id: term, revision_id };
+        let response = serde_json::to_value(saved)?;
+        db::query!(tx, r"
+            INSERT INTO taxonomy_receipts(actor_key,operation_id,request_digest,response)
+            VALUES({key},{operation}::uuid,{digest},{response}::jsonb)
+        ").statement().await?;
         Ok(response)
     }).await
 }
@@ -370,6 +387,19 @@ pub(super) async fn mutate(actor: &Principal, site: Uuid, op: &str, input: Value
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn typed_retry_ignores_field_order_and_omitted_defaults() {
+        let digest = |request| {
+            let change = Change::parse("taxonomy_save", request).unwrap();
+            crate::digest::bytes(&serde_json::to_vec(&change).unwrap())
+        };
+        let a = serde_json::json!({"operation_id":"op","term_id":"t","kind":"category","name":"A","slug":"one"});
+        let b = serde_json::json!({"name":"A","term_id":"t","slug":"one","kind":"category","operation_id":"op","aliases":[]});
+        assert_eq!(digest(a.clone()), digest(b));
+        let mut edited = a.clone();
+        edited["name"] = "B".into();
+        assert_ne!(digest(a), digest(edited));
+    }
     #[test]
     fn aliases_are_non_destructive_and_discoverable() {
         let aliases = clean_aliases(

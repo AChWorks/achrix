@@ -207,31 +207,34 @@ fn parse<T: serde::de::DeserializeOwned>(input: Value) -> Result<T> {
 
 pub(crate) async fn run(actor: &Principal, site: Uuid, op: &str, input: Value) -> Result<Value> {
     match op {
-        "taxonomy_save"|"taxonomy_move"|"taxonomy_merge"|"taxonomy_delete" =>
-           write::mutate(actor,site,op,input).await,
-        "taxonomy_receipt"=>accounts::read_site(actor,site,SiteCapability::TaxonomyManage,async |conn|{
-            let operation=id(&parse::<Receipt>(input)?.operation_id)?;
-            let key=accounts::site_actor_key(actor);
-            let record:Option<write::Record>=db::query!(conn,"SELECT request_digest,response FROM taxonomy_receipts WHERE actor_key={key} AND operation_id={operation}::uuid").select_one_as().await?;
-            Ok(record.map_or(Value::Null,|r|r.response))
+        "taxonomy_save" | "taxonomy_move" | "taxonomy_merge" | "taxonomy_delete" =>
+            write::mutate(actor, site, op, input).await,
+        "taxonomy_receipt" => accounts::read_site(actor, site, SiteCapability::TaxonomyManage, async |conn| {
+            let operation = id(&parse::<Receipt>(input)?.operation_id)?;
+            let key = accounts::site_actor_key(actor);
+            let record: Option<write::Record> = db::query!(conn,
+                "SELECT request_digest,response FROM taxonomy_receipts WHERE actor_key={key} AND operation_id={operation}::uuid"
+            ).select_one_as().await?;
+            Ok(record.map_or(Value::Null, |r| r.response))
         }).await,
-        _=>accounts::read_site(actor,site,SiteCapability::ReadContent,async |conn|{
-            match op{
+        _ => accounts::read_site(actor, site, SiteCapability::ReadContent, async |conn| {
+            match op {
                 "taxonomy_list" | "taxonomy_resolve" | "taxonomy_tree" => {
-                    let mut query:List=parse(input)?;
-                    if op=="taxonomy_tree"{query.parent_id.get_or_insert_default();}
-                    if op=="taxonomy_resolve"&&query.search.as_deref().is_none_or(|s|fold(s).is_empty()){
+                    let mut query: List = parse(input)?;
+                    if op == "taxonomy_tree" { query.parent_id.get_or_insert_default(); }
+                    if op == "taxonomy_resolve" && query.search.as_deref().is_none_or(|s| fold(s).is_empty()) {
                         return Err(invalid("taxonomy_invalid_request"));
                     }
-                    Ok(serde_json::to_value(read::terms(conn,query,None).await?)?)
+                    Ok(serde_json::to_value(read::terms(conn, query, None).await?)?)
                 }
-                "taxonomy_open"=>{
-                    let term=id(&parse::<Open>(input)?.term_id)?;
-                    let item=read::terms(conn,List::default(),Some(term)).await?.items.pop().ok_or_else(||laravel::abort(404))?;
+                "taxonomy_open" => {
+                    let term = id(&parse::<Open>(input)?.term_id)?;
+                    let mut result = read::terms(conn, List::default(), Some(term)).await?;
+                    let item = result.items.pop().ok_or_else(|| laravel::abort(404))?;
                     Ok(serde_json::to_value(item)?)
                 }
-                "taxonomy_usages"=>Ok(serde_json::to_value(read::usages(conn,parse(input)?).await?)?),
-                _=>Err(laravel::abort(404))
+                "taxonomy_usages" => Ok(serde_json::to_value(read::usages(conn, parse(input)?).await?)?),
+                _ => Err(laravel::abort(404))
             }
         }).await
     }

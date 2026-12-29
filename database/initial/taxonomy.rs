@@ -51,6 +51,7 @@ pub(super) async fn initialize(tx: &mut Transaction<'_>) -> laravel::Result<()> 
     tx.query("CREATE INDEX taxonomy_children ON taxonomy_revisions(site_id,parent_id,term_id)")
         .statement()
         .await?;
+    tx.query("CREATE INDEX taxonomy_replacements ON taxonomy_revisions(site_id,replacement_id,term_id) WHERE retired").statement().await?;
     tx.query("CREATE INDEX taxonomy_slugs ON taxonomy_revisions(site_id,hashtext(slug))")
         .statement()
         .await?;
