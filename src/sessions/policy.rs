@@ -79,7 +79,7 @@ pub async fn set_idle_minutes(
     if minutes.is_some_and(|m| m <= 0) {
         return Err(laravel::abort(422));
     }
-    crate::accounts::authorize_management(actor, target).await?;
+    crate::accounts::authorize_settings(actor, target).await?;
     let _lease = match target {
         Scope::Site(site) => Some(crate::lifecycle::site_operation_lease(site).await?),
         Scope::Control => None,
@@ -92,7 +92,7 @@ pub async fn set_idle_minutes(
                 let default: i32 = tx.query("SELECT idle_minutes FROM interactive_session_defaults WHERE singleton FOR UPDATE").scalar().await?.ok_or_else(missing)?;
                 // Check current authority after acquiring the affected policy
                 // boundary. The Control owner gate serializes policy changes.
-                crate::accounts::authorize_management(actor, target).await?;
+                crate::accounts::authorize_settings(actor, target).await?;
                 let minutes: i32 = match minutes {
                     Some(minutes) => db::query!(tx, "UPDATE interactive_session_defaults SET idle_minutes={minutes} WHERE singleton RETURNING idle_minutes").scalar().await?.ok_or_else(missing)?,
                     None => tx.query("UPDATE interactive_session_defaults SET idle_minutes=DEFAULT WHERE singleton RETURNING idle_minutes").scalar().await?.ok_or_else(missing)?,
@@ -105,7 +105,7 @@ pub async fn set_idle_minutes(
                 let id = id.to_string();
                 let site: SitePolicy = db::query!(tx, "SELECT session_idle_minutes, enabled FROM sites WHERE id={id}::uuid FOR UPDATE").select_one_as().await?.ok_or_else(|| laravel::abort(404))?;
                 if !site.enabled { return Err(laravel::abort(404)); }
-                crate::accounts::authorize_management(actor, target).await?;
+                crate::accounts::authorize_settings(actor, target).await?;
                 if site.session_idle_minutes == minutes { return Ok(()); }
                 let scope = target.key();
                 // Other settings mutations cannot change the default while
@@ -123,7 +123,7 @@ pub async fn set_idle_minutes(
     }).await
 }
 
-#[derive(db::FromRow, serde::Serialize)]
+#[derive(db::FromRow, serde::Serialize, schemars::JsonSchema)]
 pub struct IdlePolicy {
     pub default_minutes: i32,
     pub override_minutes: Option<i32>,
@@ -131,7 +131,7 @@ pub struct IdlePolicy {
 }
 
 pub async fn idle_policy(actor: &Principal, target: Scope) -> Result<IdlePolicy> {
-    crate::accounts::authorize_management(actor, target).await?;
+    crate::accounts::authorize_settings(actor, target).await?;
     let conn = db::connection("control")?;
     match target {
         Scope::Control => conn.query("SELECT idle_minutes AS default_minutes, NULL::integer AS override_minutes, idle_minutes AS effective_minutes FROM interactive_session_defaults WHERE singleton").select_one_as().await?.ok_or_else(missing),

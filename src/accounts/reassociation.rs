@@ -8,13 +8,14 @@ use super::{
 use crate::config::topology::{Scope, parse_id};
 use laravel::{
     Result,
-    auth::Auth,
+    auth::{Auth, Authenticatable},
     db,
     hash::{self, Password},
 };
 use uuid::Uuid;
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Serialize, schemars::JsonSchema)]
+#[serde(rename_all = "snake_case")]
 pub enum ReassociationOutcome {
     Associated,
     CurrentStateMatches,
@@ -42,9 +43,67 @@ pub async fn replace_local_with_shared(
     shared_login: &str,
     shared_password: &Password,
 ) -> Result<()> {
+    let actor = auth.user().await?.ok_or_else(|| laravel::abort(401))?;
+    let (shared_id, epoch, shared) = associate(
+        &actor,
+        Some(auth),
+        local_password,
+        shared_login,
+        shared_password,
+    )
+    .await?;
+    crate::sessions::mark_association_committed();
+    // After commit, only the newly resolved exact shared principal may
+    // receive a regenerated native session. If acknowledgement is lost or
+    // authority changed, ordinary shared sign-in reconciles the same account.
+    let principal = provider::resolve(actor.scope(), actor.account_id())
+        .await?
+        .ok_or_else(conflict)?;
+    if !principal.matches_reassociation(shared_id, epoch, &shared)? {
+        return Err(conflict());
+    }
+    auth.login(&principal).await?;
+    Accounts::confirm_current(auth, principal).await?;
+    Ok(())
+}
+
+// A delegated association invalidates the old principal. It never creates
+// a browser session, transfers the connection, or supplies new credentials.
+pub(crate) async fn associate_delegated(
+    actor: &Principal,
+    local_password: &Password,
+    shared_login: &str,
+    shared_password: &Password,
+) -> Result<()> {
+    if actor.delegation.is_none() {
+        return Err(laravel::abort(403));
+    }
+    associate(actor, None, local_password, shared_login, shared_password).await?;
+    Ok(())
+}
+
+async fn admit_association(actor: &Principal) -> Result<()> {
+    if !actor.is_local_site() {
+        return Err(laravel::abort(403));
+    }
+    if let Some(grant) = &actor.delegation {
+        grant
+            .admit_owner(actor, super::SiteCapability::AssociateIdentity)
+            .await?;
+    }
+    Ok(())
+}
+
+async fn associate(
+    actor: &Principal,
+    auth: Option<&Auth<Principal>>,
+    local_password: &Password,
+    shared_login: &str,
+    shared_password: &Password,
+) -> Result<(Uuid, i64, credentials::Credential)> {
+    admit_association(actor).await?;
     validate_password_input(local_password)?;
     validate_password_input(shared_password)?;
-    let actor = auth.user().await?.ok_or_else(|| laravel::abort(401))?;
     let Scope::Site(site) = actor.scope() else {
         return Err(laravel::abort(403));
     };
@@ -59,7 +118,11 @@ pub async fn replace_local_with_shared(
     {
         return Err(conflict());
     }
-    if !auth.check_password(local_password).await? {
+    let valid = match auth {
+        Some(auth) => auth.check_password(local_password).await?,
+        None => hash::check(local_password, actor.auth_password().ok_or_else(conflict)?).await,
+    };
+    if !valid {
         return Err(laravel::abort(403));
     }
     let shared = credentials::shared_by_login(shared_login).await?;
@@ -87,6 +150,7 @@ pub async fn replace_local_with_shared(
         if actor.current().await?.is_none() {
             return Err(conflict());
         }
+        admit_association(actor).await?;
         let retained = credentials::shared_by_id(shared_id).await?.filter(|c| c.enabled).ok_or_else(conflict)?;
         if retained.epoch != shared.epoch || retained.hash_revision != shared.hash_revision
             || retained.password_hash != shared.password_hash || retained.login != shared.login {
@@ -105,19 +169,7 @@ pub async fn replace_local_with_shared(
         }
         Ok(())
     }).await?;
-    crate::sessions::mark_association_committed();
-    // After commit, only the newly resolved exact shared principal may
-    // receive a regenerated native session. If acknowledgement is lost or
-    // authority changed, ordinary shared sign-in reconciles the same account.
-    let principal = provider::resolve(scope, account_id)
-        .await?
-        .ok_or_else(conflict)?;
-    if !principal.matches_reassociation(shared_id, initial.epoch, &shared)? {
-        return Err(conflict());
-    }
-    auth.login(&principal).await?;
-    Accounts::confirm_current(auth, principal).await?;
-    Ok(())
+    Ok((shared_id, initial.epoch, shared))
 }
 
 /// Administrative recovery of exactly the selected unlinked/transferred
@@ -130,12 +182,12 @@ pub async fn recover_shared(
     expected_epoch: i64,
     shared_id: Uuid,
 ) -> Result<ReassociationOutcome> {
-    management::authorize(actor, Scope::Control).await?;
+    management::authorize_accounts(actor, Scope::Control).await?;
     let scope = Scope::Site(site);
     let own_installation = installation().to_string();
     let next_epoch = expected_epoch.checked_add(1).ok_or_else(conflict)?;
     connection(scope).await?.transaction(async |_, tx| {
-        management::admit(actor, scope, Scope::Control).await?;
+        management::admit_accounts(actor, scope, Scope::Control).await?;
         let shared = credentials::shared_by_id(shared_id).await?.filter(|c| c.enabled).ok_or_else(|| laravel::abort(404))?;
         let account = account_by_id(scope, account_id).await?.ok_or_else(|| laravel::abort(404))?;
         if account.local_credential_id.is_some() { return Err(conflict()); }
