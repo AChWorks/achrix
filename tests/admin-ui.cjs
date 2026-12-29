@@ -606,7 +606,12 @@ async function recovery(browser,id,locale){
       assert.deepEqual(counts,[1,1],'exact retry lost')
       assert.equal(applies.length,1)
       assert.match(applies[0].operation_id,/^[0-9a-f-]{36}$/i)
+      // A completed session fetch can still be decoding its JSON before
+      // the actual retry POST starts. Observe that response explicitly.
+      const applied=page.waitForResponse(r=>r.request().method()==='POST'&&new URL(r.url()).searchParams.get('action')==='publication-apply')
       await retry.click()
+      await (await applied).finished()
+      await retry.waitFor({state:'detached'})
       await settle()
       assert.deepEqual(applies,[applies[0],applies[0]])
       assert.equal(await retry.count(),0)

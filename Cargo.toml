@@ -35,6 +35,9 @@ tar = { version = "=0.4.46", default-features = false }
 flate2 = { version = "=1.1.11", default-features = false, features = ["zlib-rs"] }
 oxide-auth = { version = "=0.6.1", default-features = false }
 getrandom = { version = "0.4", default-features = false }
+rmcp = { version = "=3.17.1", features = ["transport-streamable-http-server", "server", "macros"] }
+schemars = "=1.2.3"
+tower = { version = "0.5", features = ["util"] }
 
 [profile.dev]
 debug = 0

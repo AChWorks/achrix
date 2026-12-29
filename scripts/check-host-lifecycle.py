@@ -384,7 +384,7 @@ def fresh_fixture(root, prefix, candidate, helper, environment, receipt):
         state = json.loads(invoke(helper, install, "status", capture=True))
         check(state["running_exact_artifact"] and state["owned_loopback_listener"] and state["enabled"] == "enabled",
               "Fresh exact service and listener")
-        check(query(database, "SELECT string_agg(migration,',' ORDER BY id) FROM migrations") == "0001_control_schema,0002_physical_oauth", "Actual initial native migrations")
+        check(query(database, "SELECT string_agg(migration,',' ORDER BY id) FROM migrations") == "0001_control_schema,0002_physical_oauth,0003_physical_consent", "Actual initial native migrations")
         assert_release_transition(install, receipt)
         check(query(site_database, "SELECT to_regclass('public.migrations') IS NULL") == "t",
               "Install does not silently initialize unregistered site")
@@ -440,7 +440,7 @@ def fresh_fixture(root, prefix, candidate, helper, environment, receipt):
         print("PASS: enabled single-site systemd unit starts directly and retains ordinary login (not OS reboot)")
         invoke(helper, install, "remove", "--yes")
         check(host.unit_state(unit)["LoadState"] == "not-found", "Fresh owned unit removed")
-        check(query(database, "SELECT string_agg(migration,',' ORDER BY id) FROM migrations") == "0001_control_schema,0002_physical_oauth", "Ordinary removal keeps migrated DB")
+        check(query(database, "SELECT string_agg(migration,',' ORDER BY id) FROM migrations") == "0001_control_schema,0002_physical_oauth,0003_physical_consent", "Ordinary removal keeps migrated DB")
         check(query(site_database, "SELECT count(*) FROM accounts") == "1", "Removal retains actual site administrator")
         print("PASS: fresh managed install, actual writer-busy refusal, exact retry, native migrations and retained removal")
     finally:

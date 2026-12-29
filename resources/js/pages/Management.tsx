@@ -8,6 +8,7 @@ import type { EditorialProps, Review } from './Editorial'
 import {address,action,request,failureMessage,type Workspace} from '../workspace'
 import {WorkspaceMemory,HistoryRestoration,CurrentHistoryView} from '../components/workspace-memory'
 import { Check, Activity, Eye, EyeOff, Plus, ChevronRight, ChevronDown, ExternalLink,  Globe, Images, LayoutDashboard, LogOut, Menu, Palette, Settings as SettingsIcon, Users, ListChecks, X, type LucideIcon } from 'lucide-react'
+import {Connections, ConsentPage, type ConnectionProps} from '../components/connections'
 import Overview, { type OverviewView } from './Overview'
 import Operations, { type OperationsView } from './Operations'
 import { translator, type Translate, type LanguageSource } from '../language'
@@ -20,7 +21,7 @@ type Site = { id: string; public_address: string; management_address: string; en
 type Identity = { id: string; login: string; enabled: boolean }
 type Policy = { default_minutes: number; override_minutes: number | null; effective_minutes: number }
 type Navigation = { home: string; accounts: string; settings: string; sign_in: string; sign_out: string; save_settings: string; create_local: string; create_shared: string; create_linked: string; set_grants: string; associate:string; recover_shared:string; switch_begin:string }
-type Props = EditorialProps & {
+type Props = EditorialProps & ConnectionProps & {
   locale: string; direction: 'ltr' | 'rtl'; languages: { code: string; name: string }[]; language_sources: LanguageSource[]
   address: string; scope: 'control' | 'site'; screen: string; csrf: string
   avatar?:string; avatar_owner?:string; account_avatars?:Record<string,string>
@@ -805,6 +806,7 @@ function Management(p:Props) {
   const query=new URL(usePage().url,window.location.origin).searchParams
   const t=useMemo(()=>translator(p.language_sources),[p.language_sources])
   if(p.screen==='switching')return <Switching p={p} t={t}/>
+  if(p.screen==='authorize'&&p.consent)return <ConsentPage p={p} t={t}/>
   if(p.screen==='login'||!p.actor)return <Login p={p} t={t}/>
   const ctx=p.editorial_context
   const actor=p.actor
@@ -816,6 +818,7 @@ function Management(p:Props) {
     {p.screen==='overview'&&ctx&&p.overview&&<CurrentHistoryView t={t}><Overview ctx={ctx} value={p.overview} locale={p.locale} t={t}/></CurrentHistoryView>}
     {p.screen==='overview'&&p.can_associate&&<AssociateAccount p={p} t={t}/>}
     {p.screen==='overview'&&<details className={panel}><summary className="cursor-pointer font-medium">{t('account')}</summary><div className="mt-3 space-y-2"><MyAvatar t={t} large/><p className="text-sm text-slate-600">{t('signed_in_as')}</p><p className="text-lg font-semibold"><bdi className="whitespace-pre-wrap break-all">{actor.login}</bdi></p><p className="text-sm text-slate-600">{t('account_id')} <bdi>{actor.id}</bdi> · {t(actor.kind)}</p><GrantSummary grants={actor.grants} t={t}/></div></details>}
+    {(p.integration_settings||p.connections)&&<Connections key={target} p={p} t={t}/>}
     {p.screen==='sites'&&<Sites p={p} t={t}/>}
     {p.screen==='accounts'&&<Accounts key={creationKey(p,'local')??target} p={p} t={t}/>}
     {p.screen==='operations'&&p.operations&&ctx&&<Operations key={[p.operations.site,ctx.actor_key].join(':')} ctx={ctx} value={p.operations} t={t} back={p.navigation.settings} publication={editorialUrl('publication')} />}

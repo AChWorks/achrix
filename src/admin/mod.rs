@@ -3,6 +3,7 @@
 //! Site context is never selected by a client-provided actor.
 mod assets;
 mod avatars;
+mod connections;
 mod editorial;
 mod language;
 mod operations;
@@ -226,6 +227,14 @@ async fn post_dispatch(
     request: Request,
 ) -> Result<Response> {
     let q: Selection = request.query().await?;
+    if q.action.as_deref() == Some("consent") {
+        let binding = current_management()?.binding;
+        if !binding.is_address_path(request.path())? {
+            return Err(laravel::abort(404));
+        }
+        let actor = auth.user().await?.ok_or_else(|| laravel::abort(401))?;
+        return connections::decide(&actor, &binding, &q, &request, &session).await;
+    }
     if q.action.as_deref() == Some("avatar") {
         if !current_management()?
             .binding
@@ -295,6 +304,9 @@ async fn show(auth: Auth<Principal>, session: Session, request: Request) -> Resu
     .with_header("cache-control", "private, no-store")
     .with_header("referrer-policy", "no-referrer")
     .encrypt_history(true);
+    if q.view.as_deref() == Some("authorize") {
+        return connections::show(page, actor.as_ref(), &session, &request, &q).await;
+    }
     if let Some(step) = q.action.as_deref().and_then(SwitchStep::parse) {
         if resolved.scope == Scope::Control {
             return Err(laravel::abort(404));
@@ -331,7 +343,7 @@ async fn show(auth: Auth<Principal>, session: Session, request: Request) -> Resu
     });
     page = page.with("screen", screen)
         .with("navigation", navigation(&resolved.binding, selected_id))
-        .with("selected_address", selected_address)
+        .with("selected_address", &selected_address)
         .with("target_kind", target.kind())
         .with("avatar_owner",avatars::owner(actor.scope(),&actor.account_id().to_string()))
         .with("avatar",avatars::Pictures::open(actor.scope())?.read(&actor.account_id().to_string())?)
@@ -359,6 +371,12 @@ async fn show(auth: Auth<Principal>, session: Session, request: Request) -> Resu
         "overview" => {
             if let Scope::Site(site) = target {
                 page = page.with("overview", overview::view(&actor, site).await?);
+                if !control
+                    && resolved.binding.origin().starts_with("https://")
+                    && accounts::oauth::enabled(site).await?
+                {
+                    page = page.with("connections", accounts::oauth::connections(&actor).await?);
+                }
             }
             page = page.with(
                 "can_associate",
@@ -402,6 +420,16 @@ async fn show(auth: Auth<Principal>, session: Session, request: Request) -> Resu
         "settings" => {
             page = page.with("policy", sessions::idle_policy(&actor, target).await?);
             if let Scope::Site(site) = target {
+                if selected_address
+                    .as_deref()
+                    .unwrap_or(&resolved.binding.address())
+                    .starts_with("https://")
+                {
+                    page = page.with(
+                        "integration_settings",
+                        accounts::oauth::settings(&actor, site).await?,
+                    );
+                }
                 page = page.with(
                     "public_settings",
                     crate::publication::settings::view(
@@ -628,17 +656,30 @@ async fn submit(auth: Auth<Principal>, session: Session, request: Request) -> Re
         return submit_switch(auth, session, request, binding, action, &locale).await;
     }
     match action {
+        Some("connections") => {
+            let actor = auth.user().await?.ok_or_else(|| laravel::abort(401))?;
+            connections::change(&actor, binding, &q, &request, &locale).await
+        }
         Some("login") => {
             if auth.user().await?.is_some() {
-                return Ok(back(binding, None, None, &locale));
+                return Ok(connections::after_login(
+                    binding,
+                    &locale,
+                    q.op.as_deref(),
+                    &session,
+                ));
             }
             let network = request.ip_network();
             let form: LoginForm = match request.validate().await {
                 Ok(value) => value,
                 Err(laravel::validation::ValidationError::Invalid(_)) => {
-                    return Ok(
-                        back(binding, None, None, &locale).with("admin.error", "login_failed")
-                    );
+                    return Ok(connections::after_login(
+                        binding,
+                        &locale,
+                        q.op.as_deref(),
+                        &session,
+                    )
+                    .with("admin.error", "login_failed"));
                 }
                 Err(error) => return Err(error.into()),
             };
@@ -649,27 +690,47 @@ async fn submit(auth: Auth<Principal>, session: Session, request: Request) -> Re
                     ["local"] => LoginNamespace::Local,
                     ["shared"] => LoginNamespace::Shared,
                     _ => {
-                        return Ok(back(binding, None, None, &locale)
-                            .with("admin.error", "select_account_type"));
+                        return Ok(connections::after_login(
+                            binding,
+                            &locale,
+                            q.op.as_deref(),
+                            &session,
+                        )
+                        .with("admin.error", "select_account_type"));
                     }
                 },
                 _ => {
-                    return Ok(
-                        back(binding, None, None, &locale).with("admin.error", "login_failed")
-                    );
+                    return Ok(connections::after_login(
+                        binding,
+                        &locale,
+                        q.op.as_deref(),
+                        &session,
+                    )
+                    .with("admin.error", "login_failed"));
                 }
             };
             accounts::with_login_namespace(namespace);
             match Accounts::login(&auth, &network, &form.login, &form.password).await {
                 Ok(_) => {
                     inertia::clear_history()?;
-                    Ok(back(binding, None, None, &locale))
+                    Ok(connections::after_login(
+                        binding,
+                        &locale,
+                        q.op.as_deref(),
+                        &session,
+                    ))
                 }
                 Err(error) if error.status().as_u16() == 429 => {
-                    Ok(back(binding, None, None, &locale).with("admin.error", "login_throttled"))
+                    Ok(
+                        connections::after_login(binding, &locale, q.op.as_deref(), &session)
+                            .with("admin.error", "login_throttled"),
+                    )
                 }
                 Err(error) if error.status().as_u16() == 422 => {
-                    Ok(back(binding, None, None, &locale).with("admin.error", "login_failed"))
+                    Ok(
+                        connections::after_login(binding, &locale, q.op.as_deref(), &session)
+                            .with("admin.error", "login_failed"),
+                    )
                 }
                 Err(error) => Err(error),
             }

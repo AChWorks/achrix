@@ -15,7 +15,7 @@ use uuid::Uuid;
 
 pub use super::kind::Kind;
 
-#[derive(Debug, Clone, Deserialize, Serialize)]
+#[derive(schemars::JsonSchema, Debug, Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct Draft {
     pub operation_id: String,
@@ -28,17 +28,18 @@ pub struct Draft {
     pub route: String,
     pub language: String,
     pub direction: Direction,
+    #[schemars(with = "std::collections::BTreeMap<String,Value>")]
     pub document: Value,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, db::FromRow)]
+#[derive(schemars::JsonSchema, Clone, Debug, PartialEq, Eq, Serialize, db::FromRow)]
 pub struct Receipt {
     pub operation_id: String,
     pub content_id: String,
     pub revision_id: String,
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(schemars::JsonSchema, Debug, Clone, Serialize)]
 #[serde(tag = "status", rename_all = "snake_case")]
 pub enum SaveOutcome {
     Saved { receipt: Receipt },
@@ -55,7 +56,7 @@ struct RetainedReceipt {
     revision_id: String,
 }
 
-#[derive(Debug, db::FromRow, Serialize)]
+#[derive(schemars::JsonSchema, Debug, db::FromRow, Serialize)]
 pub struct Summary {
     pub id: String,
     pub kind: String,
@@ -78,7 +79,7 @@ pub struct RevisionInfo {
     pub actor_key: String,
 }
 
-#[derive(Debug, db::FromRow, Serialize)]
+#[derive(schemars::JsonSchema, Debug, db::FromRow, Serialize)]
 pub struct Revision {
     pub content_id: String,
     pub kind: String,
@@ -91,6 +92,7 @@ pub struct Revision {
     pub route: String,
     pub language: String,
     pub direction: String,
+    #[schemars(with = "std::collections::BTreeMap<String,Value>")]
     pub document: Value,
     pub actor_key: String,
     pub created_at: String,
@@ -135,7 +137,7 @@ pub struct OpenRevision {
     pub publication: ContentPublication,
 }
 
-#[derive(Debug, Serialize)]
+#[derive(schemars::JsonSchema, Debug, Serialize)]
 pub struct Page<T> {
     pub items: Vec<T>,
     pub next: Option<String>,

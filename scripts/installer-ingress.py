@@ -196,7 +196,26 @@ def render(bindings, backend_port, publication, profile, certificates, listen_ad
             lines += location(group['public'], public)
             lines.append(f'    include {path_literal(profile / "static-location.conf")};')
         if 'management' in group:
-            lines += location(group['management'], proxy)
+            management = group['management']
+            lines += location(management, proxy)
+            # Discovery prefixes precede the issuer/resource path (RFC 8414,
+            # RFC 9728). Prefer an existing public route on an exact collision.
+            if management != '/':
+                fallback = False
+                for prefix, suffix in (('oauth-authorization-server', '/oauth'),
+                                       ('oauth-protected-resource', '/api'),
+                                       ('oauth-protected-resource', '/mcp')):
+                    path = f'/.well-known/{prefix}{management}{suffix}'
+                    content = proxy
+                    if 'public' in group:
+                        if path == group['public']:
+                            continue
+                        if path.startswith(group['public'].rstrip('/') + '/'):
+                            fallback = True
+                            content = public + '\n        error_page 404 = @achrix_discovery;'
+                    lines.append(f'    location = {literal(path)} {{\n{content}\n    }}')
+                if fallback:
+                    lines.append(f'    location @achrix_discovery {{\n{proxy}\n    }}')
         if '/' not in group.values():
             lines.append('    location / { return 404; }')
         lines.append('}')

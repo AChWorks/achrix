@@ -138,6 +138,31 @@ impl OriginClaims {
         paths
     }
 
+    // A metadata URL must never take over an exact address, including
+    // a disabled reservation. The resource still needs its own route check.
+    fn management_lookup<'a>(&self, path: &'a str) -> &'a str {
+        let Some(suffix) = path
+            .strip_prefix(crate::integrations::AUTH_SERVER)
+            .or_else(|| path.strip_prefix(crate::integrations::RESOURCE))
+            .filter(|suffix| suffix.starts_with('/'))
+        else {
+            return path;
+        };
+        let Ok(normalized) = normalize_path(path) else {
+            return path;
+        };
+        if self.claims.iter().any(|c| {
+            c.binding.base_path() == normalized
+                || (c.channel == Channel::Management
+                    && c.binding.base_path() != "/"
+                    && c.binding.owns(&normalized))
+        }) {
+            path
+        } else {
+            suffix
+        }
+    }
+
     pub(crate) fn resolve(&self, path: &str, channel: Channel) -> Result<Option<ResolvedBinding>> {
         let path = normalize_path(path).map_err(|_| laravel::abort(400))?;
         let candidates = self.claims.iter().filter(|c| c.binding.owns(&path));
@@ -223,7 +248,24 @@ pub(crate) async fn dispatch_management(request: Request, next: Next) -> Result<
     if !matches!(*request.method(), Method::GET | Method::HEAD | Method::POST) {
         return Ok(next.run(request).await);
     }
-    let Some(resolved) = claims.resolve(request.path(), Channel::Management)? else {
+    let path = request.path();
+    let lookup = claims.management_lookup(path);
+    let candidate = claims.resolve(lookup, Channel::Management)?;
+    if let Some(resolved) = &candidate
+        && let Scope::Site(site) = resolved.scope
+        && let Some(endpoint) =
+            crate::integrations::endpoint(path, &resolved.binding).map(str::to_owned)
+    {
+        topology.site(site)?;
+        accounts::with_request_scope(resolved.scope);
+        return Ok(crate::integrations::serve(site, &resolved.binding, &endpoint, request).await);
+    }
+    let binding = if lookup == path {
+        candidate
+    } else {
+        claims.resolve(path, Channel::Management)?
+    };
+    let Some(resolved) = binding else {
         return Ok(next.run(request).await);
     };
     if !resolved.binding.is_address_path(request.path())? {
@@ -286,6 +328,48 @@ pub async fn verified_management(request: Request, next: Next) -> Result<Respons
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn discovery_respects_management_and_disabled_reservations() -> Result<()> {
+        let origin = "https://example.test";
+        let path = "/.well-known/oauth-protected-resource/team/mcp";
+        let mut inventory = OriginClaims {
+            origin: origin.into(),
+            claims: vec![Claim {
+                scope: Scope::Site(uuid::Uuid::new_v4()),
+                binding: Binding::from_parts(origin, "/team")?,
+                channel: Channel::Management,
+                enabled: true,
+            }],
+        };
+        assert_eq!(inventory.management_lookup(path), "/team/mcp");
+        inventory.claims.push(Claim {
+            scope: Scope::Control,
+            binding: Binding::from_parts(origin, path)?,
+            channel: Channel::Management,
+            enabled: true,
+        });
+        assert_eq!(
+            inventory
+                .resolve(inventory.management_lookup(path), Channel::Management)?
+                .unwrap()
+                .scope,
+            Scope::Control
+        );
+        // Ordinary endpoints under a binding that happens to use a
+        // discovery prefix must also resolve under that binding.
+        for suffix in ["/mcp", "/oauth/token", "/api/content_list"] {
+            let child = format!("{path}{suffix}");
+            assert_eq!(inventory.management_lookup(&child), child);
+        }
+        inventory.claims[1].enabled = false;
+        assert!(
+            inventory
+                .resolve(inventory.management_lookup(path), Channel::Management)?
+                .is_none()
+        );
+        Ok(())
+    }
 
     #[test]
     fn origin_inventory_identity_and_ownership() -> Result<()> {

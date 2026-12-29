@@ -232,6 +232,27 @@ This runs the actual built AChrix executable with the same synthetic database id
 Use `ACHRIX_TEST_HTTPS=browser` instead of `check` with an available Playwright/Chromium runtime (the optional `ACHRIX_TEST_PLAYWRIGHT_MODULE` selects the installed Playwright module; `PLAYWRIGHT_BROWSERS_PATH` may select its matching browser binaries). The shell runs the repository-owned browser script against the actual disposable fixture in the same job, pinning its generated test certificate. The journey includes actual native navigation, RTL/mobile, scoped sessions and logout, all three creation forms, interrupted acknowledgements, remount and exact operation retry after a fresh authorized Accounts read, and retained-state conflict/known failure. The job result and output can be retained and independently inspected against its exact candidate. The shell stops its owned application/proxy and removes the disposable state even on failure. The suite also exercises static publication and the dedicated Theme preview profile below. Qualification is limited to the actual fixture and does not establish universal production hosting support. Do not use synthetic account passwords or test TLS material in an installed product.
 
 
+### Site connections
+
+On an HTTPS site, open **Settings → API and MCP connections**. Access starts disabled. Register a public OAuth client manually or paste its public JSON metadata with `client_id` and `redirect_uris`. Independently verify each exact return URL and its ownership. Do not paste a secret. Registration does not grant access. Each site account reviews the client, resource, callback and permissions after sign-in. Use **Overview → My connections** to revoke pending or active access. Removing a client revokes all its grants on the site. Disabling the feature revokes all site grants and retains registrations.
+
+Let `B` be the exact management URL without its final slash. Use `B/api/openapi.json` for the OpenAPI 3.1 contract and `B/mcp` for stateless MCP Streamable HTTP. Use OAuth authorization code with PKCE S256, the registered client ID, the same exact callback and one resource (`B/api` or `B/mcp`) at authorization and exchange. Follow the advertised authorization endpoint including its existing query. Verify issuer and state on return. Codes expire in five minutes. Exchange once. Reuse invalidates the issued bearer. Tokens last one hour and are confined to the granting account, site, client, resource and permissions.
+
+| Scope | POST under `B/api` or MCP tool | Effect |
+| --- | --- | --- |
+| `content:read` | `content_list`, `content_open` | List by kind and open a current head or exact saved revision. |
+| `draft:write` | `draft_save`, `draft_receipt` | Save and recover the caller’s own committed draft operation. Request read access too when editing an existing head. |
+
+Create with a new content UUID and a null expected head. For edits use the observed revision. Use a fresh operation UUID per change. On uncertain delivery, check the receipt or replay the identical payload with that UUID. Inspect the returned status before treating a save as committed. Publication, Media and Theme access are outside these scopes.
+
+For an external proxy, forward the management binding and three exact discovery paths at its HTTPS origin. For management path `P` (empty for root), use `/.well-known/oauth-authorization-server{P}/oauth` and `/.well-known/oauth-protected-resource{P}/api` and `/.well-known/oauth-protected-resource{P}/mcp`. Preserve the original host, path and HTTPS scheme. The direct profile gives existing published records precedence. Resolve any collision before relying on discovery. Keep other paths, including ACME, independent. Verify discovery before enabling a client on an existing installation.
+
+Run the focused disposable browser and SDK check with the same PostgreSQL prerequisites, Caddy, Playwright Chromium and the TypeScript MCP SDK (tested with 1.32.3) available to Node:
+
+```sh
+ACHRIX_TEST_POSTGRES=1 ACHRIX_TEST_HTTPS=connections scripts/check-postgres.sh
+```
+
 ### Administration workspace
 
 Control administrators can use the sidebar selector to open an enabled site in Control. Shared sign-ins switch through the authenticated site transfer flow, with destination permissions rechecked. Local sign-ins and users with only one available site have no dropdown. The selector uses the published title when available and keeps the address visible. The Control site directory remains available separately.
