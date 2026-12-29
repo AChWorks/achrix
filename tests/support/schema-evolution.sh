@@ -9,7 +9,9 @@ source_app="$app"
 mkdir "$work/evolution"
 git archive HEAD | tar -x -C "$work/evolution"
 for kind in control site; do
-    file="$work/evolution/database/migrations/$kind/0002_physical_probe.rs"
+    step=0002
+    if [[ "$kind" = control ]]; then step=0003; fi
+    file="$work/evolution/database/migrations/$kind/${step}_physical_probe.rs"
     cat >"$file" <<'RS'
 // SPDX-License-Identifier: MPL-2.0
 use laravel::db::Transaction;
@@ -36,7 +38,7 @@ plan() {
 import json,sys
 targets=json.load(sys.stdin)["targets"]
 assert len(targets)==3
-assert all(t["pending"] in ([],["0002_physical_probe"]) for t in targets)
+assert all(t["pending"] in ([],["0002_physical_probe"],["0003_physical_probe"]) for t in targets)
 assert sum(bool(t["pending"]) for t in targets)==int(sys.argv[1])' "$1"
 }
 history() { admin -At -d "${prefix}_$1" -c "SELECT string_agg(batch::text, ',' ORDER BY id) FROM migrations"; }
@@ -62,7 +64,8 @@ migrate "site-pool:$pool_b"
 migrate "site-pool:$pool_a"
 migrate control
 plan 0
-for scope in control a b; do test "$(history "$scope")" = 1,2; done
+test "$(history control)" = 1,1,2
+for scope in a b; do test "$(history "$scope")" = 1,2; done
 "$app" achrix:ready --site "$b"
 expect_failure older-binary "incompatible migration history" "$source_app" achrix:ready
 export ACHRIX_TOPOLOGY_FILE="$work/fresh.json"
@@ -71,7 +74,8 @@ bundle="$work/capture-proof/site.zip"
 restore_old() { "$app" achrix:restore-site --site "$a" --bundle "$bundle" --sha256 "$(sha256sum "$bundle"|cut -d' ' -f1)"; }
 restore_old
 restore_old
-for scope in fresh_control fresh_site; do test "$(history "$scope")" = 1,1; done
+test "$(history fresh_control)" = 1,1,1
+test "$(history fresh_site)" = 1,1
 schema control >"$work/upgraded-control"
 schema fresh_control >"$work/fresh-control"
 schema a >"$work/upgraded-site"

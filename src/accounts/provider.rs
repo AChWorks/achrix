@@ -67,11 +67,15 @@ pub struct Principal {
     scope: Scope,
     installation: Uuid,
     account: Account,
+    pub(super) delegation: Option<super::oauth::Delegation>,
     credential_scope: Scope,
     credential: Credential,
 }
 
 impl Principal {
+    pub(super) fn creation_id(&self) -> &str {
+        &self.account.creation_id
+    }
     pub fn scope(&self) -> Scope {
         self.scope
     }
@@ -242,6 +246,7 @@ async fn principal(
         return Ok(None);
     };
     Ok(Some(Principal {
+        delegation: None,
         scope,
         installation,
         account,
@@ -433,6 +438,7 @@ impl UserProvider for Accounts {
         // Use the credential snapshot whose login matched, so a concurrent
         // credential change never checks an unrelated password.
         Ok(Some(Principal {
+            delegation: None,
             scope,
             installation: installation(),
             account,

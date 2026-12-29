@@ -437,7 +437,7 @@ import json,sys
 p=json.load(open(sys.argv[1]))
 assert p["configured_sites"]==2 and p["registered_sites"]==[]
 assert len(p["targets"])==1 and p["targets"][0]["scope"]=="control"
-assert p["targets"][0]["pending"]==["0001_control_schema"]
+assert p["targets"][0]["pending"]==["0001_control_schema","0002_physical_oauth"]
 assert json.loads(p["targets"][0]["database_identity"])["database"]
 PYTHON
 test "$(admin -At -d "${prefix}_control" -c "SELECT to_regclass('public.migrations') IS NULL")" = t
@@ -475,22 +475,23 @@ test "$(admin -At -d "${prefix}_a" -c "SELECT to_regclass('public.migrations') I
 # The owned schema and exact history commit together. An old or incomplete
 # record must never initiate a historical upgrade or alter retained data.
 test "$(admin -At -d "${prefix}_control" -c 'SELECT identity FROM achrix_ownership')" = "$control"
-test "$(admin -At -d "${prefix}_control" -c 'SELECT migration FROM migrations')" = 0001_control_schema
-admin -d "${prefix}_control" -c "UPDATE migrations SET migration='0001_physical_ownership'" >/dev/null
+control_history=0001_control_schema,0002_physical_oauth
+test "$(admin -At -d "${prefix}_control" -c "SELECT string_agg(migration,',' ORDER BY id) FROM migrations")" = "$control_history"
+admin -d "${prefix}_control" -c "UPDATE migrations SET migration='0001_physical_ownership' WHERE migration='0001_control_schema'" >/dev/null
 expect_failure historical-control-history "incompatible migration history" "$app" achrix:ready
 expect_failure historical-control-migration "incompatible migration history" migrate control
-test "$(admin -At -d "${prefix}_control" -c 'SELECT migration FROM migrations')" = 0001_physical_ownership
+test "$(admin -At -d "${prefix}_control" -c 'SELECT migration FROM migrations ORDER BY id LIMIT 1')" = 0001_physical_ownership
 test "$(admin -At -d "${prefix}_control" -c 'SELECT count(*) FROM sites')" = 0
-admin -d "${prefix}_control" -c "UPDATE migrations SET migration='0001_control_schema'" >/dev/null
+admin -d "${prefix}_control" -c "UPDATE migrations SET migration='0001_control_schema' WHERE migration='0001_physical_ownership'" >/dev/null
 admin -d "${prefix}_control" -c "UPDATE migrations SET batch=2" >/dev/null
 expect_failure invalid-native-batch-readiness "incompatible migration history" "$app" achrix:ready
 expect_failure invalid-native-batch "incompatible migration history" migrate control
-test "$(admin -At -d "${prefix}_control" -c 'SELECT batch FROM migrations')" = 2
+test "$(admin -At -d "${prefix}_control" -c 'SELECT DISTINCT batch FROM migrations')" = 2
 admin -d "${prefix}_control" -c "UPDATE migrations SET batch=1" >/dev/null
 duplicate_id="$(admin -qAt -d "${prefix}_control" -c "INSERT INTO migrations(migration,batch) VALUES ('0001_control_schema',1) RETURNING id")"
 expect_failure duplicate-native-history-readiness "incompatible migration history" "$app" achrix:ready
 expect_failure duplicate-native-history "incompatible migration history" migrate control
-test "$(admin -At -d "${prefix}_control" -c 'SELECT count(*) FROM migrations')" = 2
+test "$(admin -At -d "${prefix}_control" -c 'SELECT count(*) FROM migrations')" = 3
 admin -d "${prefix}_control" -c "DELETE FROM migrations WHERE id=$duplicate_id" >/dev/null
 admin -d "${prefix}_control" -c "ALTER TABLE public.site_placement_moves RENAME COLUMN review_digest TO review_digest_missing" >/dev/null
 expect_failure missing-placement-history-column "Incompatible Control" "$app" achrix:ready
@@ -554,10 +555,10 @@ admin -d "${prefix}_b" -c "DELETE FROM site_enrollments WHERE site_id='$a'" >/de
 expect_failure site-migration-cannot-select-control "database connection \`control\` isn't defined" env ACHRIX_MIGRATION_TARGET="site-pool:$pool_a" "$app" migrate --database control --force
 for scope in control a b; do
     expected=0001_site_schema; target="site-pool:$pool_a"
-    if [[ "$scope" = control ]]; then expected=0001_control_schema; target=control; elif [[ "$scope" = b ]]; then target="site-pool:$pool_b"; fi
+    if [[ "$scope" = control ]]; then expected="$control_history"; target=control; elif [[ "$scope" = b ]]; then target="site-pool:$pool_b"; fi
     migrate "$target"
-    test "$(admin -At -d "${prefix}_$scope" -c 'SELECT migration FROM migrations')" = "$expected"
-    test "$(admin -At -d "${prefix}_$scope" -c 'SELECT batch FROM migrations')" = 1
+    test "$(admin -At -d "${prefix}_$scope" -c "SELECT string_agg(migration,',' ORDER BY id) FROM migrations")" = "$expected"
+    test "$(admin -At -d "${prefix}_$scope" -c 'SELECT DISTINCT batch FROM migrations')" = 1
 done
 test "$(admin -At -d "${prefix}_a" -c 'SELECT identity FROM achrix_ownership')" = "$pool_a"
 test "$(admin -At -d "${prefix}_b" -c 'SELECT identity FROM achrix_ownership')" = "$pool_b"
@@ -792,6 +793,7 @@ if [[ "${ACHRIX_TEST_PUBLICATION_GROWTH:-}" = 1 ]]; then
 fi
 cargo test --locked --test web_management postgres_web_management -- --ignored --nocapture
 cargo test --locked --test web_management postgres_themes -- --ignored --nocapture
+cargo test --locked --test accounts postgres_oauth -- --ignored --nocapture
 # Model loss of the derived discovery locator;
 # no authoritative membership or credential is removed.
 admin -d "${prefix}_control" -c 'DELETE FROM shared_site_candidates' >/dev/null
@@ -945,6 +947,7 @@ cargo test --locked --test web_management postgres_editorial_publication -- --ig
 cargo test --locked --test web_management postgres_archive_dependencies -- --ignored --nocapture
 cargo test --locked --test web_management postgres_web_management -- --ignored --nocapture
 cargo test --locked --test web_management postgres_themes -- --ignored --nocapture
+cargo test --locked --test accounts postgres_oauth -- --ignored --nocapture
 test "$(admin -At -d "${prefix}_mixed_dedicated" -c "SELECT jsonb_build_array((SELECT to_jsonb(e) FROM site_enrollments e),(SELECT to_jsonb(a) FROM account_identity a),(SELECT to_jsonb(p) FROM publication_state p),(SELECT count(*) FROM accounts),(SELECT count(*) FROM editorial_content),(SELECT count(*) FROM media_sources),(SELECT count(*) FROM themes))")" = "$dedicated_before"
 test "$(admin -At -d "${prefix}_mixed_shared" -c "SELECT count(DISTINCT site_id) FROM editorial_content")" = 2
 "$app" achrix:ready --site "$c"
