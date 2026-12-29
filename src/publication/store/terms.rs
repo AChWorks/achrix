@@ -742,3 +742,166 @@ fn page_path(base: &str, n: i32) -> String {
 fn owner(id: &str, n: i32) -> String {
     format!("taxonomy:{id}:{n}")
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::editorial::document::Rendered;
+
+    fn term(id: &str, parent: Option<&str>) -> Term {
+        Term {
+            id: id.into(),
+            revision_id: format!("r-{id}"),
+            kind: "category".into(),
+            name: format!("Name <{id}>"),
+            parent_id: parent.map(str::to_owned),
+            slug: id.into(),
+            description: String::new(),
+            seo_title: String::new(),
+            seo_description: String::new(),
+            image_id: None,
+            image_revision: None,
+            retired: false,
+            replacement_id: None,
+            noindex: false,
+        }
+    }
+
+    #[test]
+    fn published_paths_follow_replacements_and_ancestors_without_rewriting_history() -> Result<()> {
+        let binding = Binding::parse("https://example.test/blog")?;
+        let mut projection = Projection::default();
+        for row in [
+            term("root", None),
+            term("child", Some("root")),
+            Term {
+                retired: true,
+                replacement_id: Some("child".into()),
+                ..term("merged", None)
+            },
+            Term {
+                retired: true,
+                ..term("removed", None)
+            },
+            Term {
+                kind: "tag".into(),
+                ..term("topic", None)
+            },
+        ] {
+            projection
+                .paths
+                .insert(row.id.clone(), row.path(&binding, &Settings::default())?);
+            projection.graph.0.insert(row.id.clone(), row);
+        }
+        let graph = &projection.graph;
+        assert_eq!(
+            graph
+                .path("merged")?
+                .into_iter()
+                .map(|t| t.id.as_str())
+                .collect::<Vec<_>>(),
+            ["child", "root"]
+        );
+        assert!(graph.path("removed")?.is_empty());
+        assert!(graph.path("draft-only").is_err());
+        assert_eq!(
+            graph.descendants(&Ids::from(["root".into()])),
+            Ids::from(["root".into(), "child".into(), "merged".into()])
+        );
+        projection.selected.insert(
+            "post".into(),
+            ["merged", "child", "topic", "removed"]
+                .into_iter()
+                .map(|id| Member {
+                    revision_id: "post".into(),
+                    term_id: id.into(),
+                    is_primary: id == "merged",
+                    selected: true,
+                })
+                .collect(),
+        );
+        let mut body = Rendered {
+            content: "<p>Text</p>".into(),
+            ..Default::default()
+        };
+        projection.decorate(&binding, "post", &mut body)?;
+        assert!(
+            body.content
+                .contains("https://example.test/blog/category/root")
+        );
+        assert!(body.content.contains("https://example.test/blog/tag/topic"));
+        assert_eq!(body.content.matches("Name &lt;child&gt;").count(), 1);
+        assert!(body.content.contains("<p>Text</p>"));
+        assert!(!body.content.contains("merged") && !body.content.contains("removed"));
+        projection.graph.0.get_mut("root").unwrap().parent_id = Some("child".into());
+        assert!(projection.graph.path("child").is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn public_path_uses_binding_and_manual_slug_independent_of_ancestry() -> Result<()> {
+        let binding = Binding::parse("https://example.test/news")?;
+        let settings = Settings {
+            category_prefix: "subjects/tech".into(),
+            ..Default::default()
+        };
+        let mut row = term("example", Some("root"));
+        row.slug = "آموزش/tools".into();
+        let base = row.path(&binding, &settings)?;
+        assert!(base.starts_with("/news/subjects/tech/%"));
+        assert!(base.ends_with("/tools"));
+        row.parent_id = None;
+        assert_eq!(row.path(&binding, &settings)?, base);
+        assert_eq!(page_path(&base, 1), base);
+        assert_eq!(page_path(&base, 2), format!("{base}/page/2"));
+        row.slug = "../outside".into();
+        assert!(row.path(&binding, &settings).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn archive_renders_escaped_public_metadata_and_separate_discovery_policy() -> Result<()> {
+        let binding = Binding::parse("https://example.test/blog")?;
+        let mut theme = Theme::builtin();
+        theme.sources.body=r#"<main data-list="{{ page.kind }}" data-number="{{ page.taxonomy.number }}">{{ body }}</main>"#.into();
+        let settings = Settings::default();
+        let presentation = render::Presentation::new(&binding, &settings, Some(theme))?;
+        let info = render::TaxonomyArchive {
+            id: "one",
+            kind: "tag",
+            name: "A & B",
+            description: "<script>test</script>",
+            seo_title: "Topic",
+            seo_description: "An & example",
+            noindex: true,
+            image: Some("https://example.test/blog/image.png"),
+            breadcrumbs: vec![settings::NavLink {
+                label: "<Home>".into(),
+                href: "https://example.test/blog/".into(),
+            }],
+            number: 1,
+        };
+        let canonical = "https://example.test/blog/tag/example";
+        let html = String::from_utf8(render::collection_page(
+            "Topic",
+            canonical,
+            &[],
+            &[],
+            &presentation,
+            false,
+            Some(&info),
+        )?)
+        .unwrap();
+        assert!(html.contains(r#"<meta name="robots" content="noindex">"#));
+        assert!(html.contains(r#"<meta name="description" content="An &amp; example">"#));
+        assert!(
+            html.contains(r#"<link rel="canonical" href="https://example.test/blog/tag/example">"#)
+        );
+        assert!(html.contains(r#"<main data-list="tag" data-number="1">"#));
+        assert!(html.contains("<h1>A &amp; B</h1>"));
+        assert!(html.contains(r#"<img alt="" src="https://example.test/blog/image.png">"#));
+        assert!(html.contains("&lt;script&gt;test&lt;/script&gt;"));
+        assert!(html.contains("&lt;Home&gt;"));
+        Ok(())
+    }
+}
