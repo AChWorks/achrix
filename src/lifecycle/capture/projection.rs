@@ -78,6 +78,24 @@ pub(super) async fn inspect(connection: &Connection) -> Result<Vec<Relation>> {
             "Portable projection requires the exact native site context function",
         ));
     }
+    // Independent partial indexes have no pg_constraint row. Qualify
+    // the live schema separately so existing capture hashes stay portable.
+    let indexes_valid = connection.query(r"
+        SELECT count(*) = 2 FROM pg_index i
+        JOIN (VALUES
+          ('public.editorial_one_edit_lock',
+           'CREATE UNIQUE INDEX editorial_one_edit_lock ON public.editorial_edit_locks USING btree (site_id, content_id) WHERE (released_at IS NULL)'),
+          ('public.publication_one_prepared',
+           'CREATE UNIQUE INDEX publication_one_prepared ON public.publication_operations USING btree (site_id) WHERE (state = ''prepared''::text)')
+        ) AS required(name, definition) ON i.indexrelid=to_regclass(required.name)
+        WHERE i.indisunique AND i.indisvalid AND i.indisready AND i.indislive
+          AND pg_get_indexdef(i.indexrelid)=required.definition
+    ").scalar::<bool>().await?;
+    if indexes_valid != Some(true) {
+        return Err(Error::msg(
+            "Missing or changed portable unique index for editorial locks or prepared publication",
+        ));
+    }
     let rows: Vec<ObservedRelation> = connection.query(r#"
         SELECT c.relname::text AS name,
             jsonb_build_object(

@@ -1283,6 +1283,48 @@ def publish_launcher(directory):
     sync_dir(path.parent)
 
 
+def recovery_stages(directory, expected):
+    """Identify only admitted recovery files, including interrupted no-replace links."""
+    stage = directory.with_name(".recover-" + directory.name)
+    candidates = {}
+    folders = []
+    if os.path.lexists(stage):
+        protected_root_directory(stage)
+        require(not stage.stat().st_mode & 0o077, "Recovery stage is not private")
+        folders.append(stage)
+        if os.path.lexists(stage / "tools"):
+            protected_root_directory(stage / "tools")
+            folders.append(stage / "tools")
+        for folder in folders:
+            for item in folder.iterdir():
+                if item in folders:
+                    continue
+                target = directory / item.relative_to(stage)
+                require(target in expected, "Unexpected operator recovery file")
+                info = protected_root_artifact(item).stat()
+                with item.open("rb") as stream:
+                    require(hashlib.file_digest(stream, "sha256").hexdigest() == expected[target]
+                            and info.st_nlink == (2 if os.path.lexists(target) and item.samefile(target) else 1),
+                            "Unrecognized recovery staging identity")
+                candidates[target] = item
+    # Launcher staging is on its own filesystem. A name alone never
+    # proves ownership. Only a matching second link can be reconciled.
+    if os.path.lexists(OPERATOR) and protected_root_artifact(OPERATOR).stat().st_nlink == 2:
+        for item in OPERATOR.parent.glob(f".{directory.name}-*"):
+            if stat.S_ISREG(item.lstat().st_mode) and item.samefile(OPERATOR):
+                candidates[OPERATOR] = item
+    return stage, candidates, folders
+
+
+def discard_recovery_stages(candidates, folders):
+    for item in candidates.values():
+        item.unlink()
+        sync_dir(item.parent)
+    for folder in reversed(folders):
+        folder.rmdir()
+        sync_dir(folder.parent)
+
+
 def recover_operator(github, channel, tag, target):
     """Repair only missing files under the retained installation lock."""
     require(os.geteuid() == 0, "Operator recovery requires an authorized root operator")
@@ -1312,6 +1354,7 @@ def recover_operator(github, channel, tag, target):
         protected_root_directory(OPERATOR.parent)
         expected = {archive: selection.sha256, receipt: record["receipt"], OPERATOR: record["launcher"]}
         expected.update({tools / Path(n).name: digest for n, digest in record["tools"].items()})
+        admitted, candidates, folders = recovery_stages(directory, expected)
         missing = []
         for path, digest in expected.items():
             if not os.path.lexists(path):
@@ -1319,10 +1362,16 @@ def recover_operator(github, channel, tag, target):
                 continue
             info = protected_root_artifact(path).stat()
             with path.open("rb") as stream:
-                require(info.st_nlink == 1 and (path != OPERATOR or stat.S_IMODE(info.st_mode) == 0o755)
+                alias = candidates.get(path)
+                links = 2 if alias and alias.samefile(path) else 1
+                require(info.st_nlink == links and (path != OPERATOR or stat.S_IMODE(info.st_mode) == 0o755)
                         and hashlib.file_digest(stream, "sha256").hexdigest() == digest,
                         f"Retained operator file changed: {path.name}")
-        require(missing, "No missing operator files to recover")
+        require(missing or candidates or folders, "No missing operator files to recover")
+        discard_recovery_stages(candidates, folders)
+        if not missing:
+            print("Verified interrupted operator recovery. Reopen the installer to continue.")
+            return {"state": "operator-recovered", "installation": state["installation"]}
 
         # Admit the entire replacement set before linking even one missing file.
         installer_selection(github, channel, tag, native, state)
@@ -1337,16 +1386,21 @@ def recover_operator(github, channel, tag, target):
             directory.mkdir(mode=0o700, exist_ok=True)
             sync_dir(directory.parent)
             tools.mkdir(mode=0o700, exist_ok=True)
+            # Publish a known stage only after verifying its complete inventory.
+            stage.rename(admitted)
+            sync_dir(admitted.parent)
             for path in missing:
                 if path == OPERATOR:
                     continue
-                candidate = stage / path.relative_to(directory)
+                candidate = admitted / path.relative_to(directory)
                 os.link(candidate, path)
                 candidate.unlink()
             sync_dir(tools)
             sync_dir(directory)
             if OPERATOR in missing:
                 publish_launcher(directory)
+            _, candidates, folders = recovery_stages(directory, expected)
+            discard_recovery_stages(candidates, folders)
         print("Recovered missing operator files. Reopen the installer to continue.")
         return {"state": "operator-recovered", "installation": state["installation"]}
 

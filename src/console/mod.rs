@@ -157,11 +157,25 @@ async fn restore_site(
     #[arg(long)] bundle: std::path::PathBuf,
     #[arg(long)] sha256: String,
     #[arg(long)] expected_review: Option<String>,
+    #[arg(long)] check_cancel: bool,
     #[arg(long)] plan: bool,
     #[arg(long)] json: bool,
     console: &mut Console,
 ) -> laravel::Result<()> {
     let site = parse_id(&site)?;
+    if check_cancel {
+        if plan {
+            return Err(laravel::Error::msg(
+                "Select either review or cancellation proof",
+            ));
+        }
+        let digest = expected_review
+            .as_deref()
+            .ok_or_else(|| laravel::Error::msg("Cancellation requires the retained review"))?;
+        let proof = crate::lifecycle::capture::check_cancel(site, bundle, sha256, digest).await?;
+        println!("{proof}");
+        return Ok(());
+    }
     if plan {
         let review = crate::lifecycle::capture::review_restore(site, bundle, sha256).await?;
         println!("{}", serde_json::to_string_pretty(&review)?);

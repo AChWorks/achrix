@@ -1150,7 +1150,9 @@ class Installation:
         path = path.absolute()
         require(bool(path.name), "Select a bundle file")
         if kind == "capture":
-            path = path.parent.resolve(strict=True) / path.name
+            # A retained intent must remain reviewable and cancellable even
+            # if its output directory was removed during the drain.
+            path = path.parent.resolve() / path.name
             require(not path.is_relative_to(self.releases) and path not in
                     (self.pending, self.last, self.config_file, self.current, self.unit_path, self.root / ".host.lock"),
                     "Capture output must not occupy owned host artifact or transition metadata")
@@ -1202,9 +1204,13 @@ class Installation:
                     self.maintenance_idle()
                     # Only a native observation of the still-empty target
                     # permits abandoning intent. Never roll back an import.
-                    review = json.loads(self.native(tree, *args, "--plan", capture=True).stdout)
-                    require(review["review_digest"] == receipt["review"]["review_digest"]
-                            and review["phase"] == "empty" and not receipt.get("result"),
+                    retained = receipt["review"]
+                    review = json.loads(self.native(tree, *args, "--check-cancel", "--expected-review",
+                                                    retained["review_digest"], capture=True).stdout)
+                    require(review["review_digest"] == retained["review_digest"]
+                            and review["phase"] == retained["phase"] == "empty"
+                            and review["pool_pending_migrations"] == retained["pool_pending_migrations"]
+                            and not receipt.get("result"),
                             "Restore has committed or target changed; retry the exact restore, not cancellation")
                 self.finish_site_operation(receipt, timeout, "cancelled")
                 return
@@ -1233,6 +1239,8 @@ class Installation:
                 return
             require(pending, f"Retained {kind} has no verified result; inspect status")
         require(mode != "cancel", f"No exact pending {kind} to cancel")
+        if kind == "capture":
+            require(path.parent.is_dir(), "Capture output parent directory is missing")
         review = json.loads(self.native(tree, *args, "--plan", capture=True).stdout)
         if kind == "capture":
             require(review["site"] == site and review["source_installation"] == self.config["installation"]

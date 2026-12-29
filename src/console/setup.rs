@@ -24,6 +24,8 @@ struct Observed {
     account_state: InitialAccountState,
     control_database: String,
     site_database: String,
+    control_identity: String,
+    site_identity: String,
 }
 
 impl Observed {
@@ -97,6 +99,8 @@ impl Observed {
         let result = Self {
             control_database: database_name(Scope::Control).await?,
             site_database: database_name(scope).await?,
+            control_identity: ownership::physical_identity(&db::connection("control")?).await?,
+            site_identity: ownership::physical_identity(&connection).await?,
             control,
             site,
             inventory,
@@ -534,6 +538,7 @@ async fn migrate(
     context: &SetupContext,
     topology: &Topology,
     scope: Scope,
+    identity: &str,
     console: &mut Console,
 ) -> Result<()> {
     let target = match scope {
@@ -552,7 +557,9 @@ async fn migrate(
         target.key()
     };
     console.step(format!("{label}: applying migrations"));
-    if let Err(error) = lifecycle::migrate_physical(context, topology, target, None, false).await {
+    if let Err(error) =
+        lifecycle::migrate_physical(context, topology, target, Some(identity), false).await
+    {
         if !normal {
             return Err(error);
         }
@@ -747,17 +754,24 @@ async fn setup(
     // acquires it itself. Each mutation is serialized. Reentry observes
     // durable native state; there is no cross-database transaction.
     drop(lock);
-    for (target, progress) in [(Scope::Control, &observed.control), (scope, &observed.site)] {
+    for (target, progress, identity) in [
+        (
+            Scope::Control,
+            &observed.control,
+            &observed.control_identity,
+        ),
+        (scope, &observed.site, &observed.site_identity),
+    ] {
         if !progress.ready() {
             ensure_topology(context, topology)?;
-            migrate(context, topology, target, console).await?;
+            migrate(context, topology, target, identity, console).await?;
         }
     }
     let _lock = lifecycle::lock(&context.topology_path)?;
     ensure_topology(context, topology)?;
     let current = Observed::read(topology, id).await?;
-    if current.control_database != observed.control_database
-        || current.site_database != observed.site_database
+    if current.control_identity != observed.control_identity
+        || current.site_identity != observed.site_identity
     {
         return Err(Error::msg(
             "Database targets changed since review. Run setup again.",

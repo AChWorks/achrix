@@ -26,7 +26,7 @@ mod projection;
 mod relocation;
 mod restore;
 pub(crate) use relocation::{move_site_placement, review_move};
-pub(crate) use restore::{restore, review as review_restore};
+pub(crate) use restore::{check_cancel, restore, review as review_restore};
 
 const FORMAT: &str = "achrix-site-capture-v7";
 const DATABASE: &str = "site.dump";

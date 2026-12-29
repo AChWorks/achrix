@@ -169,6 +169,49 @@ class RetainedOperatorTests(unittest.TestCase):
         for path, original in retained.items():
             self.assertEqual((path.stat().st_ino, path.read_bytes()), original)
 
+    def test_operator_reentry_after_unacknowledged_link(self):
+        self.deploy()
+        directory = self.source.operator_directory(self.state)
+        real_link = os.link
+        for target in (directory / NAME, directory / "tools/install-host.py", self.command):
+            with self.subTest(path=target.name):
+                target.unlink()
+                def interrupt(src, dst, **options):
+                    real_link(src, dst, **options)
+                    if dst == target:
+                        os._exit(73)
+                pid = os.fork()
+                if pid == 0:
+                    try:
+                        with patch.object(os, "link", interrupt):
+                            self.source.recover_operator(self.api, "development", None, None)
+                    finally:
+                        os._exit(1)
+                self.assertEqual(os.waitstatus_to_exitcode(os.waitpid(pid, 0)[1]), 73)
+                self.assertEqual(target.stat().st_nlink, 2)
+                inode = target.stat().st_ino
+                self.source.recover_operator(self.api, "development", None, None)
+                self.assertEqual((target.stat().st_ino, target.stat().st_nlink), (inode, 1))
+                self.host.operator_files(self.state)
+
+    def test_recovery_preserves_unproven_links_and_files(self):
+        self.deploy()
+        directory = self.source.operator_directory(self.state)
+        target = directory / NAME
+        unrelated = self.root / "other"
+        os.link(target, unrelated)
+        with self.assertRaisesRegex(ValueError, "file changed"):
+            self.source.recover_operator(self.api, "development", None, None)
+        self.assertTrue(unrelated.samefile(target))
+        unrelated.unlink()
+        stage = self.root / (".recover-" + directory.name)
+        stage.mkdir(mode=0o700)
+        unexpected = stage / "other"
+        unexpected.write_bytes(b"unrelated")
+        with self.assertRaisesRegex(ValueError, "Unexpected operator recovery file"):
+            self.source.recover_operator(self.api, "development", None, None)
+        self.assertEqual(unexpected.read_bytes(), b"unrelated")
+
     def test_recovery_refuses_conflicts_before_publication(self):
         self.deploy()
         directory = self.source.operator_directory(self.state)
@@ -384,7 +427,7 @@ class NativeRecoveryTests(unittest.TestCase):
             with self.subTest(kind=kind):
                 target = {"output": str(path)} if kind == "capture" else {"bundle": str(path), "sha256": self.digest}
                 record = dict(kind=kind, operation_id=op, site=site, candidate=self.digest,
-                              configuration={}, review={"review_digest": self.digest, "phase": "empty"},
+                              configuration={}, review={"review_digest": self.digest, "phase": "empty", "pool_pending_migrations": []},
                               resume_service=True, phase="prepared", **target)
                 host.write_json(installation.pending, record)
                 def native(tree, *args, **kwargs):

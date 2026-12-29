@@ -323,6 +323,8 @@ impl RootStage {
 
     fn install(self) -> Result<()> {
         if self.retained {
+            // A prior rename can be visible after its parent sync failed.
+            File::open(self.target.parent().expect("validated parent"))?.sync_all()?;
             return Ok(());
         }
         if fs::read_dir(&self.target)?.next().transpose()?.is_some() {
@@ -808,14 +810,22 @@ fn publication_reader_lease(root: &Path) -> Result<File> {
     Ok(readers)
 }
 
-pub(crate) async fn review(site: Uuid, bundle: PathBuf, expected: String) -> Result<RestorePlan> {
-    if expected.len() != 64
-        || !expected
-            .bytes()
-            .all(|c| c.is_ascii_digit() || (b'a'..=b'f').contains(&c))
-    {
-        return Err(Error::msg("Expected the exact trusted capture SHA-256"));
-    }
+struct Destination {
+    installation: Uuid,
+    private_root: PathBuf,
+    media: crate::media::placement::Target,
+    publication_root: Option<PathBuf>,
+    database_identity: String,
+    control_database_identity: String,
+    review_digest: String,
+    current: Option<ownership::RestoreReceipt>,
+    progress: migrations::Progress,
+    enrolled: bool,
+}
+
+// Bind the target independently of source availability. Cancellation
+// reuses the canonical path recorded at review without reopening it.
+async fn destination(site: Uuid, bundle: &Path, expected: &str) -> Result<Destination> {
     let config = laravel::config();
     let topology = config.section::<Topology>();
     let installation = topology.identity(Scope::Control);
@@ -829,8 +839,6 @@ pub(crate) async fn review(site: Uuid, bundle: PathBuf, expected: String) -> Res
     let private_root = topology.private_root(site, &config.app.public_path(""))?;
     let media = crate::media::placement::target(topology, site).await?;
     let publication_root = topology.publication_root(site, &config.app.public_path(""))?;
-    // The exact input is an existing file, never a member of a replaced root.
-    let bundle = bundle.canonicalize()?;
     if bundle.starts_with(&private_root)
         || bundle.starts_with(&media.root)
         || publication_root
@@ -843,6 +851,109 @@ pub(crate) async fn review(site: Uuid, bundle: PathBuf, expected: String) -> Res
     }
     let connection = database_connection(scope)?;
     let current = ownership::restore_receipt(&connection, site).await?;
+    let (progress, enrolled) = ownership::inspect_site_preparation(
+        &connection,
+        topology,
+        site,
+        false,
+        true,
+        ownership::INITIAL_PLACEMENT_EPOCH,
+    )
+    .await?;
+    inspect_root(&private_root, current.is_some())?;
+    if media.external() && media.root.exists() {
+        inspect_root(&media.root, current.is_some())?;
+    }
+    if let Some(root) = &publication_root {
+        inspect_root(root, current.is_some())?;
+        // Observe reader ownership without keeping a lease across review.
+        // Execution acquires and retains the lease before any restore effect.
+        drop(publication_reader_lease(root)?);
+    }
+    let database_identity = ownership::physical_identity(&connection).await?;
+    let control_database_identity =
+        ownership::physical_identity(&db::connection("control")?).await?;
+    let review_digest = digest::bytes(&serde_json::to_vec(&(
+        topology.revision(),
+        site,
+        installation,
+        &bundle,
+        &expected,
+        &database_identity,
+        &control_database_identity,
+        &private_root,
+        &media,
+        &publication_root,
+    ))?);
+    Ok(Destination {
+        installation,
+        private_root,
+        media,
+        publication_root,
+        database_identity,
+        control_database_identity,
+        review_digest,
+        current,
+        progress,
+        enrolled,
+    })
+}
+
+pub(crate) async fn check_cancel(
+    site: Uuid,
+    bundle: PathBuf,
+    expected: String,
+    review: &str,
+) -> Result<serde_json::Value> {
+    let config = laravel::config();
+    let context = config
+        .get::<RestoreContext>()
+        .ok_or_else(|| Error::msg("Run cancellation through the offline restore command"))?;
+    let path = &context.0.topology_path;
+    let _runtime = lifecycle::runtime_lease(path, true)?;
+    let _lock = lifecycle::lock(path)?;
+    if Topology::load(path)?.revision() != config.section::<Topology>().revision() {
+        return Err(Error::msg(
+            "Protected topology changed; review the destination again",
+        ));
+    }
+    let target = destination(site, &bundle, &expected).await?;
+    if target.current.is_some() || target.enrolled || target.review_digest != review {
+        return Err(Error::msg(
+            "Restore has committed or target changed; retry the exact restore",
+        ));
+    }
+    Ok(
+        serde_json::json!({"phase":"empty", "review_digest": target.review_digest,
+        "pool_pending_migrations": target.progress.pending()}),
+    )
+}
+
+pub(crate) async fn review(site: Uuid, bundle: PathBuf, expected: String) -> Result<RestorePlan> {
+    if expected.len() != 64
+        || !expected
+            .bytes()
+            .all(|c| c.is_ascii_digit() || (b'a'..=b'f').contains(&c))
+    {
+        return Err(Error::msg("Expected the exact trusted capture SHA-256"));
+    }
+    let bundle = bundle.canonicalize()?;
+    let Destination {
+        installation,
+        private_root,
+        media,
+        publication_root,
+        database_identity,
+        control_database_identity,
+        review_digest,
+        current,
+        progress,
+        enrolled,
+    } = destination(site, &bundle, &expected).await?;
+    let config = laravel::config();
+    let topology = config.section::<Topology>();
+    let scope = Scope::Site(site);
+    let connection = database_connection(scope)?;
     let path = bundle.clone();
     let sha = expected.clone();
     let (input, manifest) = task::spawn_blocking(move || -> Result<_> {
@@ -873,15 +984,6 @@ pub(crate) async fn review(site: Uuid, bundle: PathBuf, expected: String) -> Res
         }
         "empty"
     };
-    let (progress, enrolled) = ownership::inspect_site_preparation(
-        &connection,
-        topology,
-        site,
-        false,
-        true,
-        ownership::INITIAL_PLACEMENT_EPOCH,
-    )
-    .await?;
     if enrolled != (phase != "empty") || (enrolled && !progress.ready()) {
         return Err(Error::msg(
             "Restore target has unrelated or incomplete retained enrollment",
@@ -903,31 +1005,6 @@ pub(crate) async fn review(site: Uuid, bundle: PathBuf, expected: String) -> Res
             &config.app.base_path,
         )?;
     }
-    inspect_root(&private_root, phase != "empty")?;
-    if media.external() && media.root.exists() {
-        inspect_root(&media.root, phase != "empty")?;
-    }
-    if let Some(root) = &publication_root {
-        inspect_root(root, phase != "empty")?;
-        // Observe reader ownership without keeping a lease across review.
-        // Execution acquires and retains the lease before any restore effect.
-        drop(publication_reader_lease(root)?);
-    }
-    let database_identity = ownership::physical_identity(&connection).await?;
-    let control_database_identity =
-        ownership::physical_identity(&db::connection("control")?).await?;
-    let review_digest = digest::bytes(&serde_json::to_vec(&(
-        topology.revision(),
-        site,
-        installation,
-        &bundle,
-        &expected,
-        &database_identity,
-        &control_database_identity,
-        &private_root,
-        &media,
-        &publication_root,
-    ))?);
     Ok(RestorePlan {
         site,
         installation,
