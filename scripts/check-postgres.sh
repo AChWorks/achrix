@@ -748,6 +748,21 @@ if (( $(admin -At -d postgres -c "SHOW server_version_num") >= 170000 )); then
     expect_failure runtime-cluster-maintain "independent restricted PostgreSQL login" "$app" achrix:ready --site "$a"
     admin -d postgres -c "REVOKE pg_maintain FROM $role" >/dev/null
 fi
+# A valid policy must be present and unique, even if a second policy is restrictive.
+admin -d "${prefix}_a" -c 'CREATE POLICY fixture_extra ON accounts AS RESTRICTIVE USING (false)' >/dev/null
+expect_failure runtime-extra-policy "grants or RLS policy coverage differ" "$app" achrix:ready --site "$a"
+ordinary_runtime_refusal "grants or RLS policy coverage differ"
+admin -d "${prefix}_a" -c 'DROP POLICY fixture_extra ON accounts; DROP POLICY site_authority ON accounts' >/dev/null
+expect_failure runtime-missing-policy "grants or RLS policy coverage differ" "$app" achrix:ready --site "$a"
+admin -d "${prefix}_a" -c 'CREATE POLICY site_authority ON accounts USING (site_id=public.achrix_current_site()) WITH CHECK (site_id=public.achrix_current_site())' >/dev/null
+# An additional definer routine is forbidden only when the runtime can execute it.
+admin -d "${prefix}_a" -c "CREATE FUNCTION public.fixture_constant() RETURNS int LANGUAGE sql SECURITY DEFINER SET search_path=pg_catalog AS 'SELECT 1'; REVOKE EXECUTE ON FUNCTION public.fixture_constant() FROM PUBLIC" >/dev/null
+"$app" achrix:ready --site "$a"
+admin -d "${prefix}_a" -c "GRANT EXECUTE ON FUNCTION public.fixture_constant() TO $role" >/dev/null
+expect_failure runtime-extra-definer "grants or RLS policy coverage differ" "$app" achrix:ready --site "$a"
+ordinary_runtime_refusal "grants or RLS policy coverage differ"
+admin -d "${prefix}_a" -c 'DROP FUNCTION public.fixture_constant()' >/dev/null
+"$app" achrix:ready --site "$a"
 # Inherited effective privileges are subject to exactly the same checks.
 grant_role="${prefix}_drift_grants"
 admin -d postgres -c "CREATE ROLE $grant_role; GRANT $grant_role TO $role" >/dev/null
