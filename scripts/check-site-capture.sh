@@ -330,8 +330,9 @@ test "$(admin -At -d "$new_site" -c "SELECT to_regclass('achrix_ownership') IS N
 test -z "$(ls -A "$d/destination/private")"
 expect_failure restore-stale-review "Restore review changed" "$app" achrix:restore-site --site "$SITE_A" --bundle "$d/site.zip" --sha256 "$sha" --expected-review "$(printf '%064d' 0)"
 # The adapter may lose access to the bundle while the service is stopped.
+cancel_digest="$(printf '%s' "$restore_plan" | python3 -c 'import json,sys; print(json.load(sys.stdin)["cancellation_digest"])')"
 cancel_check() {
-    "$app" achrix:restore-site --site "$SITE_A" --bundle "$d/site.zip" --sha256 "$sha" --expected-review "$restore_review" --check-cancel
+    "$app" achrix:restore-site --site "$SITE_A" --bundle "$d/site.zip" --sha256 "$sha" --expected-review "$cancel_digest" --check-cancel
 }
 mv "$d/site.zip" "$d/unavailable.zip"
 touch "$d/destination/private/drift"
@@ -339,6 +340,10 @@ expect_failure cancel-drift "not empty" cancel_check
 rm "$d/destination/private/drift"
 cancel_check
 test "$(admin -At -d "$new_site" -c "SELECT to_regclass('achrix_ownership') IS NULL")" = t
+# Commit just the first durable private Media assignment, as reserve()
+# does before the migration child starts. A retry must still be possible.
+admin -d "$new_control" -c "INSERT INTO site_media_placements(site_id,epoch) VALUES ('$SITE_A',1)"
+expect_failure cancel-after-reserve "Restore has committed" cancel_check
 mv "$d/unavailable.zip" "$d/site.zip"
 # An enrolled destination reader blocks restore before the database
 # transaction, using the same directory lease as the actual static adapter.

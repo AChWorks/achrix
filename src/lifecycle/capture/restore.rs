@@ -750,6 +750,7 @@ pub(crate) struct RestorePlan {
     database_identity: String,
     control_database_identity: String,
     review_digest: String,
+    cancellation_digest: String,
     phase: &'static str,
     pool_pending_migrations: Vec<&'static str>,
     #[serde(skip)]
@@ -817,6 +818,7 @@ struct Destination {
     publication_root: Option<PathBuf>,
     database_identity: String,
     control_database_identity: String,
+    cancellation_digest: String,
     review_digest: String,
     current: Option<ownership::RestoreReceipt>,
     progress: migrations::Progress,
@@ -885,6 +887,14 @@ async fn destination(site: Uuid, bundle: &Path, expected: &str) -> Result<Destin
         &media,
         &publication_root,
     ))?);
+    // Ordinary retries must survive our own preparation. Cancellation
+    // additionally requires the pre-effect migration and reservation state.
+    let reservation = crate::media::placement::reservation_state(topology, site, &media).await?;
+    let cancellation_digest = digest::bytes(&serde_json::to_vec(&(
+        &review_digest,
+        progress.pending(),
+        reservation,
+    ))?);
     Ok(Destination {
         installation,
         private_root,
@@ -893,6 +903,7 @@ async fn destination(site: Uuid, bundle: &Path, expected: &str) -> Result<Destin
         database_identity,
         control_database_identity,
         review_digest,
+        cancellation_digest,
         current,
         progress,
         enrolled,
@@ -918,7 +929,7 @@ pub(crate) async fn check_cancel(
         ));
     }
     let target = destination(site, &bundle, &expected).await?;
-    if target.current.is_some() || target.enrolled || target.review_digest != review {
+    if target.current.is_some() || target.enrolled || target.cancellation_digest != review {
         return Err(Error::msg(
             "Restore has committed or target changed; retry the exact restore",
         ));
@@ -946,6 +957,7 @@ pub(crate) async fn review(site: Uuid, bundle: PathBuf, expected: String) -> Res
         database_identity,
         control_database_identity,
         review_digest,
+        cancellation_digest,
         current,
         progress,
         enrolled,
@@ -1020,6 +1032,7 @@ pub(crate) async fn review(site: Uuid, bundle: PathBuf, expected: String) -> Res
         database_identity,
         control_database_identity,
         review_digest,
+        cancellation_digest,
         phase,
         pool_pending_migrations: progress.pending().to_vec(),
         input,

@@ -29,13 +29,13 @@ struct Marker {
     reuse_domain: Option<Uuid>,
 }
 
-#[derive(Clone, Debug, Eq, PartialEq, db::FromRow)]
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, db::FromRow)]
 struct Assignment {
     pool: Option<String>,
     epoch: i64,
 }
 
-#[derive(Clone, Debug, Eq, PartialEq, db::FromRow)]
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, db::FromRow)]
 struct Claim {
     instance: String,
     placement: String,
@@ -258,6 +258,31 @@ pub(crate) async fn target(topology: &Topology, site: Uuid) -> Result<Target> {
         root: path,
         pool: Some(pool),
     })
+}
+
+/// Distinguish a proposed destination from an identical-looking
+/// reservation already committed by an interrupted restore.
+pub(crate) async fn reservation_state(
+    topology: &Topology,
+    site: Uuid,
+    target: &Target,
+) -> Result<String> {
+    let control = db::connection("control")?;
+    let assignment = assigned(&control, site).await?;
+    let external = if let Some(pool) = target.pool {
+        let root = pool_root(topology, pool)?;
+        Some((
+            claimed(&control, pool).await?,
+            read_marker(&root, topology, pool)?,
+            root.join("sites").try_exists()?,
+            target.root.try_exists()?,
+        ))
+    } else {
+        None
+    };
+    Ok(crate::digest::bytes(&serde_json::to_vec(&(
+        assignment, external,
+    ))?))
 }
 
 /// Retain the physical pool/initial site assignment before a separate

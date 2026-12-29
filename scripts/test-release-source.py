@@ -204,6 +204,12 @@ class RetainedOperatorTests(unittest.TestCase):
             self.source.recover_operator(self.api, "development", None, None)
         self.assertTrue(unrelated.samefile(target))
         unrelated.unlink()
+        backup = self.root / f".{directory.name}-backup"
+        os.link(self.command, backup)
+        with self.assertRaisesRegex(ValueError, "file changed"):
+            self.source.recover_operator(self.api, "development", None, None)
+        self.assertTrue(backup.samefile(self.command))
+        backup.unlink()
         stage = self.root / (".recover-" + directory.name)
         stage.mkdir(mode=0o700)
         unexpected = stage / "other"
@@ -427,7 +433,7 @@ class NativeRecoveryTests(unittest.TestCase):
             with self.subTest(kind=kind):
                 target = {"output": str(path)} if kind == "capture" else {"bundle": str(path), "sha256": self.digest}
                 record = dict(kind=kind, operation_id=op, site=site, candidate=self.digest,
-                              configuration={}, review={"review_digest": self.digest, "phase": "empty", "pool_pending_migrations": []},
+                              configuration={}, review={"review_digest": self.digest, "cancellation_digest": self.digest, "phase": "empty", "pool_pending_migrations": []},
                               resume_service=True, phase="prepared", **target)
                 host.write_json(installation.pending, record)
                 def native(tree, *args, **kwargs):

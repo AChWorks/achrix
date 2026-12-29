@@ -1206,7 +1206,7 @@ class Installation:
                     # permits abandoning intent. Never roll back an import.
                     retained = receipt["review"]
                     review = json.loads(self.native(tree, *args, "--check-cancel", "--expected-review",
-                                                    retained["review_digest"], capture=True).stdout)
+                                                    retained["cancellation_digest"], capture=True).stdout)
                     require(review["review_digest"] == retained["review_digest"]
                             and review["phase"] == retained["phase"] == "empty"
                             and review["pool_pending_migrations"] == retained["pool_pending_migrations"]

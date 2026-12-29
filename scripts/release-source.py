@@ -1267,19 +1267,28 @@ def launcher_bytes(directory):
             script.partition(b"\n")[2])
 
 
-def publish_launcher(directory):
+def publish_launcher(directory, *, recovery=False):
     path = OPERATOR
     protected_root_directory(path.parent)
-    with tempfile.NamedTemporaryFile(dir=path.parent, prefix=f".{directory.name}-", delete=False) as out:
+    parent = path.parent
+    if recovery:
+        parent = path.parent / (".recover-launcher-" + directory.name)
+        parent.mkdir(mode=0o700)
+        sync_dir(path.parent)
+    with tempfile.NamedTemporaryFile(dir=parent, prefix=f".{directory.name}-", delete=False) as out:
         temp = Path(out.name)
         try:
             out.write(launcher_bytes(directory))
             out.flush()
             os.fchmod(out.fileno(), 0o755)
             os.fsync(out.fileno())
+            if recovery:
+                sync_dir(parent)
             os.link(temp, path)  # Atomic no-replace, including dangling links.
         finally:
             temp.unlink(missing_ok=True)
+            if recovery:
+                parent.rmdir()
     sync_dir(path.parent)
 
 
@@ -1307,12 +1316,24 @@ def recovery_stages(directory, expected):
                             and info.st_nlink == (2 if os.path.lexists(target) and item.samefile(target) else 1),
                             "Unrecognized recovery staging identity")
                 candidates[target] = item
-    # Launcher staging is on its own filesystem. A name alone never
-    # proves ownership. Only a matching second link can be reconciled.
-    if os.path.lexists(OPERATOR) and protected_root_artifact(OPERATOR).stat().st_nlink == 2:
-        for item in OPERATOR.parent.glob(f".{directory.name}-*"):
-            if stat.S_ISREG(item.lstat().st_mode) and item.samefile(OPERATOR):
-                candidates[OPERATOR] = item
+    # Only this private namespace is reserved for interrupted launcher
+    # publication. Never adopt operator-created siblings of the launcher.
+    launcher = OPERATOR.parent / (".recover-launcher-" + directory.name)
+    if os.path.lexists(launcher):
+        protected_root_directory(launcher)
+        files = list(launcher.iterdir())
+        require(not launcher.stat().st_mode & 0o077 and len(files) <= 1,
+                "Unexpected launcher recovery inventory")
+        folders.append(launcher)
+        for item in files:
+            info = protected_root_artifact(item).stat()
+            with item.open("rb") as stream:
+                require(item.name.startswith(f".{directory.name}-")
+                        and stat.S_IMODE(info.st_mode) == 0o755
+                        and hashlib.file_digest(stream, "sha256").hexdigest() == expected[OPERATOR]
+                        and info.st_nlink == (2 if os.path.lexists(OPERATOR) and item.samefile(OPERATOR) else 1),
+                        "Unrecognized launcher recovery staging identity")
+            candidates[OPERATOR] = item
     return stage, candidates, folders
 
 
@@ -1398,7 +1419,7 @@ def recover_operator(github, channel, tag, target):
             sync_dir(tools)
             sync_dir(directory)
             if OPERATOR in missing:
-                publish_launcher(directory)
+                publish_launcher(directory, recovery=True)
             _, candidates, folders = recovery_stages(directory, expected)
             discard_recovery_stages(candidates, folders)
         print("Recovered missing operator files. Reopen the installer to continue.")
