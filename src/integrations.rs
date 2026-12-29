@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MPL-2.0
 //! Bearer-only transports. Neither protocol can construct a browser identity.
+use crate::schedule as sched;
 use crate::{
     accounts::oauth::operations::*,
     accounts::oauth::{self, Access, Channel, Destination, SiteAccess},
@@ -145,7 +146,7 @@ fn problem(error: laravel::Error) -> String {
     if status == 409
         && matches!(
             error.to_string().as_str(),
-            "taxonomy_head_conflict"
+            "schedule_conflict" | "taxonomy_head_conflict"
                 | "taxonomy_slug_conflict"
                 | "taxonomy_operation_conflict"
                 | "taxonomy_not_published"
@@ -175,7 +176,7 @@ fn problem(error: laravel::Error) -> String {
                 | "invalid_content_route"
                 | "invalid_content_status"
                 | "invalid_content_title_or_description"
-                | "invalid_identity"
+                | "invalid_schedule" | "invalid_schedule_time" | "invalid_identity"
                 | "invalid_page_size"
                 | "unsupported_document_version"
                 | "unsupported_document_structure"
@@ -346,6 +347,12 @@ operations! {
     taxonomy_publish(activation::Publish)->publication::Applied,"taxonomy:publish","Activate reviewed taxonomy changes only. Retry with identical operation ID and preconditions.";
     taxonomy_publish_receipt(activation::Lookup)->Receipt<publication::Applied>,"taxonomy:publish","Recover the result of a taxonomy activation by this connection.";
     }
+    schedule_list(sched::List)->sched::Page,"content:read content:publish","List upcoming and unresolved posts or query a schedule_id including terminal states. Returns the site zone.";
+    schedule_zones(sched::ZoneList)->sched::Zones,"content:publish","List supported time zones.";
+    schedule_timezone(sched::SetZone)->sched::Zone,"content:publish","Set the site zone for future scheduling. Existing instants stay fixed.";
+    schedule_save(sched::Save)->sched::Schedule,"content:publish","Schedule the saved head of a post once. Pass expected_schedule to replace an existing schedule. Retry with the same operation UUID.";
+    schedule_cancel(sched::Cancel)->sched::Schedule,"content:publish","Cancel a pending schedule by its current ID.";
+    schedule_publish_now(sched::PublishNow)->sched::Schedule,"content:publish","Publish the scheduled revision immediately. Query schedule_list by schedule_id if processing.";
     content_list(List)->store::Page<store::Summary>, "content:read","List content by kind, optionally filtering by search text or status.";
     content_open(Open)->store::Revision,"content:read","Read one revision or the current head.";
     draft_save(Save)->store::SaveOutcome,"draft:write","Save a draft without publishing. Use a new UUID per operation. Replay the same operation on uncertain delivery.";

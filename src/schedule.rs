@@ -83,14 +83,14 @@ macro_rules! entrypoints {
         $(impl $input{
             pub(crate) async fn run(self,a:SiteAccess<'_>)->Result<$output>{
                 let (actor,site)=a.schedule_target();
-                self.execute(actor,site).await
+                self.handle(actor,site).await
             }
         })+
         pub(crate) async fn panel(actor:&Principal,site:Uuid,name:&str,input:Value)->Result<Value>{
             match name{
                 $(stringify!($op)=>{
                     let body:$input=serde_json::from_value(input).map_err(|_|invalid("invalid_schedule"))?;
-                    Ok(serde_json::to_value(body.execute(actor,site).await?)?)
+                    Ok(serde_json::to_value(body.handle(actor,site).await?)?)
                 })+
                 _=>Err(laravel::abort(404))
             }
@@ -118,7 +118,7 @@ async fn zone(conn:&db::Connection,site:&str)->Result<String>{
 }
 
 impl ZoneList{
-    async fn execute(self,actor:&Principal,site:Uuid)->Result<Zones>{
+    async fn handle(self,actor:&Principal,site:Uuid)->Result<Zones>{
         authorize(actor,site).await?;
         #[derive(db::FromRow)] struct Name{name:String}
         let zones:Vec<Name>=db::connection("control")?.query(
@@ -152,7 +152,7 @@ async fn rows(conn:&db::Connection,site:&str,content:Option<&str>,schedule:Optio
        ORDER BY scheduled_at,id LIMIT 26"#).select_as().await
 }
 impl List{
-    async fn execute(self,actor:&Principal,site:Uuid)->Result<Page>{
+    async fn handle(self,actor:&Principal,site:Uuid)->Result<Page>{
         authorize(actor,site).await?;
         accounts::authorize_site(actor,site,SiteCapability::ReadContent).await?;
         let conn=db::connection("control")?;
@@ -164,6 +164,136 @@ impl List{
         let next=if items.len()>25{items.pop();items.last().map(|s|s.schedule_id.clone())}else{None};
         titles(actor,site,&mut items).await?;
         Ok(Page{time_zone,items,next})
+    }
+}
+
+
+#[derive(Serialize)]
+enum Command{Zone(SetZone),Save(Save),Cancel(Cancel),Now(PublishNow)}
+macro_rules! mutation{
+    ($ty:ident,$kind:ident,$output:ident) => {
+        impl $ty{
+            async fn handle(self,actor:&Principal,site:Uuid)->Result<$output>{
+                let key=id(&self.operation_id)?;
+                let result=Command::$kind(self).write(actor,site,key).await?;
+                Ok(serde_json::from_value(result)?)
+            }
+        }
+    }
+}
+mutation!(SetZone,Zone,Zone);
+mutation!(Save,Save,Schedule);
+mutation!(Cancel,Cancel,Schedule);
+mutation!(PublishNow,Now,Schedule);
+
+async fn one(conn:&db::Connection,key:&str,item:&str)->Result<Schedule>{
+    rows(conn,key,None,Some(item),None).await?.pop().ok_or_else(conflict)
+}
+
+async fn check_post(actor:&Principal,site:Uuid,content:&str,revision:&str)->Result<()>{
+    let valid=accounts::read_site(actor,site,SiteCapability::PublishContent,async |conn|{
+        db::query!(conn,"SELECT EXISTS(SELECT 1 FROM editorial_content e
+            LEFT JOIN publication_content p ON p.content_id=e.id
+            WHERE e.kind='post' AND e.id={content}::uuid AND e.head_revision={revision}::uuid
+            AND p.active_revision IS DISTINCT FROM {revision}::uuid
+            AND (p.dirty IS NOT TRUE OR p.intended_revision={revision}::uuid))")
+        .scalar::<bool>().await
+    }).await?;
+    if valid!=Some(true){return Err(conflict())}
+    Ok(())
+}
+
+fn bad_time()->Error{invalid("invalid_schedule_time")}
+fn local_minute(local:&str)->Result<()>{
+    use laravel::time::civil::DateTime;
+    const FORMAT:&str="%Y-%m-%dT%H:%M";
+    if local.len()!=16 || DateTime::strptime(FORMAT,local).map_err(|_|bad_time())?.strftime(FORMAT).to_string()!=local || local.starts_with("0000"){
+        return Err(bad_time())
+    }
+    Ok(())
+}
+async fn cancel(conn:&db::Connection,key:&str,content:&str,item:&str)->Result<()>{
+    db::query!(conn,"UPDATE scheduled_posts SET state='cancelled',next_check=NULL
+      WHERE id={item}::uuid AND site_id={key}::uuid AND content_id={content}::uuid
+      AND state IN ('scheduled','attention') RETURNING true").scalar::<bool>().await?.ok_or_else(conflict)?;
+    Ok(())
+}
+impl Command{
+    async fn write(&self,actor:&Principal,site:Uuid,op:String)->Result<Value>{
+        authorize(actor,site).await?;
+        let key=site.to_string();
+        let caller=accounts::site_actor_key(actor);
+        let digest=crate::digest::bytes(&serde_json::to_vec(self)?);
+        let (result,claimed)=Data::registered(Scope::Control).await?.transaction(async |conn,_|{
+            #[derive(db::FromRow)] struct Receipt{request_digest:String,result:Value}
+            let prior:Option<Receipt>=db::query!(conn,"SELECT request_digest,result FROM schedule_receipts
+                WHERE site_id={key}::uuid AND actor_key={caller} AND operation_id={op}::uuid").select_one_as().await?;
+            if let Some(prior)=prior{
+                if prior.request_digest!=digest{return Err(conflict())}
+                return Ok((prior.result,false))
+            }
+            let result=self.change(conn,actor,site,&key).await?;
+            db::query!(conn,"INSERT INTO schedule_receipts(site_id,actor_key,operation_id,request_digest,result)
+                VALUES({key}::uuid,{caller},{op}::uuid,{digest},{result}::jsonb)").statement().await?;
+            Ok((result,true))
+        }).await?;
+        if let Self::Now(v)=self{
+            let item=id(&v.expected_schedule)?;
+            if claimed{runner::execute(&item).await?;}
+            return Ok(serde_json::to_value(one(&db::connection("control")?,&key,&item).await?)?)
+        }
+        Ok(result)
+    }
+    async fn change(&self,conn:&db::Connection,actor:&Principal,site:Uuid,key:&str)->Result<Value>{
+        let current=zone(conn,key).await?;
+        let authority=serde_json::to_value(ScheduledAuthority::of(actor))?;
+        let attempt=Uuid::new_v4().to_string();
+        let item=match self{
+            Self::Zone(v)=>{
+                if current!=v.expected_zone{return Err(conflict())}
+                let tz=&v.time_zone;
+                db::query!(conn,"UPDATE sites SET publication_zone={tz} WHERE id={key}::uuid
+                    AND EXISTS(SELECT 1 FROM pg_timezone_names WHERE name={tz} AND name NOT LIKE 'posix/%' AND name NOT LIKE 'right/%')
+                    RETURNING true").scalar::<bool>().await?.ok_or_else(bad_time)?;
+                return Ok(json!({"time_zone":tz}))
+            }
+            Self::Save(v)=>{
+                if current!=v.time_zone{return Err(conflict())}
+                let content=id(&v.content_id)?;
+                let revision=id(&v.revision_id)?;
+                let local=&v.local_time;
+                local_minute(local)?;
+                check_post(actor,site,&content,&revision).await?;
+                if let Some(old)=&v.expected_schedule{cancel(conn,key,&content,&id(old)?).await?;}
+                let item=Uuid::new_v4().to_string();
+                let inserted=db::query!(conn,"WITH t AS (SELECT {local}::text::timestamp AT TIME ZONE {current} AS instant)
+                    INSERT INTO scheduled_posts(id,site_id,content_id,revision_id,scheduled_at,local_time,time_zone,authority,attempt_id,data_epoch,state,next_check)
+                    SELECT {item}::uuid,s.id,{content}::uuid,{revision}::uuid,t.instant,{local},{current},{authority}::jsonb,{attempt}::uuid,s.data_epoch,'scheduled',t.instant
+                    FROM sites s CROSS JOIN t WHERE s.id={key}::uuid AND t.instant>clock_timestamp()
+                    AND t.instant AT TIME ZONE {current}={local}::text::timestamp
+                    ON CONFLICT DO NOTHING RETURNING true").scalar::<bool>().await?;
+                if inserted.is_none(){
+                    if rows(conn,key,Some(&content),None,None).await?.is_empty(){return Err(bad_time())}
+                    return Err(conflict())
+                }
+                item
+            }
+            Self::Cancel(v)=>{
+                let item=id(&v.expected_schedule)?;
+                cancel(conn,key,&id(&v.content_id)?,&item).await?;
+                item
+            }
+            Self::Now(v)=>{
+                let item=id(&v.expected_schedule)?;
+                let content=id(&v.content_id)?;
+                db::query!(conn,"UPDATE scheduled_posts SET state='processing',next_check=clock_timestamp()+interval '60 seconds',
+                    authority={authority}::jsonb,attempt_id={attempt}::uuid,conditions=NULL,error=NULL
+                    WHERE id={item}::uuid AND site_id={key}::uuid AND content_id={content}::uuid AND state IN ('scheduled','attention')
+                    RETURNING true").scalar::<bool>().await?.ok_or_else(conflict)?;
+                item
+            }
+        };
+        Ok(serde_json::to_value(one(conn,key,&item).await?)?)
     }
 }
 

@@ -29,7 +29,7 @@ pub fn configure_serving(
     topology: Topology,
     topology_path: PathBuf,
 ) -> laravel::Result<ApplicationBuilder> {
-    configure_inner(env, topology.serving(), None, false, topology_path, None)
+    configure_inner(env, topology.serving(), None, false, topology_path, None).map(|builder|builder.booted(|_|async{crate::schedule::start();}))
 }
 
 pub fn configure_scoped_maintenance(
