@@ -438,12 +438,24 @@ unset GUIDED_TOPOLOGY_FILE GUIDED_EXPANDED_TOPOLOGY_FILE
 "$app" --build-info
 # Native host planning must not initialize an unregistered site or Control.
 "$app" achrix:host-plan >"$work/initial-host-plan.json"
-python3 - "$work/initial-host-plan.json" <<'PYTHON'
+# Compare the native plan and persisted ledger to the exact source files.
+# The same ordered inputs drive the managed and forward-migration fixtures.
+migration_names() {
+    local LC_ALL=C file
+    for file in database/migrations/"$1"/*.rs; do
+        test -f "$file" || return 1
+        basename "$file" .rs
+    done
+}
+control_history="$(migration_names control | paste -sd, -)"
+site_history="$(migration_names site | paste -sd, -)"
+export ACHRIX_TEST_CONTROL_HISTORY="$control_history"
+python3 - "$work/initial-host-plan.json" "$control_history" <<'PYTHON'
 import json,sys
 p=json.load(open(sys.argv[1]))
 assert p["configured_sites"]==2 and p["registered_sites"]==[]
 assert len(p["targets"])==1 and p["targets"][0]["scope"]=="control"
-assert p["targets"][0]["pending"]==["0001_control_schema","0002_physical_oauth","0003_physical_consent","0004_physical_oauth_owners","0005_physical_operation_grants"]
+assert p["targets"][0]["pending"]==sys.argv[2].split(",")
 assert json.loads(p["targets"][0]["database_identity"])["database"]
 PYTHON
 test "$(admin -At -d "${prefix}_control" -c "SELECT to_regclass('public.migrations') IS NULL")" = t
@@ -481,7 +493,6 @@ test "$(admin -At -d "${prefix}_a" -c "SELECT to_regclass('public.migrations') I
 # The owned schema and exact history commit together. An old or incomplete
 # record must never initiate a historical upgrade or alter retained data.
 test "$(admin -At -d "${prefix}_control" -c 'SELECT identity FROM achrix_ownership')" = "$control"
-control_history=0001_control_schema,0002_physical_oauth,0003_physical_consent,0004_physical_oauth_owners,0005_physical_operation_grants
 test "$(admin -At -d "${prefix}_control" -c "SELECT string_agg(migration,',' ORDER BY id) FROM migrations")" = "$control_history"
 admin -d "${prefix}_control" -c "UPDATE migrations SET migration='0001_physical_ownership' WHERE migration='0001_control_schema'" >/dev/null
 expect_failure historical-control-history "incompatible migration history" "$app" achrix:ready
@@ -497,7 +508,7 @@ admin -d "${prefix}_control" -c "UPDATE migrations SET batch=1" >/dev/null
 duplicate_id="$(admin -qAt -d "${prefix}_control" -c "INSERT INTO migrations(migration,batch) VALUES ('0001_control_schema',1) RETURNING id")"
 expect_failure duplicate-native-history-readiness "incompatible migration history" "$app" achrix:ready
 expect_failure duplicate-native-history "incompatible migration history" migrate control
-test "$(admin -At -d "${prefix}_control" -c 'SELECT count(*) FROM migrations')" = 6
+test "$(admin -At -d "${prefix}_control" -c "SELECT string_agg(migration,',' ORDER BY id) FROM migrations")" = "$control_history,0001_control_schema"
 admin -d "${prefix}_control" -c "DELETE FROM migrations WHERE id=$duplicate_id" >/dev/null
 admin -d "${prefix}_control" -c "ALTER TABLE public.site_placement_moves RENAME COLUMN review_digest TO review_digest_missing" >/dev/null
 expect_failure missing-placement-history-column "Incompatible Control" "$app" achrix:ready
@@ -560,7 +571,7 @@ expect_failure wrong-enrollment-before-registration "Physical site enrollment do
 admin -d "${prefix}_b" -c "DELETE FROM site_enrollments WHERE site_id='$a'" >/dev/null
 expect_failure site-migration-cannot-select-control "database connection \`control\` isn't defined" env ACHRIX_MIGRATION_TARGET="site-pool:$pool_a" "$app" migrate --database control --force
 for scope in control a b; do
-    expected=0001_site_schema; target="site-pool:$pool_a"
+    expected="$site_history"; target="site-pool:$pool_a"
     if [[ "$scope" = control ]]; then expected="$control_history"; target=control; elif [[ "$scope" = b ]]; then target="site-pool:$pool_b"; fi
     migrate "$target"
     test "$(admin -At -d "${prefix}_$scope" -c "SELECT string_agg(migration,',' ORDER BY id) FROM migrations")" = "$expected"
@@ -1000,7 +1011,7 @@ fi
 )
 
 if [[ "${ACHRIX_TEST_EVOLUTION:-}" = 1 ]]; then
-    # Last on the original disposable databases. The one-step build must not
+    # Last on the original disposable databases. The original build must not
     # serve a database after the fixture extension has committed.
     ( source tests/support/schema-evolution.sh )
 fi

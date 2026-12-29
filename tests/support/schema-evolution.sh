@@ -8,10 +8,12 @@ source_app="$app"
 # An archive of the candidate keeps test migrations out of production builds.
 mkdir "$work/evolution"
 git archive HEAD | tar -x -C "$work/evolution"
+declare -A probe
 for kind in control site; do
-    step=0002
-    if [[ "$kind" = control ]]; then step=0003; fi
-    file="$work/evolution/database/migrations/$kind/${step}_physical_probe.rs"
+    files=("$work/evolution/database/migrations/$kind/"*.rs)
+    printf -v "probe[$kind]" '%04d_physical_probe' "$((${#files[@]} + 1))"
+    file="$work/evolution/database/migrations/$kind/${probe[$kind]}.rs"
+    test ! -e "$file"
     cat >"$file" <<'RS'
 // SPDX-License-Identifier: MPL-2.0
 use laravel::db::Transaction;
@@ -37,11 +39,21 @@ plan() {
     "$app" achrix:host-plan | python3 -c '
 import json,sys
 targets=json.load(sys.stdin)["targets"]
-assert len(targets)==3
-assert all(t["pending"] in ([],["0002_physical_probe"],["0003_physical_probe"]) for t in targets)
-assert sum(bool(t["pending"]) for t in targets)==int(sys.argv[1])' "$1"
+count,control,site,a,b=sys.argv[1:]
+expected={"control":[control] if int(count)==3 else [],
+          "site-pool:"+a:[site] if int(count)>=2 else [],
+          "site-pool:"+b:[site] if int(count)>=1 else []}
+assert len(targets)==3 and {t["scope"]:t["pending"] for t in targets}==expected' \
+        "$1" "${probe[control]}" "${probe[site]}" "$pool_a" "$pool_b"
 }
-history() { admin -At -d "${prefix}_$1" -c "SELECT string_agg(batch::text, ',' ORDER BY id) FROM migrations"; }
+check_history() {
+    local scope=$1 kind=$2 batch=$3 expected
+    expected="$(migration_names "$kind" | sed 's/$/:1/')"
+    if [[ "$batch" != pending ]]; then
+        expected+=$'\n'"${probe[$kind]}:$batch"
+    fi
+    test "$(admin -At -d "${prefix}_$scope" -c "SELECT migration || ':' || batch FROM migrations ORDER BY id")" = "$expected"
+}
 schema() {
     pg_dump --schema-only --no-owner --no-privileges -d "${prefix}_$1" |
         sed -E '/^\\(un)?restrict /d;s/'"${prefix}_$1"'/FIXTURE/g'
@@ -56,7 +68,7 @@ plan 1
 "$app" achrix:ready --site "$a"
 admin -d "${prefix}_b" -c 'CREATE INDEX evolution_second ON public.achrix_ownership(installation_id)' >/dev/null
 expect_failure interrupted-pool "evolution_second" env ACHRIX_MIGRATION_TARGET="site-pool:$pool_b" "$app" migrate --force
-test "$(history b)" = 1
+check_history b site pending
 test "$(admin -At -d "${prefix}_b" -c "SELECT to_regclass('public.evolution_first') IS NULL")" = t
 admin -d "${prefix}_b" -c 'DROP INDEX public.evolution_second' >/dev/null
 plan 1
@@ -64,8 +76,8 @@ migrate "site-pool:$pool_b"
 migrate "site-pool:$pool_a"
 migrate control
 plan 0
-test "$(history control)" = 1,1,2
-for scope in a b; do test "$(history "$scope")" = 1,2; done
+check_history control control 2
+for scope in a b; do check_history "$scope" site 2; done
 "$app" achrix:ready --site "$b"
 expect_failure older-binary "incompatible migration history" "$source_app" achrix:ready
 export ACHRIX_TOPOLOGY_FILE="$work/fresh.json"
@@ -74,8 +86,8 @@ bundle="$work/capture-proof/site.zip"
 restore_old() { "$app" achrix:restore-site --site "$a" --bundle "$bundle" --sha256 "$(sha256sum "$bundle"|cut -d' ' -f1)"; }
 restore_old
 restore_old
-test "$(history fresh_control)" = 1,1,1
-test "$(history fresh_site)" = 1,1
+check_history fresh_control control 1
+check_history fresh_site site 1
 schema control >"$work/upgraded-control"
 schema fresh_control >"$work/fresh-control"
 schema a >"$work/upgraded-site"

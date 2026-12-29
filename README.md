@@ -43,7 +43,7 @@ npm run build
 cargo build --locked
 ```
 
-See [Contributing](CONTRIBUTING.md) for development and validation requirements. The development source includes [opt-in OAuth connections](docs/operations.md#site-connections) for the HTTP API and MCP, independently per site or across the network through Control. Provider qualification is tracked in [#226](https://github.com/AChWorks/achrix/issues/226).
+See [Contributing](CONTRIBUTING.md) for development and validation requirements. Current source includes [opt-in OAuth connections](docs/operations.md#site-connections) for HTTP/OpenAPI and MCP. Connect one site or enable Control for all current and future active sites. Authorize reading, saving drafts, managing Media, publishing individual posts or pages, editing and previewing Themes, and activating a new or previous Theme revision separately. These features postdate the dev.9 quick start. See [#226](https://github.com/AChWorks/achrix/issues/226) for tested profiles and provider qualification.
 
 ## Documentation
 

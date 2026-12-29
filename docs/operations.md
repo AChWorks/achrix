@@ -209,6 +209,8 @@ The disposable integration profile combines the actual verified management middl
 
 Before Stable, there is no compatibility obligation to historical development schemas or artifacts. Historical qualification is recoverable from its exact Git/release sources. A replacement build must first admit the retained current native schema and protected configuration without mutation. If it refuses an earlier prerelease schema, use the matching old build for separately authorized export or preservation; never reset the retained database or relabel its history. For an explicitly verified compatible current-schema replacement, drain the previous process, retain the topology and application key/session configuration, stage the matching executable/resources, verify readiness and restart/login at the real configured addresses. Use the managed host lifecycle below for its reviewed transition and exact recovery. A binary replacement is not a database rollback.
 
+For a pre-connections installation such as dev.9, review the Control migration plan before updating to current source. Steps 0002–0005 create OAuth storage, separate consent and Control ownership, and associate delegated previews with a connection. They do not enroll clients or turn on access. Existing read and draft grants retain their original scope. Preserve the matching Control database, site data, private files, public generations, application key, configuration and prior build together. For recovery after a committed migration, use the matching database state with the prior build. Do not start it against a newer migration history.
+
 ### Disposable integration checks
 
 Run the actual integration suite after building, against a **disposable** PostgreSQL cluster only. Supply `PGHOST`, `PGPORT`, `PGUSER` and authentication using standard PostgreSQL client configuration; the fixture administrator must be able to create and remove test roles and databases. Set `ACHRIX_TEST_DB_HOST` if the application's TCP endpoint differs from the administration endpoint.
@@ -231,6 +233,12 @@ This runs the actual built AChrix executable with the same synthetic database id
 
 Use `ACHRIX_TEST_HTTPS=browser` instead of `check` with an available Playwright/Chromium runtime (the optional `ACHRIX_TEST_PLAYWRIGHT_MODULE` selects the installed Playwright module; `PLAYWRIGHT_BROWSERS_PATH` may select its matching browser binaries). The shell runs the repository-owned browser script against the actual disposable fixture in the same job, pinning its generated test certificate. The journey includes actual native navigation, RTL/mobile, scoped sessions and logout, all three creation forms, interrupted acknowledgements, remount and exact operation retry after a fresh authorized Accounts read, and retained-state conflict/known failure. The job result and output can be retained and independently inspected against its exact candidate. The shell stops its owned application/proxy and removes the disposable state even on failure. The suite also exercises static publication and the dedicated Theme preview profile below. Qualification is limited to the actual fixture and does not establish universal production hosting support. Do not use synthetic account passwords or test TLS material in an installed product.
 
+
+For a forward migration and recovery rehearsal, use a clean committed checkout with the same disposable database and build prerequisites. The schema probe builds a temporary copy with one additional migration for Control and one for the site pools. It verifies the plan for each target, rollback on interruption, retry, fresh and upgraded schema equivalence, refusal by the older executable, restored Media presence and avatar bytes, and the original administrator login.
+
+```sh
+ACHRIX_TEST_POSTGRES=1 ACHRIX_TEST_CAPTURE=1 ACHRIX_TEST_EVOLUTION=1 scripts/check-postgres.sh
+```
 
 ### Site connections
 
