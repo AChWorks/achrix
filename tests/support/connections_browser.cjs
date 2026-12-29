@@ -48,7 +48,7 @@ async function test(browser,network){
     return response.json()
   }
   const full='content:read draft:write media:manage content:publish theme:author theme:publish taxonomy:manage taxonomy:publish'
-  async function connect(channel,signIn,scope=full){
+  async function connect(channel,signIn,scope=full,credentials=false,beforeExchange){
     const resource=base+'/'+channel
     const metadata=await get('/.well-known/oauth-protected-resource'+prefix+'/'+channel)
     assert.equal(metadata.resource,resource)
@@ -72,14 +72,16 @@ async function test(browser,network){
     const response=new URL(page.url()).searchParams
     assert.equal(response.get('state'),state)
     assert.equal(response.get('iss'),issuer.href)
+    if(beforeExchange)beforeExchange(client_id)
     const token=await fetch(server.token_endpoint,{method:'POST',body:new URLSearchParams({
       grant_type:'authorization_code',client_id,redirect_uri:callback,resource,code:response.get('code'),code_verifier:verifier
     })})
     assert.equal(token.status,200)
     const result=await token.json()
     assert.equal(result.scope,scope)
-    return result.access_token
+    return credentials?result:result.access_token
   }
+  let afterDisconnect
   const api=await connect('api',true)
   const mcp=await connect('mcp',false)
   console.log('PASS: discovery, login continuation, consent and PKCE over TLS')
@@ -268,6 +270,7 @@ async function test(browser,network){
       const id={operation_id:interrupted.operation_id}
       const prepared=(await http(action+'_receipt',id)).receipt
       assert.equal(prepared.state,'prepared')
+      assert.equal(prepared.public_url,null)
       await whilePrepared()
       const recovered=await http(action,interrupted)
       assert.equal(recovered.state,'confirmed')
@@ -317,8 +320,11 @@ async function test(browser,network){
     console.log('PASS: interrupted content recovery preserves same-item withdrawal and isolates sibling edits')
     console.log('PASS: interrupted activation preserves explicit Theme choices and isolates sibling edits')
     console.log('PASS: exact publication, retry and prior Theme activation keep pending content, settings and Theme separate')
+    await require('./editorial_connections.cjs')({spec,tools,client,call,http,request,argsFor,network,draft,source,publish,applied})
     await require('./taxonomy_connections.cjs')({call,http,request,argsFor,network,draft,source,admin})
     await require('./taxonomy_panel.cjs')({page,base,selected,network,button,admin})
+    await require('./schedule_panel.cjs')({page,base,selected,network,button,admin})
+    afterDisconnect=await require('./schedule_connections.cjs')({call,http,request,argsFor,network,draft,admin})
     console.log('PASS: TypeScript MCP and HTTP/OpenAPI draft, replay, lookup isolation, exact head and search')
   }finally{await client.close()}
   await page.goto(network?base+'?view=settings':base)
@@ -328,7 +334,11 @@ async function test(browser,network){
   await page.getByText(base+'/api',{exact:true}).waitFor({state:'hidden'})
   assert.equal((await request('content_list',{kind:'post'})).status,401)
   assert.equal((await fetch(previewUrl)).status,410)
+  await afterDisconnect()
   console.log('PASS: disconnect invalidates the bearer and its preview')
+  const server=await get('/.well-known/oauth-authorization-server'+prefix+'/oauth')
+  await require('./schedule_connections.cjs').legacy({connect,request,argsFor})
+  await require('./refresh.cjs')({connect,base,client_id,server,spec,request,argsFor})
   for(const scope of ['content:read draft:write','media:manage','content:publish','theme:author','theme:publish','taxonomy:manage','taxonomy:publish']){
     const token=await connect('api',false,scope)
     const probe=async(name,input={})=>request(name,argsFor(input),token)
@@ -340,6 +350,8 @@ async function test(browser,network){
     await check('draft:write','draft_receipt',{operation_id:randomUUID()})
     await check('media:manage','media_list')
     await check('content:publish','content_publish_receipt',{operation_id:randomUUID()})
+    await check('content:publish','schedule_zones')
+    assert.equal((await probe('schedule_list')).status,403)
     await check('content:read','taxonomy_list')
     await check('taxonomy:manage','taxonomy_receipt',{operation_id:randomUUID()})
     await check('taxonomy:publish','taxonomy_publish_receipt',{operation_id:randomUUID()})
@@ -366,4 +378,4 @@ async function main(){
   const browser=await chromium.launch({args:['--ignore-certificate-errors-spki-list='+process.env.ACHRIX_TEST_CERT_SPKI]})
   try{await test(browser,true);await test(browser,false)}finally{await browser.close()}
 }
-main().catch(e=>{console.error(e.name, e.stack.split('\n').filter(l=>/connections_browser|taxonomy_panel|taxonomy_connections/.test(l)).map(l=>l.split('/').pop()),String(e.message).split('\n')[0].replace(/\?.*/,'').slice(0,130));process.exitCode=1})
+main().catch(e=>{console.error(e.name, e.stack.split('\n').filter(l=>/connections_browser|taxonomy_panel|taxonomy_connections|editorial_connections|schedule_panel|schedule_connections|refresh.cjs/.test(l)).map(l=>l.split('/').pop()),String(e.message).split('\n')[0].replace(/\?.*/,'').slice(0,130));process.exitCode=1})

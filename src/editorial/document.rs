@@ -3,8 +3,9 @@
 //! but retain the original versioned JSON; a frontend parser must never
 //! silently normalize an unsupported saved document into a replacement.
 use crate::config::topology::parse_id;
+use schemars::{JsonSchema, Schema, SchemaGenerator};
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
+use serde_json::{Value, json};
 use std::{collections::BTreeSet, fmt::Write as _};
 use url::Url;
 
@@ -34,25 +35,27 @@ pub struct MediaRef {
     pub source_revision: String,
 }
 
-#[derive(Debug, Default, Deserialize)]
+#[derive(JsonSchema, Debug, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct DirAttrs {
     #[serde(default)]
     dir: Option<Direction>,
 }
 
-#[derive(Debug, Default, Deserialize)]
+#[derive(JsonSchema, Debug, Default, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct DocumentAttrs {
     dir: Option<Direction>,
     byline: Option<String>,
     featured_image: Option<MediaAttrs>,
+    /// Pages only. Leave unset for a post.
     page_template: Option<String>,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(JsonSchema, Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct HeadingAttrs {
+    #[schemars(range(min = 1, max = 6))]
     level: u8,
     #[serde(default)]
     dir: Option<Direction>,
@@ -62,7 +65,7 @@ fn one() -> i32 {
     1
 }
 
-#[derive(Debug, Default, Deserialize)]
+#[derive(JsonSchema, Debug, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct OrderedAttrs {
     #[serde(default)]
@@ -70,22 +73,27 @@ struct OrderedAttrs {
     #[serde(default = "one")]
     start: i32,
     #[serde(default, rename = "type")]
+    #[schemars(extend("enum" = [null, "1", "a", "A", "i", "I"]))]
     numbering: Option<String>,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(JsonSchema, Debug, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct MediaAttrs {
+    /// Site Media UUID. Adding a new reference requires media:manage.
     media_id: String,
+    /// Exact prepared source_id UUID of that Media item.
     source_revision: String,
     alt: String,
     #[serde(default)]
     dir: Option<Direction>,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(JsonSchema, Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct LinkAttrs {
+    /// Relative URL or an absolute URL with one of the listed schemes.
+    #[schemars(extend("minLength" = 1, "x-allowed-schemes" = LINK_SCHEMES))]
     href: String,
     #[serde(default)]
     target: Option<String>,
@@ -97,11 +105,11 @@ struct LinkAttrs {
     title: Option<String>,
 }
 
-#[derive(Debug, Default, Deserialize)]
+#[derive(JsonSchema, Debug, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct NoAttrs {}
 
-#[derive(Debug, Deserialize)]
+#[derive(JsonSchema, Debug, Deserialize)]
 #[serde(tag = "type", rename_all = "camelCase", deny_unknown_fields)]
 enum Mark {
     Bold {
@@ -117,64 +125,129 @@ enum Mark {
     },
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(JsonSchema, Debug, Deserialize)]
 #[serde(tag = "type", rename_all = "camelCase", deny_unknown_fields)]
 enum Node {
     Doc {
         #[serde(default)]
         attrs: DocumentAttrs,
+        #[schemars(transform = blocks)]
         content: Vec<Node>,
     },
     Paragraph {
         #[serde(default)]
         attrs: DirAttrs,
         #[serde(default)]
+        #[schemars(transform = inline)]
         content: Vec<Node>,
     },
     Heading {
         attrs: HeadingAttrs,
         #[serde(default)]
+        #[schemars(transform = inline)]
         content: Vec<Node>,
     },
     Blockquote {
         #[serde(default)]
         attrs: DirAttrs,
+        #[schemars(transform = blocks)]
         content: Vec<Node>,
     },
     BulletList {
         #[serde(default)]
         attrs: DirAttrs,
+        #[schemars(transform = list)]
         content: Vec<Node>,
     },
     OrderedList {
         attrs: OrderedAttrs,
+        #[schemars(transform = list)]
         content: Vec<Node>,
     },
     ListItem {
         #[serde(default)]
         attrs: DirAttrs,
+        #[schemars(transform = list_item)]
         content: Vec<Node>,
     },
     MediaReference {
         attrs: MediaAttrs,
     },
     Text {
+        #[schemars(extend("minLength" = 1))]
         text: String,
         #[serde(default)]
+        #[schemars(transform = unique_marks)]
         marks: Vec<Mark>,
     },
     HardBreak {
         #[serde(default)]
         attrs: DirAttrs,
         #[serde(default)]
+        #[schemars(transform = unique_marks)]
         marks: Vec<Mark>,
     },
+}
+
+// Derive the wire shape from the actual tagged types. Narrow the recursive
+// Node at each position to the children accepted by validate(). JSON Schema
+// 2020-12 applies these constraints alongside the generated $ref.
+pub(super) fn schema(generator: &mut SchemaGenerator) -> Schema {
+    let mut schema = generator.subschema_for::<Node>();
+    schema.insert("properties".into(), json!({"type":{"const":"doc"}}));
+    schema.insert("examples".into(), json!([super::store::new_document()]));
+    schema
+}
+
+fn children(schema: &mut Schema, allowed: &[&str], minimum: usize) {
+    schema.insert("minItems".into(), json!(minimum));
+    schema.get_mut("items").expect("Node array")["properties"] = json!({"type":{"enum":allowed}});
+}
+fn blocks(schema: &mut Schema) {
+    children(
+        schema,
+        &[
+            "paragraph",
+            "heading",
+            "blockquote",
+            "bulletList",
+            "orderedList",
+            "mediaReference",
+        ],
+        1,
+    );
+}
+fn inline(schema: &mut Schema) {
+    children(schema, &["text", "hardBreak"], 0);
+}
+fn list(schema: &mut Schema) {
+    children(schema, &["listItem"], 1);
+}
+fn list_item(schema: &mut Schema) {
+    blocks(schema);
+    // Keep the recursive items constraint on the first child as well.
+    schema.insert(
+        "allOf".into(),
+        json!([{"prefixItems":[{"properties":{"type":{"const":"paragraph"}}}]}]),
+    );
+}
+fn unique_marks(schema: &mut Schema) {
+    let rules = ["bold", "italic", "link"].map(|kind| {
+        json!({
+            "contains":{"properties":{"type":{"const":kind}}}, "minContains":0, "maxContains":1
+        })
+    });
+    schema.insert("allOf".into(), json!(rules));
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum DocumentError {
     UnsupportedVersion,
     UnsupportedStructure,
+    InvalidHeading,
+    InvalidList,
+    InvalidInline,
+    DuplicateMark,
     InvalidLink,
     InvalidReference,
     MissingRepresentation,
@@ -184,6 +257,10 @@ impl std::fmt::Display for DocumentError {
         f.write_str(match self {
             Self::UnsupportedVersion => "unsupported_document_version",
             Self::UnsupportedStructure => "unsupported_document_structure",
+            Self::InvalidHeading => "invalid_document_heading",
+            Self::InvalidList => "invalid_document_list",
+            Self::InvalidInline => "invalid_document_inline",
+            Self::DuplicateMark => "duplicate_document_mark",
             Self::InvalidLink => "invalid_document_link",
             Self::InvalidReference => "invalid_media_reference",
             Self::MissingRepresentation => "media_representation_unavailable",
@@ -271,15 +348,15 @@ fn text_valid(value: &str) -> bool {
 // The initial Link extension's ordinary web and contact navigation schemes.
 // Relative links are resolved using URL semantics, never concatenated as HTML.
 // Active executable/local-file URLs are not a safe public representation.
+const LINK_SCHEMES: &[&str] = &[
+    "http", "https", "ftp", "ftps", "mailto", "tel", "callto", "sms", "cid", "xmpp",
+];
 fn link_url(base: &Url, href: &str) -> R<Url> {
     if href.is_empty() || href.chars().any(char::is_control) {
         return Err(DocumentError::InvalidLink);
     }
     let url = base.join(href).map_err(|_| DocumentError::InvalidLink)?;
-    if !matches!(
-        url.scheme(),
-        "http" | "https" | "ftp" | "ftps" | "mailto" | "tel" | "callto" | "sms" | "cid" | "xmpp"
-    ) {
+    if !LINK_SCHEMES.contains(&url.scheme()) {
         return Err(DocumentError::InvalidLink);
     }
     Ok(url)
@@ -314,7 +391,7 @@ fn validate_marks(marks: &[Mark]) -> R<()> {
             }
         };
         if !types.insert(kind) {
-            return Err(DocumentError::UnsupportedStructure);
+            return Err(DocumentError::DuplicateMark);
         }
     }
     Ok(())
@@ -373,7 +450,7 @@ fn validate(node: &Node, context: Context, references: &mut BTreeSet<MediaRef>) 
                 .as_deref()
                 .is_some_and(|s| !matches!(s, "1" | "a" | "A" | "i" | "I"))
             {
-                return Err(invalid);
+                return Err(DocumentError::InvalidList);
             }
             children(content, Context::List, references)
         }
@@ -392,6 +469,12 @@ fn validate(node: &Node, context: Context, references: &mut BTreeSet<MediaRef>) 
             validate_marks(marks)
         }
         (Context::Inline, Node::HardBreak { marks, .. }) => validate_marks(marks),
+        (Context::Block, Node::Heading { .. }) => Err(DocumentError::InvalidHeading),
+        (Context::List | Context::FirstItem, _)
+        | (Context::Block, Node::OrderedList { .. } | Node::BulletList { .. }) => {
+            Err(DocumentError::InvalidList)
+        }
+        (Context::Inline, _) => Err(DocumentError::InvalidInline),
         _ => Err(invalid),
     }
 }
@@ -569,7 +652,6 @@ fn render_node(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use serde_json::json;
     #[test]
     fn native_roundtrip_semantics_and_retained_unknowns() {
         let media = "10000000-0000-4000-8000-000000000004";

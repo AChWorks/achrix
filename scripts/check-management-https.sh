@@ -201,6 +201,20 @@ if [[ "$mode" = connections ]]; then
     export ACHRIX_TEST_CERT_SPKI
     ACHRIX_TEST_CERT_SPKI="$(openssl x509 -in "$d/cert.pem" -pubkey -noout | openssl pkey -pubin -outform DER | openssl dgst -sha256 -binary | base64 -w0)"
     NODE_EXTRA_CA_CERTS="$d/cert.pem" node tests/support/connections_browser.cjs
+    # An offline deadline must fire on restart, without any incoming request.
+    stop_app
+    [[ "$FIXTURE_PREFIX" =~ ^achrixt_[0-9a-f]{12}$ ]]
+    control_db="$FIXTURE_PREFIX"_kind_control
+    schedule_id=$(psql -XAtq -v ON_ERROR_STOP=1 -d "$control_db" -c "UPDATE scheduled_posts SET next_check=now(),scheduled_at=now() WHERE state='scheduled' RETURNING id")
+    [[ "$schedule_id" =~ ^[a-f0-9-]{36}$ ]]
+    "$app" serve >"$d/app.log" 2>&1 & app_pid=$!
+    for _ in $(seq 1 30); do
+        state=$(psql -XAtq -v ON_ERROR_STOP=1 -d "$control_db" -c "SELECT state FROM scheduled_posts WHERE id='$schedule_id'")
+        if [[ "$state" = confirmed ]]; then break; fi
+        sleep 1
+    done
+    [[ "$state" = confirmed ]]
+    echo "PASS: no-traffic restart delivered the overdue post"
     exit 0
 fi
 # Check the same first-use guest endpoint diagnostic against the real product,

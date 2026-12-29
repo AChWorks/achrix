@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: MPL-2.0
+import {PostSchedule,PublicationLink} from '../components/post-schedule'
 import {PostTerms,AssignmentSummary} from '../components/post-terms'
 import {sameAssignments,type Assignment} from '../components/term-selection'
 import {type ContentKind, contentForView} from '../components/content-kinds'
@@ -151,6 +152,7 @@ function Editor({p,t}:RequestProps){
     return retained?.direct?.content_id===draft.content_id?retained:null
   })
   const [publishing,setPublishing]=useState(false)
+  const [publishedUrl,setPublishedUrl]=useState<string|null>(null)
   const publishingRef=useRef(false)
   const [saveDiagnostic,setSaveDiagnostic]=useState(restored?.saveDiagnostic||'')
   // Opening an explicit current revision establishes an editing workspace.
@@ -293,7 +295,7 @@ function Editor({p,t}:RequestProps){
   async function reconcile(){if(!pending)return;setBusy(true);try{const receipt=await request<Receipt|null>(action(ctx,'content-receipt',{op:pending.operation_id}),ctx);if(!alive.current)return;if(receipt)await acknowledge(receipt,pending,restoreSource);else setMessage('save_uncertain')}catch(error){if(alive.current)setMessage(failureMessage(error,'save_uncertain'))}finally{if(alive.current)setBusy(false)}}
   async function publish(){
     if(publishingRef.current)return
-    publishingRef.current=true;setPublishing(true);setMessage('')
+    publishingRef.current=true;setPublishing(true);setPublishedUrl(null);setMessage('')
     let operation=retry
     let sent=false
     try{
@@ -312,7 +314,7 @@ function Editor({p,t}:RequestProps){
         operation={operation_id:crypto.randomUUID(),expected_intent:review.expected_intent,expected_generation:review.expected_generation,expected_dependencies:review.expected_dependencies,direct:{content_id:draft.content_id,revision_id:revision}}
       }
       const exact=operation
-      const result=await request<{operation_id:string;state:string}>(action(ctx,'publication-apply'),ctx,exact,()=>{
+      const result=await request<{operation_id:string;state:string;public_url?:string|null}>(action(ctx,'publication-apply'),ctx,exact,()=>{
         if(!alive.current)return false
         const prior=readPublicationRecovery(recoveryKey)
         if(prior&&prior.operation_id!==exact.operation_id)return false
@@ -325,6 +327,7 @@ function Editor({p,t}:RequestProps){
       clearPublicationRecovery(recoveryKey,exact)
       if(!alive.current)return
       setRetry(null)
+      setPublishedUrl(result.state==='confirmed'?result.public_url??null:null)
       setMessage(result.state==='confirmed'?'publication_confirmed':'editor_publish_changed')
       await refreshObservation(draft.content_id,true)
     }catch(error){
@@ -355,6 +358,12 @@ function Editor({p,t}:RequestProps){
         {ctx.can_read&&(!confirmed&&canSave?<button className={secondary} type="button" onClick={async()=>{if(await send({...draft,operation_id:crypto.randomUUID()},null)&&alive.current)setPreviewReady(true)}}><Eye size={16} aria-hidden="true"/>{t('editor_save_preview')}</button>:confirmed?<a className={secondary} target="_blank" rel="noopener" title={t('preview_saved')} href={action(ctx,'content-preview',{content:draft.content_id,revision:confirmed})}>
           <Eye size={16} aria-hidden="true"/>{t('preview_content')}
         </a>:<button className={secondary} type="button" disabled title={t('editor_preview_after_save')}><Eye size={16} aria-hidden="true"/>{t('preview_content')}</button>)}
+        {draft.kind==='post'&&ctx.can_publish&&!historical&&!invalid&&<PostSchedule ctx={ctx} t={t} editor={{
+          content:draft.content_id,title:draft.title,revision:confirmed,dirty,
+          canSave:canSave&&!newerHead,busy:busy||!!pending||publishing||!!retry||(!confirmed&&!canSave),
+          save:async()=>(await send({...draft,operation_id:crypto.randomUUID()},null))?.revision_id??null,
+          refresh:()=>void refreshObservation(draft.content_id,true),
+        }}/>}
         {ctx.can_publish&&!historical&&!invalid&&<button type="button" className={primary} disabled={retry?busy||publishing:!canSave||(!dirty&&!!confirmed&&publication?.active_revision===confirmed)} onClick={()=>void publish()}><Send size={16} aria-hidden="true"/>{t(publishing?'editor_preparing_publication':retry?'retry_exact':publishLabel)}</button>}
       </div>
     </div>
@@ -373,7 +382,7 @@ function Editor({p,t}:RequestProps){
     </ReviewDialog>}
     {dirty&&confirmed&&ctx.can_read&&<p className="admin-muted text-xs">{t('editor_preview_saved_help')}</p>}
     <Feedback message={message} t={t}/>
-    {message==='publication_confirmed'&&<a className="admin-text-link" href={ctx.public_address} target="_blank" rel="noopener noreferrer">{t('nav_view_site')}</a>}
+    {message==='publication_confirmed'&&<PublicationLink url={publishedUrl}/>}
     {saveDiagnostic&&<details className="admin-notice"><summary className="cursor-pointer font-medium">{t('details')}</summary><p className="break-all pt-2" dir="auto">{t(saveDiagnostic)}</p></details>}
     {pending&&<div className={panel+' space-y-2'}><p className="text-sm">{t('uncertain_help')}</p><details><summary className="cursor-pointer text-sm">{t('details')}</summary><p className="break-all text-xs" dir="ltr">{pending.operation_id}</p></details><div className="flex flex-wrap gap-2"><button className={secondary} disabled={busy} onClick={()=>void reconcile()}>{t('inspect_receipt')}</button><button className={primary} disabled={busy} onClick={()=>void send(pending)}>{t('retry_exact')}</button></div></div>}
     {ctx.can_publish&&selectionAlreadySaved&&<div className="admin-notice flex flex-wrap items-center justify-between gap-3">
@@ -475,7 +484,9 @@ function ContentList({p,t}:RequestProps){
     router.visit(address(ctx,{view:p.screen,search:term||null,status:state||null,term_id:termId}),{preserveState:true,preserveScroll:true,replace:typing})
   }
   return <section className="admin-card">
-    <PageActions>{ctx.can_edit&&<Link className={primary} href={address(ctx,{view:p.screen,new:'1'})}><Plus size={17} aria-hidden="true"/>{t(contentForView(p.screen).create)}</Link>}</PageActions>
+    <PageActions>
+      {p.screen==='posts'&&ctx.can_publish&&<PostSchedule ctx={ctx} t={t}/>}
+      {ctx.can_edit&&<Link className={primary} href={address(ctx,{view:p.screen,new:'1'})}><Plus size={17} aria-hidden="true"/>{t(contentForView(p.screen).create)}</Link>}</PageActions>
     {ctx.can_read&&<form role="search" className="admin-filter" onSubmit={event=>{event.preventDefault();applyFilters(event.currentTarget)}}>
       <input ref={searchInput} type="search" dir={search?'auto':undefined} onChange={event=>{
         window.clearTimeout(timer.current)

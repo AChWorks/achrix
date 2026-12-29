@@ -150,7 +150,7 @@ pub async fn unregister(actor: &Principal, owner: Scope, id: &str) -> Result<()>
         .await
 }
 
-fn identity(actor: &Principal) -> String {
+pub(super) fn identity(actor: &Principal) -> String {
     use laravel::auth::Authenticatable;
     let (auth, revision) = (actor.auth_id(), actor.hash_revision());
     digest::bytes(format!("{auth}|{revision}|{}", actor.creation_id()).as_bytes())
@@ -195,7 +195,7 @@ pub(crate) const SCOPES: &[(&str, SiteCapability, &str)] = &[
     (
         "content:publish",
         SiteCapability::PublishContent,
-        "Publish one exact content revision",
+        "Publish a saved revision, schedule posts and manage the site publication time zone",
     ),
     (
         "theme:author",
@@ -332,13 +332,13 @@ pub(crate) async fn review(actor: &Principal, request: &Authorization) -> Result
             .scalar::<bool>().await?.ok_or_else(denied)?;
         db::query!(
             tx,
-            "DELETE FROM oauth_connections WHERE owner_key={key} AND expires_at<=clock_timestamp()"
+            "DELETE FROM oauth_connections WHERE owner_key={key} AND COALESCE(grant_expires_at,expires_at)<=clock_timestamp()"
         )
         .statement()
         .await?;
         db::query!(tx,"INSERT INTO oauth_connections(id,owner_key,client_id,resource,account_id,identity_digest,
-                    scope,redirect_uri,code_digest,challenge,expires_at)
-                SELECT {id}::uuid,s.owner_key,c.client_id,{resource},{account},{identity},{scope},{redirect},NULL,{challenge},clock_timestamp()+interval '5 minutes'
+                    scope,redirect_uri,code_digest,challenge,expires_at,renewable)
+                SELECT {id}::uuid,s.owner_key,c.client_id,{resource},{account},{identity},{scope},{redirect},NULL,{challenge},clock_timestamp()+interval '5 minutes',true
                 FROM oauth_owners s JOIN oauth_clients c USING(owner_key)
                 WHERE s.owner_key={key} AND s.enabled AND c.client_id={client}
                 AND jsonb_exists(c.redirect_uris,{redirect}) RETURNING true").scalar::<bool>().await?.ok_or_else(denied)?;
@@ -393,21 +393,44 @@ pub struct Exchange {
     pub code_verifier: String,
 }
 
+#[derive(Deserialize)]
+pub struct Refresh {
+    pub refresh_token: String,
+    pub client_id: String,
+    pub resource: Option<String>,
+    pub scope: Option<String>,
+}
+
 #[derive(Serialize)]
 pub struct Token {
     pub access_token: String,
     pub token_type: &'static str,
     pub expires_in: i32,
     pub scope: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub refresh_token: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub refresh_token_expires_in: Option<i64>,
 }
 
 #[derive(db::FromRow)]
-struct Code {
+struct AuthorizationGrant {
+    id: String,
     challenge: String,
     used: bool,
     account_id: i64,
     identity_digest: String,
+    resource: String,
     scope: String,
+    renewable: bool,
+}
+
+const ACCESS_MINUTES: i32 = 60;
+
+pub(crate) async fn refresh_minutes(owner: Scope) -> Result<i32> {
+    Ok(crate::sessions::effective_idle_minutes(owner)
+        .await?
+        .max(ACCESS_MINUTES))
 }
 
 pub async fn exchange(owner: Scope, request: &Exchange) -> Result<Token> {
@@ -419,59 +442,146 @@ pub async fn exchange(owner: Scope, request: &Exchange) -> Result<Token> {
         .await?
         .transaction(async |tx| {
             let key = owner.key();
-            let grant: Code = db::query!(
+            let grant: AuthorizationGrant = db::query!(
                 tx,
-                "SELECT challenge,token_digest IS NOT NULL AS used,account_id,identity_digest,scope
+                "SELECT id::text AS id,challenge,token_digest IS NOT NULL AS used,
+                    account_id,identity_digest,resource,scope,renewable
                 FROM oauth_connections WHERE owner_key={key} AND code_digest={hash}
                 AND client_id={client} AND redirect_uri={redirect} AND resource={resource}
-                AND expires_at>clock_timestamp() FOR UPDATE"
+                AND COALESCE(grant_expires_at,expires_at)>clock_timestamp() FOR UPDATE"
             )
             .select_one_as()
             .await?
             .ok_or_else(invalid)?;
-            verify(grant.challenge, &request.code_verifier)?;
-            if grant.used {
-                db::query!(tx, "DELETE FROM oauth_connections WHERE code_digest={hash}")
-                    .statement()
-                    .await?;
-                return Ok(None);
-            }
-            let address = address(owner).await?;
-            if ![Channel::Api, Channel::Mcp]
-                .iter()
-                .any(|c| c.resource(&address) == *resource)
-            {
-                return Err(invalid());
-            }
-            provider::resolve(owner, grant.account_id)
-                .await?
-                .filter(|p| {
-                    valid_account(p, &grant.identity_digest) && can_consent(p, &grant.scope)
-                })
-                .ok_or_else(invalid)?;
-            let access_token = secret()?;
-            let token = digest::bytes(access_token.as_bytes());
-            let expires_in = 3600;
-            db::query!(
-                tx,
-                "UPDATE oauth_connections SET token_digest={token},
-                    expires_at=clock_timestamp()+make_interval(secs=>{expires_in}::int)
-                WHERE code_digest={hash} AND expires_at>clock_timestamp()
-                RETURNING true"
-            )
-            .scalar::<bool>()
-            .await?
-            .ok_or_else(invalid)?;
-            let scope = parse_scope(&grant.scope)?;
-            Ok(Some(Token {
-                access_token,
-                token_type: "Bearer",
-                expires_in,
-                scope,
-            }))
+            verify(grant.challenge.clone(), &request.code_verifier)?;
+            issue(tx, owner, grant, None).await
         })
         .await?
         .ok_or_else(invalid)
+}
+
+pub async fn refresh(owner: Scope, request: &Refresh) -> Result<Token> {
+    let hash = digest::bytes(request.refresh_token.as_bytes());
+    let client = &request.client_id;
+    let key = owner.key();
+    control_connection()
+        .await?
+        .transaction(async |tx| {
+            // The digest-to-connection association is immutable. Lock the
+            // connection, then compare against its current digest, so two
+            // simultaneous uses also detect reuse after the winner commits.
+            let grant: AuthorizationGrant = db::query!(
+                tx,
+                "SELECT g.id::text AS id,g.challenge,g.refresh_digest<>{hash} AS used,
+                    g.account_id,g.identity_digest,g.resource,g.scope,g.renewable
+                FROM oauth_refresh_tokens r JOIN oauth_connections g ON g.id=r.connection_id
+                WHERE r.digest={hash} AND g.owner_key={key} AND g.client_id={client}
+                AND g.grant_expires_at>clock_timestamp() FOR UPDATE OF g"
+            )
+            .select_one_as()
+            .await?
+            .ok_or_else(invalid)?;
+            if request
+                .resource
+                .as_ref()
+                .is_some_and(|r| r != &grant.resource)
+            {
+                return Err(invalid());
+            }
+            issue(tx, owner, grant, request.scope.as_deref()).await
+        })
+        .await?
+        .ok_or_else(invalid)
+}
+
+// Called under the connection row lock. Report replay outside the transaction
+// so revocation, including preview and refresh cleanup, commits on rejection.
+async fn issue(
+    tx: &mut db::Transaction<'_>,
+    owner: Scope,
+    grant: AuthorizationGrant,
+    requested_scope: Option<&str>,
+) -> Result<Option<Token>> {
+    let id = &grant.id;
+    if grant.used {
+        db::query!(tx, "DELETE FROM oauth_connections WHERE id={id}::uuid")
+            .statement()
+            .await?;
+        return Ok(None);
+    }
+    let binding = address(owner).await?;
+    if ![Channel::Api, Channel::Mcp]
+        .iter()
+        .any(|c| c.resource(&binding) == grant.resource)
+    {
+        return Err(invalid());
+    }
+    let invalid_scope = || laravel::abort_with(400, "invalid_scope");
+    let scope =
+        parse_scope(requested_scope.unwrap_or(&grant.scope)).map_err(|_| invalid_scope())?;
+    if !scope
+        .split(' ')
+        .all(|s| grant.scope.split(' ').any(|allowed| s == allowed))
+    {
+        return Err(invalid_scope());
+    }
+    provider::resolve(owner, grant.account_id)
+        .await?
+        .filter(|p| valid_account(p, &grant.identity_digest) && can_consent(p, &scope))
+        .ok_or_else(invalid)?;
+    let (refresh_token, minutes) = if grant.renewable {
+        (Some(secret()?), Some(refresh_minutes(owner).await?))
+    } else {
+        (None, None)
+    };
+    let refresh_hash = refresh_token.as_ref().map(|s| digest::bytes(s.as_bytes()));
+    let access_token = secret()?;
+    let token = digest::bytes(access_token.as_bytes());
+    let expires_in = ACCESS_MINUTES * 60;
+    db::query!(
+        tx,
+        "UPDATE oauth_connections SET token_digest={token},access_scope={scope},
+            expires_at=statement_timestamp()+make_interval(secs=>{expires_in}::int),
+            refresh_digest={refresh_hash},
+            grant_expires_at=statement_timestamp()+make_interval(mins=>{minutes}::int)
+        WHERE id={id}::uuid AND COALESCE(grant_expires_at,expires_at)>clock_timestamp()
+        RETURNING true"
+    )
+    .scalar::<bool>()
+    .await?
+    .ok_or_else(invalid)?;
+    if let Some(hash) = refresh_hash {
+        db::query!(
+            tx,
+            "INSERT INTO oauth_refresh_tokens(digest,connection_id) VALUES({hash},{id}::uuid)"
+        )
+        .statement()
+        .await?;
+    }
+    Ok(Some(Token {
+        access_token,
+        token_type: "Bearer",
+        expires_in,
+        scope,
+        refresh_token,
+        refresh_token_expires_in: minutes.map(|m| i64::from(m) * 60),
+    }))
+}
+
+// Revoke only this client's matching connection on this binding. Unknown
+// tokens and already completed revocations have the same response (RFC 7009).
+pub(crate) async fn revoke(owner: Scope, client: &str, token: &str) -> Result<()> {
+    let key = owner.key();
+    let hash = digest::bytes(token.as_bytes());
+    db::query!(
+        control_connection().await?,
+        "DELETE FROM oauth_connections WHERE owner_key={key} AND client_id={client}
+        AND ((token_digest={hash} AND expires_at>clock_timestamp()) OR id IN
+            (SELECT connection_id FROM oauth_refresh_tokens WHERE digest={hash}))"
+    )
+    .statement()
+    .await?;
+    Ok(())
 }
 
 #[derive(Serialize, db::FromRow)]
@@ -494,9 +604,9 @@ pub async fn connections(actor: &Principal) -> Result<Vec<Connection>> {
     db::query!(
         control_connection().await?,
         r#"SELECT id::text AS id,client_id,resource,scope,token_digest IS NULL AS pending,
-        to_char(expires_at AT TIME ZONE 'UTC','YYYY-MM-DD"T"HH24:MI:SS"Z"') AS expires_at
+        to_char(COALESCE(grant_expires_at,expires_at) AT TIME ZONE 'UTC','YYYY-MM-DD"T"HH24:MI:SS"Z"') AS expires_at
         FROM oauth_connections WHERE owner_key={key} AND account_id={account}
-        AND identity_digest={identity} AND code_digest IS NOT NULL AND expires_at>clock_timestamp()
+        AND identity_digest={identity} AND code_digest IS NOT NULL AND COALESCE(grant_expires_at,expires_at)>clock_timestamp()
         ORDER BY client_id,resource,id"#
     )
     .select_as()
@@ -518,19 +628,26 @@ pub async fn disconnect(actor: &Principal, id: Uuid) -> Result<()> {
 }
 
 #[derive(Clone)]
+enum Proof {
+    Bearer { resource: String, digest: String },
+    Scheduled { connection: String, target: Uuid },
+}
+
+#[derive(Clone)]
 pub(super) struct Delegation {
     connection_id: String,
-    token: String,
-    resource: String,
+    proof: Proof,
     pub(super) key: String,
 }
 
 #[derive(db::FromRow)]
 struct Grant {
     connection_id: String,
+    renewable: bool,
     account_id: i64,
     identity_digest: String,
     registration: String,
+    resource: String,
     scope: String,
 }
 
@@ -538,25 +655,44 @@ fn valid_account(actor: &Principal, expected: &str) -> bool {
     (actor.scope() != Scope::Control || actor.grants().administrator) && identity(actor) == expected
 }
 
-async fn lookup(owner: Scope, resource: &str, token: &str) -> Result<Grant> {
+async fn lookup(owner: Scope, proof: &Proof) -> Result<Grant> {
     let key = owner.key();
-    db::query!(
+    let (token, id) = match proof {
+        Proof::Bearer { digest, .. } => (Some(digest.as_str()), None),
+        Proof::Scheduled { connection, .. } => (None, Some(connection.as_str())),
+    };
+    let grant: Grant = db::query!(
         control_connection().await?,
-        "SELECT g.id::text AS connection_id,g.account_id,g.identity_digest,c.registration::text AS registration,g.scope
+        "SELECT g.id::text AS connection_id,g.renewable,g.account_id,g.identity_digest,c.registration::text AS registration,g.resource,
+         CASE WHEN {id}::uuid IS NULL THEN COALESCE(g.access_scope,g.scope) ELSE g.scope END AS scope
         FROM oauth_connections g JOIN oauth_clients c USING(owner_key,client_id) JOIN oauth_owners o USING(owner_key) LEFT JOIN sites s ON s.id=o.site_id
-        WHERE o.owner_key={key} AND o.enabled AND g.token_digest={token}
-        AND g.resource={resource} AND g.expires_at>clock_timestamp()
+        WHERE o.owner_key={key} AND o.enabled AND g.token_digest IS NOT NULL
+        AND (g.id={id}::uuid OR (g.token_digest={token} AND g.expires_at>clock_timestamp()))
+        AND COALESCE(g.grant_expires_at,g.expires_at)>clock_timestamp()
         AND (o.site_id IS NULL OR (s.enabled AND g.resource IN (s.management_origin || rtrim(s.management_base_path,'/') || '/mcp',
                           s.management_origin || rtrim(s.management_base_path,'/') || '/api')))"
     )
     .select_one_as()
     .await?
-    .ok_or_else(unauthorized)
+    .ok_or_else(unauthorized)?;
+    let bound = match proof {
+        Proof::Bearer { resource, .. } => *resource == grant.resource,
+        Proof::Scheduled { .. } => {
+            let binding = address(owner).await?;
+            [Channel::Api, Channel::Mcp]
+                .iter()
+                .any(|c| c.resource(&binding) == grant.resource)
+        }
+    };
+    if !bound {
+        return Err(unauthorized());
+    }
+    Ok(grant)
 }
 
 impl Delegation {
     async fn current(&self, actor: &Principal) -> Result<Grant> {
-        let grant = lookup(actor.scope(), &self.resource, &self.token).await?;
+        let grant = lookup(actor.scope(), &self.proof).await?;
         if grant.account_id != actor.account_id() || !valid_account(actor, &grant.identity_digest) {
             return Err(unauthorized());
         }
@@ -569,6 +705,11 @@ impl Delegation {
         site: Uuid,
         capability: SiteCapability,
     ) -> Result<()> {
+        if let Proof::Scheduled { target, .. } = &self.proof
+            && *target != site
+        {
+            return Err(denied());
+        }
         if actor.scope() == Scope::Control
             && !catalog::find(&site.to_string())
                 .await?
@@ -605,11 +746,18 @@ impl Access {
     pub async fn authenticate(owner: Scope, channel: Channel, bearer: &str) -> Result<Self> {
         let resource = channel.resource(&address(owner).await?);
         let token = digest::bytes(bearer.as_bytes());
-        Self::from_digest(owner, resource, token).await
+        Self::resolve(
+            owner,
+            Proof::Bearer {
+                resource,
+                digest: token,
+            },
+        )
+        .await
     }
 
-    async fn from_digest(owner: Scope, resource: String, token: String) -> Result<Self> {
-        let grant = lookup(owner, &resource, &token).await?;
+    async fn resolve(owner: Scope, proof: Proof) -> Result<Self> {
+        let grant = lookup(owner, &proof).await?;
         let mut actor = provider::resolve(owner, grant.account_id)
             .await?
             .filter(|p| valid_account(p, &grant.identity_digest))
@@ -619,13 +767,12 @@ impl Access {
         // Credential revisions and account epochs invalidate grants, not effects.
         let key = digest::bytes(&serde_json::to_vec(&(
             &grant.registration,
-            &resource,
+            &grant.resource,
             actor.creation_id(),
         ))?);
         actor.delegation = Some(Delegation {
             connection_id: grant.connection_id,
-            token,
-            resource,
+            proof,
             key,
         });
         Ok(Self { actor })
@@ -668,6 +815,9 @@ impl Access {
 }
 
 impl SiteAccess<'_> {
+    pub(crate) fn schedule_target(&self) -> (&Principal, Uuid) {
+        (self.actor, self.site)
+    }
     pub(crate) async fn taxonomy(
         &self,
         op: &str,
@@ -747,7 +897,40 @@ pub(crate) async fn preview_principal(owner: Scope, site: Uuid, id: &str) -> Res
     {
         return Err(denied());
     }
-    Ok(Access::from_digest(owner, row.resource, row.token)
-        .await?
-        .actor)
+    Ok(Access::resolve(
+        owner,
+        Proof::Bearer {
+            resource: row.resource,
+            digest: row.token,
+        },
+    )
+    .await?
+    .actor)
+}
+
+// Retain only the connection identity on scheduled work. Bearer rotation
+// must not change the actor, the site, or the original grant's authority.
+pub(crate) async fn schedule_consent(actor: &Principal) -> Result<()> {
+    // The 0006 consent revision introduced both renewal and scheduled
+    // publication. Older grants may still publish directly until expiry.
+    if let Some(grant) = &actor.delegation
+        && !grant.current(actor).await?.renewable
+    {
+        return Err(denied());
+    }
+    Ok(())
+}
+
+pub(crate) async fn scheduled_principal(owner: Scope, site: Uuid, id: &str) -> Result<Principal> {
+    if owner != Scope::Control && owner != Scope::Site(site) {
+        return Err(denied());
+    }
+    let proof = Proof::Scheduled {
+        connection: Uuid::parse_str(id).map_err(|_| denied())?.to_string(),
+        target: site,
+    };
+    let actor = Access::resolve(owner, proof).await?.actor;
+    schedule_consent(&actor).await?;
+    super::authorize_site(&actor, site, SiteCapability::PublishContent).await?;
+    Ok(actor)
 }
