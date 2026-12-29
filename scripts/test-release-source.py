@@ -815,6 +815,21 @@ class HostedUpdateTests(unittest.TestCase):
     def assert_locator(self, selected):
         self.assertEqual(self.install.active_release_locator(selected.sha256, self.build), selected.record())
 
+    def test_declined_active_build_points_to_original_input(self):
+        self.active_fixture()
+        archive = self.install.root / self.candidate.name
+        archive.write_bytes(self.api.data)
+        for answers, hint in [
+            (("1", str(self.choice_path), "n"), "option 1 to select the trusted release receipt again"),
+            (("2", str(archive), self.candidate.sha256, "n"), "option 2 to enter the local artifact and digest again"),
+        ]:
+            with self.subTest(source=answers[0]):
+                self.answer(*answers)
+                self.assertIn("Apply declined. Use " + hint, self.output.getvalue())
+                self.assertNotIn("Use option 4", self.output.getvalue())
+                self.assert_locator(self.candidate)
+        self.stop.assert_not_called()
+
     def test_active_channel_review_cancel_failure_and_confirm(self):
         self.active_fixture()
         self.answer("1", str(self.choice_path), "n")
@@ -865,6 +880,8 @@ class HostedUpdateTests(unittest.TestCase):
                 self.install.apply(None, digest, True, 30)
             self.assert_locator(self.candidate)
             self.assertIsNotNone(self.install.pending_activation())
+            self.answer("4", "1", "n")
+            self.assertIn("Use option 4 to resume the pending update", self.output.getvalue())
             start.side_effect = None
             self.install.apply(None, digest, True, 30)
         self.assert_locator(self.stable)
@@ -905,6 +922,7 @@ class HostedUpdateTests(unittest.TestCase):
         self.assertEqual(self.api.downloads, 0)
         self.assertIn(f"{self.candidate.size:,} bytes", self.output.getvalue())
         self.answer("3", "y", "n")
+        self.assertIn("Use option 4 to review the staged release offline", self.output.getvalue())
         self.answer("4", "1", "n")
         self.assertEqual(self.api.downloads, 1)
         self.assertFalse(self.install.pending.exists())

@@ -2120,8 +2120,14 @@ class OperatorMenu:
         if self.confirm("Apply this update and restart the service?", preview):
             self.call(lambda: apply(True, preview["review_digest"]))
             print("Reopen management to check ingress, then verify sign-in and published pages.")
-        else:
+        elif preview.get("retained_transition"):
+            print("Apply declined. Use option 4 to resume the pending update.")
+        elif preview["active_artifact"] != digest:
             print("Apply declined. Use option 4 to review the staged release offline.")
+        elif release is not None:
+            print("Apply declined. Use option 1 to select the trusted release receipt again.")
+        else:
+            print("Apply declined. Use option 2 to enter the local artifact and digest again.")
 
     def resume_update(self):
         def inventory():
