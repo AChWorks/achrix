@@ -390,7 +390,14 @@ async function run(browser){
     }
     current={...props('pages',locale),new_content_id:'page',schema_version:1,new_document:{type:'doc',content:[{type:'paragraph'}]},page_templates:{wide:'Wide'}}
     await page.goto(management+'?view=pages&new=1')
-    await page.locator('.admin-editor-title').fill('A new page')
+    const pageTitle=page.locator('.admin-editor-title')
+    const permalink=page.locator('#editorial-route')
+    await pageTitle.fill('A new._Page--2')
+    assert.equal(await permalink.inputValue(),'a-new-page-2')
+    assert.match(await page.locator('#editorial-route-help').innerText(),locale==='fa'?/فارسی/:/Persian/)
+    await permalink.fill('آموزش/صفحه-۲')
+    await pageTitle.fill('A new page')
+    assert.equal(await permalink.inputValue(),'آموزش/صفحه-۲')
     await page.locator('#editorial-template').selectOption('wide')
     await page.locator('#editorial-byline').fill('نام نویسنده')
     populated=true
@@ -403,7 +410,8 @@ async function run(browser){
     await page.locator('.editorial-document').fill('After selection')
     const save=page.waitForResponse(r=>new URL(r.url()).searchParams.get('action')==='content-save')
     await page.locator('.admin-editor-actions button').first().click()
-    await save
+    const savedResponse=await save
+    assert.equal(JSON.parse(savedResponse.request().postDataJSON().draft_json).route,'/آموزش/صفحه-۲')
     assert.equal(savedDocument.attrs.pageTemplate,'wide')
     assert.equal(savedDocument.attrs.byline,'نام نویسنده')
     assert.equal(savedDocument.attrs.featuredImage.sourceRevision,uploaded.source_id)
