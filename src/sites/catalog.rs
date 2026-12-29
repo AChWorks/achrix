@@ -68,34 +68,24 @@ pub(crate) fn validate_claim(
 /// including across ports, paths and disabled site claims. It does not
 /// impose dedicated hosts on ordinary code-free site registrations.
 pub(crate) fn validate_profiles(topology: &Topology, sites: &[Site]) -> Result<()> {
-    let mut claims = Vec::new();
+    let mut counts = std::collections::HashMap::<String, usize>::new();
+    let mut exclusive = Vec::new();
     if let Some(control) = topology.control_management() {
-        claims.push(("control".to_owned(), "management", control.hostname()));
+        counts.insert(control.hostname(), 1);
     }
     for site in sites {
-        claims.push((site.id.clone(), "public", site.public_binding()?.hostname()));
-        claims.push((
-            site.id.clone(),
-            "management",
-            site.management_binding()?.hostname(),
-        ));
-        if let Some(preview) = site.preview_binding()? {
-            claims.push((site.id.clone(), "preview", preview.hostname()));
-        }
-    }
-    for site in sites.iter().filter(|site| site.preview_origin.is_some()) {
         let public = site.public_binding()?.hostname();
-        let preview = site
-            .preview_binding()?
-            .expect("observed preview")
-            .hostname();
-        if claims.iter().filter(|(_, _, host)| host == &public).count() != 1
-            || claims
-                .iter()
-                .filter(|(_, _, host)| host == &preview)
-                .count()
-                != 1
-        {
+        let management = site.management_binding()?.hostname();
+        if let Some(preview) = site.preview_binding()? {
+            let preview = preview.hostname();
+            exclusive.push((public.clone(), preview.clone()));
+            *counts.entry(preview).or_default() += 1;
+        }
+        *counts.entry(public).or_default() += 1;
+        *counts.entry(management).or_default() += 1;
+    }
+    for (public, preview) in exclusive {
+        if counts[&public] != 1 || counts[&preview] != 1 {
             return Err(Error::msg(
                 "Executable Theme profile requires exclusively owned distinct public and preview hostnames, separate from all management hosts",
             ));
@@ -619,4 +609,62 @@ pub async fn verify_inventory(topology: &Topology) -> Result<()> {
 pub async fn inventory(actor: &crate::accounts::Principal) -> Result<Vec<Site>> {
     crate::accounts::authorize_management(actor, Scope::Control).await?;
     db::connection("control")?.query("SELECT id::text AS id, public_origin, public_base_path, management_origin, management_base_path, enabled, preview_origin FROM sites ORDER BY public_origin, public_base_path, id").select_as().await
+}
+
+#[cfg(test)]
+mod profile_tests {
+    use super::*;
+    fn inventory(n: usize) -> (Topology, Vec<Site>) {
+        let topology = Topology::from_json(
+            br#"{
+            "installation_id":"10000000-0000-4000-8000-000000000001",
+            "control_management_url":"https://control.example.test/management",
+            "control_database_url":"postgres://control@localhost/control",
+            "site_data_pools":[], "sites":[]
+        }"#,
+        )
+        .unwrap();
+        let sites = (0..n)
+            .map(|i| Site {
+                id: uuid::Uuid::from_u128(i as u128 + 1).to_string(),
+                public_origin: format!("https://public{i}.example.test"),
+                public_base_path: "/".into(),
+                management_origin: "https://admin.example.test".into(),
+                management_base_path: format!("/manage{i}"),
+                enabled: i % 2 == 0,
+                preview_origin: Some(format!("https://preview{i}.example.test")),
+            })
+            .collect();
+        (topology, sites)
+    }
+
+    #[test]
+    fn executable_profile_reserves_disabled_and_control_hostnames_across_ports() {
+        let (topology, mut sites) = inventory(2);
+        validate_profiles(&topology, &sites).unwrap();
+        for host in ["control", "public0", "admin", "preview1", "public1"] {
+            sites[0].preview_origin = Some(format!("https://{host}.example.test:9443"));
+            assert!(validate_profiles(&topology, &sites).is_err(), "{host}");
+        }
+        sites[0].preview_origin = None;
+        sites[1].preview_origin = None;
+        sites[0].public_origin = sites[1].public_origin.clone();
+        validate_profiles(&topology, &sites).unwrap();
+    }
+
+    #[test]
+    #[ignore = "focused CPU measurement, no timing assertions"]
+    fn profile_scan_measurement() {
+        for n in [16, 128, 512] {
+            let (topology, sites) = inventory(n);
+            let mut times = [0u128; 11];
+            for t in &mut times {
+                let start = std::time::Instant::now();
+                validate_profiles(&topology, &sites).unwrap();
+                *t = start.elapsed().as_micros();
+            }
+            times.sort();
+            eprintln!("sites={n} median_us={}", times[5]);
+        }
+    }
 }
