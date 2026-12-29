@@ -772,3 +772,4 @@ taxonomy_invalid_replacement = Choose a different active entry of the same kind.
 taxonomy_invalid_name = Enter a valid name.
 taxonomy_invalid_slug = Check the slug and each path segment.
 taxonomy_invalid_image = Select a prepared image from this site.
+tax_unfilter = Remove topic filter

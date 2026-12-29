@@ -3,7 +3,7 @@ import {useEffect,useState} from 'react'
 import {Plus,X} from 'lucide-react'
 import {Browse,TermName,displaySlug,operation,failure,type Kind,type Term,type Context} from './taxonomy'
 import {TermForm,TermPublication} from './term-edit'
-import {assign,primaryCategory,type Assignment} from './term-selection'
+import {assign,assignmentRows,primaryCategory,type Assignment} from './term-selection'
 
 type Props=Context&{value:Assignment[];change:(value:Assignment[])=>void;editable:boolean}
 
@@ -28,26 +28,9 @@ export function PostTerms({value,change,editable,...p}:Props){
     // Keep historical references in the draft until a deliberate membership
     // change. Resolve replacements without mutating editorial history.
     async function read(){
-      const byId=new Map<string,Term>()
-      const members=new Map<string,Term>()
-      let selection:Assignment[]=[]
-      for(const row of value){
-        const visited=new Set<string>()
-        let id:string|null=row.term_id
-        while(current&&id){
-          if(visited.has(id))throw Error('invalid_replacement')
-          visited.add(id)
-          const item:Term=byId.get(id)??await operation<Term>(ctx,'open',{term_id:id},()=>current)
-          if(item.term_id!==id)throw Error('invalid_term')
-          byId.set(id,item)
-          if(item.retired){id=item.replacement_id;continue}
-          members.set(id,item)
-          selection=assign(selection,id,true)
-          if(row.is_primary)selection=primaryCategory(selection,id)
-          break
-        }
-      }
-      if(current)setResolved({key,items:Array.from(members.values()),selection})
+      const data=await assignmentRows<Term>(value,(term_ids,after)=>
+        operation(ctx,'list',{term_ids,after},()=>current),true)
+      if(current)setResolved({key,...data})
     }
     void read().catch(e=>{if(current)setError(failure(e))})
     return ()=>{current=false}

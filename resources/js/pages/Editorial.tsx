@@ -490,7 +490,10 @@ function ContentList({p,t}:RequestProps){
         <option value="pending">{t('pending_changes')}</option>
       </select>
       <button className="sr-only focus:not-sr-only">{t('content_find')}</button>
-      {termId&&<AssignmentSummary ctx={ctx} t={t} value={[{term_id:termId,is_primary:false}]}/>}
+      {termId&&<div className="admin-actions text-sm">
+        <AssignmentSummary ctx={ctx} t={t} value={[{term_id:termId,is_primary:false}]}/>
+        <Link className="admin-text-link" href={address(ctx,{view:p.screen,search:search||null,status:status||null})}>{t('tax_unfilter')}</Link>
+      </div>}
       {(search||status||termId)&&<Link className="admin-text-link" href={address(ctx,{view:p.screen})}>{t('content_clear')}</Link>}
     </form>}
     {!ctx.can_read?<Empty>{t('draft_only_help')}</Empty>:rows?.items.length===0?<Empty>{search||status||termId?t('no_page_matches'):<><strong>{t('no_content')}</strong>{ctx.can_edit&&<><span>{t(contentForView(p.screen).first)}</span><Link className={primary} href={address(ctx,{view:p.screen,new:'1'})}><Plus size={17} aria-hidden="true"/>{t(contentForView(p.screen).create)}<span className="sr-only"> · {t(contentForView(p.screen).first)}</span></Link></>}</>}</Empty>:<div className="admin-table-wrap"><table className="admin-table admin-content-table">

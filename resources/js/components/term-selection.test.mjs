@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MPL-2.0
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import {assign,primaryCategory,sameAssignments} from './term-selection.ts'
+import {assign,assignmentRows,primaryCategory,sameAssignments} from './term-selection.ts'
 
 test('editing categories preserves tags and does not mutate prior revisions',()=>{
   const saved=[{term_id:'one',is_primary:true},{term_id:'tag',is_primary:false}]
@@ -19,4 +19,26 @@ test('comparison ignores order but detects changed assignment and primary',()=>{
   assert.ok(!sameAssignments(saved,primaryCategory(saved,null)))
   assert.ok(!sameAssignments(saved,assign(saved,'tag',false)))
   assert.ok(!sameAssignments(saved,assign(assign(saved,'tag',false),'other',true)))
+})
+
+test('resolve retired chains in batches, preserve primary and drop empty destinations',async()=>{
+  const terms=['old','removed','kept','tag'].map((term_id,i)=>({term_id,is_primary:i===0}))
+  const links={old:'mid',mid:'kept',removed:null}
+  const calls=[]
+  const result=await assignmentRows(terms,async(ids,after)=>{
+    calls.push([ids,after])
+    const selected=after?ids.slice(2):ids.slice(0,2)
+    return {items:selected.map(term_id=>({term_id,retired:term_id in links,replacement_id:links[term_id]??null})),next:!after&&ids.length>2?selected.at(-1):null}
+  },true)
+  assert.equal(calls.length,3)
+  assert.deepEqual(calls.at(-1)[0],['mid'])
+  assert.deepEqual(result.selection,[{term_id:'kept',is_primary:true},{term_id:'tag',is_primary:false}])
+})
+
+test('incomplete or cyclic lookups do not silently discard selections',async()=>{
+  const saved=[{term_id:'old',is_primary:false}]
+  await assert.rejects(assignmentRows(saved,async()=>({items:[],next:null}),true),/missing_term/)
+  const load=async()=>({items:[{term_id:'old',retired:true,replacement_id:'old'}],next:null})
+  await assert.rejects(assignmentRows(saved,load,true),/invalid_replacement/)
+  assert.deepEqual((await assignmentRows(saved,load,false)).selection,saved)
 })

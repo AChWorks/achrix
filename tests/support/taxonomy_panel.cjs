@@ -51,7 +51,7 @@ module.exports=async function panel({page,base,selected,network,button}){
   await page.getByRole('textbox',{name:'Content',exact:true}).fill('کتاب و هنر')
   await button('Choose categories').click()
   await expand()
-  await page.locator('.tax-options label').filter({hasText:edited}).getByRole('checkbox').check()
+  await page.locator('.tax-options label').filter({hasText:edited}).getByRole('checkbox').click()
   const primary=page.getByRole('combobox',{name:'Primary category'})
   await primary.selectOption({label:edited})
   const categoryId=await primary.inputValue()

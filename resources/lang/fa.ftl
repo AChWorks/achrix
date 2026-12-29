@@ -769,3 +769,4 @@ taxonomy_invalid_replacement = مورد فعال دیگری از همین نوع
 taxonomy_invalid_name = نام معتبری وارد کنید.
 taxonomy_invalid_slug = نامک و بخش‌های مسیر را بررسی کنید.
 taxonomy_invalid_image = یک تصویر آماده را از همین سایت انتخاب کنید.
+tax_unfilter = حذف فیلتر موضوع
