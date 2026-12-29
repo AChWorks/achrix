@@ -1,6 +1,6 @@
 # AChrix CMS — Product specification
 
-Canonical product-level intent. Requirements below describe the intended product, not implemented availability or a commitment to ship all capabilities in the first release. Detailed contracts belong to [product behavior](product-contracts.md) and [operations](operations.md); [architecture](architecture.md) owns accepted technical direction and remaining decision boundaries. Issues/PRs/CI/releases own live execution and verified delivery. Historical Rixa evidence is retained separately from requirements in [legacy experience](legacy-experience.md).
+Canonical product-level intent. Requirements below describe the intended product, not implemented availability or a commitment to ship all capabilities in the first release. Detailed contracts belong to [product behavior](product-contracts.md) and [operations](operations.md); [architecture](architecture.md) owns accepted technical direction and remaining decision boundaries. Issues/PRs/CI/releases own live execution and verified delivery. The [archived predecessor record](https://github.com/AChWorks/achrix/blob/b19b00606d6c00a892b7ff66bd1841dc2f1369cc/docs/legacy-experience.md) preserves Rixa findings and provenance.
 
 ## Purpose and users
 
