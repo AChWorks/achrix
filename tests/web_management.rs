@@ -3562,6 +3562,7 @@ async fn postgres_archive_dependencies() -> Result<()> {
         assert_ne!(inode(themed, &path)?, inode(updated, &path)?);
     }
     assert_eq!(inode(themed, &archive(2))?, inode(updated, &archive(2))?);
+    verify_renderer_refresh(&app, &admin, true).await?;
     let r = current_review().await;
     editorial_action(&app,&target,&admin,"theme-select",json!({"revision_id":null,"expected_intent":r["intent_version"],"expected_generation":r["active_generation"]})).await.assert_ok();
     app.scope(async || {
@@ -3573,6 +3574,37 @@ async fn postgres_archive_dependencies() -> Result<()> {
         "PASS R1: actual custom entry-revision projection updates home and affected indexed archive page, unchanged page inode retained; built-in body-only path remains selective"
     );
 
+    println!(
+        "PASS: actual nested-site archive pagination, immutable unaffected files, body-only edit, indexed page membership, reflow/Gone and exact bigint transport; withdrawal in {} ms",
+        start.elapsed().as_millis()
+    );
+    Ok(())
+}
+
+#[laravel::test]
+#[ignore = "requires the preceding build stopped after the selective archive update in the same disposable fixture"]
+async fn postgres_renderer_transition() -> Result<()> {
+    let app = application();
+    let admin = login(
+        &app,
+        CONTROL,
+        "owner",
+        "synthetic-control-password",
+        "local",
+    )
+    .await;
+    verify_renderer_refresh(&app, &admin, false).await
+}
+
+async fn verify_renderer_refresh(
+    app: &Application,
+    admin: &TestResponse,
+    force_stale: bool,
+) -> Result<()> {
+    let target = format!("{CONTROL}?site={SITE_B}");
+    let site = uuid::Uuid::parse_str(SITE_B).unwrap();
+    let root = PathBuf::from(std::env::var("FIXTURE_DIR").unwrap()).join("publication-b");
+    let tree = app::publication::tree::Tree::new(root.clone())?;
     // Force only the saved renderer identity stale on this disposable pool.
     // Compare actual route records, bodies and compressed variants, including
     // Gone and policy metadata, rather than just comparing visible markup.
@@ -3605,16 +3637,28 @@ async fn postgres_archive_dependencies() -> Result<()> {
     };
     let incremental = snapshot()?;
     assert!(!incremental.is_empty());
-    app.scope(async || {
+    if force_stale {
+        app.scope(async || {
         fixture_connection(app::config::topology::Scope::Site(site))?
           .query("UPDATE publication_generations SET renderer_digest=repeat('0',64) WHERE id=(SELECT active_generation FROM publication_state)")
           .statement().await?;
         Ok::<(),laravel::Error>(())
     }).await?;
+    }
+    let current_review = async || {
+        let response = app
+            .get(format!("{target}&action=publication-review"))
+            .with_cookies_from(admin)
+            .await;
+        response.assert_ok();
+        response.json()
+    };
     let stale = current_review().await;
     assert_eq!(stale["renderer_pending"], true);
     assert_eq!(stale["affected_articles"], 40);
-    apply_current().await;
+    let applied=editorial_action(app,&target,admin,"publication-apply",json!({"operation_id":uuid::Uuid::new_v4(),"expected_intent":stale["intent_version"],"expected_generation":stale["active_generation"],"expected_dependencies":stale["dependency_digest"]})).await;
+    applied.assert_ok();
+    assert_eq!(applied.json()["state"], "confirmed");
     let full = snapshot()?;
     assert_eq!(
         incremental.keys().collect::<Vec<_>>(),
@@ -3630,10 +3674,6 @@ async fn postgres_archive_dependencies() -> Result<()> {
     println!(
         "PASS: {} identical incremental and renderer-refresh files",
         full.len()
-    );
-    println!(
-        "PASS: actual nested-site archive pagination, immutable unaffected files, body-only edit, indexed page membership, reflow/Gone and exact bigint transport; withdrawal in {} ms",
-        start.elapsed().as_millis()
     );
     Ok(())
 }
