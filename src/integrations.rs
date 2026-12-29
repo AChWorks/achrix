@@ -7,9 +7,9 @@ use crate::{
     editorial::store::{self, Page},
     media::store as media,
     publication::store as publication,
+    publication::store::terms as activation,
     sites::binding::Binding,
     taxonomy as tax,
-    publication::store::terms as activation,
     themes::{model, preview, store as themes},
 };
 use laravel::{
@@ -39,7 +39,7 @@ struct List {
     size: Option<i64>,
     search: Option<String>,
     status: Option<String>,
-    /// Filter current drafts by exact assignment, following merged identities.
+    /// Filter draft heads by term UUID, including descendants and merged sources.
     term_id: Option<String>,
 }
 #[derive(JsonSchema, Deserialize)]
@@ -70,8 +70,11 @@ impl List {
             self.kind,
             self.after.as_deref(),
             self.size.unwrap_or(25),
-            store::Filter{search:self.search.as_deref().unwrap_or_default(),
-            status:self.status.as_deref().unwrap_or_default(), term_id:self.term_id.as_deref()},
+            store::Filter {
+                search: self.search.as_deref().unwrap_or_default(),
+                status: self.status.as_deref().unwrap_or_default(),
+                term_id: self.term_id.as_deref(),
+            },
         )
         .await
     }
@@ -139,11 +142,33 @@ struct Network(Bridge);
 
 fn problem(error: laravel::Error) -> String {
     let status = error.status().as_u16();
+    if status == 409
+        && matches!(
+            error.to_string().as_str(),
+            "taxonomy_head_conflict"
+                | "taxonomy_slug_conflict"
+                | "taxonomy_operation_conflict"
+                | "taxonomy_not_published"
+                | "taxonomy_cycle"
+        )
+    {
+        return error.to_string();
+    }
     if status == 422 {
         let reason = error.to_string();
         if matches!(
             reason.as_str(),
-            "invalid_term_assignment" | "invalid_content_cursor"
+            "taxonomy_cycle"
+                | "taxonomy_invalid_parent"
+                | "taxonomy_invalid_replacement"
+                | "taxonomy_invalid_name"
+                | "taxonomy_invalid_slug"
+                | "taxonomy_invalid_image"
+                | "taxonomy_invalid_identity"
+                | "taxonomy_invalid_request"
+                | "invalid_taxonomy_publication"
+                | "invalid_term_assignment"
+                | "invalid_content_cursor"
                 | "invalid_content_direction"
                 | "invalid_content_kind"
                 | "invalid_content_language"
@@ -240,21 +265,27 @@ impl Network {
     }
 }
 
-
-#[derive(JsonSchema,Serialize,Deserialize)]
+#[derive(JsonSchema, Serialize, Deserialize)]
 struct TaxonomyReview {
-    conditions:publication::Preconditions,
-    taxonomy_digest:String,
-    changes:Vec<activation::PendingTerm>,
+    conditions: publication::Preconditions,
+    taxonomy_digest: String,
+    changes: Vec<activation::PendingTerm>,
 }
 
 // Browser calls and delegated calls converge before authorization in the
 // owning operation. Never take the actor or site from the operation body.
-pub(crate) async fn taxonomy_operation(actor:&crate::accounts::Principal,site:uuid::Uuid,op:&str,input:Value)->Result<Value>{
+pub(crate) async fn taxonomy_operation(
+    actor: &crate::accounts::Principal,
+    site: uuid::Uuid,
+    op: &str,
+    input: Value,
+) -> Result<Value> {
     match op {
-        "taxonomy_publish_review"|"taxonomy_publish"|"taxonomy_publish_receipt"=>publication::taxonomy(actor,site,op,input).await,
-        "taxonomy_receipt"=>Ok(json!({"receipt":tax::run(actor,site,op,input).await?})),
-        _=>tax::run(actor,site,op,input).await,
+        "taxonomy_publish_review" | "taxonomy_publish" | "taxonomy_publish_receipt" => {
+            publication::taxonomy(actor, site, op, input).await
+        }
+        "taxonomy_receipt" => Ok(json!({"receipt":tax::run(actor,site,op,input).await?})),
+        _ => tax::run(actor, site, op, input).await,
     }
 }
 

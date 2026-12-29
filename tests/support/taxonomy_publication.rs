@@ -1,0 +1,139 @@
+// SPDX-License-Identifier: MPL-2.0
+//! Exercise the normal site actions and inspect the activated immutable output.
+use super::*;
+use crate::publication::tree::{RetainedArtifact, Tree};
+
+pub(super) async fn exercise(
+    tree: &Tree,
+    action: impl AsyncFn(&str, Value) -> Value,
+    review: impl AsyncFn() -> Value,
+) -> Result<()> {
+    let parent = Uuid::new_v4();
+    let child = Uuid::new_v4();
+    let tag = Uuid::new_v4();
+    let save = async |term_id: Uuid,
+                      kind: &str,
+                      name: &str,
+                      slug: &str,
+                      parent_id: Option<Uuid>,
+                      head: Value| {
+        let term = json!({"operation_id":Uuid::new_v4(),"term_id":term_id,"kind":kind,
+            "name":name,"slug":slug,"parent_id":parent_id,"expected_head":head});
+        action("taxonomy/taxonomy_save", term).await["revision_id"].clone()
+    };
+    let parent_head = save(
+        parent,
+        "category",
+        "Research",
+        "research",
+        None,
+        Value::Null,
+    )
+    .await;
+    let child_head = save(
+        child,
+        "category",
+        "Models",
+        "science/models",
+        Some(parent),
+        Value::Null,
+    )
+    .await;
+    save(tag, "tag", "زبان", "language", None, Value::Null).await;
+    let activate = async || {
+        let r = action("taxonomy/taxonomy_publish_review", json!({})).await;
+        assert!(!r["changes"].as_array().unwrap().is_empty());
+        let op = json!({"operation_id":Uuid::new_v4(),"conditions":r["conditions"],"taxonomy_digest":r["taxonomy_digest"]});
+        let published = action("taxonomy/taxonomy_publish", op.clone()).await;
+        assert_eq!(published["state"], "confirmed");
+        assert_eq!(action("taxonomy/taxonomy_publish", op).await, published);
+        tree.active().unwrap().unwrap()
+    };
+    let before = activate().await;
+    let read = |root, path: &str, suffix: &str| -> Result<String> {
+        Ok(std::fs::read_to_string(
+            tree.artifact_path(root, path, suffix)?,
+        )?)
+    };
+    let sitemap = "/_achrix/sitemaps/taxonomy/1.xml";
+    let xml = read(before, sitemap, "xml")?;
+    assert!(xml.contains("/category/science/models") && !xml.contains("/tag/language"));
+    assert!(read(before, "/tag/language", "html")?.contains("noindex"));
+    let mut r = review().await;
+    for n in 0..21 {
+        let id = Uuid::new_v4();
+        let draft = json!({"kind":"post","operation_id":Uuid::new_v4(),"content_id":id,"schema_version":1,
+            "language":"en","direction":"ltr","title":format!("Article {n}"),"description":"",
+            "route":format!("/item-{n}"),"document":{"type":"doc","content":[{"type":"paragraph","content":[{"type":"text","text":"Body"}]}]},
+            "terms":[{"term_id":parent},{"term_id":child,"is_primary":true},{"term_id":tag}]});
+        let receipt = action("content-save", draft).await;
+        let selected = action(
+            "publication-select",
+            json!({"content_id":id,"revision_id":receipt["receipt"]["revision_id"],
+            "expected_intent":r["intent_version"],"expected_generation":r["active_generation"]}),
+        )
+        .await;
+        r["intent_version"] = selected["intent_version"].clone();
+    }
+    let r = review().await;
+    let result=action("publication-apply",json!({"operation_id":Uuid::new_v4(),"expected_intent":r["intent_version"],
+        "expected_generation":r["active_generation"],"expected_dependencies":r["dependency_digest"]})).await;
+    assert_eq!(result["state"], "confirmed");
+    let active = tree.active()?.unwrap();
+    let html = read(active, "/item-0", "html")?;
+    assert!(
+        html.contains("/category/science/models")
+            && html.contains("/category/research")
+            && html.contains("/tag/language")
+    );
+    for path in [
+        "/category/science/models",
+        "/category/research",
+        "/tag/language",
+    ] {
+        let all = read(active, path, "html")? + &read(active, &format!("{path}/page/2"), "html")?;
+        for n in 0..21 {
+            assert_eq!(
+                all.matches(&format!("/item-{n}\"")).count(),
+                1,
+                "{path} item {n}"
+            );
+        }
+    }
+    let count = action("taxonomy/taxonomy_open", json!({"term_id":parent})).await;
+    assert_eq!(count["count"], 21);
+    save(
+        child,
+        "category",
+        "New models",
+        "new-models",
+        Some(parent),
+        child_head,
+    )
+    .await;
+    assert_eq!(tree.active()?, Some(active));
+    let moved = activate().await;
+    assert!(read(moved, "/item-0", "html")?.contains("/category/new-models"));
+    assert!(
+        matches!(tree.retained_artifact(moved,"/category/science/models")?,RetainedArtifact::Redirect(to) if to.ends_with("/category/new-models"))
+    );
+    assert!(
+        matches!(tree.retained_artifact(moved,"/category/science/models/page/2")?,RetainedArtifact::Redirect(to) if to.ends_with("/category/new-models/page/2"))
+    );
+    action(
+        "taxonomy/taxonomy_delete",
+        json!({"term_id":parent,"expected_head":parent_head,"operation_id":Uuid::new_v4()}),
+    )
+    .await;
+    let removed = activate().await;
+    assert!(matches!(
+        tree.retained_artifact(removed, "/category/research")?,
+        RetainedArtifact::Gone
+    ));
+    let body = read(removed, "/item-0", "html")?;
+    assert!(body.contains("/category/new-models") && !body.contains("/category/research"));
+    println!(
+        "PASS: taxonomy hierarchy, deduplicated pagination, sitemap, noindex, staged edits, redirects and retirement"
+    );
+    Ok(())
+}

@@ -108,12 +108,15 @@ async fn postgres_third_kind() -> Result<()> {
     let html = read("/note");
     assert!(html.contains("CreativeWork") && html.contains("Example body"));
     assert!(!read("/").contains("A private test note"));
+    taxonomy_publication::exercise(&tree, action, review).await?;
     println!(
         "PASS: test-only Note saved and replayed, exact view, Page mismatch, standalone publication and exclusion from latest posts"
     );
     Ok(())
 }
 
+#[path = "taxonomy_publication.rs"]
+mod taxonomy_publication;
 const ADDRESS: &str = "https://manage-kind.example.test/";
 const PASSWORD: &str = "temporary-test-password";
 
@@ -216,7 +219,9 @@ async fn native_connections(
         format!("{base}/oauth")
     );
     let spec = app.get(format!("{base}/api/openapi.json")).await.json();
-    assert_eq!(spec["paths"].as_object().unwrap().len(), 22);
+    let paths = spec["paths"].as_object().unwrap();
+    assert_eq!(paths.len(), 35);
+    assert!(paths.contains_key("/taxonomy_tree") && paths.contains_key("/taxonomy_publish"));
     let authorize = app
         .get(format!(
             "{base}/.well-known/oauth-authorization-server/oauth"
@@ -335,7 +340,7 @@ async fn native_connections(
     }
     assert_eq!(
         tools.json()["result"]["tools"].as_array().unwrap().len(),
-        22
+        paths.len()
     );
     let called = rpc(
         "tools/call",

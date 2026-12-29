@@ -20,9 +20,9 @@ mod sessions;
 mod settings;
 mod shared_accounts;
 mod site_authority;
+mod taxonomy;
 mod theme_previews;
 mod themes;
-mod taxonomy;
 
 pub(crate) async fn control(tx: &mut Transaction<'_>) -> Result<()> {
     ownership::initialize(tx).await?;

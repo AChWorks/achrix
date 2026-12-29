@@ -47,7 +47,11 @@ fn main() {
             }
         }
         names.sort();
-        let baseline = if set == "site" { "0001_site_taxonomy_schema" } else { "0001_control_schema" };
+        let baseline = if set == "site" {
+            "0001_site_taxonomy_schema"
+        } else {
+            "0001_control_schema"
+        };
         assert_eq!(names.first().map(String::as_str), Some(baseline));
         for (index, name) in names.iter().enumerate().skip(1) {
             let prefix = format!("{:04}_physical_", index + 1);

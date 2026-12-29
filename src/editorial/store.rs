@@ -18,21 +18,26 @@ pub use super::kind::Kind;
 #[derive(schemars::JsonSchema, Debug, Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct TermLink {
-    pub term_id:String,
+    pub term_id: String,
     #[serde(default)]
-    pub is_primary:bool,
+    pub is_primary: bool,
 }
 
-fn validate_terms(kind:Kind, terms:&mut [TermLink])->Result<()> {
-    if kind!=Kind::Post && !terms.is_empty(){return Err(invalid("invalid_term_assignment"));}
-    for term in terms.iter_mut(){term.term_id=uuid(&term.term_id)?;}
-    terms.sort_unstable_by(|a,b|a.term_id.cmp(&b.term_id));
-    if terms.windows(2).any(|p|p[0].term_id==p[1].term_id) || terms.iter().filter(|t|t.is_primary).count()>1 {
-        return Err(invalid("invalid_term_assignment"))
+fn validate_terms(kind: Kind, terms: &mut [TermLink]) -> Result<()> {
+    if kind != Kind::Post && !terms.is_empty() {
+        return Err(invalid("invalid_term_assignment"));
+    }
+    for term in terms.iter_mut() {
+        term.term_id = uuid(&term.term_id)?;
+    }
+    terms.sort_unstable_by(|a, b| a.term_id.cmp(&b.term_id));
+    if terms.windows(2).any(|p| p[0].term_id == p[1].term_id)
+        || terms.iter().filter(|t| t.is_primary).count() > 1
+    {
+        return Err(invalid("invalid_term_assignment"));
     }
     Ok(())
 }
-
 
 #[derive(schemars::JsonSchema, Debug, Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -42,8 +47,8 @@ pub struct Draft {
     pub expected_head: Option<String>,
     pub kind: Kind,
     /// Omit to retain the parent's assignments. An empty array clears them.
-    #[serde(default,skip_serializing_if="Option::is_none")]
-    pub terms:Option<Vec<TermLink>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub terms: Option<Vec<TermLink>>,
     pub schema_version: i32,
     pub title: String,
     pub description: String,
@@ -116,8 +121,8 @@ pub struct Revision {
     pub direction: String,
     #[schemars(with = "std::collections::BTreeMap<String,Value>")]
     pub document: Value,
-    #[schemars(with="Vec<TermLink>")]
-    pub terms:Value,
+    #[schemars(with = "Vec<TermLink>")]
+    pub terms: Value,
     pub actor_key: String,
     pub created_at: String,
 }
@@ -211,7 +216,9 @@ impl Draft {
         self.operation_id = uuid(&self.operation_id)?;
         self.content_id = uuid(&self.content_id)?;
         self.expected_head = self.expected_head.as_deref().map(uuid).transpose()?;
-        if let Some(terms)=&mut self.terms {validate_terms(self.kind,terms)?;}
+        if let Some(terms) = &mut self.terms {
+            validate_terms(self.kind, terms)?;
+        }
         self.route = normalize_path(&self.route).map_err(|_| invalid("invalid_content_route"))?;
         if self.title.trim().is_empty()
             || self.title.contains('\0')
@@ -390,9 +397,9 @@ pub async fn list(
 
 #[derive(Default)]
 pub(crate) struct Filter<'a> {
-    pub search:&'a str,
-    pub status:&'a str,
-    pub term_id:Option<&'a str>,
+    pub search: &'a str,
+    pub status: &'a str,
+    pub term_id: Option<&'a str>,
 }
 
 pub(crate) async fn filtered_list(
@@ -401,9 +408,13 @@ pub(crate) async fn filtered_list(
     kind: Kind,
     after: Option<&str>,
     size: i64,
-    filter:Filter<'_>,
+    filter: Filter<'_>,
 ) -> Result<Page<Summary>> {
-    let Filter{search,status,term_id}=filter;
+    let Filter {
+        search,
+        status,
+        term_id,
+    } = filter;
     accounts::read_site(actor, site, SiteCapability::ReadContent, async |conn| {
         let kind = kind.as_str();
         let fetch = page_fetch(size)?;
@@ -430,8 +441,16 @@ pub(crate) async fn filtered_list(
             LEFT JOIN publication_content p ON p.content_id=c.id
             WHERE c.kind={kind}
             AND ({term}::uuid IS NULL OR c.head_revision IN (
-                SELECT l.revision_id FROM editorial_revision_terms l JOIN taxonomy_resolved(false) t ON t.term_id=l.term_id
-                WHERE t.resolved_id={term}::uuid))
+                WITH RECURSIVE descendants(id) AS (
+                    SELECT {term}::uuid
+                    UNION
+                    SELECT child.id FROM descendants d
+                    JOIN taxonomy_revisions tr ON tr.parent_id=d.id AND NOT tr.retired
+                    JOIN taxonomy_terms child ON child.head_revision=tr.id
+                )
+                SELECT l.revision_id FROM descendants d
+                JOIN taxonomy_resolved(false) t ON t.resolved_id=d.id
+                JOIN editorial_revision_terms l ON l.term_id=t.term_id))
             AND ({cursor}::text='' OR (c.created_at,c.id)<(
                 SELECT created_at,id FROM editorial_content WHERE id=NULLIF({cursor}::text,'')::uuid))
             AND ({search}::text='' OR strpos(lower(r.title),lower({search}::text))>0

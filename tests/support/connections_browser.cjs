@@ -47,7 +47,7 @@ async function test(browser,network){
     assert.equal(response.status,200,path)
     return response.json()
   }
-  const full='content:read draft:write media:manage content:publish theme:author theme:publish'
+  const full='content:read draft:write media:manage content:publish theme:author theme:publish taxonomy:manage taxonomy:publish'
   async function connect(channel,signIn,scope=full){
     const resource=base+'/'+channel
     const metadata=await get('/.well-known/oauth-protected-resource'+prefix+'/'+channel)
@@ -317,6 +317,8 @@ async function test(browser,network){
     console.log('PASS: interrupted content recovery preserves same-item withdrawal and isolates sibling edits')
     console.log('PASS: interrupted activation preserves explicit Theme choices and isolates sibling edits')
     console.log('PASS: exact publication, retry and prior Theme activation keep pending content, settings and Theme separate')
+    await require('./taxonomy_connections.cjs')({call,http,request,argsFor,network,draft,source,admin})
+    await require('./taxonomy_panel.cjs')({page,base,selected,network,button})
     console.log('PASS: TypeScript MCP and HTTP/OpenAPI draft, replay, lookup isolation, exact head and search')
   }finally{await client.close()}
   await page.goto(network?base+'?view=settings':base)
@@ -327,7 +329,7 @@ async function test(browser,network){
   assert.equal((await request('content_list',{kind:'post'})).status,401)
   assert.equal((await fetch(previewUrl)).status,410)
   console.log('PASS: disconnect invalidates the bearer and its preview')
-  for(const scope of ['content:read draft:write','media:manage','content:publish','theme:author','theme:publish']){
+  for(const scope of ['content:read draft:write','media:manage','content:publish','theme:author','theme:publish','taxonomy:manage','taxonomy:publish']){
     const token=await connect('api',false,scope)
     const probe=async(name,input={})=>request(name,argsFor(input),token)
     const check=async(required,name,input={})=>{
@@ -338,6 +340,9 @@ async function test(browser,network){
     await check('draft:write','draft_receipt',{operation_id:randomUUID()})
     await check('media:manage','media_list')
     await check('content:publish','content_publish_receipt',{operation_id:randomUUID()})
+    await check('content:read','taxonomy_list')
+    await check('taxonomy:manage','taxonomy_receipt',{operation_id:randomUUID()})
+    await check('taxonomy:publish','taxonomy_publish_receipt',{operation_id:randomUUID()})
     await check('theme:author','theme_view',{theme_id:themeId,revision_id:revision})
     await check('theme:publish','theme_publish_review',{revision_id:revision})
     assert.equal((await probe('theme_preview',{revision_id:revision,content_id:randomUUID(),content_revision:randomUUID(),allow_external:false})).status,403)
@@ -361,4 +366,4 @@ async function main(){
   const browser=await chromium.launch({args:['--ignore-certificate-errors-spki-list='+process.env.ACHRIX_TEST_CERT_SPKI]})
   try{await test(browser,true);await test(browser,false)}finally{await browser.close()}
 }
-main().catch(e=>{console.error(e.name, e.stack.split('\n').filter(l=>l.includes('connections_browser.cjs:')).map(l=>l.split('/').pop()),String(e.message).split('\n')[0].replace(/\?.*/,'').slice(0,130));process.exitCode=1})
+main().catch(e=>{console.error(e.name, e.stack.split('\n').filter(l=>/connections_browser|taxonomy_panel|taxonomy_connections/.test(l)).map(l=>l.split('/').pop()),String(e.message).split('\n')[0].replace(/\?.*/,'').slice(0,130));process.exitCode=1})

@@ -207,8 +207,16 @@ pub(crate) const SCOPES: &[(&str, SiteCapability, &str)] = &[
         SiteCapability::PublishTheme,
         "Activate one exact Theme revision",
     ),
-    ("taxonomy:manage", SiteCapability::TaxonomyManage, "Manage site categories and tags"),
-    ("taxonomy:publish", SiteCapability::TaxonomyPublish, "Publish reviewed category and tag changes"),
+    (
+        "taxonomy:manage",
+        SiteCapability::TaxonomyManage,
+        "Manage site categories and tags",
+    ),
+    (
+        "taxonomy:publish",
+        SiteCapability::TaxonomyPublish,
+        "Publish reviewed category and tag changes",
+    ),
 ];
 
 fn parse_scope(scope: &str) -> Result<String> {
@@ -660,11 +668,21 @@ impl Access {
 }
 
 impl SiteAccess<'_> {
-    pub(crate) async fn taxonomy(&self, op: &str, input:serde_json::Value) -> Result<serde_json::Value> {
-        crate::integrations::taxonomy_operation(self.actor,self.site,op,input).await
+    pub(crate) async fn taxonomy(
+        &self,
+        op: &str,
+        input: serde_json::Value,
+    ) -> Result<serde_json::Value> {
+        crate::integrations::taxonomy_operation(self.actor, self.site, op, input).await
     }
-    pub(crate) async fn filtered(&self, kind:store::Kind, after:Option<&str>, size:i64, filter:store::Filter<'_>)->Result<store::Page<store::Summary>> {
-        store::filtered_list(self.actor,self.site,kind,after,size,filter).await
+    pub(crate) async fn filtered(
+        &self,
+        kind: store::Kind,
+        after: Option<&str>,
+        size: i64,
+        filter: store::Filter<'_>,
+    ) -> Result<store::Page<store::Summary>> {
+        store::filtered_list(self.actor, self.site, kind, after, size, filter).await
     }
     pub async fn list(
         &self,
@@ -674,7 +692,17 @@ impl SiteAccess<'_> {
         search: &str,
         status: &str,
     ) -> Result<store::Page<store::Summary>> {
-        self.filtered(kind, after, size, store::Filter{search,status,term_id:None}).await
+        self.filtered(
+            kind,
+            after,
+            size,
+            store::Filter {
+                search,
+                status,
+                term_id: None,
+            },
+        )
+        .await
     }
 
     pub async fn open(&self, id: &str, revision: Option<&str>) -> Result<store::Revision> {

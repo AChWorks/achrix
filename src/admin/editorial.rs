@@ -24,48 +24,53 @@ use serde::{Serialize, de::DeserializeOwned};
 use uuid::Uuid;
 
 pub(super) fn is_screen(view: &str) -> bool {
-    content::Kind::from_view(view).is_some() || matches!(view, "categories" | "tags" | "media" | "publication" | "themes")
+    content::Kind::from_view(view).is_some()
+        || matches!(
+            view,
+            "categories" | "tags" | "media" | "publication" | "themes"
+        )
 }
 pub(super) fn is_action(action: &str) -> bool {
-    action.starts_with("taxonomy/") || matches!(
-        action,
-        "workspace-session"
-            | "content-save"
-            | "content-receipt"
-            | "content-revision"
-            | "content-observation"
-            | "content-history"
-            | "content-restore"
-            | "content-lock"
-            | "content-preview"
-            | "revision-image"
-            | "media-list"
-            | "media-history"
-            | "media-usages"
-            | "media-update-usages"
-            | "media-ready-list"
-            | "media-upload"
-            | "media-prepare"
-            | "media-image"
-            | "media-original"
-            | "publication-select"
-            | "publication-apply"
-            | "publication-review"
-            | "publication-direct-review"
-            | "public-settings"
-            | "public-settings-save"
-            | "public-settings-select"
-            | "theme-view"
-            | "theme-save"
-            | "theme-import"
-            | "theme-export"
-            | "theme-asset-upload"
-            | "theme-select"
-            | "theme-preview"
-            | "theme-preview-content"
-            | "host-operation-review"
-            | "host-operation-apply"
-    )
+    action.starts_with("taxonomy/")
+        || matches!(
+            action,
+            "workspace-session"
+                | "content-save"
+                | "content-receipt"
+                | "content-revision"
+                | "content-observation"
+                | "content-history"
+                | "content-restore"
+                | "content-lock"
+                | "content-preview"
+                | "revision-image"
+                | "media-list"
+                | "media-history"
+                | "media-usages"
+                | "media-update-usages"
+                | "media-ready-list"
+                | "media-upload"
+                | "media-prepare"
+                | "media-image"
+                | "media-original"
+                | "publication-select"
+                | "publication-apply"
+                | "publication-review"
+                | "publication-direct-review"
+                | "public-settings"
+                | "public-settings-save"
+                | "public-settings-select"
+                | "theme-view"
+                | "theme-save"
+                | "theme-import"
+                | "theme-export"
+                | "theme-asset-upload"
+                | "theme-select"
+                | "theme-preview"
+                | "theme-preview-content"
+                | "host-operation-review"
+                | "host-operation-apply"
+        )
 }
 async fn context(actor: &Principal, q: &Selection) -> Result<Uuid> {
     let (target, _) = selected_target(actor, q.site.as_deref()).await?;
@@ -204,8 +209,11 @@ pub(super) async fn show(
                         kind,
                         q.after.as_deref(),
                         30,
-                        content::Filter {search:q.search.as_deref().unwrap_or_default(),
-                        status:q.status.as_deref().unwrap_or_default(),term_id:q.term_id.as_deref()},
+                        content::Filter {
+                            search: q.search.as_deref().unwrap_or_default(),
+                            status: q.status.as_deref().unwrap_or_default(),
+                            term_id: q.term_id.as_deref(),
+                        },
                     )
                     .await?,
                 );
@@ -213,8 +221,8 @@ pub(super) async fn show(
                 accounts::authorize_site(actor, site, SiteCapability::EditDraft).await?;
             }
         }
-        (_, "categories"|"tags") => {
-            accounts::authorize_site(actor,site,SiteCapability::ReadContent).await?;
+        (_, "categories" | "tags") => {
+            accounts::authorize_site(actor, site, SiteCapability::ReadContent).await?;
         }
         (_, "media") => {
             page = page.with(
@@ -473,7 +481,15 @@ pub(super) async fn post(
     let site = context(actor, q).await?;
     workspace_matches(actor, site, &request, true)?;
     match require(&q.action)? {
-        action if action.starts_with("taxonomy/") => Ok(json(crate::integrations::taxonomy_operation(actor,site,&action["taxonomy/".len()..],payload(&request).await?).await?)),
+        action if action.starts_with("taxonomy/") => Ok(json(
+            crate::integrations::taxonomy_operation(
+                actor,
+                site,
+                &action["taxonomy/".len()..],
+                payload(&request).await?,
+            )
+            .await?,
+        )),
         action @ ("host-operation-review" | "host-operation-apply") => Ok(json(
             super::operations::host_action(
                 actor,
