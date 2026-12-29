@@ -1,4 +1,6 @@
 // SPDX-License-Identifier: MPL-2.0
+import {PostTerms,AssignmentSummary} from '../components/post-terms'
+import {sameAssignments,type Assignment} from '../components/term-selection'
 import {type ContentKind, contentForView} from '../components/content-kinds'
 import { Updated, PageActions, ContentStatuses, primary, secondary, panel, inputClass as input, Status, Empty, ReviewDialog, WorkspaceFeedback as Feedback } from '../components/admin'
 import {Link,router,usePage} from '@inertiajs/react'
@@ -18,12 +20,12 @@ import {useHistoryWorkspace,useHistoryRestoration,CurrentHistoryView} from '../c
 type Page<T>={items:T[];next:string|null}
 type Summary={id:string;kind:ContentKind;head_revision:string;title:string;route:string;created_at:string;modified_at:string;intended_revision:string|null;active_revision:string|null}
 type EditLock={id:string;actor_key:string;acquired_at:string}
-type Revision={content_id:string;kind:ContentKind;head_revision:string;revision_id:string;parent_revision:string|null;schema_version:number;title:string;description:string;route:string;language:string;direction:'ltr'|'rtl'|'auto';document:JSONContent;actor_key:string;created_at:string;document_error:string|null;edit_lock:EditLock|null;publication:ContentPublication}
+type Revision={content_id:string;kind:ContentKind;head_revision:string;revision_id:string;parent_revision:string|null;schema_version:number;title:string;description:string;route:string;language:string;direction:'ltr'|'rtl'|'auto';document:JSONContent;terms:Assignment[];actor_key:string;created_at:string;document_error:string|null;edit_lock:EditLock|null;publication:ContentPublication}
 type ContentObservation={content_id:string;head_revision:string;publication:ContentPublication;edit_lock:EditLock|null}
 type History={id:string;parent_revision:string|null;title:string;route:string;created_at:string;actor_key:string}
 type Pending={content_id:string;kind:string;active_revision:string|null;intended_revision:string|null;active_route:string|null;proposed_route:string|null;title:string|null}
 type Discovery={noindex:boolean;nosnippet:boolean;openai_search_opt_out:boolean;openai_training_opt_out:boolean;anthropic_search_opt_out:boolean;anthropic_training_opt_out:boolean;google_extended_opt_out:boolean}
-type PublicSettingsValue={title:string;description:string;language:string;direction:'ltr'|'rtl'|'auto';navigation:{label:string;href:string}[];discovery:Discovery}
+type PublicSettingsValue={category_prefix:string;tag_prefix:string;title:string;description:string;language:string;direction:'ltr'|'rtl'|'auto';navigation:{label:string;href:string}[];discovery:Discovery}
 type SettingsHistory={id:string;parent_revision:string|null;actor_key:string;created_at:string}
 type RobotsPlan={origin:string;base_path:string;owner:'site'|'host';excluded_bindings:string[];opt_out_agents:string[];sitemap:string|null}
 type PublicSettingsView={head_revision:string|null;selected_revision:string|null;intended_revision:string|null;active_revision:string|null;settings:PublicSettingsValue;history:Page<SettingsHistory>;draft_robots:RobotsPlan;active_robots:RobotsPlan}
@@ -32,7 +34,7 @@ export type EditorialProps={page_templates?:Record<string,string>;theme_view?:im
 type Props=EditorialProps&{navigation:{save_settings:string};screen:string;csrf:string;locale:string}
 type T=Translate
 type RequestProps={p:Props;t:T}
-type Draft={operation_id:string;content_id:string;expected_head:string|null;kind:ContentKind;schema_version:number;title:string;description:string;route:string;language:string;direction:'ltr'|'rtl'|'auto';document:JSONContent}
+type Draft={operation_id:string;content_id:string;expected_head:string|null;kind:ContentKind;schema_version:number;title:string;description:string;route:string;language:string;direction:'ltr'|'rtl'|'auto';document:JSONContent;terms?:Assignment[]}
 
 
 function More({p,next,t,extra={}}:RequestProps&{next:string|null;extra?:Record<string,string>}){return next?<Link className={secondary} href={address(p.editorial_context!,{view:p.screen,after:next,...extra})}>{t('next_page')}</Link>:null}
@@ -80,6 +82,11 @@ function Comparison({p,t,left,right,leftRevision}:{p:Props;t:T;left:Draft;right:
       <div className="min-w-0 space-y-2"><h3 className="font-medium">{t('comparison_current')}</h3><a className={secondary} target="_blank" rel="noopener" href={action(ctx,'content-preview',{content:right.content_id,revision:right.revision_id})}>{t('preview_saved')}</a></div>
     </div>
     {fields.map(field=><div key={field} className="space-y-1"><p className="text-xs font-medium text-slate-600">{t(field==='route'?'public_route':field==='language'?'content_language':field==='direction'?'content_direction':field)} · {t(left[field]===right[field]?'comparison_same':'comparison_changed')}</p><div className="grid gap-2 sm:grid-cols-2">{[left[field],right[field]].map((value,i)=><p key={i} dir="auto" className="min-w-0 whitespace-pre-wrap break-words rounded bg-slate-50 p-2 text-sm">{value}</p>)}</div></div>)}
+    {left.kind==='post'&&!sameAssignments(left.terms??[],right.terms??[])&&<>
+      <p className="text-xs font-medium text-slate-600">{t('categories')} · {t('tags')} · {t('comparison_changed')}</p>
+      <div className="grid gap-2 sm:grid-cols-2">{[left.terms,right.terms].map((terms,i)=>
+        <div key={i} className="min-w-0 rounded bg-slate-50 p-2 text-sm"><AssignmentSummary ctx={ctx} t={t} value={terms??[]}/></div>)}</div>
+    </>}
     <p className="text-xs font-medium text-slate-600">{t('document')} · {t(sameDocument?'comparison_same':'comparison_changed')}</p>
     <div className="grid gap-2 sm:grid-cols-2">{[left.document,right.document].map((doc,i)=><div key={i} className="min-w-0 space-y-2 break-words rounded bg-slate-50 p-3 text-sm">{blocks(doc,i===0?leftRevision:right.revision_id)}<details><summary>{t('retained_document')}</summary><pre className="max-h-64 overflow-auto whitespace-pre-wrap break-all text-xs" dir="ltr">{JSON.stringify(doc,null,2)}</pre></details></div>)}</div>
   </div>
@@ -115,7 +122,7 @@ type EditorSnapshot={
 function Editor({p,t}:RequestProps){
   const ctx=p.editorial_context!,saved=p.open_revision,alive=useAlive()
   const revisionParam=new URL(usePage().url,window.location.origin).searchParams.get('revision')
-  const initial:Draft={operation_id:'',content_id:saved?.content_id||p.new_content_id!,expected_head:saved?.head_revision||null,kind:contentForView(p.screen).kind,schema_version:saved?.schema_version||p.schema_version!,title:saved?.title||'',description:saved?.description||'',route:saved?.route||'',language:saved?.language||'en',direction:saved?.direction||'auto',document:saved?.document||p.new_document!}
+  const initial:Draft={operation_id:'',content_id:saved?.content_id||p.new_content_id!,expected_head:saved?.head_revision||null,kind:contentForView(p.screen).kind,schema_version:saved?.schema_version||p.schema_version!,title:saved?.title||'',description:saved?.description||'',route:saved?.route||'',language:saved?.language||'en',direction:saved?.direction||'auto',document:saved?.document||p.new_document!,terms:saved?.terms}
   const memory=useHistoryWorkspace<EditorSnapshot>(JSON.stringify(['achrix.editor',ctx.site,ctx.actor_key,p.screen,saved?.content_id||'new',revisionParam]))
   const restored=memory.restored,historyRestore=useHistoryRestoration()
   const [draft,setDraft]=useState(restored?.draft||initial),[confirmed,setConfirmed]=useState(restored?restored.confirmed:saved?.revision_id||null),[pending,setPending]=useState<Draft|null>(restored?.pending||null),[dirty,setDirty]=useState(restored?.dirty||false),[busy,setBusy]=useState(false),[message,setMessage]=useState(restored&&(restored.pending||restored.conflicted)?restored.message:''),[invalid,setInvalid]=useState(restored?.invalid??!!saved?.document_error)
@@ -234,7 +241,7 @@ function Editor({p,t}:RequestProps){
   function useCurrent(keepInput:boolean){
     if(!current||!window.confirm(t(keepInput?'reconcile_confirm':'use_current_confirm')))return
     if(keepInput){setDraft(d=>({...d,expected_head:current.revision_id}));setDirty(true)}
-    else{setDraft({...draft,operation_id:'',expected_head:current.revision_id,schema_version:current.schema_version,title:current.title,description:current.description,route:current.route,language:current.language,direction:current.direction,document:current.document});setInvalid(!!current.document_error);setEditorGeneration(v=>v+1);setDirty(false)}
+    else{setDraft({...draft,operation_id:'',expected_head:current.revision_id,schema_version:current.schema_version,title:current.title,description:current.description,route:current.route,language:current.language,direction:current.direction,document:current.document,terms:current.terms});setInvalid(!!current.document_error);setEditorGeneration(v=>v+1);setDirty(false)}
     if(!keepInput){setHistorical(false);setConfirmed(current.revision_id);setRouteEdited(true);setCurrent(null)}setConflicted(false);setRestoreSource(null);setMessage(keepInput?'manual_reconciliation':'current_loaded')
   }
   useLeaveGuard(!!unsent||!!upload||dirty||!!pending||publishing,t,()=>{memory.discard.current=true})
@@ -266,7 +273,7 @@ function Editor({p,t}:RequestProps){
         const value=await request<Revision>(action(ctx,'content-revision',{content:exact.content_id,revision:receipt.revision_id}),ctx)
         if(!alive.current)return null
         if(value.content_id!==exact.content_id||value.revision_id!==receipt.revision_id||value.document_error)throw new Error('unexpected_revision')
-        accepted={...exact,kind:value.kind,schema_version:value.schema_version,title:value.title,description:value.description,route:value.route,language:value.language,direction:value.direction,document:value.document}
+        accepted={...exact,kind:value.kind,schema_version:value.schema_version,title:value.title,description:value.description,route:value.route,language:value.language,direction:value.direction,document:value.document,terms:value.terms}
         setInvalid(false);setEditorGeneration(v=>v+1)
       }catch(error){if(alive.current)setMessage(failureMessage(error,'save_uncertain'));return null}
     }
@@ -426,6 +433,8 @@ function Editor({p,t}:RequestProps){
             {unavailable&&editable&&<p className="admin-muted">{t('editor_template_missing')}</p>}
           </div>}
         </>}
+        {draft.kind==='post'&&ctx.can_read&&<PostTerms ctx={ctx} t={t} locale={p.locale} editable={editable}
+          value={draft.terms??[]} change={terms=>change('terms',terms)}/>}
         <LanguageField locale={p.locale} t={t} value={draft.language} disabled={!editable} change={value=>change('language',value)}/>
         <div className="space-y-1 text-sm"><label htmlFor="editorial-content-direction">{t('content_direction')}</label><select id="editorial-content-direction" className={input} value={draft.direction} disabled={!editable} onChange={e=>change('direction',e.target.value as Draft['direction'])}><option value="auto">{t('direction_auto')}</option><option value="ltr">{t('settings_ltr')}</option><option value="rtl">{t('settings_rtl')}</option></select></div>
         {confirmed&&<details className="admin-advanced space-y-3" open={locked||undefined}><summary className="cursor-pointer font-semibold">{t('editor_advanced')}</summary>
@@ -443,7 +452,9 @@ function ContentList({p,t}:RequestProps){
   const ctx=p.editorial_context!,rows=p.content_rows
   const params=new URL(usePage().url,window.location.origin).searchParams
   const search=params.get('search')||'',status=params.get('status')||''
+  const termId=p.screen==='posts'?params.get('term_id'):null
   const filters:Record<string,string>={}
+  if(termId)filters.term_id=termId
   if(search)filters.search=search
   if(status)filters.status=status
   const timer=useRef<number|undefined>(undefined)
@@ -461,7 +472,7 @@ function ContentList({p,t}:RequestProps){
     const values=new FormData(form)
     const term=String(values.get('search')||'').trim()
     const state=String(values.get('status')||'')
-    router.visit(address(ctx,{view:p.screen,search:term||null,status:state||null}),{preserveState:true,preserveScroll:true,replace:typing})
+    router.visit(address(ctx,{view:p.screen,search:term||null,status:state||null,term_id:termId}),{preserveState:true,preserveScroll:true,replace:typing})
   }
   return <section className="admin-card">
     <PageActions>{ctx.can_edit&&<Link className={primary} href={address(ctx,{view:p.screen,new:'1'})}><Plus size={17} aria-hidden="true"/>{t(contentForView(p.screen).create)}</Link>}</PageActions>
@@ -479,9 +490,10 @@ function ContentList({p,t}:RequestProps){
         <option value="pending">{t('pending_changes')}</option>
       </select>
       <button className="sr-only focus:not-sr-only">{t('content_find')}</button>
-      {(search||status)&&<Link className="admin-text-link" href={address(ctx,{view:p.screen})}>{t('content_clear')}</Link>}
+      {termId&&<AssignmentSummary ctx={ctx} t={t} value={[{term_id:termId,is_primary:false}]}/>}
+      {(search||status||termId)&&<Link className="admin-text-link" href={address(ctx,{view:p.screen})}>{t('content_clear')}</Link>}
     </form>}
-    {!ctx.can_read?<Empty>{t('draft_only_help')}</Empty>:rows?.items.length===0?<Empty>{search||status?t('no_page_matches'):<><strong>{t('no_content')}</strong>{ctx.can_edit&&<><span>{t(contentForView(p.screen).first)}</span><Link className={primary} href={address(ctx,{view:p.screen,new:'1'})}><Plus size={17} aria-hidden="true"/>{t(contentForView(p.screen).create)}<span className="sr-only"> · {t(contentForView(p.screen).first)}</span></Link></>}</>}</Empty>:<div className="admin-table-wrap"><table className="admin-table admin-content-table">
+    {!ctx.can_read?<Empty>{t('draft_only_help')}</Empty>:rows?.items.length===0?<Empty>{search||status||termId?t('no_page_matches'):<><strong>{t('no_content')}</strong>{ctx.can_edit&&<><span>{t(contentForView(p.screen).first)}</span><Link className={primary} href={address(ctx,{view:p.screen,new:'1'})}><Plus size={17} aria-hidden="true"/>{t(contentForView(p.screen).create)}<span className="sr-only"> · {t(contentForView(p.screen).first)}</span></Link></>}</>}</Empty>:<div className="admin-table-wrap"><table className="admin-table admin-content-table">
       <thead><tr><th scope="col">{t('title')}</th><th scope="col">{t('status')}</th><th scope="col">{t('overview_modified')}</th><th scope="col"><span className="sr-only">{t('content_actions')}</span></th></tr></thead>
       <tbody>{rows?.items.map(row=><tr key={row.id}>
         <td><Link className="admin-row-link font-semibold" href={address(ctx,{view:p.screen,content:row.id})}><bdi>{row.title}</bdi></Link><p className="admin-muted text-xs break-all mt-1" dir="ltr">{row.route}</p></td>
@@ -513,7 +525,7 @@ function RobotsSummary({value,t}:{value:RobotsPlan;t:T}){
   </div>
 }
 function SettingsChanges({before,after,t}:{before:PublicSettingsValue;after:PublicSettingsValue;t:T}){
-  const fields=['title','description','language','direction'] as const
+  const fields=['title','description','language','direction','category_prefix','tag_prefix'] as const
   const changes=fields.filter(key=>before[key]!==after[key])
   const discovery=discoveryKeys.filter(key=>before.discovery[key]!==after.discovery[key])
   const navChanged=JSON.stringify(before.navigation)!==JSON.stringify(after.navigation)
@@ -619,6 +631,8 @@ function PublicSettings({p,t,sessions}:SettingsProps){
           <div hidden={group!=='general'} className="admin-settings-general">
             <label className="block space-y-1 text-sm">{t('public_title')}<input className={input} dir="auto" value={draft.title} onChange={e=>setField('title',e.target.value)}/></label>
             <label className="block space-y-1 text-sm">{t('public_description')}<textarea className={input} dir="auto" rows={3} value={draft.description} onChange={e=>setField('description',e.target.value)}/></label>
+            <label>{t('public_category_prefix')}<input className={input} dir="ltr" value={draft.category_prefix} onChange={e=>setField('category_prefix',routeInput(e.target.value))}/></label>
+            <label>{t('public_tag_prefix')}<input className={input} dir="ltr" value={draft.tag_prefix} onChange={e=>setField('tag_prefix',routeInput(e.target.value))}/></label>
             <LanguageField site locale={p.locale} t={t} value={draft.language} disabled={!editable} change={value=>setField('language',value)}/>
             <label className="block space-y-1 text-sm">{t('public_direction')}<select className={input} value={draft.direction} onChange={e=>setField('direction',e.target.value as PublicSettingsValue['direction'])}><option value="ltr">{t('settings_ltr')}</option><option value="rtl">{t('settings_rtl')}</option><option value="auto">{t('direction_auto')}</option></select></label>
           </div>

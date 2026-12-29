@@ -23,6 +23,7 @@ type Params={p:ConnectionProps;t:Translate}
 const permissions=[
   ['content:read','oauth_read'],['draft:write','oauth_write'],
   ['media:manage','oauth_media'],['content:publish','oauth_publish'],
+  ['taxonomy:manage','oauth_taxonomy_manage'],['taxonomy:publish','oauth_taxonomy_publish'],
   ['theme:author','oauth_theme_author'],['theme:publish','oauth_theme_publish']
 ] as const
 

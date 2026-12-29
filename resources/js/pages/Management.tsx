@@ -7,12 +7,13 @@ import { lazy, Suspense, useEffect, useMemo, useRef, useState, type FormEvent, t
 import type { EditorialProps, Review } from './Editorial'
 import {address,action,request,failureMessage,type Workspace} from '../workspace'
 import {WorkspaceMemory,HistoryRestoration,CurrentHistoryView} from '../components/workspace-memory'
-import { Check, Activity, Eye, EyeOff, Plus, ChevronRight, ChevronDown, ExternalLink,  Globe, Images, LayoutDashboard, LogOut, Menu, Palette, Settings as SettingsIcon, Users, ListChecks, X, type LucideIcon } from 'lucide-react'
+import { Check, Activity, FolderTree, Tags, Eye, EyeOff, Plus, ChevronRight, ChevronDown, ExternalLink,  Globe, Images, LayoutDashboard, LogOut, Menu, Palette, Settings as SettingsIcon, Users, ListChecks, X, type LucideIcon } from 'lucide-react'
 import {Connections, ConsentPage, type ConnectionProps} from '../components/connections'
 import Overview, { type OverviewView } from './Overview'
 import Operations, { type OperationsView } from './Operations'
 import { translator, type Translate, type LanguageSource } from '../language'
 const Editorial = lazy(() => import('./Editorial'))
+const Taxonomy = lazy(() => import('./Taxonomy'))
 const Themes = lazy(() => import('./Themes'))
 type Grants = { administrator: boolean; content_read: boolean; draft_edit: boolean; theme_author: boolean }
 type Account = { id: string; creation_id: string; epoch: string; credential_id: string | null; login: string | null; kind: 'local' | 'shared' | 'unlinked'; enabled: boolean; credential_enabled: boolean; grants: Grants }
@@ -673,7 +674,13 @@ function Shell({p,t,children}:{p:Props;t:Translate;children:ReactNode}) {
   const groups:{label?:string;items:NavItem[]}[]=[
     {items:[ctx||!control||!admin?{name:'overview',href:overviewUrl,icon:LayoutDashboard}:{name:'sites',href:p.navigation.home,icon:Globe}]},
     {label:'nav_content',items:ctx?[
-      ...(ctx.can_read||ctx.can_edit?contentOrder.map(kind=>{const {view,icon}=contentKinds[kind];return {name:view,href:editorialUrl(view),icon}}):[]),
+      ...(ctx.can_read||ctx.can_edit?contentOrder.flatMap(kind=>{
+        const {view,icon}=contentKinds[kind]
+        return [{name:view,href:editorialUrl(view),icon},...(kind==='post'&&ctx.can_read?[
+          {name:'categories',href:editorialUrl('categories'),icon:FolderTree},
+          {name:'tags',href:editorialUrl('tags'),icon:Tags},
+        ]:[])]
+      }):[]),
       ...(ctx.can_media?[{name:'media',href:editorialUrl('media'),icon:Images}]:[])
     ]:[]},
     {label:'nav_site',items:ctx?[
@@ -693,7 +700,7 @@ function Shell({p,t,children}:{p:Props;t:Translate;children:ReactNode}) {
     posts:editing?undefined:'editor_posts_intro',pages:editing?undefined:'editor_pages_intro',
     accounts:p.target_kind==='site'?'accounts_site_help':'accounts_control_help',
     operations:'operations_intro',settings:p.target_kind==='control'&&p.integration_settings?'settings_control_intro':ctx&&p.public_settings?'settings_intro':'settings_sessions',publication:'publication_help',
-    themes:'themes_intro',media:'media_intro',
+    themes:'themes_intro',media:'media_intro',categories:'tax_categories_intro',tags:'tax_tags_intro',
   }
   const intro=introductions[p.screen]
   const drawer=useRef<HTMLDialogElement>(null)
@@ -753,7 +760,7 @@ function Shell({p,t,children}:{p:Props;t:Translate;children:ReactNode}) {
       <nav aria-label={t('management')} className="admin-nav">
         {groups.filter(group=>group.items.length>0).map((group,i)=><div key={group.label||i} className="admin-nav-group">
           {group.label&&<p className="admin-nav-label">{t(group.label)}</p>}
-          {group.items.map(({name,href,icon:Icon})=><Link key={name} href={href} {...navigationEvents} aria-current={p.screen===name?'page':undefined} className="admin-nav-link"><Icon size={19} strokeWidth={1.8} aria-hidden="true"/>{t(name)}</Link>)}
+          {group.items.map(({name,href,icon:Icon})=><Link key={name} href={href} {...navigationEvents} aria-current={p.screen===name?'page':undefined} className={name==='categories'||name==='tags'?'admin-nav-link admin-nav-sub':'admin-nav-link'}><Icon size={19} strokeWidth={1.8} aria-hidden="true"/>{t(name)}</Link>)}
         </div>)}
       </nav>
       {control&&ctx&&<div className="mt-auto pt-6"><Link {...navigationEvents} className="admin-nav-link" href={p.navigation.home}><Globe size={19} aria-hidden="true"/>{t('back_to_sites')}</Link></div>}
@@ -830,6 +837,9 @@ function Management(p:Props) {
       <p className="admin-muted text-sm">{t('operations_intro')}</p>
       <Link href={editorialUrl('operations')} className={secondary}><Activity size={17} aria-hidden="true"/>{t('operations_open')}</Link>
     </div>}
+    {ctx&&ctx.can_read&&(p.screen==='categories'||p.screen==='tags')&&<CurrentHistoryView t={t}>
+      <Suspense fallback={<Loading t={t}/>}><Taxonomy key={JSON.stringify([ctx.site,ctx.actor_key,p.screen])} ctx={ctx} locale={p.locale} t={t} kind={p.screen==='tags'?'tag':'category'}/></Suspense>
+    </CurrentHistoryView>}
     {ctx&&p.screen==='themes'&&p.theme_view&&<Suspense fallback={<Loading t={t}/>}><Themes key={JSON.stringify([ctx.site,ctx.actor_key])} p={p} t={t}/></Suspense>}
     {ctx&&[...contentViews,'media','publication'].includes(p.screen)&&<Suspense fallback={<Loading t={t}/>}><Editorial key={[ctx.site,ctx.actor_key,p.screen,p.open_revision?.content_id,query.get('revision'),p.new_content_id?'new':''].join(':')} p={p} t={t}/></Suspense>}
   </>
