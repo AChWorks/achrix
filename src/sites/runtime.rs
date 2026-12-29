@@ -208,7 +208,8 @@ async fn verify_identity(connection: &Connection) -> Result<String> {
                         OR NOT has_table_privilege(c.oid,'INSERT')
                         OR NOT has_table_privilege(c.oid,'UPDATE')
                         OR NOT has_table_privilege(c.oid,'DELETE')
-                        OR (SELECT count(*) FROM pg_policy p WHERE p.polrelid=c.oid)<>1
+                        -- Group duplicates once. The next predicate requires the exact policy.
+                        OR c.oid IN (SELECT polrelid FROM pg_policy GROUP BY polrelid HAVING count(*)>1)
                         OR NOT EXISTS(SELECT 1 FROM pg_policy p WHERE p.polrelid=c.oid
                             AND p.polname='site_authority' AND p.polcmd='*' AND p.polpermissive
                             AND p.polroles=ARRAY[0::oid]
@@ -266,8 +267,8 @@ async fn verify_identity(connection: &Connection) -> Result<String> {
               AND pg_get_expr(d.adbin,d.adrelid)='achrix_next_account_id()'
         )
         AND NOT EXISTS(
-            SELECT 1 FROM pg_proc p JOIN pg_namespace n ON n.oid=p.pronamespace
-            WHERE n.nspname='public' AND p.prosecdef
+            SELECT 1 FROM pg_proc p
+            WHERE p.pronamespace=to_regnamespace('public') AND p.prosecdef
               AND p.oid<>to_regprocedure('public.achrix_lock_site(uuid,uuid,uuid,uuid,text,bigint,boolean)')
               AND has_function_privilege(p.oid,'EXECUTE')
         )),false) AS grants_valid
