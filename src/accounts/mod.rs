@@ -18,10 +18,11 @@ pub use management::{
     set_credential_enabled, set_grants, unlink_shared,
 };
 pub(crate) use management::{
-    InitialAccountState, authorize as authorize_management, bootstrap_initial,
+    SharedIdentitySummary, authorize_settings, InitialAccountState, authorize as authorize_management, bootstrap_initial,
     inspect_initial_accounts, recover_transferred_administrator,
 };
 pub use provider::{Accounts, Principal, login_options, with_login_namespace, with_request_scope};
+pub(crate) use reassociation::associate_delegated;
 pub use reassociation::{
     ReassociationOutcome, association_available, recover_shared, replace_local_with_shared,
 };
@@ -35,7 +36,8 @@ use crate::{
 use laravel::{Error, Result, db};
 use uuid::Uuid;
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Serialize)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Serialize,serde::Deserialize,schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
 pub struct Grants {
     pub administrator: bool,
     pub content_read: bool,
@@ -175,6 +177,7 @@ pub(crate) enum SiteCapability {
     PublishTheme,
     TaxonomyManage,
     TaxonomyPublish,
+    ReadMedia, ThemeArchive, ManageAccounts, ManageSettings, ManageProfile, AssociateIdentity, OwnConnections, ManageConnections, ReadOperations, RunOperations,
 }
 
 pub(crate) async fn site_connection(id: Uuid) -> Result<crate::sites::data::Data> {
@@ -208,7 +211,9 @@ fn require_capability(grants: Grants, capability: SiteCapability) -> Result<()> 
     let allowed = match capability {
         SiteCapability::ReadContent => grants.can_read(),
         SiteCapability::EditDraft => grants.can_edit_draft(),
-        SiteCapability::AuthorTheme => grants.can_author_theme(),
+        SiteCapability::AuthorTheme | SiteCapability::ThemeArchive => grants.can_author_theme(),
+        SiteCapability::ManageProfile | SiteCapability::AssociateIdentity | SiteCapability::OwnConnections => true,
+        SiteCapability::ReadMedia | SiteCapability::ManageAccounts | SiteCapability::ManageSettings | SiteCapability::ManageConnections | SiteCapability::ReadOperations | SiteCapability::RunOperations => grants.administrator,
         SiteCapability::ManageMedia
         | SiteCapability::Publish
         | SiteCapability::PublishContent

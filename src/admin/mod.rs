@@ -6,7 +6,8 @@ mod avatars;
 mod connections;
 mod editorial;
 mod language;
-mod operations;
+pub(crate) mod operations;
+pub(crate) mod remote;
 mod overview;
 pub use assets::serve_asset;
 
@@ -969,3 +970,5 @@ async fn submit(auth: Auth<Principal>, session: Session, request: Request) -> Re
         _ => Err(laravel::abort(404)),
     }
 }
+
+pub(crate) mod access;

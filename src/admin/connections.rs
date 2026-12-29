@@ -66,13 +66,16 @@ pub(super) async fn show(
             accounts::login_options(resolved.scope).await?,
         ));
     };
+    let available=oauth::available(actor);
+    if p.request.scope=="full" {p.request.scope=available.join(" ");}
+    let full=available.iter().all(|s|p.request.scope.split(' ').any(|x|x==*s));
     p.id = oauth::review(actor, &p.request).await?;
     p.reviewed = true;
     session.put(PENDING, &p);
     Ok(page.with("screen","authorize").with("consent",json!({
         "refresh_minutes":oauth::refresh_minutes(actor.scope()).await?,
         "network":actor.scope()==Scope::Control,"client":p.request.client_id,"callback":p.request.redirect_uri,"resource":p.request.resource,
-        "scope":p.request.scope,"login":actor.login(),"action":format!("{}?action=consent&op={}",binding.address(),p.id)
+        "full":full,"scope":p.request.scope,"login":actor.login(),"action":format!("{}?action=consent&op={}",binding.address(),p.id)
     })))
 }
 
@@ -98,6 +101,7 @@ pub(super) fn after_login(
 #[validate(anyone)]
 struct Decision {
     decision: String,
+    selected: Option<String>,
 }
 
 pub(super) async fn decide(
@@ -117,7 +121,7 @@ pub(super) async fn decide(
         "deny" => false,
         _ => return Err(invalid_input()),
     };
-    let code = oauth::decide(actor, &p.request, &p.id, allow).await?;
+    let code = oauth::decide(actor, &p.request, &p.id, allow,form.selected.as_deref()).await?;
     session.forget(PENDING);
     let mut url = url::Url::parse(&p.request.redirect_uri).map_err(|_| invalid_input())?;
     if let Some(code) = code {

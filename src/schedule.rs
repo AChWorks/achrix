@@ -94,7 +94,7 @@ macro_rules! entrypoints {
     ($($op:ident ($input:ident) -> $output:ident;)+)=>{
         $(impl $input{
             pub(crate) async fn run(self,a:SiteAccess<'_>)->Result<$output>{
-                let (actor,site)=a.schedule_target();
+                let (actor,site)=a.target_actor();
                 self.handle(actor,site).await
             }
         })+
