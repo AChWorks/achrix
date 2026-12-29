@@ -423,4 +423,129 @@ async function run(browser){
   }
   assert.deepEqual(errors,[])
 }
-chromium.launch().then(async browser=>{try{await run(browser)}finally{await browser.close()}})
+// Exercise client-side transitions against the real build, with isolated API fixtures.
+async function recovery(browser,id){
+  const page=await browser.newPage()
+  page.setDefaultTimeout(4500)
+  const errors=[],actions=[]
+  page.on('pageerror',e=>errors.push(e))
+  const started=deferred()
+  const release=deferred()
+  function deferred(){
+    let resolve
+    const promise=new Promise(done=>{resolve=done})
+    return {promise,resolve}
+  }
+  let reviews=0,body
+  try{
+    // Drain the response handler and any follow-up requests it schedules.
+    const settle=()=>page.evaluate(async()=>{
+      do{
+        await new Promise(done=>requestAnimationFrame(()=>requestAnimationFrame(()=>done())))
+      }while(window.inFlight)
+    })
+    await page.addInitScript(()=>{
+      const fetch=window.fetch
+      window.inFlight=0
+      window.fetch=async(...args)=>{
+        window.inFlight++
+        try{
+          const result=await fetch(...args)
+          await result.clone().text()
+          return result
+        }finally{window.inFlight--}
+      }
+    })
+    if(id==='U3')await page.addInitScript(()=>{
+      const original=Storage.prototype.setItem
+      Storage.prototype.setItem=function(key,value){
+        if(this===sessionStorage&&key.includes('achrix.publication'))throw new Error('Storage unavailable')
+        return original.call(this,key,value)
+      }
+    })
+    await page.route('**/*',async route=>{
+      const req=route.request(),url=new URL(req.url()),action=url.searchParams.get('action')
+      if(Object.values(manifest).some(asset=>'/'+asset.file===url.pathname))
+        return route.fulfill({path:'public/build'+url.pathname})
+      if(url.origin!==new URL(management).origin)return route.abort()
+      if(action){
+        actions.push(action)
+        if(action==='workspace-session')return route.fulfill({json:{csrf:'test'}})
+        if(action==='theme-save'){body=req.postDataJSON().draft_json;started.resolve()}
+        if(action==='publication-apply')return route.abort()
+        if(action==='publication-review'){
+          if(id==='U4'){started.resolve();await release.promise}
+          if(id==='U3'&&++reviews===1)return route.fulfill({status:503,json:{}})
+          return route.fulfill({json:{...publication,resume_operation:null}})
+        }
+        return route.fulfill({status:422,json:{}})
+      }
+      const current=props(url.searchParams.get('view')||'overview','en')
+      Object.assign(current.public_settings,{selected_revision:'r1',head_revision:'r1',intended_revision:null})
+      Object.assign(current.theme_view.builtin,{assets:{},description:'',sources:{head:'',header:'',body:'',footer:'',css:'',js:''}})
+      const initial={component:'Management',props:current,url:url.pathname+url.search,version:'test'}
+      if(req.headers()['x-inertia'])return route.fulfill({headers:{'X-Inertia':'true'},json:initial})
+      return route.fulfill({contentType:'text/html',body:`<!doctype html><meta charset="utf-8"><link rel="stylesheet" href="/${css}"><script data-page="app" type="application/json">${JSON.stringify(initial)}</script><div id="app"></div><script type="module" src="/${script}"></script>`})
+    })
+    const button=name=>page.getByRole('button',{name,exact:true}).first()
+    if(id==='U1'||id==='U4'){
+      await page.goto(management)
+      await page.locator('a[href*="view=settings"]:visible').first().click()
+      await page.locator('.admin-settings').waitFor()
+      if(id==='U1'){
+        await page.locator('input[value="Title"]').first().fill('Unsaved QA')
+        await page.locator('input[value="Unsaved QA"]').waitFor()
+      }else{
+        await button('Select saved revision').click()
+        await Promise.race([started.promise,page.waitForTimeout(4500).then(()=>{throw new Error('missing request')})])
+      }
+      await page.goBack()
+      await page.locator('.admin-metrics').waitFor()
+      if(id==='U1'){
+        await page.goForward()
+        await page.locator('.admin-settings').waitFor()
+        assert.equal(await page.locator('input[value="Unsaved QA"]').count(),1,'settings draft lost')
+      }else{
+        const observed=page.waitForResponse(r=>r.url().includes('action=publication-review'))
+        release.resolve()
+        await (await observed).finished()
+        await settle()
+        assert.ok(!actions.includes('public-settings-select'),'selection dispatched after exit')
+      }
+    }else if(id==='U2'){
+      await page.goto(management+'?view=themes')
+      await page.getByRole('button',{name:/Create copy/}).first().click()
+      await page.locator('button[title=settings]').click()
+      await page.locator('textarea').first().fill('{"qa":9007199254740993}')
+      await button('Save draft').click()
+      await Promise.race([started.promise,page.waitForTimeout(4500).then(()=>{throw new Error('missing request')})])
+      assert.match(body,/9007199254740993/,'theme integer changed')
+    }else{
+      await page.goto(management+'?view=publication')
+      await button(/^Publish (now|all)/).click()
+      await page.getByRole('dialog').getByRole('button',{name:/^Publish/}).click()
+      const retry=button('Retry exact request')
+      await retry.waitFor()
+      const counts=[]
+      for(let i=0;i<2;i++){
+        const response=page.waitForResponse(r=>r.url().includes('action=publication-review'))
+        await button('Refresh review').click()
+        await (await response).finished()
+        await settle()
+        counts.push(await retry.count())
+      }
+      assert.deepEqual(counts,[1,1],'exact retry lost')
+    }
+    assert.deepEqual(errors,[])
+  }finally{release.resolve();await page.close()}
+}
+
+async function regressions(browser){
+  const failed=[]
+  for(const id of ['U1','U2','U3','U4']){
+    try{await recovery(browser,id);console.log(id,'PASS')}
+    catch(error){failed.push(id);console.error(id,error.message.slice(0,220))}
+  }
+  assert.deepEqual(failed,[])
+}
+chromium.launch().then(async browser=>{try{if(process.argv.includes('--recovery'))await regressions(browser);else await run(browser)}finally{await browser.close()}})
