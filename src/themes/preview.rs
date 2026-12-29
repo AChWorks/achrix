@@ -198,8 +198,8 @@ pub(crate) async fn serve(site: Uuid, origin: &Binding, request: &Request) -> Re
                 .map_err(|e| content::invalid(&e.to_string()))?;
             let canonical = content::canonical_at(&public, &saved.route)?;
             let mut urls = BTreeMap::new();
+            media::revision_images(&actor, site, id, rev, doc.references()).await?;
             for reference in doc.references() {
-                media::revision_image(&actor, site, id, rev, reference).await?;
                 urls.insert(
                     reference.clone(),
                     base.join(&format!(

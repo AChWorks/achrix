@@ -260,20 +260,41 @@ pub(super) async fn run() -> Result<()> {
     // A draft without publication intent exercises the same exact identities
     // in both preview and individual image admission, without changing totals.
     let mut blocks = Vec::new();
+    let sibling = login(
+        &app,
+        super::A,
+        "owner",
+        "synthetic-local-a-password",
+        "local",
+    )
+    .await;
+    let probe = || async {
+        let start = Instant::now();
+        app.get(format!("{}?action=publication-review", super::A))
+            .with_cookies_from(&sibling)
+            .await
+            .assert_ok();
+        start.elapsed().as_micros()
+    };
+    let idle = probe().await;
+    let mut sibling_times = Vec::new();
     let started = Instant::now();
     for n in 1..=8 {
         let m = Uuid::new_v4().to_string();
         let r = Uuid::new_v4().to_string();
-        upload_image(
-            &app,
-            &address,
-            &admin,
-            &m,
-            &r,
-            None,
-            [n, 30, 60, 255, 90, 120, 150, 128],
-        )
-        .await;
+        let (_, elapsed) = tokio::join!(
+            upload_image(
+                &app,
+                &address,
+                &admin,
+                &m,
+                &r,
+                None,
+                [n, 30, 60, 255, 90, 120, 150, 128],
+            ),
+            probe()
+        );
+        sibling_times.push(elapsed);
         blocks.push(json!({"type":"mediaReference","attrs":{"mediaId":m,"sourceRevision":r,"alt":"Preview sample"}}));
     }
     println!(
@@ -281,6 +302,8 @@ pub(super) async fn run() -> Result<()> {
         started.elapsed().as_millis(),
         memory()
     );
+    sibling_times.sort();
+    println!("Growth sibling: idle_us={idle} concurrent_us={sibling_times:?}");
     let content = Uuid::new_v4();
     let saved = editorial_action(
         &app,
@@ -313,6 +336,10 @@ pub(super) async fn run() -> Result<()> {
     {
         let q = queries.lock().unwrap();
         let reads = q.count("WHERE r.source_id=s.id AND r.profile=");
+        assert_eq!(
+            reads, 1,
+            "preview must resolve the exact image set together"
+        );
         println!(
             "Growth preview: images=8 reads={reads} calls={} elapsed_us={} {}",
             q.total,

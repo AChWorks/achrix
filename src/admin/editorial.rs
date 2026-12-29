@@ -384,8 +384,8 @@ pub(super) async fn get(
                 .map_err(|e| content::invalid(&e.to_string()))?;
             let canonical = content::canonical(site, &saved.route).await?;
             let mut urls = std::collections::BTreeMap::new();
+            media::revision_images(actor, site, id, revision, doc.references()).await?;
             for reference in doc.references() {
-                media::revision_image(actor, site, id, revision, reference).await?;
                 let url = action_url(
                     binding,
                     q,
