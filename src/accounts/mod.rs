@@ -4,6 +4,7 @@
 mod credentials;
 mod login_window;
 mod management;
+pub mod oauth;
 mod provider;
 mod reassociation;
 mod shared_sites;
@@ -189,6 +190,9 @@ pub(crate) async fn authorize_site(
         return Err(laravel::abort(403));
     }
     let current = actor.current().await?.ok_or_else(|| laravel::abort(403))?;
+    if let Some(grant) = &actor.delegation {
+        grant.admit(&current, id, capability).await?;
+    }
     require_capability(current.grants(), capability)
 }
 
@@ -234,6 +238,9 @@ pub(crate) async fn read_site<T>(
                     .current_on(conn)
                     .await?
                     .ok_or_else(|| laravel::abort(403))?;
+                if let Some(grant) = &actor.delegation {
+                    grant.admit(&current, site, capability).await?;
+                }
                 require_capability(current.grants(), capability)?;
             }
             callback(conn).await
@@ -280,7 +287,11 @@ pub(crate) fn site_actor_key(actor: &Principal) -> String {
         Scope::Control => format!("control:{}", installation()),
         Scope::Site(id) => format!("site:{id}"),
     };
-    format!("{owner}:{}", actor.account_id())
+    let key = format!("{owner}:{}", actor.account_id());
+    match &actor.delegation {
+        Some(grant) => format!("{key}:oauth:{}", grant.key),
+        None => key,
+    }
 }
 
 /// A temporary preview uses the existing authenticated incarnation and current

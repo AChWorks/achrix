@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: MPL-2.0
 //! Real PostgreSQL and native middleware/guard regression. Test routes are
 //! compiled only into this integration test, not the AChrix application.
+#[path = "support/oauth.rs"]
+mod oauth;
 #[path = "support/site_fixture.rs"]
 mod site_fixture;
 use CreationOutcome::{Created, CurrentStateMatches};
