@@ -1,8 +1,13 @@
 // SPDX-License-Identifier: MPL-2.0
 //! Installation-owned OAuth authorization code grants for registered public clients.
-//! Only a site account can consent. Transport code never receives a Principal.
+//! Site and Control accounts consent only on their own binding. Transport code never receives a Principal.
 use super::{Principal, SiteCapability, connection, control_connection, provider};
-use crate::{config::topology::Scope, digest, editorial::store, sites::catalog};
+use crate::{
+    config::topology::{Scope, Topology},
+    digest,
+    editorial::store,
+    sites::catalog,
+};
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use laravel::{Error, Result, db};
 use oxide_auth::code_grant::extensions::Pkce;
@@ -36,12 +41,19 @@ impl Channel {
     }
 }
 
-async fn address(site: Uuid) -> Result<String> {
-    let binding = catalog::find(&site.to_string())
-        .await?
-        .filter(|s| s.enabled)
-        .ok_or_else(denied)?
-        .management_binding()?;
+async fn address(owner: Scope) -> Result<String> {
+    let binding = match owner {
+        Scope::Control => laravel::config()
+            .section::<Topology>()
+            .control_management()
+            .cloned()
+            .ok_or_else(denied)?,
+        Scope::Site(site) => catalog::find(&site.to_string())
+            .await?
+            .filter(|s| s.enabled)
+            .ok_or_else(denied)?
+            .management_binding()?,
+    };
     if !binding.origin().starts_with("https://") {
         return Err(denied());
     }
@@ -72,34 +84,34 @@ fn callback(uri: &str) -> bool {
             .any(|(name, _)| matches!(name.as_ref(), "code" | "state" | "iss" | "error"))
 }
 
-pub async fn enable(actor: &Principal, site: Uuid, enabled: bool) -> Result<()> {
+pub async fn enable(actor: &Principal, owner: Scope, enabled: bool) -> Result<()> {
     connection(Scope::Control)
         .await?
         .transaction(async |_, tx| {
-            let target = Scope::Site(site);
-            super::management::admit(actor, target, target).await?;
-            let site = site.to_string();
+            super::management::admit(actor, owner, owner).await?;
+            let key = owner.key();
+            let site = match owner {
+                Scope::Control => None,
+                Scope::Site(id) => Some(id.to_string()),
+            };
             db::query!(
                 tx,
-                "INSERT INTO oauth_sites(site_id,enabled) VALUES({site}::uuid,{enabled})
-            ON CONFLICT(site_id) DO UPDATE SET enabled=EXCLUDED.enabled"
+                "INSERT INTO oauth_owners(site_id,enabled) VALUES({site}::uuid,{enabled})
+            ON CONFLICT(owner_key) DO UPDATE SET enabled=EXCLUDED.enabled"
             )
             .statement()
             .await?;
             if !enabled {
-                db::query!(
-                    tx,
-                    "DELETE FROM oauth_connections WHERE site_id={site}::uuid"
-                )
-                .statement()
-                .await?;
+                db::query!(tx, "DELETE FROM oauth_connections WHERE owner_key={key}")
+                    .statement()
+                    .await?;
             }
             Ok(())
         })
         .await
 }
 
-pub async fn register(actor: &Principal, site: Uuid, client: &Client) -> Result<()> {
+pub async fn register(actor: &Principal, owner: Scope, client: &Client) -> Result<()> {
     let id = &client.client_id;
     if id.is_empty()
         || !id.bytes().all(|b| b.is_ascii_graphic())
@@ -110,27 +122,26 @@ pub async fn register(actor: &Principal, site: Uuid, client: &Client) -> Result<
     }
     let uris = serde_json::to_value(&client.redirect_uris)?;
     connection(Scope::Control).await?.transaction(async |_, tx| {
-        let target = Scope::Site(site);
-        super::management::admit(actor, target, target).await?;
-        let site = site.to_string();
-        let inserted=db::query!(tx,"INSERT INTO oauth_clients(site_id,client_id,redirect_uris)
-                SELECT site_id,{id},{uris}::jsonb FROM oauth_sites WHERE site_id={site}::uuid AND enabled
+
+        super::management::admit(actor, owner, owner).await?;
+        let key = owner.key();
+        let inserted=db::query!(tx,"INSERT INTO oauth_clients(owner_key,client_id,redirect_uris)
+                SELECT owner_key,{id},{uris}::jsonb FROM oauth_owners WHERE owner_key={key} AND enabled
                 ON CONFLICT DO NOTHING RETURNING true").scalar::<bool>().await?;
         inserted.ok_or_else(super::conflict)?;
         Ok(())
     }).await
 }
 
-pub async fn unregister(actor: &Principal, site: Uuid, id: &str) -> Result<()> {
+pub async fn unregister(actor: &Principal, owner: Scope, id: &str) -> Result<()> {
     connection(Scope::Control)
         .await?
         .transaction(async |_, tx| {
-            let target = Scope::Site(site);
-            super::management::admit(actor, target, target).await?;
-            let site = site.to_string();
+            super::management::admit(actor, owner, owner).await?;
+            let key = owner.key();
             db::query!(
                 tx,
-                "DELETE FROM oauth_clients WHERE site_id={site}::uuid AND client_id={id}"
+                "DELETE FROM oauth_clients WHERE owner_key={key} AND client_id={id}"
             )
             .statement()
             .await?;
@@ -209,29 +220,34 @@ pub async fn consent(actor: &Principal, request: &Authorization) -> Result<Strin
         .ok_or_else(denied)
 }
 
-pub(crate) async fn enabled(site: Uuid) -> Result<bool> {
-    let site = site.to_string();
+pub(crate) async fn enabled(owner: Scope) -> Result<bool> {
+    let key = owner.key();
     Ok(db::query!(
         control_connection().await?,
-        "SELECT enabled FROM oauth_sites WHERE site_id={site}::uuid"
+        "SELECT enabled FROM oauth_owners WHERE owner_key={key}"
     )
     .scalar::<bool>()
     .await?
     .unwrap_or(false))
 }
 
-pub(crate) async fn settings(actor: &Principal, site: Uuid) -> Result<serde_json::Value> {
-    super::authorize_management(actor, Scope::Site(site)).await?;
-    let active = enabled(site).await?;
-    let site = site.to_string();
-    let clients=db::query!(control_connection().await?, "SELECT client_id, redirect_uris FROM oauth_clients WHERE site_id={site}::uuid ORDER BY client_id").select_as::<Client>().await?;
+pub(crate) async fn settings(actor: &Principal, owner: Scope) -> Result<serde_json::Value> {
+    super::authorize_management(actor, owner).await?;
+    let active = enabled(owner).await?;
+    let key = owner.key();
+    let clients=db::query!(control_connection().await?, "SELECT client_id, redirect_uris FROM oauth_clients WHERE owner_key={key} ORDER BY client_id").select_as::<Client>().await?;
     Ok(serde_json::json!({"enabled":active,"clients":clients}))
 }
 
+fn can_consent(actor: &Principal, read: bool, edit: bool) -> bool {
+    let grants = actor.grants();
+    (actor.scope() != Scope::Control || grants.administrator)
+        && (!read || grants.can_read())
+        && (!edit || grants.can_edit_draft())
+}
+
 pub(crate) async fn review(actor: &Principal, request: &Authorization) -> Result<String> {
-    let Scope::Site(site) = actor.scope() else {
-        return Err(denied());
-    };
+    let owner = actor.scope();
     let (read, edit) = parse_scope(&request.scope)?;
     let challenge = challenge(&request.code_challenge_method, &request.code_challenge)?;
 
@@ -239,7 +255,7 @@ pub(crate) async fn review(actor: &Principal, request: &Authorization) -> Result
     let redirect = &request.redirect_uri;
     let resource = &request.resource;
     connection(Scope::Control).await?.transaction(async |_, tx| {
-        let address = address(site).await?;
+        let address = address(owner).await?;
         if ![Channel::Api, Channel::Mcp]
             .iter()
             .any(|c| c.resource(&address) == *resource)
@@ -247,27 +263,27 @@ pub(crate) async fn review(actor: &Principal, request: &Authorization) -> Result
             return Err(invalid());
         }
         let current = actor.current().await?.ok_or_else(denied)?;
-        if (read && !current.grants().can_read()) || (edit && !current.grants().can_edit_draft()) {
+        if !can_consent(&current,read,edit) {
             return Err(denied());
         }
         let account = current.account_id();
         let identity = identity(&current);
         let id = Uuid::new_v4().to_string();
-        let site = site.to_string();
-        // Serialize pending reviews with site-wide disable and revocation.
-        db::query!(tx,"SELECT enabled FROM oauth_sites WHERE site_id={site}::uuid AND enabled FOR SHARE")
+        let key = owner.key();
+        // Serialize pending reviews with owner disable and revocation.
+        db::query!(tx,"SELECT enabled FROM oauth_owners WHERE owner_key={key} AND enabled FOR SHARE")
             .scalar::<bool>().await?.ok_or_else(denied)?;
         db::query!(
             tx,
-            "DELETE FROM oauth_connections WHERE site_id={site}::uuid AND expires_at<=clock_timestamp()"
+            "DELETE FROM oauth_connections WHERE owner_key={key} AND expires_at<=clock_timestamp()"
         )
         .statement()
         .await?;
-        db::query!(tx,"INSERT INTO oauth_connections(id,site_id,client_id,resource,account_id,identity_digest,
+        db::query!(tx,"INSERT INTO oauth_connections(id,owner_key,client_id,resource,account_id,identity_digest,
                     content_read,draft_edit,redirect_uri,code_digest,challenge,expires_at)
-                SELECT {id}::uuid,s.site_id,c.client_id,{resource},{account},{identity},{read},{edit},{redirect},NULL,{challenge},clock_timestamp()+interval '5 minutes'
-                FROM oauth_sites s JOIN oauth_clients c USING(site_id)
-                WHERE s.site_id={site}::uuid AND s.enabled AND c.client_id={client}
+                SELECT {id}::uuid,s.owner_key,c.client_id,{resource},{account},{identity},{read},{edit},{redirect},NULL,{challenge},clock_timestamp()+interval '5 minutes'
+                FROM oauth_owners s JOIN oauth_clients c USING(owner_key)
+                WHERE s.owner_key={key} AND s.enabled AND c.client_id={client}
                 AND jsonb_exists(c.redirect_uris,{redirect}) RETURNING true").scalar::<bool>().await?.ok_or_else(denied)?;
         Ok(id)
     }).await
@@ -281,23 +297,21 @@ pub(crate) async fn decide(
     id: &str,
     allow: bool,
 ) -> Result<Option<String>> {
-    let Scope::Site(site) = actor.scope() else {
-        return Err(denied());
-    };
+    let owner = actor.scope();
     let (read, edit) = parse_scope(&request.scope)?;
     let challenge = challenge(&request.code_challenge_method, &request.code_challenge)?;
     let resource = &request.resource;
     let client = &request.client_id;
     let redirect = &request.redirect_uri;
     connection(Scope::Control).await?.transaction(async |_,tx|{
-        let address=address(site).await?;
+        let address=address(owner).await?;
         if ![Channel::Api,Channel::Mcp].iter().any(|c|c.resource(&address)==*resource){return Err(denied())}
         let current=actor.current().await?.ok_or_else(denied)?;
-        if allow&&((read&&!current.grants().can_read())||(edit&&!current.grants().can_edit_draft())){return Err(denied())}
+        if allow && !can_consent(&current,read,edit){return Err(denied())}
         let identity=identity(&current);
-        let site=site.to_string();
-        db::query!(tx,"SELECT enabled FROM oauth_sites WHERE site_id={site}::uuid AND enabled FOR SHARE").scalar::<bool>().await?.ok_or_else(denied)?;
-        db::query!(tx,"SELECT true FROM oauth_connections WHERE id={id}::uuid AND site_id={site}::uuid
+        let key = owner.key();
+        db::query!(tx,"SELECT enabled FROM oauth_owners WHERE owner_key={key} AND enabled FOR SHARE").scalar::<bool>().await?.ok_or_else(denied)?;
+        db::query!(tx,"SELECT true FROM oauth_connections WHERE id={id}::uuid AND owner_key={key}
             AND identity_digest={identity} AND client_id={client} AND redirect_uri={redirect}
             AND resource={resource} AND content_read={read} AND draft_edit={edit} AND challenge={challenge}
             AND code_digest IS NULL AND expires_at>clock_timestamp() FOR UPDATE")
@@ -340,15 +354,15 @@ struct Code {
     draft_edit: bool,
 }
 
-pub async fn exchange(site: Uuid, request: &Exchange) -> Result<Token> {
+pub async fn exchange(owner: Scope, request: &Exchange) -> Result<Token> {
     let hash = digest::bytes(request.code.as_bytes());
     let client = &request.client_id;
     let redirect = &request.redirect_uri;
     let resource = &request.resource;
     control_connection().await?.transaction(async |tx| {
-        let sid = site.to_string();
+        let key = owner.key();
         let grant:Code=db::query!(tx,"SELECT challenge,token_digest IS NOT NULL AS used,account_id,identity_digest,content_read,draft_edit
-                FROM oauth_connections WHERE site_id={sid}::uuid AND code_digest={hash}
+                FROM oauth_connections WHERE owner_key={key} AND code_digest={hash}
                 AND client_id={client} AND redirect_uri={redirect} AND resource={resource}
                 AND expires_at>clock_timestamp() FOR UPDATE").select_one_as().await?.ok_or_else(invalid)?;
         verify(grant.challenge, &request.code_verifier)?;
@@ -358,16 +372,16 @@ pub async fn exchange(site: Uuid, request: &Exchange) -> Result<Token> {
                 .await?;
             return Ok(None);
         }
-        let address = address(site).await?;
+        let address = address(owner).await?;
         if ![Channel::Api, Channel::Mcp]
             .iter()
             .any(|c| c.resource(&address) == *resource)
         {
             return Err(invalid());
         }
-        provider::resolve(Scope::Site(site), grant.account_id)
+        provider::resolve(owner, grant.account_id)
             .await?
-            .filter(|p| identity(p) == grant.identity_digest)
+            .filter(|p| valid_account(p, &grant.identity_digest))
             .ok_or_else(invalid)?;
         let access_token = secret()?;
         let token = digest::bytes(access_token.as_bytes());
@@ -410,19 +424,17 @@ pub struct Connection {
 }
 
 pub async fn connections(actor: &Principal) -> Result<Vec<Connection>> {
-    let Scope::Site(site) = actor.scope() else {
-        return Err(denied());
-    };
-    address(site).await?;
+    let owner = actor.scope();
+    address(owner).await?;
     let current = actor.current().await?.ok_or_else(denied)?;
-    let site = site.to_string();
+    let key = owner.key();
     let account = current.account_id();
     let identity = identity(&current);
     db::query!(
         control_connection().await?,
         r#"SELECT id::text AS id,client_id,resource,content_read,draft_edit,token_digest IS NULL AS pending,
         to_char(expires_at AT TIME ZONE 'UTC','YYYY-MM-DD"T"HH24:MI:SS"Z"') AS expires_at
-        FROM oauth_connections WHERE site_id={site}::uuid AND account_id={account}
+        FROM oauth_connections WHERE owner_key={key} AND account_id={account}
         AND identity_digest={identity} AND code_digest IS NOT NULL AND expires_at>clock_timestamp()
         ORDER BY client_id,resource,id"#
     )
@@ -431,16 +443,14 @@ pub async fn connections(actor: &Principal) -> Result<Vec<Connection>> {
 }
 
 pub async fn disconnect(actor: &Principal, id: Uuid) -> Result<()> {
-    let Scope::Site(site) = actor.scope() else {
-        return Err(denied());
-    };
+    let owner = actor.scope();
     let id = id.to_string();
-    let site = site.to_string();
+    let key = owner.key();
     connection(Scope::Control).await?.transaction(async |_, tx|{
         let current = actor.current().await?.ok_or_else(denied)?;
         let account = current.account_id();
         let identity = identity(&current);
-        db::query!(tx,"DELETE FROM oauth_connections WHERE site_id={site}::uuid AND account_id={account} AND identity_digest={identity} AND id={id}::uuid
+        db::query!(tx,"DELETE FROM oauth_connections WHERE owner_key={key} AND account_id={account} AND identity_digest={identity} AND id={id}::uuid
                 RETURNING true").scalar::<bool>().await?.ok_or_else(denied)?;
         Ok(())
     }).await
@@ -462,16 +472,20 @@ struct Grant {
     draft_edit: bool,
 }
 
-async fn lookup(site: Uuid, resource: &str, token: &str) -> Result<Grant> {
-    let site = site.to_string();
+fn valid_account(actor: &Principal, expected: &str) -> bool {
+    (actor.scope() != Scope::Control || actor.grants().administrator) && identity(actor) == expected
+}
+
+async fn lookup(owner: Scope, resource: &str, token: &str) -> Result<Grant> {
+    let key = owner.key();
     db::query!(
         control_connection().await?,
         "SELECT g.account_id,g.identity_digest,c.registration::text AS registration,g.content_read,g.draft_edit
-        FROM oauth_connections g JOIN oauth_clients c USING(site_id,client_id) JOIN oauth_sites o USING(site_id) JOIN sites s ON s.id=o.site_id
-        WHERE o.site_id={site}::uuid AND o.enabled AND s.enabled AND g.token_digest={token}
+        FROM oauth_connections g JOIN oauth_clients c USING(owner_key,client_id) JOIN oauth_owners o USING(owner_key) LEFT JOIN sites s ON s.id=o.site_id
+        WHERE o.owner_key={key} AND o.enabled AND g.token_digest={token}
         AND g.resource={resource} AND g.expires_at>clock_timestamp()
-        AND g.resource IN (s.management_origin || rtrim(s.management_base_path,'/') || '/mcp',
-                          s.management_origin || rtrim(s.management_base_path,'/') || '/api')"
+        AND (o.site_id IS NULL OR (s.enabled AND g.resource IN (s.management_origin || rtrim(s.management_base_path,'/') || '/mcp',
+                          s.management_origin || rtrim(s.management_base_path,'/') || '/api')))"
     )
     .select_one_as()
     .await?
@@ -479,16 +493,28 @@ async fn lookup(site: Uuid, resource: &str, token: &str) -> Result<Grant> {
 }
 
 impl Delegation {
+    async fn current(&self, actor: &Principal) -> Result<Grant> {
+        let grant = lookup(actor.scope(), &self.resource, &self.token).await?;
+        if grant.account_id != actor.account_id() || !valid_account(actor, &grant.identity_digest) {
+            return Err(unauthorized());
+        }
+        Ok(grant)
+    }
+
     pub(super) async fn admit(
         &self,
         actor: &Principal,
         site: Uuid,
         capability: SiteCapability,
     ) -> Result<()> {
-        let grant = lookup(site, &self.resource, &self.token).await?;
-        if grant.account_id != actor.account_id() || identity(actor) != grant.identity_digest {
-            return Err(unauthorized());
+        if actor.scope() == Scope::Control
+            && !catalog::find(&site.to_string())
+                .await?
+                .is_some_and(|s| s.enabled)
+        {
+            return Err(laravel::abort(404));
         }
+        let grant = self.current(actor).await?;
         match capability {
             SiteCapability::ReadContent if grant.content_read => Ok(()),
             SiteCapability::EditDraft if grant.draft_edit => Ok(()),
@@ -500,17 +526,27 @@ impl Delegation {
 /// The only external operation surface. A bearer cannot become a login session.
 pub struct Access {
     actor: Principal,
+}
+
+#[derive(Serialize, schemars::JsonSchema)]
+pub struct Destination {
+    pub site_id: String,
+    pub public_url: String,
+}
+
+pub struct SiteAccess<'a> {
+    actor: &'a Principal,
     site: Uuid,
 }
 
 impl Access {
-    pub async fn authenticate(site: Uuid, channel: Channel, bearer: &str) -> Result<Self> {
-        let resource = channel.resource(&address(site).await?);
+    pub async fn authenticate(owner: Scope, channel: Channel, bearer: &str) -> Result<Self> {
+        let resource = channel.resource(&address(owner).await?);
         let token = digest::bytes(bearer.as_bytes());
-        let grant = lookup(site, &resource, &token).await?;
-        let mut actor = provider::resolve(Scope::Site(site), grant.account_id)
+        let grant = lookup(owner, &resource, &token).await?;
+        let mut actor = provider::resolve(owner, grant.account_id)
             .await?
-            .filter(|p| identity(p) == grant.identity_digest)
+            .filter(|p| valid_account(p, &grant.identity_digest))
             .ok_or_else(unauthorized)?;
         // Same account/client/resource can reconcile an ambiguous save after
         // reauthorization, without opening browser or other clients' receipts.
@@ -525,9 +561,46 @@ impl Access {
             resource,
             key,
         });
-        Ok(Self { actor, site })
+        Ok(Self { actor })
     }
 
+    pub async fn sites(&self) -> Result<Vec<Destination>> {
+        let actor = &self.actor;
+        if actor.scope() != Scope::Control {
+            return Err(denied());
+        }
+        actor
+            .delegation
+            .as_ref()
+            .ok_or_else(denied)?
+            .current(actor)
+            .await?;
+        catalog::inventory(actor)
+            .await?
+            .into_iter()
+            .filter(|s| s.enabled)
+            .map(|s| {
+                Ok(Destination {
+                    public_url: s.public_binding()?.address(),
+                    site_id: s.id,
+                })
+            })
+            .collect()
+    }
+
+    pub fn target(&self, requested: Option<Uuid>) -> Result<SiteAccess<'_>> {
+        let site = match (self.actor.scope(), requested) {
+            (Scope::Site(site), None) | (Scope::Control, Some(site)) => site,
+            _ => return Err(invalid()),
+        };
+        Ok(SiteAccess {
+            actor: &self.actor,
+            site,
+        })
+    }
+}
+
+impl SiteAccess<'_> {
     pub async fn list(
         &self,
         kind: store::Kind,
@@ -536,12 +609,12 @@ impl Access {
         search: &str,
         status: &str,
     ) -> Result<store::Page<store::Summary>> {
-        store::filtered_list(&self.actor, self.site, kind, after, size, search, status).await
+        store::filtered_list(self.actor, self.site, kind, after, size, search, status).await
     }
 
     pub async fn open(&self, id: &str, revision: Option<&str>) -> Result<store::Revision> {
         super::read_site(
-            &self.actor,
+            self.actor,
             self.site,
             SiteCapability::ReadContent,
             async |conn| store::exact_revision(conn, id, revision).await,
@@ -550,10 +623,10 @@ impl Access {
     }
 
     pub async fn save(&self, draft: store::Draft) -> Result<store::SaveOutcome> {
-        store::save(&self.actor, self.site, draft).await
+        store::save(self.actor, self.site, draft).await
     }
 
     pub async fn receipt(&self, operation: &str) -> Result<Option<store::Receipt>> {
-        store::receipt(&self.actor, self.site, operation).await
+        store::receipt(self.actor, self.site, operation).await
     }
 }

@@ -373,7 +373,7 @@ async fn show(auth: Auth<Principal>, session: Session, request: Request) -> Resu
                 page = page.with("overview", overview::view(&actor, site).await?);
                 if !control
                     && resolved.binding.origin().starts_with("https://")
-                    && accounts::oauth::enabled(site).await?
+                    && accounts::oauth::enabled(target).await?
                 {
                     page = page.with("connections", accounts::oauth::connections(&actor).await?);
                 }
@@ -419,17 +419,18 @@ async fn show(auth: Auth<Principal>, session: Session, request: Request) -> Resu
         }
         "settings" => {
             page = page.with("policy", sessions::idle_policy(&actor, target).await?);
-            if let Scope::Site(site) = target {
-                if selected_address
-                    .as_deref()
-                    .unwrap_or(&resolved.binding.address())
-                    .starts_with("https://")
-                {
-                    page = page.with(
-                        "integration_settings",
-                        accounts::oauth::settings(&actor, site).await?,
-                    );
+            if selected_address
+                .as_deref()
+                .unwrap_or(&resolved.binding.address())
+                .starts_with("https://")
+            {
+                let settings = accounts::oauth::settings(&actor, target).await?;
+                if target == Scope::Control && settings["enabled"] == true {
+                    page = page.with("connections", accounts::oauth::connections(&actor).await?);
                 }
+                page = page.with("integration_settings", settings);
+            }
+            if let Scope::Site(site) = target {
                 page = page.with(
                     "public_settings",
                     crate::publication::settings::view(

@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: MPL-2.0
 //! Bearer-only transports. Neither protocol can construct a browser identity.
 use crate::{
-    accounts::oauth::{self, Access, Channel},
+    accounts::oauth::{self, Access, Channel, Destination, SiteAccess},
+    config::topology::{Scope, parse_id},
     editorial::store,
     sites::binding::Binding,
 };
@@ -23,7 +24,6 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::sync::Arc;
 use tower::ServiceExt;
-use uuid::Uuid;
 
 #[derive(JsonSchema, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -57,7 +57,7 @@ struct LookupResult {
 }
 
 impl List {
-    async fn run(self, a: &Access) -> Result<store::Page<store::Summary>> {
+    async fn run(self, a: SiteAccess<'_>) -> Result<store::Page<store::Summary>> {
         a.list(
             self.kind,
             self.after.as_deref(),
@@ -69,19 +69,44 @@ impl List {
     }
 }
 impl Open {
-    async fn run(self, a: &Access) -> Result<store::Revision> {
+    async fn run(self, a: SiteAccess<'_>) -> Result<store::Revision> {
         a.open(&self.content_id, self.revision.as_deref()).await
     }
 }
 impl Save {
-    async fn run(self, a: &Access) -> Result<store::SaveOutcome> {
+    async fn run(self, a: SiteAccess<'_>) -> Result<store::SaveOutcome> {
         a.save(self.draft).await
     }
 }
 impl Lookup {
-    async fn run(self, a: &Access) -> Result<LookupResult> {
+    async fn run(self, a: SiteAccess<'_>) -> Result<LookupResult> {
         Ok(LookupResult {
             receipt: a.receipt(&self.operation_id).await?,
+        })
+    }
+}
+
+#[derive(JsonSchema, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Targeted<T> {
+    /// Exact UUID from sites_list. Keep the same target when retrying.
+    site_id: String,
+    input: T,
+}
+
+#[derive(JsonSchema, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Sites {}
+
+#[derive(JsonSchema, Serialize)]
+struct Inventory {
+    sites: Vec<Destination>,
+}
+
+impl Sites {
+    async fn execute(self, a: &Access) -> Result<Inventory> {
+        Ok(Inventory {
+            sites: a.sites().await?,
         })
     }
 }
@@ -100,6 +125,9 @@ struct Bridge {
     access: Arc<Access>,
     context: Context,
 }
+
+#[derive(Clone)]
+struct Network(Bridge);
 
 fn problem(error: laravel::Error) -> String {
     let status = error.status().as_u16();
@@ -144,35 +172,72 @@ fn problem_code(status: u16) -> &'static str {
 }
 
 // Keep tool signatures, HTTP dispatch and OpenAPI on one set of operation types.
-macro_rules! operations {
-    ($($name:ident($input:ty) -> $output:ty, $scope:literal, $description:literal;)+)=>{
+macro_rules! surface {
+    ($bridge:ident,$call:ident,$paths:ident; $($name:ident($input:ty) -> $output:ty, $security:expr, $description:literal;)+)=>{
         #[tool_router(server_handler)]
-        impl Bridge {
+        impl $bridge {
             $(
             #[tool(description=$description)]
             async fn $name(&self,Parameters(input):Parameters<$input>)->std::result::Result<rmcp::Json<$output>,String>{
-                self.context.clone().scope(async {input.run(&self.access).await.map(rmcp::Json).map_err(problem)}).await
+                let bridge=self.bridge();
+                bridge.context.clone().scope(async {input.execute(&bridge.access).await.map(rmcp::Json).map_err(problem)}).await
             }
             )+
         }
-        async fn call(name:&str,body:&[u8],access:&Access)->Result<Response>{
+        async fn $call(name:&str,body:&[u8],access:&Access)->Result<Response>{
             match name{
                 $(stringify!($name)=>{
                     let input=serde_json::from_slice::<$input>(body).map_err(|_|laravel::abort(400))?;
-                    Ok(Response::new(Json(input.run(access).await?)))
+                    Ok(Response::new(Json(input.execute(access).await?)))
                 })+
                 _=>Err(laravel::abort(404))
             }
         }
-        fn paths()->Value{
+        fn $paths()->Value{
             let mut paths=json!({});
             $(paths[concat!("/",stringify!($name))]=json!({"post":{
-                "operationId":stringify!($name),"summary":$description,"security":[{"oauth":[$scope]}],
+                "operationId":stringify!($name),"summary":$description,"security":$security,
                 "requestBody":{"required":true,"content":{"application/json":{"schema":schema::<$input>()}}},
                 "responses":{"200":{"description":"Operation result","content":{"application/json":{"schema":schema::<$output>()}}},
                 "default":{"description":"Request rejected or unavailable","content":{"application/json":{"schema":{"type":"object","required":["error"],"properties":{"error":{"type":"string"}}}}}}}
             }});)+
             paths
+        }
+    }
+}
+
+impl Bridge {
+    fn bridge(&self) -> &Bridge {
+        self
+    }
+}
+impl Network {
+    fn bridge(&self) -> &Bridge {
+        &self.0
+    }
+}
+
+macro_rules! operations {
+    ($($name:ident($input:ty) -> $output:ty, $scope:literal, $description:literal;)+)=>{
+        $(
+        impl $input {
+            async fn execute(self,a:&Access)->Result<$output>{
+                self.run(a.target(None)?).await
+            }
+        }
+        impl Targeted<$input> {
+            async fn execute(self,a:&Access)->Result<$output>{
+                let id=parse_id(&self.site_id).map_err(|_|laravel::abort(400))?;
+                self.input.run(a.target(Some(id))?).await
+            }
+        }
+        )+
+        surface!{Bridge,call,paths;
+            $($name($input)->$output,json!([{"oauth":[$scope]}]),$description;)+
+        }
+        surface!{Network,network_call,network_paths;
+            sites_list(Sites)->Inventory,json!([{"oauth":["content:read"]},{"oauth":["draft:write"]}]),"List active sites and their target IDs.";
+            $($name(Targeted<$input>)->$output,json!([{"oauth":[$scope]}]),$description;)+
         }
     }
 }
@@ -184,7 +249,12 @@ operations! {
     draft_receipt(Lookup)->LookupResult,"draft:write","Look up a committed draft operation for this connection.";
 }
 
-async fn mcp(request: Request, binding: &Binding, access: Access) -> Result<Response> {
+async fn mcp(
+    network: bool,
+    request: Request,
+    binding: &Binding,
+    access: Access,
+) -> Result<Response> {
     let bridge = Bridge {
         access: Arc::new(access),
         context: Context::current().ok_or_else(|| laravel::abort(500))?,
@@ -198,6 +268,18 @@ async fn mcp(request: Request, binding: &Binding, access: Access) -> Result<Resp
         .with_sse_keep_alive(None)
         .with_allowed_hosts([binding.origin().trim_start_matches("https://")])
         .with_allowed_origins([binding.origin()]);
+    if network {
+        serve_mcp(Network(bridge), request, config).await
+    } else {
+        serve_mcp(bridge, request, config).await
+    }
+}
+
+async fn serve_mcp<S: rmcp::ServerHandler + Clone + 'static>(
+    bridge: S,
+    request: Request,
+    config: StreamableHttpServerConfig,
+) -> Result<Response> {
     let service = StreamableHttpService::new(
         move || Ok(bridge.clone()),
         Arc::new(LocalSessionManager::default()),
@@ -227,14 +309,14 @@ fn error(status: u16, key: &str) -> Response {
     Response::new(Json(json!({"error":key}))).with_status(status)
 }
 
-async fn token(site: Uuid, mut request: Request) -> Result<Response> {
+async fn token(owner: Scope, mut request: Request) -> Result<Response> {
     request.load_input().await?;
     let form = fields(request.content().ok_or_else(|| laravel::abort(400))?)?;
     if form["grant_type"] != "authorization_code" {
         return Ok(error(400, "unsupported_grant_type"));
     }
     let exchange = serde_json::from_value(form).map_err(|_| laravel::abort(400))?;
-    match oauth::exchange(site, &exchange).await {
+    match oauth::exchange(owner, &exchange).await {
         Ok(token) => Ok(Response::new(Json(token)).with_header("pragma", "no-cache")),
         Err(e) if e.status().is_client_error() => Ok(error(400, "invalid_grant")),
         Err(e) => Err(e),
@@ -267,8 +349,13 @@ pub(crate) fn endpoint<'a>(path: &'a str, binding: &Binding) -> Option<&'a str> 
     (matches!(relative, "/mcp" | "/oauth/token") || relative.starts_with("/api/"))
         .then_some(relative)
 }
-pub(crate) async fn serve(site: Uuid, binding: &Binding, path: &str, request: Request) -> Response {
-    dispatch(site, binding, path, request)
+pub(crate) async fn serve(
+    owner: Scope,
+    binding: &Binding,
+    path: &str,
+    request: Request,
+) -> Response {
+    dispatch(owner, binding, path, request)
         .await
         .unwrap_or_else(|e| {
             let status = e.status().as_u16();
@@ -279,12 +366,12 @@ pub(crate) async fn serve(site: Uuid, binding: &Binding, path: &str, request: Re
 }
 
 async fn dispatch(
-    site: Uuid,
+    owner: Scope,
     binding: &Binding,
     path: &str,
     mut request: Request,
 ) -> Result<Response> {
-    if !binding.origin().starts_with("https://") || !oauth::enabled(site).await? {
+    if !binding.origin().starts_with("https://") || !oauth::enabled(owner).await? {
         return Err(laravel::abort(404));
     }
     let address = binding.address();
@@ -305,7 +392,7 @@ async fn dispatch(
             }
             "/api/openapi.json" => {
                 json!({"openapi":"3.1.0","info":{"title":"AChrix","version":"1"},
-            "servers":[{"url":format!("{base}/api")}],"paths":paths(),
+            "servers":[{"url":format!("{base}/api")}],"paths":(if owner==Scope::Control{network_paths()}else{paths()}),
             "components":{"securitySchemes":{"oauth":{"type":"oauth2","flows":{"authorizationCode":{
             "authorizationUrl":authorize,"tokenUrl":token_url,"scopes":{"content:read":"Read private content","draft:write":"Save drafts and inspect own receipts"}}}}}}})
             }
@@ -329,7 +416,7 @@ async fn dispatch(
         {
             return Err(laravel::abort(400));
         }
-        return token(site, request).await;
+        return token(owner, request).await;
     }
     let (channel, resource) = if path == "/mcp" {
         (Channel::Mcp, "mcp")
@@ -352,22 +439,23 @@ async fn dispatch(
     if request.headers().get_all("authorization").iter().count() != 1 {
         return Ok(challenge());
     }
-    let access = match Access::authenticate(site, channel, bearer).await {
+    let access = match Access::authenticate(owner, channel, bearer).await {
         Ok(a) => a,
         Err(e) if e.status().is_client_error() => return Ok(challenge()),
         Err(e) => return Err(e),
     };
     if channel == Channel::Mcp {
-        return mcp(request, binding, access).await;
+        return mcp(owner == Scope::Control, request, binding, access).await;
     }
     if !content_type.eq_ignore_ascii_case("application/json") {
         return Ok(error(415, "invalid_request"));
     }
     request.load_input().await?;
-    call(
-        &path[5..],
-        request.content().ok_or_else(|| laravel::abort(400))?,
-        &access,
-    )
-    .await
+    let name = &path[5..];
+    let body = request.content().ok_or_else(|| laravel::abort(400))?;
+    if owner == Scope::Control {
+        network_call(name, body, &access).await
+    } else {
+        call(name, body, &access).await
+    }
 }

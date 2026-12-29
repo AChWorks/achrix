@@ -658,6 +658,14 @@ avatar_option = Avatar
 avatar_invalid = This image could not be opened. Choose another photo.
 avatar_failed = Your avatar could not be saved. Check your connection and sign-in, then try again.
 
+oauth_network = Network API and MCP connections
+oauth_network_intro = This client can discover all current and future active sites and use the approved permissions on each, even when direct site connections are off.
+oauth_network_enable = Enable for the network
+oauth_network_disable = Disable for the network
+oauth_network_disable_confirm = All Control connections will end. Registered clients and direct site connections will remain.
+oauth_network_remove = Remove client
+oauth_network_remove_confirm = This ends all Control connections for this client. Direct site connections will remain.
+oauth_network_duration = Access lasts one hour. Disconnect anytime in Control Settings. Publishing is excluded.
 oauth_settings = API and MCP connections
 oauth_intro = Register trusted public clients and their exact callbacks. Each account approves its own access.
 oauth_add = Register client
