@@ -8,6 +8,7 @@ type Consent={network:boolean;client:string;callback:string;resource:string;scop
 type Client={client_id:string;redirect_uris:string[]}
 type Grant={id:string;client_id:string;resource:string;expires_at:string;pending:boolean;scope:string}
 export type ConnectionProps={
+  locale:string
   target_kind?:string
   consent?:Consent
   connections?:Grant[]
@@ -69,41 +70,42 @@ export function Connections({p,t}:Params){
   }
   function control(command:string,label:string,data:Record<string,string>={}){
     const id=JSON.stringify([command,data])
-    if(confirm!==id)return <button type="button" disabled={busy} className={secondary} onClick={()=>setConfirm(id)}>{t(label)}</button>
-    return <div className="space-y-2">
-      <p role="alert" className="text-sm">{t(label+'_confirm')}</p>
-      <div className="flex gap-2 flex-wrap">
-        <button type="button" disabled={busy} className={secondary} onClick={()=>setConfirm('')}>{t('oauth_cancel')}</button>
-        <button type="button" disabled={busy} className={primary} onClick={()=>send(command,data)}>{t(label)}</button>
-      </div>
+    const reviewing=confirm===id
+    // Keep focus on the same button so a second Enter cancels the review.
+    return <div className="flex flex-wrap gap-2">
+      {reviewing&&<p role="alert" className="w-full text-sm">{t(label+'_confirm')}</p>}
+      <button type="button" disabled={busy} className={secondary} onClick={()=>setConfirm(reviewing?'':id)}>
+        {t(reviewing?'oauth_cancel':label)}
+      </button>
+      {reviewing&&<button type="button" disabled={busy} className={primary} onClick={()=>send(command,data)}>{t(label)}</button>}
     </div>
   }
   const network=p.target_kind==='control'
   const mine=p.connections?.length?<section className={panel+' space-y-3'}>
     <h2 className="font-semibold">{t('oauth_mine')}</h2>
-    {p.connections.map(g=><div key={g.id} className="space-y-2 border-t pt-3 [overflow-wrap:anywhere]">
+    {p.connections.map(g=><div key={g.id} className="space-y-2 border-t border-[var(--admin-line)] pt-3 [overflow-wrap:anywhere]">
       <h3 className="font-medium" dir="ltr">{g.client_id}</h3>
       <p dir="ltr" className="text-sm">{g.resource}</p>
       <Permissions scope={g.scope} t={t}/>
-      <p className="admin-muted text-sm">{t(g.pending?'oauth_pending':'oauth_expiry')} <bdi>{new Date(g.expires_at).toLocaleString()}</bdi></p>
+      <p className="admin-muted text-sm">{t(g.pending?'oauth_pending':'oauth_expiry')} <time dateTime={g.expires_at}><bdi>{new Date(g.expires_at).toLocaleString(p.locale,{dateStyle:'medium',timeStyle:'long'})}</bdi></time></p>
       {control('disconnect','oauth_disconnect',{connection:g.id})}
     </div>)}
   </section>:null
   if(!settings)return mine
   return <><section className={panel+' space-y-4 [overflow-wrap:anywhere]'}>
     <h2 className="font-semibold">{t(network?'oauth_network':'oauth_settings')}</h2>
-    {network&&<p className="text-sm">{t('oauth_network_intro')}</p>}
+    {network&&<p className="text-sm">{t('oauth_network_settings_help')}</p>}
     <p className="admin-muted text-sm">{t('oauth_intro')}</p>
     {settings.enabled?control('disable',network?'oauth_network_disable':'oauth_disable'):<button type="button" className={secondary} disabled={busy} onClick={()=>send('enable')}>{t(network?'oauth_network_enable':'oauth_enable')}</button>}
     {settings.enabled&&<>
       <dl className="text-sm space-y-2">{['/mcp','/api/openapi.json'].map(path=>
         <div key={path}><dt className="admin-muted">{path==='/mcp'?'MCP':'OpenAPI'}</dt><dd dir="ltr">{base+path}</dd></div>)}</dl>
-      {settings.clients.map(c=><div key={c.client_id} className="space-y-2 border-t pt-3">
+      {settings.clients.map(c=><div key={c.client_id} className="space-y-2 border-t border-[var(--admin-line)] pt-3">
         <h3 dir="ltr" className="font-medium">{c.client_id}</h3>
         {c.redirect_uris.map((u,i)=><p key={i} dir="ltr" className="text-sm">{u}</p>)}
         {control('remove',network?'oauth_network_remove':'oauth_remove',{client_id:c.client_id})}
       </div>)}
-      <form className="space-y-3 border-t pt-3" onSubmit={e=>{
+      <form className="space-y-3 border-t border-[var(--admin-line)] pt-3" onSubmit={e=>{
         e.preventDefault()
         const form=e.currentTarget
         const values=new FormData(form)

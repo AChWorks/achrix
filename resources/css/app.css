@@ -36,6 +36,10 @@ button:disabled { cursor: not-allowed; opacity: .65; }
 
 /* Editorial content is a document, not a collection of form fields. */
 .editorial-document { min-height: max(330px, 100dvh - 27rem); padding: 12px 0; font-size: 16px; line-height: 1.8; overflow-wrap: anywhere; }
+/* The empty block has no strong character for dir=auto. Align its hint and caret
+   with the selected writing direction until the first character is entered. */
+.editorial-empty .editorial-document[dir=auto]:has(>p:only-child>br:only-child),
+.editorial-empty .editorial-document > p[dir=auto]:only-child:has(>br:only-child) { direction: inherit; }
 .editorial-empty .editorial-document[contenteditable="true"]:has(>p:only-child>br:only-child)::before { content: attr(data-hint); color: var(--admin-muted); pointer-events: none; float: inline-start; height: 0; }
 .editorial-document:focus-visible { outline: 2px solid var(--admin-focus); outline-offset: 5px; }
 .editorial-document p { margin-block: .65rem; }
@@ -112,7 +116,7 @@ label > .admin-muted { font-weight: 400; font-size: 12px; }
 .admin-topbar label, .admin-menu-toggle, .admin-mobile-site, .admin-actions:empty { display: none; }
 .admin-crumb { color: var(--admin-muted); gap: 10px; }
 .admin-user { font-size: 12px; font-weight: 550; }
-.admin-main { min-width: 0; padding: 30px; }
+.admin-main { container: workspace / inline-size; min-width: 0; padding: 30px; }
 .admin-actions, .admin-heading, .admin-editor-actions { flex-wrap: wrap; }
 .admin-heading, .admin-editor-actions { justify-content: space-between; gap: 15px; }
 .admin-heading { margin-block-end: 23px; }
@@ -136,7 +140,7 @@ label > .admin-muted { font-weight: 400; font-size: 12px; }
 .admin-bar-live { background: #27816a; }
 .admin-bar-saved { background: #b8d4cb; }
 .admin-legend { display: inline-block; width: .65rem; height: .65rem; border-radius: 2px; margin-inline-end: .375rem; }
-.admin-table-wrap { position: relative; overflow-x: auto; border-radius: 12px; }
+.admin-table-wrap { container-type: inline-size; position: relative; overflow-x: auto; border-radius: 12px; }
 .admin-table-wrap table { min-width: 480px; }
 .admin-table td:first-child > a { color: var(--admin-ink); font-weight: 600; }
 .admin-table td:first-child > a:hover { color: var(--admin-brand); }
@@ -177,7 +181,10 @@ label > .admin-muted { font-weight: 400; font-size: 12px; }
 .admin-picker { width: min(820px,calc(100% - 24px)); }
 .admin-media-grid { display: grid; grid-template-columns: repeat(auto-fill,minmax(min(204px,100%),1fr)); gap: 15px; }
 .admin-asset { display: flex; flex-direction: column; padding: 11px; gap: 10px; }
-.admin-asset > [role=group]:has(img) { height: 118px; width: 100%; background: #eaf1f2; border-radius: 8px; }
+/* In tiles the placeholder shares the image footprint. Retry UI may grow. */
+.admin-asset > [role=group] { min-height: 118px; width: 100%; border-radius: 8px; }
+.admin-asset > [role=group]::before { content: none; }
+.admin-asset > [role=group]:has(img) { height: 118px; background: #eaf1f2; }
 .admin-asset .admin-button { padding: 6px 8px; font-size: 13px; }
 
 /* Code-first Theme workspace uses the shared administration vocabulary. */
@@ -201,6 +208,10 @@ label > .admin-muted { font-weight: 400; font-size: 12px; }
 }
 .admin-settings-groups { justify-content: flex-start; gap: 6px; padding: 0 18px; }
 .admin-settings-groups button, nav .admin-theme-tab { background: transparent; border: 0; border-radius: 0; border-block-end: 2px solid transparent; padding: 13px 10px; }
+@container (max-width: 26rem) {
+  .admin-settings-groups { display: grid; grid-template-columns: repeat(2, minmax(0,1fr)); gap: 0; }
+  .admin-settings-groups button { padding: 11px 6px; }
+}
 .admin-settings-groups button:hover { background: var(--admin-canvas); }
 .admin-settings-groups button[aria-pressed=true], nav .admin-theme-tab[aria-pressed=true] { background: transparent; color: var(--admin-brand); border-color: var(--admin-brand); }
 .admin-facts > div { display: grid; grid-template-columns: minmax(90px,1fr) minmax(0,2fr); align-items: center; gap: 12px; padding-block: 12px; }
@@ -250,14 +261,19 @@ label > .admin-muted { font-weight: 400; font-size: 12px; }
   .admin-card-pad, .admin-card-head { padding: 15px; }
   .admin-card-head h2, h2.admin-card-head { font-size: 15px; }
   .admin-settings-groups { padding: 0 10px; }
+  .admin-draft-heading + p:empty { min-height: 0; margin: 0; }
   .admin-metrics:has(> :nth-child(3)) { grid-template-columns: repeat(2,minmax(0,1fr)); }
   .admin-metric-major { grid-column: 1/-1; }
   .admin-metric, .admin-metric-major { padding: 14px; min-height: 110px; }
   .admin-metric-value { font-size: 29px; margin-block: 7px 1px; }
   .admin-metrics h2 { font-size: 12px; }
-  .admin-editor-grid, .admin-overview-grid, .admin-publication { grid-template-columns: minmax(0,1fr); gap: 12px; }
+  .admin-editor-grid, .admin-overview-grid, .admin-publication { gap: 12px; }
   .admin-writing { padding: 16px; }
   .admin-login { margin: 20px auto; }
+}
+
+@container workspace (max-width: 46rem) {
+  .admin-editor-grid { grid-template-columns: minmax(0,1fr); }
 }
 
 .admin-filter { display: flex; align-items: center; flex-wrap: wrap; gap: 9px; padding: 14px 18px; border-block-end: 1px solid var(--admin-line); }
@@ -268,7 +284,9 @@ label > .admin-muted { font-weight: 400; font-size: 12px; }
 .admin-content-table td:first-child { min-width: 150px; }
 
 @media (max-width: 680px) {
-  .admin-input { font-size: 16px; }
+  .admin-input, .admin-field-boundary > input { font-size: 16px; }
+}
+@container (max-width: 680px) {
   .admin-table-wrap .admin-content-table, .admin-content-table tbody { display: block; min-width: 0; }
   .admin-content-table thead { position: absolute; width: 1px; height: 1px; clip-path: inset(50%); overflow: hidden; }
   .admin-content-table tbody tr { display: grid; grid-template-columns: minmax(0,1fr) minmax(0,1fr); align-items: center; border-bottom: 1px solid var(--admin-line); padding: 12px; }
@@ -278,10 +296,6 @@ label > .admin-muted { font-weight: 400; font-size: 12px; }
   .admin-content-table td .admin-status { white-space: normal; overflow-wrap: anywhere; }
   .admin-content-table td time { overflow-wrap: anywhere; }
   .admin-content-table .admin-actions { justify-content: start; }
-}
-
-.admin-table-wrap:has(.admin-recent-table) { container-type: inline-size; }
-@container (max-width: 680px) {
   .admin-table-wrap .admin-recent-table { min-width: 0; table-layout: fixed; }
   .admin-recent-table :is(th,td) { padding: 10px 6px; overflow-wrap: anywhere; white-space: normal; }
   .admin-recent-table :is(th,td):first-child { width: 36%; padding-inline-start: 12px; }

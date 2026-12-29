@@ -71,10 +71,10 @@ export default function Overview({ctx,value,locale,t}:{ctx:Workspace;value:Overv
           </div>}
         </Section>}
         <Section title={t('overview_recent')} action={<Link className="admin-text-link inline-flex items-center gap-1 text-sm" aria-label={t('overview_all_posts')} href={href(ctx,'posts')}>{t('posts')}<ChevronRight className="rtl:rotate-180" size={15} aria-hidden="true"/></Link>}>
-          {value.content.recent.length===0?<Empty><strong>{t('no_content')}</strong>{t('overview_chart_empty')}{ctx.can_edit&&<Link className={primary} href={href(ctx,'posts',{new:'1'})}><Plus size={16} aria-hidden="true"/>{t('overview_new_post')}<span className="sr-only"> · {t('editor_first_post')}</span></Link>}</Empty>:<div className="admin-table-wrap"><table className="admin-table admin-recent-table">
+          {value.content.recent.length===0?<Empty><strong>{t('no_content')}</strong>{t('overview_recent_empty')}</Empty>:<div className="admin-table-wrap"><table className="admin-table admin-recent-table">
             <thead><tr><th scope="col">{t('title')}</th><th scope="col">{t('status')}</th><th scope="col">{t('overview_modified')}</th></tr></thead>
             <tbody>{value.content.recent.map(row=><tr key={row.id}>
-              <td><Link className="admin-row-link break-words font-semibold" href={href(ctx,contentKinds[row.kind].view,{content:row.id})}><bdi>{row.title}</bdi></Link></td>
+              <td><Link className="admin-row-link font-semibold" href={href(ctx,contentKinds[row.kind].view,{content:row.id})}><bdi>{row.title}</bdi></Link></td>
               <td><ContentStatuses value={row} t={t}/></td>
               <td className="admin-muted"><Updated value={row.modified_at} locale={locale}/></td>
             </tr>)}</tbody>
