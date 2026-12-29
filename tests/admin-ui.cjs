@@ -35,7 +35,7 @@ async function run(browser){
   page.setDefaultTimeout(4000)
   let populated=false
   let stallLibrary=false
-  let quick=false,delayApply,releaseUpload,signalUpload
+  let delayApply,releaseUpload,signalUpload
   let current,applied,uploaded,uploadState,retained,selection
   const errors=[]
   page.on('pageerror',error=>{errors.push(error);console.error(error)})
@@ -105,11 +105,8 @@ async function run(browser){
     if(req.headers()['x-inertia']&&url.searchParams.get('view')==='publication'){
       return route.fulfill({headers:{'X-Inertia':'true'},json:{component:'Management',props:props('publication',current.locale),url:url.pathname+url.search,version:'test'}})
     }
-    if(quick&&action==='publication-review'){
-      const first={...publication,pointer_matches:true,intended_theme:null,intended_settings:null}
-      return route.fulfill({json:selection?{...first,intent_version:'new',focused_content:publication.pending.items[0]}:{...first,pending_count:0,pending:empty}})
-    }
-    if(quick&&action==='content-observation')return route.fulfill({json:{content_id:'post',head_revision:'head',publication:{active_revision:'head',intended_revision:'head',active_route:'/one'}}})
+    if(action==='publication-direct-review')return route.fulfill({json:{expected_generation:null,expected_intent:'intent',expected_dependencies:'dependencies'}})
+    if(action==='content-observation')return route.fulfill({json:{content_id:'post',head_revision:'head',publication:{active_revision:'head',intended_revision:'head',active_route:'/one'}}})
     if(action==='publication-review')return route.fulfill({json:current.open_revision?.publication?.intended_revision?
       {...publication,focused_content:publication.pending.items[0]}:publication})
     if(req.resourceType()!=='document')return route.abort()
@@ -358,24 +355,26 @@ async function run(browser){
     await page.locator('.editorial-document').waitFor()
     assert.equal(await page.locator('.admin-editor-title').isEditable(),false)
     assert.equal(await page.locator('.editorial-toolbar').count(),0)
-    current=saved
-    selection=undefined
-    await page.goto(management+'?view=posts&content=post')
-    await page.locator('.admin-editor-actions .admin-primary').click()
-    await page.locator('dialog[open]').waitFor()
-    assert.equal(selection,undefined)
-    await page.locator('dialog[open] .admin-primary').click()
-    await page.locator('.admin-publication').waitFor()
-    assert.equal(selection.revision_id,'head')
-    assert.equal(selection.expected_intent,'intent')
-    assert.equal(applied,undefined)
-    current={...saved,open_revision:{...saved.open_revision,publication:{active_revision:null,intended_revision:'head'}}}
-    await page.goto(management+'?view=posts&content=post')
-    await page.locator('.admin-editor-actions .admin-primary').click()
-    await page.locator('.admin-publication').waitFor()
-    const url=new URL(page.url())
-    assert.equal(url.searchParams.get('view'),'publication')
-    assert.equal(url.searchParams.get('revision'),'head')
+    for(const intended_revision of [null,'head']){
+      current={...saved,open_revision:{...saved.open_revision,publication:{active_revision:null,intended_revision}}}
+      selection=undefined;applied=undefined
+      await page.goto(management+'?view=posts&content=post')
+      const here=page.url()
+      await page.locator('.editorial-document').evaluate(el=>window.editorBefore=el)
+      const finished=page.waitForResponse(r=>new URL(r.url()).searchParams.get('action')==='publication-apply')
+      await page.locator('.admin-editor-actions .admin-primary').click()
+      await finished
+      await page.waitForFunction(()=>!Object.keys(sessionStorage).some(k=>k.startsWith('["achrix.publication"')))
+      assert.equal(selection,undefined)
+      assert.deepEqual(applied.direct,{content_id:'post',revision_id:'head'})
+      assert.equal(applied.expected_intent,'intent')
+      assert.equal(applied.expected_dependencies,'dependencies')
+      assert.equal(applied.expected_generation,null)
+      assert.equal(page.url(),here)
+      assert.equal(await page.locator('dialog[open]').count(),0)
+      assert.ok(await page.locator('.editorial-document').evaluate(el=>el===window.editorBefore))
+    }
+    applied=undefined
     current={...props('publication',locale),publication_review:{...publication,renderer_pending:true,robots,affected_articles:1}}
     await page.goto(management+'?view=publication')
     const applyAll=page.locator('.admin-publication-status .admin-primary')
@@ -383,29 +382,15 @@ async function run(browser){
     await applyAll.click()
     await page.keyboard.press('Escape')
     assert.equal(applied,undefined)
-    quick=true;current=saved;selection=undefined
-    await page.goto(management+'?view=posts&content=post')
-    await page.locator('.admin-editor-actions .admin-primary').click()
-    await page.locator('dialog[open] .admin-primary').waitFor()
-    assert.equal(selection,undefined)
-    assert.equal(applied,undefined)
-    const finished=page.waitForResponse(r=>new URL(r.url()).searchParams.get('action')==='publication-apply')
-    await page.locator('dialog[open] .admin-primary').click()
-    await finished
-    assert.equal(selection.revision_id,'head')
-    assert.equal(applied.expected_intent,'new')
-    assert.equal(applied.expected_dependencies,'dependencies')
-    assert.equal(applied.expected_generation,null)
-    await page.waitForFunction(()=>!Object.keys(sessionStorage).some(k=>k.startsWith('["achrix.publication"')))
+    current=saved
     // A response arriving after another request owns the recovery slot
     // must leave that newer request intact, including after reload.
     selection=undefined;applied=undefined
     await page.goto(management+'?view=posts&content=post')
-    await page.locator('.admin-editor-actions .admin-primary').click()
     let release
     delayApply=new Promise(resolve=>{release=resolve})
     const sent=page.waitForRequest(r=>new URL(r.url()).searchParams.get('action')==='publication-apply')
-    await page.locator('dialog[open] .admin-primary').click()
+    await page.locator('.admin-editor-actions .admin-primary').click()
     const original=JSON.parse((await sent).postDataJSON().draft_json)
     const key=JSON.stringify(['achrix.publication',ctx.site,ctx.actor_key])
     const newer={...original,operation_id:'later-request'}
@@ -418,7 +403,7 @@ async function run(browser){
     await page.reload()
     assert.deepEqual(await page.evaluate(k=>JSON.parse(sessionStorage.getItem(k)),key),newer)
     await page.evaluate(k=>sessionStorage.removeItem(k),key)
-    quick=false;selection=undefined;applied=undefined
+    selection=undefined;applied=undefined
     console.log(locale,'admin layouts and workflows passed')
   }
   assert.deepEqual(errors,[])

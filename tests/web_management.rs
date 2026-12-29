@@ -3904,6 +3904,132 @@ async fn postgres_transfer_source() -> Result<()> {
     assert_eq!(r["active_settings"], json!(active_settings));
     assert_eq!(r["intended_settings"], json!(pending_settings));
     assert!(r["pending_count"].as_i64().unwrap() >= 2);
+    // Editor activation is scoped even with a dirty sibling, a queued new
+    // article and pending public settings and theme on a populated site.
+    let sibling = draft["content_id"].clone();
+    let queued = saved.json()["receipt"]["revision_id"].clone();
+    let direct_id = Uuid::new_v4();
+    draft["content_id"] = json!(direct_id);
+    draft["operation_id"] = json!(Uuid::new_v4());
+    draft["kind"] = json!("page");
+    draft["title"] = json!("Direct page");
+    draft["route"] = json!("/only-this-page");
+    let saved = editorial_action(&app, A, &signed, "content-save", draft.clone()).await;
+    saved.assert_ok();
+    let rev = saved.json()["receipt"]["revision_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let reviewed = app
+        .get(format!(
+            "{A}?action=publication-direct-review&content={direct_id}&revision={rev}"
+        ))
+        .with_cookies_from(&signed)
+        .await;
+    reviewed.assert_ok();
+    let mut exact = reviewed.json();
+    exact["operation_id"] = json!(Uuid::new_v4());
+    exact["direct"] = json!({"content_id":direct_id,"revision_id":rev});
+    let mut stripped = exact.clone();
+    stripped["operation_id"] = json!(Uuid::new_v4());
+    stripped.as_object_mut().unwrap().remove("direct");
+    let refused = editorial_action(&app, A, &signed, "publication-apply", stripped).await;
+    assert_eq!(refused.json()["state"], "not_started");
+    let interrupt = || async {
+        app.scope(async || {
+        let conn = fixture_connection(app::config::topology::Scope::parse("site:10000000-0000-4000-8000-000000000002")?)?;
+        conn.query("CREATE FUNCTION fixture_stop_source_confirmation() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION 'fixture source acknowledgement interrupted'; END $$").statement().await?;
+        conn.query("CREATE TRIGGER fixture_stop_source_confirmation BEFORE UPDATE OF active_generation ON publication_state FOR EACH ROW EXECUTE FUNCTION fixture_stop_source_confirmation()").statement().await?;
+        Ok::<(), laravel::Error>(())
+    }).await
+    };
+    let resume = || async {
+        app.scope(async || {
+            let conn = fixture_connection(app::config::topology::Scope::parse(
+                "site:10000000-0000-4000-8000-000000000002",
+            )?)?;
+            conn.query("DROP TRIGGER fixture_stop_source_confirmation ON publication_state")
+                .statement()
+                .await?;
+            conn.query("DROP FUNCTION fixture_stop_source_confirmation()")
+                .statement()
+                .await?;
+            Ok::<(), laravel::Error>(())
+        })
+        .await
+    };
+    // Force a real pointer switch and a failed DB confirmation, then
+    // advance the queue version independently before retry.
+    interrupt().await?;
+    editorial_action(&app, A, &signed, "publication-apply", exact.clone())
+        .await
+        .assert_status(500);
+    resume().await?;
+    let blocked = review().await;
+    assert_eq!(blocked["resume_operation"], exact);
+    select(sibling.clone(), Value::Null).await;
+    select(sibling, queued).await;
+    let direct = editorial_action(&app, A, &signed, "publication-apply", exact.clone()).await;
+    direct.assert_ok();
+    assert_eq!(direct.json()["state"], "confirmed");
+    assert_eq!(
+        editorial_action(&app, A, &signed, "publication-apply", exact.clone())
+            .await
+            .json(),
+        direct.json()
+    );
+    exact["direct"]["revision_id"] = json!(Uuid::new_v4());
+    editorial_action(&app, A, &signed, "publication-apply", exact)
+        .await
+        .assert_status(409);
+    let before = r;
+    let r = review().await;
+    for key in [
+        "active_theme",
+        "intended_theme",
+        "active_settings",
+        "intended_settings",
+        "pending_count",
+        "pending",
+    ] {
+        assert_eq!(before[key], r[key], "direct changed {key}");
+    }
+    assert_eq!(r["active_generation"], direct.json()["generation"]);
+    println!(
+        "PASS: exact direct publish preserves pending sibling, theme and public settings, rejects scope loss and altered replay"
+    );
+    // A request whose response was never received cannot pin a stale
+    // retry forever once the saved head advances.
+    draft["operation_id"] = json!(Uuid::new_v4());
+    draft["expected_head"] = json!(rev);
+    draft["title"] = json!("Unpublished intermediate head");
+    let intermediate = editorial_action(&app, A, &signed, "content-save", draft.clone()).await;
+    intermediate.assert_ok();
+    let rev = intermediate.json()["receipt"]["revision_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let mut old = app
+        .get(format!(
+            "{A}?action=publication-direct-review&content={direct_id}&revision={rev}"
+        ))
+        .with_cookies_from(&signed)
+        .await
+        .json();
+    old["operation_id"] = json!(Uuid::new_v4());
+    old["direct"] = json!({"content_id":direct_id,"revision_id":rev});
+    draft["operation_id"] = json!(Uuid::new_v4());
+    draft["expected_head"] = json!(rev);
+    draft["title"] = json!("Newer private head");
+    editorial_action(&app, A, &signed, "content-save", draft)
+        .await
+        .assert_ok();
+    for _ in 0..2 {
+        let outcome = editorial_action(&app, A, &signed, "publication-apply", old.clone()).await;
+        outcome.assert_ok();
+        assert_eq!(outcome.json()["state"], "not_started");
+    }
+    println!("PASS: pointer recovery across sibling changes and terminal stale direct replay");
     // Produce an actual native prepared source operation for the pending
     // content/Theme/Settings. Fail only its acknowledgement, then recreate
     // the earlier unselected boundary inside the disposable source fixture.
@@ -3911,12 +4037,7 @@ async fn postgres_transfer_source() -> Result<()> {
         PathBuf::from(std::env::var("FIXTURE_DIR").unwrap()).join("publication-a"),
     )?;
     let previous_root = tree.active()?.expect("confirmed source root");
-    app.scope(async || {
-        let conn = fixture_connection(app::config::topology::Scope::parse("site:10000000-0000-4000-8000-000000000002")?)?;
-        conn.query("CREATE FUNCTION fixture_stop_source_confirmation() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION 'fixture source acknowledgement interrupted'; END $$").statement().await?;
-        conn.query("CREATE TRIGGER fixture_stop_source_confirmation BEFORE UPDATE OF active_generation ON publication_state FOR EACH ROW EXECUTE FUNCTION fixture_stop_source_confirmation()").statement().await?;
-        Ok::<(), laravel::Error>(())
-    }).await?;
+    interrupt().await?;
     let pending_operation = Uuid::new_v4();
     let interrupted = editorial_action(&app,A,&signed,"publication-apply",json!({
         "operation_id":pending_operation,"expected_intent":r["intent_version"],
@@ -3925,19 +4046,7 @@ async fn postgres_transfer_source() -> Result<()> {
     interrupted.assert_status(500);
     let selected_root = tree.active()?.expect("selected prepared source root");
     assert_ne!(selected_root, previous_root);
-    app.scope(async || {
-        let conn = fixture_connection(app::config::topology::Scope::parse(
-            "site:10000000-0000-4000-8000-000000000002",
-        )?)?;
-        conn.query("DROP TRIGGER fixture_stop_source_confirmation ON publication_state")
-            .statement()
-            .await?;
-        conn.query("DROP FUNCTION fixture_stop_source_confirmation()")
-            .statement()
-            .await?;
-        Ok::<(), laravel::Error>(())
-    })
-    .await?;
+    resume().await?;
     tree.activate(Some(selected_root), previous_root)?;
     let after = review().await;
     assert_eq!(after["active_generation"], r["active_generation"]);

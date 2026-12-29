@@ -51,6 +51,7 @@ pub(super) fn is_action(action: &str) -> bool {
             | "publication-select"
             | "publication-apply"
             | "publication-review"
+            | "publication-direct-review"
             | "public-settings"
             | "public-settings-save"
             | "public-settings-select"
@@ -343,6 +344,10 @@ pub(super) async fn get(
         )),
         "public-settings" => Ok(json(
             settings::view(actor, site, q.after.as_deref(), q.revision.as_deref()).await?,
+        )),
+        "publication-direct-review" => Ok(json(
+            publication::direct_review(actor, site, require(&q.content)?, require(&q.revision)?)
+                .await?,
         )),
         "publication-review" => Ok(json(
             publication::review(actor, site, q.after.as_deref(), 30, q.content.as_deref()).await?,
