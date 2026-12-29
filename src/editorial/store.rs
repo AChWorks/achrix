@@ -591,6 +591,27 @@ pub async fn open(
     .await
 }
 
+/// Render one exact private revision. The transport supplies image locations,
+/// but only for the retained pairs checked under current read authority.
+pub(crate) async fn preview(
+    actor: &Principal,
+    site: Uuid,
+    content: &str,
+    revision: &str,
+    mut image_url: impl FnMut(&MediaRef) -> String,
+) -> Result<String> {
+    let saved = open(actor, site, content, Some(revision)).await?.revision;
+    let document = Document::parse(saved.schema_version, &saved.document)
+        .map_err(|e| invalid(&e.to_string()))?;
+    let canonical = canonical(site, &saved.route).await?;
+    crate::media::store::revision_images(actor, site, content, revision, document.references())
+        .await?;
+    let body = document
+        .render(&canonical, |reference| Some(image_url(reference)))
+        .map_err(|e| invalid(&e.to_string()))?;
+    crate::publication::render::preview(&saved, &canonical, body)
+}
+
 pub async fn history(
     actor: &Principal,
     site: Uuid,

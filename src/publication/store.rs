@@ -532,7 +532,7 @@ pub async fn review(
     }).await
 }
 
-#[derive(schemars::JsonSchema, Clone, Debug, Deserialize)]
+#[derive(Clone, Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Selection {
     pub content_id: String,
@@ -590,7 +590,7 @@ pub async fn select(actor: &Principal, site: Uuid, selection: Selection) -> Resu
     }).await
 }
 
-#[derive(schemars::JsonSchema, Deserialize)]
+#[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ThemeSelect {
     pub revision_id: Option<String>,

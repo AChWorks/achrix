@@ -58,6 +58,10 @@ module.exports=async({call,http,request,argsFor,draft,source,admin,sql,revision}
   const preconditions=r=>({expected_intent:r.intent_version,expected_generation:r.active_generation})
   const batch=r=>({...preconditions(r),expected_dependencies:r.dependency_digest,operation_id:randomUUID()})
   const before=await review()
+  for(const op of ['public_settings_select','theme_select','publication_select']){
+    const missing={...preconditions(before),...(op==='publication_select'?target:{})}
+    assert.equal((await request(op,argsFor(missing))).status,400,op+' must require an explicit choice')
+  }
   const stale=batch(before)
   const choice={...target,revision_id:restored.receipt.revision_id,...preconditions(before)}
   const selected=await http('publication_select',choice)

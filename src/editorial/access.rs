@@ -1,14 +1,13 @@
 // SPDX-License-Identifier: MPL-2.0
 //! Site and Control clients use the same revision and publication operations
 //! as the panel. The request never supplies the actor or a workspace token.
-use super::{document::Document, store};
+use super::store;
 use crate::{
     accounts::{
         SiteCapability,
         oauth::{SiteAccess, operations::Receipt},
     },
-    media::store as media,
-    publication::{render, settings, store as publication},
+    publication::{settings, store as publication},
 };
 use laravel::Result;
 use schemars::JsonSchema;
@@ -71,25 +70,15 @@ pub(crate) struct PreviewResult {
 impl Preview {
     pub(crate) async fn run(self, a: SiteAccess<'_>) -> Result<PreviewResult> {
         let (actor, site) = a.target_actor();
-        let revision = store::open(actor, site, &self.content_id, Some(&self.revision_id))
-            .await?
-            .revision;
-        let document = Document::parse(revision.schema_version, &revision.document)
-            .map_err(|e| store::invalid(&e.to_string()))?;
-        let canonical = store::canonical(site, &revision.route).await?;
-        media::revision_images(
-            actor,
-            site,
-            &revision.content_id,
-            &revision.revision_id,
-            document.references(),
-        )
-        .await?;
         // No bearer, local path, or browser-only session URL in the markup.
         // The client resolves each placeholder under fresh read admission.
         let mut images = BTreeMap::new();
-        let body = document
-            .render(&canonical, |reference| {
+        let html = store::preview(
+            actor,
+            site,
+            &self.content_id,
+            &self.revision_id,
+            |reference| {
                 let url = format!(
                     "https://preview.invalid/{}/{}",
                     reference.media_id, reference.source_revision
@@ -101,13 +90,14 @@ impl Preview {
                         source_id: reference.source_revision.clone(),
                     },
                 );
-                Some(url)
-            })
-            .map_err(|e| store::invalid(&e.to_string()))?;
+                url
+            },
+        )
+        .await?;
         Ok(PreviewResult {
-            html: render::preview(&revision, &canonical, body)?,
-            content_id: revision.content_id,
-            revision_id: revision.revision_id,
+            html,
+            content_id: self.content_id,
+            revision_id: self.revision_id,
             images,
         })
     }
@@ -171,27 +161,82 @@ impl settings::Save {
 pub(crate) struct Intent {
     intent_version: String,
 }
-impl settings::Select {
+// A missing argument must not silently queue a withdrawal or a reset.
+// Keep explicit null in the tool schema and convert it at this boundary.
+#[derive(JsonSchema, Deserialize)]
+#[serde(untagged)]
+enum Choice {
+    Revision(String),
+    Clear(()),
+}
+impl Choice {
+    fn revision(self) -> Option<String> {
+        match self {
+            Self::Revision(id) => Some(id),
+            Self::Clear(()) => None,
+        }
+    }
+}
+
+#[derive(JsonSchema, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Presentation {
+    revision_id: Choice,
+    expected_intent: String,
+    expected_generation: Option<String>,
+}
+#[derive(JsonSchema, Deserialize)]
+#[serde(transparent)]
+pub(crate) struct SettingsSelect(Presentation);
+impl SettingsSelect {
     pub(crate) async fn run(self, a: SiteAccess<'_>) -> Result<Intent> {
         let (actor, site) = a.target_actor();
+        let input = settings::Select {
+            revision_id: self.0.revision_id.revision(),
+            expected_intent: self.0.expected_intent,
+            expected_generation: self.0.expected_generation,
+        };
         Ok(Intent {
-            intent_version: settings::select(actor, site, self).await?,
+            intent_version: settings::select(actor, site, input).await?,
         })
     }
 }
-impl publication::ThemeSelect {
+#[derive(JsonSchema, Deserialize)]
+#[serde(transparent)]
+pub(crate) struct ThemeSelect(Presentation);
+impl ThemeSelect {
     pub(crate) async fn run(self, a: SiteAccess<'_>) -> Result<Intent> {
         let (actor, site) = a.target_actor();
+        let input = publication::ThemeSelect {
+            revision_id: self.0.revision_id.revision(),
+            expected_intent: self.0.expected_intent,
+            expected_generation: self.0.expected_generation,
+        };
         Ok(Intent {
-            intent_version: publication::select_theme(actor, site, self).await?,
+            intent_version: publication::select_theme(actor, site, input).await?,
         })
     }
 }
-impl publication::Selection {
+
+#[derive(JsonSchema, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct Selection {
+    content_id: String,
+    revision_id: Choice,
+    expected_intent: String,
+    expected_generation: Option<String>,
+}
+impl Selection {
     pub(crate) async fn run(self, a: SiteAccess<'_>) -> Result<Intent> {
         let (actor, site) = a.target_actor();
+        let input = publication::Selection {
+            content_id: self.content_id,
+            revision_id: self.revision_id.revision(),
+            expected_intent: self.expected_intent,
+            expected_generation: self.expected_generation,
+        };
         Ok(Intent {
-            intent_version: publication::select(actor, site, self).await?.to_string(),
+            intent_version: publication::select(actor, site, input).await?.to_string(),
         })
     }
 }

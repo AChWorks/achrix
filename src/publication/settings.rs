@@ -330,7 +330,7 @@ pub async fn save(actor: &Principal, site: Uuid, request: Save) -> Result<Saved>
         Ok(Saved{status:"saved",revision_id:id})
     }).await
 }
-#[derive(schemars::JsonSchema, Deserialize)]
+#[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Select {
     pub revision_id: Option<String>,
