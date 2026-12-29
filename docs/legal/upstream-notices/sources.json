@@ -1,4 +1,11 @@
 {
+  "cargo:blake2b_simd@1.0.5": [
+    {
+      "path": "LICENSE",
+      "source_url": "https://raw.githubusercontent.com/oconnor663/blake2_simd/47714dc3c424e82213d7f2eb4a833e3843017be5/LICENSE",
+      "sha256": "27e0387973d6b8507cb15f825f6f26e0278d4d5857082c1f56b49a7b39a90183"
+    }
+  ],
   "cargo:fluent-langneg@0.13.1": [
     {
       "path": "LICENSE-MIT",
@@ -21,6 +28,18 @@
       "path": "intl_pluralrules/LICENSE-APACHE",
       "source_url": "https://raw.githubusercontent.com/zbraniecki/pluralrules/d0715d5b7cca72e228d6e6c4de154bd30dfdd06a/intl_pluralrules/LICENSE-APACHE",
       "sha256": "62c7a1e35f56406896d7aa7ca52d0cc0d272ac022b5d2796e7d6905db8a3636a"
+    }
+  ],
+  "cargo:oxide-auth@0.6.1": [
+    {
+      "path": "docs/LICENSE-MIT",
+      "source_url": "https://raw.githubusercontent.com/HeroicKatora/oxide-auth/16393da3456f7102fd71a8feb056d1ee3a2ebeaf/docs/LICENSE-MIT",
+      "sha256": "f1dc9d0933cc2906f7112e354b9e869f8585aedb6acb79f6c5a69fe39e4bee8c"
+    },
+    {
+      "path": "docs/LICENSE-APACHE",
+      "source_url": "https://raw.githubusercontent.com/HeroicKatora/oxide-auth/16393da3456f7102fd71a8feb056d1ee3a2ebeaf/docs/LICENSE-APACHE",
+      "sha256": "c71d239df91726fc519c6eb72d318ec65820627232b2f796219e87dcf35d0ab4"
     }
   ],
   "npm:@fluent/bundle@0.19.1": [
