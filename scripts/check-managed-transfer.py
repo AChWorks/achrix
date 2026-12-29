@@ -159,34 +159,38 @@ def qualify_restore(helper, install, port, unit, root, dest, bundle, sha, site):
     control = os.environ["CAPTURE_NEW_CONTROL"]
     sibling_address = MANAGE + "/ops"
     cookies = sign_in(port, sibling_address, "owner", "synthetic-local-a-password")
-    pid = host.unit_state(unit)["MainPID"]
-    args = ("restore", "--site", site, "--bundle", bundle, "--sha256", sha, "--operation-id", str(uuid.uuid4()))
-    plan = json.loads(invoke(helper, install, *args, "--plan", capture=True))
-    check(plan["review"]["phase"] == "empty" and plan["resume_service"], "Review exact empty destination and drain")
-    check(query(db, "SELECT to_regclass('achrix_ownership') IS NULL") == "t"
-          and host.unit_state(unit)["MainPID"] == pid, "No restore or service effect from review")
-    invoke(helper, install, *args, "--expected-review", "0" * 64, "--yes", failure="Restore review changed")
-    check(host.unit_state(unit)["MainPID"] == pid, "Stale review preserves service")
-    pending = install / "transition.json"
-    last = install / "last-transition.json"
-    # Model a retained prepared intent with no native effects. Cancel
-    # through the owning adapter and verify prior service intent.
-    with host.Installation(install).locked():
-        owned = host.Installation(install).load()
-        record = {key: plan[key] for key in ("kind", "operation_id", "site", "bundle", "sha256", "resume_service", "review", "phase")}
-        record.update(candidate=owned.active(), configuration=owned.configuration_identity())
-        host.write_json(pending, record)
-        owned.stop()
-    unavailable = bundle.with_suffix(".unavailable")
-    bundle.rename(unavailable)
-    try:
-        invoke(helper, install, *args, "--cancel")
-    finally:
-        unavailable.rename(bundle)
-    check(host.read_json(last)["phase"] == "cancelled"
-          and query(db, "SELECT to_regclass('achrix_ownership') IS NULL") == "t",
-          "Pre-import exact cancellation retains empty target")
-    check(page(port, sibling_address, cookies)["props"]["actor"]["login"] == "owner", "Sibling session retained")
+    for missing in (False, True):
+        pid = host.unit_state(unit)["MainPID"]
+        args = ("restore", "--site", site, "--bundle", bundle, "--sha256", sha, "--operation-id", str(uuid.uuid4()))
+        plan = json.loads(invoke(helper, install, *args, "--plan", capture=True))
+        check(plan["review"]["phase"] == "empty" and plan["resume_service"], "Review exact empty destination and drain")
+        check(query(db, "SELECT to_regclass('achrix_ownership') IS NULL") == "t"
+              and host.unit_state(unit)["MainPID"] == pid, "No restore or service effect from review")
+        invoke(helper, install, *args, "--expected-review", "0" * 64, "--yes", failure="Restore review changed")
+        check(host.unit_state(unit)["MainPID"] == pid, "Stale review preserves service")
+        pending = install / "transition.json"
+        last = install / "last-transition.json"
+        # Model a retained prepared intent with no native effects. Cancel
+        # through the owning adapter and verify prior service intent.
+        with host.Installation(install).locked():
+            owned = host.Installation(install).load()
+            record = {key: plan[key] for key in ("kind", "operation_id", "site", "bundle", "sha256", "resume_service", "review", "phase")}
+            record.update(candidate=owned.active(), configuration=owned.configuration_identity())
+            host.write_json(pending, record)
+            owned.stop()
+        unavailable = bundle.with_suffix(".unavailable")
+        if missing:
+            bundle.rename(unavailable)
+        try:
+            invoke(helper, install, *args, "--cancel")
+        finally:
+            if missing:
+                unavailable.rename(bundle)
+        check(host.read_json(last)["phase"] == "cancelled"
+              and query(db, "SELECT to_regclass('achrix_ownership') IS NULL") == "t",
+              "Pre-import exact cancellation retains empty target")
+        check(page(port, sibling_address, cookies)["props"]["actor"]["login"] == "owner", "Sibling session retained")
+        print(f"PASS: drained restore cancellation, missing bundle={missing}, sibling session retained")
     args = (*args[:-1], str(uuid.uuid4()))
     if os.environ.get("ACHRIX_TEST_WEB_RESTORE") == "1":
         context_site = os.environ["SITE_A"]

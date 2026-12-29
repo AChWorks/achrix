@@ -634,25 +634,27 @@ def qualify_managed_capture(helper, install, root, prefix, unit):
           and host.unit_state(unit)["MainPID"] != "0", "Exact activation acknowledgement recovery")
     print("PASS: modeled activation acknowledgement boundary, competing operation and review refused")
 
-    cancelled = root / "missing-parent" / "cancelled-capture.zip"
-    cancelled.parent.mkdir(mode=0o700)
-    cancel_op = str(uuid.uuid4())
-    cancel_args = capture_args(cancelled, cancel_op)
-    review = json.loads(invoke(helper, install, *cancel_args, "--plan", capture=True))
-    with host.Installation(install).locked():
-        owned = host.Installation(install).load()
-        record = {key: review[key] for key in ("operation_id", "site", "output", "resume_service", "review", "phase")}
-        record.update({"kind": "capture", "candidate": owned.active(), "configuration": owned.configuration_identity()})
-        host.write_json(owned.pending, record)
-        owned.stop()
-    cancelled.parent.rmdir()
-    invoke(helper, install, *capture_args(cancelled, str(uuid.uuid4())), "--cancel",
-           failure="differs from the exact retained operation")
-    activate(*cancel_args, "--cancel")
-    check(not cancelled.exists() and status()["last_transition"]["outcome"] == "cancelled"
-          and host.unit_state(unit)["MainPID"] != "0", "Exact cancel restores prior service without creating a bundle")
-    invoke(helper, install, *cancel_args, "--yes", failure="operation was cancelled")
-    print("PASS: modeled drained capture cancellation, mismatched operation refused and no file created")
+    for missing in (False, True):
+        cancelled = root / ("missing-parent" if missing else "present-parent") / "cancelled-capture.zip"
+        cancelled.parent.mkdir(mode=0o700)
+        cancel_op = str(uuid.uuid4())
+        cancel_args = capture_args(cancelled, cancel_op)
+        review = json.loads(invoke(helper, install, *cancel_args, "--plan", capture=True))
+        with host.Installation(install).locked():
+            owned = host.Installation(install).load()
+            record = {key: review[key] for key in ("operation_id", "site", "output", "resume_service", "review", "phase")}
+            record.update({"kind": "capture", "candidate": owned.active(), "configuration": owned.configuration_identity()})
+            host.write_json(owned.pending, record)
+            owned.stop()
+        if missing:
+            cancelled.parent.rmdir()
+        invoke(helper, install, *capture_args(cancelled, str(uuid.uuid4())), "--cancel",
+               failure="differs from the exact retained operation")
+        activate(*cancel_args, "--cancel")
+        check(not cancelled.exists() and status()["last_transition"]["outcome"] == "cancelled"
+              and host.unit_state(unit)["MainPID"] != "0", "Exact cancel restores prior service without creating a bundle")
+        invoke(helper, install, *cancel_args, "--yes", failure="operation was cancelled")
+        print(f"PASS: drained capture cancellation, missing parent={missing}, mismatch refused, no file created")
 
     # A capture of a deliberately stopped service must leave it stopped.
     invoke(helper, install, "stop")
