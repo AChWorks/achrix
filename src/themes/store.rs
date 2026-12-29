@@ -277,6 +277,8 @@ pub struct Appearance {
 }
 #[derive(Debug, Serialize)]
 pub struct View {
+    /// Lossless editor input across Inertia and browser history.
+    pub settings_json: String,
     pub themes: Page<Summary>,
     pub head_revision: Option<String>,
     pub revision: Option<Revision>,
@@ -347,6 +349,7 @@ pub async fn view(
     // when an actual generation has been recorded.
     let appearance:Appearance=db::query!(conn,"SELECT p.active_generation::text AS active_generation,g.theme_revision::text AS active_revision,a.theme_id::text AS active_theme_id,CASE WHEN p.active_generation IS NULL THEN NULL WHEN g.theme_revision IS NULL THEN {name} ELSE a.name END AS active_theme_name,t.intended_revision::text AS intended_revision,i.theme_id::text AS intended_theme_id,CASE WHEN t.intended_revision IS NULL THEN {name} ELSE i.name END AS intended_theme_name FROM publication_state p JOIN theme_state t ON t.site_id=p.site_id LEFT JOIN publication_generations g ON g.site_id=p.site_id AND g.id=p.active_generation LEFT JOIN theme_revisions a ON a.site_id=p.site_id AND a.id=g.theme_revision LEFT JOIN theme_revisions i ON i.site_id=p.site_id AND i.id=t.intended_revision").select_one_as().await?.ok_or_else(||Error::msg("Missing Theme appearance state"))?;
     Ok(View {
+        settings_json: serde_json::to_string_pretty(&selected.as_ref().map_or(&builtin, |r| &r.source).settings)?,
         themes: editorial::page(themes, size, |r| &r.theme_id),
         head_revision,
         builtin: selected.is_none().then_some(builtin),

@@ -2,4 +2,5 @@
 //! Site-owned structured content. The authoritative document is versioned JSON,
 //! never the editor's reserialized HTML or a Theme program.
 pub mod document;
+pub(crate) mod kind;
 pub mod store;

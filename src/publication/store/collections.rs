@@ -180,7 +180,10 @@ pub(super) async fn archives(
         .map(|e| (e.content_id.as_str(), e))
         .collect::<BTreeMap<_, _>>();
     let mut months = BTreeMap::<&str, Vec<&Change>>::new();
-    for change in changes.iter().filter(|c| c.kind == "post") {
+    for change in changes
+        .iter()
+        .filter(|c| crate::editorial::kind::archived(&c.kind))
+    {
         months
             .entry(&change.archive_month)
             .or_default()

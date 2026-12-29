@@ -13,6 +13,7 @@ export type Summary={theme_id:string;head_revision:string;name:string;created_at
 export type History={id:string;parent_revision:string|null;name:string;actor_key:string;created_at:string}
 export type Page<T>={items:T[];next:string|null}
 export type ThemeView={
+  settings_json:string;
   themes:Page<Summary>;head_revision:string|null;revision:Revision|null;builtin:Source|null;history:Page<History>;preview_address:string|null;
   active_generation:string|null;active_revision:string|null;active_theme_id:string|null;active_theme_name:string|null;
   intended_revision:string|null;intended_theme_id:string|null;intended_theme_name:string;

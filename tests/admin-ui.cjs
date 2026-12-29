@@ -24,7 +24,7 @@ function props(screen,locale){
     navigation:{home:management,settings:management+'?view=settings',accounts:management+'?view=accounts',save_settings:management},
     editorial_context:ctx,content_rows:{...empty,items:[row]},media_rows:empty,accounts:[{...actor,enabled:true,credential_enabled:true}],
     overview:{content:{counts:[{kind:'post',total:1,active:0}],recent:[row]},publication:{status:'unpublished',pending_count:0,pending:[]}},
-    theme_view:{themes:empty,history:empty,active_generation:null,builtin:{name:'Theme',sources:{},settings:{},external_resources:{}}},
+    theme_view:{settings_json:'{}',themes:empty,history:empty,active_generation:null,builtin:{name:'Theme',sources:{},settings:{},external_resources:{}}},
     operations:{...ctx,build:{version:'test'},publication_state:'unpublished'},
     publication_review:publication,policy:{default_minutes:60,effective_minutes:60,override_minutes:null},
     public_settings:{settings:{title:'Title',description:'',language:'en',direction:'auto',navigation:[],discovery:{}},history:empty,draft_robots:robots,active_robots:robots},
@@ -423,4 +423,175 @@ async function run(browser){
   }
   assert.deepEqual(errors,[])
 }
-chromium.launch().then(async browser=>{try{await run(browser)}finally{await browser.close()}})
+// Exercise client-side transitions against the real build, with isolated API fixtures.
+async function recovery(browser,id,locale){
+  const page=await browser.newPage()
+  const rtl=locale==='fa'
+  if(rtl)await page.setViewportSize({width:390,height:844})
+  page.setDefaultTimeout(6500)
+  const errors=[],actions=[]
+  page.on('pageerror',e=>errors.push(e))
+  const started=deferred()
+  const release=deferred()
+  function deferred(){
+    let resolve
+    const promise=new Promise(done=>{resolve=done})
+    return {promise,resolve}
+  }
+  const applies=[]
+  let reviews=0,body,savedTheme
+  try{
+    // Drain the response handler and any follow-up requests it schedules.
+    const settle=()=>page.waitForFunction(async()=>{
+      await new Promise(done=>requestAnimationFrame(()=>requestAnimationFrame(()=>done())))
+      return window.inFlight===0
+    })
+    await page.addInitScript(()=>{
+      const fetch=window.fetch
+      window.inFlight=0
+      window.fetch=async(...args)=>{
+        window.inFlight++
+        try{
+          const result=await fetch(...args)
+          await result.clone().text()
+          return result
+        }finally{window.inFlight--}
+      }
+    })
+    if(id==='U3')await page.addInitScript(()=>{
+      const original=Storage.prototype.setItem
+      Storage.prototype.setItem=function(key,value){
+        if(this===sessionStorage&&key.includes('achrix.publication'))throw new Error('Storage unavailable')
+        return original.call(this,key,value)
+      }
+    })
+    await page.route('**/*',async route=>{
+      const req=route.request(),url=new URL(req.url()),action=url.searchParams.get('action')
+      if(Object.values(manifest).some(asset=>'/'+asset.file===url.pathname))
+        return route.fulfill({path:'public/build'+url.pathname})
+      if(url.origin!==new URL(management).origin)return route.abort()
+      if(action){
+        actions.push(action)
+        if(id==='U4-csrf'&&action==='workspace-session'){started.resolve();await release.promise}
+        if(action==='workspace-session')return route.fulfill({json:{csrf:'test'}})
+        if(action==='theme-view'&&savedTheme)return route.fulfill({json:savedTheme})
+        if(action==='theme-save'){body=req.postDataJSON().draft_json;started.resolve()}
+        if(action==='publication-apply'){
+          const exact=JSON.parse(req.postDataJSON().draft_json)
+          applies.push(exact)
+          if(applies.length===1)return route.abort()
+          return route.fulfill({json:{operation_id:exact.operation_id,state:'confirmed',generation:'qa'}})
+        }
+        if(action==='publication-review'){
+          if(id==='U4'||id==='U4-theme'){started.resolve();await release.promise}
+          if(id==='U3'&&++reviews===1)return route.fulfill({status:503,json:{}})
+          return route.fulfill({json:{...publication,resume_operation:null}})
+        }
+        return route.fulfill({status:422,json:{}})
+      }
+      const current=props(url.searchParams.get('view')||'overview',locale)
+      Object.assign(current.public_settings,{selected_revision:'r1',head_revision:'r1',intended_revision:null})
+      if(id==='U2-copy'||id==='U2-compare'){
+        current.theme_view.settings_json='{"qa":9007199254740993}'
+        current.theme_view.builtin.settings={qa:9007199254740992}
+      }
+      Object.assign(current.theme_view.builtin,{assets:{},description:'',sources:{head:'',header:'',body:'',footer:'',css:'',js:''}})
+      if(id==='U2-compare'){
+        savedTheme=current.theme_view
+        savedTheme.head_revision='r1'
+        savedTheme.revision={id:'r1',theme_id:'t1',source:savedTheme.builtin,created_at:row.modified_at,actor_key:'qa',digest:'abc'}
+        savedTheme.builtin=null
+      }
+      const initial={component:'Management',props:current,url:url.pathname+url.search,version:'test'}
+      if(req.headers()['x-inertia'])return route.fulfill({headers:{'X-Inertia':'true'},json:initial})
+      return route.fulfill({contentType:'text/html',body:`<!doctype html><meta charset="utf-8"><link rel="stylesheet" href="/${css}"><script data-page="app" type="application/json">${JSON.stringify(initial)}</script><div id="app"></div><script type="module" src="/${script}"></script>`})
+    })
+    const button=name=>page.getByRole('button',{name,exact:true}).first()
+    if(id==='U1'||id.startsWith('U4')){
+      await page.goto(management)
+      if(rtl)await page.locator('.admin-menu-toggle').click()
+      if(id==='U4-theme'){
+        await page.locator('a[href*="view=themes"]:visible').first().click()
+        await button(rtl?'باز کردن قالب: قالب داخلی':'Open theme: Built-in theme').click()
+      }else{
+        await page.locator('a[href*="view=settings"]:visible').first().click()
+        await page.locator('.admin-settings').waitFor()
+      }
+      if(id==='U1'){
+        await page.locator('input[value="Title"]').first().fill('Unsaved QA')
+        await page.locator('input[value="Unsaved QA"]').waitFor()
+      }else{
+        await button(rtl?'انتخاب نسخهٔ ذخیره‌شده':'Select saved revision').click()
+        await Promise.race([started.promise,page.waitForTimeout(4500).then(()=>{throw new Error('missing request')})])
+      }
+      await page.goBack()
+      if(id==='U4-theme')await button(rtl?'باز کردن قالب: قالب داخلی':'Open theme: Built-in theme').waitFor()
+      else await page.locator('.admin-metrics').waitFor()
+      if(id==='U1'){
+        await page.goForward()
+        await page.locator('.admin-settings').waitFor()
+        assert.equal(await page.locator('input[value="Unsaved QA"]').count(),1,'settings draft lost')
+      }else{
+        // Navigation may abort the review before any response arrives.
+        release.resolve()
+        await settle()
+        assert.ok(!actions.some(a=>['public-settings-select','theme-select'].includes(a)),'selection dispatched after exit')
+      }
+    }else if(id==='U2-compare'){
+      await page.goto(management+'?view=themes&theme=t1')
+      await page.locator('button[title=settings]').click()
+      await button(rtl?'مقایسه با نسخهٔ جاری':'Compare with current revision').click()
+      const cols=page.locator('pre').filter({hasText:'"qa"'})
+      await cols.nth(1).waitFor()
+      for(const value of ['9007199254740993','9007199254740992']){
+        await page.locator('textarea').first().fill('{"qa":'+value+'}')
+        assert.deepEqual((await cols.allTextContents()).map(v=>v.match(/\d{16}/)?.[0]),[value,'9007199254740993'])
+      }
+    }else if(id.startsWith('U2')){
+      await page.goto(management+'?view=themes')
+      await page.getByRole('button',{name:rtl?/ایجاد رونوشت/:/Create copy/}).first().click()
+      await page.locator('button[title=settings]').click()
+      if(id==='U2')await page.locator('textarea').first().fill('{"qa":9007199254740993}')
+      else await page.locator('input[value^="Theme"]').first().fill('Changed name')
+      await button(rtl?'ذخیرهٔ پیش‌نویس':'Save draft').click()
+      await Promise.race([started.promise,page.waitForTimeout(4500).then(()=>{throw new Error('missing request')})])
+      // Chromium exposes the original token even when JS rounds the value.
+      const token=await page.evaluate(raw=>JSON.parse(raw,(key,value,context)=>
+        key==='qa'?{type:typeof value,source:context.source}:value
+      ).source.settings.qa,body)
+      assert.deepEqual(token,{type:'number',source:'9007199254740993'})
+    }else{
+      await page.goto(management+'?view=publication')
+      await button(rtl?/^انتشار/:/^Publish (now|all)/).click()
+      await page.getByRole('dialog').getByRole('button',{name:rtl?/^انتشار/:/^Publish/}).click()
+      const retry=button(rtl?'تکرار دقیق درخواست':'Retry exact request')
+      await retry.waitFor()
+      const counts=[]
+      for(let i=0;i<2;i++){
+        const response=page.waitForResponse(r=>r.url().includes('action=publication-review'))
+        await button(rtl?'تازه‌سازی مرور':'Refresh review').click()
+        await (await response).finished()
+        await settle()
+        counts.push(await retry.count())
+      }
+      assert.deepEqual(counts,[1,1],'exact retry lost')
+      assert.equal(applies.length,1)
+      assert.match(applies[0].operation_id,/^[0-9a-f-]{36}$/i)
+      await retry.click()
+      await settle()
+      assert.deepEqual(applies,[applies[0],applies[0]])
+      assert.equal(await retry.count(),0)
+    }
+    assert.deepEqual(errors,[])
+  }finally{release.resolve();await page.close()}
+}
+
+async function regressions(browser){
+  const failed=[]
+  for(const locale of ['en','fa'])for(const id of ['U1','U2','U2-copy','U2-compare','U3','U4','U4-theme','U4-csrf']){
+    try{await recovery(browser,id,locale);console.log(locale,id,'PASS')}
+    catch(error){failed.push(locale+' '+id);console.error(locale,id,error.message.slice(0,220))}
+  }
+  assert.deepEqual(failed,[])
+}
+chromium.launch().then(async browser=>{try{if(process.argv.includes('--recovery'))await regressions(browser);else await run(browser)}finally{await browser.close()}})

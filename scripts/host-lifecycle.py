@@ -1145,12 +1145,52 @@ class Installation:
         write_json(self.last, receipt)
         self.report(self.transition_summary(receipt))
 
+    def cancel_site_operation(self, kind, pending, receipt, tree, args, timeout):
+        require(pending or (receipt["phase"] == "activation_pending" and receipt.get("outcome") == "cancelled"),
+                f"No pending {kind} to cancel")
+        if kind == "restore" and receipt.get("outcome") != "cancelled":
+            self.maintenance_idle()
+            # Only a native observation of the still-empty target
+            # permits abandoning intent. Never roll back an import.
+            retained = receipt["review"]
+            review = json.loads(self.native(tree, *args, "--check-cancel", "--expected-review",
+                                            retained["cancellation_digest"], capture=True).stdout)
+            require(review["review_digest"] == retained["review_digest"]
+                    and review["phase"] == retained["phase"] == "empty"
+                    and review["pool_pending_migrations"] == retained["pool_pending_migrations"]
+                    and not receipt.get("result"),
+                    "Restore has committed or target changed; retry the exact restore, not cancellation")
+        self.finish_site_operation(receipt, timeout, "cancelled")
+
+    def verify_site_result(self, kind, pending, receipt, tree, args, path, build, timeout):
+        if kind == "capture":
+            # A known capture is never recreated if its file is lost.
+            observed = json.loads(self.native(tree, "achrix:verify-capture", "--bundle", path,
+                "--sha256", receipt["result"]["sha256"], "--json", capture=True).stdout)
+            self.check_capture_result(observed, receipt, build, receipt["result"])
+        elif pending:
+            # At a known restore boundary, re-run the owning exact
+            # native verification under the stopped service.
+            self.stop()
+            observed = json.loads(self.native(tree, *args, "--expected-review",
+                receipt["review"]["review_digest"], "--json", capture=True).stdout)
+            self.check_restore_result(observed, receipt)
+        # Completed restore receipt is historical, not a claim that
+        # current target files/bindings still equal the old capture.
+        if pending or receipt["phase"] == "activation_pending":
+            self.finish_site_operation(receipt, timeout, "verified")
+        else:
+            require(receipt.get("outcome") == "verified", f"Retained {kind} result is not terminal")
+            self.report(self.transition_summary(receipt))
+
     def site_operation(self, kind, site, path, operation_id, mode, timeout, sha256=None, expected_review=None, prepare_web=None):
         site, operation_id = str(uuid.UUID(site)), str(uuid.UUID(operation_id))
         path = path.absolute()
         require(bool(path.name), "Select a bundle file")
         if kind == "capture":
-            path = path.parent.resolve(strict=True) / path.name
+            # A retained intent must remain reviewable and cancellable even
+            # if its output directory was removed during the drain.
+            path = path.parent.resolve() / path.name
             require(not path.is_relative_to(self.releases) and path not in
                     (self.pending, self.last, self.config_file, self.current, self.unit_path, self.root / ".host.lock"),
                     "Capture output must not occupy owned host artifact or transition metadata")
@@ -1196,43 +1236,15 @@ class Installation:
                     raise HostError("Review the retained operation and repeat with --yes or --cancel")
                 return preview
             if mode == "cancel":
-                require(pending or (receipt["phase"] == "activation_pending" and receipt.get("outcome") == "cancelled"),
-                        f"No pending {kind} to cancel")
-                if kind == "restore" and receipt.get("outcome") != "cancelled":
-                    self.maintenance_idle()
-                    # Only a native observation of the still-empty target
-                    # permits abandoning intent. Never roll back an import.
-                    review = json.loads(self.native(tree, *args, "--plan", capture=True).stdout)
-                    require(review["review_digest"] == receipt["review"]["review_digest"]
-                            and review["phase"] == "empty" and not receipt.get("result"),
-                            "Restore has committed or target changed; retry the exact restore, not cancellation")
-                self.finish_site_operation(receipt, timeout, "cancelled")
-                return
+                return self.cancel_site_operation(kind, pending, receipt, tree, args, timeout)
             require(receipt.get("outcome") != "cancelled",
                     f"{kind.capitalize()} operation was cancelled; use a new operation")
             if receipt.get("result") is not None:
-                if kind == "capture":
-                    # A known capture is never recreated if its file is lost.
-                    observed = json.loads(self.native(tree, "achrix:verify-capture", "--bundle", path,
-                        "--sha256", receipt["result"]["sha256"], "--json", capture=True).stdout)
-                    self.check_capture_result(observed, receipt, build, receipt["result"])
-                elif pending:
-                    # At a known restore boundary, re-run the owning exact
-                    # native verification under the stopped service.
-                    self.stop()
-                    observed = json.loads(self.native(tree, *args, "--expected-review",
-                        receipt["review"]["review_digest"], "--json", capture=True).stdout)
-                    self.check_restore_result(observed, receipt)
-                # Completed restore receipt is historical, not a claim that
-                # current target files/bindings still equal the old capture.
-                if pending or receipt["phase"] == "activation_pending":
-                    self.finish_site_operation(receipt, timeout, "verified")
-                else:
-                    require(receipt.get("outcome") == "verified", f"Retained {kind} result is not terminal")
-                    self.report(self.transition_summary(receipt))
-                return
+                return self.verify_site_result(kind, pending, receipt, tree, args, path, build, timeout)
             require(pending, f"Retained {kind} has no verified result; inspect status")
         require(mode != "cancel", f"No exact pending {kind} to cancel")
+        if kind == "capture":
+            require(path.parent.is_dir(), "Capture output parent directory is missing")
         review = json.loads(self.native(tree, *args, "--plan", capture=True).stdout)
         if kind == "capture":
             require(review["site"] == site and review["source_installation"] == self.config["installation"]

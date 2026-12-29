@@ -58,7 +58,7 @@ impl Queries {
                 &[
                     "public.site_placement_moves",
                     "SELECT migration, batch FROM public.migrations LEFT JOIN (",
-                    "AS catalog_shape ON true ORDER BY batch, migration",
+                    "AS catalog_shape ON true ORDER BY public.migrations.id",
                 ][..],
             ),
         ] {
@@ -257,6 +257,96 @@ pub(super) async fn run() -> Result<()> {
         [0, 30, 60, 255, 90, 120, 150, 128],
     )
     .await;
+    // A draft without publication intent exercises the same exact identities
+    // in both preview and individual image admission, without changing totals.
+    let mut blocks = Vec::new();
+    let sibling = login(
+        &app,
+        super::A,
+        "owner",
+        "synthetic-local-a-password",
+        "local",
+    )
+    .await;
+    let probe = || async {
+        let start = Instant::now();
+        app.get(format!("{}?action=publication-review", super::A))
+            .with_cookies_from(&sibling)
+            .await
+            .assert_ok();
+        start.elapsed().as_micros()
+    };
+    let idle = probe().await;
+    let mut sibling_times = Vec::new();
+    let started = Instant::now();
+    for n in 1..=8 {
+        let m = Uuid::new_v4().to_string();
+        let r = Uuid::new_v4().to_string();
+        let (_, elapsed) = tokio::join!(
+            upload_image(
+                &app,
+                &address,
+                &admin,
+                &m,
+                &r,
+                None,
+                [n, 30, 60, 255, 90, 120, 150, 128],
+            ),
+            probe()
+        );
+        sibling_times.push(elapsed);
+        blocks.push(json!({"type":"mediaReference","attrs":{"mediaId":m,"sourceRevision":r,"alt":"Preview sample"}}));
+    }
+    println!(
+        "Growth Media: eight uploads_ms={} {}",
+        started.elapsed().as_millis(),
+        memory()
+    );
+    sibling_times.sort();
+    println!("Growth sibling: idle_us={idle} concurrent_us={sibling_times:?}");
+    let content = Uuid::new_v4();
+    let saved = editorial_action(
+        &app,
+        &address,
+        &admin,
+        "content-save",
+        json!({
+            "operation_id":Uuid::new_v4(),"content_id":content,"expected_head":null,
+            "kind":"page","schema_version":1,"title":"Preview sample","description":"",
+            "route":"/preview-sample","language":"en","direction":"ltr",
+            "document":{"type":"doc","content":blocks}
+        }),
+    )
+    .await;
+    saved.assert_ok();
+    let revision = saved.json()["receipt"]["revision_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    *queries.lock().unwrap() = Queries::default();
+    let started = Instant::now();
+    let preview = app
+        .get(format!(
+            "{address}&action=content-preview&content={content}&revision={revision}"
+        ))
+        .with_cookies_from(&admin)
+        .await;
+    preview.assert_ok();
+    assert_eq!(preview.text().matches("revision-image").count(), 8);
+    {
+        let q = queries.lock().unwrap();
+        let reads = q.count("WHERE r.source_id=s.id AND r.profile=");
+        assert_eq!(
+            reads, 1,
+            "preview must resolve the exact image set together"
+        );
+        println!(
+            "Growth preview: images=8 reads={reads} calls={} elapsed_us={} {}",
+            q.total,
+            started.elapsed().as_micros(),
+            memory()
+        );
+    }
     let mut shared_posts = Vec::new();
     let document = json!({"type":"doc","content":[{"type":"paragraph","content":[{"type":"text","text":"Synthetic publication growth, Persian and English"}]},{"type":"mediaReference","attrs":{"mediaId":media,"sourceRevision":source,"alt":"Shared synthetic image"}}]});
     let response = app

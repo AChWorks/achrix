@@ -24,6 +24,8 @@ struct Observed {
     account_state: InitialAccountState,
     control_database: String,
     site_database: String,
+    control_identity: String,
+    site_identity: String,
 }
 
 impl Observed {
@@ -42,7 +44,7 @@ impl Observed {
         inventory: Vec<catalog::Site>,
     ) -> Result<Self> {
         let scope = Scope::Site(id);
-        let placement = if control.ready() {
+        let placement = if control.initialized() {
             catalog::data_placement(topology, id).await?
         } else {
             None
@@ -79,8 +81,11 @@ impl Observed {
             }
         }
         let root_owned = private_root::inspect(topology, id)?;
-        let account_state = if enrolled && site.ready() {
-            accounts::inspect_initial_accounts(id, control.ready()).await?
+        let account_state = if enrolled {
+            // A compatible physical suffix never removes an enrollment or
+            // changes the account projection. Use the protected owner read
+            // even before ordinary runtime admission becomes available.
+            accounts::inspect_initial_accounts(id, control.initialized()).await?
         } else {
             InitialAccountState::Empty
         };
@@ -97,6 +102,8 @@ impl Observed {
         let result = Self {
             control_database: database_name(Scope::Control).await?,
             site_database: database_name(scope).await?,
+            control_identity: ownership::physical_identity(&db::connection("control")?).await?,
+            site_identity: ownership::physical_identity(&connection).await?,
             control,
             site,
             inventory,
@@ -426,7 +433,7 @@ async fn verify_site_runtime(
     owner: &db::Connection,
     progress: &Progress,
 ) -> Result<()> {
-    if progress.ready() {
+    if progress.initialized() {
         runtime::verify_profile(topology, site, owner).await
     } else {
         runtime::preflight(topology, topology.site_data_pool(site)?, owner).await
@@ -530,10 +537,48 @@ async fn ask_binding(
     Binding::parse(&value)
 }
 
+fn show_setup_plan(
+    console: &mut Console,
+    observed: &Observed,
+    id: Uuid,
+    public: &Binding,
+    management: &Binding,
+    create_admin: bool,
+) {
+    console.new_line();
+    console.markup("<options=bold>Review setup</>");
+    console.info(format!("Website: {}", public.address()));
+    console.info(format!("Management: {}", management.address()));
+    for (label, progress) in [
+        ("Control database", &observed.control),
+        ("Site database", &observed.site),
+    ] {
+        if !progress.ready() {
+            console.info(format!(
+                "{label}: apply {} pending migration(s)",
+                progress.pending().len()
+            ));
+            if console.verbosity() != laravel::console::Verbosity::Normal {
+                console.info(progress.pending().join(", "));
+            }
+        }
+    }
+    console.info(if observed.registered(id).is_some() {
+        "Retain site registration and reconcile membership discovery"
+    } else {
+        "Register site and initialize its owned private root"
+    });
+    if create_admin {
+        console.info("Create the first site administrator; no separate Control administrator");
+    }
+    console.info("Existing data, accounts and configuration are not replaced.");
+}
+
 async fn migrate(
     context: &SetupContext,
     topology: &Topology,
     scope: Scope,
+    identity: &str,
     console: &mut Console,
 ) -> Result<()> {
     let target = match scope {
@@ -552,7 +597,9 @@ async fn migrate(
         target.key()
     };
     console.step(format!("{label}: applying migrations"));
-    if let Err(error) = lifecycle::migrate_physical(context, topology, target, None, false).await {
+    if let Err(error) =
+        lifecycle::migrate_physical(context, topology, target, Some(identity), false).await
+    {
         if !normal {
             return Err(error);
         }
@@ -708,33 +755,14 @@ async fn setup(
         Some(initial_credentials(console, true).await?)
     };
 
-    console.new_line();
-    console.markup("<options=bold>Review setup</>");
-    console.info(format!("Website: {}", public.address()));
-    console.info(format!("Management: {}", management.address()));
-    for (label, progress) in [
-        ("Control database", &observed.control),
-        ("Site database", &observed.site),
-    ] {
-        if !progress.ready() {
-            console.info(format!(
-                "{label}: apply {} pending migration(s)",
-                progress.pending().len()
-            ));
-            if console.verbosity() != laravel::console::Verbosity::Normal {
-                console.info(progress.pending().join(", "));
-            }
-        }
-    }
-    console.info(if observed.registered(id).is_some() {
-        "Retain site registration and reconcile membership discovery"
-    } else {
-        "Register site and initialize its owned private root"
-    });
-    if credentials.is_some() {
-        console.info("Create the first site administrator; no separate Control administrator");
-    }
-    console.info("Existing data, accounts and configuration are not replaced.");
+    show_setup_plan(
+        console,
+        &observed,
+        id,
+        &public,
+        &management,
+        credentials.is_some(),
+    );
     if !console
         .confirm("Apply this setup plan?")
         .default(false)
@@ -747,17 +775,24 @@ async fn setup(
     // acquires it itself. Each mutation is serialized. Reentry observes
     // durable native state; there is no cross-database transaction.
     drop(lock);
-    for (target, progress) in [(Scope::Control, &observed.control), (scope, &observed.site)] {
+    for (target, progress, identity) in [
+        (
+            Scope::Control,
+            &observed.control,
+            &observed.control_identity,
+        ),
+        (scope, &observed.site, &observed.site_identity),
+    ] {
         if !progress.ready() {
             ensure_topology(context, topology)?;
-            migrate(context, topology, target, console).await?;
+            migrate(context, topology, target, identity, console).await?;
         }
     }
     let _lock = lifecycle::lock(&context.topology_path)?;
     ensure_topology(context, topology)?;
     let current = Observed::read(topology, id).await?;
-    if current.control_database != observed.control_database
-        || current.site_database != observed.site_database
+    if current.control_identity != observed.control_identity
+        || current.site_identity != observed.site_identity
     {
         return Err(Error::msg(
             "Database targets changed since review. Run setup again.",

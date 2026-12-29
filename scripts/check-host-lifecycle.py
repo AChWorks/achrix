@@ -407,7 +407,8 @@ def fresh_fixture(root, prefix, candidate, helper, environment, receipt):
             args += [(b"Enter to return): ", b"2"), (b"Trusted local artifact", str(candidate).encode()),
                      (b"Expected SHA256", digest(candidate).encode())]
         review_index = len(args)
-        args += [(b"Apply this exact update plan", b"n"), (b"Choose task: ", b"4")]
+        confirm = b"Apply this update and restart the service?"
+        args += [(confirm, b":details"), (confirm, b"n"), (b"Choose task: ", b"4")]
         field = b"Trusted release receipt" if receipt else b"Trusted local artifact"
         choice = b"1" if receipt else b"2"
         # Back out of the retained field, then use its still-retained value.
@@ -415,13 +416,13 @@ def fresh_fixture(root, prefix, candidate, helper, environment, receipt):
                  (b"Enter to return): ", choice), (field, b"")]
         if not receipt:
             args += [(b"Expected SHA256", b"")]
-        args += [(b"Apply this exact update plan", b"y"), (b"Choose task: ", b"7"),
+        args += [(confirm, b"y"), (b"Choose task: ", b"7"),
                  (b"Remove the reviewed owned artifacts", b"n"), (b"Choose task: ", b"0")]
         # First shrink during entry of the selected artifact/receipt path;
         # then expand during the active review before cancellation/reentry.
         transcript = terminal_journey(helper, install, args, resizes={3: (24, 64), review_index: (40, 132)})
         check(b"Choose one of the listed tasks." in transcript
-              and b"Apply not requested" in transcript
+              and b"Apply declined." in transcript
               and b"Exact active artifact and local service health reverified" in transcript
               and plan["review_digest"].encode() in transcript,
               "Actual keyboard validation, reviewed cancel, retained inputs, exact apply and removal review")
@@ -634,23 +635,27 @@ def qualify_managed_capture(helper, install, root, prefix, unit):
           and host.unit_state(unit)["MainPID"] != "0", "Exact activation acknowledgement recovery")
     print("PASS: modeled activation acknowledgement boundary, competing operation and review refused")
 
-    cancelled = root / "cancelled-capture.zip"
-    cancel_op = str(uuid.uuid4())
-    cancel_args = capture_args(cancelled, cancel_op)
-    review = json.loads(invoke(helper, install, *cancel_args, "--plan", capture=True))
-    with host.Installation(install).locked():
-        owned = host.Installation(install).load()
-        record = {key: review[key] for key in ("operation_id", "site", "output", "resume_service", "review", "phase")}
-        record.update({"kind": "capture", "candidate": owned.active(), "configuration": owned.configuration_identity()})
-        host.write_json(owned.pending, record)
-        owned.stop()
-    invoke(helper, install, *capture_args(cancelled, str(uuid.uuid4())), "--cancel",
-           failure="differs from the exact retained operation")
-    activate(*cancel_args, "--cancel")
-    check(not cancelled.exists() and status()["last_transition"]["outcome"] == "cancelled"
-          and host.unit_state(unit)["MainPID"] != "0", "Exact cancel restores prior service without creating a bundle")
-    invoke(helper, install, *cancel_args, "--yes", failure="operation was cancelled")
-    print("PASS: modeled drained capture cancellation, mismatched operation refused and no file created")
+    for missing in (False, True):
+        cancelled = root / ("missing-parent" if missing else "present-parent") / "cancelled-capture.zip"
+        cancelled.parent.mkdir(mode=0o700)
+        cancel_op = str(uuid.uuid4())
+        cancel_args = capture_args(cancelled, cancel_op)
+        review = json.loads(invoke(helper, install, *cancel_args, "--plan", capture=True))
+        with host.Installation(install).locked():
+            owned = host.Installation(install).load()
+            record = {key: review[key] for key in ("operation_id", "site", "output", "resume_service", "review", "phase")}
+            record.update({"kind": "capture", "candidate": owned.active(), "configuration": owned.configuration_identity()})
+            host.write_json(owned.pending, record)
+            owned.stop()
+        if missing:
+            cancelled.parent.rmdir()
+        invoke(helper, install, *capture_args(cancelled, str(uuid.uuid4())), "--cancel",
+               failure="differs from the exact retained operation")
+        activate(*cancel_args, "--cancel")
+        check(not cancelled.exists() and status()["last_transition"]["outcome"] == "cancelled"
+              and host.unit_state(unit)["MainPID"] != "0", "Exact cancel restores prior service without creating a bundle")
+        invoke(helper, install, *cancel_args, "--yes", failure="operation was cancelled")
+        print(f"PASS: drained capture cancellation, missing parent={missing}, mismatch refused, no file created")
 
     # A capture of a deliberately stopped service must leave it stopped.
     invoke(helper, install, "stop")

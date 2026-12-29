@@ -3,6 +3,14 @@
 //! compose these definitions in one transaction per physical database.
 use laravel::{Result, db::Transaction};
 
+// Frozen 0001 admission set, independent of the runtime registry. New
+// physical types require explicit schema and capture compatibility review.
+macro_rules! initial_kinds {
+    () => {
+        "'post','page'"
+    };
+}
+
 mod accounts;
 mod catalog;
 mod editorial_media;

@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: MPL-2.0
+import {type ContentKind, contentForView} from '../components/content-kinds'
 import { Updated, PageActions, ContentStatuses, primary, secondary, panel, inputClass as input, Status, Empty, ReviewDialog, WorkspaceFeedback as Feedback } from '../components/admin'
 import {Link,router,usePage} from '@inertiajs/react'
 import {type ReactNode,Fragment,lazy,Suspense,useEffect,useRef,useState} from 'react'
@@ -10,13 +11,14 @@ const RichDocument=lazy(()=>import('./RichDocument'))
 const Media=lazy(()=>import('./Media'))
 import {MediaPicker,type PickerUpload,type UploadDraft,type MediaItem} from '../components/media'
 
+import {type ApplyIntent,publicationRecoveryKey,readPublicationRecovery,clearPublicationRecovery,usePublicationRecovery} from './publication-recovery'
 import {address,action,request,known,failureMessage,RequestFailure,type Workspace} from '../workspace'
 import {useAlive,useLeaveGuard} from '../components/admin-hooks'
 import {useHistoryWorkspace,useHistoryRestoration,CurrentHistoryView} from '../components/workspace-memory'
 type Page<T>={items:T[];next:string|null}
-type Summary={id:string;kind:'post'|'page';head_revision:string;title:string;route:string;created_at:string;modified_at:string;intended_revision:string|null;active_revision:string|null}
+type Summary={id:string;kind:ContentKind;head_revision:string;title:string;route:string;created_at:string;modified_at:string;intended_revision:string|null;active_revision:string|null}
 type EditLock={id:string;actor_key:string;acquired_at:string}
-type Revision={content_id:string;kind:'post'|'page';head_revision:string;revision_id:string;parent_revision:string|null;schema_version:number;title:string;description:string;route:string;language:string;direction:'ltr'|'rtl'|'auto';document:JSONContent;actor_key:string;created_at:string;document_error:string|null;edit_lock:EditLock|null;publication:ContentPublication}
+type Revision={content_id:string;kind:ContentKind;head_revision:string;revision_id:string;parent_revision:string|null;schema_version:number;title:string;description:string;route:string;language:string;direction:'ltr'|'rtl'|'auto';document:JSONContent;actor_key:string;created_at:string;document_error:string|null;edit_lock:EditLock|null;publication:ContentPublication}
 type ContentObservation={content_id:string;head_revision:string;publication:ContentPublication;edit_lock:EditLock|null}
 type History={id:string;parent_revision:string|null;title:string;route:string;created_at:string;actor_key:string}
 type Pending={content_id:string;kind:string;active_revision:string|null;intended_revision:string|null;active_route:string|null;proposed_route:string|null;title:string|null}
@@ -30,8 +32,8 @@ export type EditorialProps={theme_view?:import("./Themes").ThemeView;public_sett
 type Props=EditorialProps&{navigation:{save_settings:string};screen:string;csrf:string;locale:string}
 type T=Translate
 type RequestProps={p:Props;t:T}
-type Draft={operation_id:string;content_id:string;expected_head:string|null;kind:'post'|'page';schema_version:number;title:string;description:string;route:string;language:string;direction:'ltr'|'rtl'|'auto';document:JSONContent}
-type ApplyIntent={operation_id:string;expected_intent:string;expected_generation:string|null;expected_dependencies?:string}
+type Draft={operation_id:string;content_id:string;expected_head:string|null;kind:ContentKind;schema_version:number;title:string;description:string;route:string;language:string;direction:'ltr'|'rtl'|'auto';document:JSONContent}
+
 
 function More({p,next,t,extra={}}:RequestProps&{next:string|null;extra?:Record<string,string>}){return next?<Link className={secondary} href={address(p.editorial_context!,{view:p.screen,after:next,...extra})}>{t('next_page')}</Link>:null}
 async function selectIntent(ctx:Workspace,review:Review,content:string,revision:string|null) {
@@ -125,7 +127,7 @@ type EditorSnapshot={
 function Editor({p,t}:RequestProps){
   const ctx=p.editorial_context!,saved=p.open_revision,alive=useAlive()
   const revisionParam=new URL(usePage().url,window.location.origin).searchParams.get('revision')
-  const initial:Draft={operation_id:'',content_id:saved?.content_id||p.new_content_id!,expected_head:saved?.head_revision||null,kind:p.screen==='posts'?'post':'page',schema_version:saved?.schema_version||p.schema_version!,title:saved?.title||'',description:saved?.description||'',route:saved?.route||'',language:saved?.language||'en',direction:saved?.direction||'auto',document:saved?.document||p.new_document!}
+  const initial:Draft={operation_id:'',content_id:saved?.content_id||p.new_content_id!,expected_head:saved?.head_revision||null,kind:contentForView(p.screen).kind,schema_version:saved?.schema_version||p.schema_version!,title:saved?.title||'',description:saved?.description||'',route:saved?.route||'',language:saved?.language||'en',direction:saved?.direction||'auto',document:saved?.document||p.new_document!}
   const memory=useHistoryWorkspace<EditorSnapshot>(JSON.stringify(['achrix.editor',ctx.site,ctx.actor_key,p.screen,saved?.content_id||'new',revisionParam]))
   const restored=memory.restored,historyRestore=useHistoryRestoration()
   const [draft,setDraft]=useState(restored?.draft||initial),[confirmed,setConfirmed]=useState(restored?restored.confirmed:saved?.revision_id||null),[pending,setPending]=useState<Draft|null>(restored?.pending||null),[dirty,setDirty]=useState(restored?.dirty||false),[busy,setBusy]=useState(false),[message,setMessage]=useState(restored&&(restored.pending||restored.conflicted||restored.selectionUncertain)?restored.message:''),[invalid,setInvalid]=useState(restored?.invalid??!!saved?.document_error)
@@ -498,7 +500,7 @@ function ContentList({p,t}:RequestProps){
     router.visit(address(ctx,{view:p.screen,search:term||null,status:state||null}),{preserveState:true,preserveScroll:true,replace:typing})
   }
   return <section className="admin-card">
-    <PageActions>{ctx.can_edit&&<Link className={primary} href={address(ctx,{view:p.screen,new:'1'})}><Plus size={17} aria-hidden="true"/>{t(p.screen==='posts'?'overview_new_post':'overview_new_page')}</Link>}</PageActions>
+    <PageActions>{ctx.can_edit&&<Link className={primary} href={address(ctx,{view:p.screen,new:'1'})}><Plus size={17} aria-hidden="true"/>{t(contentForView(p.screen).create)}</Link>}</PageActions>
     {ctx.can_read&&<form role="search" className="admin-filter" onSubmit={event=>{event.preventDefault();applyFilters(event.currentTarget)}}>
       <input ref={searchInput} type="search" dir={search?'auto':undefined} onChange={event=>{
         window.clearTimeout(timer.current)
@@ -515,7 +517,7 @@ function ContentList({p,t}:RequestProps){
       <button className="sr-only focus:not-sr-only">{t('content_find')}</button>
       {(search||status)&&<Link className="admin-text-link" href={address(ctx,{view:p.screen})}>{t('content_clear')}</Link>}
     </form>}
-    {!ctx.can_read?<Empty>{t('draft_only_help')}</Empty>:rows?.items.length===0?<Empty>{search||status?t('no_page_matches'):<><strong>{t('no_content')}</strong>{ctx.can_edit&&<><span>{t(p.screen==='posts'?'editor_first_post':'editor_first_page_help')}</span><Link className={primary} href={address(ctx,{view:p.screen,new:'1'})}><Plus size={17} aria-hidden="true"/>{t(p.screen==='posts'?'overview_new_post':'overview_new_page')}<span className="sr-only"> · {t(p.screen==='posts'?'editor_first_post':'editor_first_page_help')}</span></Link></>}</>}</Empty>:<div className="admin-table-wrap"><table className="admin-table admin-content-table">
+    {!ctx.can_read?<Empty>{t('draft_only_help')}</Empty>:rows?.items.length===0?<Empty>{search||status?t('no_page_matches'):<><strong>{t('no_content')}</strong>{ctx.can_edit&&<><span>{t(contentForView(p.screen).first)}</span><Link className={primary} href={address(ctx,{view:p.screen,new:'1'})}><Plus size={17} aria-hidden="true"/>{t(contentForView(p.screen).create)}<span className="sr-only"> · {t(contentForView(p.screen).first)}</span></Link></>}</>}</Empty>:<div className="admin-table-wrap"><table className="admin-table admin-content-table">
       <thead><tr><th scope="col">{t('title')}</th><th scope="col">{t('status')}</th><th scope="col">{t('overview_modified')}</th><th scope="col"><span className="sr-only">{t('content_actions')}</span></th></tr></thead>
       <tbody>{rows?.items.map(row=><tr key={row.id}>
         <td><Link className="admin-row-link break-words font-semibold" href={address(ctx,{view:p.screen,content:row.id})}><bdi>{row.title}</bdi></Link><p className="admin-muted text-xs break-all mt-1" dir="ltr">{row.route}</p></td>
@@ -561,13 +563,17 @@ function SettingsChanges({before,after,t}:{before:PublicSettingsValue;after:Publ
 type SettingsSave={revision_id:string;expected_head:string|null;settings:PublicSettingsValue}
 type SettingsProps=RequestProps&{sessions?:ReactNode}
 function PublicSettings({p,t,sessions}:SettingsProps){
-  const [group,setGroup]=useState('general')
-  const ctx=p.editorial_context!,alive=useAlive()
-  const [view,setView]=useState(p.public_settings!),[draft,setDraft]=useState(p.public_settings!.settings),[pending,setPending]=useState<SettingsSave|null>(null),[busy,setBusy]=useState(false),[message,setMessage]=useState(''),[conflict,setConflict]=useState<PublicSettingsView|null>(null)
+  const ctx=p.editorial_context!,alive=useAlive(),initial=p.public_settings!
+  const memory=useHistoryWorkspace<{draft:PublicSettingsValue;pending:SettingsSave|null;group:string;view:PublicSettingsView}>(
+    JSON.stringify(['achrix.settings',ctx.site,ctx.actor_key,new URL(usePage().url,window.location.origin).searchParams.get('revision')]))
+  const restored=memory.restored
+  const [group,setGroup]=useState(restored?.group||'general')
+  const [view,setView]=useState(restored?.view.selected_revision===initial.selected_revision?initial:restored?.view||initial),[draft,setDraft]=useState(restored?.draft||initial.settings),[pending,setPending]=useState<SettingsSave|null>(restored?.pending||null),[busy,setBusy]=useState(false),[message,setMessage]=useState(''),[conflict,setConflict]=useState<PublicSettingsView|null>(restored&&!restored.pending&&restored.view.head_revision!==initial.head_revision?initial:null)
   const dirty=JSON.stringify(draft)!==JSON.stringify(view.settings)
   const historical=view.selected_revision!==view.head_revision
   const editable=!historical&&!busy&&!pending&&!conflict
-  useLeaveGuard(dirty||!!pending,t,undefined,sessions?p.navigation.save_settings:undefined)
+  memory.latest.current=dirty||pending?{draft,pending,group,view}:undefined
+  useLeaveGuard(dirty||!!pending,t,()=>{memory.discard.current=true},sessions?p.navigation.save_settings:undefined)
   async function fetchView(revision?:string|null,after?:string){return request<PublicSettingsView>(action(ctx,'public-settings',{revision,after}),ctx)}
   async function open(revision?:string|null,after?:string){
     if(dirty&&!window.confirm(t('discard_unsaved')))return
@@ -592,9 +598,13 @@ function PublicSettings({p,t,sessions}:SettingsProps){
     }catch(error){if(alive.current){if(known(error)&&!retrying&&!confirmed){setPending(null);setMessage('public_settings_rejected')}else setMessage(failureMessage(error,'public_settings_uncertain'))}}finally{if(alive.current)setBusy(false)}
   }
   async function select(revision:string|null){
+    const location=window.location.href
+    const current=()=>alive.current&&window.location.href===location
     setBusy(true);setMessage('')
     try{const review=await request<Review>(action(ctx,'publication-review'),ctx)
-      await request(action(ctx,'public-settings-select'),ctx,{revision_id:revision,expected_intent:review.intent_version,expected_generation:review.active_generation})
+      if(!current())return
+      await request(action(ctx,'public-settings-select'),ctx,{revision_id:revision,expected_intent:review.intent_version,expected_generation:review.active_generation},current)
+      if(!current())return
       const next=await fetchView(view.selected_revision);if(alive.current){setView(next);setDraft(next.settings);setMessage('publication_intent_saved')}
     }catch(error){if(alive.current)setMessage(failureMessage(error,'publication_review_required'))}finally{if(alive.current)setBusy(false)}
   }
@@ -710,77 +720,21 @@ function PublicSettings({p,t,sessions}:SettingsProps){
     </section>
   </div>
 }
-// Only exact, non-secret request identity is retained across browser reloads.
-// This is not an acknowledgement, authorization or stored content.
-function publicationRecoveryKey(ctx:Workspace){return JSON.stringify(['achrix.publication',ctx.site,ctx.actor_key])}
-function readPublicationRecovery(key:string):ApplyIntent|null{
-  try{const value=JSON.parse(sessionStorage.getItem(key)||'null')
-    if(value&&typeof value.operation_id==='string'&&typeof value.expected_intent==='string'&&(value.expected_generation===null||typeof value.expected_generation==='string'))
-      return {operation_id:value.operation_id,expected_intent:value.expected_intent,expected_generation:value.expected_generation,...(typeof value.expected_dependencies==='string'?{expected_dependencies:value.expected_dependencies}:{})}
-  }catch{/* Browser storage is best effort. */}
-  return null
-}
-// A delayed response from a previous editor must not clear a newer retry.
-function clearPublicationRecovery(key:string,completed:ApplyIntent){
-  try{
-    if(readPublicationRecovery(key)?.operation_id===completed.operation_id)sessionStorage.removeItem(key)
-  }catch{/* Keeping the exact retry is safer than losing an unresolved operation. */}
-}
 function Publication({p,t}:RequestProps){
-  const historyRestore=useHistoryRestoration()
-  const ctx=p.editorial_context!,key=publicationRecoveryKey(ctx),alive=useAlive(),[review,setReview]=useState(p.publication_review!),[pending,setPending]=useState<ApplyIntent|null>(()=>readPublicationRecovery(key)||p.publication_review!.resume_operation),[busy,setBusy]=useState(false),[message,setMessage]=useState('')
   const [confirming,setConfirming]=useState<Review|null>(null)
-  const [reviewFresh,setReviewFresh]=useState(historyRestore===null)
-  const observedRestore=useRef<number|null>(null)
-  const params=new URL(usePage().url,window.location.origin).searchParams
-  const focus=params.get('content'),focusRevision=params.get('revision')
+  const {ctx,review,pending,busy,message,focus,focusRevision,afterCursor,refresh,apply,fresh}=usePublicationRecovery(p,t)
   const selected=review.focused_content
   const focusMatches=!!focusRevision&&selected?.intended_revision===focusRevision
   const focusActive=!!focusRevision&&selected?.active_revision===focusRevision
   const dependencyChanges=review.theme_pending||review.settings_pending||review.renderer_pending||review.origin_pending
-  const [afterCursor,setAfterCursor]=useState<string|null>(null)
   const single=review.pending_count===1&&review.pending.items.length===1&&!review.pending.next&&!afterCursor&&!dependencyChanges&&!review.prepared_operation&&review.pending.items[0].intended_revision!==null&&(!focus||focusMatches&&review.pending.items[0].content_id===focus)?review.pending.items[0]:null
   const applyLabel=single?(single.active_revision?'editor_update_now':'editor_publish_now'):'editor_publish_all'
   const applyConfirmation=single?t(single.active_revision?'editor_confirm_update':'editor_confirm_publish',{title:single.title||single.proposed_route||''}):t('editor_confirm_all',{count:review.pending_count})
-  function remember(exact:ApplyIntent|null,completed?:ApplyIntent){
-    setPending(exact)
-    try{if(exact)sessionStorage.setItem(key,JSON.stringify(exact));else if(completed)clearPublicationRecovery(key,completed)}catch{/* The current workspace retains the request. */}
-  }
-  useLeaveGuard(!!pending,t)
-  async function refresh(after?:string,settled=false,restoring=false){
-    setBusy(true);if(restoring)setReviewFresh(false)
-    try{
-      const next=await request<Review>(action(ctx,'publication-review',{after,content:focus}),ctx)
-      if(alive.current){
-        setReview(next);setAfterCursor(after||null);setReviewFresh(true)
-        if(restoring){
-          // Reuse an exact locally retained operation, never a stale
-          // server resume snapshot embedded in the browser history.
-          const retained=readPublicationRecovery(key)
-          if(retained)setPending(retained)
-          else remember(next.resume_operation)
-        }else if((settled||!pending)&&next.resume_operation)remember(next.resume_operation)
-      }
-    }catch(error){if(alive.current){setReviewFresh(false);setMessage(failureMessage(error,'editor_observation_unavailable'))}}
-    finally{if(alive.current)setBusy(false)}
-  }
-  useEffect(()=>{
-    if(historyRestore!==null&&observedRestore.current!==historyRestore){
-      observedRestore.current=historyRestore
-      setMessage('');void refresh(undefined,false,true)
-    }
-  },[historyRestore])
-  async function apply(exact:ApplyIntent){const retrying=!!pending;remember(exact);setBusy(true);try{const result=await request<{operation_id:string;generation:string|null;state:string}>(action(ctx,'publication-apply'),ctx,exact)
-    if(!alive.current)return
-    if(result.operation_id!==exact.operation_id)throw new Error('unknown_publication')
-    if(result.state==='confirmed'||result.state==='stale'||result.state==='not_started'){remember(null,exact);setMessage(result.state==='confirmed'?'publication_confirmed':'publication_review_required');await refresh(undefined,true)}
-    else setMessage('publication_uncertain')
-  }catch(error){if(alive.current){if(known(error)&&!retrying){remember(null,exact);setMessage('publication_review_required');await refresh(undefined,true)}else setMessage(failureMessage(error,'publication_uncertain'))}}finally{if(alive.current)setBusy(false)}}
-  if(!reviewFresh||historyRestore!==null&&observedRestore.current!==historyRestore)return <section className={panel+' space-y-3'}>
+  if(!fresh)return <section className={panel+' space-y-3'}>
     <p role="status">{t(busy?'editor_observation_refreshing':'editor_observation_unknown')}</p>
     <Feedback message={message} t={t}/>
     <div className="flex flex-wrap gap-2"><button className={secondary} disabled={busy} onClick={()=>void refresh(undefined,false,true)}>{t('refresh_review')}</button>
-      {readPublicationRecovery(key)&&pending&&<button className={primary} disabled={busy} onClick={()=>void apply(pending)}>{t('retry_exact')}</button>}
+      {pending&&<button className={primary} disabled={busy} onClick={()=>void apply(pending)}>{t('retry_exact')}</button>}
     </div>
   </section>
   return <div className="admin-publication">
@@ -848,7 +802,7 @@ function Publication({p,t}:RequestProps){
 
 }
 export default function Editorial({p,t,sessions}:SettingsProps){
-  if(p.screen==='settings'&&p.public_settings)return <PublicSettings p={p} t={t} sessions={sessions}/>
+  if(p.screen==='settings'&&p.public_settings)return <CurrentHistoryView t={t}><PublicSettings p={p} t={t} sessions={sessions}/></CurrentHistoryView>
   if(p.screen==='media')return <Suspense fallback={<p role="status">{t('loading_editorial')}</p>}><Media p={p} t={t}/></Suspense>
   if(p.screen==='publication'&&p.publication_review)return <Publication p={p} t={t}/>
   return p.open_revision||p.new_content_id?<Editor p={p} t={t}/>:<CurrentHistoryView t={t}><ContentList p={p} t={t}/></CurrentHistoryView>

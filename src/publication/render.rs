@@ -20,26 +20,28 @@ use std::{
 };
 use url::Url;
 
+// Advance for changes to public semantics outside the checked examples.
+// See the publication contract in docs/architecture.md.
+const OUTPUT_VERSION: &str = "achrix.public-output.v1";
+const REFERENCE_OUTPUT: &str = "0370beabda90c07f90f813de31e104a3df359ea9051bfb5b883f6c95b9f486bf";
+
 pub(crate) fn identity() -> String {
     static ID: LazyLock<String> = LazyLock::new(|| {
-        crate::digest::bytes(
-            concat!(
-                include_str!("render.rs"),
-                include_str!("settings.rs"),
-                include_str!("store/collections.rs"),
-                include_str!("store.rs"),
-                include_str!("../themes/model.rs"),
-                include_str!("../editorial/document.rs"),
-                include_str!("../../resources/themes/default/head.html"),
-                include_str!("../../resources/themes/default/header.html"),
-                include_str!("../../resources/themes/default/body.html"),
-                include_str!("../../resources/themes/default/footer.html"),
-                include_str!("../../resources/themes/default/site.css"),
-                include_str!("../../resources/themes/default/site.js"),
-                include_str!("../../Cargo.lock")
-            )
-            .as_bytes(),
-        )
+        let mut hash = Sha256::new();
+        for part in [
+            OUTPUT_VERSION,
+            REFERENCE_OUTPUT,
+            include_str!("../../resources/themes/default/head.html"),
+            include_str!("../../resources/themes/default/header.html"),
+            include_str!("../../resources/themes/default/body.html"),
+            include_str!("../../resources/themes/default/footer.html"),
+            include_str!("../../resources/themes/default/site.css"),
+            include_str!("../../resources/themes/default/site.js"),
+        ] {
+            hash.update((part.len() as u64).to_be_bytes());
+            hash.update(part.as_bytes());
+        }
+        crate::digest::hex(&hash.finalize())
     });
     ID.clone()
 }
@@ -581,11 +583,9 @@ pub(crate) fn article(
     body: String,
     presentation: &Presentation,
 ) -> Result<Vec<u8>> {
-    let ty = if revision.kind == "post" {
-        "BlogPosting"
-    } else {
-        "WebPage"
-    };
+    let ty = crate::editorial::kind::definition(&revision.kind)
+        .ok_or_else(|| Error::msg("Unknown publication content kind"))?
+        .structured_type;
     let json = serde_json::json!({"@context":"https://schema.org","@type":ty,"headline":revision.title,
         "description":revision.description,"url":canonical.as_str(),"inLanguage":revision.language,
         "datePublished":entry.published_at,"dateModified":entry.modified_at});
@@ -745,6 +745,53 @@ pub(crate) fn sample(presentation: &Presentation) -> Result<Vec<u8>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn public_output_contract() -> Result<()> {
+        let binding = Binding::parse("https://example.test/news")?;
+        let settings = Settings {
+            title: "A & B".into(),
+            ..Default::default()
+        };
+        let p = Presentation::new(&binding, &settings, None)?;
+        let mut bytes = sample(&p)?;
+        for kind in ["post", "page"] {
+            let revision = Revision {
+                content_id: "sample".into(),
+                kind: kind.into(),
+                head_revision: "revision".into(),
+                revision_id: "revision".into(),
+                parent_revision: None,
+                schema_version: 1,
+                title: "عنوان & title".into(),
+                description: "Description".into(),
+                route: "/example".into(),
+                language: "fa".into(),
+                direction: "rtl".into(),
+                document: serde_json::Value::Null,
+                actor_key: "author".into(),
+                created_at: "2026-01-01".into(),
+            };
+            let entry = Entry {
+                content_id: revision.content_id.clone(),
+                revision_id: revision.revision_id.clone(),
+                title: revision.title.clone(),
+                description: revision.description.clone(),
+                route: revision.route.clone(),
+                kind: kind.into(),
+                published_at: revision.created_at.clone(),
+                modified_at: revision.created_at.clone(),
+            };
+            bytes.extend(article(
+                &revision,
+                &entry,
+                &Url::parse("https://example.test/news/example")?,
+                "<p>متن</p>".into(),
+                &p,
+            )?);
+        }
+        assert_eq!(crate::digest::bytes(&bytes), REFERENCE_OUTPUT);
+        Ok(())
+    }
     #[test]
     fn custom_render_uses_typed_public_bindings_and_requires_body() -> Result<()> {
         let binding = Binding::parse("https://example.test/")?;

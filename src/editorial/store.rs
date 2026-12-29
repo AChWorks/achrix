@@ -13,20 +13,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use uuid::Uuid;
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq, Deserialize, Serialize)]
-#[serde(rename_all = "lowercase")]
-pub enum Kind {
-    Post,
-    Page,
-}
-impl Kind {
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::Post => "post",
-            Self::Page => "page",
-        }
-    }
-}
+pub use super::kind::Kind;
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -649,11 +636,9 @@ fn draft_from_revision(
     operation_id: String,
     expected_head: String,
 ) -> Result<Draft> {
-    let kind = match revision.kind.as_str() {
-        "post" => Kind::Post,
-        "page" => Kind::Page,
-        _ => return Err(invalid("invalid_content_kind")),
-    };
+    let kind = super::kind::definition(&revision.kind)
+        .ok_or_else(|| invalid("invalid_content_kind"))?
+        .kind;
     let direction = match revision.direction.as_str() {
         "ltr" => Direction::Ltr,
         "rtl" => Direction::Rtl,

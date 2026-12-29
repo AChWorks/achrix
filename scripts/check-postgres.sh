@@ -32,9 +32,13 @@ SQL
     rm -rf -- "$work"
 }
 trap cleanup EXIT
-scopes=(control a b guided_control guided_site guided_resume unowned_target placement_control placement_a placement_b mixed_control mixed_shared mixed_dedicated mixed_rebound mixed_move_dedicated mixed_move_shared mixed_fourth mixed_combined)
+scopes=(kind_control kind_site control a b guided_control guided_site guided_resume unowned_target placement_control placement_a placement_b mixed_control mixed_shared mixed_dedicated mixed_rebound mixed_move_dedicated mixed_move_shared mixed_fourth mixed_combined)
 if [[ -n "${ACHRIX_TEST_HOST_ARTIFACT:-}" ]]; then scopes+=(host_control host_site); fi
 if [[ "${ACHRIX_TEST_CAPTURE:-}" = 1 ]]; then scopes+=(mixed_copy_control mixed_copy_site); fi
+if [[ "${ACHRIX_TEST_EVOLUTION:-}" = 1 ]]; then
+    test "${ACHRIX_TEST_CAPTURE:-}" = 1
+    scopes+=(fresh_control fresh_site)
+fi
 for scope in "${scopes[@]}"; do
     role="${prefix}_$scope"; db="$role"
     admin -d postgres -v role="$role" -v password="$pw" <<'SQL' >/dev/null
@@ -50,9 +54,10 @@ SQL
 done
 # Actual product site operations use independent limited logins; the
 # disposable owner remains available solely for lifecycle and assertions.
-runtime_scopes=(a b guided_site guided_resume placement_a placement_b unowned_target mixed_shared mixed_dedicated mixed_rebound mixed_move_dedicated mixed_move_shared mixed_fourth mixed_combined)
+runtime_scopes=(kind_site a b guided_site guided_resume placement_a placement_b unowned_target mixed_shared mixed_dedicated mixed_rebound mixed_move_dedicated mixed_move_shared mixed_fourth mixed_combined)
 if [[ -n "${ACHRIX_TEST_HOST_ARTIFACT:-}" ]]; then runtime_scopes+=(host_site); fi
 if [[ "${ACHRIX_TEST_CAPTURE:-}" = 1 ]]; then runtime_scopes+=(mixed_copy_site); fi
+if [[ "${ACHRIX_TEST_EVOLUTION:-}" = 1 ]]; then runtime_scopes+=(fresh_site); fi
 for scope in "${runtime_scopes[@]}"; do
     role="${prefix}_${scope}_runtime"
     admin -d postgres -v role="$role" -v password="$runtime_pw" -v db="${prefix}_$scope" <<'SQL' >/dev/null
@@ -219,6 +224,17 @@ add_site(guided,'20000000-0000-4000-8000-000000000002','guided_site','guided-sit
 (root/'guided.json').write_text(json.dumps(guided))
 add_site(guided,'20000000-0000-4000-8000-000000000003','guided_resume','guided-resume')
 (root/'guided-expanded.json').write_text(json.dumps(guided))
+kind={'installation_id':str(uuid.uuid4()),'control_database_url':url('kind_control'),'trusted_hosts':['kind.example.test','manage-kind.example.test']}
+(root/'kind-private').mkdir(mode=0o700)
+(root/'kind-public').mkdir(mode=0o700)
+add_site(kind,str(uuid.uuid4()),'kind_site','kind-private','kind-public')
+(root/'kind.json').write_text(json.dumps(kind))
+if e.get('ACHRIX_TEST_EVOLUTION')=='1':
+    fresh={'installation_id':str(uuid.uuid4()),'control_database_url':url('fresh_control'),
+           'trusted_hosts':data['trusted_hosts'],'trusted_proxies':['127.0.0.1']}
+    for path in ['fresh-private','fresh-publication']:(root/path).mkdir(mode=0o700)
+    add_site(fresh,e['SITE_A'],'fresh_site','fresh-private','fresh-publication')
+    (root/'fresh.json').write_text(json.dumps(fresh))
 if e.get('ACHRIX_TEST_HOST_ARTIFACT'):
     (root/'host-site').mkdir(mode=0o700)
     host={'installation_id':'30000000-0000-4000-8000-000000000001',
@@ -256,6 +272,7 @@ expect_failure() {
 ' "$scenario"
 }
 migrate() { ACHRIX_MIGRATION_TARGET="$1" "$app" migrate --force; }
+ACHRIX_TOPOLOGY_FILE="$work/kind.json" KIND_NATIVE="$app" BCRYPT_ROUNDS=4 cargo test --locked --lib postgres_third_kind -- --ignored --nocapture
 python3 tests/support/dedicated_placement.py "$app"
 
 # Bounded qualification of the future native tenant context and physical
@@ -378,6 +395,35 @@ test "$(admin -At -d "${prefix}_guided_control" -c "SELECT to_regclass('public.m
 test "$(admin -At -d "${prefix}_guided_site" -c "SELECT to_regclass('public.migrations') IS NULL")" = t
 expect_failure guided-no-interaction "without an interactive terminal" env ACHRIX_TOPOLOGY_FILE="$GUIDED_TOPOLOGY_FILE" "$app" achrix:setup --no-interaction </dev/null
 expect_failure guided-stale-plan "Protected topology changed" env ACHRIX_TOPOLOGY_FILE="$GUIDED_TOPOLOGY_FILE" ACHRIX_MIGRATION_TARGET=control ACHRIX_EXPECT_TOPOLOGY_REVISION=stale "$app" migrate --force
+# Replace only this fixture's empty Control DB after the interactive review.
+# Use the same database name and owner but a different PostgreSQL OID.
+db="${prefix}_guided_control"
+dbs+=("${db}_original")
+cat >"$work/swap-migration" <<'SWAP'
+#!/usr/bin/env bash
+set -eu
+test "$ACHRIX_TEST_POSTGRES" = 1
+[[ "$FIXTURE_PREFIX" =~ ^achrixt_[0-9a-f]{12}$ ]]
+test "$ACHRIX_MIGRATION_TARGET" = control
+db="${FIXTURE_PREFIX}_guided_control"
+psql -X -v ON_ERROR_STOP=1 -d postgres -v db="$db" -v original="${db}_original" <<'SQL'
+ALTER DATABASE :"db" WITH ALLOW_CONNECTIONS false;
+SELECT pg_terminate_backend(pid,5000) FROM pg_stat_activity WHERE datname=:'db';
+ALTER DATABASE :"db" RENAME TO :"original";
+CREATE DATABASE :"db" OWNER :"db";
+SQL
+exec "$GUIDED_NATIVE" "$@"
+SWAP
+chmod 700 "$work/swap-migration"
+export GUIDED_NATIVE="$app" GUIDED_SWAP="$work/swap-migration"
+BCRYPT_ROUNDS=4 cargo test --locked --test guided_setup postgres_guided_swap -- --ignored --nocapture
+test "$(admin -At -d "$db" -c "SELECT count(*) FROM pg_class WHERE relnamespace='public'::regnamespace")" = 0
+admin -d postgres -v db="$db" -v original="${db}_original" <<'SQL'
+DROP DATABASE :"db";
+ALTER DATABASE :"original" RENAME TO :"db";
+ALTER DATABASE :"db" WITH ALLOW_CONNECTIONS true;
+SQL
+unset 'dbs[-1]'
 BCRYPT_ROUNDS=4 cargo test --locked --test guided_setup postgres_guided_setup -- --ignored --nocapture
 env ACHRIX_TOPOLOGY_FILE="$GUIDED_TOPOLOGY_FILE" "$app" achrix:ready --site 20000000-0000-4000-8000-000000000002
 env ACHRIX_TOPOLOGY_FILE="$GUIDED_TOPOLOGY_FILE" "$app" achrix:setup --no-interaction
@@ -943,3 +989,9 @@ if [[ -n "${ACHRIX_TEST_HOST_ARTIFACT:-}" && "${ACHRIX_TEST_HTTPS:-}" != host-br
 fi
 
 )
+
+if [[ "${ACHRIX_TEST_EVOLUTION:-}" = 1 ]]; then
+    # Last on the original disposable databases. The one-step build must not
+    # serve a database after the fixture extension has committed.
+    ( source tests/support/schema-evolution.sh )
+fi

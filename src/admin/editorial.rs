@@ -24,7 +24,7 @@ use serde::{Serialize, de::DeserializeOwned};
 use uuid::Uuid;
 
 pub(super) fn is_screen(view: &str) -> bool {
-    matches!(view, "posts" | "pages" | "media" | "publication" | "themes")
+    content::Kind::from_view(view).is_some() || matches!(view, "media" | "publication" | "themes")
 }
 pub(super) fn is_action(action: &str) -> bool {
     matches!(
@@ -163,13 +163,8 @@ pub(super) async fn show(
     site: Uuid,
 ) -> Result<Page> {
     let mut page = page;
-    match screen {
-        "posts" | "pages" => {
-            let kind = if screen == "posts" {
-                content::Kind::Post
-            } else {
-                content::Kind::Page
-            };
+    match (content::Kind::from_view(screen), screen) {
+        (Some(kind), _) => {
             if let Some(id) = &q.content {
                 let saved = content::open(actor, site, id, q.revision.as_deref()).await?;
                 if saved.revision.kind != kind.as_str() {
@@ -204,13 +199,13 @@ pub(super) async fn show(
                 accounts::authorize_site(actor, site, SiteCapability::EditDraft).await?;
             }
         }
-        "media" => {
+        (_, "media") => {
             page = page.with(
                 "media_rows",
                 media::list(actor, site, q.after.as_deref(), 30).await?,
             );
         }
-        "themes" => {
+        (_, "themes") => {
             // The management destination can identify the built-in source
             // separately from the library. The owning Theme API still uses
             // a null revision for the built-in profile.
@@ -232,7 +227,7 @@ pub(super) async fn show(
                 .await?,
             );
         }
-        "publication" => {
+        (_, "publication") => {
             page = page.with(
                 "publication_review",
                 publication::review(actor, site, q.after.as_deref(), 30, q.content.as_deref())
@@ -270,11 +265,11 @@ pub(super) async fn get(
         "workspace-session" => Ok(json(serde_json::json!({"csrf":session.token()}))),
         "theme-preview-content" => {
             accounts::authorize_site(actor, site, SiteCapability::AuthorTheme).await?;
-            let kind = match q.view.as_deref() {
-                Some("posts") => content::Kind::Post,
-                Some("pages") => content::Kind::Page,
-                _ => return Err(content::invalid("invalid_content_kind")),
-            };
+            let kind = q
+                .view
+                .as_deref()
+                .and_then(content::Kind::from_view)
+                .ok_or_else(|| content::invalid("invalid_content_kind"))?;
             Ok(json(
                 content::list(actor, site, kind, q.after.as_deref(), 30).await?,
             ))
@@ -384,8 +379,8 @@ pub(super) async fn get(
                 .map_err(|e| content::invalid(&e.to_string()))?;
             let canonical = content::canonical(site, &saved.route).await?;
             let mut urls = std::collections::BTreeMap::new();
+            media::revision_images(actor, site, id, revision, doc.references()).await?;
             for reference in doc.references() {
-                media::revision_image(actor, site, id, revision, reference).await?;
                 let url = action_url(
                     binding,
                     q,

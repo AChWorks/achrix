@@ -258,6 +258,29 @@ mod tests {
                 .as_path(),
         )?;
         assert_eq!(catalog.languages["fa"].direction, "rtl");
+        for (prefix, values) in [
+            (
+                "phase",
+                "review_required prepared in_progress migrating switching activation_pending capturing restoring capture_verified restore_verified verified cancelled",
+            ),
+            (
+                "service",
+                "active inactive failed activating deactivating reloading",
+            ),
+            ("publication", "unknown recovery unpublished confirmed"),
+            ("kind", "update capture restore"),
+            ("effect", "update capture restore"),
+        ] {
+            for value in values.split_whitespace() {
+                let key = format!("operations_{prefix}_{value}");
+                for locale in ["en", "fa"] {
+                    assert!(
+                        catalog.languages[locale].format(&key, None).is_some(),
+                        "{locale}: {key}"
+                    );
+                }
+            }
+        }
         for key in [
             "sign_in",
             "save_draft",

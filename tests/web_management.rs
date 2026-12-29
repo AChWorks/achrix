@@ -1095,6 +1095,22 @@ async fn qualify_switch(
     other: &TestResponse,
 ) -> Result<()> {
     let source_props = props(source);
+    let mut discovery = Vec::new();
+    for _ in 0..5 {
+        let start = std::time::Instant::now();
+        let current = page(app, A, Some(source)).await;
+        discovery.push(start.elapsed().as_micros());
+        assert_eq!(
+            props(&current)["switch_destinations"],
+            source_props["switch_destinations"]
+        );
+    }
+    discovery.sort();
+    println!(
+        "Shared discovery: two-site authenticated page median_us={} destinations_bytes={}",
+        discovery[2],
+        serde_json::to_vec(&source_props["switch_destinations"])?.len()
+    );
     assert_eq!(
         source_props["switch_destinations"],
         json!([{"id":SITE_B,"address":B}])
@@ -3546,6 +3562,7 @@ async fn postgres_archive_dependencies() -> Result<()> {
         assert_ne!(inode(themed, &path)?, inode(updated, &path)?);
     }
     assert_eq!(inode(themed, &archive(2))?, inode(updated, &archive(2))?);
+    verify_renderer_refresh(&app, &admin, true).await?;
     let r = current_review().await;
     editorial_action(&app,&target,&admin,"theme-select",json!({"revision_id":null,"expected_intent":r["intent_version"],"expected_generation":r["active_generation"]})).await.assert_ok();
     app.scope(async || {
@@ -3560,6 +3577,103 @@ async fn postgres_archive_dependencies() -> Result<()> {
     println!(
         "PASS: actual nested-site archive pagination, immutable unaffected files, body-only edit, indexed page membership, reflow/Gone and exact bigint transport; withdrawal in {} ms",
         start.elapsed().as_millis()
+    );
+    Ok(())
+}
+
+#[laravel::test]
+#[ignore = "requires the preceding build stopped after the selective archive update in the same disposable fixture"]
+async fn postgres_renderer_transition() -> Result<()> {
+    let app = application();
+    let admin = login(
+        &app,
+        CONTROL,
+        "owner",
+        "synthetic-control-password",
+        "local",
+    )
+    .await;
+    verify_renderer_refresh(&app, &admin, false).await
+}
+
+async fn verify_renderer_refresh(
+    app: &Application,
+    admin: &TestResponse,
+    force_stale: bool,
+) -> Result<()> {
+    let target = format!("{CONTROL}?site={SITE_B}");
+    let site = uuid::Uuid::parse_str(SITE_B).unwrap();
+    let root = PathBuf::from(std::env::var("FIXTURE_DIR").unwrap()).join("publication-b");
+    let tree = app::publication::tree::Tree::new(root.clone())?;
+    // Force only the saved renderer identity stale on this disposable pool.
+    // Compare actual route records, bodies and compressed variants, including
+    // Gone and policy metadata, rather than just comparing visible markup.
+    fn files(
+        dir: &std::path::Path,
+        depth: u8,
+    ) -> Result<std::collections::BTreeMap<PathBuf, Vec<u8>>> {
+        let mut out = std::collections::BTreeMap::new();
+        for item in std::fs::read_dir(dir)? {
+            let item = item?;
+            if depth == 0 {
+                assert!(item.file_type()?.is_file());
+                out.insert(item.file_name().into(), std::fs::read(item.path())?);
+            } else {
+                assert!(item.file_type()?.is_symlink());
+                for (key, data) in files(&item.path(), depth - 1)? {
+                    out.insert(PathBuf::from(item.file_name()).join(key), data);
+                }
+            }
+        }
+        Ok(out)
+    }
+    let snapshot = || {
+        files(
+            &root
+                .join("objects-v3")
+                .join(tree.active()?.unwrap().to_string()),
+            2,
+        )
+    };
+    let incremental = snapshot()?;
+    assert!(!incremental.is_empty());
+    if force_stale {
+        app.scope(async || {
+        fixture_connection(app::config::topology::Scope::Site(site))?
+          .query("UPDATE publication_generations SET renderer_digest=repeat('0',64) WHERE id=(SELECT active_generation FROM publication_state)")
+          .statement().await?;
+        Ok::<(),laravel::Error>(())
+    }).await?;
+    }
+    let current_review = async || {
+        let response = app
+            .get(format!("{target}&action=publication-review"))
+            .with_cookies_from(admin)
+            .await;
+        response.assert_ok();
+        response.json()
+    };
+    let stale = current_review().await;
+    assert_eq!(stale["renderer_pending"], true);
+    assert_eq!(stale["affected_articles"], 40);
+    let applied=editorial_action(app,&target,admin,"publication-apply",json!({"operation_id":uuid::Uuid::new_v4(),"expected_intent":stale["intent_version"],"expected_generation":stale["active_generation"],"expected_dependencies":stale["dependency_digest"]})).await;
+    applied.assert_ok();
+    assert_eq!(applied.json()["state"], "confirmed");
+    let full = snapshot()?;
+    assert_eq!(
+        incremental.keys().collect::<Vec<_>>(),
+        full.keys().collect::<Vec<_>>()
+    );
+    for (name, data) in &full {
+        assert!(
+            incremental[name] == *data,
+            "projection bytes changed for {name:?}"
+        );
+    }
+    assert_eq!(current_review().await["renderer_pending"], false);
+    println!(
+        "PASS: {} identical incremental and renderer-refresh files",
+        full.len()
     );
     Ok(())
 }
@@ -3613,6 +3727,19 @@ async fn postgres_transfer_source() -> Result<()> {
     // Keep the expected identity outside the portable tree. Several shared accounts exist.
     std::fs::write(fixture.join("expected-shared-id"), &shared_id)?;
     assert_eq!(std::fs::read_to_string(root.join("1"))?, photo);
+    let accounts_page = page(&app, &format!("{A}?view=accounts"), Some(&signed)).await;
+    let accounts_props = props(&accounts_page);
+    let icons = accounts_props["account_avatars"]
+        .as_object()
+        .expect("account icons");
+    assert!(icons.values().any(|icon| icon == &photo));
+    println!(
+        "Account listing: icons={} icons_bytes={} props_bytes={} jpeg_uri_bytes={}",
+        icons.len(),
+        serde_json::to_vec(icons)?.len(),
+        serde_json::to_vec(&accounts_props)?.len(),
+        photo.len()
+    );
     assert_eq!(std::fs::read_to_string(root.join(&shared_id))?, "17");
     assert_eq!(
         props(&page(&app, CONTROL, Some(&control)).await)["avatar"],
@@ -3683,6 +3810,10 @@ async fn postgres_transfer_source() -> Result<()> {
     select(json!(id), revision.clone()).await;
     let mut theme = Theme::builtin();
     theme.name = "Transfer active theme".into();
+    theme.settings.insert(
+        "qa".into(),
+        app::themes::model::Setting::Number(9_007_199_254_740_993_i64.into()),
+    );
     theme
         .sources
         .css
@@ -3698,6 +3829,16 @@ async fn postgres_transfer_source() -> Result<()> {
     )
     .await
     .assert_ok();
+    let view = app
+        .get(format!(
+            "{A}?action=theme-view&theme={theme_id}&revision={active_theme}"
+        ))
+        .with_cookies_from(&signed)
+        .await;
+    view.assert_ok();
+    let exact: serde_json::Value =
+        serde_json::from_str(view.json()["settings_json"].as_str().unwrap())?;
+    assert_eq!(exact["qa"], json!(9_007_199_254_740_993_i64));
     let r = review().await;
     editorial_action(&app,A,&signed,"theme-select",json!({"revision_id":active_theme,"expected_intent":r["intent_version"],"expected_generation":r["active_generation"]})).await.assert_ok();
     let settings = app

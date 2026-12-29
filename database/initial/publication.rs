@@ -57,11 +57,11 @@ pub(super) async fn initialize(tx: &mut Transaction<'_>) -> laravel::Result<()> 
             FOREIGN KEY (site_id,active_generation) REFERENCES publication_generations(site_id,id) DEFERRABLE INITIALLY IMMEDIATE
         )
     ").statement().await?;
-    tx.query(r"
+    tx.query(concat!(r"
         CREATE TABLE publication_content(
             site_id uuid NOT NULL DEFAULT public.achrix_current_site() REFERENCES public.site_enrollments(site_id),
             content_id uuid NOT NULL,
-            kind text NOT NULL CHECK(kind IN ('post','page')),
+            kind text NOT NULL CHECK(kind IN (",initial_kinds!(),r")),
             bucket text NOT NULL,
             intended_revision uuid,
             active_revision uuid,
@@ -76,7 +76,7 @@ pub(super) async fn initialize(tx: &mut Transaction<'_>) -> laravel::Result<()> 
             FOREIGN KEY (site_id,content_id,active_revision) REFERENCES editorial_revisions(site_id,content_id,id) DEFERRABLE INITIALLY IMMEDIATE,
             CHECK((active_revision IS NULL)=(active_route IS NULL))
         )
-    ").statement().await?;
+    ")).statement().await?;
     tx.query(
         "CREATE INDEX publication_dirty ON publication_content(site_id,content_id) WHERE dirty",
     )

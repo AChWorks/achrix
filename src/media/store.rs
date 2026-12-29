@@ -854,16 +854,59 @@ pub(crate) async fn revision_image(
     reference: &MediaRef,
 ) -> Result<Representation> {
     accounts::read_site(actor, site, SiteCapability::ReadContent, async |conn| {
+        let reference = MediaRef {
+            media_id: id(&reference.media_id)?,
+            source_revision: id(&reference.source_revision)?,
+        };
+        let references = BTreeSet::from([reference.clone()]);
+        exact_revision_images(conn, site, content, revision, &references)
+            .await?
+            .remove(&reference)
+            .ok_or_else(|| laravel::abort(404))
+    })
+    .await
+}
+
+/// Authorize the exact saved revision and every pair in a single scoped read.
+/// URLs never carry this grant. A later image request repeats admission.
+pub(crate) async fn revision_images(
+    actor: &Principal,
+    site: Uuid,
+    content: &str,
+    revision: &str,
+    references: &BTreeSet<MediaRef>,
+) -> Result<()> {
+    if references.is_empty() {
+        return Ok(());
+    }
+    accounts::read_site(actor, site, SiteCapability::ReadContent, async |conn| {
+        exact_revision_images(conn, site, content, revision, references).await?;
+        Ok(())
+    })
+    .await
+}
+async fn exact_revision_images(
+    conn: &db::Connection,
+    site: Uuid,
+    content: &str,
+    revision: &str,
+    references: &BTreeSet<MediaRef>,
+) -> Result<BTreeMap<MediaRef, Representation>> {
     let content = id(content)?;
     let revision = id(revision)?;
-    let media = id(&reference.media_id)?;
-    let source = id(&reference.source_revision)?;
-    let present=db::query!(conn,"SELECT EXISTS(SELECT 1 FROM editorial_revision_media m JOIN editorial_revisions r ON r.id=m.revision_id WHERE r.content_id={content}::uuid AND m.revision_id={revision}::uuid AND m.media_id={media}::uuid AND m.source_id={source}::uuid)").scalar::<bool>().await?.unwrap_or(false);
+    let wanted = serde_json::to_value(references)?;
+    let present=db::query!(conn,r#"SELECT NOT EXISTS (
+            SELECT 1 FROM jsonb_to_recordset({wanted}::jsonb) AS wanted("mediaId" uuid, "sourceRevision" uuid)
+            WHERE NOT EXISTS (
+                SELECT 1 FROM editorial_revision_media m JOIN editorial_revisions r ON r.id=m.revision_id
+                WHERE r.content_id={content}::uuid AND m.revision_id={revision}::uuid
+                AND m.media_id=wanted."mediaId" AND m.source_id=wanted."sourceRevision"
+            )
+        )"#).scalar::<bool>().await?.unwrap_or(false);
     if !present {
         return Err(laravel::abort(404));
     }
-    representation(conn, site, reference).await
-    }).await
+    representations(conn, site, references).await
 }
 
 pub(crate) async fn original_file(

@@ -1,11 +1,12 @@
 // SPDX-License-Identifier: MPL-2.0
+import {type ContentKind as Kind, contentKinds, contentOrder} from '../components/content-kinds'
 import {Link} from '@inertiajs/react'
-import {FileText, Files, Globe, Clock, Plus, RefreshCw, Palette, ChevronRight, Activity, Pencil} from 'lucide-react'
+import {FileText, Globe, Clock, Plus, RefreshCw, Palette, ChevronRight, Activity, Pencil} from 'lucide-react'
 import type {Translate} from '../language'
 import {address,type Workspace} from '../workspace'
 import {Updated,PageActions,ContentStatuses, Empty, Section, Status, primary, secondary, type Tone} from '../components/admin'
 
-type Kind = 'post'|'page'
+
 type Count = {kind:Kind;total:number;active:number}
 type Row = {id:string;kind:Kind;title:string;route:string;modified_at:string;head_revision:string;active_revision:string|null;intended_revision:string|null}
 type Pending = {content_id:string;kind:Kind;active_revision:string|null;intended_revision:string|null;active_route:string|null;proposed_route:string|null;title:string|null}
@@ -19,7 +20,7 @@ function href(ctx:Workspace,view:string,extra:Record<string,string>={}) {
 export default function Overview({ctx,value,locale,t}:{ctx:Workspace;value:OverviewView;locale:string;t:Translate}) {
   const format=new Intl.NumberFormat(locale)
   const n=(v:number)=>format.format(v)
-  const counts=(['post','page'] as const).map(kind=>value.content?.counts.find(item=>item.kind===kind)||{kind,total:0,active:0})
+  const counts=contentOrder.map(kind=>value.content?.counts.find(item=>item.kind===kind)||{kind,total:0,active:0})
   const total=counts.reduce((sum,item)=>sum+item.total,0)
   const active=counts.reduce((sum,item)=>sum+item.active,0)
   const max=Math.max(1,...counts.map(item=>item.total))
@@ -62,7 +63,7 @@ export default function Overview({ctx,value,locale,t}:{ctx:Workspace;value:Overv
         {!limited&&<Section title={t('overview_content_breakdown')}>
           {!total?<Empty><strong>{t('no_content')}</strong>{t('overview_chart_empty')}{ctx.can_edit&&<Link className={primary} href={href(ctx,'posts',{new:'1'})}><Plus size={16} aria-hidden="true"/>{t('overview_new_post')}<span className="sr-only"> · {t('editor_first_post')}</span></Link>}</Empty>:<div className="admin-card-pad space-y-5">
             {counts.map(({kind,total,active})=><div className="admin-chart-row" key={kind}>
-              <span className="font-medium">{t(kind==='post'?'posts':'pages')}</span>
+              <span className="font-medium">{t(contentKinds[kind].view)}</span>
               <div className="admin-bar" role="img" aria-label={t('overview_count_fraction',{active,total})}><span className="admin-bar-live" style={{width:100*active/max+'%'}}/><span className="admin-bar-saved" style={{width:100*(total-active)/max+'%'}}/></div>
               <span className="text-sm font-semibold tabular-nums">{n(total)}</span>
             </div>)}
@@ -73,7 +74,7 @@ export default function Overview({ctx,value,locale,t}:{ctx:Workspace;value:Overv
           {value.content.recent.length===0?<Empty><strong>{t('no_content')}</strong>{t('overview_chart_empty')}{ctx.can_edit&&<Link className={primary} href={href(ctx,'posts',{new:'1'})}><Plus size={16} aria-hidden="true"/>{t('overview_new_post')}<span className="sr-only"> · {t('editor_first_post')}</span></Link>}</Empty>:<div className="admin-table-wrap"><table className="admin-table admin-recent-table">
             <thead><tr><th scope="col">{t('title')}</th><th scope="col">{t('status')}</th><th scope="col">{t('overview_modified')}</th></tr></thead>
             <tbody>{value.content.recent.map(row=><tr key={row.id}>
-              <td><Link className="admin-row-link break-words font-semibold" href={href(ctx,row.kind==='post'?'posts':'pages',{content:row.id})}><bdi>{row.title}</bdi></Link></td>
+              <td><Link className="admin-row-link break-words font-semibold" href={href(ctx,contentKinds[row.kind].view,{content:row.id})}><bdi>{row.title}</bdi></Link></td>
               <td><ContentStatuses value={row} t={t}/></td>
               <td className="admin-muted"><Updated value={row.modified_at} locale={locale}/></td>
             </tr>)}</tbody>
@@ -102,7 +103,7 @@ export default function Overview({ctx,value,locale,t}:{ctx:Workspace;value:Overv
           <div className="admin-card-pad space-y-3">
             {pub&&<>
               {pub.pending_count>0?<ul className="admin-item-list">{pub.pending.map(item=>{
-                const Icon=!item.intended_revision?Clock:item.active_revision?Pencil:item.kind==='post'?FileText:Files
+                const Icon=!item.intended_revision?Clock:item.active_revision?Pencil:contentKinds[item.kind].icon
                 return <li className="flex flex-wrap items-center gap-2" key={item.content_id}>
                   <Icon aria-hidden="true" size={17}/><Link className="min-w-0 flex-1 break-words font-semibold" href={href(ctx,'publication')}><bdi>{item.title||item.active_route||t('withdraw_pending')}</bdi></Link>
                   <Status tone="warning">{t(!item.intended_revision?'withdraw_pending':item.active_revision?'overview_pending_update':'publication_pending')}</Status>

@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: MPL-2.0
+import {type ContentKind, contentKinds} from '../components/content-kinds'
 import {Link,router,usePage} from '@inertiajs/react'
 import {useEffect,useLayoutEffect,useRef,useState,type FormEvent} from 'react'
 import {ArrowLeft,Images,Layers,RefreshCw,Plus} from 'lucide-react'
@@ -12,7 +13,7 @@ import type {Translate} from '../language'
 
 type UploadMode='version'|'usages'|'independent'
 type UploadRequest=MediaUpload & {mode:UploadMode;previous:MediaItem|null}
-type Usage={content_id:string;expected_head:string;title:string;kind:'post'|'page';route:string;active_revision:string|null;lock_owner:string|null}
+type Usage={content_id:string;expected_head:string;title:string;kind:ContentKind;route:string;active_revision:string|null;lock_owner:string|null}
 type UsageSelection={operation_id:string;content_id:string;expected_head:string}
 type UsageRequest={media_id:string;from_source:string;to_source:string;selections:UsageSelection[]}
 type UsageResult={content_id:string;outcome:SaveResult|null;status:string}
@@ -232,7 +233,7 @@ function MediaWorkspace({p,t,cursor}:{p:Props;t:Translate;cursor:string|null}){
         <h3 className="font-semibold">{t('media_usage_outcomes')}</h3>
         {results.map(row=>{const reviewed=review.rows.items.find(item=>item.content_id===row.content_id),label=row.outcome?.status==='saved'?'draft_saved':row.outcome?.status||row.status;return <div key={row.content_id} className="flex flex-wrap items-center justify-between gap-2 rounded-md border border-slate-200 p-3 text-sm">
           <div className="min-w-0 space-y-1"><p className="break-words font-medium" dir="auto">{reviewed?.title||row.content_id}</p><Status tone={row.outcome?.receipt?'success':row.status==='unconfirmed'?'warning':row.status==='failed'?'danger':'neutral'}>{t(label)}</Status></div>
-          {row.outcome?.receipt&&<Link className={secondary} href={address(ctx,{view:reviewed?.kind==='page'?'pages':'posts',content:row.content_id,revision:row.outcome.receipt.revision_id})}>{t('open_revision')}</Link>}
+          {row.outcome?.receipt&&<Link className={secondary} href={address(ctx,{view:contentKinds[reviewed?.kind??'post'].view,content:row.content_id,revision:row.outcome.receipt.revision_id})}>{t('open_revision')}</Link>}
         </div>})}
         <Link className={secondary} href={address(ctx,{view:'publication'})}>{t('review_publication')}</Link>
       </section>}

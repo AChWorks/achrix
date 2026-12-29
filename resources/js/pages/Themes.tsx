@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: MPL-2.0
+import {type ContentView, contentViews} from '../components/content-kinds'
 import {Link,router,usePage} from '@inertiajs/react'
 import {lazy,Suspense,useEffect,useLayoutEffect,useRef,useState} from 'react'
 import {ArrowLeft,Download,Eye,FilePlus,RefreshCw,Save,Upload} from 'lucide-react'
@@ -15,27 +16,36 @@ export type {ThemeView} from '../components/themes'
 const Code=lazy(()=>import('./ThemeCode'))
 const Diff=lazy(()=>import('./ThemeDiff'))
 const panel=sharedPanel+' space-y-4'
-type SaveRequest={theme_id:string;revision_id:string;expected_head:string|null;source:Source}
+type SaveRequest={theme_id:string;revision_id:string;draft:string}
 type ImportRequest={file:File;theme:string;revision:string}
 type Saved={status:'saved'|'replayed'|'head_conflict'|'operation_conflict';theme_id:string;revision_id:string}
 type Preview={url:string;theme_revision:string|null;content_revision:string|null;expires_at:string}
 type Content={id:string;title:string;head_revision:string;kind:string}
 type Tab=Slot|'assets'|'settings'
+type Comparison=Revision & {settings_json:string}
+function comparison(view:ThemeView):Comparison|null{
+  return view.revision&&{...view.revision,settings_json:view.settings_json}
+}
 type Snapshot={
   view:ThemeView;draft:Source;settings:string;resources:string;themeId:string;selected:string|null;head:string|null;
   original:string;originalSettings:string;originalResources:string;editing:boolean;workspaceOpen:boolean;tab:Tab;
   pending:SaveRequest|null;importPending:ImportRequest|null;importOpen:boolean;importFile:File|null;assetFile:File|null;assetPath:string;
-  message:string;diagnostic:string;conflict:ThemeView|null;compare:Revision|null;
+  message:string;diagnostic:string;conflict:ThemeView|null;compare:Comparison|null;
   external:boolean;
 }
-type PrivatePreviewSnapshot={privateContent:boolean;kind:'posts'|'pages';content:Content|null;contents:Page<Content>|null}
+type PrivatePreviewSnapshot={privateContent:boolean;kind:ContentView;content:Content|null;contents:Page<Content>|null}
 const pretty=(x:unknown)=>JSON.stringify(x,null,2)
 function readMap(value:string){const obj:unknown=JSON.parse(value);if(!obj||typeof obj!=='object'||Array.isArray(obj))throw new Error('invalid');return obj as Record<string,unknown>}
-function sourceValue(draft:Source,settings:string,resources:string):Source{
+function saveRequest(theme_id:string,expected_head:string|null,draft:Source,settings:string,resources:string):SaveRequest{
   const values=readMap(settings),origins=readMap(resources)
   if(Object.values(values).some(v=>!['string','boolean','number'].includes(typeof v)))throw new Error('invalid')
   if(Object.entries(origins).some(([k,v])=>!['script','style','image','font','connect','media','frame','form'].includes(k)||!Array.isArray(v)||v.some(o=>typeof o!=='string')))throw new Error('invalid')
-  return {...draft,settings:values as Source['settings'],external_resources:origins as Source['external_resources']}
+  // Embed only the validated JSON object itself. Serializing its JS
+  // Number values would round large integers before the first request.
+  const revision_id=crypto.randomUUID()
+  const ids=JSON.stringify({theme_id,revision_id,expected_head})
+  const fields=JSON.stringify({...draft,settings:undefined,external_resources:origins})
+  return {theme_id,revision_id,draft:ids.slice(0,-1)+',"source":'+fields.slice(0,-1)+',"settings":'+settings+'}}'}
 }
 function exactView(value:ThemeView,theme:string|null,revision?:string|null){
   if(theme!==null){
@@ -64,18 +74,18 @@ export default function Themes({p,t}:{p:{theme_view?:ThemeView;editorial_context
   const readAllowed=ctx.can_read&&memory.canRead
   const [view,setView]=useState(()=>restored?.view||(copying?{...initial,revision:null,builtin:null,head_revision:null,history:{items:[],next:null}}:initial))
   const [draft,setDraft]=useState<Source>(()=>restored?.draft||(copying?{...source,name:source.name+' — '+t('theme_copy')}:source))
-  const [settings,setSettings]=useState(()=>restored?.settings??pretty(draft.settings)),[resources,setResources]=useState(()=>restored?.resources??pretty(draft.external_resources))
+  const [settings,setSettings]=useState(()=>restored?.settings??initial.settings_json),[resources,setResources]=useState(()=>restored?.resources??pretty(draft.external_resources))
   const [themeId,setThemeId]=useState(()=>restored?.themeId??(copying?crypto.randomUUID():initial.revision?.theme_id??''))
   const [selected,setSelected]=useState(restored?restored.selected:copying?null:initial.revision?.id||null),[head,setHead]=useState(restored?restored.head:copying?null:initial.head_revision)
   const [editorEpoch,setEditorEpoch]=useState(0)
   const [editing,setEditing]=useState(restored?.editing??(copying||!!initial.revision)),[workspaceOpen,setWorkspaceOpen]=useState(restored?.workspaceOpen??(copying||!!initial.revision||query.get('theme')==='builtin')),[tab,setTab]=useState<Tab>(restored?.tab||'body.html')
   const [busy,setBusy]=useState(false),[message,setMessage]=useState(restored?.message||''),[diagnostic,setDiagnostic]=useState(restored?.diagnostic||'')
   const [pending,setPending]=useState<SaveRequest|null>(restored?.pending||null),[importPending,setImportPending]=useState<ImportRequest|null>(restored?.importPending||null)
-  const [compare,setCompare]=useState<Revision|null>(restored?.compare||null),[conflict,setConflict]=useState<ThemeView|null>(restored?.conflict||null)
+  const [compare,setCompare]=useState<Comparison|null>(restored?.compare||null),[conflict,setConflict]=useState<ThemeView|null>(restored?.conflict||null)
   const [assetPath,setAssetPath]=useState(restored?.assetPath||'assets/'),[assetFile,setAssetFile]=useState<File|null>(restored?.assetFile||null)
   const [importFile,setImportFile]=useState<File|null>(restored?.importFile||null),[importOpen,setImportOpen]=useState(restored?.importOpen||false)
   const [preview,setPreview]=useState<Preview|null>(null),[privateContent,setPrivateContent]=useState(readAllowed&&!!privateRestored?.privateContent),[external,setExternal]=useState(restored?.external||false)
-  const [kind,setKind]=useState<'posts'|'pages'>(readAllowed?privateRestored?.kind||'posts':'posts'),[contents,setContents]=useState<Page<Content>|null>(readAllowed?privateRestored?.contents||null:null),[content,setContent]=useState<Content|null>(readAllowed?privateRestored?.content||null:null)
+  const [kind,setKind]=useState<ContentView>(readAllowed?privateRestored?.kind||'posts':'posts'),[contents,setContents]=useState<Page<Content>|null>(readAllowed?privateRestored?.contents||null:null),[content,setContent]=useState<Content|null>(readAllowed?privateRestored?.content||null:null)
   const [contentReadFailed,setContentReadFailed]=useState(false)
   const readAuthority=useRef({allowed:readAllowed,epoch:0})
   if(readAuthority.current.allowed!==readAllowed)readAuthority.current={allowed:readAllowed,epoch:readAuthority.current.epoch+1}
@@ -133,8 +143,8 @@ export default function Themes({p,t}:{p:{theme_view?:ThemeView;editorial_context
   function clearFiles(){setAssetFile(null);setImportFile(null);setAssetPath('assets/')}
   function install(next:ThemeView,open=true,reviewedHead=next.head_revision){
     const value=next.revision?.source||next.builtin!
-    setEditorEpoch(epoch=>epoch+1);setView(next);setDraft(value);setSettings(pretty(value.settings));setResources(pretty(value.external_resources));setThemeId(next.revision?.theme_id||'');setSelected(next.revision?.id||null);setHead(reviewedHead);setEditing(!!next.revision);setWorkspaceOpen(open)
-    original.current=pretty(value);originalSettings.current=pretty(value.settings);originalResources.current=pretty(value.external_resources)
+    setEditorEpoch(epoch=>epoch+1);setView(next);setDraft(value);setSettings(next.settings_json);setResources(pretty(value.external_resources));setThemeId(next.revision?.theme_id||'');setSelected(next.revision?.id||null);setHead(reviewedHead);setEditing(!!next.revision);setWorkspaceOpen(open)
+    original.current=pretty(value);originalSettings.current=next.settings_json;originalResources.current=pretty(value.external_resources)
     setCompare(null);setConflict(null);setPreview(null);setObservation('current')
   }
   const fetchView=(theme:string|null=null,revision:string|null=null,history_after:string|null=null,after:string|null=null)=>request<ThemeView>(action(ctx,'theme-view',{theme,revision,history_after,after}),ctx).then(value=>exactView(value,theme,revision))
@@ -233,7 +243,7 @@ export default function Themes({p,t}:{p:{theme_view?:ThemeView;editorial_context
     const retrying=!!pending;let acknowledged=false
     memory.discard.current=false;setPending(exact);setBusy(true);resetFeedback()
     try{
-      const result=await request<Saved>(action(ctx,'theme-save'),ctx,exact)
+      const result=await request<Saved>(action(ctx,'theme-save'),ctx,exact.draft)
       if(!alive.current)return
       if(result.theme_id!==exact.theme_id||result.revision_id!==exact.revision_id)throw new Error('uncertain')
       if(result.status==='saved'||result.status==='replayed'){
@@ -244,7 +254,7 @@ export default function Themes({p,t}:{p:{theme_view?:ThemeView;editorial_context
         setPending(null);setMessage('theme_conflict')
         try{
           const next=await fetchView(exact.theme_id)
-          if(alive.current){setConflict(next);setCompare(next.revision);setView(old=>({...observe(old,next),head_revision:next.head_revision,history:next.history}));setObservation('current')}
+          if(alive.current){setConflict(next);setCompare(comparison(next));setView(old=>({...observe(old,next),head_revision:next.head_revision,history:next.history}));setObservation('current')}
         }catch(e){fail(e,'theme_conflict_observation_failed')}
       }else if(result.status==='operation_conflict'){setPending(null);setMessage('theme_conflict')}
       else throw new Error('unexpected_theme_save')
@@ -253,7 +263,7 @@ export default function Themes({p,t}:{p:{theme_view?:ThemeView;editorial_context
     }finally{if(alive.current)setBusy(false)}
   }
   function save(){
-    try{void send({theme_id:themeId||crypto.randomUUID(),revision_id:crypto.randomUUID(),expected_head:head,source:sourceValue(draft,settings,resources)})}
+    try{void send(saveRequest(themeId||crypto.randomUUID(),head,draft,settings,resources))}
     catch{setMessage('theme_invalid_settings')}
   }
   async function upload(){
@@ -290,18 +300,21 @@ export default function Themes({p,t}:{p:{theme_view?:ThemeView;editorial_context
     setBusy(true);resetFeedback()
     try{const next=await fetchView(themeId)
       if(alive.current){
-        setCompare(next.revision);setConflict(next.head_revision!==head?next:null)
+        setCompare(comparison(next));setConflict(next.head_revision!==head?next:null)
         setView(old=>({...observe(old,next),head_revision:next.head_revision,history:next.history}));setObservation('current')
       }
     }catch(e){fail(e)}finally{if(alive.current)setBusy(false)}
   }
   async function select(){
-    const exact=selected
+    const exact=selected,location=window.location.href
+    const current=()=>alive.current&&window.location.href===location
     setBusy(true);resetFeedback()
     let acknowledged=false
     try{
       const review=await request<Review>(action(ctx,'publication-review'),ctx)
-      const result=await request<{intent_version:string}>(action(ctx,'theme-select'),ctx,{revision_id:exact,expected_intent:review.intent_version,expected_generation:review.active_generation})
+      if(!current())return
+      const result=await request<{intent_version:string}>(action(ctx,'theme-select'),ctx,{revision_id:exact,expected_intent:review.intent_version,expected_generation:review.active_generation},current)
+      if(!current())return
       if(typeof result.intent_version!=='string')throw new Error('unexpected_theme_selection')
       acknowledged=true
       const next=await fetchView(exact?themeId:null,exact)
@@ -310,7 +323,7 @@ export default function Themes({p,t}:{p:{theme_view?:ThemeView;editorial_context
       if(alive.current){setObservation('failed');if(acknowledged)setMessage('publication_intent_saved');else fail(e,'publication_review_required')}
     }finally{if(alive.current)setBusy(false)}
   }
-  async function listContent(nextKind:'posts'|'pages',after?:string){
+  async function listContent(nextKind:ContentView,after?:string){
     if(!readAuthority.current.allowed)return
     const epoch=readAuthority.current.epoch
     const permitted=()=>alive.current&&readAuthority.current.allowed&&readAuthority.current.epoch===epoch
@@ -410,7 +423,7 @@ export default function Themes({p,t}:{p:{theme_view?:ThemeView;editorial_context
           {conflict&&<div className="admin-notice admin-notice-warning space-y-2"><p>{t('theme_conflict')}</p><div className="flex flex-wrap gap-2">
             <button className={secondary} disabled={blocked} onClick={()=>{if(window.confirm(t('use_current_confirm'))){setBusy(true);void adopt(conflict).then(()=>{if(alive.current)clearFiles()}).catch(e=>fail(e)).finally(()=>{if(alive.current)setBusy(false)})}}}>{t('use_current')}</button>
             <button className={secondary} disabled={blocked} onClick={()=>{if(window.confirm(t('reconcile_confirm'))){setHead(conflict.head_revision);setConflict(null);setMessage('manual_reconciliation')}}}>{t('reconcile_manually')}</button></div></div>}
-          {compare&&<div className="min-w-0 space-y-2"><h3 className="text-sm font-medium">{t('compare_current')}</h3><div className="grid grid-cols-2 gap-2 text-xs"><span>{t('comparison_yours')}</span><span>{t('comparison_current')}</span></div>{slots.includes(tab as Slot)?<Suspense fallback={<p>{t('loading_editorial')}</p>}><Diff file={tab} left={draft.sources[tab as Slot]} right={compare.source.sources[tab as Slot]} leftLabel={t('comparison_yours')} rightLabel={t('comparison_current')}/></Suspense>:<div className="grid gap-2 sm:grid-cols-2">{[tab==='settings'?settings+'\n'+resources:pretty(draft.assets),tab==='settings'?pretty(compare.source.settings)+'\n'+pretty(compare.source.external_resources):pretty(compare.source.assets)].map((value,i)=><pre key={i} dir="ltr" className="min-w-0 overflow-auto rounded bg-slate-50 p-3 text-xs">{value}</pre>)}</div>}<button className={secondary} onClick={()=>setCompare(null)}>{t('close')}</button></div>}
+          {compare&&<div className="min-w-0 space-y-2"><h3 className="text-sm font-medium">{t('compare_current')}</h3><div className="grid grid-cols-2 gap-2 text-xs"><span>{t('comparison_yours')}</span><span>{t('comparison_current')}</span></div>{slots.includes(tab as Slot)?<Suspense fallback={<p>{t('loading_editorial')}</p>}><Diff file={tab} left={draft.sources[tab as Slot]} right={compare.source.sources[tab as Slot]} leftLabel={t('comparison_yours')} rightLabel={t('comparison_current')}/></Suspense>:<div className="grid gap-2 sm:grid-cols-2">{[tab==='settings'?settings+'\n'+resources:pretty(draft.assets),tab==='settings'?compare.settings_json+'\n'+pretty(compare.source.external_resources):pretty(compare.source.assets)].map((value,i)=><pre key={i} dir="ltr" className="min-w-0 overflow-auto rounded bg-slate-50 p-3 text-xs">{value}</pre>)}</div>}<button className={secondary} onClick={()=>setCompare(null)}>{t('close')}</button></div>}
         </section>
         {hasSidebar&&<aside className="min-w-0 space-y-4">
           {(!editing||selected)&&<section className={panel}>
@@ -420,7 +433,7 @@ export default function Themes({p,t}:{p:{theme_view?:ThemeView;editorial_context
             {dirty&&<p className="admin-notice admin-notice-warning">{t('theme_preview_save_first')}</p>}
             {canDiscoverContent&&<label className="flex items-start gap-2 text-sm"><input type="checkbox" className="mt-1" checked={privateMode} disabled={busy} onChange={e=>{setPrivateContent(e.target.checked);setPreview(null);if(e.target.checked)void listContent(kind)}}/>{t('theme_private_snapshot')}</label>}
             {privateMode&&<div className="space-y-2">
-              <div className="flex flex-wrap gap-2">{(['posts','pages'] as const).map(k=><button key={k} className={secondary+' admin-theme-tab'} aria-pressed={kind===k} disabled={busy} onClick={()=>void listContent(k)}>{t(k)}</button>)}</div>
+              <div className="flex flex-wrap gap-2">{contentViews.map(k=><button key={k} className={secondary+' admin-theme-tab'} aria-pressed={kind===k} disabled={busy} onClick={()=>void listContent(k)}>{t(k)}</button>)}</div>
               {contentReadFailed&&<div className="admin-notice admin-notice-warning space-y-2"><p>{t('history_unavailable')}</p><button className={secondary} disabled={busy} onClick={()=>void listContent(kind)}>{t('overview_refresh')}</button></div>}
               {content&&<div className="admin-notice text-sm space-y-1"><p className="font-medium">{t('theme_preview_selected_content')}</p><p className="break-words" dir="auto">{content.title}</p><details className="admin-muted text-xs"><summary>{t('details')}</summary><bdi dir="ltr" className="break-all">{content.head_revision}</bdi></details></div>}
               {!busy&&!contentReadFailed&&!contents&&<button type="button" className={secondary} onClick={()=>void listContent(kind)}>{t('theme_preview_load_content')}</button>}
