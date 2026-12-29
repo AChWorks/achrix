@@ -191,6 +191,9 @@ async fn mcp(request: Request, binding: &Binding, access: Access) -> Result<Resp
     };
     let config = StreamableHttpServerConfig::default()
         .with_legacy_session_mode(false)
+        // The same native LimitBody middleware owns the request budget
+        // for both transports. Do not add the SDK's separate 4 MiB cap.
+        .with_max_request_body_bytes(usize::MAX)
         .with_json_response(true)
         .with_sse_keep_alive(None)
         .with_allowed_hosts([binding.origin().trim_start_matches("https://")])

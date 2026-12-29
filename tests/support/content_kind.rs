@@ -317,6 +317,14 @@ async fn native_connections(
     };
     let tools = rpc("tools/list", json!({})).await;
     assert_eq!(tools.status(), 200);
+    if std::env::var_os("ACHRIX_REQUEST_BODY_BYTES").is_none() {
+        let padded = rpc(
+            "tools/list",
+            json!({"_meta":{"testPadding":" ".repeat(4*1024*1024)}}),
+        )
+        .await;
+        assert_eq!(padded.status(), 200);
+    }
     assert_eq!(tools.json()["result"]["tools"].as_array().unwrap().len(), 4);
     let called = rpc(
         "tools/call",

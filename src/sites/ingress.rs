@@ -148,11 +148,15 @@ impl OriginClaims {
         else {
             return path;
         };
-        if self
-            .claims
-            .iter()
-            .any(|c| c.binding.is_address_path(path).unwrap_or(true))
-        {
+        let Ok(normalized) = normalize_path(path) else {
+            return path;
+        };
+        if self.claims.iter().any(|c| {
+            c.binding.base_path() == normalized
+                || (c.channel == Channel::Management
+                    && c.binding.base_path() != "/"
+                    && c.binding.owns(&normalized))
+        }) {
             path
         } else {
             suffix
@@ -352,6 +356,12 @@ mod tests {
                 .scope,
             Scope::Control
         );
+        // Ordinary endpoints under a binding that happens to use a
+        // discovery prefix must also resolve under that binding.
+        for suffix in ["/mcp", "/oauth/token", "/api/content_list"] {
+            let child = format!("{path}{suffix}");
+            assert_eq!(inventory.management_lookup(&child), child);
+        }
         inventory.claims[1].enabled = false;
         assert!(
             inventory
