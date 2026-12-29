@@ -7,14 +7,15 @@ import {useAlive,useLeaveGuard} from '../components/admin-hooks'
 import {useHistoryWorkspace,useHistoryRestoration} from '../components/workspace-memory'
 import type {Review,EditorialProps} from './Editorial'
 
-export type ApplyIntent={operation_id:string;expected_intent:string;expected_generation:string|null;expected_dependencies?:string}
+export type ApplyIntent={operation_id:string;expected_intent:string;expected_generation:string|null;expected_dependencies?:string;direct?:{content_id:string;revision_id:string}}
 // Only exact, non-secret request identity is retained across browser reloads.
 // This is not an acknowledgement, authorization or stored content.
 export function publicationRecoveryKey(ctx:Workspace){return JSON.stringify(['achrix.publication',ctx.site,ctx.actor_key])}
 export function readPublicationRecovery(key:string):ApplyIntent|null{
   try{const value=JSON.parse(sessionStorage.getItem(key)||'null')
+    if(value?.direct!==undefined&&(typeof value.direct?.content_id!=='string'||typeof value.direct?.revision_id!=='string'))return null
     if(value&&typeof value.operation_id==='string'&&typeof value.expected_intent==='string'&&(value.expected_generation===null||typeof value.expected_generation==='string'))
-      return {operation_id:value.operation_id,expected_intent:value.expected_intent,expected_generation:value.expected_generation,...(typeof value.expected_dependencies==='string'?{expected_dependencies:value.expected_dependencies}:{})}
+      return {operation_id:value.operation_id,expected_intent:value.expected_intent,expected_generation:value.expected_generation,...(typeof value.expected_dependencies==='string'?{expected_dependencies:value.expected_dependencies}:{}),...(value.direct?{direct:value.direct}:{})}
   }catch{/* Browser storage is best effort. */}
   return null
 }

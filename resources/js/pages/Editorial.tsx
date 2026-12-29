@@ -43,22 +43,6 @@ async function selectIntent(ctx:Workspace,review:Review,content:string,revision:
   if(typeof result.intent_version!=='string'||!result.intent_version)throw new Error('unknown_publication_intent')
   return result.intent_version
 }
-// Before selection there must be no other intent. After selection require
-// both the focused record and the complete pending page to describe this save.
-function singleRevision(review:Review,saved:Revision,selected:boolean){
-  const first=review.active_generation===null&&review.generation_status==='unpublished'
-  if(!review.intent_version||!review.serving_configured||!review.pointer_matches||review.prepared_operation||review.resume_operation||
-    !review.dependency_digest||review.theme_pending||review.settings_pending||review.pending.next||
-    saved.revision_id!==saved.head_revision||saved.revision_id===saved.publication.active_revision)return false
-  if(first){
-    // Initial renderer and origin setup is disclosed in the confirmation.
-    if(review.intended_theme!==null||review.intended_settings!==null||saved.publication.active_revision!==null)return false
-  }else if(!review.active_generation||review.generation_status!=='confirmed'||review.renderer_pending||review.origin_pending)return false
-  if(!selected)return review.pending_count===0&&review.pending.items.length===0&&saved.publication.active_revision===saved.publication.intended_revision
-  const matches=(item:Pending|null)=>item?.content_id===saved.content_id&&item.intended_revision===saved.revision_id&&
-    item.active_revision===saved.publication.active_revision&&item.proposed_route===saved.route
-  return review.pending_count===1&&review.pending.items.length===1&&matches(review.pending.items[0])&&matches(review.focused_content)
-}
 function applyRequest(review:Review):ApplyIntent{
   return {operation_id:crypto.randomUUID(),expected_intent:review.intent_version,expected_generation:review.active_generation,expected_dependencies:review.dependency_digest}
 }
@@ -122,7 +106,7 @@ function LanguageField({locale,t,value,disabled,change,site=false}:{
 type EditorSnapshot={
   unsent:UploadDraft|null;upload:PickerUpload|null;draft:Draft;confirmed:string|null;pending:Draft|null;dirty:boolean;invalid:boolean;
   restoreSource:string|null;conflicted:boolean;routeEdited:boolean;historical:boolean;
-  message:string;saveDiagnostic:string;selectionUncertain:boolean
+  message:string;saveDiagnostic:string
 }
 function Editor({p,t}:RequestProps){
   const ctx=p.editorial_context!,saved=p.open_revision,alive=useAlive()
@@ -130,7 +114,7 @@ function Editor({p,t}:RequestProps){
   const initial:Draft={operation_id:'',content_id:saved?.content_id||p.new_content_id!,expected_head:saved?.head_revision||null,kind:contentForView(p.screen).kind,schema_version:saved?.schema_version||p.schema_version!,title:saved?.title||'',description:saved?.description||'',route:saved?.route||'',language:saved?.language||'en',direction:saved?.direction||'auto',document:saved?.document||p.new_document!}
   const memory=useHistoryWorkspace<EditorSnapshot>(JSON.stringify(['achrix.editor',ctx.site,ctx.actor_key,p.screen,saved?.content_id||'new',revisionParam]))
   const restored=memory.restored,historyRestore=useHistoryRestoration()
-  const [draft,setDraft]=useState(restored?.draft||initial),[confirmed,setConfirmed]=useState(restored?restored.confirmed:saved?.revision_id||null),[pending,setPending]=useState<Draft|null>(restored?.pending||null),[dirty,setDirty]=useState(restored?.dirty||false),[busy,setBusy]=useState(false),[message,setMessage]=useState(restored&&(restored.pending||restored.conflicted||restored.selectionUncertain)?restored.message:''),[invalid,setInvalid]=useState(restored?.invalid??!!saved?.document_error)
+  const [draft,setDraft]=useState(restored?.draft||initial),[confirmed,setConfirmed]=useState(restored?restored.confirmed:saved?.revision_id||null),[pending,setPending]=useState<Draft|null>(restored?.pending||null),[dirty,setDirty]=useState(restored?.dirty||false),[busy,setBusy]=useState(false),[message,setMessage]=useState(restored&&(restored.pending||restored.conflicted)?restored.message:''),[invalid,setInvalid]=useState(restored?.invalid??!!saved?.document_error)
   const [upload,setUpload]=useState<PickerUpload|null>(ctx.can_media?restored?.upload??null:null)
   const [unsent,setUnsent]=useState<UploadDraft|null>(ctx.can_media?restored?.unsent??null:null)
   const [previewReady,setPreviewReady]=useState(false)
@@ -149,24 +133,26 @@ function Editor({p,t}:RequestProps){
   const currentObservation=restoring?null:observation
   const publication=currentObservation?.publication
   const [routeEdited,setRouteEdited]=useState(restored?.routeEdited??!!saved)
-  const [publicationReview,setPublicationReview]=useState<{saved:Revision;review:Review;single:boolean}|null>(null)
+  const recoveryKey=publicationRecoveryKey(ctx)
+  const [retry,setRetry]=useState<ApplyIntent|null>(()=> {
+    const retained=readPublicationRecovery(recoveryKey)
+    return retained?.direct?.content_id===draft.content_id?retained:null
+  })
   const [publishing,setPublishing]=useState(false)
   const publishingRef=useRef(false)
   const [saveDiagnostic,setSaveDiagnostic]=useState(restored?.saveDiagnostic||'')
-  const [selectionUncertain,setSelectionUncertain]=useState(restored?.selectionUncertain||false)
-  const [goReview,setGoReview]=useState<string|null>(null)
   // Opening an explicit current revision establishes an editing workspace.
   // Later observations describe the server, not the user's viewing intent.
   // Keep that intent even for clean explicit entries restored by Back/Forward.
   const [historical,setHistorical]=useState(restored?.historical??(!!saved&&revisionParam!==null&&saved.revision_id!==saved.head_revision))
-  memory.latest.current=unsent||upload||dirty||pending||confirmed!==(saved?.revision_id||null)||selectionUncertain||conflicted||(revisionParam!==null&&!historical)
-    ?{unsent,upload,draft,confirmed,pending,dirty,invalid,restoreSource,conflicted,routeEdited,historical,message,saveDiagnostic,selectionUncertain}:undefined
+  memory.latest.current=unsent||upload||dirty||pending||confirmed!==(saved?.revision_id||null)||conflicted||(revisionParam!==null&&!historical)
+    ?{unsent,upload,draft,confirmed,pending,dirty,invalid,restoreSource,conflicted,routeEdited,historical,message,saveDiagnostic}:undefined
   const locked=!restoring&&!!lock&&lock.actor_key!==ctx.actor_key
-  const editable=ctx.can_edit&&!historical&&!invalid&&!pending&&!busy&&!locked&&!publishing&&!publicationReview
+  const editable=ctx.can_edit&&!historical&&!invalid&&!pending&&!busy&&!locked&&!publishing
   function acceptObservation(value:ContentObservation){
     observationSequence.current++
     observationInFlight.current=null
-    setObservation({content_id:value.content_id,head_revision:value.head_revision,publication:value.publication,edit_lock:value.edit_lock});setLock(value.edit_lock);setObservationFeedback('');setSelectionUncertain(false)
+    setObservation({content_id:value.content_id,head_revision:value.head_revision,publication:value.publication,edit_lock:value.edit_lock});setLock(value.edit_lock);setObservationFeedback('')
     setMessage(old=>old==='publication_intent_saved'||old==='publication_review_required'?'':old)
   }
   function invalidateObservation(){
@@ -248,12 +234,6 @@ function Editor({p,t}:RequestProps){
   }
   useLeaveGuard(!!unsent||!!upload||dirty||!!pending||publishing,t,()=>{memory.discard.current=true})
   useEffect(()=>router.on('finish',()=>{if(alive.current)memory.discard.current=false}),[])
-  useEffect(()=>{
-    if(goReview&&!publishing&&!dirty&&!pending){
-      setGoReview(null)
-      router.visit(goReview)
-    }
-  },[goReview,publishing,dirty,pending])
   function change<K extends keyof Draft>(field:K,value:Draft[K]){memory.discard.current=false;setDraft(d=>({...d,[field]:value}));setDirty(true)}
   function changeTitle(value:string){
     memory.discard.current=false
@@ -289,104 +269,55 @@ function Editor({p,t}:RequestProps){
     return null
   }
   async function reconcile(){if(!pending)return;setBusy(true);try{const receipt=await request<Receipt|null>(action(ctx,'content-receipt',{op:pending.operation_id}),ctx);if(!alive.current)return;if(receipt)await acknowledge(receipt,pending,restoreSource);else setMessage('save_uncertain')}catch(error){if(alive.current)setMessage(failureMessage(error,'save_uncertain'))}finally{if(alive.current)setBusy(false)}}
-  async function preparePublication(){
+  async function publish(){
     if(publishingRef.current)return
-    publishingRef.current=true;setPublishing(true);setSelectionUncertain(false);setMessage('')
-    try {
-      let revision=confirmed
-      if(dirty||!revision){
-        const receipt=await send({...draft,operation_id:crypto.randomUUID()},null)
-        if(!receipt||!alive.current)return
-        revision=receipt.revision_id
-        invalidateObservation()
-      }
-      if(!revision)return
-      const exact=await request<Revision>(action(ctx,'content-revision',{content:draft.content_id,revision}),ctx)
-      if(!alive.current)return
-      if(exact.content_id!==draft.content_id||exact.revision_id!==revision||exact.document_error)throw new Error('unexpected_revision')
-      acceptObservation(exact)
-      const review=await request<Review>(action(ctx,'publication-review',{content:exact.content_id}),ctx)
-      if(alive.current){
-        const observed=review.focused_content
-        if(observed&&observed.content_id!==exact.content_id)throw new Error('unexpected_publication_focus')
-        const publication=observed?{active_revision:observed.active_revision,intended_revision:observed.intended_revision,active_route:observed.active_route}:unpublishedContent
-        acceptObservation({...exact,publication})
-        const saved={...exact,publication}
-        const selected=publication.intended_revision===revision
-        const single=singleRevision(review,saved,selected)&&!readPublicationRecovery(publicationRecoveryKey(ctx))
-        if(selected&&!single){
-          setGoReview(address(ctx,{view:'publication',content:exact.content_id,revision}))
-          return
-        }
-        setPublicationReview({saved,review,single})
-      }
-    }catch(error){if(alive.current)setMessage(failureMessage(error,'publication_review_required'))}
-    finally{publishingRef.current=false;if(alive.current)setPublishing(false)}
-  }
-  async function confirmPublication(){
-    if(!publicationReview||publishingRef.current)return
-    const exact=publicationReview
-    let selected=false
-    publishingRef.current=true;setPublishing(true);setMessage('');setSelectionUncertain(true)
+    publishingRef.current=true;setPublishing(true);setMessage('')
+    let operation=retry
+    let sent=false
     try{
-      const {saved,review}=exact
-      const content=saved.content_id,revision=saved.revision_id
-      const destination=address(ctx,{view:'publication',content,revision})
-      const intent=saved.publication.intended_revision===revision?review.intent_version:await selectIntent(ctx,review,content,revision)
-      if(!alive.current)return
-      selected=true
-      acceptObservation({...saved,publication:{...saved.publication,intended_revision:revision}})
-      setPublicationReview(null);setMessage('publication_intent_saved')
-      setSelectionUncertain(false)
-      if(!exact.single){setGoReview(destination);return}
-      const next=await request<Review>(action(ctx,'publication-review',{content}),ctx)
-      if(!alive.current)return
-      const key=publicationRecoveryKey(ctx)
-      if(next.intent_version!==intent||next.active_generation!==review.active_generation||
-        next.dependency_digest!==review.dependency_digest||next.public_address!==review.public_address||
-        !singleRevision(next,saved,true)||readPublicationRecovery(key)){
-        setGoReview(destination);return
-      }
-      const operation=applyRequest(next)
-      // Fall back to the full workspace if reload-safe recovery is unavailable.
-      try{
-        sessionStorage.setItem(key,JSON.stringify(operation))
-        if(readPublicationRecovery(key)?.operation_id!==operation.operation_id){setGoReview(destination);return}
-      }
-      catch{setGoReview(destination);return}
-      try{
-        const result=await request<{operation_id:string;state:string}>(action(ctx,'publication-apply'),ctx,operation)
-        if(result.operation_id!==operation.operation_id)throw new Error('unknown_publication')
-        if(['confirmed','stale','not_started'].includes(result.state)){
-          clearPublicationRecovery(key,operation)
-          if(!alive.current)return
-          if(result.state==='confirmed'){
-            setMessage('publication_confirmed')
-            await refreshObservation(content,true)
-            return
-          }
+      if(!operation){
+        let revision=confirmed
+        if(dirty||!revision){
+          const receipt=await send({...draft,operation_id:crypto.randomUUID()},null)
+          if(!receipt||!alive.current)return
+          revision=receipt.revision_id
+          invalidateObservation()
         }
-      }catch(error){
-        if(known(error))clearPublicationRecovery(key,operation)
-        if(alive.current)setMessage(failureMessage(error,'publication_uncertain'))
+        if(!revision)return
+        const review=await request<Omit<ApplyIntent,'operation_id'|'direct'>>(action(ctx,'publication-direct-review'),ctx)
+        if(!alive.current)return
+        if(readPublicationRecovery(recoveryKey)){setMessage('editor_pending_request');return}
+        operation={operation_id:crypto.randomUUID(),expected_intent:review.expected_intent,expected_generation:review.expected_generation,expected_dependencies:review.expected_dependencies,direct:{content_id:draft.content_id,revision_id:revision}}
       }
-      if(alive.current)setGoReview(destination)
+      const exact=operation
+      const result=await request<{operation_id:string;state:string}>(action(ctx,'publication-apply'),ctx,exact,()=>{
+        if(!alive.current)return false
+        const prior=readPublicationRecovery(recoveryKey)
+        if(prior&&prior.operation_id!==exact.operation_id)return false
+        setRetry(exact)
+        try{sessionStorage.setItem(recoveryKey,JSON.stringify(exact))}catch{/* retain in this mounted editor */}
+        sent=true
+        return true
+      })
+      if(result.operation_id!==exact.operation_id||!['confirmed','stale','not_started'].includes(result.state))throw new Error('unknown_publication')
+      clearPublicationRecovery(recoveryKey,exact)
+      if(!alive.current)return
+      setRetry(null)
+      setMessage(result.state==='confirmed'?'publication_confirmed':'editor_publish_changed')
+      await refreshObservation(draft.content_id,true)
     }catch(error){
-      if(alive.current){
-        setPublicationReview(null)
-        if(selected)setGoReview(address(ctx,{view:'publication',content:exact.saved.content_id,revision:exact.saved.revision_id}))
-        else{invalidateObservation();setSelectionUncertain(true)}
-        setMessage(failureMessage(error,'publication_review_required'))
-      }
+      const rejected=known(error)&&!retry
+      if(operation&&rejected&&sent)clearPublicationRecovery(recoveryKey,operation)
+      if(!alive.current)return
+      if(rejected)setRetry(null)
+      setMessage(failureMessage(error,rejected?'editor_publish_changed':sent||retry?'publication_uncertain':'editor_observation_unavailable'))
+      if(rejected)await refreshObservation(draft.content_id,true)
     }finally{publishingRef.current=false;if(alive.current)setPublishing(false)}
   }
   const canSave=ctx.can_edit&&!historical&&!invalid&&!locked&&!conflicted&&!busy&&!pending&&!publishing&&!!draft.title.trim()&&!!draft.route
   const selectionAlreadySaved=!!publication?.intended_revision&&publication.intended_revision!==publication.active_revision
-  const alreadySelected=!dirty&&!pending&&!publishing&&!busy&&!!confirmed&&publication?.intended_revision===confirmed&&!selectionUncertain
-  const quick=publicationReview?.single
-  const updating=!!publicationReview?.saved.publication.active_revision
-  const publishLabel=publication?.active_revision?'editor_update':!publication&&confirmed?'review_publication':'editor_publish'
-  const reviewLink=address(ctx,{view:'publication',content:draft.content_id,revision:selectionUncertain?confirmed:publication?.intended_revision||confirmed})
+  const publishLabel=publication?.active_revision?'editor_update':'editor_publish'
+  const reviewLink=address(ctx,{view:'publication',content:draft.content_id,revision:publication?.intended_revision||confirmed})
   const newerHead=!!currentObservation&&!!confirmed&&currentObservation.head_revision!==draft.expected_head
   const stateLabel=historical?'saved_revision':!confirmed?'editor_new_draft':publication?.active_revision===confirmed?'published':'editor_saved_draft'
   const suggestedSlug=suggestSlug(draft.title)
@@ -402,7 +333,7 @@ function Editor({p,t}:RequestProps){
         {ctx.can_read&&(!confirmed&&canSave?<button className={secondary} type="button" onClick={async()=>{if(await send({...draft,operation_id:crypto.randomUUID()},null)&&alive.current)setPreviewReady(true)}}><Eye size={16} aria-hidden="true"/>{t('editor_save_preview')}</button>:confirmed?<a className={secondary} target="_blank" rel="noopener" title={t('preview_saved')} href={action(ctx,'content-preview',{content:draft.content_id,revision:confirmed})}>
           <Eye size={16} aria-hidden="true"/>{t('preview_content')}
         </a>:<button className={secondary} type="button" disabled title={t('editor_preview_after_save')}><Eye size={16} aria-hidden="true"/>{t('preview_content')}</button>)}
-        {ctx.can_publish&&!historical&&!invalid&&(alreadySelected&&(!selectionAlreadySaved||!canSave)?<Link className={primary} href={reviewLink}><Send size={16} aria-hidden="true"/>{t('review_publication')}</Link>:<button type="button" className={primary} disabled={!canSave} onClick={()=>void preparePublication()}><Send size={16} aria-hidden="true"/>{t(publishing?'editor_preparing_publication':publishLabel)}</button>)}
+        {ctx.can_publish&&!historical&&!invalid&&<button type="button" className={primary} disabled={retry?busy||publishing:!canSave||(!dirty&&!!confirmed&&publication?.active_revision===confirmed)} onClick={()=>void publish()}><Send size={16} aria-hidden="true"/>{t(publishing?'editor_preparing_publication':retry?'retry_exact':publishLabel)}</button>}
       </div>
     </div>
     {upload&&(!picker||!editable)&&ctx.can_media&&<div className="admin-notice admin-notice-warning">{t(upload.prepare?'media_preparation_failed':'upload_uncertain')} <button type="button" className="admin-text-link" disabled={!editable} onClick={()=>setPicker(true)}>{t('media_resume_upload')}</button></div>}
@@ -423,23 +354,11 @@ function Editor({p,t}:RequestProps){
     {message==='publication_confirmed'&&<a className="admin-text-link" href={ctx.public_address} target="_blank" rel="noopener noreferrer">{t('nav_view_site')}</a>}
     {saveDiagnostic&&<details className="admin-notice"><summary className="cursor-pointer font-medium">{t('details')}</summary><p className="break-all pt-2" dir="auto">{t(saveDiagnostic)}</p></details>}
     {pending&&<div className={panel+' space-y-2'}><p className="text-sm">{t('uncertain_help')}</p><details><summary className="cursor-pointer text-sm">{t('details')}</summary><p className="break-all text-xs" dir="ltr">{pending.operation_id}</p></details><div className="flex flex-wrap gap-2"><button className={secondary} disabled={busy} onClick={()=>void reconcile()}>{t('inspect_receipt')}</button><button className={primary} disabled={busy} onClick={()=>void send(pending)}>{t('retry_exact')}</button></div></div>}
-    {ctx.can_publish&&(!alreadySelected||historical||invalid)&&(selectionAlreadySaved||selectionUncertain)&&<div className="admin-notice flex flex-wrap items-center justify-between gap-3">
-      <p>{t(selectionUncertain?'editor_selection_unconfirmed':'editor_selected_pending')}</p><Link className={primary} href={reviewLink}>{t('review_publication')}</Link>
+    {ctx.can_publish&&selectionAlreadySaved&&<div className="admin-notice flex flex-wrap items-center justify-between gap-3">
+      <p>{t('editor_selected_pending')}</p><Link className={primary} href={reviewLink}>{t('review_publication')}</Link>
     </div>}
     {historical&&<p className="admin-notice">{t('historical_revision')}</p>}
     {locked&&<p role="alert" className="admin-notice admin-notice-warning">{t('document_locked')}</p>}
-    {publicationReview&&<ReviewDialog title={t(quick?(updating?'editor_update':'editor_publish'):'editor_review_selection')} busy={publishing} close={()=>setPublicationReview(null)}>
-      <p className="admin-muted text-sm">{t(quick?(publicationReview.review.active_generation?'editor_only_revision':'editor_first_revision'):'editor_select_explanation')}</p>
-      <div className="admin-notice space-y-2"><p className="font-semibold break-words" dir="auto">{publicationReview.saved.title}</p>
-        <p className="text-xs admin-muted">{t('editor_saved_at')} <time dateTime={publicationReview.saved.created_at}>{formattedDate(publicationReview.saved.created_at,p.locale)}</time></p>
-        {publicationReview.saved.publication.active_route&&<div><p className="text-xs admin-muted">{t('editor_current_public_address')}</p><p className="break-all text-sm" dir="ltr">{publicationReview.review.confirmed_public_address?new URL(publicationReview.review.confirmed_public_address).origin+publicationReview.saved.publication.active_route:publicationReview.saved.publication.active_route}</p></div>}
-        <p className="text-xs admin-muted">{t('editor_proposed_public_address')}</p>
-        <p className="break-all text-sm" dir="ltr">{publicUrl(publicationReview.review.public_address,publicationReview.saved.route)}</p>
-        {quick&&<p className="text-xs admin-muted break-all">{t('overview_recorded_generation')} · <bdi>{publicationReview.review.active_generation||t('not_published')}</bdi></p>}
-        <details><summary className="cursor-pointer text-xs">{t('saved_revision')}</summary><bdi className="break-all text-xs">{publicationReview.saved.revision_id}</bdi></details>
-      </div>
-      <div className="admin-actions justify-end"><button type="button" className={secondary} autoFocus disabled={publishing} onClick={()=>setPublicationReview(null)}>{t('editor_cancel')}</button><button type="button" className={primary} disabled={publishing} onClick={()=>void confirmPublication()}>{t(quick?(updating?'editor_update_now':'editor_publish_now'):'editor_select_for_review')}</button></div>
-    </ReviewDialog>}
     {current&&<section className={panel+' space-y-3'}><h2 className="font-semibold">{t('compare_current')}</h2><p className="admin-muted text-sm">{t('editor_saved_at')} <time dateTime={current.created_at}>{formattedDate(current.created_at,p.locale)}</time></p><details><summary className="cursor-pointer text-sm">{t('details')}</summary><p className="text-xs break-all"><bdi>{current.revision_id}</bdi> · <bdi>{current.actor_key}</bdi></p></details><Comparison p={p} t={t} left={draft} right={current} leftRevision={dirty?null:confirmed}/><div className="flex flex-wrap gap-2">{ctx.can_edit&&<button className={secondary} disabled={busy||!!pending} onClick={()=>useCurrent(false)}>{t('use_current')}</button>}{ctx.can_edit&&!historical&&conflicted&&!current.document_error&&<button className={secondary} disabled={busy||!!pending||locked} onClick={()=>useCurrent(true)}>{t('reconcile_manually')}</button>}{ctx.can_edit&&historical&&!dirty&&!invalid&&!locked&&confirmed&&current.revision_id!==confirmed&&<button className={primary} disabled={busy||!!pending} onClick={()=>{if(window.confirm(t('restore_confirm')))void send({...draft,expected_head:current.revision_id,operation_id:crypto.randomUUID()},confirmed)}}>{t('restore_revision')}</button>}<button className={secondary} onClick={()=>setCurrent(null)}>{t('close')}</button></div></section>}
     <div className="admin-editor-grid">
       {invalid?<section className={panel+' space-y-2'}><p role="alert">{t('unsupported_document')}</p><textarea className={input+' min-h-64 font-mono'} dir="ltr" readOnly value={JSON.stringify(draft.document,null,2)} aria-label={t('retained_document')}/></section>:

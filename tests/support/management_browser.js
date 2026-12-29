@@ -1114,50 +1114,32 @@ async function checkEditorialBrowser(page, context) {
     // receipt must now reveal the current observation, not a permanent
     // history-refresh placeholder.
     await page.locator(".admin-editor-details").getByText("Draft",{exact:true}).waitFor();
-    await button("Publish").click();
-    const selectionDialog=page.getByRole("dialog",{name:/^(Publish your saved revision|Publish|Update)$/});
-    // Exercise full review when dependencies drift between selection and apply.
-    // Only the post-selection read is intercepted. All mutations hit the real service.
-    const selectForReview=async()=>{
-        const select=selectionDialog.getByRole("button",{name:"Select and review",exact:true});
-        if(await select.isVisible()){await select.click();return}
-        const read=url=>url.searchParams.get("action")==="publication-review";
-        await page.route(read,async route=>{
-            const response=await route.fetch();
-            const value=await response.json();
-            await route.fulfill({response,json:{...value,dependency_digest:"changed-after-confirmation"}});
-        },{times:1});
-        await selectionDialog.locator(".admin-primary").click();
+    const direct=async label=>{
+        const here=page.url();
+        await doc.evaluate(el=>window.directEditor=el);
+        const done=page.waitForResponse(r=>new URL(r.url()).searchParams.get("action")==="publication-apply");
+        await button(label).click();
+        const response=await done;
+        check(response.ok(),"direct status "+response.status());
+        const request=JSON.parse(response.request().postDataJSON().draft_json);
+        check(request.direct.content_id===exactSave.content_id,"only this content");
+        await status("Generation activation confirmed.");
+        check(page.url()===here&&await doc.evaluate(el=>el===window.directEditor),"publish in place");
+        check(!await page.locator('dialog[open]').count(),"no confirmation");
+        return request;
     };
-    await selectionDialog.waitFor();
-    if(evidence)await page.screenshot({path:evidence+"/editor-select.jpg",type:"jpeg",quality:76});
-    await selectionDialog.getByRole("button",{name:"Cancel",exact:true}).click();
-    const afterCancel=await readReview(exactSave.content_id);
-    check(afterCancel.intent_version===beforeSelection.intent_version&&afterCancel.active_generation===beforeSelection.active_generation,"Cancel does not select or publish");
     await page.getByLabel("Summary",{exact:true}).fill("Edited description before publication");
-    await button("Publish").click();
-    await selectionDialog.waitFor();
+    const initialDirect=await direct("Publish");
     const chosenRevision=new URL(await page.locator("a[href*='action=content-preview']").first().getAttribute("href")).searchParams.get("revision");
     check(chosenRevision!==new URL(preview).searchParams.get("revision"),"Publish saves unsaved changes as a new exact revision");
-    await selectForReview();
-    await page.getByRole("heading",{name:"Publication",exact:true}).waitFor();
-    await status("The selected revision is pending publication.");
-    const selected=await readReview(exactSave.content_id);
-    check(selected.focused_content?.intended_revision===chosenRevision&&selected.active_generation===beforeSelection.active_generation,"Selection chooses saved receipt without activating a generation");
-    if(evidence)await page.screenshot({path:evidence+"/publication-review.jpg",type:"jpeg",quality:76});
-    await page.goBack();
-    await doc.waitFor();
+    check(initialDirect.direct.revision_id===chosenRevision,"saved exact head");
     const actions=page.locator(".admin-editor-details");
-    await actions.getByText("Publication pending",{exact:true}).waitFor();
-    check(new URL(await link("Preview").getAttribute("href")).searchParams.get("revision")===chosenRevision,"History preserves exact saved revision after selection");
-    await page.goForward();
-    await status("The selected revision is pending publication.");
-    check((await readReview(exactSave.content_id)).active_generation===beforeSelection.active_generation,"Back/Forward does not publish selection");
-    await page.getByRole("button",{name:/^(Publish now|Update now|Publish all reviewed changes)$/}).click();
-    await page.locator("dialog[open] .admin-primary").click();
-    await status("Generation activation confirmed.");
     const published=await readReview(exactSave.content_id);
     check(published.focused_content.active_revision===chosenRevision,"Explicit apply activates chosen revision");
+    check(published.active_generation!==beforeSelection.active_generation,"direct activation");
+    await actions.getByText("Published",{exact:true}).waitFor();
+    await link("Posts").click();
+    await link("Browser editorial fixture").waitFor();
     const observationRead=url=>url.searchParams.get("action")==="content-observation";
     await page.route(observationRead,route=>route.abort("internetdisconnected"));
     await page.goBack();
@@ -1174,36 +1156,42 @@ async function checkEditorialBrowser(page, context) {
     await actions.getByText("Published",{exact:true}).waitFor();
     check(await doc.evaluate(el=>el===window.achrixHistoryEditor),"Refresh reconciles without remounting editor");
     check(await page.getByText("The selected revision is pending publication.",{exact:false}).count()===0,"No stale selected-pending notice after activation");
-    await page.goForward();
-    await status("The requested revision is already recorded as active.");
-    check(await page.getByText("The selected revision is pending publication.",{exact:false}).count()===0,"Forward review reconciles active generation");
-    console.log("PASS: history selection, activated revision, failed observation recovery and exact editor/preview preservation");
+    console.log("PASS: direct activation, failed history observation and exact editor/preview preservation");
     await link("Pages").click();
     await link("New page").click();
     await doc.waitFor();
     await page.getByLabel("Title",{exact:true}).fill("Browser review scope page");
     await page.getByLabel("Permalink",{exact:true}).fill("browser-review-scope/page");
     await doc.fill("A separately selected page");
-    await button("Publish").click();
-    await selectionDialog.waitFor();
-    await selectForReview();
-    await page.getByRole("heading",{name:"Publication",exact:true}).waitFor();
-    const pageContent=new URL(page.url()).searchParams.get("content");
-    check(!!pageContent,"Page selection carries exact navigation context");
+    const queue=async()=>{
+       await button("Save draft").click();
+       await status("Draft revision saved.");
+       const req=page.waitForRequest(r=>new URL(r.url()).searchParams.get("action")==="publication-select");
+       await button("Select saved revision").click();
+       const selected=JSON.parse((await req).postDataJSON().draft_json);
+       await page.getByText(/Publication intent saved/).first().waitFor();
+       return selected.content_id;
+    }
+    const pageContent=await queue();
     await link("Posts").click();
     await link("Browser editorial fixture").click();
     await doc.waitFor();
     await page.getByLabel("Summary",{exact:true}).fill("Updated alongside reviewed page");
-    await button("Update").click();
-    await selectionDialog.waitFor();
-    await selectForReview();
+    const updated=await direct("Update");
+    const waiting=await readReview(pageContent);
+    check(waiting.pending_count===1&&waiting.focused_content.active_revision===null&&waiting.focused_content.intended_revision,"sibling stays queued");
+    const changed=await readReview(exactSave.content_id);
+    check(changed.focused_content.active_revision===updated.direct.revision_id,"post live independently");
+    await page.getByLabel("Summary",{exact:true}).fill("Queue a separate batch update");
+    await queue();
+    await link("Review publication").first().click();
     await page.getByRole("heading",{name:"Publication",exact:true}).waitFor();
     const multi=await readReview(exactSave.content_id);
     check(multi.pending_count===2,"Site-wide review includes both explicit selections");
     await button("Publish all reviewed changes").waitFor();
     await button("Publish all reviewed changes").click();
     await page.getByRole("dialog").getByRole("button",{name:"Cancel",exact:true}).click();
-    check((await readReview(exactSave.content_id)).active_generation===published.active_generation,"Declining site-wide apply preserves generation");
+    check((await readReview(exactSave.content_id)).active_generation===changed.active_generation,"Declining site-wide apply preserves generation");
     await button("Publish all reviewed changes").click();
     await page.locator("dialog[open] .admin-primary").click();
     await status("Generation activation confirmed.");
@@ -1212,11 +1200,7 @@ async function checkEditorialBrowser(page, context) {
     await link("Browser editorial fixture").click();
     await doc.waitFor();
     await page.getByLabel("Summary",{exact:true}).fill("Single content update");
-    await button("Update").click();
-    await selectionDialog.waitFor();
-    await selectionDialog.getByRole("button",{name:"Update now",exact:true}).waitFor();
-    check((await readReview(exactSave.content_id)).pending_count===0,"Opening a quick update must not select content");
-    const exactApply=await interrupted("publication-apply",()=>page.locator("dialog[open] .admin-primary").click());
+    const exactApply=await interrupted("publication-apply",()=>button("Update").click());
     page.once("dialog",dialog=>dialog.accept());
     await page.reload();
     await button("Retry exact request").waitFor();
@@ -1225,7 +1209,7 @@ async function checkEditorialBrowser(page, context) {
     check(JSON.stringify(JSON.parse((await retry).postDataJSON().draft_json))===JSON.stringify(exactApply),"Publication remount must retry the exact request");
     await status("Generation activation confirmed.");
     check(await page.evaluate(()=>!Object.keys(sessionStorage).some(k=>k.startsWith('["achrix.publication",'))),"Terminal receipt cleared only the scoped publication intent");
-    console.log("PASS: exact editorial selection, cancelled review, saved dirty publication, multi-content scope and single update");
+    console.log("PASS: direct Publish/Update, queued sibling isolation, reviewed batch and exact retry");
     await link("Posts").click();
     await page.getByRole("link",{name:"Browser editorial fixture",exact:true}).waitFor();
     console.log("PASS: actual Chromium editorial and Media journey, mixed-direction mobile content, exact receipt recovery and private preview, explicit publication with lost acknowledgement and reload");
