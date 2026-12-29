@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MPL-2.0
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import {assign,assignmentRows,primaryCategory,sameAssignments} from './term-selection.ts'
+import {assign,assignmentRows,editAssignments,primaryCategory,sameAssignments} from './term-selection.ts'
 
 test('editing categories preserves tags and does not mutate prior revisions',()=>{
   const saved=[{term_id:'one',is_primary:true},{term_id:'tag',is_primary:false}]
@@ -41,4 +41,19 @@ test('incomplete or cyclic lookups do not silently discard selections',async()=>
   const load=async()=>({items:[{term_id:'old',retired:true,replacement_id:'old'}],next:null})
   await assert.rejects(assignmentRows(saved,load,true),/invalid_replacement/)
   assert.deepEqual((await assignmentRows(saved,load,false)).selection,saved)
+})
+
+test('unrelated tag edits keep the original primary before and after a reviewed merge',async()=>{
+  const saved=[{term_id:'a',is_primary:true}]
+  for(const replacement of [null,'b']){
+    for(const pending of [true,false]){
+      const load=async ids=>({items:ids.map(term_id=>({term_id,retired:term_id==='a',
+        replacement_id:term_id==='a'?replacement:null,active_revision:pending?'previous':'head',head_revision:'head'})),next:null})
+      const {selection,targets}=await assignmentRows(saved,load,true)
+      assert.equal(selection[0]?.term_id,pending?'a':replacement??undefined)
+      const next=editAssignments(saved,targets,assign(selection,'tag',true))
+      assert.deepEqual(next,[...(pending||replacement?saved:[]),{term_id:'tag',is_primary:false}])
+      assert.deepEqual(editAssignments(saved,targets,[]),[])
+    }
+  }
 })

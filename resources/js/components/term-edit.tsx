@@ -111,7 +111,7 @@ export function TermForm({kind,existing,initialName='',close,saved,...p}:FormPro
 }
 
 type Review={
-  conditions:object;taxonomy_digest:string
+  conditions:object;taxonomy_digest:string;conflicts:{term_id:string;path:string}[]
   changes:(Pick<Term,'term_id'|'kind'|'name'|'slug'|'parent_id'|'retired'|'replacement_id'|'noindex'|'description'|'seo_title'|'seo_description'|'image_revision'> & {revision_id:string})[]
 }
 type Applied={operation_id:string;generation:string;state:string}
@@ -155,6 +155,9 @@ export function TermPublication({ctx,t,close,applied}:Context&{close:()=>void;ap
   return <ReviewDialog title={t('tax_review')} close={leave} busy={busy}>
     {review&&<div className="space-y-3 text-sm [overflow-wrap:anywhere]">
       <p>{t(review.changes.length?'tax_review_help':'tax_no_changes')}</p>
+      {review.conflicts.map(({term_id,path})=><p role="alert" key={term_id} className="admin-notice admin-notice-warning">
+        <bdi>{review.changes.find(row=>row.term_id===term_id)?.name}</bdi> · <bdi dir="ltr">{displaySlug(path)}</bdi> · {t('tax_route_conflict')}
+      </p>)}
       {review.changes.map(item=><details key={item.term_id} className="space-y-1">
         <summary className="cursor-pointer"><bdi>{item.name}</bdi> · {t(item.kind==='tag'?'tags':'categories')} · {t(item.retired?'tax_retired':item.noindex?'tax_noindex':'tax_index')}</summary>
         <p dir="ltr">/{displaySlug(item.slug)}</p>
@@ -171,7 +174,7 @@ export function TermPublication({ctx,t,close,applied}:Context&{close:()=>void;ap
     <div className="admin-actions justify-end">
       <button type="button" className={secondary} disabled={busy} onClick={leave}>{t('close')}</button>
       {!review&&!busy&&<button type="button" className={primary} onClick={()=>void refresh()}>{t('refresh_review')}</button>}
-      {!!review?.changes.length&&<button type="button" className={primary} disabled={busy} onClick={()=>void apply()}>{t(pending?'retry_exact':'tax_publish')}</button>}
+      {!!review?.changes.length&&!review.conflicts.length&&<button type="button" className={primary} disabled={busy} onClick={()=>void apply()}>{t(pending?'retry_exact':'tax_publish')}</button>}
     </div>
   </ReviewDialog>
 }

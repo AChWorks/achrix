@@ -3,7 +3,7 @@
 const {randomUUID}=require('node:crypto')
 const assert=require('node:assert/strict')
 
-module.exports=async function panel({page,base,selected,network,button}){
+module.exports=async function panel({page,base,selected,network,button,admin}){
   assert.equal(process.env.ACHRIX_TEST_POSTGRES,'1')
   assert.match(base,/^https:\/\/(localhost|127\.0\.0\.1):\d+\/(team|control)$/)
   const suffix=randomUUID().slice(0,8)
@@ -63,9 +63,10 @@ module.exports=async function panel({page,base,selected,network,button}){
   await save()
   await publish()
   await page.getByRole('button',{name:'Remove · '+tag,exact:true}).waitFor()
-  const saving=page.waitForResponse(r=>new URL(r.url()).searchParams.get('action')==='content-save')
-  await button('Publish').click()
-  const response=await saving
+  const [response]=await Promise.all([
+    page.waitForResponse(r=>new URL(r.url()).searchParams.get('action')==='content-save'),
+    button('Publish').click()
+  ])
   assert.equal(response.status(),200)
   const payload=JSON.parse(response.request().postDataJSON().draft_json)
   assert.equal(payload.terms.length,2)
@@ -84,5 +85,51 @@ module.exports=async function panel({page,base,selected,network,button}){
   await button('Close').click()
   await go('tags')
   await button(tag).waitFor()
+  const term=(op,body)=>admin('taxonomy/taxonomy_'+op,body)
+  const activate=async()=>{
+    const r=await term('publish_review',{})
+    assert.deepEqual(r.conflicts,[])
+    const result=await term('publish',{operation_id:randomUUID(),conditions:r.conditions,taxonomy_digest:r.taxonomy_digest})
+    assert.equal(result.state,'confirmed')
+  }
+  const twin=await term('save',{operation_id:randomUUID(),term_id:randomUUID(),kind:'category',name:edited,slug:'other-'+suffix})
+  const extra='Additional '+suffix
+  await term('save',{operation_id:randomUUID(),term_id:randomUUID(),kind:'tag',name:extra,slug:'extra-'+suffix})
+  await activate()
+  await go('posts&content='+content)
+  await button('Choose categories').click()
+  const check=slug=>page.locator('.tax-options label').filter({hasText:slug}).getByRole('checkbox').click()
+  const original=edited+' · /reading/'+suffix,other=edited+' · /other-'+suffix
+  await check('/other-'+suffix)
+  await primary.selectOption({label:other})
+  assert.equal(await primary.inputValue(),twin.term_id)
+  await button('Remove · '+original).click()
+  await expand()
+  await check('/reading/'+suffix)
+  await primary.selectOption({label:original})
+  await button('Remove · '+other).click()
+  assert.equal(await primary.inputValue(),categoryId)
+  const current=await term('open',{term_id:categoryId})
+  await term(network?'merge':'delete',{operation_id:randomUUID(),term_id:categoryId,expected_head:current.head_revision,
+    ...(network?{replacement_id:twin.term_id}:{})})
+  await go('posts&content='+content)
+  await button('Choose tags').click()
+  await check('/extra-'+suffix)
+  const [savedAgain]=await Promise.all([
+    page.waitForResponse(r=>new URL(r.url()).searchParams.get('action')==='content-save'),
+    button('Update').click()
+  ])
+  assert.equal(savedAgain.status(),200)
+  const changed=JSON.parse(savedAgain.request().postDataJSON().draft_json)
+  assert.equal(changed.terms.length,3)
+  assert.deepEqual(changed.terms.filter(t=>t.is_primary),[{term_id:categoryId,is_primary:true}])
+  await page.getByText('Generation activation confirmed.',{exact:true}).waitFor()
+  assert.equal((await term('open',{term_id:categoryId})).active_revision,current.active_revision)
+  await activate()
+  await go('posts&content='+content)
+  await button('Remove · '+extra).waitFor()
+  if(network)assert.equal(await primary.inputValue(),twin.term_id)
+  else assert.equal(await primary.count(),0)
+  console.log('PASS: identical names and independent post edits across pending '+(network?'merge':'retirement'))
   console.log('PASS: '+(network?'Control':'Direct')+' panel nested categories, aliases, primary, quick tag, publication and related posts')
 }

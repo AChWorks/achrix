@@ -3,7 +3,7 @@ import {useEffect,useState} from 'react'
 import {Plus,X} from 'lucide-react'
 import {Browse,TermName,displaySlug,operation,failure,type Kind,type Term,type Context} from './taxonomy'
 import {TermForm,TermPublication} from './term-edit'
-import {assign,assignmentRows,primaryCategory,type Assignment} from './term-selection'
+import {assign,assignmentRows,editAssignments,primaryCategory,type Assignment} from './term-selection'
 
 type Props=Context&{value:Assignment[];change:(value:Assignment[])=>void;editable:boolean}
 
@@ -17,7 +17,7 @@ export function PostTerms({value,change,editable,...p}:Props){
   const {ctx,t}=p
   const [form,setForm]=useState<Kind|null>(null),[review,setReview]=useState(false)
   const [refresh,setRefresh]=useState(0),[expanded,setExpanded]=useState<Kind|null>(null)
-  const [resolved,setResolved]=useState<{key:string;items:Term[];selection:Assignment[]}|null>(null)
+  const [resolved,setResolved]=useState<{key:string;items:Term[];selection:Assignment[];targets:Map<string,string|null>}|null>(null)
   const [error,setError]=useState('')
   const identity=(terms:Assignment[])=>JSON.stringify([ctx.site,ctx.actor_key,terms,refresh])
   const key=identity(value)
@@ -37,17 +37,24 @@ export function PostTerms({value,change,editable,...p}:Props){
   },[key])
   if(error)return <p role="alert" className="text-sm">{t(error)} <button type="button" className="admin-text-link" onClick={()=>setRefresh(v=>v+1)}>{t('tax_retry')}</button></p>
   if(!resolved||resolved.key!==key)return <p role="status" className="admin-muted text-xs">{t('loading_editorial')}</p>
-  const {items,selection}=resolved
+  const {items,selection,targets}=resolved
   function update(next:Assignment[],added?:Term){
     const members=added?[...items,added]:items
     const selected=new Set(next.map(link=>link.term_id))
-    setResolved({key:identity(next),items:members.filter(item=>selected.has(item.term_id)),selection:next})
-    change(next)
+    const updated=editAssignments(value,targets,next)
+    setResolved({key:identity(updated),items:members.filter(item=>selected.has(item.term_id)),selection:next,targets})
+    change(updated)
   }
   const pending=items.some(item=>!item.active_revision)
   return <>
     {(['category','tag'] as const).map(kind=>{
       const selected=items.filter(item=>item.kind===kind)
+      const names=new Set<string>(),duplicates=new Set<string>()
+      for(const entry of selected){
+        if(names.has(entry.name))duplicates.add(entry.name)
+        names.add(entry.name)
+      }
+      const label=(entry:Term)=>duplicates.has(entry.name)?entry.name+' · /'+displaySlug(entry.slug):entry.name
       const open=expanded===kind
       return <section className="space-y-2 text-sm" key={kind}>
         <div className="flex items-center justify-between flex-wrap gap-2">
@@ -58,9 +65,9 @@ export function PostTerms({value,change,editable,...p}:Props){
         </div>
         {selected.length?<div className="flex flex-wrap gap-1">
           {selected.map(entry=><span className="inline-flex max-w-full items-center gap-1 rounded-lg bg-slate-100 px-2 py-1 text-xs" key={entry.term_id}>
-            <bdi className="[overflow-wrap:anywhere]">{entry.name}</bdi>
-            {!entry.active_revision&&<span className="admin-muted">{t('draft')}</span>}
-            {editable&&<button type="button" className="shrink-0 p-1" aria-label={t('remove')+' · '+entry.name}
+            <bdi className="[overflow-wrap:anywhere]">{label(entry)}</bdi>
+            {entry.active_revision!==entry.head_revision&&<span className="admin-muted">{t(entry.active_revision?'pending_changes':'draft')}</span>}
+            {editable&&<button type="button" className="shrink-0 p-1" aria-label={t('remove')+' · '+label(entry)}
               onClick={()=>update(assign(selection,entry.term_id,false))}><X size={15} aria-hidden="true"/></button>}
           </span>)}
         </div>:<p className="admin-muted text-xs">{t('none')}</p>}
@@ -68,7 +75,7 @@ export function PostTerms({value,change,editable,...p}:Props){
           <select className="admin-input" value={selection.find(term=>term.is_primary)?.term_id??''} disabled={!editable}
             onChange={event=>update(primaryCategory(selection,event.target.value||null))}>
             <option value="">{t('none')}</option>
-            {selected.map(entry=><option key={entry.term_id} value={entry.term_id} dir="auto">{entry.name}</option>)}
+            {selected.map(entry=><option key={entry.term_id} value={entry.term_id} dir="auto">{label(entry)}</option>)}
           </select>
         </label>}
         {open&&editable&&<>
@@ -89,7 +96,7 @@ export function PostTerms({value,change,editable,...p}:Props){
       <p>{t('tax_pending')}</p>
       {editable&&ctx.can_taxonomy_publish&&<button type="button" className="admin-text-link" aria-haspopup="dialog" onClick={()=>setReview(true)}>{t('tax_review')}</button>}
     </div>}
-    {form&&<TermForm {...p} kind={form} close={()=>setForm(null)} saved={id=>{setForm(null);change(assign(selection,id,true))}}/>}
+    {form&&<TermForm {...p} kind={form} close={()=>setForm(null)} saved={id=>{setForm(null);change(assign(value,id,true))}}/>}
     {review&&<TermPublication {...p} close={()=>setReview(false)} applied={()=>{setReview(false);setRefresh(v=>v+1)}}/>}
   </>
 }

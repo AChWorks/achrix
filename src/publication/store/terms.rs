@@ -50,6 +50,58 @@ async fn pending(conn: &db::Connection) -> Result<Vec<PendingTerm>> {
     .await
 }
 
+#[derive(schemars::JsonSchema, Serialize, Deserialize)]
+pub(crate) struct RouteConflict {
+    term_id: String,
+    path: String,
+}
+
+// Help the operator correct conflicting slugs before activation. Final
+// route admission still verifies every staged artifact, including pagination.
+async fn route_conflicts(
+    conn: &db::Connection,
+    site: Uuid,
+    binding: &Binding,
+    settings: &Settings,
+    claims: &OriginClaims,
+    rows: &[PendingTerm],
+) -> Result<Vec<RouteConflict>> {
+    let mut proposed = BTreeMap::<String, Vec<&str>>::new();
+    for row in rows.iter().filter(|r| !r.retired) {
+        let path = archive_base(&row.kind, &row.slug, binding, settings)?;
+        proposed.entry(path).or_default().push(&row.term_id);
+    }
+    let paths = serde_json::to_value(proposed.keys().collect::<Vec<_>>())?;
+    let existing: Vec<Route> = db::query!(
+        conn,
+        "SELECT r.route,r.owner_key,r.status,r.target
+        FROM jsonb_array_elements_text({paths}::jsonb) i
+        JOIN publication_routes r ON r.route=i.value"
+    )
+    .select_as()
+    .await?;
+    let owners = existing
+        .into_iter()
+        .map(|r| (r.route, r.owner_key))
+        .collect::<BTreeMap<_, _>>();
+    let mut conflicts = Vec::new();
+    for (path, ids) in proposed {
+        let duplicate = ids.len() > 1;
+        for id in ids {
+            if duplicate
+                || owners.get(&path).is_some_and(|v| *v != owner(id, 1))
+                || verify_route(site, claims, &path).is_err()
+            {
+                conflicts.push(RouteConflict {
+                    term_id: id.to_owned(),
+                    path: path.clone(),
+                });
+            }
+        }
+    }
+    Ok(conflicts)
+}
+
 fn digest(rows: &[PendingTerm]) -> Result<String> {
     Ok(crate::digest::bytes(&serde_json::to_vec(rows)?))
 }
@@ -74,6 +126,8 @@ pub async fn taxonomy(actor: &Principal, site: Uuid, op: &str, input: Value) -> 
                 let claims=OriginClaims::load(laravel::config().section::<Topology>(),binding.origin()).await?;
                 let theme=ThemeChoice::for_revision(conn,site,s.theme_revision).await?;
                 let rows=pending(conn).await?;
+                let settings=settings::value(conn,s.settings_revision.as_deref()).await?;
+                let conflicts=route_conflicts(conn,site,&binding,&settings,&claims,&rows).await?;
                 let taxonomy_digest=digest(&rows)?;
                 let target=Direct::Taxonomy{taxonomy_digest:taxonomy_digest.clone()};
                 let conditions=Preconditions{
@@ -81,7 +135,7 @@ pub async fn taxonomy(actor: &Principal, site: Uuid, op: &str, input: Value) -> 
                     expected_generation:s.active_generation,
                     expected_dependencies:target.bind(&theme.dependency(&claims.identity()?)),
                 };
-                Ok(serde_json::json!({"conditions":conditions,"changes":rows,"taxonomy_digest":taxonomy_digest}))
+                Ok(serde_json::json!({"conditions":conditions,"changes":rows,"conflicts":conflicts,"taxonomy_digest":taxonomy_digest}))
             }).await
         }
         "taxonomy_publish" => {
@@ -150,19 +204,22 @@ struct Term {
     noindex: bool,
 }
 
+fn archive_base(kind: &str, slug: &str, binding: &Binding, settings: &Settings) -> Result<String> {
+    let prefix = if kind == "tag" {
+        &settings.tag_prefix
+    } else {
+        &settings.category_prefix
+    };
+    let route = if prefix.is_empty() {
+        format!("/{slug}")
+    } else {
+        format!("/{prefix}/{slug}")
+    };
+    Ok(editorial::canonical_at(binding, &route)?.path().to_owned())
+}
 impl Term {
     fn path(&self, binding: &Binding, settings: &Settings) -> Result<String> {
-        let prefix = if self.kind == "tag" {
-            &settings.tag_prefix
-        } else {
-            &settings.category_prefix
-        };
-        let route = if prefix.is_empty() {
-            format!("/{}", self.slug)
-        } else {
-            format!("/{prefix}/{}", self.slug)
-        };
-        Ok(editorial::canonical_at(binding, &route)?.path().to_owned())
+        archive_base(&self.kind, &self.slug, binding, settings)
     }
     fn image(&self) -> Option<MediaRef> {
         Some(MediaRef {

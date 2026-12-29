@@ -3792,8 +3792,34 @@ async fn postgres_transfer_source() -> Result<()> {
         let c = fixture_connection(app::config::topology::Scope::parse("site:10000000-0000-4000-8000-000000000002")?)?;
         c.query("SELECT s.media_id::text AS media_id,s.id::text AS source_id FROM media_sources s JOIN media_representations r ON r.source_id=s.id ORDER BY s.id LIMIT 1").select_one_as::<FixtureMedia>().await
     }).await?.expect("source fixture has prepared Media");
+    let term = Uuid::new_v4();
+    let mut head = Value::Null;
+    for slug in ["transfer-prior", "transfer-current"] {
+        let saved=editorial_action(&app,A,&signed,"taxonomy/taxonomy_save",json!({
+            "operation_id":Uuid::new_v4(),"term_id":term,"expected_head":head,"kind":"category",
+            "slug":slug,"name":"Retained taxonomy","image_id":media.media_id,"image_revision":media.source_id
+        })).await;
+        saved.assert_ok();
+        head = saved.json()["revision_id"].clone();
+        let decision = editorial_action(
+            &app,
+            A,
+            &signed,
+            "taxonomy/taxonomy_publish_review",
+            json!({}),
+        )
+        .await;
+        decision.assert_ok();
+        let reviewed = decision.json();
+        let activated=editorial_action(&app,A,&signed,"taxonomy/taxonomy_publish",json!({
+            "operation_id":Uuid::new_v4(),"conditions":reviewed["conditions"],"taxonomy_digest":reviewed["taxonomy_digest"]
+        })).await;
+        activated.assert_ok();
+        assert_eq!(activated.json()["state"], "confirmed");
+    }
     let id = Uuid::new_v4();
     let mut draft = json!({"operation_id":Uuid::new_v4(),"content_id":id,"expected_head":null,
+    "terms":[{"term_id":term,"is_primary":true}],
     "kind":"post","schema_version":1,"title":"Transfer active article",
     "description":"Retained transfer projection","route":"/transfer-old",
     "language":"en","direction":"ltr","document":{"type":"doc","content":[
@@ -3870,6 +3896,18 @@ async fn postgres_transfer_source() -> Result<()> {
     editorial_action(&app,A,&signed,"public-settings-select",json!({"revision_id":active_settings,"expected_intent":r["intent_version"],"expected_generation":r["active_generation"]})).await.assert_ok();
     apply().await;
 
+    editorial_action(
+        &app,
+        A,
+        &signed,
+        "taxonomy/taxonomy_save",
+        json!({
+            "operation_id":Uuid::new_v4(),"term_id":term,"expected_head":head,"kind":"category",
+            "slug":"pending-classification","name":"Unpublished taxonomy"
+        }),
+    )
+    .await
+    .assert_ok();
     // Pending changes use the actual domain operations, not fixture SQL.
     draft["operation_id"] = json!(Uuid::new_v4());
     draft["expected_head"] = revision;
@@ -4160,6 +4198,27 @@ async fn postgres_transferred_site() -> Result<()> {
         PathBuf::from(std::env::var("CAPTURE_PROOF").unwrap()).join("destination/publication"),
     )?;
     let generation = tree.active()?.expect("active destination generation");
+    let taxonomy = editorial_action(
+        &app,
+        destination,
+        &signed,
+        "taxonomy/taxonomy_publish_review",
+        json!({}),
+    )
+    .await;
+    taxonomy.assert_ok();
+    assert_eq!(
+        taxonomy.json()["changes"][0]["name"],
+        "Unpublished taxonomy"
+    );
+    assert!(
+        tree.artifact_path(
+            generation,
+            "/relocated/category/pending-classification",
+            "html"
+        )
+        .is_err()
+    );
     let html = std::fs::read_to_string(tree.artifact_path(
         generation,
         "/relocated/transfer-active",
@@ -4167,6 +4226,23 @@ async fn postgres_transferred_site() -> Result<()> {
     )?)?;
     assert!(html.contains("Transfer active article") && html.contains("Transfer active site"));
     assert!(html.contains("https://transfer.example.test/relocated/transfer-active"));
+    assert!(html.contains("https://transfer.example.test/relocated/category/transfer-current"));
+    let archive = std::fs::read_to_string(tree.artifact_path(
+        generation,
+        "/relocated/category/transfer-current",
+        "html",
+    )?)?;
+    assert!(
+        archive.contains("Transfer active article")
+            && archive.contains("Retained taxonomy")
+            && !archive.contains("Transfer pending")
+    );
+    assert_eq!(
+        tree.retained_artifact(generation, "/relocated/category/transfer-prior")?,
+        app::publication::tree::RetainedArtifact::Redirect(
+            "https://transfer.example.test/relocated/category/transfer-current".into()
+        )
+    );
     assert!(html.contains("https://transfer.example.test/relocated/_achrix/media/"));
     assert!(html.contains("https://transfer.example.test/relocated/_achrix/theme/"));
     assert!(!html.contains("Transfer pending"));
@@ -4380,4 +4456,79 @@ async fn postgres_transfer_executable_reader() -> Result<()> {
 #[ignore = "requires the independently registered executable destination"]
 async fn postgres_transferred_executable_site() -> Result<()> {
     transfer_executable::destination(&application()).await
+}
+
+#[laravel::test]
+#[ignore = "requires two enrolled sites in the same disposable pool"]
+async fn postgres_taxonomy_shared() -> Result<()> {
+    use uuid::Uuid;
+    assert_eq!(std::env::var("ACHRIX_TEST_MIXED").as_deref(), Ok("1"));
+    let app = application();
+    let admin = login(
+        &app,
+        CONTROL,
+        "owner",
+        "synthetic-control-password",
+        "local",
+    )
+    .await;
+    let a = format!("{CONTROL}?site={}", std::env::var("SITE_A").unwrap());
+    let b = format!("{CONTROL}?site={SITE_B}");
+    let term = Uuid::new_v4();
+    let operation = Uuid::new_v4();
+    let mut commits = Vec::new();
+    for (target, name) in [(&a, "Only A"), (&b, "Only B")] {
+        let saved=editorial_action(&app,target,&admin,"taxonomy/taxonomy_save",json!({
+            "operation_id":operation,"term_id":term,"kind":"category","name":name,"slug":"same-slug"
+        })).await;
+        saved.assert_ok();
+        commits.push(saved.json());
+        let attached=editorial_action(&app,target,&admin,"content-save",json!({
+          "operation_id":Uuid::new_v4(),"content_id":Uuid::new_v4(),"kind":"post","schema_version":1,
+          "title":name,"description":"","language":"en","direction":"ltr","route":"/same-private-post",
+          "terms":[{"term_id":term,"is_primary":true}],
+          "document":{"type":"doc","content":[{"type":"paragraph","content":[{"type":"text","text":"Draft"}]}]}
+        })).await;
+        attached.assert_ok();
+        if target == &a {
+            editorial_action(
+                &app,
+                &b,
+                &admin,
+                "taxonomy/taxonomy_open",
+                json!({"term_id":term}),
+            )
+            .await
+            .assert_status(404);
+        }
+    }
+    assert_ne!(commits[0], commits[1]);
+    for (index, (target, name)) in [(&a, "Only A"), (&b, "Only B")].into_iter().enumerate() {
+        let usage = editorial_action(
+            &app,
+            target,
+            &admin,
+            "taxonomy/taxonomy_usages",
+            json!({"term_id":term}),
+        )
+        .await;
+        usage.assert_ok();
+        let data = usage.json();
+        assert_eq!(data["items"].as_array().unwrap().len(), 1);
+        assert_eq!(data["items"][0]["title"], name);
+        let receipt = editorial_action(
+            &app,
+            target,
+            &admin,
+            "taxonomy/taxonomy_receipt",
+            json!({"operation_id":operation}),
+        )
+        .await;
+        receipt.assert_ok();
+        assert_eq!(receipt.json()["receipt"], commits[index]);
+    }
+    println!(
+        "PASS: same term, slug and operation on sibling sites keep assignments and receipts isolated"
+    );
+    Ok(())
 }

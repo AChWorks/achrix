@@ -747,6 +747,7 @@ tax_filter_posts = Filter posts
 tax_save_hint = Save changes here, then review and publish them separately.
 tax_saved = Changes saved. Review them before publishing.
 tax_pending = Publish new categories and tags before publishing this post.
+tax_route_conflict = This address is already in use or reserved. Edit the slug, then review again.
 tax_review = Review categories and tags
 tax_review_help = Publishing applies all the category and tag changes listed below. Affected posts and archives will update together.
 tax_no_changes = Categories and tags are up to date.

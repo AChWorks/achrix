@@ -270,6 +270,7 @@ struct TaxonomyReview {
     conditions: publication::Preconditions,
     taxonomy_digest: String,
     changes: Vec<activation::PendingTerm>,
+    conflicts: Vec<activation::RouteConflict>,
 }
 
 // Browser calls and delegated calls converge before authorization in the

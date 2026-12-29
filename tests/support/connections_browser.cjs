@@ -318,7 +318,7 @@ async function test(browser,network){
     console.log('PASS: interrupted activation preserves explicit Theme choices and isolates sibling edits')
     console.log('PASS: exact publication, retry and prior Theme activation keep pending content, settings and Theme separate')
     await require('./taxonomy_connections.cjs')({call,http,request,argsFor,network,draft,source,admin})
-    await require('./taxonomy_panel.cjs')({page,base,selected,network,button})
+    await require('./taxonomy_panel.cjs')({page,base,selected,network,button,admin})
     console.log('PASS: TypeScript MCP and HTTP/OpenAPI draft, replay, lookup isolation, exact head and search')
   }finally{await client.close()}
   await page.goto(network?base+'?view=settings':base)

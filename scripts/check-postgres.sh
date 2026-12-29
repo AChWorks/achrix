@@ -980,6 +980,7 @@ cargo test --locked --test web_management postgres_archive_dependencies -- --ign
 cargo test --locked --test web_management postgres_web_management -- --ignored --nocapture
 cargo test --locked --test web_management postgres_themes -- --ignored --nocapture
 cargo test --locked --test accounts postgres_oauth -- --ignored --nocapture
+cargo test --locked --test web_management postgres_taxonomy_shared -- --ignored --nocapture
 test "$(admin -At -d "${prefix}_mixed_dedicated" -c "SELECT jsonb_build_array((SELECT to_jsonb(e) FROM site_enrollments e),(SELECT to_jsonb(a) FROM account_identity a),(SELECT to_jsonb(p) FROM publication_state p),(SELECT count(*) FROM accounts),(SELECT count(*) FROM editorial_content),(SELECT count(*) FROM media_sources),(SELECT count(*) FROM themes))")" = "$dedicated_before"
 test "$(admin -At -d "${prefix}_mixed_shared" -c "SELECT count(DISTINCT site_id) FROM editorial_content")" = 2
 "$app" achrix:ready --site "$c"
