@@ -543,7 +543,7 @@ tree.mkdir(parents=True)
 for route in ('/', '/management', '/management-other', '/gone-fixture', '/redirect-fixture',
               '/invalid-directory', '/invalid-stat', '/invalid-missing-body',
               '/invalid-record', '/invalid-kind', '/invalid-svg-policy', '/invalid-redirect', '/wrong-key',
-              '/compressed-fixture'):
+              '/.well-known/oauth-protected-resource/management/api', '/compressed-fixture'):
     digest = hashlib.sha256(route.encode()).hexdigest()
     leaf = tree / digest[:2] / digest[2:4] / digest
     leaf.parent.mkdir(parents=True, exist_ok=True)
@@ -738,6 +738,13 @@ ssl_certificate "{cert}"; ssl_certificate_key "{key}"; location / {{ return 200 
                 self.assertEqual((status, data), (200, b'management:/management:https'))
                 self.assertNotIn('content-encoding', headers)
                 self.assertEqual(get('/management'), (200,b'management:/management:https'))
+                for path in ('/.well-known/oauth-authorization-server/management/oauth',
+                             '/.well-known/oauth-protected-resource/management/mcp'):
+                    self.assertEqual(get(path), (200, f'management:{path}:https'.encode()))
+                collision = '/.well-known/oauth-protected-resource/management/api'
+                self.assertEqual(get(collision), (200, f'public:{collision}'.encode()))
+                self.assertEqual(get(collision+'-other')[0], 404)
+                self.assertEqual(get('/.well-known/acme-challenge/other')[0], 404)
                 self.assertEqual(get('/management/assets'), (200,b'management:/management/assets:https'))
                 guest = ingress.probe_management(f"https://site.test:{tls}/management/guest",
                                                   connect_address="127.0.0.1", context=context)

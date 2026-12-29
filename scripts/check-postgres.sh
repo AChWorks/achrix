@@ -272,6 +272,12 @@ expect_failure() {
 ' "$scenario"
 }
 migrate() { ACHRIX_MIGRATION_TARGET="$1" "$app" migrate --force; }
+if [[ "${ACHRIX_TEST_HTTPS:-}" = connections ]]; then
+    export ACHRIX_TOPOLOGY_FILE="$work/kind.json"
+    KIND_NATIVE="$app" BCRYPT_ROUNDS=4 cargo test --locked --lib postgres_connection_setup -- --ignored --nocapture
+    bash scripts/check-management-https.sh "$app"
+    exit 0
+fi
 ACHRIX_TOPOLOGY_FILE="$work/kind.json" KIND_NATIVE="$app" BCRYPT_ROUNDS=4 cargo test --locked --lib postgres_third_kind -- --ignored --nocapture
 python3 tests/support/dedicated_placement.py "$app"
 

@@ -223,7 +223,28 @@ pub(crate) async fn dispatch_management(request: Request, next: Next) -> Result<
     if !matches!(*request.method(), Method::GET | Method::HEAD | Method::POST) {
         return Ok(next.run(request).await);
     }
-    let Some(resolved) = claims.resolve(request.path(), Channel::Management)? else {
+    let path = request.path();
+    let lookup = path
+        .strip_prefix(crate::integrations::AUTH_SERVER)
+        .or_else(|| path.strip_prefix(crate::integrations::RESOURCE))
+        .filter(|suffix| suffix.starts_with('/'))
+        .unwrap_or(path);
+    let candidate = claims.resolve(lookup, Channel::Management)?;
+    if let Some(resolved) = &candidate
+        && let Scope::Site(site) = resolved.scope
+        && let Some(endpoint) =
+            crate::integrations::endpoint(path, &resolved.binding).map(str::to_owned)
+    {
+        topology.site(site)?;
+        accounts::with_request_scope(resolved.scope);
+        return Ok(crate::integrations::serve(site, &resolved.binding, &endpoint, request).await);
+    }
+    let binding = if lookup == path {
+        candidate
+    } else {
+        claims.resolve(path, Channel::Management)?
+    };
+    let Some(resolved) = binding else {
         return Ok(next.run(request).await);
     };
     if !resolved.binding.is_address_path(request.path())? {

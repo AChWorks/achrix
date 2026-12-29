@@ -48,9 +48,10 @@ async fn address(site: Uuid) -> Result<String> {
     Ok(binding.address())
 }
 
-#[derive(Deserialize)]
+#[derive(Serialize, Deserialize, db::FromRow)]
 pub struct Client {
     pub client_id: String,
+    #[db(json)]
     pub redirect_uris: Vec<String>,
 }
 
@@ -138,7 +139,7 @@ pub async fn unregister(actor: &Principal, site: Uuid, id: &str) -> Result<()> {
         .await
 }
 
-fn identity(actor: &Principal) -> String {
+pub(crate) fn identity(actor: &Principal) -> String {
     use laravel::auth::Authenticatable;
     let (auth, revision) = (actor.auth_id(), actor.hash_revision());
     digest::bytes(format!("{auth}|{revision}|{}", actor.creation_id()).as_bytes())
@@ -150,7 +151,7 @@ fn secret() -> Result<String> {
     Ok(URL_SAFE_NO_PAD.encode(bytes))
 }
 
-#[derive(Deserialize)]
+#[derive(Serialize, Deserialize)]
 pub struct Authorization {
     pub client_id: String,
     pub redirect_uri: String,
@@ -202,6 +203,56 @@ fn verify(method: String, verifier: &str) -> Result<()> {
 
 /// Called only after interactive consent to this exact request.
 pub async fn consent(actor: &Principal, request: &Authorization) -> Result<String> {
+    let registration = review(actor, request).await?;
+    issue(actor, request, &registration).await
+}
+
+pub(crate) async fn enabled(site: Uuid) -> Result<bool> {
+    let site = site.to_string();
+    Ok(db::query!(
+        control_connection().await?,
+        "SELECT enabled FROM oauth_sites WHERE site_id={site}::uuid"
+    )
+    .scalar::<bool>()
+    .await?
+    .unwrap_or(false))
+}
+
+pub(crate) async fn settings(actor: &Principal, site: Uuid) -> Result<serde_json::Value> {
+    super::authorize_management(actor, Scope::Site(site)).await?;
+    let active = enabled(site).await?;
+    let site = site.to_string();
+    let clients=db::query!(control_connection().await?, "SELECT client_id, redirect_uris FROM oauth_clients WHERE site_id={site}::uuid ORDER BY client_id").select_as::<Client>().await?;
+    Ok(serde_json::json!({"enabled":active,"clients":clients}))
+}
+
+pub(crate) async fn review(actor: &Principal, request: &Authorization) -> Result<String> {
+    let Scope::Site(site) = actor.scope() else {
+        return Err(denied());
+    };
+    let (read, edit) = parse_scope(&request.scope)?;
+    challenge(&request.code_challenge_method, &request.code_challenge)?;
+    let address = address(site).await?;
+    if ![Channel::Api, Channel::Mcp]
+        .iter()
+        .any(|c| c.resource(&address) == request.resource)
+    {
+        return Err(invalid());
+    }
+    if (read && !actor.grants().can_read()) || (edit && !actor.grants().can_edit_draft()) {
+        return Err(denied());
+    }
+    let site = site.to_string();
+    let client = &request.client_id;
+    let redirect = &request.redirect_uri;
+    db::query!(control_connection().await?, "SELECT c.registration::text FROM oauth_clients c JOIN oauth_sites s USING(site_id) WHERE s.site_id={site}::uuid AND s.enabled AND c.client_id={client} AND jsonb_exists(c.redirect_uris,{redirect})").scalar::<String>().await?.ok_or_else(denied)
+}
+
+pub(crate) async fn issue(
+    actor: &Principal,
+    request: &Authorization,
+    registration: &str,
+) -> Result<String> {
     let Scope::Site(site) = actor.scope() else {
         return Err(denied());
     };
@@ -239,7 +290,7 @@ pub async fn consent(actor: &Principal, request: &Authorization) -> Result<Strin
                 SELECT {id}::uuid,s.site_id,c.client_id,{resource},{account},{identity},{read},{edit},{redirect},{hash},{challenge},clock_timestamp()+interval '5 minutes'
                 FROM oauth_sites s JOIN oauth_clients c USING(site_id)
                 WHERE s.site_id={site}::uuid AND s.enabled AND c.client_id={client}
-                AND jsonb_exists(c.redirect_uris,{redirect}) RETURNING true").scalar::<bool>().await?.ok_or_else(denied)?;
+                AND c.registration={registration}::uuid AND jsonb_exists(c.redirect_uris,{redirect}) RETURNING true").scalar::<bool>().await?.ok_or_else(denied)?;
         Ok(code)
     }).await
 }

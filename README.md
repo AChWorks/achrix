@@ -43,7 +43,7 @@ npm run build
 cargo build --locked
 ```
 
-See [Contributing](CONTRIBUTING.md) for development and validation requirements.
+See [Contributing](CONTRIBUTING.md) for development and validation requirements. The development source includes [opt-in OAuth connections](docs/operations.md#site-connections) for the HTTP API and MCP. Provider qualification is tracked in [#226](https://github.com/AChWorks/achrix/issues/226).
 
 ## Documentation
 

@@ -11,7 +11,7 @@ test "${ACHRIX_TEST_POSTGRES:-}" = 1
 app="$(realpath "${1:?Pass the built AChrix executable}")"
 test -x "$app"
 mode="${ACHRIX_TEST_HTTPS:-check}"
-case "$mode" in check|browser|host-browser) ;; *) echo "Expected HTTPS fixture mode: check, browser or host-browser" >&2; exit 2;; esac
+case "$mode" in check|browser|connections|host-browser) ;; *) echo "Expected HTTPS fixture mode: check, browser, connections or host-browser" >&2; exit 2;; esac
 if [[ "$mode" = host-browser ]]; then : "${ACHRIX_TEST_HOST_ARTIFACT:?Pass the exact managed artifact for the focused browser fixture}"; fi
 proxy_profile="${ACHRIX_TEST_HTTPS_PROXY:-caddy}"
 case "$proxy_profile" in caddy|nginx|nginx-aligned) ;; *) echo "Expected HTTPS fixture proxy: caddy, nginx or nginx-aligned" >&2; exit 2;; esac
@@ -58,13 +58,23 @@ import json,os,pathlib
 d=pathlib.Path(os.environ["TLS_FIXTURE_DIR"])
 topology=json.loads(pathlib.Path(os.environ["ACHRIX_TOPOLOGY_FILE"]).read_text())
 topology["control_management_url"]=os.environ["CONTROL_URL"]
+if os.environ.get("ACHRIX_TEST_HTTPS") == "connections":
+    topology["trusted_proxies"]=["127.0.0.1"]
 topology["trusted_hosts"]=["127.0.0.1","localhost","127.0.0.3"]
 (d/"topology.json").write_text(json.dumps(topology))
 PY
 export ACHRIX_TOPOLOGY_FILE="$d/topology.json"
-psql -X -v ON_ERROR_STOP=1 -d "${FIXTURE_PREFIX}_control" -v public="$PUBLIC_URL" -v management="$MANAGEMENT_URL" -v a="$SITE_A" -v b="$SITE_B" <<'SQL' >/dev/null
+probe="$MANAGEMENT_URL/"
+if [[ "$mode" = connections ]]; then
+    probe="$MANAGEMENT_URL/team"
+    psql -X -v ON_ERROR_STOP=1 -d "${FIXTURE_PREFIX}_kind_control" -v public="$PUBLIC_URL" -v management="$MANAGEMENT_URL" <<'SQL' >/dev/null
+UPDATE sites SET public_origin=:'public', management_origin=:'management', management_base_path='/team';
+SQL
+else
+    psql -X -v ON_ERROR_STOP=1 -d "${FIXTURE_PREFIX}_control" -v public="$PUBLIC_URL" -v management="$MANAGEMENT_URL" -v a="$SITE_A" -v b="$SITE_B" <<'SQL' >/dev/null
 UPDATE sites SET public_origin=:'public', management_origin=:'management' WHERE id IN (:'a'::uuid,:'b'::uuid);
 SQL
+fi
 # The public fixture uses distinct hosts/roots, not the private application
 # serving directory. These static files are not a publication engine.
 printf '%s\n' '<!doctype html><html><body>public site A<script>document.body.dataset.fixture="a"</script></body></html>' >"$d/public-a/index.html"
@@ -179,7 +189,7 @@ start_proxy() {
         "$nginx" -p "$d/" -c "$d/nginx.conf" >"$d/proxy.log" 2>&1 & proxy_pid=$!
     fi
     for i in $(seq 1 30); do
-        if curl --noproxy '*' --cacert "$d/cert.pem" -fsS "$MANAGEMENT_URL/" >/dev/null 2>&1; then return; fi
+        if curl --noproxy '*' --cacert "$d/cert.pem" -fsS "$probe" >/dev/null 2>&1; then return; fi
         if ! kill -0 "$proxy_pid" 2>/dev/null; then cat "$d/proxy.log" >&2; return 1; fi
         sleep 1
     done
@@ -187,6 +197,12 @@ start_proxy() {
 }
 start_proxy
 echo "HTTPS management fixture proxy: $proxy_profile"
+if [[ "$mode" = connections ]]; then
+    export ACHRIX_TEST_CERT_SPKI
+    ACHRIX_TEST_CERT_SPKI="$(openssl x509 -in "$d/cert.pem" -pubkey -noout | openssl pkey -pubin -outform DER | openssl dgst -sha256 -binary | base64 -w0)"
+    NODE_EXTRA_CA_CERTS="$d/cert.pem" node tests/support/connections_browser.cjs
+    exit 0
+fi
 # Check the same first-use guest endpoint diagnostic against the real product,
 # not the synthetic test backend. Use the fixture CA and normal hostname
 # validation; do not report session, CSRF or administrator credentials.
