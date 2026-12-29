@@ -171,6 +171,8 @@ pub(crate) enum SiteCapability {
     RecoverEditLock,
     ManageMedia,
     Publish,
+    PublishContent,
+    PublishTheme,
 }
 
 pub(crate) async fn site_connection(id: Uuid) -> Result<crate::sites::data::Data> {
@@ -205,9 +207,11 @@ fn require_capability(grants: Grants, capability: SiteCapability) -> Result<()> 
         SiteCapability::ReadContent => grants.can_read(),
         SiteCapability::EditDraft => grants.can_edit_draft(),
         SiteCapability::AuthorTheme => grants.can_author_theme(),
-        SiteCapability::ManageMedia | SiteCapability::Publish | SiteCapability::RecoverEditLock => {
-            grants.administrator
-        }
+        SiteCapability::ManageMedia
+        | SiteCapability::Publish
+        | SiteCapability::PublishContent
+        | SiteCapability::PublishTheme
+        | SiteCapability::RecoverEditLock => grants.administrator,
     };
     if allowed {
         Ok(())

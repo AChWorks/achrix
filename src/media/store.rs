@@ -31,7 +31,7 @@ use std::{
 };
 use uuid::Uuid;
 
-#[derive(Debug, db::FromRow, Serialize)]
+#[derive(schemars::JsonSchema, Debug, db::FromRow, Serialize)]
 pub struct MediaItem {
     pub media_id: String,
     pub source_id: String,
@@ -322,6 +322,11 @@ async fn item(conn: &db::Connection, media: &str, source: &str) -> Result<MediaI
     db::query!(conn,"SELECT s.media_id::text AS media_id,s.id::text AS source_id,s.filename,s.format,s.byte_count,s.created_at::text AS created_at,s.processing_error,r.width,r.height FROM media_sources s LEFT JOIN media_representations r ON r.source_id=s.id AND r.profile={REPRESENTATION_PROFILE} WHERE s.media_id={media}::uuid AND s.id={source}::uuid").select_one_as().await?.ok_or_else(||laravel::abort(404))
 }
 
+pub(crate) enum Upload {
+    Multipart(UploadedFile),
+    Bytes(Vec<u8>),
+}
+
 /// Native multipart uploads already spool the incoming file. Copy it through
 /// the on-demand local disk outside the owning DB lock, then commit the exact
 /// immutable original and its identity under the short admission transaction.
@@ -334,12 +339,37 @@ pub async fn upload(
     filename: Option<String>,
     file: UploadedFile,
 ) -> Result<MediaItem> {
+    upload_source(
+        actor,
+        site,
+        media,
+        revision,
+        expected_head,
+        filename,
+        Upload::Multipart(file),
+    )
+    .await
+}
+
+pub(crate) async fn upload_source(
+    actor: &Principal,
+    site: Uuid,
+    media: &str,
+    revision: &str,
+    expected_head: Option<&str>,
+    filename: Option<String>,
+    file: Upload,
+) -> Result<MediaItem> {
     accounts::authorize_site(actor, site, SiteCapability::ManageMedia).await?;
     let media = id(media)?;
     let revision = id(revision)?;
     let parent_revision = expected_head.map(id).transpose()?;
     let explicit_name = filename.is_some();
-    let filename = filename.unwrap_or_else(|| file.client_name().to_owned());
+    let filename = match (filename, &file) {
+        (Some(name), _) => name,
+        (None, Upload::Multipart(file)) => file.client_name().to_owned(),
+        _ => return Err(editorial::invalid("invalid_media_filename")),
+    };
     if filename.contains('\0') {
         return Err(editorial::invalid("invalid_media_filename"));
     }
@@ -361,9 +391,15 @@ pub async fn upload(
             .map_err(|_| Error::msg("Invalid Media staging ownership"))?
             .to_str()
             .ok_or_else(|| Error::msg("Invalid Media staging path"))?;
-        disk(&write_root)?
-            .put_file_as(relative, &file, "original")
-            .await?;
+        let storage = disk(&write_root)?;
+        match file {
+            Upload::Multipart(file) => {
+                storage.put_file_as(relative, &file, "original").await?;
+            }
+            Upload::Bytes(bytes) => {
+                storage.put(&format!("{relative}/original"), bytes).await?;
+            }
+        }
         Ok::<_, Error>(incoming)
     })
     .await??;
@@ -603,7 +639,7 @@ pub async fn list(
     }).await
 }
 
-#[derive(Debug, Serialize)]
+#[derive(schemars::JsonSchema, Debug, Serialize)]
 pub struct MediaHistory {
     pub head_revision: String,
     pub versions: Page<MediaItem>,
@@ -652,7 +688,7 @@ pub async fn ready_list(
     }).await
 }
 
-#[derive(Debug, Serialize, db::FromRow)]
+#[derive(schemars::JsonSchema, Debug, Serialize, db::FromRow)]
 pub struct Usage {
     pub content_id: String,
     pub expected_head: String,
@@ -670,8 +706,8 @@ pub async fn usages(
     after: Option<&str>,
     size: i64,
 ) -> Result<Page<Usage>> {
-    // ManageMedia requires a current administrator, which also grants
-    // ReadContent. Evaluate that same live authority once for this read.
+    // A Media grant alone never delegates access to draft content.
+    accounts::authorize_site(actor, site, SiteCapability::ReadContent).await?;
     accounts::read_site(actor, site, SiteCapability::ManageMedia, async |conn| {
     let original = source(conn, media, source_id).await?;
     let media = &original.media_id;
@@ -683,7 +719,7 @@ pub async fn usages(
     }).await
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(schemars::JsonSchema, Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct UpdateUsages {
     pub media_id: String,
@@ -692,7 +728,7 @@ pub struct UpdateUsages {
     pub selections: Vec<editorial::UsageSelection>,
 }
 
-#[derive(Debug, Serialize)]
+#[derive(schemars::JsonSchema, Debug, Serialize)]
 pub struct UsageResult {
     pub content_id: String,
     pub outcome: Option<editorial::SaveOutcome>,
@@ -705,6 +741,7 @@ pub async fn update_usages(
 ) -> Result<Vec<UsageResult>> {
     accounts::authorize_site(actor, site, SiteCapability::ManageMedia).await?;
     accounts::authorize_site(actor, site, SiteCapability::ReadContent).await?;
+    accounts::authorize_site(actor, site, SiteCapability::EditDraft).await?;
     let conn = accounts::site_connection(site).await?;
     let (from, to) = conn
         .read(async |conn| {
@@ -920,4 +957,19 @@ pub(crate) async fn original_file(
         Ok((path, original.filename, format(&original.format)?.mime()))
     })
     .await
+}
+
+pub(crate) async fn upload_receipt(
+    actor: &Principal,
+    site: Uuid,
+    media: &str,
+    revision: &str,
+) -> Result<Option<MediaItem>> {
+    accounts::read_site(actor,site,SiteCapability::ManageMedia,async |conn|{
+        let media=id(media)?;
+        let revision=id(revision)?;
+        let key=accounts::site_actor_key(actor);
+        if db::query!(conn,"SELECT true FROM media_sources WHERE media_id={media}::uuid AND id={revision}::uuid AND actor_key={key}").scalar::<bool>().await?.is_none(){return Ok(None)}
+        item(conn,&media,&revision).await.map(Some)
+    }).await
 }

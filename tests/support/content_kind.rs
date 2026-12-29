@@ -216,7 +216,7 @@ async fn native_connections(
         format!("{base}/oauth")
     );
     let spec = app.get(format!("{base}/api/openapi.json")).await.json();
-    assert_eq!(spec["paths"].as_object().unwrap().len(), 4);
+    assert_eq!(spec["paths"].as_object().unwrap().len(), 22);
     let authorize = app
         .get(format!(
             "{base}/.well-known/oauth-authorization-server/oauth"
@@ -333,7 +333,10 @@ async fn native_connections(
         .await;
         assert_eq!(padded.status(), 200);
     }
-    assert_eq!(tools.json()["result"]["tools"].as_array().unwrap().len(), 4);
+    assert_eq!(
+        tools.json()["result"]["tools"].as_array().unwrap().len(),
+        22
+    );
     let called = rpc(
         "tools/call",
         json!({"name":"content_list","arguments":{"kind":"post"}}),

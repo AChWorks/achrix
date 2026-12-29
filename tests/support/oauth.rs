@@ -229,7 +229,7 @@ async fn verify() -> Result<()> {
     assert_eq!(connections(&sibling).await?.len(), 1);
     let id = mine
         .iter()
-        .find(|c| c.draft_edit && !c.content_read)
+        .find(|c| c.scope == "draft:write")
         .unwrap()
         .id
         .parse()
@@ -274,6 +274,34 @@ async fn verify() -> Result<()> {
     .await?;
     let member = fixture_principal(site(A), LoginNamespace::Local, "delegated").await;
     assert!(consent(&member, &both).await.is_err());
+    for scope in [
+        "media:manage",
+        "content:publish",
+        "theme:author",
+        "theme:publish",
+    ] {
+        assert!(consent(&member, &request(MCP, scope)).await.is_err());
+    }
+    accounts::set_grants(
+        &owner,
+        site(A),
+        member.account_id(),
+        accounts::Grants {
+            theme_author: true,
+            ..MEMBER
+        },
+    )
+    .await?;
+    let author = fixture_principal(site(A), LoginNamespace::Local, "delegated").await;
+    assert!(
+        consent(&author, &request(MCP, "theme:author theme:publish"))
+            .await
+            .is_err()
+    );
+    let theme = approved(&author, &request(MCP, "theme:author")).await?;
+    accounts::set_grants(&owner, site(A), member.account_id(), MEMBER).await?;
+    assert!(exchange(site(A), &theme).await.is_err());
+    let member = fixture_principal(site(A), LoginNamespace::Local, "delegated").await;
     let grant = connect(&member, &request(MCP, "content:read"), Channel::Mcp).await?;
     grant.target(None)?.open(&draft.content_id, None).await?;
     accounts::set_grants(&owner, site(A), member.account_id(), EDITOR).await?;
@@ -348,7 +376,7 @@ async fn verify() -> Result<()> {
         .list(Kind::Post, None, 10, "", "")
         .await?;
     let fresh = connect(&owner, &both, Channel::Mcp).await?;
-    conn.query("UPDATE oauth_connections SET expires_at=clock_timestamp() WHERE draft_edit")
+    conn.query("UPDATE oauth_connections SET expires_at=clock_timestamp() WHERE scope LIKE '%draft:write%'")
         .statement()
         .await?;
     assert!(fresh.target(None)?.save(draft.clone()).await.is_err());

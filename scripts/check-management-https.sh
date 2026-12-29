@@ -67,8 +67,8 @@ export ACHRIX_TOPOLOGY_FILE="$d/topology.json"
 probe="$MANAGEMENT_URL/"
 if [[ "$mode" = connections ]]; then
     probe="$MANAGEMENT_URL/team"
-    psql -X -v ON_ERROR_STOP=1 -d "${FIXTURE_PREFIX}_kind_control" -v public="$PUBLIC_URL" -v management="$MANAGEMENT_URL" <<'SQL' >/dev/null
-UPDATE sites SET public_origin=:'public', management_origin=:'management', management_base_path='/team';
+    psql -X -v ON_ERROR_STOP=1 -d "${FIXTURE_PREFIX}_kind_control" -v preview="$PREVIEW_URL" -v public="$PUBLIC_URL" -v management="$MANAGEMENT_URL" <<'SQL' >/dev/null
+UPDATE sites SET public_origin=:'public', management_origin=:'management', management_base_path='/team', preview_origin=:'preview';
 SQL
 else
     psql -X -v ON_ERROR_STOP=1 -d "${FIXTURE_PREFIX}_control" -v public="$PUBLIC_URL" -v management="$MANAGEMENT_URL" -v a="$SITE_A" -v b="$SITE_B" <<'SQL' >/dev/null

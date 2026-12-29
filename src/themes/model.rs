@@ -15,7 +15,7 @@ pub const SLOTS: [&str; 6] = [
     "site.js",
 ];
 
-#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(schemars::JsonSchema, Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct Sources {
     #[serde(rename = "head.html")]
@@ -57,15 +57,17 @@ impl Sources {
 
 /// JSON scalars retain their actual types in both portable source and public
 /// template data. Settings never become arbitrary executable server values.
-#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(schemars::JsonSchema, Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(untagged)]
 pub enum Setting {
     Boolean(bool),
-    Number(serde_json::Number),
+    Number(#[schemars(with = "f64")] serde_json::Number),
     Text(String),
 }
 
-#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(
+    schemars::JsonSchema, Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq, PartialOrd, Ord,
+)]
 #[serde(rename_all = "snake_case")]
 pub enum AssetKind {
     Css,
@@ -127,7 +129,7 @@ impl AssetKind {
     }
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(schemars::JsonSchema, Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct AssetRef {
     pub kind: AssetKind,
@@ -175,7 +177,9 @@ pub fn asset_url(base: &Url, path: &str) -> Result<String> {
 
 /// Deliberate resource origins per browser resource class. These are public
 /// presentation declarations, not permission for server-side requests.
-#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(
+    schemars::JsonSchema, Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq, PartialOrd, Ord,
+)]
 #[serde(rename_all = "snake_case")]
 pub enum ResourceKind {
     Script,
@@ -224,7 +228,7 @@ fn validate_resources(resources: &ExternalResources) -> Result<()> {
     Ok(())
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(schemars::JsonSchema, Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct Theme {
     pub name: String,

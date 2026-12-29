@@ -265,20 +265,130 @@ pub async fn direct_review(
     site: Uuid,
     content: &str,
     revision: &str,
-) -> Result<Value> {
-    let target = Direct {
+) -> Result<Preconditions> {
+    let target = Direct::Content {
         content_id: identity(content)?,
         revision_id: identity(revision)?,
     };
-    accounts::read_site(actor,site,SiteCapability::Publish,async |conn|{
-        let s=state(conn).await?;
-        let binding=settings::binding(site).await?;
-        let claims=OriginClaims::load(laravel::config().section::<Topology>(),binding.origin()).await?;
-        let theme=ThemeChoice::for_revision(conn,site,s.theme_revision).await?;
-        Ok(serde_json::json!({"expected_intent":s.intent_version.to_string(),
-           "expected_generation":s.active_generation,"expected_dependencies":target.bind(&theme.dependency(&claims.identity()?))}))
-    }).await
+    accounts::read_site(actor, site, SiteCapability::PublishContent, async |conn| {
+        let s = state(conn).await?;
+        let binding = settings::binding(site).await?;
+        let claims =
+            OriginClaims::load(laravel::config().section::<Topology>(), binding.origin()).await?;
+        let theme = ThemeChoice::for_revision(conn, site, s.theme_revision).await?;
+        Ok(Preconditions {
+            expected_intent: s.intent_version.to_string(),
+            expected_generation: s.active_generation,
+            expected_dependencies: target.bind(&theme.dependency(&claims.identity()?)),
+        })
+    })
+    .await
 }
+fn theme_id(value: &str) -> Result<Option<String>> {
+    if value == "builtin" {
+        Ok(None)
+    } else {
+        Ok(Some(identity(value)?))
+    }
+}
+
+#[derive(schemars::JsonSchema, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Preconditions {
+    pub expected_intent: String,
+    pub expected_generation: Option<String>,
+    pub expected_dependencies: String,
+}
+
+#[derive(schemars::JsonSchema, Serialize)]
+pub(crate) struct ThemeReview {
+    conditions: Preconditions,
+    name: String,
+    digest: String,
+    external_resources: theme_model::ExternalResources,
+}
+
+pub(crate) async fn theme_review(
+    actor: &Principal,
+    site: Uuid,
+    revision: &str,
+) -> Result<ThemeReview> {
+    accounts::read_site(actor, site, SiteCapability::PublishTheme, async |conn| {
+        let s = state(conn).await?;
+        let binding = settings::binding(site).await?;
+        let claims =
+            OriginClaims::load(laravel::config().section::<Topology>(), binding.origin()).await?;
+        let theme = ThemeChoice::for_revision(conn, site, theme_id(revision)?).await?;
+        let target = Direct::Theme {
+            theme_revision: revision.to_owned(),
+        };
+        let expected_dependencies = target.bind(&theme.dependency(&claims.identity()?));
+        Ok(ThemeReview {
+            conditions: Preconditions {
+                expected_intent: s.intent_version.to_string(),
+                expected_generation: s.active_generation,
+                expected_dependencies,
+            },
+            name: theme.source.name,
+            digest: theme.digest,
+            external_resources: theme.source.external_resources,
+        })
+    })
+    .await
+}
+
+pub(crate) async fn publish_one(
+    actor: &Principal,
+    site: Uuid,
+    operation_id: String,
+    conditions: Preconditions,
+    content: Option<String>,
+    revision: String,
+) -> Result<Applied> {
+    let direct = match content {
+        Some(content_id) => Direct::Content {
+            content_id,
+            revision_id: revision,
+        },
+        None => Direct::Theme {
+            theme_revision: revision,
+        },
+    };
+    apply(
+        actor,
+        site,
+        Apply {
+            direct: Some(direct),
+            operation_id,
+            expected_intent: conditions.expected_intent,
+            expected_generation: conditions.expected_generation,
+            expected_dependencies: Some(conditions.expected_dependencies),
+        },
+    )
+    .await
+}
+
+pub(crate) async fn receipt(
+    actor: &Principal,
+    site: Uuid,
+    operation_id: &str,
+    capability: SiteCapability,
+) -> Result<Option<Applied>> {
+    accounts::read_site(actor, site, capability, async |conn| {
+        let Some(op) = operation(conn, &identity(operation_id)?).await? else {
+            return Ok(None);
+        };
+        if op.actor_key != accounts::site_actor_key(actor) {
+            return Ok(None);
+        }
+        let target: Option<Direct> = serde_json::from_value(op.delta["direct"].clone())?;
+        Ok(target
+            .filter(|d| d.capability() == capability)
+            .map(|_| outcome(&op)))
+    })
+    .await
+}
+
 pub async fn review(
     actor: &Principal,
     site: Uuid,
@@ -597,28 +707,39 @@ pub struct Apply {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub expected_dependencies: Option<String>,
 }
-#[derive(Debug, Serialize)]
+#[derive(schemars::JsonSchema, Debug, Serialize)]
 pub struct Applied {
     pub operation_id: String,
     pub generation: Option<String>,
     pub state: String,
 }
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
-#[serde(deny_unknown_fields)]
-struct Direct {
-    content_id: String,
-    revision_id: String,
+#[serde(untagged, deny_unknown_fields)]
+enum Direct {
+    Content {
+        content_id: String,
+        revision_id: String,
+    },
+    Theme {
+        theme_revision: String,
+    },
 }
 impl Direct {
-    // A lost or substituted target must never turn a direct click into a batch.
+    fn capability(&self) -> SiteCapability {
+        match self {
+            Self::Content { .. } => SiteCapability::PublishContent,
+            Self::Theme { .. } => SiteCapability::PublishTheme,
+        }
+    }
     fn bind(&self, dependencies: &str) -> String {
-        crate::digest::bytes(
-            format!(
-                "direct:{}:{}:{dependencies}",
-                self.content_id, self.revision_id
-            )
-            .as_bytes(),
-        )
+        let target = match self {
+            Self::Content {
+                content_id,
+                revision_id,
+            } => format!("direct:{content_id}:{revision_id}"),
+            Self::Theme { theme_revision } => format!("theme:{theme_revision}"),
+        };
+        crate::digest::bytes(format!("{target}:{dependencies}").as_bytes())
     }
     async fn changed(target: Option<&Self>, conn: &db::Connection) -> Result<bool> {
         match target {
@@ -627,8 +748,15 @@ impl Direct {
         }
     }
     async fn current(&self, conn: &db::Connection) -> Result<bool> {
-        let content = &self.content_id;
-        let revision = &self.revision_id;
+        let Self::Content {
+            content_id: content,
+            revision_id: revision,
+        } = self
+        else {
+            // Theme revisions are immutable. Their exact digest, runtime
+            // profile and current generation are verified during activation.
+            return Ok(true);
+        };
         // An explicitly queued withdrawal or a different revision of this
         // item must not be silently replaced by a direct publish.
         Ok(db::query!(
@@ -1560,9 +1688,18 @@ async fn not_started(
 
 async fn finish(tx: &mut db::Transaction<'_>, op: &Operation) -> Result<()> {
     let delta: Delta = serde_json::from_value(op.delta.clone())?;
-    if let Some(direct) = &delta.direct {
-        let content = &direct.content_id;
-        let revision = &direct.revision_id;
+    if let Some(Direct::Theme { .. }) = &delta.direct {
+        // Only advance the live baseline. Leave an unrelated queued Theme intact.
+        let previous = &delta.previous_intent;
+        let revision = &delta.theme_revision;
+        db::query!(tx,"UPDATE theme_state SET intended_revision={revision}::uuid
+            WHERE site_id=public.achrix_current_site() AND intended_revision IS NOT DISTINCT FROM {previous}::uuid").statement().await?;
+    }
+    if let Some(Direct::Content {
+        content_id: content,
+        revision_id: revision,
+    }) = &delta.direct
+    {
         // After a pointer switch, recovery must consume only this item's
         // original intent. Unrelated selections may advance the site version.
         let previous = &delta.previous_intent;
@@ -1622,9 +1759,10 @@ async fn reconcile(
     site: Uuid,
     tree: &Tree,
     requested: &str,
+    capability: SiteCapability,
 ) -> Result<()> {
     conn.transaction(async |conn, tx| {
-        accounts::admit_site_mutation(actor, site, SiteCapability::Publish).await?;
+        accounts::admit_site_mutation(actor, site, capability).await?;
         let s = state(conn).await?;
         let pending = db::query!(
             tx,
@@ -1667,7 +1805,7 @@ async fn reconcile(
                             .scalar::<bool>().await?.ok_or_else(||Error::msg("Missing Control ownership"))?;
                         // Observe current authorization and catalog after the
                         // owning gate wait, not the inventory used at staging.
-                        accounts::authorize_site(actor, site, SiteCapability::Publish).await?;
+                        accounts::authorize_site(actor, site, capability).await?;
                         let config=laravel::config();
                         let claims=OriginClaims::load(config.section::<Topology>(),&delta.origin).await?;
                         let theme=themes::value(conn,delta.theme_revision.as_deref()).await?;
@@ -1707,17 +1845,23 @@ async fn projection_changes(
     direct: Option<&Direct>,
     refresh: bool,
 ) -> Result<Vec<Change>> {
-    let content = direct.map(|d| d.content_id.as_str());
-    let revision = direct.map(|d| d.revision_id.as_str());
+    let batch = direct.is_none();
+    let (content, revision) = match direct {
+        Some(Direct::Content {
+            content_id,
+            revision_id,
+        }) => (Some(content_id.as_str()), Some(revision_id.as_str())),
+        _ => (None, None),
+    };
     db::query!(tx,"WITH chosen AS (
       SELECT p.content_id,p.kind,p.intended_revision AS revision,p.first_published_at,p.archive_page,p.dirty
-      FROM publication_content p WHERE {content}::uuid IS NULL AND (dirty OR ({refresh} AND intended_revision IS NOT NULL))
+      FROM publication_content p WHERE {batch} AND (dirty OR ({refresh} AND intended_revision IS NOT NULL))
       UNION ALL
       SELECT e.id,e.kind,{revision}::uuid,p.first_published_at,p.archive_page,true
       FROM editorial_content e LEFT JOIN publication_content p ON p.content_id=e.id WHERE e.id={content}::uuid
       UNION ALL
       SELECT content_id,kind,active_revision,first_published_at,archive_page,false
-      FROM publication_content WHERE {refresh} AND active_revision IS NOT NULL AND content_id<>{content}::uuid
+      FROM publication_content WHERE NOT {batch} AND {refresh} AND active_revision IS NOT NULL AND content_id IS DISTINCT FROM {content}::uuid
     )
     SELECT content_id::text AS content_id,kind,revision::text AS revision_id,NULL::text AS route,
       to_char(COALESCE(first_published_at,statement_timestamp()) AT TIME ZONE 'UTC','YYYY-MM-DD\"T\"HH24:MI:SS.US\"Z\"') AS published_at,
@@ -1726,10 +1870,24 @@ async fn projection_changes(
 }
 
 pub async fn apply(actor: &Principal, site: Uuid, mut request: Apply) -> Result<Applied> {
-    accounts::authorize_site(actor, site, SiteCapability::Publish).await?;
-    if let Some(d) = &mut request.direct {
-        d.content_id = identity(&d.content_id)?;
-        d.revision_id = identity(&d.revision_id)?;
+    let capability = request
+        .direct
+        .as_ref()
+        .map(Direct::capability)
+        .unwrap_or(SiteCapability::Publish);
+    accounts::authorize_site(actor, site, capability).await?;
+    match &mut request.direct {
+        Some(Direct::Content {
+            content_id,
+            revision_id,
+        }) => {
+            *content_id = identity(content_id)?;
+            *revision_id = identity(revision_id)?;
+        }
+        Some(Direct::Theme { theme_revision }) => {
+            theme_id(theme_revision)?;
+        }
+        None => {}
     }
     let op = identity(&request.operation_id)?;
     let expected_intent = intent_version(&request.expected_intent)?;
@@ -1760,7 +1918,7 @@ pub async fn apply(actor: &Principal, site: Uuid, mut request: Apply) -> Result<
             return Ok(outcome(&retained));
         }
     }
-    reconcile(&conn, actor, site, &tree, &op).await?;
+    reconcile(&conn, actor, site, &tree, &op, capability).await?;
     if let Some(retained) = conn.read(async |conn| operation(conn, &op).await).await? {
         return Ok(outcome(&retained));
     }
@@ -1771,7 +1929,7 @@ pub async fn apply(actor: &Principal, site: Uuid, mut request: Apply) -> Result<
     let work = crate::execution::acquire(site, "publication").await;
     let admitted = conn
         .transaction(async |conn, tx| {
-            accounts::admit_site_mutation(actor, site, SiteCapability::Publish).await?;
+            accounts::admit_site_mutation(actor, site, capability).await?;
             let s = state(conn).await?;
             if s.intent_version != expected_intent
                 || s.active_generation != expected
@@ -1799,10 +1957,14 @@ pub async fn apply(actor: &Principal, site: Uuid, mut request: Apply) -> Result<
             let claims =
                 OriginClaims::load(laravel::config().section::<Topology>(), binding.origin())
                     .await?;
-            let theme = if request.direct.is_some() {
-                ThemeChoice::for_revision(conn, site, s.theme_revision.clone()).await?
-            } else {
-                ThemeChoice::load(conn, site).await?
+            let theme = match &request.direct {
+                Some(Direct::Theme { theme_revision }) => {
+                    ThemeChoice::for_revision(conn, site, theme_id(theme_revision)?).await?
+                }
+                Some(Direct::Content { .. }) => {
+                    ThemeChoice::for_revision(conn, site, s.theme_revision.clone()).await?
+                }
+                None => ThemeChoice::load(conn, site).await?,
             };
             let mut reviewed = theme.dependency(&claims.identity()?);
             if let Some(target) = &request.direct {
@@ -1874,7 +2036,7 @@ pub async fn apply(actor: &Principal, site: Uuid, mut request: Apply) -> Result<
         Err(e) if request.direct.is_some() && matches!(e.status().as_u16(), 404 | 409 | 422) => {
             return conn
                 .transaction(async |_, tx| {
-                    accounts::admit_site_mutation(actor, site, SiteCapability::Publish).await?;
+                    accounts::admit_site_mutation(actor, site, capability).await?;
                     not_started(
                         tx,
                         &op,
@@ -1899,7 +2061,7 @@ pub async fn apply(actor: &Principal, site: Uuid, mut request: Apply) -> Result<
     let generation = Uuid::new_v4().to_string();
     let rejected = conn
         .transaction(async |conn, tx| {
-            accounts::admit_site_mutation(actor, site, SiteCapability::Publish).await?;
+            accounts::admit_site_mutation(actor, site, capability).await?;
             let current = state(conn).await?;
             let mut dependencies = dependency_digest(
                 &delta.claim_identity,
@@ -1928,8 +2090,10 @@ pub async fn apply(actor: &Principal, site: Uuid, mut request: Apply) -> Result<
                     .await?,
                 ));
             }
-            if let Some(d) = &request.direct {
-                let content = &d.content_id;
+            if let Some(Direct::Theme{..})=&request.direct {
+                delta.previous_intent=s.theme_revision.clone();
+            }
+            if let Some(Direct::Content{content_id:content,..}) = &request.direct {
                 let bucket = &content[..2];
                 db::query!(
                     tx,
@@ -1968,7 +2132,7 @@ pub async fn apply(actor: &Principal, site: Uuid, mut request: Apply) -> Result<
     let tree = tree_for(
         root(site)?.ok_or_else(|| editorial::invalid("publication_serving_not_configured"))?,
     )?;
-    reconcile(&conn, actor, site, &tree, &op).await?;
+    reconcile(&conn, actor, site, &tree, &op, capability).await?;
     let retained = conn
         .read(async |conn| operation(conn, &op).await)
         .await?
