@@ -1095,6 +1095,22 @@ async fn qualify_switch(
     other: &TestResponse,
 ) -> Result<()> {
     let source_props = props(source);
+    let mut discovery = Vec::new();
+    for _ in 0..5 {
+        let start = std::time::Instant::now();
+        let current = page(app, A, Some(source)).await;
+        discovery.push(start.elapsed().as_micros());
+        assert_eq!(
+            props(&current)["switch_destinations"],
+            source_props["switch_destinations"]
+        );
+    }
+    discovery.sort();
+    println!(
+        "Shared discovery: two-site authenticated page median_us={} destinations_bytes={}",
+        discovery[2],
+        serde_json::to_vec(&source_props["switch_destinations"])?.len()
+    );
     assert_eq!(
         source_props["switch_destinations"],
         json!([{"id":SITE_B,"address":B}])
@@ -3557,6 +3573,64 @@ async fn postgres_archive_dependencies() -> Result<()> {
         "PASS R1: actual custom entry-revision projection updates home and affected indexed archive page, unchanged page inode retained; built-in body-only path remains selective"
     );
 
+    // Force only the saved renderer identity stale on this disposable pool.
+    // Compare actual route records, bodies and compressed variants, including
+    // Gone and policy metadata, rather than just comparing visible markup.
+    fn files(
+        dir: &std::path::Path,
+        depth: u8,
+    ) -> Result<std::collections::BTreeMap<PathBuf, Vec<u8>>> {
+        let mut out = std::collections::BTreeMap::new();
+        for item in std::fs::read_dir(dir)? {
+            let item = item?;
+            if depth == 0 {
+                assert!(item.file_type()?.is_file());
+                out.insert(item.file_name().into(), std::fs::read(item.path())?);
+            } else {
+                assert!(item.file_type()?.is_symlink());
+                for (key, data) in files(&item.path(), depth - 1)? {
+                    out.insert(PathBuf::from(item.file_name()).join(key), data);
+                }
+            }
+        }
+        Ok(out)
+    }
+    let snapshot = || {
+        files(
+            &root
+                .join("objects-v3")
+                .join(tree.active()?.unwrap().to_string()),
+            2,
+        )
+    };
+    let incremental = snapshot()?;
+    assert!(!incremental.is_empty());
+    app.scope(async || {
+        fixture_connection(app::config::topology::Scope::Site(site))?
+          .query("UPDATE publication_generations SET renderer_digest=repeat('0',64) WHERE id=(SELECT active_generation FROM publication_state)")
+          .statement().await?;
+        Ok::<(),laravel::Error>(())
+    }).await?;
+    let stale = current_review().await;
+    assert_eq!(stale["renderer_pending"], true);
+    assert_eq!(stale["affected_articles"], 40);
+    apply_current().await;
+    let full = snapshot()?;
+    assert_eq!(
+        incremental.keys().collect::<Vec<_>>(),
+        full.keys().collect::<Vec<_>>()
+    );
+    for (name, data) in &full {
+        assert!(
+            incremental[name] == *data,
+            "projection bytes changed for {name:?}"
+        );
+    }
+    assert_eq!(current_review().await["renderer_pending"], false);
+    println!(
+        "PASS: {} identical incremental and renderer-refresh files",
+        full.len()
+    );
     println!(
         "PASS: actual nested-site archive pagination, immutable unaffected files, body-only edit, indexed page membership, reflow/Gone and exact bigint transport; withdrawal in {} ms",
         start.elapsed().as_millis()
@@ -3613,6 +3687,19 @@ async fn postgres_transfer_source() -> Result<()> {
     // Keep the expected identity outside the portable tree. Several shared accounts exist.
     std::fs::write(fixture.join("expected-shared-id"), &shared_id)?;
     assert_eq!(std::fs::read_to_string(root.join("1"))?, photo);
+    let accounts_page = page(&app, &format!("{A}?view=accounts"), Some(&signed)).await;
+    let accounts_props = props(&accounts_page);
+    let icons = accounts_props["account_avatars"]
+        .as_object()
+        .expect("account icons");
+    assert!(icons.values().any(|icon| icon == &photo));
+    println!(
+        "Account listing: icons={} icons_bytes={} props_bytes={} jpeg_uri_bytes={}",
+        icons.len(),
+        serde_json::to_vec(icons)?.len(),
+        serde_json::to_vec(&accounts_props)?.len(),
+        photo.len()
+    );
     assert_eq!(std::fs::read_to_string(root.join(&shared_id))?, "17");
     assert_eq!(
         props(&page(&app, CONTROL, Some(&control)).await)["avatar"],

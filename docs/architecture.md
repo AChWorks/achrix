@@ -103,6 +103,8 @@ Use synchronous/awaited native operations for ordinary short work, demand-driven
 
 ## Public delivery, Media and Themes
 
+Publication identifies the public output contract independently of build provenance. The identity combines a version, the checked reference rendering and the built-in template and asset bytes. A change to generated output or its interpretation outside that reference (including URL handling, document semantics, policy, collection membership, dependency upgrades and route records) must advance the version and exercise full versus incremental output. Changes limited to internal scheduling, diagnostics, tests or unrelated dependencies preserve the identity. Existing review, preparation and activation checks bind the same identity. A version transition takes effect through normal reviewed publication and never rewrites the active root during installation.
+
 Keep authoritative private state and public output separate. Media identity is independent of filename, storage placement, backend and representation format. Retain original bytes and immutable exact source/public representation relationships. The initial PNG/JPEG profile remains; representation generation can evolve into other approved formats and responsive variants without replacing Media identity or the library. No codec/service dependency before the accepted need.
 
 ### Independent storage placement
