@@ -1203,8 +1203,11 @@ async function checkEditorialBrowser(page, context) {
     await doc.waitFor();
     await page.getByLabel("Summary",{exact:true}).fill("Single content update");
     const exactApply=await interrupted("publication-apply",()=>button("Update").click());
-    page.once("dialog",dialog=>dialog.accept());
-    await page.reload();
+    // A clean editor can reload without a beforeunload prompt. Never
+    // consume the next unrelated discard confirmation.
+    const acceptReload=dialog=>dialog.accept();
+    page.once("dialog",acceptReload);
+    try{await page.reload()}finally{page.off("dialog",acceptReload)}
     await button("Retry exact request").waitFor();
     const retry=page.waitForRequest(request=>request.method()==="POST"&&new URL(request.url()).searchParams.get("action")==="publication-apply");
     await button("Retry exact request").click();
