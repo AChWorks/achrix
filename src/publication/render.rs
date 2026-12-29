@@ -4,7 +4,10 @@
 //! resource policy; the four HTML slots only receive typed public values.
 use super::settings::{NavLink, Settings};
 use crate::{
-    editorial::{document::escape, store::Revision},
+    editorial::{
+        document::{Rendered, escape},
+        store::Revision,
+    },
     sites::binding::Binding,
     themes::model::{self, ResourceKind, Theme},
 };
@@ -110,6 +113,7 @@ struct Page<'a> {
     revision_id: Option<&'a str>,
     published_at: Option<&'a str>,
     modified_at: Option<&'a str>,
+    template: Option<String>,
 }
 #[derive(Serialize)]
 struct Site<'a> {
@@ -245,12 +249,70 @@ impl Presentation {
             navigation: &self.links,
         }
     }
-    fn data(&self, page: &Page<'_>, body: &str, entries: &[Entry]) -> Value {
+    fn data(&self, page: &Page<'_>, body: &Body, entries: &[Entry]) -> Value {
         minijinja::context! {
             site=>self.site(),page=>page,
             entries=>entries.iter().map(|entry|Listed{entry,url:format!("{}{}",self.origin,entry.route)}).collect::<Vec<_>>(),
-            body=>Value::from_safe_string(body.to_owned()),
+            body=>Value::from_safe_string(body.html.clone()),
+            article=>body.parts.iter().map(|(name,value)| (*name,Value::from_safe_string(value.clone()))).collect::<Value>(),
             settings=>&self.theme.theme.settings,assets=>&self.assets
+        }
+    }
+}
+/// Ordinary layouts render the whole document. Custom layouts may instead
+/// place the same escaped fragments individually, in any order.
+struct Body {
+    html: String,
+    template: Option<String>,
+    parts: BTreeMap<&'static str, String>,
+}
+impl Body {
+    fn article(
+        revision: &Revision,
+        date: String,
+        rendered: Rendered,
+        presentation: &Presentation,
+    ) -> Self {
+        let title = format!("<h1>{}</h1>", escape(&revision.title));
+        let byline = rendered
+            .byline
+            .map(|s| format!("<p class=\"achrix-byline\">{}</p>", escape(&s)))
+            .unwrap_or_default();
+        let choice = rendered.template.filter(|key| {
+            revision.kind == "page"
+                && presentation
+                    .theme
+                    .theme
+                    .page_templates()
+                    .any(|(k, _)| k == key)
+        });
+        let template = choice
+            .as_ref()
+            .map(|k| format!(" data-template=\"{}\"", escape(k)))
+            .unwrap_or_default();
+        let html = format!(
+            "<article data-achrix-content{template}>{title}{date}{byline}{}{}</article>",
+            rendered.featured, rendered.content
+        );
+        let mut parts = BTreeMap::new();
+        if presentation.custom_markup() {
+            for (name, mut part) in [
+                ("title", title),
+                ("date", date),
+                ("byline", byline),
+                ("featured", rendered.featured),
+                ("content", rendered.content),
+            ] {
+                if let Some(i) = part.find('>') {
+                    part.insert_str(i, &format!(" data-achrix-part=\"{name}\""));
+                }
+                parts.insert(name, part);
+            }
+        }
+        Self {
+            html,
+            parts,
+            template: choice,
         }
     }
 }
@@ -280,28 +342,40 @@ fn inline_hash(value: &str) -> String {
 fn validate_markup(
     html: &str,
     page: &Page<'_>,
-    body: &str,
+    body: &Body,
     robots: &str,
     structured: Option<&str>,
 ) -> Result<()> {
     let document = Html::parse_document(html);
-    let expected = Html::parse_fragment(body);
-    let required = selector("[data-achrix-content]");
+    let required = selector("[data-achrix-content], [data-achrix-part]");
     let target: Vec<_> = document.select(&required).collect();
-    let source = expected
-        .select(&required)
-        .next()
-        .ok_or_else(|| Error::msg("Missing semantic projection"))?;
-    if target.len() != 1
-        || target[0].html() != source.html()
-        || !target[0].ancestors().any(|node| {
-            node.value()
-                .as_element()
-                .is_some_and(|e| e.name() == "body")
+    let split = target
+        .iter()
+        .any(|n| n.value().attr("data-achrix-part").is_some());
+    let expected = if split {
+        Html::parse_fragment(&body.parts.values().map(String::as_str).collect::<String>())
+    } else {
+        Html::parse_fragment(&body.html)
+    };
+    let sources: Vec<_> = expected.select(&required).collect();
+    if sources.is_empty()
+        || target.len() != sources.len()
+        || !sources.iter().all(|source| {
+            let name = source.value().attr("data-achrix-part");
+            target.iter().any(|node| {
+                node.value().attr("data-achrix-part") == name
+                    && node.html() == source.html()
+                    && node.ancestors().any(|ancestor| {
+                        ancestor
+                            .value()
+                            .as_element()
+                            .is_some_and(|e| e.name() == "body")
+                    })
+            })
         })
     {
         return Err(html_error(
-            "body.html must render the required body exactly once as document content",
+            "body.html must render the complete body or each article part exactly once as document content",
         ));
     }
     let root = document.root_element();
@@ -505,7 +579,7 @@ pub(crate) fn svg_policy(
 
 fn render(
     page: Page<'_>,
-    body: String,
+    body: Body,
     entries: &[Entry],
     structured: Option<String>,
     presentation: &Presentation,
@@ -580,7 +654,7 @@ pub(crate) fn article(
     revision: &Revision,
     entry: &Entry,
     canonical: &Url,
-    body: String,
+    body: Rendered,
     presentation: &Presentation,
 ) -> Result<Vec<u8>> {
     let ty = crate::editorial::kind::definition(&revision.kind)
@@ -589,12 +663,12 @@ pub(crate) fn article(
     let json = serde_json::json!({"@context":"https://schema.org","@type":ty,"headline":revision.title,
         "description":revision.description,"url":canonical.as_str(),"inLanguage":revision.language,
         "datePublished":entry.published_at,"dateModified":entry.modified_at});
-    let body = format!(
-        "<article data-achrix-content><h1>{}</h1><p><time datetime=\"{}\">{}</time></p>{body}</article>",
-        escape(&revision.title),
+    let date = format!(
+        "<p><time datetime=\"{}\">{}</time></p>",
         escape(&entry.published_at),
         escape(entry.published_at.get(..10).unwrap_or(&entry.published_at))
     );
+    let body = Body::article(revision, date, body, presentation);
     render(
         Page {
             kind: &revision.kind,
@@ -607,6 +681,7 @@ pub(crate) fn article(
             revision_id: Some(&entry.revision_id),
             published_at: Some(&entry.published_at),
             modified_at: Some(&entry.modified_at),
+            template: body.template.clone(),
         },
         body,
         &[],
@@ -668,14 +743,19 @@ pub(crate) fn collection(
             revision_id: None,
             published_at: None,
             modified_at: None,
+            template: None,
         },
-        body,
+        Body {
+            html: body,
+            template: None,
+            parts: Default::default(),
+        },
         entries,
         None,
         presentation,
     )
 }
-pub(crate) fn preview(revision: &Revision, canonical: &Url, body: String) -> Result<String> {
+pub(crate) fn preview(revision: &Revision, canonical: &Url, body: Rendered) -> Result<String> {
     // The retained content-only preview uses the same default renderer,
     // remains code-free and never acquires an executable Theme.
     let binding = Binding::parse(canonical.as_str())?;
@@ -693,14 +773,14 @@ pub(crate) fn preview(revision: &Revision, canonical: &Url, body: String) -> Res
 pub(crate) fn preview_article(
     revision: &Revision,
     canonical: &Url,
-    body: String,
+    body: Rendered,
     presentation: &Presentation,
 ) -> Result<String> {
-    let body = format!(
-        "<article data-achrix-content><h1>{}</h1><p><strong>Private saved-revision preview</strong> · {}</p>{body}</article>",
-        escape(&revision.title),
+    let date = format!(
+        "<p><strong>Private saved-revision preview</strong> · {}</p>",
         escape(&revision.revision_id)
     );
+    let body = Body::article(revision, date, body, presentation);
     let bytes = render(
         Page {
             kind: &revision.kind,
@@ -713,6 +793,7 @@ pub(crate) fn preview_article(
             revision_id: Some(&revision.revision_id),
             published_at: None,
             modified_at: None,
+            template: body.template.clone(),
         },
         body,
         &[],
@@ -785,11 +866,81 @@ mod tests {
                 &revision,
                 &entry,
                 &Url::parse("https://example.test/news/example")?,
-                "<p>متن</p>".into(),
+                Rendered {
+                    content: "<p>متن</p>".into(),
+                    ..Default::default()
+                },
                 &p,
             )?);
         }
         assert_eq!(crate::digest::bytes(&bytes), REFERENCE_OUTPUT);
+        Ok(())
+    }
+    #[test]
+    fn layout_parts_and_theme_fallback() -> Result<()> {
+        use crate::editorial::document::Document;
+        let binding = Binding::parse("https://example.test/")?;
+        let url = Url::parse("https://example.test/a")?;
+        let doc = serde_json::json!({"type":"doc","attrs":{"pageTemplate":"wide","byline":"A <B>","featuredImage":{"mediaId":"10000000-0000-4000-8000-000000000001","sourceRevision":"10000000-0000-4000-8000-000000000002","alt":"<&>"}},"content":[{"type":"paragraph","content":[{"type":"text","text":"Content"}]}]});
+        let rev = Revision {
+            content_id: "id".into(),
+            kind: "page".into(),
+            head_revision: "rev".into(),
+            revision_id: "rev".into(),
+            parent_revision: None,
+            schema_version: 1,
+            title: "A & B".into(),
+            description: "".into(),
+            route: "/a".into(),
+            language: "en".into(),
+            direction: "ltr".into(),
+            document: doc,
+            actor_key: "never-public".into(),
+            created_at: "2026-01-01".into(),
+        };
+        let doc = Document::parse(1, &rev.document).unwrap();
+        assert_eq!(doc.references().len(), 1);
+        assert!(doc.render(&url, |_| None).is_err());
+        let preview = |theme: Theme| -> Result<String> {
+            let p = Presentation::new(&binding, &Settings::default(), Some(theme))?;
+            preview_article(
+                &rev,
+                &url,
+                doc.render(&url, |_| Some("/public/image".into())).unwrap(),
+                &p,
+            )
+        };
+        let mut theme = Theme::builtin();
+        assert!(!preview(theme.clone())?.contains("data-template"));
+        theme.settings.insert(
+            "page_template.wide".into(),
+            model::Setting::Text("Wide".into()),
+        );
+        assert!(!theme.executable_capable());
+        assert!(preview(theme.clone())?.contains("data-template=\"wide\""));
+        let layout = r#"<main class="{{ page.template }}">{{ article.featured }}{{ article.title }}{{ article.byline }}{{ article.date }}{{ article.content }}</main>"#;
+        theme.sources.body = layout.into();
+        let html = preview(theme.clone())?;
+        for value in [
+            "class=\"wide\"",
+            "A &lt;B&gt;",
+            "alt=\"&lt;&amp;&gt;\"",
+            "Content</p>",
+            "Private saved-revision preview",
+        ] {
+            assert_eq!(html.matches(value).count(), 1, "{html}");
+        }
+        assert!(!html.contains("never-public"));
+        for bad in [
+            layout.replace("{{ article.content }}", ""),
+            layout.replace("{{ article.featured }}", ""),
+            layout.replace("{{ article.title }}", "<!-- {{ article.title }} -->"),
+            format!("{layout}{{{{ article.content }}}}"),
+            format!("{layout}{{{{ body }}}}"),
+        ] {
+            theme.sources.body = bad;
+            assert!(preview(theme.clone()).is_err());
+        }
         Ok(())
     }
     #[test]

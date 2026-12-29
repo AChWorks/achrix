@@ -2097,7 +2097,7 @@ async fn postgres_editorial_publication() -> Result<()> {
             .unwrap()
             .contains("attachment")
     );
-    let draft = json!({"operation_id":uuid::Uuid::new_v4().to_string(),"content_id":id,"expected_head":null,"kind":"post","schema_version":1,"title":"Editorial <fixture>","description":"A saved description","route":"/fixture-publication","language":"fa","direction":"rtl","document":{"type":"doc","content":[{"type":"paragraph","content":[{"type":"text","text":"  متن فارسی & English  "}]},{"type":"mediaReference","attrs":{"mediaId":media,"sourceRevision":source,"alt":"تصویر"}}]}});
+    let draft = json!({"operation_id":uuid::Uuid::new_v4().to_string(),"content_id":id,"expected_head":null,"kind":"post","schema_version":1,"title":"Editorial <fixture>","description":"A saved description","route":"/fixture-publication","language":"fa","direction":"rtl","document":{"type":"doc","attrs":{"byline":"نویسنده <A>","featuredImage":{"mediaId":media,"sourceRevision":source,"alt":"کاور"}},"content":[{"type":"paragraph","content":[{"type":"text","text":"  متن فارسی & English  "}]},{"type":"mediaReference","attrs":{"mediaId":media,"sourceRevision":source,"alt":"تصویر"}}]}});
     let saved = editorial_action(&app, A, &a, "content-save", draft.clone()).await;
     saved.assert_ok();
     let receipt = saved.json()["receipt"].clone();
@@ -2351,6 +2351,10 @@ async fn postgres_editorial_publication() -> Result<()> {
     let path = tree.artifact_path(first, "/fixture-publication", "html")?;
     let html = std::fs::read_to_string(path)?;
     assert!(html.contains("متن فارسی &amp; English"));
+    for doc in [html.as_str(), preview.text().as_ref()] {
+        assert!(doc.contains("نویسنده &lt;A&gt;"));
+        assert_eq!(doc.matches("alt=\"کاور\"").count(), 1);
+    }
     assert!(html.contains("https://a.example.test/fixture-publication"));
     assert!(html.contains("BlogPosting"));
     assert!(!html.contains("synthetic-private") && !html.contains("Private saved-revision"));
@@ -2982,6 +2986,7 @@ async fn postgres_editorial_publication() -> Result<()> {
     edit["route"] = json!("/fixture-corrected/متن فارسی");
     edit["title"] = json!("Corrected");
     edit["document"]["content"][1]["attrs"]["sourceRevision"] = json!(replacement);
+    edit["document"]["attrs"]["featuredImage"]["sourceRevision"] = json!(replacement);
 
     let saved = editorial_action(&app, A, &a, "content-save", edit).await;
     saved.assert_ok();
@@ -3513,6 +3518,11 @@ async fn postgres_archive_dependencies() -> Result<()> {
         "unknown"
     );
     let mut theme = app::themes::model::Theme::builtin();
+    theme.settings.insert(
+        "page_template.wide".into(),
+        app::themes::model::Setting::Text("Wide".into()),
+    );
+    theme.sources.body=r#"{% if page.kind == "post" %}<main>{{ article.date }}<section>{{ article.title }}{{ article.featured }}{{ article.byline }}</section>{{ article.content }}</main>{% else %}{{ body }}{% endif %}"#.into();
     theme.sources.header.push_str(r#"{% for entry in entries %}<span data-entry="{{ entry.revision_id }}">{{ entry.modified_at }}</span>{% endfor %}"#);
     let theme_id = uuid::Uuid::new_v4();
     let theme_revision = uuid::Uuid::new_v4();
@@ -3533,6 +3543,9 @@ async fn postgres_archive_dependencies() -> Result<()> {
     editorial_action(&app,&target,&admin,"theme-select",json!({"revision_id":theme_revision,"expected_intent":r["intent_version"],"expected_generation":r["active_generation"]})).await.assert_ok();
     apply_current().await;
     let themed = tree.active()?.unwrap();
+    let new_page = page(&app, &format!("{target}&view=pages&new=1"), Some(&admin)).await;
+    assert_eq!(props(&new_page)["page_templates"], json!({"wide":"Wide"}));
+    assert!(html(themed, "/news/archive-fixture-01")?.contains("data-achrix-part=\"title\""));
     let observed = page(&app, &format!("{target}&view=overview"), Some(&admin)).await;
     assert_eq!(
         props(&observed)["overview"]["publication"]["status"],

@@ -166,6 +166,15 @@ pub(super) async fn show(
     let mut page = page;
     match (content::Kind::from_view(screen), screen) {
         (Some(kind), _) => {
+            if kind == content::Kind::Page
+                && (q.content.is_some() || q.new.as_deref() == Some("1"))
+                && actor.grants().can_edit_draft()
+            {
+                page = page.with(
+                    "page_templates",
+                    publication::page_templates(actor, site).await?,
+                );
+            }
             if let Some(id) = &q.content {
                 let saved = content::open(actor, site, id, q.revision.as_deref()).await?;
                 if saved.revision.kind != kind.as_str() {

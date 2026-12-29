@@ -300,6 +300,15 @@ impl Theme {
             &self.assets,
         ))?))
     }
+    pub(crate) fn page_templates(&self) -> impl Iterator<Item = (&str, &str)> {
+        self.settings.iter().filter_map(|(name, value)| {
+            let key = name.strip_prefix("page_template.")?;
+            let Setting::Text(label) = value else {
+                return None;
+            };
+            (!key.trim().is_empty() && !label.trim().is_empty()).then_some((key, label.as_str()))
+        })
+    }
     pub fn custom_markup(&self) -> bool {
         let builtin = Sources::builtin();
         self.sources.head != builtin.head

@@ -9,7 +9,7 @@ Built with Laravel Rust and PostgreSQL. Public content is generated incrementall
 - Search posts and pages by title or route. Write in the visual editor, insert images, save drafts and preview revisions.
 - Publish or update the open post or page in one click without leaving the editor. Use Publication to review queued changes and withdrawals together.
 - Private media library and separately published image assets.
-- Custom themes written in HTML, CSS and JavaScript, with preview and revision history.
+- Add a public byline and featured image, choose a page layout offered by the active theme, and arrange article elements in [custom themes](docs/operations.md#code-first-themes-development-profile). Themes support HTML, CSS, JavaScript, preview and revision history.
 - Independent site data and permissions, with optional shared sign-in across sites.
 - Switch between authorized sites from the sidebar. Choose a preset or a photo for your account. Site account pictures travel with site backups.
 - English and Persian administration, including right-to-left layouts.
