@@ -3964,6 +3964,7 @@ async fn postgres_transfer_source() -> Result<()> {
     draft["content_id"] = json!(direct_id);
     draft["operation_id"] = json!(Uuid::new_v4());
     draft["kind"] = json!("page");
+    draft.as_object_mut().unwrap().remove("terms");
     draft["title"] = json!("Direct page");
     draft["route"] = json!("/only-this-page");
     let saved = editorial_action(&app, A, &signed, "content-save", draft.clone()).await;
