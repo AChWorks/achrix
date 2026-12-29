@@ -28,7 +28,7 @@ mod restore;
 pub(crate) use relocation::{move_site_placement, review_move};
 pub(crate) use restore::{check_cancel, restore, review as review_restore};
 
-const FORMAT: &str = "achrix-site-capture-v7";
+const FORMAT: &str = "achrix-site-capture-v8";
 const DATABASE: &str = "site.dump";
 const PRIVATE: &str = "private.tar.gz";
 const MEDIA: &str = "media.tar.gz";

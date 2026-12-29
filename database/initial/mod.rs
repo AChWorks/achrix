@@ -22,6 +22,7 @@ mod shared_accounts;
 mod site_authority;
 mod theme_previews;
 mod themes;
+mod taxonomy;
 
 pub(crate) async fn control(tx: &mut Transaction<'_>) -> Result<()> {
     ownership::initialize(tx).await?;
@@ -39,5 +40,19 @@ pub(crate) async fn site(tx: &mut Transaction<'_>) -> Result<()> {
     settings::initialize(tx).await?;
     themes::initialize(tx).await?;
     publication::initialize(tx).await?;
+    taxonomy::initialize(tx).await?;
+    tx.query(r"
+        CREATE TABLE editorial_revision_terms(
+            site_id uuid NOT NULL DEFAULT public.achrix_current_site() REFERENCES public.site_enrollments(site_id),
+            revision_id uuid NOT NULL,
+            term_id uuid NOT NULL,
+            is_primary boolean NOT NULL,
+            PRIMARY KEY(site_id,revision_id,term_id),
+            FOREIGN KEY(site_id,revision_id) REFERENCES editorial_revisions(site_id,id) DEFERRABLE INITIALLY IMMEDIATE,
+            FOREIGN KEY(site_id,term_id) REFERENCES taxonomy_terms(site_id,id) DEFERRABLE INITIALLY IMMEDIATE
+        )
+    ").statement().await?;
+    tx.query("CREATE UNIQUE INDEX editorial_primary_term ON editorial_revision_terms(site_id,revision_id) WHERE is_primary").statement().await?;
+    tx.query("CREATE INDEX editorial_term_usage ON editorial_revision_terms(site_id,term_id,revision_id)").statement().await?;
     site_authority::initialize(tx).await
 }

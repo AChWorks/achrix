@@ -173,6 +173,8 @@ pub(crate) enum SiteCapability {
     Publish,
     PublishContent,
     PublishTheme,
+    TaxonomyManage,
+    TaxonomyPublish,
 }
 
 pub(crate) async fn site_connection(id: Uuid) -> Result<crate::sites::data::Data> {
@@ -210,6 +212,8 @@ fn require_capability(grants: Grants, capability: SiteCapability) -> Result<()> 
         SiteCapability::ManageMedia
         | SiteCapability::Publish
         | SiteCapability::PublishContent
+        | SiteCapability::TaxonomyManage
+        | SiteCapability::TaxonomyPublish
         | SiteCapability::PublishTheme
         | SiteCapability::RecoverEditLock => grants.administrator,
     };

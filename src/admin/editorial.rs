@@ -24,10 +24,10 @@ use serde::{Serialize, de::DeserializeOwned};
 use uuid::Uuid;
 
 pub(super) fn is_screen(view: &str) -> bool {
-    content::Kind::from_view(view).is_some() || matches!(view, "media" | "publication" | "themes")
+    content::Kind::from_view(view).is_some() || matches!(view, "categories" | "tags" | "media" | "publication" | "themes")
 }
 pub(super) fn is_action(action: &str) -> bool {
-    matches!(
+    action.starts_with("taxonomy/") || matches!(
         action,
         "workspace-session"
             | "content-save"
@@ -125,6 +125,8 @@ struct Workspace {
     can_read: bool,
     can_edit: bool,
     can_media: bool,
+    can_taxonomy_manage: bool,
+    can_taxonomy_publish: bool,
     can_publish: bool,
     can_theme: bool,
 }
@@ -151,6 +153,8 @@ pub(super) async fn workspace(
         can_read: permissions.can_read(),
         can_edit: permissions.can_edit_draft(),
         can_media: permissions.administrator,
+        can_taxonomy_manage: permissions.administrator,
+        can_taxonomy_publish: permissions.administrator,
         can_publish: permissions.administrator,
         can_theme: permissions.can_author_theme(),
     };
@@ -200,14 +204,17 @@ pub(super) async fn show(
                         kind,
                         q.after.as_deref(),
                         30,
-                        q.search.as_deref().unwrap_or_default(),
-                        q.status.as_deref().unwrap_or_default(),
+                        content::Filter {search:q.search.as_deref().unwrap_or_default(),
+                        status:q.status.as_deref().unwrap_or_default(),term_id:q.term_id.as_deref()},
                     )
                     .await?,
                 );
             } else {
                 accounts::authorize_site(actor, site, SiteCapability::EditDraft).await?;
             }
+        }
+        (_, "categories"|"tags") => {
+            accounts::authorize_site(actor,site,SiteCapability::ReadContent).await?;
         }
         (_, "media") => {
             page = page.with(
@@ -466,6 +473,7 @@ pub(super) async fn post(
     let site = context(actor, q).await?;
     workspace_matches(actor, site, &request, true)?;
     match require(&q.action)? {
+        action if action.starts_with("taxonomy/") => Ok(json(crate::integrations::taxonomy_operation(actor,site,&action["taxonomy/".len()..],payload(&request).await?).await?)),
         action @ ("host-operation-review" | "host-operation-apply") => Ok(json(
             super::operations::host_action(
                 actor,

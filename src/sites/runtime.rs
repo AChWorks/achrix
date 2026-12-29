@@ -260,6 +260,14 @@ async fn verify_identity(connection: &Connection) -> Result<String> {
               AND p.prosrc=$3 AND has_function_privilege(p.oid,'EXECUTE')
         )
         AND EXISTS(
+            SELECT 1 FROM pg_proc p JOIN pg_language l ON l.oid=p.prolang
+            JOIN pg_database d ON d.datname=current_database()
+            WHERE p.oid=to_regprocedure('public.taxonomy_resolved(boolean)')
+              AND p.proowner=d.datdba AND NOT p.prosecdef AND p.provolatile='s'
+              AND l.lanname='sql' AND p.proconfig=ARRAY['search_path=pg_catalog']
+              AND p.prosrc=$4 AND has_function_privilege(p.oid,'EXECUTE')
+        )
+        AND EXISTS(
             SELECT 1 FROM pg_attribute a JOIN pg_attrdef d
               ON d.adrelid=a.attrelid AND d.adnum=a.attnum
             WHERE a.attrelid='public.accounts'::regclass AND a.attname='id'
@@ -272,7 +280,7 @@ async fn verify_identity(connection: &Connection) -> Result<String> {
               AND p.oid<>to_regprocedure('public.achrix_lock_site(uuid,uuid,uuid,uuid,text,bigint,boolean)')
               AND has_function_privilege(p.oid,'EXECUTE')
         )),false) AS grants_valid
-    "))).bind(CURRENT_SITE_BODY).bind(LOCK_SITE_BODY).bind(NEXT_ACCOUNT_ID_BODY).select_one_as().await?
+    "))).bind(CURRENT_SITE_BODY).bind(LOCK_SITE_BODY).bind(NEXT_ACCOUNT_ID_BODY).bind(crate::taxonomy::RESOLVED_BODY).select_one_as().await?
         .ok_or_else(|| Error::msg("Cannot observe restricted runtime authority"))?;
     require_independent(check.role_valid)?;
     if !check.grants_valid {

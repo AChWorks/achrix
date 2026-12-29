@@ -17,11 +17,33 @@ pub use super::kind::Kind;
 
 #[derive(schemars::JsonSchema, Debug, Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
+pub struct TermLink {
+    pub term_id:String,
+    #[serde(default)]
+    pub is_primary:bool,
+}
+
+fn validate_terms(kind:Kind, terms:&mut [TermLink])->Result<()> {
+    if kind!=Kind::Post && !terms.is_empty(){return Err(invalid("invalid_term_assignment"));}
+    for term in terms.iter_mut(){term.term_id=uuid(&term.term_id)?;}
+    terms.sort_unstable_by(|a,b|a.term_id.cmp(&b.term_id));
+    if terms.windows(2).any(|p|p[0].term_id==p[1].term_id) || terms.iter().filter(|t|t.is_primary).count()>1 {
+        return Err(invalid("invalid_term_assignment"))
+    }
+    Ok(())
+}
+
+
+#[derive(schemars::JsonSchema, Debug, Clone, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
 pub struct Draft {
     pub operation_id: String,
     pub content_id: String,
     pub expected_head: Option<String>,
     pub kind: Kind,
+    /// Omit to retain the parent's assignments. An empty array clears them.
+    #[serde(default,skip_serializing_if="Option::is_none")]
+    pub terms:Option<Vec<TermLink>>,
     pub schema_version: i32,
     pub title: String,
     pub description: String,
@@ -94,6 +116,8 @@ pub struct Revision {
     pub direction: String,
     #[schemars(with = "std::collections::BTreeMap<String,Value>")]
     pub document: Value,
+    #[schemars(with="Vec<TermLink>")]
+    pub terms:Value,
     pub actor_key: String,
     pub created_at: String,
 }
@@ -187,6 +211,7 @@ impl Draft {
         self.operation_id = uuid(&self.operation_id)?;
         self.content_id = uuid(&self.content_id)?;
         self.expected_head = self.expected_head.as_deref().map(uuid).transpose()?;
+        if let Some(terms)=&mut self.terms {validate_terms(self.kind,terms)?;}
         self.route = normalize_path(&self.route).map_err(|_| invalid("invalid_content_route"))?;
         if self.title.trim().is_empty()
             || self.title.contains('\0')
@@ -313,6 +338,32 @@ async fn save_inner(
                 SELECT {revision}::uuid,wanted."mediaId",wanted."sourceRevision"
                 FROM jsonb_to_recordset({references}::jsonb) AS wanted("mediaId" uuid,"sourceRevision" uuid)"#).statement().await?;
         }
+        // Omitted membership retains the same stable IDs even during a queued
+        // merge. Only an explicit edit changes the original assignment history.
+        match &draft.terms {
+            None if parent.is_some() => {
+                db::query!(tx,"INSERT INTO editorial_revision_terms(revision_id,term_id,is_primary)
+                    SELECT {revision}::uuid,term_id,is_primary FROM editorial_revision_terms WHERE revision_id={parent}::uuid").statement().await?;
+            }
+            Some(terms) if !terms.is_empty() => {
+                let links=serde_json::to_value(terms)?;
+                let source=match &provenance {
+                    Some(MutationProvenance::Restore(source))=>Some(source.clone()),
+                    _=>parent.clone()
+                };
+                let valid=db::query!(tx,r"SELECT bool_and(t.id IS NOT NULL AND (NOT w.is_primary OR t.kind='category')
+                    AND (NOT r.retired OR old.term_id IS NOT NULL))
+                    FROM jsonb_to_recordset({links}::jsonb) AS w(term_id uuid,is_primary boolean)
+                    LEFT JOIN taxonomy_terms t ON t.id=w.term_id
+                    LEFT JOIN taxonomy_revisions r ON r.id=t.head_revision
+                    LEFT JOIN editorial_revision_terms old ON old.revision_id={source}::uuid AND old.term_id=w.term_id")
+                    .scalar::<bool>().await?.unwrap_or(false);
+                if !valid {return Err(invalid("invalid_term_assignment"));}
+                db::query!(tx,"INSERT INTO editorial_revision_terms(revision_id,term_id,is_primary)
+                    SELECT {revision}::uuid,term_id,is_primary FROM jsonb_to_recordset({links}::jsonb) AS w(term_id uuid,is_primary boolean)").statement().await?;
+            }
+            _=>{}
+        }
         db::query!(tx,"UPDATE editorial_content SET head_revision={revision}::uuid WHERE id={id}::uuid").statement().await?;
         db::query!(tx,"INSERT INTO editorial_receipts(actor_key,operation_id,request_digest,content_id,revision_id) VALUES({key},{op}::uuid,{digest},{id}::uuid,{revision}::uuid)").statement().await?;
         Ok(SaveOutcome::Saved{receipt:Receipt{operation_id:op.clone(),content_id:id.clone(),revision_id:revision}})
@@ -334,22 +385,30 @@ pub async fn list(
     after: Option<&str>,
     size: i64,
 ) -> Result<Page<Summary>> {
-    filtered_list(actor, site, kind, after, size, "", "").await
+    filtered_list(actor, site, kind, after, size, Filter::default()).await
 }
 
-pub async fn filtered_list(
+#[derive(Default)]
+pub(crate) struct Filter<'a> {
+    pub search:&'a str,
+    pub status:&'a str,
+    pub term_id:Option<&'a str>,
+}
+
+pub(crate) async fn filtered_list(
     actor: &Principal,
     site: Uuid,
     kind: Kind,
     after: Option<&str>,
     size: i64,
-    search: &str,
-    status: &str,
+    filter:Filter<'_>,
 ) -> Result<Page<Summary>> {
+    let Filter{search,status,term_id}=filter;
     accounts::read_site(actor, site, SiteCapability::ReadContent, async |conn| {
         let kind = kind.as_str();
         let fetch = page_fetch(size)?;
         let search = search.trim();
+        let term=term_id.map(uuid).transpose()?;
         if !matches!(status, "" | "published" | "draft" | "pending") {
             return Err(invalid("invalid_content_status"));
         }
@@ -370,6 +429,9 @@ pub async fn filtered_list(
             FROM editorial_content c JOIN editorial_revisions r ON r.id=c.head_revision
             LEFT JOIN publication_content p ON p.content_id=c.id
             WHERE c.kind={kind}
+            AND ({term}::uuid IS NULL OR c.head_revision IN (
+                SELECT l.revision_id FROM editorial_revision_terms l JOIN taxonomy_resolved(false) t ON t.term_id=l.term_id
+                WHERE t.resolved_id={term}::uuid))
             AND ({cursor}::text='' OR (c.created_at,c.id)<(
                 SELECT created_at,id FROM editorial_content WHERE id=NULLIF({cursor}::text,'')::uuid))
             AND ({search}::text='' OR strpos(lower(r.title),lower({search}::text))>0
@@ -431,7 +493,10 @@ pub(crate) async fn inventory(actor: &Principal, site: Uuid) -> Result<Inventory
 /// recordsets independently of their actual length, and a flattened join
 /// can otherwise scan the entire content/history table for a single edit.
 pub(crate) fn revision_query(conn: &db::Connection, selected: &Value) -> db::Query<'static> {
-    db::query!(conn,"SELECT c.id::text AS content_id,c.kind,c.head_revision::text AS head_revision,r.id::text AS revision_id,r.parent_revision::text AS parent_revision,r.schema_version,r.title,r.description,r.route,r.language,r.direction,r.document,r.actor_key,to_char(r.created_at AT TIME ZONE 'UTC','YYYY-MM-DD\"T\"HH24:MI:SS.US\"Z\"') AS created_at
+    db::query!(conn,"SELECT c.id::text AS content_id,c.kind,c.head_revision::text AS head_revision,r.id::text AS revision_id,r.parent_revision::text AS parent_revision,r.schema_version,r.title,r.description,r.route,r.language,r.direction,r.document,
+        COALESCE((SELECT jsonb_agg(jsonb_build_object('term_id',l.term_id,'is_primary',l.is_primary) ORDER BY l.term_id)
+            FROM editorial_revision_terms l WHERE l.revision_id=r.id),'[]'::jsonb) AS terms,
+        r.actor_key,to_char(r.created_at AT TIME ZONE 'UTC','YYYY-MM-DD\"T\"HH24:MI:SS.US\"Z\"') AS created_at
         FROM jsonb_to_recordset({selected}::jsonb) AS wanted(content_id uuid,revision_id uuid)
         CROSS JOIN LATERAL (SELECT c.* FROM editorial_content c WHERE c.id=wanted.content_id OFFSET 0) c
         CROSS JOIN LATERAL (SELECT r.* FROM editorial_revisions r WHERE r.content_id=c.id AND r.id=COALESCE(wanted.revision_id,c.head_revision) OFFSET 0) r
@@ -661,6 +726,7 @@ fn draft_from_revision(
         route: revision.route,
         language: revision.language,
         direction,
+        terms: Some(serde_json::from_value(revision.terms)?),
         document: revision.document,
     })
 }
