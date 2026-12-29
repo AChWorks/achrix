@@ -227,6 +227,11 @@ pub(crate) const SCOPES: &[(&str, SiteCapability, &str)] = &[
         "Review and publish entire batches, including Themes, public settings and withdrawals",
     ),
     (
+        "locks:manage",
+        SiteCapability::ManageEditLock,
+        "Acquire and release editing locks",
+    ),
+    (
         "locks:recover",
         SiteCapability::RecoverEditLock,
         "Recover other editors’ locks",
@@ -725,6 +730,9 @@ pub async fn disconnect(actor: &Principal, id: Uuid) -> Result<()> {
     let id = id.to_string();
     let key = owner.key();
     connection(Scope::Control).await?.transaction(async |_, tx|{
+        // A queued disconnect must lose authority if its own bearer was
+        // rotated or revoked before entering the Control mutation gate.
+        owner_permission(actor, SiteCapability::OwnConnections).await?;
         let current = actor.current().await?.ok_or_else(denied)?;
         let account = current.account_id();
         let identity = identity(&current);

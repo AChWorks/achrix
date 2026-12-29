@@ -172,6 +172,7 @@ pub(crate) async fn lock_control_mutation(tx: &mut db::Transaction<'_>) -> Resul
 pub(crate) enum SiteCapability {
     ReadContent,
     EditDraft,
+    ManageEditLock,
     AuthorTheme,
     RecoverEditLock,
     ManageMedia,
@@ -222,7 +223,7 @@ pub(crate) async fn authorize_site(
 fn require_capability(grants: Grants, capability: SiteCapability) -> Result<()> {
     let allowed = match capability {
         SiteCapability::ReadContent => grants.can_read(),
-        SiteCapability::EditDraft => grants.can_edit_draft(),
+        SiteCapability::EditDraft | SiteCapability::ManageEditLock => grants.can_edit_draft(),
         SiteCapability::AuthorTheme | SiteCapability::ThemeArchive => grants.can_author_theme(),
         SiteCapability::ManageProfile
         | SiteCapability::AssociateIdentity

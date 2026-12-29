@@ -148,6 +148,11 @@ module.exports.associate=async({page,base,button,connect,request})=>{
   const self=(await (await list()).json()).accounts.find(a=>a.creation_id===local.creation_id)
   assert.equal((await request('accounts_set_grants',{account_id:self.id,grants:member},manage)).status,200)
   assert.equal((await list()).status,403)
+  const limited=await connect('api',false,'full',true,null,null,'content:read profile:manage profile:associate connections:own')
+  assert.equal((await request('content_list',{kind:'post'},limited.access_token)).status,200)
+  assert.equal((await request('accounts_list',{},limited.access_token)).status,403)
+  assert.equal((await request('theme_view',{},limited.access_token)).status,403)
+  console.log('PASS: Full access for a local reader omits administrative and Theme permissions')
   const input={current_password:local.password,shared_login:shared.login,shared_password:shared.password,confirmed:true}
   assert.equal((await request('profile_associate',input,manage)).status,403)
   const token=await connect('api',false,'profile:associate')

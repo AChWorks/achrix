@@ -278,7 +278,7 @@ async fn native_connections(
                         json!({"_token":page.prop("csrf"),"decision":"allow","selected":selected}),
                     )
                     .await;
-                assert!(matches!(refused.status(), 400 | 403 | 422));
+                assert!(matches!(refused.status().as_u16(), 400 | 403 | 422));
                 assert!(refused.header("location").is_none());
             }
         }

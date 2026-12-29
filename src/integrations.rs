@@ -144,6 +144,7 @@ fn problem(error: laravel::Error) -> String {
         && matches!(
             error.to_string().as_str(),
             "schedule_conflict"
+                | "host_operation_review_required"
                 | "taxonomy_head_conflict"
                 | "taxonomy_slug_conflict"
                 | "taxonomy_operation_conflict"
@@ -195,8 +196,13 @@ fn problem(error: laravel::Error) -> String {
             return reason;
         }
     }
-    if status == 503 && error.to_string() == "media_preparation_unconfirmed" {
-        return "media_preparation_unconfirmed".to_owned();
+    if status == 503
+        && matches!(
+            error.to_string().as_str(),
+            "media_preparation_unconfirmed" | "host_operation_unconfirmed"
+        )
+    {
+        return error.to_string();
     }
     if status >= 500 {
         laravel::report(error);
@@ -481,7 +487,7 @@ operations! {
     content_preview(content_ops::Preview)->content_ops::PreviewResult,"content:read","Render a private saved revision as HTML. Resolve image placeholders with revision_image. Keep the preview private.";
     page_templates(content_ops::Templates)->content_ops::TemplateList,"draft:write","List active Theme layout keys and labels for page drafts.";
     content_restore(store::Restore)->store::SaveOutcome,"content:read draft:write","Copy a saved revision to a fresh draft at expected_head. Reuse the same operation UUID on retry. Does not publish.";
-    content_lock(store::LockChange)->store::LockOutcome,"content:read draft:write","Acquire with a fresh lock UUID or release the exact observed lock. Releasing another actor’s lock also requires locks:recover.";
+    content_lock(store::LockChange)->store::LockOutcome,"content:read draft:write locks:manage","Acquire with a fresh lock UUID or release the exact observed lock. Releasing another actor’s lock also requires locks:recover.";
     public_settings_view(content_ops::SettingsView)->public_settings::View,"publication:manage","Read public settings, history and robots plans. Omit revision_id for the current draft.";
     public_settings_save(public_settings::Save)->public_settings::Saved,"publication:manage","Save complete public settings privately. Use a new revision UUID and the observed head. Replay exactly after uncertain delivery.";
     public_settings_select(content_ops::SettingsSelect)->content_ops::Intent,"publication:manage","Queue a public settings revision for batch publication. Null selects defaults.";
@@ -773,5 +779,15 @@ async fn dispatch(
         network_call(name, body, &access).await
     } else {
         call(name, body, &access).await
+    }
+}
+
+#[test]
+fn safe_host_recovery_codes_survive_transport_mapping() {
+    for (status, code) in [
+        (409, "host_operation_review_required"),
+        (503, "host_operation_unconfirmed"),
+    ] {
+        assert_eq!(problem(laravel::abort_with(status, code)), code);
     }
 }

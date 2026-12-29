@@ -660,6 +660,7 @@ avatar_failed = تصویر ذخیره نشد. اتصال و وضعیت ورود 
 oauth_network = اتصال‌های API و MCP کل شبکه
 oauth_full = دسترسی کامل
 oauth_publication_manage = بازبینی و انتشار همهٔ تغییرات در صف، از جمله قالب، تنظیمات عمومی و خروج از انتشار
+oauth_locks_manage = گرفتن و آزاد کردن قفل ویرایش
 oauth_locks_recover = بازیابی قفل ویرایش دیگران
 oauth_media_read = خواندن فایل‌های اصلی خصوصی و رسانه‌های آماده
 oauth_theme_archive = ورود و خروج کد و فایل‌های قالب، از جمله اسکریپت‌های اجرایی

@@ -71,5 +71,44 @@ module.exports.consent=async({connect,page,button,request,argsFor})=>{
   const {current}=await (await request('connections_list',{},token)).json()
   assert.equal((await request('connection_disconnect',{connection_id:current,confirm:true},token)).status,200)
   assert.equal((await request('connections_list',{},token)).status,401)
+  await queuedDisconnect(connect,request)
   console.log('PASS: interactive subset of full access, owner disconnect and immediate invalidation')
+}
+
+// Hold the same Control gate as revoke. Let the real HTTP request authorize
+// before the competing change commits, then observe admission after the wait.
+async function queuedDisconnect(connect,request){
+  const {spawn,execFileSync}=require('node:child_process')
+  const {once}=require('node:events')
+  const {setTimeout:delay}=require('node:timers/promises')
+  const token=await connect('api',false,'connections:own')
+  const victim=await connect('api',false,'connections:own')
+  const current=async grant=>(await (await request('connections_list',{},grant)).json()).current
+  const revoking=await current(token)
+  const target=await current(victim)
+  assert.match(revoking,/^[a-f0-9-]{36}$/)
+  const psql=['-XAtq','-v','ON_ERROR_STOP=1','-d',process.env.FIXTURE_PREFIX+'_kind_control']
+  const gate=spawn('psql',psql)
+  const closed=once(gate,'close')
+  let pending
+  try{
+    const ready=once(gate.stdout,'data',{signal:AbortSignal.timeout(10000)})
+    gate.stdin.write("BEGIN; SELECT singleton FROM achrix_ownership WHERE singleton FOR UPDATE;\n")
+    await ready
+    pending=request('connection_disconnect',{connection_id:target,confirm:true},token)
+    let waiting=false
+    for(let i=0;i<100&&!waiting;i++){
+      await delay(50)
+      const check="SELECT EXISTS(SELECT 1 FROM pg_stat_activity WHERE datname=current_database() AND wait_event_type='Lock' AND query LIKE '%achrix_ownership%FOR UPDATE%')"
+      waiting=execFileSync('psql',[...psql,'-c',check],{encoding:'utf8'}).trim()==='t'
+    }
+    assert.ok(waiting,'disconnect must wait at the Control gate')
+    gate.stdin.write("DELETE FROM oauth_connections WHERE id='"+revoking+"'; COMMIT;\n")
+  }finally{
+    gate.stdin.end()
+    assert.equal((await closed)[0],0)
+  }
+  assert.equal((await pending).status,401)
+  assert.equal(await current(victim),target)
+  console.log('PASS: competing grant revocation prevents queued disconnect')
 }

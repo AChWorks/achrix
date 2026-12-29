@@ -269,7 +269,7 @@ Earlier grants retain direct publication through expiry. Scheduling requires the
 | `theme:publish` | `theme_publish_review`, `theme_publish`, `theme_publish_receipt` | Activate a specific saved Theme revision, including an older one, or `builtin`. |
 | `content:read` | `site_overview`, `content_history`, `content_observation`, `content_preview`, `revision_image` | Inspect inventory, locks, history, private previews and exact referenced images. Publication totals require batch permission. |
 | `draft:write` | `page_templates` | List active page layouts. |
-| `content:read` + `draft:write` | `content_restore`, `content_lock` | Restore to a new draft or manage an edit lock. Recovering another editor’s lock also needs `locks:recover`. |
+| `content:read` + `draft:write` | `content_restore`, `content_lock` | Restore to a new draft. Acquiring or releasing a lock requires an additional `locks:manage` grant. Recovering another editor’s lock also needs `locks:recover`. |
 | `media:read` | `media_ready_list`, `media_original`, `media_image` | Select prepared versions or download private bytes. |
 | `theme:archive` | `theme_import`, `theme_export`, `theme_asset_download` | Exchange trusted code, assets and ZIP archives. Import creates an inactive revision. |
 | `publication:manage` | `public_settings_view`, `public_settings_save`, `public_settings_select`, `theme_select`, `publication_select`, `publication_review`, `publication_apply`, `publication_receipt` | Queue, review and activate a whole pending batch, including withdrawals, settings and Theme changes. |

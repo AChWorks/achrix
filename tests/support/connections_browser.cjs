@@ -47,8 +47,8 @@ async function test(browser,network){
     assert.equal(response.status,200,path)
     return response.json()
   }
-  const full='content:read draft:write media:manage content:publish theme:author theme:publish taxonomy:manage taxonomy:publish publication:manage locks:recover media:read theme:archive accounts:manage settings:manage profile:manage connections:own connections:manage operations:read operations:run'+(network?'':' profile:associate')
-  async function connect(channel,signIn,scope=full,credentials=false,beforeExchange,choose){
+  const full='content:read draft:write media:manage content:publish theme:author theme:publish taxonomy:manage taxonomy:publish publication:manage locks:manage locks:recover media:read theme:archive accounts:manage settings:manage profile:manage connections:own connections:manage operations:read operations:run'+(network?'':' profile:associate')
+  async function connect(channel,signIn,scope=full,credentials=false,beforeExchange,choose,available=full){
     const resource=base+'/'+channel
     const metadata=await get('/.well-known/oauth-protected-resource'+prefix+'/'+channel)
     assert.equal(metadata.resource,resource)
@@ -66,7 +66,7 @@ async function test(browser,network){
     if(signIn)await login()
     await page.getByText(client_id,{exact:true}).waitFor()
     if(network)await page.getByText(/current and future active sites/).waitFor()
-    const offered=scope==='full'?full:scope
+    const offered=scope==='full'?available:scope
     assert.equal(await page.locator('main ul li').count(),offered.split(' ').length)
     if(choose)await choose()
     const selected=await page.locator('input[name=selected]').inputValue()
@@ -357,6 +357,7 @@ async function test(browser,network){
     await require('./p3_assets.cjs').narrow({scope,probe,revision})
     await require('./p3_admin.cjs').narrow({request,argsFor,network,token,scope})
     await require('./p3_remote.cjs').narrow({request,argsFor,network,token,scope})
+    assert.equal((await probe('content_lock',{content_id:single.content_id,lock_id:randomUUID(),acquire:true})).status,403)
     await check('content:read','content_list',{kind:'post'})
     await check('draft:write','draft_receipt',{operation_id:randomUUID()})
     await check('media:manage','media_list')
@@ -382,6 +383,22 @@ async function test(browser,network){
     }
     if(network)assert.equal((await request('sites_list',{},token)).status,200)
   }
+  const locks='content:read draft:write locks:manage'
+  const locker=await connect('api',false,locks)
+  const lock={content_id:single.content_id,lock_id:randomUUID(),acquire:true}
+  const unlock={...lock,acquire:false}
+  const change=(value,token)=>request('content_lock',argsFor(value),token)
+  assert.equal((await (await change(lock,locker)).json()).status,'acquired')
+  const peer=new Client({name:'lock-peer',version:'1'})
+  const peerToken=await connect('mcp',false,locks)
+  await peer.connect(new StreamableHTTPClientTransport(new URL(base+'/mcp'),{requestInit:{headers:{Authorization:'Bearer '+peerToken}}}))
+  try{
+    const denied=await peer.callTool({name:'content_lock',arguments:argsFor(unlock)})
+    assert.ok(denied.isError)
+    assert.match(denied.content[0].text,/insufficient_scope/)
+  }finally{await peer.close()}
+  assert.equal((await (await change(unlock,locker)).json()).status,'released')
+  console.log('PASS: explicit editing lock consent and separate recovery authority')
   await require('./p3_remote.cjs').consent({connect,page,button,request,argsFor})
   if(!network) await require('./p3_admin.cjs').associate({page,base,button,connect,request})
   console.log('PASS: narrowed scopes, independent grants, preview and usage authorization')

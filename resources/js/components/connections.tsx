@@ -26,6 +26,7 @@ const permissions=[
   ['taxonomy:manage','oauth_taxonomy_manage'],['taxonomy:publish','oauth_taxonomy_publish'],
   ['theme:author','oauth_theme_author'],['theme:publish','oauth_theme_publish'],
   ['publication:manage','oauth_publication_manage'],
+  ['locks:manage','oauth_locks_manage'],
   ['locks:recover','oauth_locks_recover'],
   ['media:read','oauth_media_read'],
   ['theme:archive','oauth_theme_archive'],

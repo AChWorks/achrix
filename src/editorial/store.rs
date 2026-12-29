@@ -669,12 +669,14 @@ pub async fn change_lock(actor: &Principal, site: Uuid, change: LockChange) -> R
     accounts::authorize_site(actor, site, SiteCapability::ReadContent).await?;
     accounts::authorize_site(actor, site, SiteCapability::EditDraft).await?;
     let id = uuid(&change.content_id)?;
+    accounts::authorize_site(actor, site, SiteCapability::ManageEditLock).await?;
     let lock_id = uuid(&change.lock_id)?;
     let key = accounts::site_actor_key(actor);
     let conn = accounts::site_connection(site).await?;
     conn.transaction(async |_, tx| {
         accounts::admit_site_mutation(actor, site, SiteCapability::EditDraft).await?;
         accounts::authorize_site(actor, site, SiteCapability::ReadContent).await?;
+        accounts::authorize_site(actor, site, SiteCapability::ManageEditLock).await?;
         if !db::query!(tx,"SELECT EXISTS(SELECT 1 FROM editorial_content WHERE id={id}::uuid)").scalar::<bool>().await?.unwrap_or(false) {
             return Err(laravel::abort(404));
         }
