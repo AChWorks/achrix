@@ -436,13 +436,13 @@ async function recovery(browser,id){
     const promise=new Promise(done=>{resolve=done})
     return {promise,resolve}
   }
+  const applies=[]
   let reviews=0,body
   try{
     // Drain the response handler and any follow-up requests it schedules.
-    const settle=()=>page.evaluate(async()=>{
-      do{
-        await new Promise(done=>requestAnimationFrame(()=>requestAnimationFrame(()=>done())))
-      }while(window.inFlight)
+    const settle=()=>page.waitForFunction(async()=>{
+      await new Promise(done=>requestAnimationFrame(()=>requestAnimationFrame(()=>done())))
+      return window.inFlight===0
     })
     await page.addInitScript(()=>{
       const fetch=window.fetch
@@ -472,7 +472,12 @@ async function recovery(browser,id){
         actions.push(action)
         if(action==='workspace-session')return route.fulfill({json:{csrf:'test'}})
         if(action==='theme-save'){body=req.postDataJSON().draft_json;started.resolve()}
-        if(action==='publication-apply')return route.abort()
+        if(action==='publication-apply'){
+          const exact=JSON.parse(req.postDataJSON().draft_json)
+          applies.push(exact)
+          if(applies.length===1)return route.abort()
+          return route.fulfill({json:{operation_id:exact.operation_id,state:'confirmed',generation:'qa'}})
+        }
         if(action==='publication-review'){
           if(id==='U4'){started.resolve();await release.promise}
           if(id==='U3'&&++reviews===1)return route.fulfill({status:503,json:{}})
@@ -506,9 +511,8 @@ async function recovery(browser,id){
         await page.locator('.admin-settings').waitFor()
         assert.equal(await page.locator('input[value="Unsaved QA"]').count(),1,'settings draft lost')
       }else{
-        const observed=page.waitForResponse(r=>r.url().includes('action=publication-review'))
+        // Navigation may abort the review before any response arrives.
         release.resolve()
-        await (await observed).finished()
         await settle()
         assert.ok(!actions.includes('public-settings-select'),'selection dispatched after exit')
       }
@@ -519,7 +523,11 @@ async function recovery(browser,id){
       await page.locator('textarea').first().fill('{"qa":9007199254740993}')
       await button('Save draft').click()
       await Promise.race([started.promise,page.waitForTimeout(4500).then(()=>{throw new Error('missing request')})])
-      assert.match(body,/9007199254740993/,'theme integer changed')
+      // Chromium exposes the original token even when JS rounds the value.
+      const token=await page.evaluate(raw=>JSON.parse(raw,(key,value,context)=>
+        key==='qa'?{type:typeof value,source:context.source}:value
+      ).source.settings.qa,body)
+      assert.deepEqual(token,{type:'number',source:'9007199254740993'})
     }else{
       await page.goto(management+'?view=publication')
       await button(/^Publish (now|all)/).click()
@@ -535,6 +543,12 @@ async function recovery(browser,id){
         counts.push(await retry.count())
       }
       assert.deepEqual(counts,[1,1],'exact retry lost')
+      assert.equal(applies.length,1)
+      assert.match(applies[0].operation_id,/^[0-9a-f-]{36}$/i)
+      await retry.click()
+      await settle()
+      assert.deepEqual(applies,[applies[0],applies[0]])
+      assert.equal(await retry.count(),0)
     }
     assert.deepEqual(errors,[])
   }finally{release.resolve();await page.close()}

@@ -373,6 +373,32 @@ class NativeRecoveryTests(unittest.TestCase):
                 "plan": {"installation": "fixture", "build": build, "configured_sites": 1,
                          "registered_sites": [], "targets": [{"scope": "control"}]}}
 
+    def test_cancel_after_drain_with_missing_input(self):
+        installation = self.install
+        self.first_apply("prepared")
+        installation.switch(self.digest)
+        site = "10000000-0000-4000-8000-000000000001"
+        op = "20000000-0000-4000-8000-000000000001"
+        path = installation.root / "absent" / "site.zip"
+        for kind in ("capture", "restore"):
+            with self.subTest(kind=kind):
+                target = {"output": str(path)} if kind == "capture" else {"bundle": str(path), "sha256": self.digest}
+                record = dict(kind=kind, operation_id=op, site=site, candidate=self.digest,
+                              configuration={}, review={"review_digest": self.digest, "phase": "empty"},
+                              resume_service=True, phase="prepared", **target)
+                host.write_json(installation.pending, record)
+                def native(tree, *args, **kwargs):
+                    if "--check-cancel" not in args:
+                        raise host.HostError("bundle unavailable")
+                    self.assertIn(self.digest, args)
+                    return SimpleNamespace(stdout=json.dumps(record["review"]))
+                with patch.object(installation, "native", native), patch.object(installation, "ensure_unit"), \
+                     patch.object(installation, "start_owned") as restart:
+                    installation.site_operation(kind, site, path, op, "cancel", 10, self.digest)
+                    restart.assert_called_once_with(self.digest, 10)
+                self.assertEqual(host.read_json(installation.last)["phase"], "cancelled")
+                self.assertFalse(path.parent.exists())
+
     def test_interrupted_initial_configuration_and_switch(self):
         with tempfile.TemporaryDirectory() as tmp:
             base = Path(tmp)

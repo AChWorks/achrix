@@ -177,7 +177,12 @@ def qualify_restore(helper, install, port, unit, root, dest, bundle, sha, site):
         record.update(candidate=owned.active(), configuration=owned.configuration_identity())
         host.write_json(pending, record)
         owned.stop()
-    invoke(helper, install, *args, "--cancel")
+    unavailable = bundle.with_suffix(".unavailable")
+    bundle.rename(unavailable)
+    try:
+        invoke(helper, install, *args, "--cancel")
+    finally:
+        unavailable.rename(bundle)
     check(host.read_json(last)["phase"] == "cancelled"
           and query(db, "SELECT to_regclass('achrix_ownership') IS NULL") == "t",
           "Pre-import exact cancellation retains empty target")

@@ -329,6 +329,17 @@ restore_review="$(printf '%s' "$restore_plan" | python3 -c 'import json,sys; p=j
 test "$(admin -At -d "$new_site" -c "SELECT to_regclass('achrix_ownership') IS NULL")" = t
 test -z "$(ls -A "$d/destination/private")"
 expect_failure restore-stale-review "Restore review changed" "$app" achrix:restore-site --site "$SITE_A" --bundle "$d/site.zip" --sha256 "$sha" --expected-review "$(printf '%064d' 0)"
+# The adapter may lose access to the bundle while the service is stopped.
+cancel_check() {
+    "$app" achrix:restore-site --site "$SITE_A" --bundle "$d/site.zip" --sha256 "$sha" --expected-review "$restore_review" --check-cancel
+}
+mv "$d/site.zip" "$d/unavailable.zip"
+touch "$d/destination/private/drift"
+expect_failure cancel-drift "not empty" cancel_check
+rm "$d/destination/private/drift"
+cancel_check
+test "$(admin -At -d "$new_site" -c "SELECT to_regclass('achrix_ownership') IS NULL")" = t
+mv "$d/unavailable.zip" "$d/site.zip"
 # An enrolled destination reader blocks restore before the database
 # transaction, using the same directory lease as the actual static adapter.
 expect_failure restore-reader-busy "Drain destination publication readers" flock --shared "$d/destination/publication" "$app" achrix:restore-site --site "$SITE_A" --bundle "$d/site.zip" --sha256 "$sha"
@@ -346,6 +357,17 @@ admin -d "$new_site" -c 'ALTER TABLE account_identity ADD CONSTRAINT fixture_pro
 expect_failure restore-schema-drift "Destination portable schema differs from capture" restore
 test "$(admin -At -d "$new_site" -c 'SELECT count(*) FROM site_enrollments')" = 0
 admin -d "$new_site" -c 'ALTER TABLE account_identity DROP CONSTRAINT fixture_projection_drift' >/dev/null
+# Independent partial unique indexes are not pg_constraint rows.
+for index in editorial_one_edit_lock publication_one_prepared; do
+    definition="$(admin -At -d "$new_site" -c "SELECT pg_get_indexdef('public.$index'::regclass)")"
+    admin -d "$new_site" -c "DROP INDEX $index"
+    expect_failure "missing-$index" "portable unique index" restore
+    admin -d "$new_site" -c "${definition/CREATE UNIQUE INDEX/CREATE INDEX}"
+    expect_failure "changed-$index" "portable unique index" restore
+    admin -d "$new_site" -c "DROP INDEX $index; $definition"
+    test "$(admin -At -d "$new_site" -c 'SELECT count(*) FROM site_enrollments')" = 0
+    test -z "$(ls -A "$d/destination/private")"
+done
 # Model the durable receipt arriving after registration's initial review:
 # wait until the actual CLI is blocked by the physical owner gate, commit
 # a pending enrollment, and ensure it cannot claim either filesystem root.
@@ -416,10 +438,24 @@ restore
 mv "$d/destination/publication" "$d/destination/interrupted-publication"
 mkdir "$d/destination/publication"
 admin -d "$new_site" -c "UPDATE site_enrollments SET restore_verified=false WHERE site_id='$SITE_A' AND restore_sha256='$sha'" >/dev/null
+expect_failure cancel-committed "Restore has committed" cancel_check
 expect_failure restore-incomplete-registration "Independent restore is not verified" "$app" achrix:register-site "$SITE_A" --public-origin https://a.example.test --management-origin https://manage-a.example.test
 test "$(admin -At -d "$new_control" -c 'SELECT count(*) FROM sites')" = 0
 test ! -e "$d/destination/publication/.achrix-publication-owner"
+cc -Wall -Werror -shared -fPIC tests/fail-parent-sync.c -o "$d/sync.so"
+fault_restore() {
+    env LD_PRELOAD="$d/sync.so" FIXTURE_SYNC_PARENT="$d/destination" \
+        FIXTURE_SYNC_MARKER="$d/destination/publication/.achrix-publication-owner" \
+        "$app" achrix:restore-site --site "$SITE_A" --bundle "$d/site.zip" --sha256 "$sha"
+}
+receipt_xmin="$(admin -At -d "$new_site" -c "SELECT xmin FROM site_enrollments WHERE site_id='$SITE_A'")"
+for attempt in rename retained; do
+    expect_failure "sync-$attempt" "os error 5" fault_restore
+    test "$(admin -At -d "$new_site" -c "SELECT xmin FROM site_enrollments WHERE site_id='$SITE_A' AND NOT restore_verified")" = "$receipt_xmin"
+done
+installed="$(stat -c %i "$d/destination/publication")"
 restore
+test "$(stat -c %i "$d/destination/publication")" = "$installed"
 test -e "$d/destination/publication/.achrix-publication-owner"
 printf 'retained unrelated retry fixture\n' >"$d/destination/private/unrelated.txt"
 expect_failure restore-drifted-root "differs from the exact committed capture" restore

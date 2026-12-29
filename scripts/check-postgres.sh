@@ -378,6 +378,35 @@ test "$(admin -At -d "${prefix}_guided_control" -c "SELECT to_regclass('public.m
 test "$(admin -At -d "${prefix}_guided_site" -c "SELECT to_regclass('public.migrations') IS NULL")" = t
 expect_failure guided-no-interaction "without an interactive terminal" env ACHRIX_TOPOLOGY_FILE="$GUIDED_TOPOLOGY_FILE" "$app" achrix:setup --no-interaction </dev/null
 expect_failure guided-stale-plan "Protected topology changed" env ACHRIX_TOPOLOGY_FILE="$GUIDED_TOPOLOGY_FILE" ACHRIX_MIGRATION_TARGET=control ACHRIX_EXPECT_TOPOLOGY_REVISION=stale "$app" migrate --force
+# Replace only this fixture's empty Control DB after the interactive review.
+# Use the same database name and owner but a different PostgreSQL OID.
+db="${prefix}_guided_control"
+dbs+=("${db}_original")
+cat >"$work/swap-migration" <<'SWAP'
+#!/usr/bin/env bash
+set -eu
+test "$ACHRIX_TEST_POSTGRES" = 1
+[[ "$FIXTURE_PREFIX" =~ ^achrixt_[0-9a-f]{12}$ ]]
+test "$ACHRIX_MIGRATION_TARGET" = control
+db="${FIXTURE_PREFIX}_guided_control"
+psql -X -v ON_ERROR_STOP=1 -d postgres -v db="$db" -v original="${db}_original" <<'SQL'
+ALTER DATABASE :"db" WITH ALLOW_CONNECTIONS false;
+SELECT pg_terminate_backend(pid,5000) FROM pg_stat_activity WHERE datname=:'db';
+ALTER DATABASE :"db" RENAME TO :"original";
+CREATE DATABASE :"db" OWNER :"db";
+SQL
+exec "$GUIDED_NATIVE" "$@"
+SWAP
+chmod 700 "$work/swap-migration"
+export GUIDED_NATIVE="$app" GUIDED_SWAP="$work/swap-migration"
+BCRYPT_ROUNDS=4 cargo test --locked --test guided_setup postgres_guided_swap -- --ignored --nocapture
+test "$(admin -At -d "$db" -c "SELECT count(*) FROM pg_class WHERE relnamespace='public'::regnamespace")" = 0
+admin -d postgres -v db="$db" -v original="${db}_original" <<'SQL'
+DROP DATABASE :"db";
+ALTER DATABASE :"original" RENAME TO :"db";
+ALTER DATABASE :"db" WITH ALLOW_CONNECTIONS true;
+SQL
+unset 'dbs[-1]'
 BCRYPT_ROUNDS=4 cargo test --locked --test guided_setup postgres_guided_setup -- --ignored --nocapture
 env ACHRIX_TOPOLOGY_FILE="$GUIDED_TOPOLOGY_FILE" "$app" achrix:ready --site 20000000-0000-4000-8000-000000000002
 env ACHRIX_TOPOLOGY_FILE="$GUIDED_TOPOLOGY_FILE" "$app" achrix:setup --no-interaction

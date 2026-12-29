@@ -501,3 +501,24 @@ async fn postgres_guided_setup() -> Result<()> {
     );
     Ok(())
 }
+
+#[laravel::test]
+#[ignore = "requires disposable database swap from scripts/check-postgres.sh"]
+async fn postgres_guided_swap() -> Result<()> {
+    assert_eq!(std::env::var("ACHRIX_TEST_POSTGRES").as_deref(), Ok("1"));
+    let (path, topology) = configuration("GUIDED_TOPOLOGY_FILE");
+    let child = PathBuf::from(std::env::var("GUIDED_SWAP").unwrap());
+    let app = app::app::configure_setup(Env::from_process(), topology, path, child)?.create();
+    app.boot().await?;
+    app.command(&format!(
+        "achrix:setup --public-url {PUBLIC} --management-url {MANAGEMENT} -v"
+    ))
+    .expects_question("Administrator username", LOGIN)
+    .expects_password("Administrator password", PASSWORD)
+    .expects_password("Confirm password", PASSWORD)
+    .expects_confirmation("Apply this setup plan?", true)
+    .await
+    .assert_failed()
+    .assert_error_output_contains("Physical PostgreSQL identity changed");
+    Ok(())
+}
