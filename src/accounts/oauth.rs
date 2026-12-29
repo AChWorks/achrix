@@ -195,7 +195,7 @@ pub(crate) const SCOPES: &[(&str, SiteCapability, &str)] = &[
     (
         "content:publish",
         SiteCapability::PublishContent,
-        "Publish one exact content revision",
+        "Publish a saved revision, schedule posts and manage the site publication time zone",
     ),
     (
         "theme:author",
@@ -643,6 +643,7 @@ pub(super) struct Delegation {
 #[derive(db::FromRow)]
 struct Grant {
     connection_id: String,
+    renewable: bool,
     account_id: i64,
     identity_digest: String,
     registration: String,
@@ -662,7 +663,7 @@ async fn lookup(owner: Scope, proof: &Proof) -> Result<Grant> {
     };
     let grant: Grant = db::query!(
         control_connection().await?,
-        "SELECT g.id::text AS connection_id,g.account_id,g.identity_digest,c.registration::text AS registration,g.resource,
+        "SELECT g.id::text AS connection_id,g.renewable,g.account_id,g.identity_digest,c.registration::text AS registration,g.resource,
          CASE WHEN {id}::uuid IS NULL THEN COALESCE(g.access_scope,g.scope) ELSE g.scope END AS scope
         FROM oauth_connections g JOIN oauth_clients c USING(owner_key,client_id) JOIN oauth_owners o USING(owner_key) LEFT JOIN sites s ON s.id=o.site_id
         WHERE o.owner_key={key} AND o.enabled AND g.token_digest IS NOT NULL
@@ -909,6 +910,17 @@ pub(crate) async fn preview_principal(owner: Scope, site: Uuid, id: &str) -> Res
 
 // Retain only the connection identity on scheduled work. Bearer rotation
 // must not change the actor, the site, or the original grant's authority.
+pub(crate) async fn schedule_consent(actor: &Principal) -> Result<()> {
+    // The 0006 consent revision introduced both renewal and scheduled
+    // publication. Older grants may still publish directly until expiry.
+    if let Some(grant) = &actor.delegation
+        && !grant.current(actor).await?.renewable
+    {
+        return Err(denied());
+    }
+    Ok(())
+}
+
 pub(crate) async fn scheduled_principal(owner: Scope, site: Uuid, id: &str) -> Result<Principal> {
     if owner != Scope::Control && owner != Scope::Site(site) {
         return Err(denied());
@@ -918,6 +930,7 @@ pub(crate) async fn scheduled_principal(owner: Scope, site: Uuid, id: &str) -> R
         target: site,
     };
     let actor = Access::resolve(owner, proof).await?.actor;
+    schedule_consent(&actor).await?;
     super::authorize_site(&actor, site, SiteCapability::PublishContent).await?;
     Ok(actor)
 }

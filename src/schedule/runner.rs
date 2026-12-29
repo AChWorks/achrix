@@ -22,7 +22,7 @@ async fn tick() -> Result<bool> {
     // Keep the idle path to one index probe. Check installation ownership
     // and schema readiness before the first write to a nonempty queue.
     if conn
-        .query("SELECT EXISTS(SELECT 1 FROM scheduled_posts WHERE next_check <= clock_timestamp())")
+        .query("SELECT EXISTS(SELECT 1 FROM scheduled_posts WHERE next_check <= statement_timestamp())")
         .scalar::<bool>()
         .await?
         != Some(true)
@@ -30,7 +30,7 @@ async fn tick() -> Result<bool> {
         return Ok(false);
     }
     Data::registered(Scope::Control).await?;
-    let next=conn.query("WITH due AS (SELECT id FROM scheduled_posts WHERE next_check<=clock_timestamp()
+    let next=conn.query("WITH due AS (SELECT id FROM scheduled_posts WHERE next_check<=statement_timestamp()
         ORDER BY next_check,id FOR UPDATE SKIP LOCKED LIMIT 1)
         UPDATE scheduled_posts s SET state='processing',next_check=clock_timestamp()+interval '60 seconds'
         FROM due WHERE s.id=due.id RETURNING s.id::text").scalar::<String>().await?;
@@ -71,6 +71,17 @@ pub(super) async fn execute(item: &str) -> Result<()> {
             }
         },
     };
+    // A failed authorization may follow a crash after the pointer switch.
+    // Before making a job cancellable, settle the already admitted effect.
+    let (error,url)=if error.is_some() && job.current && db::query!(conn,
+        "SELECT conditions IS NOT NULL FROM scheduled_posts WHERE id={item}::uuid AND attempt_id={attempt}::uuid AND state='processing'")
+        .scalar::<bool>().await?==Some(true) {
+        let authority:ScheduledAuthority=serde_json::from_value(job.authority.clone())?;
+        match store::settle_schedule(parse_id(&job.site)?,&authority.actor_key,attempt,&job.content,&job.revision).await?{
+            Some(result) if result.state=="confirmed"=>(None,result.public_url),
+            _=>(error,url)
+        }
+    }else{(error,url)};
     let state = if error.is_none() {
         "confirmed"
     } else {

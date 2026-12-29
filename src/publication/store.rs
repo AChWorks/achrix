@@ -1839,6 +1839,48 @@ async fn finish(tx: &mut db::Transaction<'_>, op: &Operation) -> Result<()> {
     .await?;
     Ok(())
 }
+/// Settle only the exact journal entry of a failed scheduled attempt.
+/// No user credentials are needed to acknowledge a pointer already moved.
+/// This path must never switch a pointer or consume another operation.
+pub(crate) async fn settle_schedule(
+    site: Uuid,
+    actor_key: &str,
+    attempt: &str,
+    content: &str,
+    revision: &str,
+) -> Result<Option<Applied>> {
+    let Some(path) = root(site)? else {
+        return Ok(None);
+    };
+    let _lock = file_lock(site, path.clone()).await?;
+    let data = accounts::site_connection(site).await?;
+    data.transaction(async |conn,tx|{
+        let Some(mut op)=operation(conn,attempt).await? else{return Ok(None)};
+        let target=Direct::Content{content_id:content.to_owned(),revision_id:revision.to_owned()};
+        if op.actor_key!=actor_key || op.delta["direct"]!=serde_json::to_value(target)? {
+            return Err(conflict("publication_operation_conflict"))
+        }
+        if op.state=="prepared" {
+            let tree=tree_for(path.clone())?;
+            let state=state(conn).await?;
+            let expected=optional_id(state.root_id)?;
+            let candidate=optional_id(op.root_id.clone())?.ok_or_else(|| Error::msg("Missing prepared publication root"))?;
+            let actual=tree.active()?;
+            if actual==expected {
+                db::query!(tx,"UPDATE publication_operations SET state='stale' WHERE id={attempt}::uuid AND state='prepared'").statement().await?;
+                op.state="stale".into();
+            } else if actual==Some(candidate) && state.active_generation==op.expected_generation {
+                tree.confirm_active(candidate)?;
+                finish(tx,&op).await?;
+                op.state="confirmed".into();
+            } else {
+                return Err(conflict("publication_generation_unknown"))
+            }
+        }
+        Ok(Some(outcome(&op)))
+    }).await
+}
+
 async fn reconcile(
     conn: &crate::sites::data::Data,
     actor: &Principal,

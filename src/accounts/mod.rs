@@ -331,6 +331,7 @@ pub(crate) async fn preview_actor(
 /// Reconstruct the live principal again when admitting a delayed effect.
 #[derive(serde::Serialize, serde::Deserialize)]
 pub(crate) struct ScheduledAuthority {
+    pub(crate) actor_key: String,
     scope: String,
     account: i64,
     identity: String,
@@ -341,6 +342,7 @@ impl ScheduledAuthority {
         Self {
             scope: actor.scope().key(),
             account: actor.account_id(),
+            actor_key: site_actor_key(actor),
             identity: oauth::identity(actor),
             connection: oauth::connection_id(actor).map(str::to_owned),
         }
