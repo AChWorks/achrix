@@ -12,7 +12,8 @@ assert.ok(process.env.ACHRIX_TEST_CERT_SPKI)
 
 async function test(browser){
   const base=origin+'/team'
-  const callback='https://client.example.test/finish'
+  const callback=process.env.PUBLIC_URL+'/'
+  assert.match(callback,/^https:\/\/127\.0\.0\.2:\d+\/$/)
   const client_id='fixture-'+randomUUID()
   const page=await browser.newPage()
   page.setDefaultTimeout(10000)
@@ -37,7 +38,7 @@ async function test(browser){
   await button('Sign out').click()
   await page.locator('#login-username').waitFor()
   console.log('PASS: Settings and manual registration')
-  await page.route(callback+'**',route=>route.fulfill({body:'ok',contentType:'text/plain'}))
+
   const get=async path=>{
     const response=await fetch(origin+path)
     assert.equal(response.status,200,path)
@@ -61,7 +62,7 @@ async function test(browser){
     if(signIn)await login()
     await page.getByText(client_id,{exact:true}).waitFor()
     await button('Allow access').click()
-    await page.waitForURL(callback+'**')
+    await page.waitForURL(url=>url.origin+'/'===callback&&url.searchParams.has('code'))
     const response=new URL(page.url()).searchParams
     assert.equal(response.get('state'),state)
     assert.equal(response.get('iss'),issuer.href)

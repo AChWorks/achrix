@@ -139,7 +139,7 @@ pub async fn unregister(actor: &Principal, site: Uuid, id: &str) -> Result<()> {
         .await
 }
 
-pub(crate) fn identity(actor: &Principal) -> String {
+fn identity(actor: &Principal) -> String {
     use laravel::auth::Authenticatable;
     let (auth, revision) = (actor.auth_id(), actor.hash_revision());
     digest::bytes(format!("{auth}|{revision}|{}", actor.creation_id()).as_bytes())
@@ -203,8 +203,10 @@ fn verify(method: String, verifier: &str) -> Result<()> {
 
 /// Called only after interactive consent to this exact request.
 pub async fn consent(actor: &Principal, request: &Authorization) -> Result<String> {
-    let registration = review(actor, request).await?;
-    issue(actor, request, &registration).await
+    let review = review(actor, request).await?;
+    decide(actor, request, &review, true)
+        .await?
+        .ok_or_else(denied)
 }
 
 pub(crate) async fn enabled(site: Uuid) -> Result<bool> {
@@ -231,35 +233,8 @@ pub(crate) async fn review(actor: &Principal, request: &Authorization) -> Result
         return Err(denied());
     };
     let (read, edit) = parse_scope(&request.scope)?;
-    challenge(&request.code_challenge_method, &request.code_challenge)?;
-    let address = address(site).await?;
-    if ![Channel::Api, Channel::Mcp]
-        .iter()
-        .any(|c| c.resource(&address) == request.resource)
-    {
-        return Err(invalid());
-    }
-    if (read && !actor.grants().can_read()) || (edit && !actor.grants().can_edit_draft()) {
-        return Err(denied());
-    }
-    let site = site.to_string();
-    let client = &request.client_id;
-    let redirect = &request.redirect_uri;
-    db::query!(control_connection().await?, "SELECT c.registration::text FROM oauth_clients c JOIN oauth_sites s USING(site_id) WHERE s.site_id={site}::uuid AND s.enabled AND c.client_id={client} AND jsonb_exists(c.redirect_uris,{redirect})").scalar::<String>().await?.ok_or_else(denied)
-}
-
-pub(crate) async fn issue(
-    actor: &Principal,
-    request: &Authorization,
-    registration: &str,
-) -> Result<String> {
-    let Scope::Site(site) = actor.scope() else {
-        return Err(denied());
-    };
-    let (read, edit) = parse_scope(&request.scope)?;
     let challenge = challenge(&request.code_challenge_method, &request.code_challenge)?;
-    let code = secret()?;
-    let hash = digest::bytes(code.as_bytes());
+
     let client = &request.client_id;
     let redirect = &request.redirect_uri;
     let resource = &request.resource;
@@ -279,6 +254,9 @@ pub(crate) async fn issue(
         let identity = identity(&current);
         let id = Uuid::new_v4().to_string();
         let site = site.to_string();
+        // Serialize pending reviews with site-wide disable and revocation.
+        db::query!(tx,"SELECT enabled FROM oauth_sites WHERE site_id={site}::uuid AND enabled FOR SHARE")
+            .scalar::<bool>().await?.ok_or_else(denied)?;
         db::query!(
             tx,
             "DELETE FROM oauth_connections WHERE site_id={site}::uuid AND expires_at<=clock_timestamp()"
@@ -287,11 +265,51 @@ pub(crate) async fn issue(
         .await?;
         db::query!(tx,"INSERT INTO oauth_connections(id,site_id,client_id,resource,account_id,identity_digest,
                     content_read,draft_edit,redirect_uri,code_digest,challenge,expires_at)
-                SELECT {id}::uuid,s.site_id,c.client_id,{resource},{account},{identity},{read},{edit},{redirect},{hash},{challenge},clock_timestamp()+interval '5 minutes'
+                SELECT {id}::uuid,s.site_id,c.client_id,{resource},{account},{identity},{read},{edit},{redirect},NULL,{challenge},clock_timestamp()+interval '5 minutes'
                 FROM oauth_sites s JOIN oauth_clients c USING(site_id)
                 WHERE s.site_id={site}::uuid AND s.enabled AND c.client_id={client}
-                AND c.registration={registration}::uuid AND jsonb_exists(c.redirect_uris,{redirect}) RETURNING true").scalar::<bool>().await?.ok_or_else(denied)?;
-        Ok(code)
+                AND jsonb_exists(c.redirect_uris,{redirect}) RETURNING true").scalar::<bool>().await?.ok_or_else(denied)?;
+        Ok(id)
+    }).await
+}
+
+// A session identifies the reviewed request, but is not a single-use store.
+// The row changes state once, even when two tabs submit the same decision.
+pub(crate) async fn decide(
+    actor: &Principal,
+    request: &Authorization,
+    id: &str,
+    allow: bool,
+) -> Result<Option<String>> {
+    let Scope::Site(site) = actor.scope() else {
+        return Err(denied());
+    };
+    let (read, edit) = parse_scope(&request.scope)?;
+    let challenge = challenge(&request.code_challenge_method, &request.code_challenge)?;
+    let resource = &request.resource;
+    let client = &request.client_id;
+    let redirect = &request.redirect_uri;
+    connection(Scope::Control).await?.transaction(async |_,tx|{
+        let address=address(site).await?;
+        if ![Channel::Api,Channel::Mcp].iter().any(|c|c.resource(&address)==*resource){return Err(denied())}
+        let current=actor.current().await?.ok_or_else(denied)?;
+        if allow&&((read&&!current.grants().can_read())||(edit&&!current.grants().can_edit_draft())){return Err(denied())}
+        let identity=identity(&current);
+        let site=site.to_string();
+        db::query!(tx,"SELECT enabled FROM oauth_sites WHERE site_id={site}::uuid AND enabled FOR SHARE").scalar::<bool>().await?.ok_or_else(denied)?;
+        db::query!(tx,"SELECT true FROM oauth_connections WHERE id={id}::uuid AND site_id={site}::uuid
+            AND identity_digest={identity} AND client_id={client} AND redirect_uri={redirect}
+            AND resource={resource} AND content_read={read} AND draft_edit={edit} AND challenge={challenge}
+            AND code_digest IS NULL AND expires_at>clock_timestamp() FOR UPDATE")
+            .scalar::<bool>().await?.ok_or_else(super::conflict)?;
+        if !allow{
+            db::query!(tx,"DELETE FROM oauth_connections WHERE id={id}::uuid").statement().await?;
+            return Ok(None)
+        }
+        let code=secret()?;
+        let hash=digest::bytes(code.as_bytes());
+        db::query!(tx,"UPDATE oauth_connections SET code_digest={hash}, expires_at=clock_timestamp()+interval '5 minutes' WHERE id={id}::uuid").statement().await?;
+        Ok(Some(code))
     }).await
 }
 
@@ -405,7 +423,7 @@ pub async fn connections(actor: &Principal) -> Result<Vec<Connection>> {
         r#"SELECT id::text AS id,client_id,resource,content_read,draft_edit,token_digest IS NULL AS pending,
         to_char(expires_at AT TIME ZONE 'UTC','YYYY-MM-DD"T"HH24:MI:SS"Z"') AS expires_at
         FROM oauth_connections WHERE site_id={site}::uuid AND account_id={account}
-        AND identity_digest={identity} AND expires_at>clock_timestamp()
+        AND identity_digest={identity} AND code_digest IS NOT NULL AND expires_at>clock_timestamp()
         ORDER BY client_id,resource,id"#
     )
     .select_as()

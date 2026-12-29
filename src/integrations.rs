@@ -43,6 +43,7 @@ struct Open {
 #[derive(JsonSchema, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Save {
+    /// Use schema_version 1 and a document such as {"type":"doc","content":[{"type":"paragraph","content":[{"type":"text","text":"Hello"}]}]}. For new content use a new UUID and null expected_head. For edits pass the observed head revision.
     draft: store::Draft,
 }
 #[derive(JsonSchema, Deserialize)]
@@ -100,7 +101,37 @@ struct Bridge {
     context: Context,
 }
 
-fn problem(status: u16) -> &'static str {
+fn problem(error: laravel::Error) -> String {
+    let status = error.status().as_u16();
+    if status == 422 {
+        let reason = error.to_string();
+        if matches!(
+            reason.as_str(),
+            "invalid_content_cursor"
+                | "invalid_content_direction"
+                | "invalid_content_kind"
+                | "invalid_content_language"
+                | "invalid_content_route"
+                | "invalid_content_status"
+                | "invalid_content_title_or_description"
+                | "invalid_identity"
+                | "invalid_page_size"
+                | "unsupported_document_version"
+                | "unsupported_document_structure"
+                | "invalid_document_link"
+                | "invalid_media_reference"
+                | "media_representation_unavailable"
+        ) {
+            return reason;
+        }
+    }
+    if status >= 500 {
+        laravel::report(error);
+    }
+    problem_code(status).to_owned()
+}
+
+fn problem_code(status: u16) -> &'static str {
     match status {
         400 => "invalid_request",
         401 => "invalid_token",
@@ -120,7 +151,7 @@ macro_rules! operations {
             $(
             #[tool(description=$description)]
             async fn $name(&self,Parameters(input):Parameters<$input>)->std::result::Result<rmcp::Json<$output>,String>{
-                self.context.clone().scope(input.run(&self.access)).await.map(rmcp::Json).map_err(|e|problem(e.status().as_u16()).to_owned())
+                self.context.clone().scope(async {input.run(&self.access).await.map(rmcp::Json).map_err(problem)}).await
             }
             )+
         }
@@ -238,7 +269,7 @@ pub(crate) async fn serve(site: Uuid, binding: &Binding, path: &str, request: Re
         .await
         .unwrap_or_else(|e| {
             let status = e.status().as_u16();
-            error(status, problem(status))
+            error(status, &problem(e))
         })
         .with_header("cache-control", "private, no-store")
         .with_header("x-content-type-options", "nosniff")

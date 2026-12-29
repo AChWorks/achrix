@@ -12,7 +12,7 @@ struct Pending {
     site: String,
     request: Authorization,
     state: Option<String>,
-    reviewed: Option<(String, String)>,
+    reviewed: bool,
 }
 
 fn stale() -> laravel::Error {
@@ -52,7 +52,7 @@ pub(super) async fn show(
             site: binding.address(),
             state: fields["state"].as_str().map(str::to_owned),
             request: serde_json::from_value(fields).map_err(|_| laravel::abort(400))?,
-            reviewed: None,
+            reviewed: false,
         }
     };
     let page = page
@@ -61,17 +61,15 @@ pub(super) async fn show(
     let Some(actor) = actor else {
         let mut nav = navigation(binding, None);
         nav.sign_in.push_str(&format!("&op={}", p.id));
-        p.reviewed = None;
+        p.reviewed = false;
         session.put(PENDING, &p);
         return Ok(page.with("screen", "login").with("navigation", nav).with(
             "login_options",
             accounts::login_options(resolved.scope).await?,
         ));
     };
-    let registration = oauth::review(actor, &p.request).await?;
-    p.reviewed = Some((oauth::identity(actor), registration));
-    // Never reuse a decision URL across reviews or account changes.
-    p.id = Uuid::new_v4().to_string();
+    p.id = oauth::review(actor, &p.request).await?;
+    p.reviewed = true;
     session.put(PENDING, &p);
     Ok(page.with("screen","authorize").with("consent",json!({
         "client":p.request.client_id,"callback":p.request.redirect_uri,"resource":p.request.resource,
@@ -112,23 +110,21 @@ pub(super) async fn decide(
 ) -> Result<Response> {
     let form: Decision = request.validate().await?;
     let p = pending(session, q.op.as_deref(), binding)?;
-    let (identity, registration) = p.reviewed.ok_or_else(stale)?;
-    if identity != oauth::identity(actor)
-        || registration != oauth::review(actor, &p.request).await?
-    {
+    if !p.reviewed {
         return Err(stale());
     }
+    let allow = match form.decision.as_str() {
+        "allow" => true,
+        "deny" => false,
+        _ => return Err(invalid_input()),
+    };
+    let code = oauth::decide(actor, &p.request, &p.id, allow).await?;
     session.forget(PENDING);
     let mut url = url::Url::parse(&p.request.redirect_uri).map_err(|_| invalid_input())?;
-    match form.decision.as_str() {
-        "allow" => {
-            let code = oauth::issue(actor, &p.request, &registration).await?;
-            url.query_pairs_mut().append_pair("code", &code);
-        }
-        "deny" => {
-            url.query_pairs_mut().append_pair("error", "access_denied");
-        }
-        _ => return Err(invalid_input()),
+    if let Some(code) = code {
+        url.query_pairs_mut().append_pair("code", &code);
+    } else {
+        url.query_pairs_mut().append_pair("error", "access_denied");
     }
     if let Some(state) = p.state {
         url.query_pairs_mut().append_pair("state", &state);

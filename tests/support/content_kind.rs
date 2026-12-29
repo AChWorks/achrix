@@ -253,11 +253,21 @@ async fn native_connections(
         let page = review.assert_inertia();
         let consent = page.prop("consent").unwrap();
         assert_eq!(consent["client"], "fixture");
-        let reply = app
-            .post(consent["action"].as_str().unwrap())
-            .with_cookies_from(&review)
-            .form(json!({"_token":page.prop("csrf"),"decision":decision}))
-            .await;
+        let submit = async || {
+            app.post(consent["action"].as_str().unwrap())
+                .with_cookies_from(&review)
+                .form(json!({"_token":page.prop("csrf"),"decision":decision}))
+                .await
+        };
+        // Two real requests can race with the same browser session.
+        let (first, second) = tokio::join!(submit(), submit());
+        let (reply, duplicate) = if first.status() == 303 {
+            (first, second)
+        } else {
+            (second, first)
+        };
+        assert_eq!(duplicate.status(), 409);
+        assert!(duplicate.header("location").is_none());
         assert_eq!(reply.status(), 303);
         let location = url::Url::parse(reply.header("location").unwrap()).unwrap();
         assert_eq!(location.host_str(), Some("client.example.test"));
@@ -289,6 +299,13 @@ async fn native_connections(
     };
     assert_eq!(list(&mcp).await.status(), 401);
     assert_eq!(list(&api).await.status(), 200);
+    let bad = app
+        .post(format!("{base}/api/content_list"))
+        .header("authorization", format!("Bearer {api}"))
+        .json(json!({"kind":"post","status":"unknown"}))
+        .await;
+    assert_eq!(bad.status(), 422);
+    assert_eq!(bad.json()["error"], "invalid_content_status");
     let rpc = async |method: &str, params: Value| {
         app.post(format!("{base}/mcp"))
             .header("host", "manage-kind.example.test")
