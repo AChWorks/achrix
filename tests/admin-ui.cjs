@@ -439,7 +439,7 @@ async function recovery(browser,id,locale){
     return {promise,resolve}
   }
   const applies=[]
-  let reviews=0,body
+  let reviews=0,body,savedTheme
   try{
     // Drain the response handler and any follow-up requests it schedules.
     const settle=()=>page.waitForFunction(async()=>{
@@ -474,6 +474,7 @@ async function recovery(browser,id,locale){
         actions.push(action)
         if(id==='U4-csrf'&&action==='workspace-session'){started.resolve();await release.promise}
         if(action==='workspace-session')return route.fulfill({json:{csrf:'test'}})
+        if(action==='theme-view'&&savedTheme)return route.fulfill({json:savedTheme})
         if(action==='theme-save'){body=req.postDataJSON().draft_json;started.resolve()}
         if(action==='publication-apply'){
           const exact=JSON.parse(req.postDataJSON().draft_json)
@@ -490,11 +491,17 @@ async function recovery(browser,id,locale){
       }
       const current=props(url.searchParams.get('view')||'overview',locale)
       Object.assign(current.public_settings,{selected_revision:'r1',head_revision:'r1',intended_revision:null})
-      if(id==='U2-copy'){
+      if(id==='U2-copy'||id==='U2-compare'){
         current.theme_view.settings_json='{"qa":9007199254740993}'
         current.theme_view.builtin.settings={qa:9007199254740992}
       }
       Object.assign(current.theme_view.builtin,{assets:{},description:'',sources:{head:'',header:'',body:'',footer:'',css:'',js:''}})
+      if(id==='U2-compare'){
+        savedTheme=current.theme_view
+        savedTheme.head_revision='r1'
+        savedTheme.revision={id:'r1',theme_id:'t1',source:savedTheme.builtin,created_at:row.modified_at,actor_key:'qa',digest:'abc'}
+        savedTheme.builtin=null
+      }
       const initial={component:'Management',props:current,url:url.pathname+url.search,version:'test'}
       if(req.headers()['x-inertia'])return route.fulfill({headers:{'X-Inertia':'true'},json:initial})
       return route.fulfill({contentType:'text/html',body:`<!doctype html><meta charset="utf-8"><link rel="stylesheet" href="/${css}"><script data-page="app" type="application/json">${JSON.stringify(initial)}</script><div id="app"></div><script type="module" src="/${script}"></script>`})
@@ -529,6 +536,16 @@ async function recovery(browser,id,locale){
         release.resolve()
         await settle()
         assert.ok(!actions.some(a=>['public-settings-select','theme-select'].includes(a)),'selection dispatched after exit')
+      }
+    }else if(id==='U2-compare'){
+      await page.goto(management+'?view=themes&theme=t1')
+      await page.locator('button[title=settings]').click()
+      await button(rtl?'مقایسه با نسخهٔ جاری':'Compare with current revision').click()
+      const cols=page.locator('pre').filter({hasText:'"qa"'})
+      await cols.nth(1).waitFor()
+      for(const value of ['9007199254740993','9007199254740992']){
+        await page.locator('textarea').first().fill('{"qa":'+value+'}')
+        assert.deepEqual((await cols.allTextContents()).map(v=>v.match(/\d{16}/)?.[0]),[value,'9007199254740993'])
       }
     }else if(id.startsWith('U2')){
       await page.goto(management+'?view=themes')
@@ -571,7 +588,7 @@ async function recovery(browser,id,locale){
 
 async function regressions(browser){
   const failed=[]
-  for(const locale of ['en','fa'])for(const id of ['U1','U2','U2-copy','U3','U4','U4-theme','U4-csrf']){
+  for(const locale of ['en','fa'])for(const id of ['U1','U2','U2-copy','U2-compare','U3','U4','U4-theme','U4-csrf']){
     try{await recovery(browser,id,locale);console.log(locale,id,'PASS')}
     catch(error){failed.push(locale+' '+id);console.error(locale,id,error.message.slice(0,220))}
   }

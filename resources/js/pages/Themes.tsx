@@ -21,11 +21,15 @@ type Saved={status:'saved'|'replayed'|'head_conflict'|'operation_conflict';theme
 type Preview={url:string;theme_revision:string|null;content_revision:string|null;expires_at:string}
 type Content={id:string;title:string;head_revision:string;kind:string}
 type Tab=Slot|'assets'|'settings'
+type Comparison=Revision & {settings_json:string}
+function comparison(view:ThemeView):Comparison|null{
+  return view.revision&&{...view.revision,settings_json:view.settings_json}
+}
 type Snapshot={
   view:ThemeView;draft:Source;settings:string;resources:string;themeId:string;selected:string|null;head:string|null;
   original:string;originalSettings:string;originalResources:string;editing:boolean;workspaceOpen:boolean;tab:Tab;
   pending:SaveRequest|null;importPending:ImportRequest|null;importOpen:boolean;importFile:File|null;assetFile:File|null;assetPath:string;
-  message:string;diagnostic:string;conflict:ThemeView|null;compare:Revision|null;
+  message:string;diagnostic:string;conflict:ThemeView|null;compare:Comparison|null;
   external:boolean;
 }
 type PrivatePreviewSnapshot={privateContent:boolean;kind:'posts'|'pages';content:Content|null;contents:Page<Content>|null}
@@ -76,7 +80,7 @@ export default function Themes({p,t}:{p:{theme_view?:ThemeView;editorial_context
   const [editing,setEditing]=useState(restored?.editing??(copying||!!initial.revision)),[workspaceOpen,setWorkspaceOpen]=useState(restored?.workspaceOpen??(copying||!!initial.revision||query.get('theme')==='builtin')),[tab,setTab]=useState<Tab>(restored?.tab||'body.html')
   const [busy,setBusy]=useState(false),[message,setMessage]=useState(restored?.message||''),[diagnostic,setDiagnostic]=useState(restored?.diagnostic||'')
   const [pending,setPending]=useState<SaveRequest|null>(restored?.pending||null),[importPending,setImportPending]=useState<ImportRequest|null>(restored?.importPending||null)
-  const [compare,setCompare]=useState<Revision|null>(restored?.compare||null),[conflict,setConflict]=useState<ThemeView|null>(restored?.conflict||null)
+  const [compare,setCompare]=useState<Comparison|null>(restored?.compare||null),[conflict,setConflict]=useState<ThemeView|null>(restored?.conflict||null)
   const [assetPath,setAssetPath]=useState(restored?.assetPath||'assets/'),[assetFile,setAssetFile]=useState<File|null>(restored?.assetFile||null)
   const [importFile,setImportFile]=useState<File|null>(restored?.importFile||null),[importOpen,setImportOpen]=useState(restored?.importOpen||false)
   const [preview,setPreview]=useState<Preview|null>(null),[privateContent,setPrivateContent]=useState(readAllowed&&!!privateRestored?.privateContent),[external,setExternal]=useState(restored?.external||false)
@@ -249,7 +253,7 @@ export default function Themes({p,t}:{p:{theme_view?:ThemeView;editorial_context
         setPending(null);setMessage('theme_conflict')
         try{
           const next=await fetchView(exact.theme_id)
-          if(alive.current){setConflict(next);setCompare(next.revision);setView(old=>({...observe(old,next),head_revision:next.head_revision,history:next.history}));setObservation('current')}
+          if(alive.current){setConflict(next);setCompare(comparison(next));setView(old=>({...observe(old,next),head_revision:next.head_revision,history:next.history}));setObservation('current')}
         }catch(e){fail(e,'theme_conflict_observation_failed')}
       }else if(result.status==='operation_conflict'){setPending(null);setMessage('theme_conflict')}
       else throw new Error('unexpected_theme_save')
@@ -295,7 +299,7 @@ export default function Themes({p,t}:{p:{theme_view?:ThemeView;editorial_context
     setBusy(true);resetFeedback()
     try{const next=await fetchView(themeId)
       if(alive.current){
-        setCompare(next.revision);setConflict(next.head_revision!==head?next:null)
+        setCompare(comparison(next));setConflict(next.head_revision!==head?next:null)
         setView(old=>({...observe(old,next),head_revision:next.head_revision,history:next.history}));setObservation('current')
       }
     }catch(e){fail(e)}finally{if(alive.current)setBusy(false)}
@@ -418,7 +422,7 @@ export default function Themes({p,t}:{p:{theme_view?:ThemeView;editorial_context
           {conflict&&<div className="admin-notice admin-notice-warning space-y-2"><p>{t('theme_conflict')}</p><div className="flex flex-wrap gap-2">
             <button className={secondary} disabled={blocked} onClick={()=>{if(window.confirm(t('use_current_confirm'))){setBusy(true);void adopt(conflict).then(()=>{if(alive.current)clearFiles()}).catch(e=>fail(e)).finally(()=>{if(alive.current)setBusy(false)})}}}>{t('use_current')}</button>
             <button className={secondary} disabled={blocked} onClick={()=>{if(window.confirm(t('reconcile_confirm'))){setHead(conflict.head_revision);setConflict(null);setMessage('manual_reconciliation')}}}>{t('reconcile_manually')}</button></div></div>}
-          {compare&&<div className="min-w-0 space-y-2"><h3 className="text-sm font-medium">{t('compare_current')}</h3><div className="grid grid-cols-2 gap-2 text-xs"><span>{t('comparison_yours')}</span><span>{t('comparison_current')}</span></div>{slots.includes(tab as Slot)?<Suspense fallback={<p>{t('loading_editorial')}</p>}><Diff file={tab} left={draft.sources[tab as Slot]} right={compare.source.sources[tab as Slot]} leftLabel={t('comparison_yours')} rightLabel={t('comparison_current')}/></Suspense>:<div className="grid gap-2 sm:grid-cols-2">{[tab==='settings'?settings+'\n'+resources:pretty(draft.assets),tab==='settings'?pretty(compare.source.settings)+'\n'+pretty(compare.source.external_resources):pretty(compare.source.assets)].map((value,i)=><pre key={i} dir="ltr" className="min-w-0 overflow-auto rounded bg-slate-50 p-3 text-xs">{value}</pre>)}</div>}<button className={secondary} onClick={()=>setCompare(null)}>{t('close')}</button></div>}
+          {compare&&<div className="min-w-0 space-y-2"><h3 className="text-sm font-medium">{t('compare_current')}</h3><div className="grid grid-cols-2 gap-2 text-xs"><span>{t('comparison_yours')}</span><span>{t('comparison_current')}</span></div>{slots.includes(tab as Slot)?<Suspense fallback={<p>{t('loading_editorial')}</p>}><Diff file={tab} left={draft.sources[tab as Slot]} right={compare.source.sources[tab as Slot]} leftLabel={t('comparison_yours')} rightLabel={t('comparison_current')}/></Suspense>:<div className="grid gap-2 sm:grid-cols-2">{[tab==='settings'?settings+'\n'+resources:pretty(draft.assets),tab==='settings'?compare.settings_json+'\n'+pretty(compare.source.external_resources):pretty(compare.source.assets)].map((value,i)=><pre key={i} dir="ltr" className="min-w-0 overflow-auto rounded bg-slate-50 p-3 text-xs">{value}</pre>)}</div>}<button className={secondary} onClick={()=>setCompare(null)}>{t('close')}</button></div>}
         </section>
         {hasSidebar&&<aside className="min-w-0 space-y-4">
           {(!editing||selected)&&<section className={panel}>
