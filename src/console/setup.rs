@@ -81,8 +81,11 @@ impl Observed {
             }
         }
         let root_owned = private_root::inspect(topology, id)?;
-        let account_state = if enrolled && site.ready() {
-            accounts::inspect_initial_accounts(id, control.ready()).await?
+        let account_state = if enrolled {
+            // A compatible physical suffix never removes an enrollment or
+            // changes the account projection. Use the protected owner read
+            // even before ordinary runtime admission becomes available.
+            accounts::inspect_initial_accounts(id, control.initialized()).await?
         } else {
             InitialAccountState::Empty
         };

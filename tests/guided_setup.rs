@@ -27,13 +27,19 @@ fn configuration(variable: &str) -> (PathBuf, Topology) {
     (path, topology)
 }
 
+fn native_executable() -> &'static str {
+    option_env!("CARGO_BIN_EXE_achrix-evolution")
+        .or(option_env!("CARGO_BIN_EXE_achrix"))
+        .expect("native fixture executable")
+}
+
 fn guided(variable: &str) -> Application {
     let (path, topology) = configuration(variable);
     app::app::configure_setup(
         Env::from_process(),
         topology,
         path,
-        PathBuf::from(env!("CARGO_BIN_EXE_achrix")),
+        native_executable().into(),
     )
     .unwrap()
     .create()
@@ -251,25 +257,7 @@ async fn postgres_guided_setup() -> Result<()> {
     let serving = regular();
     serving.boot().await?;
     let original = retained(&serving, 1).await?;
-    let guest = serving.get(MANAGEMENT).await;
-    let page = guest.assert_inertia();
-    page.component("Management")
-        .equals("screen", "login")
-        .equals("login_options", ["local"]);
-    let logged = serving
-        .post(format!("{MANAGEMENT}?action=login"))
-        .header("x-inertia", "true")
-        .header("x-inertia-version", &page.page().version)
-        .header("x-csrf-token", page.prop("csrf").unwrap().as_str().unwrap())
-        .with_cookies_from(&guest)
-        .json(json!({"login": LOGIN, "password": PASSWORD}))
-        .follow_redirects()
-        .await;
-    logged
-        .assert_inertia()
-        .component("Management")
-        .equals("screen", "overview")
-        .equals("actor.login", LOGIN);
+    verify_login(&serving).await;
     // Reentry must not ask for bindings or the retained administrator.
     // The scripted prompt API fails if any additional question is asked.
     guided("GUIDED_TOPOLOGY_FILE")
@@ -296,7 +284,7 @@ async fn postgres_guided_setup() -> Result<()> {
     // Only the new disposable site is initialized by these direct commands.
     let (expanded_path, expanded_topology) = configuration("GUIDED_EXPANDED_TOPOLOGY_FILE");
     let execute = |args: &[&str], target: Option<String>| {
-        let mut command = std::process::Command::new(env!("CARGO_BIN_EXE_achrix"));
+        let mut command = std::process::Command::new(native_executable());
         command
             .env("ACHRIX_TOPOLOGY_FILE", &expanded_path)
             .env_remove("ACHRIX_MIGRATION_TARGET")
@@ -520,5 +508,52 @@ async fn postgres_guided_swap() -> Result<()> {
     .await
     .assert_failed()
     .assert_error_output_contains("Physical PostgreSQL identity changed");
+    Ok(())
+}
+
+async fn verify_login(serving: &Application) {
+    let guest = serving.get(MANAGEMENT).await;
+    let page = guest.assert_inertia();
+    page.component("Management")
+        .equals("screen", "login")
+        .equals("login_options", ["local"]);
+    let logged = serving
+        .post(format!("{MANAGEMENT}?action=login"))
+        .header("x-inertia", "true")
+        .header("x-inertia-version", &page.page().version)
+        .header("x-csrf-token", page.prop("csrf").unwrap().as_str().unwrap())
+        .with_cookies_from(&guest)
+        .json(json!({"login": LOGIN, "password": PASSWORD}))
+        .follow_redirects()
+        .await;
+    logged
+        .assert_inertia()
+        .component("Management")
+        .equals("screen", "overview")
+        .equals("actor.login", LOGIN);
+}
+
+#[laravel::test]
+#[ignore = "requires protected one-step guided topology and the disposable evolution binary"]
+async fn postgres_guided_evolution() -> Result<()> {
+    assert!(option_env!("CARGO_BIN_EXE_achrix-evolution").is_some());
+    let setup = guided("GUIDED_TOPOLOGY_FILE");
+    setup.boot().await?;
+    let before = account_snapshot(&setup, SITE).await?;
+    setup
+        .command(&format!("achrix:setup --site {SITE}"))
+        .expects_confirmation("Apply this setup plan?", true)
+        .await
+        .assert_successful()
+        .assert_error_output_contains("Existing accounts retained")
+        .assert_error_output_contains("Enabled administrator and credential observed")
+        .assert_error_output_missing("Initializing the first site administrator");
+    let serving = regular();
+    serving.boot().await?;
+    assert_eq!(before, account_snapshot(&serving, SITE).await?);
+    verify_login(&serving).await;
+    println!(
+        "PASS: guided physical upgrade requires only confirmation, retains account rows and accepts original login"
+    );
     Ok(())
 }

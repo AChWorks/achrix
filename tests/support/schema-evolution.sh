@@ -81,3 +81,6 @@ cmp "$work/upgraded-site" "$work/fresh-site"
 cmp "$work/a/avatars/1" "$work/fresh-private/avatars/1"
 test -n "$(find "$work/fresh-private/media/originals" -type f -print -quit)"
 echo 'PASS: fresh/upgrade schema equivalence, interrupted physical pool rollback and exact resume, previous capture, Media and avatar'
+
+(cd "$work/evolution" && unset ACHRIX_BUILD_SOURCE &&
+    GUIDED_TOPOLOGY_FILE="$work/guided.json" BCRYPT_ROUNDS=4 cargo test --locked --config 'profile.test.package.achrix.codegen-units=117' --test guided_setup postgres_guided_evolution -- --ignored --nocapture)
