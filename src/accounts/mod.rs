@@ -184,7 +184,11 @@ pub(crate) async fn authorize_site(
 ) -> Result<()> {
     let target = Scope::Site(id);
     if actor.scope() == Scope::Control {
-        return authorize_management(actor, target).await;
+        authorize_management(actor, target).await?;
+        if let Some(grant) = &actor.delegation {
+            grant.admit(actor, id, capability).await?;
+        }
+        return Ok(());
     }
     if actor.scope() != target {
         return Err(laravel::abort(403));
@@ -226,7 +230,7 @@ pub(crate) async fn read_site<T>(
 ) -> Result<T> {
     let target = Scope::Site(site);
     if actor.scope() == Scope::Control {
-        authorize_management(actor, target).await?;
+        authorize_site(actor, site, capability).await?;
     } else if actor.scope() != target || !actor.current_installation() {
         return Err(laravel::abort(403));
     }

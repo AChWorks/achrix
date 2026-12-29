@@ -34,9 +34,7 @@ pub(super) async fn show(
     q: &Selection,
 ) -> Result<Page> {
     let resolved = current_management()?;
-    if !matches!(resolved.scope, Scope::Site(_))
-        || !resolved.binding.origin().starts_with("https://")
-    {
+    if !resolved.binding.origin().starts_with("https://") {
         return Err(laravel::abort(404));
     }
     let binding = &resolved.binding;
@@ -72,7 +70,7 @@ pub(super) async fn show(
     p.reviewed = true;
     session.put(PENDING, &p);
     Ok(page.with("screen","authorize").with("consent",json!({
-        "client":p.request.client_id,"callback":p.request.redirect_uri,"resource":p.request.resource,
+        "network":actor.scope()==Scope::Control,"client":p.request.client_id,"callback":p.request.redirect_uri,"resource":p.request.resource,
         "scope":p.request.scope,"login":actor.login(),"action":format!("{}?action=consent&op={}",binding.address(),p.id)
     })))
 }
@@ -189,19 +187,19 @@ impl Change {
             })
         }
     }
-    async fn apply(&self, actor: &Principal, site: Uuid) -> Result<()> {
+    async fn apply(&self, actor: &Principal, owner: Scope) -> Result<()> {
         match self.command.as_str() {
-            "enable" | "disable" => oauth::enable(actor, site, self.command == "enable").await,
-            "register" => oauth::register(actor, site, &self.client()?).await,
+            "enable" | "disable" => oauth::enable(actor, owner, self.command == "enable").await,
+            "register" => oauth::register(actor, owner, &self.client()?).await,
             "remove" => {
                 oauth::unregister(
                     actor,
-                    site,
+                    owner,
                     self.client_id.as_deref().ok_or_else(invalid_input)?,
                 )
                 .await
             }
-            "disconnect" if actor.scope() == Scope::Site(site) => {
+            "disconnect" if actor.scope() == owner => {
                 oauth::disconnect(
                     actor,
                     parse_id(self.connection.as_deref().ok_or_else(invalid_input)?)
@@ -221,17 +219,15 @@ pub(super) async fn change(
     request: &Request,
     locale: &str,
 ) -> Result<Redirect> {
-    let (Scope::Site(site), _) = selected_target(actor, q.site.as_deref()).await? else {
-        return Err(laravel::abort(404));
-    };
+    let (owner, _) = selected_target(actor, q.site.as_deref()).await?;
     let form: Change = request.validate().await?;
-    let view = if form.command == "disconnect" {
+    let view = if form.command == "disconnect" && owner != Scope::Control {
         "overview"
     } else {
         "settings"
     };
     let redirect = back(binding, Some(view), q.site.as_deref(), locale);
-    match form.apply(actor, site).await {
+    match form.apply(actor, owner).await {
         Ok(()) => Ok(redirect.with("admin.notice", "oauth_saved")),
         Err(e) if e.status().as_u16() == 409 => Ok(redirect.with("admin.error", "oauth_duplicate")),
         Err(e) if matches!(e.status().as_u16(), 400 | 422) => {

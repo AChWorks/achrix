@@ -252,13 +252,20 @@ pub(crate) async fn dispatch_management(request: Request, next: Next) -> Result<
     let lookup = claims.management_lookup(path);
     let candidate = claims.resolve(lookup, Channel::Management)?;
     if let Some(resolved) = &candidate
-        && let Scope::Site(site) = resolved.scope
         && let Some(endpoint) =
             crate::integrations::endpoint(path, &resolved.binding).map(str::to_owned)
     {
-        topology.site(site)?;
+        if let Scope::Site(site) = resolved.scope {
+            topology.site(site)?;
+        }
         accounts::with_request_scope(resolved.scope);
-        return Ok(crate::integrations::serve(site, &resolved.binding, &endpoint, request).await);
+        return Ok(crate::integrations::serve(
+            resolved.scope,
+            &resolved.binding,
+            &endpoint,
+            request,
+        )
+        .await);
     }
     let binding = if lookup == path {
         candidate

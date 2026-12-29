@@ -38,9 +38,7 @@ async fn approved(actor: &Principal, req: &Authorization) -> Result<Exchange> {
 }
 
 async fn connect(actor: &Principal, req: &Authorization, channel: Channel) -> Result<Access> {
-    let Scope::Site(id) = actor.scope() else {
-        unreachable!()
-    };
+    let id = actor.scope();
     let token = exchange(id, &approved(actor, req).await?).await?;
     Access::authenticate(id, channel, &token.access_token).await
 }
@@ -63,13 +61,13 @@ async fn verify() -> Result<()> {
         redirect_uris: vec![CALLBACK.into()],
     };
     let both = request(MCP, "content:read draft:write");
-    assert!(register(&owner, a, &client).await.is_err());
-    assert!(enable(&owner, b, true).await.is_err());
-    enable(&owner, a, true).await?;
-    enable(&control, b, true).await?;
+    assert!(register(&owner, Scope::Site(a), &client).await.is_err());
+    assert!(enable(&owner, Scope::Site(b), true).await.is_err());
+    enable(&owner, Scope::Site(a), true).await?;
+    enable(&control, Scope::Site(b), true).await?;
     assert!(consent(&owner, &both).await.is_err());
-    register(&owner, a, &client).await?;
-    register(&control, b, &client).await?;
+    register(&owner, Scope::Site(a), &client).await?;
+    register(&control, Scope::Site(b), &client).await?;
     assert!(consent(&control, &both).await.is_err());
     assert!(consent(&sibling, &both).await.is_err());
     assert!(
@@ -105,21 +103,35 @@ async fn verify() -> Result<()> {
     assert_eq!(pending.len(), 1);
     assert!(pending[0].pending);
     disconnect(&owner, pending[0].id.parse().unwrap()).await?;
-    assert!(exchange(a, &cancelled).await.is_err());
+    assert!(exchange(Scope::Site(a), &cancelled).await.is_err());
     let mut req = approved(&owner, &both).await?;
-    assert!(exchange(b, &req).await.is_err());
+    assert!(exchange(Scope::Site(b), &req).await.is_err());
     req.resource = API.into();
-    assert!(exchange(a, &req).await.is_err());
+    assert!(exchange(Scope::Site(a), &req).await.is_err());
     req.resource = MCP.into();
     req.code_verifier = "a".repeat(43);
-    assert!(exchange(a, &req).await.is_err());
+    assert!(exchange(Scope::Site(a), &req).await.is_err());
     req.code_verifier = VERIFIER.into();
-    let token = exchange(a, &req).await?.access_token;
-    assert!(Access::authenticate(b, Channel::Mcp, &token).await.is_err());
-    assert!(Access::authenticate(a, Channel::Api, &token).await.is_err());
-    let stale = Access::authenticate(a, Channel::Mcp, &token).await?;
-    assert!(exchange(a, &req).await.is_err());
-    assert!(stale.list(Kind::Post, None, 10, "", "").await.is_err());
+    let token = exchange(Scope::Site(a), &req).await?.access_token;
+    assert!(
+        Access::authenticate(Scope::Site(b), Channel::Mcp, &token)
+            .await
+            .is_err()
+    );
+    assert!(
+        Access::authenticate(Scope::Site(a), Channel::Api, &token)
+            .await
+            .is_err()
+    );
+    let stale = Access::authenticate(Scope::Site(a), Channel::Mcp, &token).await?;
+    assert!(exchange(Scope::Site(a), &req).await.is_err());
+    assert!(
+        stale
+            .target(None)?
+            .list(Kind::Post, None, 10, "", "")
+            .await
+            .is_err()
+    );
 
     let reader = connect(&owner, &request(MCP, "content:read"), Channel::Mcp).await?;
     let writer = connect(&owner, &request(MCP, "draft:write"), Channel::Mcp).await?;
@@ -133,21 +145,40 @@ async fn verify() -> Result<()> {
             "operation_id":Uuid::new_v4(),"content_id":Uuid::new_v4(),"expected_head":null,
             "kind":"post","schema_version":1,"title":"OAuth آزمایش","description":"","route":"/oauth-test",
             "language":"fa","direction":"rtl","document":store::new_document()}))?;
-    assert!(reader.save(draft.clone()).await.is_err());
-    assert!(writer.list(Kind::Post, None, 10, "", "").await.is_err());
-    let SaveOutcome::Saved { receipt } = writer.save(draft.clone()).await? else {
+    assert!(reader.target(None)?.save(draft.clone()).await.is_err());
+    assert!(
+        writer
+            .target(None)?
+            .list(Kind::Post, None, 10, "", "")
+            .await
+            .is_err()
+    );
+    let SaveOutcome::Saved { receipt } = writer.target(None)?.save(draft.clone()).await? else {
         panic!("not saved")
     };
-    assert!(writer.open(&draft.content_id, None).await.is_err());
-    assert!(reader.receipt(&draft.operation_id).await.is_err());
+    assert!(
+        writer
+            .target(None)?
+            .open(&draft.content_id, None)
+            .await
+            .is_err()
+    );
+    assert!(
+        reader
+            .target(None)?
+            .receipt(&draft.operation_id)
+            .await
+            .is_err()
+    );
     assert_eq!(
-        writer.receipt(&draft.operation_id).await?,
+        writer.target(None)?.receipt(&draft.operation_id).await?,
         Some(receipt.clone())
     );
-    assert_eq!(api.receipt(&draft.operation_id).await?, None);
+    assert_eq!(api.target(None)?.receipt(&draft.operation_id).await?, None);
     assert_eq!(store::receipt(&owner, a, &draft.operation_id).await?, None);
     assert_eq!(
         reader
+            .target(None)?
             .list(Kind::Post, None, 10, "آزمایش", "")
             .await?
             .items
@@ -155,30 +186,40 @@ async fn verify() -> Result<()> {
         1
     );
     assert_eq!(
-        api.open(&draft.content_id, Some(&receipt.revision_id))
+        api.target(None)?
+            .open(&draft.content_id, Some(&receipt.revision_id))
             .await?
             .title,
         draft.title
     );
+    assert!(reader.sites().await.is_err());
+    assert!(reader.target(Some(b)).is_err());
+    network(&control, &owner, &client, &draft, &reader).await?;
     let nested = connect(&sibling, &request(NESTED, "content:read"), Channel::Mcp).await?;
-    assert!(nested.open(&draft.content_id, None).await.is_err());
+    assert!(
+        nested
+            .target(None)?
+            .open(&draft.content_id, None)
+            .await
+            .is_err()
+    );
     assert!(matches!(
-        writer.save(draft.clone()).await?,
+        writer.target(None)?.save(draft.clone()).await?,
         SaveOutcome::Replayed { .. }
     ));
     draft.title = "Changed".into();
     assert!(matches!(
-        writer.save(draft.clone()).await?,
+        writer.target(None)?.save(draft.clone()).await?,
         SaveOutcome::OperationConflict
     ));
     draft.operation_id = Uuid::new_v4().to_string();
     assert!(matches!(
-        writer.save(draft.clone()).await?,
+        writer.target(None)?.save(draft.clone()).await?,
         SaveOutcome::HeadConflict
     ));
     draft.expected_head = Some(receipt.revision_id.clone());
     draft.document["attrs"] = json!({"featuredImage":{"mediaId":Uuid::new_v4(),"sourceRevision":Uuid::new_v4(),"alt":"Test"}});
-    let err = writer.save(draft.clone()).await.unwrap_err();
+    let err = writer.target(None)?.save(draft.clone()).await.unwrap_err();
     assert_eq!(err.status().as_u16(), 403);
     draft.document = store::new_document();
     let conn = db::connection("control")?;
@@ -195,17 +236,26 @@ async fn verify() -> Result<()> {
         .unwrap();
     assert!(disconnect(&sibling, id).await.is_err());
     disconnect(&owner, id).await?;
-    assert!(writer.receipt(&receipt.operation_id).await.is_err());
-    assert!(writer.save(draft.clone()).await.is_err());
+    assert!(
+        writer
+            .target(None)?
+            .receipt(&receipt.operation_id)
+            .await
+            .is_err()
+    );
+    assert!(writer.target(None)?.save(draft.clone()).await.is_err());
     let reconnected = connect(&owner, &both, Channel::Mcp).await?;
     assert_eq!(
-        reconnected.receipt(&receipt.operation_id).await?,
+        reconnected
+            .target(None)?
+            .receipt(&receipt.operation_id)
+            .await?,
         Some(receipt.clone())
     );
     let twin = connect(&owner, &both, Channel::Mcp).await?;
     let same = draft.clone();
-    let other = laravel::task::spawn(async move { twin.save(same).await });
-    let first = reconnected.save(draft.clone()).await?;
+    let other = laravel::task::spawn(async move { twin.target(None)?.save(same).await });
+    let first = reconnected.target(None)?.save(draft.clone()).await?;
     let second = other.await.unwrap()?;
     match (first, second) {
         (SaveOutcome::Saved { receipt: a }, SaveOutcome::Replayed { receipt: b })
@@ -225,56 +275,229 @@ async fn verify() -> Result<()> {
     let member = fixture_principal(site(A), LoginNamespace::Local, "delegated").await;
     assert!(consent(&member, &both).await.is_err());
     let grant = connect(&member, &request(MCP, "content:read"), Channel::Mcp).await?;
-    grant.open(&draft.content_id, None).await?;
+    grant.target(None)?.open(&draft.content_id, None).await?;
     accounts::set_grants(&owner, site(A), member.account_id(), EDITOR).await?;
-    assert!(grant.open(&draft.content_id, None).await.is_err());
-    assert!(grant.save(draft.clone()).await.is_err());
+    assert!(
+        grant
+            .target(None)?
+            .open(&draft.content_id, None)
+            .await
+            .is_err()
+    );
+    assert!(grant.target(None)?.save(draft.clone()).await.is_err());
     let grant = connect(&member, &request(MCP, "draft:write"), Channel::Mcp).await?;
-    assert_eq!(grant.receipt(&receipt.operation_id).await?, None);
+    assert_eq!(
+        grant.target(None)?.receipt(&receipt.operation_id).await?,
+        None
+    );
     let mut own = draft.clone();
     own.operation_id = Uuid::new_v4().to_string();
     own.content_id = Uuid::new_v4().to_string();
     own.expected_head = None;
     own.route = "/oauth-recovery".to_owned();
-    let SaveOutcome::Saved { receipt: saved } = grant.save(own.clone()).await? else {
+    let SaveOutcome::Saved { receipt: saved } = grant.target(None)?.save(own.clone()).await? else {
         panic!("member draft not committed")
     };
     accounts::set_account_enabled(&owner, site(A), member.account_id(), false).await?;
     accounts::set_account_enabled(&owner, site(A), member.account_id(), true).await?;
-    assert!(grant.receipt(&own.operation_id).await.is_err());
+    assert!(
+        grant
+            .target(None)?
+            .receipt(&own.operation_id)
+            .await
+            .is_err()
+    );
     let member = fixture_principal(site(A), LoginNamespace::Local, "delegated").await;
     let renewed = connect(&member, &request(MCP, "draft:write"), Channel::Mcp).await?;
     assert_eq!(
-        renewed.receipt(&own.operation_id).await?,
+        renewed.target(None)?.receipt(&own.operation_id).await?,
         Some(saved.clone())
     );
-    assert!(matches!(renewed.save(own).await?,SaveOutcome::Replayed{receipt} if receipt==saved));
+    assert!(
+        matches!(renewed.target(None)?.save(own).await?,SaveOutcome::Replayed{receipt} if receipt==saved)
+    );
     accounts::set_grants(&owner, site(A), member.account_id(), MEMBER).await?;
-    assert!(grant.open(&draft.content_id, None).await.is_err());
+    assert!(
+        grant
+            .target(None)?
+            .open(&draft.content_id, None)
+            .await
+            .is_err()
+    );
     let grant = connect(&member, &request(MCP, "content:read"), Channel::Mcp).await?;
-    grant.open(&draft.content_id, None).await?;
+    grant.target(None)?.open(&draft.content_id, None).await?;
     accounts::set_account_enabled(&owner, site(A), member.account_id(), false).await?;
     accounts::set_account_enabled(&owner, site(A), member.account_id(), true).await?;
-    assert!(grant.open(&draft.content_id, None).await.is_err());
-    enable(&owner, a, false).await?;
-    enable(&owner, a, true).await?;
-    assert!(api.open(&draft.content_id, None).await.is_err());
-    nested.list(Kind::Post, None, 10, "", "").await?;
+    assert!(
+        grant
+            .target(None)?
+            .open(&draft.content_id, None)
+            .await
+            .is_err()
+    );
+    enable(&owner, Scope::Site(a), false).await?;
+    enable(&owner, Scope::Site(a), true).await?;
+    assert!(
+        api.target(None)?
+            .open(&draft.content_id, None)
+            .await
+            .is_err()
+    );
+    nested
+        .target(None)?
+        .list(Kind::Post, None, 10, "", "")
+        .await?;
     let fresh = connect(&owner, &both, Channel::Mcp).await?;
     conn.query("UPDATE oauth_connections SET expires_at=clock_timestamp() WHERE draft_edit")
         .statement()
         .await?;
-    assert!(fresh.save(draft.clone()).await.is_err());
+    assert!(fresh.target(None)?.save(draft.clone()).await.is_err());
     let fresh = connect(&owner, &both, Channel::Mcp).await?;
-    unregister(&owner, a, "test").await?;
-    assert!(fresh.open(&draft.content_id, None).await.is_err());
-    register(&owner, a, &client).await?;
+    unregister(&owner, Scope::Site(a), "test").await?;
+    assert!(
+        fresh
+            .target(None)?
+            .open(&draft.content_id, None)
+            .await
+            .is_err()
+    );
+    register(&owner, Scope::Site(a), &client).await?;
     let replacement = connect(&owner, &both, Channel::Mcp).await?;
-    assert_eq!(replacement.receipt(&receipt.operation_id).await?, None);
-    unregister(&owner, a, "test").await?;
-    unregister(&control, b, "test").await?;
-    enable(&owner, a, false).await?;
-    enable(&control, b, false).await?;
+    assert_eq!(
+        replacement
+            .target(None)?
+            .receipt(&receipt.operation_id)
+            .await?,
+        None
+    );
+    unregister(&owner, Scope::Site(a), "test").await?;
+    unregister(&control, Scope::Site(b), "test").await?;
+    enable(&owner, Scope::Site(a), false).await?;
+    enable(&control, Scope::Site(b), false).await?;
     println!("PASS: OAuth PKCE, two sites and channels, scoped draft recovery and live revocation");
+    Ok(())
+}
+
+async fn network(
+    admin: &Principal,
+    owner: &Principal,
+    client: &Client,
+    original: &store::Draft,
+    direct: &Access,
+) -> Result<()> {
+    const NETWORK: &str = "https://control.other.test:8443/control/mcp";
+    let c = Scope::Control;
+    let a = A.parse::<Uuid>().unwrap();
+    let b = B.parse::<Uuid>().unwrap();
+    let both = request(NETWORK, "content:read draft:write");
+    assert!(enable(owner, c, true).await.is_err());
+    assert!(register(admin, c, client).await.is_err());
+    enable(admin, c, true).await?;
+    register(admin, c, client).await?;
+    assert!(consent(owner, &both).await.is_err());
+    let req = approved(admin, &both).await?;
+    assert!(exchange(site(A), &req).await.is_err());
+    let token = exchange(c, &req).await?.access_token;
+    assert!(
+        Access::authenticate(site(A), Channel::Mcp, &token)
+            .await
+            .is_err()
+    );
+    assert!(Access::authenticate(c, Channel::Api, &token).await.is_err());
+    let access = Access::authenticate(c, Channel::Mcp, &token).await?;
+    assert!(access.target(None).is_err());
+    let main = access.target(Some(a))?;
+    let sibling = access.target(Some(b))?;
+    assert!(
+        access
+            .target(Some(Uuid::new_v4()))?
+            .list(Kind::Post, None, 10, "", "")
+            .await
+            .is_err()
+    );
+    assert_eq!(main.receipt(&original.operation_id).await?, None);
+    main.open(&original.content_id, None).await?;
+    assert!(sibling.open(&original.content_id, None).await.is_err());
+    let conn = db::connection("control")?;
+    // Change the disposable catalog after consent. No synthetic data store
+    // is needed for discovery, and the removed target must fail admission.
+    let later = Uuid::new_v4();
+    let key = later.to_string();
+    db::query!(conn,"INSERT INTO sites(id,public_origin,management_origin,data_pool_id,data_epoch)
+        SELECT {key}::uuid,'https://added.example.test','https://manage-added.example.test',data_pool_id,data_epoch FROM sites WHERE id={B}::uuid").statement().await?;
+    assert!(access.sites().await?.iter().any(|d| d.site_id == key));
+    assert!(direct.target(Some(later)).is_err());
+    let removed = access.target(Some(later))?;
+    db::query!(conn, "DELETE FROM sites WHERE id={key}::uuid")
+        .statement()
+        .await?;
+    assert!(!access.sites().await?.iter().any(|d| d.site_id == key));
+    assert!(removed.receipt(&original.operation_id).await.is_err());
+    enable(admin, site(B), false).await?;
+    db::query!(conn, "UPDATE sites SET enabled=false WHERE id={B}::uuid")
+        .statement()
+        .await?;
+    assert!(!access.sites().await?.iter().any(|d| d.site_id == B));
+    assert!(sibling.list(Kind::Post, None, 10, "", "").await.is_err());
+    let mut draft = original.clone();
+    draft.operation_id = Uuid::new_v4().to_string();
+    draft.content_id = Uuid::new_v4().to_string();
+    draft.route = "/network-fixture".into();
+    draft.title = "Network fixture".into();
+    assert!(sibling.save(draft.clone()).await.is_err());
+    db::query!(conn, "UPDATE sites SET enabled=true WHERE id={B}::uuid")
+        .statement()
+        .await?;
+    assert!(access.sites().await?.iter().any(|d| d.site_id == B));
+    let SaveOutcome::Saved { receipt } = sibling.save(draft.clone()).await? else {
+        panic!("missing network save")
+    };
+    assert_eq!(main.receipt(&draft.operation_id).await?, None);
+    assert_eq!(sibling.receipt(&draft.operation_id).await?, Some(receipt));
+    let id = connections(admin).await?[0].id.parse().unwrap();
+    assert!(disconnect(owner, id).await.is_err());
+    disconnect(admin, id).await?;
+    assert!(access.sites().await.is_err());
+    assert!(main.open(&original.content_id, None).await.is_err());
+    assert!(sibling.save(draft.clone()).await.is_err());
+    let reader = connect(admin, &request(NETWORK, "content:read"), Channel::Mcp).await?;
+    assert!(reader.target(Some(b))?.save(draft.clone()).await.is_err());
+    let writer = connect(admin, &request(NETWORK, "draft:write"), Channel::Mcp).await?;
+    let target = writer.target(Some(b))?;
+    assert!(target.open(&draft.content_id, None).await.is_err());
+    assert!(matches!(
+        target.save(draft.clone()).await?,
+        SaveOutcome::Replayed { .. }
+    ));
+    let admin_id = admin.account_id();
+    db::query!(
+        conn,
+        "UPDATE accounts SET administrator=false WHERE id={admin_id}"
+    )
+    .statement()
+    .await?;
+    assert!(writer.sites().await.is_err());
+    assert!(consent(admin, &both).await.is_err());
+    assert!(target.receipt(&draft.operation_id).await.is_err());
+    db::query!(
+        conn,
+        "UPDATE accounts SET administrator=true WHERE id={admin_id}"
+    )
+    .statement()
+    .await?;
+    enable(admin, c, false).await?;
+    enable(admin, c, true).await?;
+    assert!(reader.sites().await.is_err());
+    assert!(target.receipt(&draft.operation_id).await.is_err());
+    direct
+        .target(None)?
+        .open(&original.content_id, None)
+        .await?;
+    unregister(admin, c, &client.client_id).await?;
+    enable(admin, c, false).await?;
+    enable(admin, site(B), true).await?;
+    println!(
+        "PASS: Control discovery after grant, disabled and removed targets, direct independence, live role and grant checks, scoped recovery"
+    );
     Ok(())
 }

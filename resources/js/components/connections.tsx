@@ -4,10 +4,11 @@ import {useState} from 'react'
 import type {Translate} from '../language'
 import {inputClass, panel, primary, secondary} from './admin'
 
-type Consent={client:string;callback:string;resource:string;scope:string;action:string;login:string}
+type Consent={network:boolean;client:string;callback:string;resource:string;scope:string;action:string;login:string}
 type Client={client_id:string;redirect_uris:string[]}
 type Grant={id:string;client_id:string;resource:string;expires_at:string;pending:boolean;content_read:boolean;draft_edit:boolean}
 export type ConnectionProps={
+  target_kind?:string
   consent?:Consent
   connections?:Grant[]
   integration_settings?:{enabled:boolean;clients:Client[]}
@@ -36,8 +37,9 @@ export function ConsentPage({p,t}:Params){
         {[[t('account'),c.login],[t('oauth_client'),c.client],[t('oauth_resource'),c.resource],[t('oauth_callback'),c.callback]].map(([label,value])=>
           <div key={label}><dt className="admin-muted">{label}</dt><dd dir="ltr" className="font-medium">{value}</dd></div>)}
       </dl>
+      {c.network&&<p className="text-sm font-medium">{t('oauth_network_intro')}</p>}
       <Permissions read={scopes.includes('content:read')} write={scopes.includes('draft:write')} t={t}/>
-      <p className="admin-muted text-sm">{t('oauth_duration')}</p>
+      <p className="admin-muted text-sm">{t(c.network?'oauth_network_duration':'oauth_duration')}</p>
       <form method="post" action={c.action} className="flex flex-wrap gap-3">
         <input type="hidden" name="_token" value={p.csrf}/>
         <button type="submit" className={secondary} name="decision" value="deny">{t('oauth_deny')}</button>
@@ -71,7 +73,8 @@ export function Connections({p,t}:Params){
       </div>
     </div>
   }
-  if(!settings)return p.connections?.length?<section className={panel+' space-y-3'}>
+  const network=p.target_kind==='control'
+  const mine=p.connections?.length?<section className={panel+' space-y-3'}>
     <h2 className="font-semibold">{t('oauth_mine')}</h2>
     {p.connections.map(g=><div key={g.id} className="space-y-2 border-t pt-3 [overflow-wrap:anywhere]">
       <h3 className="font-medium" dir="ltr">{g.client_id}</h3>
@@ -81,17 +84,19 @@ export function Connections({p,t}:Params){
       {control('disconnect','oauth_disconnect',{connection:g.id})}
     </div>)}
   </section>:null
-  return <section className={panel+' space-y-4 [overflow-wrap:anywhere]'}>
-    <h2 className="font-semibold">{t('oauth_settings')}</h2>
+  if(!settings)return mine
+  return <><section className={panel+' space-y-4 [overflow-wrap:anywhere]'}>
+    <h2 className="font-semibold">{t(network?'oauth_network':'oauth_settings')}</h2>
+    {network&&<p className="text-sm">{t('oauth_network_intro')}</p>}
     <p className="admin-muted text-sm">{t('oauth_intro')}</p>
-    {settings.enabled?control('disable','oauth_disable'):<button type="button" className={secondary} disabled={busy} onClick={()=>send('enable')}>{t('oauth_enable')}</button>}
+    {settings.enabled?control('disable',network?'oauth_network_disable':'oauth_disable'):<button type="button" className={secondary} disabled={busy} onClick={()=>send('enable')}>{t(network?'oauth_network_enable':'oauth_enable')}</button>}
     {settings.enabled&&<>
       <dl className="text-sm space-y-2">{['/mcp','/api/openapi.json'].map(path=>
         <div key={path}><dt className="admin-muted">{path==='/mcp'?'MCP':'OpenAPI'}</dt><dd dir="ltr">{base+path}</dd></div>)}</dl>
       {settings.clients.map(c=><div key={c.client_id} className="space-y-2 border-t pt-3">
         <h3 dir="ltr" className="font-medium">{c.client_id}</h3>
         {c.redirect_uris.map((u,i)=><p key={i} dir="ltr" className="text-sm">{u}</p>)}
-        {control('remove','oauth_remove',{client_id:c.client_id})}
+        {control('remove',network?'oauth_network_remove':'oauth_remove',{client_id:c.client_id})}
       </div>)}
       <form className="space-y-3 border-t pt-3" onSubmit={e=>{
         e.preventDefault()
@@ -108,5 +113,5 @@ export function Connections({p,t}:Params){
         <button type="submit" className={primary} disabled={busy}>{t('oauth_add')}</button>
       </form>
     </>}
-  </section>
+  </section>{mine}</>
 }

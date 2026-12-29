@@ -120,7 +120,15 @@ const PASSWORD: &str = "temporary-test-password";
 #[laravel::test]
 #[ignore = "dedicated connections installation from check-postgres.sh"]
 async fn postgres_connection_setup() -> Result<()> {
-    installation().await?;
+    let (_, path, topology, _, _) = installation().await?;
+    let app = crate::app::configure(Env::from_process(), topology, None, false, path)?.create();
+    app.command("achrix:bootstrap-admin control")
+        .expects_question("Administrator username", "kind-owner")
+        .expects_password("Administrator password", PASSWORD)
+        .expects_password("Confirm password", PASSWORD)
+        .expects_confirmation("Initialize this administrator?", true)
+        .await
+        .assert_successful();
     Ok(())
 }
 
