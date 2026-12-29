@@ -407,7 +407,8 @@ def fresh_fixture(root, prefix, candidate, helper, environment, receipt):
             args += [(b"Enter to return): ", b"2"), (b"Trusted local artifact", str(candidate).encode()),
                      (b"Expected SHA256", digest(candidate).encode())]
         review_index = len(args)
-        args += [(b"Apply this exact update plan", b"n"), (b"Choose task: ", b"4")]
+        confirm = b"Apply this update and restart the service?"
+        args += [(confirm, b":details"), (confirm, b"n"), (b"Choose task: ", b"4")]
         field = b"Trusted release receipt" if receipt else b"Trusted local artifact"
         choice = b"1" if receipt else b"2"
         # Back out of the retained field, then use its still-retained value.
@@ -415,13 +416,13 @@ def fresh_fixture(root, prefix, candidate, helper, environment, receipt):
                  (b"Enter to return): ", choice), (field, b"")]
         if not receipt:
             args += [(b"Expected SHA256", b"")]
-        args += [(b"Apply this exact update plan", b"y"), (b"Choose task: ", b"7"),
+        args += [(confirm, b"y"), (b"Choose task: ", b"7"),
                  (b"Remove the reviewed owned artifacts", b"n"), (b"Choose task: ", b"0")]
         # First shrink during entry of the selected artifact/receipt path;
         # then expand during the active review before cancellation/reentry.
         transcript = terminal_journey(helper, install, args, resizes={3: (24, 64), review_index: (40, 132)})
         check(b"Choose one of the listed tasks." in transcript
-              and b"Apply not requested" in transcript
+              and b"Apply declined." in transcript
               and b"Exact active artifact and local service health reverified" in transcript
               and plan["review_digest"].encode() in transcript,
               "Actual keyboard validation, reviewed cancel, retained inputs, exact apply and removal review")
