@@ -583,11 +583,9 @@ pub(crate) fn article(
     body: String,
     presentation: &Presentation,
 ) -> Result<Vec<u8>> {
-    let ty = if revision.kind == "post" {
-        "BlogPosting"
-    } else {
-        "WebPage"
-    };
+    let ty = crate::editorial::kind::definition(&revision.kind)
+        .ok_or_else(|| Error::msg("Unknown publication content kind"))?
+        .structured_type;
     let json = serde_json::json!({"@context":"https://schema.org","@type":ty,"headline":revision.title,
         "description":revision.description,"url":canonical.as_str(),"inLanguage":revision.language,
         "datePublished":entry.published_at,"dateModified":entry.modified_at});

@@ -1048,7 +1048,10 @@ async fn plan(
     // Only collection membership potentially changed by this operation is
     // queried. Latest-post projection uses the existing ordered partial index.
     let previous_latest = latest_entries(conn, &serde_json::json!([])).await?;
-    let retained = if changes.iter().any(|change| change.kind == "post") {
+    let retained = if changes
+        .iter()
+        .any(|change| crate::editorial::kind::archived(&change.kind))
+    {
         let retained = latest_entries(conn, &ids).await?;
         plan.work.latest_rows += retained.len();
         retained
@@ -1058,7 +1061,12 @@ async fn plan(
     plan.work.latest_rows += previous_latest.len();
     let mut latest = retained
         .into_iter()
-        .chain(entries.iter().filter(|e| e.kind == "post").cloned())
+        .chain(
+            entries
+                .iter()
+                .filter(|e| crate::editorial::kind::archived(&e.kind))
+                .cloned(),
+        )
         .collect::<Vec<_>>();
     latest.sort_by(|a, b| {
         b.published_at

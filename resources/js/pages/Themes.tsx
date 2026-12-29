@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: MPL-2.0
+import {type ContentView, contentViews} from '../components/content-kinds'
 import {Link,router,usePage} from '@inertiajs/react'
 import {lazy,Suspense,useEffect,useLayoutEffect,useRef,useState} from 'react'
 import {ArrowLeft,Download,Eye,FilePlus,RefreshCw,Save,Upload} from 'lucide-react'
@@ -32,7 +33,7 @@ type Snapshot={
   message:string;diagnostic:string;conflict:ThemeView|null;compare:Comparison|null;
   external:boolean;
 }
-type PrivatePreviewSnapshot={privateContent:boolean;kind:'posts'|'pages';content:Content|null;contents:Page<Content>|null}
+type PrivatePreviewSnapshot={privateContent:boolean;kind:ContentView;content:Content|null;contents:Page<Content>|null}
 const pretty=(x:unknown)=>JSON.stringify(x,null,2)
 function readMap(value:string){const obj:unknown=JSON.parse(value);if(!obj||typeof obj!=='object'||Array.isArray(obj))throw new Error('invalid');return obj as Record<string,unknown>}
 function saveRequest(theme_id:string,expected_head:string|null,draft:Source,settings:string,resources:string):SaveRequest{
@@ -84,7 +85,7 @@ export default function Themes({p,t}:{p:{theme_view?:ThemeView;editorial_context
   const [assetPath,setAssetPath]=useState(restored?.assetPath||'assets/'),[assetFile,setAssetFile]=useState<File|null>(restored?.assetFile||null)
   const [importFile,setImportFile]=useState<File|null>(restored?.importFile||null),[importOpen,setImportOpen]=useState(restored?.importOpen||false)
   const [preview,setPreview]=useState<Preview|null>(null),[privateContent,setPrivateContent]=useState(readAllowed&&!!privateRestored?.privateContent),[external,setExternal]=useState(restored?.external||false)
-  const [kind,setKind]=useState<'posts'|'pages'>(readAllowed?privateRestored?.kind||'posts':'posts'),[contents,setContents]=useState<Page<Content>|null>(readAllowed?privateRestored?.contents||null:null),[content,setContent]=useState<Content|null>(readAllowed?privateRestored?.content||null:null)
+  const [kind,setKind]=useState<ContentView>(readAllowed?privateRestored?.kind||'posts':'posts'),[contents,setContents]=useState<Page<Content>|null>(readAllowed?privateRestored?.contents||null:null),[content,setContent]=useState<Content|null>(readAllowed?privateRestored?.content||null:null)
   const [contentReadFailed,setContentReadFailed]=useState(false)
   const readAuthority=useRef({allowed:readAllowed,epoch:0})
   if(readAuthority.current.allowed!==readAllowed)readAuthority.current={allowed:readAllowed,epoch:readAuthority.current.epoch+1}
@@ -322,7 +323,7 @@ export default function Themes({p,t}:{p:{theme_view?:ThemeView;editorial_context
       if(alive.current){setObservation('failed');if(acknowledged)setMessage('publication_intent_saved');else fail(e,'publication_review_required')}
     }finally{if(alive.current)setBusy(false)}
   }
-  async function listContent(nextKind:'posts'|'pages',after?:string){
+  async function listContent(nextKind:ContentView,after?:string){
     if(!readAuthority.current.allowed)return
     const epoch=readAuthority.current.epoch
     const permitted=()=>alive.current&&readAuthority.current.allowed&&readAuthority.current.epoch===epoch
@@ -432,7 +433,7 @@ export default function Themes({p,t}:{p:{theme_view?:ThemeView;editorial_context
             {dirty&&<p className="admin-notice admin-notice-warning">{t('theme_preview_save_first')}</p>}
             {canDiscoverContent&&<label className="flex items-start gap-2 text-sm"><input type="checkbox" className="mt-1" checked={privateMode} disabled={busy} onChange={e=>{setPrivateContent(e.target.checked);setPreview(null);if(e.target.checked)void listContent(kind)}}/>{t('theme_private_snapshot')}</label>}
             {privateMode&&<div className="space-y-2">
-              <div className="flex flex-wrap gap-2">{(['posts','pages'] as const).map(k=><button key={k} className={secondary+' admin-theme-tab'} aria-pressed={kind===k} disabled={busy} onClick={()=>void listContent(k)}>{t(k)}</button>)}</div>
+              <div className="flex flex-wrap gap-2">{contentViews.map(k=><button key={k} className={secondary+' admin-theme-tab'} aria-pressed={kind===k} disabled={busy} onClick={()=>void listContent(k)}>{t(k)}</button>)}</div>
               {contentReadFailed&&<div className="admin-notice admin-notice-warning space-y-2"><p>{t('history_unavailable')}</p><button className={secondary} disabled={busy} onClick={()=>void listContent(kind)}>{t('overview_refresh')}</button></div>}
               {content&&<div className="admin-notice text-sm space-y-1"><p className="font-medium">{t('theme_preview_selected_content')}</p><p className="break-words" dir="auto">{content.title}</p><details className="admin-muted text-xs"><summary>{t('details')}</summary><bdi dir="ltr" className="break-all">{content.head_revision}</bdi></details></div>}
               {!busy&&!contentReadFailed&&!contents&&<button type="button" className={secondary} onClick={()=>void listContent(kind)}>{t('theme_preview_load_content')}</button>}

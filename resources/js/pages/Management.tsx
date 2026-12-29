@@ -1,3 +1,4 @@
+import {contentOrder, contentKinds, contentViews} from '../components/content-kinds'
 import {AvatarContext,AvatarEditor,MyAvatar,AccountAvatar} from '../components/avatar'
 import { ReviewDialog, ActionTarget, PageActions, primary, secondary, panel, inputClass, Loading, Status, Empty, Section } from '../components/admin'
 import { Head, Link, router, useForm, usePage } from '@inertiajs/react'
@@ -6,7 +7,7 @@ import { lazy, Suspense, useEffect, useMemo, useRef, useState, type FormEvent, t
 import type { EditorialProps, Review } from './Editorial'
 import {address,action,request,failureMessage,type Workspace} from '../workspace'
 import {WorkspaceMemory,HistoryRestoration,CurrentHistoryView} from '../components/workspace-memory'
-import { Check, Activity, Eye, EyeOff, Plus, ChevronRight, ChevronDown, ExternalLink, FileText, Files, Globe, Images, LayoutDashboard, LogOut, Menu, Palette, Settings as SettingsIcon, Users, ListChecks, X, type LucideIcon } from 'lucide-react'
+import { Check, Activity, Eye, EyeOff, Plus, ChevronRight, ChevronDown, ExternalLink,  Globe, Images, LayoutDashboard, LogOut, Menu, Palette, Settings as SettingsIcon, Users, ListChecks, X, type LucideIcon } from 'lucide-react'
 import Overview, { type OverviewView } from './Overview'
 import Operations, { type OperationsView } from './Operations'
 import { translator, type Translate, type LanguageSource } from '../language'
@@ -671,7 +672,7 @@ function Shell({p,t,children}:{p:Props;t:Translate;children:ReactNode}) {
   const groups:{label?:string;items:NavItem[]}[]=[
     {items:[ctx||!control||!admin?{name:'overview',href:overviewUrl,icon:LayoutDashboard}:{name:'sites',href:p.navigation.home,icon:Globe}]},
     {label:'nav_content',items:ctx?[
-      ...(ctx.can_read||ctx.can_edit?[{name:'posts',href:editorialUrl('posts'),icon:FileText},{name:'pages',href:editorialUrl('pages'),icon:Files}]:[]),
+      ...(ctx.can_read||ctx.can_edit?contentOrder.map(kind=>{const {view,icon}=contentKinds[kind];return {name:view,href:editorialUrl(view),icon}}):[]),
       ...(ctx.can_media?[{name:'media',href:editorialUrl('media'),icon:Images}]:[])
     ]:[]},
     {label:'nav_site',items:ctx?[
@@ -827,7 +828,7 @@ function Management(p:Props) {
       <Link href={editorialUrl('operations')} className={secondary}><Activity size={17} aria-hidden="true"/>{t('operations_open')}</Link>
     </div>}
     {ctx&&p.screen==='themes'&&p.theme_view&&<Suspense fallback={<Loading t={t}/>}><Themes key={JSON.stringify([ctx.site,ctx.actor_key])} p={p} t={t}/></Suspense>}
-    {ctx&&['posts','pages','media','publication'].includes(p.screen)&&<Suspense fallback={<Loading t={t}/>}><Editorial key={[ctx.site,ctx.actor_key,p.screen,p.open_revision?.content_id,query.get('revision'),p.new_content_id?'new':''].join(':')} p={p} t={t}/></Suspense>}
+    {ctx&&[...contentViews,'media','publication'].includes(p.screen)&&<Suspense fallback={<Loading t={t}/>}><Editorial key={[ctx.site,ctx.actor_key,p.screen,p.open_revision?.content_id,query.get('revision'),p.new_content_id?'new':''].join(':')} p={p} t={t}/></Suspense>}
   </>
 }
 // Inertia's persistent layout keeps only the shell across ordinary visits.

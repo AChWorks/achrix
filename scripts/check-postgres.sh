@@ -32,7 +32,7 @@ SQL
     rm -rf -- "$work"
 }
 trap cleanup EXIT
-scopes=(control a b guided_control guided_site guided_resume unowned_target placement_control placement_a placement_b mixed_control mixed_shared mixed_dedicated mixed_rebound mixed_move_dedicated mixed_move_shared mixed_fourth mixed_combined)
+scopes=(kind_control kind_site control a b guided_control guided_site guided_resume unowned_target placement_control placement_a placement_b mixed_control mixed_shared mixed_dedicated mixed_rebound mixed_move_dedicated mixed_move_shared mixed_fourth mixed_combined)
 if [[ -n "${ACHRIX_TEST_HOST_ARTIFACT:-}" ]]; then scopes+=(host_control host_site); fi
 if [[ "${ACHRIX_TEST_CAPTURE:-}" = 1 ]]; then scopes+=(mixed_copy_control mixed_copy_site); fi
 if [[ "${ACHRIX_TEST_EVOLUTION:-}" = 1 ]]; then
@@ -54,7 +54,7 @@ SQL
 done
 # Actual product site operations use independent limited logins; the
 # disposable owner remains available solely for lifecycle and assertions.
-runtime_scopes=(a b guided_site guided_resume placement_a placement_b unowned_target mixed_shared mixed_dedicated mixed_rebound mixed_move_dedicated mixed_move_shared mixed_fourth mixed_combined)
+runtime_scopes=(kind_site a b guided_site guided_resume placement_a placement_b unowned_target mixed_shared mixed_dedicated mixed_rebound mixed_move_dedicated mixed_move_shared mixed_fourth mixed_combined)
 if [[ -n "${ACHRIX_TEST_HOST_ARTIFACT:-}" ]]; then runtime_scopes+=(host_site); fi
 if [[ "${ACHRIX_TEST_CAPTURE:-}" = 1 ]]; then runtime_scopes+=(mixed_copy_site); fi
 if [[ "${ACHRIX_TEST_EVOLUTION:-}" = 1 ]]; then runtime_scopes+=(fresh_site); fi
@@ -224,6 +224,11 @@ add_site(guided,'20000000-0000-4000-8000-000000000002','guided_site','guided-sit
 (root/'guided.json').write_text(json.dumps(guided))
 add_site(guided,'20000000-0000-4000-8000-000000000003','guided_resume','guided-resume')
 (root/'guided-expanded.json').write_text(json.dumps(guided))
+kind={'installation_id':str(uuid.uuid4()),'control_database_url':url('kind_control'),'trusted_hosts':['kind.example.test','manage-kind.example.test']}
+(root/'kind-private').mkdir(mode=0o700)
+(root/'kind-public').mkdir(mode=0o700)
+add_site(kind,str(uuid.uuid4()),'kind_site','kind-private','kind-public')
+(root/'kind.json').write_text(json.dumps(kind))
 if e.get('ACHRIX_TEST_EVOLUTION')=='1':
     fresh={'installation_id':str(uuid.uuid4()),'control_database_url':url('fresh_control'),
            'trusted_hosts':data['trusted_hosts'],'trusted_proxies':['127.0.0.1']}
@@ -267,6 +272,7 @@ expect_failure() {
 ' "$scenario"
 }
 migrate() { ACHRIX_MIGRATION_TARGET="$1" "$app" migrate --force; }
+ACHRIX_TOPOLOGY_FILE="$work/kind.json" KIND_NATIVE="$app" BCRYPT_ROUNDS=4 cargo test --locked --lib postgres_third_kind -- --ignored --nocapture
 python3 tests/support/dedicated_placement.py "$app"
 
 # Bounded qualification of the future native tenant context and physical

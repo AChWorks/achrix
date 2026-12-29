@@ -4,16 +4,16 @@ use laravel::db::Transaction;
 pub(super) async fn initialize(tx: &mut Transaction<'_>) -> laravel::Result<()> {
     // These are independently site-owned identities. Neither their revisions
     // nor their receipts live in Control.
-    tx.query(r"
+    tx.query(concat!(r"
         CREATE TABLE editorial_content (
             site_id uuid NOT NULL DEFAULT public.achrix_current_site() REFERENCES public.site_enrollments(site_id),
             id uuid NOT NULL,
-            kind text NOT NULL CHECK (kind IN ('post','page')),
+            kind text NOT NULL CHECK (kind IN (",initial_kinds!(),r")),
             head_revision uuid NOT NULL,
             created_at timestamptz NOT NULL DEFAULT statement_timestamp(),
             PRIMARY KEY (site_id,id)
         );
-    ").statement().await?;
+    ")).statement().await?;
     tx.query(r"
         CREATE TABLE editorial_revisions (
             site_id uuid NOT NULL DEFAULT public.achrix_current_site() REFERENCES public.site_enrollments(site_id),
