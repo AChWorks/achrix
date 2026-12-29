@@ -47,15 +47,19 @@ struct Job {
     attempt: String,
     authority: Value,
     conditions: Option<Value>,
-    current: bool,
+    data_epoch: i64,
+    settlement_only: bool,
     publication_baseline: String,
 }
 pub(super) async fn execute(item: &str) -> Result<()> {
     let conn = db::connection("control")?;
     let Some(job)=db::query!(conn,"SELECT j.site_id::text AS site,j.content_id::text AS content,j.revision_id::text AS revision,
-            j.attempt_id::text AS attempt,j.authority,j.conditions,j.publication_baseline,(s.enabled AND j.data_epoch=s.data_epoch) AS current
-            FROM scheduled_posts j JOIN sites s ON s.id=j.site_id WHERE j.id={item}::uuid AND j.state='processing'")
+            j.attempt_id::text AS attempt,j.authority,j.conditions,j.publication_baseline,j.data_epoch,(j.error IS NOT NULL) AS settlement_only
+            FROM scheduled_posts j WHERE j.id={item}::uuid AND j.state='processing'")
         .select_one_as::<Job>().await? else{return Ok(())};
+    // Read placement only after acquiring the same site lease used by
+    // publication. A move cannot cross admission, staging or settlement.
+    let _site_lease = crate::lifecycle::site_operation_lease(parse_id(&job.site)?).await?;
     let attempt = &job.attempt;
     let (error, url) = match job.publish(&conn, item).await {
         Ok(applied) if applied.state == "confirmed" => (None, applied.public_url),
@@ -73,8 +77,12 @@ pub(super) async fn execute(item: &str) -> Result<()> {
     };
     // A failed authorization may follow a crash after the pointer switch.
     // Before making a job cancellable, settle the already admitted effect.
-    let (error,url)=if error.is_some() && job.current && db::query!(conn,
-        "SELECT conditions IS NOT NULL FROM scheduled_posts WHERE id={item}::uuid AND attempt_id={attempt}::uuid AND state='processing'")
+    // Never activate after an epoch change. Reconcile an existing attempt
+    // on the currently admitted pool, even if the journal moved. Persist
+    // this decision before looking up a temporarily unavailable site.
+    let (error,url)=if error.is_some() && db::query!(conn,
+        "UPDATE scheduled_posts SET error={error} WHERE id={item}::uuid AND attempt_id={attempt}::uuid
+            AND state='processing' AND conditions IS NOT NULL RETURNING true")
         .scalar::<bool>().await?==Some(true) {
         let authority:ScheduledAuthority=serde_json::from_value(job.authority.clone())?;
         match store::settle_schedule(parse_id(&job.site)?,&authority.actor_key,attempt,&job.content,&job.revision).await?{
@@ -98,7 +106,17 @@ pub(super) async fn execute(item: &str) -> Result<()> {
 }
 impl Job {
     async fn publish(&self, conn: &db::Connection, item: &str) -> Result<store::Applied> {
-        if !self.current {
+        let key = &self.site;
+        let epoch = self.data_epoch;
+        if self.settlement_only
+            || db::query!(
+                conn,
+                "SELECT enabled AND data_epoch={epoch} FROM sites WHERE id={key}::uuid"
+            )
+            .scalar::<bool>()
+            .await?
+                != Some(true)
+        {
             return Err(laravel::abort(403));
         }
         let site = parse_id(&self.site)?;

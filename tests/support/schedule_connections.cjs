@@ -92,6 +92,12 @@ module.exports=async({call,http,request,argsFor,network,draft,admin})=>{
   sql("UPDATE scheduled_posts SET state='processing',next_check=now(),public_url=NULL WHERE id='"+run.schedule_id+"'")
   await due(run.schedule_id)
   assert.equal((await read(run)).public_url,published.public_url)
+  const moved=await call('schedule_save',{...await make(),time_zone:original})
+  assert.match(moved.schedule_id,/^[a-f0-9-]{36}$/)
+  sql("UPDATE scheduled_posts SET data_epoch=data_epoch-1 WHERE id='"+moved.schedule_id+"'")
+  await due(moved.schedule_id,'attention')
+  assert.equal((await read(moved)).public_url,null)
+  await call('schedule_cancel',action(moved))
   const pending=await make()
   pending.time_zone=original
   const revoked=await http('schedule_save',pending)
@@ -122,7 +128,13 @@ module.exports=async({call,http,request,argsFor,network,draft,admin})=>{
   }
   return async()=>{
     assert.match(posted.schedule_id,/^[a-f0-9-]{36}$/)
-    sql("UPDATE scheduled_posts SET state='processing',next_check=now(),public_url=NULL WHERE id='"+posted.schedule_id+"'")
+    sql("UPDATE scheduled_posts SET state='processing',next_check=now()+interval '1 minute',public_url=NULL WHERE id='"+posted.schedule_id+"'")
+    // Model the exact stale placement snapshot seen by the worker after
+    // a completed pool transfer. Keep real runtime fences on the live fixture.
+    if(!network){
+      assert.match(interrupted.schedule_id,/^[a-f0-9-]{36}$/)
+      sql("UPDATE scheduled_posts SET data_epoch=data_epoch-1 WHERE id IN ('"+posted.schedule_id+"','"+interrupted.schedule_id+"')")
+    }
     await Promise.all([due(revoked.schedule_id,'attention'),due(posted.schedule_id),due(interrupted.schedule_id,network?'confirmed':'attention')])
     const status=async s=>(await admin('schedule/schedule_list',{schedule_id:s.schedule_id})).items[0]
     assert.equal((await status(posted)).public_url,posted.public_url)
