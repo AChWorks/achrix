@@ -15,7 +15,7 @@ export type {ThemeView} from '../components/themes'
 const Code=lazy(()=>import('./ThemeCode'))
 const Diff=lazy(()=>import('./ThemeDiff'))
 const panel=sharedPanel+' space-y-4'
-type SaveRequest={theme_id:string;revision_id:string;expected_head:string|null;source:Source}
+type SaveRequest={theme_id:string;revision_id:string;draft:string}
 type ImportRequest={file:File;theme:string;revision:string}
 type Saved={status:'saved'|'replayed'|'head_conflict'|'operation_conflict';theme_id:string;revision_id:string}
 type Preview={url:string;theme_revision:string|null;content_revision:string|null;expires_at:string}
@@ -31,11 +31,16 @@ type Snapshot={
 type PrivatePreviewSnapshot={privateContent:boolean;kind:'posts'|'pages';content:Content|null;contents:Page<Content>|null}
 const pretty=(x:unknown)=>JSON.stringify(x,null,2)
 function readMap(value:string){const obj:unknown=JSON.parse(value);if(!obj||typeof obj!=='object'||Array.isArray(obj))throw new Error('invalid');return obj as Record<string,unknown>}
-function sourceValue(draft:Source,settings:string,resources:string):Source{
+function saveRequest(theme_id:string,expected_head:string|null,draft:Source,settings:string,resources:string):SaveRequest{
   const values=readMap(settings),origins=readMap(resources)
   if(Object.values(values).some(v=>!['string','boolean','number'].includes(typeof v)))throw new Error('invalid')
   if(Object.entries(origins).some(([k,v])=>!['script','style','image','font','connect','media','frame','form'].includes(k)||!Array.isArray(v)||v.some(o=>typeof o!=='string')))throw new Error('invalid')
-  return {...draft,settings:values as Source['settings'],external_resources:origins as Source['external_resources']}
+  // Embed only the validated JSON object itself. Serializing its JS
+  // Number values would round large integers before the first request.
+  const revision_id=crypto.randomUUID()
+  const ids=JSON.stringify({theme_id,revision_id,expected_head})
+  const fields=JSON.stringify({...draft,settings:undefined,external_resources:origins})
+  return {theme_id,revision_id,draft:ids.slice(0,-1)+',"source":'+fields.slice(0,-1)+',"settings":'+settings+'}}'}
 }
 function exactView(value:ThemeView,theme:string|null,revision?:string|null){
   if(theme!==null){
@@ -64,7 +69,7 @@ export default function Themes({p,t}:{p:{theme_view?:ThemeView;editorial_context
   const readAllowed=ctx.can_read&&memory.canRead
   const [view,setView]=useState(()=>restored?.view||(copying?{...initial,revision:null,builtin:null,head_revision:null,history:{items:[],next:null}}:initial))
   const [draft,setDraft]=useState<Source>(()=>restored?.draft||(copying?{...source,name:source.name+' — '+t('theme_copy')}:source))
-  const [settings,setSettings]=useState(()=>restored?.settings??pretty(draft.settings)),[resources,setResources]=useState(()=>restored?.resources??pretty(draft.external_resources))
+  const [settings,setSettings]=useState(()=>restored?.settings??initial.settings_json),[resources,setResources]=useState(()=>restored?.resources??pretty(draft.external_resources))
   const [themeId,setThemeId]=useState(()=>restored?.themeId??(copying?crypto.randomUUID():initial.revision?.theme_id??''))
   const [selected,setSelected]=useState(restored?restored.selected:copying?null:initial.revision?.id||null),[head,setHead]=useState(restored?restored.head:copying?null:initial.head_revision)
   const [editorEpoch,setEditorEpoch]=useState(0)
@@ -133,8 +138,8 @@ export default function Themes({p,t}:{p:{theme_view?:ThemeView;editorial_context
   function clearFiles(){setAssetFile(null);setImportFile(null);setAssetPath('assets/')}
   function install(next:ThemeView,open=true,reviewedHead=next.head_revision){
     const value=next.revision?.source||next.builtin!
-    setEditorEpoch(epoch=>epoch+1);setView(next);setDraft(value);setSettings(pretty(value.settings));setResources(pretty(value.external_resources));setThemeId(next.revision?.theme_id||'');setSelected(next.revision?.id||null);setHead(reviewedHead);setEditing(!!next.revision);setWorkspaceOpen(open)
-    original.current=pretty(value);originalSettings.current=pretty(value.settings);originalResources.current=pretty(value.external_resources)
+    setEditorEpoch(epoch=>epoch+1);setView(next);setDraft(value);setSettings(next.settings_json);setResources(pretty(value.external_resources));setThemeId(next.revision?.theme_id||'');setSelected(next.revision?.id||null);setHead(reviewedHead);setEditing(!!next.revision);setWorkspaceOpen(open)
+    original.current=pretty(value);originalSettings.current=next.settings_json;originalResources.current=pretty(value.external_resources)
     setCompare(null);setConflict(null);setPreview(null);setObservation('current')
   }
   const fetchView=(theme:string|null=null,revision:string|null=null,history_after:string|null=null,after:string|null=null)=>request<ThemeView>(action(ctx,'theme-view',{theme,revision,history_after,after}),ctx).then(value=>exactView(value,theme,revision))
@@ -233,7 +238,7 @@ export default function Themes({p,t}:{p:{theme_view?:ThemeView;editorial_context
     const retrying=!!pending;let acknowledged=false
     memory.discard.current=false;setPending(exact);setBusy(true);resetFeedback()
     try{
-      const result=await request<Saved>(action(ctx,'theme-save'),ctx,exact)
+      const result=await request<Saved>(action(ctx,'theme-save'),ctx,exact.draft)
       if(!alive.current)return
       if(result.theme_id!==exact.theme_id||result.revision_id!==exact.revision_id)throw new Error('uncertain')
       if(result.status==='saved'||result.status==='replayed'){
@@ -253,7 +258,7 @@ export default function Themes({p,t}:{p:{theme_view?:ThemeView;editorial_context
     }finally{if(alive.current)setBusy(false)}
   }
   function save(){
-    try{void send({theme_id:themeId||crypto.randomUUID(),revision_id:crypto.randomUUID(),expected_head:head,source:sourceValue(draft,settings,resources)})}
+    try{void send(saveRequest(themeId||crypto.randomUUID(),head,draft,settings,resources))}
     catch{setMessage('theme_invalid_settings')}
   }
   async function upload(){
@@ -296,12 +301,15 @@ export default function Themes({p,t}:{p:{theme_view?:ThemeView;editorial_context
     }catch(e){fail(e)}finally{if(alive.current)setBusy(false)}
   }
   async function select(){
-    const exact=selected
+    const exact=selected,location=window.location.href
+    const current=()=>alive.current&&window.location.href===location
     setBusy(true);resetFeedback()
     let acknowledged=false
     try{
       const review=await request<Review>(action(ctx,'publication-review'),ctx)
-      const result=await request<{intent_version:string}>(action(ctx,'theme-select'),ctx,{revision_id:exact,expected_intent:review.intent_version,expected_generation:review.active_generation})
+      if(!current())return
+      const result=await request<{intent_version:string}>(action(ctx,'theme-select'),ctx,{revision_id:exact,expected_intent:review.intent_version,expected_generation:review.active_generation},current)
+      if(!current())return
       if(typeof result.intent_version!=='string')throw new Error('unexpected_theme_selection')
       acknowledged=true
       const next=await fetchView(exact?themeId:null,exact)

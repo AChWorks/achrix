@@ -561,13 +561,17 @@ function SettingsChanges({before,after,t}:{before:PublicSettingsValue;after:Publ
 type SettingsSave={revision_id:string;expected_head:string|null;settings:PublicSettingsValue}
 type SettingsProps=RequestProps&{sessions?:ReactNode}
 function PublicSettings({p,t,sessions}:SettingsProps){
-  const [group,setGroup]=useState('general')
-  const ctx=p.editorial_context!,alive=useAlive()
-  const [view,setView]=useState(p.public_settings!),[draft,setDraft]=useState(p.public_settings!.settings),[pending,setPending]=useState<SettingsSave|null>(null),[busy,setBusy]=useState(false),[message,setMessage]=useState(''),[conflict,setConflict]=useState<PublicSettingsView|null>(null)
+  const ctx=p.editorial_context!,alive=useAlive(),initial=p.public_settings!
+  const memory=useHistoryWorkspace<{draft:PublicSettingsValue;pending:SettingsSave|null;group:string;view:PublicSettingsView}>(
+    JSON.stringify(['achrix.settings',ctx.site,ctx.actor_key,new URL(usePage().url,window.location.origin).searchParams.get('revision')]))
+  const restored=memory.restored
+  const [group,setGroup]=useState(restored?.group||'general')
+  const [view,setView]=useState(restored?.view.selected_revision===initial.selected_revision?initial:restored?.view||initial),[draft,setDraft]=useState(restored?.draft||initial.settings),[pending,setPending]=useState<SettingsSave|null>(restored?.pending||null),[busy,setBusy]=useState(false),[message,setMessage]=useState(''),[conflict,setConflict]=useState<PublicSettingsView|null>(restored&&!restored.pending&&restored.view.head_revision!==initial.head_revision?initial:null)
   const dirty=JSON.stringify(draft)!==JSON.stringify(view.settings)
   const historical=view.selected_revision!==view.head_revision
   const editable=!historical&&!busy&&!pending&&!conflict
-  useLeaveGuard(dirty||!!pending,t,undefined,sessions?p.navigation.save_settings:undefined)
+  memory.latest.current=dirty||pending?{draft,pending,group,view}:undefined
+  useLeaveGuard(dirty||!!pending,t,()=>{memory.discard.current=true},sessions?p.navigation.save_settings:undefined)
   async function fetchView(revision?:string|null,after?:string){return request<PublicSettingsView>(action(ctx,'public-settings',{revision,after}),ctx)}
   async function open(revision?:string|null,after?:string){
     if(dirty&&!window.confirm(t('discard_unsaved')))return
@@ -592,9 +596,13 @@ function PublicSettings({p,t,sessions}:SettingsProps){
     }catch(error){if(alive.current){if(known(error)&&!retrying&&!confirmed){setPending(null);setMessage('public_settings_rejected')}else setMessage(failureMessage(error,'public_settings_uncertain'))}}finally{if(alive.current)setBusy(false)}
   }
   async function select(revision:string|null){
+    const location=window.location.href
+    const current=()=>alive.current&&window.location.href===location
     setBusy(true);setMessage('')
     try{const review=await request<Review>(action(ctx,'publication-review'),ctx)
-      await request(action(ctx,'public-settings-select'),ctx,{revision_id:revision,expected_intent:review.intent_version,expected_generation:review.active_generation})
+      if(!current())return
+      await request(action(ctx,'public-settings-select'),ctx,{revision_id:revision,expected_intent:review.intent_version,expected_generation:review.active_generation},current)
+      if(!current())return
       const next=await fetchView(view.selected_revision);if(alive.current){setView(next);setDraft(next.settings);setMessage('publication_intent_saved')}
     }catch(error){if(alive.current)setMessage(failureMessage(error,'publication_review_required'))}finally{if(alive.current)setBusy(false)}
   }
@@ -728,7 +736,9 @@ function clearPublicationRecovery(key:string,completed:ApplyIntent){
 }
 function Publication({p,t}:RequestProps){
   const historyRestore=useHistoryRestoration()
-  const ctx=p.editorial_context!,key=publicationRecoveryKey(ctx),alive=useAlive(),[review,setReview]=useState(p.publication_review!),[pending,setPending]=useState<ApplyIntent|null>(()=>readPublicationRecovery(key)||p.publication_review!.resume_operation),[busy,setBusy]=useState(false),[message,setMessage]=useState('')
+  const ctx=p.editorial_context!,key=publicationRecoveryKey(ctx),alive=useAlive()
+  const local=useHistoryWorkspace<ApplyIntent>(key)
+  const [review,setReview]=useState(p.publication_review!),[pending,setPending]=useState<ApplyIntent|null>(()=>readPublicationRecovery(key)||local.restored||(historyRestore===null?p.publication_review!.resume_operation:null)),[busy,setBusy]=useState(false),[message,setMessage]=useState('')
   const [confirming,setConfirming]=useState<Review|null>(null)
   const [reviewFresh,setReviewFresh]=useState(historyRestore===null)
   const observedRestore=useRef<number|null>(null)
@@ -746,6 +756,7 @@ function Publication({p,t}:RequestProps){
     setPending(exact)
     try{if(exact)sessionStorage.setItem(key,JSON.stringify(exact));else if(completed)clearPublicationRecovery(key,completed)}catch{/* The current workspace retains the request. */}
   }
+  local.latest.current=pending||undefined
   useLeaveGuard(!!pending,t)
   async function refresh(after?:string,settled=false,restoring=false){
     setBusy(true);if(restoring)setReviewFresh(false)
@@ -757,8 +768,10 @@ function Publication({p,t}:RequestProps){
           // Reuse an exact locally retained operation, never a stale
           // server resume snapshot embedded in the browser history.
           const retained=readPublicationRecovery(key)
-          if(retained)setPending(retained)
-          else remember(next.resume_operation)
+          if(!pending){
+            if(retained)setPending(retained)
+            else if(next.resume_operation)remember(next.resume_operation)
+          }
         }else if((settled||!pending)&&next.resume_operation)remember(next.resume_operation)
       }
     }catch(error){if(alive.current){setReviewFresh(false);setMessage(failureMessage(error,'editor_observation_unavailable'))}}
@@ -780,7 +793,7 @@ function Publication({p,t}:RequestProps){
     <p role="status">{t(busy?'editor_observation_refreshing':'editor_observation_unknown')}</p>
     <Feedback message={message} t={t}/>
     <div className="flex flex-wrap gap-2"><button className={secondary} disabled={busy} onClick={()=>void refresh(undefined,false,true)}>{t('refresh_review')}</button>
-      {readPublicationRecovery(key)&&pending&&<button className={primary} disabled={busy} onClick={()=>void apply(pending)}>{t('retry_exact')}</button>}
+      {pending&&<button className={primary} disabled={busy} onClick={()=>void apply(pending)}>{t('retry_exact')}</button>}
     </div>
   </section>
   return <div className="admin-publication">
@@ -848,7 +861,7 @@ function Publication({p,t}:RequestProps){
 
 }
 export default function Editorial({p,t,sessions}:SettingsProps){
-  if(p.screen==='settings'&&p.public_settings)return <PublicSettings p={p} t={t} sessions={sessions}/>
+  if(p.screen==='settings'&&p.public_settings)return <CurrentHistoryView t={t}><PublicSettings p={p} t={t} sessions={sessions}/></CurrentHistoryView>
   if(p.screen==='media')return <Suspense fallback={<p role="status">{t('loading_editorial')}</p>}><Media p={p} t={t}/></Suspense>
   if(p.screen==='publication'&&p.publication_review)return <Publication p={p} t={t}/>
   return p.open_revision||p.new_content_id?<Editor p={p} t={t}/>:<CurrentHistoryView t={t}><ContentList p={p} t={t}/></CurrentHistoryView>

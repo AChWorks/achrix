@@ -279,6 +279,10 @@ mod tests {
             Cursor::new("/* فارسی */".as_bytes()),
         )?;
         let mut theme = Theme::builtin();
+        theme.settings.insert(
+            "qa".into(),
+            Setting::Number(9_007_199_254_740_993_i64.into()),
+        );
         theme
             .assets
             .insert("assets/style.css".into(), asset.reference.clone());

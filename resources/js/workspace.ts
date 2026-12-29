@@ -9,7 +9,7 @@ export function address(ctx:Workspace,parameters:Record<string,string|null|undef
 export function action(ctx:Workspace,name:string,parameters:Record<string,string|null|undefined>={}){return address(ctx,{action:name,...parameters})}
 
 export class RequestFailure extends Error{constructor(public status:number,public sessionChanged=false,public diagnostic?:string){super('request_failed')}}
-export async function request<T>(url:string,ctx:Workspace,body?:FormData|object):Promise<T>{
+export async function request<T>(url:string,ctx:Workspace,body?:FormData|object|string,canDispatch?:()=>boolean):Promise<T>{
   // Reuse the native session, obtain its fresh CSRF token without remounting
   // the retained workspace, and bind every subsequent mutation to the same
   // expected site/actor. The server independently checks both requests.
@@ -20,7 +20,10 @@ export async function request<T>(url:string,ctx:Workspace,body?:FormData|object)
     headers['X-CSRF-TOKEN']=session.csrf
     if(!(body instanceof FormData))headers['Content-Type']='application/json'
   }
-  const response=await fetch(url,{method:body?'POST':'GET',credentials:'same-origin',redirect:'error',cache:'no-store',headers,body:body instanceof FormData?body:body?JSON.stringify({draft_json:JSON.stringify(body)}):undefined})
+  // The CSRF read also yields to navigation. Check the owning entry
+  // immediately before sending a reviewed mutation.
+  if(canDispatch&&!canDispatch())throw new Error('workspace_changed')
+  const response=await fetch(url,{method:body?'POST':'GET',credentials:'same-origin',redirect:'error',cache:'no-store',headers,body:body instanceof FormData?body:body?JSON.stringify({draft_json:typeof body==='string'?body:JSON.stringify(body)}):undefined})
   if(!response.ok){
     let diagnostic:string|undefined
     if(response.status===422){try{const value=await response.json();if(typeof value.message==='string')diagnostic=value.message}catch{/* No trusted structured diagnostic. */}}

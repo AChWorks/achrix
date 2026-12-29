@@ -3683,6 +3683,10 @@ async fn postgres_transfer_source() -> Result<()> {
     select(json!(id), revision.clone()).await;
     let mut theme = Theme::builtin();
     theme.name = "Transfer active theme".into();
+    theme.settings.insert(
+        "qa".into(),
+        app::themes::model::Setting::Number(9_007_199_254_740_993_i64.into()),
+    );
     theme
         .sources
         .css
@@ -3698,6 +3702,16 @@ async fn postgres_transfer_source() -> Result<()> {
     )
     .await
     .assert_ok();
+    let view = app
+        .get(format!(
+            "{A}?action=theme-view&theme={theme_id}&revision={active_theme}"
+        ))
+        .with_cookies_from(&signed)
+        .await;
+    view.assert_ok();
+    let exact: serde_json::Value =
+        serde_json::from_str(view.json()["settings_json"].as_str().unwrap())?;
+    assert_eq!(exact["qa"], json!(9_007_199_254_740_993_i64));
     let r = review().await;
     editorial_action(&app,A,&signed,"theme-select",json!({"revision_id":active_theme,"expected_intent":r["intent_version"],"expected_generation":r["active_generation"]})).await.assert_ok();
     let settings = app
