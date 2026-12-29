@@ -18,7 +18,7 @@ fn decode(data: &str) -> Result<Vec<u8>> {
     STANDARD.decode(data).map_err(|_| laravel::abort(400))
 }
 
-#[derive(JsonSchema, Serialize)]
+#[derive(JsonSchema, Serialize, Deserialize)]
 pub(crate) struct Receipt<T> {
     receipt: Option<T>,
 }

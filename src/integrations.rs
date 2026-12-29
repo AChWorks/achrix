@@ -7,7 +7,9 @@ use crate::{
     editorial::store::{self, Page},
     media::store as media,
     publication::store as publication,
+    publication::store::terms as activation,
     sites::binding::Binding,
+    taxonomy as tax,
     themes::{model, preview, store as themes},
 };
 use laravel::{
@@ -37,6 +39,8 @@ struct List {
     size: Option<i64>,
     search: Option<String>,
     status: Option<String>,
+    /// Filter draft heads by term UUID, including descendants and merged sources.
+    term_id: Option<String>,
 }
 #[derive(JsonSchema, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -62,12 +66,15 @@ struct LookupResult {
 
 impl List {
     async fn run(self, a: SiteAccess<'_>) -> Result<store::Page<store::Summary>> {
-        a.list(
+        a.filtered(
             self.kind,
             self.after.as_deref(),
             self.size.unwrap_or(25),
-            self.search.as_deref().unwrap_or_default(),
-            self.status.as_deref().unwrap_or_default(),
+            store::Filter {
+                search: self.search.as_deref().unwrap_or_default(),
+                status: self.status.as_deref().unwrap_or_default(),
+                term_id: self.term_id.as_deref(),
+            },
         )
         .await
     }
@@ -135,11 +142,33 @@ struct Network(Bridge);
 
 fn problem(error: laravel::Error) -> String {
     let status = error.status().as_u16();
+    if status == 409
+        && matches!(
+            error.to_string().as_str(),
+            "taxonomy_head_conflict"
+                | "taxonomy_slug_conflict"
+                | "taxonomy_operation_conflict"
+                | "taxonomy_not_published"
+                | "taxonomy_cycle"
+        )
+    {
+        return error.to_string();
+    }
     if status == 422 {
         let reason = error.to_string();
         if matches!(
             reason.as_str(),
-            "invalid_content_cursor"
+            "taxonomy_cycle"
+                | "taxonomy_invalid_parent"
+                | "taxonomy_invalid_replacement"
+                | "taxonomy_invalid_name"
+                | "taxonomy_invalid_slug"
+                | "taxonomy_invalid_image"
+                | "taxonomy_invalid_identity"
+                | "taxonomy_invalid_request"
+                | "invalid_taxonomy_publication"
+                | "invalid_term_assignment"
+                | "invalid_content_cursor"
                 | "invalid_content_direction"
                 | "invalid_content_kind"
                 | "invalid_content_language"
@@ -236,7 +265,47 @@ impl Network {
     }
 }
 
+#[derive(JsonSchema, Serialize, Deserialize)]
+struct TaxonomyReview {
+    conditions: publication::Preconditions,
+    taxonomy_digest: String,
+    changes: Vec<activation::PendingTerm>,
+    conflicts: Vec<activation::RouteConflict>,
+}
+
+// Browser calls and delegated calls converge before authorization in the
+// owning operation. Never take the actor or site from the operation body.
+pub(crate) async fn taxonomy_operation(
+    actor: &crate::accounts::Principal,
+    site: uuid::Uuid,
+    op: &str,
+    input: Value,
+) -> Result<Value> {
+    match op {
+        "taxonomy_publish_review" | "taxonomy_publish" | "taxonomy_publish_receipt" => {
+            publication::taxonomy(actor, site, op, input).await
+        }
+        "taxonomy_receipt" => Ok(json!({"receipt":tax::run(actor,site,op,input).await?})),
+        _ => tax::run(actor, site, op, input).await,
+    }
+}
+
+macro_rules! taxonomy_calls {
+    ($($op:ident($request:ty)->$response:ty;)+)=>{
+        $(impl $request {
+            async fn run(self,a:SiteAccess<'_>)->Result<$response>{
+                let result=a.taxonomy(stringify!($op),serde_json::to_value(self)?).await?;
+                Ok(serde_json::from_value(result)?)
+            }
+        })+
+    };
+}
+
 macro_rules! operations {
+    (taxonomy { $($op:ident($request:ty)->$response:ty,$permission:literal,$desc:literal;)+ } $($rest:tt)*)=>{
+        taxonomy_calls!{$($op($request)->$response;)+}
+        operations!{$($op($request)->$response,$permission,$desc;)+ $($rest)*}
+    };
     ($($name:ident($input:ty) -> $output:ty, $scope:literal, $description:literal;)+)=>{
         $(
         impl $input {
@@ -262,6 +331,21 @@ macro_rules! operations {
 }
 
 operations! {
+    taxonomy {
+    taxonomy_list(tax::List)->tax::Terms,"content:read","List categories and tags with counts. Filter by kind, parent or search text.";
+    taxonomy_tree(tax::Tree)->tax::Terms,"content:read","Browse roots or one parent at a time. Continue with the next cursor.";
+    taxonomy_resolve(tax::Resolve)->tax::Terms,"content:read","Find candidate names, slugs and aliases by normalized search. Never creates or merges.";
+    taxonomy_open(tax::Open)->tax::Term,"content:read","Read one site term including its current head and public revision.";
+    taxonomy_usages(tax::Usages)->tax::UsagePage,"content:read","Inspect assignments on current drafts and published posts.";
+    taxonomy_save(tax::Save)->tax::Saved,"taxonomy:manage","Create or edit a category or tag with a fresh operation UUID. New image selections need media:manage.";
+    taxonomy_move(tax::Move)->tax::Saved,"taxonomy:manage","Reparent a category using its expected head. Null makes a root.";
+    taxonomy_merge(tax::Merge)->tax::Saved,"taxonomy:manage","Merge into an existing term without deleting post history.";
+    taxonomy_delete(tax::Delete)->tax::Saved,"taxonomy:manage","Retire a term, optionally replacing it and reparenting children.";
+    taxonomy_receipt(tax::Receipt)->Receipt<tax::Saved>,"taxonomy:manage","Inspect this connection’s term mutation receipt.";
+    taxonomy_publish_review(activation::Empty)->TaxonomyReview,"taxonomy:publish","Review all pending taxonomy changes for this site and obtain exact activation preconditions.";
+    taxonomy_publish(activation::Publish)->publication::Applied,"taxonomy:publish","Activate reviewed taxonomy changes only. Retry with identical operation ID and preconditions.";
+    taxonomy_publish_receipt(activation::Lookup)->Receipt<publication::Applied>,"taxonomy:publish","Recover the result of a taxonomy activation by this connection.";
+    }
     content_list(List)->store::Page<store::Summary>, "content:read","List content by kind, optionally filtering by search text or status.";
     content_open(Open)->store::Revision,"content:read","Read one revision or the current head.";
     draft_save(Save)->store::SaveOutcome,"draft:write","Save a draft without publishing. Use a new UUID per operation. Replay the same operation on uncertain delivery.";

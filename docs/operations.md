@@ -251,6 +251,9 @@ Let `B` be the exact site or Control management URL without its final slash. Use
 | Scope | POST under `B/api` or MCP tool | Effect |
 | --- | --- | --- |
 | `content:read` | `content_list`, `content_open` | List by kind and open a current head or exact saved revision. |
+| `content:read` | `taxonomy_list`, `taxonomy_tree`, `taxonomy_resolve`, `taxonomy_open`, `taxonomy_usages` | Discover terms and related posts. |
+| `taxonomy:manage` | `taxonomy_save`, `taxonomy_move`, `taxonomy_merge`, `taxonomy_delete`, `taxonomy_receipt` | Manage categories and tags. Adding a new image reference also requires `media:manage`. |
+| `taxonomy:publish` | `taxonomy_publish_review`, `taxonomy_publish`, `taxonomy_publish_receipt` | Review and activate site vocabulary changes. |
 | `draft:write` | `draft_save`, `draft_receipt` | Save and recover the caller’s own committed draft operation. Request read access too when editing an existing head. |
 | `media:manage` | `media_list`, `media_history`, `media_upload`, `media_prepare`, `media_receipt` | Manage immutable originals, source versions and prepared representations. |
 | `media:manage` + `content:read` | `media_usages` | Inspect draft heads referencing one exact source. |
@@ -291,6 +294,21 @@ Select the account picture in the header or Overview to choose a preset or a pho
 Interface catalogs are UTF-8 Fluent `.ftl` files in the protected installed `resources/lang` directory. Each filename is a canonical language identifier (for example `en.ftl`, `fa.ftl`, `pt-BR.ftl`). Each catalog contains the messages `language-name` (its human-readable name) and `language-direction` (`ltr` or `rtl`). Use the shipped English catalog as the message reference. English is required; optional catalogs with invalid metadata or syntax are skipped with a diagnostic. A missing or unformattable selected-language message falls back to its English source, including that source's plural rules. Values are formatted as text; use ordinary Fluent placeholders and selects, not executable markup.
 
 To install, edit or remove a compatible interface translation, place or remove its FTL file in that operator-owned directory and restart the management service. The process loads a catalog snapshot without rebuilding Rust or JavaScript; the browser receives only the selected and fallback sources. Re-select the language if an installed language was removed. Interface preference remains independent of content and public site language. CLI/TUI stays English. Compatible current-schema replacements use matching shipped catalogs and assets.
+
+### Categories and tags
+
+**Development schema boundary.** Use a fresh site pool with `0001_site_taxonomy_schema` and capture format `achrix-site-capture-v8`. This replaces the earlier prerelease site baseline and portable inventory. Do not point an earlier installer at this database, relabel migration history or replace an earlier installation in place. Keep its matching software and backup for recovery. No transition of the retained evaluation installation has been authorized. See [replacement and recovery](#current-schema-replacement-and-recovery).
+
+Open Categories or Tags from the post navigation. A child only needs its immediate parent. Each term can have a nested slug, description, aliases, optional prepared image, search title and description, and indexing preference. Use the prepared source identifiers from Media. Save does not activate changes. Review all pending categories and tags before activation, including terms added while editing a post. Activate newly assigned terms before publishing the post. Keep the primary category optional.
+
+The defaults are `/category/<slug>` and `/tag/<slug>` relative to the site's public base path. Prefixes belong to public settings and follow the existing site settings review. Reparenting preserves URLs. Public pages use canonical routes and pagination. A changed slug redirects the previous route, a replacement redirects to its successor, and an unreplaced retirement withdraws the archive. The Theme can branch on `page.kind` for `category` and `tag` and use `page.taxonomy` on archive pages. Tags default to noindex and can be individually enabled. Check the generated sitemap and actual public HTML after publishing.
+
+**Programmatic workflow.** Use the [connection contract](#site-connections) for either profile. Control always requires the explicit site UUID. The OpenAPI document and MCP tool inputs describe the full payloads.
+
+1. Pass `kind` (`category` or `tag`) and `search` to `taxonomy_resolve`. Persian and Arabic letter variants, case and spacing are folded for discovery. Reuse the intended UUID. Different meanings can share labels. Canonical slugs must be unique within the site and kind. Browse roots with `taxonomy_tree` and children with `parent_id`. Use `after` from the last `next` cursor. List specific identities including retired entries with `term_ids`.
+2. Call `taxonomy_save` with a fresh `operation_id`, a new `term_id`, null `expected_head`, `kind`, `name`, `slug` and optional fields. On edits supply the observed head and all editable fields. A move uses `parent_id` or null. A merge supplies `replacement_id` of the same kind and transfers prior names and aliases. Deletion can also replace a term. Children default to the replacement or existing parent. Use `children_parent_id` to choose another destination or an empty string for roots.
+3. Send an empty object to `taxonomy_publish_review`, inspect every change and resolve any entries in `conflicts` by editing the reported term’s path and reviewing again. Existing redirects retain their route ownership. Pass the returned `taxonomy_digest` and `conditions` alongside a new `operation_id` to `taxonomy_publish`. On lost acknowledgement query the corresponding receipt with the same connection, target and operation ID or retry the exact input. Re-review a stale result before starting another operation.
+4. Save a post with `terms` alongside its document in `draft_save`. Each item carries `term_id` and optional `is_primary`. Omit the field to retain existing links or send an empty array to clear them. Use `content_list` with `term_id` for draft heads including descendants. Use `taxonomy_usages` to distinguish active and draft membership. Publish the exact saved revision separately.
 
 ### Editorial, Media and publication
 

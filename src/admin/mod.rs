@@ -68,6 +68,7 @@ struct Selection {
     after: Option<String>,
     search: Option<String>,
     status: Option<String>,
+    term_id: Option<String>,
     new: Option<String>,
     media: Option<String>,
     source: Option<String>,

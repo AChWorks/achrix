@@ -335,3 +335,13 @@ label > .admin-muted { font-weight: 400; font-size: 12px; }
 .admin-destinations :is(a,button):hover { background: var(--admin-canvas); }
 .admin-destinations [aria-current] { color: var(--admin-brand); background: var(--admin-brand-soft); }
 .admin-destination-url { display: block; color: var(--admin-muted); font-size: 11px; line-height: 1.5; }
+
+/* Keep nested branches readable within small and RTL dialogs. */
+.admin-nav-link.admin-nav-sub { padding-inline-start: 28px; font-size: .8125rem; }
+.tax-row { display: flex; align-items: center; gap: .375rem; padding-block: .5rem; border-block-end: 1px solid var(--admin-line); font-size: .875rem; overflow-wrap: anywhere; }
+.tax-row > .admin-button { flex-shrink: 0; width: 2rem; min-height: 2rem; padding: 0; }
+.tax-row input[type=checkbox],.tax-row input[type=radio] { flex-shrink: 0; inline-size: 1rem; block-size: 1rem; accent-color: var(--admin-brand); }
+.tax-row > label { display: flex; flex: 1; align-items: center; gap: .625rem; min-width: 0; cursor: pointer; padding: .375rem; }
+.tax-row > label > span { min-width: 0; }
+.tax-options { max-height: 18rem; overflow-y: auto; overscroll-behavior: contain; }
+.tax-options .admin-filter { padding: .5rem 0; position: sticky; inset-block-start: 0; background-color: white; z-index: 1; }

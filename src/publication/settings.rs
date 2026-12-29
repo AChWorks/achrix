@@ -62,6 +62,8 @@ pub struct Settings {
     pub description: String,
     pub language: String,
     pub direction: Direction,
+    pub category_prefix: String,
+    pub tag_prefix: String,
     pub navigation: Vec<NavLink>,
     pub discovery: Discovery,
 }
@@ -72,6 +74,8 @@ impl Default for Settings {
             description: String::new(),
             language: "en".into(),
             direction: Direction::Ltr,
+            category_prefix: "category".into(),
+            tag_prefix: "tag".into(),
             navigation: vec![],
             discovery: Discovery::default(),
         }
@@ -88,6 +92,11 @@ impl Settings {
                 .all(|p| !p.is_empty() && p.bytes().all(|b| b.is_ascii_alphanumeric()))
         {
             return Err(editorial::invalid("invalid_public_settings"));
+        }
+        for prefix in [&self.category_prefix, &self.tag_prefix] {
+            if !prefix.is_empty() {
+                editorial::canonical_at(binding, &format!("/{prefix}/example"))?;
+            }
         }
         for link in &self.navigation {
             if link.label.trim().is_empty()
@@ -127,7 +136,9 @@ impl Settings {
             .collect()
     }
     pub(crate) fn articles_differ(&self, other: &Self) -> bool {
-        self.title != other.title
+        self.category_prefix != other.category_prefix
+            || self.tag_prefix != other.tag_prefix
+            || self.title != other.title
             || self.navigation != other.navigation
             || self.discovery.meta() != other.discovery.meta()
     }

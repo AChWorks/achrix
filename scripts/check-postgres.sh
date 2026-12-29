@@ -800,10 +800,10 @@ test "$(admin -At -d "${prefix}_a" -c "SELECT to_regclass('public.migrations') I
 test "$(admin -At -d "${prefix}_a" -c "SELECT string_agg(migration,',' ORDER BY id) FROM migrations_saved")" = "$site_history"
 expect_failure owned-missing-history-migration "incompatible migration history" env ACHRIX_MIGRATION_TARGET="site-pool:$pool_a" "$app" migrate --force
 admin -d "${prefix}_a" -c 'ALTER TABLE migrations_saved RENAME TO migrations' >/dev/null
-admin -d "${prefix}_b" -c "UPDATE migrations SET migration='0001_database_ownership' WHERE migration='0001_site_schema'" >/dev/null
+admin -d "${prefix}_b" -c "UPDATE migrations SET migration='0001_site_schema' WHERE migration='0001_site_taxonomy_schema'" >/dev/null
 expect_failure incompatible-native-history "incompatible migration history" "$app" achrix:ready --site "$b"
-test "$(admin -At -d "${prefix}_b" -c "SELECT count(*) FROM migrations WHERE migration='0001_database_ownership'")" = 1
-admin -d "${prefix}_b" -c "UPDATE migrations SET migration='0001_site_schema' WHERE migration='0001_database_ownership'" >/dev/null
+test "$(admin -At -d "${prefix}_b" -c "SELECT count(*) FROM migrations WHERE migration='0001_site_schema'")" = 1
+admin -d "${prefix}_b" -c "UPDATE migrations SET migration='0001_site_taxonomy_schema' WHERE migration='0001_site_schema'" >/dev/null
 "$app" achrix:ready
 test "$(admin -At -d "${prefix}_control" -c 'SELECT count(*) FROM sites')" = 2
 test "$(admin -At -d "${prefix}_a" -c 'SELECT identity FROM achrix_ownership')" = "$pool_a"
@@ -980,6 +980,7 @@ cargo test --locked --test web_management postgres_archive_dependencies -- --ign
 cargo test --locked --test web_management postgres_web_management -- --ignored --nocapture
 cargo test --locked --test web_management postgres_themes -- --ignored --nocapture
 cargo test --locked --test accounts postgres_oauth -- --ignored --nocapture
+cargo test --locked --test web_management postgres_taxonomy_shared -- --ignored --nocapture
 test "$(admin -At -d "${prefix}_mixed_dedicated" -c "SELECT jsonb_build_array((SELECT to_jsonb(e) FROM site_enrollments e),(SELECT to_jsonb(a) FROM account_identity a),(SELECT to_jsonb(p) FROM publication_state p),(SELECT count(*) FROM accounts),(SELECT count(*) FROM editorial_content),(SELECT count(*) FROM media_sources),(SELECT count(*) FROM themes))")" = "$dedicated_before"
 test "$(admin -At -d "${prefix}_mixed_shared" -c "SELECT count(DISTINCT site_id) FROM editorial_content")" = 2
 "$app" achrix:ready --site "$c"

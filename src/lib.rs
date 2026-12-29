@@ -9,6 +9,7 @@ mod integrations;
 pub mod lifecycle;
 pub mod sessions;
 pub mod sites;
+mod taxonomy;
 
 pub mod accounts;
 

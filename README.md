@@ -6,6 +6,8 @@ Built with Laravel Rust and PostgreSQL. Public content is generated incrementall
 
 ## Features
 
+- Organize posts with nested categories, an optional primary category and tags. Browse related posts, resolve aliases, review changes and publish static archives. Use the same operations through OAuth on a site or in Control.
+
 - Search posts and pages by title or route. Write in the visual editor, insert images, save drafts and preview revisions.
 - Publish or update the open post or page in one click without leaving the editor. Use Publication to review queued changes and withdrawals together.
 - Private media library and separately published image assets.
@@ -17,6 +19,8 @@ Built with Laravel Rust and PostgreSQL. Public content is generated incrementall
 - Enable [opt-in OAuth connections](docs/operations.md#site-connections) for HTTP/OpenAPI and MCP. Connect one site or enable Control for all current and future active sites. Authorize reading, saving drafts, managing Media, publishing individual posts or pages, editing and previewing Themes, and activating a new or previous Theme revision separately. See [#226](https://github.com/AChWorks/achrix/issues/226) for tested profiles and provider qualification.
 
 ## Quick start
+
+The commands below install the published Development candidate. Taxonomy is a source-branch feature requiring the [new site schema](docs/operations.md#categories-and-tags). The earlier release does not contain it.
 
 [AChrix v0.1.0-rc.2](https://github.com/AChWorks/achrix/releases/tag/v0.1.0-rc.2) is a Development prerelease for evaluation. Start on a fresh Linux x86_64 GNU host with systemd, trusted CA certificates and curl. On Debian 13 the installer can prepare Python 3.11+, PostgreSQL and direct HTTPS prerequisites after review. No Rust, Node.js or PHP build tools are needed.
 

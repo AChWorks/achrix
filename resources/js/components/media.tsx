@@ -118,7 +118,7 @@ export async function prepareMedia(ctx:Workspace,item:Pick<MediaItem,'media_id'|
 }
 export type PickerUpload=MediaUpload & {prepare?:boolean}
 export type UploadDraft=Pick<MediaUpload,'file'|'filename'>
-export function MediaPicker({ctx,t,locale,onSelect,close,pending,retain,unsent,stage}:{unsent:UploadDraft|null;stage:(draft:UploadDraft|null)=>void;pending:PickerUpload|null;retain:(upload:PickerUpload|null)=>void;ctx:Workspace;t:Translate;locale:string;onSelect:(item:MediaItem,alt:string)=>void;close:()=>void}){
+export function MediaPicker({ctx,t,locale,onSelect,close,pending,retain,unsent,stage,decorative=false}:{decorative?:boolean;unsent:UploadDraft|null;stage:(draft:UploadDraft|null)=>void;pending:PickerUpload|null;retain:(upload:PickerUpload|null)=>void;ctx:Workspace;t:Translate;locale:string;onSelect:(item:MediaItem,alt:string)=>void;close:()=>void}){
   const alive=useAlive()
   const [rows,setRows]=useState<CursorPage<MediaItem>|null>(null),[selected,setSelected]=useState<MediaItem|null>(null),[alt,setAlt]=useState(''),[error,setError]=useState('')
   const [busy,setBusy]=useState(false),[versions,setVersions]=useState<MediaHistory|null>(null),[asset,setAsset]=useState<string|null>(null)
@@ -198,8 +198,8 @@ export function MediaPicker({ctx,t,locale,onSelect,close,pending,retain,unsent,s
       <div className="max-w-48"><MediaPreview ctx={ctx} item={selected} t={t}/></div>
       <p className="text-sm font-semibold" dir="auto">{selected.filename}</p>
       <details className="text-xs admin-muted"><summary>{t('details')}</summary><bdi className="break-all">{selected.source_id}</bdi></details>
-      <label className="block space-y-1 text-sm">{t('alt_text')}<input autoFocus className={inputClass} dir="auto" value={alt} onChange={e=>setAlt(e.target.value)}/></label>
-      <p className="admin-muted text-xs">{t('alt_help')}</p>
+      {!decorative&&<><label className="block space-y-1 text-sm">{t('alt_text')}<input autoFocus className={inputClass} dir="auto" value={alt} onChange={e=>setAlt(e.target.value)}/></label>
+      <p className="admin-muted text-xs">{t('alt_help')}</p></>}
       <div className="admin-actions"><button type="button" className={secondary} onClick={()=>setSelected(null)}>{t('back_to_media')}</button>
         <button className={primary} disabled={busy||!imageRepresentation(selected)}>{t('insert_media')}</button></div>
     </form>}

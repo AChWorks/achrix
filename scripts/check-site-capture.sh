@@ -102,7 +102,7 @@ with zipfile.ZipFile(d/'site.zip') as z:
     m=json.loads(z.read('manifest.json'))
     assert set(z.namelist())=={'manifest.json','site.dump','private.tar.gz','media.tar.gz','publication.tar.gz'}
     assert m['site']==os.environ['SITE_A'] and m['source_installation']==os.environ['CONTROL_ID']
-    assert m['format']=='achrix-site-capture-v7' and m['session_idle_minutes']==480
+    assert m['format']=='achrix-site-capture-v8' and m['session_idle_minutes']==480
     assert set(m['components'])=={'site.dump','private.tar.gz','media.tar.gz','publication.tar.gz'}
     assert 'database_url' not in json.dumps(m) and 'APP_KEY' not in json.dumps(m)
     with tempfile.NamedTemporaryFile(dir=d) as dump:
@@ -367,7 +367,7 @@ expect_failure restore-schema-drift "Destination portable schema differs from ca
 test "$(admin -At -d "$new_site" -c 'SELECT count(*) FROM site_enrollments')" = 0
 admin -d "$new_site" -c 'ALTER TABLE account_identity DROP CONSTRAINT fixture_projection_drift' >/dev/null
 # Independent partial unique indexes are not pg_constraint rows.
-for index in editorial_one_edit_lock publication_one_prepared; do
+for index in editorial_primary_term editorial_one_edit_lock publication_one_prepared; do
     definition="$(admin -At -d "$new_site" -c "SELECT pg_get_indexdef('public.$index'::regclass)")"
     admin -d "$new_site" -c "DROP INDEX $index"
     expect_failure "missing-$index" "portable unique index" restore

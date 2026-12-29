@@ -279,6 +279,8 @@ async fn verify() -> Result<()> {
         "content:publish",
         "theme:author",
         "theme:publish",
+        "taxonomy:manage",
+        "taxonomy:publish",
     ] {
         assert!(consent(&member, &request(MCP, scope)).await.is_err());
     }

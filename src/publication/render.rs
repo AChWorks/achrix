@@ -25,7 +25,7 @@ use url::Url;
 
 // Advance for changes to public semantics outside the checked examples.
 // See the publication contract in docs/architecture.md.
-const OUTPUT_VERSION: &str = "achrix.public-output.v2";
+const OUTPUT_VERSION: &str = "achrix.public-output.v3";
 const REFERENCE_OUTPUT: &str = "0370beabda90c07f90f813de31e104a3df359ea9051bfb5b883f6c95b9f486bf";
 
 pub(crate) fn identity() -> String {
@@ -103,6 +103,7 @@ struct Listed<'a> {
 }
 #[derive(Serialize)]
 struct Page<'a> {
+    taxonomy: Option<&'a TaxonomyArchive<'a>>,
     kind: &'a str,
     title: &'a str,
     description: &'a str,
@@ -225,6 +226,9 @@ impl Presentation {
             true,
             allow_external,
         )
+    }
+    pub(super) fn settings(&self) -> &Settings {
+        &self.settings
     }
     pub(crate) fn custom_markup(&self) -> bool {
         self.theme.custom_markup
@@ -588,10 +592,17 @@ fn render(
         "<meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">",
     );
     head.push_str(&format!("<title>{}</title><meta name=\"description\" content=\"{}\"><link rel=\"canonical\" href=\"{}\">",escape(page.title),escape(page.description),escape(page.canonical)));
-    if !presentation.robots.is_empty() {
+    let robots = if page.taxonomy.is_some_and(|t| t.noindex) {
+        let mut discovery = presentation.settings.discovery.clone();
+        discovery.noindex = true;
+        discovery.meta()
+    } else {
+        presentation.robots.clone()
+    };
+    if !robots.is_empty() {
         head.push_str(&format!(
             "<meta name=\"robots\" content=\"{}\">",
-            escape(&presentation.robots)
+            escape(&robots)
         ));
     }
     if let Some(value) = &structured {
@@ -625,13 +636,7 @@ fn render(
     }
     markup.push_str("</body></html>");
     if compiled.custom_markup {
-        validate_markup(
-            &markup,
-            &page,
-            &body,
-            &presentation.robots,
-            structured.as_deref(),
-        )?;
+        validate_markup(&markup, &page, &body, &robots, structured.as_deref())?;
     }
     if compiled.resource_policy || presentation.private && !presentation.inline_css {
         let csp = policy(&markup, presentation)?;
@@ -669,6 +674,7 @@ pub(crate) fn article(
     let body = Body::article(revision, date, body, presentation);
     render(
         Page {
+            taxonomy: None,
             kind: &revision.kind,
             title: &revision.title,
             description: &revision.description,
@@ -695,15 +701,74 @@ pub(crate) fn collection(
     presentation: &Presentation,
     is_home: bool,
 ) -> Result<Vec<u8>> {
+    collection_page(
+        title,
+        canonical,
+        entries,
+        navigation,
+        presentation,
+        is_home,
+        None,
+    )
+}
+#[derive(Serialize)]
+pub(crate) struct TaxonomyArchive<'a> {
+    pub id: &'a str,
+    pub kind: &'a str,
+    pub name: &'a str,
+    pub description: &'a str,
+    pub seo_title: &'a str,
+    pub seo_description: &'a str,
+    pub noindex: bool,
+    pub image: Option<&'a str>,
+    pub breadcrumbs: Vec<NavLink>,
+    pub number: i32,
+}
+
+pub(crate) fn breadcrumbs(links: &[NavLink]) -> String {
+    if links.is_empty() {
+        return String::new();
+    }
+    let mut html = String::from(r#"<nav aria-label="Breadcrumb" class="achrix-breadcrumb"><ol>"#);
+    for link in links {
+        html.push_str(&format!(
+            r#"<li><a href="{}">{}</a></li>"#,
+            escape(&link.href),
+            escape(&link.label)
+        ));
+    }
+    html.push_str("</ol></nav>");
+    html
+}
+
+pub(crate) fn collection_page(
+    title: &str,
+    canonical: &str,
+    entries: &[Entry],
+    navigation: &[(String, String)],
+    presentation: &Presentation,
+    is_home: bool,
+    taxonomy: Option<&TaxonomyArchive<'_>>,
+) -> Result<Vec<u8>> {
     let title = if is_home {
         presentation.home_label()
     } else {
         title
     };
-    let mut body = format!(
-        "<section data-achrix-content><h1>{}</h1><ul>",
-        escape(title)
-    );
+    let mut body = String::from("<section data-achrix-content>");
+    if let Some(t) = taxonomy {
+        body.push_str(&breadcrumbs(&t.breadcrumbs));
+        body.push_str(&format!("<h1>{}</h1>", escape(t.name)));
+        if let Some(image) = t.image {
+            body.push_str(&format!(r#"<img alt="" src="{}">"#, escape(image)));
+        }
+        if !t.description.is_empty() {
+            body.push_str(&format!("<p>{}</p>", escape(t.description)));
+        }
+    } else {
+        body.push_str(&format!("<h1>{}</h1>", escape(title)));
+    }
+    body.push_str("<ul>");
     for entry in entries {
         body.push_str(&format!(
             "<li><a href=\"{}\">{}</a>{}</li>",
@@ -727,10 +792,17 @@ pub(crate) fn collection(
     body.push_str("</ul></nav></section>");
     render(
         Page {
-            kind: if is_home { "home" } else { "archive" },
+            taxonomy,
+            kind: taxonomy.map_or(if is_home { "home" } else { "archive" }, |t| t.kind),
             title,
             description: if is_home {
                 &presentation.settings.description
+            } else if let Some(t) = taxonomy {
+                if t.seo_description.is_empty() {
+                    t.description
+                } else {
+                    t.seo_description
+                }
             } else {
                 ""
             },
@@ -781,6 +853,7 @@ pub(crate) fn preview_article(
     let body = Body::article(revision, date, body, presentation);
     let bytes = render(
         Page {
+            taxonomy: None,
             kind: &revision.kind,
             title: &revision.title,
             description: &revision.description,
@@ -846,6 +919,7 @@ mod tests {
                 route: "/example".into(),
                 language: "fa".into(),
                 direction: "rtl".into(),
+                terms: serde_json::json!([]),
                 document: serde_json::Value::Null,
                 actor_key: "author".into(),
                 created_at: "2026-01-01".into(),
@@ -892,6 +966,7 @@ mod tests {
             route: "/a".into(),
             language: "en".into(),
             direction: "ltr".into(),
+            terms: serde_json::json!([]),
             document: doc,
             actor_key: "never-public".into(),
             created_at: "2026-01-01".into(),
