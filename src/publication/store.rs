@@ -540,6 +540,25 @@ pub struct Selection {
     pub expected_intent: String,
     pub expected_generation: Option<String>,
 }
+// Writers hold the site's mutation fence. A direct publish normally
+// advances a clean selection to the new live revision. A later explicit
+// selection of that same target owns the queue instead, even if it equals
+// the pre-switch value. Never change a sibling or a terminal receipt.
+async fn preserve_selection(tx: &mut db::Transaction<'_>, content: Option<&str>) -> Result<bool> {
+    Ok(db::query!(
+        tx,
+        "UPDATE publication_operations
+        SET delta=delta || jsonb_build_object('preserve_intent',true)
+        WHERE state='prepared' AND delta->>'preserve_intent' IS NULL
+          AND (({content}::text IS NULL AND delta->'direct'->>'theme_revision' IS NOT NULL)
+               OR delta->'direct'->>'content_id'={content}::text)
+        RETURNING true"
+    )
+    .scalar::<bool>()
+    .await?
+    .unwrap_or(false))
+}
+
 pub async fn select(actor: &Principal, site: Uuid, selection: Selection) -> Result<i64> {
     accounts::authorize_site(actor, site, SiteCapability::Publish).await?;
     let expected_intent = intent_version(&selection.expected_intent)?;
@@ -565,7 +584,8 @@ pub async fn select(actor: &Principal, site: Uuid, selection: Selection) -> Resu
         let bucket=&content[..2];
         db::query!(tx,"INSERT INTO publication_content(content_id,kind,bucket) VALUES({content}::uuid,{kind},{bucket}) ON CONFLICT(site_id,content_id) DO NOTHING").statement().await?;
         let changed=db::query!(tx,"UPDATE publication_content SET intended_revision={revision}::uuid WHERE content_id={content}::uuid AND intended_revision IS DISTINCT FROM {revision}::uuid RETURNING content_id::text").scalar::<String>().await?;
-        if changed.is_none(){return Ok(s.intent_version);}
+        let preserved = preserve_selection(tx,Some(&content)).await?;
+        if changed.is_none() && !preserved{return Ok(s.intent_version);}
         db::query!(tx,"UPDATE publication_state SET intent_version=intent_version+1 WHERE site_id=public.achrix_current_site() RETURNING intent_version").scalar::<i64>().await?.ok_or_else(||Error::msg("Missing site publication state"))
     }).await
 }
@@ -608,11 +628,8 @@ pub async fn select_theme(actor: &Principal, site: Uuid, request: ThemeSelect) -
         }
         theme_profile::identity(site,&theme).await?;
         let changed=db::query!(tx,"UPDATE theme_state SET intended_revision={revision}::uuid WHERE site_id=public.achrix_current_site() AND intended_revision IS DISTINCT FROM {revision}::uuid RETURNING true").scalar::<bool>().await?;
-        if changed.is_none(){return Ok(current.intent_version.to_string());}
-        // An explicit choice supersedes a prepared activation's automatic
-        // baseline update, even if the user later selects the old value again.
-        tx.query("UPDATE publication_operations SET delta=delta-'advance_theme'
-                  WHERE state='prepared' AND delta->>'advance_theme'='true'").statement().await?;
+        let preserved = preserve_selection(tx,None).await?;
+        if changed.is_none() && !preserved{return Ok(current.intent_version.to_string());}
         let next=db::query!(tx,"UPDATE publication_state SET intent_version=intent_version+1 WHERE site_id=public.achrix_current_site() RETURNING intent_version").scalar::<i64>().await?.ok_or_else(||Error::msg("Missing publication intent"))?;
         Ok(next.to_string())
     }).await
@@ -647,7 +664,7 @@ struct Delta {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     previous_intent: Option<String>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    advance_theme: bool,
+    preserve_intent: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     direct: Option<Direct>,
     settings_revision: Option<String>,
@@ -1506,7 +1523,7 @@ async fn plan(
     };
     let delta = Delta {
         previous_intent: None,
-        advance_theme: false,
+        preserve_intent: false,
         direct: None,
         settings_revision: selection.revision,
         expected_dependencies: selection.expected_dependencies,
@@ -1695,7 +1712,7 @@ async fn not_started(
 
 async fn finish(tx: &mut db::Transaction<'_>, op: &Operation) -> Result<()> {
     let delta: Delta = serde_json::from_value(op.delta.clone())?;
-    if delta.advance_theme && matches!(delta.direct, Some(Direct::Theme { .. })) {
+    if !delta.preserve_intent && matches!(delta.direct, Some(Direct::Theme { .. })) {
         let revision = &delta.theme_revision;
         db::query!(
             tx,
@@ -1709,6 +1726,7 @@ async fn finish(tx: &mut db::Transaction<'_>, op: &Operation) -> Result<()> {
         content_id: content,
         revision_id: revision,
     }) = &delta.direct
+        && !delta.preserve_intent
     {
         // After a pointer switch, recovery must consume only this item's
         // original intent. Unrelated selections may advance the site version.
@@ -2101,10 +2119,9 @@ pub async fn apply(actor: &Principal, site: Uuid, mut request: Apply) -> Result<
                 ));
             }
             if let Some(Direct::Theme{..})=&request.direct {
-                // Only an initially clean Theme selection can follow the live
-                // revision. Content and settings edits never clear this flag.
+                // A previously queued Theme also owns its selection.
                 let live = &s.theme_revision;
-                delta.advance_theme = db::query!(tx,"SELECT intended_revision IS NOT DISTINCT FROM {live}::uuid
+                delta.preserve_intent = db::query!(tx,"SELECT intended_revision IS DISTINCT FROM {live}::uuid
                     FROM theme_state WHERE site_id=public.achrix_current_site()")
                     .scalar::<bool>().await?.ok_or_else(||Error::msg("Missing Theme state"))?;
             }

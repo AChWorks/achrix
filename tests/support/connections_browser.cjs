@@ -248,38 +248,42 @@ async function test(browser,network){
     await selectTheme(revision)
     assert.equal((await http('theme_publish',{revision_id:revision,conditions:stale.conditions,operation_id:randomUUID()})).state,'not_started')
     await selectTheme('builtin')
-    // Fail confirmation after the public pointer moves, then change the
-    // pending Theme back to the former live revision before recovery.
+    // Fail confirmation after the public pointer moves. Exercise both
+    // intervening choices for the same target and unrelated edits.
     const {execFileSync}=require('node:child_process')
     assert.match(process.env.FIXTURE_PREFIX,/^achrixt_[0-9a-f]{12}$/)
     const sql=query=>execFileSync('psql',['-X','-v','ON_ERROR_STOP=1','-d',process.env.FIXTURE_PREFIX+'_kind_site','-c',query])
-    const recover=async(revision_id,whilePrepared,intended)=>{
-      const interrupted={revision_id,operation_id:randomUUID(),
-        conditions:(await http('theme_publish_review',{revision_id})).conditions}
+    const interrupt=async(action,target,whilePrepared)=>{
+      const review=await http(action+'_review',target)
+      const interrupted={...target,operation_id:randomUUID(),conditions:review.conditions??review}
       sql(`CREATE FUNCTION fixture_stop_confirmation() RETURNS trigger LANGUAGE plpgsql AS $$
         BEGIN RAISE EXCEPTION 'fixture acknowledgement interrupted'; END $$;
         CREATE TRIGGER fixture_stop_confirmation BEFORE UPDATE OF active_generation ON publication_state
         FOR EACH ROW EXECUTE FUNCTION fixture_stop_confirmation()`)
       try{
-        assert.equal((await request('theme_publish',argsFor(interrupted))).status,500)
+        assert.equal((await request(action,argsFor(interrupted))).status,500)
       }finally{
         sql('DROP TRIGGER fixture_stop_confirmation ON publication_state; DROP FUNCTION fixture_stop_confirmation()')
       }
       const id={operation_id:interrupted.operation_id}
-      const prepared=(await http('theme_publish_receipt',id)).receipt
+      const prepared=(await http(action+'_receipt',id)).receipt
       assert.equal(prepared.state,'prepared')
       await whilePrepared()
-      const recovered=await http('theme_publish',interrupted)
+      const recovered=await http(action,interrupted)
       assert.equal(recovered.state,'confirmed')
       assert.equal(recovered.generation,prepared.generation)
-      assert.deepEqual(await http('theme_publish',interrupted),recovered)
-      assert.deepEqual((await http('theme_publish_receipt',id)).receipt,recovered)
+      assert.deepEqual(await http(action,interrupted),recovered)
+      assert.deepEqual((await http(action+'_receipt',id)).receipt,recovered)
       const after=await admin('publication-review')
       assert.equal(after.active_generation,prepared.generation)
+      assert.ok(after.settings_pending&&after.pending.items.some(item=>item.content_id===usage.content_id))
+      return after
+    }
+    const recover=async(revision_id,whilePrepared,intended)=>{
+      const after=await interrupt('theme_publish',{revision_id},whilePrepared)
       assert.equal(after.active_theme,revision_id==='builtin'?null:revision_id)
       assert.equal(after.intended_theme,intended,'Recovery changed an independent Theme choice')
       assert.equal(after.theme_pending,after.active_theme!==intended)
-      assert.ok(after.settings_pending&&after.pending.items.some(item=>item.content_id===usage.content_id))
     }
     const choose=revision_id=>queue('theme-select',{revision_id})
     await recover(revision,()=>choose(null),null)
@@ -289,6 +293,28 @@ async function test(browser,network){
       await queue('publication-select',{content_id:usage.content_id,revision_id:updated.receipt.revision_id})
     },null)
     await recover(revision,async()=>{await choose(newer.revision_id);await choose(null)},null)
+    for(const choice of ['select-and-withdraw','withdraw','sibling']){
+      const sameItem=choice!=='sibling'
+      const copy={...draft,operation_id:randomUUID(),content_id:randomUUID(),route:'/recover-'+randomUUID()}
+      const result=await call('draft_save',{draft:copy})
+      const target={content_id:copy.content_id,revision_id:result.receipt.revision_id}
+      const after=await interrupt('content_publish',target,async()=>{
+        if(sameItem){
+          if(choice==='select-and-withdraw')await queue('publication-select',target)
+          await queue('publication-select',{content_id:target.content_id,revision_id:null})
+        }else{
+          await queue('publication-select',{content_id:usage.content_id,revision_id:null})
+          await queue('publication-select',{content_id:usage.content_id,revision_id:updated.receipt.revision_id})
+        }
+      })
+      const pending=after.pending.items.find(item=>item.content_id===target.content_id)
+      if(sameItem){
+        assert.ok(pending,'Recovery discarded an explicit withdrawal')
+        assert.equal(pending.active_revision,target.revision_id)
+        assert.equal(pending.intended_revision,null)
+      }else assert.equal(pending,undefined)
+    }
+    console.log('PASS: interrupted content recovery preserves same-item withdrawal and isolates sibling edits')
     console.log('PASS: interrupted activation preserves explicit Theme choices and isolates sibling edits')
     console.log('PASS: exact publication, retry and prior Theme activation keep pending content, settings and Theme separate')
     console.log('PASS: TypeScript MCP and HTTP/OpenAPI draft, replay, lookup isolation, exact head and search')
