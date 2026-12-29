@@ -268,6 +268,7 @@ async function test(browser,network){
       const id={operation_id:interrupted.operation_id}
       const prepared=(await http(action+'_receipt',id)).receipt
       assert.equal(prepared.state,'prepared')
+      assert.equal(prepared.public_url,null)
       await whilePrepared()
       const recovered=await http(action,interrupted)
       assert.equal(recovered.state,'confirmed')
@@ -317,6 +318,7 @@ async function test(browser,network){
     console.log('PASS: interrupted content recovery preserves same-item withdrawal and isolates sibling edits')
     console.log('PASS: interrupted activation preserves explicit Theme choices and isolates sibling edits')
     console.log('PASS: exact publication, retry and prior Theme activation keep pending content, settings and Theme separate')
+    await require('./editorial_connections.cjs')({spec,tools,client,call,http,request,argsFor,network,draft,source,publish,applied})
     await require('./taxonomy_connections.cjs')({call,http,request,argsFor,network,draft,source,admin})
     await require('./taxonomy_panel.cjs')({page,base,selected,network,button,admin})
     console.log('PASS: TypeScript MCP and HTTP/OpenAPI draft, replay, lookup isolation, exact head and search')

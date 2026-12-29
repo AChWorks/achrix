@@ -49,13 +49,14 @@ pub struct Draft {
     /// Omit to retain the parent's assignments. An empty array clears them.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub terms: Option<Vec<TermLink>>,
+    #[schemars(extend("const" = SCHEMA_VERSION))]
     pub schema_version: i32,
     pub title: String,
     pub description: String,
     pub route: String,
     pub language: String,
     pub direction: Direction,
-    #[schemars(with = "std::collections::BTreeMap<String,Value>")]
+    #[schemars(schema_with = "super::document::schema")]
     pub document: Value,
 }
 
@@ -239,7 +240,7 @@ impl Draft {
         let document = Document::parse(self.schema_version, &self.document)
             .map_err(|e| invalid(&e.to_string()))?;
         if self.kind != Kind::Page && document.template().is_some() {
-            return Err(invalid("unsupported_document_structure"));
+            return Err(invalid("invalid_document_template"));
         }
         let canonical = canonical_json(&serde_json::to_value(&self)?);
         let digest = crate::digest::bytes(&serde_json::to_vec(&canonical)?);

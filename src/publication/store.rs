@@ -736,6 +736,9 @@ pub struct Apply {
 }
 #[derive(schemars::JsonSchema, Debug, Deserialize, Serialize)]
 pub struct Applied {
+    /// Canonical URL at this confirmed single-content activation. Replays
+    /// return the original URL even if a later generation moved the item.
+    pub public_url: Option<String>,
     pub operation_id: String,
     pub generation: Option<String>,
     pub state: String,
@@ -807,8 +810,26 @@ impl Direct {
         .unwrap_or(false))
     }
 }
+// The delta contains the public origin and already-mounted canonical paths.
+// Never infer a historical URL from a current site binding or editorial head.
+fn confirmed_content_url(op: &Operation) -> Option<String> {
+    if op.state != "confirmed" || op.generation.is_none() {
+        return None;
+    }
+    let direct = &op.delta["direct"];
+    let content = direct["content_id"].as_str()?;
+    let revision = direct["revision_id"].as_str()?;
+    let published = op.delta["contents"]
+        .as_array()?
+        .iter()
+        .find(|change| change["content_id"] == content && change["revision_id"] == revision)?;
+    let origin = op.delta["origin"].as_str()?;
+    let route = published["route"].as_str()?;
+    Some(format!("{origin}{route}"))
+}
 fn outcome(op: &Operation) -> Applied {
     Applied {
+        public_url: confirmed_content_url(op),
         operation_id: op.id.clone(),
         generation: op.generation.clone(),
         state: op.state.clone(),
@@ -1739,6 +1760,7 @@ async fn not_started(
     let delta = serde_json::json!({"expected_dependencies":expected_dependencies,"direct":direct});
     db::query!(tx,"INSERT INTO publication_operations(id,actor_key,expected_intent,expected_generation,state,delta) VALUES({op}::uuid,{key},{expected_intent},{expected}::uuid,'not_started',{delta}::jsonb)").statement().await?;
     Ok(Applied {
+        public_url: None,
         operation_id: op.into(),
         generation: None,
         state: "not_started".into(),
@@ -2207,6 +2229,40 @@ pub async fn apply(actor: &Principal, site: Uuid, mut request: Apply) -> Result<
         .await?
         .ok_or_else(|| Error::msg("Missing persisted publication operation"))?;
     Ok(outcome(&retained))
+}
+
+#[test]
+fn only_the_confirmed_exact_target_has_a_public_url() {
+    let mut op = Operation {
+        id: "operation".into(),
+        actor_key: "actor".into(),
+        expected_intent: 1,
+        expected_generation: None,
+        expected_dependencies: None,
+        generation: Some("generation".into()),
+        root_id: Some("candidate".into()),
+        state: "prepared".into(),
+        delta: serde_json::json!({
+            "origin":"https://example.test:8443",
+            "direct":{"content_id":"item","revision_id":"published"},
+            "contents":[
+                {"content_id":"sibling","revision_id":"other","route":"/mounted/other"},
+                {"content_id":"item","revision_id":"published","route":"/mounted/%D8%A2"}
+            ]
+        }),
+    };
+    assert_eq!(outcome(&op).public_url, None);
+    op.state = "stale".into();
+    assert_eq!(outcome(&op).public_url, None);
+    op.state = "confirmed".into();
+    assert_eq!(
+        outcome(&op).public_url.as_deref(),
+        Some("https://example.test:8443/mounted/%D8%A2")
+    );
+    op.delta["direct"]["revision_id"] = "different".into();
+    assert_eq!(outcome(&op).public_url, None);
+    op.delta["direct"] = serde_json::json!({"theme_revision":"builtin"});
+    assert_eq!(outcome(&op).public_url, None);
 }
 
 #[cfg(test)]

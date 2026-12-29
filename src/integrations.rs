@@ -123,15 +123,6 @@ impl Sites {
     }
 }
 
-fn schema<T: JsonSchema>() -> Value {
-    json!(
-        SchemaSettings::draft2020_12()
-            .with(|s| s.inline_subschemas = true)
-            .into_generator()
-            .into_root_schema_for::<T>()
-    )
-}
-
 #[derive(Clone)]
 struct Bridge {
     access: Arc<Access>,
@@ -150,6 +141,7 @@ fn problem(error: laravel::Error) -> String {
                 | "taxonomy_slug_conflict"
                 | "taxonomy_operation_conflict"
                 | "taxonomy_not_published"
+                | "publication_operation_conflict"
                 | "taxonomy_cycle"
         )
     {
@@ -157,45 +149,35 @@ fn problem(error: laravel::Error) -> String {
     }
     if status == 422 {
         let reason = error.to_string();
-        if matches!(
-            reason.as_str(),
-            "taxonomy_cycle"
-                | "taxonomy_invalid_parent"
-                | "taxonomy_invalid_replacement"
-                | "taxonomy_invalid_name"
-                | "taxonomy_invalid_slug"
-                | "taxonomy_invalid_image"
-                | "taxonomy_invalid_identity"
-                | "taxonomy_invalid_request"
-                | "invalid_taxonomy_publication"
-                | "invalid_term_assignment"
-                | "invalid_content_cursor"
-                | "invalid_content_direction"
-                | "invalid_content_kind"
-                | "invalid_content_language"
-                | "invalid_content_route"
-                | "invalid_content_status"
-                | "invalid_content_title_or_description"
-                | "invalid_schedule" | "invalid_schedule_time" | "invalid_identity"
-                | "invalid_page_size"
-                | "unsupported_document_version"
-                | "unsupported_document_structure"
-                | "invalid_document_link"
-                | "invalid_media_reference"
-                | "invalid_media_identity"
-                | "invalid_media_cursor"
-                | "invalid_media_filename"
-                | "unsupported_media_format"
-                | "same_media_version"
-                | "invalid_publication_identity"
-                | "invalid_publication_intent_version"
-                | "invalid_theme_identity"
-                | "invalid_theme_asset_identity"
-                | "theme_asset_not_admitted"
-                | "unsupported_theme_asset_type"
-                | "theme_identity_required"
-                | "media_representation_unavailable"
-        ) {
+        if hint(&reason).is_some()
+            || matches!(
+                reason.as_str(),
+                "taxonomy_cycle"
+                    | "taxonomy_invalid_parent"
+                    | "taxonomy_invalid_replacement"
+                    | "taxonomy_invalid_name"
+                    | "taxonomy_invalid_slug"
+                    | "taxonomy_invalid_image"
+                    | "taxonomy_invalid_identity"
+                    | "taxonomy_invalid_request"
+                    | "invalid_taxonomy_publication"
+                    | "invalid_content_cursor"
+                    | "invalid_content_direction"
+                    | "invalid_content_kind"
+                    | "invalid_content_status"
+                    | "invalid_page_size"
+                    | "invalid_media_identity"
+                    | "invalid_media_cursor"
+                    | "invalid_media_filename"
+                    | "unsupported_media_format"
+                    | "same_media_version"
+                    | "invalid_theme_identity"
+                    | "invalid_theme_asset_identity"
+                    | "theme_asset_not_admitted"
+                    | "unsupported_theme_asset_type"
+                    | "theme_identity_required"
+            )
+        {
             return reason;
         }
     }
@@ -206,6 +188,66 @@ fn problem(error: laravel::Error) -> String {
         laravel::report(error);
     }
     problem_code(status).to_owned()
+}
+
+// Advice is allowlisted and never includes submitted content or internal errors.
+fn hint(code: &str) -> Option<&'static str> {
+    Some(match code {
+        "unsupported_document_version" => "Use the schema_version advertised by draft_save.",
+        "unsupported_document_structure" => {
+            "Check draft.document against the draft_save schema. Start with a doc containing at least one block and use only the listed fields."
+        }
+        "invalid_document_heading" => "Use an integer from 1 to 6 for heading.attrs.level.",
+        "invalid_document_list" => {
+            "Use one or more listItem nodes, each starting with a paragraph. Set orderedList.attrs.type to 1, a, A, i or I as a string, or omit type."
+        }
+        "invalid_document_inline" => {
+            "Use only nonempty text nodes and hardBreak inside paragraphs and headings."
+        }
+        "duplicate_document_mark" => "Use each mark type at most once per text or hardBreak node.",
+        "invalid_document_template" => {
+            "Remove doc.attrs.pageTemplate from posts. This attribute is for pages only."
+        }
+        "invalid_document_link" => {
+            "Use a relative or permitted absolute URL in link.attrs.href, with no control characters."
+        }
+        "invalid_media_reference" => {
+            "Use non-nil UUIDs for mediaId and sourceRevision on the selected site."
+        }
+        "media_representation_unavailable" => {
+            "Check the exact mediaId and sourceRevision. Prepare that source with media_prepare before saving."
+        }
+        "invalid_content_route" => {
+            "Use a site-relative path such as /news/item without a query, fragment, empty or dot segment."
+        }
+        "invalid_content_title_or_description" => {
+            "Provide a nonblank title and remove null characters from title and description."
+        }
+        "invalid_content_language" => {
+            "Use a language tag such as en or fa-IR with hyphen-separated letters and digits."
+        }
+        "invalid_term_assignment" => {
+            "Use distinct site terms on posts only. Only one assigned category can be primary."
+        }
+        "invalid_identity" | "invalid_publication_identity" => {
+            "Use non-nil UUIDs for operation, resource and revision IDs."
+        }
+        "invalid_publication_intent_version" => {
+            "Use the exact expected_intent from the publication review."
+        }
+        "publication_operation_conflict" => {
+            "Retry the original request unchanged or use a new operation_id for a new publication."
+        }
+        _ => return None,
+    })
+}
+
+fn tool_problem(error: laravel::Error) -> String {
+    let code = problem(error);
+    match hint(&code) {
+        Some(message) => format!("{code}: {message}"),
+        None => code,
+    }
 }
 
 fn problem_code(status: u16) -> &'static str {
@@ -229,7 +271,7 @@ macro_rules! surface {
             #[tool(description=$description)]
             async fn $name(&self,Parameters(input):Parameters<$input>)->std::result::Result<rmcp::Json<$output>,String>{
                 let bridge=self.bridge();
-                bridge.context.clone().scope(async {input.execute(&bridge.access).await.map(rmcp::Json).map_err(problem)}).await
+                bridge.context.clone().scope(async {input.execute(&bridge.access).await.map(rmcp::Json).map_err(tool_problem)}).await
             }
             )+
         }
@@ -242,15 +284,21 @@ macro_rules! surface {
                 _=>Err(laravel::abort(404))
             }
         }
-        fn $paths()->Value{
+        fn $paths()->(Value,Value){
+            // OpenAPI references resolve against the entire document. MCP
+            // independently generates a self-contained schema for each tool.
+            let mut generator=SchemaSettings::draft2020_12().with(|s|{
+                s.inline_subschemas=true;
+                s.definitions_path="/components/schemas".into();
+            }).into_generator();
             let mut paths=json!({});
             $(paths[concat!("/",stringify!($name))]=json!({"post":{
                 "operationId":stringify!($name),"summary":$description,"security":$security,
-                "requestBody":{"required":true,"content":{"application/json":{"schema":schema::<$input>()}}},
-                "responses":{"200":{"description":"Operation result","content":{"application/json":{"schema":schema::<$output>()}}},
-                "default":{"description":"Request rejected or unavailable","content":{"application/json":{"schema":{"type":"object","required":["error"],"properties":{"error":{"type":"string"}}}}}}}
+                "requestBody":{"required":true,"content":{"application/json":{"schema":generator.subschema_for::<$input>()}}},
+                "responses":{"200":{"description":"Operation result","content":{"application/json":{"schema":generator.subschema_for::<$output>()}}},
+                "default":{"description":"Request rejected or unavailable","content":{"application/json":{"schema":{"type":"object","required":["error"],"properties":{"error":{"type":"string"},"hint":{"type":"string"}}}}}}}
             }});)+
-            paths
+            (paths,Value::Object(generator.take_definitions(true)))
         }
     }
 }
@@ -434,7 +482,11 @@ pub(crate) fn fields(bytes: &[u8]) -> Result<Value> {
 }
 
 fn error(status: u16, key: &str) -> Response {
-    Response::new(Json(json!({"error":key}))).with_status(status)
+    let mut body = json!({"error":key});
+    if let Some(message) = hint(key) {
+        body["hint"] = json!(message);
+    }
+    Response::new(Json(body)).with_status(status)
 }
 
 async fn credentials(owner: Scope, path: &str, mut request: Request) -> Result<Response> {
@@ -540,9 +592,14 @@ async fn dispatch(
                 json!({"resource":format!("{base}/{path}"),"authorization_servers":[issuer],"scopes_supported":scopes,"bearer_methods_supported":["header"]})
             }
             "/api/openapi.json" => {
+                let (paths, schemas) = if owner == Scope::Control {
+                    network_paths()
+                } else {
+                    paths()
+                };
                 json!({"openapi":"3.1.0","info":{"title":"AChrix","version":"1"},
-            "servers":[{"url":format!("{base}/api")}],"paths":(if owner==Scope::Control{network_paths()}else{paths()}),
-            "components":{"securitySchemes":{"oauth":{"type":"oauth2","flows":{"authorizationCode":{
+            "servers":[{"url":format!("{base}/api")}],"paths":paths,
+            "components":{"schemas":schemas,"securitySchemes":{"oauth":{"type":"oauth2","flows":{"authorizationCode":{
             "authorizationUrl":authorize,"tokenUrl":token_url,"refreshUrl":token_url,"scopes":(oauth::SCOPES.iter().map(|(s,_,desc)|(*s,*desc)).collect::<std::collections::BTreeMap<_,_>>())}}}}}})
             }
             _ => return Ok(error(405, "method_not_allowed").with_header("allow", "POST")),
