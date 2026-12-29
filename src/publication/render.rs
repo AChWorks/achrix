@@ -25,7 +25,7 @@ use url::Url;
 
 // Advance for changes to public semantics outside the checked examples.
 // See the publication contract in docs/architecture.md.
-const OUTPUT_VERSION: &str = "achrix.public-output.v1";
+const OUTPUT_VERSION: &str = "achrix.public-output.v2";
 const REFERENCE_OUTPUT: &str = "0370beabda90c07f90f813de31e104a3df359ea9051bfb5b883f6c95b9f486bf";
 
 pub(crate) fn identity() -> String {
@@ -365,12 +365,10 @@ fn validate_markup(
             target.iter().any(|node| {
                 node.value().attr("data-achrix-part") == name
                     && node.html() == source.html()
-                    && node.ancestors().any(|ancestor| {
-                        ancestor
-                            .value()
-                            .as_element()
-                            .is_some_and(|e| e.name() == "body")
-                    })
+                    // HTML template fragments are inert, even under body.
+                    && node.ancestors().filter_map(|ancestor| ancestor.value().as_element())
+                        .take_while(|element| element.name()!="template")
+                        .any(|element| element.name()=="body")
             })
         })
     {
@@ -932,6 +930,10 @@ mod tests {
         }
         assert!(!html.contains("never-public"));
         for bad in [
+            layout.replace(
+                "{{ article.content }}",
+                "<template>{{ article.content }}</template>",
+            ),
             layout.replace("{{ article.content }}", ""),
             layout.replace("{{ article.featured }}", ""),
             layout.replace("{{ article.title }}", "<!-- {{ article.title }} -->"),
@@ -967,6 +969,7 @@ mod tests {
             "{html}"
         );
         for invalid in [
+            "<template>{{ body }}</template>",
             "<!-- {{ body }} -->",
             "<div>Other</div>",
             "{{ body }}{{ body }}",

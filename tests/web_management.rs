@@ -2760,6 +2760,7 @@ async fn postgres_editorial_publication() -> Result<()> {
     saved_usage.assert_ok();
     let mut expected = reviewed_drafts[0]["document"].clone();
     expected["content"][1]["attrs"]["sourceRevision"] = json!(replacement);
+    expected["attrs"]["featuredImage"]["sourceRevision"] = json!(replacement);
     assert_eq!(saved_usage.json()["document"], expected);
     let replay = editorial_action(&app, A, &a, "media-update-usages", batch.clone()).await;
     replay.assert_ok();

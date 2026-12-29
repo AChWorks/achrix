@@ -374,6 +374,21 @@ async function run(browser){
     assert.equal(savedDocument.attrs.featuredImage.alt,'Cover')
     assert.match(JSON.stringify(savedDocument.content),/After selection/)
     assert.doesNotMatch(JSON.stringify(savedDocument.content),/mediaReference/)
+    current={...props('pages',locale),page_templates:{wide:'Wide'},open_revision:{...row,kind:'page',content_id:'page',revision_id:'head',document:savedDocument,
+      publication:{active_revision:null,intended_revision:null},language:'en',direction:'auto',description:'',created_at:row.modified_at}}
+    await page.goto(management+'?view=pages&content=page')
+    await page.locator('.editorial-document').waitFor()
+    assert.equal(await page.locator('#editorial-template').inputValue(),'wide')
+    assert.equal(await page.locator('#editorial-byline').inputValue(),'نام نویسنده')
+    await page.locator('.admin-editor-details img[alt=Cover]').waitFor()
+    await page.locator('.editorial-document').fill('Edited again')
+    const secondSave=page.waitForResponse(r=>new URL(r.url()).searchParams.get('action')==='content-save')
+    await page.locator('.admin-editor-actions button').first().click()
+    await secondSave
+    assert.equal(savedDocument.attrs.pageTemplate,'wide')
+    assert.equal(savedDocument.attrs.byline,'نام نویسنده')
+    assert.equal(savedDocument.attrs.featuredImage.sourceRevision,uploaded.source_id)
+    assert.match(JSON.stringify(savedDocument.content),/Edited again/)
     await page.locator('.admin-editor-details button.admin-text-link').filter({hasText:locale==='fa'?'حذف تصویر شاخص':'Remove featured image'}).click()
     assert.equal(await page.locator('.admin-editor-details img').count(),0)
     const saved=props('posts',locale)
