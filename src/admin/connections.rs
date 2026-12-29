@@ -148,19 +148,32 @@ struct Change {
     connection: Option<String>,
 }
 
+// A public registration requires a shared method. When a client lists
+// its capabilities, the singular field is only its legacy preference.
+fn public_client(data: &str) -> Result<Client> {
+    let object: serde_json::Value = serde_json::from_str(data).map_err(|_| invalid_input())?;
+    let public = match object.get("token_endpoint_auth_methods_supported") {
+        Some(serde_json::Value::Array(methods)) => {
+            methods
+                .iter()
+                .all(|m| m.as_str().is_some_and(|s| !s.is_empty()))
+                && methods.iter().any(|m| m == "none")
+        }
+        Some(_) => false,
+        None => object
+            .get("token_endpoint_auth_method")
+            .is_none_or(|m| m == "none"),
+    };
+    if !public || object.get("client_secret").is_some() {
+        return Err(invalid_input());
+    }
+    serde_json::from_value(object).map_err(|_| invalid_input())
+}
+
 impl Change {
     fn client(&self) -> Result<Client> {
         if let Some(data) = self.metadata.as_ref().filter(|v| !v.is_empty()) {
-            let object: serde_json::Value =
-                serde_json::from_str(data).map_err(|_| invalid_input())?;
-            if object.get("client_secret").is_some()
-                || object
-                    .get("token_endpoint_auth_method")
-                    .is_some_and(|m| m != "none")
-            {
-                return Err(invalid_input());
-            }
-            serde_json::from_value(object).map_err(|_| invalid_input())
+            public_client(data)
         } else {
             Ok(Client {
                 client_id: self.client_id.clone().ok_or_else(invalid_input)?,
@@ -225,5 +238,45 @@ pub(super) async fn change(
             Ok(redirect.with("admin.error", "oauth_invalid"))
         }
         Err(e) => Err(e),
+    }
+}
+
+#[test]
+fn registration_selects_only_an_advertised_public_method() {
+    let accepts = |methods: serde_json::Value| {
+        let mut document =
+            json!({"client_id":"example","redirect_uris":["https://client.example/callback"]});
+        document
+            .as_object_mut()
+            .unwrap()
+            .extend(methods.as_object().unwrap().clone());
+        public_client(&document.to_string()).is_ok()
+    };
+    assert!(accepts(json!({})));
+    assert!(accepts(json!({"token_endpoint_auth_method":"none"})));
+    assert!(accepts(
+        json!({"token_endpoint_auth_methods_supported":["none"]})
+    ));
+    assert!(accepts(json!({
+        "token_endpoint_auth_method":"private_key_jwt",
+        "token_endpoint_auth_methods_supported":["private_key_jwt","none"]
+    })));
+    assert!(!accepts(
+        json!({"token_endpoint_auth_method":"private_key_jwt"})
+    ));
+    assert!(!accepts(
+        json!({"token_endpoint_auth_methods_supported":["none"],"client_secret":"fixture"})
+    ));
+    for incompatible in [
+        json!(null),
+        json!("none"),
+        json!([]),
+        json!(["private_key_jwt"]),
+        json!(["none", 42]),
+    ] {
+        assert!(!accepts(json!({
+            "token_endpoint_auth_method":"none",
+            "token_endpoint_auth_methods_supported":incompatible
+        })));
     }
 }
