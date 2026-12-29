@@ -649,6 +649,70 @@ struct Plan<'a> {
     work: ProjectionWork,
 }
 impl Plan<'_> {
+    async fn project_theme_assets(
+        &mut self,
+        selection: &PresentationSelection,
+        rebuilding: bool,
+    ) -> Result<()> {
+        let theme = &selection.theme.source;
+        let namespace = theme.asset_identity()?;
+        let owner = format!("theme:{namespace}");
+        let asset_base = self.presentation.asset_base.clone();
+        let mut paths = BTreeSet::new();
+        for (filename, source, artifact) in [
+            (
+                "site.css",
+                &theme.sources.css,
+                Artifact::Css(theme.sources.css.as_bytes().to_vec()),
+            ),
+            (
+                "site.js",
+                &theme.sources.javascript,
+                Artifact::Javascript(theme.sources.javascript.as_bytes().to_vec()),
+            ),
+        ] {
+            if !source.trim().is_empty() {
+                let path = asset_base.join(filename)?.path().to_owned();
+                paths.insert(path.clone());
+                self.add(path, owner.clone(), artifact)?;
+            }
+        }
+        for (path, asset) in &theme.assets {
+            let path = url::Url::parse(&theme_model::asset_url(&asset_base, path)?)?
+                .path()
+                .to_owned();
+            paths.insert(path.clone());
+            let file = themes::asset_file(self.site, asset)?;
+            let policy = if asset.kind == theme_model::AssetKind::Svg {
+                let svg = std::fs::read_to_string(&file)?;
+                Some(render::svg_policy(&svg, theme, false, true)?)
+            } else {
+                None
+            };
+            self.add(
+                path,
+                owner.clone(),
+                Artifact::ThemeAsset {
+                    path: file,
+                    policy,
+                    kind: asset.kind,
+                    digest: asset.digest.clone(),
+                    bytes: asset.byte_count,
+                },
+            )?;
+        }
+        if !rebuilding {
+            let old_owner = format!("theme:{}", selection.previous_theme.asset_identity()?);
+            let previous:Vec<Route>=db::query!(self.conn,"SELECT route,owner_key,status,target FROM publication_routes WHERE owner_key={old_owner} AND status='active'").select_as().await?;
+            for route in previous {
+                if !paths.contains(&route.route) {
+                    self.add(route.route, route.owner_key, Artifact::Gone)?;
+                }
+            }
+        }
+        Ok(())
+    }
+
     fn retained_html(&self, path: &str) -> bool {
         self.base
             .and_then(|root| self.tree.artifact_path(root, path, "html").ok())
@@ -742,15 +806,10 @@ struct Reprojection {
     claims: OriginClaims,
 }
 
-async fn plan(
-    conn: &db::Connection,
+async fn resolve_projection(
     site: Uuid,
-    tree: &Tree,
-    base: Option<Uuid>,
-    mut changes: Vec<Change>,
-    selection: PresentationSelection,
     reprojection: Option<Reprojection>,
-) -> Result<(Delta, BTreeMap<String, Artifact>, ProjectionWork)> {
+) -> Result<(Binding, OriginClaims, Option<Binding>)> {
     let (binding, claims, previous_binding) = match reprojection {
         Some(target) => (target.binding, target.claims, Some(target.previous)),
         None => {
@@ -765,6 +824,19 @@ async fn plan(
             (binding, claims, None)
         }
     };
+    Ok((binding, claims, previous_binding))
+}
+
+async fn plan(
+    conn: &db::Connection,
+    site: Uuid,
+    tree: &Tree,
+    base: Option<Uuid>,
+    mut changes: Vec<Change>,
+    selection: PresentationSelection,
+    reprojection: Option<Reprojection>,
+) -> Result<(Delta, BTreeMap<String, Artifact>, ProjectionWork)> {
+    let (binding, claims, previous_binding) = resolve_projection(site, reprojection).await?;
     let rebuilding = previous_binding.is_some();
     let claim_identity = claims.identity()?;
     let settings = settings::value(conn, selection.revision.as_deref()).await?;
@@ -795,62 +867,7 @@ async fn plan(
         work: ProjectionWork::default(),
     };
     if selection.refresh_assets || base.is_none() {
-        let theme = &selection.theme.source;
-        let namespace = theme.asset_identity()?;
-        let owner = format!("theme:{namespace}");
-        let asset_base = plan.presentation.asset_base.clone();
-        let mut paths = BTreeSet::new();
-        for (filename, source, artifact) in [
-            (
-                "site.css",
-                &theme.sources.css,
-                Artifact::Css(theme.sources.css.as_bytes().to_vec()),
-            ),
-            (
-                "site.js",
-                &theme.sources.javascript,
-                Artifact::Javascript(theme.sources.javascript.as_bytes().to_vec()),
-            ),
-        ] {
-            if !source.trim().is_empty() {
-                let path = asset_base.join(filename)?.path().to_owned();
-                paths.insert(path.clone());
-                plan.add(path, owner.clone(), artifact)?;
-            }
-        }
-        for (path, asset) in &theme.assets {
-            let path = url::Url::parse(&theme_model::asset_url(&asset_base, path)?)?
-                .path()
-                .to_owned();
-            paths.insert(path.clone());
-            let file = themes::asset_file(site, asset)?;
-            let policy = if asset.kind == theme_model::AssetKind::Svg {
-                let svg = std::fs::read_to_string(&file)?;
-                Some(render::svg_policy(&svg, theme, false, true)?)
-            } else {
-                None
-            };
-            plan.add(
-                path,
-                owner.clone(),
-                Artifact::ThemeAsset {
-                    path: file,
-                    policy,
-                    kind: asset.kind,
-                    digest: asset.digest.clone(),
-                    bytes: asset.byte_count,
-                },
-            )?;
-        }
-        if !rebuilding {
-            let old_owner = format!("theme:{}", selection.previous_theme.asset_identity()?);
-            let previous:Vec<Route>=db::query!(conn,"SELECT route,owner_key,status,target FROM publication_routes WHERE owner_key={old_owner} AND status='active'").select_as().await?;
-            for route in previous {
-                if !paths.contains(&route.route) {
-                    plan.add(route.route, route.owner_key, Artifact::Gone)?;
-                }
-            }
-        }
+        plan.project_theme_assets(&selection, rebuilding).await?;
     }
     let dirty_ids = changes
         .iter()

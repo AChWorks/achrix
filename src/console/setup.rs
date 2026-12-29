@@ -534,6 +534,43 @@ async fn ask_binding(
     Binding::parse(&value)
 }
 
+fn show_setup_plan(
+    console: &mut Console,
+    observed: &Observed,
+    id: Uuid,
+    public: &Binding,
+    management: &Binding,
+    create_admin: bool,
+) {
+    console.new_line();
+    console.markup("<options=bold>Review setup</>");
+    console.info(format!("Website: {}", public.address()));
+    console.info(format!("Management: {}", management.address()));
+    for (label, progress) in [
+        ("Control database", &observed.control),
+        ("Site database", &observed.site),
+    ] {
+        if !progress.ready() {
+            console.info(format!(
+                "{label}: apply {} pending migration(s)",
+                progress.pending().len()
+            ));
+            if console.verbosity() != laravel::console::Verbosity::Normal {
+                console.info(progress.pending().join(", "));
+            }
+        }
+    }
+    console.info(if observed.registered(id).is_some() {
+        "Retain site registration and reconcile membership discovery"
+    } else {
+        "Register site and initialize its owned private root"
+    });
+    if create_admin {
+        console.info("Create the first site administrator; no separate Control administrator");
+    }
+    console.info("Existing data, accounts and configuration are not replaced.");
+}
+
 async fn migrate(
     context: &SetupContext,
     topology: &Topology,
@@ -715,33 +752,14 @@ async fn setup(
         Some(initial_credentials(console, true).await?)
     };
 
-    console.new_line();
-    console.markup("<options=bold>Review setup</>");
-    console.info(format!("Website: {}", public.address()));
-    console.info(format!("Management: {}", management.address()));
-    for (label, progress) in [
-        ("Control database", &observed.control),
-        ("Site database", &observed.site),
-    ] {
-        if !progress.ready() {
-            console.info(format!(
-                "{label}: apply {} pending migration(s)",
-                progress.pending().len()
-            ));
-            if console.verbosity() != laravel::console::Verbosity::Normal {
-                console.info(progress.pending().join(", "));
-            }
-        }
-    }
-    console.info(if observed.registered(id).is_some() {
-        "Retain site registration and reconcile membership discovery"
-    } else {
-        "Register site and initialize its owned private root"
-    });
-    if credentials.is_some() {
-        console.info("Create the first site administrator; no separate Control administrator");
-    }
-    console.info("Existing data, accounts and configuration are not replaced.");
+    show_setup_plan(
+        console,
+        &observed,
+        id,
+        &public,
+        &management,
+        credentials.is_some(),
+    );
     if !console
         .confirm("Apply this setup plan?")
         .default(false)

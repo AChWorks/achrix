@@ -10,6 +10,7 @@ const RichDocument=lazy(()=>import('./RichDocument'))
 const Media=lazy(()=>import('./Media'))
 import {MediaPicker,type PickerUpload,type UploadDraft,type MediaItem} from '../components/media'
 
+import {type ApplyIntent,publicationRecoveryKey,readPublicationRecovery,clearPublicationRecovery,usePublicationRecovery} from './publication-recovery'
 import {address,action,request,known,failureMessage,RequestFailure,type Workspace} from '../workspace'
 import {useAlive,useLeaveGuard} from '../components/admin-hooks'
 import {useHistoryWorkspace,useHistoryRestoration,CurrentHistoryView} from '../components/workspace-memory'
@@ -31,7 +32,7 @@ type Props=EditorialProps&{navigation:{save_settings:string};screen:string;csrf:
 type T=Translate
 type RequestProps={p:Props;t:T}
 type Draft={operation_id:string;content_id:string;expected_head:string|null;kind:'post'|'page';schema_version:number;title:string;description:string;route:string;language:string;direction:'ltr'|'rtl'|'auto';document:JSONContent}
-type ApplyIntent={operation_id:string;expected_intent:string;expected_generation:string|null;expected_dependencies?:string}
+
 
 function More({p,next,t,extra={}}:RequestProps&{next:string|null;extra?:Record<string,string>}){return next?<Link className={secondary} href={address(p.editorial_context!,{view:p.screen,after:next,...extra})}>{t('next_page')}</Link>:null}
 async function selectIntent(ctx:Workspace,review:Review,content:string,revision:string|null) {
@@ -718,78 +719,17 @@ function PublicSettings({p,t,sessions}:SettingsProps){
     </section>
   </div>
 }
-// Only exact, non-secret request identity is retained across browser reloads.
-// This is not an acknowledgement, authorization or stored content.
-function publicationRecoveryKey(ctx:Workspace){return JSON.stringify(['achrix.publication',ctx.site,ctx.actor_key])}
-function readPublicationRecovery(key:string):ApplyIntent|null{
-  try{const value=JSON.parse(sessionStorage.getItem(key)||'null')
-    if(value&&typeof value.operation_id==='string'&&typeof value.expected_intent==='string'&&(value.expected_generation===null||typeof value.expected_generation==='string'))
-      return {operation_id:value.operation_id,expected_intent:value.expected_intent,expected_generation:value.expected_generation,...(typeof value.expected_dependencies==='string'?{expected_dependencies:value.expected_dependencies}:{})}
-  }catch{/* Browser storage is best effort. */}
-  return null
-}
-// A delayed response from a previous editor must not clear a newer retry.
-function clearPublicationRecovery(key:string,completed:ApplyIntent){
-  try{
-    if(readPublicationRecovery(key)?.operation_id===completed.operation_id)sessionStorage.removeItem(key)
-  }catch{/* Keeping the exact retry is safer than losing an unresolved operation. */}
-}
 function Publication({p,t}:RequestProps){
-  const historyRestore=useHistoryRestoration()
-  const ctx=p.editorial_context!,key=publicationRecoveryKey(ctx),alive=useAlive()
-  const local=useHistoryWorkspace<ApplyIntent>(key)
-  const [review,setReview]=useState(p.publication_review!),[pending,setPending]=useState<ApplyIntent|null>(()=>readPublicationRecovery(key)||local.restored||(historyRestore===null?p.publication_review!.resume_operation:null)),[busy,setBusy]=useState(false),[message,setMessage]=useState('')
   const [confirming,setConfirming]=useState<Review|null>(null)
-  const [reviewFresh,setReviewFresh]=useState(historyRestore===null)
-  const observedRestore=useRef<number|null>(null)
-  const params=new URL(usePage().url,window.location.origin).searchParams
-  const focus=params.get('content'),focusRevision=params.get('revision')
+  const {ctx,review,pending,busy,message,focus,focusRevision,afterCursor,refresh,apply,fresh}=usePublicationRecovery(p,t)
   const selected=review.focused_content
   const focusMatches=!!focusRevision&&selected?.intended_revision===focusRevision
   const focusActive=!!focusRevision&&selected?.active_revision===focusRevision
   const dependencyChanges=review.theme_pending||review.settings_pending||review.renderer_pending||review.origin_pending
-  const [afterCursor,setAfterCursor]=useState<string|null>(null)
   const single=review.pending_count===1&&review.pending.items.length===1&&!review.pending.next&&!afterCursor&&!dependencyChanges&&!review.prepared_operation&&review.pending.items[0].intended_revision!==null&&(!focus||focusMatches&&review.pending.items[0].content_id===focus)?review.pending.items[0]:null
   const applyLabel=single?(single.active_revision?'editor_update_now':'editor_publish_now'):'editor_publish_all'
   const applyConfirmation=single?t(single.active_revision?'editor_confirm_update':'editor_confirm_publish',{title:single.title||single.proposed_route||''}):t('editor_confirm_all',{count:review.pending_count})
-  function remember(exact:ApplyIntent|null,completed?:ApplyIntent){
-    setPending(exact)
-    try{if(exact)sessionStorage.setItem(key,JSON.stringify(exact));else if(completed)clearPublicationRecovery(key,completed)}catch{/* The current workspace retains the request. */}
-  }
-  local.latest.current=pending||undefined
-  useLeaveGuard(!!pending,t)
-  async function refresh(after?:string,settled=false,restoring=false){
-    setBusy(true);if(restoring)setReviewFresh(false)
-    try{
-      const next=await request<Review>(action(ctx,'publication-review',{after,content:focus}),ctx)
-      if(alive.current){
-        setReview(next);setAfterCursor(after||null);setReviewFresh(true)
-        if(restoring){
-          // Reuse an exact locally retained operation, never a stale
-          // server resume snapshot embedded in the browser history.
-          const retained=readPublicationRecovery(key)
-          if(!pending){
-            if(retained)setPending(retained)
-            else if(next.resume_operation)remember(next.resume_operation)
-          }
-        }else if((settled||!pending)&&next.resume_operation)remember(next.resume_operation)
-      }
-    }catch(error){if(alive.current){setReviewFresh(false);setMessage(failureMessage(error,'editor_observation_unavailable'))}}
-    finally{if(alive.current)setBusy(false)}
-  }
-  useEffect(()=>{
-    if(historyRestore!==null&&observedRestore.current!==historyRestore){
-      observedRestore.current=historyRestore
-      setMessage('');void refresh(undefined,false,true)
-    }
-  },[historyRestore])
-  async function apply(exact:ApplyIntent){const retrying=!!pending;remember(exact);setBusy(true);try{const result=await request<{operation_id:string;generation:string|null;state:string}>(action(ctx,'publication-apply'),ctx,exact)
-    if(!alive.current)return
-    if(result.operation_id!==exact.operation_id)throw new Error('unknown_publication')
-    if(result.state==='confirmed'||result.state==='stale'||result.state==='not_started'){remember(null,exact);setMessage(result.state==='confirmed'?'publication_confirmed':'publication_review_required');await refresh(undefined,true)}
-    else setMessage('publication_uncertain')
-  }catch(error){if(alive.current){if(known(error)&&!retrying){remember(null,exact);setMessage('publication_review_required');await refresh(undefined,true)}else setMessage(failureMessage(error,'publication_uncertain'))}}finally{if(alive.current)setBusy(false)}}
-  if(!reviewFresh||historyRestore!==null&&observedRestore.current!==historyRestore)return <section className={panel+' space-y-3'}>
+  if(!fresh)return <section className={panel+' space-y-3'}>
     <p role="status">{t(busy?'editor_observation_refreshing':'editor_observation_unknown')}</p>
     <Feedback message={message} t={t}/>
     <div className="flex flex-wrap gap-2"><button className={secondary} disabled={busy} onClick={()=>void refresh(undefined,false,true)}>{t('refresh_review')}</button>

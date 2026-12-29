@@ -31,6 +31,25 @@ async fn ready(#[arg(long)] site: Option<String>, console: &mut Console) -> lara
     Ok(())
 }
 
+fn site_bindings(
+    public_origin: &str,
+    management_origin: &str,
+    public_base_path: Option<String>,
+    management_base_path: Option<String>,
+    preview_origin: Option<String>,
+) -> laravel::Result<(Binding, Binding, Option<Binding>)> {
+    let public = Binding::from_parts(public_origin, public_base_path.as_deref().unwrap_or("/"))?;
+    let management = Binding::from_parts(
+        management_origin,
+        management_base_path.as_deref().unwrap_or("/"),
+    )?;
+    let preview = preview_origin
+        .as_deref()
+        .map(|value| Binding::from_parts(value, "/"))
+        .transpose()?;
+    Ok((public, management, preview))
+}
+
 /// Register an already initialized, independently bound site in Control.
 #[command("achrix:register-site")]
 async fn register_site(
@@ -42,15 +61,13 @@ async fn register_site(
     #[arg(long)] preview_origin: Option<String>,
     console: &mut Console,
 ) -> laravel::Result<()> {
-    let public = Binding::from_parts(&public_origin, public_base_path.as_deref().unwrap_or("/"))?;
-    let management = Binding::from_parts(
+    let (public, management, preview) = site_bindings(
+        &public_origin,
         &management_origin,
-        management_base_path.as_deref().unwrap_or("/"),
+        public_base_path,
+        management_base_path,
+        preview_origin,
     )?;
-    let preview = preview_origin
-        .as_deref()
-        .map(|value| Binding::from_parts(value, "/"))
-        .transpose()?;
     crate::lifecycle::register_site(
         laravel::config().section::<Topology>(),
         parse_id(&id)?,
@@ -267,15 +284,13 @@ async fn prepare_transferred_publication(
     #[arg(long)] expected_generation: String,
     console: &mut Console,
 ) -> laravel::Result<()> {
-    let public = Binding::from_parts(&public_origin, public_base_path.as_deref().unwrap_or("/"))?;
-    let management = Binding::from_parts(
+    let (public, management, preview) = site_bindings(
+        &public_origin,
         &management_origin,
-        management_base_path.as_deref().unwrap_or("/"),
+        public_base_path,
+        management_base_path,
+        preview_origin,
     )?;
-    let preview = preview_origin
-        .as_deref()
-        .map(|value| Binding::from_parts(value, "/"))
-        .transpose()?;
     console.info(format!("Destination site {site}: public={} management={}; reviewed active generation {expected_generation}", public.address(), management.address()));
     let result = crate::publication::store::prepare_transferred_publication(
         parse_id(&site)?,

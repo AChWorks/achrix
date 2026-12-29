@@ -561,6 +561,60 @@ pub(crate) fn session_transition_failure(status: u16) -> Result<Response> {
         .with_header("referrer-policy", "no-referrer"))
 }
 
+async fn submit_switch(
+    auth: Auth<Principal>,
+    session: Session,
+    request: Request,
+    binding: &Binding,
+    action: Option<&str>,
+    locale: &str,
+) -> Result<Redirect> {
+    let result: Result<Option<switching::Transition>> = async {
+        if action == Some("switch-begin") {
+            let form: SwitchTarget = request.validate().await.map_err(|_| invalid_input())?;
+            return Ok(Some(
+                switching::begin(
+                    &auth,
+                    &session,
+                    parse_id(&form.site).map_err(|_| invalid_input())?,
+                )
+                .await?,
+            ));
+        }
+        let form: SwitchForm = request.validate().await.map_err(|_| invalid_input())?;
+        let locator = parse_id(&form.flow).map_err(|_| invalid_input())?;
+        match action.and_then(SwitchStep::parse).expect("checked step") {
+            SwitchStep::Prepare => Ok(Some(switching::prepare(&auth, &session, locator).await?)),
+            SwitchStep::Authorize => {
+                Ok(Some(switching::authorize(&auth, &session, locator).await?))
+            }
+            SwitchStep::Complete => {
+                if switching::complete(&auth, &session, locator).await? {
+                    inertia::clear_history()?;
+                }
+                Ok(None)
+            }
+        }
+    }
+    .await;
+    match result {
+        Ok(Some(next)) => Ok(Redirect::to(next.url())
+            .status(303)
+            .with_header("cache-control", "private, no-store")
+            .with_header("referrer-policy", "no-referrer")),
+        Ok(None) => {
+            Ok(back(binding, None, None, locale).with_header("referrer-policy", "no-referrer"))
+        }
+        Err(e) if e.status().as_u16() == 409 => {
+            Ok(back(binding, None, None, locale).with("admin.error", "switch_other_identity"))
+        }
+        Err(e) if e.status().is_client_error() => {
+            Ok(back(binding, None, None, locale).with("admin.error", "switch_unavailable"))
+        }
+        Err(e) => Err(e),
+    }
+}
+
 async fn submit(auth: Auth<Principal>, session: Session, request: Request) -> Result<Redirect> {
     let resolved = current_management()?;
     let q: Selection = request.query().await?;
@@ -571,52 +625,7 @@ async fn submit(auth: Auth<Principal>, session: Session, request: Request) -> Re
     let binding = &resolved.binding;
     let action = q.action.as_deref();
     if action == Some("switch-begin") || action.and_then(SwitchStep::parse).is_some() {
-        let result: Result<Option<switching::Transition>> = async {
-            if action == Some("switch-begin") {
-                let form: SwitchTarget = request.validate().await.map_err(|_| invalid_input())?;
-                return Ok(Some(
-                    switching::begin(
-                        &auth,
-                        &session,
-                        parse_id(&form.site).map_err(|_| invalid_input())?,
-                    )
-                    .await?,
-                ));
-            }
-            let form: SwitchForm = request.validate().await.map_err(|_| invalid_input())?;
-            let locator = parse_id(&form.flow).map_err(|_| invalid_input())?;
-            match action.and_then(SwitchStep::parse).expect("checked step") {
-                SwitchStep::Prepare => {
-                    Ok(Some(switching::prepare(&auth, &session, locator).await?))
-                }
-                SwitchStep::Authorize => {
-                    Ok(Some(switching::authorize(&auth, &session, locator).await?))
-                }
-                SwitchStep::Complete => {
-                    if switching::complete(&auth, &session, locator).await? {
-                        inertia::clear_history()?;
-                    }
-                    Ok(None)
-                }
-            }
-        }
-        .await;
-        return match result {
-            Ok(Some(next)) => Ok(Redirect::to(next.url())
-                .status(303)
-                .with_header("cache-control", "private, no-store")
-                .with_header("referrer-policy", "no-referrer")),
-            Ok(None) => Ok(
-                back(binding, None, None, &locale).with_header("referrer-policy", "no-referrer")
-            ),
-            Err(e) if e.status().as_u16() == 409 => {
-                Ok(back(binding, None, None, &locale).with("admin.error", "switch_other_identity"))
-            }
-            Err(e) if e.status().is_client_error() => {
-                Ok(back(binding, None, None, &locale).with("admin.error", "switch_unavailable"))
-            }
-            Err(e) => Err(e),
-        };
+        return submit_switch(auth, session, request, binding, action, &locale).await;
     }
     match action {
         Some("login") => {
