@@ -4000,6 +4000,15 @@ async fn postgres_transfer_source() -> Result<()> {
     );
     // A request whose response was never received cannot pin a stale
     // retry forever once the saved head advances.
+    draft["operation_id"] = json!(Uuid::new_v4());
+    draft["expected_head"] = json!(rev);
+    draft["title"] = json!("Unpublished intermediate head");
+    let intermediate = editorial_action(&app, A, &signed, "content-save", draft.clone()).await;
+    intermediate.assert_ok();
+    let rev = intermediate.json()["receipt"]["revision_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
     let mut old = app
         .get(format!(
             "{A}?action=publication-direct-review&content={direct_id}&revision={rev}"
