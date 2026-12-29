@@ -43,6 +43,117 @@ async fn connect(actor: &Principal, req: &Authorization, channel: Channel) -> Re
     Access::authenticate(id, channel, &token.access_token).await
 }
 
+fn renewal(token: &Token) -> Refresh {
+    Refresh {
+        client_id: "test".into(),
+        refresh_token: token.refresh_token.clone().expect("renewable grant"),
+        resource: None,
+        scope: None,
+    }
+}
+
+async fn verify_renewal(owner: &Principal, request: &Authorization) -> Result<()> {
+    let scope = owner.scope();
+    let conn = db::connection("control")?;
+    // A pre-migration code or pending consent has the column default false.
+    let old = approved(owner, request).await?;
+    let id = connections(owner).await?[0].id.clone();
+    db::query!(
+        conn,
+        "UPDATE oauth_connections SET renewable=DEFAULT WHERE id={id}::uuid"
+    )
+    .statement()
+    .await?;
+    let legacy = exchange(scope, &old).await?;
+    assert!(legacy.refresh_token.is_none());
+    assert_eq!(legacy.expires_in, 3600);
+    Access::authenticate(scope, Channel::Mcp, &legacy.access_token).await?;
+    disconnect(owner, id.parse().unwrap()).await?;
+
+    let first = exchange(scope, &approved(owner, request).await?).await?;
+    let id = connections(owner).await?[0].id.clone();
+    let stale = Access::authenticate(scope, Channel::Mcp, &first.access_token).await?;
+    assert!(refresh(site(B), &renewal(&first)).await.is_err());
+    db::query!(
+        conn,
+        "UPDATE oauth_connections SET expires_at=clock_timestamp() WHERE id={id}::uuid"
+    )
+    .statement()
+    .await?;
+    assert!(
+        Access::authenticate(scope, Channel::Mcp, &first.access_token)
+            .await
+            .is_err()
+    );
+    assert_eq!(connections(owner).await?[0].id, id);
+    let next = refresh(scope, &renewal(&first)).await?;
+    assert_eq!(next.scope, request.scope);
+    assert_eq!(connections(owner).await?[0].id, id);
+    assert!(
+        stale
+            .target(None)?
+            .list(Kind::Post, None, 10, "", "")
+            .await
+            .is_err()
+    );
+    Access::authenticate(scope, Channel::Mcp, &next.access_token).await?;
+
+    // Only one transaction may rotate. The other detects replay and retires
+    // that connection, including the winning pair and its digest history.
+    let concurrent = renewal(&next);
+    let other = laravel::task::spawn(async move { refresh(scope, &concurrent).await });
+    let this = refresh(scope, &renewal(&next)).await;
+    let result = other.await.unwrap();
+    let winner = match (this, result) {
+        (Ok(token), Err(err)) | (Err(err), Ok(token)) => {
+            assert_eq!(err.status().as_u16(), 400);
+            token
+        }
+        _ => panic!("expected one successful rotation and one rejected replay"),
+    };
+    assert!(refresh(scope, &renewal(&winner)).await.is_err());
+    assert!(
+        Access::authenticate(scope, Channel::Mcp, &winner.access_token)
+            .await
+            .is_err()
+    );
+    assert!(
+        db::query!(
+            conn,
+            "SELECT true FROM oauth_refresh_tokens WHERE connection_id={id}::uuid"
+        )
+        .scalar::<bool>()
+        .await?
+        .is_none()
+    );
+    assert!(connections(owner).await?.is_empty());
+
+    let expired = exchange(scope, &approved(owner, request).await?).await?;
+    let id = connections(owner).await?[0].id.clone();
+    db::query!(
+        conn,
+        "UPDATE oauth_connections SET grant_expires_at=clock_timestamp() WHERE id={id}::uuid"
+    )
+    .statement()
+    .await?;
+    assert!(refresh(scope, &renewal(&expired)).await.is_err());
+    assert!(
+        Access::authenticate(scope, Channel::Mcp, &expired.access_token)
+            .await
+            .is_err()
+    );
+    assert!(connections(owner).await?.is_empty());
+
+    let revoked = exchange(scope, &approved(owner, request).await?).await?;
+    let id = connections(owner).await?[0].id.parse().unwrap();
+    disconnect(owner, id).await?;
+    assert!(refresh(scope, &renewal(&revoked)).await.is_err());
+    println!(
+        "PASS: OAuth access expiry, renewable consent, concurrent replay, grant expiry and disconnect"
+    );
+    Ok(())
+}
+
 #[laravel::test]
 #[ignore = "requires disposable accounts and PostgreSQL from scripts/check-postgres.sh"]
 async fn postgres_oauth() -> Result<()> {
@@ -133,6 +244,7 @@ async fn verify() -> Result<()> {
             .is_err()
     );
 
+    verify_renewal(&owner, &both).await?;
     let reader = connect(&owner, &request(MCP, "content:read"), Channel::Mcp).await?;
     let writer = connect(&owner, &request(MCP, "draft:write"), Channel::Mcp).await?;
     let api = connect(
@@ -304,9 +416,15 @@ async fn verify() -> Result<()> {
     accounts::set_grants(&owner, site(A), member.account_id(), MEMBER).await?;
     assert!(exchange(site(A), &theme).await.is_err());
     let member = fixture_principal(site(A), LoginNamespace::Local, "delegated").await;
-    let grant = connect(&member, &request(MCP, "content:read"), Channel::Mcp).await?;
+    let member_pair = exchange(
+        site(A),
+        &approved(&member, &request(MCP, "content:read")).await?,
+    )
+    .await?;
+    let grant = Access::authenticate(site(A), Channel::Mcp, &member_pair.access_token).await?;
     grant.target(None)?.open(&draft.content_id, None).await?;
     accounts::set_grants(&owner, site(A), member.account_id(), EDITOR).await?;
+    assert!(refresh(site(A), &renewal(&member_pair)).await.is_err());
     assert!(
         grant
             .target(None)?
@@ -315,7 +433,12 @@ async fn verify() -> Result<()> {
             .is_err()
     );
     assert!(grant.target(None)?.save(draft.clone()).await.is_err());
-    let grant = connect(&member, &request(MCP, "draft:write"), Channel::Mcp).await?;
+    let member_pair = exchange(
+        site(A),
+        &approved(&member, &request(MCP, "draft:write")).await?,
+    )
+    .await?;
+    let grant = Access::authenticate(site(A), Channel::Mcp, &member_pair.access_token).await?;
     assert_eq!(
         grant.target(None)?.receipt(&receipt.operation_id).await?,
         None
@@ -330,6 +453,7 @@ async fn verify() -> Result<()> {
     };
     accounts::set_account_enabled(&owner, site(A), member.account_id(), false).await?;
     accounts::set_account_enabled(&owner, site(A), member.account_id(), true).await?;
+    assert!(refresh(site(A), &renewal(&member_pair)).await.is_err());
     assert!(
         grant
             .target(None)?
