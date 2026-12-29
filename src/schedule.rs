@@ -263,24 +263,30 @@ async fn one(conn: &db::Connection, key: &str, item: &str) -> Result<Schedule> {
         .ok_or_else(conflict)
 }
 
-async fn check_post(actor: &Principal, site: Uuid, content: &str, revision: &str) -> Result<()> {
-    let valid = accounts::read_site(actor, site, SiteCapability::PublishContent, async |conn| {
+// Distinguish a first draft from an already withdrawn post. Publishing
+// manually and subsequently withdrawing it must not resurrect it on a timer.
+async fn publication_baseline(
+    actor: &Principal,
+    site: Uuid,
+    content: &str,
+    revision: &str,
+) -> Result<String> {
+    accounts::read_site(actor, site, SiteCapability::PublishContent, async |conn| {
         db::query!(
             conn,
-            "SELECT EXISTS(SELECT 1 FROM editorial_content e
+            "SELECT COALESCE(p.active_revision::text,
+                CASE WHEN p.first_published_at IS NULL THEN 'draft' ELSE 'withdrawn' END)
+            FROM editorial_content e
             LEFT JOIN publication_content p ON p.content_id=e.id
             WHERE e.kind='post' AND e.id={content}::uuid AND e.head_revision={revision}::uuid
             AND p.active_revision IS DISTINCT FROM {revision}::uuid
-            AND (p.dirty IS NOT TRUE OR p.intended_revision={revision}::uuid))"
+            AND (p.dirty IS NOT TRUE OR p.intended_revision={revision}::uuid)"
         )
-        .scalar::<bool>()
+        .scalar::<String>()
         .await
     })
-    .await?;
-    if valid != Some(true) {
-        return Err(conflict());
-    }
-    Ok(())
+    .await?
+    .ok_or_else(conflict)
 }
 
 fn bad_time() -> Error {
@@ -372,14 +378,14 @@ impl Command {
                 let revision = id(&v.revision_id)?;
                 let local = &v.local_time;
                 local_minute(local)?;
-                check_post(actor, site, &content, &revision).await?;
+                let baseline = publication_baseline(actor, site, &content, &revision).await?;
                 if let Some(old) = &v.expected_schedule {
                     cancel(conn, key, &content, &id(old)?).await?;
                 }
                 let item = Uuid::new_v4().to_string();
                 let inserted=db::query!(conn,"WITH t AS (SELECT {local}::text::timestamp AT TIME ZONE {current} AS instant)
-                    INSERT INTO scheduled_posts(id,site_id,content_id,revision_id,scheduled_at,local_time,time_zone,authority,attempt_id,data_epoch,state,next_check)
-                    SELECT {item}::uuid,s.id,{content}::uuid,{revision}::uuid,t.instant,{local},{current},{authority}::jsonb,{attempt}::uuid,s.data_epoch,'scheduled',t.instant
+                    INSERT INTO scheduled_posts(id,site_id,content_id,revision_id,scheduled_at,local_time,time_zone,authority,attempt_id,data_epoch,publication_baseline,state,next_check)
+                    SELECT {item}::uuid,s.id,{content}::uuid,{revision}::uuid,t.instant,{local},{current},{authority}::jsonb,{attempt}::uuid,s.data_epoch,{baseline},'scheduled',t.instant
                     FROM sites s CROSS JOIN t WHERE s.id={key}::uuid AND t.instant>clock_timestamp()
                     AND t.instant AT TIME ZONE {current}={local}::text::timestamp
                     ON CONFLICT DO NOTHING RETURNING true").scalar::<bool>().await?;

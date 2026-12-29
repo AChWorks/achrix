@@ -9,7 +9,8 @@ pub async fn migrate(tx: &mut Transaction<'_>) -> laravel::Result<()> {
         "CREATE TABLE scheduled_posts(
             id uuid PRIMARY KEY, site_id uuid NOT NULL REFERENCES sites(id) ON DELETE CASCADE,
             content_id uuid NOT NULL, revision_id uuid NOT NULL, scheduled_at timestamptz NOT NULL,
-            local_time text NOT NULL, time_zone text NOT NULL, authority jsonb NOT NULL, attempt_id uuid NOT NULL, data_epoch bigint NOT NULL,
+            local_time text NOT NULL, time_zone text NOT NULL, authority jsonb NOT NULL, attempt_id uuid NOT NULL,
+            data_epoch bigint NOT NULL, publication_baseline text NOT NULL,
             state text NOT NULL CHECK(state IN ('scheduled','attention','processing','cancelled','confirmed')),
             next_check timestamptz, conditions jsonb, error text, public_url text,
             CHECK ((state IN ('scheduled','processing'))=(next_check IS NOT NULL))

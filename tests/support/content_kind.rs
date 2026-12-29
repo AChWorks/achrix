@@ -220,7 +220,10 @@ async fn native_connections(
     );
     let spec = app.get(format!("{base}/api/openapi.json")).await.json();
     let paths = spec["paths"].as_object().unwrap();
-    assert_eq!(paths.len(), 35);
+    assert_eq!(paths.len(), 41);
+    for name in ["list", "zones", "timezone", "save", "cancel", "publish_now"] {
+        assert!(paths.contains_key(&format!("/schedule_{name}")));
+    }
     assert!(paths.contains_key("/taxonomy_tree") && paths.contains_key("/taxonomy_publish"));
     let authorize = app
         .get(format!(

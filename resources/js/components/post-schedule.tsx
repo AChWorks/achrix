@@ -63,7 +63,7 @@ export function PostSchedule({ctx,t,editor}:{ctx:Workspace;t:Translate;editor?:E
   const label=t(editor?'schedule_post':'schedule_list')
   const changeTime=!!(editor||editing)
   const blocked=busy||!!retry||error==='schedule_conflict'
-  const canSubmit=!blocked&&!!time&&editor?.canSave!==false
+  const canSubmit=!blocked&&editing?.state!=='processing'&&!!time&&editor?.canSave!==false
   const endpoint=(name:string)=>action(ctx,'schedule/schedule_'+name)
   const live=()=>alive.current
 
@@ -146,8 +146,8 @@ export function PostSchedule({ctx,t,editor}:{ctx:Workspace;t:Translate;editor?:E
   function controls(item:Schedule){
     const input={content_id:item.content_id,expected_schedule:item.schedule_id}
     return <div className="admin-actions">
-      {!editor&&<button type="button" className={secondary} disabled={blocked} onClick={()=>edit(item)}>{t('schedule_edit')}</button>}
-      <button type="button" className={secondary} disabled={blocked} onClick={()=>void submit({op:'cancel',input})}>{t('schedule_cancel')}</button>
+      {!editor&&<button type="button" className={secondary} disabled={blocked||item.state==='processing'} onClick={()=>edit(item)}>{t('schedule_edit')}</button>}
+      <button type="button" className={secondary} disabled={blocked||item.state==='processing'} onClick={()=>void submit({op:'cancel',input})}>{t('schedule_cancel')}</button>
       {!editor&&<button type="button" className={secondary} disabled={blocked||item.state==='processing'} onClick={()=>void submit({op:'publish_now',input})}>{t('editor_publish_now')}</button>}
     </div>
   }

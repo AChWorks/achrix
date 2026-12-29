@@ -194,6 +194,12 @@ fn problem(error: laravel::Error) -> String {
 // Advice is allowlisted and never includes submitted content or internal errors.
 fn hint(code: &str) -> Option<&'static str> {
     Some(match code {
+        "invalid_schedule_time" => {
+            "Use a future site-local minute YYYY-MM-DDTHH:mm in a listed time zone. Skip daylight-saving gaps."
+        }
+        "invalid_schedule" => {
+            "Check the operation UUID, post and revision IDs and current schedule."
+        }
         "unsupported_document_version" => "Use the schema_version advertised by draft_save.",
         "unsupported_document_structure" => {
             "Check draft.document against the draft_save schema. Start with a doc containing at least one block and use only the listed fields."

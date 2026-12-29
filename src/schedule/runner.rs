@@ -19,6 +19,17 @@ pub(crate) fn start() {
 
 async fn tick() -> Result<bool> {
     let conn = db::connection("control")?;
+    // Keep the idle path to one index probe. Check installation ownership
+    // and schema readiness before the first write to a nonempty queue.
+    if conn
+        .query("SELECT EXISTS(SELECT 1 FROM scheduled_posts WHERE next_check <= clock_timestamp())")
+        .scalar::<bool>()
+        .await?
+        != Some(true)
+    {
+        return Ok(false);
+    }
+    Data::registered(Scope::Control).await?;
     let next=conn.query("WITH due AS (SELECT id FROM scheduled_posts WHERE next_check<=clock_timestamp()
         ORDER BY next_check,id FOR UPDATE SKIP LOCKED LIMIT 1)
         UPDATE scheduled_posts s SET state='processing',next_check=clock_timestamp()+interval '60 seconds'
@@ -37,11 +48,12 @@ struct Job {
     authority: Value,
     conditions: Option<Value>,
     current: bool,
+    publication_baseline: String,
 }
 pub(super) async fn execute(item: &str) -> Result<()> {
     let conn = db::connection("control")?;
     let Some(job)=db::query!(conn,"SELECT j.site_id::text AS site,j.content_id::text AS content,j.revision_id::text AS revision,
-            j.attempt_id::text AS attempt,j.authority,j.conditions,(s.enabled AND j.data_epoch=s.data_epoch) AS current
+            j.attempt_id::text AS attempt,j.authority,j.conditions,j.publication_baseline,(s.enabled AND j.data_epoch=s.data_epoch) AS current
             FROM scheduled_posts j JOIN sites s ON s.id=j.site_id WHERE j.id={item}::uuid AND j.state='processing'")
         .select_one_as::<Job>().await? else{return Ok(())};
     let attempt = &job.attempt;
@@ -85,10 +97,14 @@ impl Job {
         let conditions = match &self.conditions {
             Some(c) => c.clone(),
             None => {
-                check_post(&actor, site, &self.content, &self.revision).await?;
                 let c = serde_json::to_value(
                     store::direct_review(&actor, site, &self.content, &self.revision).await?,
                 )?;
+                if publication_baseline(&actor, site, &self.content, &self.revision).await?
+                    != self.publication_baseline
+                {
+                    return Err(conflict());
+                }
                 db::query!(conn,"UPDATE scheduled_posts SET conditions=COALESCE(conditions,{c}::jsonb)
                     WHERE id={item}::uuid AND state='processing' AND attempt_id={attempt}::uuid RETURNING conditions")
                     .scalar::<Value>().await?.ok_or_else(conflict)?

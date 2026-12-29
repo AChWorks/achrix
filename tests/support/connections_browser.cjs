@@ -80,6 +80,7 @@ async function test(browser,network){
     assert.equal(result.scope,scope)
     return credentials?result:result.access_token
   }
+  let afterDisconnect
   const api=await connect('api',true)
   const mcp=await connect('mcp',false)
   console.log('PASS: discovery, login continuation, consent and PKCE over TLS')
@@ -321,6 +322,8 @@ async function test(browser,network){
     await require('./editorial_connections.cjs')({spec,tools,client,call,http,request,argsFor,network,draft,source,publish,applied})
     await require('./taxonomy_connections.cjs')({call,http,request,argsFor,network,draft,source,admin})
     await require('./taxonomy_panel.cjs')({page,base,selected,network,button,admin})
+    await require('./schedule_panel.cjs')({page,base,selected,network,button,admin})
+    afterDisconnect=await require('./schedule_connections.cjs')({call,http,request,argsFor,network,draft,admin})
     console.log('PASS: TypeScript MCP and HTTP/OpenAPI draft, replay, lookup isolation, exact head and search')
   }finally{await client.close()}
   await page.goto(network?base+'?view=settings':base)
@@ -330,6 +333,7 @@ async function test(browser,network){
   await page.getByText(base+'/api',{exact:true}).waitFor({state:'hidden'})
   assert.equal((await request('content_list',{kind:'post'})).status,401)
   assert.equal((await fetch(previewUrl)).status,410)
+  await afterDisconnect()
   console.log('PASS: disconnect invalidates the bearer and its preview')
   const server=await get('/.well-known/oauth-authorization-server'+prefix+'/oauth')
   await require('./refresh.cjs')({connect,base,client_id,server,spec,request,argsFor})
@@ -344,6 +348,8 @@ async function test(browser,network){
     await check('draft:write','draft_receipt',{operation_id:randomUUID()})
     await check('media:manage','media_list')
     await check('content:publish','content_publish_receipt',{operation_id:randomUUID()})
+    await check('content:publish','schedule_zones')
+    assert.equal((await probe('schedule_list')).status,403)
     await check('content:read','taxonomy_list')
     await check('taxonomy:manage','taxonomy_receipt',{operation_id:randomUUID()})
     await check('taxonomy:publish','taxonomy_publish_receipt',{operation_id:randomUUID()})
@@ -370,4 +376,4 @@ async function main(){
   const browser=await chromium.launch({args:['--ignore-certificate-errors-spki-list='+process.env.ACHRIX_TEST_CERT_SPKI]})
   try{await test(browser,true);await test(browser,false)}finally{await browser.close()}
 }
-main().catch(e=>{console.error(e.name, e.stack.split('\n').filter(l=>/connections_browser|taxonomy_panel|taxonomy_connections|refresh.cjs/.test(l)).map(l=>l.split('/').pop()),String(e.message).split('\n')[0].replace(/\?.*/,'').slice(0,130));process.exitCode=1})
+main().catch(e=>{console.error(e.name, e.stack.split('\n').filter(l=>/connections_browser|taxonomy_panel|taxonomy_connections|editorial_connections|schedule_panel|schedule_connections|refresh.cjs/.test(l)).map(l=>l.split('/').pop()),String(e.message).split('\n')[0].replace(/\?.*/,'').slice(0,130));process.exitCode=1})

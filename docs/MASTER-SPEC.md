@@ -22,6 +22,10 @@ Primary users are infrastructure/control administrators, site administrators, ex
 
 [Package 1](https://github.com/AChWorks/achrix/issues/243) adds optional categories and tags to posts. Categories form a forest within each site. A post may nominate one of its assigned categories as primary. Tags are flat. Editing, discovery, retained revisions, reviewed publication, independent restoration and programmatic operations share the existing site boundaries. Cross-site grouping and content scheduling remain separate decisions.
 
+### Scheduled posts
+
+[Package 2](https://github.com/AChWorks/achrix/issues/245) schedules one saved post revision for a specific instant. A publisher can inspect, change, cancel or bring forward publication from the panel, API or MCP. Automated clients can renew consented connections, inspect the document schema and obtain the confirmed public address. Editorial planning, AI credentials, content generation and recurring campaigns remain external.
+
 ## Code-first public appearance
 
 The accepted Theme direction is full trusted HTML/CSS/browser-JavaScript authorship using six logical source slots (Head, Header, shared Body, Footer, CSS, JS), typed public render data, explicit assets and settings, a portable source bundle, revision history, diff, isolated preview, publish and republish. The built-in appearance uses the same publication model. Ordinary editorial content remains sanitized and less trusted. Execute public and preview code only outside privileged management Origins and under dedicated site-specific Theme permissions. The [Theme contract](product-contracts.md#code-first-site-themes) owns the details; use the accepted isolated MiniJinja renderer. Exact syntax, bundle/version compatibility and serving/isolation qualification remain implementation decisions, not old Go APIs.

@@ -10,6 +10,7 @@ Built with Laravel Rust and PostgreSQL. Public content is generated incrementall
 
 - Search posts and pages by title or route. Write in the visual editor, insert images, save drafts and preview revisions.
 - Publish or update the open post or page in one click without leaving the editor. Use Publication to review queued changes and withdrawals together.
+- [Schedule a saved post](docs/operations.md#one-time-post-scheduling) for a site-local date and time. Reschedule, cancel or publish immediately from the panel, API or MCP.
 - Private media library and separately published image assets.
 - Add a public byline and featured image, choose a page layout offered by the active theme, and arrange article elements in [custom themes](docs/operations.md#code-first-themes-development-profile). Themes support HTML, CSS, JavaScript, preview and revision history.
 - Independent site data and permissions, with optional shared sign-in across sites.
@@ -20,7 +21,7 @@ Built with Laravel Rust and PostgreSQL. Public content is generated incrementall
 
 ## Quick start
 
-The commands below install the published Development candidate. Taxonomy is a source-branch feature requiring the [new site schema](docs/operations.md#categories-and-tags). The earlier release does not contain it.
+The commands below install the published Development candidate. The [taxonomy](docs/operations.md#categories-and-tags), [scheduling](docs/operations.md#one-time-post-scheduling) and renewable connection features require the current source and matching migrations. They are absent from the published candidate.
 
 [AChrix v0.1.0-rc.2](https://github.com/AChWorks/achrix/releases/tag/v0.1.0-rc.2) is a Development prerelease for evaluation. Start on a fresh Linux x86_64 GNU host with systemd, trusted CA certificates and curl. On Debian 13 the installer can prepare Python 3.11+, PostgreSQL and direct HTTPS prerequisites after review. No Rust, Node.js or PHP build tools are needed.
 
