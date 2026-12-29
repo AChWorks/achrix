@@ -97,7 +97,7 @@ pub struct Summary {
     pub active_revision: Option<String>,
 }
 
-#[derive(Debug, db::FromRow, Serialize)]
+#[derive(schemars::JsonSchema, Debug, db::FromRow, Serialize)]
 pub struct RevisionInfo {
     pub id: String,
     pub parent_revision: Option<String>,
@@ -129,7 +129,7 @@ pub struct Revision {
 }
 
 /// Recorded editorial publication state, not a network reachability claim.
-#[derive(Debug, Default, Serialize, db::FromRow)]
+#[derive(schemars::JsonSchema, Debug, Default, Serialize, db::FromRow)]
 pub struct ContentPublication {
     pub intended_revision: Option<String>,
     pub active_revision: Option<String>,
@@ -138,7 +138,7 @@ pub struct ContentPublication {
 
 /// A lightweight, current read of the owning content head, intent, active
 /// revision and lock. No document body is transferred for reconciliation.
-#[derive(Debug, Serialize)]
+#[derive(schemars::JsonSchema, Debug, Serialize)]
 pub struct ContentObservation {
     pub content_id: String,
     pub head_revision: String,
@@ -626,20 +626,20 @@ pub async fn history(
 
 /// A lock identity is never reused. Retained acquisition/release metadata
 /// records actual effects; a stale unlock cannot remove a newer lock.
-#[derive(Debug, Clone, Serialize, db::FromRow)]
+#[derive(schemars::JsonSchema, Debug, Clone, Serialize, db::FromRow)]
 pub struct EditLock {
     pub id: String,
     pub actor_key: String,
     pub acquired_at: String,
 }
-#[derive(Debug, Deserialize)]
+#[derive(schemars::JsonSchema, Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct LockChange {
     pub content_id: String,
     pub lock_id: String,
     pub acquire: bool,
 }
-#[derive(Debug, Serialize)]
+#[derive(schemars::JsonSchema, Debug, Serialize)]
 pub struct LockOutcome {
     pub status: &'static str,
     pub edit_lock: Option<EditLock>,
@@ -685,7 +685,7 @@ pub async fn change_lock(actor: &Principal, site: Uuid, change: LockChange) -> R
     }).await
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(schemars::JsonSchema, Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Restore {
     pub operation_id: String,

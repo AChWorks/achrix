@@ -44,7 +44,7 @@ pub(crate) use transfer::{
     prepare_transferred_publication, status_on, transfer_status, verify_transferred_projection,
 };
 
-fn identity(value: &str) -> Result<String> {
+pub(super) fn identity(value: &str) -> Result<String> {
     Ok(parse_id(value)
         .map_err(|_| editorial::invalid("invalid_publication_identity"))?
         .to_string())
@@ -166,7 +166,7 @@ pub(crate) fn generation_status(
     }
 }
 
-#[derive(Debug, Serialize, db::FromRow)]
+#[derive(schemars::JsonSchema, Debug, Serialize, db::FromRow)]
 pub struct Pending {
     pub content_id: String,
     pub kind: String,
@@ -176,7 +176,7 @@ pub struct Pending {
     pub proposed_route: Option<String>,
     pub title: Option<String>,
 }
-#[derive(Debug, Serialize)]
+#[derive(schemars::JsonSchema, Debug, Serialize)]
 pub struct Review {
     pub intent_version: String,
     pub active_generation: Option<String>,
@@ -361,10 +361,7 @@ pub(crate) async fn publish_one(
         site,
         Apply {
             direct: Some(direct),
-            operation_id,
-            expected_intent: conditions.expected_intent,
-            expected_generation: conditions.expected_generation,
-            expected_dependencies: Some(conditions.expected_dependencies),
+            ..Apply::batch(operation_id, conditions)
         },
     )
     .await
@@ -384,9 +381,10 @@ pub(crate) async fn receipt(
             return Ok(None);
         }
         let target: Option<Direct> = serde_json::from_value(op.delta["direct"].clone())?;
-        Ok(target
-            .filter(|d| d.capability() == capability)
-            .map(|_| outcome(&op)))
+        let required = target
+            .as_ref()
+            .map_or(SiteCapability::Publish, Direct::capability);
+        Ok((required == capability).then(|| outcome(&op)))
     })
     .await
 }
@@ -534,7 +532,7 @@ pub async fn review(
     }).await
 }
 
-#[derive(Clone, Debug, Deserialize)]
+#[derive(schemars::JsonSchema, Clone, Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Selection {
     pub content_id: String,
@@ -592,7 +590,7 @@ pub async fn select(actor: &Principal, site: Uuid, selection: Selection) -> Resu
     }).await
 }
 
-#[derive(Deserialize)]
+#[derive(schemars::JsonSchema, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ThemeSelect {
     pub revision_id: Option<String>,
@@ -723,7 +721,7 @@ struct Operation {
 async fn operation(conn: &db::Connection, id: &str) -> Result<Option<Operation>> {
     db::query!(conn,"SELECT o.id::text AS id,o.actor_key,o.expected_intent,o.expected_generation::text AS expected_generation,o.delta->>'expected_dependencies' AS expected_dependencies,o.generation::text AS generation,g.root_id::text AS root_id,o.state,o.delta FROM publication_operations o LEFT JOIN publication_generations g ON g.id=o.generation WHERE o.id={id}::uuid").select_one_as().await
 }
-#[derive(Debug, Deserialize, Serialize)]
+#[derive(schemars::JsonSchema, Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct Apply {
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -734,6 +732,17 @@ pub struct Apply {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub expected_dependencies: Option<String>,
 }
+impl Apply {
+    pub(crate) fn batch(operation_id: String, conditions: Preconditions) -> Self {
+        Self {
+            direct: None,
+            operation_id,
+            expected_intent: conditions.expected_intent,
+            expected_generation: conditions.expected_generation,
+            expected_dependencies: Some(conditions.expected_dependencies),
+        }
+    }
+}
 #[derive(schemars::JsonSchema, Debug, Deserialize, Serialize)]
 pub struct Applied {
     /// Canonical URL at this confirmed single-content activation. Replays
@@ -743,7 +752,7 @@ pub struct Applied {
     pub generation: Option<String>,
     pub state: String,
 }
-#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[derive(schemars::JsonSchema, Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(untagged, deny_unknown_fields)]
 enum Direct {
     Taxonomy {
