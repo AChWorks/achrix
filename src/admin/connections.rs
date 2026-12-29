@@ -70,6 +70,7 @@ pub(super) async fn show(
     p.reviewed = true;
     session.put(PENDING, &p);
     Ok(page.with("screen","authorize").with("consent",json!({
+        "refresh_minutes":oauth::refresh_minutes(actor.scope()).await?,
         "network":actor.scope()==Scope::Control,"client":p.request.client_id,"callback":p.request.redirect_uri,"resource":p.request.resource,
         "scope":p.request.scope,"login":actor.login(),"action":format!("{}?action=consent&op={}",binding.address(),p.id)
     })))

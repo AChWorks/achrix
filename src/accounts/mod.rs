@@ -326,3 +326,29 @@ pub(crate) async fn preview_actor(
     }
     Ok(actor)
 }
+
+/// Retain the consenting identity, never a bearer, login cookie or password.
+/// Reconstruct the live principal again when admitting a delayed effect.
+#[derive(serde::Serialize,serde::Deserialize)]
+pub(crate) struct ScheduledAuthority {
+    scope:String,
+    account:i64,
+    identity:String,
+    connection:Option<String>,
+}
+impl ScheduledAuthority{
+    pub(crate) fn of(actor:&Principal)->Self{
+        Self{scope:actor.scope().key(),account:actor.account_id(),identity:oauth::identity(actor),
+            connection:oauth::connection_id(actor).map(str::to_owned)}
+    }
+    pub(crate) async fn resolve(&self,site:Uuid)->Result<Principal>{
+        let owner=Scope::parse(&self.scope)?;
+        let actor=match &self.connection{
+            Some(id)=>oauth::scheduled_principal(owner,site,id).await?,
+            None=>provider::resolve(owner,self.account).await?.ok_or_else(||laravel::abort(403))?,
+        };
+        if actor.account_id()!=self.account || oauth::identity(&actor)!=self.identity{return Err(laravel::abort(403));}
+        admit_site_mutation(&actor,site,SiteCapability::PublishContent).await?;
+        Ok(actor)
+    }
+}

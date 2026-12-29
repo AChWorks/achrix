@@ -6,6 +6,7 @@ mod console;
 mod digest;
 mod execution;
 mod integrations;
+mod schedule;
 pub mod lifecycle;
 pub mod sessions;
 pub mod sites;

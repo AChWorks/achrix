@@ -150,7 +150,7 @@ pub async fn unregister(actor: &Principal, owner: Scope, id: &str) -> Result<()>
         .await
 }
 
-fn identity(actor: &Principal) -> String {
+pub(super) fn identity(actor: &Principal) -> String {
     use laravel::auth::Authenticatable;
     let (auth, revision) = (actor.auth_id(), actor.hash_revision());
     digest::bytes(format!("{auth}|{revision}|{}", actor.creation_id()).as_bytes())
@@ -668,6 +668,7 @@ impl Access {
 }
 
 impl SiteAccess<'_> {
+    pub(crate) fn schedule_target(&self)->(&Principal,Uuid){(self.actor,self.site)}
     pub(crate) async fn taxonomy(
         &self,
         op: &str,
