@@ -284,7 +284,7 @@ function Editor({p,t}:RequestProps){
           invalidateObservation()
         }
         if(!revision)return
-        const review=await request<Omit<ApplyIntent,'operation_id'|'direct'>>(action(ctx,'publication-direct-review'),ctx)
+        const review=await request<Omit<ApplyIntent,'operation_id'|'direct'>>(action(ctx,'publication-direct-review',{content:draft.content_id,revision}),ctx)
         if(!alive.current)return
         if(readPublicationRecovery(recoveryKey)){setMessage('editor_pending_request');return}
         operation={operation_id:crypto.randomUUID(),expected_intent:review.expected_intent,expected_generation:review.expected_generation,expected_dependencies:review.expected_dependencies,direct:{content_id:draft.content_id,revision_id:revision}}

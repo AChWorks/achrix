@@ -3904,6 +3904,64 @@ async fn postgres_transfer_source() -> Result<()> {
     assert_eq!(r["active_settings"], json!(active_settings));
     assert_eq!(r["intended_settings"], json!(pending_settings));
     assert!(r["pending_count"].as_i64().unwrap() >= 2);
+    // Editor activation is scoped even with a dirty sibling, a queued new
+    // article and pending public settings and theme on a populated site.
+    let direct_id = Uuid::new_v4();
+    draft["content_id"] = json!(direct_id);
+    draft["operation_id"] = json!(Uuid::new_v4());
+    draft["kind"] = json!("page");
+    draft["title"] = json!("Direct page");
+    draft["route"] = json!("/only-this-page");
+    let saved = editorial_action(&app, A, &signed, "content-save", draft.clone()).await;
+    saved.assert_ok();
+    let rev = saved.json()["receipt"]["revision_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let reviewed = app
+        .get(format!(
+            "{A}?action=publication-direct-review&content={direct_id}&revision={rev}"
+        ))
+        .with_cookies_from(&signed)
+        .await;
+    reviewed.assert_ok();
+    let mut exact = reviewed.json();
+    exact["operation_id"] = json!(Uuid::new_v4());
+    exact["direct"] = json!({"content_id":direct_id,"revision_id":rev});
+    let mut stripped = exact.clone();
+    stripped["operation_id"] = json!(Uuid::new_v4());
+    stripped.as_object_mut().unwrap().remove("direct");
+    let refused = editorial_action(&app, A, &signed, "publication-apply", stripped).await;
+    assert_eq!(refused.json()["state"], "not_started");
+    let direct = editorial_action(&app, A, &signed, "publication-apply", exact.clone()).await;
+    direct.assert_ok();
+    assert_eq!(direct.json()["state"], "confirmed");
+    assert_eq!(
+        editorial_action(&app, A, &signed, "publication-apply", exact.clone())
+            .await
+            .json(),
+        direct.json()
+    );
+    exact["direct"]["revision_id"] = json!(Uuid::new_v4());
+    editorial_action(&app, A, &signed, "publication-apply", exact)
+        .await
+        .assert_status(409);
+    let before = r;
+    let r = review().await;
+    for key in [
+        "active_theme",
+        "intended_theme",
+        "active_settings",
+        "intended_settings",
+        "pending_count",
+        "pending",
+    ] {
+        assert_eq!(before[key], r[key], "direct changed {key}");
+    }
+    assert_eq!(r["active_generation"], direct.json()["generation"]);
+    println!(
+        "PASS: exact direct publish preserves pending sibling, theme and public settings, rejects scope loss and altered replay"
+    );
     // Produce an actual native prepared source operation for the pending
     // content/Theme/Settings. Fail only its acknowledgement, then recreate
     // the earlier unselected boundary inside the disposable source fixture.

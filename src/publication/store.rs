@@ -243,14 +243,23 @@ fn dependency_digest(
     )
 }
 /// The editor never reads a queued theme or settings revision to authorize one item.
-pub async fn direct_review(actor: &Principal, site: Uuid) -> Result<Value> {
+pub async fn direct_review(
+    actor: &Principal,
+    site: Uuid,
+    content: &str,
+    revision: &str,
+) -> Result<Value> {
+    let target = Direct {
+        content_id: identity(content)?,
+        revision_id: identity(revision)?,
+    };
     accounts::read_site(actor,site,SiteCapability::Publish,async |conn|{
         let s=state(conn).await?;
         let binding=settings::binding(site).await?;
         let claims=OriginClaims::load(laravel::config().section::<Topology>(),binding.origin()).await?;
         let theme=ThemeChoice::for_revision(conn,site,s.theme_revision).await?;
         Ok(serde_json::json!({"expected_intent":s.intent_version.to_string(),
-           "expected_generation":s.active_generation,"expected_dependencies":theme.dependency(&claims.identity()?)}))
+           "expected_generation":s.active_generation,"expected_dependencies":target.bind(&theme.dependency(&claims.identity()?))}))
     }).await
 }
 pub async fn review(
@@ -582,6 +591,16 @@ struct Direct {
     revision_id: String,
 }
 impl Direct {
+    // A lost or substituted target must never turn a direct click into a batch.
+    fn bind(&self, dependencies: &str) -> String {
+        crate::digest::bytes(
+            format!(
+                "direct:{}:{}:{dependencies}",
+                self.content_id, self.revision_id
+            )
+            .as_bytes(),
+        )
+    }
     async fn current(&self, conn: &db::Connection) -> Result<bool> {
         let content = &self.content_id;
         let revision = &self.revision_id;
@@ -1655,11 +1674,36 @@ async fn reconcile(
     })
     .await
 }
-pub async fn apply(actor: &Principal, site: Uuid, request: Apply) -> Result<Applied> {
+/// Only the direct head is dirty in editor mode. When the renderer needs
+/// a refresh, other rows come from their live revisions, never their queue.
+async fn projection_changes(
+    tx: &mut db::Transaction<'_>,
+    direct: Option<&Direct>,
+    refresh: bool,
+) -> Result<Vec<Change>> {
+    let content = direct.map(|d| d.content_id.as_str());
+    let revision = direct.map(|d| d.revision_id.as_str());
+    db::query!(tx,"WITH chosen AS (
+      SELECT p.content_id,p.kind,p.intended_revision AS revision,p.first_published_at,p.archive_page,p.dirty
+      FROM publication_content p WHERE {content}::uuid IS NULL AND (dirty OR ({refresh} AND intended_revision IS NOT NULL))
+      UNION ALL
+      SELECT e.id,e.kind,{revision}::uuid,p.first_published_at,p.archive_page,true
+      FROM editorial_content e LEFT JOIN publication_content p ON p.content_id=e.id WHERE e.id={content}::uuid
+      UNION ALL
+      SELECT content_id,kind,active_revision,first_published_at,archive_page,false
+      FROM publication_content WHERE {refresh} AND active_revision IS NOT NULL AND content_id<>{content}::uuid
+    )
+    SELECT content_id::text AS content_id,kind,revision::text AS revision_id,NULL::text AS route,
+      to_char(COALESCE(first_published_at,statement_timestamp()) AT TIME ZONE 'UTC','YYYY-MM-DD\"T\"HH24:MI:SS.US\"Z\"') AS published_at,
+      to_char(COALESCE(first_published_at,statement_timestamp()) AT TIME ZONE 'UTC','YYYY-MM') AS archive_month,
+      archive_page AS previous_page,dirty FROM chosen ORDER BY content_id").select_as().await
+}
+
+pub async fn apply(actor: &Principal, site: Uuid, mut request: Apply) -> Result<Applied> {
     accounts::authorize_site(actor, site, SiteCapability::Publish).await?;
-    if let Some(d) = &request.direct {
-        identity(&d.content_id)?;
-        identity(&d.revision_id)?;
+    if let Some(d) = &mut request.direct {
+        d.content_id = identity(&d.content_id)?;
+        d.revision_id = identity(&d.revision_id)?;
     }
     let op = identity(&request.operation_id)?;
     let expected_intent = intent_version(&request.expected_intent)?;
@@ -1699,49 +1743,96 @@ pub async fn apply(actor: &Principal, site: Uuid, request: Apply) -> Result<Appl
         Terminal(Applied),
     }
     let work = crate::execution::acquire(site, "publication").await;
-    let admitted=conn.transaction(async |conn, tx|{
-        accounts::admit_site_mutation(actor,site,SiteCapability::Publish).await?;
-        let s=state(conn).await?;
-        if s.intent_version!=expected_intent||s.active_generation!=expected {
-            return Ok(Admission::Terminal(not_started(tx,&op,&key,expected_intent,&expected,&request.expected_dependencies,&request.direct).await?));
-        }
-        let settings_revision=if let Some(target)=&request.direct {
-            if !target.current(conn).await? {return Err(conflict("publication_review_changed"));}
-            s.settings_revision.clone()
-        }else{settings::heads(conn).await?.intended_revision};
-        let binding=settings::binding(site).await?;
-        let claims=OriginClaims::load(laravel::config().section::<Topology>(),binding.origin()).await?;
-        let theme=if request.direct.is_some(){ThemeChoice::for_revision(conn,site,s.theme_revision.clone()).await?}else{ThemeChoice::load(conn,site).await?};
-        let reviewed=theme.dependency(&claims.identity()?);
-        // Missing and mismatched review identity are both terminal no-effect
-        // outcomes for new operations. Retained terminal receipts above
-        // reconcile the exact original request, including a no-effect result.
-        if request.expected_dependencies.as_deref()!=Some(reviewed.as_str()){
-            return Ok(Admission::Terminal(not_started(tx,&op,&key,expected_intent,&expected,&request.expected_dependencies,&request.direct).await?));
-        }
-        let prior=settings::value(conn,s.settings_revision.as_deref()).await?;
-        let selected=settings::value(conn,settings_revision.as_deref()).await?;
-        let previous_theme=themes::value(conn,s.theme_revision.as_deref()).await?;
-        let renderer_changed=s.renderer_digest.as_deref()!=Some(render::identity().as_str());
-        let refresh_assets=renderer_changed||s.root_id.is_none()||theme.source.asset_identity()?!=previous_theme.asset_identity()?
-            || (theme.source.assets.values().any(|asset|asset.kind==theme_model::AssetKind::Svg)
-                && theme.source.external_resources!=previous_theme.external_resources);
-        let refresh_renderer=renderer_changed||theme.source.render_identity()?!=previous_theme.render_identity()?
-            ||(theme.source.custom_markup()&&selected.public_context_differs(&prior));
-        let refresh_articles=refresh_renderer||selected.articles_differ(&prior);
-        let changes:Vec<Change>=if let Some(target)=&request.direct {
-            let content=&target.content_id;
-            let revision=&target.revision_id;
-            db::query!(tx,"SELECT e.id::text AS content_id,e.kind,{revision}::text AS revision_id,NULL::text AS route,to_char(COALESCE(p.first_published_at,statement_timestamp()) AT TIME ZONE 'UTC','YYYY-MM-DD\"T\"HH24:MI:SS.US\"Z\"') AS published_at,to_char(COALESCE(p.first_published_at,statement_timestamp()) AT TIME ZONE 'UTC','YYYY-MM') AS archive_month,p.archive_page AS previous_page,true AS dirty
-                FROM editorial_content e LEFT JOIN publication_content p ON p.content_id=e.id WHERE e.id={content}::uuid
-                UNION ALL SELECT p.content_id::text,p.kind,p.active_revision::text,NULL::text AS route,to_char(COALESCE(p.first_published_at,statement_timestamp()) AT TIME ZONE 'UTC','YYYY-MM-DD\"T\"HH24:MI:SS.US\"Z\"') AS published_at,to_char(COALESCE(p.first_published_at,statement_timestamp()) AT TIME ZONE 'UTC','YYYY-MM') AS archive_month,p.archive_page AS previous_page,false AS dirty
-                FROM publication_content p WHERE {refresh_articles} AND p.active_revision IS NOT NULL AND p.content_id!={content}::uuid
-                ORDER BY content_id").select_as().await?
-        }else{
-            db::query!(tx,"SELECT p.content_id::text AS content_id,p.kind,p.intended_revision::text AS revision_id,NULL::text AS route,to_char(COALESCE(p.first_published_at,statement_timestamp()) AT TIME ZONE 'UTC','YYYY-MM-DD\"T\"HH24:MI:SS.US\"Z\"') AS published_at,to_char(COALESCE(p.first_published_at,statement_timestamp()) AT TIME ZONE 'UTC','YYYY-MM') AS archive_month,p.archive_page AS previous_page,p.dirty FROM publication_content p WHERE dirty OR ({refresh_articles} AND intended_revision IS NOT NULL) ORDER BY content_id").select_as().await?
-        };
-        Ok(Admission::Ready(s,changes,Box::new(PresentationSelection{revision:settings_revision,prior,refresh_renderer,refresh_assets,theme,previous_theme,expected_dependencies:reviewed})))
-    }).await?;
+    let admitted = conn
+        .transaction(async |conn, tx| {
+            accounts::admit_site_mutation(actor, site, SiteCapability::Publish).await?;
+            let s = state(conn).await?;
+            if s.intent_version != expected_intent || s.active_generation != expected {
+                return Ok(Admission::Terminal(
+                    not_started(
+                        tx,
+                        &op,
+                        &key,
+                        expected_intent,
+                        &expected,
+                        &request.expected_dependencies,
+                        &request.direct,
+                    )
+                    .await?,
+                ));
+            }
+            let settings_revision = if let Some(target) = &request.direct {
+                if !target.current(conn).await? {
+                    return Err(conflict("publication_review_changed"));
+                }
+                s.settings_revision.clone()
+            } else {
+                settings::heads(conn).await?.intended_revision
+            };
+            let binding = settings::binding(site).await?;
+            let claims =
+                OriginClaims::load(laravel::config().section::<Topology>(), binding.origin())
+                    .await?;
+            let theme = if request.direct.is_some() {
+                ThemeChoice::for_revision(conn, site, s.theme_revision.clone()).await?
+            } else {
+                ThemeChoice::load(conn, site).await?
+            };
+            let mut reviewed = theme.dependency(&claims.identity()?);
+            if let Some(target) = &request.direct {
+                reviewed = target.bind(&reviewed);
+            }
+            // Missing and mismatched review identity are both terminal no-effect
+            // outcomes for new operations. Retained terminal receipts above
+            // reconcile the exact original request, including a no-effect result.
+            if request.expected_dependencies.as_deref() != Some(reviewed.as_str()) {
+                return Ok(Admission::Terminal(
+                    not_started(
+                        tx,
+                        &op,
+                        &key,
+                        expected_intent,
+                        &expected,
+                        &request.expected_dependencies,
+                        &request.direct,
+                    )
+                    .await?,
+                ));
+            }
+            let prior = settings::value(conn, s.settings_revision.as_deref()).await?;
+            let selected = settings::value(conn, settings_revision.as_deref()).await?;
+            let previous_theme = themes::value(conn, s.theme_revision.as_deref()).await?;
+            let renderer_changed =
+                s.renderer_digest.as_deref() != Some(render::identity().as_str());
+            let refresh_assets = renderer_changed
+                || s.root_id.is_none()
+                || theme.source.asset_identity()? != previous_theme.asset_identity()?
+                || (theme
+                    .source
+                    .assets
+                    .values()
+                    .any(|asset| asset.kind == theme_model::AssetKind::Svg)
+                    && theme.source.external_resources != previous_theme.external_resources);
+            let refresh_renderer = renderer_changed
+                || theme.source.render_identity()? != previous_theme.render_identity()?
+                || (theme.source.custom_markup() && selected.public_context_differs(&prior));
+            let refresh_articles = refresh_renderer || selected.articles_differ(&prior);
+            let changes = projection_changes(tx, request.direct.as_ref(), refresh_articles).await?;
+            Ok(Admission::Ready(
+                s,
+                changes,
+                Box::new(PresentationSelection {
+                    revision: settings_revision,
+                    prior,
+                    refresh_renderer,
+                    refresh_assets,
+                    theme,
+                    previous_theme,
+                    expected_dependencies: reviewed,
+                }),
+            ))
+        })
+        .await?;
     let (s, changes, selection) = match admitted {
         Admission::Ready(s, changes, selection) => (s, changes, *selection),
         Admission::Terminal(result) => return Ok(result),
@@ -1761,18 +1852,18 @@ pub async fn apply(actor: &Principal, site: Uuid, request: Apply) -> Result<Appl
         .transaction(async |conn, tx| {
             accounts::admit_site_mutation(actor, site, SiteCapability::Publish).await?;
             let current = state(conn).await?;
+            let mut dependencies = dependency_digest(
+                &delta.claim_identity,
+                delta.theme_revision.as_deref(),
+                &delta.theme_digest,
+                delta.theme_profile.as_deref(),
+            );
+            if let Some(target) = &request.direct {
+                dependencies = target.bind(&dependencies);
+            }
             if current.intent_version != s.intent_version
                 || current.active_generation != s.active_generation
-                || request.expected_dependencies.as_deref()
-                    != Some(
-                        dependency_digest(
-                            &delta.claim_identity,
-                            delta.theme_revision.as_deref(),
-                            &delta.theme_digest,
-                            delta.theme_profile.as_deref(),
-                        )
-                        .as_str(),
-                    )
+                || request.expected_dependencies.as_deref() != Some(dependencies.as_str())
             {
                 return Ok(Some(
                     not_started(
