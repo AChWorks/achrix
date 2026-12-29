@@ -1166,6 +1166,8 @@ async function checkEditorialBrowser(page, context) {
     const queue=async()=>{
        await button("Save draft").click();
        await status("Draft revision saved.");
+       const advanced=page.locator(".admin-editor-details details.admin-advanced");
+       if(!await advanced.evaluate(node=>node.open))await advanced.locator("summary").first().click();
        const req=page.waitForRequest(r=>new URL(r.url()).searchParams.get("action")==="publication-select");
        await button("Select saved revision").click();
        const selected=JSON.parse((await req).postDataJSON().draft_json);

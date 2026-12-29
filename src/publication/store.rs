@@ -514,6 +514,8 @@ struct Collection {
 #[derive(Clone, Debug, Deserialize, Serialize)]
 struct Delta {
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    previous_intent: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     direct: Option<Direct>,
     settings_revision: Option<String>,
     expected_dependencies: String,
@@ -600,6 +602,12 @@ impl Direct {
             )
             .as_bytes(),
         )
+    }
+    async fn changed(target: Option<&Self>, conn: &db::Connection) -> Result<bool> {
+        match target {
+            None => Ok(false),
+            Some(t) => Ok(!t.current(conn).await?),
+        }
     }
     async fn current(&self, conn: &db::Connection) -> Result<bool> {
         let content = &self.content_id;
@@ -1346,6 +1354,7 @@ async fn plan(
         None
     };
     let delta = Delta {
+        previous_intent: None,
         direct: None,
         settings_revision: selection.revision,
         expected_dependencies: selection.expected_dependencies,
@@ -1537,11 +1546,11 @@ async fn finish(tx: &mut db::Transaction<'_>, op: &Operation) -> Result<()> {
     if let Some(direct) = &delta.direct {
         let content = &direct.content_id;
         let revision = &direct.revision_id;
-        let intent = op.expected_intent;
-        // A pointer may already have moved before a crash. Never erase
-        // selections made after that operation.
+        // After a pointer switch, recovery must consume only this item's
+        // original intent. Unrelated selections may advance the site version.
+        let previous = &delta.previous_intent;
         db::query!(tx,"UPDATE publication_content SET intended_revision={revision}::uuid
-            WHERE content_id={content}::uuid AND EXISTS(SELECT 1 FROM publication_state WHERE intent_version={intent})").statement().await?;
+            WHERE content_id={content}::uuid AND intended_revision IS NOT DISTINCT FROM {previous}::uuid").statement().await?;
     }
     if !delta.contents.is_empty() {
         let contents = serde_json::to_value(&delta.contents)?;
@@ -1646,7 +1655,7 @@ async fn reconcile(
                         let claims=OriginClaims::load(config.section::<Topology>(),&delta.origin).await?;
                         let theme=themes::value(conn,delta.theme_revision.as_deref()).await?;
                         let profile=theme_profile::identity(site,&theme).await;
-                        let head_changed=match &delta.direct{Some(target)=>!target.current(conn).await?,None=>false};
+                        let head_changed=Direct::changed(delta.direct.as_ref(),conn).await?;
                         if head_changed || claims.identity()?!=delta.claim_identity || delta.renderer_digest!=render::identity()
                             ||delta.theme_digest!=theme.identity()?
                             ||profile.as_ref().is_err()||profile?!=delta.theme_profile {
@@ -1747,7 +1756,10 @@ pub async fn apply(actor: &Principal, site: Uuid, mut request: Apply) -> Result<
         .transaction(async |conn, tx| {
             accounts::admit_site_mutation(actor, site, SiteCapability::Publish).await?;
             let s = state(conn).await?;
-            if s.intent_version != expected_intent || s.active_generation != expected {
+            if s.intent_version != expected_intent
+                || s.active_generation != expected
+                || Direct::changed(request.direct.as_ref(), conn).await?
+            {
                 return Ok(Admission::Terminal(
                     not_started(
                         tx,
@@ -1761,10 +1773,7 @@ pub async fn apply(actor: &Principal, site: Uuid, mut request: Apply) -> Result<
                     .await?,
                 ));
             }
-            let settings_revision = if let Some(target) = &request.direct {
-                if !target.current(conn).await? {
-                    return Err(conflict("publication_review_changed"));
-                }
+            let settings_revision = if request.direct.is_some() {
                 s.settings_revision.clone()
             } else {
                 settings::heads(conn).await?.intended_revision
@@ -1838,9 +1847,32 @@ pub async fn apply(actor: &Principal, site: Uuid, mut request: Apply) -> Result<
         Admission::Terminal(result) => return Ok(result),
     };
     let base = optional_id(s.root_id.clone())?;
-    let (mut delta, artifacts, projections) = conn
+    let projected = conn
         .read(async |conn| plan(conn, site, &tree, base, changes, selection, None).await)
-        .await?;
+        .await;
+    let (mut delta, artifacts, projections) = match projected {
+        Ok(v) => v,
+        // A rejected direct plan never staged or activated anything. Record a
+        // terminal result even when the first response is lost.
+        Err(e) if request.direct.is_some() && matches!(e.status().as_u16(), 404 | 409 | 422) => {
+            return conn
+                .transaction(async |_, tx| {
+                    accounts::admit_site_mutation(actor, site, SiteCapability::Publish).await?;
+                    not_started(
+                        tx,
+                        &op,
+                        &key,
+                        expected_intent,
+                        &expected,
+                        &request.expected_dependencies,
+                        &request.direct,
+                    )
+                    .await
+                })
+                .await;
+        }
+        Err(e) => return Err(e),
+    };
     delta.direct = request.direct.clone();
     // A disconnected HTTP caller must not release the publication lock while
     // the blocking stage still writes its unregistered immutable nodes.
@@ -1863,6 +1895,7 @@ pub async fn apply(actor: &Principal, site: Uuid, mut request: Apply) -> Result<
             }
             if current.intent_version != s.intent_version
                 || current.active_generation != s.active_generation
+                || Direct::changed(request.direct.as_ref(),conn).await?
                 || request.expected_dependencies.as_deref() != Some(dependencies.as_str())
             {
                 return Ok(Some(
@@ -1879,9 +1912,6 @@ pub async fn apply(actor: &Principal, site: Uuid, mut request: Apply) -> Result<
                 ));
             }
             if let Some(d) = &request.direct {
-                if !d.current(conn).await? {
-                    return Err(conflict("publication_review_changed"));
-                }
                 let content = &d.content_id;
                 let bucket = &content[..2];
                 db::query!(
@@ -1892,6 +1922,7 @@ pub async fn apply(actor: &Principal, site: Uuid, mut request: Apply) -> Result<
                 )
                 .statement()
                 .await?;
+                delta.previous_intent=db::query!(tx,"SELECT intended_revision::text FROM publication_content WHERE content_id={content}::uuid AND intended_revision IS NOT NULL").scalar::<String>().await?;
             }
             persist(tx, &stage, &op, &key, &s, &generation, &delta).await?;
             Ok(None)
