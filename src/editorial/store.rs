@@ -176,7 +176,7 @@ pub struct Page<T> {
 pub fn invalid(reason: &str) -> Error {
     laravel::abort_with(422, reason.to_owned())
 }
-fn uuid(value: &str) -> Result<String> {
+pub(crate) fn uuid(value: &str) -> Result<String> {
     Ok(parse_id(value)
         .map_err(|_| invalid("invalid_identity"))?
         .to_string())
@@ -329,8 +329,11 @@ async fn save_inner(
         }
         let revision=Uuid::new_v4().to_string();
         let kind=draft.kind.as_str();
+        // Only the head is searchable. Refresh this projection in the same
+        // transaction as the head, without copying it into historical revisions.
+        let search_key=crate::search::head_key(&draft.title,&draft.route,&document.search_text());
         if current.is_none(){
-            db::query!(tx,"INSERT INTO editorial_content(id,kind,head_revision) VALUES({id}::uuid,{kind},{revision}::uuid)").statement().await?;
+            db::query!(tx,"INSERT INTO editorial_content(id,kind,head_revision,search_key) VALUES({id}::uuid,{kind},{revision}::uuid,{search_key})").statement().await?;
         }
         let parent=&draft.expected_head;
         let version=draft.schema_version;
@@ -372,7 +375,7 @@ async fn save_inner(
             }
             _=>{}
         }
-        db::query!(tx,"UPDATE editorial_content SET head_revision={revision}::uuid WHERE id={id}::uuid").statement().await?;
+        if current.is_some(){db::query!(tx,"UPDATE editorial_content SET head_revision={revision}::uuid,search_key={search_key} WHERE id={id}::uuid").statement().await?;}
         db::query!(tx,"INSERT INTO editorial_receipts(actor_key,operation_id,request_digest,content_id,revision_id) VALUES({key},{op}::uuid,{digest},{id}::uuid,{revision}::uuid)").statement().await?;
         Ok(SaveOutcome::Saved{receipt:Receipt{operation_id:op.clone(),content_id:id.clone(),revision_id:revision}})
     }).await
@@ -419,7 +422,7 @@ pub(crate) async fn filtered_list(
     accounts::read_site(actor, site, SiteCapability::ReadContent, async |conn| {
         let kind = kind.as_str();
         let fetch = page_fetch(size)?;
-        let search = search.trim();
+        let search = crate::search::fold(search);
         let term=term_id.map(uuid).transpose()?;
         if !matches!(status, "" | "published" | "draft" | "pending") {
             return Err(invalid("invalid_content_status"));
@@ -454,8 +457,7 @@ pub(crate) async fn filtered_list(
                 JOIN editorial_revision_terms l ON l.term_id=t.term_id))
             AND ({cursor}::text='' OR (c.created_at,c.id)<(
                 SELECT created_at,id FROM editorial_content WHERE id=NULLIF({cursor}::text,'')::uuid))
-            AND ({search}::text='' OR strpos(lower(r.title),lower({search}::text))>0
-                                   OR strpos(lower(r.route),lower({search}::text))>0)
+            AND ({search}::text='' OR strpos(c.search_key,{search}::text)>0)
             AND ({status}::text='' OR {status}::text=CASE
                 WHEN p.intended_revision IS DISTINCT FROM p.active_revision THEN 'pending'
                 WHEN p.active_revision IS NULL THEN 'draft' ELSE 'published' END)

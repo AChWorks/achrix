@@ -50,6 +50,8 @@ pub(crate) struct List {
     content_id: Option<String>,
     /// Include a specific schedule even after confirmation or cancellation.
     schedule_id: Option<String>,
+    /// Calendar month (YYYY-MM) of the scheduled instant in the current site zone.
+    month: Option<String>,
     after: Option<String>,
 }
 #[derive(JsonSchema, Deserialize)]
@@ -194,10 +196,13 @@ async fn rows(
     content: Option<&str>,
     schedule: Option<&str>,
     after: Option<&str>,
+    period: Option<(&str,&str)>,
 ) -> Result<Vec<Schedule>> {
+    let (month,zone)=period.unzip();
     db::query!(conn,r#"SELECT id::text AS schedule_id,content_id::text AS content_id,revision_id::text AS revision_id,
        ''::text AS title,local_time,time_zone,to_char(scheduled_at AT TIME ZONE 'UTC','YYYY-MM-DD"T"HH24:MI:SS"Z"') AS publish_at,
        state,error,public_url FROM scheduled_posts WHERE site_id={site}::uuid
+       AND ({month}::text IS NULL OR to_char(scheduled_at AT TIME ZONE {zone}::text,'YYYY-MM')={month}::text)
        AND ({content}::uuid IS NULL OR content_id={content}::uuid)
        AND (CASE WHEN {schedule}::uuid IS NULL THEN state IN ('scheduled','attention','processing') ELSE id={schedule}::uuid END)
        AND ({after}::uuid IS NULL OR (scheduled_at,id)>(SELECT scheduled_at,id FROM scheduled_posts WHERE site_id={site}::uuid AND id={after}::uuid))
@@ -210,12 +215,18 @@ impl List {
         let conn = db::connection("control")?;
         let key = site.to_string();
         let time_zone = zone(&conn, &key).await?;
+        if let Some(month)=&self.month
+            && !(month.len()==7 && month.as_bytes()[..4].iter().all(u8::is_ascii_digit)
+                && month.as_bytes()[4]==b'-' && month[5..].parse::<u8>().is_ok_and(|n|(1..=12).contains(&n)) && month.as_bytes()[5..].iter().all(u8::is_ascii_digit)){
+            return Err(invalid("invalid_schedule_time"))
+        }
         let mut items = rows(
             &conn,
             &key,
             self.content_id.as_deref().map(id).transpose()?.as_deref(),
             self.schedule_id.as_deref().map(id).transpose()?.as_deref(),
             self.after.as_deref().map(id).transpose()?.as_deref(),
+            self.month.as_deref().map(|m|(m,time_zone.as_str())),
         )
         .await?;
         let next = if items.len() > 25 {
@@ -257,7 +268,7 @@ mutation!(Cancel, Cancel, Schedule);
 mutation!(PublishNow, Now, Schedule);
 
 async fn one(conn: &db::Connection, key: &str, item: &str) -> Result<Schedule> {
-    rows(conn, key, None, Some(item), None)
+    rows(conn, key, None, Some(item), None,None)
         .await?
         .pop()
         .ok_or_else(conflict)
@@ -390,7 +401,7 @@ impl Command {
                     AND t.instant AT TIME ZONE {current}={local}::text::timestamp
                     ON CONFLICT DO NOTHING RETURNING true").scalar::<bool>().await?;
                 if inserted.is_none() {
-                    if rows(conn, key, Some(&content), None, None)
+                    if rows(conn, key, Some(&content), None, None,None)
                         .await?
                         .is_empty()
                     {

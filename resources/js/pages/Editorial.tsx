@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: MPL-2.0
+import {useDraftRecovery} from './draft-recovery'
 import {ImageSettings} from '../components/image-settings'
 import {PostSchedule,PublicationLink} from '../components/post-schedule'
 import {PostTerms,AssignmentSummary} from '../components/post-terms'
@@ -36,7 +37,7 @@ export type EditorialProps={page_templates?:Record<string,string>;theme_view?:im
 type Props=EditorialProps&{navigation:{save_settings:string};screen:string;csrf:string;locale:string}
 type T=Translate
 type RequestProps={p:Props;t:T}
-type Draft={operation_id:string;content_id:string;expected_head:string|null;kind:ContentKind;schema_version:number;title:string;description:string;route:string;language:string;direction:'ltr'|'rtl'|'auto';document:JSONContent;terms?:Assignment[]}
+export type Draft={operation_id:string;content_id:string;expected_head:string|null;kind:ContentKind;schema_version:number;title:string;description:string;route:string;language:string;direction:'ltr'|'rtl'|'auto';document:JSONContent;terms?:Assignment[]}
 
 
 function More({p,next,t,extra={}}:RequestProps&{next:string|null;extra?:Record<string,string>}){return next?<Link className={secondary} href={address(p.editorial_context!,{view:p.screen,after:next,...extra})}>{t('next_page')}</Link>:null}
@@ -164,6 +165,18 @@ function Editor({p,t}:RequestProps){
     ?{featuredPicker,unsent,upload,draft,confirmed,pending,dirty,invalid,restoreSource,conflicted,routeEdited,historical,message,saveDiagnostic}:undefined
   const locked=!restoring&&!!lock&&lock.actor_key!==ctx.actor_key
   const editable=ctx.can_edit&&!historical&&!invalid&&!pending&&!busy&&!locked&&!publishing
+  const copies=useDraftRecovery(ctx,t,draft,routeEdited,ctx.can_edit&&!historical&&!invalid,dirty,
+    busy||!!pending||publishing||!!unsent||!!upload||!!retry,confirmed?draft.content_id:null,({draft:copy,route_edited})=>{
+      setDraft({...copy,operation_id:''})
+      setRouteEdited(route_edited)
+      setDirty(true)
+      setEditorGeneration(v=>v+1)
+      if(ctx.can_read&&copy.expected_head!==confirmed){
+        setConflicted(true)
+        setMessage('head_conflict')
+        void inspectCurrent()
+      }
+    })
   function acceptObservation(value:ContentObservation){
     observationSequence.current++
     observationInFlight.current=null
@@ -245,7 +258,7 @@ function Editor({p,t}:RequestProps){
     if(!current||!window.confirm(t(keepInput?'reconcile_confirm':'use_current_confirm')))return
     if(keepInput){setDraft(d=>({...d,expected_head:current.revision_id}));setDirty(true)}
     else{setDraft({...draft,operation_id:'',expected_head:current.revision_id,schema_version:current.schema_version,title:current.title,description:current.description,route:current.route,language:current.language,direction:current.direction,document:current.document,terms:current.terms});setInvalid(!!current.document_error);setEditorGeneration(v=>v+1);setDirty(false)}
-    if(!keepInput){setHistorical(false);setConfirmed(current.revision_id);setRouteEdited(true);setCurrent(null)}setConflicted(false);setRestoreSource(null);setMessage(keepInput?'manual_reconciliation':'current_loaded')
+    if(!keepInput){copies.clear();setHistorical(false);setConfirmed(current.revision_id);setRouteEdited(true);setCurrent(null)}setConflicted(false);setRestoreSource(null);setMessage(keepInput?'manual_reconciliation':'current_loaded')
   }
   useLeaveGuard(!!unsent||!!upload||dirty||!!pending||publishing,t,()=>{memory.discard.current=true})
   useEffect(()=>router.on('finish',()=>{if(alive.current)memory.discard.current=false}),[])
@@ -280,6 +293,7 @@ function Editor({p,t}:RequestProps){
         setInvalid(false);setEditorGeneration(v=>v+1)
       }catch(error){if(alive.current)setMessage(failureMessage(error,'save_uncertain'));return null}
     }
+    copies.clear()
     setHistorical(false);setConfirmed(receipt.revision_id);setDraft({...accepted,operation_id:'',expected_head:receipt.revision_id});setDirty(false);setPending(null);setRestoreSource(null);setConflicted(false);setCurrent(null);setMessage('draft_saved');setRouteEdited(true);void refreshHistory();if(ctx.can_read&&!publishingRef.current)void refreshObservation(exact.content_id,true);return receipt
   }
   async function send(exact:Draft,source:string|null=restoreSource):Promise<Receipt|null>{
@@ -349,10 +363,11 @@ function Editor({p,t}:RequestProps){
   const suggestedSlug=suggestSlug(draft.title)
   return <div className="space-y-4">
     <PageActions><Link className={secondary} href={address(ctx,{view:p.screen})}><ArrowLeft size={17} className="rtl:rotate-180" aria-hidden="true"/>{t('back_to_content')}</Link></PageActions>
+    {copies.controls}
     <div className="admin-editor-actions">
       <div>
         <h2 className="admin-draft-heading">{t(stateLabel)}</h2>
-        <p className="admin-muted" role="status">{busy&&pending?t('saving'):dirty?t('unsaved'):null}</p>
+        <p className="admin-muted" role="status">{busy&&pending?t('saving'):copies.status}</p>
       </div>
       <div className="admin-actions">
         {ctx.can_edit&&!historical&&!invalid&&<button type="button" className={ctx.can_publish?secondary:primary} disabled={!canSave} onClick={()=>void send({...draft,operation_id:crypto.randomUUID()},null)}><Check size={16} aria-hidden="true"/>{t('save_draft')}</button>}

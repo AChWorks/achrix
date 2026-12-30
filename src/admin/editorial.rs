@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MPL-2.0
 //! Native management entrypoints. Authorization and mutation semantics live
 //! in the owning site operations, not in this browser transport.
+use crate::editorial::recovery;
 use super::{Selection, link, selected_target};
 use crate::{
     accounts::{self, Principal, SiteCapability},
@@ -33,6 +34,7 @@ pub(super) fn is_action(action: &str) -> bool {
         || matches!(
             action,
             "workspace-session"
+                | "recovery-list" | "recovery-open" | "recovery-save" | "recovery-discard"
                 | "content-save"
                 | "content-receipt"
                 | "content-revision"
@@ -536,6 +538,10 @@ pub(super) async fn post(
         "theme-preview" => Ok(json(
             crate::themes::preview::issue(actor, site, session, payload(&request).await?).await?,
         )),
+        "recovery-list" => Ok(json(recovery::list(actor,site,payload(&request).await?).await?)),
+        "recovery-open" => Ok(json(recovery::open(actor,site,payload(&request).await?).await?)),
+        "recovery-save" => Ok(json(recovery::write(actor,site,payload(&request).await?).await?)),
+        "recovery-discard" => Ok(json(recovery::discard(actor,site,payload(&request).await?).await?)),
         "content-save" => Ok(json(
             content::save(actor, site, payload(&request).await?).await?,
         )),

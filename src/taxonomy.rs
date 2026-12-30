@@ -188,17 +188,7 @@ pub(crate) struct UsagePage {
     next: Option<String>,
 }
 
-fn fold(name: &str) -> String {
-    name.chars()
-        .filter(|c| !c.is_whitespace() && !matches!(c, '\u{200c}' | '\u{200d}'))
-        .map(|c| match c {
-            'ي' | 'ى' => 'ی',
-            'ك' => 'ک',
-            other => other,
-        })
-        .flat_map(char::to_lowercase)
-        .collect()
-}
+use crate::search::fold;
 fn id(input: &str) -> Result<String> {
     parse_id(input)
         .map(|id| id.to_string())

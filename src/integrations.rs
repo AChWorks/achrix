@@ -2,6 +2,7 @@
 //! Bearer-only transports. Neither protocol can construct a browser identity.
 mod files;
 use crate::schedule as sched;
+use crate::editorial::recovery;
 use crate::{
     accounts::oauth::operations::*,
     accounts::oauth::{self, Access, Channel, Destination, SiteAccess},
@@ -623,6 +624,10 @@ operations! {
     accounts_set_grants(admin::SetGrants)->admin::Updated,"accounts:manage",Change,"Replace grants on one account. Removing your own administrator rights takes effect immediately.";
     session_policy(admin::Policy)->crate::sessions::IdlePolicy,"settings:manage",Read,"Read the default, override and effective interactive session lifetime in minutes.";
     session_policy_set(admin::SetPolicy)->admin::Updated,"settings:manage",Change,"Change the site's interactive session lifetime, including current sessions. Reset to inherit the Control default.";
+    draft_recoveries(recovery::List)->Page<recovery::Entry>,"draft:write",Read,"List this grant's private working copies by kind and content. Omit content_id for new drafts.";
+    draft_recovery_open(recovery::Exact)->recovery::Snapshot,"draft:write",Read,"Read one private working copy by its observed snapshot UUID.";
+    draft_recovery_save(recovery::Write)->recovery::Changed,"draft:write",Change,"Back up without advancing draft history. Choose a new UUID. Pass previous_id to replace an observed snapshot. Retry an uncertain request unchanged.";
+    draft_recovery_discard(recovery::Discard)->recovery::Changed,"draft:write",Change,"Dismiss only the specified private working copy. Never removes a saved revision.";
     content_history(content_ops::History)->Page<store::RevisionInfo>,"content:read",Read,"List saved revisions newest first. Continue with the next cursor.";
     content_observation(content_ops::Observe)->store::ContentObservation,"content:read",Read,"Read the current head, lock, pending selection and active revision without the document body.";
     content_preview(content_ops::Preview)->content_ops::PreviewResult,"content:read",Read,"Render a private saved revision as HTML. Resolve image placeholders with revision_image. Keep the preview private.";
@@ -658,7 +663,7 @@ operations! {
     schedule_save(sched::Save)->sched::Schedule,"content:publish",Publish,"Schedule the saved head of a post once. Pass expected_schedule to replace an existing schedule. Retry with the same operation UUID.";
     schedule_cancel(sched::Cancel)->sched::Schedule,"content:publish",Change,"Cancel a pending schedule by its current ID.";
     schedule_publish_now(sched::PublishNow)->sched::Schedule,"content:publish",Publish,"Publish the scheduled revision immediately. Query schedule_list by schedule_id if processing.";
-    content_list(List)->store::Page<store::Summary>,"content:read",Read,"List content by kind, optionally filtering by search text or status.";
+    content_list(List)->store::Page<store::Summary>,"content:read",Read,"List content by kind, filtering current titles, routes and body text in Persian or English, optionally by status.";
     content_open(Open)->store::Revision,"content:read",Read,"Read one revision or the current head.";
     draft_save(Save)->store::SaveOutcome,"draft:write",Change,"Save a draft without publishing. Use a new UUID per operation. Replay the same operation on uncertain delivery.";
     media_list(MediaList)->Page<media::MediaItem>,"media:manage",Read,"List current Media originals and preparation status.";

@@ -114,9 +114,9 @@ INSERT INTO publication_routes(site_id,route,owner_key,status) VALUES
     ('{a}','/same','fixture','active'),('{b}','/same','fixture','active');
 INSERT INTO theme_assets(site_id,digest,kind,byte_count) VALUES
     ('{a}','same-digest','css',1),('{b}','same-digest','css',1);
-INSERT INTO editorial_content(site_id,id,kind,head_revision) VALUES
-    ('{a}','00000000-0000-4000-8000-000000000031','post','00000000-0000-4000-8000-000000000032'),
-    ('{b}','00000000-0000-4000-8000-000000000031','post','00000000-0000-4000-8000-000000000032');
+INSERT INTO editorial_content(site_id,id,kind,head_revision,search_key) VALUES
+    ('{a}','00000000-0000-4000-8000-000000000031','post','00000000-0000-4000-8000-000000000032','/same'),
+    ('{b}','00000000-0000-4000-8000-000000000031','post','00000000-0000-4000-8000-000000000032','/same');
 INSERT INTO editorial_revisions(site_id,id,content_id,schema_version,title,description,route,language,direction,document,actor_key) VALUES
     ('{a}','00000000-0000-4000-8000-000000000032','00000000-0000-4000-8000-000000000031',1,'a','','/same','en','ltr','{{}}','fixture'),
     ('{b}','00000000-0000-4000-8000-000000000032','00000000-0000-4000-8000-000000000031',1,'b','','/same','en','ltr','{{}}','fixture');
@@ -190,8 +190,8 @@ UPDATE account_identity SET last_id=10999 WHERE site_id='{a}';
 -- Native FK checks remain enabled; only the circular head references
 -- are deferred until their matching revision has been inserted.
 SET CONSTRAINTS ALL DEFERRED;
-INSERT INTO editorial_content(site_id,id,kind,head_revision)
-SELECT '{a}',md5('editorial-plan-'||n)::uuid,'post',md5('revision-plan-'||n)::uuid FROM generate_series(1,3000) n;
+INSERT INTO editorial_content(site_id,id,kind,head_revision,search_key)
+SELECT '{a}',md5('editorial-plan-'||n)::uuid,'post',md5('revision-plan-'||n)::uuid,'fixture' FROM generate_series(1,3000) n;
 INSERT INTO editorial_revisions(site_id,id,content_id,schema_version,title,description,route,language,direction,document,actor_key)
 SELECT '{a}',md5('revision-plan-'||n)::uuid,md5('editorial-plan-'||n)::uuid,1,'fixture','','/plan-'||n,'en','ltr','{{}}','fixture' FROM generate_series(1,3000) n;
 INSERT INTO media_assets(site_id,id,head_revision)

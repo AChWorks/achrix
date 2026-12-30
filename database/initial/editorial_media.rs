@@ -10,10 +10,26 @@ pub(super) async fn initialize(tx: &mut Transaction<'_>) -> laravel::Result<()> 
             id uuid NOT NULL,
             kind text NOT NULL CHECK (kind IN (",initial_kinds!(),r")),
             head_revision uuid NOT NULL,
+            search_key text NOT NULL,
             created_at timestamptz NOT NULL DEFAULT statement_timestamp(),
             PRIMARY KEY (site_id,id)
         );
     ")).statement().await?;
+    tx.query(r"
+        CREATE TABLE editorial_recoveries (
+            site_id uuid NOT NULL DEFAULT public.achrix_current_site() REFERENCES public.site_enrollments(site_id),
+            actor_key text NOT NULL,
+            id uuid NOT NULL,
+            previous_id uuid,
+            content_id uuid NOT NULL,
+            kind text NOT NULL,
+            base_revision uuid,
+            snapshot jsonb NOT NULL,
+            saved_at timestamptz NOT NULL DEFAULT statement_timestamp(),
+            PRIMARY KEY(site_id,actor_key,id)
+        )
+    ").statement().await?;
+    tx.query("CREATE INDEX recovery_order ON editorial_recoveries(site_id,actor_key,kind,saved_at DESC,id DESC)").statement().await?;
     tx.query(r"
         CREATE TABLE editorial_revisions (
             site_id uuid NOT NULL DEFAULT public.achrix_current_site() REFERENCES public.site_enrollments(site_id),
