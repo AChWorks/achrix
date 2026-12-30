@@ -48,7 +48,7 @@ async function post({address,csrf}:Props,action:string,draft:object,signal?:Abor
 function failure(error:unknown,applying=false) {
   if(error instanceof Response){
     if([401,403,419].includes(error.status))return 'inventory_permission'
-    if(error.status===409)return 'site_add_conflict'
+    if([404,409].includes(error.status))return 'site_add_conflict'
     if(error.status===422)return 'site_add_invalid'
     if(error.status===503)return 'site_add_unavailable'
   }
@@ -133,7 +133,7 @@ export function AddSite(props:Props) {
       setReview(value)
     }catch(error){
       setError(failure(error))
-      if(error instanceof Response&&error.status===409)setOptions(null)
+      if(error instanceof Response&&[404,409].includes(error.status))setOptions(null)
     }finally{setBusy(false)}
   }
 
@@ -152,7 +152,7 @@ export function AddSite(props:Props) {
       props.done(input.public_url)
     }catch(error){
       setError(failure(error,true))
-      if(error instanceof Response&&[409,422].includes(error.status)){
+      if(error instanceof Response&&[404,409,422].includes(error.status)){
         remember(null)
         setReview(null)
       }

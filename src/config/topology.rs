@@ -21,6 +21,8 @@ use uuid::Uuid;
 #[derive(Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct RawSiteBinding {
+    #[serde(default)]
+    reserved_for_restore: bool,
     id: String,
     data_pool_id: String,
     #[serde(default)]
@@ -89,6 +91,7 @@ pub(crate) struct MediaPool {
 
 #[derive(Clone)]
 pub struct SiteBinding {
+    pub(crate) reserved_for_restore: bool,
     data_pool_id: Uuid,
     media_pool_id: Option<Uuid>,
     pub private_root: PathBuf,
@@ -350,6 +353,7 @@ impl Topology {
                 )));
             }
             let binding = SiteBinding {
+                reserved_for_restore: binding.reserved_for_restore,
                 data_pool_id,
                 media_pool_id,
                 private_root: binding.private_root,

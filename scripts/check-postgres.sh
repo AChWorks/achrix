@@ -229,6 +229,21 @@ kind={'installation_id':str(uuid.uuid4()),'control_database_url':url('kind_contr
 (root/'kind-public').mkdir(mode=0o700)
 add_site(kind,str(uuid.uuid4()),'kind_site','kind-private','kind-public')
 (root/'kind.json').write_text(json.dumps(kind))
+if e.get("ACHRIX_TEST_HTTPS")=="connections":
+    # Start from the same single-site installation, then supply prepared
+    # destinations to the lifecycle operator. This run does not use guided_site.
+    for folder in ('new-private','new-public','other-private','other-public','new-media','restore-private'):
+        (root/folder).mkdir(mode=0o700)
+    add_site(kind,str(uuid.uuid4()),'guided_site','new-private','new-public')
+    pool=kind['site_data_pools'][-1]
+    pool['placement']='shared'
+    media=str(uuid.uuid4())
+    kind['media_pools']=[{'id':media,'placement':'shared','root':str(root/'new-media')}]
+    kind['sites'].append({'id':str(uuid.uuid4()),'data_pool_id':pool['id'],'media_pool_id':media,
+        'private_root':str(root/'other-private'),'publication_root':str(root/'other-public')})
+    kind['sites'].append({'id':'fa000000-0000-4000-8000-000000000003','data_pool_id':pool['id'],
+        'reserved_for_restore':True,'private_root':str(root/'restore-private')})
+    (root/'kind-expanded.json').write_text(json.dumps(kind))
 if e.get('ACHRIX_TEST_EVOLUTION')=='1':
     fresh={'installation_id':str(uuid.uuid4()),'control_database_url':url('fresh_control'),
            'trusted_hosts':data['trusted_hosts'],'trusted_proxies':['127.0.0.1']}
@@ -275,6 +290,9 @@ migrate() { ACHRIX_MIGRATION_TARGET="$1" "$app" migrate --force; }
 if [[ "${ACHRIX_TEST_HTTPS:-}" = connections ]]; then
     export ACHRIX_TOPOLOGY_FILE="$work/kind.json"
     KIND_NATIVE="$app" BCRYPT_ROUNDS=4 cargo test --locked --lib postgres_connection_setup -- --ignored --nocapture
+    export ACHRIX_TOPOLOGY_FILE="$work/kind-expanded.json"
+    pool="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["site_data_pools"][-1]["id"])' "$ACHRIX_TOPOLOGY_FILE")"
+    migrate "site-pool:$pool"
     bash scripts/check-management-https.sh "$app"
     exit 0
 fi
@@ -652,6 +670,10 @@ register "$a" https://a.example.test https://manage-a.example.test
 echo 'PASS: rebound sibling cannot claim retained dedicated pool; original owner data, placement and exact registration retry preserved'
 expect_failure conflicting-site-binding "Conflicting site binding ownership" register "$b" https://a.example.test https://other.example.test
 expect_failure conflicting-control-binding "Conflicting site binding ownership" register "$b" https://b.example.test https://control.other.test:8443 --management-base-path /control
+# Preview conflicts must fail before private markers or logical enrollment.
+expect_failure conflicting-preview "exclusively owned" register "$b" https://b.example.test https://manage-b.example.test --preview-origin https://a.example.test
+test -z "$(ls -A "$work/b")"
+test "$(admin -At -d "${prefix}_b" -c "SELECT count(*) FROM site_enrollments WHERE site_id='$b'")" = 0
 # Visible ownership marker, but no committed catalog row: model an
 # interruption after publication. The retry must confirm durability.
 printf '%s

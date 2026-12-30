@@ -142,6 +142,7 @@ impl Observed {
             &id.to_string(),
             public,
             management,
+            None,
             &self.inventory,
         )
     }
@@ -531,7 +532,14 @@ async fn ask_binding(
         .required(true)
         .validate(move |value: &String| {
             let binding = Binding::parse(value)?;
-            catalog::validate_claim(&topology, &id.to_string(), &binding, &binding, &inventory)
+            catalog::validate_claim(
+                &topology,
+                &id.to_string(),
+                &binding,
+                &binding,
+                None,
+                &inventory,
+            )
         })
         .await?;
     Binding::parse(&value)

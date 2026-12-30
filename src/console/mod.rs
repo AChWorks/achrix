@@ -5,6 +5,7 @@ use crate::{
 };
 use laravel::console::{Console, command};
 
+mod enrollment;
 mod setup;
 
 /// Verify the initialized Control database, or an explicitly selected site.

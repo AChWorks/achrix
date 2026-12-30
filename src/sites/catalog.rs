@@ -42,8 +42,12 @@ pub(crate) fn validate_claim(
     id: &str,
     public: &Binding,
     management: &Binding,
+    preview: Option<&Binding>,
     others: &[Site],
 ) -> Result<()> {
+    if preview.is_some_and(|binding| binding.base_path() != "/") {
+        return Err(Error::msg("Preview binding must be a dedicated origin"));
+    }
     let mut claims = others
         .iter()
         .filter(|s| s.id != id)
@@ -56,10 +60,14 @@ pub(crate) fn validate_claim(
         management_origin: management.origin().into(),
         management_base_path: management.base_path().into(),
         enabled: true,
-        preview_origin: others
-            .iter()
-            .find(|s| s.id == id)
-            .and_then(|s| s.preview_origin.clone()),
+        preview_origin: preview
+            .map(|binding| binding.origin().to_owned())
+            .or_else(|| {
+                others
+                    .iter()
+                    .find(|s| s.id == id)
+                    .and_then(|s| s.preview_origin.clone())
+            }),
     });
     validate_inventory(topology, &claims)
 }
@@ -109,7 +117,6 @@ pub(crate) fn proposed_registration(
     if preview.is_some_and(|binding| binding.base_path() != "/") {
         return Err(Error::msg("Preview binding must be a dedicated origin"));
     }
-    validate_claim(topology, id, public, management, inventory)?;
     let mut proposed = inventory.to_vec();
     proposed.push(Site {
         id: id.to_owned(),
@@ -432,6 +439,17 @@ pub async fn register(
     management: &Binding,
     preview: Option<&Binding>,
 ) -> Result<()> {
+    register_checked(topology, site_id, public, management, preview, None).await
+}
+
+pub(crate) async fn register_checked(
+    topology: &Topology,
+    site_id: &str,
+    public: &Binding,
+    management: &Binding,
+    preview: Option<&Binding>,
+    control_actor: Option<&crate::accounts::Principal>,
+) -> Result<()> {
     let id = parse_id(site_id)?;
     topology.site(id)?;
     let resolved = effective_topology(topology, id).await?;
@@ -472,7 +490,7 @@ pub async fn register(
     let m = management.origin();
     let connection = db::connection("control")?;
     let candidates = all().await?;
-    validate_claim(topology, &key, public, management, &candidates)?;
+    validate_claim(topology, &key, public, management, preview, &candidates)?;
     let owner = topology.connection(Scope::Site(id))?;
     let (progress, _) = super::ownership::inspect_site_preparation(
         &owner,
@@ -506,8 +524,14 @@ pub async fn register(
             return Err(Error::msg("Control effective data placement changed during registration; review the retained placement"));
         }
         let candidates:Vec<Site>=tx.query("SELECT id::text AS id, public_origin, public_base_path, management_origin, management_base_path, enabled, preview_origin FROM sites ORDER BY id").select_as().await?;
-        validate_claim(topology, &key, public, management, &candidates)?;
+        validate_claim(topology, &key, public, management, preview, &candidates)?;
         let current = find(&key).await?;
+        if let Some(actor) = control_actor {
+            crate::admin::onboarding::authorize(actor).await?;
+            if current.is_some() || super::ownership::restore_receipt(&owner,id).await?.is_some(){
+                return Err(laravel::abort(409));
+            }
+        }
         let (progress, enrolled) = super::ownership::inspect_site_preparation(
             &owner, topology, id, current.is_some(), false, observed_epoch,
         ).await?;

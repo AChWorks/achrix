@@ -183,10 +183,47 @@ struct HostContext {
     helper: PathBuf,
 }
 
+// A retained host restore or a configured restore task already identifies
+// its destination. Do not require a second reservation in the topology.
+pub(crate) fn restore_targets() -> Result<std::collections::HashSet<Uuid>> {
+    let Some(root) = HostContext::managed_root() else {
+        return Ok(Default::default());
+    };
+    read_restore_targets(&root)
+}
+
+fn read_restore_targets(root: &std::path::Path) -> Result<std::collections::HashSet<Uuid>> {
+    let mut sites = std::collections::HashSet::new();
+    for (file, key) in [
+        ("web-operations.json", "target_site"),
+        ("transition.json", "site"),
+    ] {
+        let path = root.join(file);
+        if !path.try_exists()? {
+            continue;
+        }
+        let document: serde_json::Value = serde_json::from_slice(&std::fs::read(path)?)?;
+        let tasks = if key == "site" {
+            std::slice::from_ref(&document)
+        } else {
+            document["tasks"]
+                .as_array()
+                .ok_or_else(|| laravel::abort(503))?
+                .as_slice()
+        };
+        for task in tasks {
+            if task["kind"] == "restore" {
+                sites.insert(serde_json::from_value(task[key].clone())?);
+            }
+        }
+    }
+    Ok(sites)
+}
+
 impl HostContext {
     /// Discover only the actual managed artifact tree. No request can
     /// nominate a host root, executable, local resource path or command.
-    fn discover() -> Option<Self> {
+    fn managed_root() -> Option<PathBuf> {
         let base = laravel::config().app.base_path.canonicalize().ok()?;
         if base.file_name()?.to_str()? != "tree" {
             return None;
@@ -201,9 +238,7 @@ impl HostContext {
             return None;
         }
         let root = releases.parent()?.to_path_buf();
-        if !root.join("web-operations.json").is_file()
-            || root.join("current").canonicalize().ok()? != base
-        {
+        if root.join("current").canonicalize().ok()? != base {
             return None;
         }
         let metadata: serde_json::Value =
@@ -220,6 +255,15 @@ impl HostContext {
         {
             return None;
         }
+        Some(root)
+    }
+
+    fn discover() -> Option<Self> {
+        let root = Self::managed_root()?;
+        if !root.join("web-operations.json").is_file() {
+            return None;
+        }
+        let base = laravel::config().app.base_path.canonicalize().ok()?;
         let helper = base.join("scripts/host-lifecycle.py");
         if helper.canonicalize().ok()? != helper {
             return None;
@@ -330,4 +374,34 @@ pub(super) async fn host_action(
     let result = host.call(actor, site, action, Some(&intent)).await?;
     serde_json::from_value(result)
         .map_err(|_| laravel::abort_with(503, "host_operation_unconfirmed"))
+}
+
+#[cfg(test)]
+mod reservation_tests {
+    use super::*;
+
+    #[test]
+    fn only_current_restore_destinations_are_reserved() -> Result<()> {
+        let folder = tempfile::tempdir()?;
+        let root = folder.path();
+        let a = Uuid::from_u128(1);
+        let b = Uuid::from_u128(2);
+        assert!(read_restore_targets(root)?.is_empty());
+        std::fs::write(
+            root.join("transition.json"),
+            serde_json::json!({"kind":"restore","site":a}).to_string(),
+        )?;
+        assert_eq!(read_restore_targets(root)?, [a].into());
+        std::fs::write(
+            root.join("web-operations.json"),
+            serde_json::json!({"tasks":[
+                {"kind":"capture","context_site":a},{"kind":"restore","target_site":b}
+            ]})
+            .to_string(),
+        )?;
+        assert_eq!(read_restore_targets(root)?, [a, b].into());
+        std::fs::remove_file(root.join("transition.json"))?;
+        assert_eq!(read_restore_targets(root)?, [b].into());
+        Ok(())
+    }
 }

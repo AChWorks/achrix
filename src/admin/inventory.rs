@@ -269,7 +269,7 @@ async fn change_groups(actor: &Principal, mut change: Change, active_only: bool)
     }).await
 }
 
-fn private(value: impl Serialize) -> Response {
+pub(super) fn private(value: impl Serialize) -> Response {
     Json(value)
         .into_response()
         .with_header("cache-control", "private, no-store")

@@ -74,11 +74,11 @@ pub(super) fn root(site: Uuid) -> Result<Option<PathBuf>> {
 fn tree_for(path: PathBuf) -> Result<Tree> {
     Tree::new(path)
 }
-pub(super) struct FileMutation {
+pub(crate) struct FileMutation {
     lock: File,
     _site: std::sync::Arc<File>,
 }
-pub(super) async fn file_lock(site: Uuid, path: PathBuf) -> Result<FileMutation> {
+pub(crate) async fn file_lock(site: Uuid, path: PathBuf) -> Result<FileMutation> {
     let site_lease = crate::lifecycle::site_operation_lease(site).await?;
     lock_publication(path, site_lease).await
 }
