@@ -187,6 +187,19 @@ fn bytes(data: impl Into<laravel::axum::body::Body>, mime: &str) -> Response {
     )
 }
 
+fn image_response(image: media::Representation) -> Response {
+    let response = private(
+        File::new(image.path)
+            .content_type(image.mime)
+            .into_response(),
+    );
+    if image.format == "svg" {
+        response.with_header("content-security-policy", crate::media::SVG_POLICY)
+    } else {
+        response
+    }
+}
+
 pub(crate) async fn serve(site: Uuid, origin: &Binding, request: &Request) -> Result<Response> {
     if !matches!(*request.method(), Method::GET | Method::HEAD) {
         return Err(laravel::abort(405));
@@ -230,6 +243,27 @@ pub(crate) async fn serve(site: Uuid, origin: &Binding, request: &Request) -> Re
         return Err(laravel::abort(404));
     }
     let conn = accounts::site_connection(site).await?;
+    if let Some(slot) = tail.strip_prefix("identity/") {
+        let image = conn
+            .read(async |conn| {
+                let settings = settings::preview_value(
+                    &actor,
+                    site,
+                    conn,
+                    ticket.settings_revision.as_deref(),
+                )
+                .await?;
+                let reference = match slot {
+                    "logo" => settings.logo,
+                    "favicon" => settings.favicon,
+                    _ => None,
+                }
+                .ok_or_else(|| laravel::abort(404))?;
+                media::representation(conn, site, &reference).await
+            })
+            .await?;
+        return Ok(image_response(image));
+    }
     let theme = conn
         .read(async |conn| store::value(conn, ticket.theme_revision.as_deref()).await)
         .await?;
@@ -247,15 +281,20 @@ pub(crate) async fn serve(site: Uuid, origin: &Binding, request: &Request) -> Re
     }
     if tail.is_empty() || sample.is_some() {
         let settings = conn
-            .read(async |conn| settings::value(conn, ticket.settings_revision.as_deref()).await)
+            .read(async |conn| {
+                settings::preview_value(&actor, site, conn, ticket.settings_revision.as_deref())
+                    .await
+            })
             .await?;
-        let presentation = render::Presentation::isolated(
+        let mut presentation = render::Presentation::isolated(
             &public,
             &settings,
             theme,
             base.clone(),
             ticket.allow_external,
         )?;
+        presentation
+            .resolve_identity(|slot, _| Ok(base.join(&format!("identity/{slot}"))?.to_string()))?;
         let markup = if let (Some(id), Some(rev)) = (&ticket.content_id, &ticket.content_revision) {
             let saved = content::open(&actor, site, id, Some(rev)).await?.revision;
             let doc = Document::parse(saved.schema_version, &saved.document)
@@ -283,7 +322,10 @@ pub(crate) async fn serve(site: Uuid, origin: &Binding, request: &Request) -> Re
         return Ok(bytes(markup, "text/html; charset=utf-8"));
     }
     if tail == "site.css" {
-        return Ok(bytes(theme.sources.css, "text/css; charset=utf-8"));
+        return Ok(bytes(
+            theme.stylesheet()?.into_owned(),
+            "text/css; charset=utf-8",
+        ));
     }
     if tail == "site.js" {
         return Ok(bytes(
@@ -305,16 +347,7 @@ pub(crate) async fn serve(site: Uuid, origin: &Binding, request: &Request) -> Re
             source_revision: parse_id(source_revision)?.to_string(),
         };
         let image = media::revision_image(&actor, site, id, revision, &reference).await?;
-        let response = private(
-            File::new(image.path)
-                .content_type(image.mime)
-                .into_response(),
-        );
-        return Ok(if image.format == "svg" {
-            response.with_header("content-security-policy", crate::media::SVG_POLICY)
-        } else {
-            response
-        });
+        return Ok(image_response(image));
     }
     let logical = percent_encoding::percent_decode_str(tail)
         .decode_utf8()

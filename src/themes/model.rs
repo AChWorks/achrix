@@ -366,6 +366,9 @@ pub struct Theme {
     pub name: String,
     #[serde(default)]
     pub description: String,
+    /// Optional appearance strings use "appearance.font" and "appearance.heading_font"
+    /// for individual families, and "appearance.background", "appearance.text" and
+    /// "appearance.link" for hexadecimal CSS colors. Omit to use the Theme defaults.
     #[serde(default)]
     pub settings: BTreeMap<String, Setting>,
     #[serde(default)]
@@ -386,6 +389,7 @@ impl Theme {
         }
     }
     pub fn validate(&self) -> Result<()> {
+        self.appearance_css()?;
         if self.name.trim().is_empty()
             || self.name.contains('\0')
             || self.description.contains('\0')
@@ -482,10 +486,83 @@ impl Theme {
                 matches!(k, ResourceKind::Script | ResourceKind::Frame) && !v.is_empty()
             })
     }
+    // The appearance controls are data. Generate only known declarations in
+    // the existing external stylesheet, never a style attribute or a URL.
+    fn appearance_css(&self) -> Result<String> {
+        let mut css = String::new();
+        for (key, selector, property) in [
+            ("appearance.font", "body", "font-family"),
+            (
+                "appearance.heading_font",
+                "h1,h2,h3,h4,h5,h6",
+                "font-family",
+            ),
+            ("appearance.background", "body", "background-color"),
+            ("appearance.text", "body", "color"),
+            ("appearance.link", "a", "color"),
+        ] {
+            let Some(value) = self.settings.get(key) else {
+                continue;
+            };
+            let Setting::Text(value) = value else {
+                return Err(invalid(&format!("Expected text for {key}")));
+            };
+            let value = value.trim();
+            if value.is_empty() {
+                continue;
+            }
+            let declaration = if property == "font-family" {
+                match value {
+                    "serif" | "sans-serif" | "monospace" | "system-ui" | "cursive" | "fantasy"
+                    | "ui-serif" | "ui-sans-serif" | "ui-monospace" | "ui-rounded" | "math"
+                    | "emoji" | "fangsong" => value.to_owned(),
+                    // Quote a single family, including names from a bundled
+                    // @font-face. Never interpret the input as CSS syntax.
+                    _ => {
+                        let mut family = String::from("\"");
+                        for ch in value.chars() {
+                            if ch.is_control() || matches!(ch, '"' | '\\' | '<' | '>') {
+                                family.push_str(&format!("\\{:x} ", ch as u32));
+                            } else {
+                                family.push(ch);
+                            }
+                        }
+                        family.push_str("\",system-ui,sans-serif");
+                        family
+                    }
+                }
+            } else {
+                if !value.strip_prefix('#').is_some_and(|hex| {
+                    matches!(hex.len(), 3 | 4 | 6 | 8)
+                        && hex.bytes().all(|byte| byte.is_ascii_hexdigit())
+                }) {
+                    return Err(invalid(&format!(
+                        "Expected a hexadecimal CSS color for {key}"
+                    )));
+                }
+                value.to_owned()
+            };
+            css.push_str(&format!("\n{selector}{{{property}:{declaration}}}"));
+        }
+        Ok(css)
+    }
+
+    pub(crate) fn stylesheet(&self) -> Result<std::borrow::Cow<'_, str>> {
+        let appearance = self.appearance_css()?;
+        if appearance.is_empty() {
+            Ok(std::borrow::Cow::Borrowed(&self.sources.css))
+        } else {
+            Ok(std::borrow::Cow::Owned(format!(
+                "{}{appearance}",
+                self.sources.css
+            )))
+        }
+    }
+
     /// HTML-only edits must not unnecessarily rename unchanged assets.
     pub fn asset_identity(&self) -> Result<String> {
         Ok(crate::digest::bytes(&serde_json::to_vec(&(
-            &self.sources.css,
+            &self.stylesheet()?,
             &self.sources.javascript,
             &self.assets,
         ))?))
@@ -532,6 +609,53 @@ mod tests {
         assert_eq!(value["sources"]["layouts"]["404"], "{{ body }}");
         value["sources"]["layouts"]["unknown"] = "text".into();
         assert!(serde_json::from_value::<Theme>(value).is_err());
+        Ok(())
+    }
+    #[test]
+    fn appearance_is_data_and_owns_the_rendered_stylesheet_identity() -> Result<()> {
+        let mut theme = Theme::builtin();
+        let before = theme.asset_identity()?;
+        let source = theme.sources.css.clone();
+        assert_eq!(theme.stylesheet()?, source);
+        theme
+            .settings
+            .insert("other".into(), Setting::Boolean(true));
+        assert_eq!(before, theme.asset_identity()?);
+        for (key, value) in [
+            ("appearance.font", "وزیر"),
+            ("appearance.heading_font", "serif"),
+            ("appearance.text", "#ABC"),
+            ("appearance.background", "#12345678"),
+            ("appearance.link", "#aabbcc"),
+        ] {
+            theme
+                .settings
+                .insert(key.into(), Setting::Text(value.into()));
+        }
+        let css = theme.stylesheet()?;
+        assert!(css.contains("body{font-family:\"وزیر\",system-ui,sans-serif}"));
+        assert!(css.contains("h1,h2,h3,h4,h5,h6{font-family:serif}"));
+        assert!(css.contains("body{color:#ABC}"));
+        assert!(css.contains("body{background-color:#12345678}"));
+        assert!(css.contains("a{color:#aabbcc}"));
+        assert_ne!(before, theme.asset_identity()?);
+        assert_eq!(theme.sources.css, source);
+        theme.settings.insert(
+            "appearance.font".into(),
+            Setting::Text("Name\"\\\n</style><script>".into()),
+        );
+        let css = theme.stylesheet()?;
+        assert!(css.contains(r#"Name\22 \5c \a \3c /style\3e \3c script\3e "#));
+        assert!(!css.contains("</style>"));
+        theme.settings.insert(
+            "appearance.text".into(),
+            Setting::Text("#fff;background:url(data:,x)".into()),
+        );
+        assert!(theme.validate().is_err());
+        theme
+            .settings
+            .insert("appearance.text".into(), Setting::Boolean(true));
+        assert!(theme.validate().is_err());
         Ok(())
     }
     #[test]

@@ -557,7 +557,12 @@ async function checkReadGrantTransition(browser,ownerContext,ownerPage,saved,scr
     const privateUrl=await link().getAttribute("href");
     await member.evaluate(()=>window.__grantNavigationMarker=true);
     await memberButton("Settings").click();
-    await member.getByLabel("Typed appearance settings",{exact:false}).fill(JSON.stringify({grant_fixture:"retained"}));
+    const rawSettings=member.getByLabel("Typed appearance settings",{exact:false});
+    await rawSettings.fill('{"grant_fixture":"retained","large":9007199254740993}');
+    await member.getByLabel("Body font",{exact:true}).fill("Vazirmatn");
+    await member.getByLabel("Link color",{exact:true}).fill("#174b87");
+    const appearance=await rawSettings.inputValue();
+    check(appearance.includes("9007199254740993")&&JSON.parse(appearance)["appearance.font"]==="Vazirmatn"&&JSON.parse(appearance)["appearance.link"]==="#174b87","Appearance preserves exact typed settings");
     await memberButton("Assets").click();
     await member.getByLabel("Declared relative path").fill("assets/retained-grant.txt");
     await member.getByLabel("Asset file",{exact:true}).setInputFiles({name:"retained-grant.txt",mimeType:"text/plain",buffer:Buffer.from("synthetic retained file")});

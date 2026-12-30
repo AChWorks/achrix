@@ -999,15 +999,16 @@ impl Plan<'_> {
         let owner = format!("theme:{namespace}");
         let asset_base = self.presentation.asset_base.clone();
         let mut paths = BTreeSet::new();
+        let css = theme.stylesheet()?;
         for (filename, source, artifact) in [
             (
                 "site.css",
-                &theme.sources.css,
-                Artifact::Css(theme.sources.css.as_bytes().to_vec()),
+                css.as_ref(),
+                Artifact::Css(css.as_bytes().to_vec()),
             ),
             (
                 "site.js",
-                &theme.sources.javascript,
+                theme.sources.javascript.as_str(),
                 Artifact::Javascript(theme.sources.javascript.as_bytes().to_vec()),
             ),
         ] {
@@ -1235,6 +1236,7 @@ async fn plan(
     // A transfer rebuilds history from the complete retained route set
     // below. Only incremental publication needs the prior dirty owners.
     let mut prior_media = terms.removed_images.clone();
+    prior_media.extend(selection.prior.identity_images().cloned());
     let mut by_owner = BTreeMap::<String, Vec<String>>::new();
     if !rebuilding && !dirty_ids.is_empty() {
         // Preserve indexed lateral lookups. Drain each result directly into
@@ -1281,18 +1283,23 @@ async fn plan(
             .or_default()
             .insert(reference);
     }
-    // An image used in both taxonomy and an article must resolve to one
-    // snapshot even if background preparation finishes during publication.
-    let mut representations = media::publication_images(conn, site, &references).await?;
-    for reference in references {
-        let set = representations
-            .remove(&reference)
-            .ok_or_else(|| editorial::invalid("media_representation_unavailable"))?;
+    // A shared identity/term/article source must resolve to one snapshot even
+    // if preparation finishes during publication. Keep routes used by any slot.
+    let representations =
+        media::publication_images(conn, site, references, settings.identity_images().cloned())
+            .await?;
+    for (reference, set) in representations {
         prior_media.remove(&reference);
         let picture = plan.image(&reference, set)?;
         wanted_media.insert(reference, picture);
     }
     plan.work.media_sources = wanted_media.len();
+    plan.presentation.resolve_identity(|_, image| {
+        wanted_media
+            .get(image)
+            .map(|picture| picture.fallback.url.clone())
+            .ok_or_else(|| editorial::invalid("media_representation_unavailable"))
+    })?;
     let mut discovery =
         discovery::Projection::new(&plan, &settings, rebuilding || selection.refresh_renderer)?;
     let peers = if let Some(count) = related {
@@ -1360,7 +1367,7 @@ async fn plan(
         })
         .await?;
     drop(selected);
-    if selected_changes.next().is_some() || !representations.is_empty() || !by_revision.is_empty() {
+    if selected_changes.next().is_some() || !by_revision.is_empty() {
         return Err(Error::msg(
             "Incomplete selected publication revision or Media index set",
         ));

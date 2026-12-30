@@ -541,6 +541,14 @@ async function checkPublicSettingsBrowser(page) {
     await page.getByRole("heading",{name:"Public site settings",exact:true}).waitFor();
     const before=await state();
     await page.getByLabel("Site title",{exact:true}).fill("Browser public settings");
+    for(const slot of ["logo","favicon"]){
+        await button("Choose "+slot).click();
+        const picker=page.getByRole("dialog",{name:"Choose image",exact:true});
+        await picker.getByRole("button",{name:"Choose image",exact:true}).first().click();
+        check(!await picker.getByLabel("Alternative text").count(),"Identity picker uses the site title for the home link");
+        await picker.getByRole("button",{name:"Insert image",exact:true}).click();
+        await picker.waitFor({state:"hidden"});
+    }
     // The textarea's retained default text can participate in the label
     // text read by getByLabel. Locate the associated accessible textbox.
     await page.getByRole("textbox",{name:/^Site description/}).fill("Versioned public description");
@@ -587,6 +595,7 @@ async function checkPublicSettingsBrowser(page) {
     await button("Select saved revision").click();
     await status("Publication intent saved.");
     const selected=await state();
+    check(saved.settings.logo?.sourceRevision&&saved.settings.favicon?.sourceRevision===saved.settings.logo.sourceRevision,"Both identity slots retain exact shared Media");
     check(selected.intended_revision===saved.head_revision&&selected.active_revision===before.active_revision,"Selection must not activate settings");
     await link("Review publication").click();
     await page.getByRole("heading",{name:"Other changes",exact:true}).waitFor();

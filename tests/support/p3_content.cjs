@@ -49,11 +49,17 @@ module.exports=async({call,http,request,argsFor,draft,source,admin,sql,revision}
   assert.equal((await call('content_observation',target)).publication.active_revision,null)
 
   const view=await http('public_settings_view',{})
+  const logo={mediaId:source.media_id,sourceRevision:source.source_id}
   const settings={revision_id:randomUUID(),expected_head:view.head_revision,
-    settings:{...view.settings,title:'Batch '+randomUUID()}}
+    settings:{...view.settings,title:'Batch '+randomUUID(),logo,favicon:logo}}
+  const mismatch={...settings,revision_id:randomUUID(),settings:{...settings.settings,logo:{...logo,mediaId:randomUUID()}}}
+  assert.equal((await request('public_settings_save',argsFor(mismatch))).status,404)
   assert.equal((await call('public_settings_save',settings)).status,'saved')
   assert.equal((await call('public_settings_save',settings)).status,'replayed')
-  assert.equal((await http('public_settings_view',{revision_id:settings.revision_id})).settings.title,settings.settings.title)
+  const saved=(await http('public_settings_view',{revision_id:settings.revision_id})).settings
+  assert.equal(saved.title,settings.settings.title)
+  assert.deepEqual(saved.logo,logo)
+  assert.deepEqual(saved.favicon,logo)
   const review=()=>call('publication_review',target)
   const preconditions=r=>({expected_intent:r.intent_version,expected_generation:r.active_generation})
   const batch=r=>({...preconditions(r),expected_dependencies:r.dependency_digest,operation_id:randomUUID()})
@@ -111,6 +117,7 @@ module.exports=async({call,http,request,argsFor,draft,source,admin,sql,revision}
   assert.equal(withdrawal.focused_content.intended_revision,null)
   assert.equal((await call('publication_apply',batch(withdrawal))).state,'confirmed')
   assert.equal((await admin('content-observation&content='+target.content_id)).publication.active_revision,null)
+  assert.deepEqual((await review()).previous_settings.logo,logo)
   assert.deepEqual(await http('publication_apply',apply),recovered)
   assert.equal((await call('content_observation',target)).publication.active_revision,null)
   console.log('PASS: exact history, private images, edit locks, restore, batch review, recovery and withdrawal')

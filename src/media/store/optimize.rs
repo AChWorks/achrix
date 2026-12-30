@@ -435,9 +435,15 @@ pub(crate) struct ImageSet {
 pub(crate) async fn publication_images(
     conn: &db::Connection,
     site: Uuid,
-    references: &BTreeSet<MediaRef>,
+    mut references: BTreeSet<MediaRef>,
+    fallback_only: impl Iterator<Item = MediaRef>,
 ) -> Result<BTreeMap<MediaRef, ImageSet>> {
-    let mut sets = representations(conn, site, references)
+    // The logo and icon only need the clean fallback, unless also used in
+    // responsive content. Batch the complete exact set for the metadata read.
+    let responsive = !references.is_empty();
+    let wanted = serde_json::to_value(&references)?;
+    references.extend(fallback_only);
+    let mut sets = representations(conn, site, &references)
         .await?
         .into_iter()
         .map(|(reference, fallback)| {
@@ -450,7 +456,7 @@ pub(crate) async fn publication_images(
             )
         })
         .collect::<BTreeMap<_, _>>();
-    if sets.is_empty() {
+    if !responsive {
         return Ok(sets);
     }
     #[derive(db::FromRow)]
@@ -463,7 +469,6 @@ pub(crate) async fn publication_images(
         width: i32,
         height: i32,
     }
-    let wanted = serde_json::to_value(references)?;
     let rows:Vec<Row>=db::query!(conn,r#"SELECT w."mediaId"::text AS media_id,r.source_id::text AS source,r.format,r.digest,r.byte_count,r.width,r.height
         FROM jsonb_to_recordset({wanted}::jsonb) AS w("mediaId" uuid,"sourceRevision" uuid)
         JOIN media_representations r ON r.source_id=w."sourceRevision"

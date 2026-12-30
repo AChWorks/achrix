@@ -31,7 +31,7 @@ impl Direction {
     }
 }
 
-#[derive(Clone, Debug, Deserialize, Serialize, Eq, Ord, PartialEq, PartialOrd)]
+#[derive(JsonSchema, Clone, Debug, Deserialize, Serialize, Eq, Ord, PartialEq, PartialOrd)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct MediaRef {
     pub media_id: String,

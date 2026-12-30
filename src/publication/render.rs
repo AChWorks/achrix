@@ -6,7 +6,7 @@ use super::settings::{Menu, MenuLink, NavLink, Placement, Settings, resolve_menu
 use crate::{
     editorial::{
         document::{
-            Rendered, escape,
+            MediaRef, Rendered, escape,
             picture::{Picture, Slot, Thumbnail},
         },
         store::Revision,
@@ -76,7 +76,7 @@ impl Compiled {
                 .map_err(|e| crate::editorial::store::invalid(&format!("{name}: {e}")))?;
         }
         let custom_markup = theme.custom_markup();
-        let custom_css = theme.sources.css != model::Sources::builtin().css;
+        let custom_css = theme.stylesheet()? != model::Sources::builtin().css;
         Ok(Self {
             custom_markup,
             custom_layout: custom_markup || custom_css,
@@ -157,6 +157,8 @@ struct Page<'a> {
 struct Site<'a> {
     title: &'a str,
     description: &'a str,
+    logo: Option<&'a str>,
+    favicon: Option<&'a str>,
     language: &'a str,
     direction: &'a str,
     base_address: &'a str,
@@ -168,6 +170,8 @@ struct Site<'a> {
 }
 pub(crate) struct Presentation {
     settings: Settings,
+    logo: Option<String>,
+    favicon: Option<String>,
     robots: String,
     home: String,
     sitemap: String,
@@ -217,7 +221,7 @@ impl Presentation {
             .keys()
             .map(|path| Ok((path.clone(), model::asset_url(&asset_base, path)?)))
             .collect::<Result<_>>()?;
-        let css_url = (!inline_css && !theme.theme.sources.css.trim().is_empty())
+        let css_url = (!inline_css && !theme.theme.stylesheet()?.trim().is_empty())
             .then(|| asset_base.join("site.css").map(|v| v.to_string()))
             .transpose()?;
         let js_url = (!theme.theme.sources.javascript.trim().is_empty())
@@ -227,6 +231,8 @@ impl Presentation {
         resolve_menus(binding, &mut resolved.navigation)?;
         Ok(Self {
             settings: resolved,
+            logo: None,
+            favicon: None,
             robots: if private {
                 "noindex, nofollow, noarchive".into()
             } else {
@@ -267,6 +273,24 @@ impl Presentation {
             allow_external,
         )
     }
+    pub(crate) fn resolve_identity(
+        &mut self,
+        mut url: impl FnMut(&str, &MediaRef) -> Result<String>,
+    ) -> Result<()> {
+        self.logo = self
+            .settings
+            .logo
+            .as_ref()
+            .map(|image| url("logo", image))
+            .transpose()?;
+        self.favicon = self
+            .settings
+            .favicon
+            .as_ref()
+            .map(|image| url("favicon", image))
+            .transpose()?;
+        Ok(())
+    }
     pub(super) fn settings(&self) -> &Settings {
         &self.settings
     }
@@ -293,6 +317,8 @@ impl Presentation {
     fn site(&self) -> Site<'_> {
         Site {
             title: &self.settings.title,
+            logo: self.logo.as_deref(),
+            favicon: self.favicon.as_deref(),
             description: &self.settings.description,
             language: &self.settings.language,
             direction: self.settings.direction.as_str(),
@@ -761,6 +787,9 @@ fn render(
             "<script data-achrix-structured type=\"application/ld+json\">{value}</script>"
         ));
     }
+    if let Some(icon) = &presentation.favicon {
+        head.push_str(&format!(r#"<link rel="icon" href="{}">"#, escape(icon)));
+    }
     if let Some(css) = &presentation.css_url {
         head.push_str(&format!(
             "<link rel=\"stylesheet\" href=\"{}\">",
@@ -768,7 +797,7 @@ fn render(
         ));
     }
     if presentation.inline_css {
-        head.push_str(&format!("<style>{}</style>", compiled.theme.sources.css));
+        head.push_str(&format!("<style>{}</style>", compiled.theme.stylesheet()?));
     }
     head.push_str(&compiled.slot("head.html", &data)?);
     let layout = Layout::from_kind(page.kind)

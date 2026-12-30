@@ -5,7 +5,11 @@ use super::store;
 use crate::{
     accounts::{self, Principal, SiteCapability},
     config::topology::Topology,
-    editorial::{document::Direction, store as editorial},
+    editorial::{
+        document::{Direction, MediaRef},
+        store as editorial,
+    },
+    media::store as media,
     sites::{binding::Binding, catalog, ingress::OriginClaims},
 };
 use laravel::{Error, Result, db};
@@ -141,6 +145,10 @@ pub struct Settings {
     pub not_found_message: String,
     /// Count missing paths, excluding queries and visitor identifiers.
     pub record_missing: bool,
+    /// Exact prepared Media shown next to the site title. Selecting new Media requires media:read.
+    pub logo: Option<MediaRef>,
+    /// Exact prepared Media for the browser icon. No private original is served.
+    pub favicon: Option<MediaRef>,
     pub title: String,
     pub description: String,
     pub language: String,
@@ -158,6 +166,8 @@ impl Default for Settings {
             not_found_title: String::new(),
             not_found_message: String::new(),
             record_missing: false,
+            logo: None,
+            favicon: None,
             title: String::new(),
             description: String::new(),
             language: "en".into(),
@@ -171,6 +181,10 @@ impl Default for Settings {
 }
 impl Settings {
     fn validate(&mut self, binding: &Binding) -> Result<()> {
+        for reference in self.logo.iter_mut().chain(&mut self.favicon) {
+            reference.media_id = store::identity(&reference.media_id)?;
+            reference.source_revision = store::identity(&reference.source_revision)?;
+        }
         self.redirects = store::routing::normalize(binding, &self.redirects)?;
         if self.not_found_title.contains('\0')
             || self.not_found_message.contains('\0')
@@ -191,9 +205,39 @@ impl Settings {
         }
         resolve_menus(binding, &mut self.navigation.clone())
     }
+    pub(super) fn identity_images(&self) -> impl Iterator<Item = &MediaRef> {
+        self.logo.iter().chain(&self.favicon)
+    }
+
+    async fn check_new_images(
+        &self,
+        actor: &Principal,
+        site: Uuid,
+        conn: &db::Connection,
+        parent: Option<&str>,
+    ) -> Result<()> {
+        let mut added = self
+            .identity_images()
+            .cloned()
+            .collect::<std::collections::BTreeSet<_>>();
+        if !added.is_empty() {
+            for existing in value(conn, parent).await?.identity_images() {
+                added.remove(existing);
+            }
+            // Carrying a reference forward or removing it needs no library access.
+            if !added.is_empty() {
+                accounts::authorize_site(actor, site, SiteCapability::ReadMedia).await?;
+                media::representations(conn, site, &added).await?;
+            }
+        }
+        Ok(())
+    }
+
     pub(crate) fn articles_differ(&self, other: &Self) -> bool {
         self.category_prefix != other.category_prefix
             || self.tag_prefix != other.tag_prefix
+            || self.logo != other.logo
+            || self.favicon != other.favicon
             || self.title != other.title
             || self.navigation != other.navigation
             || self.discovery.meta() != other.discovery.meta()
@@ -233,6 +277,38 @@ pub(crate) async fn value(conn: &db::Connection, id: Option<&str>) -> Result<Set
         Some(id) => Ok(serde_json::from_value(revision(conn, id).await?.settings)?),
         None => Ok(Settings::default()),
     }
+}
+/// Preview tickets pin the intended settings, never a later head. Theme
+/// authors without private Media access may use only still-public identity
+/// images. Recheck this on the image request as well as the HTML request.
+pub(crate) async fn preview_value(
+    actor: &Principal,
+    site: Uuid,
+    conn: &db::Connection,
+    id: Option<&str>,
+) -> Result<Settings> {
+    let mut settings = value(conn, id).await?;
+    if settings.logo.is_some() || settings.favicon.is_some() {
+        let active = store::state(conn).await?.settings_revision;
+        if active.as_deref() != id
+            && let Err(error) =
+                accounts::authorize_site(actor, site, SiteCapability::ReadMedia).await
+        {
+            if error.status().as_u16() != 403 {
+                return Err(error);
+            }
+            let public = value(conn, active.as_deref()).await?;
+            for image in [&mut settings.logo, &mut settings.favicon] {
+                if image
+                    .as_ref()
+                    .is_some_and(|r| !public.identity_images().any(|p| p == r))
+                {
+                    *image = None;
+                }
+            }
+        }
+    }
+    Ok(settings)
 }
 pub(crate) async fn published_title(site: Uuid) -> Result<String> {
     crate::sites::data::Data::registered(crate::config::topology::Scope::Site(site))
@@ -381,6 +457,7 @@ pub async fn save(actor: &Principal, site: Uuid, mut request: Save) -> Result<Sa
         }
         let h=heads(conn).await?;
         if h.head_revision!=parent{return Ok(Saved{status:"head_conflict",revision_id:id});}
+        request.settings.check_new_images(actor,site,conn,parent.as_deref()).await?;
         db::query!(tx,"INSERT INTO public_settings_revisions(id,parent_revision,actor_key,settings) VALUES({id}::uuid,{parent}::uuid,{key},{data}::jsonb)").statement().await?;
         db::query!(tx,"UPDATE public_settings_state SET head_revision={id}::uuid WHERE site_id=public.achrix_current_site()").statement().await?;
         Ok(Saved{status:"saved",revision_id:id})

@@ -229,6 +229,14 @@ pub(super) async fn run(app: &Application) -> Result<()> {
         "missing.html".into(),
         r#"<main class="custom-missing">{{ body }}</main>"#.into(),
     );
+    source.settings.insert(
+        "appearance.link".into(),
+        app::themes::model::Setting::Text("#234987".into()),
+    );
+    source.settings.insert(
+        "appearance.font".into(),
+        app::themes::model::Setting::Text("وزیر".into()),
+    );
     source.sources.javascript = "document.body.dataset.fixtureTheme = 'yes';".into();
     source
         .sources
@@ -304,6 +312,10 @@ pub(super) async fn run(app: &Application) -> Result<()> {
             .unwrap()
             .contains("no-store")
     );
+    let preview_css = app.get(format!("{url}site.css")).await;
+    preview_css.assert_ok();
+    assert!(preview_css.text().contains("a{color:#234987}"));
+    assert!(preview_css.text().contains("وزیر"));
     let script = app.get(format!("{url}site.js")).await;
     assert_eq!(script.status().as_u16(), 200, "preview script unavailable");
     assert_eq!(script.text(), source.sources.javascript);
@@ -403,10 +415,16 @@ pub(super) async fn run(app: &Application) -> Result<()> {
     println!(
         "PASS: authorized exact saved content and Media in isolated Theme preview; author-only/sample scopes refuse private access"
     );
+    Box::pin(identity(app, &a, &author, &tree, site)).await?;
     select(app, &a, json!(executable)).await.assert_ok();
     apply(app, &a).await;
     let js_route = format!("/_achrix/theme/{}/site.js", source.asset_identity()?);
     let active = tree.active()?.unwrap();
+    let themed_css = format!("/_achrix/theme/{}/site.css", source.asset_identity()?);
+    assert_eq!(
+        std::fs::read_to_string(tree.artifact_path(active, &themed_css, "css")?)?,
+        preview_css.text()
+    );
     let svg_route = format!(
         "/_achrix/theme/{}/assets/fixture.svg",
         source.asset_identity()?
@@ -531,6 +549,134 @@ pub(super) async fn run(app: &Application) -> Result<()> {
     }).await?;
     println!(
         "PASS: executable profile refusal and reservation, exact isolated temporary preview, source retention, logout revocation, static JS, unchanged asset reuse and builtin republish"
+    );
+    Ok(())
+}
+
+async fn identity(
+    app: &Application,
+    owner: &TestResponse,
+    author: &TestResponse,
+    tree: &Tree,
+    site: Uuid,
+) -> Result<()> {
+    // The earlier image preparation journey retained an unused exact PNG.
+    let (media, source) = app.scope(async || {
+        let conn = super::fixture_connection(app::config::topology::Scope::Site(site))?;
+        let row = conn.query("SELECT media_id::text AS media,id::text AS source FROM media_sources WHERE filename='combined-sdr.png'").select().await?.into_iter().next().expect("prepared fixture PNG");
+        Ok::<_,laravel::Error>((row.try_get::<String>("media")?,row.try_get::<String>("source")?))
+    }).await?;
+    let image = json!({"mediaId":media,"sourceRevision":source});
+    let view = app
+        .get(format!("{A}?action=public-settings"))
+        .with_cookies_from(owner)
+        .await
+        .json();
+    let id = Uuid::new_v4();
+    let mut settings = view["settings"].clone();
+    settings["logo"] = image.clone();
+    settings["favicon"] = image;
+    let save = json!({"expected_head":view["head_revision"],"revision_id":id,"settings":settings});
+    editorial_action(app, A, author, "public-settings-save", save.clone())
+        .await
+        .assert_status(403);
+    let before = tree.active()?;
+    editorial_action(app, A, owner, "public-settings-save", save)
+        .await
+        .assert_ok();
+    let queue = async |revision: Value| {
+        let r = review(app, owner).await;
+        editorial_action(app,A,owner,"public-settings-select",json!({"revision_id":revision,"expected_intent":r["intent_version"],"expected_generation":r["active_generation"]})).await.assert_ok();
+    };
+    queue(json!(id)).await;
+    assert_eq!(tree.active()?, before);
+
+    let request = json!({"revision_id":null,"content_id":null,"content_revision":null,"allow_external":false});
+    let sample = editorial_action(app, A, author, "theme-preview", request.clone())
+        .await
+        .json();
+    let limited = sample["url"].as_str().unwrap();
+    app.get(limited).await.assert_ok();
+    app.get(format!("{limited}identity/logo"))
+        .await
+        .assert_status(404);
+    let sample = editorial_action(app, A, owner, "theme-preview", request)
+        .await
+        .json();
+    let private = sample["url"].as_str().unwrap();
+    let html = app.get(private).await;
+    html.assert_ok();
+    assert!(html.text().contains("identity/favicon"));
+    assert!(!html.text().contains(&media));
+    for slot in ["logo", "favicon"] {
+        let response = app.get(format!("{private}identity/{slot}")).await;
+        response.assert_ok();
+        assert!(
+            response
+                .header("cache-control")
+                .unwrap()
+                .contains("no-store")
+        );
+        assert!(
+            response
+                .header("content-type")
+                .unwrap()
+                .starts_with("image/png")
+        );
+    }
+    app.get(format!("{private}identity/{source}"))
+        .await
+        .assert_status(404);
+
+    apply(app, owner).await;
+    let public = tree.active()?.unwrap();
+    let html = std::fs::read_to_string(tree.artifact_path(public, "/", "html")?)?;
+    let route = {
+        let dom = scraper::Html::parse_document(&html);
+        let icon = dom
+            .select(&scraper::Selector::parse("link[rel=icon]").unwrap())
+            .next()
+            .unwrap()
+            .value()
+            .attr("href")
+            .unwrap();
+        let logo = dom
+            .select(&scraper::Selector::parse("header img.achrix-logo").unwrap())
+            .next()
+            .unwrap()
+            .value()
+            .attr("src")
+            .unwrap();
+        assert_eq!(icon, logo);
+        assert!(icon.contains(&format!("/_achrix/media/{source}/")));
+        url::Url::parse(icon)?.path().to_owned()
+    };
+    assert!(tree.artifact_path(public, &route, "png")?.is_file());
+    app.get(format!("{limited}identity/logo")).await.assert_ok();
+    queue(view["intended_revision"].clone()).await;
+    apply(app, owner).await;
+    assert_eq!(
+        tree.retained_artifact(tree.active()?.unwrap(), &route)?,
+        RetainedArtifact::Gone
+    );
+    app.get(format!("{limited}identity/logo"))
+        .await
+        .assert_status(404);
+    // The owner still holds a private ticket pinned to the earlier selection.
+    app.get(format!("{private}identity/favicon"))
+        .await
+        .assert_ok();
+    editorial_action(
+        app,
+        A,
+        owner,
+        "public-settings-save",
+        json!({"expected_head":id,"revision_id":Uuid::new_v4(),"settings":view["settings"]}),
+    )
+    .await
+    .assert_ok();
+    println!(
+        "PASS: exact shared logo and favicon, permission-scoped previews, activation and withdrawal"
     );
     Ok(())
 }
