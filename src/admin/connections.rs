@@ -67,16 +67,16 @@ pub(super) async fn show(
         ));
     };
     let available = oauth::available(actor);
-    if p.request.scope == "full" {
-        p.request.scope = available.join(" ");
-    }
+    p.request.scope = oauth::offered_scope(actor.scope(), &p.request.scope, &available)?;
     let full = available
         .iter()
         .all(|s| p.request.scope.split(' ').any(|x| x == *s));
-    p.id = oauth::review(actor, &p.request).await?;
+    let review = oauth::review(actor, &p.request).await?;
+    p.id = review.id;
     p.reviewed = true;
     session.put(PENDING, &p);
     Ok(page.with("screen","authorize").with("consent",json!({
+        "renewable": review.renewable,
         "refresh_minutes":oauth::refresh_minutes(actor.scope()).await?,
         "network":actor.scope()==Scope::Control,"client":p.request.client_id,"callback":p.request.redirect_uri,"resource":p.request.resource,
         "full":full,"scope":p.request.scope,"login":actor.login(),"action":format!("{}?action=consent&op={}",binding.address(),p.id)
@@ -162,18 +162,7 @@ struct Change {
 // its capabilities, the singular field is only its legacy preference.
 fn public_client(data: &str) -> Result<Client> {
     let object: serde_json::Value = serde_json::from_str(data).map_err(|_| invalid_input())?;
-    let public = match object.get("token_endpoint_auth_methods_supported") {
-        Some(serde_json::Value::Array(methods)) => {
-            methods
-                .iter()
-                .all(|m| m.as_str().is_some_and(|s| !s.is_empty()))
-                && methods.iter().any(|m| m == "none")
-        }
-        Some(_) => false,
-        None => object
-            .get("token_endpoint_auth_method")
-            .is_none_or(|m| m == "none"),
-    };
+    let public = oauth::supports_public(&object);
     if !public || object.get("client_secret").is_some() {
         return Err(invalid_input());
     }
