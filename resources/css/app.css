@@ -56,6 +56,18 @@ button:disabled { cursor: not-allowed; opacity: .65; }
 .editorial-document figure { margin-block: 1rem; border: 1px solid #e2e8f0; border-radius: .5rem; padding: .75rem; }
 .editorial-document img { display: block; max-width: 100%; max-height: 24rem; margin-inline: auto; object-fit: contain; }
 .editorial-document figcaption { text-align: center; color: #64748b; font-size: .85rem; }
+.editorial-document table { width: 100%; table-layout: fixed; margin-block: 1rem; }
+.editorial-document th, .editorial-document td { padding: .25rem .5rem; border: 1px solid #94a3b8; text-align: start; vertical-align: top; }
+.editorial-document th { background: #f1f5f9; }
+.editorial-document td p, .editorial-document th p { margin-block: .2rem; }
+.editorial-document .selectedCell { background: var(--admin-brand-soft); }
+.editorial-document pre { margin-block: 1rem; overflow-x: auto; padding: 1rem; border-radius: .5rem; background: #f1f5f9; }
+.editorial-document .achrix-gallery { display: grid; grid-template-columns: repeat(auto-fit,minmax(min(14rem,100%),1fr)); gap: .75rem; margin-block: 1rem; }
+.editorial-document .achrix-gallery figure { margin: 0; }
+.editorial-document .achrix-button { width: fit-content; padding: .5rem 1rem; margin-block: 1rem; border-radius: .4rem; background: var(--admin-brand); color: white; }
+.editorial-document .achrix-contents, .editorial-document .editorial-shared { margin-block: 1rem; padding: .75rem; border: 1px solid var(--admin-line); border-radius: .5rem; }
+.editorial-document .editorial-shared::before { content: attr(aria-label); color: var(--admin-muted); font-size: .85rem; }
+.editorial-document .editorial-shared > div { pointer-events: none; }
 .editorial-document .ProseMirror-selectednode { outline: 2px solid #64748b; }
 .editorial-tool { display: inline-flex; gap: 7px; align-items: center; justify-content: center; min-width: 32px; border-radius: 8px; padding: 7px; font-weight: 550; }
 .editorial-tool:is(:hover,:focus-visible) { background: var(--admin-brand-soft); color: var(--admin-brand); }
