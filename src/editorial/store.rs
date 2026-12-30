@@ -14,6 +14,7 @@ use serde_json::Value;
 use uuid::Uuid;
 
 pub use super::kind::Kind;
+pub(crate) mod blocks;
 pub(crate) mod bulk;
 
 #[derive(schemars::JsonSchema, Debug, Clone, Deserialize, Serialize)]
@@ -281,6 +282,9 @@ async fn save_inner(
         Some(MutationProvenance::Duplicate { content, head }) => {
             crate::digest::bytes(&serde_json::to_vec(&("duplicate", content, head))?)
         }
+        Some(MutationProvenance::Patch) => {
+            crate::digest::bytes(format!("block:{digest}").as_bytes())
+        }
         None => digest,
     };
     let (action, source_id, source_revision) = match &provenance {
@@ -289,6 +293,7 @@ async fn save_inner(
         }
         Some(MutationProvenance::MediaUpdate(..)) => ("media_update", None, None),
         Some(MutationProvenance::Restore(_)) => ("restore_revision", None, None),
+        Some(MutationProvenance::Patch) => ("block_patch", None, None),
         None => ("save", None, None),
     };
     let conn = accounts::site_connection(site).await?;
@@ -335,6 +340,7 @@ async fn save_inner(
         if locked_by_other(tx,source_id.as_ref().unwrap_or(id),&key).await? {
             return Ok(SaveOutcome::Locked);
         }
+        blocks::verify(tx,actor,site,&draft.document).await?;
         // Draft-only access does not silently expand to Media selection.
         // It can retain references already present in its exact expected
         // head; a newly introduced reference requires current selection
@@ -805,6 +811,7 @@ pub async fn restore(actor: &Principal, site: Uuid, request: Restore) -> Result<
 }
 
 enum MutationProvenance {
+    Patch,
     Duplicate { content: String, head: String },
     Restore(String),
     MediaUpdate(MediaRef, MediaRef),
@@ -874,6 +881,7 @@ pub(crate) async fn replace_media_usage(
     let mut draft = draft_from_revision(revision, selection.operation_id, selection.expected_head)?;
     fn replace(value: &mut Value, from: &MediaRef, to: &MediaRef) {
         let image = match value.get("type").and_then(Value::as_str) {
+            Some("sharedBlock") => return,
             Some("mediaReference") => value.get_mut("attrs"),
             Some("doc") => value.pointer_mut("/attrs/featuredImage"),
             _ => None,
@@ -901,7 +909,11 @@ pub(crate) async fn replace_media_usage(
             }
         }
     }
+    let before = draft.document.clone();
     replace(&mut draft.document, from, to);
+    if before == draft.document {
+        return Ok(None);
+    }
     Ok(Some(
         save_inner(
             actor,

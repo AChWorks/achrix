@@ -60,6 +60,23 @@ pub(super) async fn initialize(tx: &mut Transaction<'_>) -> laravel::Result<()> 
     tx.query("CREATE INDEX editorial_list_order ON editorial_content (site_id,kind,trashed,created_at DESC,id DESC)").statement().await?;
     tx.query("CREATE INDEX editorial_history_order ON editorial_revisions (site_id,content_id,created_at DESC,id DESC)").statement().await?;
     tx.query(r"
+        CREATE TABLE editorial_blocks (
+            site_id uuid NOT NULL DEFAULT public.achrix_current_site() REFERENCES public.site_enrollments(site_id),
+            block_id uuid NOT NULL,
+            revision_id uuid NOT NULL,
+            parent_id uuid,
+            label text NOT NULL,
+            source_id uuid NOT NULL,
+            source_index integer NOT NULL,
+            snapshot jsonb NOT NULL,
+            actor_key text NOT NULL,
+            PRIMARY KEY(site_id,block_id,revision_id),
+            UNIQUE NULLS NOT DISTINCT(site_id,block_id,parent_id),
+            FOREIGN KEY(site_id,block_id,parent_id) REFERENCES editorial_blocks(site_id,block_id,revision_id) DEFERRABLE INITIALLY IMMEDIATE,
+            FOREIGN KEY(site_id,source_id) REFERENCES editorial_revisions(site_id,id) DEFERRABLE INITIALLY IMMEDIATE
+        )
+    ").statement().await?;
+    tx.query(r"
         CREATE TABLE editorial_receipts (
             site_id uuid NOT NULL DEFAULT public.achrix_current_site() REFERENCES public.site_enrollments(site_id),
             actor_key text NOT NULL,

@@ -12,10 +12,10 @@ pub(crate) fn fold(name: &str) -> String {
         .collect()
 }
 
-pub(crate) fn head_key(title:&str,route:&str,body:&str)->String {
+pub(crate) fn head_key(title: &str, route: &str, body: &str) -> String {
     // Never match across fields or unrelated paragraphs.
-    let mut key=fold(title);
-    for line in std::iter::once(route).chain(body.lines()){
+    let mut key = fold(title);
+    for line in std::iter::once(route).chain(body.lines()) {
         key.push('\n');
         key.push_str(&fold(line));
     }
@@ -26,12 +26,12 @@ pub(crate) fn head_key(title:&str,route:&str,body:&str)->String {
 mod tests {
     use super::*;
     #[test]
-    fn fold_fields_independently(){
-        let key=head_key("My Title","/مسير","كتاب‌هاي فارسی\nKeyStone_7%");
-        for term in ["my title","/مسیر","کتاب های فارسی","keystone_7%"]{
+    fn fold_fields_independently() {
+        let key = head_key("My Title", "/مسير", "كتاب‌هاي فارسی\nKeyStone_7%");
+        for term in ["my title", "/مسیر", "کتاب های فارسی", "keystone_7%"] {
             assert!(key.contains(&fold(term)));
         }
-        for term in ["keyStoneX7%","title/","فارسیkey"]{
+        for term in ["keyStoneX7%", "title/", "فارسیkey"] {
             assert!(!key.contains(&fold(term)));
         }
     }

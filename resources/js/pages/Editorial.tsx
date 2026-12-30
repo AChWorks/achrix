@@ -12,6 +12,7 @@ import {ArrowLeft, Eye, Pencil, Plus, RefreshCw, Check, Send} from 'lucide-react
 import {formattedDate,routeInput,routeFromInput,routeValue,suggestSlug,publicUrl,unpublishedContent,type ContentPublication,type SaveReceipt as Receipt,type SaveResult} from '../components/content-state'
 import type {JSONContent} from '@tiptap/core'
 import type {Translate} from '../language'
+const ScheduleCalendar=lazy(()=>import('../components/schedule-calendar'))
 const RichDocument=lazy(()=>import('./RichDocument'))
 const Media=lazy(()=>import('./Media'))
 import {MediaPicker,type PickerUpload,type UploadDraft,type MediaItem} from '../components/media'
@@ -474,6 +475,7 @@ function Editor({p,t}:RequestProps){
   </div>
 }
 function ContentList({p,t}:RequestProps){
+  const [calendar,showCalendar]=useState(false)
   const ctx=p.editorial_context!,rows=p.content_rows
   const params=new URL(usePage().url,window.location.origin).searchParams
   const search=params.get('search')||'',status=params.get('status')||''
@@ -501,8 +503,10 @@ function ContentList({p,t}:RequestProps){
   }
   return <section className="admin-card">
     <PageActions>
+      {p.screen==='posts'&&ctx.can_publish&&ctx.can_read&&<button className={secondary} type="button" aria-expanded={calendar} onClick={()=>showCalendar(!calendar)}>{t('cal_view')}</button>}
       {p.screen==='posts'&&ctx.can_publish&&<PostSchedule ctx={ctx} t={t}/>}
       {ctx.can_edit&&<Link className={primary} href={address(ctx,{view:p.screen,new:'1'})}><Plus size={17} aria-hidden="true"/>{t(contentForView(p.screen).create)}</Link>}</PageActions>
+    {calendar&&p.screen==='posts'&&ctx.can_publish&&ctx.can_read&&<Suspense fallback={null}><ScheduleCalendar ctx={ctx} t={t} locale={p.locale}/></Suspense>}
     {ctx.can_read&&<form role="search" className="admin-filter" onSubmit={event=>{event.preventDefault();applyFilters(event.currentTarget)}}>
       <input ref={searchInput} type="search" dir={search?'auto':undefined} onChange={event=>{
         window.clearTimeout(timer.current)

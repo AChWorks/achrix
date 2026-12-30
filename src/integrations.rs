@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: MPL-2.0
 //! Bearer-only transports. Neither protocol can construct a browser identity.
 mod files;
-use crate::schedule as sched;
 use crate::editorial::recovery;
+use crate::schedule as sched;
 use crate::{
     accounts::oauth::operations::*,
     accounts::oauth::{self, Access, Channel, Destination, SiteAccess},
@@ -176,6 +176,8 @@ fn problem(error: laravel::Error) -> String {
                     | "taxonomy_invalid_identity"
                     | "taxonomy_invalid_request"
                     | "invalid_taxonomy_publication"
+                    | "invalid_shared_block"
+                    | "invalid_block_range"
                     | "invalid_content_cursor"
                     | "invalid_history_cursor"
                     | "invalid_navigation_link"
@@ -217,6 +219,12 @@ fn problem(error: laravel::Error) -> String {
 // Advice is allowlisted and never includes submitted content or internal errors.
 fn hint(code: &str) -> Option<&'static str> {
     Some(match code {
+        "invalid_shared_block" => {
+            "Use a saved block with its exact snapshot or detach the content to edit independently."
+        }
+        "invalid_block_range" => {
+            "Use an index and removal count within the expected head's top-level document content."
+        }
         "invalid_media_profile" => {
             "Supply positive pixel widths and qualities from 1 to 100 or null to disable a format."
         }
@@ -625,6 +633,10 @@ operations! {
     accounts_set_grants(admin::SetGrants)->admin::Updated,"accounts:manage",Change,"Replace grants on one account. Removing your own administrator rights takes effect immediately.";
     session_policy(admin::Policy)->crate::sessions::IdlePolicy,"settings:manage",Read,"Read the default, override and effective interactive session lifetime in minutes.";
     session_policy_set(admin::SetPolicy)->admin::Updated,"settings:manage",Change,"Change the site's interactive session lifetime, including current sessions. Reset to inherit the Control default.";
+    block_list(store::blocks::List)->Page<store::blocks::Block>,"content:read",Read,"Read reusable block heads. Copy snapshot into document.content or wrap it as sharedBlock with attrs.blockId and attrs.revisionId. Linked copies remain pinned until explicitly refreshed and published.";
+    block_save(store::blocks::Keep)->store::blocks::Block,"content:read draft:write",Change,"Keep a block from a saved revision by zero-based index. Choose fresh block and revision UUIDs or supply the existing block and expected_revision with a fresh revision UUID. Changes no articles.";
+    content_compare(store::blocks::Compare)->store::blocks::Comparison,"content:read",Read,"Compare top-level blocks of two revisions by zero-based index. Null denotes absence.";
+    content_patch(store::blocks::Patch)->store::SaveOutcome,"content:read draft:write",Change,"Replace a block range in the exact expected head. Save as a draft only. Use a fresh operation UUID and retry unchanged. Check draft_receipt.";
     draft_recoveries(recovery::List)->Page<recovery::Entry>,"draft:write",Read,"List this grant's private working copies by kind and content. Omit content_id for new drafts.";
     draft_recovery_open(recovery::Exact)->recovery::Snapshot,"draft:write",Read,"Read one private working copy by its observed snapshot UUID.";
     draft_recovery_save(recovery::Write)->recovery::Changed,"draft:write",Change,"Back up without advancing draft history. Choose a new UUID. Pass previous_id to replace an observed snapshot. Retry an uncertain request unchanged.";
@@ -659,7 +671,7 @@ operations! {
     theme_export(assets::ThemeExport)->assets::Download,"theme:archive",Read,"Download an exact Theme revision and assets as a base64 ZIP. Omit revision_id for the built-in Theme.";
     theme_import(assets::ThemeImport)->themes::Saved,"theme:archive",Change,"Import a base64 Theme ZIP as an inactive revision. Use a fresh revision UUID and observed head. Repeat unchanged on retry.";
     theme_asset_download(assets::ThemeAssetDownload)->assets::Download,"theme:archive",Read,"Download one declared Theme asset by exact revision_id and path as base64.";
-    schedule_list(sched::List)->sched::Page,"content:read content:publish",Read,"List upcoming and unresolved posts or query a schedule_id including terminal states. Returns the site zone.";
+    schedule_list(sched::List)->sched::Page,"content:read content:publish",Read,"List upcoming and unresolved posts, optionally by month YYYY-MM in the site zone, or query a schedule_id including terminal states.";
     schedule_zones(sched::ZoneList)->sched::Zones,"content:publish",Read,"List supported time zones.";
     schedule_timezone(sched::SetZone)->sched::Zone,"content:publish",Change,"Set the site zone for future scheduling. Existing instants stay fixed.";
     schedule_save(sched::Save)->sched::Schedule,"content:publish",Publish,"Schedule the saved head of a post once. Pass expected_schedule to replace an existing schedule. Retry with the same operation UUID.";
