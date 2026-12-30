@@ -1220,9 +1220,12 @@ async fn plan(
     let mut terms =
         terms::Projection::prepare(&plan, &settings, selection.publish_terms, &mut changes).await?;
     let related = sections::related_count(&plan);
-    if let Some(count) = related
-        && sections::expand(&plan, &terms, &mut changes, count).await?
-    {
+    let retained_cards = if let Some(count) = related {
+        sections::expand(&plan, &terms, &mut changes, count).await?
+    } else {
+        Default::default()
+    };
+    if !retained_cards.is_empty() {
         terms = terms::Projection::prepare(&plan, &settings, selection.publish_terms, &mut changes)
             .await?;
     }
@@ -1303,7 +1306,15 @@ async fn plan(
     let mut discovery =
         discovery::Projection::new(&plan, &settings, rebuilding || selection.refresh_renderer)?;
     let peers = if let Some(count) = related {
-        sections::peers(&plan, &terms, &changes, &selected, &wanted_media, count).await?
+        sections::peers(
+            &plan,
+            &terms,
+            &changes,
+            &retained_cards,
+            &wanted_media,
+            count,
+        )
+        .await?
     } else {
         Default::default()
     };
@@ -1336,16 +1347,28 @@ async fn plan(
                     ));
                 }
                 plan.work.media_references += document.references().len();
+                // Re-rendering a related list does not select a newer featured
+                // representation for its otherwise unchanged owner.
+                let retained = retained_cards.get(&change.content_id);
                 let (mut body, thumbnail) = document
-                    .render_public(&canonical, &wanted_media, plan.presentation.custom_layout())
+                    .render_public(
+                        &canonical,
+                        &wanted_media,
+                        plan.presentation.custom_layout(),
+                        retained.and_then(|e| e.thumbnail.as_ref()),
+                    )
                     .map_err(|err| editorial::invalid(&err.to_string()))?;
-                let e = entry(
-                    &revision,
-                    change,
-                    &document,
-                    terms.card_terms(&binding, &revision.revision_id)?,
-                    thumbnail,
-                );
+                let e = if let Some(card) = retained {
+                    card.clone()
+                } else {
+                    entry(
+                        &revision,
+                        change,
+                        &document,
+                        terms.card_terms(&binding, &revision.revision_id)?,
+                        thumbnail,
+                    )
+                };
                 plan.presentation.sections = peers.related(&plan.presentation.theme.theme, &e);
                 terms.decorate(&binding, &revision.revision_id, &mut body)?;
                 plan.work.articles += 1;
@@ -1420,12 +1443,12 @@ async fn plan(
         .collect();
     // Only collection membership potentially changed by this operation is
     // queried. Latest-post projection uses the existing ordered partial index.
-    let previous_latest = latest_entries(conn, &serde_json::json!([])).await?;
+    let previous_latest = latest_entries(conn, &serde_json::json!([]), 10).await?;
     let retained = if changes
         .iter()
         .any(|change| crate::editorial::kind::archived(&change.kind))
     {
-        let retained = latest_entries(conn, &projected_ids).await?;
+        let retained = latest_entries(conn, &projected_ids, 10).await?;
         plan.work.latest_rows += retained.len();
         retained
     } else {

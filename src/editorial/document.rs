@@ -668,16 +668,24 @@ impl Document {
         canonical: &Url,
         images: &std::collections::BTreeMap<MediaRef, Picture>,
         custom_layout: bool,
+        retained_featured: Option<&Thumbnail>,
     ) -> R<(Rendered, Option<Thumbnail>)> {
         let mut priority = true;
-        let thumbnail = self.card_thumbnail(images)?;
+        let thumbnail = match retained_featured {
+            Some(image) => Some(image.clone()),
+            None => self.card_thumbnail(images)?,
+        };
         let seo = self.metadata(canonical, |reference| {
             images.get(reference).map(|p| p.fallback.url.clone())
         })?;
         let rendered = self.render_images(canonical, seo, |reference, alt| {
-            let picture = images
-                .get(reference)
-                .ok_or(DocumentError::MissingRepresentation)?;
+            let picture = if priority && let Some(featured) = &thumbnail {
+                &featured.picture
+            } else {
+                images
+                    .get(reference)
+                    .ok_or(DocumentError::MissingRepresentation)?
+            };
             let markup = picture.render(alt, Slot::Content, priority, custom_layout);
             priority = false;
             Ok(markup)

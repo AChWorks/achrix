@@ -162,12 +162,13 @@ pub enum Section {
 }
 impl Section {
     fn valid(&self) -> bool {
-        let valid = |s: &String| !s.trim().is_empty() && !s.contains('\0');
         match self {
             Self::Selected { items } => items
                 .iter()
                 .all(|path| crate::sites::binding::normalize_path(path).is_ok()),
-            Self::Category { term, .. } | Self::Tag { term, .. } => valid(term),
+            Self::Category { term, .. } | Self::Tag { term, .. } => {
+                crate::taxonomy::slug(term).is_ok()
+            }
             _ => true,
         }
     }

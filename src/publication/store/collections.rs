@@ -12,11 +12,15 @@ use std::collections::{BTreeMap, BTreeSet};
 pub(super) const ARCHIVE_PAGE_SIZE: usize = 20;
 pub(super) type Collections = BTreeMap<(String, String), Collection>;
 
-pub(super) async fn latest_entries(conn: &db::Connection, excluded: &Value) -> Result<Vec<Entry>> {
+pub(super) async fn latest_entries(
+    conn: &db::Connection,
+    excluded: &Value,
+    n: i64,
+) -> Result<Vec<Entry>> {
     let rows:Vec<RetainedEntry>=db::query!(conn,"SELECT p.listing,p.archive_page
         FROM publication_content p WHERE p.active_revision IS NOT NULL AND p.kind='post'
         AND p.content_id NOT IN (SELECT value::uuid FROM jsonb_array_elements_text({excluded}::jsonb))
-        ORDER BY p.first_published_at DESC,p.content_id DESC LIMIT 10").select_as().await?;
+        ORDER BY p.first_published_at DESC,p.content_id DESC LIMIT {n}").select_as().await?;
     Ok(rows.into_iter().map(Entry::from).collect())
 }
 

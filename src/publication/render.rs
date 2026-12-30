@@ -1435,7 +1435,10 @@ mod tests {
         };
         let doc = Document::parse(1, &revision.document).unwrap();
         assert_eq!(doc.references().len(), 1);
-        assert!(doc.render_public(&url, &BTreeMap::new(), false).is_err());
+        assert!(
+            doc.render_public(&url, &BTreeMap::new(), false, None)
+                .is_err()
+        );
         let image = "https://example.test/site/image.jpg";
         let pictures = BTreeMap::from([(
             doc.references().first().unwrap().clone(),
@@ -1449,7 +1452,7 @@ mod tests {
                 variants: vec![],
             },
         )]);
-        let (mut body, thumb) = doc.render_public(&url, &pictures, false).unwrap();
+        let (mut body, thumb) = doc.render_public(&url, &pictures, false, None).unwrap();
         assert!(thumb.is_none() && body.featured.is_empty());
         body.breadcrumbs = vec![
             ("Home".into(), presentation.home.clone()),

@@ -9,6 +9,7 @@ use laravel::{Error, Result, db};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
 
+pub(super) type Retained = BTreeMap<String, Entry>;
 type Cards = BTreeMap<String, Vec<Entry>>;
 
 pub(super) fn related_count(plan: &Plan<'_>) -> Option<usize> {
@@ -98,12 +99,39 @@ fn terms_for(
         .map(|id| terms.card_terms(binding, id))
         .unwrap_or_else(|| Ok(Vec::new()))
 }
-fn predicates(ids: BTreeSet<String>) -> Value {
-    Value::Array(
-        ids.into_iter()
-            .map(|id| json!([{"id":id,"direct":true}]))
-            .collect(),
+// Follow the site's existing indexed term memberships. A retained card
+// belongs to the active vocabulary, including retired aliases. Candidate
+// membership changes are supplied separately by the article projection.
+async fn retained_topics(
+    conn: &db::Connection,
+    roots: &BTreeSet<String>,
+    selector: Option<(&str, &str)>,
+    excluded: &Value,
+    n: i64,
+) -> Result<Vec<RetainedEntry>> {
+    let roots = serde_json::to_value(roots)?;
+    let (kind, slug) = selector.unwrap_or_default();
+    let descendants = selector.is_some();
+    db::query!(conn,"WITH RECURSIVE sources(root,id) AS (
+        (SELECT value::uuid,value::uuid FROM jsonb_array_elements_text({roots}::jsonb)
+          UNION SELECT t.id,t.id FROM taxonomy_revisions r JOIN taxonomy_terms t ON t.active_revision=r.id
+          WHERE {descendants} AND t.kind={kind} AND NOT r.retired
+            AND hashtext(r.slug)=hashtext({slug}) AND r.slug={slug})
+        UNION
+        SELECT s.root,r.term_id FROM sources s JOIN taxonomy_revisions r
+          ON ({descendants} AND NOT r.retired AND r.parent_id=s.id) OR (r.retired AND r.replacement_id=s.id)
+          JOIN taxonomy_terms t ON t.id=r.term_id AND t.active_revision=r.id
+    ), members AS (
+        SELECT DISTINCT s.root,p.content_id,p.first_published_at
+        FROM sources s JOIN editorial_revision_terms m ON m.term_id=s.id
+        JOIN publication_content p ON p.active_revision=m.revision_id
+        WHERE p.kind='post' AND p.content_id NOT IN (SELECT value::uuid FROM jsonb_array_elements_text({excluded}::jsonb))
+    ), ranked AS (
+        SELECT content_id,row_number() OVER(PARTITION BY root ORDER BY first_published_at DESC,content_id DESC) AS pos FROM members
     )
+    SELECT p.listing,p.archive_page FROM publication_content p JOIN
+      (SELECT DISTINCT content_id FROM ranked WHERE pos<={n}) hits USING(content_id)")
+       .select_as().await
 }
 
 // Only live owners sharing an old or new topic can depend on the change.
@@ -114,9 +142,9 @@ pub(super) async fn expand(
     terms: &terms::Projection,
     changes: &mut Vec<Change>,
     count: usize,
-) -> Result<bool> {
+) -> Result<Retained> {
     if plan.refresh_archives || plan.base.is_none() || changes.is_empty() {
-        return Ok(false);
+        return Ok(Retained::new());
     }
     let ids: BTreeSet<_> = changes
         .iter()
@@ -124,7 +152,7 @@ pub(super) async fn expand(
         .map(|c| c.content_id.clone())
         .collect();
     if ids.is_empty() {
-        return Ok(false);
+        return Ok(Retained::new());
     }
     let mut next = Vec::new();
     let mut keys = BTreeSet::new();
@@ -149,17 +177,9 @@ pub(super) async fn expand(
         keys.extend(topics(&row.listing).map(str::to_owned));
     }
     if keys.is_empty() {
-        return Ok(false);
+        return Ok(Retained::new());
     }
-    let queries = predicates(keys);
-    let rows: Vec<RetainedEntry> = db::query!(
-        conn,
-        "SELECT DISTINCT p.listing,p.archive_page
-       FROM jsonb_array_elements({queries}::jsonb) q JOIN publication_content p
-       ON (p.listing->'terms') @> q.value WHERE p.kind='post' AND p.active_revision IS NOT NULL"
-    )
-    .select_as()
-    .await?;
+    let rows = retained_topics(conn, &keys, None, &json!([]), i64::MAX).await?;
     next.extend(
         rows.iter()
             .map(|r| &r.listing)
@@ -168,7 +188,7 @@ pub(super) async fn expand(
     );
     let old = Index::new(rows.iter().map(|r| r.listing.clone()).collect(), count);
     let new = Index::new(next, count);
-    let start = changes.len();
+    let mut retained = Retained::new();
     for row in rows {
         let e = row.listing;
         if ids.contains(&e.content_id) {
@@ -180,6 +200,7 @@ pub(super) async fn expand(
                 .any(|v| ids.contains(&v.content_id))
         };
         if affected(&old) || affected(&new) {
+            retained.insert(e.content_id.clone(), e.clone());
             changes.push(Change {
                 content_id: e.content_id,
                 kind: e.kind,
@@ -193,14 +214,14 @@ pub(super) async fn expand(
         }
     }
     changes.sort_unstable_by(|a, b| a.content_id.cmp(&b.content_id));
-    Ok(changes.len() != start)
+    Ok(retained)
 }
 
 pub(super) async fn peers(
     plan: &Plan<'_>,
     terms: &terms::Projection,
     changes: &[Change],
-    selected: &Value,
+    retained: &Retained,
     images: &BTreeMap<MediaRef, Picture>,
     count: usize,
 ) -> Result<Index> {
@@ -214,28 +235,32 @@ pub(super) async fn peers(
         let labels = terms_for(&plan.binding, terms, c)?;
         if labels.iter().any(|t| t.direct) {
             keys.extend(labels.iter().filter(|t| t.direct).map(|t| t.id.clone()));
-            wanted.insert(&c.content_id, (c, labels));
+            if let Some(card) = retained.get(&c.content_id) {
+                cards.push(card.clone());
+            } else {
+                wanted.insert(&c.content_id, (c, labels));
+            }
         }
     }
     if keys.is_empty() {
         return Ok(Index::default());
     }
     let conn = plan.conn;
-    let queries = predicates(keys);
     let excluded = serde_json::to_value(changes.iter().map(|c| &c.content_id).collect::<Vec<_>>())?;
     let n = i64::try_from(count).unwrap_or(i64::MAX);
     if !plan.refresh_archives && plan.base.is_some() {
-        let rows:Vec<RetainedEntry>=db::query!(conn,"SELECT DISTINCT m.listing,m.archive_page
-          FROM jsonb_array_elements({queries}::jsonb) q CROSS JOIN LATERAL (
-             SELECT p.listing,p.archive_page FROM publication_content p
-             WHERE p.kind='post' AND p.active_revision IS NOT NULL AND (p.listing->'terms') @> q.value
-             AND p.content_id NOT IN (SELECT value::uuid FROM jsonb_array_elements_text({excluded}::jsonb))
-             ORDER BY p.first_published_at DESC,p.content_id DESC LIMIT {n}) m").select_as().await?;
+        let rows = retained_topics(conn, &keys, None, &excluded, n).await?;
         cards.extend(rows.into_iter().map(Entry::from));
     }
     // The first article may depend on the last. Stream the selected set once
     // for cards rather than retaining a site's worth of documents or HTML.
-    editorial::revision_query(conn, selected)
+    let selected = Value::Array(
+        wanted
+            .values()
+            .map(|(c, _)| json!({"content_id":c.content_id,"revision_id":c.revision_id}))
+            .collect(),
+    );
+    editorial::revision_query(conn, &selected)
         .each_as(|r: Revision| {
             let result = (|| -> Result<()> {
                 if let Some((change, labels)) = wanted.remove(&r.content_id) {
@@ -274,12 +299,16 @@ pub(super) async fn home(plan: &Plan<'_>, entries: &[Entry], excluded: &Value) -
                 term,
                 count,
                 offset,
-            } => (Some(("category", term)), count, offset),
+            } => (
+                Some(("category", crate::taxonomy::slug(term)?)),
+                count,
+                offset,
+            ),
             Section::Tag {
                 term,
                 count,
                 offset,
-            } => (Some(("tag", term)), count, offset),
+            } => (Some(("tag", crate::taxonomy::slug(term)?)), count, offset),
             Section::Selected { items } => {
                 let routes = items
                     .iter()
@@ -311,21 +340,22 @@ pub(super) async fn home(plan: &Plan<'_>, entries: &[Entry], excluded: &Value) -
         };
         let n =
             i64::try_from(count.unwrap_or(usize::MAX).saturating_add(*offset)).unwrap_or(i64::MAX);
-        let filter = term
-            .map(|(kind, slug)| json!([{"kind":kind,"slug":slug}]))
-            .unwrap_or_else(|| json!([]));
-        let rows:Vec<RetainedEntry>=db::query!(conn,"SELECT p.listing,p.archive_page FROM publication_content p
-            WHERE p.active_revision IS NOT NULL AND p.kind='post' AND (p.listing->'terms') @> {filter}::jsonb
-            AND p.content_id NOT IN (SELECT value::uuid FROM jsonb_array_elements_text({excluded}::jsonb))
-            ORDER BY p.first_published_at DESC,p.content_id DESC LIMIT {n}").select_as().await?;
-        let mut list = rows.into_iter().map(Entry::from).collect::<Vec<_>>();
+        let mut list = if let Some((kind, slug)) = &term {
+            retained_topics(conn, &BTreeSet::new(), Some((kind, slug)), excluded, n)
+                .await?
+                .into_iter()
+                .map(Entry::from)
+                .collect::<Vec<_>>()
+        } else {
+            super::latest_entries(conn, excluded, n).await?
+        };
         list.extend(
             entries
                 .iter()
                 .filter(|e| {
                     e.kind == "post"
-                        && term.is_none_or(|(kind, slug)| {
-                            e.terms.iter().any(|t| t.kind == kind && t.slug == *slug)
+                        && term.as_ref().is_none_or(|(kind, slug)| {
+                            e.terms.iter().any(|t| t.kind == *kind && t.slug == *slug)
                         })
                 })
                 .cloned(),
