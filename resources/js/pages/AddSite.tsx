@@ -33,7 +33,7 @@ function retained(key:string):Review|null {
   }catch{return null}
 }
 
-async function post({address,csrf}:Props,action:string,draft:object,signal?:AbortSignal) {
+export async function controlPost({address,csrf}:Pick<Props,'address'|'csrf'>,action:string,draft:object,signal?:AbortSignal) {
   const url=new URL(address)
   url.search=new URLSearchParams({action}).toString()
   const response=await fetch(url,{
@@ -112,7 +112,7 @@ export function AddSite(props:Props) {
     if(!open||review||options!==null)return
     const controller=new AbortController()
     const {signal}=controller
-    post(props,'site-create-options',{},signal).then(data=>{
+    controlPost(props,'site-create-options',{},signal).then(data=>{
       if(signal.aborted)return
       if(!Array.isArray(data.targets)||!data.targets.every(isTarget))throw new Error('site_targets')
       setOptions(data.targets.length?data.targets:'site_add_empty')
@@ -127,7 +127,7 @@ export function AddSite(props:Props) {
     setError('')
     try{
       const input:Input={site_id:target.site_id,public_url:url.trim(),management_url:management.trim(),preview_url:preview.trim()||null}
-      const value=await post(props,'site-create-review',input)
+      const value=await controlPost(props,'site-create-review',input)
       if(!isReview(value)||value.input.site_id!==input.site_id)throw new Error('site_review')
       setOptions(null)
       setReview(value)
@@ -145,7 +145,7 @@ export function AddSite(props:Props) {
     remember(review)
     const {input,review_digest}=review
     try{
-      const result=await post(props,'site-create',{input,review_digest})
+      const result=await controlPost(props,'site-create',{input,review_digest})
       if(result.registered!==true||result.site_id!==input.site_id)throw new Error('site_registration')
       remember(null)
       setOpen(false)

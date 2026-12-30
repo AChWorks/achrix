@@ -90,6 +90,8 @@ impl OriginClaims {
         Ok(Self { origin, claims })
     }
 
+    // Disabled bindings reserve the same paths. A sibling's availability
+    // alone must not invalidate this site's publication or reviewed routes.
     pub(crate) fn identity(&self) -> Result<String> {
         let mut fields = self
             .claims
@@ -103,7 +105,6 @@ impl OriginClaims {
                         Channel::Management => 1,
                         Channel::Preview => 2,
                     },
-                    c.enabled,
                 )
             })
             .collect::<Vec<_>>();
@@ -463,7 +464,8 @@ mod tests {
             root
         );
         inventory.claims[0].enabled = false;
-        assert_ne!(inventory.identity()?, initial);
+        // Delivery changes, but the nested reservation still excludes the parent.
+        assert_eq!(inventory.identity()?, initial);
         assert!(inventory.resolve("/news/story", Channel::Public)?.is_none());
         inventory.claims[0].enabled = true;
         assert_eq!(inventory.identity()?, initial);

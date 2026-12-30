@@ -16,7 +16,10 @@ use crate::{
     themes::{model, preview, store as themes},
 };
 use crate::{
-    admin::{access as admin, insights, inventory, onboarding, operations, overview, remote},
+    admin::{
+        access as admin, availability, insights, inventory, onboarding, operations, overview,
+        remote,
+    },
     editorial::access as content_ops,
     media::access as assets,
     publication::settings as public_settings,
@@ -688,6 +691,9 @@ operations! {
         site_inventory(inventory::Query)->inventory::Listing,"inventory:read",Read,"Search and sort active sites and their shared Control groups. Use group_id to filter and site_id to request one observation.";
         site_observation(inventory::Inspect)->insights::Observation,"inventory:read",Read,"Read current publication and work counts by active site_id. Set details=true for operational details. Missing observations are unknown.";
         site_group_save(inventory::Change)->inventory::Groups,"inventory:manage",Change,"Organize active sites in shared Control groups without changing access. For creation use a new id and null expected. Otherwise pass the exact observed group as expected. A null group deletes it.";
+        site_availability_list(availability::List)->availability::Listing,"sites:availability",Read,"List active, disabled and interrupted sites for explicit availability changes. An unfinished change must be resumed in its original direction.";
+        site_availability_review(availability::Review)->availability::Plan,"sites:availability",Read,"Review the site_id, desired enabled state, addresses, public delivery and schedule impact before confirmation.";
+        site_availability_apply(availability::Apply)->availability::Receipt,"sites:availability",Publish,"Confirm a reviewed disable or reactivation. Supply site_id, enabled, review_digest and confirm=true. Repeat exactly on uncertain delivery. Overdue posts need review.";
         site_create_options(onboarding::Options)->onboarding::Targets,"sites:create",Read,"List host-prepared site IDs with data and Media placement and publication configuration.";
         site_create_review(onboarding::Input)->onboarding::Review,"sites:create",Read,"Check the chosen site_id, public and management URLs and optional preview origin. Review the returned input and placement before registration.";
         site_create(onboarding::Apply)->onboarding::Created,"sites:create",Create,"Register a site in Control with the exact input and review_digest from site_create_review. Retry unchanged after an uncertain response. Registration does not configure ingress or certificates or imply public availability.";

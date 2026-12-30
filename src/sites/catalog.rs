@@ -11,6 +11,7 @@ pub struct Site {
     pub management_origin: String,
     pub management_base_path: String,
     pub enabled: bool,
+    pub availability_pending: Option<bool>,
     pub preview_origin: Option<String>,
 }
 
@@ -60,6 +61,7 @@ pub(crate) fn validate_claim(
         management_origin: management.origin().into(),
         management_base_path: management.base_path().into(),
         enabled: true,
+        availability_pending: None,
         preview_origin: preview
             .map(|binding| binding.origin().to_owned())
             .or_else(|| {
@@ -126,6 +128,7 @@ pub(crate) fn proposed_registration(
         management_base_path: management.base_path().into(),
         preview_origin: preview.map(|binding| binding.origin().into()),
         enabled: true,
+        availability_pending: None,
     });
     validate_inventory(topology, &proposed)?;
     Ok(proposed)
@@ -430,7 +433,7 @@ pub(crate) async fn verify_pool_available(
 }
 
 pub(crate) async fn all() -> Result<Vec<Site>> {
-    db::connection("control")?.query("SELECT id::text AS id, public_origin, public_base_path, management_origin, management_base_path, enabled, preview_origin FROM sites ORDER BY id").select_as().await
+    db::connection("control")?.query("SELECT id::text AS id, public_origin, public_base_path, management_origin, management_base_path, enabled, availability_pending, preview_origin FROM sites ORDER BY id").select_as().await
 }
 
 // Host-lifecycle registration only; not a site-user authorization or login
@@ -527,7 +530,7 @@ pub(crate) async fn register_checked(
         if current_epoch != observed_epoch {
             return Err(Error::msg("Control effective data placement changed during registration; review the retained placement"));
         }
-        let candidates:Vec<Site>=tx.query("SELECT id::text AS id, public_origin, public_base_path, management_origin, management_base_path, enabled, preview_origin FROM sites ORDER BY id").select_as().await?;
+        let candidates:Vec<Site>=tx.query("SELECT id::text AS id, public_origin, public_base_path, management_origin, management_base_path, enabled, availability_pending, preview_origin FROM sites ORDER BY id").select_as().await?;
         validate_claim(topology, &key, public, management, preview, &candidates)?;
         let current = find(&key).await?;
         if let Some(actor) = control_actor {
@@ -579,9 +582,9 @@ pub(crate) async fn register_checked(
         if let Some(origin)=&requested_preview{
             db::query!(tx,"UPDATE sites SET preview_origin={origin} WHERE id={key}::uuid AND preview_origin IS NULL").statement().await?;
         }
-        let observed:Vec<Site>=tx.query("SELECT id::text AS id, public_origin, public_base_path, management_origin, management_base_path, enabled, preview_origin FROM sites ORDER BY id").select_as().await?;
+        let observed:Vec<Site>=tx.query("SELECT id::text AS id, public_origin, public_base_path, management_origin, management_base_path, enabled, availability_pending, preview_origin FROM sites ORDER BY id").select_as().await?;
         validate_inventory(topology,&observed)?;
-        let actual: Site = db::query!(tx, "SELECT id::text AS id, public_origin, public_base_path, management_origin, management_base_path, enabled, preview_origin FROM sites WHERE id = {key}::uuid").select_one_as().await?.ok_or_else(|| Error::msg("Site catalog record missing"))?;
+        let actual: Site = db::query!(tx, "SELECT id::text AS id, public_origin, public_base_path, management_origin, management_base_path, enabled, availability_pending, preview_origin FROM sites WHERE id = {key}::uuid").select_one_as().await?.ok_or_else(|| Error::msg("Site catalog record missing"))?;
         if !actual.matches(public, management)? || requested_preview.as_ref().is_some_and(|origin|actual.preview_origin.as_ref()!=Some(origin)) {
             return Err(Error::msg("Site identity already registered with different origins or base paths; retained binding unchanged"));
         }
@@ -601,11 +604,11 @@ pub(crate) async fn setup_inventory(progress: &super::migrations::Progress) -> R
 // Catalog lookups never open a site database.
 pub async fn find(site_id: &str) -> Result<Option<Site>> {
     let id = parse_id(site_id)?.to_string();
-    db::query!(db::connection("control")?, "SELECT id::text AS id, public_origin, public_base_path, management_origin, management_base_path, enabled, preview_origin FROM sites WHERE id = {id}::uuid").select_one_as().await
+    db::query!(db::connection("control")?, "SELECT id::text AS id, public_origin, public_base_path, management_origin, management_base_path, enabled, availability_pending, preview_origin FROM sites WHERE id = {id}::uuid").select_one_as().await
 }
 
 pub(super) async fn at_origin(origin: &str) -> Result<Vec<Site>> {
-    db::query!(db::connection("control")?, "SELECT id::text AS id, public_origin, public_base_path, management_origin, management_base_path, enabled, preview_origin FROM sites WHERE public_origin = {origin} OR management_origin = {origin} OR preview_origin = {origin}").select_as().await
+    db::query!(db::connection("control")?, "SELECT id::text AS id, public_origin, public_base_path, management_origin, management_base_path, enabled, availability_pending, preview_origin FROM sites WHERE public_origin = {origin} OR management_origin = {origin} OR preview_origin = {origin}").select_as().await
 }
 
 // Validate exact ownership of the current catalog, including disabled
@@ -636,7 +639,7 @@ pub async fn verify_inventory(topology: &Topology) -> Result<()> {
 /// Authorized inventory; do not open every site's database to render it.
 pub async fn inventory(actor: &crate::accounts::Principal) -> Result<Vec<Site>> {
     crate::accounts::authorize_management(actor, Scope::Control).await?;
-    db::connection("control")?.query("SELECT id::text AS id, public_origin, public_base_path, management_origin, management_base_path, enabled, preview_origin FROM sites ORDER BY public_origin, public_base_path, id").select_as().await
+    db::connection("control")?.query("SELECT id::text AS id, public_origin, public_base_path, management_origin, management_base_path, enabled, availability_pending, preview_origin FROM sites ORDER BY public_origin, public_base_path, id").select_as().await
 }
 
 #[cfg(test)]
@@ -660,6 +663,7 @@ mod profile_tests {
                 management_origin: "https://admin.example.test".into(),
                 management_base_path: format!("/manage{i}"),
                 enabled: i % 2 == 0,
+                availability_pending: None,
                 preview_origin: Some(format!("https://preview{i}.example.test")),
             })
             .collect();

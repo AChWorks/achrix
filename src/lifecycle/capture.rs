@@ -198,6 +198,8 @@ fn publication_tar(root: &Path) -> Command {
             "--format=posix",
             "--anchored",
             "--exclude=./missing-paths.log",
+            // Availability belongs to the local Control registration.
+            "--exclude=./.achrix-disabled",
             "-czf",
             "-",
             "-C",

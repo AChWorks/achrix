@@ -2,6 +2,7 @@
 //! Native Inertia management surface at the verified binding address.
 //! Site context is never selected by a client-provided actor.
 mod assets;
+pub(crate) mod availability;
 mod avatars;
 mod connections;
 mod editorial;
@@ -109,6 +110,7 @@ struct SiteView {
     public_address: String,
     management_address: String,
     enabled: bool,
+    availability_pending: Option<bool>,
     manage_url: String,
 }
 fn site_view(site: catalog::Site, control: &Binding) -> Result<SiteView> {
@@ -118,6 +120,7 @@ fn site_view(site: catalog::Site, control: &Binding) -> Result<SiteView> {
         management_address: site.management_binding()?.address(),
         id: site.id,
         enabled: site.enabled,
+        availability_pending: site.availability_pending,
     })
 }
 
@@ -251,7 +254,12 @@ async fn post_dispatch(
         return connections::decide(&actor, &binding, &q, &request, &session).await;
     }
     if let Some(
-        action @ ("site-group-save" | "site-create-options" | "site-create-review" | "site-create"),
+        action @ ("site-group-save"
+        | "site-availability-review"
+        | "site-availability-apply"
+        | "site-create-options"
+        | "site-create-review"
+        | "site-create"),
     ) = q.action.as_deref()
     {
         if !current_management()?
@@ -264,6 +272,8 @@ async fn post_dispatch(
         sessions::renew_activity_only();
         return if action == "site-group-save" {
             inventory::post(&actor, &request).await
+        } else if action.starts_with("site-availability-") {
+            Box::pin(availability::post(&actor, action, &request)).await
         } else {
             Box::pin(onboarding::post(&actor, action, &request)).await
         };

@@ -312,6 +312,11 @@ pub(crate) const SCOPES: &[(&str, SiteCapability, &str)] = &[
         SiteCapability::CreateSite,
         "Review host-prepared storage and register new sites in Control",
     ),
+    (
+        "sites:availability",
+        SiteCapability::ManageAvailability,
+        "List, disable and reactivate sites, including public delivery",
+    ),
 ];
 
 pub(crate) fn scopes(
@@ -321,7 +326,8 @@ pub(crate) fn scopes(
         SiteCapability::AssociateIdentity => owner != Scope::Control,
         SiteCapability::ReadInventory
         | SiteCapability::ManageInventory
-        | SiteCapability::CreateSite => owner == Scope::Control,
+        | SiteCapability::CreateSite
+        | SiteCapability::ManageAvailability => owner == Scope::Control,
         _ => true,
     })
 }
@@ -1229,7 +1235,12 @@ fn interactive_scopes_are_the_unambiguous_requested_subset() {
     }
     assert!(offered_scope(Scope::Control, "content:read profile:associate", &allowed).is_err());
     assert!(offered_scope(site, "full", &[]).is_err());
-    for permission in ["inventory:read", "inventory:manage", "sites:create"] {
+    for permission in [
+        "inventory:read",
+        "inventory:manage",
+        "sites:create",
+        "sites:availability",
+    ] {
         assert!(!scopes(site).any(|s| s.0 == permission));
         assert!(offered_scope(site, permission, &[permission]).is_err());
         assert!(scopes(Scope::Control).any(|s| s.0 == permission));

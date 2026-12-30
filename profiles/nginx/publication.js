@@ -228,6 +228,12 @@ function serve(r) {
     if (key === null || key !== r.uri) return r.return(404);
     const root = r.variables.achrix_publication_root;
     try {
+        // Installation state is independent of the immutable generation.
+        // Check before any content, redirect, search, feed or validator.
+        if (fileExists(root + '/.achrix-disabled')) {
+            r.headersOut['Cache-Control'] = 'no-store';
+            return r.return(503);
+        }
         // Read the pointer exactly once. Native serving receives only the
         // immutable root identity, never a path through "current".
         let selected;

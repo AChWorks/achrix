@@ -114,9 +114,10 @@ pub(super) async fn run(
     let (candidate, op) =
         prepared_noop(app, site, active, generation, intent, actor_operation).await?;
     let exact = json!({"operation_id":op,"expected_intent":intent.to_string(),"expected_generation":generation,"expected_dependencies":before["dependency_digest"]});
-    // Simulate a change to the existing synthetic origin inventory between
-    // durable preparation and selection, through the owning Control lock.
-    let change = async |enabled: bool| -> Result<()> {
+    // A paused sibling retains its reservation. Model a separate, actual
+    // binding change between durable preparation and selection under the
+    // same Control lock and verify the reviewed dependency goes stale.
+    let change = async |enabled: bool, path: &str| -> Result<()> {
         app.scope(async || {
             let conn = db::connection("control")?;
             conn.transaction(async |tx| {
@@ -125,7 +126,7 @@ pub(super) async fn run(
                     .await?;
                 db::query!(
                     tx,
-                    "UPDATE sites SET enabled={enabled} WHERE id={SITE_B}::uuid"
+                    "UPDATE sites SET enabled={enabled},public_base_path={path} WHERE id={SITE_B}::uuid"
                 )
                 .statement()
                 .await?;
@@ -135,9 +136,14 @@ pub(super) async fn run(
         })
         .await
     };
-    change(false).await?;
+    change(false, "/news").await?;
+    assert_eq!(
+        review(app, session).await["dependency_digest"],
+        before["dependency_digest"]
+    );
+    change(false, "/news-rebound").await?;
     let result = editorial_action(app, A, session, "publication-apply", exact.clone()).await;
-    change(true).await?;
+    change(true, "/news").await?;
     result.assert_ok();
     assert_eq!(result.json()["state"], "stale");
     assert_eq!(result.json()["generation"], candidate);
@@ -156,12 +162,12 @@ pub(super) async fn run(
     // be rejected at admission, not merely during prepared reconciliation.
     let reviewed = review(app, session).await;
     let stale = json!({"operation_id":Uuid::new_v4().to_string(),"expected_intent":reviewed["intent_version"],"expected_generation":reviewed["active_generation"],"expected_dependencies":reviewed["dependency_digest"]});
-    change(false).await?;
+    change(true, "/news-rebound").await?;
     let changed = review(app, session).await;
     assert_ne!(changed["dependency_digest"], reviewed["dependency_digest"]);
     assert_eq!(changed["settings_pending"], false);
     let rejected = editorial_action(app, A, session, "publication-apply", stale.clone()).await;
-    change(true).await?;
+    change(true, "/news").await?;
     rejected.assert_ok();
     assert_eq!(rejected.json()["state"], "not_started");
     assert_eq!(tree.active()?, Some(active));

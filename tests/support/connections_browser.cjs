@@ -86,7 +86,7 @@ async function test(browser,network){
   }
   const beforeInventory='content:read draft:write media:manage content:publish theme:author theme:publish taxonomy:manage taxonomy:publish publication:manage locks:manage locks:recover media:read theme:archive accounts:manage settings:manage profile:manage connections:own connections:manage operations:read operations:run'
   const previousNetwork=beforeInventory+' inventory:read inventory:manage'
-  const full=network?previousNetwork+' sites:create':beforeInventory+' profile:associate'
+  const full=network?previousNetwork+' sites:create sites:availability':beforeInventory+' profile:associate'
   const registeredClient=client_id
   async function connect(channel,signIn,scope=full,credentials=false,choose,available=full,client_id=registeredClient){
     const resource=base+'/'+channel
@@ -96,7 +96,7 @@ async function test(browser,network){
     assert.equal(issuer.origin,host)
     const server=await get('/.well-known/oauth-authorization-server'+issuer.pathname)
     assert.equal(issuer.href,server.issuer)
-    for(const doc of [metadata,server])assert.equal(doc.scopes_supported.includes('sites:create'),network)
+    for(const doc of [metadata,server])for(const scope of ['sites:create','sites:availability'])assert.equal(doc.scopes_supported.includes(scope),network)
     const verifier=randomBytes(32).toString('base64url')
     const challenge=createHash('sha256').update(verifier).digest('base64url')
     const url=new URL(server.authorization_endpoint)
@@ -165,6 +165,9 @@ async function test(browser,network){
     console.log('PASS: MCP tool effects, OpenAPI scopes and connection capabilities')
     if(network){
       assert.ok(paths.sites_list)
+      assert.equal(hints('site_availability_review').readOnlyHint,true)
+      assert.equal(hints('site_availability_apply').destructiveHint,true)
+      assert.equal(hints('site_availability_apply').openWorldHint,true)
       assert.equal(hints('public_settings_reuse_review').readOnlyHint,true)
       assert.equal(hints('theme_copy').readOnlyHint,false)
       assert.ok(catalog.operations.includes('theme_copy')&&catalog.operations.includes('public_settings_reuse_review'))
@@ -187,7 +190,7 @@ async function test(browser,network){
       })
       assert.ok(invalid.isError)
     }else{
-      for(const name of ['sites_list','site_inventory','site_observation','site_group_save','site_create_options','site_create_review','site_create','theme_copy','public_settings_reuse_review']){
+      for(const name of ['sites_list','site_inventory','site_observation','site_group_save','site_create_options','site_create_review','site_create','site_availability_list','site_availability_review','site_availability_apply','theme_copy','public_settings_reuse_review']){
         assert.equal(paths[name],undefined)
         assert.ok(!catalog.operations.includes(name))
         const direct=await fetch(base+'/api/'+name,{method:'POST',headers:{authorization:'Bearer '+api,'content-type':'application/json'},body:'{}'})
@@ -278,6 +281,16 @@ async function test(browser,network){
     previewUrl=ticket.url
     assert.equal(new URL(previewUrl).origin,process.env.PREVIEW_URL)
     assert.equal((await fetch(previewUrl)).status,200)
+    if(network){
+      for(const enabled of [false,true]){
+        const input={site_id,enabled}
+        const plan=await (await request('site_availability_review',input)).json()
+        const reply=await request('site_availability_apply',{...input,review_digest:plan.review_digest,confirm:true})
+        assert.equal(reply.status,200)
+        assert.equal((await fetch(previewUrl)).status,enabled?200:404)
+      }
+      console.log('PASS: existing Preview suspended and restored with the same grant')
+    }
     console.log('PASS: Theme source, assets, history, receipts and grant-bound exact preview')
 
     const selected=network?'&site='+site_id:''
@@ -512,6 +525,7 @@ async function test(browser,network){
       await require('./control_inventory.cjs').onboarding(scoped)
       const sites=await require('./site_creation.cjs')(scoped)
       await require('./site_reuse.cjs')({...scoped,...sites,mcpClient})
+      await require('./site_availability.cjs')({...scoped,...sites,mcpClient,request})
     }finally{await client.close()}
   }else await require('./p3_admin.cjs').associate({page,base,button,connect,request})
   await context.close()
@@ -522,4 +536,4 @@ async function main(){
   const browser=await chromium.launch({args:['--ignore-certificate-errors-spki-list='+process.env.ACHRIX_TEST_CERT_SPKI]})
   try{await test(browser,true);await test(browser,false)}finally{await browser.close()}
 }
-main().catch(e=>{console.error(e.name, e.stack.split('\n').filter(l=>/site_reuse|site_creation|control_inventory|smart_media|chat_files|cimd|p3_|connections_browser|taxonomy_panel|taxonomy_connections|editorial_collaboration|editorial_bulk|editorial_connections|schedule_panel|schedule_connections|refresh.cjs/.test(l)).map(l=>l.split('/').pop()),String(e.message).split('\n')[0].replace(/\?.*/,'').slice(0,130));process.exitCode=1})
+main().catch(e=>{console.error(e.name, e.stack.split('\n').filter(l=>/site_availability|site_reuse|site_creation|control_inventory|smart_media|chat_files|cimd|p3_|connections_browser|taxonomy_panel|taxonomy_connections|editorial_collaboration|editorial_bulk|editorial_connections|schedule_panel|schedule_connections|refresh.cjs/.test(l)).map(l=>l.split('/').pop()),String(e.message).split('\n')[0].replace(/\?.*/,'').slice(0,130));process.exitCode=1})
