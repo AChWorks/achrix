@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: MPL-2.0
+import {ImageSettings} from '../components/image-settings'
 import {PostSchedule,PublicationLink} from '../components/post-schedule'
 import {PostTerms,AssignmentSummary} from '../components/post-terms'
 import {sameAssignments,type Assignment} from '../components/term-selection'
@@ -605,7 +606,7 @@ function PublicSettings({p,t,sessions}:SettingsProps){
   const recorded=view.selected_revision===view.active_revision
   return <div className="admin-card admin-settings">
     <div role="group" aria-label={t('settings')} className="admin-card-head admin-settings-groups">
-      {['general','navigation','discovery',...(sessions?['sessions']:[])].map(name=>
+      {['general','navigation','discovery','images',...(sessions?['sessions']:[])].map(name=>
         <button key={name} type="button" className="admin-button" aria-pressed={name===group}
           onClick={()=>setGroup(name)}>{t('settings_'+name)}</button>)}
     </div>
@@ -615,7 +616,8 @@ function PublicSettings({p,t,sessions}:SettingsProps){
       </p>}
       {sessions}
     </div>
-    <section hidden={group==='sessions'} className="admin-card-pad space-y-4">
+    <div hidden={group!=='images'}><ImageSettings active={group==='images'} ctx={ctx} t={t}/></div>
+    <section hidden={group==='sessions'||group==='images'} className="admin-card-pad space-y-4">
       <div className="admin-editor-actions">
         <h2 className="text-lg font-semibold">{t('public_settings')}</h2>
         <div className="flex flex-wrap gap-2">

@@ -464,6 +464,17 @@ class FullUninstallTests(unittest.TestCase):
         gid = media.stat().st_gid
         self.state["runtime_identity"] = [uid, gid]
         media.chmod(0o775)
+        pending = media / ".optimization-pending"
+        pending.touch()
+        if os.getuid() == 0:
+            os.chown(pending, uid, -1)
+        reviewed = installer.runtime_inventory(self.state, uid)
+        self.assertIn(str(pending), reviewed)
+        pending.write_bytes(b"unknown")
+        with self.assertRaisesRegex(installer.InstallError, "Invalid Media optimization marker"):
+            installer.runtime_inventory(self.state, uid, reviewed=reviewed)
+        self.assertEqual(pending.read_bytes(), b"unknown")
+        pending.unlink()
         self.assertIn(str(media), installer.runtime_inventory(self.state, uid))
         for parent, child, group in ((0o750, 0o775, gid), (0o700, 0o777, gid), (0o700, 0o775, gid + 1)):
             site.chmod(parent)

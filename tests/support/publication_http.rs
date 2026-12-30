@@ -237,13 +237,32 @@ fn native_generation_bound_gzip() -> laravel::Result<()> {
         .into_bytes();
     let svg_source = work.path().join("source.svg");
     fs::write(&svg_source, &svg)?;
-    let digest = Sha256::digest(&svg)
-        .iter()
-        .map(|b| format!("{b:02x}"))
-        .collect::<String>();
+    let digest = |bytes: &[u8]| {
+        Sha256::digest(bytes)
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect::<String>()
+    };
+    // The adapter serves opaque verified bytes by the immutable record type.
+    // Use extensionless routes so suffix sniffing cannot satisfy this check.
+    let opaque = |format: &'static str, bytes: &[u8]| -> laravel::Result<Artifact> {
+        let path = work.path().join(format);
+        fs::write(&path, bytes)?;
+        Ok(Artifact::Image {
+            path,
+            format,
+            digest: digest(bytes),
+            bytes: bytes.len() as i64,
+        })
+    };
+    let webp = b"RIFF\x04\x00\x00\x00WEBP";
+    let avif = b"\x00\x00\x00\x10ftypavif\x00\x00\x00\x00";
     let first = tree.stage(
         None,
         BTreeMap::from([
+            ("/photo-a".into(), opaque("avif", avif)?),
+            ("/photo-b".into(), opaque("webp", webp)?),
+            ("/vector".into(), opaque("svg", &svg)?),
             ("/article".into(), Artifact::Html(original.clone())),
             ("/tiny".into(), Artifact::Text(b"tiny".to_vec())),
             (
@@ -252,7 +271,7 @@ fn native_generation_bound_gzip() -> laravel::Result<()> {
                     path: svg_source,
                     kind: AssetKind::Svg,
                     policy: Some("default-src 'none';".into()),
-                    digest,
+                    digest: digest(&svg),
                     bytes: svg.len() as i64,
                 },
             ),
@@ -324,6 +343,23 @@ fn native_generation_bound_gzip() -> laravel::Result<()> {
         let r = public.request("/tiny", &["--header", "Accept-Encoding: gzip"]);
         assert_eq!(r.body, b"tiny");
         assert_eq!(r.header("content-encoding"), None);
+        for (route, mime, bytes) in [
+            ("/photo-a", "image/avif", avif.as_slice()),
+            ("/photo-b", "image/webp", webp.as_slice()),
+            ("/vector", "image/svg+xml", svg.as_slice()),
+        ] {
+            let image = public.request(route, &[]);
+            assert_eq!(image.status, 200);
+            assert_eq!(image.header("content-type"), Some(mime));
+            assert_eq!(image.header("x-content-type-options"), Some("nosniff"));
+            assert_eq!(image.body, bytes);
+            if route == "/vector" {
+                let policy = image.header("content-security-policy").unwrap();
+                assert!(policy.starts_with("default-src 'none';") && policy.contains("sandbox"));
+            } else {
+                assert_eq!(image.header("content-security-policy"), None);
+            }
+        }
         let r = public.request("/icon.svg", &["--header", "Accept-Encoding: gzip"]);
         assert_eq!(
             r.header("content-security-policy"),

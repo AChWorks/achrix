@@ -270,7 +270,13 @@ async function checkManagementBrowser(page, context, { management, control, publ
     check(await pendingCount()===0&&await countAccount(localName)===0,"Known mismatch must not create or remain uncertain");
     await fillPassword("local-create",localPassword);
     const localId=await interrupted("create-local",local,"Create account");
+    // A background library refresh must not consume the flash notice
+    // meant for the next page after a committed POST lost its redirect.
+    const refreshed=await page.request.get(a+"?action=media-list");
+    check(refreshed.status()===200,"Background Media list");
+    await refreshed.dispose();
     await remount(local);
+    await page.getByRole("status").filter({hasText:"Account or identity created."}).waitFor();
     check(await page.locator("#local-create-login").inputValue()===localName,"Local intent restored");
     check(await page.locator("#local-create-password").inputValue()===""&&await page.locator("#local-create-confirm").inputValue()==="","No recovered plaintext password");
     check(await countAccount(localName)===1,"Committed local account visible after lost acknowledgement");
@@ -955,6 +961,17 @@ async function checkEditorialBrowser(page, context) {
     const uploadedHeading=page.getByRole("heading",{name:"editorial-browser-fixture.png",exact:true});
     await uploadedHeading.waitFor();
     await page.waitForFunction(()=>document.activeElement?.matches("h2")&&document.activeElement.textContent==="editorial-browser-fixture.png");
+    // The fallback is immediately usable. Let the independent encoder finish
+    // before comparing the entire history across a failed preview request.
+    const mediaDetail=page.locator("section").filter({has:uploadedHeading}).last();
+    const prepared=mediaDetail.getByText("Ready",{exact:true});
+    await prepared.waitFor();
+    await mediaDetail.getByText(/^Prepared files/).waitFor();
+    const regenerated=page.waitForResponse(r=>new URL(r.url()).searchParams.get("action")==="media-regenerate"&&r.ok());
+    await mediaDetail.getByRole("button",{name:"Regenerate",exact:true}).click();
+    await regenerated;
+    await mediaDetail.getByText("Optimizing",{exact:true}).waitFor();
+    await prepared.waitFor();
     const originalDownload=await link("Download private original").getAttribute("href");
     const uploadedCard=page.getByRole("article",{name:"editorial-browser-fixture.png",exact:true});
     await recoverPreview(uploadedCard,originalDownload,"library",()=>button("Back to Media").click());
@@ -1214,6 +1231,10 @@ async function checkEditorialBrowser(page, context) {
     check(JSON.stringify(JSON.parse((await retry).postDataJSON().draft_json))===JSON.stringify(exactApply),"Publication remount must retry the exact request");
     await status("Generation activation confirmed.");
     check(await page.evaluate(()=>!Object.keys(sessionStorage).some(k=>k.startsWith('["achrix.publication",'))),"Terminal receipt cleared only the scoped publication intent");
+    // The receipt precedes the final status read. Confirm the live
+    // revision and completion of the guarded publish action before leaving.
+    await actions.getByText("Published",{exact:true}).waitFor();
+    await button("Update").waitFor();
     console.log("PASS: direct Publish/Update, queued sibling isolation, reviewed batch and exact retry");
     await link("Posts").click();
     await page.getByRole("link",{name:"Browser editorial fixture",exact:true}).waitFor();

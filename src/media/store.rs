@@ -31,6 +31,13 @@ use std::{
 };
 use uuid::Uuid;
 
+#[derive(schemars::JsonSchema, Debug, Deserialize, Serialize)]
+pub struct Output {
+    pub format: String,
+    pub width: i32,
+    pub height: i32,
+    pub byte_count: i64,
+}
 #[derive(schemars::JsonSchema, Debug, db::FromRow, Serialize)]
 pub struct MediaItem {
     pub media_id: String,
@@ -40,6 +47,11 @@ pub struct MediaItem {
     pub byte_count: i64,
     pub created_at: String,
     pub processing_error: Option<String>,
+    pub optimizing: bool,
+    pub optimization_failed: bool,
+    #[db(json)]
+    pub outputs: Vec<Output>,
+
     pub width: Option<i32>,
     pub height: Option<i32>,
 }
@@ -72,6 +84,10 @@ pub(crate) struct Representation {
     pub height: i32,
 }
 
+mod optimize;
+pub(crate) use optimize::{
+    ImageSet, ProfileRead, ProfileView, ProfileWrite, publication_images, regenerate, start,
+};
 fn id(value: &str) -> Result<String> {
     Ok(parse_id(value)
         .map_err(|_| editorial::invalid("invalid_media_identity"))?
@@ -262,13 +278,13 @@ fn admit(
 }
 // The filename is descriptive metadata, never a storage path or asset key.
 fn consistent_filename(name: &str, format: Format) -> String {
-    let suffix = match format {
-        Format::Png => "png",
-        Format::Jpeg => "jpg",
+    let suffix = if format == Format::Jpeg {
+        "jpg"
+    } else {
+        format.name()
     };
-    if name.rsplit_once('.').is_some_and(|(_, ext)| match format {
-        Format::Png => ext.eq_ignore_ascii_case("png"),
-        Format::Jpeg => ext.eq_ignore_ascii_case("jpg") || ext.eq_ignore_ascii_case("jpeg"),
+    if name.rsplit_once('.').is_some_and(|(_, ext)| {
+        ext.eq_ignore_ascii_case(suffix) || ext.eq_ignore_ascii_case(format.name())
     }) {
         return name.to_owned();
     }
@@ -319,7 +335,8 @@ async fn prepared(conn: &db::Connection, source: &str) -> Result<Option<Prepared
     db::query!(conn,"SELECT digest,byte_count,width,height FROM media_representations WHERE source_id={source}::uuid AND profile={REPRESENTATION_PROFILE}").select_one_as().await
 }
 async fn item(conn: &db::Connection, media: &str, source: &str) -> Result<MediaItem> {
-    db::query!(conn,"SELECT s.media_id::text AS media_id,s.id::text AS source_id,s.filename,s.format,s.byte_count,s.created_at::text AS created_at,s.processing_error,r.width,r.height FROM media_sources s LEFT JOIN media_representations r ON r.source_id=s.id AND r.profile={REPRESENTATION_PROFILE} WHERE s.media_id={media}::uuid AND s.id={source}::uuid").select_one_as().await?.ok_or_else(||laravel::abort(404))
+    db::query!(conn,"SELECT s.media_id::text AS media_id,s.id::text AS source_id,s.filename,s.format,s.byte_count,s.created_at::text AS created_at,s.processing_error,s.optimization_request IS NOT NULL AS optimizing,s.optimization_failed,
+        (SELECT COALESCE(jsonb_agg(jsonb_build_object('format',v.format,'width',v.width,'height',v.height,'byte_count',v.byte_count) ORDER BY v.width,v.format),'[]'::jsonb) FROM media_representations v WHERE v.source_id=s.id) AS outputs,r.width,r.height FROM media_sources s LEFT JOIN media_representations r ON r.source_id=s.id AND r.profile={REPRESENTATION_PROFILE} WHERE s.media_id={media}::uuid AND s.id={source}::uuid").select_one_as().await?.ok_or_else(||laravel::abort(404))
 }
 
 pub(crate) enum Upload {
@@ -412,13 +429,17 @@ pub(crate) async fn upload_source(
     .await??;
     let staged = incoming.path().join("original");
     let path = staged.clone();
-    let (incoming, recognized, digest, byte_count) = task::spawn_blocking(move || -> Result<_> {
-        let format =
-            codec::recognize(&path).map_err(|_| editorial::invalid("unsupported_media_format"))?;
-        let (digest, bytes) = digest_file(&path)?;
-        Ok((incoming, format, digest, bytes))
-    })
-    .await??;
+    // Recognition may parse a complete XML tree. Carry both the shared
+    // work permit and the staging lease into the blocking task.
+    let work = crate::execution::acquire(site, "media").await;
+    let (incoming, recognized, digest, byte_count) = work
+        .run(move || -> Result<_> {
+            let format = codec::recognize(&path)
+                .map_err(|_| editorial::invalid("unsupported_media_format"))?;
+            let (digest, bytes) = digest_file(&path)?;
+            Ok((incoming, format, digest, bytes))
+        })
+        .await??;
     let filename = if explicit_name {
         consistent_filename(&filename, recognized)
     } else {
@@ -518,7 +539,11 @@ pub async fn prepare(
     if let Some(existing) = existing {
         verified_file(
             &root,
-            &representation_key(&original.source_id, &original.format, &existing.digest)?,
+            &representation_key(
+                &original.source_id,
+                format(&original.format)?.fallback().name(),
+                &existing.digest,
+            )?,
         )?;
         authorize_preparation(actor, site).await?;
         return conn
@@ -555,8 +580,11 @@ pub async fn prepare(
                     return Err(Error::msg("Retained original digest mismatch"));
                 }
                 if let Some(reusable) = reusable {
-                    let key =
-                        representation_key(&reusable.source_id, format.name(), &reusable.digest)?;
+                    let key = representation_key(
+                        &reusable.source_id,
+                        format.fallback().name(),
+                        &reusable.digest,
+                    )?;
                     let ready = Prepared {
                         digest: reusable.digest,
                         byte_count: reusable.byte_count,
@@ -591,31 +619,48 @@ pub async fn prepare(
         if prepared(conn,&revision).await?.is_some(){return Ok(());}
         match result{
             Ok((ref ready,ref reusable))=>{
-                let digest=&ready.digest;let count=ready.byte_count;let format=&original.format;
+                let digest=&ready.digest;let count=ready.byte_count;let format=format.fallback().name();
                 let key=representation_key(&original.source_id,format,digest)?;
                 if let Some(candidate)=reusable {
                     reuse_existing(domain,&root,candidate,&key,digest,count)?;
                 } else {
-                    let duplicate:Option<String>=db::query!(tx,"SELECT r.source_id::text FROM media_representations r JOIN media_sources s ON s.id=r.source_id WHERE r.profile={REPRESENTATION_PROFILE} AND r.digest={digest} AND r.byte_count={count} AND s.format={format} LIMIT 1").scalar().await?;
+                    let duplicate:Option<String>=db::query!(tx,"SELECT r.source_id::text FROM media_representations r WHERE r.profile={REPRESENTATION_PROFILE} AND r.digest={digest} AND r.byte_count={count} AND r.format={format} LIMIT 1").scalar().await?;
                     let candidate=duplicate.as_deref().map(|id| representation_key(id,format,digest)).transpose()?;
                     reuse_bytes(domain,&root,candidate,&output,&key,digest,count)?;
                 }
                 let digest=&ready.digest;let count=ready.byte_count;let width=ready.width;let height=ready.height;
-                db::query!(tx,"INSERT INTO media_representations(source_id,profile,digest,byte_count,width,height) VALUES({revision}::uuid,{REPRESENTATION_PROFILE},{digest},{count},{width},{height})").statement().await?;
-                db::query!(tx,"UPDATE media_sources SET processing_error=NULL WHERE id={revision}::uuid").statement().await?;
+                db::query!(tx,"INSERT INTO media_representations(source_id,profile,format,digest,byte_count,width,height) VALUES({revision}::uuid,{REPRESENTATION_PROFILE},{format},{digest},{count},{width},{height})").statement().await?;
+                if format!="svg" {optimize::mark(&root)?;}
+                db::query!(tx,"UPDATE media_sources SET processing_error=NULL,optimization_request=CASE WHEN format='svg' THEN NULL ELSE gen_random_uuid() END WHERE id={revision}::uuid").statement().await?;
             }
             Err(ref e)=>{
                 // The source remains available for inspection/retry. Keep a
                 // useful protected diagnostic, never expose raw image metadata.
-                eprintln!("Media representation preparation failed: site={site} source={revision} error={e}");
-                db::query!(tx,"UPDATE media_sources SET processing_error='media_processing_failed' WHERE id={revision}::uuid").statement().await?;
+                let code=if format==Format::Svg {"media_svg_unavailable"} else if e.to_string().to_ascii_lowercase().contains("animated") {"media_animation_unavailable"} else {"media_processing_failed"};
+                eprintln!("Media representation preparation failed: site={site} source={revision} code={code}");
+                db::query!(tx,"UPDATE media_sources SET processing_error={code} WHERE id={revision}::uuid").statement().await?;
             }
         }
         Ok(())
     }).await?;
+    optimize::wake(site);
     authorize_preparation(actor, site).await?;
     conn.read(async |conn| item(conn, &media, &revision).await)
         .await
+}
+
+pub(crate) async fn status(
+    actor: &Principal,
+    site: Uuid,
+    media: &str,
+    source: &str,
+) -> Result<MediaItem> {
+    let media = id(media)?;
+    let source = id(source)?;
+    accounts::read_site(actor, site, SiteCapability::ManageMedia, async |conn| {
+        item(conn, &media, &source).await
+    })
+    .await
 }
 
 pub async fn list(
@@ -638,9 +683,11 @@ pub async fn list(
         {
             return Err(editorial::invalid("invalid_media_cursor"));
         }
-        db::query!(conn,"SELECT a.id::text AS media_id,s.id::text AS source_id,s.filename,s.format,s.byte_count,s.created_at::text AS created_at,s.processing_error,r.width,r.height FROM media_assets a JOIN media_sources s ON s.id=a.head_revision LEFT JOIN media_representations r ON r.source_id=s.id AND r.profile={REPRESENTATION_PROFILE} WHERE (a.created_at,a.id)<(SELECT created_at,id FROM media_assets WHERE id={cursor}::uuid) ORDER BY a.created_at DESC,a.id DESC LIMIT {fetch}").select_as().await?
+        db::query!(conn,"SELECT a.id::text AS media_id,s.id::text AS source_id,s.filename,s.format,s.byte_count,s.created_at::text AS created_at,s.processing_error,s.optimization_request IS NOT NULL AS optimizing,s.optimization_failed,
+        (SELECT COALESCE(jsonb_agg(jsonb_build_object('format',v.format,'width',v.width,'height',v.height,'byte_count',v.byte_count) ORDER BY v.width,v.format),'[]'::jsonb) FROM media_representations v WHERE v.source_id=s.id) AS outputs,r.width,r.height FROM media_assets a JOIN media_sources s ON s.id=a.head_revision LEFT JOIN media_representations r ON r.source_id=s.id AND r.profile={REPRESENTATION_PROFILE} WHERE (a.created_at,a.id)<(SELECT created_at,id FROM media_assets WHERE id={cursor}::uuid) ORDER BY a.created_at DESC,a.id DESC LIMIT {fetch}").select_as().await?
     } else {
-        db::query!(conn,"SELECT a.id::text AS media_id,s.id::text AS source_id,s.filename,s.format,s.byte_count,s.created_at::text AS created_at,s.processing_error,r.width,r.height FROM media_assets a JOIN media_sources s ON s.id=a.head_revision LEFT JOIN media_representations r ON r.source_id=s.id AND r.profile={REPRESENTATION_PROFILE} ORDER BY a.created_at DESC,a.id DESC LIMIT {fetch}").select_as().await?
+        db::query!(conn,"SELECT a.id::text AS media_id,s.id::text AS source_id,s.filename,s.format,s.byte_count,s.created_at::text AS created_at,s.processing_error,s.optimization_request IS NOT NULL AS optimizing,s.optimization_failed,
+        (SELECT COALESCE(jsonb_agg(jsonb_build_object('format',v.format,'width',v.width,'height',v.height,'byte_count',v.byte_count) ORDER BY v.width,v.format),'[]'::jsonb) FROM media_representations v WHERE v.source_id=s.id) AS outputs,r.width,r.height FROM media_assets a JOIN media_sources s ON s.id=a.head_revision LEFT JOIN media_representations r ON r.source_id=s.id AND r.profile={REPRESENTATION_PROFILE} ORDER BY a.created_at DESC,a.id DESC LIMIT {fetch}").select_as().await?
     };
     Ok(editorial::page(rows, size, |r| &r.media_id))
     }).await
@@ -673,7 +720,8 @@ pub async fn history(
         source(conn, &media, after).await?;
     }
     let fetch = editorial::page_fetch(size)?;
-    let rows:Vec<MediaItem>=db::query!(conn,"SELECT s.media_id::text AS media_id,s.id::text AS source_id,s.filename,s.format,s.byte_count,s.created_at::text AS created_at,s.processing_error,r.width,r.height FROM media_sources s LEFT JOIN media_representations r ON r.source_id=s.id AND r.profile={REPRESENTATION_PROFILE} WHERE s.media_id={media}::uuid AND ({after}::uuid IS NULL OR (s.created_at,s.id)<(SELECT created_at,id FROM media_sources WHERE id={after}::uuid)) ORDER BY s.created_at DESC,s.id DESC LIMIT {fetch}").select_as().await?;
+    let rows:Vec<MediaItem>=db::query!(conn,"SELECT s.media_id::text AS media_id,s.id::text AS source_id,s.filename,s.format,s.byte_count,s.created_at::text AS created_at,s.processing_error,s.optimization_request IS NOT NULL AS optimizing,s.optimization_failed,
+        (SELECT COALESCE(jsonb_agg(jsonb_build_object('format',v.format,'width',v.width,'height',v.height,'byte_count',v.byte_count) ORDER BY v.width,v.format),'[]'::jsonb) FROM media_representations v WHERE v.source_id=s.id) AS outputs,r.width,r.height FROM media_sources s LEFT JOIN media_representations r ON r.source_id=s.id AND r.profile={REPRESENTATION_PROFILE} WHERE s.media_id={media}::uuid AND ({after}::uuid IS NULL OR (s.created_at,s.id)<(SELECT created_at,id FROM media_sources WHERE id={after}::uuid)) ORDER BY s.created_at DESC,s.id DESC LIMIT {fetch}").select_as().await?;
     Ok(MediaHistory {
         head_revision,
         versions: editorial::page(rows, size, |r| &r.source_id),
@@ -690,7 +738,8 @@ pub async fn ready_list(
     accounts::read_site(actor, site, SiteCapability::ReadMedia, async |conn| {
     let after = after.map(id).transpose()?;
     let fetch = editorial::page_fetch(size)?;
-    let rows:Vec<MediaItem>=db::query!(conn,"SELECT s.media_id::text AS media_id,s.id::text AS source_id,s.filename,s.format,s.byte_count,s.created_at::text AS created_at,s.processing_error,s.width,s.height FROM media_assets a JOIN LATERAL (SELECT s.*,r.width,r.height FROM media_sources s JOIN media_representations r ON r.source_id=s.id AND r.profile={REPRESENTATION_PROFILE} WHERE s.media_id=a.id ORDER BY s.created_at DESC,s.id DESC LIMIT 1) s ON true WHERE ({after}::uuid IS NULL OR (a.created_at,a.id)<(SELECT created_at,id FROM media_assets WHERE id={after}::uuid)) ORDER BY a.created_at DESC,a.id DESC LIMIT {fetch}").select_as().await?;
+    let rows:Vec<MediaItem>=db::query!(conn,"SELECT s.media_id::text AS media_id,s.id::text AS source_id,s.filename,s.format,s.byte_count,s.created_at::text AS created_at,s.processing_error,s.optimization_request IS NOT NULL AS optimizing,s.optimization_failed,
+        (SELECT COALESCE(jsonb_agg(jsonb_build_object('format',v.format,'width',v.width,'height',v.height,'byte_count',v.byte_count) ORDER BY v.width,v.format),'[]'::jsonb) FROM media_representations v WHERE v.source_id=s.id) AS outputs,s.width,s.height FROM media_assets a JOIN LATERAL (SELECT s.*,r.width,r.height FROM media_sources s JOIN media_representations r ON r.source_id=s.id AND r.profile={REPRESENTATION_PROFILE} WHERE s.media_id=a.id ORDER BY s.created_at DESC,s.id DESC LIMIT 1) s ON true WHERE ({after}::uuid IS NULL OR (a.created_at,a.id)<(SELECT created_at,id FROM media_assets WHERE id={after}::uuid)) ORDER BY a.created_at DESC,a.id DESC LIMIT {fetch}").select_as().await?;
     Ok(editorial::page(rows, size, |r| &r.media_id))
     }).await
 }
@@ -822,10 +871,10 @@ pub(crate) async fn representations(
         height: Option<i32>,
     }
     let wanted = serde_json::to_value(references)?;
-    let rows:Vec<Row>=db::query!(conn,r#"SELECT s.media_id::text AS media_id,s.id::text AS source_revision,s.format,r.digest,r.byte_count,r.width,r.height
+    let rows:Vec<Row>=db::query!(conn,r#"SELECT s.media_id::text AS media_id,s.id::text AS source_revision,COALESCE(r.format,s.format) AS format,r.digest,r.byte_count,r.width,r.height
         FROM jsonb_to_recordset({wanted}::jsonb) AS wanted("mediaId" uuid,"sourceRevision" uuid)
         CROSS JOIN LATERAL (SELECT s.media_id,s.id,s.format FROM media_sources s WHERE s.media_id=wanted."mediaId" AND s.id=wanted."sourceRevision" OFFSET 0) s
-        LEFT JOIN LATERAL (SELECT r.digest,r.byte_count,r.width,r.height FROM media_representations r WHERE r.source_id=s.id AND r.profile={REPRESENTATION_PROFILE} OFFSET 0) r ON true"#).select_as().await?;
+        LEFT JOIN LATERAL (SELECT r.format,r.digest,r.byte_count,r.width,r.height FROM media_representations r WHERE r.source_id=s.id AND r.profile={REPRESENTATION_PROFILE} OFFSET 0) r ON true"#).select_as().await?;
     if rows.len() != references.len() {
         return Err(laravel::abort(404));
     }

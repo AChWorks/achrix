@@ -10,6 +10,8 @@ const css=Object.values(manifest).find(asset=>asset.file.endsWith('.css')).file
 const management='https://admin.test/manage'
 const public_address='https://site.test/blog'
 const ctx={management_address:management,public_address,actor_key:'actor',site:'site',can_read:true,can_edit:true,can_media:true,can_theme:true,can_publish:true}
+const readyImage=(width,height,byte_count)=>({width,height,byte_count,optimizing:false,optimization_failed:false,
+  processing_error:null,outputs:[{format:'png',width,height,byte_count}]})
 const empty={items:[],next:null}
 const row={id:'post',title:'A saved post',route:'/one',kind:'post',head_revision:'head',active_revision:null,intended_revision:null,modified_at:'2026-01-01'}
 const robots={origin:public_address,base_path:'/blog',excluded_bindings:[],opt_out_agents:[]}
@@ -63,7 +65,7 @@ async function run(browser){
     }
     if(action==='media-upload'){
       const data=await new Response(req.postDataBuffer(),{headers:{'Content-Type':req.headers()['content-type']}}).formData()
-      uploaded={media_id:data.get('media_id'),source_id:data.get('source_id'),filename:data.get('filename'),format:'png',width:1,height:1}
+      uploaded={media_id:data.get('media_id'),source_id:data.get('source_id'),filename:data.get('filename'),format:'png',...readyImage(1,1,42)}
       if(uploadState==='delayed'||uploadState==='conflict'){
         await new Promise(resolve=>{releaseUpload=resolve;signalUpload()})
         if(uploadState==='conflict'){
@@ -73,7 +75,7 @@ async function run(browser){
         }
         return route.abort()
       }
-      if(uploadState==='failed')return route.fulfill({json:{...uploaded,width:null,height:null,processing_error:'media_processing_failed'}})
+      if(uploadState==='failed')return route.fulfill({json:{...uploaded,width:null,height:null,outputs:[],processing_error:'media_processing_failed'}})
       if(uploadState==='uncertain'){
         retained=uploaded
         uploadState='retry'
@@ -192,7 +194,8 @@ async function run(browser){
       }
       if(screen==='settings'){
         const buttons=await page.locator('.admin-settings-groups button').evaluateAll(items=>items.map(el=>el.offsetTop))
-        assert.ok(buttons.length===4&&buttons[0]===buttons[1]&&buttons[1]<buttons[2]&&buttons[2]===buttons[3])
+        assert.ok(buttons.length===5&&buttons[0]===buttons[1]&&buttons[1]<buttons[2]&&buttons[2]===buttons[3]&&buttons[3]<buttons[4])
+        assert.equal(await page.locator('.admin-settings-groups button').nth(3).textContent(),locale==='fa'?'تصاویر':'Images')
       }
       if(screen==='sites'){
         assert.equal(await page.locator('button.admin-site').count(),0,'Single site has no dropdown')
@@ -247,7 +250,7 @@ async function run(browser){
         assert.equal(await page.locator('dialog details').textContent(),ids)
         await page.keyboard.press('Escape')
         // A rejected version must never be submitted as a version of another asset.
-        current.media_rows={items:['A','B'].map(id=>({media_id:id,source_id:id+'-head',filename:id+'.png',format:'png',width:1,height:1,byte_count:10})),next:null}
+        current.media_rows={items:['A','B'].map(id=>({media_id:id,source_id:id+'-head',filename:id+'.png',format:'png',...readyImage(1,1,10)})),next:null}
         await page.reload()
         const manage=page.getByRole('button',{name:locale==='fa'?'مدیریت':'Manage',exact:true})
         const add=page.getByRole('button',{name:locale==='fa'?'بارگذاری تصویر':'Upload image',exact:true})
@@ -437,7 +440,7 @@ async function run(browser){
     assert.equal(await page.locator('.admin-editor-details img').count(),0)
     const image={media_id:'a',source_id:'v1',format:'png',filename:'a.png',byte_count:1024}
     current={...props('media',locale),media_rows:{...empty,items:[
-      {...image,width:12,height:10},{...image,media_id:'b',filename:'b.png',processing_error:'media_preparation_failed'},
+      {...image,...readyImage(12,10,1024)},{...image,media_id:'b',filename:'b.png',width:null,height:null,optimizing:false,optimization_failed:false,outputs:[],processing_error:'media_processing_failed'},
     ]}}
     await page.goto(management+'?view=media')
     await page.locator('.admin-asset img').waitFor()

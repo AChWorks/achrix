@@ -60,5 +60,53 @@
       "source_url": "https://www.mozilla.org/media/MPL/2.0/index.815ca599c9df.txt",
       "sha256": "fab3dd6bdab226f1c08630b1dd917e11fcb4ec5e1e020e2c16f83a0a13863e85"
     }
+  ],
+  "cargo:atomig-macro@0.4.0": [
+    {
+      "path": "LICENSE-MIT",
+      "source_url": "https://raw.githubusercontent.com/LukasKalbertodt/atomig/abd42e50a6a1b0615505189a780fcb5da19d7385/LICENSE-MIT",
+      "sha256": "6f54826bbf67526f2d41937c1904ae2de63ef5707b80c68deadbf073b5669c40"
+    },
+    {
+      "path": "LICENSE-APACHE",
+      "source_url": "https://raw.githubusercontent.com/LukasKalbertodt/atomig/abd42e50a6a1b0615505189a780fcb5da19d7385/LICENSE-APACHE",
+      "sha256": "8173d5c29b4f956d532781d2b86e4e30f83e6b7878dce18c919451d6ba707c90"
+    }
+  ],
+  "cargo:enough@0.4.5": [
+    {
+      "path": "LICENSE-MIT",
+      "source_url": "https://raw.githubusercontent.com/imazen/enough/ca2a13c48e270aba990b11d96879b7774d799c92/LICENSE-MIT",
+      "sha256": "ffa509f359743823fe3cdba2c4dc8feee00be8f07ab299fbbe2b5a50d6ed1ecf"
+    },
+    {
+      "path": "LICENSE-APACHE",
+      "source_url": "https://raw.githubusercontent.com/imazen/enough/ca2a13c48e270aba990b11d96879b7774d799c92/LICENSE-APACHE",
+      "sha256": "870d879e82d57b10ed54a364c985f4a1483092ef44ab53a0a845e14b0dbae815"
+    }
+  ],
+  "cargo:profiling-procmacros@1.0.18": [
+    {
+      "path": "LICENSE-MIT",
+      "source_url": "https://raw.githubusercontent.com/aclysma/profiling/8271551172eb6fa4cba47369aedd93790c623df9/LICENSE-MIT",
+      "sha256": "c8167fdeeed46d3f244d3f85c5bf998ce889343691c32be2c61a8bc4b5c08333"
+    },
+    {
+      "path": "LICENSE-APACHE",
+      "source_url": "https://raw.githubusercontent.com/aclysma/profiling/8271551172eb6fa4cba47369aedd93790c623df9/LICENSE-APACHE",
+      "sha256": "10d30a673cd5e9349bdc02aeb48f14b3386d27d0da32df8f0a555d4aa16aa551"
+    }
+  ],
+  "cargo:profiling@1.0.18": [
+    {
+      "path": "LICENSE-MIT",
+      "source_url": "https://raw.githubusercontent.com/aclysma/profiling/8271551172eb6fa4cba47369aedd93790c623df9/LICENSE-MIT",
+      "sha256": "c8167fdeeed46d3f244d3f85c5bf998ce889343691c32be2c61a8bc4b5c08333"
+    },
+    {
+      "path": "LICENSE-APACHE",
+      "source_url": "https://raw.githubusercontent.com/aclysma/profiling/8271551172eb6fa4cba47369aedd93790c623df9/LICENSE-APACHE",
+      "sha256": "10d30a673cd5e9349bdc02aeb48f14b3386d27d0da32df8f0a555d4aa16aa551"
+    }
   ]
 }

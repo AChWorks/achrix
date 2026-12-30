@@ -9,7 +9,7 @@ pub use cookies::ScopedCookies;
 pub(crate) use policy::captured_override;
 pub use policy::{IdlePolicy, effective_idle_minutes, idle_policy, set_idle_minutes};
 pub use store::ScopedStore;
-pub(crate) use store::require_retained_response;
+pub(crate) use store::{renew_activity_only, require_retained_response};
 // The owning account operation and response persistence have distinct
 // commit boundaries. Preserve the known domain result in this request.
 const ASSOCIATION_COMMITTED: &str = "achrix.session.association_committed";

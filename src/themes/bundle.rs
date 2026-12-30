@@ -68,6 +68,7 @@ fn validate_asset(file: &mut File, kind: AssetKind) -> Result<()> {
     let valid = match kind {
         AssetKind::Css | AssetKind::Javascript | AssetKind::Text => utf8(file)?,
         AssetKind::Json => serde_json::from_reader::<_, serde::de::IgnoredAny>(&mut *file).is_ok(),
+        AssetKind::Avif => crate::media::is_avif(&mut *file),
         AssetKind::Svg => {
             // SVG is trusted Theme browser code, not a sanitized Media
             // representation. Check actual XML/type; serve only in the
@@ -296,6 +297,12 @@ mod tests {
             std::fs::read(imported.staged[0].file.path())?,
             "/* فارسی */".as_bytes()
         );
+        assert_eq!(
+            AssetKind::from_path("assets/HERO.AVIF"),
+            Some(AssetKind::Avif)
+        );
+        assert_eq!(AssetKind::Avif.mime(), "image/avif");
+        assert!(stage(root.path(), AssetKind::Avif, Cursor::new(b"not an AVIF")).is_err());
         assert!(stage(root.path(), AssetKind::Png, Cursor::new(b"not an image")).is_err());
         assert!(stage(root.path(), AssetKind::Svg, Cursor::new(b"<html/>")).is_err());
         assert!(stage(root.path(), AssetKind::Javascript, Cursor::new([0xff])).is_err());

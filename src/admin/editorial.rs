@@ -49,6 +49,10 @@ pub(super) fn is_action(action: &str) -> bool {
                 | "media-ready-list"
                 | "media-upload"
                 | "media-prepare"
+                | "media-regenerate"
+                | "media-status"
+                | "media-profile"
+                | "media-profile-save"
                 | "media-image"
                 | "media-original"
                 | "publication-select"
@@ -267,12 +271,17 @@ fn json<T: Serialize>(data: T) -> Response {
         .with_header("referrer-policy", "no-referrer")
 }
 fn private_image(value: media::Representation) -> Response {
-    File::new(value.path)
+    let response = File::new(value.path)
         .content_type(value.mime)
         .with_header("cache-control", "private, no-store")
         .with_header("x-content-type-options", "nosniff")
         .with_header("referrer-policy", "no-referrer")
-        .into_response()
+        .into_response();
+    if value.mime == "image/svg+xml" {
+        response.with_header("content-security-policy", crate::media::SVG_POLICY)
+    } else {
+        response
+    }
 }
 pub(super) async fn get(
     actor: &Principal,
@@ -344,6 +353,10 @@ pub(super) async fn get(
             content::open(actor, site, require(&q.content)?, q.revision.as_deref()).await?,
         )),
         "content-receipt" => Ok(json(content::receipt(actor, site, require(&q.op)?).await?)),
+        "media-status" => Ok(json(
+            media::status(actor, site, require(&q.media)?, require(&q.source)?).await?,
+        )),
+        "media-profile" => Ok(json(media::ProfileRead::handle(actor, site).await?)),
         "media-list" => Ok(json(
             media::list(actor, site, q.after.as_deref(), 30).await?,
         )),
@@ -551,6 +564,18 @@ pub(super) async fn post(
         "media-update-usages" => Ok(json(
             media::update_usages(actor, site, payload(&request).await?).await?,
         )),
+        "media-profile-save" => Ok(json(
+            payload::<media::ProfileWrite>(&request)
+                .await?
+                .handle(actor, site)
+                .await?,
+        )),
+        "media-regenerate" => {
+            let f: Prepare = payload(&request).await?;
+            Ok(json(
+                media::regenerate(actor, site, &f.media_id, &f.source_id).await?,
+            ))
+        }
         "media-prepare" => {
             let f: Prepare = payload(&request).await?;
             Ok(json(

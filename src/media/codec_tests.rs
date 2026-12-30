@@ -128,6 +128,17 @@ fn apng_preserves_frames_timing_blend_disposal_and_default_image() -> R<()> {
         assert_eq!((size.width, size.height), (2, 3));
         assert_eq!(std::fs::read(&source)?, before);
         let mut reader = png::Decoder::new(BufReader::new(File::open(&clean_path)?)).read_info()?;
+        assert!(
+            variants(
+                &clean_path,
+                Format::Png,
+                &[1],
+                Some(82),
+                Some(76),
+                work.path()
+            )?
+            .is_empty()
+        );
         let animation = reader.info().animation_control.unwrap();
         assert_eq!((animation.num_frames, animation.num_plays), (2, 3));
         assert_eq!(reader.info().frame_control.is_none(), separate);
@@ -550,6 +561,221 @@ fn generated_icc_profile_is_independent_of_wall_clock() -> R<()> {
         }
     );
     assert!(parsed.cicp.is_none());
+    Ok(())
+}
+
+#[test]
+fn webp_and_avif_fallbacks_keep_orientation_alpha_and_not_private_metadata() -> R<()> {
+    use ravif::{BitDepth as Depth, Encoder, Img};
+    let work = tempfile::tempdir()?;
+    let (w, h) = (41u32, 23u32);
+    let image = image::RgbaImage::from_fn(w, h, |x, y| {
+        image::Rgba([
+            (120 + x * 2) as u8,
+            (145 + y * 3) as u8,
+            95,
+            (15 + x * 6) as u8,
+        ])
+    });
+    for (format, depth16) in [
+        (Format::Webp, false),
+        (Format::Avif, false),
+        (Format::Avif, true),
+    ] {
+        let source = work.path().join("source");
+        let path = work.path().join("clean.png");
+        if format == Format::Webp {
+            let mut encoder =
+                image::codecs::webp::WebPEncoder::new_lossless(File::create(&source)?);
+            encoder.set_exif_metadata(exif(6))?;
+            encoder.set_icc_profile(clean_profile(ColorProfile::new_srgb())?)?;
+            encoder.write_image(&image, w, h, image::ExtendedColorType::Rgba8)?;
+        } else {
+            let data = Encoder::new()
+                .with_speed(8)
+                .with_bit_depth(if depth16 { Depth::Ten } else { Depth::Eight })
+                .with_quality(95.)
+                .with_alpha_quality(100.)
+                .with_exif(exif(6))
+                .encode_rgba(Img::new(
+                    rgb::bytemuck::cast_slice(&image),
+                    w as usize,
+                    h as usize,
+                ))?;
+            std::fs::write(&source, data.avif_file)?;
+        }
+        let input = std::fs::read(&source)?;
+        assert_eq!(recognize(&source)?, format);
+        assert_eq!(format.fallback(), Format::Png);
+        assert_eq!(Format::from_name(format.name()), Some(format));
+        assert_eq!(format.mime(), format!("image/{}", format.name()));
+        let info = clean(&source, &path, format)?;
+        assert_eq!((info.width, info.height), (h, w));
+        assert_eq!(std::fs::read(&source)?, input);
+        let clean_data = std::fs::read(&path)?;
+        assert!(!clean_data.windows(17).any(|s| s == b"private synthetic"));
+        let decoded = image::load_from_memory(&clean_data)?;
+        assert_eq!(
+            decoded.color(),
+            if depth16 {
+                image::ColorType::Rgba16
+            } else {
+                image::ColorType::Rgba8
+            }
+        );
+        let rotated = decoded.into_rgba8();
+        for (x, y, pixel) in image.enumerate_pixels() {
+            let actual = rotated.get_pixel(h - y - 1, x);
+            assert!(
+                actual[3].abs_diff(pixel[3]) <= 1,
+                "alpha {:?} != {:?}",
+                actual,
+                pixel
+            );
+            assert!(
+                actual[0].abs_diff(pixel[0]) < 15,
+                "color {:?} != {:?}",
+                actual,
+                pixel
+            );
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn recognize_brands_and_decline_malformed_or_animated_modern_sources() -> R<()> {
+    let work = tempfile::tempdir()?;
+    let path = work.path().join("input");
+    let out = work.path().join("fallback");
+    for header in [
+        &b"\0\0\0\x14ftypmif1\0\0\0\0avif"[..],
+        b"\0\0\0\x10ftypavis\0\0\0\0",
+    ] {
+        assert!(is_avif(header));
+        std::fs::write(&path, header)?;
+        assert_eq!(recognize(&path)?, Format::Avif);
+        let failure = clean(&path, &out, Format::Avif).unwrap_err();
+        if &header[8..12] == b"avis" {
+            assert!(failure.to_string().contains("animated"));
+        }
+        assert!(!out.exists());
+    }
+    assert!(!is_avif(&b"\0\0\0\x10ftypmif1avifavis"[..]));
+    std::fs::write(&path, b"RIFF\0\0\0\0WEBP")?;
+    assert!(clean(&path, &out, Format::Webp).is_err());
+    let config = webp::WebPConfig::new().unwrap();
+    let mut encoder = webp::AnimEncoder::new(8, 8, &config);
+    encoder.add_frame(webp::AnimFrame::from_rgb(&[0; 8 * 8 * 3], 8, 8, 0));
+    encoder.add_frame(webp::AnimFrame::from_rgb(&[255; 8 * 8 * 3], 8, 8, 100));
+    std::fs::write(&path, &*encoder.encode())?;
+    assert_eq!(recognize(&path)?, Format::Webp);
+    assert!(
+        clean(&path, &out, Format::Webp)
+            .unwrap_err()
+            .to_string()
+            .contains("animated")
+    );
+    assert!(!out.exists());
+    Ok(())
+}
+
+#[test]
+fn variants_use_actual_sizes_and_preserve_geometry_without_upscaling() -> R<()> {
+    let work = tempfile::tempdir()?;
+    let path = work.path().join("base.png");
+    let base = image::RgbaImage::from_fn(151, 99, |x, y| {
+        let p = x * 171 + y * 313 + x * y * 241;
+        image::Rgba([p as u8, (p >> 3) as u8, (p >> 6) as u8, (x + 64) as u8])
+    });
+    base.save(&path)?;
+    let widths = [83, 83, 151, 301, 39];
+    let variants_out = variants(&path, Format::Png, &widths, Some(82), Some(76), work.path())?;
+    let mut seen = std::collections::HashSet::new();
+    let mut fallback_bytes = std::fs::metadata(&path)?.len();
+    for v in &variants_out {
+        assert!(seen.insert((v.format.name(), v.width)));
+        assert_eq!(recognize(&v.path)?, v.format);
+        assert!([39, 83, 151].contains(&v.width));
+        assert_eq!(v.height, (v.width * 99 + 75) / 151);
+        let len = std::fs::metadata(&v.path)?.len();
+        assert!(len < fallback_bytes);
+        if v.format == Format::Png {
+            assert!(v.width < 151);
+            fallback_bytes = len;
+        }
+        let decoded = work.path().join("check.png");
+        let info = clean(&v.path, &decoded, v.format)?;
+        assert_eq!((info.width, info.height), (v.width, v.height));
+        assert!(image::open(&decoded)?.color().has_alpha());
+    }
+    assert!(seen.contains(&("png", 83)) && seen.contains(&("png", 39)));
+    assert!(seen.contains(&("webp", 151)));
+    assert!(variants(&path, Format::Png, &[], Some(0), None, work.path()).is_err());
+    assert!(variants(&path, Format::Png, &[0], None, None, work.path()).is_err());
+    assert!(variants(&path, Format::Svg, &widths, Some(80), Some(80), work.path())?.is_empty());
+    Ok(())
+}
+
+#[test]
+fn resize_filters_linear_light_and_premultiplied_alpha() -> R<()> {
+    for alpha in [false, true] {
+        let work = tempfile::tempdir()?;
+        let path = work.path().join("base.png");
+        let source = image::RgbaImage::from_fn(256, 64, |x, y| {
+            image::Rgba(match (alpha, x % 2) {
+                (false, 0) => [0, 0, 0, 255],
+                (false, _) => [255, 255, 255, 255],
+                (true, 0) => [255, 0, 0, 255],
+                (true, _) => [0, y as u8, 255, 0],
+            })
+        });
+        source.save(&path)?;
+        let choices = variants(&path, Format::Png, &[64], None, None, work.path())?;
+        assert_eq!(choices.len(), 1);
+        let scaled = image::open(&choices[0].path)?.into_rgba8();
+        let sample = scaled.get_pixel(32, 8);
+        if alpha {
+            assert!(
+                sample[0] > 250 && sample[2] < 3 && sample[3].abs_diff(128) <= 1,
+                "{sample:?}"
+            );
+        } else {
+            assert!(
+                sample[0].abs_diff(188) <= 1 && sample[3] == 255,
+                "{sample:?}"
+            );
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn efficient_jpeg_fallback_and_smaller_modern_sources_round_trip() -> R<()> {
+    let work = tempfile::tempdir()?;
+    let path = work.path().join("base.jpeg");
+    let image = image::RgbImage::from_fn(127, 83, |x, y| {
+        image::Rgb([(x * 2) as u8, (y * 3) as u8, (x.wrapping_mul(y)) as u8])
+    });
+    image::codecs::jpeg::JpegEncoder::new_with_quality(File::create(&path)?, 95)
+        .encode_image(&image)?;
+    let choices = variants(&path, Format::Jpeg, &[62, 400], None, Some(70), work.path())?;
+    assert!(
+        choices
+            .iter()
+            .any(|v| v.format == Format::Jpeg && v.width == 62)
+    );
+    assert!(
+        choices
+            .iter()
+            .any(|v| v.format == Format::Avif && v.width == 127)
+    );
+    for choice in choices {
+        assert!(choice.width <= 127);
+        let output = work.path().join("roundtrip");
+        let info = clean(&choice.path, &output, choice.format)?;
+        assert_eq!((info.width, info.height), (choice.width, choice.height));
+    }
     Ok(())
 }
 

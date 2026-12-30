@@ -277,11 +277,16 @@ pub(crate) async fn serve(site: Uuid, origin: &Binding, request: &Request) -> Re
             source_revision: parse_id(source_revision)?.to_string(),
         };
         let image = media::revision_image(&actor, site, id, revision, &reference).await?;
-        return Ok(private(
+        let response = private(
             File::new(image.path)
                 .content_type(image.mime)
                 .into_response(),
-        ));
+        );
+        return Ok(if image.format == "svg" {
+            response.with_header("content-security-policy", crate::media::SVG_POLICY)
+        } else {
+            response
+        });
     }
     let logical = percent_encoding::percent_decode_str(tail)
         .decode_utf8()

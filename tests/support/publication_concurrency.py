@@ -88,6 +88,24 @@ def during_route_read(action, operation, change):
         return future.result(timeout=15),result
 
 
+def wait_for_optimization(ids):
+    # A fallback is ready before the independent encoder finishes. Keep the
+    # next fixture from inheriting unrelated work, including after a restart.
+    sources=",".join(f"'{uuid.UUID(source)}'" for source in ids)
+    start=time.monotonic()
+    while True:
+        result=sql(f"""SELECT count(*), count(optimization_request),
+            count(*) FILTER (WHERE optimization_failed OR optimized_for IS NULL)
+            FROM media_sources WHERE id IN ({sources})""")
+        total,pending,failed_or_unfinished=map(int,result.split("|"))
+        assert total==len(ids)
+        if not pending:
+            assert not failed_or_unfinished
+            return time.monotonic()-start
+        assert time.monotonic()-start<180, "Responsive encoding did not complete"
+        time.sleep(.25)
+
+
 def concurrent_media_reuse(upload):
     """Independent identities, same verified bytes, concurrent admissions."""
     from threading import Barrier
@@ -110,14 +128,20 @@ def concurrent_media_reuse(upload):
         assert (result["width"],result["height"])==(512,384)
     ids=[field["source_id"] for field in fields]
     originals=[next((private/"originals"/source).iterdir()) for source in ids]
-    prepared=[next((private/"representations"/source/"clean-image-v1").iterdir()) for source in ids]
+    prepared=[]
+    for source in ids:
+        digest=sql(f"SELECT digest FROM media_representations WHERE source_id='{source}' AND profile='clean-image-v1'")
+        prepared.append(private/"representations"/source/"clean-image-v1"/(digest+".png"))
     for file in originals:
         assert file.read_bytes()==data
     assert originals[0].samefile(originals[1])
     assert prepared[0].samefile(prepared[1])
     for field,result in zip(fields,results):
-        assert upload(field,data)==result
-    assert set(staging.iterdir())==prior
+        replay=upload(field,data)
+        for key in result.keys()-{"outputs","optimizing"}:
+            assert replay[key]==result[key]
+    wait_for_optimization(ids)
+    wait_for(lambda:set(staging.iterdir())<=prior,"responsive staging released")
     print("PASS: actual overlapping independent Media upload and exact retries reuse original and prepared inodes, retain both identities and release staging; bytes=%d elapsed_ms=%d"%(len(data),(time.perf_counter()-start)*1000))
 
 
@@ -270,6 +294,7 @@ def transport_budgets(upload, save, reject_upload, reject_save):
             assert sql(f"SELECT count(*) FROM media_sources WHERE id='{fields['source_id']}'::uuid")=="0"
             assert sql(f"SELECT count(*) FROM editorial_receipts WHERE operation_id='{payload['operation_id']}'::uuid")=="0"
         print("PASS: smaller native budgets reject larger inputs with 413 and leave no retained mutation; HTTPS rejection observed separately")
+        wait_for_optimization([small["source_id"]])
     else:
         ready=upload(fields,large)
         assert ready["width"]==768 and ready["height"]==768 and ready["byte_count"]==len(large)
@@ -277,3 +302,5 @@ def transport_budgets(upload, save, reject_upload, reject_save):
         original=list((publication.parent/"a"/"media"/"originals"/fields["source_id"]).iterdir())
         assert len(original)==1 and original[0].read_bytes()==large
         print(f"PASS: expanded native budgets accept identical earlier-rejected original and draft; image bytes={len(large)} document JSON bytes={len(json.dumps(payload).encode())} elapsed_ms={(time.perf_counter()-start)*1000:.0f}")
+        elapsed=wait_for_optimization([fields["source_id"]])
+        print(f"PASS: expanded-budget image optimized before the next browser journey; wait_s={elapsed:.2f}")

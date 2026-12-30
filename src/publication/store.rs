@@ -10,7 +10,10 @@ use crate::{
     accounts::{self, Principal, SiteCapability},
     config::topology::{Scope, Topology, parse_id},
     editorial::{
-        document::{Document, MediaRef, escape},
+        document::{
+            Document, MediaRef, escape,
+            picture::{Candidate, Picture, Thumbnail},
+        },
         store::{self as editorial, Page, Revision},
     },
     media::store as media,
@@ -678,6 +681,10 @@ struct Delta {
     origin: String,
     claim_identity: String,
     contents: Vec<Change>,
+    // Keep an exact presentation snapshot, including across partial
+    // publications while a newer variant profile is still being prepared.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    thumbnails: BTreeMap<String, Thumbnail>,
     routes: Vec<Route>,
     collections: Vec<Collection>,
     archive_memberships: Vec<ArchiveMembership>,
@@ -883,6 +890,7 @@ fn representation_route(
 }
 fn entry(revision: &Revision, change: &Change) -> Entry {
     Entry {
+        thumbnail: None,
         content_id: change.content_id.clone(),
         revision_id: revision.revision_id.clone(),
         title: revision.title.clone(),
@@ -895,6 +903,8 @@ fn entry(revision: &Revision, change: &Change) -> Entry {
 }
 #[derive(db::FromRow)]
 struct RetainedEntry {
+    #[db(json)]
+    thumbnail: Option<Thumbnail>,
     archive_page: Option<i32>,
     content_id: String,
     revision_id: String,
@@ -908,6 +918,7 @@ struct RetainedEntry {
 impl From<RetainedEntry> for Entry {
     fn from(v: RetainedEntry) -> Self {
         Self {
+            thumbnail: v.thumbnail,
             content_id: v.content_id,
             revision_id: v.revision_id,
             title: v.title,
@@ -934,6 +945,52 @@ struct Plan<'a> {
     work: ProjectionWork,
 }
 impl Plan<'_> {
+    fn image(&mut self, reference: &MediaRef, set: media::ImageSet) -> Result<Picture> {
+        let mut publish = |repr: media::Representation| -> Result<Candidate> {
+            if repr.width <= 0 || repr.height <= 0 {
+                return Err(Error::msg("Invalid retained image dimensions"));
+            }
+            let path = representation_route(&self.binding, reference, &repr.digest, repr.format);
+            let url = absolute(&self.binding, &path);
+            self.add(
+                path,
+                format!("media:{}", reference.source_revision),
+                Artifact::Image {
+                    path: repr.path,
+                    format: repr.format,
+                    digest: repr.digest,
+                    bytes: repr.byte_count,
+                },
+            )?;
+            Ok(Candidate {
+                url,
+                mime: repr.mime.into(),
+                width: repr.width,
+                height: repr.height,
+            })
+        };
+        let fallback = publish(set.fallback)?;
+        let mut variants = set
+            .variants
+            .into_iter()
+            .map(publish)
+            .collect::<Result<Vec<_>>>()?;
+        variants.sort_by(|a, b| (&a.mime, a.width, &a.url).cmp(&(&b.mime, b.width, &b.url)));
+        Ok(Picture { fallback, variants })
+    }
+
+    // Only a full renderer rebuild replaces all live consumers at once.
+    // Until then a retained article or collection may need an older width.
+    async fn prune_variants(&mut self) -> Result<()> {
+        let previous:Vec<Route>=self.conn.query("SELECT route,owner_key,status,target FROM publication_routes WHERE owner_key LIKE 'media:%' AND status='active'").select_as().await?;
+        for route in previous {
+            if !self.routes.contains_key(&route.route) {
+                self.add(route.route, route.owner_key, Artifact::Gone)?;
+            }
+        }
+        Ok(())
+    }
+
     async fn project_theme_assets(
         &mut self,
         selection: &PresentationSelection,
@@ -1057,6 +1114,9 @@ impl Plan<'_> {
                     | Artifact::Text(v)
                     | Artifact::Css(v)
                     | Artifact::Javascript(v) => std::fs::read(file).is_ok_and(|b| b == *v),
+                    Artifact::Image { format: "svg", .. } => {
+                        file.is_file() && policy.as_deref() == Some(crate::media::SVG_POLICY)
+                    }
                     Artifact::Image { .. } => file.is_file(),
                     Artifact::ThemeAsset {
                         policy: expected, ..
@@ -1186,8 +1246,7 @@ async fn plan(
                 .push(row.try_get("route")?);
         }
     }
-    let taxonomy_images = terms.images(&mut plan, &mut prior_media).await?;
-    let mut wanted_media = BTreeMap::<MediaRef, String>::new();
+    let mut wanted_media = BTreeMap::new();
     let selected = serde_json::to_value(
         changes
             .iter()
@@ -1202,7 +1261,7 @@ async fn plan(
         FROM jsonb_to_recordset({selected}::jsonb) AS wanted(content_id uuid,revision_id uuid)
         CROSS JOIN LATERAL (SELECT m.* FROM editorial_revision_media m WHERE m.revision_id=wanted.revision_id OFFSET 0) m").select().await?;
     let mut by_revision = BTreeMap::<String, BTreeSet<MediaRef>>::new();
-    let mut references = BTreeSet::new();
+    let mut references = terms.images();
     for row in indexed {
         let reference = MediaRef {
             media_id: row.try_get("media_id")?,
@@ -1214,8 +1273,18 @@ async fn plan(
             .or_default()
             .insert(reference);
     }
-    let mut representations = media::representations(conn, site, &references).await?;
-    drop(references);
+    // An image used in both taxonomy and an article must resolve to one
+    // snapshot even if background preparation finishes during publication.
+    let mut representations = media::publication_images(conn, site, &references).await?;
+    for reference in references {
+        let set = representations
+            .remove(&reference)
+            .ok_or_else(|| editorial::invalid("media_representation_unavailable"))?;
+        prior_media.remove(&reference);
+        let picture = plan.image(&reference, set)?;
+        wanted_media.insert(reference, picture);
+    }
+    plan.work.media_sources = wanted_media.len();
     let mut selected_changes = changes.iter_mut().filter(|c| c.revision_id.is_some());
     editorial::revision_query(conn, &selected)
         .each_as(|revision: Revision| {
@@ -1233,7 +1302,7 @@ async fn plan(
                 }
                 let canonical = editorial::canonical_at(&binding, &revision.route)?;
                 change.route = Some(canonical.path().into());
-                let e = entry(&revision, change);
+                let mut e = entry(&revision, change);
                 let document = Document::parse(revision.schema_version, &revision.document)
                     .map_err(|err| editorial::invalid(&err.to_string()))?;
                 if document.references()
@@ -1245,35 +1314,13 @@ async fn plan(
                         "Document Media references differ from retained revision index",
                     ));
                 }
-                for reference in document.references() {
-                    plan.work.media_references += 1;
-                    if wanted_media.contains_key(reference) {
-                        continue;
-                    }
-                    prior_media.remove(reference);
-                    let repr = representations.remove(reference).ok_or_else(|| {
-                        Error::msg("Document Media reference differs from retained index")
-                    })?;
-                    plan.work.media_sources += 1;
-                    if repr.width <= 0 || repr.height <= 0 {
-                        return Err(Error::msg("Invalid retained image dimensions"));
-                    }
-                    let path = representation_route(&binding, reference, &repr.digest, repr.format);
-                    wanted_media.insert(reference.clone(), absolute(&binding, &path));
-                    plan.add(
-                        path,
-                        format!("media:{}", reference.source_revision),
-                        Artifact::Image {
-                            path: repr.path,
-                            format: repr.format,
-                            digest: repr.digest,
-                            bytes: repr.byte_count,
-                        },
-                    )?;
-                }
-                let mut body = document
-                    .render(&canonical, |reference| wanted_media.get(reference).cloned())
+                plan.work.media_references += document.references().len();
+                let (mut body, thumbnail) = document
+                    .render_public(&canonical, &wanted_media, plan.presentation.custom_layout())
                     .map_err(|err| editorial::invalid(&err.to_string()))?;
+                if crate::editorial::kind::archived(&e.kind) {
+                    e.thumbnail = thumbnail;
+                }
                 terms.decorate(&binding, &revision.revision_id, &mut body)?;
                 plan.work.articles += 1;
                 let html = render::article(&revision, &e, &canonical, body, &plan.presentation)?;
@@ -1313,8 +1360,9 @@ async fn plan(
     }
     // One reverse-dependency check for the entire removed-reference set.
     // A source remains public while any unchanged active revision uses it.
-    drop(wanted_media);
-    if !prior_media.is_empty() {
+    if selection.refresh_renderer && !rebuilding {
+        plan.prune_variants().await?;
+    } else if !prior_media.is_empty() {
         let use_heads = selection.publish_terms;
         let removed = serde_json::to_value(prior_media)?;
         let routes:Vec<Route>=db::query!(conn,r#"SELECT r.route,r.owner_key,r.status,r.target
@@ -1332,13 +1380,21 @@ async fn plan(
             plan.add(route.route, route.owner_key, Artifact::Gone)?;
         }
     }
-    // Presentation-only regeneration is not a content mutation. Exclude
-    // unchanged selected revisions from membership/delta and sitemap work.
+    // Reproject cards as well as articles on a renderer refresh without
+    // consuming any unrelated queued revision.
     if settings.discovery.noindex != selection.prior.discovery.noindex {
         buckets.extend(entries.iter().map(|e| e.content_id[..2].to_owned()));
     }
-    changes.retain(|c| c.dirty);
-    entries.retain(|e| dirty_ids.contains(&e.content_id));
+    let projected_ids =
+        serde_json::to_value(changes.iter().map(|c| &c.content_id).collect::<Vec<_>>())?;
+    let thumbnails = entries
+        .iter()
+        .filter_map(|e| {
+            e.thumbnail
+                .as_ref()
+                .map(|t| (e.content_id.clone(), t.clone()))
+        })
+        .collect();
     // Only collection membership potentially changed by this operation is
     // queried. Latest-post projection uses the existing ordered partial index.
     let previous_latest = latest_entries(conn, &serde_json::json!([])).await?;
@@ -1346,7 +1402,7 @@ async fn plan(
         .iter()
         .any(|change| crate::editorial::kind::archived(&change.kind))
     {
-        let retained = latest_entries(conn, &ids).await?;
+        let retained = latest_entries(conn, &projected_ids).await?;
         plan.work.latest_rows += retained.len();
         retained
     } else {
@@ -1396,12 +1452,15 @@ async fn plan(
         .archives(
             &mut plan,
             &entries,
-            &ids,
-            &taxonomy_images,
+            &projected_ids,
+            &wanted_media,
             &mut collections,
             &mut updated,
         )
         .await?;
+    drop(wanted_media);
+    changes.retain(|c| c.dirty);
+    entries.retain(|e| dirty_ids.contains(&e.content_id));
     // Resolve all affected sitemap partitions in a single set read. The
     // active partial bucket index remains the selective local-edit path.
     // A genuinely broad change can legitimately read most active entries.
@@ -1599,6 +1658,7 @@ async fn plan(
         origin: binding.origin().to_owned(),
         claim_identity,
         contents: changes,
+        thumbnails,
         routes: plan.routes.into_values().collect(),
         collections: updated,
         archive_memberships,
@@ -1803,7 +1863,12 @@ async fn finish(tx: &mut db::Transaction<'_>, op: &Operation) -> Result<()> {
     }
     if !delta.contents.is_empty() {
         let contents = serde_json::to_value(&delta.contents)?;
-        db::query!(tx,"UPDATE publication_content p SET active_revision=c.revision_id,active_route=c.route,first_published_at=COALESCE(p.first_published_at,c.published_at),archive_month=c.archive_month,archive_page=CASE WHEN c.revision_id IS NULL THEN NULL ELSE p.archive_page END FROM jsonb_to_recordset({contents}::jsonb) AS c(content_id uuid,revision_id uuid,route text,published_at timestamptz,archive_month text) WHERE p.content_id=c.content_id").statement().await?;
+        db::query!(tx,"UPDATE publication_content p SET active_revision=c.revision_id,active_route=c.route,thumbnail=NULL,first_published_at=COALESCE(p.first_published_at,c.published_at),archive_month=c.archive_month,archive_page=CASE WHEN c.revision_id IS NULL THEN NULL ELSE p.archive_page END FROM jsonb_to_recordset({contents}::jsonb) AS c(content_id uuid,revision_id uuid,route text,published_at timestamptz,archive_month text) WHERE p.content_id=c.content_id").statement().await?;
+    }
+    if !delta.thumbnails.is_empty() {
+        let thumbnails = serde_json::to_value(&delta.thumbnails)?;
+        db::query!(tx, "UPDATE publication_content p SET thumbnail=t.value FROM jsonb_each({thumbnails}::jsonb) t
+             WHERE p.content_id=t.key::uuid AND p.thumbnail IS DISTINCT FROM t.value").statement().await?;
     }
     if !delta.archive_memberships.is_empty() {
         let memberships = serde_json::to_value(&delta.archive_memberships)?;

@@ -10,6 +10,42 @@ assert.equal(process.env.ACHRIX_TEST_POSTGRES,'1')
 assert.match(origin,/^https:\/\/localhost:\d+$/)
 assert.ok(process.env.ACHRIX_TEST_CERT_SPKI)
 
+// Hold an authenticated library read after session load. Release it only
+// once the same browser has a new consent review, before submitting it.
+async function checkConcurrentMediaRead(page,base,site,connect){
+  const {spawn,execFileSync}=require('node:child_process')
+  const {setTimeout:pause}=require('node:timers/promises')
+  const prefix=process.env.FIXTURE_PREFIX
+  assert.match(prefix,/^achrixt_[0-9a-f]{12}$/)
+  const args=['-XAtq','-v','ON_ERROR_STOP=1','-d',prefix+'_kind_site']
+  const lock=spawn('psql',args,{stdio:['pipe','ignore','inherit']})
+  const done=require('node:events').once(lock,'exit')
+  const wait=async granted=>{
+    const sql=`SELECT EXISTS (SELECT FROM pg_locks WHERE relation='media_assets'::regclass
+      AND database=(SELECT oid FROM pg_database WHERE datname=current_database())
+      AND mode='${granted?'AccessExclusiveLock':'AccessShareLock'}' AND granted=${granted})`
+    for(let i=0;i<100;i++){
+      if(execFileSync('psql',[...args,'-c',sql],{encoding:'utf8'}).trim()==='t')return
+      await pause(30)
+    }
+    assert.fail('Missing Media read checkpoint')
+  }
+  try{
+    lock.stdin.write('BEGIN; LOCK TABLE media_assets IN ACCESS EXCLUSIVE MODE;\n')
+    await wait(true)
+    const read=page.request.get(base+'?action=media-list&site='+site)
+    await wait(false)
+    return await connect('api',false,'content:read',false,async()=>{
+      lock.stdin.end('ROLLBACK;\n')
+      assert.equal((await done)[0],0)
+      assert.equal((await read).status(),200)
+    })
+  }finally{
+    if(!lock.stdin.writableEnded)lock.stdin.end()
+    await done
+  }
+}
+
 async function test(browser,network){
   const base=network?process.env.CONTROL_URL:origin+'/team'
   if(network)assert.match(base,/^https:\/\/127\.0\.0\.1:\d+\/control$/)
@@ -127,6 +163,11 @@ async function test(browser,network){
       assert.equal(sites.length,1)
       site_id=sites[0].site_id
       assert.ok(site_id)
+      const limited=await checkConcurrentMediaRead(page,base,site_id,connect)
+      const revoked=await fetch(base+'/oauth/revoke',{method:'POST',body:new URLSearchParams({client_id,token:limited})})
+      assert.equal(revoked.status,200)
+      assert.equal((await request('connection_capabilities',{},limited)).status,401)
+      console.log('PASS: late Media library read preserves a newer Control consent review')
       assert.equal((await request('content_list',{kind:'post'})).status,400)
       const invalid=await client.callTool({name:'content_list',arguments:{kind:'post'}}).catch(e=>{
         assert.equal(e.code,-32602)
@@ -165,6 +206,7 @@ async function test(browser,network){
     }
     const original={media_id:randomUUID(),source_id:randomUUID(),expected_head:null,filename:'pixel.png',
       base64:await page.evaluate(()=>document.createElement('canvas').toDataURL('image/png').split(',')[1])}
+    await require('./smart_media.cjs')({page,browser,base,network,site_id,call,http,request,argsFor,draft})
     const server=await get('/.well-known/oauth-authorization-server'+prefix+'/oauth')
     await require('./cimd.cjs')({connect,request,callback,network,server,page,argsFor})
     await require('./chat_files.cjs')({client,tools,request,call,site_id,original,connect,base,client_id,page})
@@ -386,6 +428,12 @@ async function test(browser,network){
     await check('content:read','content_list',{kind:'post'})
     await check('draft:write','draft_receipt',{operation_id:randomUUID()})
     await check('media:manage','media_list')
+    await check('settings:manage','media_profile')
+    assert.equal(grants.operations.includes('media_profile_save'),scope.includes('settings:manage'))
+    assert.equal(grants.operations.includes('media_regenerate'),scope.includes('media:manage'))
+    if(!scope.includes('media:manage')){
+      assert.equal((await probe('media_regenerate',{media_id:randomUUID(),source_id:randomUUID()})).status,403)
+    }
     await check('content:publish','content_publish_receipt',{operation_id:randomUUID()})
     await check('content:publish','schedule_zones')
     assert.equal((await probe('schedule_list')).status,403)
@@ -433,4 +481,4 @@ async function main(){
   const browser=await chromium.launch({args:['--ignore-certificate-errors-spki-list='+process.env.ACHRIX_TEST_CERT_SPKI]})
   try{await test(browser,true);await test(browser,false)}finally{await browser.close()}
 }
-main().catch(e=>{console.error(e.name, e.stack.split('\n').filter(l=>/chat_files|cimd|p3_|connections_browser|taxonomy_panel|taxonomy_connections|editorial_connections|schedule_panel|schedule_connections|refresh.cjs/.test(l)).map(l=>l.split('/').pop()),String(e.message).split('\n')[0].replace(/\?.*/,'').slice(0,130));process.exitCode=1})
+main().catch(e=>{console.error(e.name, e.stack.split('\n').filter(l=>/smart_media|chat_files|cimd|p3_|connections_browser|taxonomy_panel|taxonomy_connections|editorial_connections|schedule_panel|schedule_connections|refresh.cjs/.test(l)).map(l=>l.split('/').pop()),String(e.message).split('\n')[0].replace(/\?.*/,'').slice(0,130));process.exitCode=1})

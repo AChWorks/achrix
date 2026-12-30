@@ -32,6 +32,7 @@ pub fn configure_serving(
     configure_inner(env, topology.serving(), None, false, topology_path, None).map(|builder| {
         builder.booted(|_| async {
             crate::schedule::start();
+            crate::media::store::start();
         })
     })
 }

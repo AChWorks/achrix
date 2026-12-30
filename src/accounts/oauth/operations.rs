@@ -105,6 +105,17 @@ impl MediaPrepare {
 
 #[derive(JsonSchema, Deserialize)]
 #[serde(deny_unknown_fields)]
+pub(crate) struct MediaRegenerate {
+    media_id: String,
+    source_id: String,
+}
+impl MediaRegenerate {
+    pub(crate) async fn run(self, a: SiteAccess<'_>) -> Result<media::MediaItem> {
+        media::regenerate(a.actor, a.site, &self.media_id, &self.source_id).await
+    }
+}
+#[derive(JsonSchema, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub(crate) struct MediaReceipt {
     media_id: String,
     source_id: String,

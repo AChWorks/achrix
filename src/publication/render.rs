@@ -5,7 +5,10 @@
 use super::settings::{NavLink, Settings};
 use crate::{
     editorial::{
-        document::{Rendered, escape},
+        document::{
+            Rendered, escape,
+            picture::{Picture, Slot, Thumbnail},
+        },
         store::Revision,
     },
     sites::binding::Binding,
@@ -25,8 +28,8 @@ use url::Url;
 
 // Advance for changes to public semantics outside the checked examples.
 // See the publication contract in docs/architecture.md.
-const OUTPUT_VERSION: &str = "achrix.public-output.v3";
-const REFERENCE_OUTPUT: &str = "0370beabda90c07f90f813de31e104a3df359ea9051bfb5b883f6c95b9f486bf";
+const OUTPUT_VERSION: &str = "achrix.public-output.v4";
+const REFERENCE_OUTPUT: &str = "d2e0c601400cc0a806899749618b74ea2c8b45d02a970b3ff606cd26caed35e4";
 
 pub(crate) fn identity() -> String {
     static ID: LazyLock<String> = LazyLock::new(|| {
@@ -52,6 +55,7 @@ pub(crate) struct Compiled {
     pub theme: Theme,
     env: Environment<'static>,
     custom_markup: bool,
+    custom_layout: bool,
     resource_policy: bool,
 }
 impl Compiled {
@@ -64,10 +68,13 @@ impl Compiled {
             env.add_template_owned(name.to_owned(), source.to_owned())
                 .map_err(|e| crate::editorial::store::invalid(&format!("{name}: {e}")))?;
         }
+        let custom_markup = theme.custom_markup();
+        let custom_css = theme.sources.css != model::Sources::builtin().css;
         Ok(Self {
-            custom_markup: theme.custom_markup(),
+            custom_markup,
+            custom_layout: custom_markup || custom_css,
             resource_policy: theme.executable_capable()
-                || theme.sources.css != model::Sources::builtin().css
+                || custom_css
                 || !theme.assets.is_empty()
                 || !theme.external_resources.is_empty(),
             theme,
@@ -86,6 +93,7 @@ static DEFAULT: LazyLock<Arc<Compiled>> =
 
 #[derive(Clone, Debug, Serialize, PartialEq, Eq)]
 pub(crate) struct Entry {
+    pub thumbnail: Option<Thumbnail>,
     pub content_id: String,
     pub revision_id: String,
     pub title: String,
@@ -232,6 +240,9 @@ impl Presentation {
     }
     pub(crate) fn custom_markup(&self) -> bool {
         self.theme.custom_markup
+    }
+    pub(super) fn custom_layout(&self) -> bool {
+        self.theme.custom_layout
     }
     fn home_label(&self) -> &str {
         if self.settings.title.is_empty() {
@@ -721,6 +732,7 @@ pub(crate) struct TaxonomyArchive<'a> {
     pub seo_description: &'a str,
     pub noindex: bool,
     pub image: Option<&'a str>,
+    pub picture: Option<&'a Picture>,
     pub breadcrumbs: Vec<NavLink>,
     pub number: i32,
 }
@@ -759,8 +771,9 @@ pub(crate) fn collection_page(
     if let Some(t) = taxonomy {
         body.push_str(&breadcrumbs(&t.breadcrumbs));
         body.push_str(&format!("<h1>{}</h1>", escape(t.name)));
-        if let Some(image) = t.image {
-            body.push_str(&format!(r#"<img alt="" src="{}">"#, escape(image)));
+        if let Some(image) = t.picture {
+            // This decorative banner immediately follows the term heading.
+            body.push_str(&image.render("", Slot::Content, true, presentation.custom_layout()));
         }
         if !t.description.is_empty() {
             body.push_str(&format!("<p>{}</p>", escape(t.description)));
@@ -769,9 +782,20 @@ pub(crate) fn collection_page(
         body.push_str(&format!("<h1>{}</h1>", escape(title)));
     }
     body.push_str("<ul>");
+    let mut priority = taxonomy.is_none_or(|t| t.picture.is_none());
     for entry in entries {
+        body.push_str("<li>");
+        if let Some(thumbnail) = &entry.thumbnail {
+            body.push_str(&thumbnail.picture.render(
+                &thumbnail.alt,
+                Slot::Thumbnail,
+                priority,
+                presentation.custom_layout(),
+            ));
+            priority = false;
+        }
         body.push_str(&format!(
-            "<li><a href=\"{}\">{}</a>{}</li>",
+            "<a href=\"{}\">{}</a>{}</li>",
             escape(&format!("{}{}", presentation.origin, entry.route)),
             escape(&entry.title),
             if entry.description.is_empty() {
@@ -875,6 +899,7 @@ pub(crate) fn preview_article(
 }
 pub(crate) fn sample(presentation: &Presentation) -> Result<Vec<u8>> {
     let entries = [Entry {
+        thumbnail: None,
         content_id: "sample".into(),
         revision_id: "sample".into(),
         title: "Example post".into(),
@@ -925,6 +950,7 @@ mod tests {
                 created_at: "2026-01-01".into(),
             };
             let entry = Entry {
+                thumbnail: None,
                 content_id: revision.content_id.clone(),
                 revision_id: revision.revision_id.clone(),
                 title: revision.title.clone(),
@@ -948,6 +974,59 @@ mod tests {
         assert_eq!(crate::digest::bytes(&bytes), REFERENCE_OUTPUT);
         Ok(())
     }
+    #[test]
+    fn homepage_and_archive_share_escaped_featured_cards() -> Result<()> {
+        use crate::editorial::document::picture::Candidate;
+        let binding = Binding::parse("https://example.test/news")?;
+        let item = Entry {
+            content_id: "id".into(),
+            revision_id: "revision".into(),
+            title: "Post".into(),
+            description: "Summary".into(),
+            route: "/news/post".into(),
+            kind: "post".into(),
+            published_at: "2026-01-01".into(),
+            modified_at: "2026-01-01".into(),
+            thumbnail: Some(Thumbnail {
+                alt: "A <B>".into(),
+                picture: Picture {
+                    fallback: Candidate {
+                        url: "https://example.test/safe.png".into(),
+                        mime: "image/png".into(),
+                        width: 720,
+                        height: 480,
+                    },
+                    variants: vec![Candidate {
+                        url: "https://example.test/safe.webp".into(),
+                        mime: "image/webp".into(),
+                        width: 720,
+                        height: 480,
+                    }],
+                },
+            }),
+        };
+        let entries = [item.clone(), item];
+        let p = Presentation::new(&binding, &Settings::default(), None)?;
+        for home in [false, true] {
+            let html =
+                String::from_utf8(collection("Post", &p.home, &entries, &[], &p, home)?).unwrap();
+            assert_eq!(html.matches(r#"class="achrix-thumbnail""#).count(), 2);
+            assert_eq!(html.matches(r#"alt="A &lt;B&gt;""#).count(), 2);
+            assert_eq!(html.matches(r#"fetchpriority="high""#).count(), 1);
+            assert_eq!(html.matches(r#"loading="lazy""#).count(), 1);
+            assert!(html.contains("min(240px"));
+        }
+        let mut theme = Theme::builtin();
+        theme.sources.body =
+            r#"<main data-thumb="{{ entries[0].thumbnail.alt }}">{{ body }}</main>"#.into();
+        let p = Presentation::new(&binding, &Settings::default(), Some(theme))?;
+        let html =
+            String::from_utf8(collection("Post", &p.home, &entries, &[], &p, true)?).unwrap();
+        assert!(html.contains(r#"data-thumb="A &lt;B&gt;""#));
+        assert!(html.contains(r#"sizes="100vw""#));
+        Ok(())
+    }
+
     #[test]
     fn layout_parts_and_theme_fallback() -> Result<()> {
         use crate::editorial::document::Document;

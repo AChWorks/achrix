@@ -5,7 +5,7 @@
 import fs from 'fs';
 import crypto from 'crypto';
 
-const bodyTypes = ['html', 'xml', 'txt', 'css', 'js', 'png', 'jpeg', 'svg', 'webp', 'woff', 'woff2', 'json'];
+const bodyTypes = ['html', 'xml', 'txt', 'css', 'js', 'png', 'jpeg', 'svg', 'webp', 'avif', 'woff', 'woff2', 'json'];
 const rootIdentity = /^objects-v3\/[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
 
 function missing(error) {

@@ -9,6 +9,9 @@ use serde_json::{Value, json};
 use std::{collections::BTreeSet, fmt::Write as _};
 use url::Url;
 
+pub(crate) mod picture;
+use picture::{Picture, Slot, Thumbnail};
+
 pub const SCHEMA_VERSION: i32 = 1;
 
 #[derive(schemars::JsonSchema, Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
@@ -322,6 +325,52 @@ impl Document {
         canonical: &Url,
         mut resolve: impl FnMut(&MediaRef) -> Option<String>,
     ) -> R<Rendered> {
+        self.render_images(canonical, |reference, alt| {
+            let url = resolve(reference).ok_or(DocumentError::MissingRepresentation)?;
+            let url = link_url(canonical, &url)?;
+            if !matches!(url.scheme(), "http" | "https") {
+                return Err(DocumentError::InvalidReference);
+            }
+            let mut img = String::from("<img");
+            attribute(&mut img, "src", url.as_str());
+            attribute(&mut img, "alt", alt);
+            img.push('>');
+            Ok(img)
+        })
+    }
+
+    pub(crate) fn render_public(
+        &self,
+        canonical: &Url,
+        images: &std::collections::BTreeMap<MediaRef, Picture>,
+        custom_layout: bool,
+    ) -> R<(Rendered, Option<Thumbnail>)> {
+        let mut priority = true;
+        let mut thumbnail = None;
+        let rendered = self.render_images(canonical, |reference, alt| {
+            let picture = images
+                .get(reference)
+                .ok_or(DocumentError::MissingRepresentation)?;
+            // Featured precedes inline content; no implicit thumbnail from an
+            // unrelated image when the author has not chosen a featured one.
+            if priority && self.attrs().featured_image.is_some() {
+                thumbnail = Some(Thumbnail {
+                    picture: picture.clone(),
+                    alt: alt.to_owned(),
+                });
+            }
+            let markup = picture.render(alt, Slot::Content, priority, custom_layout);
+            priority = false;
+            Ok(markup)
+        })?;
+        Ok((rendered, thumbnail))
+    }
+
+    fn render_images(
+        &self,
+        canonical: &Url,
+        mut resolve: impl FnMut(&MediaRef, &str) -> R<String>,
+    ) -> R<Rendered> {
         let attrs = self.attrs();
         let mut html = Rendered {
             byline: attrs
@@ -334,7 +383,7 @@ impl Document {
             ..Default::default()
         };
         if let Some(image) = &attrs.featured_image {
-            render_image(image, canonical, &mut resolve, &mut html.featured)?;
+            render_image(image, &mut resolve, &mut html.featured)?;
         }
         render_node(&self.root, canonical, &mut resolve, &mut html.content)?;
         Ok(html)
@@ -568,28 +617,21 @@ fn render_marks(
 
 fn render_image(
     attrs: &MediaAttrs,
-    base: &Url,
-    resolve: &mut impl FnMut(&MediaRef) -> Option<String>,
+    resolve: &mut impl FnMut(&MediaRef, &str) -> R<String>,
     out: &mut String,
 ) -> R<()> {
-    let url = resolve(&reference(attrs)?).ok_or(DocumentError::MissingRepresentation)?;
-    let url = link_url(base, &url)?;
-    if !matches!(url.scheme(), "http" | "https") {
-        return Err(DocumentError::InvalidReference);
-    }
     out.push_str("<figure");
     direction(out, attrs.dir);
-    out.push_str("><img");
-    attribute(out, "src", url.as_str());
-    attribute(out, "alt", &attrs.alt);
-    out.push_str("></figure>");
+    out.push('>');
+    out.push_str(&resolve(&reference(attrs)?, &attrs.alt)?);
+    out.push_str("</figure>");
     Ok(())
 }
 
 fn render_node(
     node: &Node,
     base: &Url,
-    resolve: &mut impl FnMut(&MediaRef) -> Option<String>,
+    resolve: &mut impl FnMut(&MediaRef, &str) -> R<String>,
     out: &mut String,
 ) -> R<()> {
     let block = |tag: &str,
@@ -637,7 +679,7 @@ fn render_node(
             block("ol", attrs.dir, content, &extra, resolve, out)
         }
         Node::ListItem { attrs, content } => block("li", attrs.dir, content, &[], resolve, out),
-        Node::MediaReference { attrs } => render_image(attrs, base, resolve, out),
+        Node::MediaReference { attrs } => render_image(attrs, resolve, out),
         Node::Text { text, marks } => {
             render_marks(marks, base, out, |out| out.push_str(&escape(text)))
         }

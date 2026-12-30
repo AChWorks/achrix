@@ -215,10 +215,12 @@ async fn get_dispatch(
     let q: Selection = request.query().await?;
     if q.action.as_deref() == Some("switch-titles") {
         let actor = auth.user().await?.ok_or_else(|| laravel::abort(401))?;
+        sessions::renew_activity_only();
         return switch_titles(&actor).await;
     }
     if q.action.as_deref().is_some_and(editorial::is_action) {
         let actor = auth.user().await?.ok_or_else(|| laravel::abort(401))?;
+        sessions::renew_activity_only();
         return editorial::get(&actor, &resolved.binding, &q, &request, &session).await;
     }
     Ok(show(auth, session, request).await?.into_response())
@@ -245,6 +247,7 @@ async fn post_dispatch(
             return Err(laravel::abort(404));
         }
         let actor = auth.user().await?.ok_or_else(|| laravel::abort(401))?;
+        sessions::renew_activity_only();
         return avatars::save(&actor, request).await;
     }
     if q.action.as_deref().is_some_and(editorial::is_action) {
@@ -255,6 +258,7 @@ async fn post_dispatch(
             return Err(laravel::abort(404));
         }
         let actor = auth.user().await?.ok_or_else(|| laravel::abort(401))?;
+        sessions::renew_activity_only();
         return editorial::post(&actor, &q, request, &session).await;
     }
     Ok(submit(auth, session, request).await?.into_response())

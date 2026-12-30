@@ -484,6 +484,17 @@ impl Projection {
             result.stable = before == after;
         }
         for member in memberships.into_iter().filter(|m| m.selected) {
+            // A term projection may also refresh a post's featured widths.
+            // Update cards in its other classifications in the same generation.
+            if heads && !refresh {
+                result.affected.extend(
+                    result
+                        .graph
+                        .path(&member.term_id)?
+                        .iter()
+                        .map(|term| term.id.clone()),
+                );
+            }
             result
                 .selected
                 .entry(member.revision_id.clone())
@@ -596,10 +607,10 @@ impl Projection {
             )
         )
         SELECT p.page,p.root::text AS root,p.content_id::text AS content_id,p.active_revision::text AS revision_id,
-            r.title,r.description,p.active_route AS route,p.kind,
+            r.title,r.description,p.active_route AS route,p.kind,COALESCE(active.thumbnail,'null'::jsonb) AS thumbnail,
             to_char(p.first_published_at AT TIME ZONE 'UTC','YYYY-MM-DD"T"HH24:MI:SS.US"Z"') AS published_at,
             to_char(r.created_at AT TIME ZONE 'UTC','YYYY-MM-DD"T"HH24:MI:SS.US"Z"') AS modified_at
-        FROM selected p JOIN editorial_revisions r ON r.id=p.active_revision"#).select().await?;
+        FROM selected p JOIN editorial_revisions r ON r.id=p.active_revision JOIN publication_content active ON active.content_id=p.content_id"#).select().await?;
         let mut listings = Listings::new();
         let edits = entries
             .iter()
@@ -609,6 +620,7 @@ impl Projection {
         // pages and skip rendering when the exposed listing fields match.
         for row in rows {
             let item = Entry {
+                thumbnail: serde_json::from_value(row.try_get("thumbnail")?)?,
                 content_id: row.try_get("content_id")?,
                 revision_id: row.try_get("revision_id")?,
                 title: row.try_get("title")?,
@@ -666,43 +678,13 @@ impl Projection {
         Ok(listings)
     }
 
-    pub(super) async fn images(
-        &self,
-        plan: &mut Plan<'_>,
-        prior: &mut BTreeSet<MediaRef>,
-    ) -> Result<BTreeMap<MediaRef, String>> {
-        let references = self
-            .affected
+    pub(super) fn images(&self) -> BTreeSet<MediaRef> {
+        self.affected
             .iter()
             .filter_map(|id| self.graph.0.get(id))
             .filter(|t| !t.retired)
             .filter_map(Term::image)
-            .collect::<BTreeSet<_>>();
-        let mut urls = BTreeMap::new();
-        if !references.is_empty() {
-            let mut representations =
-                media::representations(plan.conn, plan.site, &references).await?;
-            for reference in references {
-                let repr = representations
-                    .remove(&reference)
-                    .ok_or_else(|| conflict("taxonomy_image_missing"))?;
-                let path =
-                    representation_route(&plan.binding, &reference, &repr.digest, repr.format);
-                prior.remove(&reference);
-                urls.insert(reference.clone(), absolute(&plan.binding, &path));
-                plan.add(
-                    path,
-                    format!("media:{}", reference.source_revision),
-                    Artifact::Image {
-                        path: repr.path,
-                        format: repr.format,
-                        digest: repr.digest,
-                        bytes: repr.byte_count,
-                    },
-                )?;
-            }
-        }
-        Ok(urls)
+            .collect()
     }
 
     pub(super) async fn archives(
@@ -710,7 +692,7 @@ impl Projection {
         plan: &mut Plan<'_>,
         entries: &[Entry],
         ids: &Value,
-        images: &BTreeMap<MediaRef, String>,
+        images: &BTreeMap<MediaRef, Picture>,
         collections: &mut Collections,
         updated: &mut Vec<Collection>,
     ) -> Result<()> {
@@ -734,10 +716,7 @@ impl Projection {
                 };
                 let term = &self.graph.0[id];
                 let crumbs = self.crumbs(&plan.binding, &self.graph.path(id)?[1..]);
-                let image = term
-                    .image()
-                    .and_then(|reference| images.get(&reference))
-                    .map(String::as_str);
+                let image = term.image().and_then(|reference| images.get(&reference));
                 let changed = if self.stable {
                     listing.changed
                 } else {
@@ -780,7 +759,8 @@ impl Projection {
                         seo_title: &term.seo_title,
                         seo_description: &term.seo_description,
                         noindex: term.noindex,
-                        image,
+                        image: image.map(|p| p.fallback.url.as_str()),
+                        picture: image,
                         breadcrumbs: crumbs.clone(),
                         number,
                     };
@@ -1073,6 +1053,15 @@ mod tests {
             seo_description: "An & example",
             noindex: true,
             image: Some("https://example.test/blog/image.png"),
+            picture: Some(&Picture {
+                fallback: Candidate {
+                    url: "https://example.test/blog/image.png".into(),
+                    mime: "image/png".into(),
+                    width: 800,
+                    height: 600,
+                },
+                variants: vec![],
+            }),
             breadcrumbs: vec![settings::NavLink {
                 label: "<Home>".into(),
                 href: "https://example.test/blog/".into(),
@@ -1097,7 +1086,7 @@ mod tests {
         );
         assert!(html.contains(r#"<main data-list="tag" data-number="1">"#));
         assert!(html.contains("<h1>A &amp; B</h1>"));
-        assert!(html.contains(r#"<img alt="" src="https://example.test/blog/image.png">"#));
+        assert!(html.contains(r#"<picture><img src="https://example.test/blog/image.png" alt="" width="800" height="600" loading="eager" fetchpriority="high"></picture>"#));
         assert!(html.contains("&lt;script&gt;test&lt;/script&gt;"));
         assert!(html.contains("&lt;Home&gt;"));
         Ok(())
