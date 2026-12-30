@@ -237,6 +237,11 @@ pub(super) async fn run(app: &Application) -> Result<()> {
         "appearance.font".into(),
         app::themes::model::Setting::Text("وزیر".into()),
     );
+    source.settings.insert(
+        "lead".into(),
+        serde_json::from_value(json!({"source":"latest","count":15}))?,
+    );
+    source.sources.layouts.insert(Layout::Home,r#"<main>{{ listing.header }}<h2>مجله</h2>{% for card in sections.lead %}<a href="{{ card.url }}">{{ card.title }}</a>{% endfor %}{{ listing.navigation }}</main>"#.into());
     source.sources.javascript = "document.body.dataset.fixtureTheme = 'yes';".into();
     source
         .sources
@@ -251,6 +256,7 @@ pub(super) async fn run(app: &Application) -> Result<()> {
     )
     .await
     .assert_ok();
+    Box::pin(reuse_on_second_site(app, &author, executable, &source)).await?;
     let appearance = theme_view(app, &author).await;
     assert_eq!(appearance["active_revision"], json!(rev));
     assert_eq!(appearance["active_theme_name"], json!("Disposable Theme"));
@@ -677,6 +683,64 @@ async fn identity(
     .assert_ok();
     println!(
         "PASS: exact shared logo and favicon, permission-scoped previews, activation and withdrawal"
+    );
+    Ok(())
+}
+
+// A second site receives portable source and its own copies of declared assets.
+// Neither the source authority nor its resolved public cards are transferred.
+async fn reuse_on_second_site(
+    app: &Application,
+    author: &TestResponse,
+    revision: Uuid,
+    source: &Theme,
+) -> Result<()> {
+    let export = app
+        .get(format!("{A}?action=theme-export&revision={revision}"))
+        .with_cookies_from(author)
+        .await;
+    export.assert_ok();
+    let owner = login(app, B, "owner", "synthetic-local-b-password", "local").await;
+    let session = page(app, &format!("{B}?view=themes"), Some(&owner)).await;
+    let p = props(&session);
+    let theme = Uuid::new_v4();
+    let id = Uuid::new_v4();
+    let imported = app
+        .post(format!("{B}?action=theme-import"))
+        .header("accept", "application/json")
+        .header("x-csrf-token", p["csrf"].as_str().unwrap())
+        .header(
+            "x-achrix-workspace-actor",
+            p["editorial_context"]["actor_key"].as_str().unwrap(),
+        )
+        .header(
+            "x-achrix-workspace-site",
+            p["editorial_context"]["site"].as_str().unwrap(),
+        )
+        .with_cookies_from(&session)
+        .attach(
+            "file",
+            laravel::http::client::Attachment::from_data(export.bytes().to_vec(), "magazine.zip"),
+        )
+        .form([
+            ("theme_id", theme.to_string()),
+            ("revision_id", id.to_string()),
+        ])
+        .await;
+    imported.assert_ok();
+    assert_eq!(imported.json()["status"], "saved");
+    let result = app
+        .get(format!("{B}?action=theme-view&theme={theme}"))
+        .with_cookies_from(&owner)
+        .await;
+    result.assert_ok();
+    let view = result.json();
+    assert_eq!(view["revision"]["source"], json!(source));
+    assert_eq!(view["head_revision"], json!(id));
+    assert_ne!(view["active_revision"], json!(id));
+    assert_ne!(view["intended_revision"], json!(id));
+    println!(
+        "PASS: portable magazine ZIP on another site, identical source and independent inactive revision"
     );
     Ok(())
 }

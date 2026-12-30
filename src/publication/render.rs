@@ -29,7 +29,7 @@ use url::Url;
 // Advance for changes to public semantics outside the checked examples.
 // See the publication contract in docs/architecture.md.
 const OUTPUT_VERSION: &str = "achrix.public-output.v7";
-const REFERENCE_OUTPUT: &str = "2fecc962762502cf150fc5eac0b9a4eb718820020b7dfc8bc3f0dfb447b58e68";
+const REFERENCE_OUTPUT: &str = "1156a2e2ec93a85be5a0bf9969a4dccd10bccca67c3b286dd79925f8563d65dd";
 
 pub(crate) fn identity() -> String {
     static ID: LazyLock<String> = LazyLock::new(|| {
@@ -353,6 +353,24 @@ impl Presentation {
             .iter()
             .map(|(name, value)| (*name, Value::from_safe_string(value.clone())))
             .collect::<Value>();
+        let example = (self.private && page.content_id == Some("sample") && page.kind == "post")
+            .then(|| Entry {
+                content_id: "example-peer".into(),
+                revision_id: "example-peer".into(),
+                title: "Example related post".into(),
+                kind: "post".into(),
+                route: format!(
+                    "{}example-peer",
+                    self.home.strip_prefix(&self.origin).unwrap_or("/")
+                ),
+                published_at: "2026-01-01".into(),
+                modified_at: "2026-01-01".into(),
+                byline: Some("Example author".into()),
+                description: "Sample content".into(),
+                word_count: 2,
+                reading_minutes: 1,
+                ..Default::default()
+            });
         let sections = self
             .theme
             .theme
@@ -367,7 +385,15 @@ impl Presentation {
                 } else if let Some(cards) = self.sections.get(key) {
                     cards.as_slice()
                 } else if self.private {
-                    entries
+                    match section {
+                        model::Section::Related { count: Some(0) }
+                        | model::Section::Latest { count: Some(0), .. }
+                        | model::Section::Tag { count: Some(0), .. }
+                        | model::Section::Category { count: Some(0), .. } => &[],
+                        model::Section::Selected { items } if items.is_empty() => &[],
+                        model::Section::Related { .. } => example.as_slice(),
+                        _ => entries,
+                    }
                 } else {
                     &[]
                 };
@@ -1250,9 +1276,9 @@ pub(crate) fn sample_layout(presentation: &Presentation, layout: Layout) -> Resu
         );
     }
     let entries = [Entry {
-        byline: None,
-        word_count: 0,
-        reading_minutes: 0,
+        byline: Some("Example author".into()),
+        word_count: 2,
+        reading_minutes: 1,
         terms: vec![],
         thumbnail: None,
         content_id: "sample".into(),

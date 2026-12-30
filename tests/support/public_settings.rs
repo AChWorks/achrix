@@ -134,9 +134,14 @@ pub(super) async fn root(
     settings["language"] = json!("fa");
     settings["direction"] = json!("rtl");
     settings["navigation"] = json!([
-        {"label":"خبرها & home","href":"/fixture-publication"},
-        {"label":"Missing fixture","href":"/fixture-missing?do_not_report=secret#section"},
-        {"label":"Off site","href":"https://outside.test/ignored"}
+        {"name":"خبر","placement":"header","links":[
+            {"label":"خبرها & home","href":"/fixture-publication","children":[
+                {"label":"Missing fixture","href":"/fixture-missing?do_not_report=secret#section"}
+            ]}
+        ]},
+        {"name":"More","placement":"footer","links":[
+            {"label":"Off site","href":"https://outside.test/ignored"}
+        ]}
     ]);
     settings["redirects"] = json!([
         {"source":"/legacy/","target":"/fixture-publication"},
@@ -149,7 +154,7 @@ pub(super) async fn root(
     settings["discovery"]["openai_training_opt_out"] = json!(true);
     settings["discovery"]["anthropic_search_opt_out"] = json!(true);
     let mut invalid = settings.clone();
-    invalid["navigation"][0]["href"] = json!("javascript:alert(1)");
+    invalid["navigation"][0]["links"][0]["children"][0]["href"] = json!("javascript:alert(1)");
     editorial_action(
         app,
         A,

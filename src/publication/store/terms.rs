@@ -453,7 +453,7 @@ impl Projection {
             ), revisions AS (
                 SELECT content_id,revision_id,true AS selected FROM selected
                 UNION ALL SELECT p.content_id,p.active_revision,false FROM selected s JOIN publication_content p ON p.content_id=s.content_id
-                WHERE p.active_revision IS DISTINCT FROM s.revision_id
+                WHERE p.active_revision IS NOT NULL
             )
             SELECT r.content_id::text AS content_id,m.revision_id::text AS revision_id,m.term_id::text AS term_id,m.is_primary,r.selected
             FROM revisions r JOIN editorial_revision_terms m ON m.revision_id=r.revision_id

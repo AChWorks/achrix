@@ -164,7 +164,9 @@ impl Section {
     fn valid(&self) -> bool {
         let valid = |s: &String| !s.trim().is_empty() && !s.contains('\0');
         match self {
-            Self::Selected { items } => items.iter().all(valid),
+            Self::Selected { items } => items
+                .iter()
+                .all(|path| crate::sites::binding::normalize_path(path).is_ok()),
             Self::Category { term, .. } | Self::Tag { term, .. } => valid(term),
             _ => true,
         }

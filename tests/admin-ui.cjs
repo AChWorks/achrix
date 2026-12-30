@@ -26,7 +26,7 @@ function props(screen,locale){
     navigation:{home:management,settings:management+'?view=settings',accounts:management+'?view=accounts',save_settings:management},
     editorial_context:ctx,content_rows:{...empty,items:[row]},media_rows:empty,accounts:[{...actor,enabled:true,credential_enabled:true}],
     overview:{content:{counts:[{kind:'post',total:1,active:0}],recent:[row]},publication:{status:'unpublished',pending_count:0,pending:[]}},
-    theme_view:{settings_json:'{}',themes:empty,history:empty,active_generation:null,builtin:{name:'Theme',sources:{},settings:{},external_resources:{}}},
+    theme_view:{settings_json:'{}',themes:empty,history:empty,active_generation:null,builtin:{name:'Theme',sources:{layouts:{},parts:{}},settings:{},external_resources:{}}},
     operations:{...ctx,build:{version:'test'},publication_state:'unpublished'},
     publication_review:publication,policy:{default_minutes:60,effective_minutes:60,override_minutes:null},
     public_settings:{settings:{title:'Title',description:'',language:'en',direction:'auto',navigation:[],discovery:{}},history:empty,draft_robots:robots,active_robots:robots},
@@ -711,7 +711,7 @@ async function recovery(browser,id,locale){
         current.theme_view.settings_json='{"qa":9007199254740993}'
         current.theme_view.builtin.settings={qa:9007199254740992}
       }
-      Object.assign(current.theme_view.builtin,{assets:{},description:'',sources:{head:'',header:'',body:'',footer:'',css:'',js:''}})
+      Object.assign(current.theme_view.builtin,{assets:{},description:'',sources:{'head.html':'','header.html':'','body.html':'','footer.html':'','site.css':'','site.js':'',layouts:{},parts:{}}})
       if(id==='U2-compare'){
         savedTheme=current.theme_view
         savedTheme.head_revision='r1'

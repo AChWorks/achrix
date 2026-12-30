@@ -50,14 +50,17 @@ module.exports=async({call,http,request,argsFor,draft,source,admin,sql,revision}
 
   const view=await http('public_settings_view',{})
   const logo={mediaId:source.media_id,sourceRevision:source.source_id}
+  const navigation=[{name:'مجله',placement:'header',links:[{label:'خانه',href:'/',children:[
+    {label:'نمونه',href:draft.route,children:[]}]}]},{name:'پایین',placement:'footer',links:[]}]
   const settings={revision_id:randomUUID(),expected_head:view.head_revision,
-    settings:{...view.settings,title:'Batch '+randomUUID(),logo,favicon:logo}}
+    settings:{...view.settings,title:'Batch '+randomUUID(),logo,favicon:logo,navigation}}
   const mismatch={...settings,revision_id:randomUUID(),settings:{...settings.settings,logo:{...logo,mediaId:randomUUID()}}}
   assert.equal((await request('public_settings_save',argsFor(mismatch))).status,404)
   assert.equal((await call('public_settings_save',settings)).status,'saved')
   assert.equal((await call('public_settings_save',settings)).status,'replayed')
   const saved=(await http('public_settings_view',{revision_id:settings.revision_id})).settings
   assert.equal(saved.title,settings.settings.title)
+  assert.deepEqual(saved.navigation,navigation)
   assert.deepEqual(saved.logo,logo)
   assert.deepEqual(saved.favicon,logo)
   const review=()=>call('publication_review',target)

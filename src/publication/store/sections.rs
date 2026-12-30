@@ -290,7 +290,8 @@ pub(super) async fn home(plan: &Plan<'_>, entries: &[Entry], excluded: &Value) -
                 let paths = serde_json::to_value(&routes)?;
                 let rows:Vec<RetainedEntry>=db::query!(conn,"SELECT p.listing,p.archive_page
                   FROM jsonb_array_elements_text({paths}::jsonb) x JOIN publication_routes r ON r.route=x.value AND r.status='active'
-                  JOIN publication_content p ON p.active_revision IS NOT NULL AND p.active_route=r.route
+                  JOIN publication_content p ON p.content_id=CASE WHEN r.owner_key LIKE 'content:%' THEN substring(r.owner_key FROM 9)::uuid END
+                  AND p.active_revision IS NOT NULL AND p.active_route=r.route
                   WHERE p.content_id NOT IN (SELECT value::uuid FROM jsonb_array_elements_text({excluded}::jsonb))").select_as().await?;
                 let lookup = rows
                     .iter()
