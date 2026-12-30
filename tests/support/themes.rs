@@ -256,7 +256,6 @@ pub(super) async fn run(app: &Application) -> Result<()> {
     )
     .await
     .assert_ok();
-    Box::pin(reuse_on_second_site(app, &author, executable, &source)).await?;
     let appearance = theme_view(app, &author).await;
     assert_eq!(appearance["active_revision"], json!(rev));
     assert_eq!(appearance["active_theme_name"], json!("Disposable Theme"));
@@ -284,8 +283,10 @@ pub(super) async fn run(app: &Application) -> Result<()> {
         let management=Binding::parse(A)?;
         let collision=Binding::parse("https://manage-a.example.test:9443/")?;
         assert!(catalog::register(topology,&site_id,&public,&management,Some(&collision)).await.is_err());
-        catalog::register(topology,&site_id,&public,&management,Some(&Binding::parse(preview)?)).await
+        catalog::register(topology,&site_id,&public,&management,Some(&Binding::parse(preview)?)).await?;
+        catalog::register(topology,SITE_B,&Binding::parse("https://b.example.test/news")?,&Binding::parse(B)?,Some(&Binding::parse("https://preview-b.example.test/")?)).await
     }).await?;
+    Box::pin(reuse_on_second_site(app, &author, executable, &source)).await?;
     let r=editorial_action(app,A,&author,"theme-preview",json!({"revision_id":executable,"content_id":null,"content_revision":null,"allow_external":false})).await;
     // Do not print the temporary preview URL.
     assert_eq!(r.status().as_u16(), 200, "preview issuance failed");
@@ -550,7 +551,7 @@ pub(super) async fn run(app: &Application) -> Result<()> {
     app.scope(async || {
       let conn=db::connection("control")?;
       db::query!(conn,"UPDATE sites SET preview_origin=NULL WHERE id={site_id}::uuid").statement().await?;
-      conn.query("UPDATE sites SET public_origin='https://a.example.test' WHERE id='10000000-0000-4000-8000-000000000003'").statement().await?;
+      conn.query("UPDATE sites SET preview_origin=NULL,public_origin='https://a.example.test' WHERE id='10000000-0000-4000-8000-000000000003'").statement().await?;
       Ok::<(),laravel::Error>(())
     }).await?;
     println!(
@@ -736,6 +737,23 @@ async fn reuse_on_second_site(
         .await;
     imported.assert_ok();
     assert_eq!(imported.json()["status"], "saved");
+    let ticket = editorial_action(
+        app,
+        &destination,
+        &session,
+        "theme-preview",
+        json!({"revision_id":id,"sample":"home","allow_external":false}),
+    )
+    .await;
+    ticket.assert_ok();
+    let ticket = ticket.json();
+    assert_eq!(ticket["theme_revision"], json!(id));
+    let url = ticket["url"].as_str().unwrap();
+    assert!(url.starts_with("https://preview-b.example.test/"));
+    let sample = app.get(url).await;
+    assert_eq!(sample.status().as_u16(), 200);
+    assert!(sample.text().contains("<h2>مجله</h2>"));
+    assert!(sample.header("cache-control").unwrap().contains("no-store"));
     let result = app
         .get(format!("{destination}&action=theme-view&theme={theme}"))
         .with_cookies_from(&owner)
@@ -747,7 +765,7 @@ async fn reuse_on_second_site(
     assert_ne!(view["active_revision"], json!(id));
     assert_ne!(view["intended_revision"], json!(id));
     println!(
-        "PASS: portable magazine ZIP on another site, identical source and independent inactive revision"
+        "PASS: portable magazine ZIP on another site, isolated destination preview, identical source and independent inactive revision"
     );
     Ok(())
 }
