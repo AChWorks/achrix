@@ -5,6 +5,8 @@ use crate::{
     accounts::{self, Principal},
     config::topology::Scope,
     lifecycle,
+    publication::store,
+    sites::binding::Binding,
     themes::model::Theme,
 };
 use laravel::{Error, Result, db};
@@ -18,6 +20,8 @@ pub(crate) struct Observation {
     observed_at: String,
     /// Site data was readable. This is not a public HTTP health check.
     available: bool,
+    /// confirmed, unpublished, recovery or unknown. Independent of site reachability.
+    publication_state: &'static str,
     /// Activation of the last confirmed generation, not a scheduled time.
     last_publication: Option<String>,
     /// Content whose intended revision differs from its active revision.
@@ -41,6 +45,8 @@ struct Details {
 
 #[derive(db::FromRow)]
 struct ControlRow {
+    public_origin: String,
+    public_base_path: String,
     observed_at: String,
     attention: i64,
     connections: Option<i64>,
@@ -48,6 +54,9 @@ struct ControlRow {
 
 #[derive(db::FromRow)]
 struct SiteRow {
+    active: Option<String>,
+    root: Option<String>,
+    prepared: bool,
     last_publication: Option<String>,
     pending: i64,
     theme: Option<String>,
@@ -62,7 +71,7 @@ pub(crate) async fn observe(actor: &Principal, site: Uuid, details: bool) -> Res
     let owner = Scope::Site(site).key();
     let control: ControlRow = db::query!(
         db::connection("control")?,
-        r#"SELECT to_char(statement_timestamp() AT TIME ZONE 'UTC','YYYY-MM-DD"T"HH24:MI:SS.US"Z"') AS observed_at,
+        r#"SELECT s.public_origin,s.public_base_path,to_char(statement_timestamp() AT TIME ZONE 'UTC','YYYY-MM-DD"T"HH24:MI:SS.US"Z"') AS observed_at,
                (SELECT count(*) FROM scheduled_posts WHERE site_id=s.id AND state='attention') AS attention,
                CASE WHEN {details} THEN (
                    SELECT count(*) FROM oauth_connections g
@@ -79,7 +88,8 @@ pub(crate) async fn observe(actor: &Principal, site: Uuid, details: bool) -> Res
     .ok_or_else(|| laravel::abort(404))?;
 
     // A tenant outage must not erase the independent Control observations.
-    let row = match site_summary(site, details).await {
+    let address = Binding::from_parts(&control.public_origin, &control.public_base_path)?.address();
+    let row = match site_summary(site, details, &address).await {
         Ok(value) => Some(value),
         Err(error) if matches!(error.status().as_u16(), 401 | 403 | 404) => return Err(error),
         Err(error) => {
@@ -93,15 +103,17 @@ pub(crate) async fn observe(actor: &Principal, site: Uuid, details: bool) -> Res
     Ok(project(site_id, control, row, details))
 }
 
-async fn site_summary(site: Uuid, details: bool) -> Result<SiteRow> {
+async fn site_summary(site: Uuid, details: bool, address: &str) -> Result<(SiteRow, &'static str)> {
     accounts::site_connection(site)
         .await?
         .read(async |conn| {
             // RLS and the placement lease cover every read, including both
             // Media subqueries. Skip Media totals until details are requested.
-            db::query!(
+            let row: SiteRow = db::query!(
                 conn,
-                r#"SELECT to_char(g.activated_at AT TIME ZONE 'UTC','YYYY-MM-DD"T"HH24:MI:SS.US"Z"') AS last_publication,
+                r#"SELECT g.id::text AS active, g.root_id::text AS root,
+                          EXISTS(SELECT 1 FROM publication_operations WHERE state='prepared') AS prepared,
+                          to_char(g.activated_at AT TIME ZONE 'UTC','YYYY-MM-DD"T"HH24:MI:SS.US"Z"') AS last_publication,
                           (SELECT count(*) FROM publication_content WHERE dirty) AS pending,
                           t.name AS theme,
                           CASE WHEN {details} THEN (
@@ -114,7 +126,11 @@ async fn site_summary(site: Uuid, details: bool) -> Result<SiteRow> {
             )
             .select_one_as()
             .await?
-            .ok_or_else(|| Error::msg("Missing site publication state"))
+            .ok_or_else(|| Error::msg("Missing site publication state"))?;
+            let status = store::observed_generation_status(
+                conn, site, row.active.as_deref(), row.root.as_deref(), address, row.prepared,
+            ).await.unwrap_or("unknown");
+            Ok((row, status))
         })
         .await
 }
@@ -122,11 +138,12 @@ async fn site_summary(site: Uuid, details: bool) -> Result<SiteRow> {
 fn project(
     site_id: String,
     control: ControlRow,
-    row: Option<SiteRow>,
+    row: Option<(SiteRow, &'static str)>,
     details: bool,
 ) -> Observation {
     let available = row.is_some();
-    let (last_publication, pending, theme, media_bytes) = match row {
+    let publication_state = row.as_ref().map_or("unknown", |(_, state)| *state);
+    let (last_publication, pending, theme, media_bytes) = match row.map(|(r, _)| r) {
         Some(r) => (r.last_publication, Some(r.pending), r.theme, r.media_bytes),
         None => (None, None, None, None),
     };
@@ -134,6 +151,7 @@ fn project(
         let build = lifecycle::build_info();
         let theme = last_publication
             .as_ref()
+            .filter(|_| publication_state == "confirmed")
             .map(|_| theme.unwrap_or_else(|| Theme::builtin().name));
         Details {
             theme,
@@ -153,6 +171,7 @@ fn project(
         site_id,
         observed_at: control.observed_at,
         available,
+        publication_state,
         last_publication,
         pending,
         attention: Some(control.attention),
@@ -166,6 +185,8 @@ mod tests {
 
     fn control() -> ControlRow {
         ControlRow {
+            public_origin: "https://example.test".into(),
+            public_base_path: "/".into(),
             observed_at: "2026-12-30T10:00:00Z".into(),
             attention: 2,
             connections: Some(0),
@@ -194,12 +215,27 @@ mod tests {
             (true, Some("مجله"), Some("مجله".into())),
         ] {
             let row = SiteRow {
+                active: None,
+                root: None,
+                prepared: false,
                 last_publication: activated.then(|| "2026-12-29T10:00:00Z".into()),
                 pending: 0,
                 theme: name.map(str::to_owned),
                 media_bytes: Some("9007199254740993".into()),
             };
-            let value = project(Uuid::new_v4().to_string(), control(), Some(row), true);
+            let value = project(
+                Uuid::new_v4().to_string(),
+                control(),
+                Some((
+                    row,
+                    if activated {
+                        "confirmed"
+                    } else {
+                        "unpublished"
+                    },
+                )),
+                true,
+            );
             assert!(value.available);
             assert_eq!(value.pending, Some(0));
             let detail = value.details.unwrap();

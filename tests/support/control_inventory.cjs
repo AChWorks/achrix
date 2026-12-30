@@ -35,6 +35,23 @@ module.exports=async({client,request,site_id,paths,spec})=>{
   }
   const renamed={...first.group,name:'ویرایش '+first.id}
   const update={id:first.id,expected:first.group,group:renamed}
+  // An inactive member is hidden from delegated operations. A rename
+  // preserves it and a delegated delete cannot silently remove it.
+  const sql=require('./connection_sql.cjs')
+  assert.match(site_id,/^[a-f0-9-]{36}$/)
+  const enable=value=>sql("UPDATE sites SET enabled="+value+" WHERE id='"+site_id+"'")
+  enable(false)
+  try{
+    const inactive=await http('site_inventory',{})
+    assert.deepEqual(inactive.sites,[])
+    const visible=inactive.groups.find(g=>g.id===first.id)
+    assert.deepEqual(visible,{...first.group,site_ids:[]})
+    const next={...visible,name:renamed.name}
+    await call('site_group_save',{id:first.id,expected:visible,group:next})
+    assert.equal((await request('site_group_save',{id:first.id,expected:next,group:null})).status,409)
+    assert.equal((await request('site_observation',{site_id})).status,404)
+  }finally{enable(true)}
+  assert.deepEqual((await http('site_inventory',{})).groups.find(g=>g.id===first.id),renamed)
   await call('site_group_save',update)
   assert.equal((await request('site_group_save',{...update,group:null})).status,409)
   assert.deepEqual((await http('site_inventory',{})).groups.find(g=>g.id===first.id),renamed)
@@ -50,6 +67,8 @@ module.exports=async({client,request,site_id,paths,spec})=>{
   assert.ok(!summary.details)
   const detailed=await http('site_observation',{site_id,details:true})
   assert.equal(detailed.site_id,site_id)
+  assert.ok(['confirmed','unpublished','recovery','unknown'].includes(summary.publication_state))
+  assert.equal(detailed.publication_state,summary.publication_state)
   assert.ok(detailed.details.build)
   assert.equal((await request('site_observation',{site_id:randomUUID()})).status,404)
   console.log('PASS: Control-only HTTP and MCP groups, explicit site observation, multi-membership and stale deletion')

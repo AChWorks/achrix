@@ -17,7 +17,12 @@ async fn write(
         .await
 }
 
-async fn row(app: &Application, control: &TestResponse, id: &str, details: bool) -> Value {
+pub(super) async fn row(
+    app: &Application,
+    control: &TestResponse,
+    id: &str,
+    details: bool,
+) -> Value {
     let query = format!(
         "{CONTROL}?action=site-observation&site={id}&details={}",
         u8::from(details)
@@ -84,8 +89,39 @@ pub(super) async fn check(
     assert!(summary["last_publication"].is_string());
     let detailed = row(app, control, SITE_B, true).await;
     assert!(detailed["details"]["media_bytes"].is_string());
+    assert_eq!(detailed["publication_state"], "confirmed");
     assert!(detailed["details"]["theme"].is_string());
     assert!(detailed["details"]["backup"].is_null() && detailed["details"]["tls"].is_null());
+    for enabled in [false, true] {
+        owner
+            .scope(async || {
+                db::query!(
+                    db::connection("control")?,
+                    "UPDATE sites SET enabled={enabled} WHERE id={SITE_B}::uuid"
+                )
+                .statement()
+                .await?;
+                Ok::<_, laravel::Error>(())
+            })
+            .await?;
+        let catalog = page(app, CONTROL, Some(control)).await;
+        catalog.assert_ok();
+        let list = props(&catalog);
+        let b = list["sites"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|s| s["id"] == SITE_B)
+            .unwrap();
+        assert_eq!(b["enabled"], enabled);
+        if !enabled {
+            app.get(format!("{CONTROL}?action=site-observation&site={SITE_B}"))
+                .with_cookies_from(control)
+                .await
+                .assert_status(404);
+            assert_eq!(row(app, control, &a, false).await["available"], true);
+        }
+    }
     // Simulate a tenant whose physical placement no longer matches Control.
     owner
         .scope(async || {

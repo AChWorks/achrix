@@ -148,6 +148,47 @@ async fn active_binding(conn: &db::Connection, generation: &str) -> Result<Bindi
     Ok(binding)
 }
 
+/// Reuse the same binding and selected root as publication review without
+/// loading full review data or a prepared operation's private payload.
+pub(crate) async fn observed_generation_status(
+    conn: &db::Connection,
+    site: Uuid,
+    active: Option<&str>,
+    confirmed_root: Option<&str>,
+    address: &str,
+    prepared: bool,
+) -> Result<&'static str> {
+    if prepared {
+        return Ok(generation_status(
+            active,
+            confirmed_root,
+            None,
+            None,
+            address,
+            true,
+        ));
+    }
+    let selected = root(site)?
+        .map(Tree::open)
+        .transpose()?
+        .map(|tree| tree.active())
+        .transpose()?
+        .flatten()
+        .map(|id| id.to_string());
+    let confirmed = match active {
+        Some(generation) => Some(active_binding(conn, generation).await?.address()),
+        None => None,
+    };
+    Ok(generation_status(
+        active,
+        confirmed_root,
+        selected.as_deref(),
+        confirmed.as_deref(),
+        address,
+        false,
+    ))
+}
+
 /// Classify only the retained generation, selected root and exact public
 /// binding. This is not a network-health or serving observation.
 pub(crate) fn generation_status(

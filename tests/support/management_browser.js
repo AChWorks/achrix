@@ -57,6 +57,32 @@ async function checkControlInventory(page) {
     }finally{await page.unroute(interrupt)}
     await button("Refresh").click();
     await first.getByRole("alert").waitFor({state:"detached"});
+    await page.route(interrupt,route=>route.fulfill({status:404,body:""}));
+    try{
+        await button("Refresh").click();
+        await first.locator("time").first().waitFor({state:"detached"});
+        await rows.last().getByText("Last publication",{exact:true}).waitFor();
+    }finally{await page.unroute(interrupt)}
+    const here=page.url();
+    await page.route(here,async route=>{
+        const response=await route.fetch();
+        const json=await response.json();
+        json.props.sites.find(s=>s.id===firstId).enabled=false;
+        await route.fulfill({response,json});
+    });
+    try{
+        await button("Refresh").click();
+        await first.getByText("Disabled",{exact:true}).waitFor();
+        check(!await first.locator("a, time").count()&&!await button("Details",first).count(),"Disabled site loses observations and actions");
+        await rows.last().getByText("Last publication",{exact:true}).waitFor();
+        await page.getByRole("combobox",{name:"Site status",exact:true}).selectOption("disabled");
+        check(await rows.count()===1&&await first.getAttribute("data-site")===firstId,"Filter follows refreshed status");
+    }finally{await page.unroute(here)}
+    await button("Refresh").click();
+    await page.getByText("No sites match these filters.",{exact:true}).waitFor();
+    await page.getByRole("combobox",{name:"Site status",exact:true}).selectOption("");
+    await first.getByText("Last publication",{exact:true}).waitFor();
+    await button("Details",first).waitFor();
     await page.getByRole("combobox",{name:"Sort by",exact:true}).selectOption("reverse");
     check(await first.getAttribute("data-site")===original[1],"Ordering keeps exact site identities");
     await page.getByRole("combobox",{name:"Sort by",exact:true}).selectOption("public");

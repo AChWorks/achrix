@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MPL-2.0
-import { Link } from '@inertiajs/react'
+import { Link, router } from '@inertiajs/react'
 import { ChevronDown, ChevronRight, Plus, RefreshCw } from 'lucide-react'
 import { useEffect, useMemo, useRef, useState } from 'react'
 import { Empty, ReviewDialog, Section, Status, inputClass, primary, secondary } from '../components/admin'
@@ -10,6 +10,7 @@ type Group = {id:string; name:string; site_ids:string[]}
 type Props = {address:string; csrf:string; locale:string; sites?:Site[]}
 type Observation = {
   site_id:string; observed_at:string; available:boolean
+  publication_state:'confirmed'|'unpublished'|'recovery'|'unknown'
   last_publication:string|null; pending:number|null; attention:number|null
   details:{theme:string|null; build:string; media_bytes:string|null; connections:number|null; backup:string|null; tls:string|null}|null
 }
@@ -21,8 +22,11 @@ function endpoint(base:string, action:string, params:Record<string,string>={}) {
   return url
 }
 
+class AccessLost extends Error {}
+
 async function read<T>(url:URL,signal:AbortSignal):Promise<T> {
   const response=await fetch(url,{signal,headers:{Accept:'application/json'},redirect:'error',cache:'no-store'})
+  if([401,403,404].includes(response.status))throw new AccessLost()
   if(!response.ok)throw new Error('inventory_read')
   return response.json()
 }
@@ -56,9 +60,9 @@ function useReadings(base:string,visible:Site[],open:string,generation:number) {
           if(signal.aborted)return
           if(value.site_id!==site)throw new Error('inventory_target')
           next.set(site,{generation,value})
-        }catch{
+        }catch(error){
           if(signal.aborted)return
-          next.set(site,{generation,value:next.get(site)?.value,failed:true})
+          next.set(site,{generation,value:error instanceof AccessLost?undefined:next.get(site)?.value,failed:true})
         }
         setRows(new Map(next))
       }
@@ -89,10 +93,12 @@ function SiteFacts({reading,locale,t,expanded,generation}:{
   ] as const
   return <div className="space-y-2 text-sm">
     <div className="flex flex-wrap items-center gap-x-5 gap-y-2">
-      <span><span className="admin-muted">{t('inventory_last')}</span> {value.last_publication?timestamp(value.last_publication):value.available?t('not_published'):unavailable}</span>
+      <span><span className="admin-muted">{t('inventory_last')}</span> {value.last_publication?timestamp(value.last_publication):value.publication_state==='unpublished'?t('not_published'):unavailable}</span>
       <span><span className="admin-muted">{t('inventory_pending')}</span> {count(value.pending)}</span>
       <Status tone={value.attention?'warning':'neutral'}>{t('inventory_attention')} {count(value.attention)}</Status>
     </div>
+    {value.available&&(value.publication_state==='recovery'||value.publication_state==='unknown')&&
+      <Status tone="warning">{t('overview_publication_'+value.publication_state)}</Status>}
     {expanded && (details?<dl className="grid gap-3 rounded-lg bg-slate-50 p-3 sm:grid-cols-2 xl:grid-cols-3">
       {fields.map(([key,v])=><div key={key} className="min-w-0 [overflow-wrap:anywhere]">
         <dt className="admin-muted text-xs">{t(key)}</dt>
@@ -194,6 +200,21 @@ export default function Sites({p,t}:{p:Props;t:Translate}) {
   const [page,setPage]=useState(0)
   const [open,setOpen]=useState('')
   const [generation,refresh]=useState(0)
+  const [refreshing,setRefreshing]=useState(false)
+  const [denied,setDenied]=useState(false)
+  function reload(){
+    setRefreshing(true)
+    setFailed('')
+    const fail=()=>{setFailed('operations_refresh_failed');return false}
+    router.reload({
+      onSuccess:()=>{setDenied(false);refresh(n=>n+1)},
+      onHttpException:({status})=>{
+        if([401,403,404].includes(status))setDenied(true)
+        return fail()
+      },
+      onError:fail,onNetworkError:fail,onFinish:()=>setRefreshing(false),
+    })
+  }
 
   useEffect(()=>{
     const controller=new AbortController()
@@ -218,7 +239,7 @@ export default function Sites({p,t}:{p:Props;t:Translate}) {
   const selected=groups.find(g=>g.id===group)
   const list=useMemo(()=>{
     const term=fold(query)
-    const sites=(p.sites??[]).filter(s=>{
+    const sites=(denied?[]:p.sites??[]).filter(s=>{
       if(filter && s.enabled!==(filter==='active'))return false
       const labels=membership.get(s.id)??[]
       if(group&&!labels.some(g=>g.id===group))return false
@@ -228,17 +249,18 @@ export default function Sites({p,t}:{p:Props;t:Translate}) {
     if(sort==='management')sites.sort((a,b)=>a.management_address.localeCompare(b.management_address))
     if(sort==='reverse')sites.reverse()
     return sites
-  },[p.sites,query,membership,group,filter,sort])
+  },[denied,p.sites,query,membership,group,filter,sort])
   const lastPage=Math.max(0,Math.ceil(list.length/pageSize)-1)
   const current=Math.min(page,lastPage)
   const visible=list.slice(current*pageSize,(current+1)*pageSize)
   const rows=useReadings(p.address,visible,open,generation)
   function resetPage(){setPage(0);setOpen('')}
-  const ready=groupStatus==='ready'
+  if(denied)return <p role="alert" className="admin-notice admin-notice-warning">{t('nav_unavailable')}</p>
+  const ready=groupStatus==='ready'&&!refreshing
   return <>
     {failed&&<p role="alert" className="admin-notice admin-notice-warning">{t(failed)}</p>}
     <Section title={t('sites')} action={<div className="admin-actions">
-      <button type="button" className={secondary} onClick={()=>refresh(n=>n+1)}><RefreshCw size={16} aria-hidden="true"/>{t('overview_refresh')}</button>
+      <button type="button" className={secondary} disabled={refreshing} onClick={reload}><RefreshCw size={16} aria-hidden="true"/>{t('overview_refresh')}</button>
       {selected&&<button type="button" className={secondary} disabled={!ready} onClick={()=>setEditor(selected)}>{t('inventory_edit')}</button>}
       <button type="button" className={secondary} disabled={!ready} onClick={()=>setEditor(null)}><Plus size={16} aria-hidden="true"/>{t('inventory_add')}</button>
     </div>}>

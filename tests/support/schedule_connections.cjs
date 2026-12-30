@@ -1,15 +1,10 @@
 // SPDX-License-Identifier: MPL-2.0
 // The clock and database belong exclusively to check-postgres.sh.
 const {randomUUID,createHash}=require('node:crypto')
-const {execFileSync}=require('node:child_process')
+const sql=require('./connection_sql.cjs')
 const assert=require('node:assert/strict')
 const {setTimeout:pause}=require('node:timers/promises')
 
-function sql(query,site=false){
-  assert.equal(process.env.ACHRIX_TEST_POSTGRES,'1')
-  assert.match(process.env.FIXTURE_PREFIX,/^achrixt_[0-9a-f]{12}$/)
-  return execFileSync('psql',['-XAtq','-v','ON_ERROR_STOP=1','-d',process.env.FIXTURE_PREFIX+(site?'_kind_site':'_kind_control'),'-c',query],{encoding:'utf8'}).trim()
-}
 // Caddy serves synthetic OAuth callbacks in this fixture. Verify the
 // activated tree itself, using the route returned in the public receipt.
 function live(result){
