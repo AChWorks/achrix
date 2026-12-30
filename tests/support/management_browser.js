@@ -955,6 +955,17 @@ async function checkEditorialBrowser(page, context) {
     const uploadedHeading=page.getByRole("heading",{name:"editorial-browser-fixture.png",exact:true});
     await uploadedHeading.waitFor();
     await page.waitForFunction(()=>document.activeElement?.matches("h2")&&document.activeElement.textContent==="editorial-browser-fixture.png");
+    // The fallback is immediately usable. Let the independent encoder finish
+    // before comparing the entire history across a failed preview request.
+    const mediaDetail=page.locator("section").filter({has:uploadedHeading}).last();
+    const prepared=mediaDetail.getByText("Ready",{exact:true});
+    await prepared.waitFor();
+    await mediaDetail.getByText(/^Prepared files/).waitFor();
+    const regenerated=page.waitForResponse(r=>new URL(r.url()).searchParams.get("action")==="media-regenerate"&&r.ok());
+    await mediaDetail.getByRole("button",{name:"Regenerate",exact:true}).click();
+    await regenerated;
+    await mediaDetail.getByText("Optimizing",{exact:true}).waitFor();
+    await prepared.waitFor();
     const originalDownload=await link("Download private original").getAttribute("href");
     const uploadedCard=page.getByRole("article",{name:"editorial-browser-fixture.png",exact:true});
     await recoverPreview(uploadedCard,originalDownload,"library",()=>button("Back to Media").click());

@@ -869,22 +869,30 @@ rm "$work/unsafe/storage/app/public"
 mkdir -p "$work/public"
 printf '%s
 ' 'public fixture' >"$work/public/asset.txt"
-# Native test handlers above admit sources without a long-running worker.
-# Exercise durable restart first, then verify that both idle starts below
-# make zero site connections even with the second site offline.
-port="$(python3 -c 'import socket; s=socket.socket();s.bind(("127.0.0.1",0));print(s.getsockname()[1])')"
-SERVER_HOST=127.0.0.1 SERVER_PORT="$port" "$app" serve >"$work/queue.log" 2>&1 & server=$!
-for _ in $(seq 1 120); do
-    if ! kill -0 "$server" 2>/dev/null; then cat "$work/queue.log" >&2; exit 1; fi
-    if [[ ! -e "$work/a/media/.optimization-pending" && ! -e "$work/b/media/.optimization-pending" ]] &&
-        curl --noproxy '*' -fsS "http://127.0.0.1:$port/up" >/dev/null 2>&1; then break; fi
-    sleep 1
-done
+# Short-lived native handlers can leave admitted sources in the durable
+# queue. Finish that independent work before testing idle startup or taking
+# exact before/after snapshots across placement changes.
+drain_media() (
+    local port root pending
+    port="$(python3 -c 'import socket; s=socket.socket();s.bind(("127.0.0.1",0));print(s.getsockname()[1])')"
+    SERVER_HOST=127.0.0.1 SERVER_PORT="$port" "$app" serve >"$work/queue.log" 2>&1 & server=$!
+    trap 'kill "$server" 2>/dev/null || true; wait "$server" || true' EXIT
+    for _ in $(seq 1 120); do
+        if ! kill -0 "$server" 2>/dev/null; then break; fi
+        pending=0
+        for root in "$@"; do
+            if [[ -e "$root/media/.optimization-pending" ]]; then pending=1; fi
+        done
+        if [[ "$pending" = 0 ]] && curl --noproxy '*' -fsS "http://127.0.0.1:$port/up" >/dev/null 2>&1; then return 0; fi
+        sleep 1
+    done
+    cat "$work/queue.log" >&2
+    return 1
+)
+drain_media "$work/a" "$work/b"
 for scope in a b; do
-    test ! -e "$work/$scope/media/.optimization-pending"
     test "$(admin -At -d "${prefix}_$scope" -c 'SELECT count(*) FROM media_sources WHERE optimization_request IS NOT NULL OR optimization_failed')" = 0
 done
-kill "$server"; wait "$server" || true; server=
 echo 'PASS: serving completed durable Media requests and cleared private wake-up hints'
 # Repeated startup with an actual native HTTP server; health is boot readiness,
 # not a claim that management auth or the external TLS profile is implemented.
@@ -1002,6 +1010,7 @@ test "$(admin -At -d "${prefix}_mixed_dedicated" -c "SELECT jsonb_build_array((S
 test "$(admin -At -d "${prefix}_mixed_shared" -c "SELECT count(DISTINCT site_id) FROM editorial_content")" = 2
 "$app" achrix:ready --site "$c"
 echo 'PASS: actual mixed shared/dedicated Accounts, Ingress, Editorial, Media, Themes and Publication, scoped maintenance and retained dedicated sibling'
+drain_media "$FIXTURE_MEDIA_A" "$work/mixed/b" "$work/mixed/media-pool/sites/$c"
 # Pause the actual selected site's native pg_dump only after its local and
 # physical fences are acquired. Siblings must progress through product Data
 # while the archive is active, not merely before or after a global stop.
@@ -1028,9 +1037,11 @@ cargo test --locked --test web_management postgres_media_placement -- --ignored 
 "$app" achrix:ready --site "$d"
 combined="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["site_data_pools"][-1]["id"])' "$ACHRIX_TOPOLOGY_FILE")"
 migrate "site-pool:$combined"
+drain_media "$FIXTURE_MEDIA_A" "$work/mixed/b" "$work/mixed/media-pool/sites/$c" "$work/mixed/media-dedicated/sites/$d"
 python3 tests/support/media_placement_move.py "$app" "$prefix"
 cargo test --locked --test web_management postgres_media_after_move -- --ignored --nocapture
 cargo test --locked --test web_management postgres_compatible_media_reuse -- --ignored --nocapture
+drain_media "$work/mixed/media-move-shared/sites/"{"$a","$b","$c"} "$work/mixed/d"
 expect_failure media-domain-drift "Media pool physical ownership or policy differs" env ACHRIX_TOPOLOGY_FILE="$work/mixed/media-domain-drift.json" "$app" achrix:ready --site "$a"
 shared_media="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["media_pools"][-1]["id"])' "$ACHRIX_TOPOLOGY_FILE")"
 "$app" achrix:reclaim-media-pool --pool "$shared_media"
