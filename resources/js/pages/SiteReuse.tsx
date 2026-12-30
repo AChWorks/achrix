@@ -3,6 +3,7 @@ import {Link} from '@inertiajs/react'
 import {lazy,Suspense,useState} from 'react'
 import {ReviewDialog,inputClass,primary,secondary} from '../components/admin'
 import {type ThemeView} from '../components/themes'
+import {useLeaveGuard} from '../components/admin-hooks'
 import {MenuEditor} from '../components/navigation'
 import {RoutingFields} from '../components/public-routing'
 import {MediaPicker} from '../components/media'
@@ -17,7 +18,7 @@ type Proposal={site_id:string;source_site_id:string;source_revision_id:string|nu
 type Copy={theme_id:string;revision_id:string;source_site_id:string;source_revision_id:string}
 type Save={revision_id:string;expected_head:string|null;settings:Settings}
 type Intent={kind:'theme-copy';body:Copy}|{kind:'public-settings-save';body:Save}
-type Snapshot={intent:Intent;from:string;revision:string|null}
+type Snapshot={intent:Intent;from:string;sourceId:string;revision:string|null;fields:(keyof Settings)[]}
 type Image='logo'|'favicon'
 
 function workspace(p:Props,site:Site):Workspace {
@@ -27,7 +28,7 @@ function workspace(p:Props,site:Site):Workspace {
 function retained(key:string):Snapshot|null{
   try{
     const value=JSON.parse(sessionStorage.getItem(key)||'null')
-    return typeof value?.from==='string'&&typeof value.intent?.body?.revision_id==='string'&&
+    return typeof value?.sourceId==='string'&&Array.isArray(value.fields)&&typeof value.from==='string'&&typeof value.intent?.body?.revision_id==='string'&&
       ['theme-copy','public-settings-save'].includes(value.intent.kind)?value:null
   }catch{return null}
 }
@@ -54,46 +55,45 @@ function ThemeChanges({source,current,t}:{source:ThemeView;current:ThemeView;t:T
 }
 
 const options=['title','description','language','direction','category_prefix','tag_prefix','navigation','discovery','redirects','not_found_title','not_found_message','record_missing'] as const
-type Field=typeof options[number]
-function Choices({review,ctx,t,locale,save}:{review:Proposal;ctx:Workspace;t:Translate;locale:string;save:(body:Save)=>void}){
-  const [selected,setSelected]=useState<Set<Field>>(()=>new Set())
-  const [draft,setDraft]=useState(review.current)
+type Patch=Partial<Settings>
+type ChoiceProps={review:Proposal;ctx:Workspace;t:Translate;locale:string;patch:Patch;change:(value:Patch)=>void;save:(body:Save)=>void;conflict:boolean}
+function Choices({review,ctx,t,locale,patch,change,save,conflict}:ChoiceProps){
   const [picker,setPicker]=useState<Image>()
-  function toggle(key:Field,on:boolean){
-    const updated=new Set(selected)
-    if(on)updated.add(key)
-    else updated.delete(key)
-    setSelected(updated)
-    setDraft({...draft,[key]:(on?review.proposed:review.current)[key]})
+  // Unselected fields always follow the latest reviewed destination.
+  const draft={...review.current,...patch}
+  function revert(key:keyof Settings){
+    const next={...patch}
+    delete next[key]
+    change(next)
   }
   return <>
     <fieldset className="min-w-0 space-y-3">
       <legend className="font-medium">{t('reuse_fields')}</legend>
       <div className="grid gap-3 text-sm sm:grid-cols-2">
         {options.map(key=><label key={key} className="flex items-center gap-2">
-          <input type="checkbox" className="accent-[var(--admin-brand)]" checked={selected.has(key)} onChange={e=>toggle(key,e.target.checked)}/>
+          <input type="checkbox" className="accent-[var(--admin-brand)]" checked={Object.hasOwn(patch,key)} onChange={e=>e.target.checked?change({...patch,[key]:review.proposed[key]}):revert(key)}/>
           {t(key==='discovery'?'discovery_settings':'public_'+key)}
         </label>)}
       </div>
-      {selected.has('navigation')&&<><p className="admin-muted text-sm">{t('reuse_links')}</p>
-        <MenuEditor menus={draft.navigation} t={t} change={navigation=>setDraft({...draft,navigation})}/></>}
-      {selected.has('redirects')&&<RoutingFields redirectsOnly draft={draft} t={t} setField={(key,value)=>setDraft({...draft,[key]:value})}/>}
+      {patch.navigation&&<><p className="admin-muted text-sm">{t('reuse_links')}</p>
+        <MenuEditor menus={draft.navigation} t={t} change={navigation=>change({...patch,navigation})}/></>}
+      {patch.redirects&&<RoutingFields redirectsOnly draft={draft} t={t} setField={(key,value)=>change({...patch,[key]:value})}/>}
       <p className="admin-muted text-sm">{t('reuse_images')}</p>
       <div className="grid gap-2 sm:grid-cols-2">
         {(['logo','favicon'] as const).map(slot=><div className="min-w-0 space-y-2 text-sm" key={slot}>
           <p>{t('public_'+slot)} · {t((slot==='logo'?review.source_has_logo:review.source_has_favicon)?'reuse_source_image':'none')}</p>
           {draft[slot]&&<IdentityPreview ctx={ctx} image={draft[slot]}/>}
           <button type="button" className={secondary} onClick={()=>setPicker(slot)}>{t('public_choose_'+slot)}</button>
-          {draft[slot]!==review.current[slot]&&<button type="button" className={secondary} onClick={()=>setDraft({...draft,[slot]:review.current[slot]})}>{t('reuse_undo')}</button>}
+          {patch[slot]&&<button type="button" className={secondary} onClick={()=>revert(slot)}>{t('reuse_undo')}</button>}
         </div>)}
       </div>
     </fieldset>
     {picker&&<MediaPicker ctx={{...ctx,can_media:false}} t={t} locale={locale} decorative
       unsent={null} stage={()=>{}} pending={null} retain={()=>{}} close={()=>setPicker(undefined)}
-      onSelect={item=>{setDraft({...draft,[picker]:{mediaId:item.media_id,sourceRevision:item.source_id}});setPicker(undefined)}}/>}
+      onSelect={item=>{change({...patch,[picker]:{mediaId:item.media_id,sourceRevision:item.source_id}});setPicker(undefined)}}/>}
     <h3 className="font-medium">{t('reuse_compare')}</h3>
     <SettingsChanges t={t} ctx={ctx} before={review.current} after={draft}/>
-    <button type="button" className={primary} disabled={JSON.stringify(draft)===JSON.stringify(review.current)}
+    <button type="button" className={primary} disabled={conflict||JSON.stringify(draft)===JSON.stringify(review.current)}
       onClick={()=>save({revision_id:crypto.randomUUID(),expected_head:review.expected_head,settings:draft})}>{t('save_public_settings')}</button>
   </>
 }
@@ -104,6 +104,12 @@ export default function SiteReuse(p:Props){
   const key=JSON.stringify(['achrix.reuse',p.address,p.actor,target.id])
   const [pending,setPending]=useState(()=>retained(key))
   const [saved,setSaved]=useState<Intent|null>(null)
+  const [patch,setPatch]=useState<Patch>({})
+  const [conflict,setConflict]=useState<Snapshot>()
+  const dirty=!pending&&!saved&&(!!conflict||Object.keys(patch).length>0)
+  useLeaveGuard(dirty,t)
+  const discard=()=>!dirty||window.confirm(t('discard_unsaved'))
+  function dismiss(){if(discard())close()}
   const [sourceId,setSourceId]=useState('')
   const [settings,setSettings]=useState(false)
   const [themes,setThemes]=useState<ThemeView['themes']>()
@@ -117,7 +123,7 @@ export default function SiteReuse(p:Props){
   const candidates=p.sites.filter(site=>site.id!==target.id)
   const source=candidates.find(s=>s.id===sourceId)
   function clear(){
-    setRevision('');setProposal(undefined);setComparison(undefined);setError('')
+    setPatch({});setConflict(undefined);setRevision('');setProposal(undefined);setComparison(undefined);setError('')
   }
   async function run(task:()=>Promise<void>){
     setBusy(true);setError('')
@@ -141,14 +147,25 @@ export default function SiteReuse(p:Props){
       }
     })
   }
+  async function compare(source_site_id:string,source_revision_id:string|null){
+    const result=await request<Proposal>(action(ctx,'settings-reuse-review'),ctx,{source_site_id,source_revision_id})
+    if(result.site_id!==target.id||result.source_site_id!==source_site_id||result.source_revision_id!==source_revision_id)throw new Error('settings_target')
+    setProposal(result)
+  }
+  function refresh(snapshot:Snapshot){
+    return run(async()=>{
+      await compare(snapshot.sourceId,snapshot.revision)
+      setSourceId(snapshot.sourceId);setRevision(snapshot.revision||'');setSettings(true)
+      setConflict(undefined)
+    })
+  }
   function review(site:Site,id:string){
+    if(!discard())return
     clear();setRevision(id)
     const origin=workspace(p,site)
     return run(async()=>{
       if(settings){
-        const result=await request<Proposal>(action(ctx,'settings-reuse-review'),ctx,{source_site_id:site.id,source_revision_id:id||null})
-        if(result.site_id!==target.id||result.source_site_id!==site.id||result.source_revision_id!==(id||null))throw new Error('settings_target')
-        setProposal(result)
+        await compare(site.id,id||null)
       }else{
         const from=await request<ThemeView>(action(origin,'theme-view',{theme,revision:id}),origin)
         const live=await request<ThemeView>(action(ctx,'theme-view'),ctx)
@@ -165,26 +182,35 @@ export default function SiteReuse(p:Props){
   }
   async function submit(snapshot:Snapshot){
     if(busy)return
+    const retrying=!!pending
     const {intent}=snapshot
     setBusy(true);setError('');remember(snapshot)
     try{
       const result=await request<{status:string;revision_id:string;theme_id?:string}>(action(ctx,intent.kind),ctx,intent.body)
       if(result.revision_id!==intent.body.revision_id||(intent.kind==='theme-copy'&&result.theme_id!==intent.body.theme_id))throw new Error('unexpected_receipt')
       if(['head_conflict','operation_conflict'].includes(result.status)){
-        remember(null);clear();setError('reuse_conflict');return
+        remember(null)
+        if(intent.kind==='public-settings-save'){
+          const original=intent.body.settings
+          setPatch(Object.fromEntries(snapshot.fields.map(key=>[key,original[key]])))
+          setConflict(snapshot)
+        }
+        setError('reuse_conflict');return
       }
       if(!['saved','replayed'].includes(result.status))throw new Error('unconfirmed')
       remember(null);setSaved(intent)
     }catch(e){
-      if(known(e))remember(null)
-      setError(failureMessage(e,known(e)?'site_reuse_failed':'reuse_uncertain'))
+      // A denied retry says nothing about the original write.
+      const rejected=known(e)&&!retrying
+      if(rejected)remember(null)
+      setError(failureMessage(e,rejected?'site_reuse_failed':'reuse_uncertain'))
     }finally{setBusy(false)}
   }
 
   function save(intent:Intent){
-    if(source)void submit({intent,from:source.public_address,revision:revision||null})
+    if(source)void submit({intent,from:source.public_address,sourceId:source.id,revision:revision||null,fields:Object.keys(patch) as (keyof Settings)[]})
   }
-  return <ReviewDialog wide title={t('reuse_site')} close={close} busy={busy}>
+  return <ReviewDialog wide title={t('reuse_site')} close={dismiss} busy={busy}>
     <div className="min-w-0 space-y-4 [overflow-wrap:anywhere]">
       <p className="text-sm">{t('reuse_target')} · <bdi dir="ltr">{target.public_address}</bdi></p>
       {saved?<div className="space-y-3">
@@ -200,7 +226,7 @@ export default function SiteReuse(p:Props){
       {!saved&&<fieldset hidden={!!pending} disabled={busy||!!pending} className="min-w-0 space-y-4">
         <label className="block text-sm">{t('site_reuse_source')}<select className={inputClass} value={sourceId} dir="ltr" onChange={e=>{
           const site=candidates.find(s=>s.id===e.target.value)
-          if(site){setSourceId(site.id);void load(site,settings)}
+          if(site&&discard()){setSourceId(site.id);void load(site,settings)}
         }}>
           <option value="" disabled>{t('reuse_choose')}</option>
           {candidates.map(site=><option key={site.id} value={site.id}>{site.public_address}</option>)}
@@ -208,7 +234,7 @@ export default function SiteReuse(p:Props){
         {source&&<>
           <div className="admin-actions">
             {[false,true].map(value=><button key={String(value)} type="button" aria-pressed={settings===value} className={settings===value?primary:secondary}
-              onClick={()=>{setSettings(value);void load(source,value)}}>{t(value?'public_settings':'themes')}</button>)}
+              onClick={()=>{if(discard()){setSettings(value);void load(source,value)}}}>{t(value?'public_settings':'themes')}</button>)}
           </div>
           {!settings&&themes&&<>
             {!themes.items.length?<p className="admin-muted">{t('reuse_no_themes')}</p>:<label>{t('theme_name')}<select className={inputClass} value={theme}
@@ -230,12 +256,13 @@ export default function SiteReuse(p:Props){
             <ThemeChanges {...comparison} t={t}/>
             <button className={primary} onClick={()=>save({kind:'theme-copy',body:{source_site_id:source.id,source_revision_id:revision,theme_id:crypto.randomUUID(),revision_id:crypto.randomUUID()}})}>{t('reuse_theme_copy')}</button>
           </>}
-          {proposal&&<Choices review={proposal} ctx={ctx} locale={p.locale} t={t} save={body=>save({kind:'public-settings-save',body})}/>}
+          {proposal&&<Choices review={proposal} patch={patch} change={setPatch} conflict={!!conflict} ctx={ctx} locale={p.locale} t={t} save={body=>save({kind:'public-settings-save',body})}/>}
         </>}
       </fieldset>}
+      {conflict&&<button type="button" className={primary} disabled={busy} onClick={()=>void refresh(conflict)}>{t('refresh_review')}</button>}
       {busy&&<p role="status">{t(pending?'saving':'loading_editorial')}</p>}
       {error&&<p role="alert" className="admin-notice admin-notice-warning">{t(error)}</p>}
-      <button type="button" className={secondary} disabled={busy} onClick={close}>{t('close')}</button>
+      <button type="button" className={secondary} disabled={busy} onClick={dismiss}>{t('close')}</button>
     </div>
   </ReviewDialog>
 }

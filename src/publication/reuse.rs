@@ -6,7 +6,7 @@ use crate::{
     accounts::{self, Principal, SiteCapability},
     config::topology::{Scope, Topology, parse_id},
     sites::{
-        binding::Binding,
+        binding::{Binding, normalize_path},
         ingress::{Channel, OriginClaims},
     },
 };
@@ -46,19 +46,20 @@ fn suggest_links(
 ) {
     for link in links {
         if let Ok(url) = base.join(&link.href) {
-            let path = url.path();
-            let local = url.origin().ascii_serialization() == binding.origin()
-                && binding.owns(path)
-                && matches!(claims.resolve(path, Channel::Public),Ok(Some(r)) if r.scope==Scope::Site(site));
-            link.href = if local {
-                let suffix = path
-                    .strip_prefix(binding.base_path().trim_end_matches('/'))
-                    .unwrap_or(path);
-                format!(
-                    "./{}{}",
-                    suffix.strip_prefix('/').unwrap_or(suffix),
-                    &url[url::Position::AfterPath..]
-                )
+            // Compare canonical segments just as ingress does. Keep URL
+            // details (including a trailing slash) for the eventual request.
+            link.href = if url.origin().ascii_serialization() == binding.origin()
+                && let Ok(path) = normalize_path(url.path())
+                && matches!(claims.resolve(&path, Channel::Public), Ok(Some(r)) if r.scope == Scope::Site(site))
+                && let Some(suffix) = path.strip_prefix(binding.base_path().trim_end_matches('/'))
+            {
+                let local = suffix.trim_start_matches('/');
+                let slash = if !local.is_empty() && url.path().ends_with('/') {
+                    "/"
+                } else {
+                    ""
+                };
+                format!("./{local}{slash}{}", &url[url::Position::AfterPath..])
             } else {
                 url.to_string()
             };

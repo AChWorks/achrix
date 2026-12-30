@@ -58,7 +58,8 @@ module.exports=async({source,target,request,connect,mcpClient,page})=>{
     await http(source,'media_prepare',sourceImage)
     const navigation=[{name:'Top',placement:'header',links:[
       {label:'Read',href:'https://new-public.example.test/news/article?q=1#top',
-        children:[{label:'Sibling',href:'https://new-public.example.test/newsletter',children:[]}]}
+        children:[{label:'Sibling',href:'https://new-public.example.test/newsletter',children:[]},
+          {label:'Encoded',href:'https://new-public.example.test/%6Eews/post/?x=1#p',children:[]}]}
     ]}]
     const chosen={revision_id:randomUUID(),expected_head:start.head_revision,settings:{
       ...start.settings,title:'Chosen title',description:'Keep this private',navigation,
@@ -75,6 +76,7 @@ module.exports=async({source,target,request,connect,mcpClient,page})=>{
     assert.deepEqual(plan.proposed.logo,dest.settings.logo)
     assert.equal(plan.proposed.navigation[0].links[0].href,'./article?q=1#top')
     assert.equal(plan.proposed.navigation[0].links[0].children[0].href,'https://new-public.example.test/newsletter')
+    assert.equal(plan.proposed.navigation[0].links[0].children[1].href,'./post/?x=1#p')
     assert.equal(plan.proposed.title,'Chosen title')
     const changed={revision_id:randomUUID(),expected_head:plan.expected_head,settings:{...plan.current,description:'Destination only'}}
     assert.equal((await http(target,'public_settings_save',changed)).status,'saved')
@@ -96,8 +98,9 @@ module.exports=async({source,target,request,connect,mcpClient,page})=>{
     await dialog.locator('summary').click()
     await dialog.locator('.cm-mergeView').waitFor()
     const intercept=url=>url.searchParams.get('action')==='theme-copy'
-    let applied=false
+    let applied=false,original
     await page.route(intercept,async route=>{
+      original=route.request().postDataJSON().draft_json
       const response=await route.fetch()
       applied=response.ok()
       await route.abort()
@@ -109,7 +112,20 @@ module.exports=async({source,target,request,connect,mcpClient,page})=>{
     }finally{await page.unroute(intercept)}
     await page.reload()
     await button(page.locator('article[data-site="'+target+'"]'),'Reuse from another site').click()
+    // A denial on a later attempt cannot resolve the first outcome.
+    await page.route(intercept,route=>route.fulfill({status:404,body:''}))
+    try{
+      await button(dialog,'Retry exact request').click()
+      await dialog.getByRole('alert').waitFor()
+      await button(dialog,'Retry exact request').waitFor()
+    }finally{await page.unroute(intercept)}
+    await page.reload()
+    await button(page.locator('article[data-site="'+target+'"]'),'Reuse from another site').click()
+    const retried=page.waitForResponse(r=>intercept(new URL(r.url())))
     await button(dialog,'Retry exact request').click()
+    const replay=await retried
+    assert.equal(replay.request().postDataJSON().draft_json,original)
+    assert.equal((await replay.json()).status,'replayed')
     await dialog.getByRole('link',{name:'Open',exact:true}).waitFor()
     await button(dialog,'Close').click()
     const observed=await http(target,'theme_view')
@@ -132,11 +148,19 @@ module.exports=async({source,target,request,connect,mcpClient,page})=>{
     await dialog.getByRole('alert').waitFor()
     assert.equal(await href.inputValue(),'')
     await href.fill('./hello#intro')
+    const concurrent={revision_id:randomUUID(),expected_head:changed.revision_id,
+      settings:{...changed.settings,description:'Updated elsewhere',title:'Concurrent title'}}
+    assert.equal((await http(target,'public_settings_save',concurrent)).status,'saved')
+    await button(dialog,'Save settings draft').click()
+    await button(dialog,'Refresh review').click()
+    await dialog.getByText('Concurrent title',{exact:true}).waitFor()
+    assert.equal(await href.inputValue(),'./hello#intro')
+    assert.equal((await http(target,'public_settings_view')).head_revision,concurrent.revision_id)
     await button(dialog,'Save settings draft').click()
     await dialog.getByRole('link',{name:'Open',exact:true}).waitFor()
     const final=await http(target,'public_settings_view')
     assert.equal(final.settings.title,'Chosen title')
-    assert.equal(final.settings.description,'Destination only')
+    assert.equal(final.settings.description,'Updated elsewhere')
     plan.proposed.navigation[0].links[0].href='./hello#intro'
     assert.deepEqual(final.settings.navigation,plan.proposed.navigation)
     assert.ok(final.settings.logo)
@@ -144,6 +168,6 @@ module.exports=async({source,target,request,connect,mcpClient,page})=>{
     assert.equal(final.active_revision,dest.active_revision)
     assert.equal(final.intended_revision,dest.intended_revision)
     assert.deepEqual((await http(source,'public_settings_view')).settings,later.settings)
-    console.log('PASS: Control exact retry after lost copy, selective settings, destination picker and no automatic publication')
+    console.log('PASS: Control exact retry after lost copy and denied retry, selective settings, preserved edits after validation and concurrent save, destination picker and no automatic publication')
   }finally{await client.close()}
 }

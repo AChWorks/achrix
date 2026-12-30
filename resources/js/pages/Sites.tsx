@@ -271,7 +271,7 @@ export default function Sites({p,t}:{p:Props;t:Translate}) {
   const ready=groupStatus==='ready'&&!refreshing
   return <>
     {reuse&&target&&!denied&&<Suspense fallback={<p role="status">{t('loading_editorial')}</p>}>
-      <Reuse key={target.id} address={p.address} actor={p.control_actor_key!} target={target} sites={active} locale={p.locale} t={t} close={()=>setDestination('')}/>
+      <Reuse key={JSON.stringify([p.address,p.control_actor_key,target.id])} address={p.address} actor={p.control_actor_key!} target={target} sites={active} locale={p.locale} t={t} close={()=>setDestination('')}/>
     </Suspense>}
     {failed&&<p role="alert" className="admin-notice admin-notice-warning">{t(failed)}</p>}
     <Section title={t('sites')} action={<div className="admin-actions">
