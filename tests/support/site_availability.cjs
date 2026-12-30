@@ -166,5 +166,33 @@ module.exports=async({target,source,site_id,client,request:send,page,connect,mcp
     for(const s of [missed,future])await direct('schedule_cancel',{content_id:s.content_id,expected_schedule:s.schedule_id,operation_id:randomUUID()})
     assert.equal(sibling(),before)
     console.log('PASS: panel reactivation, lost response, identical replay, stale disable refusal, same generation, overdue review and future schedule')
+    // Exercise both sides of a real interrupted activation under a still
+    // valid author grant. Resume may reconcile but must not switch current.
+    for(const switched of [false,true]){
+      const pending=await schedule()
+      const action={content_id:pending.content_id,expected_schedule:pending.schedule_id,operation_id:randomUUID()}
+      const prior=selected()
+      sql("CREATE FUNCTION interrupt_ack() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION 'fixture interrupted'; END $$; CREATE TRIGGER interrupt_ack BEFORE UPDATE OF active_generation ON publication_state FOR EACH ROW EXECUTE FUNCTION interrupt_ack()",'shared')
+      try{
+        assert.equal((await direct('schedule_publish_now',action)).state,'processing')
+      }finally{sql('DROP TRIGGER interrupt_ack ON publication_state; DROP FUNCTION interrupt_ack()','shared')}
+      assert.notEqual(selected(),prior)
+      if(!switched){
+        fs.symlinkSync(prior,root+'/prior')
+        fs.renameSync(root+'/prior',root+'/current')
+      }
+      const retained=selected()
+      for(const enabled of [false,true])await http(apply,change(await read(enabled)),token)
+      let result=await get(pending)
+      for(let i=0;i<40&&result.state==='processing';i++){
+        await require('node:timers/promises').setTimeout(500)
+        result=await get(pending)
+      }
+      assert.equal(result.state,switched?'confirmed':'attention')
+      assert.equal(result.error,switched?null:'site_disabled')
+      assert.equal(selected(),retained)
+      if(!switched)await direct('schedule_cancel',{...action,operation_id:randomUUID()})
+      console.log('PASS: interrupted publication '+(switched?'confirmed after switch':'held with original pause reason before switch'))
+    }
   }finally{await mcp.close()}
 }

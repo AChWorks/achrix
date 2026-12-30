@@ -48,7 +48,7 @@ struct Job {
     authority: Value,
     conditions: Option<Value>,
     data_epoch: i64,
-    settlement_only: bool,
+    settlement_error: Option<String>,
     publication_baseline: String,
 }
 pub(super) async fn execute(item: &str) -> Result<()> {
@@ -66,23 +66,29 @@ pub(super) async fn execute(item: &str) -> Result<()> {
     // suspension may now be held for review or eligible for settlement only.
     let _site_lease = crate::lifecycle::site_operation_lease(parse_id(&site)?).await?;
     let Some(job)=db::query!(conn,"SELECT j.site_id::text AS site,j.content_id::text AS content,j.revision_id::text AS revision,
-            j.attempt_id::text AS attempt,j.authority,j.conditions,j.publication_baseline,j.data_epoch,(j.error IS NOT NULL) AS settlement_only
+            j.attempt_id::text AS attempt,j.authority,j.conditions,j.publication_baseline,j.data_epoch,j.error AS settlement_error
             FROM scheduled_posts j JOIN sites s ON s.id=j.site_id WHERE j.id={item}::uuid AND j.state='processing' AND s.enabled AND j.site_id={site}::uuid")
         .select_one_as::<Job>().await? else{return Ok(())};
     let attempt = &job.attempt;
-    let (error, url) = match job.publish(&conn, item).await {
-        Ok(applied) if applied.state == "confirmed" => (None, applied.public_url),
-        Ok(applied) if applied.state == "prepared" => return Ok(()),
-        Ok(_) => (Some("publication_conflict"), None),
-        Err(error) => match error.status().as_u16() {
-            401 | 403 | 404 | 410 => (Some("authority_unavailable"), None),
-            409 => (Some("schedule_conflict"), None),
-            400 | 422 => (Some("invalid_publication"), None),
-            _ => {
-                eprintln!("AChrix: retrying scheduled publication {item}");
-                return Ok(());
-            }
-        },
+    // A held attempt may only settle an existing effect. Keep the original
+    // reason if no publication was confirmed, even with a valid grant.
+    let (error, url) = if let Some(reason) = job.settlement_error.as_deref() {
+        (Some(reason), None)
+    } else {
+        match job.publish(&conn, item).await {
+            Ok(applied) if applied.state == "confirmed" => (None, applied.public_url),
+            Ok(applied) if applied.state == "prepared" => return Ok(()),
+            Ok(_) => (Some("publication_conflict"), None),
+            Err(error) => match error.status().as_u16() {
+                401 | 403 | 404 | 410 => (Some("authority_unavailable"), None),
+                409 => (Some("schedule_conflict"), None),
+                400 | 422 => (Some("invalid_publication"), None),
+                _ => {
+                    eprintln!("AChrix: retrying scheduled publication {item}");
+                    return Ok(());
+                }
+            },
+        }
     };
     // A failed authorization may follow a crash after the pointer switch.
     // Before making a job cancellable, settle the already admitted effect.
@@ -117,14 +123,13 @@ impl Job {
     async fn publish(&self, conn: &db::Connection, item: &str) -> Result<store::Applied> {
         let key = &self.site;
         let epoch = self.data_epoch;
-        if self.settlement_only
-            || db::query!(
-                conn,
-                "SELECT enabled AND data_epoch={epoch} FROM sites WHERE id={key}::uuid"
-            )
-            .scalar::<bool>()
-            .await?
-                != Some(true)
+        if db::query!(
+            conn,
+            "SELECT enabled AND data_epoch={epoch} FROM sites WHERE id={key}::uuid"
+        )
+        .scalar::<bool>()
+        .await?
+            != Some(true)
         {
             return Err(laravel::abort(403));
         }
