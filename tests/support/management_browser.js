@@ -1231,6 +1231,10 @@ async function checkEditorialBrowser(page, context) {
     check(JSON.stringify(JSON.parse((await retry).postDataJSON().draft_json))===JSON.stringify(exactApply),"Publication remount must retry the exact request");
     await status("Generation activation confirmed.");
     check(await page.evaluate(()=>!Object.keys(sessionStorage).some(k=>k.startsWith('["achrix.publication",'))),"Terminal receipt cleared only the scoped publication intent");
+    // The receipt precedes the final status read. Confirm the live
+    // revision and completion of the guarded publish action before leaving.
+    await actions.getByText("Published",{exact:true}).waitFor();
+    await button("Update").waitFor();
     console.log("PASS: direct Publish/Update, queued sibling isolation, reviewed batch and exact retry");
     await link("Posts").click();
     await page.getByRole("link",{name:"Browser editorial fixture",exact:true}).waitFor();
