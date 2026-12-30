@@ -154,17 +154,22 @@ async function search(r, root, selected, config, query) {
             .sort((a,b) => b.length - a.length).map(word => Buffer.from(word));
         // Let ordinary HTTP work run between expensive batches. Continue
         // reading the same immutable generation until this request ends.
-        let slice = Date.now();
+        // A zero-delay timer can run in the same nginx event-loop turn.
+        // Use byte budgets so small sites do not pay a timer per shard.
+        let scanned = 0;
+        let decoded = 0;
         for (let i = 0; i < config.shards.length; i++) {
-            if (Date.now() - slice >= 8) {
-                await new Promise(resolve => setTimeout(resolve, 0));
-                slice = Date.now();
+            if (scanned >= 1024 * 1024 || decoded >= 192 * 1024) {
+                await new Promise(resolve => setTimeout(resolve, 1));
+                scanned = decoded = 0;
             }
             const prefix = config.shards[i];
             if (!/^[0-9a-f]{2}$/.test(prefix)) throw new Error('Invalid search partition');
             const file = root + locationOf(selected, '//achrix/search/' + prefix) + '.txt';
             const bytes = fs.readFileSync(file);
+            scanned += bytes.length;
             if (probes.some(probe => bytes.indexOf(probe) < 0)) continue;
+            decoded += bytes.length;
             const rows = JSON.parse(bytes.toString());
             const ids = Object.keys(rows);
             for (let j = 0; j < ids.length; j++) {

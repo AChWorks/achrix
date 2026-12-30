@@ -1087,6 +1087,9 @@ impl Plan<'_> {
             return Err(conflict("publication_origin_robots_owner"));
         }
         verify_route(self.site, &self.claims, &path)?;
+        self.record(path, owner, artifact)
+    }
+    fn record(&mut self, path: String, owner: String, artifact: Artifact) -> Result<()> {
         if self.routes.get(&path).is_some_and(|r| r.owner_key != owner) {
             return Err(conflict("publication_route_already_owned"));
         }

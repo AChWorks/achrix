@@ -117,6 +117,24 @@ pub(in crate::publication) fn normalize(
     Ok(result)
 }
 
+// A deeper binding may now shadow a prior rule. Retire only the
+// originating site's retained alias, without acquiring a new public claim.
+// validate_routes still checks the exact owner in that site's route table.
+fn retire(plan: &mut Plan<'_>, path: String) -> Result<()> {
+    if let Some(base) = plan.base {
+        match plan.tree.retained_artifact(base, &path)? {
+            RetainedArtifact::Redirect(_) => {
+                return plan.record(path, OWNER.into(), Artifact::Gone);
+            }
+            RetainedArtifact::Gone => return Ok(()),
+            RetainedArtifact::Body { .. } => {
+                return Err(conflict("publication_route_already_owned"));
+            }
+        }
+    }
+    plan.add(path, OWNER.into(), Artifact::Gone)
+}
+
 pub(super) async fn project(
     plan: &mut Plan<'_>,
     settings: &Settings,
@@ -134,6 +152,10 @@ pub(super) async fn project(
         .collect::<BTreeMap<_, _>>();
     let mut changed = Vec::new();
     let mut requested = BTreeSet::new();
+    let unchanged_claims = !rebuilding
+        && plan.base.is_some()
+        && state(plan.conn).await?.claim_identity.as_deref()
+            == Some(plan.claims.identity()?.as_str());
     for rule in &rules {
         let same = old.remove(&rule.source) == Some(&rule.target);
         let local = rule
@@ -143,17 +165,21 @@ pub(super) async fn project(
         // A new nested claim can change ownership even when this rule and
         // the destination bytes did not change.
         let projected = local.as_ref().is_some_and(|p| plan.routes.contains_key(p));
-        if let Some(path) = &local {
-            verify_route(plan.site, &plan.claims, path)?;
-        }
-        if !rebuilding && same && !projected && plan.base.is_some() {
-            verify_route(
-                plan.site,
-                &plan.claims,
-                &path_at(&plan.binding, &rule.source),
-            )?;
+        if unchanged_claims && same && !projected {
             continue;
         }
+        let source = path_at(&plan.binding, &rule.source);
+        let claim = verify_route(plan.site, &plan.claims, &source).and_then(|()| {
+            if let Some(path) = &local {
+                verify_route(plan.site, &plan.claims, path)?;
+            }
+            Ok(())
+        });
+        if same && !rebuilding && claim.is_err() {
+            retire(plan, source)?;
+            continue;
+        }
+        claim?;
         if !rebuilding
             && !projected
             && let Some(path) = &local
@@ -163,7 +189,7 @@ pub(super) async fn project(
         changed.push((rule, local, same));
     }
     for source in old.keys() {
-        plan.add(path_at(&plan.binding, source), OWNER.into(), Artifact::Gone)?;
+        retire(plan, path_at(&plan.binding, source))?;
     }
     // Only unchanged destinations of new rules need a retained lookup.
     let mut retained = BTreeMap::new();

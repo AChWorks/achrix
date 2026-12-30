@@ -188,11 +188,20 @@ fn component(
     Ok(Component { sha256, bytes })
 }
 
-fn tar(root: &Path) -> Command {
+fn publication_tar(root: &Path) -> Command {
     let mut command = Command::new("tar");
     command.env_remove("TAR_OPTIONS");
     command
-        .args(["--format=posix", "-czf", "-", "-C"])
+        // Native public traffic continues during capture. This mutable,
+        // host-local journal has no role in a restored generation.
+        .args([
+            "--format=posix",
+            "--anchored",
+            "--exclude=./missing-paths.log",
+            "-czf",
+            "-",
+            "-C",
+        ])
         .arg(root)
         .arg(".");
     command
@@ -286,7 +295,12 @@ fn write_bundle(
         if let Some(publication) = publication {
             manifest.components.insert(
                 PUBLICATION.into(),
-                component(&mut archive, PUBLICATION, tar(&publication), None)?,
+                component(
+                    &mut archive,
+                    PUBLICATION,
+                    publication_tar(&publication),
+                    None,
+                )?,
             );
         }
         archive.start_file(MANIFEST, options()).map_err(zip_error)?;

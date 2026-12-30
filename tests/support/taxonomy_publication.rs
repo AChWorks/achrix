@@ -59,6 +59,25 @@ pub(super) async fn exercise(
     let xml = read(before, sitemap, "xml")?;
     assert!(xml.contains("/category/science/models") && !xml.contains("/tag/language"));
     assert!(read(before, "/tag/language", "html")?.contains("noindex"));
+    for (route, name, depth) in [
+        ("/category/research", "Research", 2),
+        ("/category/science/models", "Models", 3),
+        ("/tag/language", "زبان", 2),
+    ] {
+        let html = read(before, route, "html")?;
+        let doc = scraper::Html::parse_document(&html);
+        let selector = scraper::Selector::parse("script[data-achrix-structured]").unwrap();
+        let data: Value =
+            serde_json::from_str(&doc.select(&selector).next().unwrap().inner_html())?;
+        assert_eq!(data["@type"], "BreadcrumbList");
+        let trail = data["itemListElement"].as_array().unwrap();
+        assert_eq!(trail.len(), depth);
+        assert_eq!(trail[depth - 1]["name"], name);
+        assert!(trail[depth - 1]["item"].as_str().unwrap().ends_with(route));
+        if depth == 3 {
+            assert_eq!(trail[1]["name"], "Research");
+        }
+    }
     let mut r = review().await;
     let mut sample = Value::Null;
     for n in 0..21 {
@@ -96,7 +115,19 @@ pub(super) async fn exercise(
         "/category/research",
         "/tag/language",
     ] {
-        let all = read(active, path, "html")? + &read(active, &format!("{path}/page/2"), "html")?;
+        let second_path = format!("{path}/page/2");
+        let second = read(active, &second_path, "html")?;
+        let doc = scraper::Html::parse_document(&second);
+        let selector = scraper::Selector::parse("script[data-achrix-structured]").unwrap();
+        let data: Value =
+            serde_json::from_str(&doc.select(&selector).next().unwrap().inner_html())?;
+        assert!(
+            data["itemListElement"].as_array().unwrap().last().unwrap()["item"]
+                .as_str()
+                .unwrap()
+                .ends_with(&second_path)
+        );
+        let all = read(active, path, "html")? + &second;
         for n in 0..21 {
             assert_eq!(
                 all.matches(&format!("/item-{n}\"")).count(),

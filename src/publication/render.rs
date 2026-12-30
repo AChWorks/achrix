@@ -940,7 +940,8 @@ pub(crate) fn collection_page(
             let mut data = breadcrumb_data(
                 t.breadcrumbs
                     .iter()
-                    .map(|link| (link.label.as_str(), link.href.as_str())),
+                    .map(|link| (link.label.as_str(), link.href.as_str()))
+                    .chain([(t.name, canonical)]),
             );
             data["@context"] = "https://schema.org".into();
             structured(data)

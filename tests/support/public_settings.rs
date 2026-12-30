@@ -279,6 +279,10 @@ pub(super) async fn root(
         assert_eq!(response.body, robots.as_bytes());
     }
     let training = Uuid::new_v4().to_string();
+    settings["redirects"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!({"source":"/news/old","target":"/fixture-publication"}));
     settings["record_missing"] = json!(false);
     settings["discovery"]["openai_training_opt_out"] = json!(false);
     save(app, session, A, &training, json!(id), settings.clone()).await;
@@ -330,6 +334,13 @@ pub(super) async fn root(
         tree.artifact_path(restored, "/sitemap.xml", "xml")?
             .is_file()
     );
+    // A previously legal manual alias becomes shadowed by a nested site.
+    select(app, session, A, json!(training)).await;
+    apply(app, session, A).await;
+    assert!(matches!(
+        tree.retained_artifact(tree.active()?.unwrap(), "/news/old")?,
+        RetainedArtifact::Redirect(_)
+    ));
     // Restore shared origin; no site-wide training disallow may take over
     // the other site's public path. The shared host owns the root resource.
     move_other_origin(app, "https://a.example.test").await?;
@@ -357,6 +368,25 @@ pub(super) async fn root(
             }
         );
     }
+    assert_eq!(
+        tree.retained_artifact(tree.active()?.unwrap(), "/news/old")?,
+        RetainedArtifact::Gone
+    );
+    select(app, session, A, json!(id)).await;
+    apply(app, session, A).await;
+    assert_eq!(
+        tree.retained_artifact(tree.active()?.unwrap(), "/news/old")?,
+        RetainedArtifact::Gone
+    );
+    // Releasing the nested claim must not resurrect a removed redirect.
+    move_other_origin(app, "https://separate.example.test").await?;
+    apply(app, session, A).await;
+    assert_eq!(
+        tree.retained_artifact(tree.active()?.unwrap(), "/news/old")?,
+        RetainedArtifact::Gone
+    );
+    move_other_origin(app, "https://a.example.test").await?;
+    apply(app, session, A).await;
     // A manual owner cannot take over a retained route or a nested site.
     let mut parent = json!(hide);
     for (source, target) in [
