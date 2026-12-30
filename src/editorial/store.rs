@@ -14,6 +14,7 @@ use serde_json::Value;
 use uuid::Uuid;
 
 pub use super::kind::Kind;
+pub(crate) mod bulk;
 
 #[derive(schemars::JsonSchema, Debug, Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -62,6 +63,9 @@ pub struct Draft {
 
 #[derive(schemars::JsonSchema, Clone, Debug, PartialEq, Eq, Serialize, db::FromRow)]
 pub struct Receipt {
+    pub action: String,
+    pub source_content_id: Option<String>,
+    pub source_revision_id: Option<String>,
     pub operation_id: String,
     pub content_id: String,
     pub revision_id: String,
@@ -75,6 +79,7 @@ pub enum SaveOutcome {
     HeadConflict,
     OperationConflict,
     Locked,
+    Trashed,
 }
 
 #[derive(db::FromRow)]
@@ -86,6 +91,7 @@ struct RetainedReceipt {
 
 #[derive(schemars::JsonSchema, Debug, db::FromRow, Serialize)]
 pub struct Summary {
+    pub trashed: bool,
     pub id: String,
     pub kind: String,
     pub head_revision: String,
@@ -109,6 +115,7 @@ pub struct RevisionInfo {
 
 #[derive(schemars::JsonSchema, Debug, db::FromRow, Serialize)]
 pub struct Revision {
+    pub trashed: bool,
     pub content_id: String,
     pub kind: String,
     pub head_revision: String,
@@ -140,6 +147,7 @@ pub struct ContentPublication {
 /// revision and lock. No document body is transferred for reconciliation.
 #[derive(schemars::JsonSchema, Debug, Serialize)]
 pub struct ContentObservation {
+    pub trashed: bool,
     pub content_id: String,
     pub head_revision: String,
     pub publication: ContentPublication,
@@ -148,6 +156,7 @@ pub struct ContentObservation {
 
 #[derive(db::FromRow)]
 struct ObservationRow {
+    trashed: bool,
     content_id: String,
     head_revision: String,
     intended_revision: Option<String>,
@@ -269,7 +278,18 @@ async fn save_inner(
         Some(MutationProvenance::MediaUpdate(from, to)) => {
             crate::digest::bytes(&serde_json::to_vec(&("media_update", from, to, &digest))?)
         }
+        Some(MutationProvenance::Duplicate { content, head }) => {
+            crate::digest::bytes(&serde_json::to_vec(&("duplicate", content, head))?)
+        }
         None => digest,
+    };
+    let (action, source_id, source_revision) = match &provenance {
+        Some(MutationProvenance::Duplicate { content, head }) => {
+            ("duplicate", Some(content.clone()), Some(head.clone()))
+        }
+        Some(MutationProvenance::MediaUpdate(..)) => ("media_update", None, None),
+        Some(MutationProvenance::Restore(_)) => ("restore_revision", None, None),
+        None => ("save", None, None),
     };
     let conn = accounts::site_connection(site).await?;
     let key = accounts::site_actor_key(actor);
@@ -283,16 +303,26 @@ async fn save_inner(
         }
         let op=&draft.operation_id;
         let id=&draft.content_id;
-        let retained:Option<RetainedReceipt>=db::query!(tx,"SELECT request_digest,content_id::text AS content_id,revision_id::text AS revision_id FROM editorial_receipts WHERE actor_key={key} AND operation_id={op}::uuid").select_one_as().await?;
+        let retained = retained_receipt(tx,&key,op).await?;
         if let Some(retained)=retained {
             return Ok(if retained.request_digest==digest {
-                SaveOutcome::Replayed{receipt:Receipt{operation_id:op.clone(),content_id:retained.content_id,revision_id:retained.revision_id}}
+                SaveOutcome::Replayed{receipt:Receipt{action:action.into(),source_content_id:source_id,source_revision_id:source_revision,operation_id:op.clone(),content_id:retained.content_id,revision_id:retained.revision_id}}
             } else {SaveOutcome::OperationConflict});
+        }
+        if let Some(MutationProvenance::Duplicate{content,head})=&provenance {
+            // Check the source under the same write gate that creates the
+            // independent draft. Never copy a newer, unreviewed revision.
+            if !db::query!(tx,"SELECT EXISTS(SELECT 1 FROM editorial_content WHERE id={content}::uuid AND head_revision={head}::uuid)").scalar::<bool>().await?.unwrap_or(false){
+                return Ok(SaveOutcome::HeadConflict);
+            }
         }
         let current:Option<(String,String)>={
             #[derive(db::FromRow)]
-            struct Head { kind:String, head:String }
-            let current:Option<Head>=db::query!(tx,"SELECT kind,head_revision::text AS head FROM editorial_content WHERE id={id}::uuid").select_one_as().await?;
+            struct Head { kind:String, head:String, trashed:bool }
+            let current:Option<Head>=db::query!(tx,"SELECT kind,head_revision::text AS head,trashed FROM editorial_content WHERE id={id}::uuid").select_one_as().await?;
+            if current.as_ref().is_some_and(|h|h.trashed && draft.expected_head.as_ref()==Some(&h.head)){
+                return Ok(SaveOutcome::Trashed);
+            }
             current.map(|h|(h.kind,h.head))
         };
         match (&current,&draft.expected_head) {
@@ -302,8 +332,7 @@ async fn save_inner(
         }
         // Serialize with explicit lock acquisition/recovery through the same
         // owning site gate. An exact committed receipt above remains replayable.
-        if let Some(owner)=db::query!(tx,"SELECT actor_key FROM editorial_edit_locks WHERE content_id={id}::uuid AND released_at IS NULL").scalar::<String>().await?
-            && owner != key {
+        if locked_by_other(tx,source_id.as_ref().unwrap_or(id),&key).await? {
             return Ok(SaveOutcome::Locked);
         }
         // Draft-only access does not silently expand to Media selection.
@@ -359,7 +388,7 @@ async fn save_inner(
             Some(terms) if !terms.is_empty() => {
                 let links=serde_json::to_value(terms)?;
                 let source=match &provenance {
-                    Some(MutationProvenance::Restore(source))=>Some(source.clone()),
+                    Some(MutationProvenance::Restore(source) | MutationProvenance::Duplicate{head:source,..})=>Some(source.clone()),
                     _=>parent.clone()
                 };
                 let valid=db::query!(tx,r"SELECT bool_and(t.id IS NOT NULL AND (NOT w.is_primary OR t.kind='category')
@@ -376,16 +405,49 @@ async fn save_inner(
             _=>{}
         }
         if current.is_some(){db::query!(tx,"UPDATE editorial_content SET head_revision={revision}::uuid,search_key={search_key} WHERE id={id}::uuid").statement().await?;}
-        db::query!(tx,"INSERT INTO editorial_receipts(actor_key,operation_id,request_digest,content_id,revision_id) VALUES({key},{op}::uuid,{digest},{id}::uuid,{revision}::uuid)").statement().await?;
-        Ok(SaveOutcome::Saved{receipt:Receipt{operation_id:op.clone(),content_id:id.clone(),revision_id:revision}})
+        let receipt=Receipt{action:action.into(),source_content_id:source_id,source_revision_id:source_revision,operation_id:op.clone(),content_id:id.clone(),revision_id:revision};
+        record_receipt(tx,&key,&digest,&receipt).await?;
+        Ok(SaveOutcome::Saved{receipt})
     }).await
+}
+
+async fn locked_by_other(tx: &mut db::Transaction<'_>, id: &str, key: &str) -> Result<bool> {
+    Ok(db::query!(tx,"SELECT actor_key FROM editorial_edit_locks WHERE content_id={id}::uuid AND released_at IS NULL")
+        .scalar::<String>().await?.is_some_and(|owner| owner!=key))
+}
+
+async fn retained_receipt(
+    tx: &mut db::Transaction<'_>,
+    key: &str,
+    op: &str,
+) -> Result<Option<RetainedReceipt>> {
+    db::query!(tx,"SELECT request_digest,content_id::text AS content_id,revision_id::text AS revision_id FROM editorial_receipts WHERE actor_key={key} AND operation_id={op}::uuid").select_one_as().await
+}
+
+async fn record_receipt(
+    tx: &mut db::Transaction<'_>,
+    key: &str,
+    digest: &str,
+    receipt: &Receipt,
+) -> Result<()> {
+    let Receipt {
+        action,
+        source_content_id,
+        source_revision_id,
+        operation_id,
+        content_id,
+        revision_id,
+    } = receipt;
+    db::query!(tx,"INSERT INTO editorial_receipts(actor_key,operation_id,request_digest,action,source_content_id,source_revision_id,content_id,revision_id)
+        VALUES({key},{operation_id}::uuid,{digest},{action},{source_content_id}::uuid,{source_revision_id}::uuid,{content_id}::uuid,{revision_id}::uuid)").statement().await?;
+    Ok(())
 }
 
 pub async fn receipt(actor: &Principal, site: Uuid, operation: &str) -> Result<Option<Receipt>> {
     accounts::read_site(actor, site, SiteCapability::EditDraft, async |conn| {
     let operation = uuid(operation)?;
     let key = accounts::site_actor_key(actor);
-    db::query!(conn,"SELECT operation_id::text AS operation_id,content_id::text AS content_id,revision_id::text AS revision_id FROM editorial_receipts WHERE actor_key={key} AND operation_id={operation}::uuid").select_one_as().await
+    db::query!(conn,"SELECT action,source_content_id::text AS source_content_id,source_revision_id::text AS source_revision_id,operation_id::text AS operation_id,content_id::text AS content_id,revision_id::text AS revision_id FROM editorial_receipts WHERE actor_key={key} AND operation_id={operation}::uuid").select_one_as().await
     }).await
 }
 
@@ -424,7 +486,7 @@ pub(crate) async fn filtered_list(
         let fetch = page_fetch(size)?;
         let search = crate::search::fold(search);
         let term=term_id.map(uuid).transpose()?;
-        if !matches!(status, "" | "published" | "draft" | "pending") {
+        if !matches!(status, "" | "published" | "draft" | "pending" | "trash") {
             return Err(invalid("invalid_content_status"));
         }
         let cursor = after.map(uuid).transpose()?.unwrap_or_default();
@@ -437,13 +499,13 @@ pub(crate) async fn filtered_list(
         // Classify the selected revision separately from any unselected head edits.
         // Search literally, before keyset pagination, including percent and underscore.
         let rows: Vec<Summary> = db::query!(conn, r#"
-            SELECT c.id::text AS id,c.kind,c.head_revision::text AS head_revision,
+            SELECT c.id::text AS id,c.kind,c.trashed,c.head_revision::text AS head_revision,
                    r.title,r.route,c.created_at::text AS created_at,
                    to_char(r.created_at AT TIME ZONE 'UTC','YYYY-MM-DD"T"HH24:MI:SS.US"Z"') AS modified_at,
                    p.intended_revision::text AS intended_revision,p.active_revision::text AS active_revision
             FROM editorial_content c JOIN editorial_revisions r ON r.id=c.head_revision
             LEFT JOIN publication_content p ON p.content_id=c.id
-            WHERE c.kind={kind}
+            WHERE c.kind={kind} AND c.trashed=({status}::text='trash')
             AND ({term}::uuid IS NULL OR c.head_revision IN (
                 WITH RECURSIVE descendants(id) AS (
                     SELECT {term}::uuid
@@ -458,7 +520,7 @@ pub(crate) async fn filtered_list(
             AND ({cursor}::text='' OR (c.created_at,c.id)<(
                 SELECT created_at,id FROM editorial_content WHERE id=NULLIF({cursor}::text,'')::uuid))
             AND ({search}::text='' OR strpos(c.search_key,{search}::text)>0)
-            AND ({status}::text='' OR {status}::text=CASE
+            AND ({status}::text IN ('','trash') OR {status}::text=CASE
                 WHEN p.intended_revision IS DISTINCT FROM p.active_revision THEN 'pending'
                 WHEN p.active_revision IS NULL THEN 'draft' ELSE 'published' END)
             ORDER BY c.created_at DESC,c.id DESC LIMIT {fetch}"#).select_as().await?;
@@ -487,19 +549,19 @@ pub(crate) async fn inventory(actor: &Principal, site: Uuid) -> Result<Inventory
             .query(
                 "SELECT c.kind,count(*) AS total,count(p.active_revision) AS active
          FROM editorial_content c LEFT JOIN publication_content p ON p.content_id=c.id
-         GROUP BY c.kind ORDER BY c.kind",
+         WHERE NOT c.trashed GROUP BY c.kind ORDER BY c.kind",
             )
             .select_as()
             .await?;
         let recent = conn
             .query(
-                r#"SELECT c.id::text AS id,c.kind,c.head_revision::text AS head_revision,
+                r#"SELECT c.id::text AS id,c.kind,c.trashed,c.head_revision::text AS head_revision,
         r.title,r.route,c.created_at::text AS created_at,
         to_char(r.created_at AT TIME ZONE 'UTC','YYYY-MM-DD"T"HH24:MI:SS.US"Z"') AS modified_at,
         p.intended_revision::text AS intended_revision,p.active_revision::text AS active_revision
         FROM editorial_content c JOIN editorial_revisions r ON r.id=c.head_revision
         LEFT JOIN publication_content p ON p.content_id=c.id
-        ORDER BY r.created_at DESC,c.id DESC LIMIT 6"#,
+        WHERE NOT c.trashed ORDER BY r.created_at DESC,c.id DESC LIMIT 6"#,
             )
             .select_as()
             .await?;
@@ -515,7 +577,7 @@ pub(crate) async fn inventory(actor: &Principal, site: Uuid) -> Result<Inventory
 /// recordsets independently of their actual length, and a flattened join
 /// can otherwise scan the entire content/history table for a single edit.
 pub(crate) fn revision_query(conn: &db::Connection, selected: &Value) -> db::Query<'static> {
-    db::query!(conn,"SELECT c.id::text AS content_id,c.kind,c.head_revision::text AS head_revision,r.id::text AS revision_id,r.parent_revision::text AS parent_revision,r.schema_version,r.title,r.description,r.route,r.language,r.direction,r.document,
+    db::query!(conn,"SELECT c.id::text AS content_id,c.kind,c.trashed,c.head_revision::text AS head_revision,r.id::text AS revision_id,r.parent_revision::text AS parent_revision,r.schema_version,r.title,r.description,r.route,r.language,r.direction,r.document,
         COALESCE((SELECT jsonb_agg(jsonb_build_object('term_id',l.term_id,'is_primary',l.is_primary) ORDER BY l.term_id)
             FROM editorial_revision_terms l WHERE l.revision_id=r.id),'[]'::jsonb) AS terms,
         r.actor_key,to_char(r.created_at AT TIME ZONE 'UTC','YYYY-MM-DD\"T\"HH24:MI:SS.US\"Z\"') AS created_at
@@ -541,7 +603,7 @@ pub(crate) async fn exact_revision(
 
 async fn observe_connection(conn: &db::Connection, id: &str) -> Result<ContentObservation> {
     let id = uuid(id)?;
-    let row: ObservationRow = db::query!(conn,"SELECT c.id::text AS content_id,c.head_revision::text AS head_revision,p.intended_revision::text AS intended_revision,p.active_revision::text AS active_revision,p.active_route,l.id::text AS lock_id,l.actor_key AS lock_actor,l.acquired_at::text AS lock_acquired FROM editorial_content c LEFT JOIN publication_content p ON p.content_id=c.id LEFT JOIN editorial_edit_locks l ON l.content_id=c.id AND l.released_at IS NULL WHERE c.id={id}::uuid")
+    let row: ObservationRow = db::query!(conn,"SELECT c.id::text AS content_id,c.trashed,c.head_revision::text AS head_revision,p.intended_revision::text AS intended_revision,p.active_revision::text AS active_revision,p.active_route,l.id::text AS lock_id,l.actor_key AS lock_actor,l.acquired_at::text AS lock_acquired FROM editorial_content c LEFT JOIN publication_content p ON p.content_id=c.id LEFT JOIN editorial_edit_locks l ON l.content_id=c.id AND l.released_at IS NULL WHERE c.id={id}::uuid")
         .select_one_as().await?.ok_or_else(||laravel::abort(404))?;
     let edit_lock = match (row.lock_id, row.lock_actor, row.lock_acquired) {
         (Some(id), Some(actor_key), Some(acquired_at)) => Some(EditLock {
@@ -553,6 +615,7 @@ async fn observe_connection(conn: &db::Connection, id: &str) -> Result<ContentOb
         _ => return Err(Error::msg("Incomplete editorial lock observation")),
     };
     Ok(ContentObservation {
+        trashed: row.trashed,
         content_id: row.content_id,
         head_revision: row.head_revision,
         publication: ContentPublication {
@@ -742,6 +805,7 @@ pub async fn restore(actor: &Principal, site: Uuid, request: Restore) -> Result<
 }
 
 enum MutationProvenance {
+    Duplicate { content: String, head: String },
     Restore(String),
     MediaUpdate(MediaRef, MediaRef),
 }

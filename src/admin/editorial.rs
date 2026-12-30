@@ -36,6 +36,7 @@ pub(super) fn is_action(action: &str) -> bool {
             "workspace-session"
                 | "recovery-list" | "recovery-open" | "recovery-save" | "recovery-discard"
                 | "content-save"
+                | "content-bulk"
                 | "content-receipt"
                 | "content-revision"
                 | "content-observation"
@@ -542,6 +543,12 @@ pub(super) async fn post(
         "recovery-open" => Ok(json(recovery::open(actor,site,payload(&request).await?).await?)),
         "recovery-save" => Ok(json(recovery::write(actor,site,payload(&request).await?).await?)),
         "recovery-discard" => Ok(json(recovery::discard(actor,site,payload(&request).await?).await?)),
+        "content-bulk" => Ok(json(
+            payload::<content::bulk::Bulk>(&request)
+                .await?
+                .handle(actor, site)
+                .await?,
+        )),
         "content-save" => Ok(json(
             content::save(actor, site, payload(&request).await?).await?,
         )),

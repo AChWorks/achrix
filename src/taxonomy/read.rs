@@ -119,7 +119,7 @@ pub(super) async fn usages(conn: &db::Connection, query: Usages) -> Result<Usage
             SELECT c.id,false AS live FROM descendants d
             JOIN public.taxonomy_resolved(false) m ON m.resolved_id=d.member
             JOIN editorial_revision_terms x ON x.term_id=m.term_id
-            JOIN editorial_content c ON c.head_revision=x.revision_id WHERE NOT d.live
+            JOIN editorial_content c ON c.head_revision=x.revision_id WHERE NOT d.live AND NOT c.trashed
             UNION ALL
             SELECT p.content_id,true FROM descendants d
             JOIN public.taxonomy_resolved(true) m ON m.resolved_id=d.member

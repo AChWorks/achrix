@@ -770,7 +770,7 @@ pub async fn usages(
     let source = &original.source_id;
     let after = after.map(id).transpose()?;
     let fetch = editorial::page_fetch(size)?;
-    let rows:Vec<Usage>=db::query!(conn,"SELECT c.id::text AS content_id,c.head_revision::text AS expected_head,r.title,c.kind,r.route,p.active_revision::text AS active_revision,l.actor_key AS lock_owner FROM editorial_revision_media m JOIN editorial_revisions r ON r.id=m.revision_id JOIN editorial_content c ON c.id=r.content_id AND c.head_revision=r.id LEFT JOIN publication_content p ON p.content_id=c.id LEFT JOIN editorial_edit_locks l ON l.content_id=c.id AND l.released_at IS NULL WHERE m.media_id={media}::uuid AND m.source_id={source}::uuid AND ({after}::uuid IS NULL OR c.id>{after}::uuid) ORDER BY c.id LIMIT {fetch}").select_as().await?;
+    let rows:Vec<Usage>=db::query!(conn,"SELECT c.id::text AS content_id,c.head_revision::text AS expected_head,r.title,c.kind,r.route,p.active_revision::text AS active_revision,l.actor_key AS lock_owner FROM editorial_revision_media m JOIN editorial_revisions r ON r.id=m.revision_id JOIN editorial_content c ON c.id=r.content_id AND c.head_revision=r.id AND NOT c.trashed LEFT JOIN publication_content p ON p.content_id=c.id LEFT JOIN editorial_edit_locks l ON l.content_id=c.id AND l.released_at IS NULL WHERE m.media_id={media}::uuid AND m.source_id={source}::uuid AND ({after}::uuid IS NULL OR c.id>{after}::uuid) ORDER BY c.id LIMIT {fetch}").select_as().await?;
     Ok(editorial::page(rows, size, |r| &r.content_id))
     }).await
 }

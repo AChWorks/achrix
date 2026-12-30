@@ -200,7 +200,7 @@ pub(crate) const SCOPES: &[(&str, SiteCapability, &str)] = &[
     (
         "draft:write",
         SiteCapability::EditDraft,
-        "Save drafts and inspect own receipts",
+        "Save, duplicate, trash and restore drafts and inspect own receipts",
     ),
     (
         "media:manage",

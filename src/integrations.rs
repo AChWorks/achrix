@@ -47,6 +47,7 @@ struct List {
     after: Option<String>,
     size: Option<i64>,
     search: Option<String>,
+    /// Use draft, published, pending or trash. Omitting status excludes trash.
     status: Option<String>,
     /// Filter draft heads by term UUID, including descendants and merged sources.
     term_id: Option<String>,
@@ -633,6 +634,7 @@ operations! {
     content_preview(content_ops::Preview)->content_ops::PreviewResult,"content:read",Read,"Render a private saved revision as HTML. Resolve image placeholders with revision_image. Keep the preview private.";
     page_templates(content_ops::Templates)->content_ops::TemplateList,"draft:write",Read,"List active Theme layout keys and labels for page drafts.";
     content_restore(store::Restore)->store::SaveOutcome,"content:read draft:write",Change,"Copy a saved revision to a fresh draft at expected_head. Reuse the same operation UUID on retry. Does not publish.";
+    bulk_content(store::bulk::Bulk)->store::bulk::Results,"content:read draft:write",Change,"Trash or restore drafts without changing history, or duplicate saved heads as private drafts. Withdraw or cancel publication before trashing. Each item commits separately. Inspect draft_receipt or retry the same item and UUID on uncertainty.";
     content_lock(store::LockChange)->store::LockOutcome,"content:read draft:write locks:manage",Change,"Acquire with a fresh lock UUID or release the exact observed lock. Releasing another actor’s lock also requires locks:recover.";
     public_settings_view(content_ops::SettingsView)->public_settings::View,"publication:manage",Read,"Read public settings, history and robots plans. Omit revision_id for the current draft.";
     public_settings_save(public_settings::Save)->public_settings::Saved,"publication:manage",Change,"Save complete public settings privately. Use a new revision UUID and the observed head. Replay exactly after uncertain delivery.";

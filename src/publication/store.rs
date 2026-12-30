@@ -579,6 +579,7 @@ pub async fn select(actor: &Principal, site: Uuid, selection: Selection) -> Resu
         if s.intent_version!=expected_intent||s.active_generation!=expected{return Err(conflict("publication_review_changed"));}
         let kind=if let Some(revision)=&revision{
             let saved=editorial::exact_revision(conn,&content,Some(revision)).await?;
+            if saved.trashed{return Err(conflict("content_trashed"));}
             Document::parse(saved.schema_version,&saved.document).map_err(|e|editorial::invalid(&e.to_string()))?;
             saved.kind
         }else{
@@ -817,7 +818,7 @@ impl Direct {
             conn,
             "SELECT EXISTS(SELECT 1 FROM editorial_content e
             LEFT JOIN publication_content p ON p.content_id=e.id
-            WHERE e.id={content}::uuid AND e.head_revision={revision}::uuid
+            WHERE NOT e.trashed AND e.id={content}::uuid AND e.head_revision={revision}::uuid
             AND p.active_revision IS DISTINCT FROM {revision}::uuid
             AND (p.dirty IS NOT TRUE OR p.intended_revision={revision}::uuid))"
         )

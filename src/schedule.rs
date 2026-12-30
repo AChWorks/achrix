@@ -289,7 +289,7 @@ async fn publication_baseline(
                 CASE WHEN p.first_published_at IS NULL THEN 'draft' ELSE 'withdrawn' END)
             FROM editorial_content e
             LEFT JOIN publication_content p ON p.content_id=e.id
-            WHERE e.kind='post' AND e.id={content}::uuid AND e.head_revision={revision}::uuid
+            WHERE NOT e.trashed AND e.kind='post' AND e.id={content}::uuid AND e.head_revision={revision}::uuid
             AND p.active_revision IS DISTINCT FROM {revision}::uuid
             AND (p.dirty IS NOT TRUE OR p.intended_revision={revision}::uuid)"
         )
@@ -330,9 +330,36 @@ async fn cancel(conn: &db::Connection, key: &str, content: &str, item: &str) -> 
     .ok_or_else(conflict)?;
     Ok(())
 }
+/// Called only with the site writer gate held. New and rescheduled posts
+/// take the same gate through the commit of their Control queue entry.
+pub(crate) async fn pending(site: Uuid, content: &str) -> Result<bool> {
+    let key = site.to_string();
+    Ok(db::query!(
+        db::connection("control")?,
+        "SELECT EXISTS(SELECT 1 FROM scheduled_posts
+        WHERE site_id={key}::uuid AND content_id={content}::uuid
+        AND state IN ('scheduled','attention','processing'))"
+    )
+    .scalar::<bool>()
+    .await?
+        == Some(true))
+}
+
 impl Command {
     async fn write(&self, actor: &Principal, site: Uuid, op: String) -> Result<Value> {
         authorize(actor, site).await?;
+        if matches!(self, Self::Save(_)) {
+            return accounts::site_connection(site)
+                .await?
+                .transaction(async |_, _| {
+                    authorize(actor, site).await?;
+                    self.write_control(actor, site, op).await
+                })
+                .await;
+        }
+        self.write_control(actor, site, op).await
+    }
+    async fn write_control(&self, actor: &Principal, site: Uuid, op: String) -> Result<Value> {
         let key = site.to_string();
         let caller = accounts::site_actor_key(actor);
         let digest = crate::digest::bytes(&serde_json::to_vec(self)?);

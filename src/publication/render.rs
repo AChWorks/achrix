@@ -933,6 +933,7 @@ mod tests {
         let mut bytes = sample(&p)?;
         for kind in ["post", "page"] {
             let revision = Revision {
+                trashed: false,
                 content_id: "sample".into(),
                 kind: kind.into(),
                 head_revision: "revision".into(),
@@ -1034,6 +1035,7 @@ mod tests {
         let url = Url::parse("https://example.test/a")?;
         let doc = serde_json::json!({"type":"doc","attrs":{"pageTemplate":"wide","byline":"A <B>","featuredImage":{"mediaId":"10000000-0000-4000-8000-000000000001","sourceRevision":"10000000-0000-4000-8000-000000000002","alt":"<&>"}},"content":[{"type":"paragraph","content":[{"type":"text","text":"Content"}]}]});
         let rev = Revision {
+            trashed: false,
             content_id: "id".into(),
             kind: "page".into(),
             head_revision: "rev".into(),
