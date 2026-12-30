@@ -193,6 +193,7 @@ pub(crate) enum SiteCapability {
     RunOperations,
     ReadInventory,
     ManageInventory,
+    CreateSite,
 }
 
 pub(crate) async fn site_connection(id: Uuid) -> Result<crate::sites::data::Data> {
@@ -237,7 +238,8 @@ fn require_capability(grants: Grants, capability: SiteCapability) -> Result<()> 
         | SiteCapability::ReadOperations
         | SiteCapability::RunOperations
         | SiteCapability::ReadInventory
-        | SiteCapability::ManageInventory => grants.administrator,
+        | SiteCapability::ManageInventory
+        | SiteCapability::CreateSite => grants.administrator,
         SiteCapability::ManageMedia
         | SiteCapability::Publish
         | SiteCapability::PublishContent

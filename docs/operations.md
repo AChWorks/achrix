@@ -288,6 +288,7 @@ Scheduling and zone changes require publication authority. If the grant expires 
 | `operations:read` | `operations_status` | Inspect health, available tasks and host receipts. |
 | `inventory:read` | `site_inventory`, `site_observation` | Control groups, active destinations and per-site observations. |
 | `inventory:manage` | `site_group_save` | Organize active sites into shared Control groups. The response includes the resulting groups. |
+| `sites:create` | `site_create_options`, `site_create_review`, `site_create` | Review and register a new site on host-prepared storage in Control. |
 | `operations:run` | `host_operation_review`, `host_operation_apply` | Use the existing local enrollment and exact review for the same task and operation. |
 
 For Control-level administration prefix the listed `accounts_*` (list, create local and set grants), session policy and connection management names with `control_`. Use the plain input for those Control-level calls, shared identities, your profile and your own connections. Use the selected-site wrapper for site work, including linked membership and recovery. Keep passwords, private previews, tokens and downloaded originals out of prompts and logs. Use a client with protected credential input for password-bearing operations.
@@ -363,6 +364,20 @@ Only the visible page requests site summaries. **Details** requests the active T
 The two Control-only inventory scopes require consent. Renewing an older grant preserves its permission set. Existing `sites_list` discovery remains available. With `inventory:read`, call `site_inventory` with optional `search`, `group_id`, `sort` (`public`, `management` or `status`) and `descending`. Network access exposes active targets only. Call `site_observation` with the exact `site_id` and optional `details: true`. These operations accept their inputs directly.
 
 With `inventory:manage`, pass `site_group_save` the group UUID in `id`, the previous `expected` group and the desired `group`. Each group contains `id`, `name` and `site_ids`. Use a fresh UUID and explicit null for `expected` on creation. For deletion pass the exact previous group and explicit null for `group`. Retrying an already applied state returns the current list. On conflict refresh before editing. Inactive memberships are preserved on delegated edits. To confirm deletion of a group containing inactive sites, use Control where all members are visible.
+
+#### Add a site from Control
+
+Open **Control → Sites → Add site**. Enter the full public URL, check or edit the suggested management URL, then choose the prepared data and Media placement. Ordinary sites can use domains or nested paths. An optional executable Theme preview needs a dedicated origin and the existing isolation checks. **Review site** shows the canonical addresses, site and storage identities and whether a publication destination is configured. Check those values before **Register site**.
+
+The host prepares a unique site UUID and non-overlapping private and optional publication roots in the protected topology, with an initialized data pool and the chosen private or external Media placement. After the service loads that topology, unregistered entries are candidates by default. The host may set `reserved_for_restore: true` on any destination held for recovery. Managed restore tasks and pending restore transitions automatically reserve their destinations. A site can use a shared pool without sharing its credentials or membership. Review verifies the selected physical database, placement, roots, binding ownership and preview profile. An unavailable target can be repaired on the host and reviewed again. No new database login, certificate, DNS record, proxy rule, administrator account or publication is created by this workflow. Host changes require separate operator review. Confirm actual management and public ingress independently.
+
+Control administrators can open the new site immediately through Control. Use its Accounts screen for any additional access. Existing network connections retain their approved access to current and future active sites. Only a new explicit Control grant with `sites:create` can perform enrollment. The HTTP and MCP operations take the same inputs.
+
+1. Call `site_create_options` with `{}` and select one returned `site_id`. These are host-provided combinations. This lookup does not probe all databases.
+2. Call `site_create_review` with that `site_id`, `public_url`, `management_url` and optional `preview_url`. Inspect the returned `target` and canonical `input`.
+3. After confirmation call `site_create` with the returned `input` and `review_digest`. Keep this exact request until the response confirms `registered: true` for the intended UUID. Never submit a server path, database credential or shell command.
+
+The native lifecycle lock serializes enrollment. Authorization is rechecked after waiting. An interrupted operation retains the existing site identity and completed native ownership steps. After a lost response, use **Resume adding site** in the same browser tab or retry the exact API request. Browser reload recovery relies on session storage. If browser storage is unavailable, check the site list before starting again. A conflict requires inspecting the current registration and reviewing any changed inputs. A registered site never gets rebound by this operation. Do not drop data or release a storage assignment to recover an uncertain request.
 
 ### Installed interface languages
 

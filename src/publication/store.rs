@@ -74,11 +74,11 @@ pub(super) fn root(site: Uuid) -> Result<Option<PathBuf>> {
 fn tree_for(path: PathBuf) -> Result<Tree> {
     Tree::new(path)
 }
-pub(super) struct FileMutation {
+pub(crate) struct FileMutation {
     lock: File,
     _site: std::sync::Arc<File>,
 }
-pub(super) async fn file_lock(site: Uuid, path: PathBuf) -> Result<FileMutation> {
+pub(crate) async fn file_lock(site: Uuid, path: PathBuf) -> Result<FileMutation> {
     let site_lease = crate::lifecycle::site_operation_lease(site).await?;
     lock_publication(path, site_lease).await
 }
@@ -910,6 +910,48 @@ fn verify_route(site: Uuid, claims: &OriginClaims, path: &str) -> Result<()> {
     }
     Ok(())
 }
+const SITEMAP_PATH: &str = "/sitemap.xml";
+
+const COLLECTION_BUCKET: &str = "collections";
+fn sitemap_path(binding: &Binding, bucket: &str, page: impl std::fmt::Display) -> String {
+    path_at(binding, &format!("{}/{bucket}/{page}.xml", super::SITEMAPS))
+}
+
+/// A new binding must preserve the ability to publish the built-in profile
+/// even if no generation has been created. Check each route independently.
+pub(crate) fn verify_required_routes(
+    site: Uuid,
+    binding: &Binding,
+    previous: Option<&OriginClaims>,
+    claims: &OriginClaims,
+) -> Result<()> {
+    let mut paths = vec![
+        path_at(binding, "/"),
+        path_at(binding, SITEMAP_PATH),
+        sitemap_path(binding, COLLECTION_BUCKET, 1),
+    ];
+    paths.extend(
+        [super::ARCHIVES, super::MEDIA, super::THEME, super::SITEMAPS]
+            .map(|root| path_at(binding, root)),
+    );
+    let theme = theme_model::Theme::builtin();
+    let assets = render::asset_base(binding, &theme)?;
+    let css = theme.stylesheet()?;
+    for (name, source) in [
+        ("site.css", css.as_ref()),
+        ("site.js", theme.sources.javascript.as_str()),
+    ] {
+        if !source.trim().is_empty() {
+            paths.push(assets.join(name)?.path().to_owned());
+        }
+    }
+    for path in paths {
+        if previous.is_none_or(|old| verify_route(site, old, &path).is_ok()) {
+            verify_route(site, claims, &path)?;
+        }
+    }
+    Ok(())
+}
 fn path_at(binding: &Binding, local: &str) -> String {
     if binding.base_path() == "/" {
         local.to_owned()
@@ -929,8 +971,11 @@ fn representation_route(
     path_at(
         binding,
         &format!(
-            "/_achrix/media/{}/{}.{}",
-            reference.source_revision, digest, format
+            "{}/{}/{}.{}",
+            super::MEDIA,
+            reference.source_revision,
+            digest,
+            format
         ),
     )
 }
@@ -1559,7 +1604,7 @@ async fn plan(
     // Home and numbered archive pages are canonical public documents too.
     // Their membership changes only with archive page identities; do not
     // invent article-like modification dates for collection pages.
-    let collection_bucket = "collections";
+    let collection_bucket = COLLECTION_BUCKET;
     let old_archives = archive_page_counts(&previous_collections);
     let new_archives = archive_page_counts(&collections);
     if rebuilding
@@ -1591,19 +1636,13 @@ async fn plan(
     );
     for collection in collections.values().filter(|c| c.kind == "sitemap") {
         for i in 1..=collection.pages {
-            let url = absolute(
-                &binding,
-                &path_at(
-                    &binding,
-                    &format!("/_achrix/sitemaps/{}/{i}.xml", collection.bucket),
-                ),
-            );
+            let url = absolute(&binding, &sitemap_path(&binding, &collection.bucket, i));
             index.push_str(&format!("<sitemap><loc>{}</loc></sitemap>", escape(&url)));
         }
     }
     index.push_str("</sitemapindex>");
     plan.add(
-        path_at(&binding, "/sitemap.xml"),
+        path_at(&binding, SITEMAP_PATH),
         "generated:sitemap".into(),
         if settings.discovery.noindex {
             Artifact::Gone
@@ -1710,17 +1749,11 @@ fn update_sitemap_partition(
     let pages = i32::try_from(xml.len())
         .map_err(|_| Error::msg("Sitemap partition page count overflow"))?;
     for (i, bytes) in xml.into_iter().enumerate() {
-        let path = path_at(
-            &plan.binding,
-            &format!("/_achrix/sitemaps/{bucket}/{}.xml", i + 1),
-        );
+        let path = sitemap_path(&plan.binding, bucket, i + 1);
         plan.add(path, format!("sitemap:{bucket}"), Artifact::Xml(bytes))?;
     }
     for i in pages + 1..=previous {
-        let path = path_at(
-            &plan.binding,
-            &format!("/_achrix/sitemaps/{bucket}/{i}.xml"),
-        );
+        let path = sitemap_path(&plan.binding, bucket, i);
         plan.add(path, format!("sitemap:{bucket}"), Artifact::Gone)?;
     }
     if pages != previous {

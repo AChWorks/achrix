@@ -103,6 +103,13 @@ pub fn initialize(topology: &Topology, id: Uuid) -> Result<()> {
     initialize_root(&root, id, MARKER, "private")
 }
 
+pub(crate) fn inspect_publication(topology: &Topology, id: Uuid) -> Result<()> {
+    if let Some(root) = topology.publication_root(id, &laravel::config().app.public_path(""))? {
+        inspect_root(&root, id, PUBLICATION_MARKER, "publication")?;
+    }
+    Ok(())
+}
+
 pub(crate) fn initialize_publication(topology: &Topology, id: Uuid) -> Result<()> {
     if let Some(root) = topology.publication_root(id, &laravel::config().app.public_path(""))? {
         initialize_root(&root, id, PUBLICATION_MARKER, "publication")?;

@@ -8,6 +8,7 @@ mod editorial;
 pub(crate) mod insights;
 pub(crate) mod inventory;
 mod language;
+pub(crate) mod onboarding;
 pub(crate) mod operations;
 pub(crate) mod overview;
 pub(crate) mod remote;
@@ -249,7 +250,10 @@ async fn post_dispatch(
         let actor = auth.user().await?.ok_or_else(|| laravel::abort(401))?;
         return connections::decide(&actor, &binding, &q, &request, &session).await;
     }
-    if q.action.as_deref() == Some("site-group-save") {
+    if let Some(
+        action @ ("site-group-save" | "site-create-options" | "site-create-review" | "site-create"),
+    ) = q.action.as_deref()
+    {
         if !current_management()?
             .binding
             .is_address_path(request.path())?
@@ -258,7 +262,11 @@ async fn post_dispatch(
         }
         let actor = auth.user().await?.ok_or_else(|| laravel::abort(401))?;
         sessions::renew_activity_only();
-        return inventory::post(&actor, &request).await;
+        return if action == "site-group-save" {
+            inventory::post(&actor, &request).await
+        } else {
+            Box::pin(onboarding::post(&actor, action, &request)).await
+        };
     }
     if q.action.as_deref() == Some("avatar") {
         if !current_management()?

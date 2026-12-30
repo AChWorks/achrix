@@ -68,7 +68,7 @@ impl Binding {
     }
 
     // The caller supplies a normalized request path, not an arbitrary URL.
-    pub(super) fn owns(&self, path: &str) -> bool {
+    pub(crate) fn owns(&self, path: &str) -> bool {
         self.base_path == "/"
             || path == self.base_path
             || path

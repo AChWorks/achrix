@@ -163,6 +163,51 @@ impl OriginClaims {
         }
     }
 
+    /// Check the same lookup as dispatch. A new management prefix can
+    /// intercept discovery even when it is nowhere near the resource URL.
+    pub(crate) fn preserves_discovery(&self, next: &Self, added: Scope) -> Result<bool> {
+        use crate::integrations::{AUTH_SERVER, RESOURCE};
+        let changes: Vec<_> = next.claims.iter().filter(|c| c.scope == added).collect();
+        for claim in next
+            .claims
+            .iter()
+            .filter(|c| c.channel == Channel::Management && c.enabled)
+        {
+            let base = claim.binding.base_path().trim_end_matches('/');
+            for (prefix, suffix) in [
+                (AUTH_SERVER, "/oauth"),
+                (RESOURCE, "/api"),
+                (RESOURCE, "/mcp"),
+            ] {
+                let resource = format!("{base}{suffix}");
+                let path = format!("{prefix}{resource}");
+                if claim.scope != added
+                    && !changes.iter().any(|c| {
+                        c.binding.base_path() == path
+                            || (c.channel == Channel::Management
+                                && c.binding.base_path() != "/"
+                                && c.binding.owns(&path))
+                            || (c.binding.owns(&resource)
+                                && c.binding.base_path().len() > base.len())
+                    })
+                {
+                    continue;
+                }
+                let resolves = |claims: &Self| -> Result<bool> {
+                    let lookup = claims.management_lookup(&path);
+                    Ok(lookup == resource
+                        && claims
+                            .resolve(lookup, Channel::Management)?
+                            .is_some_and(|r| r.scope == claim.scope))
+                };
+                if !resolves(next)? && (claim.scope == added || resolves(self)?) {
+                    return Ok(false);
+                }
+            }
+        }
+        Ok(true)
+    }
+
     pub(crate) fn resolve(&self, path: &str, channel: Channel) -> Result<Option<ResolvedBinding>> {
         let path = normalize_path(path).map_err(|_| laravel::abort(400))?;
         let candidates = self.claims.iter().filter(|c| c.binding.owns(&path));

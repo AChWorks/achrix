@@ -62,7 +62,10 @@ pub(super) fn same_listing(a: &[Entry], b: &[Entry], custom_markup: bool) -> boo
 }
 
 pub(super) fn archive_path(binding: &Binding, month: &str, page: i32) -> String {
-    path_at(binding, &format!("/_achrix/archives/{month}/{page}"))
+    path_at(
+        binding,
+        &format!("{}/{month}/{page}", crate::publication::ARCHIVES),
+    )
 }
 
 pub(super) fn archive_navigation(

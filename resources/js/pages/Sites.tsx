@@ -3,11 +3,15 @@ import { Link, router } from '@inertiajs/react'
 import { ChevronDown, ChevronRight, Plus, RefreshCw } from 'lucide-react'
 import { useEffect, useMemo, useRef, useState } from 'react'
 import { Empty, ReviewDialog, Section, Status, inputClass, primary, secondary } from '../components/admin'
+import { AddSite } from './AddSite'
 import type { Translate } from '../language'
 
 export type Site = {id:string; public_address:string; management_address:string; enabled:boolean; manage_url:string}
 type Group = {id:string; name:string; site_ids:string[]}
-type Props = {address:string; csrf:string; locale:string; sites?:Site[]}
+type Props = {
+  address:string; csrf:string; locale:string; sites?:Site[]
+  scope:string; actor?:{id:string; grants:{administrator:boolean}}
+}
 type Observation = {
   site_id:string; observed_at:string; available:boolean
   publication_state:'confirmed'|'unpublished'|'recovery'|'unknown'
@@ -190,6 +194,7 @@ const pageSize=20
 
 export default function Sites({p,t}:{p:Props;t:Translate}) {
   const [failed,setFailed]=useState('')
+  const [added,setAdded]=useState('')
   const [groups,setGroups]=useState<Group[]>([])
   const [groupStatus,setGroupStatus]=useState<'loading'|'failed'|'ready'>('loading')
   const [editor,setEditor]=useState<Group|null>()
@@ -263,7 +268,10 @@ export default function Sites({p,t}:{p:Props;t:Translate}) {
       <button type="button" className={secondary} disabled={refreshing} onClick={reload}><RefreshCw size={16} aria-hidden="true"/>{t('overview_refresh')}</button>
       {selected&&<button type="button" className={secondary} disabled={!ready} onClick={()=>setEditor(selected)}>{t('inventory_edit')}</button>}
       <button type="button" className={secondary} disabled={!ready} onClick={()=>setEditor(null)}><Plus size={16} aria-hidden="true"/>{t('inventory_add')}</button>
+      {p.scope==='control'&&p.actor?.grants.administrator&&<AddSite address={p.address} actor={p.actor.id} csrf={p.csrf} t={t}
+        disabled={refreshing} done={url=>{setAdded(url);reload()}}/>}
     </div>}>
+      {added&&<p role="status" className="admin-notice admin-notice-info [overflow-wrap:anywhere]"><bdi dir="ltr">{added}</bdi> · {t('site_added')}</p>}
       <div className="grid gap-3 border-b border-slate-200 p-4 sm:grid-cols-2 xl:grid-cols-4">
         <label className="min-w-0">{t('inventory_search')}<input type="search" className={inputClass} dir="auto" value={query} onChange={e=>{resetPage();setQuery(e.target.value)}}/></label>
         <label className="min-w-0">{t('inventory_group')}<select className={inputClass} value={group} onChange={e=>{resetPage();setGroup(e.target.value)}}>

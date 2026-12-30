@@ -211,6 +211,16 @@ async fn proposed_or_retained(
     }
 }
 
+/// Registration cannot adopt an unrelated directory. Restore has its
+/// own admission for a partially materialized bundle.
+pub(crate) async fn registration_target(topology: &Topology, site: Uuid) -> Result<Target> {
+    let destination = target(topology, site).await?;
+    if destination.external() && destination.root.try_exists()? {
+        check_namespace(&destination.root, site, false).map_err(|_| laravel::abort(409))?;
+    }
+    Ok(destination)
+}
+
 /// Read-only target review, including a never-prepared pool/namespace.
 /// The plan binds the chosen logical pool and canonical path; an existing
 /// physical instance is checked against its separately retained claim.
@@ -288,12 +298,19 @@ pub(crate) async fn reservation_state(
 /// Retain the physical pool/initial site assignment before a separate
 /// enrollment or import commits. The reservation does not register a
 /// site or create any site-owned namespace files.
-pub(crate) async fn reserve(topology: &Topology, site: Uuid) -> Result<Target> {
+pub(crate) async fn reserve(
+    topology: &Topology,
+    site: Uuid,
+    control_actor: Option<&crate::accounts::Principal>,
+) -> Result<Target> {
     let control = db::connection("control")?;
     control.transaction(async |tx| {
         tx.query("SELECT singleton FROM public.achrix_ownership WHERE singleton FOR UPDATE")
             .scalar::<bool>().await?.ok_or_else(|| Error::msg("Missing Control ownership"))?;
-        let target = target(topology, site).await?;
+        if let Some(actor) = control_actor {
+            crate::admin::onboarding::authorize(actor).await?;
+        }
+        let target = if control_actor.is_some(){registration_target(topology,site).await?}else{target(topology,site).await?};
         if let Some(pool) = target.pool {
             let root = pool_root(topology, pool)?;
             let marker = prepare_pool(topology, pool, &root, None)?;

@@ -815,4 +815,141 @@ async function regressions(browser){
   }
   assert.deepEqual(failed,[])
 }
-chromium.launch().then(async browser=>{try{if(process.argv.includes('--recovery'))await regressions(browser);else await run(browser)}finally{await browser.close()}})
+
+async function enrollment(browser,locale){
+  const rtl=locale==='fa'
+  const page=await browser.newPage({viewport:{width:rtl?320:1280,height:720}})
+  page.setDefaultTimeout(5000)
+  const current={...props('sites',locale),scope:'control',target_kind:'control',csrf:'fixture',
+    sites:[{...ctx,id:'site',enabled:true,manage_url:management}]}
+  delete current.editorial_context
+  const target={site_id:'10000000-0000-4000-8000-000000000002',data_pool_id:'pool-B',data_placement:'dedicated',
+    media_pool_id:'photos',media_placement:'shared',publication:true}
+  const other={...target,site_id:'10000000-0000-4000-8000-000000000003',data_placement:'shared',
+    data_pool_id:'pool-A',media_pool_id:null,media_placement:'private',publication:false}
+  const input={site_id:target.site_id,public_url:'https://site.test/news',management_url:'https://manage.test/news',preview_url:'https://preview.test'}
+  const errors=[],applied=[],checked=[]
+  let options=0,refreshed=0
+  page.on('pageerror',error=>errors.push(error))
+  await page.route('**/*',async route=>{
+    const req=route.request(),url=new URL(req.url()),action=url.searchParams.get('action')
+    if(Object.values(manifest).some(asset=>'/'+asset.file===url.pathname))
+      return route.fulfill({path:'public/build'+url.pathname})
+    if(action==='site-groups')return route.fulfill({json:{groups:[]}})
+    if(action==='site-observation')return route.fulfill({status:503,body:''})
+    if(action?.startsWith('site-create')){
+      assert.equal(req.method(),'POST')
+      assert.equal(req.headers()['x-csrf-token'],current.csrf)
+      const draft=JSON.parse(req.postDataJSON().draft_json)
+      if(action==='site-create-options'){
+        assert.deepEqual(draft,{})
+        options++
+        if(options===1)return route.fulfill({status:403,body:''})
+        if(options===2)return route.fulfill({status:503,body:''})
+        return route.fulfill({json:{targets:options===3?[]:[other,target]}})
+      }
+      if(action==='site-create-review'){
+        checked.push(draft)
+        if(checked.length===1)return route.fulfill({status:422,body:''})
+        return route.fulfill({json:{input,target,review_digest:'review-'+checked.length}})
+      }
+      assert.equal(action,'site-create')
+      applied.push(draft)
+      if(applied.length===1)return route.fulfill({status:409,body:''})
+      if(applied.length===2){
+        current.sites.push({...ctx,id:input.site_id,public_address:input.public_url,management_address:input.management_url,enabled:true,manage_url:management+'?site='+input.site_id})
+        return route.abort() // The catalog changed, but the original response was lost.
+      }
+      return route.fulfill({json:{registered:true,site_id:input.site_id}})
+    }
+    const initial={component:'Management',props:current,url:url.pathname+url.search,version:'test'}
+    if(req.headers()['x-inertia']){
+      refreshed++
+      return route.fulfill({headers:{'X-Inertia':'true'},json:initial})
+    }
+    if(req.resourceType()!=='document')return route.abort()
+    return route.fulfill({contentType:'text/html',body:`<!doctype html><meta charset="utf-8"><link rel="stylesheet" href="/${css}"><script data-page="app" type="application/json">${JSON.stringify(initial)}</script><div id="app"></div><script type="module" src="/${script}"></script>`})
+  })
+  const dialog=page.getByRole('dialog')
+  const button=(en,fa,scope=dialog)=>scope.getByRole('button',{name:rtl?fa:en,exact:true})
+  const add=button('Add site','افزودن سایت',page)
+  const resume=button('Resume adding site','ادامهٔ افزودن سایت',page)
+  const review=button('Review site','بازبینی سایت')
+  const register=button('Register site','ثبت سایت')
+  const fields=dialog.getByRole('textbox')
+  const select=dialog.getByRole('combobox')
+  const fits=async()=>assert.ok(await dialog.evaluate(el=>el.scrollWidth<=el.clientWidth),'Dialog must fit '+locale)
+  try{
+    await page.goto(management+'?view=sites')
+    await add.press('Enter')
+    await dialog.getByRole('alert').filter({hasText:rtl?/مجوزهای کنترل/:/Control session/}).waitFor()
+    await button('Refresh','تازه‌سازی').click()
+    await dialog.getByRole('alert').filter({hasText:rtl?/ثبت سایت در دسترس نیست/:/registration is unavailable/}).waitFor()
+    await button('Refresh','تازه‌سازی').click()
+    await dialog.getByRole('alert').filter({hasText:rtl?/سایتی برای افزودن/:/No site is ready/}).waitFor()
+    await button('Refresh','تازه‌سازی').click()
+    await select.selectOption(target.site_id)
+    await fields.first().fill('https://site.test/journal/')
+    assert.equal(await fields.nth(1).inputValue(),'https://site.test/journal/management')
+    await fields.nth(1).fill(input.management_url)
+    await fields.first().fill(input.public_url+'/')
+    assert.equal(await fields.nth(1).inputValue(),input.management_url)
+    await fits()
+    await review.click()
+    await dialog.getByRole('alert').waitFor()
+    assert.deepEqual(checked[0],{...input,public_url:input.public_url+'/',preview_url:null})
+    await fields.nth(2).fill(input.preview_url)
+    await review.click()
+    await register.waitFor()
+    await dialog.locator('dl:focus').waitFor()
+    await fits()
+    for(const value of [...Object.values(input),target.data_pool_id,target.media_pool_id])
+      await dialog.getByText(value,{exact:true}).waitFor()
+    assert.equal(applied.length,0)
+    await register.click()
+    await dialog.getByRole('alert').waitFor()
+    assert.equal(await fields.first().inputValue(),input.public_url+'/')
+    await review.click()
+    await register.click()
+    await button('Retry exact request','تکرار دقیق درخواست').waitFor()
+    assert.deepEqual(applied,[{input,review_digest:'review-2'},{input,review_digest:'review-3'}])
+    current.actor.id='another'
+    await page.reload()
+    await add.waitFor()
+    assert.equal(await resume.count(),0)
+    current.actor.id='actor'
+    await page.reload()
+    await resume.waitFor()
+    const filter=page.locator('.admin-main input[type="search"]')
+    await filter.fill('blog')
+    const reads=options
+    await resume.click()
+    await dialog.getByText(input.public_url,{exact:true}).waitFor()
+    assert.equal(applied.length,2)
+    await button('Retry exact request','تکرار دقیق درخواست').click()
+    await page.locator('.admin-main [role="status"]').filter({hasText:input.public_url}).waitFor()
+    await add.click({trial:true})
+    assert.equal(await page.locator('.admin-main article[data-site]').count(),1)
+    assert.equal(await filter.inputValue(),'blog')
+    await filter.fill('')
+    await page.locator('article[data-site="'+input.site_id+'"]').waitFor()
+    assert.equal(refreshed,1)
+    assert.equal(options,reads)
+    assert.deepEqual(applied,[applied[0],applied[1],applied[1]])
+    assert.deepEqual(checked.slice(1),Array(2).fill({...input,public_url:input.public_url+'/'}))
+    await page.reload()
+    await add.waitFor()
+    assert.deepEqual(errors,[])
+    console.log(locale,'site enrollment PASS')
+  }finally{await page.close()}
+}
+
+chromium.launch().then(async browser=>{
+  try{
+    if(process.argv.includes('--recovery'))await regressions(browser)
+    else{
+      if(!process.argv.includes('--site-create'))await run(browser)
+      for(const locale of ['en','fa'])await enrollment(browser,locale)
+    }
+  }finally{await browser.close()}
+})

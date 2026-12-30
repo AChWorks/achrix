@@ -1087,7 +1087,7 @@ pub(crate) async fn restore(
     let installation = reviewed.installation;
     let pool = topology.site_data_pool(site)?;
     let relations = reviewed.manifest.relations.clone();
-    let reserved_media = crate::media::placement::reserve(topology, site).await?;
+    let reserved_media = crate::media::placement::reserve(topology, site, None).await?;
     if reserved_media.root != reviewed.media.root || reserved_media.pool != reviewed.media.pool {
         return Err(Error::msg(
             "Media placement changed during restore admission",
@@ -1164,7 +1164,7 @@ pub(crate) async fn restore(
         .ok_or_else(|| Error::msg("Cannot observe destination PostgreSQL identity"))?;
     let pg = Postgres::for_capture(topology.site_database_url(site)?, site)?;
     let expected_receipt = database_receipt.clone();
-    catalog::retain_prepared_pool(topology, site, &connection, None).await?;
+    catalog::retain_prepared_pool(topology, site, &connection, None, None).await?;
     control.transaction(async |tx| {
         tx.query("SELECT singleton FROM public.achrix_ownership WHERE singleton FOR UPDATE")
             .scalar::<bool>().await?.ok_or_else(|| Error::msg("Missing Control ownership"))?;

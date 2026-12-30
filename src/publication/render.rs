@@ -188,8 +188,9 @@ pub(crate) struct Presentation {
 }
 pub(crate) fn asset_base(binding: &Binding, theme: &Theme) -> Result<Url> {
     Ok(Url::parse(&format!(
-        "{}/_achrix/theme/{}/",
+        "{}{}/{}/",
         binding.address().trim_end_matches('/'),
+        super::THEME,
         theme.asset_identity()?
     ))?)
 }

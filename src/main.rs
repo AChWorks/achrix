@@ -46,7 +46,9 @@ impl CommandMode {
                 }
             }
             Some("achrix:setup" | "achrix:status" | "achrix:host-plan") => Self::Setup,
-            Some("achrix:register-site" | "achrix:bootstrap-admin") => Self::Locked,
+            Some("achrix:register-site" | "achrix:bootstrap-admin" | "achrix:control-site") => {
+                Self::Locked
+            }
             Some("achrix:restore-site" | "achrix:capture-site" | "achrix:move-site-placement")
                 if options.any(|word| word == "--plan") =>
             {
@@ -211,6 +213,7 @@ mod tests {
         for (arguments, mode) in [
             ("", CommandMode::Serving),
             ("-vv -n achrix:setup", CommandMode::Setup),
+            ("achrix:control-site", CommandMode::Locked),
             ("achrix:restore-site --bundle migrate", CommandMode::Restore),
             ("achrix:restore-site --plan", CommandMode::Locked),
             ("achrix:restore-site -- --plan", CommandMode::Restore),
