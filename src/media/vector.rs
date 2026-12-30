@@ -4,7 +4,7 @@
 //! namespaces never become part of the public SVG.
 use super::codec::ImageInfo;
 use roxmltree::{Document, Node};
-use std::{error::Error, fs, path::Path};
+use std::{collections::BTreeSet, error::Error, fs, path::Path};
 type Result<T> = std::result::Result<T, Box<dyn Error + Send + Sync>>;
 const SVG: &str = "http://www.w3.org/2000/svg";
 const XLINK: &str = "http://www.w3.org/1999/xlink";
@@ -71,14 +71,26 @@ fn fragment(v: &str) -> bool {
 // Examine CSS tokens, including escapes. Quoted labels, classes and paint
 // server IDs can legitimately contain words such as "animation". Restarting
 // the parser at the next token walks nested groups without recursive descent.
-fn local_style(mut css: &str, references_attributes: &mut bool) -> bool {
+fn local_style(
+    mut css: &str,
+    references_attributes: &mut bool,
+    private_names: &BTreeSet<&str>,
+) -> Result<String> {
+    let mut output = String::with_capacity(css.len());
     use cssparser::{Parser, Token};
     loop {
         let mut parser = Parser::new(css);
-        let Ok(token) = parser.next() else {
-            return true;
+        let Ok(token) = parser.next_including_whitespace_and_comments() else {
+            return Ok(output);
         };
+        let mut comment = false;
         match token {
+            Token::Comment(_) => comment = true,
+            Token::Ident(name) | Token::Hash(name) | Token::IDHash(name)
+                if private_names.contains(name.as_ref()) =>
+            {
+                return Err(UNSAFE.into());
+            }
             Token::Ident(name) => {
                 let name = name.to_ascii_lowercase();
                 let property = name.strip_prefix("-webkit-").unwrap_or(&name);
@@ -89,7 +101,7 @@ fn local_style(mut css: &str, references_attributes: &mut bool) -> bool {
                     || property.starts_with("transition-"))
                     && parser.try_parse(|p| p.expect_colon()).is_ok()
                 {
-                    return false;
+                    return Err(UNSAFE.into());
                 }
             }
             Token::AtKeyword(name)
@@ -98,28 +110,36 @@ fn local_style(mut css: &str, references_attributes: &mut bool) -> bool {
                     "media" | "supports" | "layer" | "container" | "scope"
                 ) =>
             {
-                return false;
+                return Err(UNSAFE.into());
             }
-            Token::UnquotedUrl(url) if !fragment(url) => return false,
-            Token::BadUrl(_) | Token::BadString(_) => return false,
+            Token::UnquotedUrl(url) if !fragment(url) => return Err(UNSAFE.into()),
+            Token::BadUrl(_) | Token::BadString(_) => return Err(UNSAFE.into()),
             Token::SquareBracketBlock => *references_attributes = true,
             Token::Function(name) => match name.to_ascii_lowercase().as_str() {
                 "url" => {
-                    let local: std::result::Result<bool, cssparser::ParseError<()>> =
-                        parser.parse_nested_block(|value| Ok(fragment(value.expect_string()?)));
-                    if !matches!(local, Ok(true)) {
-                        return false;
+                    let local: std::result::Result<_, cssparser::ParseError<()>> = parser
+                        .parse_nested_block(|value| {
+                            value.expect_string_cloned().map_err(Into::into)
+                        });
+                    let target = local.map_err(|_| UNSAFE)?;
+                    if !fragment(&target) {
+                        return Err(UNSAFE.into());
                     }
+                    output.push_str(&format!(r#"url("{target}")"#));
+                    css = &css[parser.position().byte_index()..];
+                    continue;
                 }
                 "attr" | "has" => *references_attributes = true,
                 "src" | "image" | "image-set" | "-webkit-image-set" | "expression" | "paint" => {
-                    return false;
+                    return Err(UNSAFE.into());
                 }
                 _ => {}
             },
             _ => {}
         }
-        css = &css[parser.position().byte_index()..];
+        let (raw, rest) = css.split_at(parser.position().byte_index());
+        output.push_str(if comment { "/**/" } else { raw });
+        css = rest;
     }
 }
 
@@ -217,6 +237,13 @@ fn sanitized(data: &str) -> Result<(String, ImageInfo)> {
     }
     let info = dimensions(root)?;
     let mut out = String::new();
+    let private_names: BTreeSet<&str> = doc
+        .descendants()
+        .filter(|n| n.has_tag_name((SVG, "metadata")))
+        .flat_map(|n| [n.attribute("class"), n.attribute("id")])
+        .flatten()
+        .flat_map(str::split_ascii_whitespace)
+        .collect();
     let mut stripped = false;
     let mut references_attributes = false;
     let mut stack = vec![(root, true)];
@@ -230,7 +257,12 @@ fn sanitized(data: &str) -> Result<(String, ImageInfo)> {
         } else if n.has_tag_name((SVG, "metadata")) {
             // Preserve sibling indices for selectors such as :nth-child.
             // Content and attributes are private, including foreign namespaces.
-            out.push_str("<metadata/>");
+            let nonempty = n.children().any(|c| c.is_text() || c.is_element());
+            out.push_str(if nonempty {
+                "<metadata>.</metadata>"
+            } else {
+                "<metadata/>"
+            });
             stripped = true;
         } else if n.is_element() {
             let tag = n.tag_name();
@@ -262,8 +294,6 @@ fn sanitized(data: &str) -> Result<(String, ImageInfo)> {
                         "src" | "base" | "target" | "externalresourcesrequired"
                     )
                     || (normalized == "href" && !fragment(value))
-                    || (presentation(&normalized)
-                        && !local_style(value, &mut references_attributes))
                 {
                     return Err(UNSAFE.into());
                 }
@@ -271,7 +301,14 @@ fn sanitized(data: &str) -> Result<(String, ImageInfo)> {
                 out.push_str(prefix);
                 out.push_str(name);
                 out.push_str("=\"");
-                escape(value, &mut out);
+                if presentation(&normalized) {
+                    escape(
+                        &local_style(value, &mut references_attributes, &private_names)?,
+                        &mut out,
+                    );
+                } else {
+                    escape(value, &mut out);
+                }
                 out.push('"');
             }
             out.push('>');
@@ -285,10 +322,10 @@ fn sanitized(data: &str) -> Result<(String, ImageInfo)> {
                     .filter(|c| c.is_text())
                     .filter_map(|c| c.text())
                     .collect::<String>();
-                if !local_style(&css, &mut references_attributes) {
-                    return Err(UNSAFE.into());
-                }
-                escape(&css, &mut out);
+                escape(
+                    &local_style(&css, &mut references_attributes, &private_names)?,
+                    &mut out,
+                );
             } else {
                 stack.extend(n.children().rev().map(|c| (c, true)));
             }
@@ -334,12 +371,22 @@ mod tests {
     }
 
     #[test]
+    fn retain_selector_structure_without_metadata_or_css_notes() {
+        let (text,_)=sanitized(r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 10 10"><style>metadata:empty + rect{fill:red}/*draft*/</style><metadata>draft</metadata><rect width="10" height="10" style="opacity:1/*draft*/"/></svg>"#).unwrap();
+        assert!(!text.contains("draft"));
+        assert!(text.contains("<metadata>.</metadata>"));
+        assert!(text.contains("opacity:1/**/"));
+    }
+
+    #[test]
     fn active_animated_or_external_svg_remains_private() {
         for child in [
             r#"<style>[data-v]{fill:red}</style><rect data-v="private"/>"#,
             r#"<path style="anim\61 tion-name:pulse"/>"#,
             r#"<g style="fill:u\72l('https://example.org')"/>"#,
             r#"<path style="transition-property:fill"/>"#,
+            r#"<metadata class="private"/><style>metadata.private + rect {fill:red}</style><rect/>"#,
+            r#"<metadata id="private"/><style>#private + rect {fill:red}</style><rect/>"#,
             r#"<script/>"#,
             r#"<image href="https://example.org/a.png"/>"#,
             r#"<use href="https://example.org/a.svg#x"/>"#,

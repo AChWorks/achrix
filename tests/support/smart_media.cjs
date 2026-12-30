@@ -103,6 +103,20 @@ module.exports=async({page,browser,base,network,site_id,call,http,request,argsFo
     },base64)
     assert.deepEqual(await pixel(originalVector),[255,0,0,255])
     assert.deepEqual(await pixel((await preview.body()).toString('base64')),await pixel(originalVector))
+    const adjacent=svg('<style>metadata:empty + rect{fill:red}/*notes*/</style>'+
+      '<metadata>private</metadata><rect width="10" height="10" style="opacity:1/*notes*/"/>')
+    const sanitized=await upload('svg',adjacent)
+    const image=await call('media_image',sanitized.ref)
+    assert.deepEqual(await pixel(adjacent),[0,0,0,255])
+    assert.deepEqual(await pixel(image.base64),await pixel(adjacent))
+    assert.doesNotMatch(Buffer.from(image.base64,'base64').toString(),/notes|private/)
+    const dependent=svg('<style>metadata.someClass + rect{fill:red}</style>'+
+      '<metadata class="someClass">draft</metadata><rect width="10" height="10"/>')
+    assert.deepEqual(await pixel(dependent),[255,0,0,255])
+    const unavailable=await upload('svg',dependent)
+    assert.equal(unavailable.item.processing_error,'media_svg_unavailable')
+    assert.deepEqual(unavailable.item.outputs,[])
+    console.log('PASS: SVG selector fidelity and metadata privacy in Chromium')
   }finally{await sample.close()}
   for(const body of ['<animate attributeName="x"/>','<use href="external.svg#x"/>']){
     const {item}=await upload('svg',svg(body))
