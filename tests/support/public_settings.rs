@@ -19,6 +19,15 @@ async fn review(app: &Application, session: &TestResponse, target: &str) -> Valu
     r.assert_ok();
     r.json()
 }
+async fn diagnostics(app: &Application, session: &TestResponse, target: &str) -> Value {
+    let sep = if target.contains('?') { "&" } else { "?" };
+    let response = app
+        .get(format!("{target}{sep}action=publication-diagnostics"))
+        .with_cookies_from(session)
+        .await;
+    response.assert_ok();
+    response.json()
+}
 async fn view(app: &Application, session: &TestResponse, target: &str) -> Value {
     let r = app
         .get(format!(
@@ -124,7 +133,19 @@ pub(super) async fn root(
     settings["description"] = json!("Public site description");
     settings["language"] = json!("fa");
     settings["direction"] = json!("rtl");
-    settings["navigation"] = json!([{"label":"خبرها & home","href":"/fixture-publication"}]);
+    settings["navigation"] = json!([
+        {"label":"خبرها & home","href":"/fixture-publication"},
+        {"label":"Missing fixture","href":"/fixture-missing?do_not_report=secret#section"},
+        {"label":"Off site","href":"https://outside.test/ignored"}
+    ]);
+    settings["redirects"] = json!([
+        {"source":"/legacy/","target":"/fixture-publication"},
+        {"source":"/offsite","target":"https://outside.test/new"}
+    ]);
+    settings["not_found_title"] = json!("Missing fixture <title>");
+    settings["not_found_message"] = json!("Try our home page.");
+    assert_eq!(settings["record_missing"], false);
+    settings["record_missing"] = json!(true);
     settings["discovery"]["openai_training_opt_out"] = json!(true);
     settings["discovery"]["anthropic_search_opt_out"] = json!(true);
     let mut invalid = settings.clone();
@@ -140,6 +161,9 @@ pub(super) async fn root(
     .assert_status(422);
     save(app, session, A, &id, Value::Null, settings.clone()).await;
     assert_eq!(tree.active()?, Some(original));
+    let report = diagnostics(app, session, A).await;
+    assert!(!report.to_string().contains("fixture-missing"));
+    assert!(report["missing_paths"].is_null());
     let mut stale = settings.clone();
     stale["title"] = json!("Stale draft");
     assert_eq!(
@@ -193,11 +217,57 @@ pub(super) async fn root(
     assert!(article.contains("خبرها &amp; home"));
     assert!(home.contains("Public site description") && home.contains("lang=\"fa\" dir=\"rtl\""));
     assert!(!article.contains("name=\"robots\""));
+    assert_eq!(
+        tree.retained_artifact(root, "/legacy/")?,
+        RetainedArtifact::Redirect("https://a.example.test/fixture-publication".into())
+    );
+    assert_eq!(
+        tree.retained_artifact(root, "/offsite")?,
+        RetainedArtifact::Redirect("https://outside.test/new".into())
+    );
+    let report = diagnostics(app, session, A).await;
+    assert_eq!(
+        report["generation"],
+        review(app, session, A).await["active_generation"]
+    );
+    assert!(
+        report["broken_links"]["/"]
+            .as_array()
+            .unwrap()
+            .contains(&json!("/fixture-missing"))
+    );
+    assert!(!report.to_string().contains("do_not_report"));
+    assert!(!report.to_string().contains("ignored"));
+    assert!(
+        !report["orphan_pages"]
+            .as_array()
+            .unwrap()
+            .contains(&json!("/fixture-publication"))
+    );
     let article_path = tree.artifact_path(root, "/fixture-publication", "html")?;
     let article_inode = fs::metadata(&article_path)?.ino();
     if let Some(http) = super::publication_http::PublicHttp::start(
         &std::path::PathBuf::from(std::env::var("FIXTURE_DIR").unwrap()).join("publication-a"),
     ) {
+        for query in ["secret=one", "secret=two"] {
+            let missing = http.request(&format!("/nothing-here?{query}"), &[]);
+            assert_eq!(missing.status, 404);
+            let body = String::from_utf8(missing.body).unwrap();
+            assert!(
+                body.contains("Missing fixture &lt;title&gt;")
+                    && body.contains("Try our home page.")
+                    && !body.contains("secret")
+            );
+        }
+        let report = diagnostics(app, session, A).await;
+        assert_eq!(report["missing_paths"]["/nothing-here"], 2);
+        assert!(!report["missing_paths"].to_string().contains("secret"));
+        let redirect = http.request("/legacy/", &[]);
+        assert_eq!(redirect.status, 308);
+        assert_eq!(
+            redirect.header("location"),
+            Some("https://a.example.test/fixture-publication")
+        );
         let response = http.request("/robots.txt", &[]);
         assert_eq!(response.status, 200);
         assert!(
@@ -209,6 +279,11 @@ pub(super) async fn root(
         assert_eq!(response.body, robots.as_bytes());
     }
     let training = Uuid::new_v4().to_string();
+    settings["redirects"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!({"source":"/news/old","target":"/fixture-publication"}));
+    settings["record_missing"] = json!(false);
     settings["discovery"]["openai_training_opt_out"] = json!(false);
     save(app, session, A, &training, json!(id), settings.clone()).await;
     select(app, session, A, json!(training)).await;
@@ -259,6 +334,13 @@ pub(super) async fn root(
         tree.artifact_path(restored, "/sitemap.xml", "xml")?
             .is_file()
     );
+    // A previously legal manual alias becomes shadowed by a nested site.
+    select(app, session, A, json!(training)).await;
+    apply(app, session, A).await;
+    assert!(matches!(
+        tree.retained_artifact(tree.active()?.unwrap(), "/news/old")?,
+        RetainedArtifact::Redirect(_)
+    ));
     // Restore shared origin; no site-wide training disallow may take over
     // the other site's public path. The shared host owns the root resource.
     move_other_origin(app, "https://a.example.test").await?;
@@ -270,8 +352,85 @@ pub(super) async fn root(
     assert!(
         tree.retained_artifact(tree.active()?.unwrap(), "/robots.txt")? == RetainedArtifact::Gone
     );
+    // Withdrawal must retire aliases immediately even with unchanged
+    // public settings. Restoring the destination makes the rule live again.
+    for selected in [Value::Null, json!(revision)] {
+        let current = review(app, session, A).await;
+        editorial_action(app,A,session,"publication-select",json!({"content_id":content,"revision_id":selected,"expected_intent":current["intent_version"],"expected_generation":current["active_generation"]})).await.assert_ok();
+        apply(app, session, A).await;
+        let alias = tree.retained_artifact(tree.active()?.unwrap(), "/legacy/")?;
+        assert_eq!(
+            alias,
+            if selected.is_null() {
+                RetainedArtifact::Gone
+            } else {
+                RetainedArtifact::Redirect("https://a.example.test/fixture-publication".into())
+            }
+        );
+    }
+    assert_eq!(
+        tree.retained_artifact(tree.active()?.unwrap(), "/news/old")?,
+        RetainedArtifact::Gone
+    );
+    select(app, session, A, json!(id)).await;
+    apply(app, session, A).await;
+    assert_eq!(
+        tree.retained_artifact(tree.active()?.unwrap(), "/news/old")?,
+        RetainedArtifact::Gone
+    );
+    // Releasing the nested claim must not resurrect a removed redirect.
+    move_other_origin(app, "https://separate.example.test").await?;
+    apply(app, session, A).await;
+    assert_eq!(
+        tree.retained_artifact(tree.active()?.unwrap(), "/news/old")?,
+        RetainedArtifact::Gone
+    );
+    move_other_origin(app, "https://a.example.test").await?;
+    apply(app, session, A).await;
+    // A manual owner cannot take over a retained route or a nested site.
+    let mut parent = json!(hide);
+    for (source, target) in [
+        ("/fixture-publication", "/"),
+        ("/news/other", "/"),
+        ("/typo", "/not-published"),
+    ] {
+        let rejected = Uuid::new_v4().to_string();
+        let mut change = settings.clone();
+        change["redirects"] = json!([{"source":source,"target":target}]);
+        save(app, session, A, &rejected, parent, change).await;
+        parent = json!(rejected);
+        select(app, session, A, parent.clone()).await;
+        let previous = tree.active()?;
+        let current = review(app, session, A).await;
+        editorial_action(
+            app,
+            A,
+            session,
+            "publication-apply",
+            apply_request(&current),
+        )
+        .await
+        .assert_status(409);
+        assert_eq!(tree.active()?, previous);
+    }
+    // Selecting built-ins does not move the draft head. Leave a usable
+    // draft for later browser journeys instead of the rejected missing target.
+    let restored_draft = Uuid::new_v4().to_string();
+    save(
+        app,
+        session,
+        A,
+        &restored_draft,
+        parent,
+        initial["settings"].clone(),
+    )
+    .await;
     select(app, session, A, Value::Null).await;
     apply(app, session, A).await;
+    assert_eq!(
+        tree.retained_artifact(tree.active()?.unwrap(), "/legacy/")?,
+        RetainedArtifact::Gone
+    );
     assert!(view(app, session, A).await["active_revision"].is_null());
     println!(
         "PASS: actual public settings draft/version/replay, safe navigation, stale ownership, dedicated robots HTTP, independent provider preferences, noindex/sitemap restoration, unchanged content date and shared host ownership"
@@ -297,6 +456,7 @@ pub(super) async fn nested(
     let home = inode(root, "/news/")?;
     let mut settings = initial["settings"].clone();
     settings["description"] = json!("Only home metadata changes");
+    settings["redirects"] = json!([{"source":"/old","target":"/archive-fixture-01"}]);
     let id = Uuid::new_v4().to_string();
     save(app, session, target, &id, Value::Null, settings.clone()).await;
     select(app, session, target, json!(id)).await;
@@ -306,6 +466,13 @@ pub(super) async fn nested(
     assert_eq!(inode(next, "/news/archive-fixture-01")?, article);
     assert_eq!(inode(next, archive)?, archive_inode);
     assert_ne!(inode(next, "/news/")?, home);
+    assert_eq!(
+        tree.retained_artifact(next, "/news/old")?,
+        RetainedArtifact::Redirect("https://a.example.test/news/archive-fixture-01".into())
+    );
+    let report = diagnostics(app, session, target).await;
+    assert!(report["pages_checked"].as_u64().unwrap() >= 43);
+    assert!(report["orphan_pages"].as_array().unwrap().is_empty());
     let id2 = Uuid::new_v4().to_string();
     settings["language"] = json!("fa");
     settings["direction"] = json!("rtl");

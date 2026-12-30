@@ -79,7 +79,19 @@ expect_failure capture-stale-review "Capture review changed" "$app" achrix:captu
 test ! -e "$d/plan.zip"
 expect_failure capture-public-output "outside site and public serving roots" "$app" achrix:capture-site --site "$SITE_A" --output "$FIXTURE_DIR/public/private.zip"
 expect_failure capture-private-output "outside site and public serving roots" "$app" achrix:capture-site --site "$SITE_A" --output "$FIXTURE_DIR/a/private.zip"
-"$app" achrix:capture-site --site "$SITE_A" --output "$d/site.zip"
+# Keep the native adapter's path-only journal moving while tar reads
+# the immutable publication. This writer belongs to the disposable fixture.
+python3 - "$app" "$SITE_A" "$d/site.zip" "$FIXTURE_DIR/publication-a/missing-paths.log" <<'PY'
+import subprocess,sys,time
+_,app,site,archive,journal = sys.argv
+with open(journal, 'ab', buffering=0) as stream:
+    stream.write(b'/capture-miss\n')
+    with subprocess.Popen([app,'achrix:capture-site','--site',site,'--output',archive]) as capture:
+        while capture.poll() is None:
+            stream.write(b'/capture-miss\n')
+            time.sleep(.005)
+        assert capture.returncode == 0
+PY
 curl --noproxy '*' -fsS "http://127.0.0.1:$port/up" >/dev/null
 kill -0 "$backend"
 echo 'PASS: actual selected-site capture completes while enrolled service remains running'
@@ -96,9 +108,12 @@ test "$(sha256sum "$d/site.zip" | cut -d' ' -f1)" = "$sha"
 # well. Only our generated, already verified fixture is extracted here.
 export CAPTURE_PROOF="$d"
 python3 - <<'PY'
-import json,os,pathlib,shutil,subprocess,tempfile,zipfile
+import json,os,pathlib,shutil,subprocess,tarfile,tempfile,zipfile
 d=pathlib.Path(os.environ['CAPTURE_PROOF'])
 with zipfile.ZipFile(d/'site.zip') as z:
+    with z.open('publication.tar.gz') as public, tarfile.open(fileobj=public,mode='r|gz') as entries:
+        assert not any(pathlib.PurePosixPath(e.name).as_posix() == 'missing-paths.log' for e in entries)
+    print('PASS: host-local missing path journal excluded from publication capture')
     m=json.loads(z.read('manifest.json'))
     assert set(z.namelist())=={'manifest.json','site.dump','private.tar.gz','media.tar.gz','publication.tar.gz'}
     assert m['site']==os.environ['SITE_A'] and m['source_installation']==os.environ['CONTROL_ID']
@@ -510,8 +525,12 @@ def inspect(root):
                 links[(info.st_dev,info.st_ino)].append(k)
             else: raise AssertionError(k)
     return entries,sorted(sorted(paths) for paths in links.values() if len(paths)>1)
+assert not (d/'destination/publication/missing-paths.log').exists()
 for old,new in [('a','private'),('publication-a','publication')]:
-    assert inspect(source/old)==inspect(d/'destination'/new),old
+    entries,links=inspect(source/old)
+    if old=='publication-a':
+        entries.pop('missing-paths.log',None)
+    assert (entries,links)==inspect(d/'destination'/new),old
 # Require a real selected compressed route, rather than an empty set of
 # optional encodings passing the complete retained-tree comparison.
 route=hashlib.sha256(b'/transfer-active').hexdigest()

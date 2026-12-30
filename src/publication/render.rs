@@ -28,8 +28,8 @@ use url::Url;
 
 // Advance for changes to public semantics outside the checked examples.
 // See the publication contract in docs/architecture.md.
-const OUTPUT_VERSION: &str = "achrix.public-output.v5";
-const REFERENCE_OUTPUT: &str = "2fd3b1ec86beb3d93cef2392ff4a8b3f036e077b0fb62d5ab0579b4aeead722a";
+const OUTPUT_VERSION: &str = "achrix.public-output.v6";
+const REFERENCE_OUTPUT: &str = "2fecc962762502cf150fc5eac0b9a4eb718820020b7dfc8bc3f0dfb447b58e68";
 
 pub(crate) fn identity() -> String {
     static ID: LazyLock<String> = LazyLock::new(|| {
@@ -117,7 +117,15 @@ struct Page<'a> {
     description: &'a str,
     language: &'a str,
     direction: &'a str,
+    // Public address and preferred canonical are deliberately independent.
+    url: &'a str,
     canonical: &'a str,
+    seo_title: &'a str,
+    seo_description: &'a str,
+    #[serde(skip)]
+    social_image: Option<(&'a str, &'a str)>,
+    #[serde(skip)]
+    noindex: bool,
     content_id: Option<&'a str>,
     revision_id: Option<&'a str>,
     published_at: Option<&'a str>,
@@ -401,7 +409,11 @@ fn validate_markup(
     }
     for (query, attr, value) in [
         ("link[rel~='canonical' i]", "href", page.canonical),
-        ("meta[name='description' i]", "content", page.description),
+        (
+            "meta[name='description' i]",
+            "content",
+            page.seo_description,
+        ),
     ] {
         let nodes: Vec<_> = document.select(&selector(query)).collect();
         if nodes.len() != 1 || nodes[0].value().attr(attr) != Some(value) {
@@ -411,7 +423,7 @@ fn validate_markup(
         }
     }
     let titles: Vec<_> = document.select(&selector("title")).collect();
-    if titles.len() != 1 || titles[0].text().collect::<String>() != page.title {
+    if titles.len() != 1 || titles[0].text().collect::<String>() != page.seo_title {
         return Err(html_error(
             "Theme markup changed the required document title",
         ));
@@ -602,8 +614,39 @@ fn render(
     let mut head = String::from(
         "<meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">",
     );
-    head.push_str(&format!("<title>{}</title><meta name=\"description\" content=\"{}\"><link rel=\"canonical\" href=\"{}\">",escape(page.title),escape(page.description),escape(page.canonical)));
-    let robots = if page.taxonomy.is_some_and(|t| t.noindex) {
+    head.push_str(&format!("<title>{}</title><meta name=\"description\" content=\"{}\"><link rel=\"canonical\" href=\"{}\">",escape(page.seo_title),escape(page.seo_description),escape(page.canonical)));
+    if !presentation.private {
+        head.push_str(&format!(
+            r#"<link rel="alternate" type="application/rss+xml" href="{}?feed=rss">"#,
+            escape(&presentation.home)
+        ));
+    }
+    let kind = if page.kind == "post" {
+        "article"
+    } else {
+        "website"
+    };
+    let mut social = vec![
+        ("og:type", kind),
+        ("og:title", page.seo_title),
+        ("og:description", page.seo_description),
+        ("og:url", page.canonical),
+    ];
+    let card = if let Some((url, alt)) = page.social_image {
+        social.push(("og:image", url));
+        social.push(("og:image:alt", alt));
+        "summary_large_image"
+    } else {
+        "summary"
+    };
+    for (key, value) in social {
+        head.push_str(&format!(
+            r#"<meta property="{key}" content="{}">"#,
+            escape(value)
+        ));
+    }
+    head.push_str(&format!(r#"<meta name="twitter:card" content="{card}">"#));
+    let robots = if !presentation.private && page.noindex {
         let mut discovery = presentation.settings.discovery.clone();
         discovery.noindex = true;
         discovery.meta()
@@ -664,6 +707,47 @@ fn render(
     }
     Ok(markup.into_bytes())
 }
+fn breadcrumb_data<'a>(links: impl IntoIterator<Item = (&'a str, &'a str)>) -> serde_json::Value {
+    let items=links.into_iter().enumerate().map(|(i,(name,url))| {
+        serde_json::json!({"@type":"ListItem","position":i+1,"name":name,"item":url})
+    }).collect::<Vec<_>>();
+    serde_json::json!({"@type":"BreadcrumbList","itemListElement":items})
+}
+
+fn article_data(page: &Page<'_>, body: &Rendered, presentation: &Presentation) -> Result<String> {
+    let ty = crate::editorial::kind::definition(page.kind)
+        .ok_or_else(|| Error::msg("Unknown publication content kind"))?
+        .structured_type;
+    let mut data = serde_json::json!({"@context":"https://schema.org","@type":ty,
+        "headline":page.title,"name":page.seo_title,"description":page.seo_description,
+        "url":page.canonical,"inLanguage":page.language,
+        "datePublished":page.published_at,"dateModified":page.modified_at});
+    if let Some(byline) = &body.byline {
+        // The byline supplies a name, but no verified entity type.
+        data["author"] = serde_json::json!({"name":byline});
+    }
+    if let Some((image, _)) = page.social_image {
+        data["image"] = image.into();
+    }
+    let mut links: Vec<_> = body
+        .breadcrumbs
+        .iter()
+        .map(|(name, url)| (name.as_str(), url.as_str()))
+        .collect();
+    if links.is_empty() {
+        links.push((presentation.home_label(), presentation.home.as_str()));
+    }
+    links.push((page.title, page.url));
+    let trail = breadcrumb_data(links);
+    if ty == "WebPage" {
+        data["breadcrumb"] = trail;
+    } else {
+        data["mainEntityOfPage"] =
+            serde_json::json!({"@type":"WebPage","@id":page.canonical,"breadcrumb":trail});
+    }
+    structured(data)
+}
+
 pub(crate) fn article(
     revision: &Revision,
     entry: &Entry,
@@ -671,38 +755,63 @@ pub(crate) fn article(
     body: Rendered,
     presentation: &Presentation,
 ) -> Result<Vec<u8>> {
-    let ty = crate::editorial::kind::definition(&revision.kind)
-        .ok_or_else(|| Error::msg("Unknown publication content kind"))?
-        .structured_type;
-    let json = serde_json::json!({"@context":"https://schema.org","@type":ty,"headline":revision.title,
-        "description":revision.description,"url":canonical.as_str(),"inLanguage":revision.language,
-        "datePublished":entry.published_at,"dateModified":entry.modified_at});
-    let date = format!(
-        "<p><time datetime=\"{}\">{}</time></p>",
-        escape(&entry.published_at),
-        escape(entry.published_at.get(..10).unwrap_or(&entry.published_at))
-    );
+    render_item(revision, Some(entry), canonical, body, presentation)
+}
+
+fn render_item(
+    revision: &Revision,
+    entry: Option<&Entry>,
+    address: &Url,
+    mut body: Rendered,
+    presentation: &Presentation,
+) -> Result<Vec<u8>> {
+    let seo = std::mem::take(&mut body.seo);
+    let mut page = Page {
+        taxonomy: None,
+        kind: &revision.kind,
+        title: &revision.title,
+        description: &revision.description,
+        language: &revision.language,
+        direction: &revision.direction,
+        url: address.as_str(),
+        canonical: seo.canonical.as_ref().unwrap_or(address).as_str(),
+        seo_title: seo.title.as_deref().unwrap_or(&revision.title),
+        seo_description: seo.description.as_deref().unwrap_or_else(|| {
+            if revision.description.trim().is_empty() {
+                seo.excerpt.as_deref().unwrap_or_default()
+            } else {
+                &revision.description
+            }
+        }),
+        social_image: seo
+            .image
+            .as_ref()
+            .map(|(url, alt)| (url.as_str(), alt.as_str())),
+        noindex: seo.noindex,
+        content_id: Some(&revision.content_id),
+        revision_id: Some(&revision.revision_id),
+        published_at: entry.map(|v| v.published_at.as_str()),
+        modified_at: entry.map(|v| v.modified_at.as_str()),
+        template: None,
+    };
+    let data = entry
+        .map(|_| article_data(&page, &body, presentation))
+        .transpose()?;
+    let date = if let Some(entry) = entry {
+        format!(
+            "<p><time datetime=\"{}\">{}</time></p>",
+            escape(&entry.published_at),
+            escape(entry.published_at.get(..10).unwrap_or(&entry.published_at))
+        )
+    } else {
+        format!(
+            "<p><strong>Private saved-revision preview</strong> · {}</p>",
+            escape(&revision.revision_id)
+        )
+    };
     let body = Body::article(revision, date, body, presentation);
-    render(
-        Page {
-            taxonomy: None,
-            kind: &revision.kind,
-            title: &revision.title,
-            description: &revision.description,
-            language: &revision.language,
-            direction: &revision.direction,
-            canonical: canonical.as_str(),
-            content_id: Some(&entry.content_id),
-            revision_id: Some(&entry.revision_id),
-            published_at: Some(&entry.published_at),
-            modified_at: Some(&entry.modified_at),
-            template: body.template.clone(),
-        },
-        body,
-        &[],
-        Some(structured(json)?),
-        presentation,
-    )
+    page.template = body.template.clone();
+    render(page, body, &[], data, presentation)
 }
 pub(crate) fn collection(
     title: &str,
@@ -814,22 +923,41 @@ pub(crate) fn collection_page(
         ));
     }
     body.push_str("</ul></nav></section>");
+    let description = if is_home {
+        &presentation.settings.description
+    } else if let Some(t) = taxonomy {
+        if t.seo_description.is_empty() {
+            t.description
+        } else {
+            t.seo_description
+        }
+    } else {
+        ""
+    };
+    let data = taxonomy
+        .filter(|t| !t.breadcrumbs.is_empty())
+        .map(|t| {
+            let mut data = breadcrumb_data(
+                t.breadcrumbs
+                    .iter()
+                    .map(|link| (link.label.as_str(), link.href.as_str()))
+                    .chain([(t.name, canonical)]),
+            );
+            data["@context"] = "https://schema.org".into();
+            structured(data)
+        })
+        .transpose()?;
     render(
         Page {
             taxonomy,
             kind: taxonomy.map_or(if is_home { "home" } else { "archive" }, |t| t.kind),
             title,
-            description: if is_home {
-                &presentation.settings.description
-            } else if let Some(t) = taxonomy {
-                if t.seo_description.is_empty() {
-                    t.description
-                } else {
-                    t.seo_description
-                }
-            } else {
-                ""
-            },
+            description,
+            url: canonical,
+            seo_title: title,
+            seo_description: description,
+            social_image: taxonomy.and_then(|t| t.image).map(|url| (url, "")),
+            noindex: taxonomy.is_some_and(|t| t.noindex),
             language: &presentation.settings.language,
             direction: presentation.settings.direction.as_str(),
             canonical,
@@ -845,7 +973,7 @@ pub(crate) fn collection_page(
             parts: Default::default(),
         },
         entries,
-        None,
+        data,
         presentation,
     )
 }
@@ -870,31 +998,7 @@ pub(crate) fn preview_article(
     body: Rendered,
     presentation: &Presentation,
 ) -> Result<String> {
-    let date = format!(
-        "<p><strong>Private saved-revision preview</strong> · {}</p>",
-        escape(&revision.revision_id)
-    );
-    let body = Body::article(revision, date, body, presentation);
-    let bytes = render(
-        Page {
-            taxonomy: None,
-            kind: &revision.kind,
-            title: &revision.title,
-            description: &revision.description,
-            language: &revision.language,
-            direction: &revision.direction,
-            canonical: canonical.as_str(),
-            content_id: Some(&revision.content_id),
-            revision_id: Some(&revision.revision_id),
-            published_at: None,
-            modified_at: None,
-            template: body.template.clone(),
-        },
-        body,
-        &[],
-        None,
-        presentation,
-    )?;
+    let bytes = render_item(revision, None, canonical, body, presentation)?;
     String::from_utf8(bytes).map_err(|e| Error::msg(format!("Preview encoding: {e}")))
 }
 pub(crate) fn sample(presentation: &Presentation) -> Result<Vec<u8>> {
@@ -975,6 +1079,117 @@ mod tests {
         assert_eq!(crate::digest::bytes(&bytes), REFERENCE_OUTPUT);
         Ok(())
     }
+    #[test]
+    fn discovery_preserves_route_and_resolves_only_exact_social_media() -> Result<()> {
+        use crate::editorial::document::{Document, picture::Candidate};
+        let binding = Binding::parse("https://example.test/site")?;
+        let url = Url::parse("https://example.test/site/guide")?;
+        let mut settings = Settings::default();
+        settings.discovery.nosnippet = true;
+        let mut theme = Theme::builtin();
+        theme.sources.body=r#"<main data-address="{{ page.url }}" data-title="{{ page.title }}">{{ body }}</main>"#.into();
+        let presentation = Presentation::new(&binding, &settings, Some(theme))?;
+        let document = serde_json::json!({"type":"doc","attrs":{
+            "byline":"نویسنده </script>",
+            "seo":{"title":"SEO <Guide>","description":"راهنما & details","canonical":"https://other.test/guide?x=1&y=2","noindex":true,
+                "socialImage":{"mediaId":"10000000-0000-4000-8000-000000000001","sourceRevision":"10000000-0000-4000-8000-000000000002","alt":"A \"B\""}}
+        },"content":[{"type":"paragraph","content":[{"type":"text","text":"Read","marks":[{"type":"link","attrs":{"href":"next"}}]}]}]});
+        let revision = Revision {
+            trashed: false,
+            content_id: "id".into(),
+            kind: "post".into(),
+            head_revision: "rev".into(),
+            revision_id: "rev".into(),
+            parent_revision: None,
+            schema_version: 1,
+            title: "Guide".into(),
+            description: "Summary".into(),
+            route: "/guide".into(),
+            language: "fa".into(),
+            direction: "rtl".into(),
+            terms: serde_json::json!([]),
+            document,
+            actor_key: "private-author-key".into(),
+            created_at: "2026-01-01".into(),
+        };
+        let entry = Entry {
+            thumbnail: None,
+            content_id: revision.content_id.clone(),
+            revision_id: revision.revision_id.clone(),
+            title: revision.title.clone(),
+            description: revision.description.clone(),
+            route: "/site/guide".into(),
+            kind: revision.kind.clone(),
+            published_at: revision.created_at.clone(),
+            modified_at: revision.created_at.clone(),
+        };
+        let doc = Document::parse(1, &revision.document).unwrap();
+        assert_eq!(doc.references().len(), 1);
+        assert!(doc.render_public(&url, &BTreeMap::new(), false).is_err());
+        let image = "https://example.test/site/image.jpg";
+        let pictures = BTreeMap::from([(
+            doc.references().first().unwrap().clone(),
+            Picture {
+                fallback: Candidate {
+                    url: image.into(),
+                    mime: "image/jpeg".into(),
+                    width: 900,
+                    height: 600,
+                },
+                variants: vec![],
+            },
+        )]);
+        let (mut body, thumb) = doc.render_public(&url, &pictures, false).unwrap();
+        assert!(thumb.is_none() && body.featured.is_empty());
+        body.breadcrumbs = vec![
+            ("Home".into(), presentation.home.clone()),
+            ("News".into(), "https://example.test/site/news".into()),
+        ];
+        let html =
+            String::from_utf8(article(&revision, &entry, &url, body, &presentation)?).unwrap();
+        for part in [
+            r#"<title>SEO &lt;Guide&gt;</title>"#,
+            r#"<meta name="description" content="راهنما &amp; details">"#,
+            r#"<link rel="canonical" href="https://other.test/guide?x=1&amp;y=2">"#,
+            r#"<meta name="robots" content="noindex, nosnippet">"#,
+            r#"<meta property="og:image" content="https://example.test/site/image.jpg">"#,
+            r#"<meta property="og:image:alt" content="A &quot;B&quot;">"#,
+            r#"type="application/rss+xml" href="https://example.test/site/?feed=rss""#,
+            r#"<h1>Guide</h1>"#,
+            r#"href="https://example.test/site/next""#,
+        ] {
+            assert!(html.contains(part), "{part} missing in {html}");
+        }
+        assert!(!html.contains("private-author-key"));
+        let dom = Html::parse_document(&html);
+        let main = dom.select(&selector("main")).next().unwrap();
+        assert_eq!(main.value().attr("data-address"), Some(url.as_str()));
+        assert_eq!(main.value().attr("data-title"), Some("Guide"));
+        let ld = dom
+            .select(&selector("[data-achrix-structured]"))
+            .next()
+            .unwrap()
+            .text()
+            .collect::<String>();
+        let data: serde_json::Value = serde_json::from_str(&ld)?;
+        assert_eq!(data["author"]["name"], "نویسنده </script>");
+        assert_eq!(data["image"], image);
+        let trail = &data["mainEntityOfPage"]["breadcrumb"]["itemListElement"];
+        assert_eq!(trail[1]["name"], "News");
+        assert_eq!(trail[2]["item"], url.as_str());
+        let preview = preview(
+            &revision,
+            &url,
+            doc.render(&url, |_| Some("https://preview.invalid/exact".into()))
+                .unwrap(),
+        )?;
+        assert!(preview.contains(r#"content="noindex, nofollow, noarchive""#));
+        assert!(preview.contains(r#"property="og:image" content="https://preview.invalid/exact""#));
+        assert!(preview.contains("<title>SEO &lt;Guide&gt;</title>"));
+        assert!(!preview.contains("?feed=rss"));
+        Ok(())
+    }
+
     #[test]
     fn homepage_and_archive_share_escaped_featured_cards() -> Result<()> {
         use crate::editorial::document::picture::Candidate;

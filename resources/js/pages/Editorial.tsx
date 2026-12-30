@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: MPL-2.0
 import {useDraftRecovery} from './draft-recovery'
 import {useContentBulk} from '../components/content-bulk'
+import {SeoDetails,type Seo} from '../components/seo-details'
+import {Diagnostics,RedirectList,RoutingFields,type RoutingSettings} from '../components/public-routing'
 import {ImageSettings} from '../components/image-settings'
 import {PostSchedule,PublicationLink} from '../components/post-schedule'
 import {PostTerms,AssignmentSummary} from '../components/post-terms'
@@ -31,7 +33,7 @@ type ContentObservation={trashed:boolean;content_id:string;head_revision:string;
 type History={id:string;parent_revision:string|null;title:string;route:string;created_at:string;actor_key:string}
 type Pending={content_id:string;kind:string;active_revision:string|null;intended_revision:string|null;active_route:string|null;proposed_route:string|null;title:string|null}
 type Discovery={noindex:boolean;nosnippet:boolean;openai_search_opt_out:boolean;openai_training_opt_out:boolean;anthropic_search_opt_out:boolean;anthropic_training_opt_out:boolean;google_extended_opt_out:boolean}
-type PublicSettingsValue={category_prefix:string;tag_prefix:string;title:string;description:string;language:string;direction:'ltr'|'rtl'|'auto';navigation:{label:string;href:string}[];discovery:Discovery}
+type PublicSettingsValue=RoutingSettings&{category_prefix:string;tag_prefix:string;title:string;description:string;language:string;direction:'ltr'|'rtl'|'auto';navigation:{label:string;href:string}[];discovery:Discovery}
 type SettingsHistory={id:string;parent_revision:string|null;actor_key:string;created_at:string}
 type RobotsPlan={origin:string;base_path:string;owner:'site'|'host';excluded_bindings:string[];opt_out_agents:string[];sitemap:string|null}
 type PublicSettingsView={head_revision:string|null;selected_revision:string|null;intended_revision:string|null;active_revision:string|null;settings:PublicSettingsValue;history:Page<SettingsHistory>;draft_robots:RobotsPlan;active_robots:RobotsPlan}
@@ -76,8 +78,17 @@ function Comparison({p,t,left,right,leftRevision,replace}:{p:Props;t:T;left:Draf
   const differences=Array.from({length:Math.max(a.length,b.length)},(_,i)=>i).filter(i=>canonical(a[i])!==canonical(b[i]))
   function blocks(node:JSONContent,revision:string|null):React.ReactNode {
     if(node.type==='doc'&&node.attrs){
-      const {byline,pageTemplate,featuredImage}=node.attrs
-      return <div dir={node.attrs.dir||'auto'}>{byline&&<p>{t('editor_byline')} · {byline}</p>}{pageTemplate&&<p>{t('editor_template')} · {pageTemplate}</p>}{featuredImage&&<>{t('editor_featured')}{blocks({type:'mediaReference',attrs:featuredImage},revision)}</>}{blocks({...node,attrs:undefined},revision)}</div>
+      const {byline,pageTemplate,featuredImage,seo}=node.attrs
+      return <div dir={node.attrs.dir||'auto'}>{byline&&<p>{t('editor_byline')} · {byline}</p>}{pageTemplate&&<p>{t('editor_template')} · {pageTemplate}</p>}{featuredImage&&<>{t('editor_featured')}{blocks({type:'mediaReference',attrs:featuredImage},revision)}</>}
+        {seo&&<div className="space-y-1 text-sm">
+          <strong>{t('seo_section')}</strong>
+          {seo.title&&<p dir="auto">{t('seo_title')} · {seo.title}</p>}
+          {seo.description&&<p dir="auto">{t('seo_description')} · {seo.description}</p>}
+          {seo.canonical&&<p>{t('seo_canonical')} · <bdi dir="ltr">{seo.canonical}</bdi></p>}
+          {seo.noindex&&<p>{t('seo_noindex')}</p>}
+          {seo.socialImage&&<>{t('seo_image')}{blocks({type:'mediaReference',attrs:seo.socialImage},revision)}</>}
+        </div>}
+        {blocks({...node,attrs:undefined},revision)}</div>
     }
     if(node.type==='text')return <span>{node.text}</span>
     if(node.type==='hardBreak')return <br/>
@@ -138,7 +149,7 @@ function LanguageField({locale,t,value,disabled,change,site=false}:{
   </div>
 }
 type EditorSnapshot={
-  featuredPicker:boolean;unsent:UploadDraft|null;upload:PickerUpload|null;draft:Draft;confirmed:string|null;pending:Draft|null;dirty:boolean;invalid:boolean;
+  pickerTarget:'inline'|'featured'|'social';unsent:UploadDraft|null;upload:PickerUpload|null;draft:Draft;confirmed:string|null;pending:Draft|null;dirty:boolean;invalid:boolean;
   restoreSource:string|null;conflicted:boolean;routeEdited:boolean;historical:boolean;
   message:string;saveDiagnostic:string
 }
@@ -152,7 +163,7 @@ function Editor({p,t}:RequestProps){
   const [upload,setUpload]=useState<PickerUpload|null>(ctx.can_media?restored?.upload??null:null)
   const [unsent,setUnsent]=useState<UploadDraft|null>(ctx.can_media?restored?.unsent??null:null)
   const [previewReady,setPreviewReady]=useState(false)
-  const [featuredPicker,setFeaturedPicker]=useState(restored?.featuredPicker??false)
+  const [pickerTarget,setPickerTarget]=useState<EditorSnapshot['pickerTarget']>(restored?.pickerTarget??'inline')
   const [picker,setPicker]=useState(!!unsent),[selection,setSelection]=useState<{item:MediaItem;alt:string}|null>(null)
   const [history,setHistory]=useState(p.revision_history),[current,setCurrent]=useState<Revision|null>(null),[lock,setLock]=useState<EditLock|null>(restored||historyRestore?null:saved?.edit_lock||null),[editorGeneration,setEditorGeneration]=useState(0),[restoreSource,setRestoreSource]=useState<string|null>(restored?.restoreSource||null)
   const [conflicted,setConflicted]=useState(restored?.conflicted||false)
@@ -183,7 +194,7 @@ function Editor({p,t}:RequestProps){
   // Keep that intent even for clean explicit entries restored by Back/Forward.
   const [historical,setHistorical]=useState(restored?.historical??(!!saved&&revisionParam!==null&&saved.revision_id!==saved.head_revision))
   memory.latest.current=unsent||upload||dirty||pending||confirmed!==(saved?.revision_id||null)||conflicted||(revisionParam!==null&&!historical)
-    ?{featuredPicker,unsent,upload,draft,confirmed,pending,dirty,invalid,restoreSource,conflicted,routeEdited,historical,message,saveDiagnostic}:undefined
+    ?{pickerTarget,unsent,upload,draft,confirmed,pending,dirty,invalid,restoreSource,conflicted,routeEdited,historical,message,saveDiagnostic}:undefined
   const locked=!restoring&&!!lock&&lock.actor_key!==ctx.actor_key
   const copies=useDraftRecovery(ctx,t,draft,routeEdited,!trashed&&ctx.can_edit&&!historical&&!invalid,dirty,
     busy||!!pending||publishing||!!unsent||!!upload||!!retry,confirmed?draft.content_id:null,({draft:copy,route_edited})=>{
@@ -299,6 +310,10 @@ function Editor({p,t}:RequestProps){
     if(value===undefined||value==='')delete next[name]
     else next[name]=value
     change('document',{...draft.document,attrs:next})
+  }
+  function changeSeo(patch:Seo){
+    const next=Object.fromEntries(Object.entries({...attrs.seo,...patch}).filter(([,v])=>v!=null&&v!==''))
+    changeAttribute('seo',Object.keys(next).length?next:undefined)
   }
   function changeTitle(value:string){
     memory.discard.current=false
@@ -440,9 +455,11 @@ function Editor({p,t}:RequestProps){
       {invalid?<section className={panel+' space-y-2'}><p role="alert">{t('unsupported_document')}</p><textarea className={input+' min-h-64 font-mono'} dir="ltr" readOnly value={JSON.stringify(draft.document,null,2)} aria-label={t('retained_document')}/></section>:
       <div className="admin-card admin-writing">
         <input id="titleinput" autoComplete="off" aria-label={t('title')} placeholder={t('editor_add_title')} className="admin-editor-title" dir={draft.title?'auto':undefined} value={draft.title} readOnly={!editable} onChange={e=>changeTitle(e.target.value)}/>
-        <Suspense fallback={<p role="status">{t('loading_editorial')}</p>}><RichDocument openPicker={()=>{setFeaturedPicker(false);setPicker(true)}} key={editorGeneration} initial={draft.document} editable={editable} direction={draft.direction} context={ctx} revision={confirmed?{content_id:draft.content_id,revision_id:confirmed}:undefined} selected={selection?.item||null} selectedAlt={selection?.alt||''} clearSelection={()=>setSelection(null)} onUpdate={value=>change('document',{...value,attrs:{...draft.document.attrs,...value.attrs}})} onInvalid={()=>setInvalid(true)} t={t}/></Suspense>
+        <Suspense fallback={<p role="status">{t('loading_editorial')}</p>}><RichDocument openPicker={()=>{setPickerTarget('inline');setPicker(true)}} key={editorGeneration} initial={draft.document} editable={editable} direction={draft.direction} context={ctx} revision={confirmed?{content_id:draft.content_id,revision_id:confirmed}:undefined} selected={selection?.item||null} selectedAlt={selection?.alt||''} clearSelection={()=>setSelection(null)} onUpdate={value=>change('document',{...value,attrs:{...draft.document.attrs,...value.attrs}})} onInvalid={()=>setInvalid(true)} t={t}/></Suspense>
         {picker&&editable&&ctx.can_media&&<MediaPicker ctx={ctx} unsent={unsent} stage={value=>{memory.discard.current=false;setUnsent(value)}} pending={upload} retain={value=>{memory.discard.current=false;setUpload(value)}} locale={p.locale} t={t} close={()=>setPicker(false)} onSelect={(item,alt)=>{
-          if(featuredPicker)changeAttribute('featuredImage',{mediaId:item.media_id,sourceRevision:item.source_id,alt})
+          const image={mediaId:item.media_id,sourceRevision:item.source_id,alt}
+          if(pickerTarget==='featured')changeAttribute('featuredImage',image)
+          else if(pickerTarget==='social')changeSeo({socialImage:image})
           else setSelection({item,alt})
           setPicker(false)
         }}/>}
@@ -473,10 +490,12 @@ function Editor({p,t}:RequestProps){
               <figcaption dir="auto" className="admin-muted break-words">{featured.alt}</figcaption>
             </figure>}
             <div className="flex flex-wrap gap-2">
-              {editable&&ctx.can_media&&<button type="button" className={secondary} aria-haspopup="dialog" onClick={()=>{setFeaturedPicker(true);setPicker(true)}}>{t(featured?'editor_change_featured':'editor_choose_featured')}</button>}
+              {editable&&ctx.can_media&&<button type="button" className={secondary} aria-haspopup="dialog" onClick={()=>{setPickerTarget('featured');setPicker(true)}}>{t(featured?'editor_change_featured':'editor_choose_featured')}</button>}
               {editable&&featured&&<button type="button" className="admin-text-link" onClick={()=>changeAttribute('featuredImage',undefined)}>{t('editor_remove_featured')}</button>}
             </div>
           </div>}
+          <SeoDetails ctx={ctx} t={t} draft={draft} revision={confirmed} editable={editable} change={changeSeo}
+            chooseImage={()=>{setPickerTarget('social');setPicker(true)}}/>
           {draft.kind==='page'&&(templates.length>0||!!attrs.pageTemplate)&&<div className="space-y-1 text-sm">
             <label htmlFor="editorial-template">{t('editor_template')}</label>
             <select id="editorial-template" className={input} value={attrs.pageTemplate??''} disabled={!editable} onChange={e=>changeAttribute('pageTemplate',e.target.value)}>
@@ -594,15 +613,19 @@ function RobotsSummary({value,t}:{value:RobotsPlan;t:T}){
   </div>
 }
 function SettingsChanges({before,after,t}:{before:PublicSettingsValue;after:PublicSettingsValue;t:T}){
-  const fields=['title','description','language','direction','category_prefix','tag_prefix'] as const
+  const fields=['title','description','language','direction','category_prefix','tag_prefix','not_found_title','not_found_message'] as const
   const changes=fields.filter(key=>before[key]!==after[key])
   const discovery=discoveryKeys.filter(key=>before.discovery[key]!==after.discovery[key])
+  const redirectsChanged=JSON.stringify(before.redirects)!==JSON.stringify(after.redirects)
+  const countsChanged=before.record_missing!==after.record_missing
   const navChanged=JSON.stringify(before.navigation)!==JSON.stringify(after.navigation)
   return <div className="space-y-2 text-sm">
     {changes.map(key=><div key={key}><p className="font-medium">{t('public_'+key)}</p><div className="grid gap-2 sm:grid-cols-2"><p dir="auto" className="break-words rounded bg-slate-50 p-2">{before[key]||'—'}</p><p dir="auto" className="break-words rounded bg-slate-50 p-2">{after[key]||'—'}</p></div></div>)}
     {navChanged&&<div><p className="font-medium">{t('public_navigation')}</p><div className="grid gap-2 sm:grid-cols-2">{[before.navigation,after.navigation].map((links,i)=><ul key={i} className="space-y-1 rounded bg-slate-50 p-2">{links.map((link,j)=><li key={j} dir="auto" className="break-all">{link.label} · <bdi>{link.href}</bdi></li>)}{!links.length&&<li>—</li>}</ul>)}</div></div>}
+    {redirectsChanged&&<div><p className="font-medium">{t('public_redirects')}</p><div className="grid gap-2 sm:grid-cols-2">{[before.redirects,after.redirects].map((items,i)=><RedirectList key={i} items={items??[]} t={t}/>)}</div></div>}
+    {countsChanged&&<p>{t('public_record_missing')} · {t(before.record_missing?'diagnostics_enabled':'disabled')} → {t(after.record_missing?'diagnostics_enabled':'disabled')}</p>}
     {discovery.map(key=><p key={key}>{t('discovery_'+key)} · {t(before.discovery[key]?'preference_opt_out':'preference_unrestricted')} → {t(after.discovery[key]?'preference_opt_out':'preference_unrestricted')}</p>)}
-    {!changes.length&&!discovery.length&&!navChanged&&<p>{t('comparison_same')}</p>}
+    {!changes.length&&!discovery.length&&!navChanged&&!redirectsChanged&&!countsChanged&&<p>{t('comparison_same')}</p>}
   </div>
 }
 type SettingsSave={revision_id:string;expected_head:string|null;settings:PublicSettingsValue}
@@ -612,7 +635,8 @@ function PublicSettings({p,t,sessions}:SettingsProps){
   const memory=useHistoryWorkspace<{draft:PublicSettingsValue;pending:SettingsSave|null;group:string;view:PublicSettingsView}>(
     JSON.stringify(['achrix.settings',ctx.site,ctx.actor_key,new URL(usePage().url,window.location.origin).searchParams.get('revision')]))
   const restored=memory.restored
-  const [group,setGroup]=useState(restored?.group||'general')
+  const showDiscovery=new URL(usePage().url,window.location.origin).searchParams.get('group')==='discovery'
+  const [group,setGroup]=useState(restored?.group||(showDiscovery?'discovery':'general'))
   const [view,setView]=useState(restored?.view.selected_revision===initial.selected_revision?initial:restored?.view||initial),[draft,setDraft]=useState(restored?.draft||initial.settings),[pending,setPending]=useState<SettingsSave|null>(restored?.pending||null),[busy,setBusy]=useState(false),[message,setMessage]=useState(''),[conflict,setConflict]=useState<PublicSettingsView|null>(restored&&!restored.pending&&restored.view.head_revision!==initial.head_revision?initial:null)
   const dirty=JSON.stringify(draft)!==JSON.stringify(view.settings)
   const historical=view.selected_revision!==view.head_revision
@@ -640,7 +664,7 @@ function PublicSettings({p,t,sessions}:SettingsProps){
         setPending(null);setMessage(result.status)
         if(result.status==='head_conflict'){const latest=await fetchView();if(alive.current)setConflict(latest)}
       }else throw new Error('unknown_save')
-    }catch(error){if(alive.current){if(known(error)&&!retrying&&!confirmed){setPending(null);setMessage('public_settings_rejected')}else setMessage(failureMessage(error,'public_settings_uncertain'))}}finally{if(alive.current)setBusy(false)}
+    }catch(error){if(alive.current){if(known(error)&&!retrying&&!confirmed){setPending(null);if(error instanceof RequestFailure&&error.diagnostic==='invalid_public_redirect'){setGroup('discovery');setMessage('invalid_public_redirect')}else setMessage('public_settings_rejected')}else setMessage(failureMessage(error,'public_settings_uncertain'))}}finally{if(alive.current)setBusy(false)}
   }
   async function select(revision:string|null){
     const location=window.location.href
@@ -691,7 +715,7 @@ function PublicSettings({p,t,sessions}:SettingsProps){
         // control before asking the browser to focus and explain it.
         const invalid=event.currentTarget.querySelector<HTMLInputElement|HTMLTextAreaElement|HTMLSelectElement>('input:invalid,textarea:invalid,select:invalid')
         if(invalid){
-          setGroup(invalid.closest('[data-navigation]')?'navigation':'general')
+          setGroup(invalid.closest('[data-navigation]')?'navigation':invalid.closest('[data-discovery]')?'discovery':'general')
           requestAnimationFrame(()=>invalid.reportValidity())
           return
         }
@@ -725,7 +749,7 @@ function PublicSettings({p,t,sessions}:SettingsProps){
             </div>)}
             <button type="button" className={secondary} onClick={()=>setField('navigation',[...draft.navigation,{label:'',href:''}])}>{t('nav_add')}</button>
           </fieldset>
-          <fieldset hidden={group!=='discovery'} className="min-w-0 space-y-2">
+          <fieldset data-discovery hidden={group!=='discovery'} className="min-w-0 space-y-2">
             <legend className="font-medium">{t('discovery_settings')}</legend>
             <p className="admin-muted text-sm">{t('discovery_help')}</p>
             {['directives','crawlers'].map(scope=><fieldset key={scope} className="min-w-0">
@@ -736,6 +760,7 @@ function PublicSettings({p,t,sessions}:SettingsProps){
                   <span>{t('discovery_'+key)}</span>
                 </label>)}
             </fieldset>)}
+            <RoutingFields draft={draft} setField={(key,value)=>setDraft(old=>({...old,[key]:value}))} t={t}/>
           </fieldset>
         </fieldset>
         <div className="admin-actions">
@@ -812,6 +837,7 @@ function Publication({p,t}:RequestProps){
       <h2 className="admin-card-head">{t('settings_publication_changes')}</h2>
       <div className="admin-card-pad space-y-3">{review.settings_pending&&<><details><summary className="cursor-pointer text-xs">{t('saved_revision')}</summary><p className="break-all text-xs"><bdi>{review.active_settings||t('settings_builtin')}</bdi> → <bdi>{review.intended_settings||t('settings_builtin')}</bdi></p></details><SettingsChanges before={review.previous_settings} after={review.proposed_settings} t={t}/></>}{review.theme_pending&&<div className="space-y-1 rounded border border-slate-200 p-3"><h3 className="text-sm font-medium">{t('theme_change')}</h3><p dir="auto">{review.previous_theme_name} → {review.proposed_theme_name}</p><details><summary className="cursor-pointer text-xs">{t('saved_revision')}</summary><p dir="ltr" className="break-all text-xs">{review.active_theme||t('theme_builtin')} → {review.intended_theme||t('theme_builtin')}</p><p dir="ltr" className="break-all text-xs">{review.theme_digest}</p></details><div className="space-y-1 text-sm"><h4 className="font-medium">{t('theme_external')}</h4>{Object.entries(review.proposed_theme_resources).some(([,origins])=>origins.length)?<dl className="space-y-1">{Object.entries(review.proposed_theme_resources).filter(([,origins])=>origins.length).map(([kind,origins])=><div key={kind}><dt dir="ltr" className="font-mono text-xs">{kind}</dt>{origins.map(origin=><dd key={origin} dir="ltr" className="break-all font-mono text-xs">{origin}</dd>)}</div>)}</dl>:<p>{t('theme_no_external')}</p>}</div><Link className={secondary} href={address(ctx,{view:'themes',theme:review.intended_theme_id??'builtin',revision:review.intended_theme})}>{t(review.intended_theme?'theme_open_revision':'theme_builtin')}</Link></div>}{review.renderer_pending&&<p className="text-sm">{t('renderer_pending')}</p>}{review.origin_pending&&<p className="text-sm">{t('origin_pending')}</p>}{review.affected_articles!==null&&<p className="text-sm">{t('publication_affected_count',{count:review.affected_articles})}</p>}<RobotsSummary value={review.robots} t={t}/></div>
     </section>}
+    <Diagnostics key={review.active_generation} ctx={ctx} generation={review.generation_status==='confirmed'?review.active_generation:null} t={t}/>
     </div>
     <section className="admin-card admin-publication-status">
       <h2 className="admin-card-head">{t('publication_status')}</h2>

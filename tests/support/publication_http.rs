@@ -257,6 +257,15 @@ fn native_generation_bound_gzip() -> laravel::Result<()> {
     };
     let webp = b"RIFF\x04\x00\x00\x00WEBP";
     let avif = b"\x00\x00\x00\x10ftypavif\x00\x00\x00\x00";
+    let icon = |policy: &str| Artifact::ThemeAsset {
+        path: svg_source.clone(),
+        kind: AssetKind::Svg,
+        policy: Some(policy.into()),
+        digest: digest(&svg),
+        bytes: svg.len() as i64,
+    };
+    let first_policy = "default-src 'none';";
+    let second_policy = "default-src 'none'; sandbox";
     let first = tree.stage(
         None,
         BTreeMap::from([
@@ -265,16 +274,7 @@ fn native_generation_bound_gzip() -> laravel::Result<()> {
             ("/vector".into(), opaque("svg", &svg)?),
             ("/article".into(), Artifact::Html(original.clone())),
             ("/tiny".into(), Artifact::Text(b"tiny".to_vec())),
-            (
-                "/icon.svg".into(),
-                Artifact::ThemeAsset {
-                    path: svg_source,
-                    kind: AssetKind::Svg,
-                    policy: Some("default-src 'none';".into()),
-                    digest: digest(&svg),
-                    bytes: svg.len() as i64,
-                },
-            ),
+            ("/icon.svg".into(), icon(first_policy)),
         ]),
     )?;
     tree.activate(None, first.root)?;
@@ -284,9 +284,82 @@ fn native_generation_bound_gzip() -> laravel::Result<()> {
     let response = plain.request("/article", &["--header", "Accept-Encoding: gzip"]);
     assert_eq!(response.body, original);
     assert_eq!(response.header("content-encoding"), None);
+    let plain_tag = response.header("etag").unwrap();
+    let condition = format!("If-None-Match: {plain_tag}");
+    assert_eq!(
+        plain.request("/article", &["--header", &condition]).status,
+        304
+    );
     drop(plain);
     let public = PublicHttp::start(&root).expect("selected Nginx");
-    let check = |expected: &[u8], encoded: &[u8]| {
+    let check = |expected: &[u8], encoded: &[u8], policy: &str| {
+        let article = public.request("/article", &[]);
+        let tag = article.header("etag").unwrap();
+        let strong = tag.strip_prefix("W/").unwrap();
+        assert_eq!(article.header("last-modified"), None);
+        let condition = format!("If-None-Match: {tag}");
+        for value in [tag, strong, "*", &format!(r#""other,tag", {tag}"#)] {
+            let header = format!("If-None-Match: {value}");
+            let cached = public.request(
+                "/article?visit=2",
+                &[
+                    "--header",
+                    &header,
+                    "--header",
+                    "Accept-Encoding: gzip",
+                    "--header",
+                    "If-Modified-Since: Thu, 01 Jan 1970 00:00:00 GMT",
+                ],
+            );
+            assert_eq!(cached.status, 304);
+            assert!(cached.body.is_empty());
+            assert_eq!(cached.header("content-length"), None);
+            assert_eq!(cached.header("cache-control"), Some("no-cache"));
+            assert_eq!(cached.header("vary"), Some("Accept-Encoding"));
+            assert_eq!(cached.header("etag"), Some(tag));
+        }
+        for malformed in [
+            format!("{tag}, invalid"),
+            format!("* , {tag}"),
+            format!("{tag}{tag}"),
+        ] {
+            let header = format!("If-None-Match: {malformed}");
+            assert_eq!(
+                public.request("/article", &["--header", &header]).status,
+                200
+            );
+        }
+        let mismatch = public.request(
+            "/article",
+            &["--header", &condition, "--header", "If-Match: \"other\""],
+        );
+        assert_eq!(mismatch.status, 412);
+        assert_eq!(
+            public
+                .request("/article", &["--head", "--header", &condition])
+                .status,
+            304
+        );
+        assert_eq!(
+            public.request("/tiny", &["--header", &condition]).status,
+            200
+        );
+        let range = public.request(
+            "/article",
+            &["--header", "Range: bytes=5-20", "--header", &condition],
+        );
+        assert_eq!(range.status, 304);
+        let weak = public.request(
+            "/article",
+            &[
+                "--header",
+                "Range: bytes=5-20",
+                "--header",
+                &format!("If-Range: {tag}"),
+            ],
+        );
+        assert_eq!(weak.status, 200);
+        assert_eq!(weak.body, expected);
         for coding in ["identity", "gzip;q=0", "br"] {
             let header = format!("Accept-Encoding: {coding}");
             let r = public.request("/article", &["--header", &header]);
@@ -300,7 +373,7 @@ fn native_generation_bound_gzip() -> laravel::Result<()> {
         let r = public.request("/article", &["--header", "Accept-Encoding: gzip"]);
         assert_eq!(r.status, 200);
         assert_eq!(r.header("cache-control"), Some("no-cache"));
-        assert_eq!(r.header("etag"), None);
+        assert_eq!(r.header("etag"), Some(tag));
         assert!(r.header("content-type").unwrap().starts_with("text/html"));
         if public.gzip_static {
             assert_eq!(r.header("content-encoding"), Some("gzip"));
@@ -322,6 +395,7 @@ fn native_generation_bound_gzip() -> laravel::Result<()> {
             );
             assert_eq!(r.status, 206);
             assert_eq!(r.body, encoded[5..21]);
+            assert_eq!(r.header("etag"), Some(tag));
             assert_eq!(r.header("content-encoding"), Some("gzip"));
             assert_eq!(
                 r.header("content-range"),
@@ -340,6 +414,7 @@ fn native_generation_bound_gzip() -> laravel::Result<()> {
         let r = public.request("/article", &["--header", "Range: bytes=5-20"]);
         assert_eq!(r.status, 206);
         assert_eq!(r.body, expected[5..21]);
+        assert_eq!(r.header("etag"), Some(tag));
         let r = public.request("/tiny", &["--header", "Accept-Encoding: gzip"]);
         assert_eq!(r.body, b"tiny");
         assert_eq!(r.header("content-encoding"), None);
@@ -361,10 +436,15 @@ fn native_generation_bound_gzip() -> laravel::Result<()> {
             }
         }
         let r = public.request("/icon.svg", &["--header", "Accept-Encoding: gzip"]);
-        assert_eq!(
-            r.header("content-security-policy"),
-            Some("default-src 'none';")
+        assert_eq!(r.header("content-security-policy"), Some(policy));
+        let svg_tag = r.header("etag").unwrap();
+        let cached = public.request(
+            "/icon.svg",
+            &["--header", &format!("If-None-Match: {svg_tag}")],
         );
+        assert_eq!(cached.status, 304);
+        assert_eq!(cached.header("etag"), Some(svg_tag));
+        assert_eq!(cached.header("content-security-policy"), Some(policy));
         assert_eq!(r.header("content-type"), Some("image/svg+xml"));
         if public.gzip_static {
             assert_eq!(r.header("content-encoding"), Some("gzip"));
@@ -376,18 +456,38 @@ fn native_generation_bound_gzip() -> laravel::Result<()> {
         } else {
             assert_eq!(r.body, svg);
         }
+        (tag.to_owned(), svg_tag.to_owned())
     };
-    check(&original, &gz);
+    let (old, old_svg) = check(&original, &gz, first_policy);
+    assert_eq!(old, plain_tag);
     let second = tree.stage(
         Some(first.root),
-        BTreeMap::from([("/article".into(), Artifact::Html(changed.clone()))]),
+        BTreeMap::from([
+            ("/article".into(), Artifact::Html(changed.clone())),
+            ("/icon.svg".into(), icon(second_policy)),
+        ]),
     )?;
     let second_gzip = fs::read(
         tree.artifact_path(second.root, "/article", "html")?
             .with_extension("html.gz"),
     )?;
     tree.activate(Some(first.root), second.root)?;
-    check(&changed, &second_gzip);
+    let (current, current_svg) = check(&changed, &second_gzip, second_policy);
+    assert_ne!(current, old);
+    assert_ne!(current_svg, old_svg);
+    let stale = public.request("/article", &["--header", &format!("If-None-Match: {old}")]);
+    assert_eq!(stale.status, 200);
+    assert_eq!(stale.body, changed);
+    let policy_change = public.request(
+        "/icon.svg",
+        &["--header", &format!("If-None-Match: {old_svg}")],
+    );
+    assert_eq!(policy_change.status, 200);
+    assert_eq!(policy_change.body, svg);
+    assert_eq!(
+        policy_change.header("content-security-policy"),
+        Some(second_policy)
+    );
     let r = public.request(
         "/article",
         &[
@@ -417,27 +517,21 @@ fn native_generation_bound_gzip() -> laravel::Result<()> {
         ]),
     )?;
     tree.activate(Some(second.root), third.root)?;
-    assert_eq!(
-        public
-            .request("/article", &["--header", "Accept-Encoding: gzip"])
-            .status,
-        410
-    );
-    assert_eq!(
-        public
-            .request("/redirect", &["--header", "Accept-Encoding: gzip"])
-            .status,
-        308
-    );
-    assert_eq!(
-        public
-            .request("/missing", &["--header", "Accept-Encoding: gzip"])
-            .status,
-        404
-    );
+    for (route, status) in [("/article", 410), ("/redirect", 308), ("/missing", 404)] {
+        for validator in [current.as_str(), "*"] {
+            let condition = format!("If-None-Match: {validator}");
+            let result = public.request(
+                route,
+                &["--header", "Accept-Encoding: gzip", "--header", &condition],
+            );
+            assert_eq!(result.status, status);
+            assert_eq!(result.header("etag"), None);
+            assert_eq!(result.header("cache-control"), Some("no-cache"));
+        }
+    }
     assert_eq!(fs::read(body.with_extension("html.gz"))?, gz);
     println!(
-        "PASS: actual native identity/optional gzip negotiation (gzip_static={}), encoded and identity ranges, generation switch and withdrawal",
+        "PASS: actual native identity/optional gzip negotiation (gzip_static={}), weak revalidation, encoded and identity ranges, generation and policy switches, withdrawal",
         public.gzip_static
     );
     Ok(())

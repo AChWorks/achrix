@@ -39,6 +39,9 @@ use std::{
 use uuid::Uuid;
 
 mod collections;
+mod discovery;
+use discovery::missing_paths;
+pub(crate) mod routing;
 pub(crate) mod terms;
 mod transfer;
 use collections::{archive_navigation, archives, latest_entries, same_listing};
@@ -1084,6 +1087,9 @@ impl Plan<'_> {
             return Err(conflict("publication_origin_robots_owner"));
         }
         verify_route(self.site, &self.claims, &path)?;
+        self.record(path, owner, artifact)
+    }
+    fn record(&mut self, path: String, owner: String, artifact: Artifact) -> Result<()> {
         if self.routes.get(&path).is_some_and(|r| r.owner_key != owner) {
             return Err(conflict("publication_route_already_owned"));
         }
@@ -1286,6 +1292,8 @@ async fn plan(
         wanted_media.insert(reference, picture);
     }
     plan.work.media_sources = wanted_media.len();
+    let mut discovery =
+        discovery::Projection::new(&plan, &settings, rebuilding || selection.refresh_renderer)?;
     let mut selected_changes = changes.iter_mut().filter(|c| c.revision_id.is_some());
     editorial::revision_query(conn, &selected)
         .each_as(|revision: Revision| {
@@ -1325,6 +1333,11 @@ async fn plan(
                 terms.decorate(&binding, &revision.revision_id, &mut body)?;
                 plan.work.articles += 1;
                 let html = render::article(&revision, &e, &canonical, body, &plan.presentation)?;
+                discovery.update(
+                    &plan,
+                    &e.content_id,
+                    Some(discovery::Row::new(&e, &document, &canonical, &html)?),
+                )?;
                 plan.add(
                     e.route.clone(),
                     format!("content:{}", change.content_id),
@@ -1342,11 +1355,12 @@ async fn plan(
             "Incomplete selected publication revision or Media index set",
         ));
     }
-    let mut buckets = BTreeSet::new();
     for change in changes.iter().filter(|c| c.dirty) {
         let id = &change.content_id;
         let owner = format!("content:{id}");
-        buckets.insert(id[..2].to_owned());
+        if change.revision_id.is_none() {
+            discovery.update(&plan, id, None)?;
+        }
         for route in by_owner.remove(&owner).into_iter().flatten() {
             if change.route.as_ref() == Some(&route) {
                 continue;
@@ -1380,11 +1394,6 @@ async fn plan(
         for route in routes {
             plan.add(route.route, route.owner_key, Artifact::Gone)?;
         }
-    }
-    // Reproject cards as well as articles on a renderer refresh without
-    // consuming any unrelated queued revision.
-    if settings.discovery.noindex != selection.prior.discovery.noindex {
-        buckets.extend(entries.iter().map(|e| e.content_id[..2].to_owned()));
     }
     let projected_ids =
         serde_json::to_value(changes.iter().map(|c| &c.content_id).collect::<Vec<_>>())?;
@@ -1462,82 +1471,13 @@ async fn plan(
     drop(wanted_media);
     changes.retain(|c| c.dirty);
     entries.retain(|e| dirty_ids.contains(&e.content_id));
-    // Resolve all affected sitemap partitions in a single set read. The
-    // active partial bucket index remains the selective local-edit path.
-    // A genuinely broad change can legitimately read most active entries.
-    let requested_buckets = serde_json::to_value(&buckets)?;
-    if settings.discovery.noindex && !selection.prior.discovery.noindex {
-        buckets.extend(
-            collections
-                .values()
-                .filter(|c| c.kind == "sitemap" && c.bucket != "collections")
-                .map(|c| c.bucket.clone()),
-        );
-    }
-    let mut retained_buckets = BTreeMap::<String, Vec<SitemapEntry>>::new();
-    if !buckets.is_empty() && !settings.discovery.noindex {
-        let rows = db::query!(conn,"SELECT p.bucket,p.content_id::text AS content_id,p.active_route AS route,to_char(r.created_at AT TIME ZONE 'UTC','YYYY-MM-DD\"T\"HH24:MI:SS.US\"Z\"') AS modified_at FROM jsonb_array_elements_text({requested_buckets}::jsonb) AS wanted(bucket)
-            CROSS JOIN LATERAL (
-                SELECT p.bucket,p.content_id,p.active_route,p.active_revision FROM publication_content p
-                WHERE p.active_revision IS NOT NULL AND p.bucket=wanted.bucket
-                AND p.content_id NOT IN (SELECT value::uuid FROM jsonb_array_elements_text({ids}::jsonb))
-                OFFSET 0
-            ) p
-            CROSS JOIN LATERAL (SELECT r.created_at FROM editorial_revisions r WHERE r.id=p.active_revision OFFSET 0) r
-            ORDER BY p.bucket,p.content_id").select().await?;
-        plan.work.sitemap_rows += rows.len();
-        for row in rows {
-            let bucket: String = row.try_get("bucket")?;
-            retained_buckets
-                .entry(bucket)
-                .or_default()
-                .push(SitemapEntry {
-                    content_id: row.try_get("content_id")?,
-                    route: row.try_get("route")?,
-                    modified_at: row.try_get("modified_at")?,
-                });
-        }
-    }
-    let mut selected_buckets = BTreeMap::<&str, Vec<&Entry>>::new();
-    for e in &entries {
-        selected_buckets
-            .entry(&e.content_id[..2])
-            .or_default()
-            .push(e);
-    }
-    for bucket in buckets {
-        let retained = retained_buckets.remove(&bucket).unwrap_or_default();
-        let selected = selected_buckets.remove(bucket.as_str()).unwrap_or_default();
-        let mut group = retained
-            .iter()
-            .map(|e| {
-                (
-                    e.content_id.as_str(),
-                    e.route.as_str(),
-                    Some(e.modified_at.as_str()),
-                )
-            })
-            .chain(selected.iter().map(|e| {
-                (
-                    e.content_id.as_str(),
-                    e.route.as_str(),
-                    Some(e.modified_at.as_str()),
-                )
-            }))
-            .collect::<Vec<_>>();
-        group.sort_unstable_by_key(|e| e.0);
-        let xml = if settings.discovery.noindex {
-            Vec::new()
-        } else {
-            sitemap_pages(
-                &binding,
-                group
-                    .into_iter()
-                    .map(|(_, route, modified)| (route, modified)),
-            )?
-        };
-        update_sitemap_partition(&mut plan, &mut collections, &mut updated, &bucket, xml)?;
-    }
+    discovery.finish(
+        &mut plan,
+        &settings,
+        &latest,
+        &mut collections,
+        &mut updated,
+    )?;
     // Home and numbered archive pages are canonical public documents too.
     // Their membership changes only with archive page identities; do not
     // invent article-like modification dates for collection pages.
@@ -1640,8 +1580,10 @@ async fn plan(
             .select_as()
             .await?;
         transfer::retain_route_history(&mut plan, previous, &changes, &retained)?;
+        routing::project(&mut plan, &settings, &selection.prior, true).await?;
         Some(retained)
     } else {
+        routing::project(&mut plan, &settings, &selection.prior, false).await?;
         plan.validate_routes().await?;
         None
     };
@@ -1667,12 +1609,6 @@ async fn plan(
         transfer_target: None,
     };
     Ok((delta, plan.artifacts, plan.work))
-}
-
-struct SitemapEntry {
-    content_id: String,
-    route: String,
-    modified_at: String,
 }
 
 fn archive_page_counts(collections: &BTreeMap<(String, String), Collection>) -> Vec<(&str, i32)> {
@@ -1728,28 +1664,64 @@ fn sitemap_pages<'a>(
     binding: &Binding,
     entries: impl IntoIterator<Item = (&'a str, Option<&'a str>)>,
 ) -> Result<Vec<Vec<u8>>> {
-    const HEAD: &str = "<?xml version=\"1.0\" encoding=\"UTF-8\"?><urlset xmlns=\"http://www.sitemaps.org/schemas/sitemap/0.9\">";
+    sitemap_with_images(
+        binding,
+        entries
+            .into_iter()
+            .map(|(url, modified)| (url, modified, None)),
+    )
+}
+fn sitemap_with_images<'a>(
+    binding: &Binding,
+    entries: impl IntoIterator<Item = (&'a str, Option<&'a str>, Option<&'a BTreeSet<String>>)>,
+) -> Result<Vec<Vec<u8>>> {
+    const HEAD: &str = "<?xml version=\"1.0\" encoding=\"UTF-8\"?><urlset xmlns=\"http://www.sitemaps.org/schemas/sitemap/0.9\" xmlns:image=\"http://www.google.com/schemas/sitemap-image/1.1\">";
     const END: &str = "</urlset>";
     let mut pages = Vec::new();
     let mut page = String::from(HEAD);
     let mut count = 0;
-    for (route, modified) in entries {
+    for (route, modified, images) in entries {
         let mut item = format!("<url><loc>{}</loc>", escape(&absolute(binding, route)));
         if let Some(modified) = modified {
             item.push_str(&format!("<lastmod>{}</lastmod>", escape(modified)));
         }
-        item.push_str("</url>");
-        if item.len() + HEAD.len() + END.len() > 52_428_800 {
-            return Err(editorial::invalid("sitemap_url_exceeds_protocol_size"));
+        // Split image groups at the sitemap extension boundary. A large
+        // gallery must neither truncate discovery nor limit publication.
+        // https://developers.google.com/search/docs/crawling-indexing/sitemaps/image-sitemaps
+        let mut remaining = images.into_iter().flatten().peekable();
+        let prefix = item.len();
+        loop {
+            item.truncate(prefix);
+            for _ in 0..1000 {
+                let Some(image) = remaining.peek() else { break };
+                let tag = format!(
+                    "<image:image><image:loc>{}</image:loc></image:image>",
+                    escape(image)
+                );
+                if item.len() > prefix
+                    && HEAD.len() + item.len() + tag.len() + "</url>".len() + END.len() > 52_428_800
+                {
+                    break;
+                }
+                item.push_str(&tag);
+                remaining.next();
+            }
+            item.push_str("</url>");
+            if item.len() + HEAD.len() + END.len() > 52_428_800 {
+                return Err(editorial::invalid("sitemap_url_exceeds_protocol_size"));
+            }
+            if count == 50_000 || page.len() + item.len() + END.len() > 52_428_800 {
+                page.push_str(END);
+                pages.push(page.into_bytes());
+                page = String::from(HEAD);
+                count = 0;
+            }
+            page.push_str(&item);
+            count += 1;
+            if remaining.peek().is_none() {
+                break;
+            }
         }
-        if count == 50_000 || page.len() + item.len() + END.len() > 52_428_800 {
-            page.push_str(END);
-            pages.push(page.into_bytes());
-            page = String::from(HEAD);
-            count = 0;
-        }
-        page.push_str(&item);
-        count += 1;
     }
     if count > 0 {
         page.push_str(END);

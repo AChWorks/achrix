@@ -60,6 +60,10 @@ pub(super) async fn run(
         .with_cookies_from(member)
         .await
         .assert_status(403);
+    app.get(format!("{B}?action=publication-diagnostics"))
+        .with_cookies_from(member)
+        .await
+        .assert_status(403);
     app.get(format!("{B}?action=publication-review"))
         .with_cookies_from(member)
         .await

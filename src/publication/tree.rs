@@ -294,6 +294,16 @@ fn hex_segment(value: &str) -> bool {
             .all(|c| c.is_ascii_digit() || matches!(c, b'a'..=b'f'))
 }
 fn hash_route(route: &str) -> Result<(Vec<u8>, String)> {
+    // No public path can start with an empty segment. Generation metadata
+    // shares staging, verification, atomic selection and reclamation, but
+    // cannot take ownership of any user route.
+    if matches!(route, "//achrix/discovery" | "//achrix/rss")
+        || route
+            .strip_prefix("//achrix/search/")
+            .is_some_and(|s| s.len() == 2 && s.bytes().all(|c| c.is_ascii_hexdigit()))
+    {
+        return Ok((route.as_bytes().to_vec(), digest_bytes(route.as_bytes())));
+    }
     let normalized = crate::sites::binding::normalize_path(route)?;
     // The host's normalized URI is decoded once; the generation key uses
     // those same UTF-8 bytes. Preserve the root binding's trailing slash.

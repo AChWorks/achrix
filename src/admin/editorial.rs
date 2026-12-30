@@ -66,6 +66,7 @@ pub(super) fn is_action(action: &str) -> bool {
                 | "media-original"
                 | "publication-select"
                 | "publication-apply"
+                | "publication-diagnostics"
                 | "publication-review"
                 | "publication-direct-review"
                 | "public-settings"
@@ -394,6 +395,9 @@ pub(super) async fn get(
             publication::direct_review(actor, site, require(&q.content)?, require(&q.revision)?)
                 .await?,
         )),
+        "publication-diagnostics" => {
+            Ok(json(publication::routing::diagnostics(actor, site).await?))
+        }
         "publication-review" => Ok(json(
             publication::review(actor, site, q.after.as_deref(), 30, q.content.as_deref()).await?,
         )),

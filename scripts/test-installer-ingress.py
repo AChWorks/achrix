@@ -716,7 +716,26 @@ ssl_certificate "{cert}"; ssl_certificate_key "{key}"; location / {{ return 200 
                 status, data, headers = encoded('/compressed-fixture', 'gzip')
                 self.assertEqual(status, 200)
                 self.assertEqual(headers['cache-control'], 'no-cache')
-                self.assertNotIn('etag', headers)
+                tag = headers['etag']
+                self.assertRegex(tag, r'^W/"[0-9a-f]{64}"$')
+                self.assertNotIn('last-modified', headers)
+                for coding, method in [('identity', 'GET'), ('gzip', 'GET'), ('gzip', 'HEAD')]:
+                    status, cached, repeat = encoded('/compressed-fixture', coding, method,
+                        extra={'If-None-Match': '"unrelated,tag", ' + tag})
+                    self.assertEqual((status, cached), (304, b''))
+                    self.assertEqual(repeat['etag'], tag)
+                    self.assertEqual(repeat['cache-control'], 'no-cache')
+                    self.assertEqual(repeat['x-content-type-options'], 'nosniff')
+                    self.assertIn('accept-encoding', repeat['vary'].lower())
+                    self.assertNotIn('content-length', repeat)
+                for route, expected in [('/', 200), ('/missing', 404), ('/gone-fixture', 410),
+                                        ('/redirect-fixture', 308), ('/invalid-missing-body', 503)]:
+                    status, _, other = encoded(route, 'identity', extra={'If-None-Match': tag})
+                    self.assertEqual(status, expected)
+                    self.assertNotEqual(other.get('etag'), tag)
+                status, complete, _ = encoded('/compressed-fixture', 'identity',
+                    extra={'If-Range': tag, 'Range': 'bytes=5-42'})
+                self.assertEqual((status, complete), (200, identity))
                 if observed:
                     self.assertEqual(headers['content-encoding'], 'gzip')
                     self.assertIn('accept-encoding', headers['vary'].lower())

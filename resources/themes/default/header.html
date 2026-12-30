@@ -1,1 +1,6 @@
-<header><nav aria-label="{{ site.home_label }}"><a href="{{ site.home }}">{{ site.home_label }}</a>{% if site.navigation %}<ul>{% for link in site.navigation %}<li><a href="{{ link.href }}">{{ link.label }}</a></li>{% endfor %}</ul>{% endif %}</nav></header>
+<header><nav aria-label="{{ site.home_label }}"><a href="{{ site.home }}">{{ site.home_label }}</a>{% if site.navigation %}<ul>{% for link in site.navigation %}<li><a href="{{ link.href }}">{{ link.label }}</a></li>{% endfor %}</ul>{% endif %}</nav>
+<form class="achrix-search" role="search" method="get" action="{{ site.home }}">
+  {% set search_label = "جست‌وجو" if page.language[:2]|lower == "fa" else "Search" %}
+  <input type="search" name="q" dir="auto" aria-label="{{ search_label }}">
+  <button>{{ search_label }}</button>
+</form></header>
