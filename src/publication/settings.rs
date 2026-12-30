@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MPL-2.0
 //! Versioned public presentation policy. Management/session preferences do
 //! not participate in publication; null denotes the original built-in defaults.
+pub(crate) use super::reuse::{Proposal, Reuse, reuse_review};
 use super::store;
 use crate::{
     accounts::{self, Principal, SiteCapability},

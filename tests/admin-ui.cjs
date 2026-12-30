@@ -820,7 +820,7 @@ async function enrollment(browser,locale){
   const rtl=locale==='fa'
   const page=await browser.newPage({viewport:{width:rtl?320:1280,height:720}})
   page.setDefaultTimeout(5000)
-  const current={...props('sites',locale),scope:'control',target_kind:'control',csrf:'fixture',
+  const current={...props('sites',locale),scope:'control',target_kind:'control',csrf:'fixture',control_actor_key:'fixture-control',
     sites:[{...ctx,id:'site',enabled:true,manage_url:management}]}
   delete current.editorial_context
   const target={site_id:'10000000-0000-4000-8000-000000000002',data_pool_id:'pool-B',data_placement:'dedicated',
@@ -837,6 +837,23 @@ async function enrollment(browser,locale){
       return route.fulfill({path:'public/build'+url.pathname})
     if(action==='site-groups')return route.fulfill({json:{groups:[]}})
     if(action==='site-observation')return route.fulfill({status:503,body:''})
+    if(action==='theme-view')return route.fulfill({json:current.theme_view})
+    if(action==='public-settings')return route.fulfill({json:{history:{items:[{id:'chosen',created_at:'2026-12-30'}],next:null}}})
+    if(action==='workspace-session')return route.fulfill({json:{csrf:current.csrf}})
+    if(action==='settings-reuse-review'||action==='public-settings-save'){
+      assert.equal(req.headers()['x-achrix-workspace-actor'],current.control_actor_key)
+      assert.equal(req.headers()['x-achrix-workspace-site'],input.site_id)
+      const fields=JSON.parse(req.postDataJSON().draft_json)
+      const settings={...current.public_settings.settings,description:'Keep destination'}
+      if(action==='settings-reuse-review'){
+        assert.deepEqual(fields,{source_site_id:'site',source_revision_id:'chosen'})
+        return route.fulfill({json:{...fields,site_id:input.site_id,current:settings,expected_head:'before',
+          proposed:{...settings,title:'Selected title',description:'Other description'}}})
+      }
+      assert.deepEqual(fields.settings,{...settings,title:'Selected title'})
+      assert.equal(fields.expected_head,'before')
+      return route.fulfill({json:{status:'saved',revision_id:fields.revision_id}})
+    }
     if(action?.startsWith('site-create')){
       assert.equal(req.method(),'POST')
       assert.equal(req.headers()['x-csrf-token'],current.csrf)
@@ -931,6 +948,18 @@ async function enrollment(browser,locale){
     await add.click({trial:true})
     assert.equal(await page.locator('.admin-main article[data-site]').count(),1)
     assert.equal(await filter.inputValue(),'blog')
+    const afterAdd=page.locator('.admin-main [role="status"]').filter({hasText:input.public_url})
+    await button('Reuse from another site','استفاده از سایت دیگر',afterAdd).click()
+    await select.first().selectOption('site')
+    await button('Public site settings','تنظیمات عمومی سایت').click()
+    await dialog.locator('select').filter({has:page.locator('option[value=chosen]')}).selectOption('chosen')
+    await dialog.getByRole('checkbox',{name:rtl?'عنوان سایت':'Site title',exact:true}).check()
+    await dialog.getByText('Selected title',{exact:true}).waitFor()
+    await fits()
+    await button('Save settings draft','ذخیرهٔ پیش‌نویس تنظیمات').click()
+    await dialog.getByRole('link',{name:rtl?'باز کردن':'Open',exact:true}).waitFor()
+    await button('Close','بستن').click()
+    console.log(locale,'site reuse PASS')
     await filter.fill('')
     await page.locator('article[data-site="'+input.site_id+'"]').waitFor()
     assert.equal(refreshed,1)

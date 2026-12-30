@@ -704,6 +704,8 @@ operations! {
         control_client_unregister(remote::ControlUnregister)->remote::Updated,"connections:manage",Change,"Control connections. Confirm removal of a registered client and its grants.";
     }
     network {
+        theme_copy(themes::ThemeCopy)->themes::Saved,"theme:archive",Create,"Copy source_site_id and exact source_revision_id with its assets to the selected site. Use fresh destination theme_id and revision_id. Retry unchanged. Does not publish.";
+        public_settings_reuse_review(public_settings::Reuse)->public_settings::Proposal,"publication:manage",Read,"Compare exact source settings with the selected destination. Choose fields from proposed, preserve other current values and use public_settings_save with expected_head. Check links and choose replacement images only on the destination.";
         accounts_create_linked(admin::CreateLinked)->admin::Created,"accounts:manage",Create,"Create one membership for an enabled shared identity. Retry with the same creation UUID and grants.";
         accounts_recover_shared(admin::Recover)->admin::Recovered,"accounts:manage",Change,"Confirm re-association of an unlinked site account with the selected shared identity using the observed account epoch.";
     }

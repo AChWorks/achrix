@@ -183,6 +183,20 @@ impl ThemeView {
     }
 }
 
+impl themes::ThemeCopy {
+    pub(crate) async fn run(self, a: SiteAccess<'_>) -> Result<themes::Saved> {
+        themes::copy_theme(a.actor, a.site, self).await
+    }
+}
+impl crate::publication::settings::Reuse {
+    pub(crate) async fn run(
+        self,
+        a: SiteAccess<'_>,
+    ) -> Result<crate::publication::settings::Proposal> {
+        crate::publication::settings::reuse_review(a.actor, a.site, self).await
+    }
+}
+
 impl themes::Save {
     pub(crate) async fn run(self, a: SiteAccess<'_>) -> Result<themes::Saved> {
         themes::save(a.actor, a.site, self).await

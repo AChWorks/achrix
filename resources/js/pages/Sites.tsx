@@ -1,16 +1,18 @@
 // SPDX-License-Identifier: MPL-2.0
 import { Link, router } from '@inertiajs/react'
 import { ChevronDown, ChevronRight, Plus, RefreshCw } from 'lucide-react'
-import { useEffect, useMemo, useRef, useState } from 'react'
+import { lazy, Suspense, useEffect, useMemo, useRef, useState } from 'react'
 import { Empty, ReviewDialog, Section, Status, inputClass, primary, secondary } from '../components/admin'
 import { AddSite } from './AddSite'
 import type { Translate } from '../language'
+
+const Reuse=lazy(()=>import("./SiteReuse"))
 
 export type Site = {id:string; public_address:string; management_address:string; enabled:boolean; manage_url:string}
 type Group = {id:string; name:string; site_ids:string[]}
 type Props = {
   address:string; csrf:string; locale:string; sites?:Site[]
-  scope:string; actor?:{id:string; grants:{administrator:boolean}}
+  scope:string; control_actor_key?:string; actor?:{id:string; grants:{administrator:boolean}}
 }
 type Observation = {
   site_id:string; observed_at:string; available:boolean
@@ -195,6 +197,11 @@ const pageSize=20
 export default function Sites({p,t}:{p:Props;t:Translate}) {
   const [failed,setFailed]=useState('')
   const [added,setAdded]=useState('')
+  const [destination,setDestination]=useState('')
+  const active=useMemo(()=>(p.sites??[]).filter(s=>s.enabled),[p.sites])
+  const reuse=p.scope==='control'&&p.actor?.grants.administrator&&p.control_actor_key&&active.length>1
+  const target=active.find(s=>s.id===destination)
+  const created=added&&active.find(s=>s.public_address===added)
   const [groups,setGroups]=useState<Group[]>([])
   const [groupStatus,setGroupStatus]=useState<'loading'|'failed'|'ready'>('loading')
   const [editor,setEditor]=useState<Group|null>()
@@ -263,6 +270,9 @@ export default function Sites({p,t}:{p:Props;t:Translate}) {
   if(denied)return <p role="alert" className="admin-notice admin-notice-warning">{t('nav_unavailable')}</p>
   const ready=groupStatus==='ready'&&!refreshing
   return <>
+    {reuse&&target&&!denied&&<Suspense fallback={<p role="status">{t('loading_editorial')}</p>}>
+      <Reuse key={target.id} address={p.address} actor={p.control_actor_key!} target={target} sites={active} locale={p.locale} t={t} close={()=>setDestination('')}/>
+    </Suspense>}
     {failed&&<p role="alert" className="admin-notice admin-notice-warning">{t(failed)}</p>}
     <Section title={t('sites')} action={<div className="admin-actions">
       <button type="button" className={secondary} disabled={refreshing} onClick={reload}><RefreshCw size={16} aria-hidden="true"/>{t('overview_refresh')}</button>
@@ -271,7 +281,7 @@ export default function Sites({p,t}:{p:Props;t:Translate}) {
       {p.scope==='control'&&p.actor?.grants.administrator&&<AddSite address={p.address} actor={p.actor.id} csrf={p.csrf} t={t}
         disabled={refreshing} done={url=>{setAdded(url);reload()}}/>}
     </div>}>
-      {added&&<p role="status" className="admin-notice admin-notice-info [overflow-wrap:anywhere]"><bdi dir="ltr">{added}</bdi> · {t('site_added')}</p>}
+      {added&&<p role="status" className="admin-notice admin-notice-info [overflow-wrap:anywhere]"><bdi dir="ltr">{added}</bdi> · {t('site_added')} {reuse&&created&&<button type="button" className={secondary} onClick={()=>setDestination(created.id)}>{t('reuse_site')}</button>}</p>}
       <div className="grid gap-3 border-b border-slate-200 p-4 sm:grid-cols-2 xl:grid-cols-4">
         <label className="min-w-0">{t('inventory_search')}<input type="search" className={inputClass} dir="auto" value={query} onChange={e=>{resetPage();setQuery(e.target.value)}}/></label>
         <label className="min-w-0">{t('inventory_group')}<select className={inputClass} value={group} onChange={e=>{resetPage();setGroup(e.target.value)}}>
@@ -307,6 +317,7 @@ export default function Sites({p,t}:{p:Props;t:Translate}) {
               <button type="button" className={secondary} aria-expanded={open===site.id} onClick={()=>setOpen(open===site.id?'':site.id)}>
                 {t('details')}<ChevronDown size={16} aria-hidden="true" className={open===site.id?'rotate-180':''}/>
               </button>
+              {reuse&&<button type="button" className={secondary} onClick={()=>setDestination(site.id)}>{t('reuse_site')}</button>}
               <Link className={primary} href={site.manage_url}
                 onStart={()=>setFailed('')}
                 onHttpException={({status})=>{

@@ -10,6 +10,7 @@ const SITEMAPS: &str = "/_achrix/sitemaps";
 
 pub mod maintenance;
 pub(crate) mod render;
+pub(crate) mod reuse;
 pub mod settings;
 pub mod store;
 pub mod tree;
