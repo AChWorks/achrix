@@ -4,6 +4,7 @@ import {useContentBulk} from '../components/content-bulk'
 import {SeoDetails,type Seo} from '../components/seo-details'
 import {Diagnostics,RedirectList,RoutingFields,type RoutingSettings} from '../components/public-routing'
 import {ImageSettings} from '../components/image-settings'
+import {MenuEditor,MenuList,type Menu} from '../components/navigation'
 import {PostSchedule,PublicationLink} from '../components/post-schedule'
 import {PostTerms,AssignmentSummary} from '../components/post-terms'
 import {sameAssignments,type Assignment} from '../components/term-selection'
@@ -33,7 +34,7 @@ type ContentObservation={trashed:boolean;content_id:string;head_revision:string;
 type History={id:string;parent_revision:string|null;title:string;route:string;created_at:string;actor_key:string}
 type Pending={content_id:string;kind:string;active_revision:string|null;intended_revision:string|null;active_route:string|null;proposed_route:string|null;title:string|null}
 type Discovery={noindex:boolean;nosnippet:boolean;openai_search_opt_out:boolean;openai_training_opt_out:boolean;anthropic_search_opt_out:boolean;anthropic_training_opt_out:boolean;google_extended_opt_out:boolean}
-type PublicSettingsValue=RoutingSettings&{category_prefix:string;tag_prefix:string;title:string;description:string;language:string;direction:'ltr'|'rtl'|'auto';navigation:{label:string;href:string}[];discovery:Discovery}
+type PublicSettingsValue=RoutingSettings&{category_prefix:string;tag_prefix:string;title:string;description:string;language:string;direction:'ltr'|'rtl'|'auto';navigation:Menu[];discovery:Discovery}
 type SettingsHistory={id:string;parent_revision:string|null;actor_key:string;created_at:string}
 type RobotsPlan={origin:string;base_path:string;owner:'site'|'host';excluded_bindings:string[];opt_out_agents:string[];sitemap:string|null}
 type PublicSettingsView={head_revision:string|null;selected_revision:string|null;intended_revision:string|null;active_revision:string|null;settings:PublicSettingsValue;history:Page<SettingsHistory>;draft_robots:RobotsPlan;active_robots:RobotsPlan}
@@ -621,7 +622,7 @@ function SettingsChanges({before,after,t}:{before:PublicSettingsValue;after:Publ
   const navChanged=JSON.stringify(before.navigation)!==JSON.stringify(after.navigation)
   return <div className="space-y-2 text-sm">
     {changes.map(key=><div key={key}><p className="font-medium">{t('public_'+key)}</p><div className="grid gap-2 sm:grid-cols-2"><p dir="auto" className="break-words rounded bg-slate-50 p-2">{before[key]||'—'}</p><p dir="auto" className="break-words rounded bg-slate-50 p-2">{after[key]||'—'}</p></div></div>)}
-    {navChanged&&<div><p className="font-medium">{t('public_navigation')}</p><div className="grid gap-2 sm:grid-cols-2">{[before.navigation,after.navigation].map((links,i)=><ul key={i} className="space-y-1 rounded bg-slate-50 p-2">{links.map((link,j)=><li key={j} dir="auto" className="break-all">{link.label} · <bdi>{link.href}</bdi></li>)}{!links.length&&<li>—</li>}</ul>)}</div></div>}
+    {navChanged&&<div><p className="font-medium">{t('public_navigation')}</p><div className="grid gap-2 sm:grid-cols-2">{[before.navigation,after.navigation].map((menus,i)=><MenuList key={i} menus={menus} t={t}/>)}</div></div>}
     {redirectsChanged&&<div><p className="font-medium">{t('public_redirects')}</p><div className="grid gap-2 sm:grid-cols-2">{[before.redirects,after.redirects].map((items,i)=><RedirectList key={i} items={items??[]} t={t}/>)}</div></div>}
     {countsChanged&&<p>{t('public_record_missing')} · {t(before.record_missing?'diagnostics_enabled':'disabled')} → {t(after.record_missing?'diagnostics_enabled':'disabled')}</p>}
     {discovery.map(key=><p key={key}>{t('discovery_'+key)} · {t(before.discovery[key]?'preference_opt_out':'preference_unrestricted')} → {t(after.discovery[key]?'preference_opt_out':'preference_unrestricted')}</p>)}
@@ -664,7 +665,17 @@ function PublicSettings({p,t,sessions}:SettingsProps){
         setPending(null);setMessage(result.status)
         if(result.status==='head_conflict'){const latest=await fetchView();if(alive.current)setConflict(latest)}
       }else throw new Error('unknown_save')
-    }catch(error){if(alive.current){if(known(error)&&!retrying&&!confirmed){setPending(null);if(error instanceof RequestFailure&&error.diagnostic==='invalid_public_redirect'){setGroup('discovery');setMessage('invalid_public_redirect')}else setMessage('public_settings_rejected')}else setMessage(failureMessage(error,'public_settings_uncertain'))}}finally{if(alive.current)setBusy(false)}
+    }catch(error){
+      if(!alive.current)return
+      if(known(error)&&!retrying&&!confirmed){
+        setPending(null)
+        const diagnostic=error instanceof RequestFailure?error.diagnostic:undefined
+        if(diagnostic==='invalid_public_redirect'||diagnostic==='invalid_navigation_link'){
+          setGroup(diagnostic==='invalid_navigation_link'?'navigation':'discovery')
+          setMessage(diagnostic)
+        }else setMessage('public_settings_rejected')
+      }else setMessage(failureMessage(error,'public_settings_uncertain'))
+    }finally{if(alive.current)setBusy(false)}
   }
   async function select(revision:string|null){
     const location=window.location.href
@@ -679,7 +690,6 @@ function PublicSettings({p,t,sessions}:SettingsProps){
   }
   const blocked=busy||!!pending
   function setField<K extends keyof PublicSettingsValue>(key:K,value:PublicSettingsValue[K]){setDraft(old=>({...old,[key]:value}))}
-  function move(index:number,delta:number){const next=[...draft.navigation];[next[index],next[index+delta]]=[next[index+delta],next[index]];setField('navigation',next)}
   const selected=view.selected_revision===view.intended_revision
   const recorded=view.selected_revision===view.active_revision
   return <div className="admin-card admin-settings">
@@ -732,22 +742,7 @@ function PublicSettings({p,t,sessions}:SettingsProps){
           </div>
           <fieldset data-navigation hidden={group!=='navigation'} className="min-w-0 space-y-3">
             <legend className="font-medium">{t('public_navigation')}</legend>
-            {draft.navigation.map((link,i)=><div key={i} className="space-y-3 rounded-lg border border-slate-200 p-3">
-              <div className="grid gap-3 sm:grid-cols-2">
-                <label className="block space-y-1 text-sm">{t('nav_label')}
-                  <input required dir="auto" className={input} value={link.label} onChange={e=>setField('navigation',draft.navigation.map((l,j)=>j===i?{...l,label:e.target.value}:l))}/>
-                </label>
-                <label className="block space-y-1 text-sm">{t('nav_href')}
-                  <input required dir="ltr" className={input} value={link.href} onChange={e=>setField('navigation',draft.navigation.map((l,j)=>j===i?{...l,href:e.target.value}:l))}/>
-                </label>
-              </div>
-              <div className="flex flex-wrap gap-2">
-                <button type="button" className={secondary} disabled={i===0} onClick={()=>move(i,-1)}>{t('move_up')}</button>
-                <button type="button" className={secondary} disabled={i===draft.navigation.length-1} onClick={()=>move(i,1)}>{t('move_down')}</button>
-                <button type="button" className={secondary} onClick={()=>setField('navigation',draft.navigation.filter((_,j)=>j!==i))}>{t('remove')}</button>
-              </div>
-            </div>)}
-            <button type="button" className={secondary} onClick={()=>setField('navigation',[...draft.navigation,{label:'',href:''}])}>{t('nav_add')}</button>
+            <MenuEditor menus={draft.navigation} change={menus=>setField('navigation',menus)} t={t}/>
           </fieldset>
           <fieldset data-discovery hidden={group!=='discovery'} className="min-w-0 space-y-2">
             <legend className="font-medium">{t('discovery_settings')}</legend>

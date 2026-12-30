@@ -2,7 +2,7 @@
 //! A single native Theme renderer for built-in and custom public presentation.
 //! The application owns the semantic projection, canonical metadata and
 //! resource policy; the four HTML slots only receive typed public values.
-use super::settings::{NavLink, Settings};
+use super::settings::{Menu, MenuLink, NavLink, Placement, Settings, resolve_menus};
 use crate::{
     editorial::{
         document::{
@@ -156,11 +156,11 @@ struct Site<'a> {
     home: &'a str,
     home_label: &'a str,
     sitemap: &'a str,
-    navigation: &'a [NavLink],
+    menus: &'a [Menu],
+    navigation: Vec<&'a MenuLink>,
 }
 pub(crate) struct Presentation {
     settings: Settings,
-    links: Vec<NavLink>,
     robots: String,
     home: String,
     sitemap: String,
@@ -216,9 +216,10 @@ impl Presentation {
         let js_url = (!theme.theme.sources.javascript.trim().is_empty())
             .then(|| asset_base.join("site.js").map(|v| v.to_string()))
             .transpose()?;
+        let mut resolved = settings.clone();
+        resolve_menus(binding, &mut resolved.navigation)?;
         Ok(Self {
-            settings: settings.clone(),
-            links: settings.links(binding)?,
+            settings: resolved,
             robots: if private {
                 "noindex, nofollow, noarchive".into()
             } else {
@@ -285,7 +286,14 @@ impl Presentation {
             home: &self.home,
             home_label: self.home_label(),
             sitemap: &self.sitemap,
-            navigation: &self.links,
+            menus: &self.settings.navigation,
+            navigation: self
+                .settings
+                .navigation
+                .iter()
+                .filter(|menu| menu.placement == Placement::Header)
+                .flat_map(|menu| &menu.links)
+                .collect(),
         }
     }
     fn data(&self, page: &Page<'_>, body: &Body, entries: &[Entry]) -> Value {
@@ -1268,6 +1276,65 @@ mod tests {
         assert!(preview.contains(r#"property="og:image" content="https://preview.invalid/exact""#));
         assert!(preview.contains("<title>SEO &lt;Guide&gt;</title>"));
         assert!(!preview.contains("?feed=rss"));
+        Ok(())
+    }
+
+    #[test]
+    fn menus_are_nested_escaped_and_resolved_on_the_public_binding() -> Result<()> {
+        let settings: Settings = serde_json::from_value(serde_json::json!({
+            "navigation":[
+                {"name":"اخبار & <site>","placement":"header","links":[
+                    {"label":"Read","href":"news","children":[
+                        {"label":"<script>","href":"more?a=1&b=2"}
+                    ]},
+                    {"label":"Next","href":"/next"}
+                ]},
+                {"name":"Info","placement":"footer","links":[{"label":"Contact","href":"https://other.test/info"}]},
+                {"name":"Empty","placement":"header","links":[]}
+            ]
+        }))?;
+        let binding = Binding::parse("https://example.test/site")?;
+        let public = Presentation::new(&binding, &settings, None)?;
+        let isolated = Presentation::isolated(
+            &binding,
+            &settings,
+            Theme::builtin(),
+            Url::parse("https://preview.test/assets/")?,
+            false,
+        )?;
+        for presentation in [&public, &isolated] {
+            assert_eq!(presentation.site().navigation.len(), 2);
+            let output = String::from_utf8(sample(presentation)?).unwrap();
+            let doc = Html::parse_document(&output);
+            let nav = selector("header nav");
+            let header = doc.select(&nav).collect::<Vec<_>>();
+            assert_eq!(header.len(), 1);
+            assert_eq!(header[0].value().attr("aria-label"), Some("اخبار & <site>"));
+            let nested = selector("header nav ul ul a");
+            let child = doc.select(&nested).next().unwrap();
+            assert_eq!(
+                child.value().attr("href"),
+                Some("https://example.test/site/more?a=1&b=2")
+            );
+            assert_eq!(child.text().collect::<String>(), "<script>");
+            let all = selector(".achrix-menu a");
+            assert_eq!(
+                doc.select(&all)
+                    .map(|link| link.value().attr("href").unwrap())
+                    .collect::<Vec<_>>(),
+                [
+                    "https://example.test/site/news",
+                    "https://example.test/site/more?a=1&b=2",
+                    "https://example.test/next",
+                    "https://other.test/info"
+                ]
+            );
+            assert_eq!(
+                doc.select(&selector("footer nav[aria-label=Info] a"))
+                    .count(),
+                1
+            );
+        }
         Ok(())
     }
 

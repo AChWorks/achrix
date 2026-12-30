@@ -1,1 +1,9 @@
-<footer>{% if site.sitemap %}<a href="{{ site.sitemap }}">Sitemap</a>{% endif %}</footer>
+<footer>
+{% for menu in site.menus if menu.placement == "footer" and menu.links %}
+<nav class="achrix-menu" aria-label="{{ menu.name }}">
+  <ul>{% for link in menu.links recursive %}
+    <li><a dir="auto" href="{{ link.href }}">{{ link.label }}</a>{% if link.children %}<ul>{{ loop(link.children) }}</ul>{% endif %}</li>
+  {% endfor %}</ul>
+</nav>
+{% endfor %}
+{% if site.sitemap %}<a href="{{ site.sitemap }}">Sitemap</a>{% endif %}</footer>

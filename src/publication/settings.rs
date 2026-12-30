@@ -19,6 +19,73 @@ pub struct NavLink {
     pub href: String,
 }
 
+#[derive(schemars::JsonSchema, Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum Placement {
+    Header,
+    Footer,
+}
+
+#[derive(schemars::JsonSchema, Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct Menu {
+    /// Accessible name of the navigation landmark.
+    pub name: String,
+    pub placement: Placement,
+    /// Ordered top-level links.
+    pub links: Vec<MenuLink>,
+}
+
+#[derive(schemars::JsonSchema, Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct MenuLink {
+    pub label: String,
+    /// HTTP(S) URL or reference resolved against the site's public base URL.
+    pub href: String,
+    #[serde(default)]
+    pub children: Vec<MenuLink>,
+}
+
+impl MenuLink {
+    fn resolve(&mut self, base: &url::Url) -> Result<()> {
+        let invalid = || editorial::invalid("invalid_navigation_link");
+        if self.label.trim().is_empty()
+            || self.label.contains('\0')
+            || self.href.trim().is_empty()
+            || self.href.chars().any(char::is_control)
+        {
+            return Err(invalid());
+        }
+        let value = base.join(&self.href).map_err(|_| invalid())?;
+        if !matches!(value.scheme(), "http" | "https")
+            || !value.username().is_empty()
+            || value.password().is_some()
+        {
+            return Err(invalid());
+        }
+        self.href = value.into();
+        for child in &mut self.children {
+            child.resolve(base)?;
+        }
+        Ok(())
+    }
+}
+
+/// Resolve only on a copy. Retain relative addresses in the site revision
+/// so an isolated preview or restored site always uses its own binding.
+pub(super) fn resolve_menus(binding: &Binding, menus: &mut [Menu]) -> Result<()> {
+    let base = url::Url::parse(&format!("{}/", binding.address().trim_end_matches('/')))?;
+    for menu in menus {
+        if menu.name.trim().is_empty() || menu.name.contains('\0') {
+            return Err(editorial::invalid("invalid_navigation_link"));
+        }
+        for link in &mut menu.links {
+            link.resolve(&base)?;
+        }
+    }
+    Ok(())
+}
+
 #[derive(schemars::JsonSchema, Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(default, deny_unknown_fields)]
 pub struct Discovery {
@@ -80,7 +147,8 @@ pub struct Settings {
     pub direction: Direction,
     pub category_prefix: String,
     pub tag_prefix: String,
-    pub navigation: Vec<NavLink>,
+    /// Named menus in display order within each placement.
+    pub navigation: Vec<Menu>,
     pub discovery: Discovery,
 }
 impl Default for Settings {
@@ -121,42 +189,7 @@ impl Settings {
                 editorial::canonical_at(binding, &format!("/{prefix}/example"))?;
             }
         }
-        for link in &self.navigation {
-            if link.label.trim().is_empty()
-                || link.label.contains('\0')
-                || link.href.chars().any(char::is_control)
-            {
-                return Err(editorial::invalid("invalid_navigation_link"));
-            }
-            self.resolve_link(binding, link)?;
-        }
-        Ok(())
-    }
-    fn resolve_link(&self, binding: &Binding, link: &NavLink) -> Result<url::Url> {
-        let base = url::Url::parse(&format!("{}/", binding.address().trim_end_matches('/')))
-            .map_err(|_| editorial::invalid("invalid_navigation_link"))?;
-        let value = base
-            .join(&link.href)
-            .map_err(|_| editorial::invalid("invalid_navigation_link"))?;
-        if link.href.trim().is_empty()
-            || !matches!(value.scheme(), "http" | "https")
-            || !value.username().is_empty()
-            || value.password().is_some()
-        {
-            return Err(editorial::invalid("invalid_navigation_link"));
-        }
-        Ok(value)
-    }
-    pub(crate) fn links(&self, binding: &Binding) -> Result<Vec<NavLink>> {
-        self.navigation
-            .iter()
-            .map(|link| {
-                Ok(NavLink {
-                    label: link.label.clone(),
-                    href: self.resolve_link(binding, link)?.to_string(),
-                })
-            })
-            .collect()
+        resolve_menus(binding, &mut self.navigation.clone())
     }
     pub(crate) fn articles_differ(&self, other: &Self) -> bool {
         self.category_prefix != other.category_prefix
@@ -378,4 +411,41 @@ pub async fn select(actor: &Principal, site: Uuid, request: Select) -> Result<St
         let next=db::query!(tx,"UPDATE publication_state SET intent_version=intent_version+1 WHERE site_id=public.achrix_current_site() RETURNING intent_version").scalar::<i64>().await?.ok_or_else(||Error::msg("Missing site publication state"))?;
         Ok(next.to_string())
     }).await
+}
+
+#[cfg(test)]
+mod menu_tests {
+    use super::*;
+
+    #[test]
+    fn menu_validation_covers_descendants_without_rewriting_drafts() -> Result<()> {
+        let binding = Binding::parse("https://example.test/site")?;
+        let mut settings: Settings = serde_json::from_value(serde_json::json!({
+            "navigation":[{"name":"Main","placement":"header","links":[
+                {"label":"Read","href":"read","children":[{"label":"More","href":"more"}]}
+            ]}]
+        }))?;
+        let draft = settings.clone();
+        settings.validate(&binding)?;
+        assert_eq!(settings, draft);
+        for invalid in [
+            "",
+            "javascript:alert(1)",
+            "https://user:pass@example.test",
+            "bad\naddress",
+        ] {
+            let mut other = draft.clone();
+            other.navigation[0].links[0].children[0].href = invalid.into();
+            assert_eq!(
+                other.validate(&binding).unwrap_err().to_string(),
+                "invalid_navigation_link"
+            );
+        }
+        settings.navigation[0].links[0].children[0].label = "خبر".into();
+        assert!(settings.articles_differ(&draft));
+        assert!(settings.archives_differ(&draft));
+        settings.navigation[0].name.clear();
+        assert!(settings.validate(&binding).is_err());
+        Ok(())
+    }
 }
