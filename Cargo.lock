@@ -14,6 +14,7 @@ dependencies = [
  "fluent-bundle",
  "getrandom 0.4.4",
  "image",
+ "image-webp",
  "laravel-rust",
  "minijinja",
  "moxcms",

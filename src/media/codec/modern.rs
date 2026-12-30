@@ -8,6 +8,10 @@ use zenavif_parse::{AvifParser, ColorInformation};
 /// ISO BMFF FileTypeBox. AVIF may be a compatible brand rather than the major
 /// brand. Never scan outside the box (including an image's compressed data).
 pub fn is_avif(reader: impl Read) -> bool {
+    has_brand(reader, &[*b"avif", *b"avis"])
+}
+
+fn has_brand(reader: impl Read, expected: &[[u8; 4]]) -> bool {
     let mut reader = BufReader::new(reader);
     let mut header = [0; 8];
     if reader.read_exact(&mut header).is_err() || &header[4..] != b"ftyp" {
@@ -26,7 +30,7 @@ pub fn is_avif(reader: impl Read) -> bool {
         if reader.read_exact(&mut brand).is_err() {
             return false;
         }
-        if i != 1 && matches!(&brand, b"avif" | b"avis") {
+        if i != 1 && expected.contains(&brand) {
             return true;
         }
     }
@@ -40,19 +44,42 @@ struct Still {
 }
 
 fn webp(file: BufReader<File>) -> R<Still> {
-    let mut decoder = image::codecs::webp::WebPDecoder::new(file)?;
-    if decoder.has_animation() {
+    let input_bytes = file.get_ref().metadata()?.len();
+    let mut decoder = image_webp::WebPDecoder::new(file)?;
+    if decoder.is_animated() {
         return Err("animated WebP source".into());
     }
     let mut limits = image::Limits::default();
-    limits.reserve(decoder.total_bytes())?;
+    let output_bytes = decoder
+        .output_buffer_size()
+        .ok_or("unaddressable WebP raster")?;
+    limits.reserve_usize(output_bytes)?;
+    // The image facade does not forward allocation limits to metadata reads.
+    // A claimed EXIF or ICC chunk must also fit the actual file.
+    decoder.set_memory_limit(
+        input_bytes
+            .min(limits.max_alloc.unwrap_or(u64::MAX))
+            .try_into()?,
+    );
     let metadata = decoder.exif_metadata()?;
     let orientation = metadata
         .as_deref()
         .and_then(|e| Orientation::from_exif_chunk(e.strip_prefix(b"Exif\0\0").unwrap_or(e)))
         .unwrap_or(Orientation::NoTransforms);
+    drop(metadata);
     let icc = decoder.icc_profile()?;
-    let mut pixels = DynamicImage::from_decoder(decoder)?;
+    let (w, h) = decoder.dimensions();
+    let mut bytes = alloc(output_bytes, 0u8)?;
+    decoder.read_image(&mut bytes)?;
+    let mut pixels = if decoder.has_alpha() {
+        DynamicImage::ImageRgba8(
+            ImageBuffer::from_raw(w, h, bytes).ok_or("invalid WebP RGBA raster")?,
+        )
+    } else {
+        DynamicImage::ImageRgb8(
+            ImageBuffer::from_raw(w, h, bytes).ok_or("invalid WebP RGB raster")?,
+        )
+    };
     pixels.apply_orientation(orientation);
     Ok(Still {
         pixels,
@@ -101,6 +128,11 @@ fn aperture(side: u32, n: u32, d: u32, offset: i32, denominator: u32) -> R<(u32,
 }
 
 fn avif(mut file: BufReader<File>) -> R<Still> {
+    // Sequence files can also have a perfectly valid still poster.
+    if has_brand(&mut file, &[*b"avis"]) {
+        return Err("animated AVIF source".into());
+    }
+    file.rewind()?;
     // avif-decode handles pixels and alpha but not container transforms.
     // Validate both coded channels before invoking the full-frame decoder.
     let mut limits = image::Limits::default();
