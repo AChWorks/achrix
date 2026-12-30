@@ -914,7 +914,7 @@ const SITEMAP_PATH: &str = "/sitemap.xml";
 
 const COLLECTION_BUCKET: &str = "collections";
 fn sitemap_path(binding: &Binding, bucket: &str, page: impl std::fmt::Display) -> String {
-    path_at(binding, &format!("/_achrix/sitemaps/{bucket}/{page}.xml"))
+    path_at(binding, &format!("{}/{bucket}/{page}.xml", super::SITEMAPS))
 }
 
 /// A new binding must preserve the ability to publish the built-in profile
@@ -930,6 +930,10 @@ pub(crate) fn verify_required_routes(
         path_at(binding, SITEMAP_PATH),
         sitemap_path(binding, COLLECTION_BUCKET, 1),
     ];
+    paths.extend(
+        [super::ARCHIVES, super::MEDIA, super::THEME, super::SITEMAPS]
+            .map(|root| path_at(binding, root)),
+    );
     let theme = theme_model::Theme::builtin();
     let assets = render::asset_base(binding, &theme)?;
     let css = theme.stylesheet()?;
@@ -967,8 +971,11 @@ fn representation_route(
     path_at(
         binding,
         &format!(
-            "/_achrix/media/{}/{}.{}",
-            reference.source_revision, digest, format
+            "{}/{}/{}.{}",
+            super::MEDIA,
+            reference.source_revision,
+            digest,
+            format
         ),
     )
 }
