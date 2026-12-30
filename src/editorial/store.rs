@@ -887,12 +887,7 @@ pub(crate) async fn replace_media_usage(
     }
     let mut draft = draft_from_revision(revision, selection.operation_id, selection.expected_head)?;
     fn replace(value: &mut Value, from: &MediaRef, to: &MediaRef) {
-        let image = match value.get("type").and_then(Value::as_str) {
-            Some("sharedBlock") => return,
-            Some("mediaReference") => value.get_mut("attrs"),
-            Some("doc") => value.pointer_mut("/attrs/featuredImage"),
-            _ => None,
-        };
+        fn update(image:Option<&mut Value>,from:&MediaRef,to:&MediaRef){
         if let Some(attrs) = image.and_then(Value::as_object_mut)
             && attrs
                 .get("mediaId")
@@ -909,6 +904,16 @@ pub(crate) async fn replace_media_usage(
                 "sourceRevision".into(),
                 Value::String(to.source_revision.clone()),
             );
+        }
+        }
+        match value.get("type").and_then(Value::as_str){
+            Some("sharedBlock")=>return,
+            Some("mediaReference")=>update(value.get_mut("attrs"),from,to),
+            Some("doc")=>{
+                update(value.pointer_mut("/attrs/featuredImage"),from,to);
+                update(value.pointer_mut("/attrs/seo/socialImage"),from,to);
+            }
+            _=>{}
         }
         if let Some(children) = value.get_mut("content").and_then(Value::as_array_mut) {
             for child in children {

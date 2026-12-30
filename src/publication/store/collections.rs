@@ -10,7 +10,7 @@ use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
 
 pub(super) const ARCHIVE_PAGE_SIZE: usize = 20;
-type Collections = BTreeMap<(String, String), Collection>;
+pub(super) type Collections = BTreeMap<(String, String), Collection>;
 
 pub(super) async fn latest_entries(conn: &db::Connection, excluded: &Value) -> Result<Vec<Entry>> {
     let rows:Vec<RetainedEntry>=db::query!(conn,"SELECT COALESCE(p.thumbnail,'null'::jsonb) AS thumbnail,p.archive_page,p.content_id::text AS content_id,p.active_revision::text AS revision_id,r.title,r.description,p.active_route AS route,p.kind,to_char(p.first_published_at AT TIME ZONE 'UTC','YYYY-MM-DD\"T\"HH24:MI:SS.US\"Z\"') AS published_at,to_char(r.created_at AT TIME ZONE 'UTC','YYYY-MM-DD\"T\"HH24:MI:SS.US\"Z\"') AS modified_at

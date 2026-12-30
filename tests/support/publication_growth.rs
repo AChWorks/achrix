@@ -113,7 +113,7 @@ impl Queries {
             representations <= 1,
             "one exact Media representation set read"
         );
-        assert_eq!(sitemap, 1, "one affected sitemap set read");
+        assert_eq!(sitemap, 0, "sitemap and search share immutable affected partitions");
         assert_eq!(archive, 1, "one affected archive month in this fixture");
     }
 }
