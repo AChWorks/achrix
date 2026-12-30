@@ -9,6 +9,7 @@ dependencies = [
  "avif-decode",
  "base64 0.22.1",
  "cookie",
+ "fast_image_resize",
  "flate2",
  "fluent-bundle",
  "getrandom 0.4.4",
@@ -1347,6 +1348,20 @@ name = "fallible_collections"
 version = "0.5.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "dab93c7205280c4785c44517fe84d99751b81f6deb8450cb196da6be88e332bb"
+
+[[package]]
+name = "fast_image_resize"
+version = "6.2.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "f056f6b866ac980e0ebf973c6579170fa03285cb79d448435bd4d8fa2a74b511"
+dependencies = [
+ "bytemuck",
+ "cfg-if",
+ "document-features",
+ "image",
+ "num-traits",
+ "thiserror",
+]
 
 [[package]]
 name = "fastrand"
