@@ -174,7 +174,13 @@ def compatible_capture():
     assert sql(target_db, "SELECT count(*) FROM site_enrollments") == "1"
     assert inventory(destination / "private", media=True) == files
     assert inventory(destination / "private") == private
-    assert inventory(destination / "publication") == published
+    # Capture omits only the host-local path journal. The source keeps it
+    # and every other file and hard-link relationship must still match.
+    assert inventory(publication) == published
+    restored_publication = inventory(destination / "publication")
+    assert "missing-paths.log" not in restored_publication
+    assert restored_publication == {key: item for key, item in published.items()
+                                    if key != "missing-paths.log"}
     assert sql(target_db, f"SELECT g.root_id FROM publication_state s JOIN publication_generations g ON g.site_id=s.site_id AND g.id=s.active_generation WHERE s.site_id='{a}'") == active
     for namespace in ("originals", "representations"):
         old_path = next(p for p in (source_root / "media" / namespace / historical).rglob("*") if p.is_file())
