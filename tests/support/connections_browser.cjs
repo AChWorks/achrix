@@ -387,6 +387,12 @@ async function test(browser,network){
     await check('content:read','content_list',{kind:'post'})
     await check('draft:write','draft_receipt',{operation_id:randomUUID()})
     await check('media:manage','media_list')
+    await check('settings:manage','media_profile')
+    assert.equal(grants.operations.includes('media_profile_save'),scope.includes('settings:manage'))
+    assert.equal(grants.operations.includes('media_regenerate'),scope.includes('media:manage'))
+    if(!scope.includes('media:manage')){
+      assert.equal((await probe('media_regenerate',{media_id:randomUUID(),source_id:randomUUID()})).status,403)
+    }
     await check('content:publish','content_publish_receipt',{operation_id:randomUUID()})
     await check('content:publish','schedule_zones')
     assert.equal((await probe('schedule_list')).status,403)

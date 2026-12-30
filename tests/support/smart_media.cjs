@@ -82,12 +82,28 @@ module.exports=async({page,browser,base,network,site_id,call,http,request,argsFo
     assert.fail('Media optimization did not finish')
   }
   const svg=body=>Buffer.from('<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 15 12">'+body+'</svg>').toString('base64')
-  const vector=await upload('svg',svg('<metadata>private</metadata><rect width="9" height="12" fill="blue"/>'))
+  const originalVector=svg('<metadata>private</metadata><style>rect:nth-child(3){fill:red}</style>'+
+    '<rect id="animation-logo" data-private-note="draft123" width="9" height="12"/>')
+  const vector=await upload('svg',originalVector)
   assert.equal(vector.item.width,15)
   const preview=await page.request.get(base+'?action=media-image'+selected+'&media='+vector.ref.media_id+'&source='+vector.ref.source_id)
   assert.equal(preview.status(),200)
   assert.match(preview.headers()['content-security-policy'],/sandbox/)
-  assert.doesNotMatch(await preview.text(),/private/)
+  assert.doesNotMatch(await preview.text(),/private|draft123/)
+  const sample=await browser.newPage()
+  try{
+    const pixel=base64=>sample.evaluate(async encoded=>{
+      const img=new Image(15,12)
+      img.src='data:image/svg+xml;base64,'+encoded
+      await img.decode()
+      const canvas=document.createElement('canvas')
+      const ctx=canvas.getContext('2d')
+      ctx.drawImage(img,0,0,15,12)
+      return Array.from(ctx.getImageData(3,3,1,1).data)
+    },base64)
+    assert.deepEqual(await pixel(originalVector),[255,0,0,255])
+    assert.deepEqual(await pixel((await preview.body()).toString('base64')),await pixel(originalVector))
+  }finally{await sample.close()}
   for(const body of ['<animate attributeName="x"/>','<use href="external.svg#x"/>']){
     const {item}=await upload('svg',svg(body))
     assert.equal(item.processing_error,'media_svg_unavailable')
@@ -155,6 +171,31 @@ module.exports=async({page,browser,base,network,site_id,call,http,request,argsFo
     const added=await upload(format,data)
     assert.equal((await ready(added.ref))[0].format,'png')
   }
-  await call('media_profile_save',{profile:settings.profile,expected_revision:changed.revision})
+  let revision=changed.revision
+  if(network){
+    // A stale destination for the older request must not block a second
+    // source. Replace just its directory entry, never write a shared inode.
+    assert.match(process.env.FIXTURE_DIR,/^\/[^\n]+\/tmp\.[a-zA-Z0-9]+$/)
+    const dir=path.join(process.env.FIXTURE_DIR,'kind-private','media','representations',ref.source_id,'clean-image-v1')
+    const variant=path.join(dir,path.basename(new URL(avif,url).pathname))
+    const saved=path.join(process.env.FIXTURE_DIR,'isolated-variant.avif')
+    revision=(await call('media_profile_save',{profile:custom.profile,expected_revision:revision})).revision
+    fs.renameSync(variant,saved)
+    try{
+      fs.writeFileSync(variant,'unrelated',{flag:'wx'})
+      await call('media_regenerate',ref)
+      await call('media_regenerate',other.ref)
+      assert.deepEqual(await ready(other.ref),rows)
+      const failed=(await call('media_receipt',ref)).receipt
+      assert.ok(failed.optimization_failed&&!failed.optimizing)
+      assert.deepEqual(failed.outputs,fallback)
+      assert.equal(fs.readFileSync(variant,'utf8'),'unrelated')
+      assert.deepEqual(artifact(url).bytes,live)
+    }finally{fs.renameSync(saved,variant)}
+    await call('media_regenerate',ref)
+    assert.deepEqual(await ready(ref),rows)
+    console.log('PASS: failed destination retained fallback, continued queue and exact retry')
+  }
+  await call('media_profile_save',{profile:settings.profile,expected_revision:revision})
   console.log('PASS: private originals, static SVG, per-site profiles, responsive delivery, reuse and explicit regeneration')
 }

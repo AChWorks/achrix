@@ -352,16 +352,24 @@ async fn tick(site: Uuid) -> Result<bool> {
         if db::query!(tx,"SELECT true FROM media_sources WHERE id={source}::uuid AND optimization_request={request}::uuid FOR UPDATE")
             .scalar::<bool>().await?!=Some(true){return Ok(())}
         if serde_json::to_value(current(conn).await?.profile)?!=settings{return Ok(())}
-        let Ok(candidates)=result else{
+        // Files are immutable. Admit the entire set before altering the verified
+        // inventory. A bad destination belongs to this request only. Incomplete
+        // filesystem admissions are reclaimable under the maintenance lease.
+        let admitted = result.and_then(|candidates| {
+            for Candidate { info, staged } in &candidates {
+                let key = info.key(source)?;
+                admit(location.reuse.as_ref(), root, staged, &key, &info.digest, info.byte_count)?;
+            }
+            Ok(candidates)
+        });
+        let Ok(candidates)=admitted else{
             db::query!(tx,"UPDATE media_sources SET optimization_request=NULL,optimization_failed=true WHERE id={source}::uuid").statement().await?;
             eprintln!("Media optimization failed: site={site} source={source}");
             return Ok(())
         };
         db::query!(tx,"DELETE FROM media_representations WHERE source_id={source}::uuid AND profile LIKE 'responsive:%'").statement().await?;
-        for Candidate{info,staged} in candidates{
-            let key=info.key(source)?;
+        for Candidate{info,..} in candidates{
             let Encoded{format,width,height,digest,byte_count}=info;
-            admit(location.reuse.as_ref(),root,&staged,&key,&digest,byte_count)?;
             let name=format!("responsive:{format}:{width}");
             db::query!(tx,"INSERT INTO media_representations(source_id,profile,format,digest,byte_count,width,height)
                 VALUES({source}::uuid,{name},{format},{digest},{byte_count},{width},{height})").statement().await?;

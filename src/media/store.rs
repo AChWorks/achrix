@@ -429,13 +429,17 @@ pub(crate) async fn upload_source(
     .await??;
     let staged = incoming.path().join("original");
     let path = staged.clone();
-    let (incoming, recognized, digest, byte_count) = task::spawn_blocking(move || -> Result<_> {
-        let format =
-            codec::recognize(&path).map_err(|_| editorial::invalid("unsupported_media_format"))?;
-        let (digest, bytes) = digest_file(&path)?;
-        Ok((incoming, format, digest, bytes))
-    })
-    .await??;
+    // Recognition may parse a complete XML tree. Carry both the shared
+    // work permit and the staging lease into the blocking task.
+    let work = crate::execution::acquire(site, "media").await;
+    let (incoming, recognized, digest, byte_count) = work
+        .run(move || -> Result<_> {
+            let format = codec::recognize(&path)
+                .map_err(|_| editorial::invalid("unsupported_media_format"))?;
+            let (digest, bytes) = digest_file(&path)?;
+            Ok((incoming, format, digest, bytes))
+        })
+        .await??;
     let filename = if explicit_name {
         consistent_filename(&filename, recognized)
     } else {

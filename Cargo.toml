@@ -36,6 +36,7 @@ minijinja = "=2.24.0"
 fluent-bundle = "=0.16.0"
 unic-langid = "0.9"
 zip = { version = "=9.9.0", default-features = false, features = ["deflate-flate2-zlib-rs"] }
+cssparser = "=0.38.0"
 roxmltree = "=0.21.1"
 scraper = { version = "=0.29.0", default-features = false, features = ["deterministic"] }
 base64 = "0.22"

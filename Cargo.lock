@@ -9,6 +9,7 @@ dependencies = [
  "avif-decode",
  "base64 0.22.1",
  "cookie",
+ "cssparser",
  "fast_image_resize",
  "flate2",
  "fluent-bundle",

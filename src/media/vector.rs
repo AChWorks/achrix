@@ -68,38 +68,79 @@ fn fragment(v: &str) -> bool {
                 .all(|c| c.is_alphanumeric() || matches!(c, '-' | '_' | '.' | ':'))
     })
 }
-fn local_style(v: &str) -> bool {
-    let folded = v.to_ascii_lowercase();
-    if [
-        "@",
-        "\\",
-        "/*",
-        "animation",
-        "transition",
-        "image-set(",
-        "image(",
-        "src(",
-        "expression(",
-        "javascript:",
-        "-moz-binding",
-    ]
-    .iter()
-    .any(|x| folded.contains(x))
-    {
-        return false;
-    }
-    let mut rest = folded.as_str();
-    while let Some((_, tail)) = rest.split_once("url(") {
-        let Some((target, remain)) = tail.split_once(')') else {
-            return false;
+// Examine CSS tokens, including escapes. Quoted labels, classes and paint
+// server IDs can legitimately contain words such as "animation". Restarting
+// the parser at the next token walks nested groups without recursive descent.
+fn local_style(mut css: &str, references_attributes: &mut bool) -> bool {
+    use cssparser::{Parser, Token};
+    loop {
+        let mut parser = Parser::new(css);
+        let Ok(token) = parser.next() else {
+            return true;
         };
-        if !fragment(target.trim().trim_matches(['\'', '"'])) {
-            return false;
+        match token {
+            Token::Ident(name) => {
+                let name = name.to_ascii_lowercase();
+                let property = name.strip_prefix("-webkit-").unwrap_or(&name);
+                if (matches!(
+                    property,
+                    "animation" | "transition" | "-moz-binding" | "behavior"
+                ) || property.starts_with("animation-")
+                    || property.starts_with("transition-"))
+                    && parser.try_parse(|p| p.expect_colon()).is_ok()
+                {
+                    return false;
+                }
+            }
+            Token::AtKeyword(name)
+                if !matches!(
+                    name.to_ascii_lowercase().as_str(),
+                    "media" | "supports" | "layer" | "container" | "scope"
+                ) =>
+            {
+                return false;
+            }
+            Token::UnquotedUrl(url) if !fragment(url) => return false,
+            Token::BadUrl(_) | Token::BadString(_) => return false,
+            Token::SquareBracketBlock => *references_attributes = true,
+            Token::Function(name) => match name.to_ascii_lowercase().as_str() {
+                "url" => {
+                    let local: std::result::Result<bool, cssparser::ParseError<()>> =
+                        parser.parse_nested_block(|value| Ok(fragment(value.expect_string()?)));
+                    if !matches!(local, Ok(true)) {
+                        return false;
+                    }
+                }
+                "attr" | "has" => *references_attributes = true,
+                "src" | "image" | "image-set" | "-webkit-image-set" | "expression" | "paint" => {
+                    return false;
+                }
+                _ => {}
+            },
+            _ => {}
         }
-        rest = remain;
+        css = &css[parser.position().byte_index()..];
     }
-    true
 }
+
+fn presentation(name: &str) -> bool {
+    matches!(
+        name,
+        "style"
+            | "fill"
+            | "stroke"
+            | "mask"
+            | "clip-path"
+            | "filter"
+            | "cursor"
+            | "marker"
+            | "marker-start"
+            | "marker-mid"
+            | "marker-end"
+            | "color-profile"
+    )
+}
+
 fn escape(s: &str, out: &mut String) {
     for c in s.chars() {
         match c {
@@ -176,6 +217,8 @@ fn sanitized(data: &str) -> Result<(String, ImageInfo)> {
     }
     let info = dimensions(root)?;
     let mut out = String::new();
+    let mut stripped = false;
+    let mut references_attributes = false;
     let mut stack = vec![(root, true)];
     while let Some((n, open)) = stack.pop() {
         if !open {
@@ -184,7 +227,12 @@ fn sanitized(data: &str) -> Result<(String, ImageInfo)> {
             out.push('>');
         } else if n.is_text() {
             escape(n.text().unwrap_or_default(), &mut out);
-        } else if n.is_element() && !n.has_tag_name((SVG, "metadata")) {
+        } else if n.has_tag_name((SVG, "metadata")) {
+            // Preserve sibling indices for selectors such as :nth-child.
+            // Content and attributes are private, including foreign namespaces.
+            out.push_str("<metadata/>");
+            stripped = true;
+        } else if n.is_element() {
             let tag = n.tag_name();
             if tag.namespace() != Some(SVG) || !element(tag.name()) {
                 return Err(UNSAFE.into());
@@ -204,13 +252,18 @@ fn sanitized(data: &str) -> Result<(String, ImageInfo)> {
                     _ => return Err(UNSAFE.into()),
                 };
                 let normalized = name.to_ascii_lowercase();
+                if normalized.starts_with("data-") {
+                    stripped = true;
+                    continue;
+                }
                 if normalized.starts_with("on")
                     || matches!(
                         normalized.as_str(),
                         "src" | "base" | "target" | "externalresourcesrequired"
                     )
                     || (normalized == "href" && !fragment(value))
-                    || !local_style(value)
+                    || (presentation(&normalized)
+                        && !local_style(value, &mut references_attributes))
                 {
                     return Err(UNSAFE.into());
                 }
@@ -232,7 +285,7 @@ fn sanitized(data: &str) -> Result<(String, ImageInfo)> {
                     .filter(|c| c.is_text())
                     .filter_map(|c| c.text())
                     .collect::<String>();
-                if !local_style(&css) {
+                if !local_style(&css, &mut references_attributes) {
                     return Err(UNSAFE.into());
                 }
                 escape(&css, &mut out);
@@ -240,6 +293,10 @@ fn sanitized(data: &str) -> Result<(String, ImageInfo)> {
                 stack.extend(n.children().rev().map(|c| (c, true)));
             }
         }
+    }
+    if stripped && references_attributes {
+        // Metadata-dependent selectors could change the picture.
+        return Err(UNSAFE.into());
     }
     Ok((out, info))
 }
@@ -262,8 +319,27 @@ mod tests {
     }
 
     #[test]
+    fn labels_and_fragment_names_are_not_css_declarations() {
+        let (clean,_)=sanitized(r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 10 10">
+          <style>.transition-logo {fill:url('#animation-blue')}</style>
+          <defs><linearGradient id="animation-blue"/></defs>
+          <rect id="animation-logo" class="transition-logo" aria-label="Design @ A" width="10" height="10" data-private-note="draft123"/>
+        </svg>"##).unwrap();
+        assert!(
+            clean.contains("animation-logo")
+                && clean.contains("transition-logo")
+                && clean.contains("Design @ A")
+        );
+        assert!(!clean.contains("draft123"));
+    }
+
+    #[test]
     fn active_animated_or_external_svg_remains_private() {
         for child in [
+            r#"<style>[data-v]{fill:red}</style><rect data-v="private"/>"#,
+            r#"<path style="anim\61 tion-name:pulse"/>"#,
+            r#"<g style="fill:u\72l('https://example.org')"/>"#,
+            r#"<path style="transition-property:fill"/>"#,
             r#"<script/>"#,
             r#"<image href="https://example.org/a.png"/>"#,
             r#"<use href="https://example.org/a.svg#x"/>"#,
@@ -279,7 +355,8 @@ mod tests {
                 sanitized(&format!(
                     r#"<svg xmlns="{SVG}" viewBox="0 0 1 1">{child}</svg>"#
                 ))
-                .is_err()
+                .is_err(),
+                "{child}"
             );
         }
     }
