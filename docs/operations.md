@@ -286,6 +286,8 @@ Scheduling and zone changes require publication authority. If the grant expires 
 | `connections:own` | `connections_list`, `connection_disconnect` | Inspect and revoke your own grants. |
 | `connections:manage` | `connection_settings`, `connections_enable`, `client_register`, `client_unregister` | Site and Control enrollment. Confirm disabling or removal. |
 | `operations:read` | `operations_status` | Inspect health, available tasks and host receipts. |
+| `inventory:read` | `site_inventory`, `site_observation` | Control groups, active destinations and per-site observations. |
+| `inventory:manage` | `site_group_save` | Organize active sites into shared Control groups. The response includes the resulting groups. |
 | `operations:run` | `host_operation_review`, `host_operation_apply` | Use the existing local enrollment and exact review for the same task and operation. |
 
 For Control-level administration prefix the listed `accounts_*` (list, create local and set grants), session policy and connection management names with `control_`. Use the plain input for those Control-level calls, shared identities, your profile and your own connections. Use the selected-site wrapper for site work, including linked membership and recovery. Keep passwords, private previews, tokens and downloaded originals out of prompts and logs. Use a client with protected credential input for password-bearing operations.
@@ -347,6 +349,20 @@ Select the account picture in the header or Overview to choose a preset or a pho
 - Control uses `storage/avatars/control/<account-id>`. Include persistent storage in protected installation backups. Control pictures stay with the installation.
 
 **Retained #218 preview only.** Before changing that preview, stop writers and preserve the original installation storage, site roots and matching database backup. For each original site, match its UUID in the protected topology to the site's `.achrix-site-owner` marker and confirm the accounts still belong to that database. Copy the contents of `storage/avatars/site:<UUID>` into a new private `avatars` directory under that site's private root as the runtime user. Copy only regular numeric account files, preserving private permissions. Stop on links, a mismatched identity or an existing destination. Compare names and hashes, then verify account pictures and an independent capture/restore before retiring the protected copy. An earlier site bundle alone cannot recover these files. For rollback before reopening writes, restore the matching preview and retained snapshot together.
+
+#### Control site inventory
+
+Open **Sites** in Control. Search public and management addresses or group names, filter by group and site status, or change the sort order. Persian search accepts Arabic letter variants and words with or without a half-space. A site may belong to several groups. **Add group** and **Edit group** manage labels and membership for the installation. Removing a group preserves the sites and all grants. The single-site panel is unchanged.
+
+Only the visible page requests site summaries. **Details** requests the active Theme, application build, logical Media size and direct connection count. **Refresh** retries observations. The checked time belongs to the displayed sample. An interrupted refresh can leave a dated result with a warning. Missing data is distinct from zero. One unavailable site does not block other results.
+
+- Last publication records the last confirmed generation activation. Pending changes count content selected for a different publication outcome. A saved draft alone does not count. Schedule errors count entries needing attention in Control.
+- Media bytes include retained source revisions and representations, including shared bytes attributed to this site. This is logical usage. Unexpired direct grants include renewable access on the current site resource. They do not measure online users.
+- The current host status does not report verified installation backup times or current certificate validation. These fields remain unavailable. A transfer archive and an HTTPS address alone cannot establish either fact.
+
+The two Control-only inventory scopes require consent. Renewing an older grant preserves its permission set. Existing `sites_list` discovery remains available. With `inventory:read`, call `site_inventory` with optional `search`, `group_id`, `sort` (`public`, `management` or `status`) and `descending`. Network access exposes active targets only. Call `site_observation` with the exact `site_id` and optional `details: true`. These operations accept their inputs directly.
+
+With `inventory:manage`, pass `site_group_save` the group UUID in `id`, the previous `expected` group and the desired `group`. Each group contains `id`, `name` and `site_ids`. Use a fresh UUID and explicit null for `expected` on creation. For deletion pass the exact previous group and explicit null for `group`. Retrying an already applied state returns the current list. On conflict refresh before editing. Inactive memberships are preserved on delegated edits. To confirm deletion of a group containing inactive sites, use Control where all members are visible.
 
 ### Installed interface languages
 

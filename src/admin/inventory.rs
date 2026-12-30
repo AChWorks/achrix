@@ -71,6 +71,10 @@ pub(crate) struct Inspect {
     details: bool,
 }
 
+fn nullable_group(generator: &mut schemars::SchemaGenerator) -> schemars::Schema {
+    generator.subschema_for::<Option<Group>>()
+}
+
 // A missing field must never become an implicit deletion.
 #[derive(Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
@@ -78,11 +82,11 @@ pub(crate) struct Change {
     id: String,
     /// Exact prior group, or null for creation.
     #[serde(deserialize_with = "Deserialize::deserialize")]
-    #[schemars(required, with = "Option<Group>")]
+    #[schemars(schema_with = "nullable_group")]
     expected: Option<Group>,
     /// Desired group, or explicit null to delete.
     #[serde(deserialize_with = "Deserialize::deserialize")]
-    #[schemars(required, with = "Option<Group>")]
+    #[schemars(schema_with = "nullable_group")]
     group: Option<Group>,
 }
 
@@ -108,7 +112,7 @@ async fn groups(conn: &db::Connection, active_only: bool) -> Result<Groups> {
         "SELECT g.id::text AS id,g.name,s.id::text AS site_id
         FROM site_groups g LEFT JOIN site_group_members m ON m.group_id=g.id
         LEFT JOIN sites s ON s.id=m.site_id AND (NOT {active_only} OR s.enabled)
-        ORDER BY g.name_key,g.id,s.id"
+        ORDER BY g.name,g.id,s.id"
     )
     .select_as()
     .await?;
@@ -221,36 +225,47 @@ pub(crate) async fn save(actor: &Principal, change: Change) -> Result<Groups> {
 async fn change_groups(actor: &Principal, mut change: Change, active_only: bool) -> Result<Groups> {
     authorize(actor, SiteCapability::ManageInventory).await?;
     change.normalize()?;
-    crate::sites::data::Data::registered(Scope::Control).await?.transaction(async |conn,tx| {
-        authorize(actor,SiteCapability::ManageInventory).await?;
-        let before=groups(conn,active_only).await?;
-        let key=&change.id;
-        let current=before.groups.iter().find(|g|g.id==*key);
+    let control = crate::sites::data::Data::registered(Scope::Control).await?;
+    control.transaction(async |conn, tx| {
+        authorize(actor, SiteCapability::ManageInventory).await?;
+        let before = groups(conn, active_only).await?;
+        let key = &change.id;
+        let current = before.groups.iter().find(|g| g.id == *key);
         // A retry after a lost acknowledgement can safely observe the desired state.
-        if current==change.group.as_ref(){return Ok(before);}
-        if current!=change.expected.as_ref(){return Err(laravel::abort(409));}
-        if let Some(next)=&change.group {
-            let name=&next.name;
-            let folded=fold(name);
-            if before.groups.iter().any(|g|g.id!=*key&&fold(&g.name)==folded){return Err(laravel::abort(422));}
-            let ids=&next.site_ids;
-            let valid=db::query!(tx,"SELECT count(*) FROM sites WHERE (NOT {active_only} OR enabled)
+        if current == change.group.as_ref() {
+            return Ok(before);
+        }
+        if current != change.expected.as_ref() {
+            return Err(laravel::abort(409));
+        }
+        if let Some(next) = &change.group {
+            let name = &next.name;
+            // Only exact matches conflict. Distinct names may share a search key.
+            if before.groups.iter().any(|g| g.id != *key && g.name == *name) {
+                return Err(laravel::abort(422));
+            }
+            let ids = &next.site_ids;
+            let valid = db::query!(tx, "SELECT count(*) FROM sites WHERE (NOT {active_only} OR enabled)
                 AND id IN (SELECT value::uuid FROM jsonb_array_elements_text({ids}::jsonb))").scalar::<i64>().await?;
-            if valid!=Some(ids.len() as i64){return Err(laravel::abort(404));}
-            db::query!(tx,"INSERT INTO site_groups(id,name,name_key) VALUES({key}::uuid,{name},{folded})
-                ON CONFLICT(id) DO UPDATE SET name=excluded.name,name_key=excluded.name_key").statement().await?;
-            db::query!(tx,"DELETE FROM site_group_members m USING sites s WHERE m.site_id=s.id AND m.group_id={key}::uuid
+            if valid != Some(ids.len() as i64) {
+                return Err(laravel::abort(404));
+            }
+            db::query!(tx, "INSERT INTO site_groups(id,name) VALUES({key}::uuid,{name})
+                ON CONFLICT(id) DO UPDATE SET name=excluded.name").statement().await?;
+            db::query!(tx, "DELETE FROM site_group_members m USING sites s WHERE m.site_id=s.id AND m.group_id={key}::uuid
                 AND (NOT {active_only} OR s.enabled) AND m.site_id NOT IN (SELECT value::uuid FROM jsonb_array_elements_text({ids}::jsonb))").statement().await?;
-            db::query!(tx,"INSERT INTO site_group_members(group_id,site_id)
+            db::query!(tx, "INSERT INTO site_group_members(group_id,site_id)
                 SELECT {key}::uuid,value::uuid FROM jsonb_array_elements_text({ids}::jsonb) ON CONFLICT DO NOTHING").statement().await?;
         } else {
             // A delegated caller cannot confirm deletion of members missing from its view.
-            if active_only && db::query!(tx,"SELECT EXISTS(SELECT 1 FROM site_group_members m JOIN sites s ON m.site_id=s.id WHERE m.group_id={key}::uuid AND NOT s.enabled)").scalar::<bool>().await?==Some(true){
+            if active_only && db::query!(tx, "SELECT EXISTS(SELECT 1 FROM site_group_members m
+                JOIN sites s ON m.site_id=s.id WHERE m.group_id={key}::uuid AND NOT s.enabled)")
+                .scalar::<bool>().await? == Some(true) {
                 return Err(laravel::abort(409));
             }
-            db::query!(tx,"DELETE FROM site_groups WHERE id={key}::uuid").statement().await?;
+            db::query!(tx, "DELETE FROM site_groups WHERE id={key}::uuid").statement().await?;
         }
-        groups(conn,active_only).await
+        groups(conn, active_only).await
     }).await
 }
 
@@ -275,4 +290,26 @@ pub(super) async fn get(actor: &Principal, action: &str, q: &Selection) -> Resul
 pub(super) async fn post(actor: &Principal, request: &Request) -> Result<Response> {
     let change = super::editorial::payload(request).await?;
     Ok(private(change_groups(actor, change, false).await?))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn nullable_group_keys_are_required_in_schema_and_on_the_wire() {
+        let schema = serde_json::to_value(schemars::schema_for!(Change)).unwrap();
+        for key in ["expected", "group"] {
+            assert!(
+                schema["required"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|v| v == key)
+            );
+            assert!(schema["properties"][key].to_string().contains("null"));
+            let mut missing = serde_json::json!({"id":"test","expected":null,"group":null});
+            missing.as_object_mut().unwrap().remove(key);
+            assert!(serde_json::from_value::<Change>(missing).is_err());
+        }
+    }
 }
