@@ -413,6 +413,18 @@ pub(super) async fn root(
         .assert_status(409);
         assert_eq!(tree.active()?, previous);
     }
+    // Selecting built-ins does not move the draft head. Leave a usable
+    // draft for later browser journeys instead of the rejected missing target.
+    let restored_draft = Uuid::new_v4().to_string();
+    save(
+        app,
+        session,
+        A,
+        &restored_draft,
+        parent,
+        initial["settings"].clone(),
+    )
+    .await;
     select(app, session, A, Value::Null).await;
     apply(app, session, A).await;
     assert_eq!(
