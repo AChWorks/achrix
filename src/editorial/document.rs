@@ -50,9 +50,28 @@ struct DirAttrs {
 struct DocumentAttrs {
     dir: Option<Direction>,
     byline: Option<String>,
+    /// Optional per-item discovery metadata. Omitted and blank values use automatic defaults.
+    seo: Option<Box<SeoAttrs>>,
     featured_image: Option<MediaAttrs>,
     /// Pages only. Leave unset for a post.
     page_template: Option<String>,
+}
+
+#[derive(JsonSchema, Debug, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct SeoAttrs {
+    /// Document title for search and social cards. Does not replace the visible heading.
+    title: Option<String>,
+    /// Falls back to the revision description, then the first nonempty paragraph.
+    description: Option<String>,
+    /// HTTP(S) URL or URL relative to the published page, without credentials.
+    /// Does not change the route, the base for other links or publication identity.
+    #[schemars(extend("x-allowed-schemes" = ["http","https"]))]
+    canonical: Option<String>,
+    /// Request no indexing of this page in addition to any site-wide directives.
+    noindex: Option<bool>,
+    /// Exact prepared image. Defaults to the featured image or first image in the body.
+    social_image: Option<MediaAttrs>,
 }
 
 #[derive(JsonSchema, Debug, Deserialize)]
@@ -408,7 +427,19 @@ enum Context {
 }
 
 #[derive(Default, Debug, PartialEq)]
+pub(crate) struct Metadata {
+    pub title: Option<String>,
+    pub description: Option<String>,
+    pub excerpt: Option<String>,
+    pub canonical: Option<Url>,
+    pub noindex: bool,
+    pub image: Option<(String, String)>,
+}
+
+#[derive(Default, Debug, PartialEq)]
 pub(crate) struct Rendered {
+    pub seo: Metadata,
+    pub breadcrumbs: Vec<(String, String)>,
     pub content: String,
     pub byline: Option<String>,
     pub featured: String,
@@ -466,6 +497,23 @@ impl Node {
                 }
             }
         }
+    }
+
+    fn first_image(&self) -> Option<&MediaAttrs> {
+        match self {
+            Self::MediaReference { attrs } => Some(attrs),
+            _ => self.children().iter().find_map(Self::first_image),
+        }
+    }
+
+    fn excerpt(&self) -> Option<String> {
+        if let Self::Paragraph { .. } = self {
+            let mut text = String::new();
+            self.append_text(&mut text);
+            let text = text.split_whitespace().collect::<Vec<_>>().join(" ");
+            return (!text.is_empty()).then_some(text);
+        }
+        self.children().iter().find_map(Self::excerpt)
     }
 
     fn collect_headings(&self, titles: &mut Vec<String>) {
@@ -539,6 +587,37 @@ impl Document {
     pub(crate) fn template(&self) -> Option<&str> {
         self.attrs().page_template.as_deref()
     }
+    fn metadata(
+        &self,
+        base: &Url,
+        mut resolve: impl FnMut(&MediaRef) -> Option<String>,
+    ) -> R<Metadata> {
+        let attrs = self.attrs();
+        let seo = attrs.seo.as_deref();
+        let image = seo
+            .and_then(|s| s.social_image.as_ref())
+            .or(attrs.featured_image.as_ref())
+            .or_else(|| self.root.first_image());
+        let image = if let Some(image) = image {
+            let url = resolve(&reference(image)?).ok_or(DocumentError::MissingRepresentation)?;
+            Some((image_url(base, &url)?.into(), image.alt.clone()))
+        } else {
+            None
+        };
+        let description = nonempty(seo.and_then(|s| s.description.as_deref())).map(str::to_owned);
+        Ok(Metadata {
+            title: nonempty(seo.and_then(|s| s.title.as_deref())).map(str::to_owned),
+            excerpt: if description.is_none() {
+                self.root.excerpt()
+            } else {
+                None
+            },
+            description,
+            noindex: seo.and_then(|s| s.noindex).unwrap_or(false),
+            canonical: preferred_url(base, seo.and_then(|s| s.canonical.as_deref()))?,
+            image,
+        })
+    }
     /// Both preview and publication use this renderer, with an owning
     /// operation resolving the exact authorized representation URL.
     pub(crate) fn render(
@@ -546,12 +625,10 @@ impl Document {
         canonical: &Url,
         mut resolve: impl FnMut(&MediaRef) -> Option<String>,
     ) -> R<Rendered> {
-        self.render_images(canonical, |reference, alt| {
+        let seo = self.metadata(canonical, &mut resolve)?;
+        self.render_images(canonical, seo, |reference, alt| {
             let url = resolve(reference).ok_or(DocumentError::MissingRepresentation)?;
-            let url = link_url(canonical, &url)?;
-            if !matches!(url.scheme(), "http" | "https") {
-                return Err(DocumentError::InvalidReference);
-            }
+            let url = image_url(canonical, &url)?;
             let mut img = String::from("<img");
             attribute(&mut img, "src", url.as_str());
             attribute(&mut img, "alt", alt);
@@ -568,7 +645,10 @@ impl Document {
     ) -> R<(Rendered, Option<Thumbnail>)> {
         let mut priority = true;
         let mut thumbnail = None;
-        let rendered = self.render_images(canonical, |reference, alt| {
+        let seo = self.metadata(canonical, |reference| {
+            images.get(reference).map(|p| p.fallback.url.clone())
+        })?;
+        let rendered = self.render_images(canonical, seo, |reference, alt| {
             let picture = images
                 .get(reference)
                 .ok_or(DocumentError::MissingRepresentation)?;
@@ -590,10 +670,12 @@ impl Document {
     fn render_images(
         &self,
         canonical: &Url,
+        seo: Metadata,
         mut resolve: impl FnMut(&MediaRef, &str) -> R<String>,
     ) -> R<Rendered> {
         let attrs = self.attrs();
         let mut html = Rendered {
+            seo,
             byline: attrs
                 .byline
                 .as_deref()
@@ -622,6 +704,32 @@ impl Document {
         )?;
         Ok(html)
     }
+}
+
+fn nonempty(value: Option<&str>) -> Option<&str> {
+    value.map(str::trim).filter(|text| !text.is_empty())
+}
+
+fn image_url(base: &Url, href: &str) -> R<Url> {
+    let url = link_url(base, href)?;
+    if !matches!(url.scheme(), "http" | "https") {
+        return Err(DocumentError::InvalidReference);
+    }
+    Ok(url)
+}
+
+fn preferred_url(base: &Url, value: Option<&str>) -> R<Option<Url>> {
+    let Some(href) = nonempty(value) else {
+        return Ok(None);
+    };
+    let url = link_url(base, href)?;
+    if !matches!(url.scheme(), "http" | "https")
+        || !url.username().is_empty()
+        || url.password().is_some()
+    {
+        return Err(DocumentError::InvalidLink);
+    }
+    Ok(Some(url))
 }
 
 fn text_valid(value: &str) -> bool {
@@ -709,6 +817,24 @@ fn validate(node: &Node, context: Context, references: &mut BTreeSet<MediaRef>) 
                 .any(|s| !text_valid(s))
             {
                 return Err(invalid);
+            }
+            if let Some(seo) = &attrs.seo {
+                if seo
+                    .title
+                    .iter()
+                    .chain(&seo.description)
+                    .chain(&seo.canonical)
+                    .any(|s| !text_valid(s))
+                {
+                    return Err(invalid);
+                }
+                preferred_url(
+                    &Url::parse("https://document.invalid/").expect("constant URL"),
+                    seo.canonical.as_deref(),
+                )?;
+                if let Some(image) = &seo.social_image {
+                    references.insert(reference(image)?);
+                }
             }
             if let Some(image) = &attrs.featured_image {
                 references.insert(reference(image)?);
@@ -1075,6 +1201,42 @@ fn render_node(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn seo_defaults_and_validation() {
+        let mut value = json!({"type":"doc","attrs":{"seo":{"canonical":"../original","title":"  "}},
+            "content":[{"type":"paragraph"},{"type":"blockquote","content":[
+                {"type":"paragraph","content":[{"type":"text","text":"پیا"},{"type":"text","text":"م","marks":[{"type":"bold"}]},{"type":"hardBreak"},{"type":"text","text":"   Source "}]}
+            ]},{"type":"mediaReference","attrs":{"mediaId":"10000000-0000-4000-8000-000000000001","sourceRevision":"10000000-0000-4000-8000-000000000002","alt":"تصویر"}}]});
+        let url = Url::parse("https://example.test/guide/site").unwrap();
+        let document = Document::parse(1, &value).unwrap();
+        let metadata = document
+            .render(&url, |_| Some("/photo.jpg".into()))
+            .unwrap()
+            .seo;
+        assert_eq!(metadata.title, None);
+        assert_eq!(metadata.excerpt.as_deref(), Some("پیام Source"));
+        assert_eq!(
+            metadata.canonical.unwrap().as_str(),
+            "https://example.test/original"
+        );
+        assert_eq!(
+            metadata.image,
+            Some(("https://example.test/photo.jpg".into(), "تصویر".into()))
+        );
+        for invalid in [
+            json!({"canonical":"javascript:bad"}),
+            json!({"canonical":"https://u:p@example.test/"}),
+            json!({"canonical":"mailto:example@test.invalid"}),
+            json!({"title":"x\u{0}"}),
+            json!({"title":false}),
+            json!({"socialImage":{"mediaId":"invalid","sourceRevision":"invalid","alt":"Photo"}}),
+            json!({"unknown":true}),
+        ] {
+            value["attrs"]["seo"] = invalid;
+            assert!(Document::parse(1, &value).is_err());
+        }
+    }
+
     #[test]
     fn native_roundtrip_semantics_and_retained_unknowns() {
         let media = "10000000-0000-4000-8000-000000000004";
