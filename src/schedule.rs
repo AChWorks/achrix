@@ -98,6 +98,9 @@ macro_rules! entrypoints {
                 self.handle(actor,site).await
             }
         })+
+        pub(crate) fn is_operation(name: &str) -> bool {
+            matches!(name, $(stringify!($op))|+)
+        }
         pub(crate) async fn panel(actor:&Principal,site:Uuid,name:&str,input:Value)->Result<Value>{
             match name{
                 $(stringify!($op)=>{

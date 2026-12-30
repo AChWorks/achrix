@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MPL-2.0
 //! Bearer-only transports. Neither protocol can construct a browser identity.
+mod files;
 use crate::schedule as sched;
 use crate::{
     accounts::oauth::operations::*,
@@ -213,6 +214,22 @@ fn problem(error: laravel::Error) -> String {
 // Advice is allowlisted and never includes submitted content or internal errors.
 fn hint(code: &str) -> Option<&'static str> {
     Some(match code {
+        "invalid_file_reference" => "Supply the attachment file_id and a fresh HTTPS download_url.",
+        "outbound_invalid_url" => "Use an absolute HTTPS URL without credentials or a fragment.",
+        "outbound_disabled" => {
+            "Remote transfer is off. Use the existing local upload or base64 operation."
+        }
+        "outbound_destination_denied" => {
+            "Use a permitted HTTPS origin or upload the file directly."
+        }
+        "outbound_too_large" => "Check the operator's transfer budget or use direct upload.",
+        "outbound_redirect_denied" => "Supply the final HTTPS URL without a redirect.",
+        "outbound_dns_failed"
+        | "outbound_fetch_failed"
+        | "outbound_invalid_response"
+        | "outbound_timeout" => {
+            "Check the remote service and TLS. For an expired link, obtain a fresh URL for the same bytes."
+        }
         "invalid_schedule_time" => {
             "Use a future site-local minute YYYY-MM-DDTHH:mm in a listed time zone. Skip daylight-saving gaps."
         }
@@ -295,6 +312,7 @@ struct CapabilitiesRequest {}
 #[derive(JsonSchema, Serialize)]
 struct Capabilities {
     network: bool,
+    renewable: bool,
     scopes: Vec<&'static str>,
     /// Satisfies the baseline scopes. Specific inputs and targets can require more.
     operations: Vec<&'static str>,
@@ -304,13 +322,17 @@ impl CapabilitiesRequest {
     async fn execute(self, access: &Access) -> Result<Capabilities> {
         let network = access.owner().scope() == Scope::Control;
         let scopes = access.effective_scopes();
-        let operations = if network {
+        let mut operations = if network {
             Network::eligible(&scopes)
         } else {
             Bridge::eligible(&scopes)
         };
+        if !access.renewable {
+            operations.retain(|&name| !sched::is_operation(name));
+        }
         Ok(Capabilities {
             network,
+            renewable: access.renewable,
             scopes,
             operations,
         })
@@ -323,15 +345,33 @@ enum Effect {
     Create,
     Change,
     Publish,
+    File,
+    FileCreate,
+}
+impl Effect {
+    fn file(self) -> bool {
+        matches!(self, Self::File | Self::FileCreate)
+    }
+    fn available(self) -> bool {
+        !self.file() || crate::outbound::Purpose::File.enabled()
+    }
 }
 
 fn describe(tool: &mut rmcp::model::Tool, effect: Effect, required: &str) {
     tool.annotations = Some(
         rmcp::model::ToolAnnotations::default()
             .read_only(matches!(effect, Effect::Read))
-            .destructive(matches!(effect, Effect::Change | Effect::Publish))
-            .open_world(matches!(effect, Effect::Publish)),
+            .destructive(matches!(
+                effect,
+                Effect::Change | Effect::Publish | Effect::File
+            ))
+            .open_world(effect.file() || matches!(effect, Effect::Publish)),
     );
+    if effect.file() {
+        tool.meta
+            .get_or_insert_with(Default::default)
+            .insert("openai/fileParams".into(), json!(["file"]));
+    }
     let scopes: Vec<_> = required.split_ascii_whitespace().collect();
     tool.meta.get_or_insert_with(Default::default).insert(
         "securitySchemes".into(),
@@ -357,7 +397,7 @@ macro_rules! surface {
             }
             fn eligible(scopes:&[&str])->Vec<&'static str>{
                 let mut names=Vec::new();
-                $(if $required.split_ascii_whitespace().all(|s|scopes.contains(&s)){
+                $(if Effect::$effect.available() && $required.split_ascii_whitespace().all(|s|scopes.contains(&s)){
                     names.push(stringify!($name));
                 })+
                 names
@@ -453,7 +493,8 @@ macro_rules! operations {
         taxonomy_calls!{$($op($request)->$response;)+}
         operations!{$($rest)* $($op($request)->$response,$permission,$permissioneffect,$desc;)+}
     };
-    (owner { $($owner:ident($ownerin:ty)->$ownerout:ty,$ownerscope:literal,$ownerscopeeffect:ident,$ownerdesc:literal;)+ }
+    (files { $($file:ident($filein:ty)->$fileout:ty,$filescope:literal,$fileeffect:ident,$filedesc:literal;)+ }
+        owner { $($owner:ident($ownerin:ty)->$ownerout:ty,$ownerscope:literal,$ownerscopeeffect:ident,$ownerdesc:literal;)+ }
         direct { $($direct:ident($directin:ty)->$directout:ty,$directscope:literal,$directscopeeffect:ident,$directdesc:literal;)+ }
         control { $($control:ident($controlin:ty)->$controlout:ty,$controlscope:literal,$controlscopeeffect:ident,$controldesc:literal;)+ }
         network { $($network:ident($networkin:ty)->$networkout:ty,$networkscope:literal,$networkscopeeffect:ident,$networkdesc:literal;)+ }
@@ -468,6 +509,19 @@ macro_rules! operations {
             async fn execute(self,a:&Access)->Result<$output>{
                 let id=parse_id(&self.site_id).map_err(|_|laravel::abort(400))?;
                 self.input.run(a.target(Some(id))?).await
+            }
+        }
+        )+
+        $(
+        impl files::Direct<$filein> {
+            async fn execute(self,a:&Access)->Result<$fileout>{
+                self.input.run(a.target(None)?,self.file).await
+            }
+        }
+        impl files::Selected<$filein> {
+            async fn execute(self,a:&Access)->Result<$fileout>{
+                let id=parse_id(&self.site_id).map_err(|_|laravel::abort(400))?;
+                self.input.run(a.target(Some(id))?,self.file).await
             }
         }
         )+
@@ -493,12 +547,14 @@ macro_rules! operations {
             }
         })+
         surface!{Bridge,call,paths;
+            $($file(files::Direct<$filein>)->$fileout,$filescope,$fileeffect,$filedesc;)+
             connection_capabilities(CapabilitiesRequest)->Capabilities,"",Read,"Check current bearer scopes and baseline operations before planning work. Live target and input checks still apply.";
             $($owner($ownerin)->$ownerout,$ownerscope,$ownerscopeeffect,$ownerdesc;)+
             $($direct($directin)->$directout,$directscope,$directscopeeffect,$directdesc;)+
             $($name($input)->$output,$scope,$scopeeffect,$description;)+
         }
         surface!{Network,network_call,network_paths;
+            $($file(files::Selected<$filein>)->$fileout,$filescope,$fileeffect,$filedesc;)+
             connection_capabilities(CapabilitiesRequest)->Capabilities,"",Read,"Check current bearer scopes and baseline operations before planning work. Live target and input checks still apply.";
             $($owner($ownerin)->$ownerout,$ownerscope,$ownerscopeeffect,$ownerdesc;)+
             $($control($controlin)->$controlout,$controlscope,$controlscopeeffect,$controldesc;)+
@@ -524,6 +580,11 @@ operations! {
     taxonomy_publish_review(activation::Empty)->TaxonomyReview,"taxonomy:publish",Read,"Review all pending taxonomy changes for this site and obtain exact activation preconditions.";
     taxonomy_publish(activation::Publish)->publication::Applied,"taxonomy:publish",Publish,"Activate reviewed taxonomy changes only. Retry with identical operation ID and preconditions.";
     taxonomy_publish_receipt(activation::Lookup)->Receipt<publication::Applied>,"taxonomy:publish",Read,"Recover the result of a taxonomy activation by this connection.";
+    }
+    files {
+        media_upload_file(files::Original)->media::MediaItem,"media:manage",File,"Import a chat image into private Media. Send file and input at the top level. Use a fresh source UUID, query media_receipt before retry with a renewed URL.";
+        theme_asset_file(files::Asset)->model::AssetRef,"theme:author",FileCreate,"Store a chat attachment as a private Theme asset at input.path. Use the returned reference when saving. Does not publish.";
+        theme_import_file(files::Bundle)->themes::Saved,"theme:archive",File,"Import a trusted Theme ZIP attachment as an inactive revision. Keep the same revision and bytes on retry.";
     }
     owner {
         profile_view(remote::ProfileView)->remote::Profile,"profile:manage",Read,"Read the connected human account profile. Account grants do not override connection permissions.";
@@ -688,6 +749,14 @@ async fn credentials(owner: Scope, path: &str, mut request: Request) -> Result<R
             .filter(|s| !s.is_empty())
             .ok_or_else(|| laravel::abort(400))
     };
+    // This endpoint only supports public clients using PKCE. Do not
+    // silently treat credentials offered for a different method as "none".
+    if ["client_secret", "client_assertion", "client_assertion_type"]
+        .iter()
+        .any(|field| form.get(*field).is_some())
+    {
+        return Ok(error(400, "invalid_client"));
+    }
     if path == "/oauth/revoke" {
         oauth::revoke(owner, required("client_id")?, required("token")?).await?;
         return Ok(Response::new(""));
@@ -774,6 +843,7 @@ async fn dispatch(
         let document = match path {
             "issuer" => {
                 json!({"issuer":issuer,"authorization_endpoint":authorize,"token_endpoint":token_url,
+            "client_id_metadata_document_supported":crate::outbound::Purpose::Metadata.enabled(),
             "revocation_endpoint":format!("{issuer}/revoke"),"revocation_endpoint_auth_methods_supported":["none"],
             "response_types_supported":["code"],"grant_types_supported":["authorization_code","refresh_token"],"token_endpoint_auth_methods_supported":["none"],
             "scopes_supported":scopes,"code_challenge_methods_supported":["S256"],"authorization_response_iss_parameter_supported":true})

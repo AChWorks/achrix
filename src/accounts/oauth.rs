@@ -860,6 +860,7 @@ pub struct Access {
     actor: Principal,
     // Only for discovery. Authorization continues to resolve the live grant.
     bearer_scope: String,
+    pub(crate) renewable: bool,
 }
 
 #[derive(Serialize, schemars::JsonSchema)]
@@ -913,6 +914,7 @@ impl Access {
         Ok(Self {
             actor,
             bearer_scope: grant.scope,
+            renewable: grant.renewable,
         })
     }
 
