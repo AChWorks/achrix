@@ -45,6 +45,25 @@ function fileExists(path) {
     return true;
 }
 
+// If-None-Match uses weak comparison on GET and HEAD. Commas are valid
+// inside opaque tags. Only accept a complete list, never a matching prefix
+// of a malformed condition. A weak tag cannot satisfy If-Match or If-Range.
+function matches(condition, opaque) {
+    if (!condition) return false;
+    if (/^[ \t]*\*[ \t]*$/.test(condition)) return true;
+    const parts = condition.split('"');
+    if (parts.length % 2 === 0) return false;
+    let found = false;
+    for (let i = 1; i < parts.length; i += 2) {
+        const prefix = parts[i - 1];
+        if (i > 1 && !prefix.includes(',')) return false;
+        if (!/^[ \t,]*(?:W\/)?$/.test(prefix)) return false;
+        if (/[^\x21\x23-\x7e\x80-\xff]/.test(parts[i])) return false;
+        if (parts[i] === opaque) found = true;
+    }
+    return found && /^[ \t,]*$/.test(parts[parts.length - 1]);
+}
+
 function serve(r) {
     if (r.method !== 'GET' && r.method !== 'HEAD') {
         r.headersOut.Allow = 'GET, HEAD';
@@ -103,6 +122,23 @@ function serve(r) {
             throw new Error('Unexpected retained route payload');
         }
         if (!fileExists(path + '.' + type)) throw new Error('Selected publication key has no artifact');
+        // The immutable root identifies the bytes. The verified record
+        // binds the route, MIME type and SVG policy. Identity and gzip
+        // are semantically equivalent, not interchangeable byte ranges.
+        const opaque = crypto.createHash('sha256').update(selected).update(retained).digest('hex');
+        r.headersOut.ETag = 'W/"' + opaque + '"';
+        const match = r.headersIn['If-Match'];
+        // Defer competing preconditions to the native static handler.
+        if ((match === undefined || match === '*') && r.headersIn['If-Unmodified-Since'] === undefined &&
+            matches(r.headersIn['If-None-Match'], opaque)) {
+            // No Content-Length is preferable to the length of an empty
+            // body. A 304 describes the selected 200, including its policy.
+            r.status = 304;
+            r.headersOut.Vary = 'Accept-Encoding';
+            if (type === 'svg') r.headersOut['Content-Security-Policy'] = r.variables.achrix_csp;
+            r.sendHeader();
+            return r.finish();
+        }
         r.variables.achrix_file = relative + '.' + type;
         return r.internalRedirect('@achrix_static');
     } catch (error) {
