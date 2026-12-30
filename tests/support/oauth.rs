@@ -57,6 +57,19 @@ async fn verify_renewal(owner: &Principal, request: &Authorization) -> Result<()
     let conn = db::connection("control")?;
     let first = exchange(scope, &approved(owner, request).await?).await?;
     let id = connections(owner).await?[0].id.clone();
+    // An issued bearer always has its own explicit scope. Missing or empty
+    // scope must never imply the entire account consent.
+    for missing in [None, Some("")] {
+        assert!(
+            db::query!(
+                conn,
+                "UPDATE oauth_connections SET access_scope={missing} WHERE id={id}::uuid"
+            )
+            .statement()
+            .await
+            .is_err()
+        );
+    }
     let stale = Access::authenticate(scope, Channel::Mcp, &first.access_token).await?;
     assert!(refresh(site(B), &renewal(&first)).await.is_err());
     db::query!(

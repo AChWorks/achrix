@@ -167,7 +167,7 @@ async function test(browser,network){
       base64:await page.evaluate(()=>document.createElement('canvas').toDataURL('image/png').split(',')[1])}
     const server=await get('/.well-known/oauth-authorization-server'+prefix+'/oauth')
     await require('./cimd.cjs')({connect,request,callback,network,server,page,argsFor})
-    await require('./chat_files.cjs')({client,tools,request,call,site_id,original,connect,base,client_id})
+    await require('./chat_files.cjs')({client,tools,request,call,site_id,original,connect,base,client_id,page})
     const media=await call('media_upload',original)
     assert.equal(media.source_id,original.source_id)
     assert.equal(media.width,300)

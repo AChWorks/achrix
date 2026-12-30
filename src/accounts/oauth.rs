@@ -885,7 +885,7 @@ async fn lookup(owner: Scope, proof: &Proof) -> Result<Grant> {
     let grant: Grant = db::query!(
         control_connection().await?,
         "SELECT g.id::text AS connection_id,g.renewable,g.account_id,g.identity_digest,c.registration::text AS registration,g.resource,
-         CASE WHEN {id}::uuid IS NULL THEN COALESCE(g.access_scope,g.scope) ELSE g.scope END AS scope
+         CASE WHEN {id}::uuid IS NULL THEN g.access_scope ELSE g.scope END AS scope
         FROM oauth_connections g JOIN oauth_clients c USING(owner_key,client_id) JOIN oauth_owners o USING(owner_key) LEFT JOIN sites s ON s.id=o.site_id
         WHERE o.owner_key={key} AND o.enabled AND g.token_digest IS NOT NULL
         AND (g.id={id}::uuid OR (g.token_digest={token} AND g.expires_at>clock_timestamp()))
