@@ -605,7 +605,7 @@ async function checkLinkedBrowser(page, context, a, b, control) {
     check((await page.locator("header").first().innerText()).includes(shared),"New target after logout");
     await page.goto(control);
     await login(control,"owner","synthetic-control-password","local");
-    const selected=page.locator("div.py-4").filter({has:page.getByText(b,{exact:true})});
+    const selected=page.locator("article[data-site]").filter({has:page.getByText(b,{exact:true})});
     await selected.getByRole("link",{name:"Open",exact:true}).click();
     await page.getByRole("button",{name:"Recover account",exact:true}).waitFor();
     await page.getByRole("button",{name:"Recover account",exact:true}).click();
