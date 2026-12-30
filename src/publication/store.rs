@@ -910,6 +910,20 @@ fn verify_route(site: Uuid, claims: &OriginClaims, path: &str) -> Result<()> {
     }
     Ok(())
 }
+const SITEMAP_PATH: &str = "/sitemap.xml";
+
+/// Both routes are required even before the first publication, including
+/// a Gone sitemap on a noindex site.
+pub(crate) fn verify_required_routes(
+    site: Uuid,
+    binding: &Binding,
+    claims: &OriginClaims,
+) -> Result<()> {
+    for local in ["/", SITEMAP_PATH] {
+        verify_route(site, claims, &path_at(binding, local))?;
+    }
+    Ok(())
+}
 fn path_at(binding: &Binding, local: &str) -> String {
     if binding.base_path() == "/" {
         local.to_owned()
@@ -1603,7 +1617,7 @@ async fn plan(
     }
     index.push_str("</sitemapindex>");
     plan.add(
-        path_at(&binding, "/sitemap.xml"),
+        path_at(&binding, SITEMAP_PATH),
         "generated:sitemap".into(),
         if settings.discovery.noindex {
             Artifact::Gone

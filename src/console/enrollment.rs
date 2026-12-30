@@ -74,7 +74,7 @@ async fn execute(intent: Intent) -> Result<String> {
         }
         inventory.retain(|s| s.id != q.site_id);
     }
-    catalog::validate_claim(
+    let proposed = catalog::proposed_registration(
         topology,
         &q.site_id,
         &public,
@@ -83,10 +83,38 @@ async fn execute(intent: Intent) -> Result<String> {
         &inventory,
     )
     .map_err(|_| conflict())?;
-    let origins = [public.origin(), management.origin()]
-        .into_iter()
-        .map(|origin| OriginClaims::from_inventory(topology, origin, &inventory)?.identity())
-        .collect::<Result<Vec<_>>>()?;
+    let mut origins = Vec::new();
+    let mut affected = vec![public.origin()];
+    if management.origin() != public.origin() {
+        affected.push(management.origin());
+    }
+    for origin in affected {
+        let before = OriginClaims::from_inventory(topology, origin, &inventory)?;
+        let after = OriginClaims::from_inventory(topology, origin, &proposed)?;
+        if !before.preserves_discovery(&after, Scope::Site(site))? {
+            return Err(conflict());
+        }
+        for item in proposed
+            .iter()
+            .filter(|s| s.enabled && s.public_origin == origin)
+        {
+            let parent = item.public_binding()?;
+            let id = parse_id(&item.id)?;
+            if id != site
+                && ![&public, &management]
+                    .iter()
+                    .any(|b| b.origin() == origin && parent.owns(b.base_path()))
+            {
+                continue;
+            }
+            if topology.site(id)?.publication_root.is_some()
+                && (id == site || store::verify_required_routes(id, &parent, &before).is_ok())
+            {
+                store::verify_required_routes(id, &parent, &after).map_err(|_| conflict())?;
+            }
+        }
+        origins.push(before.identity()?);
+    }
     let pool = topology.site_data_pool(site)?;
     let control = db::connection("control")?;
     catalog::verify_pool_available(&control, topology, pool, site)
@@ -111,7 +139,7 @@ async fn execute(intent: Intent) -> Result<String> {
         .instance;
     private_root::inspect(topology, site)?;
     private_root::inspect_publication(topology, site)?;
-    let media = placement::target(topology, site).await?;
+    let media = placement::registration_target(topology, site).await?;
     if media.pool != topology.proposed_media_pool(site)? {
         return Err(conflict());
     }
@@ -175,12 +203,15 @@ async fn protect_routes(
     applying: bool,
 ) -> Result<Vec<store::FileMutation>> {
     let mut locks = Vec::new();
-    for old in topology.control_management().cloned().into_iter().chain(
-        sites
-            .iter()
-            .map(|s| s.management_binding())
-            .collect::<Result<Vec<_>>>()?,
-    ) {
+    for old in std::iter::once(new[1].clone())
+        .chain(topology.control_management().cloned())
+        .chain(
+            sites
+                .iter()
+                .map(|s| s.management_binding())
+                .collect::<Result<Vec<_>>>()?,
+        )
+    {
         let base = old.base_path().trim_end_matches('/');
         for address in new {
             if old.origin() != address.origin() {

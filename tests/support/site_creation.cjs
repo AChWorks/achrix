@@ -3,7 +3,37 @@
 const assert=require('node:assert/strict')
 const sql=require('./connection_sql.cjs')
 
-module.exports=async({client,request,site_id,page})=>{
+// Hold the same Control lock as the enrollment command. Revoke a separate
+// disposable grant once registration has reached its first reservation.
+async function revokeWhileWaiting(submit,token){
+  const {spawn}=require('node:child_process')
+  const {once}=require('node:events')
+  const {setTimeout:pause}=require('node:timers/promises')
+  const hash=require('node:crypto').createHash('sha256').update(token).digest('hex')
+  const grant=sql("SELECT id FROM oauth_connections WHERE token_digest='"+hash+"'")
+  assert.match(grant,/^[a-f0-9-]{36}$/)
+  const locker=spawn('psql',['-XAtq','-v','ON_ERROR_STOP=1','-d',process.env.FIXTURE_PREFIX+'_kind_control'],{stdio:['pipe','pipe','inherit']})
+  const done=once(locker,'exit')
+  try{
+    locker.stdin.write('BEGIN; SELECT singleton FROM achrix_ownership FOR UPDATE;\n')
+    await once(locker.stdout,'data')
+    const result=submit()
+    for(let i=0;;i++){
+      const waiting=sql("SELECT EXISTS(SELECT FROM pg_stat_activity WHERE datname=current_database() AND wait_event_type='Lock' AND query LIKE '%achrix_ownership%FOR UPDATE%')")
+      if(waiting==='t')break
+      assert.ok(i<150,'registration did not reach the reservation gate')
+      await pause(30)
+    }
+    locker.stdin.end("DELETE FROM oauth_connections WHERE id='"+grant+"'; COMMIT;\n")
+    assert.equal((await done)[0],0)
+    assert.ok([401,403].includes((await result).status))
+  }finally{
+    if(!locker.stdin.writableEnded)locker.stdin.end('ROLLBACK;\n')
+    await done
+  }
+}
+
+module.exports=async({client,request,site_id,page,connect})=>{
   const call=async(name,args)=>{
     const result=await client.callTool({name,arguments:args})
     assert.ok(!result.isError,name+' '+(result.isError?result.content[0].text:''))
@@ -28,6 +58,9 @@ module.exports=async({client,request,site_id,page})=>{
   assert.equal((await request(review,{...fields,site_id:'fa000000-0000-4000-8000-000000000003'})).status,404)
   for(const conflict of [
     {management_url:process.env.CONTROL_URL},
+    {management_url:process.env.MANAGEMENT_URL+'/.well-known'},
+    {management_url:process.env.MANAGEMENT_URL+'/.well-known/oauth-protected-resource'},
+    {management_url:process.env.MANAGEMENT_URL+'/.well-known/oauth-authorization-server/team'},
     {management_url:process.env.MANAGEMENT_URL+'/team/api'},
     {preview_url:process.env.PUBLIC_URL},
   ]){
@@ -38,6 +71,7 @@ module.exports=async({client,request,site_id,page})=>{
   const child={...fields,preview_url:null,public_url:process.env.PUBLIC_URL+'/local'}
   sql("UPDATE sites SET preview_origin=NULL WHERE id='"+site_id+"'")
   try{
+    assert.equal((await request(review,{...child,management_url:process.env.PUBLIC_URL+'/sitemap.xml'})).status,409)
     const reviewed=await http(review,child)
     sql("INSERT INTO publication_routes(site_id,route,owner_key,status) VALUES ('"+site_id+"','/local/news','fixture:child','active')",true)
     assert.equal((await request(apply,{input:reviewed.input,review_digest:reviewed.review_digest})).status,409)
@@ -47,6 +81,29 @@ module.exports=async({client,request,site_id,page})=>{
     sql("DELETE FROM publication_routes WHERE site_id='"+site_id+"' AND owner_key='fixture:child'",true)
     sql("UPDATE sites SET preview_origin='"+process.env.PREVIEW_URL+"' WHERE id='"+site_id+"'")
   }
+  await http(review,{...fields,management_url:process.env.MANAGEMENT_URL+'/.well-known/other'})
+  for(const resource of ['api','mcp']){
+    const response=await fetch(process.env.MANAGEMENT_URL+'/.well-known/oauth-protected-resource/team/'+resource)
+    assert.equal(response.status,200)
+    assert.equal((await response.json()).resource,process.env.MANAGEMENT_URL+'/team/'+resource)
+  }
+
+  const fs=require('node:fs')
+  const root=process.env.FIXTURE_DIR
+  const pool=root+'/new-media'
+  const topology=JSON.parse(fs.readFileSync(process.env.ACHRIX_TOPOLOGY_FILE))
+  fs.writeFileSync(pool+'/.achrix-media-pool',JSON.stringify({
+    installation:topology.installation_id,pool:first.media_pool_id,instance:require('node:crypto').randomUUID(),
+    placement:'shared',reuse_domain:null
+  }),{flag:'wx'})
+  const path=pool+'/sites/'+first.site_id
+  fs.mkdirSync(path,{recursive:true,mode:0o700})
+  for(const file of ['existing-file','.achrix-media-owner']){
+    fs.writeFileSync(path+'/'+file,second.site_id+'\n',{flag:'wx'})
+    assert.equal((await request(review,fields)).status,409)
+    assert.equal(fs.readFileSync(path+'/'+file,'utf8'),second.site_id+'\n')
+    fs.unlinkSync(path+'/'+file)
+  }
   const checked=await call(review,fields)
   assert.equal(checked.input.management_url,process.env.MANAGEMENT_URL+'/desk')
   assert.deepEqual(checked,await http(review,fields))
@@ -55,6 +112,13 @@ module.exports=async({client,request,site_id,page})=>{
   assert.equal((await request(apply,{...exact,review_digest:'0'.repeat(64)})).status,409)
   assert.equal(sql('SELECT count(*) FROM sites'),'1')
   assert.equal(sql("SELECT count(*) FROM site_media_placements WHERE site_id='"+first.site_id+"'"),'0')
+  const revoke=await connect('api',false,'sites:create')
+  await revokeWhileWaiting(()=>request(apply,exact,revoke),revoke)
+  assert.equal(sql("SELECT count(*) FROM site_data_pools WHERE id='"+first.data_pool_id+"'"),'0')
+  assert.equal(sql("SELECT count(*) FROM site_media_placements WHERE site_id='"+first.site_id+"'"),'0')
+  assert.deepEqual(fs.readdirSync(root+'/other-private'),[])
+  assert.deepEqual(fs.readdirSync(path),[])
+  console.log('PASS: host reservations, discovery, publication ownership, Media and revocation before durable reservation')
   const created=await http(apply,exact)
   assert.deepEqual(created,{site_id:first.site_id,registered:true})
   assert.deepEqual(await call(apply,exact),created)

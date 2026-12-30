@@ -505,7 +505,7 @@ async function test(browser,network){
     const token=await connect('api',false,'sites:create')
     const client=await mcpClient(await connect('mcp',false,'sites:create'))
     try{
-      const scoped={client,request:(name,input)=>request(name,input,token),site_id,page}
+      const scoped={client,request:(name,input,grant=token)=>request(name,input,grant),site_id,page,connect}
       await require('./control_inventory.cjs').onboarding(scoped)
       await require('./site_creation.cjs')(scoped)
     }finally{await client.close()}

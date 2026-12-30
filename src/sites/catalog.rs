@@ -190,6 +190,7 @@ pub(crate) async fn retain_prepared_pool(
     site: uuid::Uuid,
     owner: &db::Connection,
     expected_epoch: Option<i64>,
+    control_actor: Option<&crate::accounts::Principal>,
 ) -> Result<()> {
     let control = db::connection("control")?;
     let pool = topology.site_data_pool(site)?;
@@ -199,6 +200,9 @@ pub(crate) async fn retain_prepared_pool(
                 .scalar::<bool>()
                 .await?
                 .ok_or_else(|| Error::msg("Missing Control ownership"))?;
+            if let Some(actor) = control_actor {
+                crate::admin::onboarding::authorize(actor).await?;
+            }
             verify_pool_available(&control, topology, pool, site).await?;
             let current = data_placement_on(&control, topology, site).await?;
             if current.as_ref().map(|p| p.epoch) != expected_epoch {
@@ -507,8 +511,8 @@ pub(crate) async fn register_checked(
         ));
     }
     super::ownership::verify_runtime_profile(topology, id).await?;
-    retain_prepared_pool(topology, id, &owner, expected_epoch).await?;
-    crate::media::placement::reserve(topology, id).await?;
+    retain_prepared_pool(topology, id, &owner, expected_epoch, control_actor).await?;
+    crate::media::placement::reserve(topology, id, control_actor).await?;
     let pp = public.base_path();
     let mp = management.base_path();
     connection.transaction(async |tx| {
