@@ -66,7 +66,7 @@ pub(super) async fn initialize(tx: &mut Transaction<'_>) -> laravel::Result<()> 
             intended_revision uuid,
             active_revision uuid,
             active_route text,
-            thumbnail jsonb,
+            listing jsonb,
             first_published_at timestamptz,
             archive_month text,
             archive_page integer CHECK(archive_page > 0),

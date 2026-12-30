@@ -4,7 +4,7 @@ use super::*;
 use app::{
     publication::tree::{RetainedArtifact, Tree},
     sites::{binding::Binding, catalog},
-    themes::model::{ResourceKind, Theme},
+    themes::model::{Layout, ResourceKind, Theme},
 };
 use uuid::Uuid;
 
@@ -221,6 +221,27 @@ pub(super) async fn run(app: &Application) -> Result<()> {
     );
 
     source.name = "Disposable Theme — newer saved head".into();
+    source.sources.layouts.insert(
+        Layout::NotFound,
+        r#"{% include "parts/missing.html" %}"#.into(),
+    );
+    source.sources.parts.insert(
+        "missing.html".into(),
+        r#"<main class="custom-missing">{{ body }}</main>"#.into(),
+    );
+    source.settings.insert(
+        "appearance.link".into(),
+        app::themes::model::Setting::Text("#234987".into()),
+    );
+    source.settings.insert(
+        "appearance.font".into(),
+        app::themes::model::Setting::Text("وزیر".into()),
+    );
+    source.settings.insert(
+        "lead".into(),
+        serde_json::from_value(json!({"source":"latest","count":15}))?,
+    );
+    source.sources.layouts.insert(Layout::Home,r#"<main>{{ listing.header }}<h2>مجله</h2>{% for card in sections.lead %}<a href="{{ card.url }}">{{ card.title }}</a>{% endfor %}{{ listing.navigation }}</main>"#.into());
     source.sources.javascript = "document.body.dataset.fixtureTheme = 'yes';".into();
     source
         .sources
@@ -262,8 +283,10 @@ pub(super) async fn run(app: &Application) -> Result<()> {
         let management=Binding::parse(A)?;
         let collision=Binding::parse("https://manage-a.example.test:9443/")?;
         assert!(catalog::register(topology,&site_id,&public,&management,Some(&collision)).await.is_err());
-        catalog::register(topology,&site_id,&public,&management,Some(&Binding::parse(preview)?)).await
+        catalog::register(topology,&site_id,&public,&management,Some(&Binding::parse(preview)?)).await?;
+        catalog::register(topology,SITE_B,&Binding::parse("https://b.example.test/news")?,&Binding::parse(B)?,Some(&Binding::parse("https://preview-b.example.test/")?)).await
     }).await?;
+    Box::pin(reuse_on_second_site(app, &author, executable, &source)).await?;
     let r=editorial_action(app,A,&author,"theme-preview",json!({"revision_id":executable,"content_id":null,"content_revision":null,"allow_external":false})).await;
     // Do not print the temporary preview URL.
     assert_eq!(r.status().as_u16(), 200, "preview issuance failed");
@@ -277,6 +300,29 @@ pub(super) async fn run(app: &Application) -> Result<()> {
     assert!(r.header("cache-control").unwrap().contains("no-store"));
     assert!(r.header("x-robots-tag").unwrap().contains("noindex"));
     assert_eq!(r.headers().get_all("set-cookie").iter().count(), 0);
+    let error_preview = editorial_action(
+        app,
+        A,
+        &author,
+        "theme-preview",
+        json!({"revision_id":executable,"sample":"404","allow_external":false}),
+    )
+    .await;
+    error_preview.assert_ok();
+    let error_preview = error_preview.json();
+    let error_preview = app.get(error_preview["url"].as_str().unwrap()).await;
+    error_preview.assert_ok();
+    assert!(error_preview.text().contains("custom-missing"));
+    assert!(
+        error_preview
+            .header("cache-control")
+            .unwrap()
+            .contains("no-store")
+    );
+    let preview_css = app.get(format!("{url}site.css")).await;
+    preview_css.assert_ok();
+    assert!(preview_css.text().contains("a{color:#234987}"));
+    assert!(preview_css.text().contains("وزیر"));
     let script = app.get(format!("{url}site.js")).await;
     assert_eq!(script.status().as_u16(), 200, "preview script unavailable");
     assert_eq!(script.text(), source.sources.javascript);
@@ -376,10 +422,16 @@ pub(super) async fn run(app: &Application) -> Result<()> {
     println!(
         "PASS: authorized exact saved content and Media in isolated Theme preview; author-only/sample scopes refuse private access"
     );
+    Box::pin(identity(app, &a, &author, &tree, site)).await?;
     select(app, &a, json!(executable)).await.assert_ok();
     apply(app, &a).await;
     let js_route = format!("/_achrix/theme/{}/site.js", source.asset_identity()?);
     let active = tree.active()?.unwrap();
+    let themed_css = format!("/_achrix/theme/{}/site.css", source.asset_identity()?);
+    assert_eq!(
+        std::fs::read_to_string(tree.artifact_path(active, &themed_css, "css")?)?,
+        preview_css.text()
+    );
     let svg_route = format!(
         "/_achrix/theme/{}/assets/fixture.svg",
         source.asset_identity()?
@@ -398,6 +450,12 @@ pub(super) async fn run(app: &Application) -> Result<()> {
             _ => Err(laravel::Error::msg("Expected exact retained SVG policy")),
         }
     };
+    let missing = std::fs::read(tree.artifact_path(active, "//achrix/404", "html")?)?;
+    assert!(
+        std::str::from_utf8(&missing)
+            .unwrap()
+            .contains("custom-missing")
+    );
     let stored_policy = policy(active)?;
     assert!(stored_policy.contains(declared));
     assert!(std::fs::read_to_string(tree.artifact_path(active, "/", "html")?)?.contains(declared));
@@ -406,6 +464,17 @@ pub(super) async fn run(app: &Application) -> Result<()> {
         source.sources.javascript
     );
     if let Some(http) = publication_http::PublicHttp::start(&root) {
+        let absent = http.request(
+            "/unknown-theme-route?q=never-echo",
+            &["-H", "If-None-Match: *"],
+        );
+        assert_eq!(absent.status, 404);
+        assert_eq!(absent.header("x-robots-tag"), Some("noindex"));
+        assert_eq!(absent.body, missing);
+        assert_eq!(
+            http.request("/unknown-theme-route", &["--head"]).status,
+            404
+        );
         let r = http.request(&js_route, &[]);
         assert_eq!(r.status, 200);
         assert!(r.header("content-type").unwrap().contains("javascript"));
@@ -424,6 +493,7 @@ pub(super) async fn run(app: &Application) -> Result<()> {
     }
     let update = Uuid::new_v4();
     source.sources.header.push_str("\n<p>Second revision</p>");
+    source.sources.layouts.clear();
     let replacement_origin = "https://theme-resources-next.example.test";
     source
         .external_resources
@@ -445,6 +515,7 @@ pub(super) async fn run(app: &Application) -> Result<()> {
         std::fs::metadata(tree.artifact_path(tree.active()?.unwrap(), &js_route, "js")?)?.ino()
     );
     let next = tree.active()?.unwrap();
+    assert!(tree.artifact_path(next, "//achrix/404", "html").is_err());
     let next_policy = policy(next)?;
     assert!(next_policy.contains(replacement_origin) && !next_policy.contains(declared));
     assert_eq!(policy(active)?, stored_policy);
@@ -454,6 +525,10 @@ pub(super) async fn run(app: &Application) -> Result<()> {
                 .header("content-security-policy"),
             Some(next_policy.as_str())
         );
+        let absent = http.request("/unknown-theme-route", &[]);
+        assert_eq!(absent.status, 404);
+        assert_ne!(absent.body, missing);
+        assert!(!String::from_utf8_lossy(&absent.body).contains("custom-missing"));
     }
     println!(
         "PASS R2: code-free/public and executable policy, exact review declarations, standalone SVG immutable header and policy update, preview external opt-in"
@@ -476,11 +551,221 @@ pub(super) async fn run(app: &Application) -> Result<()> {
     app.scope(async || {
       let conn=db::connection("control")?;
       db::query!(conn,"UPDATE sites SET preview_origin=NULL WHERE id={site_id}::uuid").statement().await?;
-      conn.query("UPDATE sites SET public_origin='https://a.example.test' WHERE id='10000000-0000-4000-8000-000000000003'").statement().await?;
+      conn.query("UPDATE sites SET preview_origin=NULL,public_origin='https://a.example.test' WHERE id='10000000-0000-4000-8000-000000000003'").statement().await?;
       Ok::<(),laravel::Error>(())
     }).await?;
     println!(
         "PASS: executable profile refusal and reservation, exact isolated temporary preview, source retention, logout revocation, static JS, unchanged asset reuse and builtin republish"
+    );
+    Ok(())
+}
+
+async fn identity(
+    app: &Application,
+    owner: &TestResponse,
+    author: &TestResponse,
+    tree: &Tree,
+    site: Uuid,
+) -> Result<()> {
+    // The earlier image preparation journey retained an unused exact PNG.
+    let (media, source) = app.scope(async || {
+        let conn = super::fixture_connection(app::config::topology::Scope::Site(site))?;
+        let row = conn.query("SELECT media_id::text AS media,id::text AS source FROM media_sources WHERE filename='combined-sdr.png'").select().await?.into_iter().next().expect("prepared fixture PNG");
+        Ok::<_,laravel::Error>((row.try_get::<String>("media")?,row.try_get::<String>("source")?))
+    }).await?;
+    let image = json!({"mediaId":media,"sourceRevision":source});
+    let view = app
+        .get(format!("{A}?action=public-settings"))
+        .with_cookies_from(owner)
+        .await
+        .json();
+    let id = Uuid::new_v4();
+    let mut settings = view["settings"].clone();
+    settings["logo"] = image.clone();
+    settings["favicon"] = image;
+    let save = json!({"expected_head":view["head_revision"],"revision_id":id,"settings":settings});
+    editorial_action(app, A, author, "public-settings-save", save.clone())
+        .await
+        .assert_status(403);
+    let before = tree.active()?;
+    editorial_action(app, A, owner, "public-settings-save", save)
+        .await
+        .assert_ok();
+    let queue = async |revision: Value| {
+        let r = review(app, owner).await;
+        editorial_action(app,A,owner,"public-settings-select",json!({"revision_id":revision,"expected_intent":r["intent_version"],"expected_generation":r["active_generation"]})).await.assert_ok();
+    };
+    queue(json!(id)).await;
+    assert_eq!(tree.active()?, before);
+
+    let request = json!({"revision_id":null,"content_id":null,"content_revision":null,"allow_external":false});
+    let sample = editorial_action(app, A, author, "theme-preview", request.clone())
+        .await
+        .json();
+    let limited = sample["url"].as_str().unwrap();
+    app.get(limited).await.assert_ok();
+    app.get(format!("{limited}identity/logo"))
+        .await
+        .assert_status(404);
+    let sample = editorial_action(app, A, owner, "theme-preview", request)
+        .await
+        .json();
+    let private = sample["url"].as_str().unwrap();
+    let html = app.get(private).await;
+    html.assert_ok();
+    assert!(html.text().contains("identity/favicon"));
+    assert!(!html.text().contains(&media));
+    for slot in ["logo", "favicon"] {
+        let response = app.get(format!("{private}identity/{slot}")).await;
+        response.assert_ok();
+        assert!(
+            response
+                .header("cache-control")
+                .unwrap()
+                .contains("no-store")
+        );
+        assert!(
+            response
+                .header("content-type")
+                .unwrap()
+                .starts_with("image/png")
+        );
+    }
+    app.get(format!("{private}identity/{source}"))
+        .await
+        .assert_status(404);
+
+    apply(app, owner).await;
+    let public = tree.active()?.unwrap();
+    let html = std::fs::read_to_string(tree.artifact_path(public, "/", "html")?)?;
+    let route = {
+        let dom = scraper::Html::parse_document(&html);
+        let icon = dom
+            .select(&scraper::Selector::parse("link[rel=icon]").unwrap())
+            .next()
+            .unwrap()
+            .value()
+            .attr("href")
+            .unwrap();
+        let logo = dom
+            .select(&scraper::Selector::parse("header img.achrix-logo").unwrap())
+            .next()
+            .unwrap()
+            .value()
+            .attr("src")
+            .unwrap();
+        assert_eq!(icon, logo);
+        assert!(icon.contains(&format!("/_achrix/media/{source}/")));
+        url::Url::parse(icon)?.path().to_owned()
+    };
+    assert!(tree.artifact_path(public, &route, "png")?.is_file());
+    app.get(format!("{limited}identity/logo")).await.assert_ok();
+    queue(view["intended_revision"].clone()).await;
+    apply(app, owner).await;
+    assert_eq!(
+        tree.retained_artifact(tree.active()?.unwrap(), &route)?,
+        RetainedArtifact::Gone
+    );
+    app.get(format!("{limited}identity/logo"))
+        .await
+        .assert_status(404);
+    // The owner still holds a private ticket pinned to the earlier selection.
+    app.get(format!("{private}identity/favicon"))
+        .await
+        .assert_ok();
+    editorial_action(
+        app,
+        A,
+        owner,
+        "public-settings-save",
+        json!({"expected_head":id,"revision_id":Uuid::new_v4(),"settings":view["settings"]}),
+    )
+    .await
+    .assert_ok();
+    println!(
+        "PASS: exact shared logo and favicon, permission-scoped previews, activation and withdrawal"
+    );
+    Ok(())
+}
+
+// A second site receives portable source and its own copies of declared assets.
+// Neither the source authority nor its resolved public cards are transferred.
+async fn reuse_on_second_site(
+    app: &Application,
+    author: &TestResponse,
+    revision: Uuid,
+    source: &Theme,
+) -> Result<()> {
+    let export = app
+        .get(format!("{A}?action=theme-export&revision={revision}"))
+        .with_cookies_from(author)
+        .await;
+    export.assert_ok();
+    // Site B's local fixture account only has content read access.
+    let reader = login(app, B, "owner", "synthetic-local-b-password", "local").await;
+    page(app, &format!("{B}?view=themes"), Some(&reader))
+        .await
+        .assert_forbidden();
+    let owner = login(app, CONTROL, "owner", "synthetic-control-password", "local").await;
+    let destination = format!("{CONTROL}?site={SITE_B}");
+    let session = page(app, &format!("{destination}&view=themes"), Some(&owner)).await;
+    let p = props(&session);
+    assert_eq!(p["editorial_context"]["site"], SITE_B);
+    let theme = Uuid::new_v4();
+    let id = Uuid::new_v4();
+    let imported = app
+        .post(format!("{destination}&action=theme-import"))
+        .header("accept", "application/json")
+        .header("x-csrf-token", p["csrf"].as_str().unwrap())
+        .header(
+            "x-achrix-workspace-actor",
+            p["editorial_context"]["actor_key"].as_str().unwrap(),
+        )
+        .header(
+            "x-achrix-workspace-site",
+            p["editorial_context"]["site"].as_str().unwrap(),
+        )
+        .with_cookies_from(&session)
+        .attach(
+            "file",
+            laravel::http::client::Attachment::from_data(export.bytes().to_vec(), "magazine.zip"),
+        )
+        .form([
+            ("theme_id", theme.to_string()),
+            ("revision_id", id.to_string()),
+        ])
+        .await;
+    imported.assert_ok();
+    assert_eq!(imported.json()["status"], "saved");
+    let ticket = editorial_action(
+        app,
+        &destination,
+        &session,
+        "theme-preview",
+        json!({"revision_id":id,"sample":"home","allow_external":false}),
+    )
+    .await;
+    ticket.assert_ok();
+    let ticket = ticket.json();
+    assert_eq!(ticket["theme_revision"], json!(id));
+    let url = ticket["url"].as_str().unwrap();
+    assert!(url.starts_with("https://preview-b.example.test/"));
+    let sample = app.get(url).await;
+    assert_eq!(sample.status().as_u16(), 200);
+    assert!(sample.text().contains("<h2>مجله</h2>"));
+    assert!(sample.header("cache-control").unwrap().contains("no-store"));
+    let result = app
+        .get(format!("{destination}&action=theme-view&theme={theme}"))
+        .with_cookies_from(&owner)
+        .await;
+    result.assert_ok();
+    let view = result.json();
+    assert_eq!(view["revision"]["source"], json!(source));
+    assert_eq!(view["head_revision"], json!(id));
+    assert_ne!(view["active_revision"], json!(id));
+    assert_ne!(view["intended_revision"], json!(id));
+    println!(
+        "PASS: portable magazine ZIP on another site, isolated destination preview, identical source and independent inactive revision"
     );
     Ok(())
 }

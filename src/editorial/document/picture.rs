@@ -169,7 +169,7 @@ mod tests {
         };
         let url = Url::parse("https://example.org/post").unwrap();
         let set = BTreeMap::from([(doc.references().first().unwrap().clone(), picture.clone())]);
-        let (body, thumbnail) = doc.render_public(&url, &set, false).unwrap();
+        let (body, thumbnail) = doc.render_public(&url, &set, false, None).unwrap();
         assert!(
             body.featured
                 .starts_with("<figure><picture><source type=\"image/avif\" media=\"")
@@ -195,7 +195,7 @@ mod tests {
         no_cover["attrs"] = json!({});
         let (body, thumbnail) = Document::parse(1, &no_cover)
             .unwrap()
-            .render_public(&url, &set, false)
+            .render_public(&url, &set, false, None)
             .unwrap();
         assert!(thumbnail.is_none());
         assert!(body.content.contains(r#"fetchpriority="high""#));

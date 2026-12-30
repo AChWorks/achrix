@@ -31,7 +31,7 @@ impl Direction {
     }
 }
 
-#[derive(Clone, Debug, Deserialize, Serialize, Eq, Ord, PartialEq, PartialOrd)]
+#[derive(JsonSchema, Clone, Debug, Deserialize, Serialize, Eq, Ord, PartialEq, PartialOrd)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct MediaRef {
     pub media_id: String,
@@ -637,29 +637,55 @@ impl Document {
         })
     }
 
+    pub(crate) fn card_thumbnail(
+        &self,
+        images: &std::collections::BTreeMap<MediaRef, Picture>,
+    ) -> R<Option<Thumbnail>> {
+        self.attrs()
+            .featured_image
+            .as_ref()
+            .map(|image| {
+                Ok(Thumbnail {
+                    picture: images
+                        .get(&reference(image)?)
+                        .ok_or(DocumentError::MissingRepresentation)?
+                        .clone(),
+                    alt: image.alt.clone(),
+                })
+            })
+            .transpose()
+    }
+    pub(crate) fn byline(&self) -> Option<String> {
+        self.attrs()
+            .byline
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+    }
     pub(crate) fn render_public(
         &self,
         canonical: &Url,
         images: &std::collections::BTreeMap<MediaRef, Picture>,
         custom_layout: bool,
+        retained_featured: Option<&Thumbnail>,
     ) -> R<(Rendered, Option<Thumbnail>)> {
         let mut priority = true;
-        let mut thumbnail = None;
+        let thumbnail = match retained_featured {
+            Some(image) => Some(image.clone()),
+            None => self.card_thumbnail(images)?,
+        };
         let seo = self.metadata(canonical, |reference| {
             images.get(reference).map(|p| p.fallback.url.clone())
         })?;
         let rendered = self.render_images(canonical, seo, |reference, alt| {
-            let picture = images
-                .get(reference)
-                .ok_or(DocumentError::MissingRepresentation)?;
-            // Featured precedes inline content; no implicit thumbnail from an
-            // unrelated image when the author has not chosen a featured one.
-            if priority && self.attrs().featured_image.is_some() {
-                thumbnail = Some(Thumbnail {
-                    picture: picture.clone(),
-                    alt: alt.to_owned(),
-                });
-            }
+            let picture = if priority && let Some(featured) = &thumbnail {
+                &featured.picture
+            } else {
+                images
+                    .get(reference)
+                    .ok_or(DocumentError::MissingRepresentation)?
+            };
             let markup = picture.render(alt, Slot::Content, priority, custom_layout);
             priority = false;
             Ok(markup)
@@ -676,12 +702,7 @@ impl Document {
         let attrs = self.attrs();
         let mut html = Rendered {
             seo,
-            byline: attrs
-                .byline
-                .as_deref()
-                .map(str::trim)
-                .filter(|x| !x.is_empty())
-                .map(str::to_owned),
+            byline: self.byline(),
             template: attrs.page_template.clone(),
             ..Default::default()
         };

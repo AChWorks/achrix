@@ -19,6 +19,7 @@ use std::{
 };
 
 const CONFIG: &str = "//achrix/discovery";
+const NOT_FOUND: &str = "//achrix/404";
 const FEED: &str = "//achrix/rss";
 fn shard(prefix: &str) -> String {
     format!("//achrix/search/{prefix}")
@@ -32,6 +33,8 @@ struct Index {
     direction: String,
     title: String,
     record_missing: bool,
+    #[serde(default)]
+    custom_not_found: bool,
     not_found_title: String,
     not_found_message: String,
     shards: BTreeSet<String>,
@@ -144,6 +147,7 @@ impl Projection {
             language: settings.language.clone(),
             direction: settings.direction.as_str().into(),
             record_missing: settings.record_missing,
+            custom_not_found: plan.presentation.has_not_found(),
             not_found_title: settings.not_found_title.clone(),
             not_found_message: settings.not_found_message.clone(),
             shards,
@@ -207,6 +211,16 @@ impl Projection {
                 Artifact::Text(serde_json::to_vec(&rows)?),
             )?;
         }
+        if self.index.custom_not_found {
+            let html = super::render::not_found(&plan.presentation)?;
+            store(plan, NOT_FOUND.into(), Artifact::Html(html))?;
+        } else if plan.base.is_some_and(|root| {
+            plan.tree
+                .artifact_path(root, NOT_FOUND, "html")
+                .is_ok_and(|p| p.is_file())
+        }) {
+            plan.artifacts.insert(NOT_FOUND.into(), Artifact::Gone);
+        }
         store(
             plan,
             CONFIG.into(),
@@ -223,7 +237,7 @@ impl Projection {
 fn store(plan: &mut Plan<'_>, key: String, artifact: Artifact) -> Result<()> {
     if let Some(root) = plan.base
         && let Ok(path) = plan.tree.artifact_path(root, &key, artifact.suffix()?)
-        && let Artifact::Text(data) | Artifact::Xml(data) = &artifact
+        && let Artifact::Text(data) | Artifact::Xml(data) | Artifact::Html(data) = &artifact
         && fs::read(path)? == *data
     {
         return Ok(());

@@ -15,6 +15,52 @@ pub const SLOTS: [&str; 6] = [
     "site.js",
 ];
 
+/// A layout replaces only the shared body slot for its page kind.
+#[derive(
+    schemars::JsonSchema, Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq, PartialOrd, Ord,
+)]
+#[serde(rename_all = "snake_case")]
+pub enum Layout {
+    Home,
+    Post,
+    Page,
+    Archive,
+    Category,
+    Tag,
+    #[serde(rename = "404")]
+    NotFound,
+}
+
+impl Layout {
+    pub(crate) fn kind(self) -> &'static str {
+        match self {
+            Self::Home => "home",
+            Self::Post => "post",
+            Self::Page => "page",
+            Self::Archive => "archive",
+            Self::Category => "category",
+            Self::Tag => "tag",
+            Self::NotFound => "404",
+        }
+    }
+    pub(crate) fn from_kind(kind: &str) -> Option<Self> {
+        [
+            Self::Home,
+            Self::Post,
+            Self::Page,
+            Self::Archive,
+            Self::Category,
+            Self::Tag,
+            Self::NotFound,
+        ]
+        .into_iter()
+        .find(|layout| layout.kind() == kind)
+    }
+    pub(crate) fn path(self) -> String {
+        format!("layouts/{}.html", self.kind())
+    }
+}
+
 #[derive(schemars::JsonSchema, Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct Sources {
@@ -30,6 +76,13 @@ pub struct Sources {
     pub css: String,
     #[serde(rename = "site.js")]
     pub javascript: String,
+    /// Optional MiniJinja templates by page kind. Unset kinds use body.html,
+    /// except 404 which keeps the adapter's default error page.
+    #[serde(default)]
+    pub layouts: BTreeMap<Layout, String>,
+    /// Relative HTML filenames, e.g. card.html for {% include "parts/card.html" %}.
+    #[serde(default)]
+    pub parts: BTreeMap<String, String>,
 }
 
 impl Sources {
@@ -43,8 +96,21 @@ impl Sources {
             (SLOTS[5], &self.javascript),
         ]
     }
+    pub(crate) fn templates(&self) -> impl Iterator<Item = (String, &str)> {
+        self.layouts
+            .iter()
+            .map(|(kind, source)| (kind.path(), source.as_str()))
+            .chain(
+                self.parts
+                    .iter()
+                    .map(|(name, source)| (format!("parts/{name}"), source.as_str())),
+            )
+    }
+
     pub fn builtin() -> Self {
         Self {
+            layouts: BTreeMap::new(),
+            parts: BTreeMap::new(),
             head: include_str!("../../resources/themes/default/head.html").into(),
             header: include_str!("../../resources/themes/default/header.html").into(),
             body: include_str!("../../resources/themes/default/body.html").into(),
@@ -63,6 +129,49 @@ pub enum Setting {
     Boolean(bool),
     Number(#[schemars(with = "f64")] serde_json::Number),
     Text(String),
+    Section(Section),
+}
+
+/// A portable, declarative query. Never includes the resolved site's cards.
+#[derive(schemars::JsonSchema, Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(tag = "source", rename_all = "snake_case", deny_unknown_fields)]
+pub enum Section {
+    Latest {
+        count: Option<usize>,
+        #[serde(default)]
+        offset: usize,
+    },
+    Selected {
+        items: Vec<String>,
+    },
+    Category {
+        term: String,
+        count: Option<usize>,
+        #[serde(default)]
+        offset: usize,
+    },
+    Tag {
+        term: String,
+        count: Option<usize>,
+        #[serde(default)]
+        offset: usize,
+    },
+    Related {
+        count: Option<usize>,
+    },
+}
+impl Section {
+    fn valid(&self) -> bool {
+        match self {
+            Self::Selected { items } => items
+                .iter()
+                .all(|path| crate::sites::binding::normalize_path(path).is_ok()),
+            Self::Category { term, .. } | Self::Tag { term, .. } => {
+                crate::taxonomy::slug(term).is_ok()
+            }
+            _ => true,
+        }
+    }
 }
 
 #[derive(
@@ -150,16 +259,38 @@ pub fn valid_digest(value: &str) -> bool {
 
 // Archive names are portable logical identifiers. Never turn them into
 // local filesystem paths. URL serialization encodes each segment once.
+fn invalid_path(path: &str) -> bool {
+    path.split('/').any(|segment| {
+        segment.is_empty()
+            || matches!(segment, "." | "..")
+            || segment.contains(['\\', '?', '#'])
+            || segment.chars().any(char::is_control)
+    })
+}
+
+pub(crate) fn part_name(name: &str) -> Result<()> {
+    if invalid_path(name) || !name.ends_with(".html") {
+        return Err(invalid(
+            "Invalid Theme part name. Use a relative HTML path such as card.html",
+        ));
+    }
+    Ok(())
+}
+
 pub fn asset_path(path: &str) -> Result<()> {
-    if !path.starts_with("assets/")
-        || path.split('/').any(|segment| {
-            segment.is_empty()
-                || matches!(segment, "." | "..")
-                || segment.contains(['\\', '?', '#'])
-                || segment.chars().any(char::is_control)
-        })
-    {
+    if !path.starts_with("assets/") || invalid_path(path) {
         return Err(invalid("Invalid declared Theme asset path"));
+    }
+    Ok(())
+}
+
+// A file cannot also be a directory for another declared file.
+fn reject_path_conflict<T>(files: &BTreeMap<String, T>, mut path: &str) -> Result<()> {
+    while let Some((prefix, _)) = path.rsplit_once('/') {
+        if files.contains_key(prefix) {
+            return Err(invalid(&format!("Conflicting Theme file path: {prefix}")));
+        }
+        path = prefix;
     }
     Ok(())
 }
@@ -238,6 +369,9 @@ pub struct Theme {
     pub name: String,
     #[serde(default)]
     pub description: String,
+    /// Optional appearance strings use "appearance.font" and "appearance.heading_font"
+    /// for individual families, and "appearance.background", "appearance.text" and
+    /// "appearance.link" for hexadecimal CSS colors. Omit to use the Theme defaults.
     #[serde(default)]
     pub settings: BTreeMap<String, Setting>,
     #[serde(default)]
@@ -258,6 +392,7 @@ impl Theme {
         }
     }
     pub fn validate(&self) -> Result<()> {
+        self.appearance_css()?;
         if self.name.trim().is_empty()
             || self.name.contains('\0')
             || self.description.contains('\0')
@@ -277,7 +412,25 @@ impl Theme {
         {
             return Err(invalid("Invalid Theme name, setting or source text"));
         }
+        for (_, section) in self.sections() {
+            if !section.valid() {
+                return Err(invalid("Invalid Theme section selector"));
+            }
+        }
         validate_resources(&self.external_resources)?;
+        for name in self.sources.parts.keys() {
+            part_name(name)?;
+            reject_path_conflict(&self.sources.parts, name)?;
+        }
+        if self
+            .sources
+            .layouts
+            .values()
+            .chain(self.sources.parts.values())
+            .any(|text| text.contains('\0'))
+        {
+            return Err(invalid("Invalid Theme template text"));
+        }
         for (path, asset) in &self.assets {
             asset_path(path)?;
             if AssetKind::from_path(path) != Some(asset.kind)
@@ -286,14 +439,7 @@ impl Theme {
             {
                 return Err(invalid(&format!("Invalid Theme asset identity: {path}")));
             }
-            // A file cannot also be a directory for another declared asset.
-            let mut parent = path.as_str();
-            while let Some((prefix, _)) = parent.rsplit_once('/') {
-                if self.assets.contains_key(prefix) {
-                    return Err(invalid(&format!("Conflicting Theme asset path: {prefix}")));
-                }
-                parent = prefix;
-            }
+            reject_path_conflict(&self.assets, path)?;
         }
         Ok(())
     }
@@ -307,6 +453,12 @@ impl Theme {
             &self.external_resources,
             &self.assets,
         ))?))
+    }
+    pub(crate) fn sections(&self) -> impl Iterator<Item = (&str, &Section)> {
+        self.settings.iter().filter_map(|(key, value)| match value {
+            Setting::Section(s) => Some((key.as_str(), s)),
+            _ => None,
+        })
     }
     pub(crate) fn page_templates(&self) -> impl Iterator<Item = (&str, &str)> {
         self.settings.iter().filter_map(|(name, value)| {
@@ -323,6 +475,8 @@ impl Theme {
             || self.sources.header != builtin.header
             || self.sources.body != builtin.body
             || self.sources.footer != builtin.footer
+            || !self.sources.layouts.is_empty()
+            || !self.sources.parts.is_empty()
     }
     pub fn executable_capable(&self) -> bool {
         self.custom_markup()
@@ -335,10 +489,83 @@ impl Theme {
                 matches!(k, ResourceKind::Script | ResourceKind::Frame) && !v.is_empty()
             })
     }
+    // The appearance controls are data. Generate only known declarations in
+    // the existing external stylesheet, never a style attribute or a URL.
+    fn appearance_css(&self) -> Result<String> {
+        let mut css = String::new();
+        for (key, selector, property) in [
+            ("appearance.font", "body", "font-family"),
+            (
+                "appearance.heading_font",
+                "h1,h2,h3,h4,h5,h6",
+                "font-family",
+            ),
+            ("appearance.background", "body", "background-color"),
+            ("appearance.text", "body", "color"),
+            ("appearance.link", "a", "color"),
+        ] {
+            let Some(value) = self.settings.get(key) else {
+                continue;
+            };
+            let Setting::Text(value) = value else {
+                return Err(invalid(&format!("Expected text for {key}")));
+            };
+            let value = value.trim();
+            if value.is_empty() {
+                continue;
+            }
+            let declaration = if property == "font-family" {
+                match value {
+                    "serif" | "sans-serif" | "monospace" | "system-ui" | "cursive" | "fantasy"
+                    | "ui-serif" | "ui-sans-serif" | "ui-monospace" | "ui-rounded" | "math"
+                    | "emoji" | "fangsong" => value.to_owned(),
+                    // Quote a single family, including names from a bundled
+                    // @font-face. Never interpret the input as CSS syntax.
+                    _ => {
+                        let mut family = String::from("\"");
+                        for ch in value.chars() {
+                            if ch.is_control() || matches!(ch, '"' | '\\' | '<' | '>') {
+                                family.push_str(&format!("\\{:x} ", ch as u32));
+                            } else {
+                                family.push(ch);
+                            }
+                        }
+                        family.push_str("\",system-ui,sans-serif");
+                        family
+                    }
+                }
+            } else {
+                if !value.strip_prefix('#').is_some_and(|hex| {
+                    matches!(hex.len(), 3 | 4 | 6 | 8)
+                        && hex.bytes().all(|byte| byte.is_ascii_hexdigit())
+                }) {
+                    return Err(invalid(&format!(
+                        "Expected a hexadecimal CSS color for {key}"
+                    )));
+                }
+                value.to_owned()
+            };
+            css.push_str(&format!("\n{selector}{{{property}:{declaration}}}"));
+        }
+        Ok(css)
+    }
+
+    pub(crate) fn stylesheet(&self) -> Result<std::borrow::Cow<'_, str>> {
+        let appearance = self.appearance_css()?;
+        if appearance.is_empty() {
+            Ok(std::borrow::Cow::Borrowed(&self.sources.css))
+        } else {
+            Ok(std::borrow::Cow::Owned(format!(
+                "{}{appearance}",
+                self.sources.css
+            )))
+        }
+    }
+
     /// HTML-only edits must not unnecessarily rename unchanged assets.
     pub fn asset_identity(&self) -> Result<String> {
         Ok(crate::digest::bytes(&serde_json::to_vec(&(
-            &self.sources.css,
+            &self.stylesheet()?,
             &self.sources.javascript,
             &self.assets,
         ))?))
@@ -348,6 +575,92 @@ impl Theme {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn optional_markup_is_trusted_and_cannot_escape_its_namespace() -> Result<()> {
+        let mut theme = Theme::builtin();
+        let id = theme.render_identity()?;
+        let assets = theme.asset_identity()?;
+        theme
+            .sources
+            .parts
+            .insert("کارت.html".into(), "{{ page.title }}".into());
+        assert!(theme.executable_capable());
+        assert_ne!(id, theme.render_identity()?);
+        assert_eq!(assets, theme.asset_identity()?);
+        theme.validate()?;
+        for bad in [
+            "../a.html",
+            "/a.html",
+            "a//b.html",
+            "a.html?b.html",
+            "a\\b.html",
+            "x.js",
+            "کارت.html/b.html",
+        ] {
+            let mut candidate = theme.clone();
+            candidate.sources.parts.insert(bad.into(), String::new());
+            assert!(candidate.validate().is_err(), "{bad}");
+        }
+        theme.sources.parts.clear();
+        theme
+            .sources
+            .layouts
+            .insert(Layout::NotFound, "{{ body }}".into());
+        assert!(theme.executable_capable());
+        assert_ne!(id, theme.render_identity()?);
+        let mut value = serde_json::to_value(&theme)?;
+        assert_eq!(value["sources"]["layouts"]["404"], "{{ body }}");
+        value["sources"]["layouts"]["unknown"] = "text".into();
+        assert!(serde_json::from_value::<Theme>(value).is_err());
+        Ok(())
+    }
+    #[test]
+    fn appearance_is_data_and_owns_the_rendered_stylesheet_identity() -> Result<()> {
+        let mut theme = Theme::builtin();
+        let before = theme.asset_identity()?;
+        let source = theme.sources.css.clone();
+        assert_eq!(theme.stylesheet()?, source);
+        theme
+            .settings
+            .insert("other".into(), Setting::Boolean(true));
+        assert_eq!(before, theme.asset_identity()?);
+        for (key, value) in [
+            ("appearance.font", "وزیر"),
+            ("appearance.heading_font", "serif"),
+            ("appearance.text", "#ABC"),
+            ("appearance.background", "#12345678"),
+            ("appearance.link", "#aabbcc"),
+        ] {
+            theme
+                .settings
+                .insert(key.into(), Setting::Text(value.into()));
+        }
+        let css = theme.stylesheet()?;
+        assert!(css.contains("body{font-family:\"وزیر\",system-ui,sans-serif}"));
+        assert!(css.contains("h1,h2,h3,h4,h5,h6{font-family:serif}"));
+        assert!(css.contains("body{color:#ABC}"));
+        assert!(css.contains("body{background-color:#12345678}"));
+        assert!(css.contains("a{color:#aabbcc}"));
+        assert_ne!(before, theme.asset_identity()?);
+        assert_eq!(theme.sources.css, source);
+        theme.settings.insert(
+            "appearance.font".into(),
+            Setting::Text("Name\"\\\n</style><script>".into()),
+        );
+        let css = theme.stylesheet()?;
+        assert!(css.contains(r#"Name\22 \5c \a \3c /style\3e \3c script\3e "#));
+        assert!(!css.contains("</style>"));
+        theme.settings.insert(
+            "appearance.text".into(),
+            Setting::Text("#fff;background:url(data:,x)".into()),
+        );
+        assert!(theme.validate().is_err());
+        theme
+            .settings
+            .insert("appearance.text".into(), Setting::Boolean(true));
+        assert!(theme.validate().is_err());
+        Ok(())
+    }
     #[test]
     fn typed_settings_assets_and_exact_source_identity() -> Result<()> {
         let mut theme = Theme::builtin();

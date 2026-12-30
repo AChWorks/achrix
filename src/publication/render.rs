@@ -1,18 +1,18 @@
 // SPDX-License-Identifier: MPL-2.0
 //! A single native Theme renderer for built-in and custom public presentation.
 //! The application owns the semantic projection, canonical metadata and
-//! resource policy; the four HTML slots only receive typed public values.
-use super::settings::{NavLink, Settings};
+//! resource policy. HTML templates only receive typed public values.
+use super::settings::{Menu, MenuLink, NavLink, Placement, Settings, resolve_menus};
 use crate::{
     editorial::{
         document::{
-            Rendered, escape,
+            MediaRef, Rendered, escape,
             picture::{Picture, Slot, Thumbnail},
         },
         store::Revision,
     },
     sites::binding::Binding,
-    themes::model::{self, ResourceKind, Theme},
+    themes::model::{self, Layout, ResourceKind, Theme},
 };
 use base64::{Engine, engine::general_purpose::STANDARD};
 use laravel::{Error, Result};
@@ -28,8 +28,8 @@ use url::Url;
 
 // Advance for changes to public semantics outside the checked examples.
 // See the publication contract in docs/architecture.md.
-const OUTPUT_VERSION: &str = "achrix.public-output.v6";
-const REFERENCE_OUTPUT: &str = "2fecc962762502cf150fc5eac0b9a4eb718820020b7dfc8bc3f0dfb447b58e68";
+const OUTPUT_VERSION: &str = "achrix.public-output.v7";
+const REFERENCE_OUTPUT: &str = "1156a2e2ec93a85be5a0bf9969a4dccd10bccca67c3b286dd79925f8563d65dd";
 
 pub(crate) fn identity() -> String {
     static ID: LazyLock<String> = LazyLock::new(|| {
@@ -64,12 +64,19 @@ impl Compiled {
         let mut env = Environment::new();
         env.set_auto_escape_callback(|_| minijinja::AutoEscape::Html);
         env.set_undefined_behavior(minijinja::UndefinedBehavior::Strict);
-        for (name, source) in theme.sources.files().into_iter().take(4) {
-            env.add_template_owned(name.to_owned(), source.to_owned())
+        for (name, source) in theme
+            .sources
+            .files()
+            .into_iter()
+            .take(4)
+            .map(|(name, source)| (name.to_owned(), source))
+            .chain(theme.sources.templates())
+        {
+            env.add_template_owned(name.clone(), source.to_owned())
                 .map_err(|e| crate::editorial::store::invalid(&format!("{name}: {e}")))?;
         }
         let custom_markup = theme.custom_markup();
-        let custom_css = theme.sources.css != model::Sources::builtin().css;
+        let custom_css = theme.stylesheet()? != model::Sources::builtin().css;
         Ok(Self {
             custom_markup,
             custom_layout: custom_markup || custom_css,
@@ -91,8 +98,22 @@ impl Compiled {
 static DEFAULT: LazyLock<Arc<Compiled>> =
     LazyLock::new(|| Arc::new(Compiled::new(Theme::builtin()).expect("valid built-in Theme")));
 
-#[derive(Clone, Debug, Serialize, PartialEq, Eq)]
+#[derive(Clone, Debug, Serialize, serde::Deserialize, PartialEq, Eq)]
+pub(crate) struct CardTerm {
+    pub id: String,
+    pub kind: String,
+    pub name: String,
+    pub slug: String,
+    pub url: String,
+    pub direct: bool,
+    pub primary: bool,
+}
+#[derive(Clone, Debug, Serialize, serde::Deserialize, Default, PartialEq, Eq)]
 pub(crate) struct Entry {
+    pub byline: Option<String>,
+    pub word_count: usize,
+    pub reading_minutes: usize,
+    pub terms: Vec<CardTerm>,
     pub thumbnail: Option<Thumbnail>,
     pub content_id: String,
     pub revision_id: String,
@@ -136,22 +157,27 @@ struct Page<'a> {
 struct Site<'a> {
     title: &'a str,
     description: &'a str,
+    logo: Option<&'a str>,
+    favicon: Option<&'a str>,
     language: &'a str,
     direction: &'a str,
     base_address: &'a str,
     home: &'a str,
     home_label: &'a str,
     sitemap: &'a str,
-    navigation: &'a [NavLink],
+    menus: &'a [Menu],
+    navigation: Vec<&'a MenuLink>,
 }
 pub(crate) struct Presentation {
     settings: Settings,
-    links: Vec<NavLink>,
+    logo: Option<String>,
+    favicon: Option<String>,
     robots: String,
     home: String,
     sitemap: String,
     origin: String,
     pub theme: Arc<Compiled>,
+    pub sections: BTreeMap<String, Vec<Entry>>,
     pub asset_base: Url,
     assets: BTreeMap<String, String>,
     css_url: Option<String>,
@@ -195,15 +221,18 @@ impl Presentation {
             .keys()
             .map(|path| Ok((path.clone(), model::asset_url(&asset_base, path)?)))
             .collect::<Result<_>>()?;
-        let css_url = (!inline_css && !theme.theme.sources.css.trim().is_empty())
+        let css_url = (!inline_css && !theme.theme.stylesheet()?.trim().is_empty())
             .then(|| asset_base.join("site.css").map(|v| v.to_string()))
             .transpose()?;
         let js_url = (!theme.theme.sources.javascript.trim().is_empty())
             .then(|| asset_base.join("site.js").map(|v| v.to_string()))
             .transpose()?;
+        let mut resolved = settings.clone();
+        resolve_menus(binding, &mut resolved.navigation)?;
         Ok(Self {
-            settings: settings.clone(),
-            links: settings.links(binding)?,
+            settings: resolved,
+            logo: None,
+            favicon: None,
             robots: if private {
                 "noindex, nofollow, noarchive".into()
             } else {
@@ -215,6 +244,7 @@ impl Presentation {
             } else {
                 format!("{}/sitemap.xml", binding.address().trim_end_matches('/'))
             },
+            sections: Default::default(),
             origin: binding.origin().into(),
             theme,
             asset_base,
@@ -243,11 +273,36 @@ impl Presentation {
             allow_external,
         )
     }
+    pub(crate) fn resolve_identity(
+        &mut self,
+        mut url: impl FnMut(&str, &MediaRef) -> Result<String>,
+    ) -> Result<()> {
+        self.logo = self
+            .settings
+            .logo
+            .as_ref()
+            .map(|image| url("logo", image))
+            .transpose()?;
+        self.favicon = self
+            .settings
+            .favicon
+            .as_ref()
+            .map(|image| url("favicon", image))
+            .transpose()?;
+        Ok(())
+    }
     pub(super) fn settings(&self) -> &Settings {
         &self.settings
     }
     pub(crate) fn custom_markup(&self) -> bool {
         self.theme.custom_markup
+    }
+    pub(crate) fn has_not_found(&self) -> bool {
+        self.theme
+            .theme
+            .sources
+            .layouts
+            .contains_key(&Layout::NotFound)
     }
     pub(super) fn custom_layout(&self) -> bool {
         self.theme.custom_layout
@@ -262,6 +317,8 @@ impl Presentation {
     fn site(&self) -> Site<'_> {
         Site {
             title: &self.settings.title,
+            logo: self.logo.as_deref(),
+            favicon: self.favicon.as_deref(),
             description: &self.settings.description,
             language: &self.settings.language,
             direction: self.settings.direction.as_str(),
@@ -269,15 +326,85 @@ impl Presentation {
             home: &self.home,
             home_label: self.home_label(),
             sitemap: &self.sitemap,
-            navigation: &self.links,
+            menus: &self.settings.navigation,
+            navigation: self
+                .settings
+                .navigation
+                .iter()
+                .filter(|menu| menu.placement == Placement::Header)
+                .flat_map(|menu| &menu.links)
+                .collect(),
         }
     }
     fn data(&self, page: &Page<'_>, body: &Body, entries: &[Entry]) -> Value {
+        let listed = |items: &[Entry]| {
+            Value::from_serialize(
+                items
+                    .iter()
+                    .map(|entry| Listed {
+                        entry,
+                        url: format!("{}{}", self.origin, entry.route),
+                    })
+                    .collect::<Vec<_>>(),
+            )
+        };
+        let fragments = body
+            .parts
+            .iter()
+            .map(|(name, value)| (*name, Value::from_safe_string(value.clone())))
+            .collect::<Value>();
+        let example = (self.private && page.content_id == Some("sample") && page.kind == "post")
+            .then(|| Entry {
+                content_id: "example-peer".into(),
+                revision_id: "example-peer".into(),
+                title: "Example related post".into(),
+                kind: "post".into(),
+                route: format!(
+                    "{}example-peer",
+                    self.home.strip_prefix(&self.origin).unwrap_or("/")
+                ),
+                published_at: "2026-01-01".into(),
+                modified_at: "2026-01-01".into(),
+                byline: Some("Example author".into()),
+                description: "Sample content".into(),
+                word_count: 2,
+                reading_minutes: 1,
+                ..Default::default()
+            });
+        let sections = self
+            .theme
+            .theme
+            .sections()
+            .map(|(key, section)| {
+                let applies = match section {
+                    model::Section::Related { .. } => page.kind == "post",
+                    _ => page.kind == "home",
+                };
+                let items = if !applies {
+                    &[][..]
+                } else if let Some(cards) = self.sections.get(key) {
+                    cards.as_slice()
+                } else if self.private {
+                    match section {
+                        model::Section::Related { count: Some(0) }
+                        | model::Section::Latest { count: Some(0), .. }
+                        | model::Section::Tag { count: Some(0), .. }
+                        | model::Section::Category { count: Some(0), .. } => &[],
+                        model::Section::Selected { items } if items.is_empty() => &[],
+                        model::Section::Related { .. } => example.as_slice(),
+                        _ => entries,
+                    }
+                } else {
+                    &[]
+                };
+                (key, listed(items))
+            })
+            .collect::<Value>();
         minijinja::context! {
             site=>self.site(),page=>page,
-            entries=>entries.iter().map(|entry|Listed{entry,url:format!("{}{}",self.origin,entry.route)}).collect::<Vec<_>>(),
+            entries=>listed(entries), sections=>sections,
             body=>Value::from_safe_string(body.html.clone()),
-            article=>body.parts.iter().map(|(name,value)| (*name,Value::from_safe_string(value.clone()))).collect::<Value>(),
+            article=>fragments.clone(), listing=>fragments,
             settings=>&self.theme.theme.settings,assets=>&self.assets
         }
     }
@@ -396,7 +523,7 @@ fn validate_markup(
         })
     {
         return Err(html_error(
-            "body.html must render the complete body or each article part exactly once as document content",
+            "The layout must render the complete body or each article part exactly once as document content",
         ));
     }
     let root = document.root_element();
@@ -416,7 +543,16 @@ fn validate_markup(
         ),
     ] {
         let nodes: Vec<_> = document.select(&selector(query)).collect();
-        if nodes.len() != 1 || nodes[0].value().attr(attr) != Some(value) {
+        let expected = if attr == "href" && page.kind == "404" {
+            0
+        } else {
+            1
+        };
+        if nodes.len() != expected
+            || nodes
+                .first()
+                .is_some_and(|node| node.value().attr(attr) != Some(value))
+        {
             return Err(html_error(
                 "Theme markup changed required canonical or description metadata",
             ));
@@ -614,7 +750,18 @@ fn render(
     let mut head = String::from(
         "<meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">",
     );
-    head.push_str(&format!("<title>{}</title><meta name=\"description\" content=\"{}\"><link rel=\"canonical\" href=\"{}\">",escape(page.seo_title),escape(page.seo_description),escape(page.canonical)));
+    head.push_str(&format!(
+        "<title>{}</title><meta name=\"description\" content=\"{}\">",
+        escape(page.seo_title),
+        escape(page.seo_description)
+    ));
+    // A generation-wide error page represents no particular public URL.
+    if page.kind != "404" {
+        head.push_str(&format!(
+            r#"<link rel="canonical" href="{}">"#,
+            escape(page.canonical)
+        ));
+    }
     if !presentation.private {
         head.push_str(&format!(
             r#"<link rel="alternate" type="application/rss+xml" href="{}?feed=rss">"#,
@@ -630,8 +777,10 @@ fn render(
         ("og:type", kind),
         ("og:title", page.seo_title),
         ("og:description", page.seo_description),
-        ("og:url", page.canonical),
     ];
+    if page.kind != "404" {
+        social.push(("og:url", page.canonical));
+    }
     let card = if let Some((url, alt)) = page.social_image {
         social.push(("og:image", url));
         social.push(("og:image:alt", alt));
@@ -664,6 +813,9 @@ fn render(
             "<script data-achrix-structured type=\"application/ld+json\">{value}</script>"
         ));
     }
+    if let Some(icon) = &presentation.favicon {
+        head.push_str(&format!(r#"<link rel="icon" href="{}">"#, escape(icon)));
+    }
     if let Some(css) = &presentation.css_url {
         head.push_str(&format!(
             "<link rel=\"stylesheet\" href=\"{}\">",
@@ -671,15 +823,18 @@ fn render(
         ));
     }
     if presentation.inline_css {
-        head.push_str(&format!("<style>{}</style>", compiled.theme.sources.css));
+        head.push_str(&format!("<style>{}</style>", compiled.theme.stylesheet()?));
     }
     head.push_str(&compiled.slot("head.html", &data)?);
+    let layout = Layout::from_kind(page.kind)
+        .filter(|kind| compiled.theme.sources.layouts.contains_key(kind))
+        .map(Layout::path);
     let mut markup = format!(
         "<!doctype html>\n<html lang=\"{}\" dir=\"{}\"><head>{head}</head>\n<body>{}{}{}",
         escape(page.language),
         escape(page.direction),
         compiled.slot("header.html", &data)?,
-        compiled.slot("body.html", &data)?,
+        compiled.slot(layout.as_deref().unwrap_or("body.html"), &data)?,
         compiled.slot("footer.html", &data)?
     );
     if let Some(js) = &presentation.js_url {
@@ -890,6 +1045,13 @@ pub(crate) fn collection_page(
     } else {
         body.push_str(&format!("<h1>{}</h1>", escape(title)));
     }
+    let mut parts = BTreeMap::new();
+    if presentation.custom_markup() {
+        parts.insert(
+            "header",
+            body.replacen("data-achrix-content", r#"data-achrix-part="header""#, 1) + "</section>",
+        );
+    }
     body.push_str("<ul>");
     let mut priority = taxonomy.is_none_or(|t| t.picture.is_none());
     for entry in entries {
@@ -914,7 +1076,9 @@ pub(crate) fn collection_page(
             }
         ));
     }
-    body.push_str("</ul><nav aria-label=\"More content\"><ul>");
+    body.push_str("</ul>");
+    let nav_start = body.len();
+    body.push_str("<nav aria-label=\"More content\"><ul>");
     for (url, label) in navigation {
         body.push_str(&format!(
             "<li><a href=\"{}\">{}</a></li>",
@@ -922,7 +1086,14 @@ pub(crate) fn collection_page(
             escape(label)
         ));
     }
-    body.push_str("</ul></nav></section>");
+    body.push_str("</ul></nav>");
+    if presentation.custom_markup() {
+        parts.insert(
+            "navigation",
+            body[nav_start..].replacen("<nav", r#"<nav data-achrix-part="navigation""#, 1),
+        );
+    }
+    body.push_str("</section>");
     let description = if is_home {
         &presentation.settings.description
     } else if let Some(t) = taxonomy {
@@ -970,7 +1141,7 @@ pub(crate) fn collection_page(
         Body {
             html: body,
             template: None,
-            parts: Default::default(),
+            parts,
         },
         entries,
         data,
@@ -1001,25 +1172,156 @@ pub(crate) fn preview_article(
     let bytes = render_item(revision, None, canonical, body, presentation)?;
     String::from_utf8(bytes).map_err(|e| Error::msg(format!("Preview encoding: {e}")))
 }
+/// Use the published error settings, never the visitor's request path.
+/// Only a declared layout replaces the adapter's built-in error page.
+pub(crate) fn not_found(presentation: &Presentation) -> Result<Vec<u8>> {
+    if !presentation.has_not_found() {
+        return Err(crate::editorial::store::invalid("Missing 404 layout"));
+    }
+    let settings = &presentation.settings;
+    let fa = settings
+        .language
+        .split('-')
+        .next()
+        .is_some_and(|lang| lang.eq_ignore_ascii_case("fa"));
+    let title = if !settings.not_found_title.is_empty() {
+        &settings.not_found_title
+    } else if fa {
+        "صفحه پیدا نشد"
+    } else {
+        "Page not found"
+    };
+    let message = if !settings.not_found_message.is_empty() {
+        &settings.not_found_message
+    } else if fa {
+        "نشانی را بررسی کنید یا به صفحهٔ اصلی برگردید."
+    } else {
+        "Check the address or return to the home page."
+    };
+    render(
+        Page {
+            kind: "404",
+            title,
+            description: message,
+            seo_title: title,
+            seo_description: message,
+            language: &settings.language,
+            direction: settings.direction.as_str(),
+            url: "",
+            canonical: "",
+            noindex: true,
+            taxonomy: None,
+            social_image: None,
+            content_id: None,
+            revision_id: None,
+            published_at: None,
+            modified_at: None,
+            template: None,
+        },
+        Body {
+            html: format!(
+                "<section data-achrix-content><h1>{}</h1><p>{}</p></section>",
+                escape(title),
+                escape(message)
+            ),
+            template: None,
+            parts: Default::default(),
+        },
+        &[],
+        None,
+        presentation,
+    )
+}
+
 pub(crate) fn sample(presentation: &Presentation) -> Result<Vec<u8>> {
+    sample_layout(presentation, Layout::Home)
+}
+
+/// All examples go through the real renderers, with synthetic public data.
+pub(crate) fn sample_layout(presentation: &Presentation, layout: Layout) -> Result<Vec<u8>> {
+    if layout == Layout::NotFound {
+        return not_found(presentation);
+    }
+    let home = Url::parse(&presentation.home)?;
+    let address = home.join("example")?;
+    if matches!(layout, Layout::Post | Layout::Page) {
+        let saved = Revision {
+            trashed: false,
+            content_id: "sample".into(),
+            revision_id: "sample".into(),
+            head_revision: "sample".into(),
+            parent_revision: None,
+            schema_version: 1,
+            kind: layout.kind().into(),
+            title: format!("Example {}", layout.kind()),
+            description: "Sample content".into(),
+            route: address.path().into(),
+            language: presentation.settings.language.clone(),
+            direction: presentation.settings.direction.as_str().into(),
+            terms: serde_json::json!([]),
+            document: serde_json::Value::Null,
+            actor_key: String::new(),
+            created_at: "2026-01-01".into(),
+        };
+        return render_item(
+            &saved,
+            None,
+            &address,
+            Rendered {
+                content: "<div><p>Sample content</p></div>".into(),
+                byline: Some("Example author".into()),
+                ..Default::default()
+            },
+            presentation,
+        );
+    }
     let entries = [Entry {
+        byline: Some("Example author".into()),
+        word_count: 2,
+        reading_minutes: 1,
+        terms: vec![],
         thumbnail: None,
         content_id: "sample".into(),
         revision_id: "sample".into(),
         title: "Example post".into(),
         description: "Sample content".into(),
-        route: "/example".into(),
+        route: address.path().into(),
         kind: "post".into(),
         published_at: "2026-01-01".into(),
         modified_at: "2026-01-01".into(),
     }];
-    collection(
-        "Home",
-        &presentation.home,
+    let archive = home.join(&format!("{}/example", layout.kind()))?;
+    let taxonomy = matches!(layout, Layout::Category | Layout::Tag).then(|| TaxonomyArchive {
+        id: "sample",
+        kind: layout.kind(),
+        name: "Example term",
+        description: "Example term description",
+        seo_title: "Example term",
+        seo_description: "",
+        noindex: layout == Layout::Tag,
+        image: None,
+        picture: None,
+        breadcrumbs: vec![],
+        number: 1,
+    });
+    if layout == Layout::Home {
+        return collection(
+            "Home",
+            &presentation.home,
+            &entries,
+            &[],
+            presentation,
+            true,
+        );
+    }
+    collection_page(
+        taxonomy.as_ref().map_or("Archive", |t| t.name),
+        archive.as_str(),
         &entries,
         &[],
         presentation,
-        true,
+        false,
+        taxonomy.as_ref(),
     )
 }
 
@@ -1055,6 +1357,10 @@ mod tests {
                 created_at: "2026-01-01".into(),
             };
             let entry = Entry {
+                byline: None,
+                word_count: 0,
+                reading_minutes: 0,
+                terms: vec![],
                 thumbnail: None,
                 content_id: revision.content_id.clone(),
                 revision_id: revision.revision_id.clone(),
@@ -1113,6 +1419,10 @@ mod tests {
             created_at: "2026-01-01".into(),
         };
         let entry = Entry {
+            byline: None,
+            word_count: 0,
+            reading_minutes: 0,
+            terms: vec![],
             thumbnail: None,
             content_id: revision.content_id.clone(),
             revision_id: revision.revision_id.clone(),
@@ -1125,7 +1435,10 @@ mod tests {
         };
         let doc = Document::parse(1, &revision.document).unwrap();
         assert_eq!(doc.references().len(), 1);
-        assert!(doc.render_public(&url, &BTreeMap::new(), false).is_err());
+        assert!(
+            doc.render_public(&url, &BTreeMap::new(), false, None)
+                .is_err()
+        );
         let image = "https://example.test/site/image.jpg";
         let pictures = BTreeMap::from([(
             doc.references().first().unwrap().clone(),
@@ -1139,7 +1452,7 @@ mod tests {
                 variants: vec![],
             },
         )]);
-        let (mut body, thumb) = doc.render_public(&url, &pictures, false).unwrap();
+        let (mut body, thumb) = doc.render_public(&url, &pictures, false, None).unwrap();
         assert!(thumb.is_none() && body.featured.is_empty());
         body.breadcrumbs = vec![
             ("Home".into(), presentation.home.clone()),
@@ -1191,10 +1504,73 @@ mod tests {
     }
 
     #[test]
+    fn menus_are_nested_escaped_and_resolved_on_the_public_binding() -> Result<()> {
+        let settings: Settings = serde_json::from_value(serde_json::json!({
+            "navigation":[
+                {"name":"اخبار & <site>","placement":"header","links":[
+                    {"label":"Read","href":"news","children":[
+                        {"label":"<script>","href":"more?a=1&b=2"}
+                    ]},
+                    {"label":"Next","href":"/next"}
+                ]},
+                {"name":"Info","placement":"footer","links":[{"label":"Contact","href":"https://other.test/info"}]},
+                {"name":"Empty","placement":"header","links":[]}
+            ]
+        }))?;
+        let binding = Binding::parse("https://example.test/site")?;
+        let public = Presentation::new(&binding, &settings, None)?;
+        let isolated = Presentation::isolated(
+            &binding,
+            &settings,
+            Theme::builtin(),
+            Url::parse("https://preview.test/assets/")?,
+            false,
+        )?;
+        for presentation in [&public, &isolated] {
+            assert_eq!(presentation.site().navigation.len(), 2);
+            let output = String::from_utf8(sample(presentation)?).unwrap();
+            let doc = Html::parse_document(&output);
+            let nav = selector("header nav");
+            let header = doc.select(&nav).collect::<Vec<_>>();
+            assert_eq!(header.len(), 1);
+            assert_eq!(header[0].value().attr("aria-label"), Some("اخبار & <site>"));
+            let nested = selector("header nav ul ul a");
+            let child = doc.select(&nested).next().unwrap();
+            assert_eq!(
+                child.value().attr("href"),
+                Some("https://example.test/site/more?a=1&b=2")
+            );
+            assert_eq!(child.text().collect::<String>(), "<script>");
+            let all = selector(".achrix-menu a");
+            assert_eq!(
+                doc.select(&all)
+                    .map(|link| link.value().attr("href").unwrap())
+                    .collect::<Vec<_>>(),
+                [
+                    "https://example.test/site/news",
+                    "https://example.test/site/more?a=1&b=2",
+                    "https://example.test/next",
+                    "https://other.test/info"
+                ]
+            );
+            assert_eq!(
+                doc.select(&selector("footer nav[aria-label=Info] a"))
+                    .count(),
+                1
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
     fn homepage_and_archive_share_escaped_featured_cards() -> Result<()> {
         use crate::editorial::document::picture::Candidate;
         let binding = Binding::parse("https://example.test/news")?;
         let item = Entry {
+            byline: None,
+            word_count: 0,
+            reading_minutes: 0,
+            terms: vec![],
             content_id: "id".into(),
             revision_id: "revision".into(),
             title: "Post".into(),
@@ -1240,6 +1616,73 @@ mod tests {
             String::from_utf8(collection("Post", &p.home, &entries, &[], &p, true)?).unwrap();
         assert!(html.contains(r#"data-thumb="A &lt;B&gt;""#));
         assert!(html.contains(r#"sizes="100vw""#));
+        Ok(())
+    }
+
+    #[test]
+    fn page_kind_selects_an_isolated_layout_with_shared_parts() -> Result<()> {
+        let binding = Binding::parse("https://example.test/")?;
+        let settings = Settings {
+            not_found_title: "Missing <path>".into(),
+            not_found_message: "A & B".into(),
+            ..Default::default()
+        };
+        let mut theme = Theme::builtin();
+        theme.sources.parts.insert(
+            "common/card.html".into(),
+            r#"<main data-kind="{{ page.kind }}">{{ body }}</main>"#.into(),
+        );
+        for layout in [
+            Layout::Home,
+            Layout::Post,
+            Layout::Page,
+            Layout::Category,
+            Layout::Tag,
+            Layout::Archive,
+            Layout::NotFound,
+        ] {
+            theme.sources.layouts.insert(
+                layout,
+                format!(
+                    r#"<div class="{}">{{% include "parts/common/card.html" %}}</div>"#,
+                    layout.kind()
+                ),
+            );
+            let p = Presentation::new(&binding, &settings, Some(theme.clone()))?;
+            let html = String::from_utf8(sample_layout(&p, layout)?).unwrap();
+            assert!(html.contains(&format!(
+                r#"<div class="{0}"><main data-kind="{0}">"#,
+                layout.kind()
+            )));
+            assert!(html.contains("Content-Security-Policy"));
+            assert_eq!(html.matches("data-achrix-content").count(), 1);
+            if layout == Layout::NotFound {
+                assert!(html.contains("Missing &lt;path&gt;") && html.contains("A &amp; B"));
+                assert!(html.contains("noindex") && !html.contains("canonical"));
+            } else {
+                assert!(html.contains("canonical"));
+            }
+        }
+        theme.sources.layouts.remove(&Layout::Page);
+        let p = Presentation::new(&binding, &settings, Some(theme.clone()))?;
+        assert!(
+            !String::from_utf8(sample_layout(&p, Layout::Page)?)
+                .unwrap()
+                .contains("data-kind=")
+        );
+        for invalid in [
+            r#"{% include "../secret" %}"#,
+            "{{ body }}{{ body }}",
+            r#"<link rel="canonical" href="/">{{ body }}"#,
+            "<template>{{ body }}</template>",
+        ] {
+            theme
+                .sources
+                .layouts
+                .insert(Layout::NotFound, invalid.into());
+            let p = Presentation::new(&binding, &settings, Some(theme.clone()))?;
+            assert!(not_found(&p).is_err());
+        }
         Ok(())
     }
 

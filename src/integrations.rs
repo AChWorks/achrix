@@ -691,7 +691,7 @@ operations! {
     bulk_content(store::bulk::Bulk)->store::bulk::Results,"content:read draft:write",Change,"Trash or restore drafts without changing history, or duplicate saved heads as private drafts. Withdraw or cancel publication before trashing. Each item commits separately. Inspect draft_receipt or retry the same item and UUID on uncertainty.";
     content_lock(store::LockChange)->store::LockOutcome,"content:read draft:write locks:manage",Change,"Acquire with a fresh lock UUID or release the exact observed lock. Releasing another actor’s lock also requires locks:recover.";
     public_settings_view(content_ops::SettingsView)->public_settings::View,"publication:manage",Read,"Read public settings, history and robots plans. Omit revision_id for the current draft.";
-    public_settings_save(public_settings::Save)->public_settings::Saved,"publication:manage",Change,"Save complete public settings privately. Use a new revision UUID and the observed head. Replay exactly after uncertain delivery.";
+    public_settings_save(public_settings::Save)->public_settings::Saved,"publication:manage",Change,"Save complete public settings privately. Adding a new logo or favicon source requires media:read. Use a new revision UUID and the observed head. Replay exactly after uncertain delivery.";
     public_settings_select(content_ops::SettingsSelect)->content_ops::Intent,"publication:manage",Change,"Queue a public settings revision for batch publication. Null selects defaults.";
     theme_select(content_ops::ThemeSelect)->content_ops::Intent,"publication:manage",Change,"Queue a retained Theme revision for batch publication. Null selects the built-in Theme.";
     publication_select(content_ops::Selection)->content_ops::Intent,"publication:manage",Change,"Queue an exact post or page revision. Null queues withdrawal or cancels an unpublished selection.";
@@ -737,7 +737,7 @@ operations! {
     theme_save(themes::Save)->themes::Saved,"theme:author",Change,"Save Theme source without activating it. Use a fresh revision UUID and the observed head.";
     theme_asset(ThemeAsset)->model::AssetRef,"theme:author",Create,"Upload base64 Theme asset bytes using a path such as assets/logo.png. Repeating the same bytes returns the same reference.";
     theme_receipt(ThemeReceipt)->Receipt<themes::Saved>,"theme:author",Read,"Check this client's exact committed Theme draft.";
-    theme_preview(preview::Issue)->preview::Issued,"theme:author",Create,"Create a private preview tied to this grant. A content snapshot also requires content:read. Keep the URL private.";
+    theme_preview(preview::Issue)->preview::Issued,"theme:author",Create,"Create a private preview tied to this grant. A content snapshot also requires content:read. Unpublished site identity images require media:read. Keep the URL private.";
     content_publish_review(ContentReview)->publication::Preconditions,"content:publish",Read,"Review dependencies for one exact content head using active settings and Theme.";
     content_publish(PublishContent)->publication::Applied,"content:publish",Publish,"Publish only the reviewed content head. Retry with the identical operation UUID and conditions.";
     content_publish_receipt(ContentStatus)->Receipt<publication::Applied>,"content:publish",Read,"Inspect this client's single-content publication operation.";

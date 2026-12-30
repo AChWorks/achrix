@@ -26,7 +26,7 @@ function props(screen,locale){
     navigation:{home:management,settings:management+'?view=settings',accounts:management+'?view=accounts',save_settings:management},
     editorial_context:ctx,content_rows:{...empty,items:[row]},media_rows:empty,accounts:[{...actor,enabled:true,credential_enabled:true}],
     overview:{content:{counts:[{kind:'post',total:1,active:0}],recent:[row]},publication:{status:'unpublished',pending_count:0,pending:[]}},
-    theme_view:{settings_json:'{}',themes:empty,history:empty,active_generation:null,builtin:{name:'Theme',sources:{},settings:{},external_resources:{}}},
+    theme_view:{settings_json:'{}',themes:empty,history:empty,active_generation:null,builtin:{name:'Theme',sources:{layouts:{},parts:{}},settings:{},external_resources:{}}},
     operations:{...ctx,build:{version:'test'},publication_state:'unpublished'},
     publication_review:publication,policy:{default_minutes:60,effective_minutes:60,override_minutes:null},
     public_settings:{settings:{title:'Title',description:'',language:'en',direction:'auto',navigation:[],discovery:{}},history:empty,draft_robots:robots,active_robots:robots},
@@ -196,6 +196,41 @@ async function run(browser){
         const buttons=await page.locator('.admin-settings-groups button').evaluateAll(items=>items.map(el=>el.offsetTop))
         assert.ok(buttons.length===5&&buttons[0]===buttons[1]&&buttons[1]<buttons[2]&&buttons[2]===buttons[3]&&buttons[3]<buttons[4])
         assert.equal(await page.locator('.admin-settings-groups button').nth(3).textContent(),locale==='fa'?'تصاویر':'Images')
+        const button=(en,fa)=>page.getByRole('button',{name:locale==='fa'?fa:en,exact:true})
+        const focus=path=>page.locator('[data-navigation] [data-position="'+path+'"]:focus').waitFor()
+        const field=path=>page.locator('[data-navigation] [data-position="'+path+'"]')
+        await button('Navigation','ناوبری').press('Enter')
+        await button('Add link','افزودن پیوند').press('Enter')
+        await focus('0.0')
+        await field('0.0').fill('روزنامه')
+        await button('Add link','افزودن پیوند').press('Enter')
+        await focus('0.1')
+        await field('0.1').fill('News')
+        await button('Add sublink','افزودن زیرپیوند').last().press('Enter')
+        await focus('0.1.0')
+        const long='دسته '+ 'A'.repeat(180)
+        await field('0.1.0').fill(long)
+        await button('Nest under previous link','زیرمجموعهٔ پیوند قبلی').nth(1).press('Enter')
+        await focus('0.0.0')
+        assert.equal(await field('0.0.0.0').inputValue(),long)
+        assert.equal(await page.evaluate(()=>document.documentElement.scrollWidth),320,'nested menu overflow')
+        await button('Move out one level','انتقال به سطح بالاتر').first().press('Enter')
+        await focus('0.1')
+        await button('Move up','انتقال به بالا').nth(1).press('Enter')
+        await focus('0.0')
+        assert.equal(await field('0.0.0').inputValue(),long)
+        await button('Add menu','افزودن فهرست').press('Enter')
+        await focus('1')
+        await field('1').fill('روابط عمومی')
+        await page.locator('[data-navigation] select').last().selectOption('footer')
+        await button('Move up','انتقال به بالا').last().press('Enter')
+        await focus('0')
+        assert.equal(await page.locator('[data-navigation] select').first().inputValue(),'footer')
+        assert.equal(await field('1.0.0').inputValue(),long)
+        await button('Remove menu and links','حذف فهرست و پیوندهای آن').first().press('Enter')
+        await focus('0')
+        await button('Remove menu and links','حذف فهرست و پیوندهای آن').press('Enter')
+        await focus('new')
       }
       if(screen==='sites'){
         assert.equal(await page.locator('button.admin-site').count(),0,'Single site has no dropdown')
@@ -676,7 +711,7 @@ async function recovery(browser,id,locale){
         current.theme_view.settings_json='{"qa":9007199254740993}'
         current.theme_view.builtin.settings={qa:9007199254740992}
       }
-      Object.assign(current.theme_view.builtin,{assets:{},description:'',sources:{head:'',header:'',body:'',footer:'',css:'',js:''}})
+      Object.assign(current.theme_view.builtin,{assets:{},description:'',sources:{'head.html':'','header.html':'','body.html':'','footer.html':'','site.css':'','site.js':'',layouts:{},parts:{}}})
       if(id==='U2-compare'){
         savedTheme=current.theme_view
         savedTheme.head_revision='r1'

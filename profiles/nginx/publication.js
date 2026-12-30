@@ -114,6 +114,21 @@ function notFound(r, root, selected, key) {
             fs.appendFileSync(log, key.split('/').map(encodeURIComponent).join('/') + '\n', { mode: 384 });
         } catch (_) { /* A request-scoped error log would also capture the client and query. */ }
     }
+    if (config.custom_not_found) {
+        // The private key is unreachable as a public URL. Resolve it against
+        // this request's generation, without another read of "current".
+        const path = root + locationOf(selected, '//achrix/404');
+        if (fs.readFileSync(path + '.record').toString() !== 'html\n//achrix/404') {
+            throw new Error('Invalid retained error page');
+        }
+        const body = fs.readFileSync(path + '.html');
+        r.headersOut['Content-Type'] = 'text/html; charset=utf-8';
+        r.headersOut['Cache-Control'] = 'no-cache';
+        r.headersOut['X-Content-Type-Options'] = 'nosniff';
+        r.headersOut['X-Robots-Tag'] = 'noindex';
+        r.headersOut['Referrer-Policy'] = 'no-referrer';
+        return r.return(404, body);
+    }
     const fa = /^fa(-|$)/i.test(config.language);
     const title = config.not_found_title || (fa ? 'صفحه پیدا نشد' : 'Page not found');
     const message = config.not_found_message || (fa ? 'نشانی را بررسی کنید یا به صفحهٔ اصلی برگردید.' : 'Check the address or return to the home page.');

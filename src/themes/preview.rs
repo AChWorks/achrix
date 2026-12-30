@@ -31,6 +31,9 @@ pub(crate) struct Issue {
     pub revision_id: Option<String>,
     pub content_id: Option<String>,
     pub content_revision: Option<String>,
+    /// Show a synthetic example instead of a private content revision.
+    /// Defaults to home. The 404 sample requires a declared error layout.
+    pub sample: Option<model::Layout>,
     pub allow_external: bool,
 }
 #[derive(schemars::JsonSchema, Serialize)]
@@ -90,6 +93,16 @@ async fn create(
         })
         .await?;
     // Diagnose malformed saved source before admitting a preview.
+    if let Some(layout) = request.sample {
+        if request.content_id.is_some() || request.content_revision.is_some() {
+            return Err(content::invalid(
+                "Choose either sample or a content revision",
+            ));
+        }
+        if layout == model::Layout::NotFound && !theme.sources.layouts.contains_key(&layout) {
+            return Err(content::invalid("Missing 404 layout"));
+        }
+    }
     render::Compiled::new(theme)?;
     let (content_id, content_revision) = match (&request.content_id, &request.content_revision) {
         (None, None) => (None, None),
@@ -132,8 +145,12 @@ async fn create(
            FROM oauth_connections g WHERE g.id={connection}::uuid AND g.owner_key={scope} AND g.account_id={account} AND g.token_digest IS NOT NULL AND g.expires_at>statement_timestamp()
            RETURNING expires_at::text").scalar::<String>().await?.ok_or_else(||laravel::abort(410))?
     };
+    let suffix = request
+        .sample
+        .map(|layout| format!("{}.html", layout.kind()))
+        .unwrap_or_default();
     Ok(Issued {
-        url: format!("{}/p/{token}/", preview.origin()),
+        url: format!("{}/p/{token}/{suffix}", preview.origin()),
         theme_revision: revision,
         content_revision,
         expires_at,
@@ -168,6 +185,19 @@ fn bytes(data: impl Into<laravel::axum::body::Body>, mime: &str) -> Response {
             .into_response()
             .with_header("content-type", mime),
     )
+}
+
+fn image_response(image: media::Representation) -> Response {
+    let response = private(
+        File::new(image.path)
+            .content_type(image.mime)
+            .into_response(),
+    );
+    if image.format == "svg" {
+        response.with_header("content-security-policy", crate::media::SVG_POLICY)
+    } else {
+        response
+    }
 }
 
 pub(crate) async fn serve(site: Uuid, origin: &Binding, request: &Request) -> Result<Response> {
@@ -213,21 +243,58 @@ pub(crate) async fn serve(site: Uuid, origin: &Binding, request: &Request) -> Re
         return Err(laravel::abort(404));
     }
     let conn = accounts::site_connection(site).await?;
+    if let Some(slot) = tail.strip_prefix("identity/") {
+        let image = conn
+            .read(async |conn| {
+                let settings = settings::preview_value(
+                    &actor,
+                    site,
+                    conn,
+                    ticket.settings_revision.as_deref(),
+                )
+                .await?;
+                let reference = match slot {
+                    "logo" => settings.logo,
+                    "favicon" => settings.favicon,
+                    _ => None,
+                }
+                .ok_or_else(|| laravel::abort(404))?;
+                media::representation(conn, site, &reference).await
+            })
+            .await?;
+        return Ok(image_response(image));
+    }
     let theme = conn
         .read(async |conn| store::value(conn, ticket.theme_revision.as_deref()).await)
         .await?;
     let base = url::Url::parse(&format!("{}/p/{token}/", origin.origin()))?;
-    if tail.is_empty() {
+    // The ticket binds an immutable Theme revision. Synthetic samples share
+    // no content discovery or private Media access with revision tickets.
+    let sample = tail
+        .strip_suffix(".html")
+        .and_then(model::Layout::from_kind);
+    if let Some(layout) = sample
+        && (ticket.content_id.is_some()
+            || (layout == model::Layout::NotFound && !theme.sources.layouts.contains_key(&layout)))
+    {
+        return Err(laravel::abort(404));
+    }
+    if tail.is_empty() || sample.is_some() {
         let settings = conn
-            .read(async |conn| settings::value(conn, ticket.settings_revision.as_deref()).await)
+            .read(async |conn| {
+                settings::preview_value(&actor, site, conn, ticket.settings_revision.as_deref())
+                    .await
+            })
             .await?;
-        let presentation = render::Presentation::isolated(
+        let mut presentation = render::Presentation::isolated(
             &public,
             &settings,
             theme,
             base.clone(),
             ticket.allow_external,
         )?;
+        presentation
+            .resolve_identity(|slot, _| Ok(base.join(&format!("identity/{slot}"))?.to_string()))?;
         let markup = if let (Some(id), Some(rev)) = (&ticket.content_id, &ticket.content_revision) {
             let saved = content::open(&actor, site, id, Some(rev)).await?.revision;
             let doc = Document::parse(saved.schema_version, &saved.document)
@@ -250,12 +317,15 @@ pub(crate) async fn serve(site: Uuid, origin: &Binding, request: &Request) -> Re
                 .map_err(|e| content::invalid(&e.to_string()))?;
             render::preview_article(&saved, &canonical, body, &presentation)?.into_bytes()
         } else {
-            render::sample(&presentation)?
+            render::sample_layout(&presentation, sample.unwrap_or(model::Layout::Home))?
         };
         return Ok(bytes(markup, "text/html; charset=utf-8"));
     }
     if tail == "site.css" {
-        return Ok(bytes(theme.sources.css, "text/css; charset=utf-8"));
+        return Ok(bytes(
+            theme.stylesheet()?.into_owned(),
+            "text/css; charset=utf-8",
+        ));
     }
     if tail == "site.js" {
         return Ok(bytes(
@@ -277,16 +347,7 @@ pub(crate) async fn serve(site: Uuid, origin: &Binding, request: &Request) -> Re
             source_revision: parse_id(source_revision)?.to_string(),
         };
         let image = media::revision_image(&actor, site, id, revision, &reference).await?;
-        let response = private(
-            File::new(image.path)
-                .content_type(image.mime)
-                .into_response(),
-        );
-        return Ok(if image.format == "svg" {
-            response.with_header("content-security-policy", crate::media::SVG_POLICY)
-        } else {
-            response
-        });
+        return Ok(image_response(image));
     }
     let logical = percent_encoding::percent_decode_str(tail)
         .decode_utf8()

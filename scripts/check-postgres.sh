@@ -800,10 +800,10 @@ test "$(admin -At -d "${prefix}_a" -c "SELECT to_regclass('public.migrations') I
 test "$(admin -At -d "${prefix}_a" -c "SELECT string_agg(migration,',' ORDER BY id) FROM migrations_saved")" = "$site_history"
 expect_failure owned-missing-history-migration "incompatible migration history" env ACHRIX_MIGRATION_TARGET="site-pool:$pool_a" "$app" migrate --force
 admin -d "${prefix}_a" -c 'ALTER TABLE migrations_saved RENAME TO migrations' >/dev/null
-admin -d "${prefix}_b" -c "UPDATE migrations SET migration='0001_site_media_schema' WHERE migration='0001_site_editorial_schema'" >/dev/null
+admin -d "${prefix}_b" -c "UPDATE migrations SET migration='0001_site_media_schema' WHERE migration='0001_site_magazine_schema'" >/dev/null
 expect_failure incompatible-native-history "incompatible migration history" "$app" achrix:ready --site "$b"
 test "$(admin -At -d "${prefix}_b" -c "SELECT count(*) FROM migrations WHERE migration='0001_site_media_schema'")" = 1
-admin -d "${prefix}_b" -c "UPDATE migrations SET migration='0001_site_editorial_schema' WHERE migration='0001_site_media_schema'" >/dev/null
+admin -d "${prefix}_b" -c "UPDATE migrations SET migration='0001_site_magazine_schema' WHERE migration='0001_site_media_schema'" >/dev/null
 "$app" achrix:ready
 test "$(admin -At -d "${prefix}_control" -c 'SELECT count(*) FROM sites')" = 2
 test "$(admin -At -d "${prefix}_a" -c 'SELECT identity FROM achrix_ownership')" = "$pool_a"

@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MPL-2.0
 use super::*;
-use crate::{media::REPRESENTATION_PROFILE, sites::binding::normalize_path};
+use crate::media::REPRESENTATION_PROFILE;
 use laravel::db::Transaction;
 use percent_encoding::percent_decode_str;
 use std::collections::BTreeSet;
@@ -57,16 +57,6 @@ impl Change {
             Self::Retire(c, _) => (&c.operation_id, &c.term_id, Some(&c.expected_head)),
         }
     }
-}
-
-fn slug(input: &str) -> Result<String> {
-    let relative = input.strip_prefix('/').unwrap_or(input);
-    let path =
-        normalize_path(&format!("/{relative}")).map_err(|_| invalid("taxonomy_invalid_slug"))?;
-    if path == "/" {
-        return Err(invalid("taxonomy_invalid_slug"));
-    }
-    Ok(path[1..].into())
 }
 
 fn search_key(name: &str, slug: &str, aliases: &[String]) -> String {

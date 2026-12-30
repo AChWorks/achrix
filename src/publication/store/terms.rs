@@ -430,7 +430,7 @@ impl Projection {
             }
             // Re-render dependent live posts only. Their queued revisions,
             // first publication dates and content receipts stay untouched.
-            if !refresh {
+            if !refresh && changes.is_empty() {
                 let targets = serde_json::to_value(owners)?;
                 *changes=db::query!(conn,r#"SELECT p.content_id::text AS content_id,p.kind,
                     p.active_revision::text AS revision_id,NULL::text AS route,
@@ -453,7 +453,7 @@ impl Projection {
             ), revisions AS (
                 SELECT content_id,revision_id,true AS selected FROM selected
                 UNION ALL SELECT p.content_id,p.active_revision,false FROM selected s JOIN publication_content p ON p.content_id=s.content_id
-                WHERE p.active_revision IS DISTINCT FROM s.revision_id
+                WHERE p.active_revision IS NOT NULL
             )
             SELECT r.content_id::text AS content_id,m.revision_id::text AS revision_id,m.term_id::text AS term_id,m.is_primary,r.selected
             FROM revisions r JOIN editorial_revision_terms m ON m.revision_id=r.revision_id
@@ -519,6 +519,36 @@ impl Projection {
             label: t.name.clone(),
         }));
         links
+    }
+
+    pub(super) fn card_terms(
+        &self,
+        binding: &Binding,
+        revision: &str,
+    ) -> Result<Vec<render::CardTerm>> {
+        let mut terms = Vec::<render::CardTerm>::new();
+        let mut positions = BTreeMap::new();
+        for member in self.selected.get(revision).into_iter().flatten() {
+            for (depth, t) in self.graph.path(&member.term_id)?.iter().enumerate() {
+                let index = *positions.entry(&t.id).or_insert_with(|| {
+                    terms.push(render::CardTerm {
+                        id: t.id.clone(),
+                        kind: t.kind.clone(),
+                        name: t.name.clone(),
+                        slug: t.slug.clone(),
+                        url: absolute(binding, &self.paths[&t.id]),
+                        direct: false,
+                        primary: false,
+                    });
+                    terms.len() - 1
+                });
+                if depth == 0 {
+                    terms[index].direct = true;
+                    terms[index].primary |= member.is_primary;
+                }
+            }
+        }
+        Ok(terms)
     }
 
     pub(super) fn decorate(
@@ -610,11 +640,8 @@ impl Projection {
                 SELECT root,page FROM numbered WHERE content_id IN (SELECT value::uuid FROM jsonb_array_elements_text({ids}::jsonb))
             )
         )
-        SELECT p.page,p.root::text AS root,p.content_id::text AS content_id,p.active_revision::text AS revision_id,
-            r.title,r.description,p.active_route AS route,p.kind,COALESCE(active.thumbnail,'null'::jsonb) AS thumbnail,
-            to_char(p.first_published_at AT TIME ZONE 'UTC','YYYY-MM-DD"T"HH24:MI:SS.US"Z"') AS published_at,
-            to_char(r.created_at AT TIME ZONE 'UTC','YYYY-MM-DD"T"HH24:MI:SS.US"Z"') AS modified_at
-        FROM selected p JOIN editorial_revisions r ON r.id=p.active_revision JOIN publication_content active ON active.content_id=p.content_id"#).select().await?;
+        SELECT p.page,p.root::text AS root,active.listing
+        FROM selected p JOIN publication_content active ON active.content_id=p.content_id"#).select().await?;
         let mut listings = Listings::new();
         let edits = entries
             .iter()
@@ -623,17 +650,7 @@ impl Projection {
         // Corrections preserve publication order. Fetch only the affected
         // pages and skip rendering when the exposed listing fields match.
         for row in rows {
-            let item = Entry {
-                thumbnail: serde_json::from_value(row.try_get("thumbnail")?)?,
-                content_id: row.try_get("content_id")?,
-                revision_id: row.try_get("revision_id")?,
-                title: row.try_get("title")?,
-                description: row.try_get("description")?,
-                route: row.try_get("route")?,
-                kind: row.try_get("kind")?,
-                published_at: row.try_get("published_at")?,
-                modified_at: row.try_get("modified_at")?,
-            };
+            let item: Entry = serde_json::from_value(row.try_get("listing")?)?;
             let listing = listings.entry(row.try_get("root")?).or_default();
             let page: i32 = row.try_get("page")?;
             let entry = if let Some(&new) = edits.get(item.content_id.as_str()) {

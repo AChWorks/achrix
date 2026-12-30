@@ -126,6 +126,20 @@ try {
     check(await page.getByLabel("Theme name",{exact:true}).inputValue()==="Browser Theme fixture","Native history retains Theme draft and slot");
     check(await page.locator(".admin-theme-workspace").evaluate(el=>!el.querySelector("aside")&&Math.abs(el.getBoundingClientRect().width-el.firstElementChild.getBoundingClientRect().width)<2),"New draft uses available width without an empty sidebar");
     await screenshot("themes-workspace-en");
+    await button("Layouts and parts").click();
+    await page.getByLabel("New part filename").fill("news/کارت.html");
+    await button("Add part").click();
+    const part=page.locator('.cm-content[aria-label="parts/news/کارت.html"]');
+    const partText='<main class="magazine">{{ body }}</main>';
+    await part.fill(partText);
+    const layoutPicker=page.getByRole("combobox",{name:"Layout or part",exact:true});
+    await layoutPicker.selectOption("layouts/404.html");
+    await button("Add layout").click();
+    const errorLayout=page.locator('.cm-content[aria-label="layouts/404.html"]');
+    await errorLayout.fill('{% include "parts/news/کارت.html" %}');
+    await restoreHistory();
+    await errorLayout.waitFor();
+    check((await errorLayout.textContent()).includes("کارت.html"),"Layout editor retains the selected file and exact include");
     await button("Settings").click();
     await page.getByLabel("External resource origins",{exact:false}).fill(JSON.stringify({image:[externalOrigin]}));
     await button("JS").click();
@@ -369,6 +383,19 @@ try {
     await assertSaved(imported);
     await importDialog.waitFor({state:"hidden"});
     check(await page.getByRole("heading",{name:"Browser Theme fixture",exact:true}).evaluate(el=>el===document.activeElement),"Successful import focuses workspace heading");
+    await button("Layouts and parts").click();
+    await layoutPicker.selectOption("parts/news/کارت.html");
+    await part.waitFor();
+    check(await part.textContent()===partText,"Theme ZIP import retains nested Persian part");
+    await page.getByRole("combobox",{name:"Sample layout",exact:true}).selectOption("404");
+    await button("Prepare preview").click();
+    const sampleLink=page.getByRole("link",{name:"Open isolated preview",exact:true});
+    await sampleLink.waitFor();
+    const samplePage=await context.newPage();
+    try{
+      await samplePage.goto(await sampleLink.getAttribute("href")).catch(()=>{throw new Error("Error layout preview unavailable")});
+      check(await samplePage.locator("main.magazine [data-achrix-content] h1").count()===1,"Isolated error layout resolves reusable HTML part");
+    }finally{await samplePage.close()}
     // Inspect exact proposed resource declarations in existing review,
     // and follow its link to the exact selected revision.
     const beforeSelection=await readAppearance();
@@ -530,7 +557,12 @@ async function checkReadGrantTransition(browser,ownerContext,ownerPage,saved,scr
     const privateUrl=await link().getAttribute("href");
     await member.evaluate(()=>window.__grantNavigationMarker=true);
     await memberButton("Settings").click();
-    await member.getByLabel("Typed appearance settings",{exact:false}).fill(JSON.stringify({grant_fixture:"retained"}));
+    const rawSettings=member.getByLabel("Typed appearance settings",{exact:false});
+    await rawSettings.fill('{"grant_fixture":"retained","large":9007199254740993}');
+    await member.getByLabel("Body font",{exact:true}).fill("Vazirmatn");
+    await member.getByLabel("Link color",{exact:true}).fill("#174b87");
+    const appearance=await rawSettings.inputValue();
+    check(appearance.includes("9007199254740993")&&JSON.parse(appearance)["appearance.font"]==="Vazirmatn"&&JSON.parse(appearance)["appearance.link"]==="#174b87","Appearance preserves exact typed settings");
     await memberButton("Assets").click();
     await member.getByLabel("Declared relative path").fill("assets/retained-grant.txt");
     await member.getByLabel("Asset file",{exact:true}).setInputFiles({name:"retained-grant.txt",mimeType:"text/plain",buffer:Buffer.from("synthetic retained file")});

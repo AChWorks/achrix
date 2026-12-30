@@ -15,6 +15,17 @@ use uuid::Uuid;
 mod read;
 mod write;
 
+/// Resolve editorial slugs and Theme selectors against the same URL spelling.
+pub(crate) fn slug(input: &str) -> Result<String> {
+    let relative = input.strip_prefix('/').unwrap_or(input);
+    let path = crate::sites::binding::normalize_path(&format!("/{relative}"))
+        .map_err(|_| invalid("taxonomy_invalid_slug"))?;
+    if path == "/" {
+        return Err(invalid("taxonomy_invalid_slug"));
+    }
+    Ok(path[1..].into())
+}
+
 // Anchor at live terms and walk backwards. A retired chain without a live
 // successor disappears. Reads never mix unpublished replacement decisions
 // into the published view, even for an already activated source term.

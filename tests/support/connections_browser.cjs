@@ -207,7 +207,7 @@ async function test(browser,network){
     }
     const original={media_id:randomUUID(),source_id:randomUUID(),expected_head:null,filename:'pixel.png',
       base64:await page.evaluate(()=>document.createElement('canvas').toDataURL('image/png').split(',')[1])}
-    await require('./smart_media.cjs')({page,browser,base,network,site_id,call,http,request,argsFor,draft})
+    const mediaProbe=await require('./smart_media.cjs')({page,browser,base,network,site_id,call,http,request,argsFor,draft})
     const server=await get('/.well-known/oauth-authorization-server'+prefix+'/oauth')
     await require('./cimd.cjs')({connect,request,callback,network,server,page,argsFor})
     await require('./chat_files.cjs')({client,tools,request,call,site_id,original,connect,base,client_id,page})
@@ -397,6 +397,7 @@ async function test(browser,network){
     await require('./editorial_collaboration.cjs')({call,http,draft,admin,request,argsFor,page,base,selected,button})
     await require('./editorial_bulk.cjs')({call,http,request,argsFor,draft,source,page,base,selected,button})
     await require('./p3_content.cjs')({call,http,request,argsFor,draft,source,admin,sql,revision})
+    await require('./magazine.cjs')({call,http,draft,source,mediaProbe})
     await require('./p3_admin.cjs')({page,base,selected,network,call,http,request,argsFor,client,paths})
     await require('./p3_remote.cjs')({network,call,http,request,argsFor,client,callback})
     afterDisconnect=await require('./schedule_connections.cjs')({call,http,request,argsFor,network,draft,admin})

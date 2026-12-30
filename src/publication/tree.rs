@@ -297,10 +297,12 @@ fn hash_route(route: &str) -> Result<(Vec<u8>, String)> {
     // No public path can start with an empty segment. Generation metadata
     // shares staging, verification, atomic selection and reclamation, but
     // cannot take ownership of any user route.
-    if matches!(route, "//achrix/discovery" | "//achrix/rss")
-        || route
-            .strip_prefix("//achrix/search/")
-            .is_some_and(|s| s.len() == 2 && s.bytes().all(|c| c.is_ascii_hexdigit()))
+    if matches!(
+        route,
+        "//achrix/discovery" | "//achrix/rss" | "//achrix/404"
+    ) || route
+        .strip_prefix("//achrix/search/")
+        .is_some_and(|s| s.len() == 2 && s.bytes().all(|c| c.is_ascii_hexdigit()))
     {
         return Ok((route.as_bytes().to_vec(), digest_bytes(route.as_bytes())));
     }

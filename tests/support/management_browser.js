@@ -541,6 +541,14 @@ async function checkPublicSettingsBrowser(page) {
     await page.getByRole("heading",{name:"Public site settings",exact:true}).waitFor();
     const before=await state();
     await page.getByLabel("Site title",{exact:true}).fill("Browser public settings");
+    for(const slot of ["logo","favicon"]){
+        await button("Choose "+slot).click();
+        const picker=page.getByRole("dialog",{name:"Choose image",exact:true});
+        await picker.getByRole("button",{name:"Choose image",exact:true}).first().click();
+        check(!await picker.getByLabel("Alternative text").count(),"Identity picker uses the site title for the home link");
+        await picker.getByRole("button",{name:"Insert image",exact:true}).click();
+        await picker.waitFor({state:"hidden"});
+    }
     // The textarea's retained default text can participate in the label
     // text read by getByLabel. Locate the associated accessible textbox.
     await page.getByRole("textbox",{name:/^Site description/}).fill("Versioned public description");
@@ -568,14 +576,26 @@ async function checkPublicSettingsBrowser(page) {
     check(!visits.length,"Settings groups and validation stay local");
     await page.getByLabel("Link label",{exact:true}).last().fill("Sample navigation");
     await page.getByLabel("Link address",{exact:true}).last().fill("/fixture-publication");
+    await button("Add sublink").last().press("Enter");
+    await page.getByLabel("Link label",{exact:true}).last().fill("تازه‌ها");
+    await page.getByLabel("Link address",{exact:true}).last().fill("latest");
+    await button("Add menu").press("Enter");
+    await page.getByLabel("Menu name",{exact:true}).last().fill("About");
+    await page.getByRole("combobox",{name:"Placement"}).last().selectOption("footer");
+    await button("Add link").last().press("Enter");
+    await page.getByLabel("Link label",{exact:true}).last().fill("Contact");
+    await page.getByLabel("Link address",{exact:true}).last().fill("contact");
     await button("Save settings draft").click();
     await status("Settings draft saved.");
     const saved=await state();
     check(saved.head_revision!==before.head_revision&&saved.active_revision===before.active_revision&&saved.intended_revision===before.intended_revision,"Save must only create an immutable settings draft");
     check(saved.settings.title==="Browser public settings"&&saved.settings.discovery.openai_training_opt_out,"Exact saved settings");
+    const menus=saved.settings.navigation;
+    check(menus.at(-2).links.at(-1).children[0].href==="latest"&&menus.at(-1).placement==="footer"&&menus.at(-1).links[0].label==="Contact","Nested and placed links saved together");
     await button("Select saved revision").click();
     await status("Publication intent saved.");
     const selected=await state();
+    check(saved.settings.logo?.sourceRevision&&saved.settings.favicon?.sourceRevision===saved.settings.logo.sourceRevision,"Both identity slots retain exact shared Media");
     check(selected.intended_revision===saved.head_revision&&selected.active_revision===before.active_revision,"Selection must not activate settings");
     await link("Review publication").click();
     await page.getByRole("heading",{name:"Other changes",exact:true}).waitFor();

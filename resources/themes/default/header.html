@@ -1,4 +1,12 @@
-<header><nav aria-label="{{ site.home_label }}"><a href="{{ site.home }}">{{ site.home_label }}</a>{% if site.navigation %}<ul>{% for link in site.navigation %}<li><a href="{{ link.href }}">{{ link.label }}</a></li>{% endfor %}</ul>{% endif %}</nav>
+<header>
+<a href="{{ site.home }}">{% if site.logo %}<img src="{{ site.logo }}" alt="" class="achrix-logo">{% endif %}{{ site.home_label }}</a>
+{% for menu in site.menus if menu.placement == "header" and menu.links %}
+<nav class="achrix-menu" aria-label="{{ menu.name }}">
+  <ul>{% for link in menu.links recursive %}
+    <li><a dir="auto" href="{{ link.href }}">{{ link.label }}</a>{% if link.children %}<ul>{{ loop(link.children) }}</ul>{% endif %}</li>
+  {% endfor %}</ul>
+</nav>
+{% endfor %}
 <form class="achrix-search" role="search" method="get" action="{{ site.home }}">
   {% set search_label = "جست‌وجو" if page.language[:2]|lower == "fa" else "Search" %}
   <input type="search" name="q" dir="auto" aria-label="{{ search_label }}">

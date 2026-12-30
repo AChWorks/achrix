@@ -5,7 +5,11 @@ use super::store;
 use crate::{
     accounts::{self, Principal, SiteCapability},
     config::topology::Topology,
-    editorial::{document::Direction, store as editorial},
+    editorial::{
+        document::{Direction, MediaRef},
+        store as editorial,
+    },
+    media::store as media,
     sites::{binding::Binding, catalog, ingress::OriginClaims},
 };
 use laravel::{Error, Result, db};
@@ -17,6 +21,73 @@ use uuid::Uuid;
 pub struct NavLink {
     pub label: String,
     pub href: String,
+}
+
+#[derive(schemars::JsonSchema, Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum Placement {
+    Header,
+    Footer,
+}
+
+#[derive(schemars::JsonSchema, Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct Menu {
+    /// Accessible name of the navigation landmark.
+    pub name: String,
+    pub placement: Placement,
+    /// Ordered top-level links.
+    pub links: Vec<MenuLink>,
+}
+
+#[derive(schemars::JsonSchema, Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct MenuLink {
+    pub label: String,
+    /// HTTP(S) URL or reference resolved against the site's public base URL.
+    pub href: String,
+    #[serde(default)]
+    pub children: Vec<MenuLink>,
+}
+
+impl MenuLink {
+    fn resolve(&mut self, base: &url::Url) -> Result<()> {
+        let invalid = || editorial::invalid("invalid_navigation_link");
+        if self.label.trim().is_empty()
+            || self.label.contains('\0')
+            || self.href.trim().is_empty()
+            || self.href.chars().any(char::is_control)
+        {
+            return Err(invalid());
+        }
+        let value = base.join(&self.href).map_err(|_| invalid())?;
+        if !matches!(value.scheme(), "http" | "https")
+            || !value.username().is_empty()
+            || value.password().is_some()
+        {
+            return Err(invalid());
+        }
+        self.href = value.into();
+        for child in &mut self.children {
+            child.resolve(base)?;
+        }
+        Ok(())
+    }
+}
+
+/// Resolve only on a copy. Retain relative addresses in the site revision
+/// so an isolated preview or restored site always uses its own binding.
+pub(super) fn resolve_menus(binding: &Binding, menus: &mut [Menu]) -> Result<()> {
+    let base = url::Url::parse(&format!("{}/", binding.address().trim_end_matches('/')))?;
+    for menu in menus {
+        if menu.name.trim().is_empty() || menu.name.contains('\0') {
+            return Err(editorial::invalid("invalid_navigation_link"));
+        }
+        for link in &mut menu.links {
+            link.resolve(&base)?;
+        }
+    }
+    Ok(())
 }
 
 #[derive(schemars::JsonSchema, Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
@@ -74,13 +145,18 @@ pub struct Settings {
     pub not_found_message: String,
     /// Count missing paths, excluding queries and visitor identifiers.
     pub record_missing: bool,
+    /// Exact prepared Media shown next to the site title. Selecting new Media requires media:read.
+    pub logo: Option<MediaRef>,
+    /// Exact prepared Media for the browser icon. No private original is served.
+    pub favicon: Option<MediaRef>,
     pub title: String,
     pub description: String,
     pub language: String,
     pub direction: Direction,
     pub category_prefix: String,
     pub tag_prefix: String,
-    pub navigation: Vec<NavLink>,
+    /// Named menus in display order within each placement.
+    pub navigation: Vec<Menu>,
     pub discovery: Discovery,
 }
 impl Default for Settings {
@@ -90,6 +166,8 @@ impl Default for Settings {
             not_found_title: String::new(),
             not_found_message: String::new(),
             record_missing: false,
+            logo: None,
+            favicon: None,
             title: String::new(),
             description: String::new(),
             language: "en".into(),
@@ -103,6 +181,10 @@ impl Default for Settings {
 }
 impl Settings {
     fn validate(&mut self, binding: &Binding) -> Result<()> {
+        for reference in self.logo.iter_mut().chain(&mut self.favicon) {
+            reference.media_id = store::identity(&reference.media_id)?;
+            reference.source_revision = store::identity(&reference.source_revision)?;
+        }
         self.redirects = store::routing::normalize(binding, &self.redirects)?;
         if self.not_found_title.contains('\0')
             || self.not_found_message.contains('\0')
@@ -121,46 +203,41 @@ impl Settings {
                 editorial::canonical_at(binding, &format!("/{prefix}/example"))?;
             }
         }
-        for link in &self.navigation {
-            if link.label.trim().is_empty()
-                || link.label.contains('\0')
-                || link.href.chars().any(char::is_control)
-            {
-                return Err(editorial::invalid("invalid_navigation_link"));
+        resolve_menus(binding, &mut self.navigation.clone())
+    }
+    pub(super) fn identity_images(&self) -> impl Iterator<Item = &MediaRef> {
+        self.logo.iter().chain(&self.favicon)
+    }
+
+    async fn check_new_images(
+        &self,
+        actor: &Principal,
+        site: Uuid,
+        conn: &db::Connection,
+        parent: Option<&str>,
+    ) -> Result<()> {
+        let mut added = self
+            .identity_images()
+            .cloned()
+            .collect::<std::collections::BTreeSet<_>>();
+        if !added.is_empty() {
+            for existing in value(conn, parent).await?.identity_images() {
+                added.remove(existing);
             }
-            self.resolve_link(binding, link)?;
+            // Carrying a reference forward or removing it needs no library access.
+            if !added.is_empty() {
+                accounts::authorize_site(actor, site, SiteCapability::ReadMedia).await?;
+                media::representations(conn, site, &added).await?;
+            }
         }
         Ok(())
     }
-    fn resolve_link(&self, binding: &Binding, link: &NavLink) -> Result<url::Url> {
-        let base = url::Url::parse(&format!("{}/", binding.address().trim_end_matches('/')))
-            .map_err(|_| editorial::invalid("invalid_navigation_link"))?;
-        let value = base
-            .join(&link.href)
-            .map_err(|_| editorial::invalid("invalid_navigation_link"))?;
-        if link.href.trim().is_empty()
-            || !matches!(value.scheme(), "http" | "https")
-            || !value.username().is_empty()
-            || value.password().is_some()
-        {
-            return Err(editorial::invalid("invalid_navigation_link"));
-        }
-        Ok(value)
-    }
-    pub(crate) fn links(&self, binding: &Binding) -> Result<Vec<NavLink>> {
-        self.navigation
-            .iter()
-            .map(|link| {
-                Ok(NavLink {
-                    label: link.label.clone(),
-                    href: self.resolve_link(binding, link)?.to_string(),
-                })
-            })
-            .collect()
-    }
+
     pub(crate) fn articles_differ(&self, other: &Self) -> bool {
         self.category_prefix != other.category_prefix
             || self.tag_prefix != other.tag_prefix
+            || self.logo != other.logo
+            || self.favicon != other.favicon
             || self.title != other.title
             || self.navigation != other.navigation
             || self.discovery.meta() != other.discovery.meta()
@@ -200,6 +277,38 @@ pub(crate) async fn value(conn: &db::Connection, id: Option<&str>) -> Result<Set
         Some(id) => Ok(serde_json::from_value(revision(conn, id).await?.settings)?),
         None => Ok(Settings::default()),
     }
+}
+/// Preview tickets pin the intended settings, never a later head. Theme
+/// authors without private Media access may use only still-public identity
+/// images. Recheck this on the image request as well as the HTML request.
+pub(crate) async fn preview_value(
+    actor: &Principal,
+    site: Uuid,
+    conn: &db::Connection,
+    id: Option<&str>,
+) -> Result<Settings> {
+    let mut settings = value(conn, id).await?;
+    if settings.logo.is_some() || settings.favicon.is_some() {
+        let active = store::state(conn).await?.settings_revision;
+        if active.as_deref() != id
+            && let Err(error) =
+                accounts::authorize_site(actor, site, SiteCapability::ReadMedia).await
+        {
+            if error.status().as_u16() != 403 {
+                return Err(error);
+            }
+            let public = value(conn, active.as_deref()).await?;
+            for image in [&mut settings.logo, &mut settings.favicon] {
+                if image
+                    .as_ref()
+                    .is_some_and(|r| !public.identity_images().any(|p| p == r))
+                {
+                    *image = None;
+                }
+            }
+        }
+    }
+    Ok(settings)
 }
 pub(crate) async fn published_title(site: Uuid) -> Result<String> {
     crate::sites::data::Data::registered(crate::config::topology::Scope::Site(site))
@@ -348,6 +457,7 @@ pub async fn save(actor: &Principal, site: Uuid, mut request: Save) -> Result<Sa
         }
         let h=heads(conn).await?;
         if h.head_revision!=parent{return Ok(Saved{status:"head_conflict",revision_id:id});}
+        request.settings.check_new_images(actor,site,conn,parent.as_deref()).await?;
         db::query!(tx,"INSERT INTO public_settings_revisions(id,parent_revision,actor_key,settings) VALUES({id}::uuid,{parent}::uuid,{key},{data}::jsonb)").statement().await?;
         db::query!(tx,"UPDATE public_settings_state SET head_revision={id}::uuid WHERE site_id=public.achrix_current_site()").statement().await?;
         Ok(Saved{status:"saved",revision_id:id})
@@ -378,4 +488,41 @@ pub async fn select(actor: &Principal, site: Uuid, request: Select) -> Result<St
         let next=db::query!(tx,"UPDATE publication_state SET intent_version=intent_version+1 WHERE site_id=public.achrix_current_site() RETURNING intent_version").scalar::<i64>().await?.ok_or_else(||Error::msg("Missing site publication state"))?;
         Ok(next.to_string())
     }).await
+}
+
+#[cfg(test)]
+mod menu_tests {
+    use super::*;
+
+    #[test]
+    fn menu_validation_covers_descendants_without_rewriting_drafts() -> Result<()> {
+        let binding = Binding::parse("https://example.test/site")?;
+        let mut settings: Settings = serde_json::from_value(serde_json::json!({
+            "navigation":[{"name":"Main","placement":"header","links":[
+                {"label":"Read","href":"read","children":[{"label":"More","href":"more"}]}
+            ]}]
+        }))?;
+        let draft = settings.clone();
+        settings.validate(&binding)?;
+        assert_eq!(settings, draft);
+        for invalid in [
+            "",
+            "javascript:alert(1)",
+            "https://user:pass@example.test",
+            "bad\naddress",
+        ] {
+            let mut other = draft.clone();
+            other.navigation[0].links[0].children[0].href = invalid.into();
+            assert_eq!(
+                other.validate(&binding).unwrap_err().to_string(),
+                "invalid_navigation_link"
+            );
+        }
+        settings.navigation[0].links[0].children[0].label = "خبر".into();
+        assert!(settings.articles_differ(&draft));
+        assert!(settings.archives_differ(&draft));
+        settings.navigation[0].name.clear();
+        assert!(settings.validate(&binding).is_err());
+        Ok(())
+    }
 }
