@@ -28,7 +28,7 @@ use url::Url;
 
 // Advance for changes to public semantics outside the checked examples.
 // See the publication contract in docs/architecture.md.
-const OUTPUT_VERSION: &str = "achrix.public-output.v4";
+const OUTPUT_VERSION: &str = "achrix.public-output.v5";
 const REFERENCE_OUTPUT: &str = "d2e0c601400cc0a806899749618b74ea2c8b45d02a970b3ff606cd26caed35e4";
 
 pub(crate) fn identity() -> String {

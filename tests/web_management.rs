@@ -2701,6 +2701,12 @@ async fn postgres_editorial_publication() -> Result<()> {
         copy["content_id"] = json!(usage_id);
         copy["operation_id"] = json!(uuid::Uuid::new_v4().to_string());
         copy["title"] = json!(format!("Media usage fixture {n}"));
+        let mut image = copy["document"]["content"][1].clone();
+        image["attrs"]["caption"] = json!("Gallery caption");
+        copy["document"]["content"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!({"type":"gallery","content":[image]}));
         copy["route"] = json!(format!("/usage-fixture-{n}"));
         let saved = editorial_action(&app, A, &a, "content-save", copy.clone()).await;
         saved.assert_ok();
@@ -2760,6 +2766,11 @@ async fn postgres_editorial_publication() -> Result<()> {
     saved_usage.assert_ok();
     let mut expected = reviewed_drafts[0]["document"].clone();
     expected["content"][1]["attrs"]["sourceRevision"] = json!(replacement);
+    expected["content"]
+        .as_array_mut()
+        .unwrap()
+        .last_mut()
+        .unwrap()["content"][0]["attrs"]["sourceRevision"] = json!(replacement);
     expected["attrs"]["featuredImage"]["sourceRevision"] = json!(replacement);
     assert_eq!(saved_usage.json()["document"], expected);
     let replay = editorial_action(&app, A, &a, "media-update-usages", batch.clone()).await;

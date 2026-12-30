@@ -258,7 +258,7 @@ fn hint(code: &str) -> Option<&'static str> {
             "Remove doc.attrs.pageTemplate from posts. This attribute is for pages only."
         }
         "invalid_document_link" => {
-            "Use a relative or permitted absolute URL in link.attrs.href, with no control characters."
+            "Use a relative or permitted absolute URL in link.attrs.href or button.attrs.href, with no control characters."
         }
         "invalid_media_reference" => {
             "Use non-nil UUIDs for mediaId and sourceRevision on the selected site."
