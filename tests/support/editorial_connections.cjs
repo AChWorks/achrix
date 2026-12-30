@@ -12,6 +12,16 @@ function checkSchema(root,input,network){
   const nodes=resolve(fields.document).oneOf
   const properties=type=>nodes.find(n=>n.properties.type.const===type).properties
   assert.ok(properties('doc').content.items.properties.type.enum.includes('mediaReference'))
+  for(const block of ['table','codeBlock','gallery','tableOfContents','button','sharedBlock']){
+    assert.ok(properties('doc').content.items.properties.type.enum.includes(block),block)
+  }
+  for(const [name,children] of Object.entries({table:['tableRow'],tableRow:['tableHeader','tableCell'],
+    tableCell:['paragraph'],tableHeader:['paragraph'],codeBlock:['text'],gallery:['mediaReference']})){
+    assert.deepEqual(properties(name).content.items.properties.type.enum,children)
+  }
+  assert.equal(properties('codeBlock').content.items.properties.marks.maxItems,0)
+  assert.ok(resolve(properties('mediaReference').attrs).properties.caption)
+  assert.deepEqual([...resolve(properties('button').attrs).required].sort(),['href','label'])
   assert.deepEqual(properties('heading').content.items.properties.type.enum,['text','hardBreak'])
   assert.equal(resolve(properties('heading').attrs).properties.level.maximum,6)
   assert.deepEqual(properties('bulletList').content.items.properties.type.enum,['listItem'])
@@ -47,9 +57,16 @@ module.exports=async function exercise({spec,tools,client,call,http,request,args
   const page={...draft,kind:'page',content_id:randomUUID(),operation_id:randomUUID(),route:'/guide-'+randomUUID()+'/آزمون',
     document:{type:'doc',content:[{type:'heading',attrs:{level:2},content:[{type:'text',text:'عنوان'}]},
       {type:'bulletList',content:[{type:'listItem',content:[{type:'paragraph'}]}]},
-      {type:'mediaReference',attrs:{mediaId:source.media_id,sourceRevision:source.source_id,alt:'pixel'}}]}}
+      {type:'tableOfContents'},
+      {type:'table',content:[{type:'tableRow',content:[{type:'tableCell',content:[{type:'paragraph',content:[{type:'text',text:'Cell'}]}]}]}]},
+      {type:'codeBlock',content:[{type:'text',text:'<code>&'}]},
+      {type:'button',attrs:{href:'next',label:'Next'}},
+      {type:'gallery',content:[{type:'mediaReference',attrs:{mediaId:source.media_id,sourceRevision:source.source_id,alt:'pixel',caption:'تصویر'}}]}]}}
   const saved=(await http('draft_save',{draft:page})).receipt
   const target={content_id:saved.content_id,revision_id:saved.revision_id}
+  const preview=await call('content_preview',target)
+  for(const fragment of ['<td><p>Cell</p></td>','<code>&lt;code&gt;&amp;</code>','<figcaption>تصویر</figcaption>',
+    'class="achrix-gallery"','class="achrix-button"','href="#achrix-heading-1"']) assert.ok(preview.html.includes(fragment),fragment)
   const op={...target,conditions:await http('content_publish_review',target),operation_id:randomUUID()}
   const confirmed=await http('content_publish',op)
   assert.equal(confirmed.state,'confirmed')

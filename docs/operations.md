@@ -209,7 +209,7 @@ The disposable integration profile combines the actual verified management middl
 
 Before Stable, there is no compatibility obligation to historical development schemas or artifacts. Historical qualification is recoverable from its exact Git/release sources. A replacement build must first admit the retained current native schema and protected configuration without mutation. If it refuses an earlier prerelease schema, use the matching old build for separately authorized export or preservation; never reset the retained database or relabel its history. For an explicitly verified compatible current-schema replacement, drain the previous process, retain the topology and application key/session configuration, stage the matching executable/resources, verify readiness and restart/login at the real configured addresses. Use the managed host lifecycle below for its reviewed transition and exact recovery. A binary replacement is not a database rollback.
 
-Current source requires a fresh Control database (`0001_control_connections_schema`) and fresh site pools (`0001_site_media_schema`). The [native site capture](../src/lifecycle/capture.rs) format is `achrix-site-capture-v9`. Earlier prerelease captures cannot be restored by this build. Do not relabel their manifests or migration history. Keep any retained prerelease environment with its matching build, configuration, keys, databases, private files and public generations. Recover them together. Never point this build at the retained evaluation installation.
+Current source requires a fresh Control database (`0001_control_connections_schema`) and fresh site pools (`0001_site_editorial_schema`). The [native site capture](../src/lifecycle/capture.rs) format is `achrix-site-capture-v10`. Earlier prerelease captures cannot be restored by this build. Do not relabel their manifests or migration history. Keep any retained prerelease environment with its matching build, configuration, keys, databases, private files and public generations. Recover them together. Never point this build at the retained evaluation installation.
 
 ### Disposable integration checks
 
@@ -258,7 +258,7 @@ Scheduling and zone changes require publication authority. If the grant expires 
 | `media:manage` | `media_upload_file` | Receive a chat attachment as a private original. |
 | `theme:author` | `theme_asset_file` | Receive a Theme asset and return its reference. |
 | `theme:archive` | `theme_import_file` | Import a Theme ZIP as an inactive revision. |
-| `content:read` | `content_list`, `content_open` | List by kind and open a current head or exact saved revision. |
+| `content:read` | `content_list`, `content_open`, `content_suggest`, `content_compare`, `block_list` | Search saved heads, inspect revisions, suggest live links, compare document blocks and browse reusable blocks. |
 | `content:read` | `taxonomy_list`, `taxonomy_tree`, `taxonomy_resolve`, `taxonomy_open`, `taxonomy_usages` | Discover terms and related posts. |
 | `taxonomy:manage` | `taxonomy_save`, `taxonomy_move`, `taxonomy_merge`, `taxonomy_delete`, `taxonomy_receipt` | Manage categories and tags. Adding a new image reference also requires `media:manage`. |
 | `taxonomy:publish` | `taxonomy_publish_review`, `taxonomy_publish`, `taxonomy_publish_receipt` | Review and activate site vocabulary changes. |
@@ -273,6 +273,8 @@ Scheduling and zone changes require publication authority. If the grant expires 
 | `theme:publish` | `theme_publish_review`, `theme_publish`, `theme_publish_receipt` | Activate a specific saved Theme revision, including an older one, or `builtin`. |
 | `content:read` | `site_overview`, `content_history`, `content_observation`, `content_preview`, `revision_image` | Inspect inventory, locks, history, private previews and exact referenced images. Publication totals require batch permission. |
 | `draft:write` | `page_templates` | List active page layouts. |
+| `draft:write` | `draft_recoveries`, `draft_recovery_open`, `draft_recovery_save`, `draft_recovery_discard` | Manage only the calling grant's private working copies. |
+| `content:read` + `draft:write` | `content_patch`, `block_save`, `bulk_content` | Edit a block range, keep a reusable block or perform per-item draft actions. Adding Media references requires the normal selection grant. |
 | `content:read` + `draft:write` | `content_restore`, `content_lock` | Restore to a new draft. Acquiring or releasing a lock requires an additional `locks:manage` grant. Recovering another editor’s lock also needs `locks:recover`. |
 | `media:read` | `media_ready_list`, `media_original`, `media_image` | Select prepared versions or download private bytes. |
 | `theme:archive` | `theme_import`, `theme_export`, `theme_asset_download` | Exchange trusted code, assets and ZIP archives. Import creates an inactive revision. |
@@ -322,7 +324,7 @@ For content, send `content_id` and `revision_id` to `content_publish_review`. Pa
 
 Use **Schedule** in the post editor or **Scheduled posts** from the post list. Saving a changed draft creates a revision first. Check the site's zone and choose a future local minute. The panel also supports changing the zone, rescheduling, cancellation and immediate publication.
 
-1. Call `schedule_list` with optional `content_id`. Continue with `after` from `next`. To change the default zone, choose a name from `schedule_zones` and send `expected_zone`, `time_zone` and a fresh `operation_id` to `schedule_timezone`.
+1. Call `schedule_list` with optional `content_id` or `month` (YYYY-MM). The **Calendar** in Posts groups pending instants by the current site time zone. Changing the view never reschedules a post. Continue with `after` from `next`. To change the default zone, choose a name from `schedule_zones` and send `expected_zone`, `time_zone` and a fresh `operation_id` to `schedule_timezone`.
 2. Call `schedule_save` with a new operation UUID, `content_id`, saved `revision_id`, `expected_schedule` (null initially or the current schedule UUID), `time_zone` and `local_time` in Gregorian `YYYY-MM-DDTHH:mm`. Verify the UTC `publish_at`. Nonexistent clock times fail. A repeated fall-back hour uses PostgreSQL's post-transition offset. Changing the zone leaves existing instants unchanged.
 3. Use `schedule_cancel` or `schedule_publish_now` with a new operation UUID, `content_id` and `expected_schedule`. On uncertain delivery replay the identical request. Read `schedule_list` with `schedule_id` to see even a cancelled or confirmed item. A successful save only acknowledges scheduling. Check for `confirmed` and the resulting URL.
 4. Keep the ordinary service running. It checks for due work about every five seconds when idle and catches up after downtime without visits or cron. A processing attempt abandoned by a crash becomes eligible again after a minute. For `attention`, inspect the error, site access, current revision and publication state, then cancel or reschedule. Keep delegated connections valid through publication. A site restored separately needs its own zone and fresh schedules.
@@ -378,6 +380,26 @@ The defaults are `/category/<slug>` and `/tag/<slug>` relative to the site's pub
 4. Save a post with `terms` alongside its document in `draft_save`. Each item carries `term_id` and optional `is_primary`. Omit the field to retain existing links or send an empty array to clear them. Use `content_list` with `term_id` for draft heads including descendants. Use `taxonomy_usages` to distinguish active and draft membership. Publish the exact saved revision separately.
 
 ### Editorial, Media and publication
+
+#### Recover and compare
+
+After typing pauses, check the private copy status next to **Save draft**. Keep the tab open during a disconnection. Reconnect to retry, or sign in again as the same actor and retry. Reopen the article or the new editor of the same kind to recover or discard a copy. Copies are private to the site and writer. They are included in protected site backups. Unsaved file uploads and changes that never reached the server still need the original tab. A recovery copy is separate from save receipts. Inspect an uncertain explicit save with its original operation ID before retrying.
+
+Use `draft_recovery_save` with a new snapshot UUID each time and the observed `previous_id` when replacing one. Use the same request for retries. A stale replacement returns a conflict. Keep the input and compare before replacing another version. `draft_recoveries` takes a kind and a content UUID for existing work. Omit the content UUID to list your own working copies of that kind. Set `new_only` to exclude saved bases. Writers without browsing permission can resume their own copies through the new editor. Pass the observed snapshot UUID to open or discard it. Human sessions and independent grants have separate inventories.
+
+**Changed blocks** compares top-level positions, including additions and removals. Apply individual changes to the working copy, review the result and reconcile against the current head. Clients can use `content_compare` and `content_patch` with the exact `expected_head`, a fresh `operation_id`, zero-based `index`, `remove` count and `insert` array. The server validates the full result and returns a normal draft outcome. Later saves retain the original history.
+
+#### Search and organize
+
+Search Posts or Pages by title, route or document text. Searches use the current saved head, ignore case, accept Persian and Arabic variants of kaf and yeh and handle joiners and spacing. **Related content and links** prioritizes title matches. Insert links only to active destinations. For HTTP and MCP, use the active title and confirmed `public_url` returned by `content_suggest`, even if a more recent private title appears alongside them.
+
+Use the row checkboxes to duplicate, move to Trash or restore. For `bulk_content`, send `action` (`duplicate`, `trash` or `restore`) and `items` with an independent operation UUID, content UUID and expected head per item. Inspect each result and recover uncertain operations with `draft_receipt` on the same connection. A copy starts as a draft at a new address. Trash retains all revisions. Filter with `status: "trash"` and restore to the draft list. Cancel an outstanding schedule or selection and explicitly complete any necessary withdrawal before trashing. A bulk request never performs those steps.
+
+#### Reuse and publish
+
+The insert tools support tables, code, captions, a table of contents, galleries and buttons. **Reusable blocks** stores one selected block from a saved revision. Insert an independent copy or pin a linked version. To revise it, detach a copy for editing, save the source draft, select the revised block and confirm replacement in the library. Check **Linked posts** and **Linked pages**. Refresh the links in each intended draft, review and save. Activate only those exact revisions through the normal publication workflow. A library change by itself leaves all saved and live pages unchanged.
+
+For `block_save` pass the source content UUID, exact `source_revision`, zero-based `index`, label, block UUID and fresh revision UUID. For replacement include `expected_revision`. A linked block contains the exact `block_list` snapshot as its content with the corresponding `blockId` and `revisionId`. Use `content_list` with `block_id` to identify linked heads.
 
 The initial site-pool schema contains editorial, Media, Theme, settings and publication relations; Control does not own these site data. The optional absolute `publication_root` in a site's protected topology must be a dedicated, pre-provisioned directory disjoint from all private roots, the application's public paths and the topology file. Exact site registration claims or verifies the matching ownership marker. Without this root, editing and publication intent remain available but activation is not configured. Do not expose the private root or serve the publication root as an unrestricted directory.
 

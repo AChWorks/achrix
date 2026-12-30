@@ -632,6 +632,10 @@ async function checkWorkspaceRecovery(page,context,address,replacement,password)
     const tab=await context.newPage();
     try{
         await signInInTab(tab,address,replacement,password);
+        // Let recovery see the replacement first. An explicit save must keep
+        // its exact retry while announcing the shared session problem once.
+        await doc.fill("Retained input متن فارسی after account switch");
+        await status("A different account cannot submit this workspace.");
         const save=button("Save draft");
         let posts=0;
         const track=request=>{if(request.method()==="POST"&&new URL(request.url()).searchParams.get("action")==="content-save")posts++};
@@ -1075,7 +1079,7 @@ async function checkEditorialBrowser(page, context) {
     check(await page.evaluate(()=>document.documentElement.scrollWidth<=window.innerWidth),"Editorial RTL content mobile overflow");
     check(await doc.getAttribute("aria-multiline")==="true","Editor accessible multiline semantics");
     const details=page.locator("details").filter({has:page.getByLabel("Permalink",{exact:true})});
-    const summary=details.locator("summary");
+    const summary=details.locator(":scope > summary");
     await summary.focus();
     await summary.press("Enter");
     check(!await details.evaluate(el=>el.open),"Keyboard collapse of mobile inspector");
@@ -1630,6 +1634,18 @@ async function checkEditorialRoles(context,address,editorial,users) {
         const save=page.getByRole("button",{name:"Save draft",exact:true});
         await save.focus();
         await save.press("Enter");
+        await page.getByRole("status").filter({hasText:"Draft revision saved."}).waitFor();
+        await doc.fill("Resume a draft-only private copy");
+        await page.getByText("Private recovery copy saved",{exact:true}).waitFor();
+        page.once("dialog",dialog=>dialog.accept());
+        await page.reload();
+        await page.getByRole("button",{name:"Recover",exact:true}).first().click();
+        await page.getByText("Private recovery copy saved",{exact:true}).waitFor();
+        check((await doc.innerText()).includes("Resume a draft-only private copy"),"Recovered own edit with a saved base");
+        const committed=page.waitForResponse(r=>new URL(r.url()).searchParams.get("action")==="content-save");
+        await save.click();
+        const response=await committed;
+        check(JSON.parse(response.request().postDataJSON().draft_json).expected_head,"Expected head preserved during private recovery");
         await page.getByRole("status").filter({hasText:"Draft revision saved."}).waitFor();
         check(await link("Preview").count()===0,"Draft-only member has no read/preview grant");
         check(await page.getByRole("button",{name:"Publish",exact:true}).count()===0,"Draft-only member has no publication grant");

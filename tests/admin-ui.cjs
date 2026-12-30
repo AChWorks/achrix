@@ -390,6 +390,46 @@ async function run(browser){
       assert.equal(await title.inputValue(),'Draft title')
       assert.match(await page.locator('.editorial-document').innerText(),/Unsaved text/)
       assert.equal(await page.locator('#editorial-route').inputValue(),'draft-title')
+      const block=name=>page.locator('[data-block-action="'+name+'"]')
+      async function insert(name){
+        await block('insert').click()
+        await block('block_'+name).click()
+      }
+      const caption=page.getByLabel(locale==='fa'?'زیرنویس تصویر':'Image caption',{exact:true})
+      await caption.fill('تصویر اول')
+      assert.equal(await page.locator('.editorial-document figcaption').textContent(),'تصویر اول')
+      populated=true
+      await insert('gallery')
+      for(const description of ['First','Second']){
+        if(description==='Second')await block('block_add_image').click()
+        await page.locator('dialog article').first().locator('button.admin-secondary').first().click()
+        await page.locator('dialog form input:not([type])').fill(description)
+        await page.locator('dialog .admin-primary').click()
+        const selected=page.locator('.achrix-gallery figure.ProseMirror-selectednode')
+        await selected.locator('img[alt="'+description+'"]').waitFor()
+        assert.equal(await caption.inputValue(),'')
+        await caption.fill('Caption '+description)
+        assert.equal(await selected.locator('figcaption').textContent(),'Caption '+description)
+      }
+      populated=false
+      assert.deepEqual(await page.locator('.achrix-gallery figcaption').allTextContents(),['Caption First','Caption Second'])
+      await insert('table')
+      await block('block_add_row').click()
+      await block('block_add_column').click()
+      assert.equal(await page.locator('.editorial-document tr').count(),3)
+      assert.equal(await page.locator('.editorial-document th').count(),3)
+      await insert('code')
+      await page.locator('.editorial-document pre').click()
+      await page.keyboard.insertText('<script> &')
+      assert.equal(await page.locator('.editorial-document code').textContent(),'<script> &')
+      await insert('contents')
+      await page.locator('.editorial-document nav.achrix-contents').waitFor()
+      await insert('button')
+      await page.locator('.editorial-toolbar form input[dir=auto]').fill('خواندن')
+      await page.locator('.editorial-toolbar form input[dir=ltr]').fill('/read')
+      await page.locator('.editorial-toolbar form button').first().click()
+      assert.equal(await page.locator('.editorial-document .achrix-button').textContent(),'خواندن')
+      assert.equal(await page.evaluate(()=>document.documentElement.scrollWidth),320)
     }
     current={...props('pages',locale),new_content_id:'page',schema_version:1,new_document:{type:'doc',content:[{type:'paragraph'}]},page_templates:{wide:'Wide'}}
     await page.goto(management+'?view=pages&new=1')

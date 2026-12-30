@@ -107,6 +107,7 @@ jobs:
           npm install --prefix "$RUNNER_TEMP/browser" --ignore-scripts --no-audit --no-fund playwright@1.61.1
           "$RUNNER_TEMP/browser/node_modules/.bin/playwright" install --with-deps chromium --only-shell
           export NODE_PATH="$RUNNER_TEMP/browser/node_modules"
+          node --test tests/editorial-blocks.mjs
           node tests/admin-ui.cjs
           node tests/admin-ui.cjs --recovery
       - name: Format, lint and test

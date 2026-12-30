@@ -28,8 +28,8 @@ use url::Url;
 
 // Advance for changes to public semantics outside the checked examples.
 // See the publication contract in docs/architecture.md.
-const OUTPUT_VERSION: &str = "achrix.public-output.v4";
-const REFERENCE_OUTPUT: &str = "d2e0c601400cc0a806899749618b74ea2c8b45d02a970b3ff606cd26caed35e4";
+const OUTPUT_VERSION: &str = "achrix.public-output.v5";
+const REFERENCE_OUTPUT: &str = "2fd3b1ec86beb3d93cef2392ff4a8b3f036e077b0fb62d5ab0579b4aeead722a";
 
 pub(crate) fn identity() -> String {
     static ID: LazyLock<String> = LazyLock::new(|| {
@@ -933,6 +933,7 @@ mod tests {
         let mut bytes = sample(&p)?;
         for kind in ["post", "page"] {
             let revision = Revision {
+                trashed: false,
                 content_id: "sample".into(),
                 kind: kind.into(),
                 head_revision: "revision".into(),
@@ -1034,6 +1035,7 @@ mod tests {
         let url = Url::parse("https://example.test/a")?;
         let doc = serde_json::json!({"type":"doc","attrs":{"pageTemplate":"wide","byline":"A <B>","featuredImage":{"mediaId":"10000000-0000-4000-8000-000000000001","sourceRevision":"10000000-0000-4000-8000-000000000002","alt":"<&>"}},"content":[{"type":"paragraph","content":[{"type":"text","text":"Content"}]}]});
         let rev = Revision {
+            trashed: false,
             content_id: "id".into(),
             kind: "page".into(),
             head_revision: "rev".into(),

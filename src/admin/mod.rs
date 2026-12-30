@@ -70,6 +70,8 @@ struct Selection {
     search: Option<String>,
     status: Option<String>,
     term_id: Option<String>,
+    /// Draft heads using this linked library block.
+    block_id: Option<String>,
     new: Option<String>,
     media: Option<String>,
     source: Option<String>,

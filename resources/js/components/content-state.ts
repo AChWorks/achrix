@@ -2,14 +2,14 @@
 import type {Tone} from './admin'
 
 export type SaveReceipt={operation_id:string;content_id:string;revision_id:string}
-export type SaveResult={status:'saved'|'replayed'|'head_conflict'|'operation_conflict'|'locked';receipt?:SaveReceipt}
+export type SaveResult={status:'saved'|'replayed'|'head_conflict'|'operation_conflict'|'locked'|'trashed';receipt?:SaveReceipt}
 
 export type ContentPublication = {
   intended_revision: string | null
   active_revision: string | null
   active_route: string | null
 }
-export type ContentStateInput = Pick<ContentPublication,'intended_revision'|'active_revision'> & {head_revision:string}
+export type ContentStateInput = Pick<ContentPublication,'intended_revision'|'active_revision'> & {head_revision:string;trashed?:boolean}
 export const unpublishedContent: ContentPublication = {
   intended_revision: null, active_revision: null, active_route: null,
 }
@@ -17,6 +17,7 @@ export const unpublishedContent: ContentPublication = {
 // The selection and the latest saved head are independent observations.
 // When withdrawing, compare the head with the recorded active revision.
 export function contentState(row:ContentStateInput):{label:string;tone:Tone;unselectedEdits:boolean} {
+  if(row.trashed)return {label:'content_trash',tone:'neutral',unselectedEdits:false}
   const selectedOrActive=row.intended_revision ?? row.active_revision
   const unselectedEdits=selectedOrActive!==null&&selectedOrActive!==row.head_revision
   if(row.active_revision && !row.intended_revision) return {label:'withdraw_pending',tone:'warning',unselectedEdits}

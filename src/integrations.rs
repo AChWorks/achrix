@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MPL-2.0
 //! Bearer-only transports. Neither protocol can construct a browser identity.
 mod files;
+use crate::editorial::{recovery, suggestions};
 use crate::schedule as sched;
 use crate::{
     accounts::oauth::operations::*,
@@ -46,9 +47,12 @@ struct List {
     after: Option<String>,
     size: Option<i64>,
     search: Option<String>,
+    /// Use draft, published, pending or trash. Omitting status excludes trash.
     status: Option<String>,
     /// Filter draft heads by term UUID, including descendants and merged sources.
     term_id: Option<String>,
+    /// Draft heads using this linked library block.
+    block_id: Option<String>,
 }
 #[derive(JsonSchema, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -82,6 +86,7 @@ impl List {
                 search: self.search.as_deref().unwrap_or_default(),
                 status: self.status.as_deref().unwrap_or_default(),
                 term_id: self.term_id.as_deref(),
+                block_id: self.block_id.as_deref(),
             },
         )
         .await
@@ -174,6 +179,8 @@ fn problem(error: laravel::Error) -> String {
                     | "taxonomy_invalid_identity"
                     | "taxonomy_invalid_request"
                     | "invalid_taxonomy_publication"
+                    | "invalid_shared_block"
+                    | "invalid_block_range"
                     | "invalid_content_cursor"
                     | "invalid_history_cursor"
                     | "invalid_navigation_link"
@@ -215,6 +222,12 @@ fn problem(error: laravel::Error) -> String {
 // Advice is allowlisted and never includes submitted content or internal errors.
 fn hint(code: &str) -> Option<&'static str> {
     Some(match code {
+        "invalid_shared_block" => {
+            "Use a saved block with its exact snapshot or detach the content to edit independently."
+        }
+        "invalid_block_range" => {
+            "Use an index and removal count within the expected head's top-level document content."
+        }
         "invalid_media_profile" => {
             "Supply positive pixel widths and qualities from 1 to 100 or null to disable a format."
         }
@@ -257,7 +270,7 @@ fn hint(code: &str) -> Option<&'static str> {
             "Remove doc.attrs.pageTemplate from posts. This attribute is for pages only."
         }
         "invalid_document_link" => {
-            "Use a relative or permitted absolute URL in link.attrs.href, with no control characters."
+            "Use a relative or permitted absolute URL in link.attrs.href or button.attrs.href, with no control characters."
         }
         "invalid_media_reference" => {
             "Use non-nil UUIDs for mediaId and sourceRevision on the selected site."
@@ -381,6 +394,26 @@ fn describe(tool: &mut rmcp::model::Tool, effect: Effect, required: &str) {
     );
 }
 
+type HttpOperation =
+    for<'a> fn(
+        &'a [u8],
+        &'a Access,
+    ) -> std::pin::Pin<Box<dyn Future<Output = Result<Response>> + Send + 'a>>;
+
+fn operation_schema<I: JsonSchema, O: JsonSchema>(
+    generator: &mut schemars::SchemaGenerator,
+    name: &str,
+    description: &str,
+    required: &str,
+) -> Value {
+    json!({"post":{
+        "operationId":name,"summary":description,"security":[{"oauth":required.split_ascii_whitespace().collect::<Vec<_>>()}],
+        "requestBody":{"required":true,"content":{"application/json":{"schema":generator.subschema_for::<I>()}}},
+        "responses":{"200":{"description":"Operation result","content":{"application/json":{"schema":generator.subschema_for::<O>()}}},
+        "default":{"description":"Request rejected or unavailable","content":{"application/json":{"schema":{"type":"object","required":["error"],"properties":{"error":{"type":"string"},"hint":{"type":"string"}}}}}}}
+    }})
+}
+
 // Keep tool signatures, HTTP dispatch and OpenAPI on one set of operation types.
 macro_rules! surface {
     ($bridge:ident,$call:ident,$paths:ident; $($name:ident($input:ty) -> $output:ty, $required:literal, $effect:ident, $description:literal;)+)=>{
@@ -420,13 +453,15 @@ macro_rules! surface {
             )+
         }
         async fn $call(name:&str,body:&[u8],access:&Access)->Result<Response>{
-            match name{
-                $(stringify!($name)=>{
+            // Allocate only the selected future, independent of catalog size.
+            let handler: HttpOperation = match name{
+                $(stringify!($name)=>|body,access|Box::pin(async move {
                     let input=serde_json::from_slice::<$input>(body).map_err(|_|laravel::abort(400))?;
                     Ok(Response::new(Json(input.execute(access).await?)))
-                })+
-                _=>Err(laravel::abort(404))
-            }
+                }),)+
+                _=>return Err(laravel::abort(404))
+            };
+            handler(body,access).await
         }
         fn $paths()->(Value,Value){
             // OpenAPI references resolve against the entire document. MCP
@@ -436,12 +471,7 @@ macro_rules! surface {
                 s.definitions_path="/components/schemas".into();
             }).into_generator();
             let mut paths=json!({});
-            $(if $bridge::catalog().has_route(stringify!($name)) { paths[concat!("/",stringify!($name))]=json!({"post":{
-                "operationId":stringify!($name),"summary":$description,"security":[{"oauth":$required.split_ascii_whitespace().collect::<Vec<_>>()}],
-                "requestBody":{"required":true,"content":{"application/json":{"schema":generator.subschema_for::<$input>()}}},
-                "responses":{"200":{"description":"Operation result","content":{"application/json":{"schema":generator.subschema_for::<$output>()}}},
-                "default":{"description":"Request rejected or unavailable","content":{"application/json":{"schema":{"type":"object","required":["error"],"properties":{"error":{"type":"string"},"hint":{"type":"string"}}}}}}}
-            }}); })+
+            $(if $bridge::catalog().has_route(stringify!($name)) { paths[concat!("/",stringify!($name))]=operation_schema::<$input,$output>(&mut generator,stringify!($name),$description,$required); })+
             (paths,Value::Object(generator.take_definitions(true)))
         }
     }
@@ -623,11 +653,21 @@ operations! {
     accounts_set_grants(admin::SetGrants)->admin::Updated,"accounts:manage",Change,"Replace grants on one account. Removing your own administrator rights takes effect immediately.";
     session_policy(admin::Policy)->crate::sessions::IdlePolicy,"settings:manage",Read,"Read the default, override and effective interactive session lifetime in minutes.";
     session_policy_set(admin::SetPolicy)->admin::Updated,"settings:manage",Change,"Change the site's interactive session lifetime, including current sessions. Reset to inherit the Control default.";
+    content_suggest(suggestions::Suggest)->Page<suggestions::Suggestion>,"content:read",Read,"Find similar articles by title and body, excluding an optional content UUID. Use active_title and the confirmed public_url when linking to live pages.";
+    block_list(store::blocks::List)->Page<store::blocks::Block>,"content:read",Read,"Read reusable block heads. Copy snapshot into document.content or wrap it as sharedBlock with attrs.blockId and attrs.revisionId. Linked copies remain pinned until explicitly refreshed and published.";
+    block_save(store::blocks::Keep)->store::blocks::Block,"content:read draft:write",Change,"Keep a block from a saved revision by zero-based index. Choose fresh block and revision UUIDs or supply the existing block and expected_revision with a fresh revision UUID. Changes no articles.";
+    content_compare(store::blocks::Compare)->store::blocks::Comparison,"content:read",Read,"Compare top-level blocks of two revisions by zero-based index. Null denotes absence.";
+    content_patch(store::blocks::Patch)->store::SaveOutcome,"content:read draft:write",Change,"Replace a block range in the exact expected head. Save as a draft only. Use a fresh operation UUID and retry unchanged. Check draft_receipt.";
+    draft_recoveries(recovery::List)->Page<recovery::Entry>,"draft:write",Read,"List this grant's private working copies by kind and content. Omit content_id to include all private copies of the kind. Set new_only to list only new drafts.";
+    draft_recovery_open(recovery::Exact)->recovery::Snapshot,"draft:write",Read,"Read one private working copy by its observed snapshot UUID.";
+    draft_recovery_save(recovery::Write)->recovery::Changed,"draft:write",Change,"Back up without advancing draft history. Choose a new UUID. Pass previous_id to replace an observed snapshot. Retry an uncertain request unchanged.";
+    draft_recovery_discard(recovery::Discard)->recovery::Changed,"draft:write",Change,"Dismiss only the specified private working copy. Never removes a saved revision.";
     content_history(content_ops::History)->Page<store::RevisionInfo>,"content:read",Read,"List saved revisions newest first. Continue with the next cursor.";
     content_observation(content_ops::Observe)->store::ContentObservation,"content:read",Read,"Read the current head, lock, pending selection and active revision without the document body.";
     content_preview(content_ops::Preview)->content_ops::PreviewResult,"content:read",Read,"Render a private saved revision as HTML. Resolve image placeholders with revision_image. Keep the preview private.";
     page_templates(content_ops::Templates)->content_ops::TemplateList,"draft:write",Read,"List active Theme layout keys and labels for page drafts.";
     content_restore(store::Restore)->store::SaveOutcome,"content:read draft:write",Change,"Copy a saved revision to a fresh draft at expected_head. Reuse the same operation UUID on retry. Does not publish.";
+    bulk_content(store::bulk::Bulk)->store::bulk::Results,"content:read draft:write",Change,"Trash or restore drafts without changing history, or duplicate saved heads as private drafts. Withdraw or cancel publication before trashing. Each item commits separately. Inspect draft_receipt or retry the same item and UUID on uncertainty.";
     content_lock(store::LockChange)->store::LockOutcome,"content:read draft:write locks:manage",Change,"Acquire with a fresh lock UUID or release the exact observed lock. Releasing another actor’s lock also requires locks:recover.";
     public_settings_view(content_ops::SettingsView)->public_settings::View,"publication:manage",Read,"Read public settings, history and robots plans. Omit revision_id for the current draft.";
     public_settings_save(public_settings::Save)->public_settings::Saved,"publication:manage",Change,"Save complete public settings privately. Use a new revision UUID and the observed head. Replay exactly after uncertain delivery.";
@@ -652,13 +692,13 @@ operations! {
     theme_export(assets::ThemeExport)->assets::Download,"theme:archive",Read,"Download an exact Theme revision and assets as a base64 ZIP. Omit revision_id for the built-in Theme.";
     theme_import(assets::ThemeImport)->themes::Saved,"theme:archive",Change,"Import a base64 Theme ZIP as an inactive revision. Use a fresh revision UUID and observed head. Repeat unchanged on retry.";
     theme_asset_download(assets::ThemeAssetDownload)->assets::Download,"theme:archive",Read,"Download one declared Theme asset by exact revision_id and path as base64.";
-    schedule_list(sched::List)->sched::Page,"content:read content:publish",Read,"List upcoming and unresolved posts or query a schedule_id including terminal states. Returns the site zone.";
+    schedule_list(sched::List)->sched::Page,"content:read content:publish",Read,"List upcoming and unresolved posts, optionally by month YYYY-MM in the site zone, or query a schedule_id including terminal states.";
     schedule_zones(sched::ZoneList)->sched::Zones,"content:publish",Read,"List supported time zones.";
     schedule_timezone(sched::SetZone)->sched::Zone,"content:publish",Change,"Set the site zone for future scheduling. Existing instants stay fixed.";
     schedule_save(sched::Save)->sched::Schedule,"content:publish",Publish,"Schedule the saved head of a post once. Pass expected_schedule to replace an existing schedule. Retry with the same operation UUID.";
     schedule_cancel(sched::Cancel)->sched::Schedule,"content:publish",Change,"Cancel a pending schedule by its current ID.";
     schedule_publish_now(sched::PublishNow)->sched::Schedule,"content:publish",Publish,"Publish the scheduled revision immediately. Query schedule_list by schedule_id if processing.";
-    content_list(List)->store::Page<store::Summary>,"content:read",Read,"List content by kind, optionally filtering by search text or status.";
+    content_list(List)->store::Page<store::Summary>,"content:read",Read,"List content by kind, filtering current titles, routes and body text in Persian or English, optionally by status.";
     content_open(Open)->store::Revision,"content:read",Read,"Read one revision or the current head.";
     draft_save(Save)->store::SaveOutcome,"draft:write",Change,"Save a draft without publishing. Use a new UUID per operation. Replay the same operation on uncertain delivery.";
     media_list(MediaList)->Page<media::MediaItem>,"media:manage",Read,"List current Media originals and preparation status.";

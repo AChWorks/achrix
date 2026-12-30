@@ -8,12 +8,37 @@ pub(super) async fn initialize(tx: &mut Transaction<'_>) -> laravel::Result<()> 
         CREATE TABLE editorial_content (
             site_id uuid NOT NULL DEFAULT public.achrix_current_site() REFERENCES public.site_enrollments(site_id),
             id uuid NOT NULL,
+            trashed boolean NOT NULL DEFAULT false,
             kind text NOT NULL CHECK (kind IN (",initial_kinds!(),r")),
             head_revision uuid NOT NULL,
+            search_key text NOT NULL,
             created_at timestamptz NOT NULL DEFAULT statement_timestamp(),
             PRIMARY KEY (site_id,id)
         );
     ")).statement().await?;
+    tx.query(r"
+        CREATE TABLE editorial_recovery_starts (
+            site_id uuid NOT NULL DEFAULT public.achrix_current_site() REFERENCES public.site_enrollments(site_id),
+            actor_key text NOT NULL,
+            id uuid NOT NULL,
+            PRIMARY KEY(site_id,actor_key,id)
+        )
+    ").statement().await?;
+    tx.query(r"
+        CREATE TABLE editorial_recoveries (
+            site_id uuid NOT NULL DEFAULT public.achrix_current_site() REFERENCES public.site_enrollments(site_id),
+            actor_key text NOT NULL,
+            id uuid NOT NULL,
+            previous_id uuid,
+            content_id uuid NOT NULL,
+            kind text NOT NULL,
+            base_revision uuid,
+            snapshot jsonb NOT NULL,
+            saved_at timestamptz NOT NULL DEFAULT statement_timestamp(),
+            PRIMARY KEY(site_id,actor_key,id)
+        )
+    ").statement().await?;
+    tx.query("CREATE INDEX recovery_order ON editorial_recoveries(site_id,actor_key,kind,saved_at DESC,id DESC)").statement().await?;
     tx.query(r"
         CREATE TABLE editorial_revisions (
             site_id uuid NOT NULL DEFAULT public.achrix_current_site() REFERENCES public.site_enrollments(site_id),
@@ -40,14 +65,35 @@ pub(super) async fn initialize(tx: &mut Transaction<'_>) -> laravel::Result<()> 
             FOREIGN KEY (site_id,id,head_revision) REFERENCES editorial_revisions(site_id,content_id,id)
             DEFERRABLE INITIALLY DEFERRED
     ").statement().await?;
-    tx.query("CREATE INDEX editorial_list_order ON editorial_content (site_id,kind,created_at DESC,id DESC)").statement().await?;
+    tx.query("CREATE INDEX editorial_list_order ON editorial_content (site_id,kind,trashed,created_at DESC,id DESC)").statement().await?;
     tx.query("CREATE INDEX editorial_history_order ON editorial_revisions (site_id,content_id,created_at DESC,id DESC)").statement().await?;
+    tx.query(r"
+        CREATE TABLE editorial_blocks (
+            site_id uuid NOT NULL DEFAULT public.achrix_current_site() REFERENCES public.site_enrollments(site_id),
+            block_id uuid NOT NULL,
+            revision_id uuid NOT NULL,
+            parent_id uuid,
+            label text NOT NULL,
+            source_id uuid NOT NULL,
+            source_index integer NOT NULL,
+            snapshot jsonb NOT NULL,
+            actor_key text NOT NULL,
+            PRIMARY KEY(site_id,block_id,revision_id),
+            UNIQUE NULLS NOT DISTINCT(site_id,block_id,parent_id),
+            FOREIGN KEY(site_id,block_id,parent_id) REFERENCES editorial_blocks(site_id,block_id,revision_id) DEFERRABLE INITIALLY IMMEDIATE,
+            FOREIGN KEY(site_id,source_id) REFERENCES editorial_revisions(site_id,id) DEFERRABLE INITIALLY IMMEDIATE
+        )
+    ").statement().await?;
     tx.query(r"
         CREATE TABLE editorial_receipts (
             site_id uuid NOT NULL DEFAULT public.achrix_current_site() REFERENCES public.site_enrollments(site_id),
             actor_key text NOT NULL,
             operation_id uuid NOT NULL,
             request_digest text NOT NULL,
+            action text NOT NULL,
+            source_content_id uuid,
+            source_revision_id uuid,
+            FOREIGN KEY (site_id,source_content_id,source_revision_id) REFERENCES editorial_revisions(site_id,content_id,id) DEFERRABLE INITIALLY IMMEDIATE,
             content_id uuid NOT NULL,
             revision_id uuid NOT NULL,
             PRIMARY KEY (site_id,actor_key,operation_id),

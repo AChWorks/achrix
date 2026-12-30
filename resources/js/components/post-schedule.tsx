@@ -13,7 +13,7 @@ type Schedule={
   state:'scheduled'|'attention'|'processing'|'confirmed'|'cancelled'
   error:string|null;public_url:string|null
 }
-type List={time_zone:string;items:Schedule[];next:string|null}
+export type List={time_zone:string;items:Schedule[];next:string|null}
 type Target={content_id:string;expected_schedule:string}
 type Change=
   |{op:'save';input:{content_id:string;revision_id:string;expected_schedule:string|null;local_time:string;time_zone:string}}

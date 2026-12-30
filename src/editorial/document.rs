@@ -87,8 +87,38 @@ struct MediaAttrs {
     media_id: String,
     /// Exact prepared source_id UUID of that Media item.
     source_revision: String,
+    /// Optional visible caption, independent of the image's alternative text.
+    caption: Option<String>,
     alt: String,
     #[serde(default)]
+    dir: Option<Direction>,
+}
+
+#[derive(JsonSchema, Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ButtonAttrs {
+    /// Uses the same URL policy as an inline link.
+    #[schemars(extend("minLength" = 1, "x-allowed-schemes" = LINK_SCHEMES))]
+    href: String,
+    #[schemars(extend("minLength" = 1))]
+    label: String,
+    dir: Option<Direction>,
+}
+
+#[derive(JsonSchema, Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct CodeAttrs {
+    language: Option<String>,
+    dir: Option<Direction>,
+}
+
+#[derive(JsonSchema, Debug, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct SharedAttrs {
+    /// UUID of the reusable block on this site.
+    block_id: String,
+    /// UUID of the exact revision whose content is embedded.
+    revision_id: String,
     dir: Option<Direction>,
 }
 
@@ -173,6 +203,59 @@ enum Node {
         #[schemars(transform = list_item)]
         content: Vec<Node>,
     },
+    /// Rectangular grid. All rows must have the same number of cells.
+    Table {
+        #[serde(default)]
+        attrs: DirAttrs,
+        #[schemars(transform = rows)]
+        content: Vec<Node>,
+    },
+    TableRow {
+        #[serde(default)]
+        attrs: DirAttrs,
+        #[schemars(transform = cells)]
+        content: Vec<Node>,
+    },
+    TableHeader {
+        #[serde(default)]
+        attrs: DirAttrs,
+        #[schemars(transform = paragraphs)]
+        content: Vec<Node>,
+    },
+    TableCell {
+        #[serde(default)]
+        attrs: DirAttrs,
+        #[schemars(transform = paragraphs)]
+        content: Vec<Node>,
+    },
+    CodeBlock {
+        #[serde(default)]
+        attrs: CodeAttrs,
+        #[serde(default)]
+        #[schemars(transform = code)]
+        content: Vec<Node>,
+    },
+    /// Links to non-empty headings in document order.
+    TableOfContents {
+        #[serde(default)]
+        attrs: DirAttrs,
+    },
+    Button {
+        attrs: ButtonAttrs,
+    },
+    Gallery {
+        #[serde(default)]
+        attrs: DirAttrs,
+        #[schemars(transform = images)]
+        content: Vec<Node>,
+    },
+    /// Pinned snapshot of one shared revision. Cannot contain shared blocks.
+    #[serde(rename = "sharedBlock")]
+    Shared {
+        attrs: SharedAttrs,
+        #[schemars(transform = blocks)]
+        content: Vec<Node>,
+    },
     MediaReference {
         attrs: MediaAttrs,
     },
@@ -196,9 +279,24 @@ enum Node {
 // Node at each position to the children accepted by validate(). JSON Schema
 // 2020-12 applies these constraints alongside the generated $ref.
 pub(super) fn schema(generator: &mut SchemaGenerator) -> Schema {
+    // Read models return the exact retained JSON. Optional input fields
+    // (such as doc.attrs) stay omitted instead of gaining editor defaults.
+    if generator.contract().is_serialize() {
+        return std::collections::BTreeMap::<String, Value>::json_schema(generator);
+    }
     let mut schema = generator.subschema_for::<Node>();
     schema.insert("properties".into(), json!({"type":{"const":"doc"}}));
     schema.insert("examples".into(), json!([super::store::new_document()]));
+    schema
+}
+
+pub(crate) fn block_array(generator: &mut SchemaGenerator) -> Schema {
+    if generator.contract().is_serialize() {
+        return Vec::<std::collections::BTreeMap<String, Value>>::json_schema(generator);
+    }
+    let mut schema = Vec::<Node>::json_schema(generator);
+    blocks(&mut schema);
+    schema.remove("minItems");
     schema
 }
 
@@ -215,10 +313,32 @@ fn blocks(schema: &mut Schema) {
             "blockquote",
             "bulletList",
             "orderedList",
+            "table",
+            "codeBlock",
+            "tableOfContents",
+            "button",
+            "gallery",
+            "sharedBlock",
             "mediaReference",
         ],
         1,
     );
+}
+fn rows(schema: &mut Schema) {
+    children(schema, &["tableRow"], 1);
+}
+fn cells(schema: &mut Schema) {
+    children(schema, &["tableHeader", "tableCell"], 1);
+}
+fn paragraphs(schema: &mut Schema) {
+    children(schema, &["paragraph"], 1);
+}
+fn images(schema: &mut Schema) {
+    children(schema, &["mediaReference"], 1);
+}
+fn code(schema: &mut Schema) {
+    children(schema, &["text"], 0);
+    schema.get_mut("items").expect("Node array")["properties"]["marks"] = json!({"maxItems":0});
 }
 fn inline(schema: &mut Schema) {
     children(schema, &["text", "hardBreak"], 0);
@@ -279,6 +399,11 @@ enum Context {
     Block,
     Inline,
     List,
+    Row,
+    Cell,
+    Paragraph,
+    Code,
+    Image,
     FirstItem,
 }
 
@@ -288,6 +413,88 @@ pub(crate) struct Rendered {
     pub byline: Option<String>,
     pub featured: String,
     pub template: Option<String>,
+}
+
+impl Node {
+    fn children(&self) -> &[Node] {
+        match self {
+            Self::Doc { content, .. }
+            | Self::Blockquote { content, .. }
+            | Self::Shared { content, .. }
+            | Self::BulletList { content, .. }
+            | Self::OrderedList { content, .. }
+            | Self::ListItem { content, .. }
+            | Self::Table { content, .. }
+            | Self::TableRow { content, .. }
+            | Self::TableHeader { content, .. }
+            | Self::TableCell { content, .. }
+            | Self::CodeBlock { content, .. }
+            | Self::Gallery { content, .. }
+            | Self::Paragraph { content, .. }
+            | Self::Heading { content, .. } => content,
+            Self::Text { .. }
+            | Self::HardBreak { .. }
+            | Self::TableOfContents { .. }
+            | Self::Button { .. }
+            | Self::MediaReference { .. } => &[],
+        }
+    }
+
+    fn contains(&self, predicate: fn(&Node) -> bool) -> bool {
+        predicate(self)
+            || self
+                .children()
+                .iter()
+                .any(|child| child.contains(predicate))
+    }
+
+    fn append_text(&self, out: &mut String) {
+        match self {
+            Self::Text { text, .. } => out.push_str(text),
+            Self::HardBreak { .. } => out.push('\n'),
+            Self::MediaReference { attrs } => attrs.append_text(out),
+            Self::Button { attrs } => append_line(out, &attrs.label),
+            _ => {
+                for child in self.children() {
+                    child.append_text(out);
+                }
+                if matches!(
+                    self,
+                    Self::Paragraph { .. } | Self::Heading { .. } | Self::CodeBlock { .. }
+                ) {
+                    out.push('\n');
+                }
+            }
+        }
+    }
+
+    fn collect_headings(&self, titles: &mut Vec<String>) {
+        if let Self::Heading { .. } = self {
+            let mut text = String::new();
+            self.append_text(&mut text);
+            titles.push(text);
+        } else {
+            for child in self.children() {
+                child.collect_headings(titles);
+            }
+        }
+    }
+}
+
+fn append_line(out: &mut String, value: &str) {
+    if !value.is_empty() {
+        out.push_str(value);
+        out.push('\n');
+    }
+}
+
+impl MediaAttrs {
+    fn append_text(&self, out: &mut String) {
+        append_line(out, &self.alt);
+        if let Some(caption) = &self.caption {
+            append_line(out, caption);
+        }
+    }
 }
 
 pub struct Document {
@@ -308,6 +515,20 @@ impl Document {
     }
     pub fn references(&self) -> &BTreeSet<MediaRef> {
         &self.references
+    }
+    pub(crate) fn search_text(&self) -> String {
+        let mut out = String::new();
+        if let Some(byline) = &self.attrs().byline {
+            append_line(&mut out, byline);
+        }
+        if let Some(featured) = &self.attrs().featured_image {
+            featured.append_text(&mut out);
+        }
+        self.root.append_text(&mut out);
+        if out.ends_with('\n') {
+            out.pop();
+        }
+        out
     }
     fn attrs(&self) -> &DocumentAttrs {
         let Node::Doc { attrs, .. } = &self.root else {
@@ -385,7 +606,20 @@ impl Document {
         if let Some(image) = &attrs.featured_image {
             render_image(image, &mut resolve, &mut html.featured)?;
         }
-        render_node(&self.root, canonical, &mut resolve, &mut html.content)?;
+        let mut outline = Outline::default();
+        if self
+            .root
+            .contains(|n| matches!(n, Node::TableOfContents { .. }))
+        {
+            self.root.collect_headings(&mut outline.titles);
+        }
+        render_node(
+            &self.root,
+            canonical,
+            &mut resolve,
+            &mut html.content,
+            &mut outline,
+        )?;
         Ok(html)
     }
 }
@@ -447,6 +681,9 @@ fn validate_marks(marks: &[Mark]) -> R<()> {
 }
 
 fn reference(a: &MediaAttrs) -> R<MediaRef> {
+    if !text_valid(&a.alt) || a.caption.as_deref().is_some_and(|s| !text_valid(s)) {
+        return Err(DocumentError::InvalidReference);
+    }
     let media_id = parse_id(&a.media_id).map_err(|_| DocumentError::InvalidReference)?;
     let source = parse_id(&a.source_revision).map_err(|_| DocumentError::InvalidReference)?;
     // Canonical identity comparison; the authoritative JSON is not rewritten.
@@ -474,16 +711,14 @@ fn validate(node: &Node, context: Context, references: &mut BTreeSet<MediaRef>) 
                 return Err(invalid);
             }
             if let Some(image) = &attrs.featured_image {
-                if !text_valid(&image.alt) {
-                    return Err(invalid);
-                }
                 references.insert(reference(image)?);
             }
             children(content, Context::Block, references)
         }
-        (Context::Block | Context::FirstItem, Node::Paragraph { content, .. }) => {
-            children(content, Context::Inline, references)
-        }
+        (
+            Context::Block | Context::FirstItem | Context::Paragraph,
+            Node::Paragraph { content, .. },
+        ) => children(content, Context::Inline, references),
         (Context::Block, Node::Heading { attrs, content }) if (1..=6).contains(&attrs.level) => {
             children(content, Context::Inline, references)
         }
@@ -507,10 +742,58 @@ fn validate(node: &Node, context: Context, references: &mut BTreeSet<MediaRef>) 
             validate(&content[0], Context::FirstItem, references)?;
             children(&content[1..], Context::Block, references)
         }
-        (Context::Block, Node::MediaReference { attrs }) => {
-            if !text_valid(&attrs.alt) {
+        (Context::Block, Node::Table { content, .. }) if !content.is_empty() => {
+            let width = content[0].children().len();
+            if content.iter().any(|row| row.children().len() != width) {
                 return Err(invalid);
             }
+            children(content, Context::Row, references)
+        }
+        (Context::Row, Node::TableRow { content, .. }) if !content.is_empty() => {
+            children(content, Context::Cell, references)
+        }
+        (Context::Cell, Node::TableHeader { content, .. } | Node::TableCell { content, .. })
+            if !content.is_empty() =>
+        {
+            children(content, Context::Paragraph, references)
+        }
+        (Context::Block, Node::CodeBlock { attrs, content }) => {
+            if attrs.language.as_deref().is_some_and(|s| !text_valid(s)) {
+                return Err(invalid);
+            }
+            children(content, Context::Code, references)
+        }
+        (Context::Code, Node::Text { text, marks })
+            if !text.is_empty() && text_valid(text) && marks.is_empty() =>
+        {
+            Ok(())
+        }
+        (Context::Block, Node::TableOfContents { .. }) => Ok(()),
+        (Context::Block, Node::Button { attrs }) => {
+            if attrs.label.trim().is_empty() || !text_valid(&attrs.label) {
+                return Err(invalid);
+            }
+            link_url(
+                &Url::parse("https://document.invalid/").expect("constant URL"),
+                &attrs.href,
+            )?;
+            Ok(())
+        }
+        (Context::Block, Node::Shared { attrs, content }) if !content.is_empty() => {
+            if parse_id(&attrs.block_id).is_err()
+                || parse_id(&attrs.revision_id).is_err()
+                || content
+                    .iter()
+                    .any(|child| child.contains(|n| matches!(n, Node::Shared { .. })))
+            {
+                return Err(invalid);
+            }
+            children(content, Context::Block, references)
+        }
+        (Context::Block, Node::Gallery { content, .. }) if !content.is_empty() => {
+            children(content, Context::Image, references)
+        }
+        (Context::Block | Context::Image, Node::MediaReference { attrs }) => {
             references.insert(reference(attrs)?);
             Ok(())
         }
@@ -624,8 +907,39 @@ fn render_image(
     direction(out, attrs.dir);
     out.push('>');
     out.push_str(&resolve(&reference(attrs)?, &attrs.alt)?);
+    if let Some(caption) = attrs.caption.as_deref().filter(|v| !v.is_empty()) {
+        write!(out, "<figcaption>{}</figcaption>", escape(caption)).expect("String write");
+    }
     out.push_str("</figure>");
     Ok(())
+}
+
+#[derive(Default)]
+struct Outline {
+    titles: Vec<String>,
+    current: usize,
+}
+impl Outline {
+    fn render(&self, dir: Option<Direction>, out: &mut String) {
+        if self.titles.iter().all(|title| title.trim().is_empty()) {
+            return;
+        }
+        out.push_str(r#"<nav class="achrix-contents""#);
+        direction(out, dir);
+        out.push_str("><ol>");
+        for (i, title) in self.titles.iter().enumerate() {
+            if !title.trim().is_empty() {
+                write!(
+                    out,
+                    r##"<li><a href="#achrix-heading-{}">{}</a></li>"##,
+                    i + 1,
+                    escape(title.trim())
+                )
+                .expect("String write");
+            }
+        }
+        out.push_str("</ol></nav>");
+    }
 }
 
 fn render_node(
@@ -633,13 +947,15 @@ fn render_node(
     base: &Url,
     resolve: &mut impl FnMut(&MediaRef, &str) -> R<String>,
     out: &mut String,
+    outline: &mut Outline,
 ) -> R<()> {
     let block = |tag: &str,
                  dir,
                  nodes: &[Node],
                  extra: &[(&str, String)],
                  resolve: &mut _,
-                 out: &mut String|
+                 out: &mut String,
+                 outline: &mut Outline|
      -> R<()> {
         write!(out, "<{tag}").expect("String write");
         direction(out, dir);
@@ -648,26 +964,40 @@ fn render_node(
         }
         out.push('>');
         for child in nodes {
-            render_node(child, base, resolve, out)?;
+            render_node(child, base, resolve, out, outline)?;
         }
         write!(out, "</{tag}>").expect("String write");
         Ok(())
     };
     match node {
-        Node::Doc { attrs, content } => block("div", attrs.dir, content, &[], resolve, out),
-        Node::Paragraph { attrs, content } => block("p", attrs.dir, content, &[], resolve, out),
-        Node::Heading { attrs, content } => block(
-            &format!("h{}", attrs.level),
-            attrs.dir,
-            content,
-            &[],
-            resolve,
-            out,
-        ),
-        Node::Blockquote { attrs, content } => {
-            block("blockquote", attrs.dir, content, &[], resolve, out)
+        Node::Doc { attrs, content } => {
+            block("div", attrs.dir, content, &[], resolve, out, outline)
         }
-        Node::BulletList { attrs, content } => block("ul", attrs.dir, content, &[], resolve, out),
+        Node::Paragraph { attrs, content } => {
+            block("p", attrs.dir, content, &[], resolve, out, outline)
+        }
+        Node::Heading { attrs, content } => {
+            let mut extra = Vec::new();
+            if !outline.titles.is_empty() {
+                outline.current += 1;
+                extra.push(("id", format!("achrix-heading-{}", outline.current)));
+            }
+            block(
+                &format!("h{}", attrs.level),
+                attrs.dir,
+                content,
+                &extra,
+                resolve,
+                out,
+                outline,
+            )
+        }
+        Node::Blockquote { attrs, content } => {
+            block("blockquote", attrs.dir, content, &[], resolve, out, outline)
+        }
+        Node::BulletList { attrs, content } => {
+            block("ul", attrs.dir, content, &[], resolve, out, outline)
+        }
         Node::OrderedList { attrs, content } => {
             let mut extra = Vec::new();
             if attrs.start != 1 {
@@ -676,9 +1006,60 @@ fn render_node(
             if let Some(numbering) = &attrs.numbering {
                 extra.push(("type", numbering.clone()));
             }
-            block("ol", attrs.dir, content, &extra, resolve, out)
+            block("ol", attrs.dir, content, &extra, resolve, out, outline)
         }
-        Node::ListItem { attrs, content } => block("li", attrs.dir, content, &[], resolve, out),
+        Node::ListItem { attrs, content } => {
+            block("li", attrs.dir, content, &[], resolve, out, outline)
+        }
+        Node::Shared { attrs, content } => {
+            block("div", attrs.dir, content, &[], resolve, out, outline)
+        }
+        Node::Table { attrs, content } => {
+            block("table", attrs.dir, content, &[], resolve, out, outline)
+        }
+        Node::TableRow { attrs, content } => {
+            block("tr", attrs.dir, content, &[], resolve, out, outline)
+        }
+        Node::TableCell { attrs, content } => {
+            block("td", attrs.dir, content, &[], resolve, out, outline)
+        }
+        Node::TableHeader { attrs, content } => {
+            block("th", attrs.dir, content, &[], resolve, out, outline)
+        }
+        Node::Gallery { attrs, content } => block(
+            "div",
+            attrs.dir,
+            content,
+            &[("class", "achrix-gallery".into())],
+            resolve,
+            out,
+            outline,
+        ),
+        Node::Button { attrs } => {
+            out.push_str(r#"<a class="achrix-button""#);
+            direction(out, attrs.dir);
+            attribute(out, "href", link_url(base, &attrs.href)?.as_str());
+            write!(out, ">{}</a>", escape(&attrs.label)).expect("String write");
+            Ok(())
+        }
+        Node::TableOfContents { attrs } => {
+            outline.render(attrs.dir, out);
+            Ok(())
+        }
+        Node::CodeBlock { attrs, content } => {
+            out.push_str("<pre");
+            direction(out, attrs.dir);
+            out.push_str("><code");
+            if let Some(language) = &attrs.language {
+                attribute(out, "data-language", language);
+            }
+            out.push('>');
+            for child in content {
+                render_node(child, base, resolve, out, outline)?;
+            }
+            out.push_str("</code></pre>");
+            Ok(())
+        }
         Node::MediaReference { attrs } => render_image(attrs, resolve, out),
         Node::Text { text, marks } => {
             render_marks(marks, base, out, |out| out.push_str(&escape(text)))
@@ -749,5 +1130,75 @@ mod tests {
             Document::parse(1, &invalid),
             Err(DocumentError::InvalidLink)
         ));
+    }
+
+    #[test]
+    fn structured_blocks_share_preview_and_search_semantics() {
+        let media = "10000000-0000-4000-8000-000000000004";
+        let source = "10000000-0000-4000-8000-000000000005";
+        let heading = json!({"type":"heading","attrs":{"level":3},"content":[{"type":"text","text":"تن"},{"type":"text","text":"ظیمات &","marks":[{"type":"bold"}]}]});
+        let image = json!({"type":"mediaReference","attrs":{"mediaId":media,"sourceRevision":source,"alt":"Logo","caption":"<تصویر>"}});
+        let value = json!({"type":"doc","content":[
+            {"type":"tableOfContents"},heading,
+            {"type":"sharedBlock","attrs":{"blockId":media,"revisionId":source},"content":[{"type":"blockquote","content":[heading]}]},
+            {"type":"table","content":[{"type":"tableRow","content":[
+                {"type":"tableHeader","content":[{"type":"paragraph","content":[{"type":"text","text":"Name"}]}]},
+                {"type":"tableCell","content":[{"type":"paragraph","content":[{"type":"text","text":"A"},{"type":"hardBreak"},{"type":"text","text":"B"}]}]}
+            ]}]},
+            {"type":"codeBlock","attrs":{"language":"html\" >"},"content":[{"type":"text","text":"  <script>\n&"}]},
+            {"type":"gallery","content":[image,image]},
+            {"type":"button","attrs":{"href":"next","label":"A < B"}}
+        ]});
+        let doc = Document::parse(1, &value).unwrap();
+        assert_eq!(doc.references().len(), 1);
+        assert_eq!(
+            doc.search_text(),
+            "تنظیمات &\nتنظیمات &\nName\nA\nB\n  <script>\n&\nLogo\n<تصویر>\nLogo\n<تصویر>\nA < B"
+        );
+        let base = Url::parse("https://example.test/site/page").unwrap();
+        let html = doc
+            .render(&base, |_| Some("/images/one".into()))
+            .unwrap()
+            .content;
+        for i in 1..=2 {
+            assert!(html.contains(&format!(
+                r##"href="#achrix-heading-{i}">تنظیمات &amp;</a>"##
+            )));
+            assert!(html.contains(&format!(
+                r#"<h3 id="achrix-heading-{i}">تن<strong>ظیمات &amp;</strong></h3>"#
+            )));
+        }
+        assert!(html.contains("<th><p>Name</p></th><td><p>A<br>B</p></td>"));
+        assert!(
+            html.contains("<code data-language=\"html&quot; &gt;\">  &lt;script&gt;\n&amp;</code>")
+        );
+        assert_eq!(
+            html.matches("<figcaption>&lt;تصویر&gt;</figcaption>")
+                .count(),
+            2
+        );
+        assert!(html.contains(r#"href="https://example.test/site/next">A &lt; B</a>"#));
+    }
+
+    #[test]
+    fn invalid_children_and_unsafe_actions_are_rejected() {
+        let cell = json!({"type":"tableCell","content":[{"type":"paragraph"}]});
+        let attrs = json!({"blockId":"10000000-0000-4000-8000-000000000004","revisionId":"10000000-0000-4000-8000-000000000005"});
+        for node in [
+            json!({"type":"button","attrs":{"label":"Click","href":"javaScript:alert(1)"}}),
+            json!({"type":"button","attrs":{"label":"  ","href":"/"}}),
+            json!({"type":"codeBlock","content":[{"type":"text","text":"code","marks":[{"type":"bold"}]}]}),
+            json!({"type":"codeBlock","content":[{"type":"hardBreak"}]}),
+            json!({"type":"gallery","content":[]}),
+            json!({"type":"gallery","content":[{"type":"paragraph"}]}),
+            json!({"type":"table","content":[{"type":"tableRow","content":[cell]},{"type":"tableRow","content":[cell,cell]}]}),
+            json!({"type":"sharedBlock","attrs":attrs,"content":[{"type":"blockquote","content":[{"type":"sharedBlock","attrs":attrs,"content":[{"type":"paragraph"}]}]}]}),
+            cell,
+        ] {
+            assert!(
+                Document::parse(1, &json!({"type":"doc","content":[node]})).is_err(),
+                "{node}"
+            );
+        }
     }
 }

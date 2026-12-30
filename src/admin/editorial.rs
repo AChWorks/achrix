@@ -2,6 +2,7 @@
 //! Native management entrypoints. Authorization and mutation semantics live
 //! in the owning site operations, not in this browser transport.
 use super::{Selection, link, selected_target};
+use crate::editorial::recovery;
 use crate::{
     accounts::{self, Principal, SiteCapability},
     config::topology::Scope,
@@ -33,7 +34,15 @@ pub(super) fn is_action(action: &str) -> bool {
         || matches!(
             action,
             "workspace-session"
+                | "content-suggest"
+                | "block-list"
+                | "block-save"
+                | "recovery-list"
+                | "recovery-open"
+                | "recovery-save"
+                | "recovery-discard"
                 | "content-save"
+                | "content-bulk"
                 | "content-receipt"
                 | "content-revision"
                 | "content-observation"
@@ -215,6 +224,7 @@ pub(super) async fn show(
                             search: q.search.as_deref().unwrap_or_default(),
                             status: q.status.as_deref().unwrap_or_default(),
                             term_id: q.term_id.as_deref(),
+                            block_id: q.block_id.as_deref(),
                         },
                     )
                     .await?,
@@ -479,7 +489,11 @@ pub(super) async fn post(
 ) -> Result<Response> {
     let site = context(actor, q).await?;
     workspace_matches(actor, site, &request, true)?;
-    match require(&q.action)? {
+    // Keep unrelated handlers out of each other's async stack frames.
+    let action = require(&q.action)?;
+    match action {
+        name if name.starts_with("theme-") => theme_post(actor, site, name, request, session).await,
+        name if name.starts_with("media-") => media_post(actor, site, name, request).await,
         action if action.starts_with("schedule/") => Ok(json(
             crate::schedule::panel(
                 actor,
@@ -507,34 +521,64 @@ pub(super) async fn post(
             )
             .await?,
         )),
-        "theme-save" => Ok(json(
-            themes::save(actor, site, payload(&request).await?).await?,
+        "public-settings-save" => Ok(json(
+            settings::save(actor, site, payload(&request).await?).await?,
         )),
-        "theme-import" => {
-            let form: ThemeImport = request.validate().await?;
-            Ok(json(
-                themes::import(
-                    actor,
-                    site,
-                    form.theme_id,
-                    form.revision_id,
-                    form.expected_head,
-                    form.file,
-                )
+        "public-settings-select" => Ok(json(
+            serde_json::json!({"intent_version":settings::select(actor,site,payload(&request).await?).await?}),
+        )),
+        "publication-select" => Ok(json(
+            serde_json::json!({"intent_version":publication::select(actor,site,payload(&request).await?).await?.to_string()}),
+        )),
+        "publication-apply" => Ok(json(
+            publication::apply(actor, site, payload(&request).await?).await?,
+        )),
+        _ => draft_post(actor, site, action, request).await,
+    }
+}
+
+async fn draft_post(
+    actor: &Principal,
+    site: Uuid,
+    action: &str,
+    request: Request,
+) -> Result<Response> {
+    match action {
+        "content-suggest" => Ok(json(
+            payload::<crate::editorial::suggestions::Suggest>(&request)
+                .await?
+                .handle(actor, site)
                 .await?,
-            ))
-        }
-        "theme-asset-upload" => {
-            let form: ThemeAssetUpload = request.validate().await?;
-            Ok(json(
-                themes::upload_asset(actor, site, &form.path, form.file).await?,
-            ))
-        }
-        "theme-select" => Ok(json(
-            serde_json::json!({"intent_version":publication::select_theme(actor,site,payload(&request).await?).await?.to_string()}),
         )),
-        "theme-preview" => Ok(json(
-            crate::themes::preview::issue(actor, site, session, payload(&request).await?).await?,
+        "block-list" => Ok(json(
+            payload::<content::blocks::List>(&request)
+                .await?
+                .handle(actor, site)
+                .await?,
+        )),
+        "block-save" => Ok(json(
+            payload::<content::blocks::Keep>(&request)
+                .await?
+                .handle(actor, site)
+                .await?,
+        )),
+        "recovery-list" => Ok(json(
+            recovery::list(actor, site, payload(&request).await?).await?,
+        )),
+        "recovery-open" => Ok(json(
+            recovery::open(actor, site, payload(&request).await?).await?,
+        )),
+        "recovery-save" => Ok(json(
+            recovery::write(actor, site, payload(&request).await?).await?,
+        )),
+        "recovery-discard" => Ok(json(
+            recovery::discard(actor, site, payload(&request).await?).await?,
+        )),
+        "content-bulk" => Ok(json(
+            payload::<content::bulk::Bulk>(&request)
+                .await?
+                .handle(actor, site)
+                .await?,
         )),
         "content-save" => Ok(json(
             content::save(actor, site, payload(&request).await?).await?,
@@ -545,6 +589,17 @@ pub(super) async fn post(
         "content-lock" => Ok(json(
             content::change_lock(actor, site, payload(&request).await?).await?,
         )),
+        _ => Err(laravel::abort(404)),
+    }
+}
+
+async fn media_post(
+    actor: &Principal,
+    site: Uuid,
+    action: &str,
+    request: Request,
+) -> Result<Response> {
+    match action {
         "media-upload" => {
             accounts::authorize_site(actor, site, SiteCapability::ManageMedia).await?;
             let f: Upload = request.validate().await?;
@@ -582,17 +637,46 @@ pub(super) async fn post(
                 media::prepare(actor, site, &f.media_id, &f.source_id).await?,
             ))
         }
-        "public-settings-save" => Ok(json(
-            settings::save(actor, site, payload(&request).await?).await?,
+        _ => Err(laravel::abort(404)),
+    }
+}
+
+async fn theme_post(
+    actor: &Principal,
+    site: Uuid,
+    action: &str,
+    request: Request,
+    session: &Session,
+) -> Result<Response> {
+    match action {
+        "theme-save" => Ok(json(
+            themes::save(actor, site, payload(&request).await?).await?,
         )),
-        "public-settings-select" => Ok(json(
-            serde_json::json!({"intent_version":settings::select(actor,site,payload(&request).await?).await?}),
+        "theme-import" => {
+            let form: ThemeImport = request.validate().await?;
+            Ok(json(
+                themes::import(
+                    actor,
+                    site,
+                    form.theme_id,
+                    form.revision_id,
+                    form.expected_head,
+                    form.file,
+                )
+                .await?,
+            ))
+        }
+        "theme-asset-upload" => {
+            let form: ThemeAssetUpload = request.validate().await?;
+            Ok(json(
+                themes::upload_asset(actor, site, &form.path, form.file).await?,
+            ))
+        }
+        "theme-select" => Ok(json(
+            serde_json::json!({"intent_version":publication::select_theme(actor,site,payload(&request).await?).await?.to_string()}),
         )),
-        "publication-select" => Ok(json(
-            serde_json::json!({"intent_version":publication::select(actor,site,payload(&request).await?).await?.to_string()}),
-        )),
-        "publication-apply" => Ok(json(
-            publication::apply(actor, site, payload(&request).await?).await?,
+        "theme-preview" => Ok(json(
+            crate::themes::preview::issue(actor, site, session, payload(&request).await?).await?,
         )),
         _ => Err(laravel::abort(404)),
     }
