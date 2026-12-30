@@ -84,8 +84,9 @@ async function test(browser,network){
     assert.equal(response.status,200,path)
     return response.json()
   }
-  const previousNetwork='content:read draft:write media:manage content:publish theme:author theme:publish taxonomy:manage taxonomy:publish publication:manage locks:manage locks:recover media:read theme:archive accounts:manage settings:manage profile:manage connections:own connections:manage operations:read operations:run'
-  const full=previousNetwork+(network?' inventory:read inventory:manage':' profile:associate')
+  const beforeInventory='content:read draft:write media:manage content:publish theme:author theme:publish taxonomy:manage taxonomy:publish publication:manage locks:manage locks:recover media:read theme:archive accounts:manage settings:manage profile:manage connections:own connections:manage operations:read operations:run'
+  const previousNetwork=beforeInventory+' inventory:read inventory:manage'
+  const full=network?previousNetwork+' sites:create':beforeInventory+' profile:associate'
   const registeredClient=client_id
   async function connect(channel,signIn,scope=full,credentials=false,choose,available=full,client_id=registeredClient){
     const resource=base+'/'+channel
@@ -95,6 +96,7 @@ async function test(browser,network){
     assert.equal(issuer.origin,host)
     const server=await get('/.well-known/oauth-authorization-server'+issuer.pathname)
     assert.equal(issuer.href,server.issuer)
+    for(const doc of [metadata,server])assert.equal(doc.scopes_supported.includes('sites:create'),network)
     const verifier=randomBytes(32).toString('base64url')
     const challenge=createHash('sha256').update(verifier).digest('base64url')
     const url=new URL(server.authorization_endpoint)
@@ -135,8 +137,12 @@ async function test(browser,network){
   const request=(name,input,token=api)=>fetch(spec.servers[0].url+paths[name],{
     method:'POST',headers:{authorization:'Bearer '+token,'content-type':'application/json'},body:JSON.stringify(input)})
   assert.equal((await request('content_list',{kind:'post'},mcp)).status,401)
-  const client=new Client({name:'achrix-fixture',version:'1'})
-  await client.connect(new StreamableHTTPClientTransport(new URL(base+'/mcp'),{requestInit:{headers:{Authorization:'Bearer '+mcp}}}))
+  const mcpClient=async token=>{
+    const client=new Client({name:'achrix-fixture',version:'1'})
+    await client.connect(new StreamableHTTPClientTransport(new URL(base+'/mcp'),{requestInit:{headers:{Authorization:'Bearer '+token}}}))
+    return client
+  }
+  const client=await mcpClient(mcp)
   try{
     const {tools}=await client.listTools()
     assert.deepEqual(tools.map(t=>t.name).sort(),Object.keys(paths).sort())
@@ -165,7 +171,7 @@ async function test(browser,network){
       assert.equal(sites.length,1)
       site_id=sites[0].site_id
       assert.ok(site_id)
-      await require('./control_inventory.cjs')({client,request,site_id,paths,spec})
+      await require('./control_inventory.cjs')({client,request,site_id,paths,spec,hints})
       const limited=await checkConcurrentMediaRead(page,base,site_id,connect)
       const revoked=await fetch(base+'/oauth/revoke',{method:'POST',body:new URLSearchParams({client_id,token:limited})})
       assert.equal(revoked.status,200)
@@ -178,7 +184,12 @@ async function test(browser,network){
       })
       assert.ok(invalid.isError)
     }else{
-      for(const name of ['sites_list','site_inventory','site_observation','site_group_save'])assert.equal(paths[name],undefined)
+      for(const name of ['sites_list','site_inventory','site_observation','site_group_save','site_create_options','site_create_review','site_create']){
+        assert.equal(paths[name],undefined)
+        assert.ok(!catalog.operations.includes(name))
+        const direct=await fetch(base+'/api/'+name,{method:'POST',headers:{authorization:'Bearer '+api,'content-type':'application/json'},body:'{}'})
+        assert.equal(direct.status,404,name)
+      }
       assert.equal((await request('content_list',{site_id:randomUUID(),kind:'post'})).status,400)
     }
     const call=async(name,args)=>{
@@ -417,7 +428,12 @@ async function test(browser,network){
   const server=await get('/.well-known/oauth-authorization-server'+prefix+'/oauth')
 
   await require('./refresh.cjs')({connect,base,client_id,server,spec,request,argsFor})
-  if(network)await require('./control_inventory.cjs').legacy({connect,request,site_id,previousNetwork,client_id,server})
+  if(network){
+    const client=await mcpClient(await connect('mcp',false,previousNetwork))
+    try{
+      await require('./control_inventory.cjs').legacy({connect,request,site_id,beforeInventory,previousNetwork,client_id,server,client})
+    }finally{await client.close()}
+  }
   for(const scope of ['content:read draft:write','media:manage','content:publish','theme:author','theme:publish','taxonomy:manage','taxonomy:publish',...full.split(' ').slice(8)]){
     const token=await connect('api',false,scope)
     const grants=await (await request('connection_capabilities',{},token)).json()
@@ -476,9 +492,7 @@ async function test(browser,network){
   const unlock={...lock,acquire:false}
   const change=(value,token)=>request('content_lock',argsFor(value),token)
   assert.equal((await (await change(lock,locker)).json()).status,'acquired')
-  const peer=new Client({name:'lock-peer',version:'1'})
-  const peerToken=await connect('mcp',false,locks)
-  await peer.connect(new StreamableHTTPClientTransport(new URL(base+'/mcp'),{requestInit:{headers:{Authorization:'Bearer '+peerToken}}}))
+  const peer=await mcpClient(await connect('mcp',false,locks))
   try{
     const denied=await peer.callTool({name:'content_lock',arguments:argsFor(unlock)})
     assert.ok(denied.isError)
@@ -487,7 +501,15 @@ async function test(browser,network){
   assert.equal((await (await change(unlock,locker)).json()).status,'released')
   console.log('PASS: explicit editing lock consent and separate recovery authority')
   await require('./p3_remote.cjs').consent({connect,page,button,request,argsFor})
-  if(!network) await require('./p3_admin.cjs').associate({page,base,button,connect,request})
+  if(network){
+    const token=await connect('api',false,'sites:create')
+    const client=await mcpClient(await connect('mcp',false,'sites:create'))
+    try{
+      const scoped={client,request:(name,input)=>request(name,input,token),site_id,page}
+      await require('./control_inventory.cjs').onboarding(scoped)
+      await require('./site_creation.cjs')(scoped)
+    }finally{await client.close()}
+  }else await require('./p3_admin.cjs').associate({page,base,button,connect,request})
   await context.close()
   console.log('PASS: narrowed scopes, independent grants, preview and usage authorization')
 }
@@ -496,4 +518,4 @@ async function main(){
   const browser=await chromium.launch({args:['--ignore-certificate-errors-spki-list='+process.env.ACHRIX_TEST_CERT_SPKI]})
   try{await test(browser,true);await test(browser,false)}finally{await browser.close()}
 }
-main().catch(e=>{console.error(e.name, e.stack.split('\n').filter(l=>/control_inventory|smart_media|chat_files|cimd|p3_|connections_browser|taxonomy_panel|taxonomy_connections|editorial_collaboration|editorial_bulk|editorial_connections|schedule_panel|schedule_connections|refresh.cjs/.test(l)).map(l=>l.split('/').pop()),String(e.message).split('\n')[0].replace(/\?.*/,'').slice(0,130));process.exitCode=1})
+main().catch(e=>{console.error(e.name, e.stack.split('\n').filter(l=>/site_creation|control_inventory|smart_media|chat_files|cimd|p3_|connections_browser|taxonomy_panel|taxonomy_connections|editorial_collaboration|editorial_bulk|editorial_connections|schedule_panel|schedule_connections|refresh.cjs/.test(l)).map(l=>l.split('/').pop()),String(e.message).split('\n')[0].replace(/\?.*/,'').slice(0,130));process.exitCode=1})

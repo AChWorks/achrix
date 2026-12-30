@@ -16,7 +16,7 @@ use crate::{
     themes::{model, preview, store as themes},
 };
 use crate::{
-    admin::{access as admin, insights, inventory, operations, overview, remote},
+    admin::{access as admin, insights, inventory, onboarding, operations, overview, remote},
     editorial::access as content_ops,
     media::access as assets,
     publication::settings as public_settings,
@@ -159,6 +159,22 @@ impl inventory::Inspect {
 impl inventory::Change {
     async fn run_owner(self, actor: &crate::accounts::Principal) -> Result<inventory::Groups> {
         inventory::save(actor, self).await
+    }
+}
+
+impl onboarding::Options {
+    async fn run_owner(self, actor: &crate::accounts::Principal) -> Result<onboarding::Targets> {
+        onboarding::options(actor, self).await
+    }
+}
+impl onboarding::Input {
+    async fn run_owner(self, actor: &crate::accounts::Principal) -> Result<onboarding::Review> {
+        onboarding::review(actor, self).await
+    }
+}
+impl onboarding::Apply {
+    async fn run_owner(self, actor: &crate::accounts::Principal) -> Result<onboarding::Created> {
+        onboarding::create(actor, self).await
     }
 }
 
@@ -672,6 +688,9 @@ operations! {
         site_inventory(inventory::Query)->inventory::Listing,"inventory:read",Read,"Search and sort active sites and their shared Control groups. Use group_id to filter and site_id to request one observation.";
         site_observation(inventory::Inspect)->insights::Observation,"inventory:read",Read,"Read current publication and work counts by active site_id. Set details=true for operational details. Missing observations are unknown.";
         site_group_save(inventory::Change)->inventory::Groups,"inventory:manage",Change,"Organize active sites in shared Control groups without changing access. For creation use a new id and null expected. Otherwise pass the exact observed group as expected. A null group deletes it.";
+        site_create_options(onboarding::Options)->onboarding::Targets,"sites:create",Read,"List host-prepared site IDs with data and Media placement and publication configuration.";
+        site_create_review(onboarding::Input)->onboarding::Review,"sites:create",Read,"Check the chosen site_id, public and management URLs and optional preview origin. Review the returned input and placement before registration.";
+        site_create(onboarding::Apply)->onboarding::Created,"sites:create",Create,"Register a site in Control with the exact input and review_digest from site_create_review. Retry unchanged after an uncertain response. Registration does not configure ingress or certificates or imply public availability.";
         control_accounts_list(admin::ControlList)->admin::Accounts,"accounts:manage",Read,"List Control accounts and their grants.";
         control_accounts_create_local(admin::ControlCreate)->admin::Created,"accounts:manage",Create,"Create a Control account, distinct from a shared credential. Retry with identical creation UUID and input.";
         control_accounts_set_grants(admin::ControlGrants)->admin::Updated,"accounts:manage",Change,"Replace grants for a Control account. Removing your own administrator rights also ends network access.";
