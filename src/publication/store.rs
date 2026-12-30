@@ -12,7 +12,7 @@ use crate::{
     editorial::{
         document::{
             Document, MediaRef, escape,
-            picture::{Candidate, Picture, Thumbnail},
+            picture::{Candidate, Picture},
         },
         store::{self as editorial, Page, Revision},
     },
@@ -40,6 +40,7 @@ use uuid::Uuid;
 
 mod collections;
 mod discovery;
+mod sections;
 use discovery::missing_paths;
 pub(crate) mod routing;
 pub(crate) mod terms;
@@ -688,7 +689,7 @@ struct Delta {
     // Keep an exact presentation snapshot, including across partial
     // publications while a newer variant profile is still being prepared.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-    thumbnails: BTreeMap<String, Thumbnail>,
+    listings: BTreeMap<String, Entry>,
     routes: Vec<Route>,
     collections: Vec<Collection>,
     archive_memberships: Vec<ArchiveMembership>,
@@ -892,9 +893,20 @@ fn representation_route(
         ),
     )
 }
-fn entry(revision: &Revision, change: &Change) -> Entry {
+fn entry(
+    revision: &Revision,
+    change: &Change,
+    document: &Document,
+    terms: Vec<render::CardTerm>,
+    thumbnail: Option<crate::editorial::document::picture::Thumbnail>,
+) -> Entry {
+    let word_count = document.search_text().split_whitespace().count();
     Entry {
-        thumbnail: None,
+        thumbnail,
+        terms,
+        word_count,
+        reading_minutes: word_count.div_ceil(200),
+        byline: document.byline(),
         content_id: change.content_id.clone(),
         revision_id: revision.revision_id.clone(),
         title: revision.title.clone(),
@@ -908,30 +920,12 @@ fn entry(revision: &Revision, change: &Change) -> Entry {
 #[derive(db::FromRow)]
 struct RetainedEntry {
     #[db(json)]
-    thumbnail: Option<Thumbnail>,
+    listing: Entry,
     archive_page: Option<i32>,
-    content_id: String,
-    revision_id: String,
-    title: String,
-    description: String,
-    route: String,
-    kind: String,
-    published_at: String,
-    modified_at: String,
 }
 impl From<RetainedEntry> for Entry {
     fn from(v: RetainedEntry) -> Self {
-        Self {
-            thumbnail: v.thumbnail,
-            content_id: v.content_id,
-            revision_id: v.revision_id,
-            title: v.title,
-            description: v.description,
-            route: v.route,
-            kind: v.kind,
-            published_at: v.published_at,
-            modified_at: v.modified_at,
-        }
+        v.listing
     }
 }
 struct Plan<'a> {
@@ -1222,8 +1216,15 @@ async fn plan(
     if selection.refresh_assets || base.is_none() {
         plan.project_theme_assets(&selection, rebuilding).await?;
     }
-    let terms =
+    let mut terms =
         terms::Projection::prepare(&plan, &settings, selection.publish_terms, &mut changes).await?;
+    let related = sections::related_count(&plan);
+    if let Some(count) = related
+        && sections::expand(&plan, &terms, &mut changes, count).await?
+    {
+        terms = terms::Projection::prepare(&plan, &settings, selection.publish_terms, &mut changes)
+            .await?;
+    }
     let dirty_ids = changes
         .iter()
         .filter(|c| c.dirty)
@@ -1294,6 +1295,11 @@ async fn plan(
     plan.work.media_sources = wanted_media.len();
     let mut discovery =
         discovery::Projection::new(&plan, &settings, rebuilding || selection.refresh_renderer)?;
+    let peers = if let Some(count) = related {
+        sections::peers(&plan, &terms, &changes, &selected, &wanted_media, count).await?
+    } else {
+        Default::default()
+    };
     let mut selected_changes = changes.iter_mut().filter(|c| c.revision_id.is_some());
     editorial::revision_query(conn, &selected)
         .each_as(|revision: Revision| {
@@ -1311,7 +1317,6 @@ async fn plan(
                 }
                 let canonical = editorial::canonical_at(&binding, &revision.route)?;
                 change.route = Some(canonical.path().into());
-                let mut e = entry(&revision, change);
                 let document = Document::parse(revision.schema_version, &revision.document)
                     .map_err(|err| editorial::invalid(&err.to_string()))?;
                 if document.references()
@@ -1327,9 +1332,14 @@ async fn plan(
                 let (mut body, thumbnail) = document
                     .render_public(&canonical, &wanted_media, plan.presentation.custom_layout())
                     .map_err(|err| editorial::invalid(&err.to_string()))?;
-                if crate::editorial::kind::archived(&e.kind) {
-                    e.thumbnail = thumbnail;
-                }
+                let e = entry(
+                    &revision,
+                    change,
+                    &document,
+                    terms.card_terms(&binding, &revision.revision_id)?,
+                    thumbnail,
+                );
+                plan.presentation.sections = peers.related(&plan.presentation.theme.theme, &e);
                 terms.decorate(&binding, &revision.revision_id, &mut body)?;
                 plan.work.articles += 1;
                 let html = render::article(&revision, &e, &canonical, body, &plan.presentation)?;
@@ -1397,13 +1407,9 @@ async fn plan(
     }
     let projected_ids =
         serde_json::to_value(changes.iter().map(|c| &c.content_id).collect::<Vec<_>>())?;
-    let thumbnails = entries
+    let listings = entries
         .iter()
-        .filter_map(|e| {
-            e.thumbnail
-                .as_ref()
-                .map(|t| (e.content_id.clone(), t.clone()))
-        })
+        .map(|e| (e.content_id.clone(), e.clone()))
         .collect();
     // Only collection membership potentially changed by this operation is
     // queried. Latest-post projection uses the existing ordered partial index.
@@ -1469,6 +1475,7 @@ async fn plan(
         )
         .await?;
     drop(wanted_media);
+    plan.presentation.sections = sections::home(&plan, &entries, &projected_ids).await?;
     changes.retain(|c| c.dirty);
     entries.retain(|e| dirty_ids.contains(&e.content_id));
     discovery.finish(
@@ -1536,6 +1543,7 @@ async fn plan(
     let home_path = path_at(&binding, "/");
     let navigation = archive_navigation(&binding, &collections);
     if plan.refresh_home
+        || !plan.presentation.sections.is_empty()
         || !same_listing(&previous_latest, &latest, plan.presentation.custom_markup())
         || archive_navigation(&binding, &previous_collections) != navigation
         || !plan.retained_html(&home_path)
@@ -1601,7 +1609,7 @@ async fn plan(
         origin: binding.origin().to_owned(),
         claim_identity,
         contents: changes,
-        thumbnails,
+        listings,
         routes: plan.routes.into_values().collect(),
         collections: updated,
         archive_memberships,
@@ -1836,12 +1844,17 @@ async fn finish(tx: &mut db::Transaction<'_>, op: &Operation) -> Result<()> {
     }
     if !delta.contents.is_empty() {
         let contents = serde_json::to_value(&delta.contents)?;
-        db::query!(tx,"UPDATE publication_content p SET active_revision=c.revision_id,active_route=c.route,thumbnail=NULL,first_published_at=COALESCE(p.first_published_at,c.published_at),archive_month=c.archive_month,archive_page=CASE WHEN c.revision_id IS NULL THEN NULL ELSE p.archive_page END FROM jsonb_to_recordset({contents}::jsonb) AS c(content_id uuid,revision_id uuid,route text,published_at timestamptz,archive_month text) WHERE p.content_id=c.content_id").statement().await?;
+        db::query!(tx,"UPDATE publication_content p SET active_revision=c.revision_id,active_route=c.route,listing=NULL,first_published_at=COALESCE(p.first_published_at,c.published_at),archive_month=c.archive_month,archive_page=CASE WHEN c.revision_id IS NULL THEN NULL ELSE p.archive_page END FROM jsonb_to_recordset({contents}::jsonb) AS c(content_id uuid,revision_id uuid,route text,published_at timestamptz,archive_month text) WHERE p.content_id=c.content_id").statement().await?;
     }
-    if !delta.thumbnails.is_empty() {
-        let thumbnails = serde_json::to_value(&delta.thumbnails)?;
-        db::query!(tx, "UPDATE publication_content p SET thumbnail=t.value FROM jsonb_each({thumbnails}::jsonb) t
-             WHERE p.content_id=t.key::uuid AND p.thumbnail IS DISTINCT FROM t.value").statement().await?;
+    if !delta.listings.is_empty() {
+        let listings = serde_json::to_value(&delta.listings)?;
+        db::query!(
+            tx,
+            "UPDATE publication_content p SET listing=t.value FROM jsonb_each({listings}::jsonb) t
+             WHERE p.content_id=t.key::uuid AND p.listing IS DISTINCT FROM t.value"
+        )
+        .statement()
+        .await?;
     }
     if !delta.archive_memberships.is_empty() {
         let memberships = serde_json::to_value(&delta.archive_memberships)?;

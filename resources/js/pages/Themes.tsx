@@ -38,7 +38,7 @@ const pretty=(x:unknown)=>JSON.stringify(x,null,2)
 function readMap(value:string){const obj:unknown=JSON.parse(value);if(!obj||typeof obj!=='object'||Array.isArray(obj))throw new Error('invalid');return obj as Record<string,unknown>}
 function saveRequest(theme_id:string,expected_head:string|null,draft:Source,settings:string,resources:string):SaveRequest{
   const values=readMap(settings),origins=readMap(resources)
-  if(Object.values(values).some(v=>!['string','boolean','number'].includes(typeof v)))throw new Error('invalid')
+  if(Object.values(values).some(v=>!['string','boolean','number'].includes(typeof v)&&!(v&&typeof v==='object'&&'source' in v&&typeof v.source==='string')))throw new Error('invalid')
   if(Object.entries(origins).some(([k,v])=>!['script','style','image','font','connect','media','frame','form'].includes(k)||!Array.isArray(v)||v.some(o=>typeof o!=='string')))throw new Error('invalid')
   // Embed only the validated JSON object itself. Serializing its JS
   // Number values would round large integers before the first request.

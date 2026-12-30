@@ -48,7 +48,7 @@ fn main() {
         }
         names.sort();
         let baseline = if set == "site" {
-            "0001_site_editorial_schema"
+            "0001_site_magazine_schema"
         } else {
             "0001_control_connections_schema"
         };

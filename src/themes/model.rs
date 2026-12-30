@@ -63,6 +63,46 @@ pub enum Setting {
     Boolean(bool),
     Number(#[schemars(with = "f64")] serde_json::Number),
     Text(String),
+    Section(Section),
+}
+
+/// A portable, declarative query. Never includes the resolved site's cards.
+#[derive(schemars::JsonSchema, Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(tag = "source", rename_all = "snake_case", deny_unknown_fields)]
+pub enum Section {
+    Latest {
+        count: Option<usize>,
+        #[serde(default)]
+        offset: usize,
+    },
+    Selected {
+        items: Vec<String>,
+    },
+    Category {
+        term: String,
+        count: Option<usize>,
+        #[serde(default)]
+        offset: usize,
+    },
+    Tag {
+        term: String,
+        count: Option<usize>,
+        #[serde(default)]
+        offset: usize,
+    },
+    Related {
+        count: Option<usize>,
+    },
+}
+impl Section {
+    fn valid(&self) -> bool {
+        let valid = |s: &String| !s.trim().is_empty() && !s.contains('\0');
+        match self {
+            Self::Selected { items } => items.iter().all(valid),
+            Self::Category { term, .. } | Self::Tag { term, .. } => valid(term),
+            _ => true,
+        }
+    }
 }
 
 #[derive(
@@ -277,6 +317,11 @@ impl Theme {
         {
             return Err(invalid("Invalid Theme name, setting or source text"));
         }
+        for (_, section) in self.sections() {
+            if !section.valid() {
+                return Err(invalid("Invalid Theme section selector"));
+            }
+        }
         validate_resources(&self.external_resources)?;
         for (path, asset) in &self.assets {
             asset_path(path)?;
@@ -307,6 +352,12 @@ impl Theme {
             &self.external_resources,
             &self.assets,
         ))?))
+    }
+    pub(crate) fn sections(&self) -> impl Iterator<Item = (&str, &Section)> {
+        self.settings.iter().filter_map(|(key, value)| match value {
+            Setting::Section(s) => Some((key.as_str(), s)),
+            _ => None,
+        })
     }
     pub(crate) fn page_templates(&self) -> impl Iterator<Item = (&str, &str)> {
         self.settings.iter().filter_map(|(name, value)| {

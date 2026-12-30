@@ -7,7 +7,7 @@ import type {Translate} from '../language'
 export const slots=['head.html','header.html','body.html','footer.html','site.css','site.js'] as const
 export type Slot=typeof slots[number]
 export type Asset={kind:string;digest:string;byte_count:number}
-export type Source={name:string;description:string;sources:Record<Slot,string>;assets:Record<string,Asset>;settings:Record<string,string|boolean|number>;external_resources:Record<string,string[]>}
+export type Source={name:string;description:string;sources:Record<Slot,string>;assets:Record<string,Asset>;settings:Record<string,string|boolean|number|{source:string;[key:string]:unknown}>;external_resources:Record<string,string[]>}
 export type Revision={id:string;theme_id:string;parent_revision:string|null;actor_key:string;source:Source;digest:string;created_at:string}
 export type Summary={theme_id:string;head_revision:string;name:string;created_at:string}
 export type History={id:string;parent_revision:string|null;name:string;actor_key:string;created_at:string}

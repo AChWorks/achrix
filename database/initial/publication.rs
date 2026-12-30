@@ -66,7 +66,7 @@ pub(super) async fn initialize(tx: &mut Transaction<'_>) -> laravel::Result<()> 
             intended_revision uuid,
             active_revision uuid,
             active_route text,
-            thumbnail jsonb,
+            listing jsonb,
             first_published_at timestamptz,
             archive_month text,
             archive_page integer CHECK(archive_page > 0),
@@ -83,6 +83,7 @@ pub(super) async fn initialize(tx: &mut Transaction<'_>) -> laravel::Result<()> 
     )
     .statement()
     .await?;
+    tx.query("CREATE INDEX publication_listing_topics ON publication_content USING gin ((listing->'terms') jsonb_path_ops) WHERE active_revision IS NOT NULL AND kind='post'").statement().await?;
     tx.query("CREATE INDEX publication_latest_posts ON publication_content(site_id,first_published_at DESC,content_id DESC) WHERE active_revision IS NOT NULL AND kind='post'").statement().await?;
     tx.query("CREATE INDEX publication_sitemap_bucket ON publication_content(site_id,bucket,content_id) WHERE active_revision IS NOT NULL").statement().await?;
     tx.query("CREATE INDEX publication_archive_month ON publication_content(site_id,archive_month,first_published_at DESC,content_id DESC) WHERE active_revision IS NOT NULL AND kind='post'").statement().await?;

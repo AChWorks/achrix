@@ -28,7 +28,7 @@ use url::Url;
 
 // Advance for changes to public semantics outside the checked examples.
 // See the publication contract in docs/architecture.md.
-const OUTPUT_VERSION: &str = "achrix.public-output.v6";
+const OUTPUT_VERSION: &str = "achrix.public-output.v7";
 const REFERENCE_OUTPUT: &str = "2fecc962762502cf150fc5eac0b9a4eb718820020b7dfc8bc3f0dfb447b58e68";
 
 pub(crate) fn identity() -> String {
@@ -91,8 +91,22 @@ impl Compiled {
 static DEFAULT: LazyLock<Arc<Compiled>> =
     LazyLock::new(|| Arc::new(Compiled::new(Theme::builtin()).expect("valid built-in Theme")));
 
-#[derive(Clone, Debug, Serialize, PartialEq, Eq)]
+#[derive(Clone, Debug, Serialize, serde::Deserialize, PartialEq, Eq)]
+pub(crate) struct CardTerm {
+    pub id: String,
+    pub kind: String,
+    pub name: String,
+    pub slug: String,
+    pub url: String,
+    pub direct: bool,
+    pub primary: bool,
+}
+#[derive(Clone, Debug, Serialize, serde::Deserialize, Default, PartialEq, Eq)]
 pub(crate) struct Entry {
+    pub byline: Option<String>,
+    pub word_count: usize,
+    pub reading_minutes: usize,
+    pub terms: Vec<CardTerm>,
     pub thumbnail: Option<Thumbnail>,
     pub content_id: String,
     pub revision_id: String,
@@ -152,6 +166,7 @@ pub(crate) struct Presentation {
     sitemap: String,
     origin: String,
     pub theme: Arc<Compiled>,
+    pub sections: BTreeMap<String, Vec<Entry>>,
     pub asset_base: Url,
     assets: BTreeMap<String, String>,
     css_url: Option<String>,
@@ -215,6 +230,7 @@ impl Presentation {
             } else {
                 format!("{}/sitemap.xml", binding.address().trim_end_matches('/'))
             },
+            sections: Default::default(),
             origin: binding.origin().into(),
             theme,
             asset_base,
@@ -273,11 +289,48 @@ impl Presentation {
         }
     }
     fn data(&self, page: &Page<'_>, body: &Body, entries: &[Entry]) -> Value {
+        let listed = |items: &[Entry]| {
+            Value::from_serialize(
+                items
+                    .iter()
+                    .map(|entry| Listed {
+                        entry,
+                        url: format!("{}{}", self.origin, entry.route),
+                    })
+                    .collect::<Vec<_>>(),
+            )
+        };
+        let fragments = body
+            .parts
+            .iter()
+            .map(|(name, value)| (*name, Value::from_safe_string(value.clone())))
+            .collect::<Value>();
+        let sections = self
+            .theme
+            .theme
+            .sections()
+            .map(|(key, section)| {
+                let applies = match section {
+                    model::Section::Related { .. } => page.kind == "post",
+                    _ => page.kind == "home",
+                };
+                let items = if !applies {
+                    &[][..]
+                } else if let Some(cards) = self.sections.get(key) {
+                    cards.as_slice()
+                } else if self.private {
+                    entries
+                } else {
+                    &[]
+                };
+                (key, listed(items))
+            })
+            .collect::<Value>();
         minijinja::context! {
             site=>self.site(),page=>page,
-            entries=>entries.iter().map(|entry|Listed{entry,url:format!("{}{}",self.origin,entry.route)}).collect::<Vec<_>>(),
+            entries=>listed(entries), sections=>sections,
             body=>Value::from_safe_string(body.html.clone()),
-            article=>body.parts.iter().map(|(name,value)| (*name,Value::from_safe_string(value.clone()))).collect::<Value>(),
+            article=>fragments.clone(), listing=>fragments,
             settings=>&self.theme.theme.settings,assets=>&self.assets
         }
     }
@@ -890,6 +943,13 @@ pub(crate) fn collection_page(
     } else {
         body.push_str(&format!("<h1>{}</h1>", escape(title)));
     }
+    let mut parts = BTreeMap::new();
+    if presentation.custom_markup() {
+        parts.insert(
+            "header",
+            body.replacen("data-achrix-content", r#"data-achrix-part="header""#, 1) + "</section>",
+        );
+    }
     body.push_str("<ul>");
     let mut priority = taxonomy.is_none_or(|t| t.picture.is_none());
     for entry in entries {
@@ -914,7 +974,9 @@ pub(crate) fn collection_page(
             }
         ));
     }
-    body.push_str("</ul><nav aria-label=\"More content\"><ul>");
+    body.push_str("</ul>");
+    let nav_start = body.len();
+    body.push_str("<nav aria-label=\"More content\"><ul>");
     for (url, label) in navigation {
         body.push_str(&format!(
             "<li><a href=\"{}\">{}</a></li>",
@@ -922,7 +984,14 @@ pub(crate) fn collection_page(
             escape(label)
         ));
     }
-    body.push_str("</ul></nav></section>");
+    body.push_str("</ul></nav>");
+    if presentation.custom_markup() {
+        parts.insert(
+            "navigation",
+            body[nav_start..].replacen("<nav", r#"<nav data-achrix-part="navigation""#, 1),
+        );
+    }
+    body.push_str("</section>");
     let description = if is_home {
         &presentation.settings.description
     } else if let Some(t) = taxonomy {
@@ -970,7 +1039,7 @@ pub(crate) fn collection_page(
         Body {
             html: body,
             template: None,
-            parts: Default::default(),
+            parts,
         },
         entries,
         data,
@@ -1003,6 +1072,10 @@ pub(crate) fn preview_article(
 }
 pub(crate) fn sample(presentation: &Presentation) -> Result<Vec<u8>> {
     let entries = [Entry {
+        byline: None,
+        word_count: 0,
+        reading_minutes: 0,
+        terms: vec![],
         thumbnail: None,
         content_id: "sample".into(),
         revision_id: "sample".into(),
@@ -1055,6 +1128,10 @@ mod tests {
                 created_at: "2026-01-01".into(),
             };
             let entry = Entry {
+                byline: None,
+                word_count: 0,
+                reading_minutes: 0,
+                terms: vec![],
                 thumbnail: None,
                 content_id: revision.content_id.clone(),
                 revision_id: revision.revision_id.clone(),
@@ -1113,6 +1190,10 @@ mod tests {
             created_at: "2026-01-01".into(),
         };
         let entry = Entry {
+            byline: None,
+            word_count: 0,
+            reading_minutes: 0,
+            terms: vec![],
             thumbnail: None,
             content_id: revision.content_id.clone(),
             revision_id: revision.revision_id.clone(),
@@ -1195,6 +1276,10 @@ mod tests {
         use crate::editorial::document::picture::Candidate;
         let binding = Binding::parse("https://example.test/news")?;
         let item = Entry {
+            byline: None,
+            word_count: 0,
+            reading_minutes: 0,
+            terms: vec![],
             content_id: "id".into(),
             revision_id: "revision".into(),
             title: "Post".into(),
