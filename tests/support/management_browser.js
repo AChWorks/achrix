@@ -1075,7 +1075,7 @@ async function checkEditorialBrowser(page, context) {
     check(await page.evaluate(()=>document.documentElement.scrollWidth<=window.innerWidth),"Editorial RTL content mobile overflow");
     check(await doc.getAttribute("aria-multiline")==="true","Editor accessible multiline semantics");
     const details=page.locator("details").filter({has:page.getByLabel("Permalink",{exact:true})});
-    const summary=details.locator("summary");
+    const summary=details.locator(":scope > summary");
     await summary.focus();
     await summary.press("Enter");
     check(!await details.evaluate(el=>el.open),"Keyboard collapse of mobile inspector");
