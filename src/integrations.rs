@@ -76,6 +76,17 @@ struct LookupResult {
     receipt: Option<store::Receipt>,
 }
 
+#[derive(JsonSchema, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PublicationDiagnostics {}
+
+impl PublicationDiagnostics {
+    async fn run(self, a: SiteAccess<'_>) -> Result<publication::routing::Report> {
+        let (actor, site) = a.target_actor();
+        publication::routing::diagnostics(actor, site).await
+    }
+}
+
 impl List {
     async fn run(self, a: SiteAccess<'_>) -> Result<store::Page<store::Summary>> {
         a.filtered(
@@ -157,6 +168,10 @@ fn problem(error: laravel::Error) -> String {
                 | "taxonomy_operation_conflict"
                 | "taxonomy_not_published"
                 | "publication_operation_conflict"
+                | "publication_route_already_owned"
+                | "publication_route_binding_conflict"
+                | "publication_origin_robots_owner"
+                | "publication_redirect_target_missing"
                 | "publication_review_changed"
                 | "publication_prepared_exists"
                 | "publication_generation_unknown"
@@ -277,6 +292,12 @@ fn hint(code: &str) -> Option<&'static str> {
         }
         "media_representation_unavailable" => {
             "Check the exact mediaId and sourceRevision. Prepare that source with media_prepare before saving."
+        }
+        "invalid_public_redirect" => {
+            "Use distinct site paths as sources. Target a published site path or absolute HTTP(S) URL without credentials. Avoid loops and chains."
+        }
+        "publication_redirect_target_missing" => {
+            "Check that each local redirect target will be public in this generation."
         }
         "invalid_content_route" => {
             "Use a site-relative path such as /news/item without a query, fragment, empty or dot segment."
@@ -674,6 +695,7 @@ operations! {
     public_settings_select(content_ops::SettingsSelect)->content_ops::Intent,"publication:manage",Change,"Queue a public settings revision for batch publication. Null selects defaults.";
     theme_select(content_ops::ThemeSelect)->content_ops::Intent,"publication:manage",Change,"Queue a retained Theme revision for batch publication. Null selects the built-in Theme.";
     publication_select(content_ops::Selection)->content_ops::Intent,"publication:manage",Change,"Queue an exact post or page revision. Null queues withdrawal or cancels an unpublished selection.";
+    publication_diagnostics(PublicationDiagnostics)->publication::routing::Report,"publication:manage",Read,"Check confirmed public HTML for broken internal links, orphan pages and duplicate metadata. Include anonymous missing path counts if enabled and available.";
     publication_review(content_ops::Review)->publication::Review,"publication:manage",Read,"Review the whole pending batch, dependencies and recovery state. Inspect every pending page before applying.";
     publication_apply(content_ops::Batch)->publication::Applied,"publication:manage",Publish,"Activate all reviewed content, withdrawals, settings and Theme changes. Retry the identical batch, including operation UUID, to recover.";
     publication_receipt(content_ops::BatchStatus)->Receipt<publication::Applied>,"publication:manage",Read,"Inspect this connection’s batch operation by UUID, including prepared or terminal outcomes.";

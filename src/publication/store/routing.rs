@@ -1,0 +1,504 @@
+// SPDX-License-Identifier: MPL-2.0
+//! Site-owned redirects and on-demand checks of confirmed public output.
+use super::*;
+use crate::sites::binding::normalize_path;
+use settings::Redirect;
+use url::{Position, Url};
+
+pub(super) const OWNER: &str = "settings:redirect";
+
+// The tree key distinguishes /old and /old/, even though both resolve to
+// the same binding. Canonicalize aliases before ownership and loop checks.
+fn exact(path: &str) -> Result<String> {
+    let mut normalized = normalize_path(path)?;
+    if normalized != "/" && path.ends_with('/') {
+        normalized.push('/');
+    }
+    Ok(normalized)
+}
+
+fn invalid() -> Error {
+    editorial::invalid("invalid_public_redirect")
+}
+
+fn destination(binding: &Binding, value: &str) -> Result<String> {
+    if value.chars().any(char::is_control) || value.contains('\\') {
+        return Err(invalid());
+    }
+    let url = if value.starts_with('/') {
+        let end = value.find(['?', '#']).unwrap_or(value.len());
+        let path = exact(&value[..end]).map_err(|_| invalid())?;
+        Url::parse(&format!(
+            "{}{}",
+            absolute(binding, &path_at(binding, &path)),
+            &value[end..]
+        ))
+    } else {
+        Url::parse(value)
+    }
+    .map_err(|_| invalid())?;
+    if !matches!(url.scheme(), "http" | "https")
+        || !url.username().is_empty()
+        || url.password().is_some()
+    {
+        return Err(invalid());
+    }
+    if url.origin().ascii_serialization() != binding.origin() {
+        return Ok(url.to_string());
+    }
+    let path = exact(url.path()).map_err(|_| invalid())?;
+    let local = path
+        .strip_prefix(binding.base_path().trim_end_matches('/'))
+        .filter(|p| p.starts_with('/'))
+        .ok_or_else(invalid)?;
+    Ok(format!("{}{}", local, &url[Position::AfterPath..]))
+}
+
+fn split(target: &str) -> (&str, &str) {
+    target.split_at(target.find(['?', '#']).unwrap_or(target.len()))
+}
+
+pub(in crate::publication) fn normalize(
+    binding: &Binding,
+    rules: &[Redirect],
+) -> Result<Vec<Redirect>> {
+    let mut sources = BTreeSet::new();
+    let mut result = Vec::with_capacity(rules.len());
+    for rule in rules {
+        let source = exact(&rule.source).map_err(|_| invalid())?;
+        if source == "/" || !sources.insert(source.clone()) {
+            return Err(invalid());
+        }
+        result.push(Redirect {
+            source,
+            target: destination(binding, &rule.target)?,
+        });
+    }
+    // No manual chains, including self redirects through percent aliases.
+    if result
+        .iter()
+        .any(|rule| sources.contains(split(&rule.target).0))
+    {
+        return Err(invalid());
+    }
+    Ok(result)
+}
+
+pub(super) async fn project(
+    plan: &mut Plan<'_>,
+    settings: &Settings,
+    prior: &Settings,
+    rebuilding: bool,
+) -> Result<()> {
+    if settings.redirects.is_empty() && prior.redirects.is_empty() {
+        return Ok(());
+    }
+    let rules = normalize(&plan.binding, &settings.redirects)?;
+    let mut old = prior
+        .redirects
+        .iter()
+        .map(|r| (&r.source, &r.target))
+        .collect::<BTreeMap<_, _>>();
+    let mut changed = Vec::new();
+    let mut requested = BTreeSet::new();
+    for rule in &rules {
+        let same = old.remove(&rule.source) == Some(&rule.target);
+        let local = rule
+            .target
+            .starts_with('/')
+            .then(|| path_at(&plan.binding, split(&rule.target).0));
+        let projected = local.as_ref().is_some_and(|p| plan.routes.contains_key(p));
+        if !rebuilding && same && !projected && plan.base.is_some() {
+            continue;
+        }
+        if let Some(path) = &local {
+            verify_route(plan.site, &plan.claims, path)?;
+            if !rebuilding && !projected {
+                requested.insert(path.clone());
+            }
+        }
+        changed.push((rule, local, same));
+    }
+    for source in old.keys() {
+        plan.add(path_at(&plan.binding, source), OWNER.into(), Artifact::Gone)?;
+    }
+    // Only unchanged destinations of new rules need a retained lookup.
+    let mut retained = BTreeMap::new();
+    if !requested.is_empty() {
+        let paths = serde_json::to_value(requested)?;
+        let rows: Vec<Route> = db::query!(
+            plan.conn,
+            "SELECT r.route,r.owner_key,r.status,r.target
+            FROM jsonb_array_elements_text({paths}::jsonb) AS sites(path)
+            JOIN publication_routes r ON r.route=sites.path"
+        )
+        .select_as()
+        .await?;
+        for row in rows {
+            retained.insert(row.route.clone(), row);
+        }
+    }
+    for (rule, local, same) in changed {
+        let artifact = match local {
+            None => Artifact::Redirect(rule.target.clone()),
+            Some(path) => {
+                let suffix = split(&rule.target).1;
+                let route = plan.routes.get(&path).or_else(|| retained.get(&path));
+                match route {
+                    Some(r) if r.status == "active" => {
+                        Artifact::Redirect(format!("{}{suffix}", absolute(&plan.binding, &path)))
+                    }
+                    // Content and taxonomy redirects point directly at the
+                    // active owner. Follow subsequent renames in one hop.
+                    Some(r) if r.status == "redirect" && r.owner_key != OWNER => {
+                        let target = r.target.as_deref().ok_or_else(invalid)?;
+                        Artifact::Redirect(format!("{target}{suffix}"))
+                    }
+                    // Never block a withdrawal or keep redirecting to it.
+                    _ if same => Artifact::Gone,
+                    _ => return Err(conflict("publication_redirect_target_missing")),
+                }
+            }
+        };
+        plan.add(path_at(&plan.binding, &rule.source), OWNER.into(), artifact)?;
+    }
+    Ok(())
+}
+
+#[derive(schemars::JsonSchema, Serialize, Default)]
+pub(crate) struct Report {
+    generation: String,
+    pages_checked: usize,
+    /// Source path to broken same-site paths. No queries or fragments.
+    broken_links: BTreeMap<String, BTreeSet<String>>,
+    /// Published content without a link from another public HTML page.
+    orphan_pages: Vec<String>,
+    duplicate_titles: Vec<Vec<String>>,
+    duplicate_descriptions: Vec<Vec<String>>,
+    duplicate_canonicals: Vec<Vec<String>>,
+    record_missing: bool,
+    /// Null when disabled or unavailable.
+    missing_paths: Option<BTreeMap<String, u64>>,
+}
+
+#[derive(Default)]
+struct Index {
+    incoming: BTreeSet<String>,
+    titles: BTreeMap<String, Vec<String>>,
+    descriptions: BTreeMap<String, Vec<String>>,
+    canonicals: BTreeMap<String, Vec<String>>,
+    report: Report,
+}
+
+fn record(values: &mut BTreeMap<String, Vec<String>>, text: &str, path: &str) {
+    if !text.trim().is_empty() {
+        values
+            .entry(text.to_owned())
+            .or_default()
+            .push(path.to_owned());
+    }
+}
+
+fn comparable(text: &str) -> String {
+    text.split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .to_lowercase()
+}
+
+fn duplicates(values: BTreeMap<String, Vec<String>>) -> Vec<Vec<String>> {
+    values.into_values().filter(|v| v.len() > 1).collect()
+}
+
+struct Scan {
+    site: Uuid,
+    binding: Binding,
+    claims: OriginClaims,
+    routes: BTreeMap<String, Route>,
+}
+
+impl Scan {
+    fn inspect(&self, index: &mut Index, path: &str, html: &str) -> Result<()> {
+        use scraper::{Html, Selector};
+        use std::sync::LazyLock;
+        static SELECT: LazyLock<Selector> = LazyLock::new(|| {
+            Selector::parse(
+            "head title, head meta[name][content], head link[rel][href], a[href], area[href], img[src], source[src], video[src], audio[src], script[src]"
+        ).expect("static diagnostics selector")
+        });
+        let document = Html::parse_document(html);
+        let url = Url::parse(&absolute(&self.binding, path))
+            .map_err(|_| Error::msg("Invalid public document address"))?;
+        let mut title = None;
+        let mut description = None;
+        let mut canonical = None;
+        index.report.pages_checked += 1;
+        for node in document.select(&SELECT) {
+            let el = node.value();
+            match el.name() {
+                "title" => {
+                    title.get_or_insert_with(|| comparable(&node.text().collect::<String>()));
+                    continue;
+                }
+                "meta" => {
+                    if el
+                        .attr("name")
+                        .is_some_and(|name| name.eq_ignore_ascii_case("description"))
+                    {
+                        description.get_or_insert_with(|| {
+                            comparable(el.attr("content").unwrap_or_default())
+                        });
+                    }
+                    continue;
+                }
+                "link" => {
+                    if el.attr("rel").is_some_and(|rel| {
+                        rel.split_whitespace()
+                            .any(|token| token.eq_ignore_ascii_case("canonical"))
+                    }) && let Some(address) =
+                        el.attr("href").and_then(|href| url.join(href).ok())
+                    {
+                        canonical.get_or_insert_with(|| address.to_string());
+                    }
+                    continue;
+                }
+                _ => {}
+            }
+            let Some(link) = el
+                .attr("href")
+                .or_else(|| el.attr("src"))
+                .and_then(|href| url.join(href).ok())
+            else {
+                continue;
+            };
+            if link.origin() != url.origin() {
+                continue;
+            }
+            let Ok(target) = exact(link.path()) else {
+                index.broken(path, link.path());
+                continue;
+            };
+            // A sibling public site or management binding isn't part of
+            // this generation, even when it shares the HTTP origin.
+            if verify_route(self.site, &self.claims, &target).is_err() {
+                continue;
+            }
+            let Some(route) = self.routes.get(&target) else {
+                index.broken(path, &target);
+                continue;
+            };
+            if !matches!(el.name(), "a" | "area") {
+                continue;
+            }
+            let resolved = if let Some(location) = &route.target {
+                let Some(local) = Url::parse(location)
+                    .ok()
+                    .filter(|u| u.origin() == url.origin())
+                else {
+                    continue;
+                };
+                exact(local.path())?
+            } else {
+                target
+            };
+            if resolved != path {
+                index.incoming.insert(resolved);
+            }
+        }
+        record(
+            &mut index.titles,
+            title.as_deref().unwrap_or_default(),
+            path,
+        );
+        record(
+            &mut index.descriptions,
+            description.as_deref().unwrap_or_default(),
+            path,
+        );
+        record(
+            &mut index.canonicals,
+            canonical.as_deref().unwrap_or_default(),
+            path,
+        );
+        Ok(())
+    }
+
+    fn run(&self, tree: &Tree, root: Uuid) -> Result<Report> {
+        let mut index = Index::default();
+        for (path, route) in &self.routes {
+            if route.status != "active"
+                || route.owner_key.starts_with("media:")
+                || route.owner_key.starts_with("theme:")
+            {
+                continue;
+            }
+            if let RetainedArtifact::Body {
+                suffix: "html",
+                path: file,
+                ..
+            } = tree.retained_artifact(root, path)?
+            {
+                self.inspect(&mut index, path, &std::fs::read_to_string(file)?)?;
+            }
+        }
+        Ok(index.finish(&self.routes))
+    }
+}
+
+impl Index {
+    fn broken(&mut self, path: &str, target: &str) {
+        self.report
+            .broken_links
+            .entry(path.to_owned())
+            .or_default()
+            .insert(target.to_owned());
+    }
+    fn finish(mut self, routes: &BTreeMap<String, Route>) -> Report {
+        self.report.orphan_pages = routes
+            .values()
+            .filter(|r| {
+                r.status == "active"
+                    && r.owner_key.starts_with("content:")
+                    && !self.incoming.contains(&r.route)
+            })
+            .map(|r| r.route.clone())
+            .collect();
+        self.report.duplicate_titles = duplicates(self.titles);
+        self.report.duplicate_descriptions = duplicates(self.descriptions);
+        self.report.duplicate_canonicals = duplicates(self.canonicals);
+        self.report
+    }
+}
+
+fn unknown() -> Error {
+    conflict("publication_generation_unknown")
+}
+
+pub(crate) async fn diagnostics(actor: &Principal, site: Uuid) -> Result<Report> {
+    accounts::authorize_site(actor, site, SiteCapability::Publish).await?;
+    let work = crate::execution::acquire(site, "publication-diagnostics").await;
+    let lease = crate::lifecycle::site_operation_lease(site).await?;
+    let path = root(site)?.ok_or_else(unknown)?;
+    let readers = File::open(&path)?;
+    crate::execution::wait_for_lock(|| readers.try_lock_shared()).await?;
+    let tree = Tree::open(path.clone())?;
+    let root = tree.active()?.ok_or_else(unknown)?;
+    let (scan,generation,record_missing) = accounts::read_site(actor,site,SiteCapability::Publish,async |conn| {
+        let s=state(conn).await?;
+        let generation=s.active_generation.ok_or_else(unknown)?;
+        let binding = active_binding(conn,&generation).await?;
+        if optional_id(s.root_id)?!=Some(root) || settings::binding(site).await?!=binding
+            || conn.query("SELECT EXISTS(SELECT 1 FROM publication_operations WHERE state='prepared')").scalar::<bool>().await? != Some(false) {
+            return Err(unknown());
+        }
+        let claims=OriginClaims::load(laravel::config().section::<Topology>(),binding.origin()).await?;
+        let record_missing=settings::value(conn,s.settings_revision.as_deref()).await?.record_missing;
+        let rows:Vec<Route>=conn.query("SELECT route,owner_key,status,target FROM publication_routes WHERE status<>'gone'").select_as().await?;
+        let routes=rows.into_iter().map(|r|(r.route.clone(),r)).collect();
+        Ok((Scan {site,binding,claims,routes},generation,record_missing))
+    }).await?;
+    // Use the same reader lease as serving. Do not pin a database
+    // connection or prevent activation while parsing potentially large sites.
+    work.run(move || -> Result<Report> {
+        let _guard = (lease, readers);
+        if tree.active()? != Some(root) {
+            return Err(unknown());
+        }
+        let mut report = scan.run(&tree, root)?;
+        report.generation = generation;
+        report.record_missing = record_missing;
+        if record_missing {
+            match super::missing_paths(&path) {
+                Ok(paths) => report.missing_paths = Some(paths),
+                Err(_) => eprintln!(
+                    "Publication missing path counts unavailable: site={site} generation={}",
+                    report.generation
+                ),
+            }
+        }
+        if tree.active()? != Some(root) {
+            return Err(unknown());
+        }
+        Ok(report)
+    })
+    .await?
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn rule(source: &str, target: &str) -> Redirect {
+        Redirect {
+            source: source.into(),
+            target: target.into(),
+        }
+    }
+
+    #[test]
+    fn paths_are_relative_to_the_binding_and_keep_their_exact_keys() -> Result<()> {
+        let site = Binding::parse("https://site.test/blog")?;
+        assert_eq!(
+            normalize(
+                &site,
+                &[
+                    rule("/%6Fld/", "https://site.test:443/blog/story?ref=1#heading"),
+                    rule("/old", "/"),
+                    rule("/offsite", "https://other.test/new")
+                ]
+            )?,
+            vec![
+                rule("/old/", "/story?ref=1#heading"),
+                rule("/old", "/"),
+                rule("/offsite", "https://other.test/new")
+            ]
+        );
+        let moved = Binding::parse("https://new.test/news")?;
+        assert_eq!(
+            destination(&moved, "/story?ref=1#heading")?,
+            "/story?ref=1#heading"
+        );
+        assert_eq!(exact("/خبر")?, exact("/%D8%AE%D8%A8%D8%B1")?);
+        Ok(())
+    }
+
+    #[test]
+    fn reject_ambiguous_paths_loops_chains_and_unsafe_locations() -> Result<()> {
+        let site = Binding::parse("https://site.test/blog")?;
+        for bad in [
+            "/",
+            "/a?b",
+            "/a#b",
+            "//evil.test",
+            "/a/../b",
+            "/a%2fb",
+            "/b%0D",
+        ] {
+            assert!(normalize(&site, &[rule(bad, "/new")]).is_err(), "{bad}");
+        }
+        for bad in [
+            "javascript:void(0)",
+            "data:,text",
+            "https://name@other.test",
+            "https://x.test/\r\n",
+            "//evil.test",
+            "/a%2fb",
+            "/old#go",
+            "https://site.test/blog/%6Fld?next=2",
+            "https://site.test/blogger/new",
+        ] {
+            assert!(normalize(&site, &[rule("/old", bad)]).is_err(), "{bad}");
+        }
+        assert!(normalize(&site, &[rule("/old", "/next"), rule("/next", "/new")]).is_err());
+        assert!(normalize(&site, &[rule("/old", "/next"), rule("/%6Fld", "/new")]).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn old_settings_have_explicit_safe_defaults() -> Result<()> {
+        let settings: Settings = serde_json::from_str("{}")?;
+        assert_eq!(settings, Settings::default());
+        assert!(!settings.record_missing && settings.redirects.is_empty());
+        Ok(())
+    }
+}

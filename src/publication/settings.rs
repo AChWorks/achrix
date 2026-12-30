@@ -56,8 +56,24 @@ impl Discovery {
 }
 
 #[derive(schemars::JsonSchema, Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct Redirect {
+    /// Exact site path beginning with /, without query or fragment.
+    pub source: String,
+    /// Published site path beginning with / or absolute HTTP(S) URL.
+    pub target: String,
+}
+
+#[derive(schemars::JsonSchema, Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(default, deny_unknown_fields)]
 pub struct Settings {
+    /// Permanent (308) redirects. Paths are relative to the site binding.
+    pub redirects: Vec<Redirect>,
+    /// Empty fields use the built-in 404 text.
+    pub not_found_title: String,
+    pub not_found_message: String,
+    /// Count missing paths, excluding queries and visitor identifiers.
+    pub record_missing: bool,
     pub title: String,
     pub description: String,
     pub language: String,
@@ -70,6 +86,10 @@ pub struct Settings {
 impl Default for Settings {
     fn default() -> Self {
         Self {
+            redirects: vec![],
+            not_found_title: String::new(),
+            not_found_message: String::new(),
+            record_missing: false,
             title: String::new(),
             description: String::new(),
             language: "en".into(),
@@ -82,8 +102,11 @@ impl Default for Settings {
     }
 }
 impl Settings {
-    fn validate(&self, binding: &Binding) -> Result<()> {
-        if self.title.contains('\0')
+    fn validate(&mut self, binding: &Binding) -> Result<()> {
+        self.redirects = store::routing::normalize(binding, &self.redirects)?;
+        if self.not_found_title.contains('\0')
+            || self.not_found_message.contains('\0')
+            || self.title.contains('\0')
             || self.description.contains('\0')
             || self.language.is_empty()
             || !self
@@ -304,7 +327,7 @@ pub struct Saved {
     pub status: &'static str,
     pub revision_id: String,
 }
-pub async fn save(actor: &Principal, site: Uuid, request: Save) -> Result<Saved> {
+pub async fn save(actor: &Principal, site: Uuid, mut request: Save) -> Result<Saved> {
     accounts::authorize_site(actor, site, SiteCapability::Publish).await?;
     let id = store::identity(&request.revision_id)?;
     let parent = request
@@ -314,13 +337,13 @@ pub async fn save(actor: &Principal, site: Uuid, request: Save) -> Result<Saved>
         .transpose()?;
     let key = accounts::site_actor_key(actor);
     request.settings.validate(&binding(site).await?)?;
-    let data = serde_json::to_value(request.settings)?;
+    let data = serde_json::to_value(&request.settings)?;
     let conn = accounts::site_connection(site).await?;
     conn.transaction(async |conn, tx|{
         accounts::admit_site_mutation(actor,site,SiteCapability::Publish).await?;
         let retained:Option<Revision>=db::query!(tx,"SELECT id::text AS id,parent_revision::text AS parent_revision,actor_key,created_at::text AS created_at,settings FROM public_settings_revisions WHERE id={id}::uuid").select_one_as().await?;
         if let Some(retained)=retained{
-            let status=if retained.actor_key==key&&retained.parent_revision==parent&&retained.settings==data{"replayed"}else{"operation_conflict"};
+            let status=if retained.actor_key==key&&retained.parent_revision==parent&&serde_json::from_value::<Settings>(retained.settings)?==request.settings{"replayed"}else{"operation_conflict"};
             return Ok(Saved{status,revision_id:id});
         }
         let h=heads(conn).await?;

@@ -67,6 +67,12 @@ pub(super) fn retain_route_history(
         if verify_route(plan.site, &plan.claims, &path).is_err() {
             continue;
         }
+        // Active manual rules are regenerated from the confirmed settings
+        // once automatic redirects have their final destination. Removed
+        // rules still retain ownership through their Gone records.
+        if route.owner_key == routing::OWNER && route.status == "redirect" {
+            continue;
+        }
         let artifact = if route.status == "redirect" && route.owner_key.starts_with("taxonomy:") {
             let previous_path = route
                 .target
