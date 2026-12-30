@@ -397,6 +397,7 @@ async function test(browser,network){
     await require('./editorial_collaboration.cjs')({call,http,draft,admin,request,argsFor,page,base,selected,button})
     await require('./editorial_bulk.cjs')({call,http,request,argsFor,draft,source,page,base,selected,button})
     await require('./p3_content.cjs')({call,http,request,argsFor,draft,source,admin,sql,revision})
+    await require('./magazine.cjs')({call,http,draft,source})
     await require('./p3_admin.cjs')({page,base,selected,network,call,http,request,argsFor,client,paths})
     await require('./p3_remote.cjs')({network,call,http,request,argsFor,client,callback})
     afterDisconnect=await require('./schedule_connections.cjs')({call,http,request,argsFor,network,draft,admin})

@@ -237,3 +237,5 @@ module.exports=async({page,browser,base,network,site_id,call,http,request,argsFo
   await call('media_profile_save',{profile:settings.profile,expected_revision:revision})
   console.log('PASS: private originals, static SVG, per-site profiles, responsive delivery, reuse and explicit regeneration')
 }
+
+module.exports.artifact=artifact
