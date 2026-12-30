@@ -1154,7 +1154,6 @@ mod tests {
             r#"<meta property="og:image" content="https://example.test/site/image.jpg">"#,
             r#"<meta property="og:image:alt" content="A &quot;B&quot;">"#,
             r#"type="application/rss+xml" href="https://example.test/site/?feed=rss""#,
-            r#"data-address="https://example.test/site/guide" data-title="Guide""#,
             r#"<h1>Guide</h1>"#,
             r#"href="https://example.test/site/next""#,
         ] {
@@ -1162,6 +1161,9 @@ mod tests {
         }
         assert!(!html.contains("private-author-key"));
         let dom = Html::parse_document(&html);
+        let main = dom.select(&selector("main")).next().unwrap();
+        assert_eq!(main.value().attr("data-address"), Some(url.as_str()));
+        assert_eq!(main.value().attr("data-title"), Some("Guide"));
         let ld = dom
             .select(&selector("[data-achrix-structured]"))
             .next()
