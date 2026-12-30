@@ -22,7 +22,12 @@ percent-encoding = "2"
 cookie = { version = "0.18", features = ["percent-encode"] }
 tempfile = "3"
 sha2 = "0.11"
-image = { version = "=0.25.10", default-features = false, features = ["jpeg", "png"] }
+image = { version = "=0.25.10", default-features = false, features = ["jpeg", "png", "webp"] }
+webp = { version = "=0.3.1", default-features = false }
+ravif = { version = "=0.13.0", default-features = false }
+avif-decode = { version = "=3.0.0", default-features = false }
+zenavif-parse = "=0.7.1"
+rgb = "0.8"
 png = "=0.18.1"
 moxcms = "=0.8.1"
 minijinja = "=2.24.0"
@@ -43,3 +48,13 @@ tower = { version = "0.5", features = ["util"] }
 [profile.dev]
 debug = 0
 incremental = false
+
+# Keep native codec tests representative without optimizing the whole app.
+[profile.dev.package.rav1e]
+opt-level = 2
+
+[profile.dev.package.rav1d]
+opt-level = 2
+
+[profile.dev.package.ravif]
+opt-level = 2
