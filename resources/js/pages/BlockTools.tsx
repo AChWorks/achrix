@@ -60,7 +60,7 @@ export function BlockTools({editor,openPicker,t}:Props){
     })}
     {selected?.type.name==='mediaReference'&&<div className="flex w-full flex-wrap items-center gap-2 text-sm">
       <label className="flex flex-1 basis-48 items-center gap-2">{t('block_caption')}
-        <input className={inputClass} dir="auto" value={selected.attrs.caption||''} onChange={e=>{
+        <input key={selection.from} className={inputClass} dir="auto" value={selected.attrs.caption||''} onChange={e=>{
           editor.view.dispatch(editor.state.tr.setNodeAttribute(selection.from,'caption',e.target.value))
         }}/>
       </label>

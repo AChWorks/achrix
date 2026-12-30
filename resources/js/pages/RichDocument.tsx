@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MPL-2.0
-import {useEffect, useRef, useState} from 'react'
+import {useEffect, useLayoutEffect, useRef, useState} from 'react'
 import {ImagePlus, Bold, Heading2, Heading3, Heading4, Italic, Link as LinkIcon, List, ListOrdered, Pilcrow, Quote, Redo2, Undo2, type LucideIcon} from 'lucide-react'
 import {BlockTools} from './BlockTools'
 import {mediaReference,documentBlocks,documentJSON,editorJSON,insertBlocks,insertImage,type ImageMode} from './document-blocks'
@@ -58,9 +58,11 @@ export default function RichDocument(p:Props){
     window.addEventListener('achrix-insert',insert)
     return ()=>window.removeEventListener('achrix-insert',insert)
   },[editor,p.editable])
-  useEffect(()=>{
+  // Commit the new selection before the picker exposes the caption input again.
+  useLayoutEffect(()=>{
     if(editor&&p.selected&&p.editable){
       insertImage(editor,{mediaId:p.selected.media_id,sourceRevision:p.selected.source_id,alt:p.selectedAlt},imageMode.current)
+      editor.view.focus()
       imageMode.current='single'
       p.clearSelection()
     }

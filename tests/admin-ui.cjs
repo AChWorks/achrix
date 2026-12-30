@@ -405,7 +405,11 @@ async function run(browser){
         await page.locator('dialog article').first().locator('button.admin-secondary').first().click()
         await page.locator('dialog form input:not([type])').fill(description)
         await page.locator('dialog .admin-primary').click()
+        const selected=page.locator('.achrix-gallery figure.ProseMirror-selectednode')
+        await selected.locator('img[alt="'+description+'"]').waitFor()
+        assert.equal(await caption.inputValue(),'')
         await caption.fill('Caption '+description)
+        assert.equal(await selected.locator('figcaption').textContent(),'Caption '+description)
       }
       populated=false
       assert.deepEqual(await page.locator('.achrix-gallery figcaption').allTextContents(),['Caption First','Caption Second'])

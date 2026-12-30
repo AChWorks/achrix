@@ -168,5 +168,4 @@ export function insertImage(editor:Editor,attrs:Record<string,string>,mode:Image
     if(child===image)tr.setSelection(NodeSelection.create(tr.doc,pos))
   })
   view.dispatch(tr.scrollIntoView())
-  editor.commands.focus()
 }
