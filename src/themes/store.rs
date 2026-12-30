@@ -386,6 +386,7 @@ async fn save_inner(
     lease: std::sync::Arc<File>,
     staged: Vec<bundle::StagedAsset>,
     capability: SiteCapability,
+    source_site: Option<Uuid>,
 ) -> Result<Saved> {
     let theme = id(&request.theme_id)?;
     let revision = id(&request.revision_id)?;
@@ -402,6 +403,9 @@ async fn save_inner(
     let key = accounts::site_actor_key(actor);
     let conn = accounts::site_connection(site).await?;
     conn.transaction(async |conn, tx|{
+        if let Some(source) = source_site {
+            accounts::admit_site_mutation(actor,source,capability).await?;
+        }
         accounts::admit_site_mutation(actor,site,capability).await?;
         let outcome=|status|Saved{status,theme_id:theme.clone(),revision_id:revision.clone()};
         if let Some(existing)=row(conn,&revision).await?{
@@ -443,6 +447,7 @@ pub async fn save(actor: &Principal, site: Uuid, request: Save) -> Result<Saved>
         lease,
         vec![],
         SiteCapability::AuthorTheme,
+        None,
     )
     .await
 }
@@ -472,6 +477,57 @@ pub(crate) async fn import_reader<R: std::io::Read + std::io::Seek>(
     expected_head: Option<String>,
     open: impl FnOnce() -> Result<R> + Send + 'static,
 ) -> Result<Saved> {
+    import_from(
+        actor,
+        site,
+        theme_id,
+        revision_id,
+        expected_head,
+        None,
+        open,
+    )
+    .await
+}
+
+/// Use the same portable archive as a manual transfer. The source lease and
+/// worker permit are released before acquiring destination resources.
+#[derive(Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct ThemeCopy {
+    pub source_site_id: String,
+    pub source_revision_id: String,
+    pub theme_id: String,
+    pub revision_id: String,
+}
+
+pub(crate) async fn copy_theme(actor: &Principal, site: Uuid, input: ThemeCopy) -> Result<Saved> {
+    accounts::authorize_management(actor, crate::config::topology::Scope::Control).await?;
+    let source = parse_id(&input.source_site_id).map_err(|_| laravel::abort(422))?;
+    for id in [site, source] {
+        accounts::admit_site_mutation(actor, id, SiteCapability::ThemeArchive).await?;
+    }
+    let archive = export(actor, source, Some(&input.source_revision_id)).await?;
+    import_from(
+        actor,
+        site,
+        input.theme_id,
+        input.revision_id,
+        None,
+        Some(source),
+        move || Ok(archive.reopen()?),
+    )
+    .await
+}
+
+async fn import_from<R: std::io::Read + std::io::Seek>(
+    actor: &Principal,
+    site: Uuid,
+    theme_id: String,
+    revision_id: String,
+    expected_head: Option<String>,
+    source_site: Option<Uuid>,
+    open: impl FnOnce() -> Result<R> + Send + 'static,
+) -> Result<Saved> {
     accounts::authorize_site(actor, site, SiteCapability::ThemeArchive).await?;
     let work = crate::execution::acquire(site, "theme_import").await;
     let lease = crate::lifecycle::site_operation_lease(site).await?;
@@ -496,6 +552,7 @@ pub(crate) async fn import_reader<R: std::io::Read + std::io::Seek>(
         lease,
         imported.staged,
         SiteCapability::ThemeArchive,
+        source_site,
     )
     .await
 }

@@ -37,10 +37,10 @@ type Discovery={noindex:boolean;nosnippet:boolean;openai_search_opt_out:boolean;
 const identitySlots=['logo','favicon'] as const
 type IdentitySlot=typeof identitySlots[number]
 type IdentityImage={mediaId:string;sourceRevision:string}
-type PublicSettingsValue=RoutingSettings&Record<IdentitySlot,IdentityImage|null>&{category_prefix:string;tag_prefix:string;title:string;description:string;language:string;direction:'ltr'|'rtl'|'auto';navigation:Menu[];discovery:Discovery}
+export type PublicSettingsValue=RoutingSettings&Record<IdentitySlot,IdentityImage|null>&{category_prefix:string;tag_prefix:string;title:string;description:string;language:string;direction:'ltr'|'rtl'|'auto';navigation:Menu[];discovery:Discovery}
 type SettingsHistory={id:string;parent_revision:string|null;actor_key:string;created_at:string}
 type RobotsPlan={origin:string;base_path:string;owner:'site'|'host';excluded_bindings:string[];opt_out_agents:string[];sitemap:string|null}
-type PublicSettingsView={head_revision:string|null;selected_revision:string|null;intended_revision:string|null;active_revision:string|null;settings:PublicSettingsValue;history:Page<SettingsHistory>;draft_robots:RobotsPlan;active_robots:RobotsPlan}
+export type PublicSettingsView={head_revision:string|null;selected_revision:string|null;intended_revision:string|null;active_revision:string|null;settings:PublicSettingsValue;history:Page<SettingsHistory>;draft_robots:RobotsPlan;active_robots:RobotsPlan}
 export type Review={theme_pending:boolean;intended_theme:string|null;active_theme:string|null;proposed_theme_name:string;previous_theme_name:string;theme_digest:string;intended_theme_id:string|null;proposed_theme_resources:Record<string,string[]>;settings_pending:boolean;intended_settings:string|null;active_settings:string|null;renderer_pending:boolean;origin_pending:boolean;robots:RobotsPlan;dependency_digest:string;proposed_settings:PublicSettingsValue;previous_settings:PublicSettingsValue;affected_articles:number|null;intent_version:string;active_generation:string|null;serving_configured:boolean;pointer_matches:boolean;generation_status:'confirmed'|'unpublished'|'unknown'|'recovery';confirmed_public_address:string|null;public_address:string;prepared_operation:string|null;resume_operation:ApplyIntent|null;pending_count:number;pending:Page<Pending>;focused_content:Pending|null}
 export type EditorialProps={page_templates?:Record<string,string>;theme_view?:import("./Themes").ThemeView;public_settings?:PublicSettingsView;editorial_context?:Workspace;content_rows?:Page<Summary>;open_revision?:Revision;revision_history?:Page<History>;new_content_id?:string;new_document?:JSONContent;schema_version?:number;media_rows?:Page<MediaItem>;publication_review?:Review}
 type Props=EditorialProps&{navigation:{save_settings:string};screen:string;csrf:string;locale:string}
@@ -616,13 +616,13 @@ function RobotsSummary({value,t}:{value:RobotsPlan;t:T}){
     <p className="text-xs text-slate-600">{t(value.owner==='site'?'robots_site_help':'robots_host_help')}</p>
   </div>
 }
-function IdentityPreview({image,ctx}:{image:IdentityImage;ctx:Workspace}){
+export function IdentityPreview({image,ctx}:{image:IdentityImage;ctx:Workspace}){
   return <div className="space-y-1">
     {ctx.can_media&&<img className="max-h-16 max-w-full object-contain" loading="lazy" alt="" src={action(ctx,'media-image',{media:image.mediaId,source:image.sourceRevision})}/>}
     <p className="admin-muted break-all text-xs"><bdi>{image.mediaId}</bdi> / <bdi>{image.sourceRevision}</bdi></p>
   </div>
 }
-function SettingsChanges({before,after,t,ctx}:{before:PublicSettingsValue;after:PublicSettingsValue;t:T;ctx:Workspace}){
+export function SettingsChanges({before,after,t,ctx}:{before:PublicSettingsValue;after:PublicSettingsValue;t:T;ctx:Workspace}){
   const images=identitySlots.filter(key=>before[key]?.mediaId!==after[key]?.mediaId||before[key]?.sourceRevision!==after[key]?.sourceRevision)
   const fields=['title','description','language','direction','category_prefix','tag_prefix','not_found_title','not_found_message'] as const
   const changes=fields.filter(key=>before[key]!==after[key])

@@ -389,7 +389,9 @@ async fn show(auth: Auth<Principal>, session: Session, request: Request) -> Resu
             .into_iter()
             .map(|site| site_view(site, &resolved.binding))
             .collect::<Result<Vec<_>>>()?;
-        page = page.with("sites", rows);
+        page = page
+            .with("sites", rows)
+            .with("control_actor_key", accounts::site_actor_key(&actor));
     } else if !control {
         page = page.with(
             "switch_destinations",

@@ -75,6 +75,8 @@ pub(super) fn is_action(action: &str) -> bool {
                 | "theme-view"
                 | "theme-save"
                 | "theme-import"
+                | "theme-copy"
+                | "settings-reuse-review"
                 | "theme-export"
                 | "theme-asset-upload"
                 | "theme-select"
@@ -525,6 +527,14 @@ pub(super) async fn post(
             )
             .await?,
         )),
+        "settings-reuse-review" => Ok(json(
+            Box::pin(settings::reuse_review(
+                actor,
+                site,
+                payload(&request).await?,
+            ))
+            .await?,
+        )),
         "public-settings-save" => Ok(json(
             settings::save(actor, site, payload(&request).await?).await?,
         )),
@@ -653,6 +663,9 @@ async fn theme_post(
     session: &Session,
 ) -> Result<Response> {
     match action {
+        "theme-copy" => Ok(json(
+            Box::pin(themes::copy_theme(actor, site, payload(&request).await?)).await?,
+        )),
         "theme-save" => Ok(json(
             themes::save(actor, site, payload(&request).await?).await?,
         )),

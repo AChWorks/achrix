@@ -165,6 +165,9 @@ async function test(browser,network){
     console.log('PASS: MCP tool effects, OpenAPI scopes and connection capabilities')
     if(network){
       assert.ok(paths.sites_list)
+      assert.equal(hints('public_settings_reuse_review').readOnlyHint,true)
+      assert.equal(hints('theme_copy').readOnlyHint,false)
+      assert.ok(catalog.operations.includes('theme_copy')&&catalog.operations.includes('public_settings_reuse_review'))
       const inventory=await client.callTool({name:'sites_list',arguments:{}})
       assert.deepEqual(inventory.structuredContent,await (await request('sites_list',{})).json())
       const sites=inventory.structuredContent.sites
@@ -184,7 +187,7 @@ async function test(browser,network){
       })
       assert.ok(invalid.isError)
     }else{
-      for(const name of ['sites_list','site_inventory','site_observation','site_group_save','site_create_options','site_create_review','site_create']){
+      for(const name of ['sites_list','site_inventory','site_observation','site_group_save','site_create_options','site_create_review','site_create','theme_copy','public_settings_reuse_review']){
         assert.equal(paths[name],undefined)
         assert.ok(!catalog.operations.includes(name))
         const direct=await fetch(base+'/api/'+name,{method:'POST',headers:{authorization:'Bearer '+api,'content-type':'application/json'},body:'{}'})
@@ -507,7 +510,8 @@ async function test(browser,network){
     try{
       const scoped={client,request:(name,input,grant=token)=>request(name,input,grant),site_id,page,connect}
       await require('./control_inventory.cjs').onboarding(scoped)
-      await require('./site_creation.cjs')(scoped)
+      const sites=await require('./site_creation.cjs')(scoped)
+      await require('./site_reuse.cjs')({...scoped,...sites,mcpClient})
     }finally{await client.close()}
   }else await require('./p3_admin.cjs').associate({page,base,button,connect,request})
   await context.close()
@@ -518,4 +522,4 @@ async function main(){
   const browser=await chromium.launch({args:['--ignore-certificate-errors-spki-list='+process.env.ACHRIX_TEST_CERT_SPKI]})
   try{await test(browser,true);await test(browser,false)}finally{await browser.close()}
 }
-main().catch(e=>{console.error(e.name, e.stack.split('\n').filter(l=>/site_creation|control_inventory|smart_media|chat_files|cimd|p3_|connections_browser|taxonomy_panel|taxonomy_connections|editorial_collaboration|editorial_bulk|editorial_connections|schedule_panel|schedule_connections|refresh.cjs/.test(l)).map(l=>l.split('/').pop()),String(e.message).split('\n')[0].replace(/\?.*/,'').slice(0,130));process.exitCode=1})
+main().catch(e=>{console.error(e.name, e.stack.split('\n').filter(l=>/site_reuse|site_creation|control_inventory|smart_media|chat_files|cimd|p3_|connections_browser|taxonomy_panel|taxonomy_connections|editorial_collaboration|editorial_bulk|editorial_connections|schedule_panel|schedule_connections|refresh.cjs/.test(l)).map(l=>l.split('/').pop()),String(e.message).split('\n')[0].replace(/\?.*/,'').slice(0,130));process.exitCode=1})

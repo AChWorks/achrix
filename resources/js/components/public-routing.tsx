@@ -21,7 +21,7 @@ export function RedirectList({items,t}:{items:Redirect[];t:Translate}){
   </ul>
 }
 
-export function RoutingFields({draft,setField,t}:{draft:RoutingSettings;t:Translate;setField:<K extends keyof RoutingSettings>(key:K,value:RoutingSettings[K])=>void}){
+export function RoutingFields({draft,setField,t,redirectsOnly=false}:{redirectsOnly?:boolean;draft:RoutingSettings;t:Translate;setField:<K extends keyof RoutingSettings>(key:K,value:RoutingSettings[K])=>void}){
   const rules=draft.redirects??[]
   function change(index:number,key:keyof Redirect,value:string){
     setField('redirects',rules.map((rule,i)=>i===index?{...rule,[key]:value}:rule))
@@ -37,7 +37,7 @@ export function RoutingFields({draft,setField,t}:{draft:RoutingSettings;t:Transl
       </div>)}
       <button type="button" className={secondary} onClick={()=>setField('redirects',[...rules,{source:'',target:''}])}>{t('redirect_add')}</button>
     </fieldset>
-    <fieldset className="min-w-0 space-y-3">
+    {!redirectsOnly&&<fieldset className="min-w-0 space-y-3">
       <legend className="font-semibold">{t('public_not_found')}</legend>
       <p className="admin-muted">{t('public_not_found_help')}</p>
       <label className="block">{t('public_not_found_title')}<input className={input} dir="auto" value={draft.not_found_title??''} onChange={e=>setField('not_found_title',e.target.value)}/></label>
@@ -46,7 +46,7 @@ export function RoutingFields({draft,setField,t}:{draft:RoutingSettings;t:Transl
         <input className="mt-0.5 size-4 shrink-0 accent-[var(--admin-brand)]" type="checkbox" checked={!!draft.record_missing} onChange={e=>setField('record_missing',e.target.checked)}/>
         <span>{t('public_record_missing')}<small className="admin-muted mt-1 block">{t('public_record_missing_help')}</small></span>
       </label>
-    </fieldset>
+    </fieldset>}
   </div>
 }
 
