@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MPL-2.0
 import {useDraftRecovery} from './draft-recovery'
 import {useContentBulk} from '../components/content-bulk'
+import {SeoDetails,type Seo} from '../components/seo-details'
 import {ImageSettings} from '../components/image-settings'
 import {PostSchedule,PublicationLink} from '../components/post-schedule'
 import {PostTerms,AssignmentSummary} from '../components/post-terms'
@@ -76,8 +77,17 @@ function Comparison({p,t,left,right,leftRevision,replace}:{p:Props;t:T;left:Draf
   const differences=Array.from({length:Math.max(a.length,b.length)},(_,i)=>i).filter(i=>canonical(a[i])!==canonical(b[i]))
   function blocks(node:JSONContent,revision:string|null):React.ReactNode {
     if(node.type==='doc'&&node.attrs){
-      const {byline,pageTemplate,featuredImage}=node.attrs
-      return <div dir={node.attrs.dir||'auto'}>{byline&&<p>{t('editor_byline')} · {byline}</p>}{pageTemplate&&<p>{t('editor_template')} · {pageTemplate}</p>}{featuredImage&&<>{t('editor_featured')}{blocks({type:'mediaReference',attrs:featuredImage},revision)}</>}{blocks({...node,attrs:undefined},revision)}</div>
+      const {byline,pageTemplate,featuredImage,seo}=node.attrs
+      return <div dir={node.attrs.dir||'auto'}>{byline&&<p>{t('editor_byline')} · {byline}</p>}{pageTemplate&&<p>{t('editor_template')} · {pageTemplate}</p>}{featuredImage&&<>{t('editor_featured')}{blocks({type:'mediaReference',attrs:featuredImage},revision)}</>}
+        {seo&&<div className="space-y-1 text-sm">
+          <strong>{t('seo_section')}</strong>
+          {seo.title&&<p dir="auto">{t('seo_title')} · {seo.title}</p>}
+          {seo.description&&<p dir="auto">{t('seo_description')} · {seo.description}</p>}
+          {seo.canonical&&<p>{t('seo_canonical')} · <bdi dir="ltr">{seo.canonical}</bdi></p>}
+          {seo.noindex&&<p>{t('seo_noindex')}</p>}
+          {seo.socialImage&&<>{t('seo_image')}{blocks({type:'mediaReference',attrs:seo.socialImage},revision)}</>}
+        </div>}
+        {blocks({...node,attrs:undefined},revision)}</div>
     }
     if(node.type==='text')return <span>{node.text}</span>
     if(node.type==='hardBreak')return <br/>
@@ -138,7 +148,7 @@ function LanguageField({locale,t,value,disabled,change,site=false}:{
   </div>
 }
 type EditorSnapshot={
-  featuredPicker:boolean;unsent:UploadDraft|null;upload:PickerUpload|null;draft:Draft;confirmed:string|null;pending:Draft|null;dirty:boolean;invalid:boolean;
+  pickerTarget:'inline'|'featured'|'social';unsent:UploadDraft|null;upload:PickerUpload|null;draft:Draft;confirmed:string|null;pending:Draft|null;dirty:boolean;invalid:boolean;
   restoreSource:string|null;conflicted:boolean;routeEdited:boolean;historical:boolean;
   message:string;saveDiagnostic:string
 }
@@ -152,7 +162,7 @@ function Editor({p,t}:RequestProps){
   const [upload,setUpload]=useState<PickerUpload|null>(ctx.can_media?restored?.upload??null:null)
   const [unsent,setUnsent]=useState<UploadDraft|null>(ctx.can_media?restored?.unsent??null:null)
   const [previewReady,setPreviewReady]=useState(false)
-  const [featuredPicker,setFeaturedPicker]=useState(restored?.featuredPicker??false)
+  const [pickerTarget,setPickerTarget]=useState<EditorSnapshot['pickerTarget']>(restored?.pickerTarget??'inline')
   const [picker,setPicker]=useState(!!unsent),[selection,setSelection]=useState<{item:MediaItem;alt:string}|null>(null)
   const [history,setHistory]=useState(p.revision_history),[current,setCurrent]=useState<Revision|null>(null),[lock,setLock]=useState<EditLock|null>(restored||historyRestore?null:saved?.edit_lock||null),[editorGeneration,setEditorGeneration]=useState(0),[restoreSource,setRestoreSource]=useState<string|null>(restored?.restoreSource||null)
   const [conflicted,setConflicted]=useState(restored?.conflicted||false)
@@ -183,7 +193,7 @@ function Editor({p,t}:RequestProps){
   // Keep that intent even for clean explicit entries restored by Back/Forward.
   const [historical,setHistorical]=useState(restored?.historical??(!!saved&&revisionParam!==null&&saved.revision_id!==saved.head_revision))
   memory.latest.current=unsent||upload||dirty||pending||confirmed!==(saved?.revision_id||null)||conflicted||(revisionParam!==null&&!historical)
-    ?{featuredPicker,unsent,upload,draft,confirmed,pending,dirty,invalid,restoreSource,conflicted,routeEdited,historical,message,saveDiagnostic}:undefined
+    ?{pickerTarget,unsent,upload,draft,confirmed,pending,dirty,invalid,restoreSource,conflicted,routeEdited,historical,message,saveDiagnostic}:undefined
   const locked=!restoring&&!!lock&&lock.actor_key!==ctx.actor_key
   const copies=useDraftRecovery(ctx,t,draft,routeEdited,!trashed&&ctx.can_edit&&!historical&&!invalid,dirty,
     busy||!!pending||publishing||!!unsent||!!upload||!!retry,confirmed?draft.content_id:null,({draft:copy,route_edited})=>{
@@ -299,6 +309,10 @@ function Editor({p,t}:RequestProps){
     if(value===undefined||value==='')delete next[name]
     else next[name]=value
     change('document',{...draft.document,attrs:next})
+  }
+  function changeSeo(patch:Seo){
+    const next=Object.fromEntries(Object.entries({...attrs.seo,...patch}).filter(([,v])=>v!=null&&v!==''))
+    changeAttribute('seo',Object.keys(next).length?next:undefined)
   }
   function changeTitle(value:string){
     memory.discard.current=false
@@ -440,9 +454,11 @@ function Editor({p,t}:RequestProps){
       {invalid?<section className={panel+' space-y-2'}><p role="alert">{t('unsupported_document')}</p><textarea className={input+' min-h-64 font-mono'} dir="ltr" readOnly value={JSON.stringify(draft.document,null,2)} aria-label={t('retained_document')}/></section>:
       <div className="admin-card admin-writing">
         <input id="titleinput" autoComplete="off" aria-label={t('title')} placeholder={t('editor_add_title')} className="admin-editor-title" dir={draft.title?'auto':undefined} value={draft.title} readOnly={!editable} onChange={e=>changeTitle(e.target.value)}/>
-        <Suspense fallback={<p role="status">{t('loading_editorial')}</p>}><RichDocument openPicker={()=>{setFeaturedPicker(false);setPicker(true)}} key={editorGeneration} initial={draft.document} editable={editable} direction={draft.direction} context={ctx} revision={confirmed?{content_id:draft.content_id,revision_id:confirmed}:undefined} selected={selection?.item||null} selectedAlt={selection?.alt||''} clearSelection={()=>setSelection(null)} onUpdate={value=>change('document',{...value,attrs:{...draft.document.attrs,...value.attrs}})} onInvalid={()=>setInvalid(true)} t={t}/></Suspense>
+        <Suspense fallback={<p role="status">{t('loading_editorial')}</p>}><RichDocument openPicker={()=>{setPickerTarget('inline');setPicker(true)}} key={editorGeneration} initial={draft.document} editable={editable} direction={draft.direction} context={ctx} revision={confirmed?{content_id:draft.content_id,revision_id:confirmed}:undefined} selected={selection?.item||null} selectedAlt={selection?.alt||''} clearSelection={()=>setSelection(null)} onUpdate={value=>change('document',{...value,attrs:{...draft.document.attrs,...value.attrs}})} onInvalid={()=>setInvalid(true)} t={t}/></Suspense>
         {picker&&editable&&ctx.can_media&&<MediaPicker ctx={ctx} unsent={unsent} stage={value=>{memory.discard.current=false;setUnsent(value)}} pending={upload} retain={value=>{memory.discard.current=false;setUpload(value)}} locale={p.locale} t={t} close={()=>setPicker(false)} onSelect={(item,alt)=>{
-          if(featuredPicker)changeAttribute('featuredImage',{mediaId:item.media_id,sourceRevision:item.source_id,alt})
+          const image={mediaId:item.media_id,sourceRevision:item.source_id,alt}
+          if(pickerTarget==='featured')changeAttribute('featuredImage',image)
+          else if(pickerTarget==='social')changeSeo({socialImage:image})
           else setSelection({item,alt})
           setPicker(false)
         }}/>}
@@ -473,10 +489,12 @@ function Editor({p,t}:RequestProps){
               <figcaption dir="auto" className="admin-muted break-words">{featured.alt}</figcaption>
             </figure>}
             <div className="flex flex-wrap gap-2">
-              {editable&&ctx.can_media&&<button type="button" className={secondary} aria-haspopup="dialog" onClick={()=>{setFeaturedPicker(true);setPicker(true)}}>{t(featured?'editor_change_featured':'editor_choose_featured')}</button>}
+              {editable&&ctx.can_media&&<button type="button" className={secondary} aria-haspopup="dialog" onClick={()=>{setPickerTarget('featured');setPicker(true)}}>{t(featured?'editor_change_featured':'editor_choose_featured')}</button>}
               {editable&&featured&&<button type="button" className="admin-text-link" onClick={()=>changeAttribute('featuredImage',undefined)}>{t('editor_remove_featured')}</button>}
             </div>
           </div>}
+          <SeoDetails ctx={ctx} t={t} draft={draft} revision={confirmed} editable={editable} change={changeSeo}
+            chooseImage={()=>{setPickerTarget('social');setPicker(true)}}/>
           {draft.kind==='page'&&(templates.length>0||!!attrs.pageTemplate)&&<div className="space-y-1 text-sm">
             <label htmlFor="editorial-template">{t('editor_template')}</label>
             <select id="editorial-template" className={input} value={attrs.pageTemplate??''} disabled={!editable} onChange={e=>changeAttribute('pageTemplate',e.target.value)}>
