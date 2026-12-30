@@ -11,12 +11,13 @@ name = "app"
 path = "src/lib.rs"
 
 [dependencies]
-tokio = { version = "1", features = ["rt", "sync"] }
+tokio = { version = "1", features = ["fs", "io-util", "net", "rt", "sync", "time"] }
 laravel-rust = { version = "=0.7.0", default-features = false, features = ["database-postgres", "inertia", "minijinja"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 uuid = { version = "1", features = ["v4"] }
 url = "2"
+reqwest = { version = "0.13.5", default-features = false, features = ["rustls-no-provider"] }
 percent-encoding = "2"
 cookie = { version = "0.18", features = ["percent-encode"] }
 tempfile = "3"

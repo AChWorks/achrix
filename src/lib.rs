@@ -7,6 +7,7 @@ mod digest;
 mod execution;
 mod integrations;
 pub mod lifecycle;
+mod outbound;
 mod schedule;
 pub mod sessions;
 pub mod sites;
