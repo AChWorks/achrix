@@ -35,12 +35,11 @@ async function checkConcurrentMediaRead(page,base,site,connect){
     await wait(true)
     const read=page.request.get(base+'?action=media-list&site='+site)
     await wait(false)
-    await connect('api',false,'content:read',false,async()=>{
+    return await connect('api',false,'content:read',false,async()=>{
       lock.stdin.end('ROLLBACK;\n')
       assert.equal((await done)[0],0)
       assert.equal((await read).status(),200)
     })
-    console.log('PASS: late Media library read preserves a newer Control consent review')
   }finally{
     if(!lock.stdin.writableEnded)lock.stdin.end()
     await done
@@ -164,7 +163,11 @@ async function test(browser,network){
       assert.equal(sites.length,1)
       site_id=sites[0].site_id
       assert.ok(site_id)
-      await checkConcurrentMediaRead(page,base,site_id,connect)
+      const limited=await checkConcurrentMediaRead(page,base,site_id,connect)
+      const revoked=await fetch(base+'/oauth/revoke',{method:'POST',body:new URLSearchParams({client_id,token:limited})})
+      assert.equal(revoked.status,200)
+      assert.equal((await request('connection_capabilities',{},limited)).status,401)
+      console.log('PASS: late Media library read preserves a newer Control consent review')
       assert.equal((await request('content_list',{kind:'post'})).status,400)
       const invalid=await client.callTool({name:'content_list',arguments:{kind:'post'}}).catch(e=>{
         assert.equal(e.code,-32602)
