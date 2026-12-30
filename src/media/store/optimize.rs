@@ -133,13 +133,16 @@ fn has_hint(root: &Path) -> Result<bool> {
 
 pub(super) fn mark(root: &Path) -> Result<()> {
     let path = root.join(PENDING);
-    if has_hint(root)? {
-        return Ok(());
-    }
     if root.join("media").canonicalize()? != root.join("media") {
         return Err(Error::msg("Invalid Media marker root"));
     }
-    File::create_new(&path)?.sync_all()?;
+    // A previous attempt may have stopped between creation and fsync.
+    let marker = if has_hint(root)? {
+        File::open(&path)?
+    } else {
+        File::create_new(&path)?
+    };
+    marker.sync_all()?;
     sync_ancestors(root, &path)
 }
 
@@ -152,13 +155,11 @@ pub(crate) async fn regenerate(
     let media = id(media)?;
     let revision = id(revision)?;
     let value = prepare(actor, site, &media, &revision).await?;
-    if value.optimizing {
-        wake(site);
-        return Ok(value);
-    }
     if value.width.is_none() || value.format == "svg" {
         return Ok(value);
     }
+    // Explicit retry repairs a lost hint even for an existing request.
+    // COALESCE keeps any in-flight generation identity.
     let result=accounts::site_connection(site).await?.transaction(async |conn,tx|{
         accounts::admit_site_mutation(actor,site,SiteCapability::ManageMedia).await?;
         mark(&root(site).await?)?;
@@ -501,6 +502,25 @@ pub(crate) async fn publication_images(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn retry_reestablishes_the_wake_marker_without_truncating_unknown_bytes() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let root = dir.path().canonicalize()?;
+        fs::create_dir(root.join("media"))?;
+        let path = root.join(PENDING);
+        assert!(!has_hint(&root)?);
+        mark(&root)?;
+        mark(&root)?;
+        assert!(has_hint(&root)?);
+        fs::remove_file(&path)?;
+        mark(&root)?;
+        assert!(has_hint(&root)?);
+        fs::write(&path, b"unrelated")?;
+        assert!(mark(&root).is_err());
+        assert_eq!(fs::read(path)?, b"unrelated");
+        Ok(())
+    }
+
     #[test]
     fn profiles_are_explicit_and_canonical() {
         let p = Profile {

@@ -2569,6 +2569,9 @@ def runtime_inventory(state, uid, *, remove=False, reviewed=None):
                 require(not directory, f"Unexpected directory at {path!r}")
             if path.parent in allowed:
                 require(name in allowed[path.parent], f"Unrecognized entry {path!r}; preserve it separately first")
+            if path == content / ".optimization-pending":
+                require(stat.S_ISREG(meta.st_mode) and meta.st_size == 0,
+                        f"Invalid Media optimization marker at {path!r}")
             if path.parent == assets:
                 require(stat.S_ISREG(meta.st_mode) and re.fullmatch(source.DIGEST, name),
                         f"Unknown Theme asset at {path!r}")
@@ -2694,6 +2697,8 @@ def runtime_inventory(state, uid, *, remove=False, reviewed=None):
             if remove:
                 require(os.path.samestat(meta, os.stat(name, dir_fd=parent, follow_symlinks=False)),
                         "Managed object changed during removal")
+                if path == content / ".optimization-pending":
+                    require(os.fstat(pin).st_size == 0, "Media optimization marker changed during removal")
                 (os.rmdir if directory else os.unlink)(name, dir_fd=parent)
 
     source.protected_root_directory(HOME.parent)

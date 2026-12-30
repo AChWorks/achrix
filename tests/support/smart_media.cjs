@@ -199,6 +199,21 @@ module.exports=async({page,browser,base,network,site_id,call,http,request,argsFo
     // A stale destination for the older request must not block a second
     // source. Replace just its directory entry, never write a shared inode.
     assert.match(process.env.FIXTURE_DIR,/^\/[^\n]+\/tmp\.[a-zA-Z0-9]+$/)
+    const marker=path.join(process.env.FIXTURE_DIR,'kind-private','media','.optimization-pending')
+    for(let i=0;i<100&&fs.existsSync(marker);i++)await pause(100)
+    assert.ok(!fs.existsSync(marker))
+    // Reconstruct the state after losing just the filesystem hint. Keep the
+    // service idle until the authenticated client retries the exact source.
+    assert.match(process.env.FIXTURE_PREFIX,/^achrixt_[0-9a-f]{12}$/)
+    assert.match(ref.source_id,/^[a-f0-9-]{36}$/)
+    const result=require('node:child_process').execFileSync('psql',['-XAtq','-v','ON_ERROR_STOP=1',
+      '-d',process.env.FIXTURE_PREFIX+'_kind_site','-c',
+      "UPDATE media_sources SET optimization_request=gen_random_uuid() WHERE id='"+ref.source_id+"' RETURNING id"],{encoding:'utf8'})
+    assert.equal(result.trim(),ref.source_id)
+    assert.equal((await call('media_receipt',ref)).receipt.optimizing,true)
+    await http('media_regenerate',ref)
+    assert.deepEqual(await ready(ref),fallback)
+    console.log('PASS: explicit retry restored missing wake-up hint for a pending request')
     const dir=path.join(process.env.FIXTURE_DIR,'kind-private','media','representations',ref.source_id,'clean-image-v1')
     const variant=path.join(dir,path.basename(new URL(avif,url).pathname))
     const saved=path.join(process.env.FIXTURE_DIR,'isolated-variant.avif')
