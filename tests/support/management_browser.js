@@ -270,7 +270,13 @@ async function checkManagementBrowser(page, context, { management, control, publ
     check(await pendingCount()===0&&await countAccount(localName)===0,"Known mismatch must not create or remain uncertain");
     await fillPassword("local-create",localPassword);
     const localId=await interrupted("create-local",local,"Create account");
+    // A background library refresh must not consume the flash notice
+    // meant for the next page after a committed POST lost its redirect.
+    const refreshed=await page.request.get(a+"?action=media-list");
+    check(refreshed.status()===200,"Background Media list");
+    await refreshed.dispose();
     await remount(local);
+    await page.getByRole("status").filter({hasText:"Account or identity created."}).waitFor();
     check(await page.locator("#local-create-login").inputValue()===localName,"Local intent restored");
     check(await page.locator("#local-create-password").inputValue()===""&&await page.locator("#local-create-confirm").inputValue()==="","No recovered plaintext password");
     check(await countAccount(localName)===1,"Committed local account visible after lost acknowledgement");

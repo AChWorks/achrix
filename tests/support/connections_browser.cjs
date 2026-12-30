@@ -10,6 +10,43 @@ assert.equal(process.env.ACHRIX_TEST_POSTGRES,'1')
 assert.match(origin,/^https:\/\/localhost:\d+$/)
 assert.ok(process.env.ACHRIX_TEST_CERT_SPKI)
 
+// Hold an authenticated library read after session load. Release it only
+// once the same browser has a new consent review, before submitting it.
+async function checkConcurrentMediaRead(page,base,site,connect){
+  const {spawn,execFileSync}=require('node:child_process')
+  const {setTimeout:pause}=require('node:timers/promises')
+  const prefix=process.env.FIXTURE_PREFIX
+  assert.match(prefix,/^achrixt_[0-9a-f]{12}$/)
+  const args=['-XAtq','-v','ON_ERROR_STOP=1','-d',prefix+'_kind_site']
+  const lock=spawn('psql',args,{stdio:['pipe','ignore','inherit']})
+  const done=require('node:events').once(lock,'exit')
+  const wait=async granted=>{
+    const sql=`SELECT EXISTS (SELECT FROM pg_locks WHERE relation='media_assets'::regclass
+      AND database=(SELECT oid FROM pg_database WHERE datname=current_database())
+      AND mode='${granted?'AccessExclusiveLock':'AccessShareLock'}' AND granted=${granted})`
+    for(let i=0;i<100;i++){
+      if(execFileSync('psql',[...args,'-c',sql],{encoding:'utf8'}).trim()==='t')return
+      await pause(30)
+    }
+    assert.fail('Missing Media read checkpoint')
+  }
+  try{
+    lock.stdin.write('BEGIN; LOCK TABLE media_assets IN ACCESS EXCLUSIVE MODE;\n')
+    await wait(true)
+    const read=page.request.get(base+'?action=media-list&site='+site)
+    await wait(false)
+    await connect('api',false,'content:read',false,async()=>{
+      lock.stdin.end('ROLLBACK;\n')
+      assert.equal((await done)[0],0)
+      assert.equal((await read).status(),200)
+    })
+    console.log('PASS: late Media library read preserves a newer Control consent review')
+  }finally{
+    if(!lock.stdin.writableEnded)lock.stdin.end()
+    await done
+  }
+}
+
 async function test(browser,network){
   const base=network?process.env.CONTROL_URL:origin+'/team'
   if(network)assert.match(base,/^https:\/\/127\.0\.0\.1:\d+\/control$/)
@@ -127,6 +164,7 @@ async function test(browser,network){
       assert.equal(sites.length,1)
       site_id=sites[0].site_id
       assert.ok(site_id)
+      await checkConcurrentMediaRead(page,base,site_id,connect)
       assert.equal((await request('content_list',{kind:'post'})).status,400)
       const invalid=await client.callTool({name:'content_list',arguments:{kind:'post'}}).catch(e=>{
         assert.equal(e.code,-32602)
