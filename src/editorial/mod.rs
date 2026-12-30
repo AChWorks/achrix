@@ -5,5 +5,6 @@ pub mod document;
 pub(crate) mod kind;
 pub(crate) mod recovery;
 pub mod store;
+pub(crate) mod suggestions;
 
 pub(crate) mod access;

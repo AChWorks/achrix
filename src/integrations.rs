@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MPL-2.0
 //! Bearer-only transports. Neither protocol can construct a browser identity.
 mod files;
-use crate::editorial::recovery;
+use crate::editorial::{recovery, suggestions};
 use crate::schedule as sched;
 use crate::{
     accounts::oauth::operations::*,
@@ -633,6 +633,7 @@ operations! {
     accounts_set_grants(admin::SetGrants)->admin::Updated,"accounts:manage",Change,"Replace grants on one account. Removing your own administrator rights takes effect immediately.";
     session_policy(admin::Policy)->crate::sessions::IdlePolicy,"settings:manage",Read,"Read the default, override and effective interactive session lifetime in minutes.";
     session_policy_set(admin::SetPolicy)->admin::Updated,"settings:manage",Change,"Change the site's interactive session lifetime, including current sessions. Reset to inherit the Control default.";
+    content_suggest(suggestions::Suggest)->Page<suggestions::Suggestion>,"content:read",Read,"Find similar articles by title and body, excluding an optional content UUID. Use only active_title and active_route when linking to live pages.";
     block_list(store::blocks::List)->Page<store::blocks::Block>,"content:read",Read,"Read reusable block heads. Copy snapshot into document.content or wrap it as sharedBlock with attrs.blockId and attrs.revisionId. Linked copies remain pinned until explicitly refreshed and published.";
     block_save(store::blocks::Keep)->store::blocks::Block,"content:read draft:write",Change,"Keep a block from a saved revision by zero-based index. Choose fresh block and revision UUIDs or supply the existing block and expected_revision with a fresh revision UUID. Changes no articles.";
     content_compare(store::blocks::Compare)->store::blocks::Comparison,"content:read",Read,"Compare top-level blocks of two revisions by zero-based index. Null denotes absence.";

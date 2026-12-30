@@ -34,6 +34,7 @@ pub(super) fn is_action(action: &str) -> bool {
         || matches!(
             action,
             "workspace-session"
+                | "content-suggest"
                 | "block-list"
                 | "block-save"
                 | "recovery-list"
@@ -543,6 +544,12 @@ pub(super) async fn post(
         )),
         "theme-preview" => Ok(json(
             crate::themes::preview::issue(actor, site, session, payload(&request).await?).await?,
+        )),
+        "content-suggest" => Ok(json(
+            payload::<crate::editorial::suggestions::Suggest>(&request)
+                .await?
+                .handle(actor, site)
+                .await?,
         )),
         "block-list" => Ok(json(
             payload::<content::blocks::List>(&request)
