@@ -18,7 +18,8 @@ use uuid::Uuid;
 // The pointer namespace is part of the renderer/adapter format contract.
 const OBJECTS: &str = "objects-v3";
 const BODY_TYPES: &[&str] = &[
-    "html", "xml", "txt", "css", "js", "png", "jpeg", "svg", "webp", "woff", "woff2", "json",
+    "html", "xml", "txt", "css", "js", "png", "jpeg", "svg", "webp", "avif", "woff", "woff2",
+    "json",
 ];
 
 #[derive(Debug)]
@@ -55,8 +56,10 @@ impl Artifact {
             Self::ThemeAsset { kind, .. } => kind.suffix(),
             Self::Gone => "gone",
             Self::Redirect(_) => "redirect",
-            Self::Image { format: "png", .. } => "png",
-            Self::Image { format: "jpeg", .. } => "jpeg",
+            Self::Image {
+                format: format @ ("png" | "jpeg" | "svg" | "webp" | "avif"),
+                ..
+            } => format,
             Self::Image { .. } => {
                 return Err(Error::msg("Unsupported public image representation format"));
             }
@@ -119,6 +122,7 @@ fn record_bytes(change: &Change) -> Result<Vec<u8>> {
     let suffix = change.artifact.suffix()?;
     let payload = match &change.artifact {
         Artifact::Redirect(target) => Some(target.as_str()),
+        Artifact::Image { format: "svg", .. } => Some(crate::media::SVG_POLICY),
         Artifact::ThemeAsset { kind, policy, .. } => {
             if (*kind == crate::themes::model::AssetKind::Svg) != policy.is_some() {
                 return Err(invalid());

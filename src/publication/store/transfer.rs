@@ -56,7 +56,9 @@ pub(super) fn retain_route_history(
             }
             continue;
         }
-        if route.status == "active" {
+        // Full reprojection may replace a Media source's previous widths.
+        // Unreferenced historical URLs become Gone on the new binding.
+        if route.status == "active" && !route.owner_key.starts_with("media:") {
             return Err(Error::msg(format!(
                 "Active publication route was not regenerated: {}",
                 route.route

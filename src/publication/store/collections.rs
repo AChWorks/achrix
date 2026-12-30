@@ -13,7 +13,7 @@ pub(super) const ARCHIVE_PAGE_SIZE: usize = 20;
 type Collections = BTreeMap<(String, String), Collection>;
 
 pub(super) async fn latest_entries(conn: &db::Connection, excluded: &Value) -> Result<Vec<Entry>> {
-    let rows:Vec<RetainedEntry>=db::query!(conn,"SELECT p.archive_page,p.content_id::text AS content_id,p.active_revision::text AS revision_id,r.title,r.description,p.active_route AS route,p.kind,to_char(p.first_published_at AT TIME ZONE 'UTC','YYYY-MM-DD\"T\"HH24:MI:SS.US\"Z\"') AS published_at,to_char(r.created_at AT TIME ZONE 'UTC','YYYY-MM-DD\"T\"HH24:MI:SS.US\"Z\"') AS modified_at
+    let rows:Vec<RetainedEntry>=db::query!(conn,"SELECT COALESCE(p.thumbnail,'null'::jsonb) AS thumbnail,p.archive_page,p.content_id::text AS content_id,p.active_revision::text AS revision_id,r.title,r.description,p.active_route AS route,p.kind,to_char(p.first_published_at AT TIME ZONE 'UTC','YYYY-MM-DD\"T\"HH24:MI:SS.US\"Z\"') AS published_at,to_char(r.created_at AT TIME ZONE 'UTC','YYYY-MM-DD\"T\"HH24:MI:SS.US\"Z\"') AS modified_at
         FROM (SELECT p.* FROM publication_content p WHERE p.active_revision IS NOT NULL AND p.kind='post' AND p.content_id NOT IN (SELECT value::uuid FROM jsonb_array_elements_text({excluded}::jsonb)) ORDER BY p.first_published_at DESC,p.content_id DESC LIMIT 10) p
         CROSS JOIN LATERAL (SELECT r.title,r.description,r.created_at FROM editorial_revisions r WHERE r.id=p.active_revision OFFSET 0) r
         ORDER BY p.first_published_at DESC,p.content_id DESC").select_as().await?;
@@ -36,7 +36,7 @@ async fn archive_entries(
         SELECT p.* FROM jsonb_array_elements_text({pages}::jsonb) AS wanted(page)
         CROSS JOIN LATERAL (SELECT p.* FROM publication_content p WHERE p.active_revision IS NOT NULL AND p.kind='post' AND p.archive_month={month} AND p.archive_page=wanted.page::integer OFFSET 0) p
     )
-    SELECT p.archive_page,p.content_id::text AS content_id,p.active_revision::text AS revision_id,r.title,r.description,p.active_route AS route,p.kind,to_char(p.first_published_at AT TIME ZONE 'UTC','YYYY-MM-DD\"T\"HH24:MI:SS.US\"Z\"') AS published_at,to_char(r.created_at AT TIME ZONE 'UTC','YYYY-MM-DD\"T\"HH24:MI:SS.US\"Z\"') AS modified_at
+    SELECT COALESCE(p.thumbnail,'null'::jsonb) AS thumbnail,p.archive_page,p.content_id::text AS content_id,p.active_revision::text AS revision_id,r.title,r.description,p.active_route AS route,p.kind,to_char(p.first_published_at AT TIME ZONE 'UTC','YYYY-MM-DD\"T\"HH24:MI:SS.US\"Z\"') AS published_at,to_char(r.created_at AT TIME ZONE 'UTC','YYYY-MM-DD\"T\"HH24:MI:SS.US\"Z\"') AS modified_at
     FROM members p CROSS JOIN LATERAL (SELECT r.title,r.description,r.created_at FROM editorial_revisions r WHERE r.id=p.active_revision OFFSET 0) r
     ORDER BY p.first_published_at DESC,p.content_id DESC").select_as().await
 }
@@ -53,6 +53,7 @@ pub(super) fn same_listing(a: &[Entry], b: &[Entry], custom_markup: bool) -> boo
                 && a.route == b.route
                 && a.title == b.title
                 && a.description == b.description
+                && a.thumbnail == b.thumbnail
         })
 }
 
