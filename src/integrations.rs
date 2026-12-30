@@ -322,14 +322,11 @@ impl CapabilitiesRequest {
     async fn execute(self, access: &Access) -> Result<Capabilities> {
         let network = access.owner().scope() == Scope::Control;
         let scopes = access.effective_scopes();
-        let mut operations = if network {
+        let operations = if network {
             Network::eligible(&scopes)
         } else {
             Bridge::eligible(&scopes)
         };
-        if !access.renewable {
-            operations.retain(|&name| !sched::is_operation(name));
-        }
         Ok(Capabilities {
             network,
             renewable: access.renewable,
@@ -390,14 +387,18 @@ macro_rules! surface {
                 static CATALOG: std::sync::LazyLock<rmcp::handler::server::router::tool::ToolRouter<$bridge>> =
                     std::sync::LazyLock::new(|| {
                         let mut router = $bridge::tool_router();
-                        $(describe(&mut router.map.get_mut(stringify!($name)).expect("registered tool").attr, Effect::$effect, $required);)+
+                        $(if Effect::$effect.available() {
+                            describe(&mut router.map.get_mut(stringify!($name)).expect("registered tool").attr, Effect::$effect, $required);
+                        } else {
+                            router.remove_route(stringify!($name));
+                        })+
                         router
                     });
                 &CATALOG
             }
             fn eligible(scopes:&[&str])->Vec<&'static str>{
                 let mut names=Vec::new();
-                $(if Effect::$effect.available() && $required.split_ascii_whitespace().all(|s|scopes.contains(&s)){
+                $(if Self::catalog().has_route(stringify!($name)) && $required.split_ascii_whitespace().all(|s|scopes.contains(&s)){
                     names.push(stringify!($name));
                 })+
                 names
@@ -430,12 +431,12 @@ macro_rules! surface {
                 s.definitions_path="/components/schemas".into();
             }).into_generator();
             let mut paths=json!({});
-            $(paths[concat!("/",stringify!($name))]=json!({"post":{
+            $(if $bridge::catalog().has_route(stringify!($name)) { paths[concat!("/",stringify!($name))]=json!({"post":{
                 "operationId":stringify!($name),"summary":$description,"security":[{"oauth":$required.split_ascii_whitespace().collect::<Vec<_>>()}],
                 "requestBody":{"required":true,"content":{"application/json":{"schema":generator.subschema_for::<$input>()}}},
                 "responses":{"200":{"description":"Operation result","content":{"application/json":{"schema":generator.subschema_for::<$output>()}}},
                 "default":{"description":"Request rejected or unavailable","content":{"application/json":{"schema":{"type":"object","required":["error"],"properties":{"error":{"type":"string"},"hint":{"type":"string"}}}}}}}
-            }});)+
+            }}); })+
             (paths,Value::Object(generator.take_definitions(true)))
         }
     }

@@ -128,8 +128,8 @@ pub async fn register(actor: &Principal, owner: Scope, client: &Client) -> Resul
         super::management::admit(actor, owner, owner).await?;
             super::management::delegated(actor,owner,SiteCapability::ManageConnections).await?;
         let key = owner.key();
-        let inserted=db::query!(tx,"INSERT INTO oauth_clients(owner_key,client_id,redirect_uris)
-                SELECT owner_key,{id},{uris}::jsonb FROM oauth_owners WHERE owner_key={key} AND enabled
+        let inserted=db::query!(tx,"INSERT INTO oauth_clients(owner_key,client_id,source,redirect_uris)
+                SELECT owner_key,{id},'manual',{uris}::jsonb FROM oauth_owners WHERE owner_key={key} AND enabled
                 ON CONFLICT DO NOTHING RETURNING true").scalar::<bool>().await?;
         inserted.ok_or_else(super::conflict)?;
         // A local registration supersedes even a pending CIMD decision.
@@ -1167,17 +1167,6 @@ pub(crate) async fn preview_principal(owner: Scope, site: Uuid, id: &str) -> Res
 
 // Retain only the connection identity on scheduled work. Bearer rotation
 // must not change the actor, the site, or the original grant's authority.
-pub(crate) async fn schedule_consent(actor: &Principal) -> Result<()> {
-    // The 0006 consent revision introduced both renewal and scheduled
-    // publication. Older grants may still publish directly until expiry.
-    if let Some(grant) = &actor.delegation
-        && !grant.current(actor).await?.renewable
-    {
-        return Err(denied());
-    }
-    Ok(())
-}
-
 pub(crate) async fn scheduled_principal(owner: Scope, site: Uuid, id: &str) -> Result<Principal> {
     if owner != Scope::Control && owner != Scope::Site(site) {
         return Err(denied());
@@ -1187,7 +1176,6 @@ pub(crate) async fn scheduled_principal(owner: Scope, site: Uuid, id: &str) -> R
         target: site,
     };
     let actor = Access::resolve(owner, proof).await?.actor;
-    schedule_consent(&actor).await?;
     super::authorize_site(&actor, site, SiteCapability::PublishContent).await?;
     Ok(actor)
 }

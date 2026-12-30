@@ -17,7 +17,7 @@ Built with Laravel Rust and PostgreSQL. Public content is generated incrementall
 - Switch between authorized sites from the sidebar. Choose a preset or a photo for your account. Site account pictures travel with site backups.
 - English and Persian administration, including right-to-left layouts.
 - Managed updates, site capture and independent restore, with retained-data removal and recovery tools.
-- Enable [opt-in OAuth connections](docs/operations.md#site-connections) for HTTP/OpenAPI and MCP. Connect a site or Control. Approve individual permissions or choose **Full access** for the signed-in account. Work with drafts, Media, Themes, publication, accounts and settings, or review an enrolled host task. See [#226](https://github.com/AChWorks/achrix/issues/226) for provider qualification.
+- Enable [opt-in OAuth connections](docs/operations.md#site-connections) for HTTP/OpenAPI and MCP. Connect a site or Control. Discover permitted operations and optionally enable HTTPS client metadata and attachment intake. Approve individual permissions or choose **Full access** for the signed-in account. Work with drafts, Media, Themes, publication, accounts and settings, or review an enrolled host task. See [#226](https://github.com/AChWorks/achrix/issues/226) for provider qualification.
 
 ## Quick start
 

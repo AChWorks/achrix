@@ -98,9 +98,6 @@ macro_rules! entrypoints {
                 self.handle(actor,site).await
             }
         })+
-        pub(crate) fn is_operation(name: &str) -> bool {
-            matches!(name, $(stringify!($op))|+)
-        }
         pub(crate) async fn panel(actor:&Principal,site:Uuid,name:&str,input:Value)->Result<Value>{
             match name{
                 $(stringify!($op)=>{
@@ -130,8 +127,7 @@ fn id(raw: &str) -> Result<String> {
         .to_string())
 }
 async fn authorize(actor: &Principal, site: Uuid) -> Result<()> {
-    accounts::admit_site_mutation(actor, site, SiteCapability::PublishContent).await?;
-    accounts::oauth::schedule_consent(actor).await
+    accounts::admit_site_mutation(actor, site, SiteCapability::PublishContent).await
 }
 
 async fn zone(conn: &db::Connection, site: &str) -> Result<String> {

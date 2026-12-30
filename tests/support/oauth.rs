@@ -55,21 +55,6 @@ fn renewal(token: &Token) -> Refresh {
 async fn verify_renewal(owner: &Principal, request: &Authorization) -> Result<()> {
     let scope = owner.scope();
     let conn = db::connection("control")?;
-    // A pre-migration code or pending consent has the column default false.
-    let old = approved(owner, request).await?;
-    let id = connections(owner).await?[0].id.clone();
-    db::query!(
-        conn,
-        "UPDATE oauth_connections SET renewable=DEFAULT WHERE id={id}::uuid"
-    )
-    .statement()
-    .await?;
-    let legacy = exchange(scope, &old).await?;
-    assert!(legacy.refresh_token.is_none());
-    assert_eq!(legacy.expires_in, 3600);
-    Access::authenticate(scope, Channel::Mcp, &legacy.access_token).await?;
-    disconnect(owner, id.parse().unwrap()).await?;
-
     let first = exchange(scope, &approved(owner, request).await?).await?;
     let id = connections(owner).await?[0].id.clone();
     let stale = Access::authenticate(scope, Channel::Mcp, &first.access_token).await?;

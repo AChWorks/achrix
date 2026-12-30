@@ -142,6 +142,12 @@ pub(super) struct HostRequest {
     pub(super) review_digest: Option<String>,
 }
 
+// Use the JSON Schema non-negative integer constraints for counts.
+// The Rust pointer-size format "uint" is unknown to MCP validators.
+fn count_schema(schema: &mut schemars::Schema) {
+    schema.remove("format");
+}
+
 #[derive(Deserialize, Serialize, schemars::JsonSchema)]
 pub(crate) struct HostReview {
     kind: String,
@@ -159,7 +165,9 @@ pub(crate) struct HostReview {
     previous_artifact: Option<String>,
     candidate_version: Option<String>,
     candidate_source: Option<String>,
+    #[schemars(transform = count_schema)]
     registered_sites: Option<usize>,
+    #[schemars(transform = count_schema)]
     pending_migrations: Option<usize>,
     #[schemars(with = "Option<String>")]
     source_installation: Option<Uuid>,

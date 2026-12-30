@@ -58,7 +58,7 @@ module.exports.narrow=async({request,argsFor,network,token,scope})=>{
   }
 }
 module.exports.consent=async({connect,page,button,request,argsFor})=>{
-  const token=await connect('api',false,'full',false,null,async()=>{
+  const token=await connect('api',false,'full',false,async()=>{
     const full=page.getByRole('checkbox',{name:'Full access',exact:true})
     assert.ok(await full.isChecked())
     await full.uncheck()

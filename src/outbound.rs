@@ -82,13 +82,6 @@ impl Purpose {
         self.policy()
             .is_ok_and(|policy| !matches!(policy.origins, Destinations::Disabled))
     }
-
-    /// Recheck operator policy without network access. Only fetch validates DNS.
-    pub(crate) fn allows(self, input: &str) -> bool {
-        self.policy()
-            .and_then(|policy| policy.origins.admit(input))
-            .is_ok()
-    }
 }
 
 fn https(input: &str) -> Result<Url> {

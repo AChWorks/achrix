@@ -81,7 +81,17 @@ printf '%s\n' '<!doctype html><html><body>public site A<script>document.body.dat
 printf '%s\n' '<!doctype html><html><body>public site B<script>document.body.dataset.fixture="b"</script></body></html>' >"$d/public-b/index.html"
 printf '%s\n' 'asset A' >"$d/public-a/asset.txt"
 printf '%s\n' 'asset B' >"$d/public-b/asset.txt"
-openssl req -x509 -newkey rsa:2048 -nodes -days 1 -subj /CN=localhost -addext 'subjectAltName=DNS:localhost,IP:127.0.0.1,IP:127.0.0.2,IP:127.0.0.3' -keyout "$d/key.pem" -out "$d/cert.pem" >/dev/null 2>&1
+if [[ "$mode" = connections ]]; then
+    # The CA and key never leave this private disposable directory.
+    openssl req -x509 -newkey rsa:2048 -nodes -days 1 -subj /CN=achrix-fixture-ca -addext 'basicConstraints=critical,CA:TRUE' -keyout "$d/ca.key" -out "$d/ca.pem" >/dev/null 2>&1
+    openssl req -new -newkey rsa:2048 -nodes -subj /CN=localhost -keyout "$d/key.pem" -out "$d/leaf.csr" >/dev/null 2>&1
+    printf '%s\n' 'basicConstraints=critical,CA:FALSE' 'subjectAltName=DNS:localhost,IP:127.0.0.1,IP:127.0.0.2,IP:127.0.0.3' >"$d/leaf.ext"
+    openssl x509 -req -days 1 -in "$d/leaf.csr" -CA "$d/ca.pem" -CAkey "$d/ca.key" -CAcreateserial -extfile "$d/leaf.ext" -out "$d/cert.pem" >/dev/null 2>&1
+    export SSL_CERT_FILE="$d/ca.pem"
+    export ACHRIX_FILE_HTTPS="$PUBLIC_URL" ACHRIX_CIMD_HTTPS="$PUBLIC_URL"
+else
+    openssl req -x509 -newkey rsa:2048 -nodes -days 1 -subj /CN=localhost -addext 'subjectAltName=DNS:localhost,IP:127.0.0.1,IP:127.0.0.2,IP:127.0.0.3' -keyout "$d/key.pem" -out "$d/cert.pem" >/dev/null 2>&1
+fi
 cat >"$d/Caddyfile" <<CADDY
 {
     admin off
@@ -182,6 +192,8 @@ http {
 }
 NGINX
 fi
+fixture_trust="$d/cert.pem"
+if [[ "$mode" = connections ]]; then fixture_trust="$d/ca.pem"; fi
 start_proxy() {
     if [[ "$proxy_profile" = caddy ]]; then
         XDG_CONFIG_HOME="$d/caddy-config" XDG_DATA_HOME="$d/caddy-data" caddy run --config "$d/Caddyfile" --adapter caddyfile >"$d/proxy.log" 2>&1 & proxy_pid=$!
@@ -189,7 +201,7 @@ start_proxy() {
         "$nginx" -p "$d/" -c "$d/nginx.conf" >"$d/proxy.log" 2>&1 & proxy_pid=$!
     fi
     for i in $(seq 1 30); do
-        if curl --noproxy '*' --cacert "$d/cert.pem" -fsS "$probe" >/dev/null 2>&1; then return; fi
+        if curl --noproxy '*' --cacert "$fixture_trust" -fsS "$probe" >/dev/null 2>&1; then return; fi
         if ! kill -0 "$proxy_pid" 2>/dev/null; then cat "$d/proxy.log" >&2; return 1; fi
         sleep 1
     done
@@ -200,7 +212,7 @@ echo "HTTPS management fixture proxy: $proxy_profile"
 if [[ "$mode" = connections ]]; then
     export ACHRIX_TEST_CERT_SPKI
     ACHRIX_TEST_CERT_SPKI="$(openssl x509 -in "$d/cert.pem" -pubkey -noout | openssl pkey -pubin -outform DER | openssl dgst -sha256 -binary | base64 -w0)"
-    NODE_EXTRA_CA_CERTS="$d/cert.pem" node tests/support/connections_browser.cjs
+    NODE_EXTRA_CA_CERTS="$d/ca.pem" node tests/support/connections_browser.cjs
     # An offline deadline must fire on restart, without any incoming request.
     stop_app
     [[ "$FIXTURE_PREFIX" =~ ^achrixt_[0-9a-f]{12}$ ]]

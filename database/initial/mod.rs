@@ -14,8 +14,10 @@ macro_rules! initial_kinds {
 mod accounts;
 mod catalog;
 mod editorial_media;
+mod oauth;
 mod ownership;
 mod publication;
+mod schedules;
 mod sessions;
 mod settings;
 mod shared_accounts;
@@ -30,6 +32,8 @@ pub(crate) async fn control(tx: &mut Transaction<'_>) -> Result<()> {
     accounts::initialize(tx).await?;
     sessions::initialize(tx).await?;
     shared_accounts::initialize(tx).await?;
+    oauth::initialize(tx).await?;
+    schedules::initialize(tx).await?;
     theme_previews::initialize(tx).await
 }
 

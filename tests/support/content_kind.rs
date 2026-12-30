@@ -221,6 +221,9 @@ async fn native_connections(
     let spec = app.get(format!("{base}/api/openapi.json")).await.json();
     let paths = spec["paths"].as_object().unwrap();
     assert!(paths.contains_key("/connection_capabilities"));
+    for name in ["media_upload_file", "theme_import_file", "theme_asset_file"] {
+        assert!(!paths.contains_key(&format!("/{name}")));
+    }
     for name in ["list", "zones", "timezone", "save", "cancel", "publish_now"] {
         assert!(paths.contains_key(&format!("/schedule_{name}")));
     }
