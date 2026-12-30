@@ -285,6 +285,13 @@ pub(super) fn schema(generator: &mut SchemaGenerator) -> Schema {
     schema
 }
 
+pub(crate) fn block_array(generator: &mut SchemaGenerator) -> Schema {
+    let mut schema = Vec::<Node>::json_schema(generator);
+    blocks(&mut schema);
+    schema.remove("minItems");
+    schema
+}
+
 fn children(schema: &mut Schema, allowed: &[&str], minimum: usize) {
     schema.insert("minItems".into(), json!(minimum));
     schema.get_mut("items").expect("Node array")["properties"] = json!({"type":{"enum":allowed}});

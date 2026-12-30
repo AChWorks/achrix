@@ -15,7 +15,11 @@ pub(crate) fn fold(name: &str) -> String {
 pub(crate) fn head_key(title: &str, route: &str, body: &str) -> String {
     // Never match across fields or unrelated paragraphs.
     let mut key = fold(title);
-    for line in std::iter::once(route).chain(body.lines()) {
+    let decoded = percent_encoding::percent_decode_str(route).decode_utf8_lossy();
+    for line in std::iter::once(route)
+        .chain((decoded != route).then_some(decoded.as_ref()))
+        .chain(body.lines())
+    {
         key.push('\n');
         key.push_str(&fold(line));
     }

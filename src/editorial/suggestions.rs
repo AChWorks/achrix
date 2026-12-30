@@ -27,6 +27,7 @@ pub(crate) struct Suggestion {
     title: String,
     active_title: Option<String>,
     active_route: Option<String>,
+    public_url: Option<String>,
 }
 impl Suggest {
     pub(crate) async fn run(self, a: SiteAccess<'_>) -> Result<Page<Suggestion>> {
@@ -57,10 +58,13 @@ impl Suggest {
                 ) m
                 WHERE NOT c.trashed AND c.id IS DISTINCT FROM {exclude}::uuid AND m.hits>0
             )
-            SELECT a.id::text AS id,a.kind,r.title,live.title AS active_title,p.active_route
+            SELECT a.id::text AS id,a.kind,r.title,live.title AS active_title,p.active_route,
+                (op.delta->>'origin')||p.active_route AS public_url
             FROM ranked a JOIN editorial_revisions r ON r.id=a.head_revision
             LEFT JOIN publication_content p ON p.content_id=a.id
             LEFT JOIN editorial_revisions live ON live.id=p.active_revision
+            LEFT JOIN publication_state s ON s.site_id=p.site_id
+            LEFT JOIN publication_operations op ON op.generation=s.active_generation AND op.state='confirmed'
             WHERE {after}::uuid IS NULL OR (a.full_title,a.title_hits,a.hits,a.id)<(
                 SELECT full_title,title_hits,hits,id FROM ranked WHERE id={after}::uuid)
             ORDER BY a.full_title DESC,a.title_hits DESC,a.hits DESC,a.id DESC LIMIT {fetch}").select_as().await?;

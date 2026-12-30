@@ -34,8 +34,11 @@ pub(crate) struct Exact {
 #[serde(deny_unknown_fields)]
 pub(crate) struct List {
     pub kind: Kind,
-    /// Omit for working copies of new, never-saved content.
+    /// Omit to list this writer's own copies of this kind across documents.
     pub content_id: Option<String>,
+    /// Select only copies that have no saved base revision.
+    #[serde(default)]
+    pub new_only: bool,
     pub after: Option<String>,
     pub size: Option<i64>,
 }
@@ -54,6 +57,7 @@ pub(crate) async fn list(actor: &Principal, site: Uuid, input: List) -> Result<P
     let key = accounts::site_actor_key(actor);
     let kind = input.kind.as_str();
     let content = input.content_id.as_deref().map(uuid).transpose()?;
+    let new_only = input.new_only;
     let after = input.after.as_deref().map(uuid).transpose()?;
     let size = input.size.unwrap_or(25);
     let fetch = store::page_fetch(size)?;
@@ -61,7 +65,7 @@ pub(crate) async fn list(actor: &Principal, site: Uuid, input: List) -> Result<P
         let rows=db::query!(conn,r#"SELECT id::text AS id,snapshot->'draft'->>'title' AS title,
             to_char(saved_at AT TIME ZONE 'UTC','YYYY-MM-DD"T"HH24:MI:SS.US"Z"') AS saved_at
             FROM editorial_recoveries WHERE actor_key={key} AND kind={kind}
-            AND (content_id={content}::uuid OR ({content}::uuid IS NULL AND base_revision IS NULL))
+            AND ({content}::uuid IS NULL OR content_id={content}::uuid) AND (NOT {new_only} OR base_revision IS NULL)
             AND ({after}::uuid IS NULL OR (saved_at,id)<(SELECT saved_at,id FROM editorial_recoveries
                 WHERE id={after}::uuid AND actor_key={key}))
             ORDER BY saved_at DESC,id DESC LIMIT {fetch}"#).select_as().await?;
@@ -90,7 +94,9 @@ pub(crate) async fn write(actor: &Principal, site: Uuid, input: Write) -> Result
     let key = accounts::site_actor_key(actor);
     let id = uuid(&input.id)?;
     let previous = input.previous_id.as_deref().map(uuid).transpose()?;
-    let draft = &input.snapshot.draft;
+    let mut snapshot = input.snapshot;
+    store::blocks::canonicalize(&mut snapshot.draft.document)?;
+    let draft = &snapshot.draft;
     let content = uuid(&draft.content_id)?;
     let base = draft.expected_head.as_deref().map(uuid).transpose()?;
     let kind = draft.kind.as_str();
@@ -100,13 +106,19 @@ pub(crate) async fn write(actor: &Principal, site: Uuid, input: Write) -> Result
     // Titles, routes and language may still be incomplete. Never pass
     // unvalidated editor nodes to another session or grant Media access.
     Document::parse(draft.schema_version, &draft.document).map_err(|e| invalid(&e.to_string()))?;
-    let snapshot = serde_json::to_value(input.snapshot)?;
+    let snapshot = serde_json::to_value(snapshot)?;
     let conn = accounts::site_connection(site).await?;
     conn.transaction(async |_,tx|{
         accounts::admit_site_mutation(actor,site,EditDraft).await?;
         if let Some(matches)=db::query!(tx,"SELECT snapshot={snapshot}::jsonb AND previous_id IS NOT DISTINCT FROM {previous}::uuid FROM editorial_recoveries WHERE actor_key={key} AND id={id}::uuid").scalar::<bool>().await?{
             if !matches{return Err(laravel::abort(409))}
             return Ok(Changed{id})
+        }
+        // A replacement needs its predecessor to exist. Only first writes
+        // need a retained identity after discard. Never keep the retired body.
+        if previous.is_none() && db::query!(tx,"INSERT INTO editorial_recovery_starts(actor_key,id)
+            VALUES({key},{id}::uuid) ON CONFLICT DO NOTHING RETURNING true").scalar::<bool>().await?!=Some(true){
+            return Err(laravel::abort(409))
         }
         if let Some(prev)=&previous{
             db::query!(tx,"DELETE FROM editorial_recoveries WHERE actor_key={key} AND id={prev}::uuid AND content_id={content}::uuid AND kind={kind} RETURNING true").scalar::<bool>().await?.ok_or_else(||laravel::abort(409))?;

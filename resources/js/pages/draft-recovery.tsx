@@ -25,13 +25,13 @@ export function useDraftRecovery(ctx:Workspace,t:Translate,draft:Draft,routeEdit
   latest.current={dirty,blocked,draft}
   const context=useRef(ctx)
   context.current=ctx
-  const key=JSON.stringify([ctx.site,ctx.actor_key,content,draft.kind])
+  const key=JSON.stringify([ctx.site,ctx.actor_key,content,draft.kind,ctx.can_read])
   const active=useRef(key)
   active.current=key
   function fail(e:unknown){if(alive.current)setError(failureMessage(e,'copy_unavailable'))}
   async function load(after?:string){
     try{
-      const rows=await request<Listing>(action(ctx,'recovery-list'),ctx,{kind:draft.kind,content_id:content,after})
+      const rows=await request<Listing>(action(ctx,'recovery-list'),ctx,{kind:draft.kind,content_id:content,new_only:!content&&ctx.can_read,after})
       if(alive.current&&active.current===key){
         setList(old=>after&&old?{items:[...old.items,...rows.items],next:rows.next}:rows)
         setError('')
@@ -110,7 +110,7 @@ export function useDraftRecovery(ctx:Workspace,t:Translate,draft:Draft,routeEdit
     try{
       const value=await request<Snapshot>(action(ctx,'recovery-open'),ctx,{id:row.id})
       if(!alive.current||active.current!==key||latest.current.dirty||latest.current.blocked||latest.current.draft!==draft)return
-      if(value.draft.kind!==draft.kind||(content?value.draft.content_id!==content:!!value.draft.expected_head))throw Error('unexpected_copy')
+      if(value.draft.kind!==draft.kind||(content?value.draft.content_id!==content:ctx.can_read&&!!value.draft.expected_head))throw Error('unexpected_copy')
       current.current={...channel(),id:row.id}
       apply(value)
       setError('')

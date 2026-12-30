@@ -17,6 +17,14 @@ pub(super) async fn initialize(tx: &mut Transaction<'_>) -> laravel::Result<()> 
         );
     ")).statement().await?;
     tx.query(r"
+        CREATE TABLE editorial_recovery_starts (
+            site_id uuid NOT NULL DEFAULT public.achrix_current_site() REFERENCES public.site_enrollments(site_id),
+            actor_key text NOT NULL,
+            id uuid NOT NULL,
+            PRIMARY KEY(site_id,actor_key,id)
+        )
+    ").statement().await?;
+    tx.query(r"
         CREATE TABLE editorial_recoveries (
             site_id uuid NOT NULL DEFAULT public.achrix_current_site() REFERENCES public.site_enrollments(site_id),
             actor_key text NOT NULL,

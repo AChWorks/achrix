@@ -1631,6 +1631,18 @@ async function checkEditorialRoles(context,address,editorial,users) {
         await save.focus();
         await save.press("Enter");
         await page.getByRole("status").filter({hasText:"Draft revision saved."}).waitFor();
+        await doc.fill("Resume a draft-only private copy");
+        await page.getByText("Private recovery copy saved",{exact:true}).waitFor();
+        page.once("dialog",dialog=>dialog.accept());
+        await page.reload();
+        await page.getByRole("button",{name:"Recover",exact:true}).first().click();
+        await page.getByText("Private recovery copy saved",{exact:true}).waitFor();
+        check((await doc.innerText()).includes("Resume a draft-only private copy"),"Recovered own edit with a saved base");
+        const committed=page.waitForResponse(r=>new URL(r.url()).searchParams.get("action")==="content-save");
+        await save.click();
+        const response=await committed;
+        check(JSON.parse(response.request().postDataJSON().draft_json).expected_head,"Expected head preserved during private recovery");
+        await page.getByRole("status").filter({hasText:"Draft revision saved."}).waitFor();
         check(await link("Preview").count()===0,"Draft-only member has no read/preview grant");
         check(await page.getByRole("button",{name:"Publish",exact:true}).count()===0,"Draft-only member has no publication grant");
         await link("Back to content").click();

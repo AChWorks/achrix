@@ -6,11 +6,10 @@ import type {Draft} from '../pages/Editorial'
 import {action,address,failureMessage,request,known,type Workspace} from '../workspace'
 import type {Translate} from '../language'
 import {inputClass,secondary} from './admin'
-import {publicUrl} from './content-state'
 
 type Page<T>={items:T[];next:string|null}
 type Block={block_id:string;revision_id:string;label:string;snapshot:JSONContent[]}
-type Hit={id:string;kind:string;title:string;active_title:string|null;active_route:string|null}
+type Hit={id:string;kind:string;title:string;active_title:string|null;active_route:string|null;public_url:string|null}
 type Keep={block_id:string;revision_id:string;expected_revision:string|null;label:string;content_id:string;source_revision:string;index:number}
 type Props={ctx:Workspace;t:Translate;draft:Draft;clean:string|null;editable:boolean;replace:(document:JSONContent)=>void}
 function insert(nodes:JSONContent[]){
@@ -105,7 +104,7 @@ export default function EditorTools({ctx,t,draft,clean,editable,replace}:Props){
       </div>
       {hits?.items.map(item=><div key={item.id} className="my-2 flex flex-wrap gap-2">
         <Link className="admin-text-link break-words" href={address(ctx,{view:item.kind==='post'?'posts':'pages',content:item.id})}><bdi>{item.title}</bdi></Link>
-        {editable&&item.active_title&&item.active_route&&<button className={secondary} type="button" onClick={()=>insert([{type:'paragraph',content:[{type:'text',text:item.active_title!,marks:[{type:'link',attrs:{href:publicUrl(ctx.public_address,item.active_route!)}}]}]}])}>{t('insert_link')} <bdi>{item.active_route}</bdi></button>}
+        {editable&&item.active_title&&item.public_url&&<button className={secondary} type="button" onClick={()=>insert([{type:'paragraph',content:[{type:'text',text:item.active_title!,marks:[{type:'link',attrs:{href:item.public_url!}}]}]}])}>{t('insert_link')} <bdi>{item.active_route}</bdi></button>}
       </div>)}
       {hits&&!hits.items.length&&<p>{t('reuse_empty')}</p>}
       {hits?.next&&<button type="button" className={secondary} disabled={busy} onClick={()=>void find(hits.next!)}>{t('next_page')}</button>}

@@ -23,6 +23,23 @@ fn children(doc: &Value) -> Result<&[Value]> {
         .ok_or_else(|| invalid("unsupported_document_structure"))
 }
 
+/// Normalize identities once, before digesting, validating or indexing the
+/// document. Never rewrite titles, routes or any other author-entered text.
+pub(crate) fn canonicalize(node: &mut Value) -> Result<()> {
+    if node["type"] == "sharedBlock" {
+        for field in ["blockId", "revisionId"] {
+            let id = uuid(node["attrs"][field].as_str().unwrap_or_default())?;
+            node["attrs"][field] = Value::String(id);
+        }
+    }
+    if let Some(children) = node.get_mut("content").and_then(Value::as_array_mut) {
+        for child in children {
+            canonicalize(child)?;
+        }
+    }
+    Ok(())
+}
+
 fn links(node: &Value, found: &mut Vec<Value>) -> Result<()> {
     if node["type"] == "sharedBlock" {
         let attrs = &node["attrs"];
@@ -68,6 +85,7 @@ pub(crate) struct Block {
     block_id: String,
     revision_id: String,
     label: String,
+    #[schemars(schema_with = "crate::editorial::document::block_array")]
     snapshot: Value,
 }
 impl List {
@@ -132,12 +150,10 @@ impl Keep {
                 AND source_id={source}::uuid AND source_index={index} AND actor_key={key}
                 FROM editorial_blocks WHERE block_id={block}::uuid AND revision_id={revision}::uuid").scalar::<bool>().await?;
             if same==Some(false){return Err(laravel::abort(409))}
-            if same.is_none(){
-                if previous.as_ref()==Some(&revision) || db::query!(tx,"INSERT INTO editorial_blocks(block_id,revision_id,parent_id,label,source_id,source_index,snapshot,actor_key)
+            if same.is_none() && (previous.as_ref()==Some(&revision) || db::query!(tx,"INSERT INTO editorial_blocks(block_id,revision_id,parent_id,label,source_id,source_index,snapshot,actor_key)
                     SELECT {block}::uuid,{revision}::uuid,{previous}::uuid,{label},{source}::uuid,{index},{snapshot}::jsonb,{key}
                     WHERE {previous}::uuid IS NULL OR EXISTS(SELECT 1 FROM editorial_blocks WHERE block_id={block}::uuid AND revision_id={previous}::uuid)
-                    ON CONFLICT DO NOTHING RETURNING true").scalar::<bool>().await?!=Some(true){return Err(laravel::abort(409))}
-            }
+                    ON CONFLICT DO NOTHING RETURNING true").scalar::<bool>().await?!=Some(true)){return Err(laravel::abort(409))}
             Ok(Block{block_id:block,revision_id:revision,label:label.to_owned(),snapshot})
         }).await
     }
@@ -192,6 +208,7 @@ pub(crate) struct Patch {
     index: usize,
     remove: usize,
     /// Replacement blocks in draft_save document.content format. Empty deletes the range.
+    #[schemars(schema_with = "crate::editorial::document::block_array")]
     insert: Vec<Value>,
 }
 impl Patch {

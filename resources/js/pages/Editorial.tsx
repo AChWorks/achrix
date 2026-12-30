@@ -188,6 +188,7 @@ function Editor({p,t}:RequestProps){
   const copies=useDraftRecovery(ctx,t,draft,routeEdited,!trashed&&ctx.can_edit&&!historical&&!invalid,dirty,
     busy||!!pending||publishing||!!unsent||!!upload||!!retry,confirmed?draft.content_id:null,({draft:copy,route_edited})=>{
       setDraft({...copy,operation_id:''})
+      if(!ctx.can_read)setConfirmed(copy.expected_head)
       setRouteEdited(route_edited)
       setDirty(true)
       setEditorGeneration(v=>v+1)
@@ -385,7 +386,7 @@ function Editor({p,t}:RequestProps){
   const selectionAlreadySaved=!!publication?.intended_revision&&publication.intended_revision!==publication.active_revision
   const publishLabel=publication?.active_revision?'editor_update':'editor_publish'
   const reviewLink=address(ctx,{view:'publication',content:draft.content_id,revision:publication?.intended_revision||confirmed})
-  const newerHead=!!currentObservation&&!!confirmed&&currentObservation.head_revision!==draft.expected_head
+  const newerHead=ctx.can_read&&!!currentObservation&&!!confirmed&&currentObservation.head_revision!==draft.expected_head
   const stateLabel=trashed?'content_trash':historical?'saved_revision':!confirmed?'editor_new_draft':publication?.active_revision===confirmed?'published':'editor_saved_draft'
   const suggestedSlug=suggestSlug(draft.title)
   return <div className="space-y-4">
@@ -490,9 +491,9 @@ function Editor({p,t}:RequestProps){
           value={draft.terms??[]} change={terms=>change('terms',terms)}/>}
         <LanguageField locale={p.locale} t={t} value={draft.language} disabled={!editable} change={value=>change('language',value)}/>
         <div className="space-y-1 text-sm"><label htmlFor="editorial-content-direction">{t('content_direction')}</label><select id="editorial-content-direction" className={input} value={draft.direction} disabled={!editable} onChange={e=>change('direction',e.target.value as Draft['direction'])}><option value="auto">{t('direction_auto')}</option><option value="ltr">{t('settings_ltr')}</option><option value="rtl">{t('settings_rtl')}</option></select></div>
+        {ctx.can_read&&!invalid&&!trashed&&<Suspense fallback={null}><EditorTools ctx={ctx} t={t} draft={draft} clean={dirty?null:confirmed} editable={editable} replace={replaceDocument}/></Suspense>}
         {confirmed&&<details className="admin-advanced space-y-3" open={locked||undefined}><summary className="cursor-pointer font-semibold">{t('editor_advanced')}</summary>
           <p className="admin-muted break-all text-xs">{t('saved_revision')} · <bdi>{confirmed}</bdi></p>
-          {ctx.can_read&&!invalid&&!trashed&&<Suspense fallback={null}><EditorTools ctx={ctx} t={t} draft={draft} clean={dirty?null:confirmed} editable={editable} replace={replaceDocument}/></Suspense>}
           {ctx.can_read&&<section className="space-y-2"><h2 className="text-sm font-semibold">{t('editing_lock')}</h2><p className="text-sm">{t(!currentObservation?'editor_observation_unknown':lock?(locked?'document_locked':'own_lock'):'document_unlocked')}</p>{lock&&<p className="break-all text-xs"><bdi>{lock.actor_key}</bdi> · <bdi>{lock.acquired_at}</bdi></p>}<div className="flex flex-wrap gap-2">{!newerHead&&<button type="button" className={secondary} disabled={busy||!!pending||publishing} onClick={()=>void inspectCurrent()}>{t('compare_current')}</button>}{ctx.can_edit&&(!lock||!locked||ctx.can_publish)&&<button type="button" className={secondary} disabled={busy||!!pending||publishing} onClick={()=>{if(!locked||window.confirm(t('recover_lock_confirm')))void changeLock(!lock)}}>{t(lock?'unlock_document':'lock_document')}</button>}</div></section>}
           {ctx.can_publish&&!trashed&&!invalid&&<section className="space-y-2 border-t border-slate-200 pt-3"><h2 className="text-sm font-semibold">{t('publication')}</h2><Intent p={p} t={t} content={draft.content_id} revision={confirmed} changed={acceptObservation} disabled={busy||!!pending||publishing}/></section>}
         </details>}

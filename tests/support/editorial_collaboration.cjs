@@ -5,7 +5,7 @@ const {randomUUID}=require('node:crypto')
 module.exports=async({call,http,draft,admin,request,argsFor,page,base,selected,button})=>{
   const id=randomUUID()
   const target={content_id:id}
-  const original={...draft,...target,operation_id:randomUUID(),route:'/note-'+id,
+  const original={...draft,...target,operation_id:randomUUID(),route:'/note-'+id+'/خوشه‌بندی',
     title:'Notes '+id,document:{type:'doc',content:[
       {type:'paragraph',content:[{type:'text',text:'كتاب‌هاي فارسی '},
         {type:'text',text:'Key',marks:[{type:'bold'}]},{type:'text',text:'Stone_7%'}]}
@@ -14,6 +14,10 @@ module.exports=async({call,http,draft,admin,request,argsFor,page,base,selected,b
   const search=async(transport,search)=>(await transport('content_list',{kind:'post',search})).items.some(item=>item.id===id)
   assert.ok(await search(http,original.title))
   assert.ok(await search(call,original.route))
+  for(const term of ['خوشه‌بندی',encodeURIComponent('خوشه‌بندی')]){
+    assert.ok(await search(http,term))
+    assert.ok((await call('content_suggest',{query:term})).items.some(r=>r.id===id))
+  }
   const hits=await Promise.all([search(call,'کتاب‌های فارسی'),search(http,'keystone_7%'),search(call,'KeyStoneX7%'),search(http,'bold')])
   const edits=['MCP','HTTP'].map(title=>({...original,title,expected_head:first.revision_id,operation_id:randomUUID(),document:{type:'doc',content:[{type:'paragraph'}]}}))
   const writers=[call,http]
@@ -45,6 +49,18 @@ module.exports=async({call,http,draft,admin,request,argsFor,page,base,selected,b
   assert.deepEqual((await http('draft_recoveries',filter)).items,[])
   assert.deepEqual((await admin('recovery-list',filter)).items,[])
   assert.equal((await request('draft_recovery_open',argsFor({id:save.id}))).status,404)
+  const start={...save,id:randomUUID()}
+  await http('draft_recovery_save',start)
+  const latest={...start,id:randomUUID(),previous_id:start.id}
+  await http('draft_recovery_save',latest)
+  assert.equal((await request('draft_recovery_save',argsFor(start))).status,409)
+  assert.deepEqual((await http('draft_recoveries',filter)).items.map(r=>r.id),[latest.id])
+  await http('draft_recovery_discard',{id:latest.id})
+  const discarded={...save,id:randomUUID()}
+  await http('draft_recovery_save',discarded)
+  await http('draft_recovery_discard',{id:discarded.id})
+  assert.equal((await request('draft_recovery_save',argsFor(discarded))).status,409)
+  assert.deepEqual((await http('draft_recoveries',filter)).items,[])
   const next={...save,id:randomUUID(),previous_id:save.id}
   await call('draft_recovery_save',next)
   await call('draft_recovery_discard',{id:save.id})
@@ -57,7 +73,8 @@ module.exports=async({call,http,draft,admin,request,argsFor,page,base,selected,b
   assert.deepEqual(await http('block_save',keep),block)
   assert.deepEqual((await call('block_list',{block_id:keep.block_id})).items,[block])
   const linked={type:'sharedBlock',attrs:{blockId:block.block_id,revisionId:block.revision_id},content:block.snapshot}
-  const patch={...target,index:1,remove:0,insert:[linked],operation_id:randomUUID(),expected_head:head}
+  const upper={...linked,attrs:{blockId:block.block_id.toUpperCase(),revisionId:block.revision_id.toUpperCase()}}
+  const patch={...target,index:1,remove:0,insert:[upper],operation_id:randomUUID(),expected_head:head}
   const patched=await call('content_patch',patch)
   assert.equal(patched.status,'saved')
   assert.equal((await call('content_patch',patch)).status,'replayed')
@@ -76,6 +93,44 @@ module.exports=async({call,http,draft,admin,request,argsFor,page,base,selected,b
   assert.deepEqual((await call('content_open',target)).document.content[1],linked)
   assert.equal((await call('content_observation',target)).publication.active_revision,null)
   console.log('PASS: writer-scoped snapshots, draft-only linked blocks, compare, patch replay, body search and stale-head rejection')
+  const label='Link-'+randomUUID()
+  const publicCopy={...original,content_id:randomUUID(),operation_id:randomUUID(),title:label,route:'/guide-'+randomUUID()}
+  const pub=await http('draft_save',{draft:publicCopy})
+  const selection={content_id:publicCopy.content_id,revision_id:pub.receipt.revision_id}
+  const published=await http('content_publish',{...selection,conditions:await http('content_publish_review',selection),operation_id:randomUUID()})
+  assert.equal(published.state,'confirmed')
+  const rename={...publicCopy,operation_id:randomUUID(),expected_head:selection.revision_id,title:label+' pending',route:publicCopy.route+'-new'}
+  await call('draft_save',{draft:rename})
+  const suggested=(await call('content_suggest',{query:label})).items.find(r=>r.id===publicCopy.content_id)
+  assert.equal(suggested.public_url,published.public_url)
+  assert.equal(suggested.active_title,label)
+  assert.equal(suggested.title,rename.title)
+  for(const view of ['posts','pages']){
+    const first=await page.context().newPage()
+    first.setDefaultTimeout(10000)
+    first.on('dialog',d=>d.accept())
+    try{
+      await first.goto(base+'?view='+view+selected+'&new=1&lang=en')
+      const editable=first.locator('.editorial-document')
+      await editable.waitFor()
+      const saveCalls=[]
+      first.on('request',r=>{if(new URL(r.url()).searchParams.get('action')==='content-save')saveCalls.push(r)})
+      await first.getByText('Reusable blocks',{exact:true}).click()
+      const row=first.locator('div.my-2').filter({has:first.getByText(keep.label,{exact:true})}).last()
+      await row.getByRole('button',{name:'Insert linked',exact:true}).click()
+      await editable.locator('.editorial-shared').waitFor()
+      await first.getByText('Related content and links',{exact:true}).click()
+      await first.getByLabel('Search title, address or text',{exact:true}).fill(label)
+      await first.getByRole('button',{name:'Search',exact:true}).click()
+      await first.getByRole('button',{name:new RegExp(publicCopy.route)}).click()
+      const inserted=editable.locator('a').filter({hasText:label})
+      await inserted.waitFor()
+      assert.equal(await inserted.getAttribute('href'),published.public_url)
+      assert.equal(await inserted.innerText(),label)
+      assert.equal(saveCalls.length,0)
+    }finally{await first.close()}
+  }
+  console.log('PASS: new posts and pages use linked blocks and confirmed published addresses before any revision')
   const url=base+'?view=posts'+selected+'&content='+id+'&lang=en'
   const go=()=>page.goto(url)
   const title=page.locator('#titleinput')
