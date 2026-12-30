@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MPL-2.0
-//! Clean same-format image representations. The original is never changed.
+//! Clean public image representations. The original is never changed.
 //! Keep meaningful numeric color signals, not arbitrary source metadata.
 use image::{DynamicImage, ImageDecoder, ImageEncoder, ImageReader, metadata::Orientation};
 use moxcms::{
@@ -14,28 +14,51 @@ use std::{
     sync::Arc,
 };
 
+mod modern;
+mod responsive;
+pub use modern::is_avif;
+pub use responsive::{Variant, variants};
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Format {
     Png,
     Jpeg,
+    Webp,
+    Avif,
+    Svg,
 }
 impl Format {
+    pub fn fallback(self) -> Self {
+        match self {
+            Self::Webp | Self::Avif => Self::Png,
+            other => other,
+        }
+    }
     pub fn from_name(name: &str) -> Option<Self> {
         match name {
             "png" => Some(Self::Png),
             "jpeg" => Some(Self::Jpeg),
+            "webp" => Some(Self::Webp),
+            "avif" => Some(Self::Avif),
+            "svg" => Some(Self::Svg),
             _ => None,
         }
     }
     pub fn name(self) -> &'static str {
         match self {
             Self::Png => "png",
+            Self::Webp => "webp",
+            Self::Avif => "avif",
+            Self::Svg => "svg",
             Self::Jpeg => "jpeg",
         }
     }
     pub fn mime(self) -> &'static str {
         match self {
             Self::Png => "image/png",
+            Self::Webp => "image/webp",
+            Self::Avif => "image/avif",
+            Self::Svg => "image/svg+xml",
             Self::Jpeg => "image/jpeg",
         }
     }
@@ -51,13 +74,18 @@ pub fn recognize(path: &Path) -> R<Format> {
     match reader.format() {
         Some(image::ImageFormat::Png) => Ok(Format::Png),
         Some(image::ImageFormat::Jpeg) => Ok(Format::Jpeg),
-        _ => Err("unrecognized PNG/JPEG source".into()),
+        Some(image::ImageFormat::WebP) => Ok(Format::Webp),
+        _ if is_avif(File::open(path)?) => Ok(Format::Avif),
+        _ if super::vector::recognize(path) => Ok(Format::Svg),
+        _ => Err("unrecognized image source".into()),
     }
 }
 pub fn clean(source: &Path, destination: &Path, format: Format) -> R<ImageInfo> {
     match format {
         Format::Jpeg => jpeg(source, destination),
         Format::Png => png(source, destination),
+        Format::Webp | Format::Avif => modern::clean(source, destination, format),
+        Format::Svg => super::vector::clean(source, destination),
     }
 }
 
