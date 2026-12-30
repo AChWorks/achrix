@@ -3905,6 +3905,10 @@ async fn postgres_transfer_source() -> Result<()> {
     let settings = settings.json();
     let mut value = settings["settings"].clone();
     value["title"] = json!("Transfer active site");
+    value["redirects"] = json!([
+        {"source":"/sibling/old","target":"/transfer-active"},
+        {"source":"/legacy-transfer","target":"/transfer-active"}
+    ]);
     value["discovery"]["noindex"] = json!(false);
     let active_settings = Uuid::new_v4();
     editorial_action(&app,A,&signed,"public-settings-save",json!({"revision_id":active_settings,"expected_head":settings["head_revision"],"settings":value})).await.assert_ok();
@@ -4281,6 +4285,16 @@ async fn postgres_transferred_site() -> Result<()> {
             "https://transfer.example.test/relocated/transfer-active".into()
         )
     );
+    assert_eq!(
+        tree.retained_artifact(generation, "/relocated/sibling/old")?,
+        app::publication::tree::RetainedArtifact::Gone
+    );
+    assert_eq!(
+        tree.retained_artifact(generation, "/relocated/legacy-transfer")?,
+        app::publication::tree::RetainedArtifact::Redirect(
+            "https://transfer.example.test/relocated/transfer-active".into()
+        )
+    );
     let sitemap = std::fs::read_to_string(tree.artifact_path(
         generation,
         "/relocated/sitemap.xml",
@@ -4291,6 +4305,13 @@ async fn postgres_transferred_site() -> Result<()> {
     if let Some(public) = publication_http::PublicHttp::start(
         &PathBuf::from(std::env::var("CAPTURE_PROOF").unwrap()).join("destination/publication"),
     ) {
+        for query in ["q=Transfer+active+article", "feed=rss"] {
+            let response = public.request(&format!("/relocated/?{query}"), &[]);
+            assert_eq!(response.status, 200);
+            let body = String::from_utf8(response.body).unwrap();
+            assert!(body.contains("/relocated/transfer-active"));
+            assert!(!body.contains("/transfer-draft") && !body.contains("a.example.test"));
+        }
         let active = public.request("/relocated/transfer-active", &[]);
         assert_eq!(active.status, 200);
         assert!(String::from_utf8_lossy(&active.body).contains("Transfer active article"));

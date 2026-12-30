@@ -175,8 +175,14 @@ pub(super) async fn project(
             }
             Ok(())
         });
-        if same && !rebuilding && claim.is_err() {
-            retire(plan, source)?;
+        if same && claim.is_err() {
+            if rebuilding {
+                // A transferred generation has no local base. Only the
+                // confirmed prior rule may leave a non-serving tombstone.
+                plan.record(source, OWNER.into(), Artifact::Gone)?;
+            } else {
+                retire(plan, source)?;
+            }
             continue;
         }
         claim?;
