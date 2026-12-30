@@ -394,6 +394,26 @@ fn describe(tool: &mut rmcp::model::Tool, effect: Effect, required: &str) {
     );
 }
 
+type HttpOperation =
+    for<'a> fn(
+        &'a [u8],
+        &'a Access,
+    ) -> std::pin::Pin<Box<dyn Future<Output = Result<Response>> + Send + 'a>>;
+
+fn operation_schema<I: JsonSchema, O: JsonSchema>(
+    generator: &mut schemars::SchemaGenerator,
+    name: &str,
+    description: &str,
+    required: &str,
+) -> Value {
+    json!({"post":{
+        "operationId":name,"summary":description,"security":[{"oauth":required.split_ascii_whitespace().collect::<Vec<_>>()}],
+        "requestBody":{"required":true,"content":{"application/json":{"schema":generator.subschema_for::<I>()}}},
+        "responses":{"200":{"description":"Operation result","content":{"application/json":{"schema":generator.subschema_for::<O>()}}},
+        "default":{"description":"Request rejected or unavailable","content":{"application/json":{"schema":{"type":"object","required":["error"],"properties":{"error":{"type":"string"},"hint":{"type":"string"}}}}}}}
+    }})
+}
+
 // Keep tool signatures, HTTP dispatch and OpenAPI on one set of operation types.
 macro_rules! surface {
     ($bridge:ident,$call:ident,$paths:ident; $($name:ident($input:ty) -> $output:ty, $required:literal, $effect:ident, $description:literal;)+)=>{
@@ -433,13 +453,15 @@ macro_rules! surface {
             )+
         }
         async fn $call(name:&str,body:&[u8],access:&Access)->Result<Response>{
-            match name{
-                $(stringify!($name)=>{
+            // Allocate only the selected future, independent of catalog size.
+            let handler: HttpOperation = match name{
+                $(stringify!($name)=>|body,access|Box::pin(async move {
                     let input=serde_json::from_slice::<$input>(body).map_err(|_|laravel::abort(400))?;
                     Ok(Response::new(Json(input.execute(access).await?)))
-                })+
-                _=>Err(laravel::abort(404))
-            }
+                }),)+
+                _=>return Err(laravel::abort(404))
+            };
+            handler(body,access).await
         }
         fn $paths()->(Value,Value){
             // OpenAPI references resolve against the entire document. MCP
@@ -449,12 +471,7 @@ macro_rules! surface {
                 s.definitions_path="/components/schemas".into();
             }).into_generator();
             let mut paths=json!({});
-            $(if $bridge::catalog().has_route(stringify!($name)) { paths[concat!("/",stringify!($name))]=json!({"post":{
-                "operationId":stringify!($name),"summary":$description,"security":[{"oauth":$required.split_ascii_whitespace().collect::<Vec<_>>()}],
-                "requestBody":{"required":true,"content":{"application/json":{"schema":generator.subschema_for::<$input>()}}},
-                "responses":{"200":{"description":"Operation result","content":{"application/json":{"schema":generator.subschema_for::<$output>()}}},
-                "default":{"description":"Request rejected or unavailable","content":{"application/json":{"schema":{"type":"object","required":["error"],"properties":{"error":{"type":"string"},"hint":{"type":"string"}}}}}}}
-            }}); })+
+            $(if $bridge::catalog().has_route(stringify!($name)) { paths[concat!("/",stringify!($name))]=operation_schema::<$input,$output>(&mut generator,stringify!($name),$description,$required); })+
             (paths,Value::Object(generator.take_definitions(true)))
         }
     }
