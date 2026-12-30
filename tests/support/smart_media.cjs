@@ -116,6 +116,15 @@ module.exports=async({page,browser,base,network,site_id,call,http,request,argsFo
     const unavailable=await upload('svg',dependent)
     assert.equal(unavailable.item.processing_error,'media_svg_unavailable')
     assert.deepEqual(unavailable.item.outputs,[])
+    const paint=svg(`<defs><linearGradient id="g"><stop stop-color="blue"/></linearGradient></defs>
+      <style>rect[fill="url('#g')"]{fill:red}</style><rect fill="url('#g')" width="10" height="10"/>`)
+    const colored=await upload('svg',paint)
+    assert.deepEqual(await pixel(paint),[255,0,0,255])
+    assert.deepEqual(await pixel((await call('media_image',colored.ref)).base64),await pixel(paint))
+    const styled=svg('<style>rect[style="opacity:1/*notes*/"]{fill:red}</style>'+
+      '<rect style="opacity:1/*notes*/" width="10" height="10"/>')
+    assert.deepEqual(await pixel(styled),[255,0,0,255])
+    assert.equal((await upload('svg',styled)).item.processing_error,'media_svg_unavailable')
     console.log('PASS: SVG selector fidelity and metadata privacy in Chromium')
   }finally{await sample.close()}
   for(const body of ['<animate attributeName="x"/>','<use href="external.svg#x"/>']){

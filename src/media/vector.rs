@@ -125,9 +125,14 @@ fn local_style(
                     if !fragment(&target) {
                         return Err(UNSAFE.into());
                     }
-                    output.push_str(&format!(r#"url("{target}")"#));
-                    css = &css[parser.position().byte_index()..];
-                    continue;
+                    // Exact CSS attribute selectors can depend on the original
+                    // quote style and spacing. Rewrite only to redact comments.
+                    let (raw, rest) = css.split_at(parser.position().byte_index());
+                    if raw.contains("/*") {
+                        output.push_str(&format!(r#"url("{target}")"#));
+                        css = rest;
+                        continue;
+                    }
                 }
                 "attr" | "has" => *references_attributes = true,
                 "src" | "image" | "image-set" | "-webkit-image-set" | "expression" | "paint" => {
@@ -164,6 +169,9 @@ fn presentation(name: &str) -> bool {
 fn escape(s: &str, out: &mut String) {
     for c in s.chars() {
         match c {
+            '\t' => out.push_str("&#9;"),
+            '\n' => out.push_str("&#10;"),
+            '\r' => out.push_str("&#13;"),
             '&' => out.push_str("&amp;"),
             '<' => out.push_str("&lt;"),
             '>' => out.push_str("&gt;"),
@@ -302,10 +310,9 @@ fn sanitized(data: &str) -> Result<(String, ImageInfo)> {
                 out.push_str(name);
                 out.push_str("=\"");
                 if presentation(&normalized) {
-                    escape(
-                        &local_style(value, &mut references_attributes, &private_names)?,
-                        &mut out,
-                    );
+                    let clean = local_style(value, &mut references_attributes, &private_names)?;
+                    stripped |= clean != value;
+                    escape(&clean, &mut out);
                 } else {
                     escape(value, &mut out);
                 }
@@ -379,6 +386,19 @@ mod tests {
     }
 
     #[test]
+    fn preserve_paint_attribute_spelling_for_exact_selectors() {
+        let (text,_)=sanitized(r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 10 10"><style>rect[fill="url('#g')"]{fill:red}</style><rect fill="url('#g')" width="10" height="10"/></svg>"##).unwrap();
+        let doc = Document::parse(&text).unwrap();
+        assert_eq!(
+            doc.root_element()
+                .last_element_child()
+                .unwrap()
+                .attribute("fill"),
+            Some("url('#g')")
+        );
+    }
+
+    #[test]
     fn active_animated_or_external_svg_remains_private() {
         for child in [
             r#"<style>[data-v]{fill:red}</style><rect data-v="private"/>"#,
@@ -387,6 +407,7 @@ mod tests {
             r#"<path style="transition-property:fill"/>"#,
             r#"<metadata class="private"/><style>metadata.private + rect {fill:red}</style><rect/>"#,
             r#"<metadata id="private"/><style>#private + rect {fill:red}</style><rect/>"#,
+            r#"<style>rect[style="opacity:1/*private*/"] {fill:red}</style><rect style="opacity:1/*private*/"/>"#,
             r#"<script/>"#,
             r#"<image href="https://example.org/a.png"/>"#,
             r#"<use href="https://example.org/a.svg#x"/>"#,
