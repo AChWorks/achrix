@@ -74,6 +74,10 @@ async fn execute(intent: Intent) -> Result<String> {
         }
         inventory.retain(|s| s.id != q.site_id);
     }
+    // Disabled sites retain route and discovery ownership for reactivation.
+    for owner in &mut inventory {
+        owner.enabled = true;
+    }
     let proposed = catalog::proposed_registration(
         topology,
         &q.site_id,

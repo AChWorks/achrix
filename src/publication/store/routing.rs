@@ -635,6 +635,7 @@ mod tests {
                 management_origin: binding.origin().into(),
                 management_base_path: "/blog/admin".into(),
                 enabled: true,
+                availability_pending: None,
                 preview_origin: None,
             }],
         )?;

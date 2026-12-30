@@ -53,13 +53,22 @@ struct Job {
 }
 pub(super) async fn execute(item: &str) -> Result<()> {
     let conn = db::connection("control")?;
+    let Some(site) = db::query!(
+        conn,
+        "SELECT site_id::text FROM scheduled_posts WHERE id={item}::uuid AND state='processing'"
+    )
+    .scalar::<String>()
+    .await?
+    else {
+        return Ok(());
+    };
+    // Re-read the attempt under the site lease. A claim made just before
+    // suspension may now be held for review or eligible for settlement only.
+    let _site_lease = crate::lifecycle::site_operation_lease(parse_id(&site)?).await?;
     let Some(job)=db::query!(conn,"SELECT j.site_id::text AS site,j.content_id::text AS content,j.revision_id::text AS revision,
             j.attempt_id::text AS attempt,j.authority,j.conditions,j.publication_baseline,j.data_epoch,(j.error IS NOT NULL) AS settlement_only
-            FROM scheduled_posts j WHERE j.id={item}::uuid AND j.state='processing'")
+            FROM scheduled_posts j JOIN sites s ON s.id=j.site_id WHERE j.id={item}::uuid AND j.state='processing' AND s.enabled AND j.site_id={site}::uuid")
         .select_one_as::<Job>().await? else{return Ok(())};
-    // Read placement only after acquiring the same site lease used by
-    // publication. A move cannot cross admission, staging or settlement.
-    let _site_lease = crate::lifecycle::site_operation_lease(parse_id(&job.site)?).await?;
     let attempt = &job.attempt;
     let (error, url) = match job.publish(&conn, item).await {
         Ok(applied) if applied.state == "confirmed" => (None, applied.public_url),

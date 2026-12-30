@@ -40,7 +40,8 @@ const permissions=[
   ['operations:run','oauth_operations_run'],
   ['inventory:read','oauth_inventory_read'],
   ['inventory:manage','oauth_inventory_manage'],
-  ['sites:create','oauth_sites_create']
+  ['sites:create','oauth_sites_create'],
+  ['sites:availability','oauth_sites_availability']
 ] as const
 
 function Permissions({scope,t}:{scope:string;t:Translate}){

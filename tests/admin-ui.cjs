@@ -854,6 +854,21 @@ async function enrollment(browser,locale){
       assert.equal(fields.expected_head,'before')
       return route.fulfill({json:{status:'saved',revision_id:fields.revision_id}})
     }
+    if(action?.startsWith('site-availability-')){
+      const body=JSON.parse(req.postDataJSON().draft_json)
+      const row=current.sites.find(s=>s.id===input.site_id)
+      assert.equal(body.site_id,row.id)
+      assert.equal(body.enabled,!row.enabled)
+      assert.equal(req.headers()['x-csrf-token'],current.csrf)
+      if(action==='site-availability-review')return route.fulfill({json:{
+        site:{site_id:row.id,public_url:row.public_address,management_url:row.management_address,enabled:row.enabled,pending_enabled:null},
+        enabled:body.enabled,review_digest:'reviewed',scheduled_posts:2,publication_configured:true}})
+      assert.equal(action,'site-availability-apply')
+      assert.equal(body.confirm,true)
+      assert.equal(body.review_digest,'reviewed')
+      row.enabled=body.enabled
+      return route.fulfill({json:{site_id:row.id,enabled:row.enabled,replayed:false}})
+    }
     if(action?.startsWith('site-create')){
       assert.equal(req.method(),'POST')
       assert.equal(req.headers()['x-csrf-token'],current.csrf)
@@ -969,6 +984,23 @@ async function enrollment(browser,locale){
     await page.reload()
     await add.waitFor()
     assert.deepEqual(errors,[])
+    const row=page.locator('article[data-site="'+input.site_id+'"]')
+    const stop=scope=>button('Disable site','غیرفعال‌سازی سایت',scope)
+    const start=scope=>button('Reactivate site','فعال‌سازی مجدد سایت',scope)
+    await stop(row).click()
+    await dialog.getByText(/503/).waitFor()
+    await fits()
+    await button('Close','بستن').click()
+    assert.equal(current.sites[1].enabled,true)
+    await stop(row).click()
+    await stop(dialog).click()
+    await start(row).click()
+    await start(dialog).waitFor()
+    await fits()
+    await start(dialog).click()
+    await stop(row).waitFor()
+    assert.deepEqual(errors,[])
+    console.log(locale,'site availability PASS')
     console.log(locale,'site enrollment PASS')
   }finally{await page.close()}
 }

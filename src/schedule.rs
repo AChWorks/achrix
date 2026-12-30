@@ -351,6 +351,32 @@ pub(crate) async fn pending(site: Uuid, content: &str) -> Result<bool> {
         == Some(true))
 }
 
+// Keep disabled jobs out of the indexed due queue without losing their
+// original deadlines, actor, attempts or publication settlement evidence.
+pub(crate) async fn suspend(tx: &mut db::Transaction<'_>, site: &str) -> Result<()> {
+    db::query!(
+        tx,
+        "UPDATE scheduled_posts SET next_check='infinity'
+        WHERE site_id={site}::uuid AND state IN ('scheduled','processing')"
+    )
+    .statement()
+    .await?;
+    Ok(())
+}
+pub(crate) async fn resume(tx: &mut db::Transaction<'_>, site: &str) -> Result<()> {
+    // Never start an overdue publication. An interrupted attempt which may
+    // already have switched its pointer must be settled, never issued again.
+    db::query!(tx,"UPDATE scheduled_posts SET
+        state=CASE WHEN state='scheduled' AND scheduled_at>statement_timestamp() THEN 'scheduled'
+                   WHEN state='processing' AND conditions IS NOT NULL THEN 'processing' ELSE 'attention' END,
+        next_check=CASE WHEN state='scheduled' AND scheduled_at>statement_timestamp() THEN scheduled_at
+                        WHEN state='processing' AND conditions IS NOT NULL THEN statement_timestamp() ELSE NULL END,
+        error=CASE WHEN state='scheduled' AND scheduled_at>statement_timestamp() THEN NULL
+                   ELSE COALESCE(error,'site_disabled') END
+        WHERE site_id={site}::uuid AND state IN ('scheduled','processing')").statement().await?;
+    Ok(())
+}
+
 impl Command {
     async fn write(&self, actor: &Principal, site: Uuid, op: String) -> Result<Value> {
         authorize(actor, site).await?;

@@ -139,12 +139,18 @@ if [[ "$proxy_profile" != caddy ]]; then
     nginx="${ACHRIX_TEST_NGINX:-nginx}"
     command -v "$nginx" >/dev/null
     mkdir "$d/client-body" "$d/proxy-body" "$d/fastcgi-body" "$d/uwsgi-body" "$d/scgi-body"
-    nginx_main= nginx_http= nginx_location=
+    nginx_main= nginx_http= nginx_location= nginx_public=
     if [[ "$proxy_profile" = nginx-aligned ]]; then
         module="$(realpath "${ACHRIX_TEST_NJS_MODULE:?Pass the fixture njs module}")"
         budget_js="$(realpath profiles/nginx/transport-budget.js)"
         nginx_main="load_module $module; env ACHRIX_REQUEST_BODY_BYTES; env ACHRIX_UPLOAD_BODY_BYTES;"
         nginx_http="js_import achrixBudget from $budget_js; js_set \$achrix_budget_rejected achrixBudget.rejected;"
+        if [[ "$mode" = connections ]]; then
+            profile="$(realpath profiles/nginx)"
+            nginx_http+=" js_import achrix from $profile/publication.js;"
+            nginx_public="location /blog/ { set \$achrix_publication_root \"$FIXTURE_DIR/new-public\"; js_content achrix.serve; }
+                include $profile/static-location.conf;"
+        fi
         nginx_location='if ($achrix_budget_rejected = 1) { return 413; }'
     fi
     cat >"$d/nginx.conf" <<NGINX
@@ -186,6 +192,7 @@ http {
         listen 127.0.0.2:$tls_port ssl;
         server_name 127.0.0.2;
         types { text/html html; text/plain txt; }
+        $nginx_public
         location /news/ { alias "$d/public-b/"; }
         location / { root "$d/public-a"; }
     }

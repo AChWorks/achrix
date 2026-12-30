@@ -3,8 +3,7 @@
 const assert=require('node:assert/strict')
 const sql=require('./connection_sql.cjs')
 
-// Hold the same Control lock as the enrollment command. Revoke a separate
-// disposable grant once registration has reached its first reservation.
+// Revoke a disposable grant after a mutation reaches the Control gate.
 async function revokeWhileWaiting(submit,token){
   const {spawn}=require('node:child_process')
   const {once}=require('node:events')
@@ -21,7 +20,7 @@ async function revokeWhileWaiting(submit,token){
     for(let i=0;;i++){
       const waiting=sql("SELECT EXISTS(SELECT FROM pg_stat_activity WHERE datname=current_database() AND wait_event_type='Lock' AND query LIKE '%achrix_ownership%FOR UPDATE%')")
       if(waiting==='t')break
-      assert.ok(i<150,'registration did not reach the reservation gate')
+      assert.ok(i<150,'mutation did not reach the reservation gate')
       await pause(30)
     }
     locker.stdin.end("DELETE FROM oauth_connections WHERE id='"+grant+"'; COMMIT;\n")
@@ -187,3 +186,5 @@ module.exports=async({client,request,site_id,page,connect})=>{
   console.log('PASS: Control enrollment on shared DB with private Media, lost committed response, reload, exact retry and unchanged sibling')
   return {source:first.site_id,target:second.site_id}
 }
+
+module.exports.revokeWhileWaiting=revokeWhileWaiting

@@ -4,6 +4,7 @@ const assert=require('node:assert/strict')
 const {randomUUID}=require('node:crypto')
 
 const permissions={
+  site_availability_list:'sites:availability',site_availability_review:'sites:availability',site_availability_apply:'sites:availability',
   site_inventory:'inventory:read',site_observation:'inventory:read',site_group_save:'inventory:manage',
   site_create_options:'sites:create',site_create_review:'sites:create',site_create:'sites:create'
 }
@@ -87,15 +88,16 @@ module.exports=async({client,request,site_id,paths,spec,hints})=>{
   console.log('PASS: Control-only HTTP and MCP groups, explicit site observation, multi-membership and stale deletion')
 }
 
-// Neither generation of former full Control grants gains a new permission,
+// Former full Control grants keep their original permissions,
 // even after renewal. Verify live admission separately from discovery.
 module.exports.legacy=async({connect,request,site_id,beforeInventory,previousNetwork,client_id,server,client})=>{
-  for(const [prior,missing] of [[beforeInventory,'inventory:read'],[previousNetwork,'sites:create']]){
+  for(const [prior,missing] of [[beforeInventory,'inventory:read'],[previousNetwork,'sites:create'],[previousNetwork+' sites:create','sites:availability']]){
     const pair=await connect('api',false,prior,true)
     const refresh=extra=>fetch(server.token_endpoint,{method:'POST',body:new URLSearchParams({
       grant_type:'refresh_token',client_id,refresh_token:pair.refresh_token,...extra
     })})
-    assert.equal((await request('site_create_options',{},pair.access_token)).status,403)
+    if(missing!=='sites:availability')assert.equal((await request('site_create_options',{},pair.access_token)).status,403)
+    assert.equal((await request('site_availability_list',{},pair.access_token)).status,403)
     const denied=await refresh({scope:missing})
     assert.equal(denied.status,400)
     assert.equal((await denied.json()).error,'invalid_scope')
@@ -123,7 +125,8 @@ module.exports.narrow=async({request,site_id,scope,token,grants,legacy=false})=>
   for(const name of Object.keys(permissions)){
     assert.equal(grants.operations.includes(name),allowed(name),name)
   }
-  if(!legacy&&!scope.startsWith('inventory:')&&scope!=='sites:create')return
+  if(!legacy&&!scope.startsWith('inventory:')&&!scope.startsWith('sites:'))return
+  assert.equal((await request('site_availability_list',{},token)).status,allowed('site_availability_list')?200:403)
   const change=create(site_id)
   for(const [name,input] of [['site_inventory',{}],['site_observation',{site_id}],['site_group_save',change]]){
     assert.equal((await request(name,input,token)).status,allowed(name)?200:403,name)

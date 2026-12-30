@@ -3,12 +3,12 @@ import { Link, router } from '@inertiajs/react'
 import { ChevronDown, ChevronRight, Plus, RefreshCw } from 'lucide-react'
 import { lazy, Suspense, useEffect, useMemo, useRef, useState } from 'react'
 import { Empty, ReviewDialog, Section, Status, inputClass, primary, secondary } from '../components/admin'
-import { AddSite } from './AddSite'
+import { AddSite, controlPost } from './AddSite'
 import type { Translate } from '../language'
 
 const Reuse=lazy(()=>import("./SiteReuse"))
 
-export type Site = {id:string; public_address:string; management_address:string; enabled:boolean; manage_url:string}
+export type Site = {id:string; public_address:string; management_address:string; enabled:boolean; availability_pending?:boolean|null; manage_url:string}
 type Group = {id:string; name:string; site_ids:string[]}
 type Props = {
   address:string; csrf:string; locale:string; sites?:Site[]
@@ -192,10 +192,81 @@ function GroupEditor({p,t,original,close,done}:{
 }
 
 // Paging bounds per-view work without limiting the inventory.
+type Plan={
+  site:{site_id:string;public_url:string;management_url:string;enabled:boolean;pending_enabled:boolean|null}
+  enabled:boolean;publication_configured:boolean;scheduled_posts:number;review_digest:string
+}
+function availabilityLabel(site:Site){
+  if(site.availability_pending!=null)return site.availability_pending?'site_resume_enable':'site_resume_disable'
+  return site.enabled?'site_disable':'site_enable'
+}
+
+function Availability({site,p,t,close}:{site:Site;p:Props;t:Translate;close:(refresh:boolean)=>void}){
+  const enabled=site.availability_pending??!site.enabled
+  const [plan,setPlan]=useState<Plan>()
+  const [busy,setBusy]=useState(false)
+  const [error,setError]=useState('')
+  const [uncertain,setUncertain]=useState(false)
+  useEffect(()=>{
+    const controller=new AbortController()
+    const {signal}=controller
+    controlPost(p,'site-availability-review',{site_id:site.id,enabled},signal).then((result:Plan)=>{
+      if(signal.aborted)return
+      if(result.site.site_id!==site.id||result.site.public_url!==site.public_address||
+        result.site.management_url!==site.management_address||result.site.enabled!==site.enabled||
+        result.enabled!==enabled||!result.review_digest)throw new Error('changed')
+      setPlan(result)
+    }).catch(e=>{
+      if(!signal.aborted)setError([401,403,419].includes(e.status)?'inventory_permission':'site_state_review_failed')
+    })
+    return ()=>controller.abort()
+  },[site,p,enabled])
+  async function apply(){
+    if(!plan||busy)return
+    setBusy(true)
+    setError('')
+    try{
+      const result=await controlPost(p,'site-availability-apply',{site_id:site.id,enabled,review_digest:plan.review_digest,confirm:true})
+      if(result.site_id!==site.id||result.enabled!==enabled)throw new Error('unexpected_receipt')
+      close(true)
+    }catch(e){
+      const status=e instanceof Response?e.status:0
+      if([401,403,419,404,409].includes(status)){
+        setPlan(undefined)
+        setError([401,403,419].includes(status)?'inventory_permission':'site_state_review_failed')
+      }else{
+        setUncertain(true)
+        setError('site_state_uncertain')
+      }
+      setBusy(false)
+    }
+  }
+  const dismiss=()=>close(uncertain||!!error)
+  return <ReviewDialog title={t(availabilityLabel(site))} busy={busy} close={dismiss}>
+    <div className="space-y-4 text-sm [overflow-wrap:anywhere]">
+      <p><bdi dir="ltr">{site.public_address}</bdi></p>
+      {plan?<><p>{t('management_address')} · <bdi dir="ltr">{plan.site.management_url}</bdi></p>
+        {plan.site.pending_enabled!=null&&<p className="admin-notice admin-notice-warning">{t('site_state_pending')}</p>}
+        <p>{t(enabled?'site_enable_help':'site_disable_help')}</p>
+        {plan.publication_configured&&<p>{t(enabled?'site_restore_delivery':'site_stop_delivery')}</p>}
+        <p>{t('site_state_schedule',{count:plan.scheduled_posts})}</p>
+      </>:!error&&<p role="status">{t('operations_refreshing')}</p>}
+      {error&&<p role="alert" className="admin-notice admin-notice-warning">{t(error)}</p>}
+      <div className="admin-actions">
+        {plan&&<button type="button" disabled={busy} className={primary} onClick={()=>void apply()}>
+          {t(busy?'saving':uncertain?'retry_exact':enabled?'site_enable':'site_disable')}
+        </button>}
+        <button type="button" disabled={busy} className={secondary} onClick={dismiss}>{t('close')}</button>
+      </div>
+    </div>
+  </ReviewDialog>
+}
+
 const pageSize=20
 
 export default function Sites({p,t}:{p:Props;t:Translate}) {
   const [failed,setFailed]=useState('')
+  const [changing,setChanging]=useState<Site>()
   const [added,setAdded]=useState('')
   const [destination,setDestination]=useState('')
   const active=useMemo(()=>(p.sites??[]).filter(s=>s.enabled),[p.sites])
@@ -270,6 +341,10 @@ export default function Sites({p,t}:{p:Props;t:Translate}) {
   if(denied)return <p role="alert" className="admin-notice admin-notice-warning">{t('nav_unavailable')}</p>
   const ready=groupStatus==='ready'&&!refreshing
   return <>
+    {changing&&<Availability site={changing} p={p} t={t} close={refresh=>{
+      setChanging(undefined)
+      if(refresh){setOpen('');reload()}
+    }}/>}
     {reuse&&target&&!denied&&<Suspense fallback={<p role="status">{t('loading_editorial')}</p>}>
       <Reuse key={JSON.stringify([p.address,p.control_actor_key,target.id])} address={p.address} actor={p.control_actor_key!} target={target} sites={active} locale={p.locale} t={t} close={()=>setDestination('')}/>
     </Suspense>}
@@ -312,8 +387,11 @@ export default function Sites({p,t}:{p:Props;t:Translate}) {
                 {membership.get(site.id)!.map(g=><button key={g.id} type="button" className="max-w-full rounded bg-slate-100 px-2 py-1 text-xs" onClick={()=>{resetPage();setGroup(g.id)}}><bdi>{g.name}</bdi></button>)}
               </div>}
             </div>
-            <Status tone={site.enabled?'success':'neutral'}>{t(site.enabled?'active':'disabled')}</Status>
-            {site.enabled&&<div className="admin-actions">
+            {site.availability_pending!=null?<Status tone="warning">{t('site_state_incomplete')}</Status>:<Status tone={site.enabled?'success':'neutral'}>{t(site.enabled?'active':'disabled')}</Status>}
+            <div className="admin-actions">
+              {p.scope==='control'&&p.actor?.grants.administrator&&<button type="button" className={secondary} disabled={refreshing}
+                onClick={()=>setChanging(site)}>{t(availabilityLabel(site))}</button>}
+              {site.enabled&&<>
               <button type="button" className={secondary} aria-expanded={open===site.id} onClick={()=>setOpen(open===site.id?'':site.id)}>
                 {t('details')}<ChevronDown size={16} aria-hidden="true" className={open===site.id?'rotate-180':''}/>
               </button>
@@ -328,7 +406,8 @@ export default function Sites({p,t}:{p:Props;t:Translate}) {
                 onNetworkError={()=>{setFailed('nav_disconnected');return false}}
                 onSuccess={()=>{requestAnimationFrame(()=>document.querySelector<HTMLElement>('.admin-heading h1')?.focus({preventScroll:true}))}}
               >{t('site_open')}<ChevronRight size={16} className="rtl:rotate-180" aria-hidden="true"/></Link>
-            </div>}
+              </>}
+            </div>
           </div>
           {site.enabled&&<SiteFacts reading={rows.get(site.id)} expanded={open===site.id} generation={generation} locale={p.locale} t={t}/>}
         </article>)}

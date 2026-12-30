@@ -446,6 +446,40 @@ impl Tree {
         Ok(nodes)
     }
 
+    // Host-local stop signal. The selected generation and every immutable
+    // node stay untouched, including when the site has never been published.
+    fn disabled(&self) -> Result<bool> {
+        match fs::symlink_metadata(self.root.join(".achrix-disabled")) {
+            Ok(meta) if meta.is_file() && meta.len() == 0 => Ok(true),
+            Ok(_) => Err(invalid()),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(false),
+            Err(e) => Err(e.into()),
+        }
+    }
+
+    pub(crate) fn check_availability(&self, enabled: bool, pending: Option<bool>) -> Result<()> {
+        if self.disabled()? == enabled && pending.is_none() {
+            return Err(laravel::abort_with(409, "site_delivery_changed"));
+        }
+        Ok(())
+    }
+
+    /// Called with the exclusive site lease and a committed Control intent.
+    /// Repeat the durability barrier even if retry observes the desired state.
+    pub(crate) fn set_enabled(&self, enabled: bool) -> Result<()> {
+        let marker = self.root.join(".achrix-disabled");
+        if enabled {
+            if self.disabled()? {
+                fs::remove_file(marker)?;
+            }
+        } else if !self.disabled()? {
+            fs::File::create_new(marker)?.sync_all()?;
+        } else {
+            fs::File::open(marker)?.sync_all()?;
+        }
+        sync_directory(&self.root)
+    }
+
     pub fn active(&self) -> Result<Option<Uuid>> {
         let path = self.root.join("current");
         match fs::symlink_metadata(&path) {

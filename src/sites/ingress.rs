@@ -90,6 +90,8 @@ impl OriginClaims {
         Ok(Self { origin, claims })
     }
 
+    // Disabled bindings reserve the same paths. A sibling's availability
+    // alone must not invalidate this site's publication or reviewed routes.
     pub(crate) fn identity(&self) -> Result<String> {
         let mut fields = self
             .claims
@@ -103,7 +105,6 @@ impl OriginClaims {
                         Channel::Management => 1,
                         Channel::Preview => 2,
                     },
-                    c.enabled,
                 )
             })
             .collect::<Vec<_>>();
