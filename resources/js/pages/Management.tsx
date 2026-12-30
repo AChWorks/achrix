@@ -9,6 +9,7 @@ import {address,action,request,failureMessage,type Workspace} from '../workspace
 import {WorkspaceMemory,HistoryRestoration,CurrentHistoryView} from '../components/workspace-memory'
 import { Check, Activity, FolderTree, Tags, Eye, EyeOff, Plus, ChevronRight, ChevronDown, ExternalLink,  Globe, Images, LayoutDashboard, LogOut, Menu, Palette, Settings as SettingsIcon, Users, ListChecks, X, type LucideIcon } from 'lucide-react'
 import {Connections, ConsentPage, type ConnectionProps} from '../components/connections'
+import Sites, { type Site } from './Sites'
 import Overview, { type OverviewView } from './Overview'
 import Operations, { type OperationsView } from './Operations'
 import { translator, type Translate, type LanguageSource } from '../language'
@@ -18,7 +19,6 @@ const Themes = lazy(() => import('./Themes'))
 type Grants = { administrator: boolean; content_read: boolean; draft_edit: boolean; theme_author: boolean }
 type Account = { id: string; creation_id: string; epoch: string; credential_id: string | null; login: string | null; kind: 'local' | 'shared' | 'unlinked'; enabled: boolean; credential_enabled: boolean; grants: Grants }
 type Actor = { id: string; login: string; grants: Grants; kind: 'local' | 'shared' }
-type Site = { id: string; public_address: string; management_address: string; enabled: boolean; manage_url: string }
 type Identity = { id: string; login: string; enabled: boolean }
 type Policy = { default_minutes: number; override_minutes: number | null; effective_minutes: number }
 type Navigation = { home: string; accounts: string; settings: string; sign_in: string; sign_out: string; save_settings: string; create_local: string; create_shared: string; create_linked: string; set_grants: string; associate:string; recover_shared:string; switch_begin:string }
@@ -499,34 +499,6 @@ function SessionSettings({p,t}:{p:Props;t:Translate}) {
     </form>
   </section>
 }
-function Sites({p,t}:{p:Props;t:Translate}) {
-  const [failed,setFailed]=useState('')
-  return <>
-    {failed&&<p role="alert" className="admin-notice admin-notice-warning">{t(failed)}</p>}
-    <Section title={t('sites')}>
-      {!p.sites?.length?<Empty>{t('no_sites')}</Empty>:<div className="divide-y divide-slate-200 px-4">
-        {p.sites.map(site=><div className="flex flex-wrap items-center gap-3 py-4" key={site.id}>
-          <span className="admin-icon-tile"><Globe size={19} aria-hidden="true"/></span>
-          <div className="min-w-0 basis-56 grow space-y-1 text-sm [overflow-wrap:anywhere]">
-            <p className="font-semibold"><bdi dir="ltr">{site.public_address}</bdi></p>
-            <p className="admin-muted">{t('management_address')} · <bdi dir="ltr">{site.management_address}</bdi></p>
-          </div>
-          <Status tone={site.enabled?'success':'neutral'}>{t(site.enabled?'active':'disabled')}</Status>
-          {site.enabled&&<Link className={primary} href={site.manage_url}
-            onStart={()=>setFailed('')}
-            onHttpException={({status})=>{
-              if(status!==403&&status!==404)return
-              setFailed(status===403?'nav_forbidden':'nav_unavailable')
-              return false
-            }}
-            onNetworkError={()=>{setFailed('nav_disconnected');return false}}
-            onSuccess={()=>{requestAnimationFrame(()=>document.querySelector<HTMLElement>('.admin-heading h1')?.focus({preventScroll:true}))}}
-          >{t('site_open')}<ChevronRight size={16} className="rtl:rotate-180" aria-hidden="true"/></Link>}
-        </div>)}
-      </div>}
-    </Section>
-  </>
-}
 // Capture only the transient correlation value on a full-page handoff.
 // Never put it in Inertia state, persistent browser storage or a URL query.
 const switchLocator = (() => {
@@ -825,7 +797,7 @@ function Management(p:Props) {
     {p.screen==='overview'&&ctx&&p.overview&&<CurrentHistoryView t={t}><Overview ctx={ctx} value={p.overview} locale={p.locale} t={t}/></CurrentHistoryView>}
     {p.screen==='overview'&&p.can_associate&&<AssociateAccount p={p} t={t}/>}
     {p.screen==='overview'&&<details className={panel}><summary className="cursor-pointer font-medium">{t('account')}</summary><div className="mt-3 space-y-2"><MyAvatar t={t} large/><p className="text-sm text-slate-600">{t('signed_in_as')}</p><p className="text-lg font-semibold"><bdi className="whitespace-pre-wrap break-all">{actor.login}</bdi></p><p className="text-sm text-slate-600">{t('account_id')} <bdi>{actor.id}</bdi> · {t(actor.kind)}</p><GrantSummary grants={actor.grants} t={t}/></div></details>}
-    {p.screen==='sites'&&<Sites p={p} t={t}/>}
+    {p.screen==='sites'&&<Sites key={p.address+':'+p.actor?.id} p={p} t={t}/>}
     {p.screen==='accounts'&&<Accounts key={creationKey(p,'local')??target} p={p} t={t}/>}
     {p.screen==='operations'&&p.operations&&ctx&&<Operations key={[p.operations.site,ctx.actor_key].join(':')} ctx={ctx} value={p.operations} t={t} back={p.navigation.settings} publication={editorialUrl('publication')} />}
     {p.screen==='settings'&&(ctx&&p.public_settings?

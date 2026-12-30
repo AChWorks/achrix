@@ -433,7 +433,7 @@ async fn postgres_guided_setup() -> Result<()> {
     expanded
         .scope(async || {
             db::connection("control")?
-                .query("UPDATE migrations SET migration='0001_control_schema' WHERE migration='0001_control_connections_schema'")
+                .query("UPDATE migrations SET migration='0001_control_schema' WHERE migration='0001_control_inventory_schema'")
                 .statement()
                 .await
         })
@@ -447,7 +447,7 @@ async fn postgres_guided_setup() -> Result<()> {
     expanded
         .scope(async || {
             db::connection("control")?
-                .query("UPDATE migrations SET migration='0001_control_connections_schema' WHERE migration='0001_control_schema'")
+                .query("UPDATE migrations SET migration='0001_control_inventory_schema' WHERE migration='0001_control_schema'")
                 .statement()
                 .await
         })

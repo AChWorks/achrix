@@ -297,14 +297,26 @@ pub(crate) const SCOPES: &[(&str, SiteCapability, &str)] = &[
         SiteCapability::RunOperations,
         "Review and execute enrolled host tasks, including installation-wide changes",
     ),
+    (
+        "inventory:read",
+        SiteCapability::ReadInventory,
+        "Read shared Control groups and operational summaries of active sites",
+    ),
+    (
+        "inventory:manage",
+        SiteCapability::ManageInventory,
+        "Create, edit and delete shared Control groups and organize active sites",
+    ),
 ];
 
 pub(crate) fn scopes(
     owner: Scope,
 ) -> impl Iterator<Item = &'static (&'static str, SiteCapability, &'static str)> {
-    SCOPES
-        .iter()
-        .filter(move |(_, c, _)| *c != SiteCapability::AssociateIdentity || owner != Scope::Control)
+    SCOPES.iter().filter(move |(_, c, _)| match c {
+        SiteCapability::AssociateIdentity => owner != Scope::Control,
+        SiteCapability::ReadInventory | SiteCapability::ManageInventory => owner == Scope::Control,
+        _ => true,
+    })
 }
 pub(crate) fn available(actor: &Principal) -> Vec<&'static str> {
     scopes(actor.scope())
@@ -431,7 +443,7 @@ fn can_consent(actor: &Principal, scope: &str) -> bool {
     let grants = actor.grants();
     (actor.scope() != Scope::Control || grants.administrator)
         && scope.split(' ').all(|name| {
-            SCOPES.iter().any(|(known, cap, _)| {
+            scopes(actor.scope()).any(|(known, cap, _)| {
                 *known == name
                     && (*cap != SiteCapability::AssociateIdentity || actor.is_local_site())
                     && super::require_capability(grants, *cap).is_ok()
@@ -1210,4 +1222,13 @@ fn interactive_scopes_are_the_unambiguous_requested_subset() {
     }
     assert!(offered_scope(Scope::Control, "content:read profile:associate", &allowed).is_err());
     assert!(offered_scope(site, "full", &[]).is_err());
+    for permission in ["inventory:read", "inventory:manage"] {
+        assert!(!scopes(site).any(|s| s.0 == permission));
+        assert!(offered_scope(site, permission, &[permission]).is_err());
+        assert!(scopes(Scope::Control).any(|s| s.0 == permission));
+        assert_eq!(
+            offered_scope(Scope::Control, permission, &[permission]).unwrap(),
+            permission
+        );
+    }
 }

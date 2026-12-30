@@ -5,6 +5,8 @@ mod assets;
 mod avatars;
 mod connections;
 mod editorial;
+pub(crate) mod insights;
+pub(crate) mod inventory;
 mod language;
 pub(crate) mod operations;
 pub(crate) mod overview;
@@ -72,6 +74,7 @@ struct Selection {
     term_id: Option<String>,
     /// Draft heads using this linked library block.
     block_id: Option<String>,
+    details: Option<String>,
     new: Option<String>,
     media: Option<String>,
     source: Option<String>,
@@ -215,6 +218,11 @@ async fn get_dispatch(
         return Err(laravel::abort(404));
     }
     let q: Selection = request.query().await?;
+    if let Some(action @ ("site-groups" | "site-observation")) = q.action.as_deref() {
+        let actor = auth.user().await?.ok_or_else(|| laravel::abort(401))?;
+        sessions::renew_activity_only();
+        return inventory::get(&actor, action, &q).await;
+    }
     if q.action.as_deref() == Some("switch-titles") {
         let actor = auth.user().await?.ok_or_else(|| laravel::abort(401))?;
         sessions::renew_activity_only();
@@ -240,6 +248,17 @@ async fn post_dispatch(
         }
         let actor = auth.user().await?.ok_or_else(|| laravel::abort(401))?;
         return connections::decide(&actor, &binding, &q, &request, &session).await;
+    }
+    if q.action.as_deref() == Some("site-group-save") {
+        if !current_management()?
+            .binding
+            .is_address_path(request.path())?
+        {
+            return Err(laravel::abort(404));
+        }
+        let actor = auth.user().await?.ok_or_else(|| laravel::abort(401))?;
+        sessions::renew_activity_only();
+        return inventory::post(&actor, &request).await;
     }
     if q.action.as_deref() == Some("avatar") {
         if !current_management()?

@@ -480,7 +480,7 @@ struct Prepare {
     media_id: String,
     source_id: String,
 }
-async fn payload<T: DeserializeOwned>(request: &Request) -> Result<T> {
+pub(super) async fn payload<T: DeserializeOwned>(request: &Request) -> Result<T> {
     let form: Payload = request.validate().await?;
     serde_json::from_str(&form.draft_json)
         .map_err(|_| content::invalid("invalid_editorial_payload"))

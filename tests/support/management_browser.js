@@ -33,6 +33,100 @@ async function checkMobileSite(page,expectedAddress) {
     });
     if(!fits)throw new Error("Mobile identity overflows with long address");
 }
+async function checkControlInventory(page) {
+    const button=(name,scope=page)=>scope.getByRole("button",{name,exact:true});
+    const field=name=>page.getByLabel(name,{exact:true});
+    const rows=page.locator("article[data-site]");
+    const first=rows.first();
+    const dialog=page.locator("dialog[open]");
+    const check=(condition,message)=>{if(!condition)throw new Error(message)};
+    const original=await rows.evaluateAll(rs=>rs.map(r=>r.dataset.site));
+    const firstId=original[0];
+    await first.getByText("Last publication",{exact:true}).waitFor();
+    await button("Details",first).click();
+    await first.getByText("Active theme",{exact:true}).waitFor();
+    await first.getByText("Logical media size (bytes)",{exact:true}).waitFor();
+    check(await first.locator("time").count()>0,"Inventory shows observation time");
+    const interrupt=url=>url.searchParams.get("action")==="site-observation"&&url.searchParams.get("site")===firstId;
+    await page.route(interrupt,route=>route.abort());
+    try{
+        await button("Refresh").click();
+        await first.getByRole("alert").waitFor();
+        check(await first.locator("time").count()>0,"Failed refresh retains the dated observation");
+        await rows.last().getByText("Last publication",{exact:true}).waitFor();
+    }finally{await page.unroute(interrupt)}
+    await button("Refresh").click();
+    await first.getByRole("alert").waitFor({state:"detached"});
+    await page.route(interrupt,route=>route.fulfill({status:404,body:""}));
+    try{
+        await button("Refresh").click();
+        await first.locator("time").first().waitFor({state:"detached"});
+        await rows.last().getByText("Last publication",{exact:true}).waitFor();
+    }finally{await page.unroute(interrupt)}
+    const here=page.url();
+    await page.route(here,async route=>{
+        const response=await route.fetch();
+        const json=await response.json();
+        json.props.sites.find(s=>s.id===firstId).enabled=false;
+        await route.fulfill({response,json});
+    });
+    try{
+        await button("Refresh").click();
+        await first.getByText("Disabled",{exact:true}).waitFor();
+        check(!await first.locator("a, time").count()&&!await button("Details",first).count(),"Disabled site loses observations and actions");
+        await rows.last().getByText("Last publication",{exact:true}).waitFor();
+        await page.getByRole("combobox",{name:"Site status",exact:true}).selectOption("disabled");
+        check(await rows.count()===1&&await first.getAttribute("data-site")===firstId,"Filter follows refreshed status");
+    }finally{await page.unroute(here)}
+    await button("Refresh").click();
+    await page.getByText("No sites match these filters.",{exact:true}).waitFor();
+    await page.getByRole("combobox",{name:"Site status",exact:true}).selectOption("");
+    await first.getByText("Last publication",{exact:true}).waitFor();
+    await button("Details",first).waitFor();
+    await page.getByRole("combobox",{name:"Sort by",exact:true}).selectOption("reverse");
+    check(await first.getAttribute("data-site")===original[1],"Ordering keeps exact site identities");
+    await page.getByRole("combobox",{name:"Sort by",exact:true}).selectOption("public");
+    await page.getByRole("combobox",{name:"Site status",exact:true}).selectOption("disabled");
+    await page.getByText("No sites match these filters.",{exact:true}).waitFor();
+    await page.getByRole("combobox",{name:"Site status",exact:true}).selectOption("");
+    const search=field("Search address or group");
+    const group=page.getByRole("combobox",{name:"Site group",exact:true});
+    const create=async name=>{
+        await button("Add group").click();
+        await field("Group name").fill(name);
+        await dialog.getByRole("checkbox").first().check();
+        await button("Save",dialog).click();
+        await dialog.waitFor({state:"hidden"});
+        await button(name,first).waitFor();
+    };
+    await create("کتاب‌های فارسی");
+    await create("Magazine");
+    await search.fill("كتابهاي فارسي");
+    check(await rows.count()===1&&await first.getAttribute("data-site")===firstId,"Persian group search");
+    await search.fill("");
+    await page.reload();
+    await button("Magazine",first).click();
+    check(await rows.count()===1&&await button("کتاب‌های فارسی",first).count()===1,"Independent shared group memberships persist");
+    await button("Edit group").click();
+    await field("Group name").fill("Magazine updated");
+    await dialog.getByRole("checkbox").last().check();
+    await button("Save",dialog).click();
+    await dialog.waitFor({state:"hidden"});
+    check(await rows.count()===2&&await button("Magazine updated",rows.last()).count()===1,"Editing the selected group updates its membership");
+    const remove=async()=>{
+        await button("Edit group").click();
+        await button("Delete group",dialog).click();
+        await button("Delete group",dialog).click();
+        await dialog.waitFor({state:"hidden"});
+        check(await group.inputValue()==="","Deleted group clears filter");
+    };
+    await remove();
+    await button("کتاب‌های فارسی",first).click();
+    await remove();
+    check(await rows.count()===2&&await page.getByRole("link",{name:"Open",exact:true}).count()===2,"Deleting groups preserves both destinations");
+    console.log("PASS: Control inventory, stale refresh, details, search, order, filters, overlapping groups and site-preserving removal");
+}
+
 async function checkManagementBrowser(page, context, { management, control, publicOrigin }) {
     const a = management + "/", b = management + "/team";
     const check = (condition, label) => { if (!condition) throw new Error(label); };
@@ -356,6 +450,7 @@ async function checkManagementBrowser(page, context, { management, control, publ
     await page.getByRole("heading", {name:"Sites",exact:true}).first().waitFor();
     const manage = page.getByRole("link", {name:"Open",exact:true});
     check(await manage.count() === 2, "Control inventory");
+    await checkControlInventory(page);
     const selectSite = async index => {
         const target = await manage.nth(index).getAttribute("href");
         check(!!target, "Selected-site destination");
@@ -510,7 +605,7 @@ async function checkLinkedBrowser(page, context, a, b, control) {
     check((await page.locator("header").first().innerText()).includes(shared),"New target after logout");
     await page.goto(control);
     await login(control,"owner","synthetic-control-password","local");
-    const selected=page.locator("div.py-4").filter({has:page.getByText(b,{exact:true})});
+    const selected=page.locator("article[data-site]").filter({has:page.getByText(b,{exact:true})});
     await selected.getByRole("link",{name:"Open",exact:true}).click();
     await page.getByRole("button",{name:"Recover account",exact:true}).waitFor();
     await page.getByRole("button",{name:"Recover account",exact:true}).click();

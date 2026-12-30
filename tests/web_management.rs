@@ -20,6 +20,8 @@ use std::{
     sync::atomic::{AtomicBool, Ordering},
 };
 
+#[path = "support/control_inventory.rs"]
+mod control_inventory;
 #[path = "support/discovery_http.rs"]
 mod discovery_http;
 #[path = "support/editorial_grants.rs"]
@@ -421,6 +423,13 @@ async fn postgres_web_management() -> Result<()> {
     )
     .await;
     assert_eq!(props(&serving_ops)["operations"]["database_ready"], true);
+    Box::pin(control_inventory::check(
+        &app,
+        &serving,
+        &serving_control,
+        &serving_site,
+    ))
+    .await?;
     let serving_member = login(&serving, B, "owner", "synthetic-local-b-password", "local").await;
     page(
         &serving,
