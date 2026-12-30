@@ -464,7 +464,8 @@ mod tests {
             root
         );
         inventory.claims[0].enabled = false;
-        assert_ne!(inventory.identity()?, initial);
+        // Delivery changes, but the nested reservation still excludes the parent.
+        assert_eq!(inventory.identity()?, initial);
         assert!(inventory.resolve("/news/story", Channel::Public)?.is_none());
         inventory.claims[0].enabled = true;
         assert_eq!(inventory.identity()?, initial);

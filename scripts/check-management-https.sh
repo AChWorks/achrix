@@ -191,7 +191,7 @@ http {
     server {
         listen 127.0.0.2:$tls_port ssl;
         server_name 127.0.0.2;
-        types { text/html html; text/plain txt; }
+        types { text/html html; text/plain txt; application/json json; }
         $nginx_public
         location /news/ { alias "$d/public-b/"; }
         location / { root "$d/public-a"; }

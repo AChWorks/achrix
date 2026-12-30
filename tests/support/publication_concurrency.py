@@ -231,7 +231,7 @@ def run(action, prepare, upload):
     previous=active_generation()
     op=operation["operation_id"]
     sibling=str(uuid.UUID(os.environ["SITE_B"]))
-    assert sql(f"SELECT enabled FROM sites WHERE id='{sibling}'::uuid","control")=="t"
+    assert sql(f"SELECT public_base_path FROM sites WHERE id='{sibling}'::uuid","control")=="/news"
     create_pause(op,"stage")
     holder=None
     with ThreadPoolExecutor(max_workers=1) as pool:
@@ -242,8 +242,8 @@ def run(action, prepare, upload):
             future=pool.submit(action,"publication-apply",operation)
             wait_for(lambda:lock_wait(164,False),"actual Apply reached durable persist checkpoint")
             assert pointer()==before and active_generation()==previous and observation(op) is None
-            sql(f"BEGIN; SELECT singleton FROM achrix_ownership WHERE singleton FOR UPDATE; UPDATE sites SET enabled=false WHERE id='{sibling}'::uuid; COMMIT;","control")
-            assert sql(f"SELECT enabled FROM sites WHERE id='{sibling}'::uuid","control")=="f"
+            sql(f"BEGIN; SELECT singleton FROM achrix_ownership WHERE singleton FOR UPDATE; UPDATE sites SET public_base_path='/news-rebound' WHERE id='{sibling}'::uuid; COMMIT;","control")
+            assert sql(f"SELECT public_base_path FROM sites WHERE id='{sibling}'::uuid","control")=="/news-rebound"
             close(holder)
             holder=None
             result=future.result(timeout=15)
@@ -253,7 +253,7 @@ def run(action, prepare, upload):
             assert not artifact("/concurrent-catalog","html").exists()
         finally:
             close(holder)
-            sql(f"BEGIN; SELECT singleton FROM achrix_ownership WHERE singleton FOR UPDATE; UPDATE sites SET enabled=true WHERE id='{sibling}'::uuid; COMMIT;","control")
+            sql(f"BEGIN; SELECT singleton FROM achrix_ownership WHERE singleton FOR UPDATE; UPDATE sites SET public_base_path='/news' WHERE id='{sibling}'::uuid; COMMIT;","control")
             drop_pause()
     assert action("publication-apply",operation)==result
     retry=selected(action,draft["content_id"],revision)
