@@ -165,6 +165,7 @@ async function test(browser,network){
     }
     const original={media_id:randomUUID(),source_id:randomUUID(),expected_head:null,filename:'pixel.png',
       base64:await page.evaluate(()=>document.createElement('canvas').toDataURL('image/png').split(',')[1])}
+    await require('./smart_media.cjs')({page,browser,base,network,site_id,call,http,request,argsFor,draft})
     const server=await get('/.well-known/oauth-authorization-server'+prefix+'/oauth')
     await require('./cimd.cjs')({connect,request,callback,network,server,page,argsFor})
     await require('./chat_files.cjs')({client,tools,request,call,site_id,original,connect,base,client_id,page})
@@ -433,4 +434,4 @@ async function main(){
   const browser=await chromium.launch({args:['--ignore-certificate-errors-spki-list='+process.env.ACHRIX_TEST_CERT_SPKI]})
   try{await test(browser,true);await test(browser,false)}finally{await browser.close()}
 }
-main().catch(e=>{console.error(e.name, e.stack.split('\n').filter(l=>/chat_files|cimd|p3_|connections_browser|taxonomy_panel|taxonomy_connections|editorial_connections|schedule_panel|schedule_connections|refresh.cjs/.test(l)).map(l=>l.split('/').pop()),String(e.message).split('\n')[0].replace(/\?.*/,'').slice(0,130));process.exitCode=1})
+main().catch(e=>{console.error(e.name, e.stack.split('\n').filter(l=>/smart_media|chat_files|cimd|p3_|connections_browser|taxonomy_panel|taxonomy_connections|editorial_connections|schedule_panel|schedule_connections|refresh.cjs/.test(l)).map(l=>l.split('/').pop()),String(e.message).split('\n')[0].replace(/\?.*/,'').slice(0,130));process.exitCode=1})

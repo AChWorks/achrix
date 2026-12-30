@@ -144,7 +144,8 @@ fn problem(error: laravel::Error) -> String {
     if status == 409
         && matches!(
             error.to_string().as_str(),
-            "schedule_conflict"
+            "media_profile_conflict"
+                | "schedule_conflict"
                 | "host_operation_review_required"
                 | "taxonomy_head_conflict"
                 | "taxonomy_slug_conflict"
@@ -214,6 +215,10 @@ fn problem(error: laravel::Error) -> String {
 // Advice is allowlisted and never includes submitted content or internal errors.
 fn hint(code: &str) -> Option<&'static str> {
     Some(match code {
+        "invalid_media_profile" => {
+            "Supply positive pixel widths and qualities from 1 to 100 or null to disable a format."
+        }
+        "media_profile_conflict" => "Read media_profile again before applying changes.",
         "invalid_file_reference" => "Supply the attachment file_id and a fresh HTTPS download_url.",
         "outbound_invalid_url" => "Use an absolute HTTPS URL without credentials or a fragment.",
         "outbound_disabled" => {
@@ -658,7 +663,10 @@ operations! {
     draft_save(Save)->store::SaveOutcome,"draft:write",Change,"Save a draft without publishing. Use a new UUID per operation. Replay the same operation on uncertain delivery.";
     media_list(MediaList)->Page<media::MediaItem>,"media:manage",Read,"List current Media originals and preparation status.";
     media_history(MediaHistory)->media::MediaHistory,"media:manage",Read,"List immutable source versions and the current Media head.";
-    media_upload(MediaUpload)->media::MediaItem,"media:manage",Change,"Upload a base64 original or replace an observed head. Reuse the exact source UUID and bytes on retry.";
+    media_upload(MediaUpload)->media::MediaItem,"media:manage",Change,"Upload JPEG, PNG, WebP, AVIF or SVG as base64. Inspect outputs and processing status. Replace only an observed head. Reuse the exact source UUID and bytes on retry.";
+    media_profile(media::ProfileRead)->media::ProfileView,"settings:manage",Read,"Read automatic image widths and quality for the selected site.";
+    media_profile_save(media::ProfileWrite)->media::ProfileView,"settings:manage",Change,"Set image widths and WebP/AVIF quality for new processing. Pass current expected_revision or null for defaults. Omit a format by setting its quality to null.";
+    media_regenerate(MediaRegenerate)->media::MediaItem,"media:manage",Change,"Retry an exact source or queue fresh variants using current site settings. Check media_history. Does not publish.";
     media_prepare(MediaPrepare)->media::MediaItem,"media:manage",Create,"Prepare or reuse a representation from the exact retained original.";
     media_receipt(MediaReceipt)->Receipt<media::MediaItem>,"media:manage",Read,"Check this client's committed original and current preparation status.";
     media_usages(MediaUsages)->Page<media::Usage>,"media:manage content:read",Read,"List drafts referencing one source. Requires content read access.";

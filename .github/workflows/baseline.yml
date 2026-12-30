@@ -86,6 +86,8 @@ jobs:
         with:
           node-version-file: .node-version
           package-manager-cache: false
+      - name: Prepare AV1 assembler
+        run: command -v nasm || (sudo apt-get update && sudo apt-get install -y --no-install-recommends nasm)
       - name: Install pinned Rust toolchain
         run: rustup toolchain install 1.99.0 --profile minimal --component rustfmt --component clippy
       - name: Build and verify exact development artifact

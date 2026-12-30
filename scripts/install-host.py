@@ -2579,7 +2579,7 @@ def runtime_inventory(state, uid, *, remove=False, reviewed=None):
                         (len(parts) == 2 and (
                             (stat.S_ISLNK(meta.st_mode) and re.fullmatch(r"[0-9a-f]{2}", name)) or
                             (stat.S_ISREG(meta.st_mode) and re.fullmatch(
-                                source.DIGEST + r"\.(record|html|xml|txt|css|js|png|jpeg|svg|webp|woff2?|json)(\.gz)?", name))))),
+                                source.DIGEST + r"\.(record|html|xml|txt|css|js|png|jpeg|svg|webp|avif|woff2?|json)(\.gz)?", name))))),
                         f"Unknown publication object at {path!r}")
             if content in path.parents and path.parent != content:
                 parts = path.relative_to(content).parts
@@ -2588,7 +2588,7 @@ def runtime_inventory(state, uid, *, remove=False, reviewed=None):
                         (depth == 3 or len(parts) == 2 or parts[2] == "clean-image-v1") and
                         ((len(parts) < depth and directory) or
                          (len(parts) == depth and stat.S_ISREG(meta.st_mode)
-                          and re.fullmatch(source.DIGEST + r"\.(png|jpeg)", name))),
+                          and re.fullmatch(source.DIGEST + r"\.(png|jpeg|webp|avif|svg)", name))),
                         f"Unknown Media object at {path!r}")
             if path == publication / "current":
                 require(stat.S_ISLNK(meta.st_mode), "Unknown publication pointer")

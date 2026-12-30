@@ -78,6 +78,9 @@ pub(super) async fn initialize(tx: &mut Transaction<'_>) -> laravel::Result<()> 
             byte_count bigint NOT NULL CHECK(byte_count >= 0),
             digest text NOT NULL,
             processing_error text,
+            optimization_request uuid,
+            optimization_failed boolean NOT NULL DEFAULT false,
+            optimized_for jsonb,
             actor_key text NOT NULL,
             created_at timestamptz NOT NULL DEFAULT statement_timestamp(),
             PRIMARY KEY (site_id,id),
@@ -100,6 +103,7 @@ pub(super) async fn initialize(tx: &mut Transaction<'_>) -> laravel::Result<()> 
             site_id uuid NOT NULL DEFAULT public.achrix_current_site() REFERENCES public.site_enrollments(site_id),
             source_id uuid NOT NULL,
             profile text NOT NULL,
+            format text NOT NULL,
             digest text NOT NULL,
             byte_count bigint NOT NULL CHECK(byte_count >= 0),
             width integer NOT NULL CHECK(width > 0),
@@ -147,6 +151,14 @@ pub(super) async fn initialize(tx: &mut Transaction<'_>) -> laravel::Result<()> 
     )
     .statement()
     .await?;
+    tx.query(r"
+        CREATE TABLE media_settings (
+            site_id uuid PRIMARY KEY DEFAULT public.achrix_current_site() REFERENCES public.site_enrollments(site_id),
+            revision uuid NOT NULL,
+            profile jsonb NOT NULL
+        )
+    ").statement().await?;
+    tx.query("CREATE INDEX media_pending ON media_sources(site_id,created_at,id) WHERE optimization_request IS NOT NULL").statement().await?;
     tx.query("CREATE INDEX media_clean_bytes ON media_representations(site_id,profile,digest,byte_count)").statement().await?;
     tx.query("CREATE INDEX media_source_history ON media_sources(site_id,media_id,created_at DESC,id DESC)").statement().await?;
     Ok(())

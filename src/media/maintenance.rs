@@ -37,7 +37,7 @@ struct Retained {
 }
 
 async fn retained_entries(connection: &db::Connection) -> Result<Vec<Retained>> {
-    connection.query("SELECT id AS source_id,format,digest,NULL::text AS profile,byte_count FROM media_sources UNION ALL SELECT r.source_id,s.format,r.digest,r.profile,r.byte_count FROM media_representations r JOIN media_sources s ON s.id=r.source_id")
+    connection.query("SELECT id AS source_id,format,digest,NULL::text AS profile,byte_count FROM media_sources UNION ALL SELECT r.source_id,r.format,r.digest,r.profile,r.byte_count FROM media_representations r")
         .select().await?.into_iter().map(|row| Retained::from_row(&row)).collect()
 }
 fn retained_key(row: &Retained) -> Result<Option<PathBuf>> {
@@ -45,7 +45,7 @@ fn retained_key(row: &Retained) -> Result<Option<PathBuf>> {
     let source = row.source_id.hyphenated().encode_lower(&mut buffer);
     Ok(match row.profile.as_deref() {
         None => Some(store::original_key_parts(source, &row.format, &row.digest)?),
-        Some(REPRESENTATION_PROFILE) => {
+        Some(p) if p == REPRESENTATION_PROFILE || p.starts_with("responsive:") => {
             Some(store::representation_key(source, &row.format, &row.digest)?)
         }
         Some(_) => None, // a future profile is not a reclamation candidate
@@ -212,6 +212,16 @@ fn list_files(
     Ok(files)
 }
 fn staging_file(name: &str) -> bool {
+    if name
+        .strip_prefix("variant-")
+        .and_then(|s| s.split_once('.'))
+        .is_some_and(|(width, format)| {
+            width.parse::<u32>().is_ok() && Format::from_name(format).is_some()
+        })
+    {
+        return true;
+    }
+
     if matches!(name, "original" | "clean") {
         return true;
     }

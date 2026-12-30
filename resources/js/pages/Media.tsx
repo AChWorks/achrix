@@ -4,7 +4,7 @@ import {Link,router,usePage} from '@inertiajs/react'
 import {useEffect,useLayoutEffect,useRef,useState,type FormEvent} from 'react'
 import {ArrowLeft,Images,Layers,RefreshCw,Plus} from 'lucide-react'
 import {PageActions,Empty,Status,ReviewDialog,WorkspaceFeedback,panel,primary,secondary,inputClass} from '../components/admin'
-import {MediaTile,OriginalDownload,MediaStatus,MediaPreview,fileSize,UploadFields,uploadRejected,prepareMedia,uploadMedia,type MediaUpload,imageRepresentation,readMediaHistory,type MediaItem,type MediaHistory,type CursorPage} from '../components/media'
+import {MediaTile,MediaOutputs,OriginalDownload,MediaStatus,MediaPreview,fileSize,UploadFields,uploadRejected,prepareMedia,uploadMedia,type MediaUpload,imageRepresentation,readMediaHistory,type MediaItem,type MediaHistory,type CursorPage} from '../components/media'
 import type {SaveResult} from '../components/content-state'
 import {useAlive,useLeaveGuard} from '../components/admin-hooks'
 import {useHistoryWorkspace,useHistoryRestoration} from '../components/workspace-memory'
@@ -78,6 +78,26 @@ function MediaWorkspace({p,t,cursor}:{p:Props;t:Translate;cursor:string|null}){
     setHistory(value)
     return value
   }
+  // Refresh only while a visible exact source is pending. Keep the reviewed
+  // head and the paged version list stable if another editor uploads a version.
+  useEffect(()=>{
+    const rows=asset?history?.versions:library
+    if(!rows?.items.some(row=>row.optimizing)||busy||uploadOpen||pending||batch||review)return
+    let cancelled=false
+    const timer=window.setTimeout(async()=>{
+      try{
+        if(!asset){await refreshLibrary();return}
+        const current=new Map<string,MediaItem>()
+        for(const row of rows.items){
+          if(cancelled||!alive.current)return
+          if(row.optimizing)current.set(row.source_id,await request<MediaItem>(action(ctx,'media-status',{media:asset,source:row.source_id}),ctx))
+        }
+        if(cancelled||!alive.current)return
+        setHistory(old=>old&&({...old,versions:{...old.versions,items:old.versions.items.map(row=>row.optimizing?current.get(row.source_id)||row:row)}}))
+      }catch{if(!cancelled&&alive.current)setMessage('media_read_failed')}
+    },2000)
+    return ()=>{cancelled=true;window.clearTimeout(timer)}
+  },[asset,history,library,busy,uploadOpen,pending,batch,review])
   async function openAsset(item:MediaItem){
     setBusy(true);setMessage('')
     try{await loadHistory(item.media_id);if(alive.current){setReview(null);setResults([]);setSelected([]);setMode('version')}}
@@ -150,10 +170,12 @@ function MediaWorkspace({p,t,cursor}:{p:Props;t:Translate;cursor:string|null}){
   async function retry(item:MediaItem){
     setBusy(true);setMessage('')
     try{
-      const prepared=await prepareMedia(ctx,item)
+      const prepared=await prepareMedia(ctx,item,imageRepresentation(item))
       if(!alive.current)return
-      await loadHistory(item.media_id)
-      if(alive.current)setMessage(imageRepresentation(prepared)?'media_ready':'media_processing_failed')
+      const replace=(row:MediaItem)=>row.source_id===prepared.source_id?prepared:row
+      setLibrary(old=>old&&({...old,items:old.items.map(replace)}))
+      setHistory(old=>old&&({...old,versions:{...old.versions,items:old.versions.items.map(replace)}}))
+      setMessage(prepared.optimizing?'':prepared.processing_error||'media_ready')
     }catch(error){if(alive.current)setMessage(failureMessage(error,'media_prepare_unconfirmed'))}finally{if(alive.current)setBusy(false)}
   }
   async function update(exact:UsageRequest){
@@ -172,7 +194,7 @@ function MediaWorkspace({p,t,cursor}:{p:Props;t:Translate;cursor:string|null}){
   const number=(value:number)=>new Intl.NumberFormat(locale).format(value)
   const arrow=<ArrowLeft size={16} aria-hidden="true" className="rtl:rotate-180"/>
   const uploadButton=<button type="button" className={primary} disabled={blocked} onClick={openUpload}><Plus size={17} aria-hidden="true"/>{t('upload_media')}</button>
-  const preparation=(item:MediaItem)=>!imageRepresentation(item)&&<button type="button" className={secondary} disabled={blocked} onClick={()=>void retry(item)}><RefreshCw size={15} aria-hidden="true"/>{t('prepare_media')}</button>
+  const preparation=(item:MediaItem)=>(!imageRepresentation(item)||item.format!=='svg')&&<button type="button" className={secondary} disabled={blocked||item.optimizing} onClick={()=>void retry(item)}><RefreshCw size={15} aria-hidden="true"/>{t(imageRepresentation(item)?'media_regenerate':'prepare_media')}</button>
   const versionTile=(item:MediaItem)=><MediaTile key={item.source_id} ctx={ctx} item={item} t={t} locale={locale} detail>
     <OriginalDownload ctx={ctx} item={item} t={t}/>{preparation(item)}
     {head&&imageRepresentation(head)&&item.source_id!==head.source_id&&<button type="button" className={secondary} disabled={blocked} onClick={()=>void inspectUsages(item,head)}>{t('review_media_usages')}</button>}
@@ -192,6 +214,7 @@ function MediaWorkspace({p,t,cursor}:{p:Props;t:Translate;cursor:string|null}){
         <div className="min-w-0 space-y-3">
           <div className="flex flex-wrap gap-2"><Status>{t('media_reviewed_version')}</Status><MediaStatus item={head} t={t}/></div>
           <p className="admin-muted text-sm"><bdi>{head.format.toUpperCase()}</bdi> · <bdi>{fileSize(head.byte_count,locale)}</bdi>{imageRepresentation(head)&&<> · <bdi>{head.width} × {head.height}</bdi></>}</p>
+          <MediaOutputs item={head} t={t} locale={locale}/>
           <p className="text-sm">{t('media_private_original')}</p>
           <div className="flex flex-wrap gap-2"><OriginalDownload ctx={ctx} item={head} t={t}/>{preparation(head)}</div>
           <details className="text-xs admin-muted"><summary>{t('details')}</summary><dl className="mt-2 space-y-1"><dt>{t('media_asset_id')}</dt><dd className="break-all"><bdi>{head.media_id}</bdi></dd><dt>{t('media_source_id')}</dt><dd className="break-all"><bdi>{head.source_id}</bdi></dd></dl></details>

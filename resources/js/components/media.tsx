@@ -7,11 +7,10 @@ import {useAlive} from './admin-hooks'
 import {action,request,RequestFailure,sessionIssue,failureMessage,appendCursorRows,type Workspace} from '../workspace'
 import type {Translate} from '../language'
 
-export type MediaItem={media_id:string;source_id:string;filename:string;format:string;byte_count:number;created_at:string;processing_error:string|null;width:number|null;height:number|null}
+export type MediaItem={media_id:string;source_id:string;filename:string;format:string;byte_count:number;created_at:string;processing_error:string|null;optimizing:boolean;optimization_failed:boolean;outputs:{format:string;width:number;height:number;byte_count:number}[];width:number|null;height:number|null}
 export type CursorPage<T>={items:T[];next:string|null}
 export type MediaHistory={head_revision:string;versions:CursorPage<MediaItem>}
 
-// The existing backend admits PNG/JPEG and prepares an image representation.
 // Keep the image-specific metadata and rendering at this boundary rather than
 // treating the library's asset identity, upload choices or versions as images.
 export async function readMediaHistory(ctx:Workspace,media:string,previous:MediaHistory|null,after?:string){
@@ -24,9 +23,9 @@ export async function readMediaHistory(ctx:Workspace,media:string,previous:Media
   if(value.versions.items.some(item=>item.media_id!==media)||(!after&&!value.versions.items.some(item=>item.source_id===value.head_revision)))throw new Error('unexpected_media_history')
   return {...value,versions:{items:after?appendCursorRows(previous?.versions.items||[],value.versions.items,item=>item.source_id):value.versions.items,next:value.versions.next}}
 }
-export const supportedMediaAccept='image/png,image/jpeg'
+export const supportedMediaAccept='image/png,image/jpeg,image/webp,image/avif,image/svg+xml'
 export function imageRepresentation(item:MediaItem){
-  return (item.format==='png'||item.format==='jpeg')&&item.width!=null&&item.height!=null
+  return item.width!=null&&item.height!=null
 }
 export function mediaUrl(ctx:Workspace,item:MediaItem,kind='media-image'){
   return action(ctx,kind,{media:item.media_id,source:item.source_id})
@@ -54,8 +53,18 @@ export function MediaPreview({ctx,item,t}:{ctx:Workspace;item:MediaItem;t:Transl
   </div>
 }
 export function MediaStatus({item,t}:{item:MediaItem;t:Translate}){
+  if(item.optimizing)return <Status>{t('media_optimizing')}</Status>
+  if(item.optimization_failed)return <Status tone="warning">{t('media_optimization_failed')}</Status>
+  if(item.processing_error==='media_svg_unavailable'||item.processing_error==='media_animation_unavailable')return <Status tone="warning">{t(item.processing_error)}</Status>
   return imageRepresentation(item)?<Status tone="success">{t('media_prepared')}</Status>:
     item.processing_error?<Status tone="danger">{t('media_preparation_failed')}</Status>:<Status tone="warning">{t('media_pending')}</Status>
+}
+export function MediaOutputs({item,t,locale}:{item:MediaItem;t:Translate;locale:string}){
+  if(!item.outputs.length)return null
+  return <details className="text-xs admin-muted">
+        <summary className="cursor-pointer">{t('media_outputs')} · {item.outputs.length} · <bdi>{fileSize(item.outputs.reduce((n,o)=>n+o.byte_count,0),locale)}</bdi></summary>
+        <ul className="mt-2 space-y-1">{item.outputs.map(o=><li key={o.format+o.width}><bdi>{o.format.toUpperCase()} · {o.width} × {o.height} · {fileSize(o.byte_count,locale)}</bdi></li>)}</ul>
+      </details>
 }
 export function MediaTile({ctx,item,t,locale,detail=false,current=false,children}:{ctx:Workspace;item:MediaItem;t:Translate;locale:string;detail?:boolean;current?:boolean;children?:ReactNode}){
   return <article aria-label={item.filename} className="admin-card admin-asset">
@@ -66,6 +75,7 @@ export function MediaTile({ctx,item,t,locale,detail=false,current=false,children
         {imageRepresentation(item)&&<> · <bdi>{item.width} × {item.height}</bdi></>}
       </p>
       <div className="flex flex-wrap items-center gap-1.5"><MediaStatus item={item} t={t}/>{current&&<Status>{t('current_media_head')}</Status>}</div>
+      <MediaOutputs item={item} t={t} locale={locale}/>
       <p className="admin-muted text-xs">{t('media_private_original')}</p>
       {detail&&<details className="text-xs admin-muted">
         <summary className="cursor-pointer font-medium">{t('details')}</summary>
@@ -111,8 +121,8 @@ export function UploadFields({t,locale,file,filename,rename,blocked,choose,setFi
 
 // The editor picker is intentionally image-specific. It proposes an exact
 // ready reference without making the document or a publication mutation.
-export async function prepareMedia(ctx:Workspace,item:Pick<MediaItem,'media_id'|'source_id'>){
-  const prepared=await request<MediaItem>(action(ctx,'media-prepare'),ctx,{media_id:item.media_id,source_id:item.source_id})
+export async function prepareMedia(ctx:Workspace,item:Pick<MediaItem,'media_id'|'source_id'>,regenerate=false){
+  const prepared=await request<MediaItem>(action(ctx,regenerate?'media-regenerate':'media-prepare'),ctx,{media_id:item.media_id,source_id:item.source_id})
   if(prepared.media_id!==item.media_id||prepared.source_id!==item.source_id)throw new Error('unknown_preparation')
   return prepared
 }

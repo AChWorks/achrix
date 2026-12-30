@@ -217,6 +217,10 @@ if [[ "$mode" = connections ]]; then
     stop_app
     [[ "$FIXTURE_PREFIX" =~ ^achrixt_[0-9a-f]{12}$ ]]
     control_db="$FIXTURE_PREFIX"_kind_control
+    # Simulate an interrupted encode with the clean fallback committed.
+    media_db="$FIXTURE_PREFIX"_kind_site
+    source_id=$(psql -XAtq -v ON_ERROR_STOP=1 -d "$media_db" -c "UPDATE media_sources SET optimization_request=gen_random_uuid(),optimized_for=NULL WHERE id=(SELECT id FROM media_sources WHERE filename LIKE 'smart-%.png' ORDER BY created_at LIMIT 1) RETURNING id")
+    [[ "$source_id" =~ ^[a-f0-9-]{36}$ ]]
     schedule_id=$(psql -XAtq -v ON_ERROR_STOP=1 -d "$control_db" -c "UPDATE scheduled_posts SET next_check=now(),scheduled_at=now() WHERE state='scheduled' RETURNING id")
     [[ "$schedule_id" =~ ^[a-f0-9-]{36}$ ]]
     "$app" serve >"$d/app.log" 2>&1 & app_pid=$!
@@ -227,6 +231,13 @@ if [[ "$mode" = connections ]]; then
     done
     [[ "$state" = confirmed ]]
     echo "PASS: no-traffic restart delivered the overdue post"
+    for _ in $(seq 1 90); do
+        ready=$(psql -XAtq -v ON_ERROR_STOP=1 -d "$media_db" -c "SELECT optimization_request IS NULL AND NOT optimization_failed AND optimized_for IS NOT NULL FROM media_sources WHERE id='$source_id'")
+        if [[ "$ready" = t ]]; then break; fi
+        sleep 1
+    done
+    [[ "$ready" = t ]]
+    echo "PASS: no-traffic restart completed pending image preparation"
     exit 0
 fi
 # Check the same first-use guest endpoint diagnostic against the real product,

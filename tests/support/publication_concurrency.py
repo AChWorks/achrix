@@ -110,14 +110,24 @@ def concurrent_media_reuse(upload):
         assert (result["width"],result["height"])==(512,384)
     ids=[field["source_id"] for field in fields]
     originals=[next((private/"originals"/source).iterdir()) for source in ids]
-    prepared=[next((private/"representations"/source/"clean-image-v1").iterdir()) for source in ids]
+    prepared=[]
+    for source in ids:
+        digest=sql(f"SELECT digest FROM media_representations WHERE source_id='{source}' AND profile='clean-image-v1'")
+        prepared.append(private/"representations"/source/"clean-image-v1"/(digest+".png"))
     for file in originals:
         assert file.read_bytes()==data
     assert originals[0].samefile(originals[1])
     assert prepared[0].samefile(prepared[1])
     for field,result in zip(fields,results):
-        assert upload(field,data)==result
-    assert set(staging.iterdir())==prior
+        replay=upload(field,data)
+        for key in result.keys()-{"outputs","optimizing"}:
+            assert replay[key]==result[key]
+    # A separate worker may still be encoding the responsive set.
+    end=time.monotonic()+180
+    while time.monotonic()<end and sql(f"SELECT count(*) FROM media_sources WHERE id IN ('{ids[0]}','{ids[1]}') AND optimization_request IS NOT NULL")!="0":
+        time.sleep(.25)
+    assert sql(f"SELECT count(*) FROM media_sources WHERE id IN ('{ids[0]}','{ids[1]}') AND NOT optimization_failed AND optimized_for IS NOT NULL")=="2"
+    wait_for(lambda:set(staging.iterdir())<=prior,"responsive staging released")
     print("PASS: actual overlapping independent Media upload and exact retries reuse original and prepared inodes, retain both identities and release staging; bytes=%d elapsed_ms=%d"%(len(data),(time.perf_counter()-start)*1000))
 
 
