@@ -102,6 +102,23 @@ async function test(browser,network){
   try{
     const {tools}=await client.listTools()
     assert.deepEqual(tools.map(t=>t.name).sort(),Object.keys(paths).sort())
+    for(const tool of tools){
+      const op=spec.paths[paths[tool.name]].post
+      assert.deepEqual(tool._meta.securitySchemes,[{type:'oauth2',scopes:op.security[0].oauth}])
+      for(const field of ['readOnlyHint','destructiveHint','openWorldHint'])
+        assert.equal(typeof tool.annotations[field],'boolean',tool.name+' '+field)
+    }
+    const hints=name=>tools.find(t=>t.name===name).annotations
+    assert.equal(hints('content_list').readOnlyHint,true)
+    assert.equal(hints('theme_preview').readOnlyHint,false)
+    assert.equal(hints('connection_disconnect').destructiveHint,true)
+    assert.equal(hints('content_publish').openWorldHint,true)
+    const catalog=(await client.callTool({name:'connection_capabilities',arguments:{}})).structuredContent
+    assert.deepEqual(catalog,await (await request('connection_capabilities',{})).json())
+    assert.equal(catalog.network,network)
+    assert.deepEqual([...catalog.scopes].sort(),full.split(' ').sort())
+    assert.ok(catalog.operations.includes('theme_publish'))
+    console.log('PASS: MCP tool effects, OpenAPI scopes and connection capabilities')
     if(network){
       assert.ok(paths.sites_list)
       const inventory=await client.callTool({name:'sites_list',arguments:{}})
@@ -349,6 +366,11 @@ async function test(browser,network){
   await require('./refresh.cjs')({connect,base,client_id,server,spec,request,argsFor})
   for(const scope of ['content:read draft:write','media:manage','content:publish','theme:author','theme:publish','taxonomy:manage','taxonomy:publish',...full.split(' ').slice(8)]){
     const token=await connect('api',false,scope)
+    const grants=await (await request('connection_capabilities',{},token)).json()
+    assert.deepEqual([...grants.scopes].sort(),scope.split(' ').sort())
+    assert.equal(grants.operations.includes('content_open'),scope.includes('content:read'))
+    assert.equal(grants.operations.includes('theme_publish'),scope==='theme:publish')
+    assert.equal(grants.operations.includes('content_lock'),false)
     const probe=async(name,input={})=>request(name,argsFor(input),token)
     const check=async(required,name,input={})=>{
       const response=await probe(name,input)

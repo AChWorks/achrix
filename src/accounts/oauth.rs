@@ -858,6 +858,8 @@ impl Delegation {
 /// The only external operation surface. A bearer cannot become a login session.
 pub struct Access {
     actor: Principal,
+    // Only for discovery. Authorization continues to resolve the live grant.
+    bearer_scope: String,
 }
 
 #[derive(Serialize, schemars::JsonSchema)]
@@ -908,7 +910,21 @@ impl Access {
             proof,
             key,
         });
-        Ok(Self { actor })
+        Ok(Self {
+            actor,
+            bearer_scope: grant.scope,
+        })
+    }
+
+    pub(crate) fn effective_scopes(&self) -> Vec<&'static str> {
+        available(&self.actor)
+            .into_iter()
+            .filter(|name| {
+                self.bearer_scope
+                    .split_ascii_whitespace()
+                    .any(|s| s == *name)
+            })
+            .collect()
     }
 
     pub async fn sites(&self) -> Result<Vec<Destination>> {
