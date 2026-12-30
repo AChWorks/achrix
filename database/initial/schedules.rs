@@ -3,9 +3,8 @@
 //! are stored here. Restoring a site never copies a pending authorization.
 use laravel::db::Transaction;
 
-pub async fn migrate(tx: &mut Transaction<'_>) -> laravel::Result<()> {
+pub(super) async fn initialize(tx: &mut Transaction<'_>) -> laravel::Result<()> {
     for sql in [
-        "ALTER TABLE sites ADD COLUMN publication_zone text NOT NULL DEFAULT 'UTC'",
         "CREATE TABLE scheduled_posts(
             id uuid PRIMARY KEY, site_id uuid NOT NULL REFERENCES sites(id) ON DELETE CASCADE,
             content_id uuid NOT NULL, revision_id uuid NOT NULL, scheduled_at timestamptz NOT NULL,

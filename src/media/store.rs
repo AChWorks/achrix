@@ -325,6 +325,7 @@ async fn item(conn: &db::Connection, media: &str, source: &str) -> Result<MediaI
 pub(crate) enum Upload {
     Multipart(UploadedFile),
     Bytes(Vec<u8>),
+    Downloaded(tempfile::NamedTempFile),
 }
 
 /// Native multipart uploads already spool the incoming file. Copy it through
@@ -395,6 +396,12 @@ pub(crate) async fn upload_source(
         match file {
             Upload::Multipart(file) => {
                 storage.put_file_as(relative, &file, "original").await?;
+            }
+            Upload::Downloaded(file) => {
+                let original = incoming.path().join("original");
+                // Cross-filesystem safe. Keep staging and its lease alive
+                // through the copy even if the request is cancelled.
+                task::spawn_blocking(move || fs::copy(file.path(), original)).await??;
             }
             Upload::Bytes(bytes) => {
                 storage.put(&format!("{relative}/original"), bytes).await?;

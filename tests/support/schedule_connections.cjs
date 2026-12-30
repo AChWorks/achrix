@@ -148,17 +148,3 @@ module.exports=async({call,http,request,argsFor,network,draft,admin})=>{
     console.log('PASS: disconnected recovery, exact confirmed receipt, '+(network?'post-switch confirmation':'pre-switch retirement')+' and subsequent publication')
   }
 }
-
-module.exports.legacy=async({connect,request,argsFor})=>{
-  const grant=await connect('api',false,'content:publish',true,client=>{
-    assert.match(client,/^fixture-[a-f0-9-]{36}$/)
-    // A pending pre-migration code has the default consent marker.
-    assert.equal(sql("UPDATE oauth_connections SET renewable=DEFAULT WHERE client_id='"+client+"' AND token_digest IS NULL AND code_digest IS NOT NULL RETURNING 1"),'1')
-  })
-  assert.equal(grant.refresh_token,undefined)
-  const probe=(name,body)=>request(name,argsFor(body),grant.access_token)
-  assert.equal((await probe('content_publish_receipt',{operation_id:randomUUID()})).status,200)
-  assert.equal((await probe('schedule_zones',{})).status,403)
-  assert.equal((await probe('schedule_timezone',{operation_id:randomUUID(),expected_zone:'UTC',time_zone:'Asia/Tehran'})).status,403)
-  console.log('PASS: legacy publication code and bearer retain direct access without scheduling')
-}

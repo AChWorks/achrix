@@ -50,7 +50,7 @@ fn main() {
         let baseline = if set == "site" {
             "0001_site_taxonomy_schema"
         } else {
-            "0001_control_schema"
+            "0001_control_connections_schema"
         };
         assert_eq!(names.first().map(String::as_str), Some(baseline));
         for (index, name) in names.iter().enumerate().skip(1) {

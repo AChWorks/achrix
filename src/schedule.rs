@@ -127,8 +127,7 @@ fn id(raw: &str) -> Result<String> {
         .to_string())
 }
 async fn authorize(actor: &Principal, site: Uuid) -> Result<()> {
-    accounts::admit_site_mutation(actor, site, SiteCapability::PublishContent).await?;
-    accounts::oauth::schedule_consent(actor).await
+    accounts::admit_site_mutation(actor, site, SiteCapability::PublishContent).await
 }
 
 async fn zone(conn: &db::Connection, site: &str) -> Result<String> {

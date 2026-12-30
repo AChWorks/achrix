@@ -18,6 +18,7 @@ dependencies = [
  "oxide-auth",
  "percent-encoding",
  "png",
+ "reqwest",
  "rmcp",
  "roxmltree",
  "schemars",

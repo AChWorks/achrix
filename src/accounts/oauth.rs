@@ -128,12 +128,20 @@ pub async fn register(actor: &Principal, owner: Scope, client: &Client) -> Resul
         super::management::admit(actor, owner, owner).await?;
             super::management::delegated(actor,owner,SiteCapability::ManageConnections).await?;
         let key = owner.key();
-        let inserted=db::query!(tx,"INSERT INTO oauth_clients(owner_key,client_id,redirect_uris)
-                SELECT owner_key,{id},{uris}::jsonb FROM oauth_owners WHERE owner_key={key} AND enabled
+        let inserted=db::query!(tx,"INSERT INTO oauth_clients(owner_key,client_id,source,redirect_uris)
+                SELECT owner_key,{id},'manual',{uris}::jsonb FROM oauth_owners WHERE owner_key={key} AND enabled
                 ON CONFLICT DO NOTHING RETURNING true").scalar::<bool>().await?;
         inserted.ok_or_else(super::conflict)?;
+        // A local registration supersedes even a pending CIMD decision.
+        clear_reviews(tx, &key, id).await?;
         Ok(())
     }).await
+}
+
+async fn clear_reviews(tx: &mut db::Transaction<'_>, key: &str, id: &str) -> Result<()> {
+    db::query!(tx,"DELETE FROM oauth_connections WHERE owner_key={key} AND client_id={id} AND code_digest IS NULL")
+       .statement().await?;
+    Ok(())
 }
 
 pub async fn unregister(actor: &Principal, owner: Scope, id: &str) -> Result<()> {
@@ -143,6 +151,7 @@ pub async fn unregister(actor: &Principal, owner: Scope, id: &str) -> Result<()>
             super::management::admit(actor, owner, owner).await?;
             super::management::delegated(actor, owner, SiteCapability::ManageConnections).await?;
             let key = owner.key();
+            clear_reviews(tx, &key, id).await?;
             db::query!(
                 tx,
                 "DELETE FROM oauth_clients WHERE owner_key={key} AND client_id={id}"
@@ -176,7 +185,9 @@ pub struct Authorization {
     pub code_challenge_method: String,
 }
 
+mod metadata;
 pub(crate) mod operations;
+pub(crate) use metadata::supports_public;
 
 // One vocabulary for OAuth discovery, consent, token exchange and admission.
 // Owner operations and site operations both require their explicit grants.
@@ -321,6 +332,31 @@ fn parse_scope(scope: &str) -> Result<String> {
     Ok(names.join(" "))
 }
 
+// Browser clients can start with the complete advertised scope list before
+// sign-in. Only show permissions that this account could actually grant.
+// Keep the exact-consent helper and the decision path strict.
+pub(crate) fn offered_scope(owner: Scope, requested: &str, available: &[&str]) -> Result<String> {
+    let offered = if requested == "full" {
+        available.join(" ")
+    } else {
+        let requested = parse_scope(requested)?;
+        let mut offered = Vec::new();
+        for name in requested.split(' ') {
+            if !scopes(owner).any(|(known, _, _)| *known == name) {
+                return Err(invalid());
+            }
+            if available.contains(&name) {
+                offered.push(name);
+            }
+        }
+        offered.join(" ")
+    };
+    if offered.is_empty() {
+        return Err(denied());
+    }
+    Ok(offered)
+}
+
 fn permits(scope: &str, capability: SiteCapability) -> bool {
     SCOPES
         .iter()
@@ -358,7 +394,7 @@ fn verify(method: String, verifier: &str) -> Result<()> {
 /// Called only after interactive consent to this exact request.
 pub async fn consent(actor: &Principal, request: &Authorization) -> Result<String> {
     let review = review(actor, request).await?;
-    decide(actor, request, &review, true, None)
+    decide(actor, request, &review.id, true, None)
         .await?
         .ok_or_else(denied)
 }
@@ -403,7 +439,49 @@ fn can_consent(actor: &Principal, scope: &str) -> bool {
         })
 }
 
-pub(crate) async fn review(actor: &Principal, request: &Authorization) -> Result<String> {
+pub(crate) struct Review {
+    pub(crate) id: String,
+    pub(crate) renewable: bool,
+}
+
+struct Registration {
+    automatic: bool,
+    renewable: bool,
+}
+
+// Check enrollment before any network access. Never fall back to CIMD for a
+// locally registered ID, even if the requested redirect is different.
+// Repeat discovery at the decision so a withdrawn callback cannot receive a
+// response. Do not hold a transaction or the Control mutation gate over TLS.
+async fn registration(
+    owner: Scope,
+    request: &Authorization,
+    review: Option<&str>,
+) -> Result<Registration> {
+    let key = owner.key();
+    let client = &request.client_id;
+    let redirect = &request.redirect_uri;
+    let automatic = db::query!(
+        control_connection().await?,
+        "SELECT COALESCE(c.source,'cimd')='cimd'
+         FROM oauth_owners o LEFT JOIN oauth_clients c ON c.owner_key=o.owner_key AND c.client_id={client}
+         WHERE o.owner_key={key} AND o.enabled
+           AND (c.source IS NULL OR c.source='cimd' OR (c.source='manual' AND jsonb_exists(c.redirect_uris,{redirect})))
+           AND ({review}::uuid IS NULL OR EXISTS (SELECT 1 FROM oauth_connections g
+                 WHERE g.id={review}::uuid AND g.owner_key=o.owner_key AND g.client_id={client}
+                   AND g.code_digest IS NULL AND g.expires_at>clock_timestamp()))"
+    )
+    .scalar::<bool>()
+    .await?
+    .ok_or_else(|| if review.is_some() { super::conflict() } else { denied() })?;
+    let renewable = !automatic || metadata::verify(request).await?;
+    Ok(Registration {
+        automatic,
+        renewable,
+    })
+}
+
+pub(crate) async fn review(actor: &Principal, request: &Authorization) -> Result<Review> {
     let owner = actor.scope();
     let scope = parse_scope(&request.scope)?;
     let challenge = challenge(&request.code_challenge_method, &request.code_challenge)?;
@@ -411,12 +489,25 @@ pub(crate) async fn review(actor: &Principal, request: &Authorization) -> Result
     let client = &request.client_id;
     let redirect = &request.redirect_uri;
     let resource = &request.resource;
+    let binding = address(owner).await?;
+    if ![Channel::Api, Channel::Mcp]
+        .iter()
+        .any(|c| c.resource(&binding) == *resource)
+    {
+        return Err(invalid());
+    }
+    // Grants may have changed since sign-in. Check live rights before
+    // remote I/O and again in the transaction that records this review.
+    let current = actor.current().await?.ok_or_else(denied)?;
+    if !can_consent(&current, &scope) {
+        return Err(denied());
+    }
+    let Registration {
+        automatic,
+        renewable,
+    } = registration(owner, request, None).await?;
     connection(Scope::Control).await?.transaction(async |_, tx| {
-        let address = address(owner).await?;
-        if ![Channel::Api, Channel::Mcp]
-            .iter()
-            .any(|c| c.resource(&address) == *resource)
-        {
+        if address(owner).await? != binding {
             return Err(invalid());
         }
         let current = actor.current().await?.ok_or_else(denied)?;
@@ -438,11 +529,13 @@ pub(crate) async fn review(actor: &Principal, request: &Authorization) -> Result
         .await?;
         db::query!(tx,"INSERT INTO oauth_connections(id,owner_key,client_id,resource,account_id,identity_digest,
                     scope,redirect_uri,code_digest,challenge,expires_at,renewable)
-                SELECT {id}::uuid,s.owner_key,c.client_id,{resource},{account},{identity},{scope},{redirect},NULL,{challenge},clock_timestamp()+interval '5 minutes',true
-                FROM oauth_owners s JOIN oauth_clients c USING(owner_key)
-                WHERE s.owner_key={key} AND s.enabled AND c.client_id={client}
-                AND jsonb_exists(c.redirect_uris,{redirect}) RETURNING true").scalar::<bool>().await?.ok_or_else(denied)?;
-        Ok(id)
+                SELECT {id}::uuid,s.owner_key,{client},{resource},{account},{identity},{scope},{redirect},NULL,{challenge},clock_timestamp()+interval '5 minutes',{renewable}
+                FROM oauth_owners s LEFT JOIN oauth_clients c ON c.owner_key=s.owner_key AND c.client_id={client}
+                WHERE s.owner_key={key} AND s.enabled
+                AND CASE WHEN {automatic} THEN COALESCE(c.source,'cimd')='cimd'
+                    ELSE c.source='manual' AND jsonb_exists(c.redirect_uris,{redirect}) END
+                RETURNING true").scalar::<bool>().await?.ok_or_else(denied)?;
+        Ok(Review{id,renewable})
     }).await
 }
 
@@ -472,6 +565,10 @@ pub(crate) async fn decide(
     let resource = &request.resource;
     let client = &request.client_id;
     let redirect = &request.redirect_uri;
+    let Registration {
+        automatic,
+        renewable,
+    } = registration(owner, request, Some(id)).await?;
     connection(Scope::Control).await?.transaction(async |_,tx|{
         let address=address(owner).await?;
         if ![Channel::Api,Channel::Mcp].iter().any(|c|c.resource(&address)==*resource){return Err(denied())}
@@ -483,11 +580,23 @@ pub(crate) async fn decide(
         db::query!(tx,"SELECT true FROM oauth_connections WHERE id={id}::uuid AND owner_key={key}
             AND identity_digest={identity} AND client_id={client} AND redirect_uri={redirect}
             AND resource={resource} AND scope={scope} AND challenge={challenge}
-            AND code_digest IS NULL AND expires_at>clock_timestamp() FOR UPDATE")
+            AND code_digest IS NULL AND expires_at>clock_timestamp()
+            AND (NOT {allow} OR renewable={renewable}) FOR UPDATE")
             .scalar::<bool>().await?.ok_or_else(super::conflict)?;
         if !allow{
             db::query!(tx,"DELETE FROM oauth_connections WHERE id={id}::uuid").statement().await?;
             return Ok(None)
+        }
+        if automatic {
+            // Keep the client identity stable across consent and rotation.
+            // The callback here is for administration only; a new review
+            // always requires fresh metadata for the exact pair.
+            let uris=serde_json::json!([redirect]);
+            db::query!(tx,"INSERT INTO oauth_clients(owner_key,client_id,source,redirect_uris)
+                VALUES({key},{client},'cimd',{uris}::jsonb)
+                ON CONFLICT(owner_key,client_id) DO UPDATE SET redirect_uris=EXCLUDED.redirect_uris
+                WHERE oauth_clients.source='cimd' RETURNING true")
+                .scalar::<bool>().await?.ok_or_else(super::conflict)?;
         }
         let code=secret()?;
         let hash=digest::bytes(code.as_bytes());
@@ -779,7 +888,7 @@ async fn lookup(owner: Scope, proof: &Proof) -> Result<Grant> {
     let grant: Grant = db::query!(
         control_connection().await?,
         "SELECT g.id::text AS connection_id,g.renewable,g.account_id,g.identity_digest,c.registration::text AS registration,g.resource,
-         CASE WHEN {id}::uuid IS NULL THEN COALESCE(g.access_scope,g.scope) ELSE g.scope END AS scope
+         CASE WHEN {id}::uuid IS NULL THEN g.access_scope ELSE g.scope END AS scope
         FROM oauth_connections g JOIN oauth_clients c USING(owner_key,client_id) JOIN oauth_owners o USING(owner_key) LEFT JOIN sites s ON s.id=o.site_id
         WHERE o.owner_key={key} AND o.enabled AND g.token_digest IS NOT NULL
         AND (g.id={id}::uuid OR (g.token_digest={token} AND g.expires_at>clock_timestamp()))
@@ -858,6 +967,9 @@ impl Delegation {
 /// The only external operation surface. A bearer cannot become a login session.
 pub struct Access {
     actor: Principal,
+    // Only for discovery. Authorization continues to resolve the live grant.
+    bearer_scope: String,
+    pub(crate) renewable: bool,
 }
 
 #[derive(Serialize, schemars::JsonSchema)]
@@ -908,7 +1020,22 @@ impl Access {
             proof,
             key,
         });
-        Ok(Self { actor })
+        Ok(Self {
+            actor,
+            bearer_scope: grant.scope,
+            renewable: grant.renewable,
+        })
+    }
+
+    pub(crate) fn effective_scopes(&self) -> Vec<&'static str> {
+        available(&self.actor)
+            .into_iter()
+            .filter(|name| {
+                self.bearer_scope
+                    .split_ascii_whitespace()
+                    .any(|s| s == *name)
+            })
+            .collect()
     }
 
     pub async fn sites(&self) -> Result<Vec<Destination>> {
@@ -1043,17 +1170,6 @@ pub(crate) async fn preview_principal(owner: Scope, site: Uuid, id: &str) -> Res
 
 // Retain only the connection identity on scheduled work. Bearer rotation
 // must not change the actor, the site, or the original grant's authority.
-pub(crate) async fn schedule_consent(actor: &Principal) -> Result<()> {
-    // The 0006 consent revision introduced both renewal and scheduled
-    // publication. Older grants may still publish directly until expiry.
-    if let Some(grant) = &actor.delegation
-        && !grant.current(actor).await?.renewable
-    {
-        return Err(denied());
-    }
-    Ok(())
-}
-
 pub(crate) async fn scheduled_principal(owner: Scope, site: Uuid, id: &str) -> Result<Principal> {
     if owner != Scope::Control && owner != Scope::Site(site) {
         return Err(denied());
@@ -1063,7 +1179,34 @@ pub(crate) async fn scheduled_principal(owner: Scope, site: Uuid, id: &str) -> R
         target: site,
     };
     let actor = Access::resolve(owner, proof).await?.actor;
-    schedule_consent(&actor).await?;
     super::authorize_site(&actor, site, SiteCapability::PublishContent).await?;
     Ok(actor)
+}
+
+#[test]
+fn interactive_scopes_are_the_unambiguous_requested_subset() {
+    let site = Scope::Site(Uuid::nil());
+    let allowed = ["content:read", "draft:write"];
+    let advertised = scopes(site).map(|s| s.0).collect::<Vec<_>>().join(" ");
+    for request in ["full", advertised.as_str()] {
+        assert_eq!(
+            offered_scope(site, request, &allowed).unwrap(),
+            "content:read draft:write"
+        );
+    }
+    assert_eq!(
+        offered_scope(site, "draft:write accounts:manage draft:write", &allowed).unwrap(),
+        "draft:write"
+    );
+    for request in [
+        "",
+        "content:read typo",
+        "accounts:manage",
+        "full content:read",
+        "content:read  draft:write",
+    ] {
+        assert!(offered_scope(site, request, &allowed).is_err());
+    }
+    assert!(offered_scope(Scope::Control, "content:read profile:associate", &allowed).is_err());
+    assert!(offered_scope(site, "full", &[]).is_err());
 }

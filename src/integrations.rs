@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MPL-2.0
 //! Bearer-only transports. Neither protocol can construct a browser identity.
+mod files;
 use crate::schedule as sched;
 use crate::{
     accounts::oauth::operations::*,
@@ -213,6 +214,22 @@ fn problem(error: laravel::Error) -> String {
 // Advice is allowlisted and never includes submitted content or internal errors.
 fn hint(code: &str) -> Option<&'static str> {
     Some(match code {
+        "invalid_file_reference" => "Supply the attachment file_id and a fresh HTTPS download_url.",
+        "outbound_invalid_url" => "Use an absolute HTTPS URL without credentials or a fragment.",
+        "outbound_disabled" => {
+            "Remote transfer is off. Use the existing local upload or base64 operation."
+        }
+        "outbound_destination_denied" => {
+            "Use a permitted HTTPS origin or upload the file directly."
+        }
+        "outbound_too_large" => "Check the operator's transfer budget or use direct upload.",
+        "outbound_redirect_denied" => "Supply the final HTTPS URL without a redirect.",
+        "outbound_dns_failed"
+        | "outbound_fetch_failed"
+        | "outbound_invalid_response"
+        | "outbound_timeout" => {
+            "Check the remote service and TLS. For an expired link, obtain a fresh URL for the same bytes."
+        }
         "invalid_schedule_time" => {
             "Use a future site-local minute YYYY-MM-DDTHH:mm in a listed time zone. Skip daylight-saving gaps."
         }
@@ -288,10 +305,106 @@ fn problem_code(status: u16) -> &'static str {
     }
 }
 
+#[derive(JsonSchema, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct CapabilitiesRequest {}
+
+#[derive(JsonSchema, Serialize)]
+struct Capabilities {
+    network: bool,
+    renewable: bool,
+    scopes: Vec<&'static str>,
+    /// Satisfies the baseline scopes. Specific inputs and targets can require more.
+    operations: Vec<&'static str>,
+}
+
+impl CapabilitiesRequest {
+    async fn execute(self, access: &Access) -> Result<Capabilities> {
+        let network = access.owner().scope() == Scope::Control;
+        let scopes = access.effective_scopes();
+        let operations = if network {
+            Network::eligible(&scopes)
+        } else {
+            Bridge::eligible(&scopes)
+        };
+        Ok(Capabilities {
+            network,
+            renewable: access.renewable,
+            scopes,
+            operations,
+        })
+    }
+}
+
+#[derive(Clone, Copy)]
+enum Effect {
+    Read,
+    Create,
+    Change,
+    Publish,
+    File,
+    FileCreate,
+}
+impl Effect {
+    fn file(self) -> bool {
+        matches!(self, Self::File | Self::FileCreate)
+    }
+    fn available(self) -> bool {
+        !self.file() || crate::outbound::Purpose::File.enabled()
+    }
+}
+
+fn describe(tool: &mut rmcp::model::Tool, effect: Effect, required: &str) {
+    tool.annotations = Some(
+        rmcp::model::ToolAnnotations::default()
+            .read_only(matches!(effect, Effect::Read))
+            .destructive(matches!(
+                effect,
+                Effect::Change | Effect::Publish | Effect::File
+            ))
+            .open_world(effect.file() || matches!(effect, Effect::Publish)),
+    );
+    if effect.file() {
+        tool.meta
+            .get_or_insert_with(Default::default)
+            .insert("openai/fileParams".into(), json!(["file"]));
+    }
+    let scopes: Vec<_> = required.split_ascii_whitespace().collect();
+    tool.meta.get_or_insert_with(Default::default).insert(
+        "securitySchemes".into(),
+        json!([{"type":"oauth2","scopes":scopes}]),
+    );
+}
+
 // Keep tool signatures, HTTP dispatch and OpenAPI on one set of operation types.
 macro_rules! surface {
-    ($bridge:ident,$call:ident,$paths:ident; $($name:ident($input:ty) -> $output:ty, $security:expr, $description:literal;)+)=>{
-        #[tool_router(server_handler)]
+    ($bridge:ident,$call:ident,$paths:ident; $($name:ident($input:ty) -> $output:ty, $required:literal, $effect:ident, $description:literal;)+)=>{
+        #[rmcp::tool_handler(router = Self::catalog())]
+        impl rmcp::ServerHandler for $bridge {}
+
+        impl $bridge {
+            fn catalog() -> &'static rmcp::handler::server::router::tool::ToolRouter<Self> {
+                static CATALOG: std::sync::LazyLock<rmcp::handler::server::router::tool::ToolRouter<$bridge>> =
+                    std::sync::LazyLock::new(|| {
+                        let mut router = $bridge::tool_router();
+                        $(if Effect::$effect.available() {
+                            describe(&mut router.map.get_mut(stringify!($name)).expect("registered tool").attr, Effect::$effect, $required);
+                        } else {
+                            router.remove_route(stringify!($name));
+                        })+
+                        router
+                    });
+                &CATALOG
+            }
+            fn eligible(scopes:&[&str])->Vec<&'static str>{
+                let mut names=Vec::new();
+                $(if Self::catalog().has_route(stringify!($name)) && $required.split_ascii_whitespace().all(|s|scopes.contains(&s)){
+                    names.push(stringify!($name));
+                })+
+                names
+            }
+        }
+        #[tool_router]
         impl $bridge {
             $(
             #[tool(description=$description)]
@@ -318,12 +431,12 @@ macro_rules! surface {
                 s.definitions_path="/components/schemas".into();
             }).into_generator();
             let mut paths=json!({});
-            $(paths[concat!("/",stringify!($name))]=json!({"post":{
-                "operationId":stringify!($name),"summary":$description,"security":$security,
+            $(if $bridge::catalog().has_route(stringify!($name)) { paths[concat!("/",stringify!($name))]=json!({"post":{
+                "operationId":stringify!($name),"summary":$description,"security":[{"oauth":$required.split_ascii_whitespace().collect::<Vec<_>>()}],
                 "requestBody":{"required":true,"content":{"application/json":{"schema":generator.subschema_for::<$input>()}}},
                 "responses":{"200":{"description":"Operation result","content":{"application/json":{"schema":generator.subschema_for::<$output>()}}},
                 "default":{"description":"Request rejected or unavailable","content":{"application/json":{"schema":{"type":"object","required":["error"],"properties":{"error":{"type":"string"},"hint":{"type":"string"}}}}}}}
-            }});)+
+            }}); })+
             (paths,Value::Object(generator.take_definitions(true)))
         }
     }
@@ -377,15 +490,16 @@ macro_rules! taxonomy_calls {
 }
 
 macro_rules! operations {
-    (taxonomy { $($op:ident($request:ty)->$response:ty,$permission:literal,$desc:literal;)+ } $($rest:tt)*)=>{
+    (taxonomy { $($op:ident($request:ty)->$response:ty,$permission:literal,$permissioneffect:ident,$desc:literal;)+ } $($rest:tt)*)=>{
         taxonomy_calls!{$($op($request)->$response;)+}
-        operations!{$($rest)* $($op($request)->$response,$permission,$desc;)+}
+        operations!{$($rest)* $($op($request)->$response,$permission,$permissioneffect,$desc;)+}
     };
-    (owner { $($owner:ident($ownerin:ty)->$ownerout:ty,$ownerscope:literal,$ownerdesc:literal;)+ }
-        direct { $($direct:ident($directin:ty)->$directout:ty,$directscope:literal,$directdesc:literal;)+ }
-        control { $($control:ident($controlin:ty)->$controlout:ty,$controlscope:literal,$controldesc:literal;)+ }
-        network { $($network:ident($networkin:ty)->$networkout:ty,$networkscope:literal,$networkdesc:literal;)+ }
-        $($name:ident($input:ty) -> $output:ty, $scope:literal, $description:literal;)+)=>{
+    (files { $($file:ident($filein:ty)->$fileout:ty,$filescope:literal,$fileeffect:ident,$filedesc:literal;)+ }
+        owner { $($owner:ident($ownerin:ty)->$ownerout:ty,$ownerscope:literal,$ownerscopeeffect:ident,$ownerdesc:literal;)+ }
+        direct { $($direct:ident($directin:ty)->$directout:ty,$directscope:literal,$directscopeeffect:ident,$directdesc:literal;)+ }
+        control { $($control:ident($controlin:ty)->$controlout:ty,$controlscope:literal,$controlscopeeffect:ident,$controldesc:literal;)+ }
+        network { $($network:ident($networkin:ty)->$networkout:ty,$networkscope:literal,$networkscopeeffect:ident,$networkdesc:literal;)+ }
+        $($name:ident($input:ty) -> $output:ty, $scope:literal,$scopeeffect:ident, $description:literal;)+)=>{
         $(
         impl $input {
             async fn execute(self,a:&Access)->Result<$output>{
@@ -396,6 +510,19 @@ macro_rules! operations {
             async fn execute(self,a:&Access)->Result<$output>{
                 let id=parse_id(&self.site_id).map_err(|_|laravel::abort(400))?;
                 self.input.run(a.target(Some(id))?).await
+            }
+        }
+        )+
+        $(
+        impl files::Direct<$filein> {
+            async fn execute(self,a:&Access)->Result<$fileout>{
+                self.input.run(a.target(None)?,self.file).await
+            }
+        }
+        impl files::Selected<$filein> {
+            async fn execute(self,a:&Access)->Result<$fileout>{
+                let id=parse_id(&self.site_id).map_err(|_|laravel::abort(400))?;
+                self.input.run(a.target(Some(id))?,self.file).await
             }
         }
         )+
@@ -421,124 +548,133 @@ macro_rules! operations {
             }
         })+
         surface!{Bridge,call,paths;
-            $($owner($ownerin)->$ownerout,json!([{"oauth":[$ownerscope]}]),$ownerdesc;)+
-            $($direct($directin)->$directout,json!([{"oauth":[$directscope]}]),$directdesc;)+
-            $($name($input)->$output,json!([{"oauth":$scope.split_ascii_whitespace().collect::<Vec<_>>()}]),$description;)+
+            $($file(files::Direct<$filein>)->$fileout,$filescope,$fileeffect,$filedesc;)+
+            connection_capabilities(CapabilitiesRequest)->Capabilities,"",Read,"Check current bearer scopes and baseline operations before planning work. Live target and input checks still apply.";
+            $($owner($ownerin)->$ownerout,$ownerscope,$ownerscopeeffect,$ownerdesc;)+
+            $($direct($directin)->$directout,$directscope,$directscopeeffect,$directdesc;)+
+            $($name($input)->$output,$scope,$scopeeffect,$description;)+
         }
         surface!{Network,network_call,network_paths;
-            $($owner($ownerin)->$ownerout,json!([{"oauth":[$ownerscope]}]),$ownerdesc;)+
-            $($control($controlin)->$controlout,json!([{"oauth":[$controlscope]}]),$controldesc;)+
-            $($network(Targeted<$networkin>)->$networkout,json!([{"oauth":[$networkscope]}]),$networkdesc;)+
-            sites_list(Sites)->Inventory,oauth::scopes(Scope::Control).map(|(name,_,_)|json!({"oauth":[name]})).collect::<Vec<_>>(),"List active sites and their target IDs.";
-            $($name(Targeted<$input>)->$output,json!([{"oauth":$scope.split_ascii_whitespace().collect::<Vec<_>>()}]),$description;)+
+            $($file(files::Selected<$filein>)->$fileout,$filescope,$fileeffect,$filedesc;)+
+            connection_capabilities(CapabilitiesRequest)->Capabilities,"",Read,"Check current bearer scopes and baseline operations before planning work. Live target and input checks still apply.";
+            $($owner($ownerin)->$ownerout,$ownerscope,$ownerscopeeffect,$ownerdesc;)+
+            $($control($controlin)->$controlout,$controlscope,$controlscopeeffect,$controldesc;)+
+            $($network(Targeted<$networkin>)->$networkout,$networkscope,$networkscopeeffect,$networkdesc;)+
+            sites_list(Sites)->Inventory,"",Read,"List active sites and their target IDs.";
+            $($name(Targeted<$input>)->$output,$scope,$scopeeffect,$description;)+
         }
     }
 }
 
 operations! {
     taxonomy {
-    taxonomy_list(tax::List)->tax::Terms,"content:read","List categories and tags with counts. Filter by kind, parent or search text.";
-    taxonomy_tree(tax::Tree)->tax::Terms,"content:read","Browse roots or one parent at a time. Continue with the next cursor.";
-    taxonomy_resolve(tax::Resolve)->tax::Terms,"content:read","Find candidate names, slugs and aliases by normalized search. Never creates or merges.";
-    taxonomy_open(tax::Open)->tax::Term,"content:read","Read one site term including its current head and public revision.";
-    taxonomy_usages(tax::Usages)->tax::UsagePage,"content:read","Inspect assignments on current drafts and published posts.";
-    taxonomy_save(tax::Save)->tax::Saved,"taxonomy:manage","Create or edit a category or tag with a fresh operation UUID. New image selections need media:manage.";
-    taxonomy_move(tax::Move)->tax::Saved,"taxonomy:manage","Reparent a category using its expected head. Null makes a root.";
-    taxonomy_merge(tax::Merge)->tax::Saved,"taxonomy:manage","Merge into an existing term without deleting post history.";
-    taxonomy_delete(tax::Delete)->tax::Saved,"taxonomy:manage","Retire a term, optionally replacing it and reparenting children.";
-    taxonomy_receipt(tax::Receipt)->Receipt<tax::Saved>,"taxonomy:manage","Inspect this connection’s term mutation receipt.";
-    taxonomy_publish_review(activation::Empty)->TaxonomyReview,"taxonomy:publish","Review all pending taxonomy changes for this site and obtain exact activation preconditions.";
-    taxonomy_publish(activation::Publish)->publication::Applied,"taxonomy:publish","Activate reviewed taxonomy changes only. Retry with identical operation ID and preconditions.";
-    taxonomy_publish_receipt(activation::Lookup)->Receipt<publication::Applied>,"taxonomy:publish","Recover the result of a taxonomy activation by this connection.";
+    taxonomy_list(tax::List)->tax::Terms,"content:read",Read,"List categories and tags with counts. Filter by kind, parent or search text.";
+    taxonomy_tree(tax::Tree)->tax::Terms,"content:read",Read,"Browse roots or one parent at a time. Continue with the next cursor.";
+    taxonomy_resolve(tax::Resolve)->tax::Terms,"content:read",Read,"Find candidate names, slugs and aliases by normalized search. Never creates or merges.";
+    taxonomy_open(tax::Open)->tax::Term,"content:read",Read,"Read one site term including its current head and public revision.";
+    taxonomy_usages(tax::Usages)->tax::UsagePage,"content:read",Read,"Inspect assignments on current drafts and published posts.";
+    taxonomy_save(tax::Save)->tax::Saved,"taxonomy:manage",Change,"Create or edit a category or tag with a fresh operation UUID. New image selections need media:manage.";
+    taxonomy_move(tax::Move)->tax::Saved,"taxonomy:manage",Change,"Reparent a category using its expected head. Null makes a root.";
+    taxonomy_merge(tax::Merge)->tax::Saved,"taxonomy:manage",Change,"Merge into an existing term without deleting post history.";
+    taxonomy_delete(tax::Delete)->tax::Saved,"taxonomy:manage",Change,"Retire a term, optionally replacing it and reparenting children.";
+    taxonomy_receipt(tax::Receipt)->Receipt<tax::Saved>,"taxonomy:manage",Read,"Inspect this connection’s term mutation receipt.";
+    taxonomy_publish_review(activation::Empty)->TaxonomyReview,"taxonomy:publish",Read,"Review all pending taxonomy changes for this site and obtain exact activation preconditions.";
+    taxonomy_publish(activation::Publish)->publication::Applied,"taxonomy:publish",Publish,"Activate reviewed taxonomy changes only. Retry with identical operation ID and preconditions.";
+    taxonomy_publish_receipt(activation::Lookup)->Receipt<publication::Applied>,"taxonomy:publish",Read,"Recover the result of a taxonomy activation by this connection.";
+    }
+    files {
+        media_upload_file(files::Original)->media::MediaItem,"media:manage",File,"Import a chat image into private Media. Send file and input at the top level. Use a fresh source UUID, query media_receipt before retry with a renewed URL.";
+        theme_asset_file(files::Asset)->model::AssetRef,"theme:author",FileCreate,"Store a chat attachment as a private Theme asset at input.path. Use the returned reference when saving. Does not publish.";
+        theme_import_file(files::Bundle)->themes::Saved,"theme:archive",File,"Import a trusted Theme ZIP attachment as an inactive revision. Keep the same revision and bytes on retry.";
     }
     owner {
-        profile_view(remote::ProfileView)->remote::Profile,"profile:manage","Read the connected human account profile. Account grants do not override connection permissions.";
-        profile_avatar(remote::Avatar)->remote::Updated,"profile:manage","Update your own picture. Supply owner from profile_view and preset 0–23 or base64 of a 128x128 RGB raster.";
-        connections_list(remote::ConnectionsList)->remote::Connections,"connections:own","Inspect your own grants on this binding, including the current connection ID.";
-        connection_disconnect(remote::Disconnect)->remote::Updated,"connections:own","Confirm disconnecting one of your grants, including the current connection. This also ends renewal.";
+        profile_view(remote::ProfileView)->remote::Profile,"profile:manage",Read,"Read the connected human account profile. Account grants do not override connection permissions.";
+        profile_avatar(remote::Avatar)->remote::Updated,"profile:manage",Change,"Update your own picture. Supply owner from profile_view and preset 0–23 or base64 of a 128x128 RGB raster.";
+        connections_list(remote::ConnectionsList)->remote::Connections,"connections:own",Read,"Inspect your own grants on this binding, including the current connection ID.";
+        connection_disconnect(remote::Disconnect)->remote::Updated,"connections:own",Change,"Confirm disconnecting one of your grants, including the current connection. This also ends renewal.";
     }
     direct {
-        profile_associate(admin::Associate)->admin::Updated,"profile:associate","Replace your local site login with an existing shared identity. Requires both passwords and confirmation. Invalidates old access. Sign in again to reconcile uncertain results.";
+        profile_associate(admin::Associate)->admin::Updated,"profile:associate",Change,"Replace your local site login with an existing shared identity. Requires both passwords and confirmation. Invalidates old access. Sign in again to reconcile uncertain results.";
     }
     control {
-        control_accounts_list(admin::ControlList)->admin::Accounts,"accounts:manage","List Control accounts and their grants.";
-        control_accounts_create_local(admin::ControlCreate)->admin::Created,"accounts:manage","Create a Control account, distinct from a shared credential. Retry with identical creation UUID and input.";
-        control_accounts_set_grants(admin::ControlGrants)->admin::Updated,"accounts:manage","Replace grants for a Control account. Removing your own administrator rights also ends network access.";
-        shared_identities_list(admin::SharedList)->admin::Identities,"accounts:manage","List installation-owned shared identities and status.";
-        shared_identity_create(admin::CreateShared)->admin::Created,"accounts:manage","Create a shared identity without site membership or Control access. Retry with identical creation UUID and input.";
-        control_session_policy(admin::ControlPolicy)->crate::sessions::IdlePolicy,"settings:manage","Read the installation default interactive session lifetime in minutes.";
-        control_session_policy_set(admin::ControlSetPolicy)->admin::Updated,"settings:manage","Change or reset the network default lifetime, including current sessions on inheriting sites.";
-        control_connection_settings(remote::ControlSettings)->oauth::Settings,"connections:manage","Control connections. Read connection availability and registered clients.";
-        control_connections_enable(remote::ControlEnable)->remote::Updated,"connections:manage","Control connections. Enable or disable connections. Disabling requires confirm=true and revokes existing grants.";
-        control_client_register(remote::ControlRegister)->remote::Updated,"connections:manage","Control connections. Register a public client with exact callback URLs.";
-        control_client_unregister(remote::ControlUnregister)->remote::Updated,"connections:manage","Control connections. Confirm removal of a registered client and its grants.";
+        control_accounts_list(admin::ControlList)->admin::Accounts,"accounts:manage",Read,"List Control accounts and their grants.";
+        control_accounts_create_local(admin::ControlCreate)->admin::Created,"accounts:manage",Create,"Create a Control account, distinct from a shared credential. Retry with identical creation UUID and input.";
+        control_accounts_set_grants(admin::ControlGrants)->admin::Updated,"accounts:manage",Change,"Replace grants for a Control account. Removing your own administrator rights also ends network access.";
+        shared_identities_list(admin::SharedList)->admin::Identities,"accounts:manage",Read,"List installation-owned shared identities and status.";
+        shared_identity_create(admin::CreateShared)->admin::Created,"accounts:manage",Create,"Create a shared identity without site membership or Control access. Retry with identical creation UUID and input.";
+        control_session_policy(admin::ControlPolicy)->crate::sessions::IdlePolicy,"settings:manage",Read,"Read the installation default interactive session lifetime in minutes.";
+        control_session_policy_set(admin::ControlSetPolicy)->admin::Updated,"settings:manage",Change,"Change or reset the network default lifetime, including current sessions on inheriting sites.";
+        control_connection_settings(remote::ControlSettings)->oauth::Settings,"connections:manage",Read,"Control connections. Read connection availability and registered clients.";
+        control_connections_enable(remote::ControlEnable)->remote::Updated,"connections:manage",Change,"Control connections. Enable or disable connections. Disabling requires confirm=true and revokes existing grants.";
+        control_client_register(remote::ControlRegister)->remote::Updated,"connections:manage",Change,"Control connections. Register a public client with exact callback URLs.";
+        control_client_unregister(remote::ControlUnregister)->remote::Updated,"connections:manage",Change,"Control connections. Confirm removal of a registered client and its grants.";
     }
     network {
-        accounts_create_linked(admin::CreateLinked)->admin::Created,"accounts:manage","Create one membership for an enabled shared identity. Retry with the same creation UUID and grants.";
-        accounts_recover_shared(admin::Recover)->admin::Recovered,"accounts:manage","Confirm re-association of an unlinked site account with the selected shared identity using the observed account epoch.";
+        accounts_create_linked(admin::CreateLinked)->admin::Created,"accounts:manage",Create,"Create one membership for an enabled shared identity. Retry with the same creation UUID and grants.";
+        accounts_recover_shared(admin::Recover)->admin::Recovered,"accounts:manage",Change,"Confirm re-association of an unlinked site account with the selected shared identity using the observed account epoch.";
     }
-    accounts_list(admin::List)->admin::Accounts,"accounts:manage","List accounts, credential status, current grants and account pictures.";
-    accounts_create_local(admin::CreateLocal)->admin::Created,"accounts:manage","Create a local site account. Reuse the same creation UUID and input to check retained state on retry.";
-    accounts_set_grants(admin::SetGrants)->admin::Updated,"accounts:manage","Replace grants on one account. Removing your own administrator rights takes effect immediately.";
-    session_policy(admin::Policy)->crate::sessions::IdlePolicy,"settings:manage","Read the default, override and effective interactive session lifetime in minutes.";
-    session_policy_set(admin::SetPolicy)->admin::Updated,"settings:manage","Change the site's interactive session lifetime, including current sessions. Reset to inherit the Control default.";
-    content_history(content_ops::History)->Page<store::RevisionInfo>,"content:read","List saved revisions newest first. Continue with the next cursor.";
-    content_observation(content_ops::Observe)->store::ContentObservation,"content:read","Read the current head, lock, pending selection and active revision without the document body.";
-    content_preview(content_ops::Preview)->content_ops::PreviewResult,"content:read","Render a private saved revision as HTML. Resolve image placeholders with revision_image. Keep the preview private.";
-    page_templates(content_ops::Templates)->content_ops::TemplateList,"draft:write","List active Theme layout keys and labels for page drafts.";
-    content_restore(store::Restore)->store::SaveOutcome,"content:read draft:write","Copy a saved revision to a fresh draft at expected_head. Reuse the same operation UUID on retry. Does not publish.";
-    content_lock(store::LockChange)->store::LockOutcome,"content:read draft:write locks:manage","Acquire with a fresh lock UUID or release the exact observed lock. Releasing another actor’s lock also requires locks:recover.";
-    public_settings_view(content_ops::SettingsView)->public_settings::View,"publication:manage","Read public settings, history and robots plans. Omit revision_id for the current draft.";
-    public_settings_save(public_settings::Save)->public_settings::Saved,"publication:manage","Save complete public settings privately. Use a new revision UUID and the observed head. Replay exactly after uncertain delivery.";
-    public_settings_select(content_ops::SettingsSelect)->content_ops::Intent,"publication:manage","Queue a public settings revision for batch publication. Null selects defaults.";
-    theme_select(content_ops::ThemeSelect)->content_ops::Intent,"publication:manage","Queue a retained Theme revision for batch publication. Null selects the built-in Theme.";
-    publication_select(content_ops::Selection)->content_ops::Intent,"publication:manage","Queue an exact post or page revision. Null queues withdrawal or cancels an unpublished selection.";
-    publication_review(content_ops::Review)->publication::Review,"publication:manage","Review the whole pending batch, dependencies and recovery state. Inspect every pending page before applying.";
-    publication_apply(content_ops::Batch)->publication::Applied,"publication:manage","Activate all reviewed content, withdrawals, settings and Theme changes. Retry the identical batch, including operation UUID, to recover.";
-    publication_receipt(content_ops::BatchStatus)->Receipt<publication::Applied>,"publication:manage","Inspect this connection’s batch operation by UUID, including prepared or terminal outcomes.";
-    connection_settings(remote::Settings)->oauth::Settings,"connections:manage","Site connections. Read connection availability and registered clients.";
-    connections_enable(remote::Enable)->remote::Updated,"connections:manage","Site connections. Enable or disable connections. Disabling requires confirm=true and revokes existing grants.";
-    client_register(remote::Register)->remote::Updated,"connections:manage","Site connections. Register a public client with exact callback URLs.";
-    client_unregister(remote::Unregister)->remote::Updated,"connections:manage","Site connections. Confirm removal of a registered client and its grants.";
-    site_overview(remote::Summary)->overview::Overview,"content:read","Read the selected site inventory. Includes pending publication when publication:manage is granted.";
-    operations_status(remote::Status)->operations::OperationsView,"operations:read","Inspect site health and enrolled host operations with their current status.";
-    host_operation_review(remote::Review)->operations::HostReview,"operations:run","Review an enrolled host task for this site with a fresh operation UUID before dispatch.";
-    host_operation_apply(remote::Apply)->operations::HostReview,"operations:run","Dispatch the reviewed host task using its exact digest, task and operation UUID. Check status after uncertain responses.";
-    media_ready_list(assets::ReadyList)->Page<media::MediaItem>,"media:read","List the latest selectable prepared version per Media item.";
-    media_original(assets::Original)->assets::Download,"media:read","Download the exact private Media original as base64.";
-    media_image(assets::Image)->assets::Download,"media:read","Download the clean prepared image for one exact Media source as base64.";
-    revision_image(assets::RevisionImage)->assets::Download,"content:read","Download a prepared image referenced by this exact saved content revision as base64.";
-    theme_export(assets::ThemeExport)->assets::Download,"theme:archive","Download an exact Theme revision and assets as a base64 ZIP. Omit revision_id for the built-in Theme.";
-    theme_import(assets::ThemeImport)->themes::Saved,"theme:archive","Import a base64 Theme ZIP as an inactive revision. Use a fresh revision UUID and observed head. Repeat unchanged on retry.";
-    theme_asset_download(assets::ThemeAssetDownload)->assets::Download,"theme:archive","Download one declared Theme asset by exact revision_id and path as base64.";
-    schedule_list(sched::List)->sched::Page,"content:read content:publish","List upcoming and unresolved posts or query a schedule_id including terminal states. Returns the site zone.";
-    schedule_zones(sched::ZoneList)->sched::Zones,"content:publish","List supported time zones.";
-    schedule_timezone(sched::SetZone)->sched::Zone,"content:publish","Set the site zone for future scheduling. Existing instants stay fixed.";
-    schedule_save(sched::Save)->sched::Schedule,"content:publish","Schedule the saved head of a post once. Pass expected_schedule to replace an existing schedule. Retry with the same operation UUID.";
-    schedule_cancel(sched::Cancel)->sched::Schedule,"content:publish","Cancel a pending schedule by its current ID.";
-    schedule_publish_now(sched::PublishNow)->sched::Schedule,"content:publish","Publish the scheduled revision immediately. Query schedule_list by schedule_id if processing.";
-    content_list(List)->store::Page<store::Summary>, "content:read","List content by kind, optionally filtering by search text or status.";
-    content_open(Open)->store::Revision,"content:read","Read one revision or the current head.";
-    draft_save(Save)->store::SaveOutcome,"draft:write","Save a draft without publishing. Use a new UUID per operation. Replay the same operation on uncertain delivery.";
-    media_list(MediaList)->Page<media::MediaItem>,"media:manage","List current Media originals and preparation status.";
-    media_history(MediaHistory)->media::MediaHistory,"media:manage","List immutable source versions and the current Media head.";
-    media_upload(MediaUpload)->media::MediaItem,"media:manage","Upload a base64 original or replace an observed head. Reuse the exact source UUID and bytes on retry.";
-    media_prepare(MediaPrepare)->media::MediaItem,"media:manage","Prepare or reuse a representation from the exact retained original.";
-    media_receipt(MediaReceipt)->Receipt<media::MediaItem>,"media:manage","Check this client's committed original and current preparation status.";
-    media_usages(MediaUsages)->Page<media::Usage>,"media:manage content:read","List drafts referencing one source. Requires content read access.";
-    media_update_usages(media::UpdateUsages)->Updated,"media:manage content:read draft:write","Update exact selected draft heads only. Reuse each operation UUID on retry.";
-    theme_view(ThemeView)->themes::View,"theme:author","List Themes and read a head, history or exact revision. Omit theme_id for the built-in source.";
-    theme_save(themes::Save)->themes::Saved,"theme:author","Save Theme source without activating it. Use a fresh revision UUID and the observed head.";
-    theme_asset(ThemeAsset)->model::AssetRef,"theme:author","Upload base64 Theme asset bytes using a path such as assets/logo.png. Repeating the same bytes returns the same reference.";
-    theme_receipt(ThemeReceipt)->Receipt<themes::Saved>,"theme:author","Check this client's exact committed Theme draft.";
-    theme_preview(preview::Issue)->preview::Issued,"theme:author","Create a private preview tied to this grant. A content snapshot also requires content:read. Keep the URL private.";
-    content_publish_review(ContentReview)->publication::Preconditions,"content:publish","Review dependencies for one exact content head using active settings and Theme.";
-    content_publish(PublishContent)->publication::Applied,"content:publish","Publish only the reviewed content head. Retry with the identical operation UUID and conditions.";
-    content_publish_receipt(ContentStatus)->Receipt<publication::Applied>,"content:publish","Inspect this client's single-content publication operation.";
-    theme_publish_review(ThemeReview)->publication::ThemeReview,"theme:publish","Review a retained Theme revision UUID or builtin for activation on live content.";
-    theme_publish(PublishTheme)->publication::Applied,"theme:publish","Activate only the reviewed Theme revision or builtin. Keep pending content and settings unchanged.";
-    theme_publish_receipt(ThemeStatus)->Receipt<publication::Applied>,"theme:publish","Inspect this client's exact Theme activation operation.";
-    draft_receipt(Lookup)->LookupResult,"draft:write","Look up a committed draft operation for this connection.";
+    accounts_list(admin::List)->admin::Accounts,"accounts:manage",Read,"List accounts, credential status, current grants and account pictures.";
+    accounts_create_local(admin::CreateLocal)->admin::Created,"accounts:manage",Create,"Create a local site account. Reuse the same creation UUID and input to check retained state on retry.";
+    accounts_set_grants(admin::SetGrants)->admin::Updated,"accounts:manage",Change,"Replace grants on one account. Removing your own administrator rights takes effect immediately.";
+    session_policy(admin::Policy)->crate::sessions::IdlePolicy,"settings:manage",Read,"Read the default, override and effective interactive session lifetime in minutes.";
+    session_policy_set(admin::SetPolicy)->admin::Updated,"settings:manage",Change,"Change the site's interactive session lifetime, including current sessions. Reset to inherit the Control default.";
+    content_history(content_ops::History)->Page<store::RevisionInfo>,"content:read",Read,"List saved revisions newest first. Continue with the next cursor.";
+    content_observation(content_ops::Observe)->store::ContentObservation,"content:read",Read,"Read the current head, lock, pending selection and active revision without the document body.";
+    content_preview(content_ops::Preview)->content_ops::PreviewResult,"content:read",Read,"Render a private saved revision as HTML. Resolve image placeholders with revision_image. Keep the preview private.";
+    page_templates(content_ops::Templates)->content_ops::TemplateList,"draft:write",Read,"List active Theme layout keys and labels for page drafts.";
+    content_restore(store::Restore)->store::SaveOutcome,"content:read draft:write",Change,"Copy a saved revision to a fresh draft at expected_head. Reuse the same operation UUID on retry. Does not publish.";
+    content_lock(store::LockChange)->store::LockOutcome,"content:read draft:write locks:manage",Change,"Acquire with a fresh lock UUID or release the exact observed lock. Releasing another actor’s lock also requires locks:recover.";
+    public_settings_view(content_ops::SettingsView)->public_settings::View,"publication:manage",Read,"Read public settings, history and robots plans. Omit revision_id for the current draft.";
+    public_settings_save(public_settings::Save)->public_settings::Saved,"publication:manage",Change,"Save complete public settings privately. Use a new revision UUID and the observed head. Replay exactly after uncertain delivery.";
+    public_settings_select(content_ops::SettingsSelect)->content_ops::Intent,"publication:manage",Change,"Queue a public settings revision for batch publication. Null selects defaults.";
+    theme_select(content_ops::ThemeSelect)->content_ops::Intent,"publication:manage",Change,"Queue a retained Theme revision for batch publication. Null selects the built-in Theme.";
+    publication_select(content_ops::Selection)->content_ops::Intent,"publication:manage",Change,"Queue an exact post or page revision. Null queues withdrawal or cancels an unpublished selection.";
+    publication_review(content_ops::Review)->publication::Review,"publication:manage",Read,"Review the whole pending batch, dependencies and recovery state. Inspect every pending page before applying.";
+    publication_apply(content_ops::Batch)->publication::Applied,"publication:manage",Publish,"Activate all reviewed content, withdrawals, settings and Theme changes. Retry the identical batch, including operation UUID, to recover.";
+    publication_receipt(content_ops::BatchStatus)->Receipt<publication::Applied>,"publication:manage",Read,"Inspect this connection’s batch operation by UUID, including prepared or terminal outcomes.";
+    connection_settings(remote::Settings)->oauth::Settings,"connections:manage",Read,"Site connections. Read connection availability and registered clients.";
+    connections_enable(remote::Enable)->remote::Updated,"connections:manage",Change,"Site connections. Enable or disable connections. Disabling requires confirm=true and revokes existing grants.";
+    client_register(remote::Register)->remote::Updated,"connections:manage",Change,"Site connections. Register a public client with exact callback URLs.";
+    client_unregister(remote::Unregister)->remote::Updated,"connections:manage",Change,"Site connections. Confirm removal of a registered client and its grants.";
+    site_overview(remote::Summary)->overview::Overview,"content:read",Read,"Read the selected site inventory. Includes pending publication when publication:manage is granted.";
+    operations_status(remote::Status)->operations::OperationsView,"operations:read",Read,"Inspect site health and enrolled host operations with their current status.";
+    host_operation_review(remote::Review)->operations::HostReview,"operations:run",Create,"Review an enrolled host task for this site with a fresh operation UUID before dispatch.";
+    host_operation_apply(remote::Apply)->operations::HostReview,"operations:run",Publish,"Dispatch the reviewed host task using its exact digest, task and operation UUID. Check status after uncertain responses.";
+    media_ready_list(assets::ReadyList)->Page<media::MediaItem>,"media:read",Read,"List the latest selectable prepared version per Media item.";
+    media_original(assets::Original)->assets::Download,"media:read",Read,"Download the exact private Media original as base64.";
+    media_image(assets::Image)->assets::Download,"media:read",Read,"Download the clean prepared image for one exact Media source as base64.";
+    revision_image(assets::RevisionImage)->assets::Download,"content:read",Read,"Download a prepared image referenced by this exact saved content revision as base64.";
+    theme_export(assets::ThemeExport)->assets::Download,"theme:archive",Read,"Download an exact Theme revision and assets as a base64 ZIP. Omit revision_id for the built-in Theme.";
+    theme_import(assets::ThemeImport)->themes::Saved,"theme:archive",Change,"Import a base64 Theme ZIP as an inactive revision. Use a fresh revision UUID and observed head. Repeat unchanged on retry.";
+    theme_asset_download(assets::ThemeAssetDownload)->assets::Download,"theme:archive",Read,"Download one declared Theme asset by exact revision_id and path as base64.";
+    schedule_list(sched::List)->sched::Page,"content:read content:publish",Read,"List upcoming and unresolved posts or query a schedule_id including terminal states. Returns the site zone.";
+    schedule_zones(sched::ZoneList)->sched::Zones,"content:publish",Read,"List supported time zones.";
+    schedule_timezone(sched::SetZone)->sched::Zone,"content:publish",Change,"Set the site zone for future scheduling. Existing instants stay fixed.";
+    schedule_save(sched::Save)->sched::Schedule,"content:publish",Publish,"Schedule the saved head of a post once. Pass expected_schedule to replace an existing schedule. Retry with the same operation UUID.";
+    schedule_cancel(sched::Cancel)->sched::Schedule,"content:publish",Change,"Cancel a pending schedule by its current ID.";
+    schedule_publish_now(sched::PublishNow)->sched::Schedule,"content:publish",Publish,"Publish the scheduled revision immediately. Query schedule_list by schedule_id if processing.";
+    content_list(List)->store::Page<store::Summary>,"content:read",Read,"List content by kind, optionally filtering by search text or status.";
+    content_open(Open)->store::Revision,"content:read",Read,"Read one revision or the current head.";
+    draft_save(Save)->store::SaveOutcome,"draft:write",Change,"Save a draft without publishing. Use a new UUID per operation. Replay the same operation on uncertain delivery.";
+    media_list(MediaList)->Page<media::MediaItem>,"media:manage",Read,"List current Media originals and preparation status.";
+    media_history(MediaHistory)->media::MediaHistory,"media:manage",Read,"List immutable source versions and the current Media head.";
+    media_upload(MediaUpload)->media::MediaItem,"media:manage",Change,"Upload a base64 original or replace an observed head. Reuse the exact source UUID and bytes on retry.";
+    media_prepare(MediaPrepare)->media::MediaItem,"media:manage",Create,"Prepare or reuse a representation from the exact retained original.";
+    media_receipt(MediaReceipt)->Receipt<media::MediaItem>,"media:manage",Read,"Check this client's committed original and current preparation status.";
+    media_usages(MediaUsages)->Page<media::Usage>,"media:manage content:read",Read,"List drafts referencing one source. Requires content read access.";
+    media_update_usages(media::UpdateUsages)->Updated,"media:manage content:read draft:write",Change,"Update exact selected draft heads only. Reuse each operation UUID on retry.";
+    theme_view(ThemeView)->themes::View,"theme:author",Read,"List Themes and read a head, history or exact revision. Omit theme_id for the built-in source.";
+    theme_save(themes::Save)->themes::Saved,"theme:author",Change,"Save Theme source without activating it. Use a fresh revision UUID and the observed head.";
+    theme_asset(ThemeAsset)->model::AssetRef,"theme:author",Create,"Upload base64 Theme asset bytes using a path such as assets/logo.png. Repeating the same bytes returns the same reference.";
+    theme_receipt(ThemeReceipt)->Receipt<themes::Saved>,"theme:author",Read,"Check this client's exact committed Theme draft.";
+    theme_preview(preview::Issue)->preview::Issued,"theme:author",Create,"Create a private preview tied to this grant. A content snapshot also requires content:read. Keep the URL private.";
+    content_publish_review(ContentReview)->publication::Preconditions,"content:publish",Read,"Review dependencies for one exact content head using active settings and Theme.";
+    content_publish(PublishContent)->publication::Applied,"content:publish",Publish,"Publish only the reviewed content head. Retry with the identical operation UUID and conditions.";
+    content_publish_receipt(ContentStatus)->Receipt<publication::Applied>,"content:publish",Read,"Inspect this client's single-content publication operation.";
+    theme_publish_review(ThemeReview)->publication::ThemeReview,"theme:publish",Read,"Review a retained Theme revision UUID or builtin for activation on live content.";
+    theme_publish(PublishTheme)->publication::Applied,"theme:publish",Publish,"Activate only the reviewed Theme revision or builtin. Keep pending content and settings unchanged.";
+    theme_publish_receipt(ThemeStatus)->Receipt<publication::Applied>,"theme:publish",Read,"Inspect this client's exact Theme activation operation.";
+    draft_receipt(Lookup)->LookupResult,"draft:write",Read,"Look up a committed draft operation for this connection.";
 }
 
 async fn mcp(
@@ -614,6 +750,14 @@ async fn credentials(owner: Scope, path: &str, mut request: Request) -> Result<R
             .filter(|s| !s.is_empty())
             .ok_or_else(|| laravel::abort(400))
     };
+    // This endpoint only supports public clients using PKCE. Do not
+    // silently treat credentials offered for a different method as "none".
+    if ["client_secret", "client_assertion", "client_assertion_type"]
+        .iter()
+        .any(|field| form.get(*field).is_some())
+    {
+        return Ok(error(400, "invalid_client"));
+    }
     if path == "/oauth/revoke" {
         oauth::revoke(owner, required("client_id")?, required("token")?).await?;
         return Ok(Response::new(""));
@@ -700,6 +844,7 @@ async fn dispatch(
         let document = match path {
             "issuer" => {
                 json!({"issuer":issuer,"authorization_endpoint":authorize,"token_endpoint":token_url,
+            "client_id_metadata_document_supported":crate::outbound::Purpose::Metadata.enabled(),
             "revocation_endpoint":format!("{issuer}/revoke"),"revocation_endpoint_auth_methods_supported":["none"],
             "response_types_supported":["code"],"grant_types_supported":["authorization_code","refresh_token"],"token_endpoint_auth_methods_supported":["none"],
             "scopes_supported":scopes,"code_challenge_methods_supported":["S256"],"authorization_response_iss_parameter_supported":true})

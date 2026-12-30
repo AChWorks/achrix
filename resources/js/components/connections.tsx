@@ -4,7 +4,7 @@ import {useState} from 'react'
 import type {Translate} from '../language'
 import {inputClass, panel, primary, secondary} from './admin'
 
-type Consent={full:boolean;refresh_minutes:number;network:boolean;client:string;callback:string;resource:string;scope:string;action:string;login:string}
+type Consent={full:boolean;renewable:boolean;refresh_minutes:number;network:boolean;client:string;callback:string;resource:string;scope:string;action:string;login:string}
 type Client={client_id:string;redirect_uris:string[]}
 type Grant={id:string;client_id:string;resource:string;expires_at:string;pending:boolean;scope:string}
 export type ConnectionProps={
@@ -74,7 +74,7 @@ export function ConsentPage({p,t}:Params){
           </label>
         </li>)}
       </ul>
-      <p className="admin-muted text-sm">{t(c.network?'oauth_network_duration':'oauth_duration',{minutes:c.refresh_minutes})}</p>
+      <p className="admin-muted text-sm">{c.renewable?t(c.network?'oauth_network_duration':'oauth_duration',{minutes:c.refresh_minutes}):t(c.network?'oauth_network_once':'oauth_once')}</p>
       <form method="post" action={c.action} className="flex flex-wrap gap-3">
         <input type="hidden" name="_token" value={p.csrf}/>
         <input type="hidden" name="selected" value={selected.join(' ')}/>
