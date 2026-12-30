@@ -12,6 +12,7 @@ function checkSchema(root,input,network){
   const nodes=resolve(fields.document).oneOf
   const properties=type=>nodes.find(n=>n.properties.type.const===type).properties
   assert.ok(properties('doc').content.items.properties.type.enum.includes('mediaReference'))
+  assert.ok(resolve(properties('doc').attrs).properties.seo)
   for(const block of ['table','codeBlock','gallery','tableOfContents','button','sharedBlock']){
     assert.ok(properties('doc').content.items.properties.type.enum.includes(block),block)
   }
@@ -55,7 +56,8 @@ module.exports=async function exercise({spec,tools,client,call,http,request,args
   assert.equal(applied.public_url,process.env.PUBLIC_URL+draft.route)
   assert.deepEqual(await call('content_publish',publish),applied)
   const page={...draft,kind:'page',content_id:randomUUID(),operation_id:randomUUID(),route:'/guide-'+randomUUID()+'/آزمون',
-    document:{type:'doc',content:[{type:'heading',attrs:{level:2},content:[{type:'text',text:'عنوان'}]},
+    document:{type:'doc',attrs:{seo:{title:'Card <title>',description:'A & B',noindex:true,canonical:'https://reader.example/guide',
+        socialImage:{mediaId:source.media_id,sourceRevision:source.source_id,alt:'Card image'}}},content:[{type:'heading',attrs:{level:2},content:[{type:'text',text:'عنوان'}]},
       {type:'bulletList',content:[{type:'listItem',content:[{type:'paragraph'}]}]},
       {type:'tableOfContents'},
       {type:'table',content:[{type:'tableRow',content:[{type:'tableCell',content:[{type:'paragraph',content:[{type:'text',text:'Cell'}]}]}]}]},
@@ -64,12 +66,21 @@ module.exports=async function exercise({spec,tools,client,call,http,request,args
       {type:'gallery',content:[{type:'mediaReference',attrs:{mediaId:source.media_id,sourceRevision:source.source_id,alt:'pixel',caption:'تصویر'}}]}]}}
   const saved=(await http('draft_save',{draft:page})).receipt
   const target={content_id:saved.content_id,revision_id:saved.revision_id}
+  const reopened=await call('content_open',{content_id:saved.content_id,revision:saved.revision_id})
+  assert.deepEqual(reopened.document.attrs.seo,page.document.attrs.seo)
   const preview=await call('content_preview',target)
+  assert.ok(preview.html.includes('<title>Card &lt;title&gt;</title>'))
+  assert.ok(preview.html.includes('https://reader.example/guide'))
   for(const fragment of ['<td><p>Cell</p></td>','<code>&lt;code&gt;&amp;</code>','<figcaption>تصویر</figcaption>',
     'class="achrix-gallery"','class="achrix-button"','href="#achrix-heading-1"']) assert.ok(preview.html.includes(fragment),fragment)
   const op={...target,conditions:await http('content_publish_review',target),operation_id:randomUUID()}
   const confirmed=await http('content_publish',op)
   assert.equal(confirmed.state,'confirmed')
+  const diagnosis=await call('publication_diagnostics',{})
+  assert.ok(diagnosis.pages_checked>0)
+  assert.deepEqual(diagnosis,await http('publication_diagnostics',{}))
+  assert.equal(diagnosis.record_missing,false)
+  assert.equal(diagnosis.missing_paths,null)
   assert.equal(confirmed.public_url,new URL(page.route,process.env.PUBLIC_URL).href)
   const newer={...page,expected_head:saved.revision_id,operation_id:randomUUID(),route:'/elsewhere-'+randomUUID()}
   assert.equal((await call('draft_save',{draft:newer})).status,'saved')

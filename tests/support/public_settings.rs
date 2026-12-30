@@ -145,6 +145,7 @@ pub(super) async fn root(
     settings["not_found_title"] = json!("Missing fixture <title>");
     settings["not_found_message"] = json!("Try our home page.");
     assert_eq!(settings["record_missing"], false);
+    settings["record_missing"] = json!(true);
     settings["discovery"]["openai_training_opt_out"] = json!(true);
     settings["discovery"]["anthropic_search_opt_out"] = json!(true);
     let mut invalid = settings.clone();
@@ -248,6 +249,19 @@ pub(super) async fn root(
     if let Some(http) = super::publication_http::PublicHttp::start(
         &std::path::PathBuf::from(std::env::var("FIXTURE_DIR").unwrap()).join("publication-a"),
     ) {
+        for query in ["secret=one", "secret=two"] {
+            let missing = http.request(&format!("/nothing-here?{query}"), &[]);
+            assert_eq!(missing.status, 404);
+            let body = String::from_utf8(missing.body).unwrap();
+            assert!(
+                body.contains("Missing fixture &lt;title&gt;")
+                    && body.contains("Try our home page.")
+                    && !body.contains("secret")
+            );
+        }
+        let report = diagnostics(app, session, A).await;
+        assert_eq!(report["missing_paths"]["/nothing-here"], 2);
+        assert!(!report["missing_paths"].to_string().contains("secret"));
         let redirect = http.request("/legacy/", &[]);
         assert_eq!(redirect.status, 308);
         assert_eq!(
@@ -265,6 +279,7 @@ pub(super) async fn root(
         assert_eq!(response.body, robots.as_bytes());
     }
     let training = Uuid::new_v4().to_string();
+    settings["record_missing"] = json!(false);
     settings["discovery"]["openai_training_opt_out"] = json!(false);
     save(app, session, A, &training, json!(id), settings.clone()).await;
     select(app, session, A, json!(training)).await;

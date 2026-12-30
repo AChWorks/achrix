@@ -1289,7 +1289,8 @@ async fn plan(
         wanted_media.insert(reference, picture);
     }
     plan.work.media_sources = wanted_media.len();
-    let mut discovery=discovery::Projection::new(&plan,&settings,rebuilding || selection.refresh_renderer)?;
+    let mut discovery =
+        discovery::Projection::new(&plan, &settings, rebuilding || selection.refresh_renderer)?;
     let mut selected_changes = changes.iter_mut().filter(|c| c.revision_id.is_some());
     editorial::revision_query(conn, &selected)
         .each_as(|revision: Revision| {
@@ -1329,7 +1330,11 @@ async fn plan(
                 terms.decorate(&binding, &revision.revision_id, &mut body)?;
                 plan.work.articles += 1;
                 let html = render::article(&revision, &e, &canonical, body, &plan.presentation)?;
-                discovery.update(&plan,&e.content_id,Some(discovery::Row::new(&e,&document,&canonical,&html)?))?;
+                discovery.update(
+                    &plan,
+                    &e.content_id,
+                    Some(discovery::Row::new(&e, &document, &canonical, &html)?),
+                )?;
                 plan.add(
                     e.route.clone(),
                     format!("content:{}", change.content_id),
@@ -1350,7 +1355,9 @@ async fn plan(
     for change in changes.iter().filter(|c| c.dirty) {
         let id = &change.content_id;
         let owner = format!("content:{id}");
-        if change.revision_id.is_none(){discovery.update(&plan,id,None)?;}
+        if change.revision_id.is_none() {
+            discovery.update(&plan, id, None)?;
+        }
         for route in by_owner.remove(&owner).into_iter().flatten() {
             if change.route.as_ref() == Some(&route) {
                 continue;
@@ -1461,7 +1468,13 @@ async fn plan(
     drop(wanted_media);
     changes.retain(|c| c.dirty);
     entries.retain(|e| dirty_ids.contains(&e.content_id));
-    discovery.finish(&mut plan,&settings,&latest,&mut collections,&mut updated)?;
+    discovery.finish(
+        &mut plan,
+        &settings,
+        &latest,
+        &mut collections,
+        &mut updated,
+    )?;
     // Home and numbered archive pages are canonical public documents too.
     // Their membership changes only with archive page identities; do not
     // invent article-like modification dates for collection pages.
@@ -1564,10 +1577,10 @@ async fn plan(
             .select_as()
             .await?;
         transfer::retain_route_history(&mut plan, previous, &changes, &retained)?;
-        routing::project(&mut plan,&settings,&selection.prior,true).await?;
+        routing::project(&mut plan, &settings, &selection.prior, true).await?;
         Some(retained)
     } else {
-        routing::project(&mut plan,&settings,&selection.prior,false).await?;
+        routing::project(&mut plan, &settings, &selection.prior, false).await?;
         plan.validate_routes().await?;
         None
     };
@@ -1648,12 +1661,17 @@ fn sitemap_pages<'a>(
     binding: &Binding,
     entries: impl IntoIterator<Item = (&'a str, Option<&'a str>)>,
 ) -> Result<Vec<Vec<u8>>> {
-    sitemap_with_images(binding,entries.into_iter().map(|(url,modified)|(url,modified,None)))
+    sitemap_with_images(
+        binding,
+        entries
+            .into_iter()
+            .map(|(url, modified)| (url, modified, None)),
+    )
 }
 fn sitemap_with_images<'a>(
-    binding:&Binding,
-    entries:impl IntoIterator<Item=(&'a str,Option<&'a str>,Option<&'a BTreeSet<String>>)>,
-)->Result<Vec<Vec<u8>>>{
+    binding: &Binding,
+    entries: impl IntoIterator<Item = (&'a str, Option<&'a str>, Option<&'a BTreeSet<String>>)>,
+) -> Result<Vec<Vec<u8>>> {
     const HEAD: &str = "<?xml version=\"1.0\" encoding=\"UTF-8\"?><urlset xmlns=\"http://www.sitemaps.org/schemas/sitemap/0.9\" xmlns:image=\"http://www.google.com/schemas/sitemap-image/1.1\">";
     const END: &str = "</urlset>";
     let mut pages = Vec::new();
@@ -1664,23 +1682,43 @@ fn sitemap_with_images<'a>(
         if let Some(modified) = modified {
             item.push_str(&format!("<lastmod>{}</lastmod>", escape(modified)));
         }
-        if let Some(images)=images {
-            for image in images{
-                item.push_str(&format!("<image:image><image:loc>{}</image:loc></image:image>",escape(image)));
+        // Split image groups at the sitemap extension boundary. A large
+        // gallery must neither truncate discovery nor limit publication.
+        // https://developers.google.com/search/docs/crawling-indexing/sitemaps/image-sitemaps
+        let mut remaining = images.into_iter().flatten().peekable();
+        let prefix = item.len();
+        loop {
+            item.truncate(prefix);
+            for _ in 0..1000 {
+                let Some(image) = remaining.peek() else { break };
+                let tag = format!(
+                    "<image:image><image:loc>{}</image:loc></image:image>",
+                    escape(image)
+                );
+                if item.len() > prefix
+                    && HEAD.len() + item.len() + tag.len() + "</url>".len() + END.len() > 52_428_800
+                {
+                    break;
+                }
+                item.push_str(&tag);
+                remaining.next();
+            }
+            item.push_str("</url>");
+            if item.len() + HEAD.len() + END.len() > 52_428_800 {
+                return Err(editorial::invalid("sitemap_url_exceeds_protocol_size"));
+            }
+            if count == 50_000 || page.len() + item.len() + END.len() > 52_428_800 {
+                page.push_str(END);
+                pages.push(page.into_bytes());
+                page = String::from(HEAD);
+                count = 0;
+            }
+            page.push_str(&item);
+            count += 1;
+            if remaining.peek().is_none() {
+                break;
             }
         }
-        item.push_str("</url>");
-        if item.len() + HEAD.len() + END.len() > 52_428_800 {
-            return Err(editorial::invalid("sitemap_url_exceeds_protocol_size"));
-        }
-        if count == 50_000 || page.len() + item.len() + END.len() > 52_428_800 {
-            page.push_str(END);
-            pages.push(page.into_bytes());
-            page = String::from(HEAD);
-            count = 0;
-        }
-        page.push_str(&item);
-        count += 1;
     }
     if count > 0 {
         page.push_str(END);

@@ -47,10 +47,14 @@ fn destination(binding: &Binding, value: &str) -> Result<String> {
         return Ok(url.to_string());
     }
     let path = exact(url.path()).map_err(|_| invalid())?;
-    let local = path
+    let Some(local) = path
         .strip_prefix(binding.base_path().trim_end_matches('/'))
         .filter(|p| p.starts_with('/'))
-        .ok_or_else(invalid)?;
+    else {
+        // An explicit URL on a sibling mount is external to this site, just
+        // like one on another hostname. It does not own the target route.
+        return Ok(url.to_string());
+    };
     Ok(format!("{}{}", local, &url[Position::AfterPath..]))
 }
 
@@ -74,12 +78,41 @@ pub(in crate::publication) fn normalize(
             target: destination(binding, &rule.target)?,
         });
     }
-    // No manual chains, including self redirects through percent aliases.
-    if result
+    // Resolve a batch of redirects to one hop, without limiting chain
+    // depth or recursing. A later fragment takes precedence, otherwise a
+    // browser carries the previous fragment through a permanent redirect.
+    let mut edges = result
         .iter()
-        .any(|rule| sources.contains(split(&rule.target).0))
-    {
-        return Err(invalid());
+        .map(|r| (r.source.clone(), r.target.clone()))
+        .collect::<BTreeMap<_, _>>();
+    let mut done = BTreeMap::new();
+    for rule in &mut result {
+        let mut path = rule.source.clone();
+        let mut stack = Vec::new();
+        while let Some(target) = edges.remove(&path) {
+            let next = split(&target).0.to_owned();
+            stack.push((path, target));
+            path = next;
+        }
+        if sources.contains(&path) && !done.contains_key(&path) {
+            return Err(invalid());
+        }
+        while let Some((source, target)) = stack.pop() {
+            let final_url = match done.get(split(&target).0) {
+                Some(next) => {
+                    let mut next = String::clone(next);
+                    if !next.contains('#')
+                        && let Some(at) = target.find('#')
+                    {
+                        next.push_str(&target[at..]);
+                    }
+                    next
+                }
+                None => target,
+            };
+            done.insert(source, final_url);
+        }
+        rule.target = done[&rule.source].clone();
     }
     Ok(result)
 }
@@ -508,7 +541,7 @@ mod tests {
     }
 
     #[test]
-    fn reject_ambiguous_paths_loops_chains_and_unsafe_locations() -> Result<()> {
+    fn flatten_chains_and_reject_ambiguous_paths_loops_and_unsafe_locations() -> Result<()> {
         let site = Binding::parse("https://site.test/blog")?;
         for bad in [
             "/",
@@ -530,11 +563,22 @@ mod tests {
             "/a%2fb",
             "/old#go",
             "https://site.test/blog/%6Fld?next=2",
-            "https://site.test/blogger/new",
         ] {
             assert!(normalize(&site, &[rule("/old", bad)]).is_err(), "{bad}");
         }
-        assert!(normalize(&site, &[rule("/old", "/next"), rule("/next", "/new")]).is_err());
+        assert_eq!(
+            normalize(
+                &site,
+                &[
+                    rule("/old", "/next#part"),
+                    rule("/next", "/new"),
+                    rule("/new", "https://site.test/blogger/new")
+                ]
+            )?[0]
+                .target,
+            "https://site.test/blogger/new#part"
+        );
+        assert!(normalize(&site, &[rule("/old", "/next"), rule("/next", "/old")]).is_err());
         assert!(normalize(&site, &[rule("/old", "/next"), rule("/%6Fld", "/new")]).is_err());
         Ok(())
     }

@@ -20,6 +20,8 @@ use std::{
     sync::atomic::{AtomicBool, Ordering},
 };
 
+#[path = "support/discovery_http.rs"]
+mod discovery_http;
 #[path = "support/editorial_grants.rs"]
 mod editorial_grants;
 #[path = "support/media_maintenance.rs"]
@@ -2364,6 +2366,7 @@ async fn postgres_editorial_publication() -> Result<()> {
         .and_then(|x| x.split('"').next())
         .unwrap();
     let public_media = url::Url::parse(media_url).unwrap().path().to_owned();
+    discovery_http::first(&tree, first, id, &html, media_url, public_http.as_ref())?;
     if let Some(http) = &public_http {
         let served = http.request("/fixture-publication", &[]);
         assert_eq!(served.status, 200);
@@ -3062,6 +3065,7 @@ async fn postgres_editorial_publication() -> Result<()> {
             redirect.header("location"),
             Some(format!("https://a.example.test{CORRECTED}").as_str())
         );
+        discovery_http::moved(http, CORRECTED);
         let served = http.request(CORRECTED, &[]);
         assert_eq!(served.status, 200);
         assert!(
@@ -3097,6 +3101,7 @@ async fn postgres_editorial_publication() -> Result<()> {
         assert!(root.join("objects-v3").join(first.to_string()).is_dir());
         drop(http);
         let restarted = publication_http::PublicHttp::start(&root).unwrap();
+        discovery_http::withdrawn(&restarted);
         assert_eq!(restarted.request(CORRECTED, &[]).status, 410);
         assert_eq!(restarted.request("/sitemap.xml", &[]).status, 200);
         assert_eq!(restarted.request("/missing", &[]).status, 404);

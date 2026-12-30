@@ -3,3 +3,4 @@ main table{display:block;overflow-x:auto;border-collapse:collapse}main td,main t
 main pre{overflow-x:auto;padding:1rem;background:#f1f5f9;color:#172033}main figcaption{font-size:.9em;text-align:center}
 .achrix-gallery{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(14rem,100%),1fr));gap:1rem}.achrix-gallery figure{margin:0}
 .achrix-button{display:inline-block;padding:.5rem 1rem;background:#174b87;color:#fff;border-radius:.4rem;text-decoration:none}.achrix-button:hover{text-decoration:underline}
+.achrix-search{display:flex;gap:.5rem;flex-wrap:wrap;margin-block:1rem}.achrix-search :is(input,button){min-inline-size:0;max-inline-size:100%;font:inherit;padding:.45rem .7rem;border:1px solid currentColor;border-radius:.45rem;background:transparent;color:inherit}.achrix-search button{cursor:pointer}

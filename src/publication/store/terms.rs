@@ -538,8 +538,11 @@ impl Projection {
                 && seen.insert(term.id.clone())
             {
                 if member.is_primary {
-                    let crumbs=self.crumbs(binding,&path);
-                    body.breadcrumbs=crumbs.iter().map(|link|(link.label.clone(),link.href.clone())).collect();
+                    let crumbs = self.crumbs(binding, &path);
+                    body.breadcrumbs = crumbs
+                        .iter()
+                        .map(|link| (link.label.clone(), link.href.clone()))
+                        .collect();
                     body.content.insert_str(0, &render::breadcrumbs(&crumbs));
                 } else {
                     links.push_str(&format!(

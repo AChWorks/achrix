@@ -887,33 +887,33 @@ pub(crate) async fn replace_media_usage(
     }
     let mut draft = draft_from_revision(revision, selection.operation_id, selection.expected_head)?;
     fn replace(value: &mut Value, from: &MediaRef, to: &MediaRef) {
-        fn update(image:Option<&mut Value>,from:&MediaRef,to:&MediaRef){
-        if let Some(attrs) = image.and_then(Value::as_object_mut)
-            && attrs
-                .get("mediaId")
-                .and_then(Value::as_str)
-                .and_then(|s| parse_id(s).ok())
-                .is_some_and(|u| u.to_string() == from.media_id)
-            && attrs
-                .get("sourceRevision")
-                .and_then(Value::as_str)
-                .and_then(|s| parse_id(s).ok())
-                .is_some_and(|u| u.to_string() == from.source_revision)
-        {
-            attrs.insert(
-                "sourceRevision".into(),
-                Value::String(to.source_revision.clone()),
-            );
-        }
-        }
-        match value.get("type").and_then(Value::as_str){
-            Some("sharedBlock")=>return,
-            Some("mediaReference")=>update(value.get_mut("attrs"),from,to),
-            Some("doc")=>{
-                update(value.pointer_mut("/attrs/featuredImage"),from,to);
-                update(value.pointer_mut("/attrs/seo/socialImage"),from,to);
+        fn update(image: Option<&mut Value>, from: &MediaRef, to: &MediaRef) {
+            if let Some(attrs) = image.and_then(Value::as_object_mut)
+                && attrs
+                    .get("mediaId")
+                    .and_then(Value::as_str)
+                    .and_then(|s| parse_id(s).ok())
+                    .is_some_and(|u| u.to_string() == from.media_id)
+                && attrs
+                    .get("sourceRevision")
+                    .and_then(Value::as_str)
+                    .and_then(|s| parse_id(s).ok())
+                    .is_some_and(|u| u.to_string() == from.source_revision)
+            {
+                attrs.insert(
+                    "sourceRevision".into(),
+                    Value::String(to.source_revision.clone()),
+                );
             }
-            _=>{}
+        }
+        match value.get("type").and_then(Value::as_str) {
+            Some("sharedBlock") => return,
+            Some("mediaReference") => update(value.get_mut("attrs"), from, to),
+            Some("doc") => {
+                update(value.pointer_mut("/attrs/featuredImage"), from, to);
+                update(value.pointer_mut("/attrs/seo/socialImage"), from, to);
+            }
+            _ => {}
         }
         if let Some(children) = value.get_mut("content").and_then(Value::as_array_mut) {
             for child in children {
