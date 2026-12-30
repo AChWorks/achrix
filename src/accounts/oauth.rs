@@ -496,7 +496,10 @@ pub(crate) async fn review(actor: &Principal, request: &Authorization) -> Result
     {
         return Err(invalid());
     }
-    if !can_consent(actor, &scope) {
+    // Grants may have changed since sign-in. Check live rights before
+    // remote I/O and again in the transaction that records this review.
+    let current = actor.current().await?.ok_or_else(denied)?;
+    if !can_consent(&current, &scope) {
         return Err(denied());
     }
     let Registration {
