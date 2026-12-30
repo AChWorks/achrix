@@ -250,7 +250,10 @@ async fn post_dispatch(
         return connections::decide(&actor, &binding, &q, &request, &session).await;
     }
     if q.action.as_deref() == Some("site-group-save") {
-        if !current_management()?.binding.is_address_path(request.path())? {
+        if !current_management()?
+            .binding
+            .is_address_path(request.path())?
+        {
             return Err(laravel::abort(404));
         }
         let actor = auth.user().await?.ok_or_else(|| laravel::abort(401))?;

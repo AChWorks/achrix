@@ -12,7 +12,8 @@ pub(super) async fn initialize(tx: &mut Transaction<'_>) -> laravel::Result<()> 
     tx.query("CREATE TABLE site_group_members (group_id uuid NOT NULL REFERENCES site_groups(id) ON DELETE CASCADE, site_id uuid NOT NULL REFERENCES sites(id) ON DELETE CASCADE, PRIMARY KEY(group_id, site_id))")
         .statement().await?;
     tx.query("CREATE INDEX site_group_members_site ON site_group_members(site_id)")
-        .statement().await?;
+        .statement()
+        .await?;
     // Dedicated exclusivity is checked under the Control owner gate.
     // Shared placement retains the same indexed, nonunique assignment.
     tx.query("CREATE INDEX sites_data_pool_idx ON sites (data_pool_id)")
