@@ -128,6 +128,6 @@ export function useDraftRecovery(ctx:Workspace,t:Translate,draft:Draft,routeEdit
     </div>)}
     {list?.next&&<button type="button" className={secondary} onClick={()=>void load(list.next!)}>{t('next_page')}</button>}
   </section>:null
-  return {clear,controls,status:dirty?<>{t(status||'unsaved')} {['session_expired','copy_unavailable','copy_offline'].includes(status)&&
+  return {clear,controls,statusKey:dirty?status:'',status:dirty?<>{t(status||'unsaved')} {['session_expired','copy_unavailable','copy_offline'].includes(status)&&
     <button className="admin-text-link" type="button" onClick={()=>retry(n=>n+1)}>{t('copy_retry')}</button>}</>:null}
 }

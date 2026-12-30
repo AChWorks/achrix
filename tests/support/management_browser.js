@@ -632,6 +632,10 @@ async function checkWorkspaceRecovery(page,context,address,replacement,password)
     const tab=await context.newPage();
     try{
         await signInInTab(tab,address,replacement,password);
+        // Let recovery see the replacement first. An explicit save must keep
+        // its exact retry while announcing the shared session problem once.
+        await doc.fill("Retained input متن فارسی after account switch");
+        await status("A different account cannot submit this workspace.");
         const save=button("Save draft");
         let posts=0;
         const track=request=>{if(request.method()==="POST"&&new URL(request.url()).searchParams.get("action")==="content-save")posts++};

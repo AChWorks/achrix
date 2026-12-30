@@ -426,7 +426,7 @@ function Editor({p,t}:RequestProps){
       </div>
     </ReviewDialog>}
     {dirty&&confirmed&&ctx.can_read&&<p className="admin-muted text-xs">{t('editor_preview_saved_help')}</p>}
-    <Feedback message={message} t={t}/>
+    {message!==copies.statusKey&&<Feedback message={message} t={t}/>}
     {message==='publication_confirmed'&&<PublicationLink url={publishedUrl}/>}
     {saveDiagnostic&&<details className="admin-notice"><summary className="cursor-pointer font-medium">{t('details')}</summary><p className="break-all pt-2" dir="auto">{t(saveDiagnostic)}</p></details>}
     {pending&&<div className={panel+' space-y-2'}><p className="text-sm">{t('uncertain_help')}</p><details><summary className="cursor-pointer text-sm">{t('details')}</summary><p className="break-all text-xs" dir="ltr">{pending.operation_id}</p></details><div className="flex flex-wrap gap-2"><button className={secondary} disabled={busy} onClick={()=>void reconcile()}>{t('inspect_receipt')}</button><button className={primary} disabled={busy} onClick={()=>void send(pending)}>{t('retry_exact')}</button></div></div>}
