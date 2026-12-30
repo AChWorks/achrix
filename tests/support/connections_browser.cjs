@@ -393,6 +393,7 @@ async function test(browser,network){
     await require('./taxonomy_connections.cjs')({call,http,request,argsFor,network,draft,source,admin})
     await require('./taxonomy_panel.cjs')({page,base,selected,network,button,admin})
     await require('./schedule_panel.cjs')({page,base,selected,network,button,admin})
+    await require('./editorial_collaboration.cjs')({call,http,draft,admin,request,argsFor,page,base,selected,button})
     await require('./editorial_bulk.cjs')({call,http,request,argsFor,draft,source,page,base,selected,button})
     await require('./p3_content.cjs')({call,http,request,argsFor,draft,source,admin,sql,revision})
     await require('./p3_admin.cjs')({page,base,selected,network,call,http,request,argsFor,client,paths})
@@ -486,4 +487,4 @@ async function main(){
   const browser=await chromium.launch({args:['--ignore-certificate-errors-spki-list='+process.env.ACHRIX_TEST_CERT_SPKI]})
   try{await test(browser,true);await test(browser,false)}finally{await browser.close()}
 }
-main().catch(e=>{console.error(e.name, e.stack.split('\n').filter(l=>/smart_media|chat_files|cimd|p3_|connections_browser|taxonomy_panel|taxonomy_connections|editorial_bulk|editorial_connections|schedule_panel|schedule_connections|refresh.cjs/.test(l)).map(l=>l.split('/').pop()),String(e.message).split('\n')[0].replace(/\?.*/,'').slice(0,130));process.exitCode=1})
+main().catch(e=>{console.error(e.name, e.stack.split('\n').filter(l=>/smart_media|chat_files|cimd|p3_|connections_browser|taxonomy_panel|taxonomy_connections|editorial_collaboration|editorial_bulk|editorial_connections|schedule_panel|schedule_connections|refresh.cjs/.test(l)).map(l=>l.split('/').pop()),String(e.message).split('\n')[0].replace(/\?.*/,'').slice(0,130));process.exitCode=1})
