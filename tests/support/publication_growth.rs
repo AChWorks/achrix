@@ -335,7 +335,20 @@ pub(super) async fn run() -> Result<()> {
         .with_cookies_from(&admin)
         .await;
     preview.assert_ok();
-    assert_eq!(preview.text().matches("revision-image").count(), 8);
+    {
+        let doc = scraper::Html::parse_document(&preview.text());
+        let images = scraper::Selector::parse(r#"img[src*="revision-image"]"#).unwrap();
+        let card = scraper::Selector::parse(r#"meta[property="og:image"]"#).unwrap();
+        let sources: Vec<_> = doc
+            .select(&images)
+            .map(|img| img.attr("src").unwrap())
+            .collect();
+        assert_eq!(sources.len(), 8);
+        assert_eq!(
+            doc.select(&card).next().unwrap().attr("content"),
+            Some(sources[0])
+        );
+    }
     {
         let q = queries.lock().unwrap();
         let reads = q.count("WHERE r.source_id=s.id AND r.profile=");
