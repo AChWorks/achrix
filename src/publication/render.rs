@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MPL-2.0
 //! A single native Theme renderer for built-in and custom public presentation.
 //! The application owns the semantic projection, canonical metadata and
-//! resource policy; the four HTML slots only receive typed public values.
+//! resource policy. HTML templates only receive typed public values.
 use super::settings::{Menu, MenuLink, NavLink, Placement, Settings, resolve_menus};
 use crate::{
     editorial::{
@@ -12,7 +12,7 @@ use crate::{
         store::Revision,
     },
     sites::binding::Binding,
-    themes::model::{self, ResourceKind, Theme},
+    themes::model::{self, Layout, ResourceKind, Theme},
 };
 use base64::{Engine, engine::general_purpose::STANDARD};
 use laravel::{Error, Result};
@@ -64,8 +64,15 @@ impl Compiled {
         let mut env = Environment::new();
         env.set_auto_escape_callback(|_| minijinja::AutoEscape::Html);
         env.set_undefined_behavior(minijinja::UndefinedBehavior::Strict);
-        for (name, source) in theme.sources.files().into_iter().take(4) {
-            env.add_template_owned(name.to_owned(), source.to_owned())
+        for (name, source) in theme
+            .sources
+            .files()
+            .into_iter()
+            .take(4)
+            .map(|(name, source)| (name.to_owned(), source))
+            .chain(theme.sources.templates())
+        {
+            env.add_template_owned(name.clone(), source.to_owned())
                 .map_err(|e| crate::editorial::store::invalid(&format!("{name}: {e}")))?;
         }
         let custom_markup = theme.custom_markup();
@@ -266,6 +273,13 @@ impl Presentation {
     pub(crate) fn custom_markup(&self) -> bool {
         self.theme.custom_markup
     }
+    pub(crate) fn has_not_found(&self) -> bool {
+        self.theme
+            .theme
+            .sources
+            .layouts
+            .contains_key(&Layout::NotFound)
+    }
     pub(super) fn custom_layout(&self) -> bool {
         self.theme.custom_layout
     }
@@ -457,7 +471,7 @@ fn validate_markup(
         })
     {
         return Err(html_error(
-            "body.html must render the complete body or each article part exactly once as document content",
+            "The layout must render the complete body or each article part exactly once as document content",
         ));
     }
     let root = document.root_element();
@@ -477,7 +491,16 @@ fn validate_markup(
         ),
     ] {
         let nodes: Vec<_> = document.select(&selector(query)).collect();
-        if nodes.len() != 1 || nodes[0].value().attr(attr) != Some(value) {
+        let expected = if attr == "href" && page.kind == "404" {
+            0
+        } else {
+            1
+        };
+        if nodes.len() != expected
+            || nodes
+                .first()
+                .is_some_and(|node| node.value().attr(attr) != Some(value))
+        {
             return Err(html_error(
                 "Theme markup changed required canonical or description metadata",
             ));
@@ -675,7 +698,18 @@ fn render(
     let mut head = String::from(
         "<meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">",
     );
-    head.push_str(&format!("<title>{}</title><meta name=\"description\" content=\"{}\"><link rel=\"canonical\" href=\"{}\">",escape(page.seo_title),escape(page.seo_description),escape(page.canonical)));
+    head.push_str(&format!(
+        "<title>{}</title><meta name=\"description\" content=\"{}\">",
+        escape(page.seo_title),
+        escape(page.seo_description)
+    ));
+    // A generation-wide error page represents no particular public URL.
+    if page.kind != "404" {
+        head.push_str(&format!(
+            r#"<link rel="canonical" href="{}">"#,
+            escape(page.canonical)
+        ));
+    }
     if !presentation.private {
         head.push_str(&format!(
             r#"<link rel="alternate" type="application/rss+xml" href="{}?feed=rss">"#,
@@ -691,8 +725,10 @@ fn render(
         ("og:type", kind),
         ("og:title", page.seo_title),
         ("og:description", page.seo_description),
-        ("og:url", page.canonical),
     ];
+    if page.kind != "404" {
+        social.push(("og:url", page.canonical));
+    }
     let card = if let Some((url, alt)) = page.social_image {
         social.push(("og:image", url));
         social.push(("og:image:alt", alt));
@@ -735,12 +771,15 @@ fn render(
         head.push_str(&format!("<style>{}</style>", compiled.theme.sources.css));
     }
     head.push_str(&compiled.slot("head.html", &data)?);
+    let layout = Layout::from_kind(page.kind)
+        .filter(|kind| compiled.theme.sources.layouts.contains_key(kind))
+        .map(Layout::path);
     let mut markup = format!(
         "<!doctype html>\n<html lang=\"{}\" dir=\"{}\"><head>{head}</head>\n<body>{}{}{}",
         escape(page.language),
         escape(page.direction),
         compiled.slot("header.html", &data)?,
-        compiled.slot("body.html", &data)?,
+        compiled.slot(layout.as_deref().unwrap_or("body.html"), &data)?,
         compiled.slot("footer.html", &data)?
     );
     if let Some(js) = &presentation.js_url {
@@ -1078,7 +1117,109 @@ pub(crate) fn preview_article(
     let bytes = render_item(revision, None, canonical, body, presentation)?;
     String::from_utf8(bytes).map_err(|e| Error::msg(format!("Preview encoding: {e}")))
 }
+/// Use the published error settings, never the visitor's request path.
+/// Only a declared layout replaces the adapter's built-in error page.
+pub(crate) fn not_found(presentation: &Presentation) -> Result<Vec<u8>> {
+    if !presentation.has_not_found() {
+        return Err(crate::editorial::store::invalid("Missing 404 layout"));
+    }
+    let settings = &presentation.settings;
+    let fa = settings
+        .language
+        .split('-')
+        .next()
+        .is_some_and(|lang| lang.eq_ignore_ascii_case("fa"));
+    let title = if !settings.not_found_title.is_empty() {
+        &settings.not_found_title
+    } else if fa {
+        "صفحه پیدا نشد"
+    } else {
+        "Page not found"
+    };
+    let message = if !settings.not_found_message.is_empty() {
+        &settings.not_found_message
+    } else if fa {
+        "نشانی را بررسی کنید یا به صفحهٔ اصلی برگردید."
+    } else {
+        "Check the address or return to the home page."
+    };
+    render(
+        Page {
+            kind: "404",
+            title,
+            description: message,
+            seo_title: title,
+            seo_description: message,
+            language: &settings.language,
+            direction: settings.direction.as_str(),
+            url: "",
+            canonical: "",
+            noindex: true,
+            taxonomy: None,
+            social_image: None,
+            content_id: None,
+            revision_id: None,
+            published_at: None,
+            modified_at: None,
+            template: None,
+        },
+        Body {
+            html: format!(
+                "<section data-achrix-content><h1>{}</h1><p>{}</p></section>",
+                escape(title),
+                escape(message)
+            ),
+            template: None,
+            parts: Default::default(),
+        },
+        &[],
+        None,
+        presentation,
+    )
+}
+
 pub(crate) fn sample(presentation: &Presentation) -> Result<Vec<u8>> {
+    sample_layout(presentation, Layout::Home)
+}
+
+/// All examples go through the real renderers, with synthetic public data.
+pub(crate) fn sample_layout(presentation: &Presentation, layout: Layout) -> Result<Vec<u8>> {
+    if layout == Layout::NotFound {
+        return not_found(presentation);
+    }
+    let home = Url::parse(&presentation.home)?;
+    let address = home.join("example")?;
+    if matches!(layout, Layout::Post | Layout::Page) {
+        let saved = Revision {
+            trashed: false,
+            content_id: "sample".into(),
+            revision_id: "sample".into(),
+            head_revision: "sample".into(),
+            parent_revision: None,
+            schema_version: 1,
+            kind: layout.kind().into(),
+            title: format!("Example {}", layout.kind()),
+            description: "Sample content".into(),
+            route: address.path().into(),
+            language: presentation.settings.language.clone(),
+            direction: presentation.settings.direction.as_str().into(),
+            terms: serde_json::json!([]),
+            document: serde_json::Value::Null,
+            actor_key: String::new(),
+            created_at: "2026-01-01".into(),
+        };
+        return render_item(
+            &saved,
+            None,
+            &address,
+            Rendered {
+                content: "<div><p>Sample content</p></div>".into(),
+                byline: Some("Example author".into()),
+                ..Default::default()
+            },
+            presentation,
+        );
+    }
     let entries = [Entry {
         byline: None,
         word_count: 0,
@@ -1089,18 +1230,43 @@ pub(crate) fn sample(presentation: &Presentation) -> Result<Vec<u8>> {
         revision_id: "sample".into(),
         title: "Example post".into(),
         description: "Sample content".into(),
-        route: "/example".into(),
+        route: address.path().into(),
         kind: "post".into(),
         published_at: "2026-01-01".into(),
         modified_at: "2026-01-01".into(),
     }];
-    collection(
-        "Home",
-        &presentation.home,
+    let archive = home.join(&format!("{}/example", layout.kind()))?;
+    let taxonomy = matches!(layout, Layout::Category | Layout::Tag).then(|| TaxonomyArchive {
+        id: "sample",
+        kind: layout.kind(),
+        name: "Example term",
+        description: "Example term description",
+        seo_title: "Example term",
+        seo_description: "",
+        noindex: layout == Layout::Tag,
+        image: None,
+        picture: None,
+        breadcrumbs: vec![],
+        number: 1,
+    });
+    if layout == Layout::Home {
+        return collection(
+            "Home",
+            &presentation.home,
+            &entries,
+            &[],
+            presentation,
+            true,
+        );
+    }
+    collection_page(
+        taxonomy.as_ref().map_or("Archive", |t| t.name),
+        archive.as_str(),
         &entries,
         &[],
         presentation,
-        true,
+        false,
+        taxonomy.as_ref(),
     )
 }
 
@@ -1392,6 +1558,73 @@ mod tests {
             String::from_utf8(collection("Post", &p.home, &entries, &[], &p, true)?).unwrap();
         assert!(html.contains(r#"data-thumb="A &lt;B&gt;""#));
         assert!(html.contains(r#"sizes="100vw""#));
+        Ok(())
+    }
+
+    #[test]
+    fn page_kind_selects_an_isolated_layout_with_shared_parts() -> Result<()> {
+        let binding = Binding::parse("https://example.test/")?;
+        let settings = Settings {
+            not_found_title: "Missing <path>".into(),
+            not_found_message: "A & B".into(),
+            ..Default::default()
+        };
+        let mut theme = Theme::builtin();
+        theme.sources.parts.insert(
+            "common/card.html".into(),
+            r#"<main data-kind="{{ page.kind }}">{{ body }}</main>"#.into(),
+        );
+        for layout in [
+            Layout::Home,
+            Layout::Post,
+            Layout::Page,
+            Layout::Category,
+            Layout::Tag,
+            Layout::Archive,
+            Layout::NotFound,
+        ] {
+            theme.sources.layouts.insert(
+                layout,
+                format!(
+                    r#"<div class="{}">{{% include "parts/common/card.html" %}}</div>"#,
+                    layout.kind()
+                ),
+            );
+            let p = Presentation::new(&binding, &settings, Some(theme.clone()))?;
+            let html = String::from_utf8(sample_layout(&p, layout)?).unwrap();
+            assert!(html.contains(&format!(
+                r#"<div class="{0}"><main data-kind="{0}">"#,
+                layout.kind()
+            )));
+            assert!(html.contains("Content-Security-Policy"));
+            assert_eq!(html.matches("data-achrix-content").count(), 1);
+            if layout == Layout::NotFound {
+                assert!(html.contains("Missing &lt;path&gt;") && html.contains("A &amp; B"));
+                assert!(html.contains("noindex") && !html.contains("canonical"));
+            } else {
+                assert!(html.contains("canonical"));
+            }
+        }
+        theme.sources.layouts.remove(&Layout::Page);
+        let p = Presentation::new(&binding, &settings, Some(theme.clone()))?;
+        assert!(
+            !String::from_utf8(sample_layout(&p, Layout::Page)?)
+                .unwrap()
+                .contains("data-kind=")
+        );
+        for invalid in [
+            r#"{% include "../secret" %}"#,
+            "{{ body }}{{ body }}",
+            r#"<link rel="canonical" href="/">{{ body }}"#,
+            "<template>{{ body }}</template>",
+        ] {
+            theme
+                .sources
+                .layouts
+                .insert(Layout::NotFound, invalid.into());
+            let p = Presentation::new(&binding, &settings, Some(theme.clone()))?;
+            assert!(not_found(&p).is_err());
+        }
         Ok(())
     }
 

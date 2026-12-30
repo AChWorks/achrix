@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MPL-2.0
 //! Portable v1 source archive. Never extract by archive path; each asset
 //! streams to a disposable private file and receives a verified identity.
-use super::model::{self, AssetKind, AssetRef, ExternalResources, Setting, Sources, Theme};
+use super::model::{self, AssetKind, AssetRef, ExternalResources, Layout, Setting, Sources, Theme};
 use crate::editorial::store::invalid;
 use laravel::Result;
 use serde::{Deserialize, Serialize};
@@ -27,6 +27,10 @@ struct Descriptor {
     external_resources: ExternalResources,
     #[serde(default)]
     assets: BTreeMap<String, AssetKind>,
+    #[serde(default)]
+    layouts: Vec<Layout>,
+    #[serde(default)]
+    parts: Vec<String>,
 }
 
 pub(crate) struct StagedAsset {
@@ -148,7 +152,17 @@ pub(crate) fn read<R: Read + Seek>(reader: R, root: &Path) -> Result<Imported> {
     }
     let mut expected = BTreeSet::from(["theme.json".to_owned()]);
     expected.extend(model::SLOTS.into_iter().map(str::to_owned));
-    let mut directories = BTreeSet::new();
+    for layout in &descriptor.layouts {
+        if !expected.insert(layout.path()) {
+            return Err(archive_error("duplicate layout"));
+        }
+    }
+    for name in &descriptor.parts {
+        model::part_name(name)?;
+        if !expected.insert(format!("parts/{name}")) {
+            return Err(archive_error("duplicate part"));
+        }
+    }
     for (path, kind) in &descriptor.assets {
         model::asset_path(path)?;
         if AssetKind::from_path(path) != Some(*kind) {
@@ -157,6 +171,9 @@ pub(crate) fn read<R: Read + Seek>(reader: R, root: &Path) -> Result<Imported> {
             )));
         }
         expected.insert(path.clone());
+    }
+    let mut directories = BTreeSet::new();
+    for path in &expected {
         let mut parent = path.as_str();
         while let Some((prefix, _)) = parent.rsplit_once('/') {
             directories.insert(format!("{prefix}/"));
@@ -194,6 +211,19 @@ pub(crate) fn read<R: Read + Seek>(reader: R, root: &Path) -> Result<Imported> {
         )));
     }
     let sources = Sources {
+        layouts: descriptor
+            .layouts
+            .into_iter()
+            .map(|kind| Ok((kind, text(&mut archive, &kind.path())?)))
+            .collect::<Result<_>>()?,
+        parts: descriptor
+            .parts
+            .into_iter()
+            .map(|name| {
+                let source = text(&mut archive, &format!("parts/{name}"))?;
+                Ok((name, source))
+            })
+            .collect::<Result<_>>()?,
         head: text(&mut archive, "head.html")?,
         header: text(&mut archive, "header.html")?,
         body: text(&mut archive, "body.html")?,
@@ -233,6 +263,8 @@ pub(crate) fn write<W: Write + Seek>(
     theme.validate()?;
     let descriptor = Descriptor {
         format_version: model::FORMAT_VERSION,
+        layouts: theme.sources.layouts.keys().copied().collect(),
+        parts: theme.sources.parts.keys().cloned().collect(),
         name: theme.name.clone(),
         description: theme.description.clone(),
         settings: theme.settings.clone(),
@@ -251,7 +283,13 @@ pub(crate) fn write<W: Write + Seek>(
         .start_file("theme.json", options)
         .map_err(archive_error)?;
     serde_json::to_writer_pretty(&mut archive, &descriptor)?;
-    for (name, value) in theme.sources.files() {
+    for (name, value) in theme
+        .sources
+        .files()
+        .into_iter()
+        .map(|(name, value)| (name.to_owned(), value))
+        .chain(theme.sources.templates())
+    {
         archive.start_file(name, options).map_err(archive_error)?;
         archive.write_all(value.as_bytes())?;
     }
@@ -272,6 +310,42 @@ mod tests {
     use super::*;
     use std::io::Cursor;
     #[test]
+    fn templates_require_unambiguous_zip_declarations() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        for extra in [
+            serde_json::json!({}),
+            serde_json::json!({"parts":["../card.html"]}),
+            serde_json::json!({"parts":["card.html","card.html"]}),
+            serde_json::json!({"parts":["card.html"],"layouts":["404"]}),
+            serde_json::json!({"parts":["card.html"],"layouts":["unknown"]}),
+        ] {
+            let mut descriptor =
+                serde_json::json!({"format_version":model::FORMAT_VERSION,"name":"Incomplete"});
+            descriptor
+                .as_object_mut()
+                .unwrap()
+                .extend(extra.as_object().unwrap().clone());
+            let mut writer = ZipWriter::new(Cursor::new(Vec::new()));
+            let options = SimpleFileOptions::default();
+            writer
+                .start_file("theme.json", options)
+                .map_err(archive_error)?;
+            serde_json::to_writer(&mut writer, &descriptor)?;
+            for (name, source) in Theme::builtin()
+                .sources
+                .files()
+                .into_iter()
+                .chain([("parts/card.html", "<article>Example</article>")])
+            {
+                writer.start_file(name, options).map_err(archive_error)?;
+                writer.write_all(source.as_bytes())?;
+            }
+            let data = writer.finish().map_err(archive_error)?.into_inner();
+            assert!(read(Cursor::new(data), root.path()).is_err());
+        }
+        Ok(())
+    }
+    #[test]
     fn exact_portable_bundle_roundtrip_and_admission() -> Result<()> {
         let root = tempfile::tempdir()?;
         let asset = stage(
@@ -280,6 +354,18 @@ mod tests {
             Cursor::new("/* فارسی */".as_bytes()),
         )?;
         let mut theme = Theme::builtin();
+        theme.sources.layouts.insert(
+            Layout::Home,
+            r#"{% include "parts/common/کارت.html" %}"#.into(),
+        );
+        theme
+            .sources
+            .layouts
+            .insert(Layout::NotFound, "{{ body }}".into());
+        theme
+            .sources
+            .parts
+            .insert("common/کارت.html".into(), "<main>{{ body }}</main>".into());
         theme.settings.insert(
             "qa".into(),
             Setting::Number(9_007_199_254_740_993_i64.into()),

@@ -15,6 +15,52 @@ pub const SLOTS: [&str; 6] = [
     "site.js",
 ];
 
+/// A layout replaces only the shared body slot for its page kind.
+#[derive(
+    schemars::JsonSchema, Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq, PartialOrd, Ord,
+)]
+#[serde(rename_all = "snake_case")]
+pub enum Layout {
+    Home,
+    Post,
+    Page,
+    Archive,
+    Category,
+    Tag,
+    #[serde(rename = "404")]
+    NotFound,
+}
+
+impl Layout {
+    pub(crate) fn kind(self) -> &'static str {
+        match self {
+            Self::Home => "home",
+            Self::Post => "post",
+            Self::Page => "page",
+            Self::Archive => "archive",
+            Self::Category => "category",
+            Self::Tag => "tag",
+            Self::NotFound => "404",
+        }
+    }
+    pub(crate) fn from_kind(kind: &str) -> Option<Self> {
+        [
+            Self::Home,
+            Self::Post,
+            Self::Page,
+            Self::Archive,
+            Self::Category,
+            Self::Tag,
+            Self::NotFound,
+        ]
+        .into_iter()
+        .find(|layout| layout.kind() == kind)
+    }
+    pub(crate) fn path(self) -> String {
+        format!("layouts/{}.html", self.kind())
+    }
+}
+
 #[derive(schemars::JsonSchema, Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct Sources {
@@ -30,6 +76,13 @@ pub struct Sources {
     pub css: String,
     #[serde(rename = "site.js")]
     pub javascript: String,
+    /// Optional MiniJinja templates by page kind. Unset kinds use body.html,
+    /// except 404 which keeps the adapter's default error page.
+    #[serde(default)]
+    pub layouts: BTreeMap<Layout, String>,
+    /// Relative HTML filenames, e.g. card.html for {% include "parts/card.html" %}.
+    #[serde(default)]
+    pub parts: BTreeMap<String, String>,
 }
 
 impl Sources {
@@ -43,8 +96,21 @@ impl Sources {
             (SLOTS[5], &self.javascript),
         ]
     }
+    pub(crate) fn templates(&self) -> impl Iterator<Item = (String, &str)> {
+        self.layouts
+            .iter()
+            .map(|(kind, source)| (kind.path(), source.as_str()))
+            .chain(
+                self.parts
+                    .iter()
+                    .map(|(name, source)| (format!("parts/{name}"), source.as_str())),
+            )
+    }
+
     pub fn builtin() -> Self {
         Self {
+            layouts: BTreeMap::new(),
+            parts: BTreeMap::new(),
             head: include_str!("../../resources/themes/default/head.html").into(),
             header: include_str!("../../resources/themes/default/header.html").into(),
             body: include_str!("../../resources/themes/default/body.html").into(),
@@ -190,16 +256,38 @@ pub fn valid_digest(value: &str) -> bool {
 
 // Archive names are portable logical identifiers. Never turn them into
 // local filesystem paths. URL serialization encodes each segment once.
+fn invalid_path(path: &str) -> bool {
+    path.split('/').any(|segment| {
+        segment.is_empty()
+            || matches!(segment, "." | "..")
+            || segment.contains(['\\', '?', '#'])
+            || segment.chars().any(char::is_control)
+    })
+}
+
+pub(crate) fn part_name(name: &str) -> Result<()> {
+    if invalid_path(name) || !name.ends_with(".html") {
+        return Err(invalid(
+            "Invalid Theme part name. Use a relative HTML path such as card.html",
+        ));
+    }
+    Ok(())
+}
+
 pub fn asset_path(path: &str) -> Result<()> {
-    if !path.starts_with("assets/")
-        || path.split('/').any(|segment| {
-            segment.is_empty()
-                || matches!(segment, "." | "..")
-                || segment.contains(['\\', '?', '#'])
-                || segment.chars().any(char::is_control)
-        })
-    {
+    if !path.starts_with("assets/") || invalid_path(path) {
         return Err(invalid("Invalid declared Theme asset path"));
+    }
+    Ok(())
+}
+
+// A file cannot also be a directory for another declared file.
+fn reject_path_conflict<T>(files: &BTreeMap<String, T>, mut path: &str) -> Result<()> {
+    while let Some((prefix, _)) = path.rsplit_once('/') {
+        if files.contains_key(prefix) {
+            return Err(invalid(&format!("Conflicting Theme file path: {prefix}")));
+        }
+        path = prefix;
     }
     Ok(())
 }
@@ -323,6 +411,19 @@ impl Theme {
             }
         }
         validate_resources(&self.external_resources)?;
+        for name in self.sources.parts.keys() {
+            part_name(name)?;
+            reject_path_conflict(&self.sources.parts, name)?;
+        }
+        if self
+            .sources
+            .layouts
+            .values()
+            .chain(self.sources.parts.values())
+            .any(|text| text.contains('\0'))
+        {
+            return Err(invalid("Invalid Theme template text"));
+        }
         for (path, asset) in &self.assets {
             asset_path(path)?;
             if AssetKind::from_path(path) != Some(asset.kind)
@@ -331,14 +432,7 @@ impl Theme {
             {
                 return Err(invalid(&format!("Invalid Theme asset identity: {path}")));
             }
-            // A file cannot also be a directory for another declared asset.
-            let mut parent = path.as_str();
-            while let Some((prefix, _)) = parent.rsplit_once('/') {
-                if self.assets.contains_key(prefix) {
-                    return Err(invalid(&format!("Conflicting Theme asset path: {prefix}")));
-                }
-                parent = prefix;
-            }
+            reject_path_conflict(&self.assets, path)?;
         }
         Ok(())
     }
@@ -374,6 +468,8 @@ impl Theme {
             || self.sources.header != builtin.header
             || self.sources.body != builtin.body
             || self.sources.footer != builtin.footer
+            || !self.sources.layouts.is_empty()
+            || !self.sources.parts.is_empty()
     }
     pub fn executable_capable(&self) -> bool {
         self.custom_markup()
@@ -399,6 +495,45 @@ impl Theme {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn optional_markup_is_trusted_and_cannot_escape_its_namespace() -> Result<()> {
+        let mut theme = Theme::builtin();
+        let id = theme.render_identity()?;
+        let assets = theme.asset_identity()?;
+        theme
+            .sources
+            .parts
+            .insert("کارت.html".into(), "{{ page.title }}".into());
+        assert!(theme.executable_capable());
+        assert_ne!(id, theme.render_identity()?);
+        assert_eq!(assets, theme.asset_identity()?);
+        theme.validate()?;
+        for bad in [
+            "../a.html",
+            "/a.html",
+            "a//b.html",
+            "a.html?b.html",
+            "a\\b.html",
+            "x.js",
+            "کارت.html/b.html",
+        ] {
+            let mut candidate = theme.clone();
+            candidate.sources.parts.insert(bad.into(), String::new());
+            assert!(candidate.validate().is_err(), "{bad}");
+        }
+        theme.sources.parts.clear();
+        theme
+            .sources
+            .layouts
+            .insert(Layout::NotFound, "{{ body }}".into());
+        assert!(theme.executable_capable());
+        assert_ne!(id, theme.render_identity()?);
+        let mut value = serde_json::to_value(&theme)?;
+        assert_eq!(value["sources"]["layouts"]["404"], "{{ body }}");
+        value["sources"]["layouts"]["unknown"] = "text".into();
+        assert!(serde_json::from_value::<Theme>(value).is_err());
+        Ok(())
+    }
     #[test]
     fn typed_settings_assets_and_exact_source_identity() -> Result<()> {
         let mut theme = Theme::builtin();

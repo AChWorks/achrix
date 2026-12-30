@@ -4,7 +4,9 @@ import {Link,router,usePage} from '@inertiajs/react'
 import {lazy,Suspense,useEffect,useLayoutEffect,useRef,useState} from 'react'
 import {ArrowLeft,Download,Eye,FilePlus,RefreshCw,Save,Upload} from 'lucide-react'
 import {Empty,ReviewDialog,Status,WorkspaceFeedback,primary,secondary,panel as sharedPanel,inputClass as input} from '../components/admin'
-import {ThemeLibrary,ThemeRevisionStatuses,slots,type Slot,type Source,type Asset,type Revision,type Page,type ThemeView} from '../components/themes'
+import {Appearance} from '../components/appearance'
+import {TemplateSelector,templatePath,templateText,updateTemplate,type Template} from '../components/theme-templates'
+import {ThemeLibrary,ThemeRevisionStatuses,slots,layouts,type Layout,type Slot,type Source,type Asset,type Revision,type Page,type ThemeView} from '../components/themes'
 import {formattedDate} from '../components/content-state'
 import type {Translate} from '../language'
 import {action,address,request,known,failureMessage,RequestFailure,appendCursorRows,type Workspace} from '../workspace'
@@ -21,14 +23,14 @@ type ImportRequest={file:File;theme:string;revision:string}
 type Saved={status:'saved'|'replayed'|'head_conflict'|'operation_conflict';theme_id:string;revision_id:string}
 type Preview={url:string;theme_revision:string|null;content_revision:string|null;expires_at:string}
 type Content={id:string;title:string;head_revision:string;kind:string}
-type Tab=Slot|'assets'|'settings'
+type Tab=Slot|'assets'|'settings'|'templates'
 type Comparison=Revision & {settings_json:string}
 function comparison(view:ThemeView):Comparison|null{
   return view.revision&&{...view.revision,settings_json:view.settings_json}
 }
 type Snapshot={
   view:ThemeView;draft:Source;settings:string;resources:string;themeId:string;selected:string|null;head:string|null;
-  original:string;originalSettings:string;originalResources:string;editing:boolean;workspaceOpen:boolean;tab:Tab;
+  original:string;originalSettings:string;originalResources:string;editing:boolean;workspaceOpen:boolean;tab:Tab;template:Template;sample:Layout;
   pending:SaveRequest|null;importPending:ImportRequest|null;importOpen:boolean;importFile:File|null;assetFile:File|null;assetPath:string;
   message:string;diagnostic:string;conflict:ThemeView|null;compare:Comparison|null;
   external:boolean;
@@ -79,6 +81,8 @@ export default function Themes({p,t}:{p:{theme_view?:ThemeView;editorial_context
   const [selected,setSelected]=useState(restored?restored.selected:copying?null:initial.revision?.id||null),[head,setHead]=useState(restored?restored.head:copying?null:initial.head_revision)
   const [editorEpoch,setEditorEpoch]=useState(0)
   const [editing,setEditing]=useState(restored?.editing??(copying||!!initial.revision)),[workspaceOpen,setWorkspaceOpen]=useState(restored?.workspaceOpen??(copying||!!initial.revision||query.get('theme')==='builtin')),[tab,setTab]=useState<Tab>(restored?.tab||'body.html')
+  const [template,setTemplate]=useState<Template>(restored?.template||{group:'layouts',key:'home'})
+  const [sample,setSample]=useState<Layout>(restored?.sample||'home')
   const [busy,setBusy]=useState(false),[message,setMessage]=useState(restored?.message||''),[diagnostic,setDiagnostic]=useState(restored?.diagnostic||'')
   const [pending,setPending]=useState<SaveRequest|null>(restored?.pending||null),[importPending,setImportPending]=useState<ImportRequest|null>(restored?.importPending||null)
   const [compare,setCompare]=useState<Comparison|null>(restored?.compare||null),[conflict,setConflict]=useState<ThemeView|null>(restored?.conflict||null)
@@ -109,12 +113,16 @@ export default function Themes({p,t}:{p:{theme_view?:ThemeView;editorial_context
   const canDiscoverContent=readAllowed&&(restoration===null||observed)
   const privateMode=canDiscoverContent&&privateContent
   const visiblePreview=preview&&(canDiscoverContent||!preview.content_revision)?preview:null
+  const sampleLayout=sample==='404'&&draft.sources.layouts['404']===undefined?'home':sample
+  const file=tab==='templates'?templatePath(template):tab
+  const readSource=(value:Source)=>tab==='templates'?templateText(value.sources,template):value.sources[tab as Slot]
+  const editTemplate=(key:Template,value?:string)=>setDraft(old=>({...old,sources:updateTemplate(old.sources,key,value)}))
   const newerHead=observed&&!!selected&&!!themeId&&view.head_revision!==head
   // Retain exact local work, not preview tickets. File objects stay in the
   // actor/site/history-scoped memory and never enter serialized history.
   memory.latest.current=workspaceOpen||retained||importOpen?{
     view,draft,settings,resources,themeId,selected,head,original:original.current,originalSettings:originalSettings.current,originalResources:originalResources.current,
-    editing,workspaceOpen,tab,pending,importPending,importOpen,importFile,assetFile,assetPath,message,diagnostic,conflict,compare,external
+    editing,workspaceOpen,tab,template,sample,pending,importPending,importOpen,importFile,assetFile,assetPath,message,diagnostic,conflict,compare,external
   }:undefined
   // Private discovery and selection are separately revocable observations,
   // not part of the retained source or exact mutation identity.
@@ -145,6 +153,7 @@ export default function Themes({p,t}:{p:{theme_view?:ThemeView;editorial_context
     const value=next.revision?.source||next.builtin!
     setEditorEpoch(epoch=>epoch+1);setView(next);setDraft(value);setSettings(next.settings_json);setResources(pretty(value.external_resources));setThemeId(next.revision?.theme_id||'');setSelected(next.revision?.id||null);setHead(reviewedHead);setEditing(!!next.revision);setWorkspaceOpen(open)
     original.current=pretty(value);originalSettings.current=next.settings_json;originalResources.current=pretty(value.external_resources)
+    if(template.group==='parts'&&!Object.hasOwn(value.sources.parts,template.key))setTemplate({group:'layouts',key:'home'})
     setCompare(null);setConflict(null);setPreview(null);setObservation('current')
   }
   const fetchView=(theme:string|null=null,revision:string|null=null,history_after:string|null=null,after:string|null=null)=>request<ThemeView>(action(ctx,'theme-view',{theme,revision,history_after,after}),ctx).then(value=>exactView(value,theme,revision))
@@ -338,7 +347,7 @@ export default function Themes({p,t}:{p:{theme_view?:ThemeView;editorial_context
     if(usePrivate&&!content)return
     const epoch=readAuthority.current.epoch
     const permitted=()=>alive.current&&(!usePrivate||(readAuthority.current.allowed&&readAuthority.current.epoch===epoch))
-    const exact={revision_id:selected,content_id:usePrivate?content!.id:null,content_revision:usePrivate?content!.head_revision:null,allow_external:external}
+    const exact={revision_id:selected,content_id:usePrivate?content!.id:null,content_revision:usePrivate?content!.head_revision:null,sample:usePrivate||sampleLayout==='home'?null:sampleLayout,allow_external:external}
     setBusy(true);setPreview(null);resetFeedback()
     try{const result=await request<Preview>(action(ctx,'theme-preview'),ctx,exact)
       if(result.theme_revision!==exact.revision_id||result.content_revision!==(exact.content_revision||null)||!view.preview_address||new URL(result.url).origin!==new URL(view.preview_address).origin)throw new Error('unexpected_theme_preview')
@@ -404,8 +413,9 @@ export default function Themes({p,t}:{p:{theme_view?:ThemeView;editorial_context
           </div>
           <div className="space-y-2">
             <h3 className="font-semibold">{t('theme_files')}</h3>
-            <nav className="flex flex-wrap gap-1.5" aria-label={t('theme_files')}>{[...slots,'assets','settings'].map(file=><button key={file} type="button" title={file} aria-pressed={tab===file} className={secondary+' admin-theme-tab'} onClick={()=>setTab(file as Tab)}>{file==='assets'?t('theme_assets'):file==='settings'?t('settings'):<bdi dir="ltr">{file==='site.css'?'CSS':file==='site.js'?'JS':file[0].toUpperCase()+file.slice(1,-5)}</bdi>}</button>)}</nav>
+            <nav className="flex flex-wrap gap-1.5" aria-label={t('theme_files')}>{[...slots,'templates','assets','settings'].map(file=><button key={file} type="button" title={file} aria-pressed={tab===file} className={secondary+' admin-theme-tab'} onClick={()=>setTab(file as Tab)}>{file==='templates'?t('theme_templates'):file==='assets'?t('theme_assets'):file==='settings'?t('settings'):<bdi dir="ltr">{file==='site.css'?'CSS':file==='site.js'?'JS':file[0].toUpperCase()+file.slice(1,-5)}</bdi>}</button>)}</nav>
           </div>
+          {tab==='templates'&&<TemplateSelector t={t} file={template} select={setTemplate} sources={draft.sources} compare={compare?.source.sources} readonly={readonly} change={editTemplate}/>}
           {tab==='assets'?<div className="space-y-3">
             <p className="admin-muted text-sm">{t('theme_asset_help')}</p>
             {Object.keys(draft.assets).length===0&&<Empty>{t('theme_no_assets')}</Empty>}
@@ -415,15 +425,16 @@ export default function Themes({p,t}:{p:{theme_view?:ThemeView;editorial_context
               {assetFile&&<p className="break-words text-sm" dir="auto">{assetFile.name}</p>}
               <button className={secondary} disabled={readonly||!assetFile} onClick={()=>void upload()}>{t('theme_asset_upload')}</button></div>
           </div>:tab==='settings'?<div className="grid min-w-0 gap-4 2xl:grid-cols-2">
+            <Appearance t={t} settings={settings} change={setSettings} readonly={readonly}/>
             <label className="min-w-0 space-y-2 text-sm"><span className="font-medium">{t('theme_typed_settings')}</span><p className="admin-muted">{t('theme_settings_help')}</p><textarea dir="ltr" rows={10} className={input+' font-mono'} disabled={readonly} value={settings} onChange={e=>setSettings(e.target.value)}/></label>
             <label className="min-w-0 space-y-2 text-sm"><span className="font-medium">{t('theme_external')}</span><p className="admin-muted">{t('theme_external_help')}</p><textarea dir="ltr" rows={10} className={input+' font-mono'} disabled={readonly} value={resources} onChange={e=>setResources(e.target.value)}/></label>
-          </div>:<Suspense fallback={<p role="status">{t('loading_editorial')}</p>}><Code key={JSON.stringify([themeId,selected,editorEpoch,tab])} file={tab} value={draft.sources[tab]} readonly={readonly} label={tab} change={value=>setDraft(old=>({...old,sources:{...old.sources,[tab]:value}}))}/></Suspense>}
-          <details className="rounded border border-slate-200 p-3 text-sm"><summary className="cursor-pointer font-medium">{t('theme_bindings')}</summary><p className="mt-2">{t('theme_binding_help')}</p><pre dir="ltr" className="mt-2 overflow-auto whitespace-pre-wrap">{'site.title · site.description · site.language · site.direction · site.base_address · site.home · site.home_label · site.sitemap · site.navigation\npage.kind · page.template · page.title · page.description · page.language · page.direction · page.canonical · page.content_id · page.revision_id · page.published_at · page.modified_at\nentries[].title · entries[].url · entries[].description · entries[].kind · entries[].published_at · entries[].modified_at\nsettings.key · assets["assets/file.css"]\n{{ body }}\n{{ article.title }} {{ article.date }} {{ article.byline }} {{ article.featured }} {{ article.content }}'}</pre></details>
+          </div>:readSource(draft)!==undefined&&<Suspense fallback={<p role="status">{t('loading_editorial')}</p>}><Code key={JSON.stringify([themeId,selected,editorEpoch,file])} file={file} value={readSource(draft)!} readonly={readonly} label={file} change={value=>tab==='templates'?editTemplate(template,value):setDraft(old=>({...old,sources:{...old.sources,[tab]:value}}))}/></Suspense>}
+          <details className="rounded border border-slate-200 p-3 text-sm"><summary className="cursor-pointer font-medium">{t('theme_bindings')}</summary><p className="mt-2">{t('theme_binding_help')}</p><pre dir="ltr" className="mt-2 overflow-auto whitespace-pre-wrap">{'site.title · site.description · site.language · site.direction · site.base_address · site.home · site.home_label · site.sitemap · site.logo · site.favicon · site.navigation · site.menus[].name · site.menus[].placement · site.menus[].links[] (label, href, children)\npage.kind · page.taxonomy · page.url · page.template · page.title · page.description · page.language · page.direction · page.canonical · page.content_id · page.revision_id · page.published_at · page.modified_at\nentries[].title · entries[].url · entries[].description · entries[].kind · entries[].published_at · entries[].modified_at · entries[].byline · entries[].word_count · entries[].reading_minutes · entries[].terms · entries[].thumbnail\nsettings.key · assets["assets/file.css"]\n{% include "parts/card.html" %}\n{{ listing.header }} … {{ listing.navigation }}\n{% for card in sections.lead %}<a href="{{ card.url }}">{{ card.title }}</a>{% endfor %}\n{{ body }}\n{{ article.title }} {{ article.date }} {{ article.byline }} {{ article.featured }} {{ article.content }}'}</pre></details>
           {themeId&&selected&&<button className={secondary} disabled={blocked} onClick={()=>void compareHead()}>{t('compare_current')}</button>}
           {conflict&&<div className="admin-notice admin-notice-warning space-y-2"><p>{t('theme_conflict')}</p><div className="flex flex-wrap gap-2">
             <button className={secondary} disabled={blocked} onClick={()=>{if(window.confirm(t('use_current_confirm'))){setBusy(true);void adopt(conflict).then(()=>{if(alive.current)clearFiles()}).catch(e=>fail(e)).finally(()=>{if(alive.current)setBusy(false)})}}}>{t('use_current')}</button>
             <button className={secondary} disabled={blocked} onClick={()=>{if(window.confirm(t('reconcile_confirm'))){setHead(conflict.head_revision);setConflict(null);setMessage('manual_reconciliation')}}}>{t('reconcile_manually')}</button></div></div>}
-          {compare&&<div className="min-w-0 space-y-2"><h3 className="text-sm font-medium">{t('compare_current')}</h3><div className="grid grid-cols-2 gap-2 text-xs"><span>{t('comparison_yours')}</span><span>{t('comparison_current')}</span></div>{slots.includes(tab as Slot)?<Suspense fallback={<p>{t('loading_editorial')}</p>}><Diff file={tab} left={draft.sources[tab as Slot]} right={compare.source.sources[tab as Slot]} leftLabel={t('comparison_yours')} rightLabel={t('comparison_current')}/></Suspense>:<div className="grid gap-2 sm:grid-cols-2">{[tab==='settings'?settings+'\n'+resources:pretty(draft.assets),tab==='settings'?compare.settings_json+'\n'+pretty(compare.source.external_resources):pretty(compare.source.assets)].map((value,i)=><pre key={i} dir="ltr" className="min-w-0 overflow-auto rounded bg-slate-50 p-3 text-xs">{value}</pre>)}</div>}<button className={secondary} onClick={()=>setCompare(null)}>{t('close')}</button></div>}
+          {compare&&<div className="min-w-0 space-y-2"><h3 className="text-sm font-medium">{t('compare_current')}</h3><div className="grid grid-cols-2 gap-2 text-xs"><span>{t('comparison_yours')}</span><span>{t('comparison_current')}</span></div>{tab==='templates'||slots.includes(tab as Slot)?<Suspense fallback={<p>{t('loading_editorial')}</p>}><Diff file={file} left={readSource(draft)??''} right={readSource(compare.source)??''} leftLabel={t('comparison_yours')} rightLabel={t('comparison_current')}/></Suspense>:<div className="grid gap-2 sm:grid-cols-2">{[tab==='settings'?settings+'\n'+resources:pretty(draft.assets),tab==='settings'?compare.settings_json+'\n'+pretty(compare.source.external_resources):pretty(compare.source.assets)].map((value,i)=><pre key={i} dir="ltr" className="min-w-0 overflow-auto rounded bg-slate-50 p-3 text-xs">{value}</pre>)}</div>}<button className={secondary} onClick={()=>{if(template.group==='parts'&&!Object.hasOwn(draft.sources.parts,template.key))setTemplate({group:'layouts',key:'home'});setCompare(null)}}>{t('close')}</button></div>}
         </section>
         {hasSidebar&&<aside className="min-w-0 space-y-4">
           {(!editing||selected)&&<section className={panel}>
@@ -432,6 +443,11 @@ export default function Themes({p,t}:{p:{theme_view?:ThemeView;editorial_context
             {!view.preview_address?<div className="admin-notice admin-notice-warning">{t('theme_isolated_profile_required')}</div>:<details className="admin-muted text-xs"><summary>{t('details')}</summary><bdi dir="ltr" className="break-all">{view.preview_address}</bdi></details>}
             {dirty&&<p className="admin-notice admin-notice-warning">{t('theme_preview_save_first')}</p>}
             {canDiscoverContent&&<label className="flex items-start gap-2 text-sm"><input type="checkbox" className="mt-1" checked={privateMode} disabled={busy} onChange={e=>{setPrivateContent(e.target.checked);setPreview(null);if(e.target.checked)void listContent(kind)}}/>{t('theme_private_snapshot')}</label>}
+            {!privateMode&&<label className="block space-y-1 text-sm"><span>{t('theme_sample_layout')}</span>
+              <select className={input} value={sampleLayout} disabled={busy||dirty} onChange={e=>{setSample(e.target.value as Layout);setPreview(null)}}>
+                {layouts.filter(key=>key!=='404'||draft.sources.layouts[key]!==undefined).map(key=><option key={key} value={key}>{t('theme_layout_'+key)}</option>)}
+              </select>
+            </label>}
             {privateMode&&<div className="space-y-2">
               <div className="flex flex-wrap gap-2">{contentViews.map(k=><button key={k} className={secondary+' admin-theme-tab'} aria-pressed={kind===k} disabled={busy} onClick={()=>void listContent(k)}>{t(k)}</button>)}</div>
               {contentReadFailed&&<div className="admin-notice admin-notice-warning space-y-2"><p>{t('history_unavailable')}</p><button className={secondary} disabled={busy} onClick={()=>void listContent(kind)}>{t('overview_refresh')}</button></div>}

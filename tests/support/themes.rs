@@ -4,7 +4,7 @@ use super::*;
 use app::{
     publication::tree::{RetainedArtifact, Tree},
     sites::{binding::Binding, catalog},
-    themes::model::{ResourceKind, Theme},
+    themes::model::{Layout, ResourceKind, Theme},
 };
 use uuid::Uuid;
 
@@ -221,6 +221,14 @@ pub(super) async fn run(app: &Application) -> Result<()> {
     );
 
     source.name = "Disposable Theme — newer saved head".into();
+    source.sources.layouts.insert(
+        Layout::NotFound,
+        r#"{% include "parts/missing.html" %}"#.into(),
+    );
+    source.sources.parts.insert(
+        "missing.html".into(),
+        r#"<main class="custom-missing">{{ body }}</main>"#.into(),
+    );
     source.sources.javascript = "document.body.dataset.fixtureTheme = 'yes';".into();
     source
         .sources
@@ -277,6 +285,25 @@ pub(super) async fn run(app: &Application) -> Result<()> {
     assert!(r.header("cache-control").unwrap().contains("no-store"));
     assert!(r.header("x-robots-tag").unwrap().contains("noindex"));
     assert_eq!(r.headers().get_all("set-cookie").iter().count(), 0);
+    let error_preview = editorial_action(
+        app,
+        A,
+        &author,
+        "theme-preview",
+        json!({"revision_id":executable,"sample":"404","allow_external":false}),
+    )
+    .await;
+    error_preview.assert_ok();
+    let error_preview = error_preview.json();
+    let error_preview = app.get(error_preview["url"].as_str().unwrap()).await;
+    error_preview.assert_ok();
+    assert!(error_preview.text().contains("custom-missing"));
+    assert!(
+        error_preview
+            .header("cache-control")
+            .unwrap()
+            .contains("no-store")
+    );
     let script = app.get(format!("{url}site.js")).await;
     assert_eq!(script.status().as_u16(), 200, "preview script unavailable");
     assert_eq!(script.text(), source.sources.javascript);
@@ -398,6 +425,12 @@ pub(super) async fn run(app: &Application) -> Result<()> {
             _ => Err(laravel::Error::msg("Expected exact retained SVG policy")),
         }
     };
+    let missing = std::fs::read(tree.artifact_path(active, "//achrix/404", "html")?)?;
+    assert!(
+        std::str::from_utf8(&missing)
+            .unwrap()
+            .contains("custom-missing")
+    );
     let stored_policy = policy(active)?;
     assert!(stored_policy.contains(declared));
     assert!(std::fs::read_to_string(tree.artifact_path(active, "/", "html")?)?.contains(declared));
@@ -406,6 +439,17 @@ pub(super) async fn run(app: &Application) -> Result<()> {
         source.sources.javascript
     );
     if let Some(http) = publication_http::PublicHttp::start(&root) {
+        let absent = http.request(
+            "/unknown-theme-route?q=never-echo",
+            &["-H", "If-None-Match: *"],
+        );
+        assert_eq!(absent.status, 404);
+        assert_eq!(absent.header("x-robots-tag"), Some("noindex"));
+        assert_eq!(absent.body, missing);
+        assert_eq!(
+            http.request("/unknown-theme-route", &["--head"]).status,
+            404
+        );
         let r = http.request(&js_route, &[]);
         assert_eq!(r.status, 200);
         assert!(r.header("content-type").unwrap().contains("javascript"));
@@ -424,6 +468,7 @@ pub(super) async fn run(app: &Application) -> Result<()> {
     }
     let update = Uuid::new_v4();
     source.sources.header.push_str("\n<p>Second revision</p>");
+    source.sources.layouts.clear();
     let replacement_origin = "https://theme-resources-next.example.test";
     source
         .external_resources
@@ -445,6 +490,7 @@ pub(super) async fn run(app: &Application) -> Result<()> {
         std::fs::metadata(tree.artifact_path(tree.active()?.unwrap(), &js_route, "js")?)?.ino()
     );
     let next = tree.active()?.unwrap();
+    assert!(tree.artifact_path(next, "//achrix/404", "html").is_err());
     let next_policy = policy(next)?;
     assert!(next_policy.contains(replacement_origin) && !next_policy.contains(declared));
     assert_eq!(policy(active)?, stored_policy);
@@ -454,6 +500,10 @@ pub(super) async fn run(app: &Application) -> Result<()> {
                 .header("content-security-policy"),
             Some(next_policy.as_str())
         );
+        let absent = http.request("/unknown-theme-route", &[]);
+        assert_eq!(absent.status, 404);
+        assert_ne!(absent.body, missing);
+        assert!(!String::from_utf8_lossy(&absent.body).contains("custom-missing"));
     }
     println!(
         "PASS R2: code-free/public and executable policy, exact review declarations, standalone SVG immutable header and policy update, preview external opt-in"
