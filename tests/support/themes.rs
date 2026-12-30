@@ -700,13 +700,20 @@ async fn reuse_on_second_site(
         .with_cookies_from(author)
         .await;
     export.assert_ok();
-    let owner = login(app, B, "owner", "synthetic-local-b-password", "local").await;
-    let session = page(app, &format!("{B}?view=themes"), Some(&owner)).await;
+    // Site B's local fixture account only has content read access.
+    let reader = login(app, B, "owner", "synthetic-local-b-password", "local").await;
+    page(app, &format!("{B}?view=themes"), Some(&reader))
+        .await
+        .assert_forbidden();
+    let owner = login(app, CONTROL, "owner", "synthetic-control-password", "local").await;
+    let destination = format!("{CONTROL}?site={SITE_B}");
+    let session = page(app, &format!("{destination}&view=themes"), Some(&owner)).await;
     let p = props(&session);
+    assert_eq!(p["editorial_context"]["site"], SITE_B);
     let theme = Uuid::new_v4();
     let id = Uuid::new_v4();
     let imported = app
-        .post(format!("{B}?action=theme-import"))
+        .post(format!("{destination}&action=theme-import"))
         .header("accept", "application/json")
         .header("x-csrf-token", p["csrf"].as_str().unwrap())
         .header(
@@ -730,7 +737,7 @@ async fn reuse_on_second_site(
     imported.assert_ok();
     assert_eq!(imported.json()["status"], "saved");
     let result = app
-        .get(format!("{B}?action=theme-view&theme={theme}"))
+        .get(format!("{destination}&action=theme-view&theme={theme}"))
         .with_cookies_from(&owner)
         .await;
     result.assert_ok();
