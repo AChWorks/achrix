@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MPL-2.0
 import {useDraftRecovery} from './draft-recovery'
+import {useContentBulk} from '../components/content-bulk'
 import {ImageSettings} from '../components/image-settings'
 import {PostSchedule,PublicationLink} from '../components/post-schedule'
 import {PostTerms,AssignmentSummary} from '../components/post-terms'
@@ -22,10 +23,10 @@ import {address,action,request,known,failureMessage,RequestFailure,type Workspac
 import {useAlive,useLeaveGuard} from '../components/admin-hooks'
 import {useHistoryWorkspace,useHistoryRestoration,CurrentHistoryView} from '../components/workspace-memory'
 type Page<T>={items:T[];next:string|null}
-type Summary={id:string;kind:ContentKind;head_revision:string;title:string;route:string;created_at:string;modified_at:string;intended_revision:string|null;active_revision:string|null}
+type Summary={trashed:boolean;id:string;kind:ContentKind;head_revision:string;title:string;route:string;created_at:string;modified_at:string;intended_revision:string|null;active_revision:string|null}
 type EditLock={id:string;actor_key:string;acquired_at:string}
-type Revision={content_id:string;kind:ContentKind;head_revision:string;revision_id:string;parent_revision:string|null;schema_version:number;title:string;description:string;route:string;language:string;direction:'ltr'|'rtl'|'auto';document:JSONContent;terms:Assignment[];actor_key:string;created_at:string;document_error:string|null;edit_lock:EditLock|null;publication:ContentPublication}
-type ContentObservation={content_id:string;head_revision:string;publication:ContentPublication;edit_lock:EditLock|null}
+type Revision={trashed:boolean;content_id:string;kind:ContentKind;head_revision:string;revision_id:string;parent_revision:string|null;schema_version:number;title:string;description:string;route:string;language:string;direction:'ltr'|'rtl'|'auto';document:JSONContent;terms:Assignment[];actor_key:string;created_at:string;document_error:string|null;edit_lock:EditLock|null;publication:ContentPublication}
+type ContentObservation={trashed:boolean;content_id:string;head_revision:string;publication:ContentPublication;edit_lock:EditLock|null}
 type History={id:string;parent_revision:string|null;title:string;route:string;created_at:string;actor_key:string}
 type Pending={content_id:string;kind:string;active_revision:string|null;intended_revision:string|null;active_route:string|null;proposed_route:string|null;title:string|null}
 type Discovery={noindex:boolean;nosnippet:boolean;openai_search_opt_out:boolean;openai_training_opt_out:boolean;anthropic_search_opt_out:boolean;anthropic_training_opt_out:boolean;google_extended_opt_out:boolean}
@@ -139,7 +140,7 @@ function Editor({p,t}:RequestProps){
   const [conflicted,setConflicted]=useState(restored?.conflicted||false)
   const [observation,setObservation]=useState<ContentObservation|null>(()=>
     ctx.can_read&&(restored?.confirmed||restored?.pending||historyRestore&&saved)?null:
-    {content_id:initial.content_id,head_revision:saved?.head_revision||'',publication:saved?.publication||unpublishedContent,edit_lock:saved?.edit_lock||null})
+    {trashed:saved?.trashed??false,content_id:initial.content_id,head_revision:saved?.head_revision||'',publication:saved?.publication||unpublishedContent,edit_lock:saved?.edit_lock||null})
   const [observationFeedback,setObservationFeedback]=useState('')
   const observationSequence=useRef(0)
   const observationInFlight=useRef<number|null>(null)
@@ -147,6 +148,7 @@ function Editor({p,t}:RequestProps){
   const historyObserved=useRef<number|null>(null)
   const restoring=observationRequired&&historyRestore!==null&&historyObserved.current!==historyRestore
   const currentObservation=restoring?null:observation
+  const trashed=currentObservation?.trashed??saved?.trashed??false
   const publication=currentObservation?.publication
   const [routeEdited,setRouteEdited]=useState(restored?.routeEdited??!!saved)
   const recoveryKey=publicationRecoveryKey(ctx)
@@ -165,8 +167,7 @@ function Editor({p,t}:RequestProps){
   memory.latest.current=unsent||upload||dirty||pending||confirmed!==(saved?.revision_id||null)||conflicted||(revisionParam!==null&&!historical)
     ?{featuredPicker,unsent,upload,draft,confirmed,pending,dirty,invalid,restoreSource,conflicted,routeEdited,historical,message,saveDiagnostic}:undefined
   const locked=!restoring&&!!lock&&lock.actor_key!==ctx.actor_key
-  const editable=ctx.can_edit&&!historical&&!invalid&&!pending&&!busy&&!locked&&!publishing
-  const copies=useDraftRecovery(ctx,t,draft,routeEdited,ctx.can_edit&&!historical&&!invalid,dirty,
+  const copies=useDraftRecovery(ctx,t,draft,routeEdited,!trashed&&ctx.can_edit&&!historical&&!invalid,dirty,
     busy||!!pending||publishing||!!unsent||!!upload||!!retry,confirmed?draft.content_id:null,({draft:copy,route_edited})=>{
       setDraft({...copy,operation_id:''})
       setRouteEdited(route_edited)
@@ -178,10 +179,11 @@ function Editor({p,t}:RequestProps){
         void inspectCurrent()
       }
     })
+  const editable=!trashed&&ctx.can_edit&&!historical&&!invalid&&!pending&&!busy&&!locked&&!publishing
   function acceptObservation(value:ContentObservation){
     observationSequence.current++
     observationInFlight.current=null
-    setObservation({content_id:value.content_id,head_revision:value.head_revision,publication:value.publication,edit_lock:value.edit_lock});setLock(value.edit_lock);setObservationFeedback('')
+    setObservation({trashed:value.trashed,content_id:value.content_id,head_revision:value.head_revision,publication:value.publication,edit_lock:value.edit_lock});setLock(value.edit_lock);setObservationFeedback('')
     setMessage(old=>old==='publication_intent_saved'||old==='publication_review_required'?'':old)
   }
   function invalidateObservation(){
@@ -303,6 +305,7 @@ function Editor({p,t}:RequestProps){
     setPending(exact);setRestoreSource(source);setBusy(true);setMessage('');setSaveDiagnostic('')
     try{const result=await request<SaveResult>(action(ctx,source?'content-restore':'content-save'),ctx,source?{operation_id:exact.operation_id,content_id:exact.content_id,revision_id:source,expected_head:exact.expected_head}:exact);if(!alive.current)return null
       if(result.receipt&&(result.status==='saved'||result.status==='replayed'))return await acknowledge(result.receipt,exact,source)
+      else if(result.status==='trashed'){setPending(null);setRestoreSource(null);setMessage('content_trashed');if(ctx.can_read)await refreshObservation(exact.content_id,true)}
       else if(result.status==='head_conflict'||result.status==='operation_conflict'||result.status==='locked'){setPending(null);setRestoreSource(null);setConflicted(result.status==='head_conflict'&&ctx.can_read);setMessage(result.status==='locked'?'document_locked':result.status);if(ctx.can_read&&(result.status==='head_conflict'||result.status==='locked'))await inspectCurrent()}
       else setMessage('save_uncertain')
     }catch(error){if(alive.current){if(known(error)&&!retrying){setPending(null);setRestoreSource(null);setMessage('save_rejected');if(error instanceof RequestFailure)setSaveDiagnostic(error.diagnostic||'')}else setMessage(failureMessage(error,'save_uncertain'))}}finally{if(alive.current)setBusy(false)}
@@ -355,33 +358,34 @@ function Editor({p,t}:RequestProps){
       if(rejected)await refreshObservation(draft.content_id,true)
     }finally{publishingRef.current=false;if(alive.current)setPublishing(false)}
   }
-  const canSave=ctx.can_edit&&!historical&&!invalid&&!locked&&!conflicted&&!busy&&!pending&&!publishing&&!!draft.title.trim()&&!!draft.route
+  const canSave=!trashed&&ctx.can_edit&&!historical&&!invalid&&!locked&&!conflicted&&!busy&&!pending&&!publishing&&!!draft.title.trim()&&!!draft.route
   const selectionAlreadySaved=!!publication?.intended_revision&&publication.intended_revision!==publication.active_revision
   const publishLabel=publication?.active_revision?'editor_update':'editor_publish'
   const reviewLink=address(ctx,{view:'publication',content:draft.content_id,revision:publication?.intended_revision||confirmed})
   const newerHead=!!currentObservation&&!!confirmed&&currentObservation.head_revision!==draft.expected_head
-  const stateLabel=historical?'saved_revision':!confirmed?'editor_new_draft':publication?.active_revision===confirmed?'published':'editor_saved_draft'
+  const stateLabel=trashed?'content_trash':historical?'saved_revision':!confirmed?'editor_new_draft':publication?.active_revision===confirmed?'published':'editor_saved_draft'
   const suggestedSlug=suggestSlug(draft.title)
   return <div className="space-y-4">
-    <PageActions><Link className={secondary} href={address(ctx,{view:p.screen})}><ArrowLeft size={17} className="rtl:rotate-180" aria-hidden="true"/>{t('back_to_content')}</Link></PageActions>
     {copies.controls}
+    <PageActions><Link className={secondary} href={address(ctx,{view:p.screen,status:trashed?'trash':null})}><ArrowLeft size={17} className="rtl:rotate-180" aria-hidden="true"/>{t('back_to_content')}</Link></PageActions>
+    {trashed&&<div className="admin-notice">{t('content_trashed')}</div>}
     <div className="admin-editor-actions">
       <div>
         <h2 className="admin-draft-heading">{t(stateLabel)}</h2>
         <p className="admin-muted" role="status">{busy&&pending?t('saving'):copies.status}</p>
       </div>
       <div className="admin-actions">
-        {ctx.can_edit&&!historical&&!invalid&&<button type="button" className={ctx.can_publish?secondary:primary} disabled={!canSave} onClick={()=>void send({...draft,operation_id:crypto.randomUUID()},null)}><Check size={16} aria-hidden="true"/>{t('save_draft')}</button>}
+        {ctx.can_edit&&!trashed&&!historical&&!invalid&&<button type="button" className={ctx.can_publish?secondary:primary} disabled={!canSave} onClick={()=>void send({...draft,operation_id:crypto.randomUUID()},null)}><Check size={16} aria-hidden="true"/>{t('save_draft')}</button>}
         {ctx.can_read&&(!confirmed&&canSave?<button className={secondary} type="button" onClick={async()=>{if(await send({...draft,operation_id:crypto.randomUUID()},null)&&alive.current)setPreviewReady(true)}}><Eye size={16} aria-hidden="true"/>{t('editor_save_preview')}</button>:confirmed?<a className={secondary} target="_blank" rel="noopener" title={t('preview_saved')} href={action(ctx,'content-preview',{content:draft.content_id,revision:confirmed})}>
           <Eye size={16} aria-hidden="true"/>{t('preview_content')}
         </a>:<button className={secondary} type="button" disabled title={t('editor_preview_after_save')}><Eye size={16} aria-hidden="true"/>{t('preview_content')}</button>)}
-        {draft.kind==='post'&&ctx.can_publish&&!historical&&!invalid&&<PostSchedule ctx={ctx} t={t} editor={{
+        {draft.kind==='post'&&ctx.can_publish&&!trashed&&!historical&&!invalid&&<PostSchedule ctx={ctx} t={t} editor={{
           content:draft.content_id,title:draft.title,revision:confirmed,dirty,
           canSave:canSave&&!newerHead,busy:busy||!!pending||publishing||!!retry||(!confirmed&&!canSave),
           save:async()=>(await send({...draft,operation_id:crypto.randomUUID()},null))?.revision_id??null,
           refresh:()=>void refreshObservation(draft.content_id,true),
         }}/>}
-        {ctx.can_publish&&!historical&&!invalid&&<button type="button" className={primary} disabled={retry?busy||publishing:!canSave||(!dirty&&!!confirmed&&publication?.active_revision===confirmed)} onClick={()=>void publish()}><Send size={16} aria-hidden="true"/>{t(publishing?'editor_preparing_publication':retry?'retry_exact':publishLabel)}</button>}
+        {ctx.can_publish&&!trashed&&!historical&&!invalid&&<button type="button" className={primary} disabled={retry?busy||publishing:!canSave||(!dirty&&!!confirmed&&publication?.active_revision===confirmed)} onClick={()=>void publish()}><Send size={16} aria-hidden="true"/>{t(publishing?'editor_preparing_publication':retry?'retry_exact':publishLabel)}</button>}
       </div>
     </div>
     {upload&&(!picker||!editable)&&ctx.can_media&&<div className="admin-notice admin-notice-warning">{t(upload.prepare?'media_preparation_failed':'upload_uncertain')} <button type="button" className="admin-text-link" disabled={!editable} onClick={()=>setPicker(true)}>{t('media_resume_upload')}</button></div>}
@@ -407,7 +411,7 @@ function Editor({p,t}:RequestProps){
     </div>}
     {historical&&<p className="admin-notice">{t('historical_revision')}</p>}
     {locked&&<p role="alert" className="admin-notice admin-notice-warning">{t('document_locked')}</p>}
-    {current&&<section className={panel+' space-y-3'}><h2 className="font-semibold">{t('compare_current')}</h2><p className="admin-muted text-sm">{t('editor_saved_at')} <time dateTime={current.created_at}>{formattedDate(current.created_at,p.locale)}</time></p><details><summary className="cursor-pointer text-sm">{t('details')}</summary><p className="text-xs break-all"><bdi>{current.revision_id}</bdi> · <bdi>{current.actor_key}</bdi></p></details><Comparison p={p} t={t} left={draft} right={current} leftRevision={dirty?null:confirmed}/><div className="flex flex-wrap gap-2">{ctx.can_edit&&<button className={secondary} disabled={busy||!!pending} onClick={()=>useCurrent(false)}>{t('use_current')}</button>}{ctx.can_edit&&!historical&&conflicted&&!current.document_error&&<button className={secondary} disabled={busy||!!pending||locked} onClick={()=>useCurrent(true)}>{t('reconcile_manually')}</button>}{ctx.can_edit&&historical&&!dirty&&!invalid&&!locked&&confirmed&&current.revision_id!==confirmed&&<button className={primary} disabled={busy||!!pending} onClick={()=>{if(window.confirm(t('restore_confirm')))void send({...draft,expected_head:current.revision_id,operation_id:crypto.randomUUID()},confirmed)}}>{t('restore_revision')}</button>}<button className={secondary} onClick={()=>setCurrent(null)}>{t('close')}</button></div></section>}
+    {current&&<section className={panel+' space-y-3'}><h2 className="font-semibold">{t('compare_current')}</h2><p className="admin-muted text-sm">{t('editor_saved_at')} <time dateTime={current.created_at}>{formattedDate(current.created_at,p.locale)}</time></p><details><summary className="cursor-pointer text-sm">{t('details')}</summary><p className="text-xs break-all"><bdi>{current.revision_id}</bdi> · <bdi>{current.actor_key}</bdi></p></details><Comparison p={p} t={t} left={draft} right={current} leftRevision={dirty?null:confirmed}/><div className="flex flex-wrap gap-2">{ctx.can_edit&&<button className={secondary} disabled={busy||!!pending} onClick={()=>useCurrent(false)}>{t('use_current')}</button>}{ctx.can_edit&&!historical&&conflicted&&!current.document_error&&<button className={secondary} disabled={busy||!!pending||locked} onClick={()=>useCurrent(true)}>{t('reconcile_manually')}</button>}{ctx.can_edit&&!trashed&&historical&&!dirty&&!invalid&&!locked&&confirmed&&current.revision_id!==confirmed&&<button className={primary} disabled={busy||!!pending} onClick={()=>{if(window.confirm(t('restore_confirm')))void send({...draft,expected_head:current.revision_id,operation_id:crypto.randomUUID()},confirmed)}}>{t('restore_revision')}</button>}<button className={secondary} onClick={()=>setCurrent(null)}>{t('close')}</button></div></section>}
     <div className="admin-editor-grid">
       {invalid?<section className={panel+' space-y-2'}><p role="alert">{t('unsupported_document')}</p><textarea className={input+' min-h-64 font-mono'} dir="ltr" readOnly value={JSON.stringify(draft.document,null,2)} aria-label={t('retained_document')}/></section>:
       <div className="admin-card admin-writing">
@@ -466,7 +470,7 @@ function Editor({p,t}:RequestProps){
         {confirmed&&<details className="admin-advanced space-y-3" open={locked||undefined}><summary className="cursor-pointer font-semibold">{t('editor_advanced')}</summary>
           <p className="admin-muted break-all text-xs">{t('saved_revision')} · <bdi>{confirmed}</bdi></p>
           {ctx.can_read&&<section className="space-y-2"><h2 className="text-sm font-semibold">{t('editing_lock')}</h2><p className="text-sm">{t(!currentObservation?'editor_observation_unknown':lock?(locked?'document_locked':'own_lock'):'document_unlocked')}</p>{lock&&<p className="break-all text-xs"><bdi>{lock.actor_key}</bdi> · <bdi>{lock.acquired_at}</bdi></p>}<div className="flex flex-wrap gap-2">{!newerHead&&<button type="button" className={secondary} disabled={busy||!!pending||publishing} onClick={()=>void inspectCurrent()}>{t('compare_current')}</button>}{ctx.can_edit&&(!lock||!locked||ctx.can_publish)&&<button type="button" className={secondary} disabled={busy||!!pending||publishing} onClick={()=>{if(!locked||window.confirm(t('recover_lock_confirm')))void changeLock(!lock)}}>{t(lock?'unlock_document':'lock_document')}</button>}</div></section>}
-          {ctx.can_publish&&!invalid&&<section className="space-y-2 border-t border-slate-200 pt-3"><h2 className="text-sm font-semibold">{t('publication')}</h2><Intent p={p} t={t} content={draft.content_id} revision={confirmed} changed={acceptObservation} disabled={busy||!!pending||publishing}/></section>}
+          {ctx.can_publish&&!trashed&&!invalid&&<section className="space-y-2 border-t border-slate-200 pt-3"><h2 className="text-sm font-semibold">{t('publication')}</h2><Intent p={p} t={t} content={draft.content_id} revision={confirmed} changed={acceptObservation} disabled={busy||!!pending||publishing}/></section>}
         </details>}
         {history&&<details className="admin-history"><summary className="cursor-pointer font-semibold">{t('history')}</summary><div className="space-y-2"><div className="divide-y divide-slate-200">{history.items.map(row=><div key={row.id} className="flex flex-wrap items-center justify-between gap-2 py-3"><div className="min-w-0"><p dir="auto" className="break-words text-sm font-medium">{row.title}</p><time dateTime={row.created_at} className="admin-muted text-xs">{formattedDate(row.created_at,p.locale)}</time><details><summary className="cursor-pointer text-xs">{t('details')}</summary><p className="break-all text-xs admin-muted"><bdi>{row.id}</bdi> · <bdi>{row.actor_key}</bdi></p></details></div><Link className={secondary} href={address(ctx,{view:p.screen,content:draft.content_id,revision:row.id})}>{t('open_revision')}</Link></div>)}</div>{history.next&&<button className={secondary} disabled={busy||!!pending||publishing} onClick={()=>void refreshHistory(history.next!)}>{t('next_page')}</button>}</div></details>}
       </details>
@@ -477,6 +481,7 @@ function Editor({p,t}:RequestProps){
 function ContentList({p,t}:RequestProps){
   const [calendar,showCalendar]=useState(false)
   const ctx=p.editorial_context!,rows=p.content_rows
+  const bulk=useContentBulk(ctx,p.screen,rows?.items??[],t)
   const params=new URL(usePage().url,window.location.origin).searchParams
   const search=params.get('search')||'',status=params.get('status')||''
   const termId=p.screen==='posts'?params.get('term_id'):null
@@ -519,6 +524,7 @@ function ContentList({p,t}:RequestProps){
         <option value="published">{t('published')}</option>
         <option value="draft">{t('draft')}</option>
         <option value="pending">{t('pending_changes')}</option>
+        <option value="trash">{t('content_trash')}</option>
       </select>
       <button className="sr-only focus:not-sr-only">{t('content_find')}</button>
       {termId&&<div className="admin-actions text-sm">
@@ -527,15 +533,16 @@ function ContentList({p,t}:RequestProps){
       </div>}
       {(search||status||termId)&&<Link className="admin-text-link" href={address(ctx,{view:p.screen})}>{t('content_clear')}</Link>}
     </form>}
+    {bulk.toolbar}
     {!ctx.can_read?<Empty>{t('draft_only_help')}</Empty>:rows?.items.length===0?<Empty>{search||status||termId?t('no_page_matches'):<><strong>{t('no_content')}</strong>{ctx.can_edit&&<><span>{t(contentForView(p.screen).first)}</span><Link className={primary} href={address(ctx,{view:p.screen,new:'1'})}><Plus size={17} aria-hidden="true"/>{t(contentForView(p.screen).create)}<span className="sr-only"> · {t(contentForView(p.screen).first)}</span></Link></>}</>}</Empty>:<div className="admin-table-wrap"><table className="admin-table admin-content-table">
-      <thead><tr><th scope="col">{t('title')}</th><th scope="col">{t('status')}</th><th scope="col">{t('overview_modified')}</th><th scope="col"><span className="sr-only">{t('content_actions')}</span></th></tr></thead>
+      <thead><tr><th scope="col">{bulk.selectAll}{t('title')}</th><th scope="col">{t('status')}</th><th scope="col">{t('overview_modified')}</th><th scope="col"><span className="sr-only">{t('content_actions')}</span></th></tr></thead>
       <tbody>{rows?.items.map(row=><tr key={row.id}>
-        <td><Link className="admin-row-link font-semibold" href={address(ctx,{view:p.screen,content:row.id})}><bdi>{row.title}</bdi></Link><p className="admin-muted text-xs break-all mt-1" dir="ltr">{row.route}</p></td>
+        <td>{bulk.checkbox(row)}<Link className="admin-row-link font-semibold" href={address(ctx,{view:p.screen,content:row.id})}><bdi>{row.title}</bdi></Link><p className="admin-muted text-xs break-all mt-1" dir="ltr">{row.route}</p></td>
         <td><ContentStatuses value={row} t={t}/></td>
         <td className="admin-muted"><Updated value={row.modified_at} locale={p.locale}/></td>
         <td><div className="admin-actions admin-post-actions">
           <Link className="admin-button admin-ghost" href={address(ctx,{view:p.screen,content:row.id})}>
-            {ctx.can_edit?<Pencil size={16} aria-hidden="true"/>:<Eye size={16} aria-hidden="true"/>}{t(ctx.can_edit?'edit_content':'view_content')}<bdi className="sr-only">{row.title}</bdi>
+            {ctx.can_edit&&!row.trashed?<Pencil size={16} aria-hidden="true"/>:<Eye size={16} aria-hidden="true"/>}{t(ctx.can_edit&&!row.trashed?'edit_content':'view_content')}<bdi className="sr-only">{row.title}</bdi>
           </Link>
           <a className="admin-button admin-ghost" target="_blank" rel="noopener" href={action(ctx,'content-preview',{content:row.id,revision:row.head_revision})} title={t('preview_saved')}>
             <Eye size={16} aria-hidden="true"/>{t('preview_content')}<bdi className="sr-only">{row.title}</bdi>

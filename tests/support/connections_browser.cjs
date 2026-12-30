@@ -369,6 +369,8 @@ async function test(browser,network){
       const result=await call('draft_save',{draft:copy})
       const target={content_id:copy.content_id,revision_id:result.receipt.revision_id}
       const after=await interrupt('content_publish',target,async()=>{
+        const item={content_id:target.content_id,expected_head:target.revision_id,operation_id:randomUUID()}
+        assert.equal((await http('bulk_content',{action:'trash',items:[item]})).items[0].status,'queued')
         if(sameItem){
           if(choice==='select-and-withdraw')await queue('publication-select',target)
           await queue('publication-select',{content_id:target.content_id,revision_id:null})
@@ -391,6 +393,7 @@ async function test(browser,network){
     await require('./taxonomy_connections.cjs')({call,http,request,argsFor,network,draft,source,admin})
     await require('./taxonomy_panel.cjs')({page,base,selected,network,button,admin})
     await require('./schedule_panel.cjs')({page,base,selected,network,button,admin})
+    await require('./editorial_bulk.cjs')({call,http,request,argsFor,draft,source,page,base,selected,button})
     await require('./p3_content.cjs')({call,http,request,argsFor,draft,source,admin,sql,revision})
     await require('./p3_admin.cjs')({page,base,selected,network,call,http,request,argsFor,client,paths})
     await require('./p3_remote.cjs')({network,call,http,request,argsFor,client,callback})
@@ -426,6 +429,8 @@ async function test(browser,network){
     await require('./p3_remote.cjs').narrow({request,argsFor,network,token,scope})
     assert.equal((await probe('content_lock',{content_id:single.content_id,lock_id:randomUUID(),acquire:true})).status,403)
     await check('content:read','content_list',{kind:'post'})
+    assert.equal(grants.operations.includes('bulk_content'),scope==='content:read draft:write')
+    assert.equal((await probe('bulk_content',{action:'duplicate',items:[]})).status,scope==='content:read draft:write'?200:403)
     await check('draft:write','draft_receipt',{operation_id:randomUUID()})
     await check('media:manage','media_list')
     await check('settings:manage','media_profile')
@@ -481,4 +486,4 @@ async function main(){
   const browser=await chromium.launch({args:['--ignore-certificate-errors-spki-list='+process.env.ACHRIX_TEST_CERT_SPKI]})
   try{await test(browser,true);await test(browser,false)}finally{await browser.close()}
 }
-main().catch(e=>{console.error(e.name, e.stack.split('\n').filter(l=>/smart_media|chat_files|cimd|p3_|connections_browser|taxonomy_panel|taxonomy_connections|editorial_connections|schedule_panel|schedule_connections|refresh.cjs/.test(l)).map(l=>l.split('/').pop()),String(e.message).split('\n')[0].replace(/\?.*/,'').slice(0,130));process.exitCode=1})
+main().catch(e=>{console.error(e.name, e.stack.split('\n').filter(l=>/smart_media|chat_files|cimd|p3_|connections_browser|taxonomy_panel|taxonomy_connections|editorial_bulk|editorial_connections|schedule_panel|schedule_connections|refresh.cjs/.test(l)).map(l=>l.split('/').pop()),String(e.message).split('\n')[0].replace(/\?.*/,'').slice(0,130));process.exitCode=1})

@@ -74,18 +74,25 @@ impl Bulk {
         accounts::authorize_site(actor, site, SiteCapability::EditDraft).await?;
         let mut items = Vec::with_capacity(self.items.len());
         for selection in self.items {
-            let (status,receipt)=self.action.apply(actor,site,&selection).await.unwrap_or_else(|error|{
-                let status=match error.status().as_u16(){
-                    401|403=>Status::Forbidden,
-                    404=>Status::Missing,
-                    400|422=>Status::Invalid,
-                    _=>{
-                        eprintln!("Bulk content outcome uncertain site={site} operation={:?} error={error}",Uuid::parse_str(&selection.operation_id).ok());
-                        Status::Unconfirmed
-                    }
-                };
-                (status,None)
-            });
+            let (status, receipt) = match self.action.apply(actor, site, &selection).await {
+                Ok(effect) => effect,
+                Err(error) => {
+                    let status = match error.status().as_u16() {
+                        401 | 403 => Status::Forbidden,
+                        404 => Status::Missing,
+                        400 | 422 => Status::Invalid,
+                        _ => {
+                            let op = Uuid::parse_str(&selection.operation_id).ok();
+                            eprintln!(
+                                "Bulk content outcome uncertain site={site} operation={op:?} status={}",
+                                error.status()
+                            );
+                            Status::Unconfirmed
+                        }
+                    };
+                    (status, None)
+                }
+            };
             items.push(Item {
                 operation_id: selection.operation_id,
                 content_id: selection.content_id,
