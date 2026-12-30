@@ -84,7 +84,8 @@ async function test(browser,network){
     assert.equal(response.status,200,path)
     return response.json()
   }
-  const full='content:read draft:write media:manage content:publish theme:author theme:publish taxonomy:manage taxonomy:publish publication:manage locks:manage locks:recover media:read theme:archive accounts:manage settings:manage profile:manage connections:own connections:manage operations:read operations:run'+(network?'':' profile:associate')
+  const previousNetwork='content:read draft:write media:manage content:publish theme:author theme:publish taxonomy:manage taxonomy:publish publication:manage locks:manage locks:recover media:read theme:archive accounts:manage settings:manage profile:manage connections:own connections:manage operations:read operations:run'
+  const full=previousNetwork+(network?' inventory:read inventory:manage':' profile:associate')
   const registeredClient=client_id
   async function connect(channel,signIn,scope=full,credentials=false,choose,available=full,client_id=registeredClient){
     const resource=base+'/'+channel
@@ -164,6 +165,7 @@ async function test(browser,network){
       assert.equal(sites.length,1)
       site_id=sites[0].site_id
       assert.ok(site_id)
+      await require('./control_inventory.cjs')({client,request,site_id,paths,spec})
       const limited=await checkConcurrentMediaRead(page,base,site_id,connect)
       const revoked=await fetch(base+'/oauth/revoke',{method:'POST',body:new URLSearchParams({client_id,token:limited})})
       assert.equal(revoked.status,200)
@@ -176,7 +178,7 @@ async function test(browser,network){
       })
       assert.ok(invalid.isError)
     }else{
-      assert.equal(paths.sites_list,undefined)
+      for(const name of ['sites_list','site_inventory','site_observation','site_group_save'])assert.equal(paths[name],undefined)
       assert.equal((await request('content_list',{site_id:randomUUID(),kind:'post'})).status,400)
     }
     const call=async(name,args)=>{
@@ -415,6 +417,7 @@ async function test(browser,network){
   const server=await get('/.well-known/oauth-authorization-server'+prefix+'/oauth')
 
   await require('./refresh.cjs')({connect,base,client_id,server,spec,request,argsFor})
+  if(network)await require('./control_inventory.cjs').legacy({connect,request,site_id,previousNetwork,client_id,server})
   for(const scope of ['content:read draft:write','media:manage','content:publish','theme:author','theme:publish','taxonomy:manage','taxonomy:publish',...full.split(' ').slice(8)]){
     const token=await connect('api',false,scope)
     const grants=await (await request('connection_capabilities',{},token)).json()
@@ -462,7 +465,10 @@ async function test(browser,network){
       assert.equal(result.state,'confirmed')
       assert.deepEqual((await (await probe(action+'_receipt',{operation_id:change.operation_id})).json()).receipt,result)
     }
-    if(network)assert.equal((await request('sites_list',{},token)).status,200)
+    if(network){
+      assert.equal((await request('sites_list',{},token)).status,200)
+      await require('./control_inventory.cjs').narrow({request,site_id,scope,token,grants})
+    }
   }
   const locks='content:read draft:write locks:manage'
   const locker=await connect('api',false,locks)
@@ -490,4 +496,4 @@ async function main(){
   const browser=await chromium.launch({args:['--ignore-certificate-errors-spki-list='+process.env.ACHRIX_TEST_CERT_SPKI]})
   try{await test(browser,true);await test(browser,false)}finally{await browser.close()}
 }
-main().catch(e=>{console.error(e.name, e.stack.split('\n').filter(l=>/smart_media|chat_files|cimd|p3_|connections_browser|taxonomy_panel|taxonomy_connections|editorial_collaboration|editorial_bulk|editorial_connections|schedule_panel|schedule_connections|refresh.cjs/.test(l)).map(l=>l.split('/').pop()),String(e.message).split('\n')[0].replace(/\?.*/,'').slice(0,130));process.exitCode=1})
+main().catch(e=>{console.error(e.name, e.stack.split('\n').filter(l=>/control_inventory|smart_media|chat_files|cimd|p3_|connections_browser|taxonomy_panel|taxonomy_connections|editorial_collaboration|editorial_bulk|editorial_connections|schedule_panel|schedule_connections|refresh.cjs/.test(l)).map(l=>l.split('/').pop()),String(e.message).split('\n')[0].replace(/\?.*/,'').slice(0,130));process.exitCode=1})

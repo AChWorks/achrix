@@ -16,7 +16,7 @@ use crate::{
     themes::{model, preview, store as themes},
 };
 use crate::{
-    admin::{access as admin, operations, overview, remote},
+    admin::{access as admin, insights, inventory, operations, overview, remote},
     editorial::access as content_ops,
     media::access as assets,
     publication::settings as public_settings,
@@ -143,6 +143,22 @@ impl Sites {
         Ok(Inventory {
             sites: a.sites().await?,
         })
+    }
+}
+
+impl inventory::Query {
+    async fn run_owner(self, actor: &crate::accounts::Principal) -> Result<inventory::Listing> {
+        inventory::list(actor, self).await
+    }
+}
+impl inventory::Inspect {
+    async fn run_owner(self, actor: &crate::accounts::Principal) -> Result<insights::Observation> {
+        inventory::observe(actor, self).await
+    }
+}
+impl inventory::Change {
+    async fn run_owner(self, actor: &crate::accounts::Principal) -> Result<inventory::Groups> {
+        inventory::save(actor, self).await
     }
 }
 
@@ -653,6 +669,9 @@ operations! {
         profile_associate(admin::Associate)->admin::Updated,"profile:associate",Change,"Replace your local site login with an existing shared identity. Requires both passwords and confirmation. Invalidates old access. Sign in again to reconcile uncertain results.";
     }
     control {
+        site_inventory(inventory::Query)->inventory::Listing,"inventory:read",Read,"Search and sort active sites and their shared Control groups. Use group_id to filter and site_id to request one observation.";
+        site_observation(inventory::Inspect)->insights::Observation,"inventory:read",Read,"Read current publication and work counts by active site_id. Set details=true for operational details. Missing observations are unknown.";
+        site_group_save(inventory::Change)->inventory::Groups,"inventory:manage",Change,"Organize active sites in shared Control groups without changing access. For creation use a new id and null expected. Otherwise pass the exact observed group as expected. A null group deletes it.";
         control_accounts_list(admin::ControlList)->admin::Accounts,"accounts:manage",Read,"List Control accounts and their grants.";
         control_accounts_create_local(admin::ControlCreate)->admin::Created,"accounts:manage",Create,"Create a Control account, distinct from a shared credential. Retry with identical creation UUID and input.";
         control_accounts_set_grants(admin::ControlGrants)->admin::Updated,"accounts:manage",Change,"Replace grants for a Control account. Removing your own administrator rights also ends network access.";
