@@ -29,7 +29,7 @@ use url::Url;
 // Advance for changes to public semantics outside the checked examples.
 // See the publication contract in docs/architecture.md.
 const OUTPUT_VERSION: &str = "achrix.public-output.v5";
-const REFERENCE_OUTPUT: &str = "d2e0c601400cc0a806899749618b74ea2c8b45d02a970b3ff606cd26caed35e4";
+const REFERENCE_OUTPUT: &str = "2fd3b1ec86beb3d93cef2392ff4a8b3f036e077b0fb62d5ab0579b4aeead722a";
 
 pub(crate) fn identity() -> String {
     static ID: LazyLock<String> = LazyLock::new(|| {

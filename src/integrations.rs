@@ -51,6 +51,8 @@ struct List {
     status: Option<String>,
     /// Filter draft heads by term UUID, including descendants and merged sources.
     term_id: Option<String>,
+    /// Draft heads using this linked library block.
+    block_id: Option<String>,
 }
 #[derive(JsonSchema, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -84,6 +86,7 @@ impl List {
                 search: self.search.as_deref().unwrap_or_default(),
                 status: self.status.as_deref().unwrap_or_default(),
                 term_id: self.term_id.as_deref(),
+                block_id: self.block_id.as_deref(),
             },
         )
         .await

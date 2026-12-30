@@ -13,6 +13,7 @@ import {ArrowLeft, Eye, Pencil, Plus, RefreshCw, Check, Send} from 'lucide-react
 import {formattedDate,routeInput,routeFromInput,routeValue,suggestSlug,publicUrl,unpublishedContent,type ContentPublication,type SaveReceipt as Receipt,type SaveResult} from '../components/content-state'
 import type {JSONContent} from '@tiptap/core'
 import type {Translate} from '../language'
+const EditorTools=lazy(()=>import('../components/editor-tools'))
 const ScheduleCalendar=lazy(()=>import('../components/schedule-calendar'))
 const RichDocument=lazy(()=>import('./RichDocument'))
 const Media=lazy(()=>import('./Media'))
@@ -65,12 +66,14 @@ function Intent({p,t,content,revision,changed,disabled}:RequestProps&{content:st
   }catch(error){if(alive.current)setMessage(failureMessage(error,'publication_review_required'))}finally{if(alive.current)setBusy(false)}}
   return <div className="space-y-3"><p className="admin-muted text-sm">{t('intent_help')}</p><div className="flex flex-wrap gap-2"><button type="button" className={secondary} disabled={busy||disabled} onClick={()=>void choose(revision)}>{t('select_revision')}</button><button type="button" className={secondary} disabled={busy||disabled} onClick={()=>void choose(null)}>{t('withdraw_intent')}</button><Link className={secondary} href={address(ctx,{view:'publication'})}>{t('review_publication')}</Link></div><Feedback message={message} t={t}/></div>
 }
-// Comparison is read-only and works with the exact structured snapshots.
-function Comparison({p,t,left,right,leftRevision}:{p:Props;t:T;left:Draft;right:Revision;leftRevision:string|null}){
+// Reconciliation edits only the working copy. The expected-head check remains authoritative.
+function Comparison({p,t,left,right,leftRevision,replace}:{p:Props;t:T;left:Draft;right:Revision;leftRevision:string|null;replace?:(doc:JSONContent)=>void}){
   const ctx=p.editorial_context!
   const fields=['title','description','route','language','direction','schema_version'] as const
   const canonical=(value:unknown):string=>JSON.stringify(value,(_key,v)=>v&&typeof v==='object'&&!Array.isArray(v)?Object.fromEntries(Object.keys(v).sort().map(k=>[k,v[k]])):v)
   const sameDocument=canonical(left.document)===canonical(right.document)
+  const a=left.document.content??[],b=right.document.content??[]
+  const differences=Array.from({length:Math.max(a.length,b.length)},(_,i)=>i).filter(i=>canonical(a[i])!==canonical(b[i]))
   function blocks(node:JSONContent,revision:string|null):React.ReactNode {
     if(node.type==='doc'&&node.attrs){
       const {byline,pageTemplate,featuredImage}=node.attrs
@@ -78,6 +81,8 @@ function Comparison({p,t,left,right,leftRevision}:{p:Props;t:T;left:Draft;right:
     }
     if(node.type==='text')return <span>{node.text}</span>
     if(node.type==='hardBreak')return <br/>
+    if(node.type==='button')return <span>{node.attrs?.label} · <bdi>{node.attrs?.href}</bdi></span>
+    if(node.type==='tableOfContents')return <bdi>{t('block_contents')}</bdi>
     if(node.type==='mediaReference')return <span className="block rounded border border-slate-200 p-2 text-xs" dir="auto">{(revision||ctx.can_media)&&<img loading="lazy" alt={String(node.attrs?.alt||'')} src={action(ctx,revision?'revision-image':'media-image',{content:left.content_id,revision,media:String(node.attrs?.mediaId||''),source:String(node.attrs?.sourceRevision||'')})} className="max-h-40 max-w-full object-contain"/>}{t('media')} · {String(node.attrs?.alt||'')}<span className="block break-all"><bdi>{String(node.attrs?.mediaId||'')}</bdi> / <bdi>{String(node.attrs?.sourceRevision||'')}</bdi></span></span>
     return <div className="space-y-1" dir={node.attrs?.dir||'auto'}>{node.content?.map((child,i)=><Fragment key={i}>{blocks(child,revision)}</Fragment>)}</div>
   }
@@ -93,6 +98,19 @@ function Comparison({p,t,left,right,leftRevision}:{p:Props;t:T;left:Draft;right:
         <div key={i} className="min-w-0 rounded bg-slate-50 p-2 text-sm"><AssignmentSummary ctx={ctx} t={t} value={terms??[]}/></div>)}</div>
     </>}
     <p className="text-xs font-medium text-slate-600">{t('document')} · {t(sameDocument?'comparison_same':'comparison_changed')}</p>
+    {differences.length>0&&<details><summary className="cursor-pointer font-medium">{t('reuse_changed')} ({differences.length})</summary>
+      {differences.map(i=><section key={i} className="my-2 space-y-2">
+        <p className="text-xs">#{i+1}</p>
+        <div className="grid gap-2 sm:grid-cols-2">{[a[i],b[i]].map((node,n)=><div key={n} className="min-w-0 break-words rounded bg-slate-50 p-2">
+          {node?<>{blocks(node,n===0?leftRevision:right.revision_id)}<details><summary>{t('details')}</summary><pre className="overflow-auto text-xs" dir="ltr">{JSON.stringify(node,null,2)}</pre></details></>:'—'}
+        </div>)}</div>
+        {replace&&i<=a.length&&(b[i]||a.length>1)&&<button className={secondary} type="button" onClick={()=>{
+          if(!window.confirm(t('reuse_confirm')))return
+          const next=[...a];next.splice(i,a[i]?1:0,...(b[i]?[b[i]]:[]))
+          replace({...left.document,content:next})
+        }}>{t(b[i]?'reuse_take':'reuse_remove')}</button>}
+      </section>)}
+    </details>}
     <div className="grid gap-2 sm:grid-cols-2">{[left.document,right.document].map((doc,i)=><div key={i} className="min-w-0 space-y-2 break-words rounded bg-slate-50 p-3 text-sm">{blocks(doc,i===0?leftRevision:right.revision_id)}<details><summary>{t('retained_document')}</summary><pre className="max-h-64 overflow-auto whitespace-pre-wrap break-all text-xs" dir="ltr">{JSON.stringify(doc,null,2)}</pre></details></div>)}</div>
   </div>
 }
@@ -266,6 +284,11 @@ function Editor({p,t}:RequestProps){
   useLeaveGuard(!!unsent||!!upload||dirty||!!pending||publishing,t,()=>{memory.discard.current=true})
   useEffect(()=>router.on('finish',()=>{if(alive.current)memory.discard.current=false}),[])
   function change<K extends keyof Draft>(field:K,value:Draft[K]){memory.discard.current=false;setDraft(d=>({...d,[field]:value}));setDirty(true)}
+  function replaceDocument(doc:JSONContent){
+    if(!editable)return
+    change('document',doc)
+    setEditorGeneration(v=>v+1)
+  }
   const attrs=draft.document.attrs||{}
   const featured=attrs.featuredImage
   const templates=Object.entries(p.page_templates||{})
@@ -411,7 +434,7 @@ function Editor({p,t}:RequestProps){
     </div>}
     {historical&&<p className="admin-notice">{t('historical_revision')}</p>}
     {locked&&<p role="alert" className="admin-notice admin-notice-warning">{t('document_locked')}</p>}
-    {current&&<section className={panel+' space-y-3'}><h2 className="font-semibold">{t('compare_current')}</h2><p className="admin-muted text-sm">{t('editor_saved_at')} <time dateTime={current.created_at}>{formattedDate(current.created_at,p.locale)}</time></p><details><summary className="cursor-pointer text-sm">{t('details')}</summary><p className="text-xs break-all"><bdi>{current.revision_id}</bdi> · <bdi>{current.actor_key}</bdi></p></details><Comparison p={p} t={t} left={draft} right={current} leftRevision={dirty?null:confirmed}/><div className="flex flex-wrap gap-2">{ctx.can_edit&&<button className={secondary} disabled={busy||!!pending} onClick={()=>useCurrent(false)}>{t('use_current')}</button>}{ctx.can_edit&&!historical&&conflicted&&!current.document_error&&<button className={secondary} disabled={busy||!!pending||locked} onClick={()=>useCurrent(true)}>{t('reconcile_manually')}</button>}{ctx.can_edit&&!trashed&&historical&&!dirty&&!invalid&&!locked&&confirmed&&current.revision_id!==confirmed&&<button className={primary} disabled={busy||!!pending} onClick={()=>{if(window.confirm(t('restore_confirm')))void send({...draft,expected_head:current.revision_id,operation_id:crypto.randomUUID()},confirmed)}}>{t('restore_revision')}</button>}<button className={secondary} onClick={()=>setCurrent(null)}>{t('close')}</button></div></section>}
+    {current&&<section className={panel+' space-y-3'}><h2 className="font-semibold">{t('compare_current')}</h2><p className="admin-muted text-sm">{t('editor_saved_at')} <time dateTime={current.created_at}>{formattedDate(current.created_at,p.locale)}</time></p><details><summary className="cursor-pointer text-sm">{t('details')}</summary><p className="text-xs break-all"><bdi>{current.revision_id}</bdi> · <bdi>{current.actor_key}</bdi></p></details><Comparison replace={editable&&!current.document_error?replaceDocument:undefined} p={p} t={t} left={draft} right={current} leftRevision={dirty?null:confirmed}/><div className="flex flex-wrap gap-2">{ctx.can_edit&&<button className={secondary} disabled={busy||!!pending} onClick={()=>useCurrent(false)}>{t('use_current')}</button>}{ctx.can_edit&&!historical&&conflicted&&!current.document_error&&<button className={secondary} disabled={busy||!!pending||locked} onClick={()=>useCurrent(true)}>{t('reconcile_manually')}</button>}{ctx.can_edit&&!trashed&&historical&&!dirty&&!invalid&&!locked&&confirmed&&current.revision_id!==confirmed&&<button className={primary} disabled={busy||!!pending} onClick={()=>{if(window.confirm(t('restore_confirm')))void send({...draft,expected_head:current.revision_id,operation_id:crypto.randomUUID()},confirmed)}}>{t('restore_revision')}</button>}<button className={secondary} onClick={()=>setCurrent(null)}>{t('close')}</button></div></section>}
     <div className="admin-editor-grid">
       {invalid?<section className={panel+' space-y-2'}><p role="alert">{t('unsupported_document')}</p><textarea className={input+' min-h-64 font-mono'} dir="ltr" readOnly value={JSON.stringify(draft.document,null,2)} aria-label={t('retained_document')}/></section>:
       <div className="admin-card admin-writing">
@@ -469,6 +492,7 @@ function Editor({p,t}:RequestProps){
         <div className="space-y-1 text-sm"><label htmlFor="editorial-content-direction">{t('content_direction')}</label><select id="editorial-content-direction" className={input} value={draft.direction} disabled={!editable} onChange={e=>change('direction',e.target.value as Draft['direction'])}><option value="auto">{t('direction_auto')}</option><option value="ltr">{t('settings_ltr')}</option><option value="rtl">{t('settings_rtl')}</option></select></div>
         {confirmed&&<details className="admin-advanced space-y-3" open={locked||undefined}><summary className="cursor-pointer font-semibold">{t('editor_advanced')}</summary>
           <p className="admin-muted break-all text-xs">{t('saved_revision')} · <bdi>{confirmed}</bdi></p>
+          {ctx.can_read&&!invalid&&!trashed&&<Suspense fallback={null}><EditorTools ctx={ctx} t={t} draft={draft} clean={dirty?null:confirmed} editable={editable} replace={replaceDocument}/></Suspense>}
           {ctx.can_read&&<section className="space-y-2"><h2 className="text-sm font-semibold">{t('editing_lock')}</h2><p className="text-sm">{t(!currentObservation?'editor_observation_unknown':lock?(locked?'document_locked':'own_lock'):'document_unlocked')}</p>{lock&&<p className="break-all text-xs"><bdi>{lock.actor_key}</bdi> · <bdi>{lock.acquired_at}</bdi></p>}<div className="flex flex-wrap gap-2">{!newerHead&&<button type="button" className={secondary} disabled={busy||!!pending||publishing} onClick={()=>void inspectCurrent()}>{t('compare_current')}</button>}{ctx.can_edit&&(!lock||!locked||ctx.can_publish)&&<button type="button" className={secondary} disabled={busy||!!pending||publishing} onClick={()=>{if(!locked||window.confirm(t('recover_lock_confirm')))void changeLock(!lock)}}>{t(lock?'unlock_document':'lock_document')}</button>}</div></section>}
           {ctx.can_publish&&!trashed&&!invalid&&<section className="space-y-2 border-t border-slate-200 pt-3"><h2 className="text-sm font-semibold">{t('publication')}</h2><Intent p={p} t={t} content={draft.content_id} revision={confirmed} changed={acceptObservation} disabled={busy||!!pending||publishing}/></section>}
         </details>}
@@ -484,9 +508,11 @@ function ContentList({p,t}:RequestProps){
   const bulk=useContentBulk(ctx,p.screen,rows?.items??[],t)
   const params=new URL(usePage().url,window.location.origin).searchParams
   const search=params.get('search')||'',status=params.get('status')||''
+  const blockId=params.get('block_id')
   const termId=p.screen==='posts'?params.get('term_id'):null
   const filters:Record<string,string>={}
   if(termId)filters.term_id=termId
+  if(blockId)filters.block_id=blockId
   if(search)filters.search=search
   if(status)filters.status=status
   const timer=useRef<number|undefined>(undefined)
@@ -504,7 +530,7 @@ function ContentList({p,t}:RequestProps){
     const values=new FormData(form)
     const term=String(values.get('search')||'').trim()
     const state=String(values.get('status')||'')
-    router.visit(address(ctx,{view:p.screen,search:term||null,status:state||null,term_id:termId}),{preserveState:true,preserveScroll:true,replace:typing})
+    router.visit(address(ctx,{view:p.screen,search:term||null,status:state||null,term_id:termId,block_id:blockId}),{preserveState:true,preserveScroll:true,replace:typing})
   }
   return <section className="admin-card">
     <PageActions>
@@ -527,6 +553,7 @@ function ContentList({p,t}:RequestProps){
         <option value="trash">{t('content_trash')}</option>
       </select>
       <button className="sr-only focus:not-sr-only">{t('content_find')}</button>
+      {blockId&&<Link className="admin-text-link" href={address(ctx,{view:p.screen})}>{t('reuse_reset')}</Link>}
       {termId&&<div className="admin-actions text-sm">
         <AssignmentSummary ctx={ctx} t={t} value={[{term_id:termId,is_primary:false}]}/>
         <Link className="admin-text-link" href={address(ctx,{view:p.screen,search:search||null,status:status||null})}>{t('tax_unfilter')}</Link>

@@ -224,6 +224,7 @@ pub(super) async fn show(
                             search: q.search.as_deref().unwrap_or_default(),
                             status: q.status.as_deref().unwrap_or_default(),
                             term_id: q.term_id.as_deref(),
+                            block_id: q.block_id.as_deref(),
                         },
                     )
                     .await?,

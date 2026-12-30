@@ -472,6 +472,7 @@ pub(crate) struct Filter<'a> {
     pub search: &'a str,
     pub status: &'a str,
     pub term_id: Option<&'a str>,
+    pub block_id: Option<&'a str>,
 }
 
 pub(crate) async fn filtered_list(
@@ -486,12 +487,14 @@ pub(crate) async fn filtered_list(
         search,
         status,
         term_id,
+        block_id,
     } = filter;
     accounts::read_site(actor, site, SiteCapability::ReadContent, async |conn| {
         let kind = kind.as_str();
         let fetch = page_fetch(size)?;
         let search = crate::search::fold(search);
         let term=term_id.map(uuid).transpose()?;
+        let block=block_id.map(uuid).transpose()?;
         if !matches!(status, "" | "published" | "draft" | "pending" | "trash") {
             return Err(invalid("invalid_content_status"));
         }
@@ -512,6 +515,9 @@ pub(crate) async fn filtered_list(
             FROM editorial_content c JOIN editorial_revisions r ON r.id=c.head_revision
             LEFT JOIN publication_content p ON p.content_id=c.id
             WHERE c.kind={kind} AND c.trashed=({status}::text='trash')
+            AND ({block}::text IS NULL OR jsonb_path_exists(r.document,
+                'lax $.** ? (@.type == "sharedBlock" && @.attrs.blockId == $id)',
+                jsonb_build_object('id',{block}::text),true))
             AND ({term}::uuid IS NULL OR c.head_revision IN (
                 WITH RECURSIVE descendants(id) AS (
                     SELECT {term}::uuid

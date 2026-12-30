@@ -1110,6 +1110,7 @@ impl SiteAccess<'_> {
                 search,
                 status,
                 term_id: None,
+                block_id: None,
             },
         )
         .await
