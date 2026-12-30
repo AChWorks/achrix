@@ -61,6 +61,19 @@ module.exports=async({call,http,draft,admin,request,argsFor,page,base,selected,b
   await http('draft_recovery_discard',{id:discarded.id})
   assert.equal((await request('draft_recovery_save',argsFor(discarded))).status,409)
   assert.deepEqual((await http('draft_recoveries',filter)).items,[])
+  for(const replace of [false,true]){
+    const more={...save,id:randomUUID()}
+    await call('draft_recovery_save',more)
+    const batch=await call('draft_recoveries',{...filter,size:1})
+    assert.equal(batch.items[0].id,more.id)
+    const fork={...more,id:randomUUID(),previous_id:more.id}
+    if(replace)await call('draft_recovery_save',fork)
+    else await call('draft_recovery_discard',{id:more.id})
+    const continuation={...filter,after:batch.next,size:1}
+    assert.equal((await call('draft_recoveries',continuation)).items[0].id,save.id)
+    assert.deepEqual((await http('draft_recoveries',continuation)).items,[])
+    if(replace)await call('draft_recovery_discard',{id:fork.id})
+  }
   const next={...save,id:randomUUID(),previous_id:save.id}
   await call('draft_recovery_save',next)
   await call('draft_recovery_discard',{id:save.id})

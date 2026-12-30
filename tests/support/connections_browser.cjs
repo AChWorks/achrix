@@ -54,7 +54,8 @@ async function test(browser,network){
   const callback=process.env.PUBLIC_URL+'/'
   assert.match(callback,/^https:\/\/127\.0\.0\.2:\d+\/$/)
   const client_id='fixture-'+randomUUID()
-  const page=await browser.newPage()
+  const context=await browser.newContext()
+  const page=await context.newPage()
   page.setDefaultTimeout(10000)
   page.on('response',r=>{if(r.status()>=400)console.log('HTTP',r.status(),new URL(r.url()).pathname)})
   page.on('pageerror',e=>console.log('browser',e.name,e.message.slice(0,80)))
@@ -480,6 +481,7 @@ async function test(browser,network){
   console.log('PASS: explicit editing lock consent and separate recovery authority')
   await require('./p3_remote.cjs').consent({connect,page,button,request,argsFor})
   if(!network) await require('./p3_admin.cjs').associate({page,base,button,connect,request})
+  await context.close()
   console.log('PASS: narrowed scopes, independent grants, preview and usage authorization')
 }
 

@@ -279,6 +279,11 @@ enum Node {
 // Node at each position to the children accepted by validate(). JSON Schema
 // 2020-12 applies these constraints alongside the generated $ref.
 pub(super) fn schema(generator: &mut SchemaGenerator) -> Schema {
+    // Read models return the exact retained JSON. Optional input fields
+    // (such as doc.attrs) stay omitted instead of gaining editor defaults.
+    if generator.contract().is_serialize() {
+        return std::collections::BTreeMap::<String, Value>::json_schema(generator);
+    }
     let mut schema = generator.subschema_for::<Node>();
     schema.insert("properties".into(), json!({"type":{"const":"doc"}}));
     schema.insert("examples".into(), json!([super::store::new_document()]));
@@ -286,6 +291,9 @@ pub(super) fn schema(generator: &mut SchemaGenerator) -> Schema {
 }
 
 pub(crate) fn block_array(generator: &mut SchemaGenerator) -> Schema {
+    if generator.contract().is_serialize() {
+        return Vec::<std::collections::BTreeMap<String, Value>>::json_schema(generator);
+    }
     let mut schema = Vec::<Node>::json_schema(generator);
     blocks(&mut schema);
     schema.remove("minItems");

@@ -58,7 +58,20 @@ pub(crate) async fn list(actor: &Principal, site: Uuid, input: List) -> Result<P
     let kind = input.kind.as_str();
     let content = input.content_id.as_deref().map(uuid).transpose()?;
     let new_only = input.new_only;
-    let after = input.after.as_deref().map(uuid).transpose()?;
+    // A working copy may be dismissed or replaced between requests.
+    // The cursor must outlive the row, and never identifies an actor.
+    let (time, after) = match input.after.as_deref() {
+        None => (None, None),
+        Some(cursor) => {
+            let bad = || invalid("invalid_content_cursor");
+            let (time, id) = cursor.split_once('|').ok_or_else(bad)?;
+            let instant = time.strip_suffix('Z').ok_or_else(bad)?;
+            if instant.parse::<laravel::time::civil::DateTime>().is_err() {
+                return Err(bad());
+            }
+            (Some(time), Some(uuid(id)?))
+        }
+    };
     let size = input.size.unwrap_or(25);
     let fetch = store::page_fetch(size)?;
     accounts::read_site(actor,site,EditDraft,async |conn|{
@@ -66,10 +79,13 @@ pub(crate) async fn list(actor: &Principal, site: Uuid, input: List) -> Result<P
             to_char(saved_at AT TIME ZONE 'UTC','YYYY-MM-DD"T"HH24:MI:SS.US"Z"') AS saved_at
             FROM editorial_recoveries WHERE actor_key={key} AND kind={kind}
             AND ({content}::uuid IS NULL OR content_id={content}::uuid) AND (NOT {new_only} OR base_revision IS NULL)
-            AND ({after}::uuid IS NULL OR (saved_at,id)<(SELECT saved_at,id FROM editorial_recoveries
-                WHERE id={after}::uuid AND actor_key={key}))
+            AND ({after}::uuid IS NULL OR (saved_at,id)<({time}::timestamptz,{after}::uuid))
             ORDER BY saved_at DESC,id DESC LIMIT {fetch}"#).select_as().await?;
-        Ok(store::page(rows,size,|row:&Entry|&row.id))
+        let mut page=store::page(rows,size,|row:&Entry|&row.id);
+        if let (Some(next),Some(last))=(&mut page.next,page.items.last()){
+            *next=format!("{}|{}",last.saved_at,last.id);
+        }
+        Ok(page)
     }).await
 }
 
