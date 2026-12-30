@@ -221,6 +221,7 @@ if [[ "$mode" = connections ]]; then
     media_db="$FIXTURE_PREFIX"_kind_site
     source_id=$(psql -XAtq -v ON_ERROR_STOP=1 -d "$media_db" -c "UPDATE media_sources SET optimization_request=gen_random_uuid(),optimized_for=NULL WHERE id=(SELECT id FROM media_sources WHERE filename LIKE 'smart-%.png' ORDER BY created_at LIMIT 1) RETURNING id")
     [[ "$source_id" =~ ^[a-f0-9-]{36}$ ]]
+    touch "$FIXTURE_DIR/kind-private/media/.optimization-pending"
     schedule_id=$(psql -XAtq -v ON_ERROR_STOP=1 -d "$control_db" -c "UPDATE scheduled_posts SET next_check=now(),scheduled_at=now() WHERE state='scheduled' RETURNING id")
     [[ "$schedule_id" =~ ^[a-f0-9-]{36}$ ]]
     "$app" serve >"$d/app.log" 2>&1 & app_pid=$!

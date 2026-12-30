@@ -112,6 +112,37 @@ impl ProfileWrite {
     }
 }
 
+// Wake-up hint inside the site-owned Media tree. It moves with the data.
+// The site row stays authoritative. Writers set the hint before committing
+// their request and clear it only under the same site mutation fence, after
+// observing an empty queue. A rollback can leave a harmless extra wake-up.
+const PENDING: &str = "media/.optimization-pending";
+
+fn has_hint(root: &Path) -> Result<bool> {
+    let path = root.join(PENDING);
+    match fs::symlink_metadata(&path) {
+        Ok(meta)
+            if meta.file_type().is_file() && meta.len() == 0 && path.canonicalize()? == path =>
+        {
+            Ok(true)
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        _ => Err(Error::msg("Invalid Media optimization marker")),
+    }
+}
+
+pub(super) fn mark(root: &Path) -> Result<()> {
+    let path = root.join(PENDING);
+    if has_hint(root)? {
+        return Ok(());
+    }
+    if root.join("media").canonicalize()? != root.join("media") {
+        return Err(Error::msg("Invalid Media marker root"));
+    }
+    File::create_new(&path)?.sync_all()?;
+    sync_ancestors(root, &path)
+}
+
 pub(crate) async fn regenerate(
     actor: &Principal,
     site: Uuid,
@@ -130,6 +161,7 @@ pub(crate) async fn regenerate(
     }
     let result=accounts::site_connection(site).await?.transaction(async |conn,tx|{
         accounts::admit_site_mutation(actor,site,SiteCapability::ManageMedia).await?;
+        mark(&root(site).await?)?;
         db::query!(tx,"UPDATE media_sources SET optimization_request=COALESCE(optimization_request,gen_random_uuid()),optimization_failed=false
             WHERE id={revision}::uuid AND media_id={media}::uuid").statement().await?;
         item(conn,&media,&revision).await
@@ -293,6 +325,12 @@ async fn tick(site: Uuid) -> Result<bool> {
         return Ok(false);
     }
     let lease = crate::lifecycle::site_operation_lease(site).await?;
+    // Check only placement and the private hint until there is work. Idle
+    // sites need no tenant connections even after a cold start.
+    let location = super::super::placement::location(site).await?;
+    if !has_hint(&location.root)? {
+        return Ok(false);
+    }
     let data = accounts::site_connection(site).await?;
     let pending=data.read(async |conn|{
         let next=db::query!(conn,"SELECT s.id::text AS source,s.optimization_request::text AS request,
@@ -306,9 +344,18 @@ async fn tick(site: Uuid) -> Result<bool> {
         Ok(Some((job,profile,key,reuse)))
     }).await?;
     let Some((job, profile, settings, reuse)) = pending else {
-        return Ok(false);
+        return data.transaction(async |_conn,tx| {
+            if tx.query("SELECT EXISTS(SELECT 1 FROM media_sources WHERE optimization_request IS NOT NULL)").scalar::<bool>().await? == Some(true) {
+                return Ok(true);
+            }
+            if has_hint(&location.root)? {
+                let path=location.root.join(PENDING);
+                fs::remove_file(&path)?;
+                sync_ancestors(&location.root,&path)?;
+            }
+            Ok(false)
+        }).await;
     };
-    let location = super::super::placement::location(site).await?;
     let root = location.root.clone();
     let stage = stage_dir(lease, &root).await?;
     let work = crate::execution::acquire(site, "media").await;

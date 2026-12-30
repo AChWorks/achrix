@@ -2503,7 +2503,7 @@ def runtime_inventory(state, uid, *, remove=False, reviewed=None):
     allowed[private / "themes"] = {"assets"}
     allowed[publication] = {markers[publication], ".achrix-publication.lock", "current", objects.name}
     allowed[site_media] = {markers[site_media], ".achrix-media.lock", "media"}
-    allowed[content] = {"originals", "representations", "staging"}
+    allowed[content] = {"originals", "representations", "staging", ".optimization-pending"}
     allowed[content / "staging"] = set()
     allowed[media] = {markers[media], "sites"}
     allowed[media / "sites"] = {state["site"]}

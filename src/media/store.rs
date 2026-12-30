@@ -630,6 +630,7 @@ pub async fn prepare(
                 }
                 let digest=&ready.digest;let count=ready.byte_count;let width=ready.width;let height=ready.height;
                 db::query!(tx,"INSERT INTO media_representations(source_id,profile,format,digest,byte_count,width,height) VALUES({revision}::uuid,{REPRESENTATION_PROFILE},{format},{digest},{count},{width},{height})").statement().await?;
+                if format!="svg" {optimize::mark(&root)?;}
                 db::query!(tx,"UPDATE media_sources SET processing_error=NULL,optimization_request=CASE WHEN format='svg' THEN NULL ELSE gen_random_uuid() END WHERE id={revision}::uuid").statement().await?;
             }
             Err(ref e)=>{

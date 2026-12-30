@@ -869,6 +869,23 @@ rm "$work/unsafe/storage/app/public"
 mkdir -p "$work/public"
 printf '%s
 ' 'public fixture' >"$work/public/asset.txt"
+# Native test handlers above admit sources without a long-running worker.
+# Exercise durable restart first, then verify that both idle starts below
+# make zero site connections even with the second site offline.
+port="$(python3 -c 'import socket; s=socket.socket();s.bind(("127.0.0.1",0));print(s.getsockname()[1])')"
+SERVER_HOST=127.0.0.1 SERVER_PORT="$port" "$app" serve >"$work/queue.log" 2>&1 & server=$!
+for _ in $(seq 1 120); do
+    if ! kill -0 "$server" 2>/dev/null; then cat "$work/queue.log" >&2; exit 1; fi
+    if [[ ! -e "$work/a/media/.optimization-pending" && ! -e "$work/b/media/.optimization-pending" ]] &&
+        curl --noproxy '*' -fsS "http://127.0.0.1:$port/up" >/dev/null 2>&1; then break; fi
+    sleep 1
+done
+for scope in a b; do
+    test ! -e "$work/$scope/media/.optimization-pending"
+    test "$(admin -At -d "${prefix}_$scope" -c 'SELECT count(*) FROM media_sources WHERE optimization_request IS NOT NULL OR optimization_failed')" = 0
+done
+kill "$server"; wait "$server" || true; server=
+echo 'PASS: serving completed durable Media requests and cleared private wake-up hints'
 # Repeated startup with an actual native HTTP server; health is boot readiness,
 # not a claim that management auth or the external TLS profile is implemented.
 for attempt in 1 2; do
