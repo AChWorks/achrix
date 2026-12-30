@@ -107,15 +107,25 @@ pub(super) async fn project(
             .target
             .starts_with('/')
             .then(|| path_at(&plan.binding, split(&rule.target).0));
+        // A new nested claim can change ownership even when this rule and
+        // the destination bytes did not change.
         let projected = local.as_ref().is_some_and(|p| plan.routes.contains_key(p));
-        if !rebuilding && same && !projected && plan.base.is_some() {
-            continue;
-        }
         if let Some(path) = &local {
             verify_route(plan.site, &plan.claims, path)?;
-            if !rebuilding && !projected {
-                requested.insert(path.clone());
-            }
+        }
+        if !rebuilding && same && !projected && plan.base.is_some() {
+            verify_route(
+                plan.site,
+                &plan.claims,
+                &path_at(&plan.binding, &rule.source),
+            )?;
+            continue;
+        }
+        if !rebuilding
+            && !projected
+            && let Some(path) = &local
+        {
+            requested.insert(path.clone());
         }
         changed.push((rule, local, same));
     }
@@ -223,8 +233,10 @@ impl Scan {
         use std::sync::LazyLock;
         static SELECT: LazyLock<Selector> = LazyLock::new(|| {
             Selector::parse(
-            "head title, head meta[name][content], head link[rel][href], a[href], area[href], img[src], source[src], video[src], audio[src], script[src]"
-        ).expect("static diagnostics selector")
+                "head title, head meta[name][content], head link[rel][href],
+                 a[href], area[href], img[src], source[src], video[src], audio[src], script[src]",
+            )
+            .expect("static diagnostics selector")
         });
         let document = Html::parse_document(html);
         let url = Url::parse(&absolute(&self.binding, path))
@@ -376,52 +388,85 @@ fn unknown() -> Error {
 
 pub(crate) async fn diagnostics(actor: &Principal, site: Uuid) -> Result<Report> {
     accounts::authorize_site(actor, site, SiteCapability::Publish).await?;
-    let work = crate::execution::acquire(site, "publication-diagnostics").await;
     let lease = crate::lifecycle::site_operation_lease(site).await?;
     let path = root(site)?.ok_or_else(unknown)?;
     let readers = File::open(&path)?;
     crate::execution::wait_for_lock(|| readers.try_lock_shared()).await?;
     let tree = Tree::open(path.clone())?;
     let root = tree.active()?.ok_or_else(unknown)?;
-    let (scan,generation,record_missing) = accounts::read_site(actor,site,SiteCapability::Publish,async |conn| {
-        let s=state(conn).await?;
-        let generation=s.active_generation.ok_or_else(unknown)?;
-        let binding = active_binding(conn,&generation).await?;
-        if optional_id(s.root_id)?!=Some(root) || settings::binding(site).await?!=binding
-            || conn.query("SELECT EXISTS(SELECT 1 FROM publication_operations WHERE state='prepared')").scalar::<bool>().await? != Some(false) {
-            return Err(unknown());
-        }
-        let claims=OriginClaims::load(laravel::config().section::<Topology>(),binding.origin()).await?;
-        let record_missing=settings::value(conn,s.settings_revision.as_deref()).await?.record_missing;
-        let rows:Vec<Route>=conn.query("SELECT route,owner_key,status,target FROM publication_routes WHERE status<>'gone'").select_as().await?;
-        let routes=rows.into_iter().map(|r|(r.route.clone(),r)).collect();
-        Ok((Scan {site,binding,claims,routes},generation,record_missing))
-    }).await?;
+    let work = crate::execution::acquire(site, "publication-diagnostics").await;
+    let (scan, generation, record_missing) =
+        accounts::read_site(actor, site, SiteCapability::Publish, async |conn| {
+            let s = state(conn).await?;
+            let generation = s.active_generation.ok_or_else(unknown)?;
+            let binding = active_binding(conn, &generation).await?;
+            let prepared = conn
+                .query("SELECT EXISTS(SELECT 1 FROM publication_operations WHERE state='prepared')")
+                .scalar::<bool>()
+                .await?;
+            if optional_id(s.root_id)? != Some(root)
+                || settings::binding(site).await? != binding
+                || prepared != Some(false)
+            {
+                return Err(unknown());
+            }
+            let claims =
+                OriginClaims::load(laravel::config().section::<Topology>(), binding.origin())
+                    .await?;
+            let record_missing = settings::value(conn, s.settings_revision.as_deref())
+                .await?
+                .record_missing;
+            let rows: Vec<Route> = conn.query(
+                "SELECT route,owner_key,status,target FROM publication_routes WHERE status<>'gone'"
+            ).select_as().await?;
+            let routes = rows.into_iter().map(|r| (r.route.clone(), r)).collect();
+            Ok((
+                Scan {
+                    site,
+                    binding,
+                    claims,
+                    routes,
+                },
+                generation,
+                record_missing,
+            ))
+        })
+        .await?;
     // Use the same reader lease as serving. Do not pin a database
     // connection or prevent activation while parsing potentially large sites.
-    work.run(move || -> Result<Report> {
-        let _guard = (lease, readers);
-        if tree.active()? != Some(root) {
-            return Err(unknown());
-        }
-        let mut report = scan.run(&tree, root)?;
-        report.generation = generation;
-        report.record_missing = record_missing;
-        if record_missing {
-            match super::missing_paths(&path) {
-                Ok(paths) => report.missing_paths = Some(paths),
-                Err(_) => eprintln!(
-                    "Publication missing path counts unavailable: site={site} generation={}",
-                    report.generation
-                ),
+    let report = work
+        .run(move || -> Result<Report> {
+            let _guard = (lease, readers);
+            if tree.active()? != Some(root) {
+                return Err(unknown());
             }
-        }
-        if tree.active()? != Some(root) {
+            let mut report = scan.run(&tree, root)?;
+            report.generation = generation;
+            report.record_missing = record_missing;
+            if record_missing {
+                match super::missing_paths(&path) {
+                    Ok(paths) => report.missing_paths = Some(paths),
+                    Err(_) => eprintln!(
+                        "Publication missing path counts unavailable: site={site} generation={}",
+                        report.generation
+                    ),
+                }
+            }
+            if tree.active()? != Some(root) {
+                return Err(unknown());
+            }
+            Ok(report)
+        })
+        .await??;
+    // A concurrent activation can reuse the same immutable tree. Only
+    // return the report if the recorded generation and authority still match.
+    accounts::read_site(actor, site, SiteCapability::Publish, async |conn| {
+        if state(conn).await?.active_generation.as_deref() != Some(report.generation.as_str()) {
             return Err(unknown());
         }
         Ok(report)
     })
-    .await?
+    .await
 }
 
 #[cfg(test)]
@@ -491,6 +536,81 @@ mod tests {
         }
         assert!(normalize(&site, &[rule("/old", "/next"), rule("/next", "/new")]).is_err());
         assert!(normalize(&site, &[rule("/old", "/next"), rule("/%6Fld", "/new")]).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn diagnostics_follow_public_links_and_ignore_siblings_and_query_data() -> Result<()> {
+        let site = Uuid::new_v4();
+        let topology = Topology::from_json(
+            br#"{
+            "installation_id":"10000000-0000-4000-8000-000000000001",
+            "control_database_url":"postgresql://localhost/test"
+        }"#,
+        )?;
+        let binding = Binding::parse("https://example.test/blog")?;
+        let claims = OriginClaims::from_inventory(
+            &topology,
+            binding.origin(),
+            &[catalog::Site {
+                id: site.to_string(),
+                public_origin: binding.origin().into(),
+                public_base_path: "/blog".into(),
+                management_origin: binding.origin().into(),
+                management_base_path: "/blog/admin".into(),
+                enabled: true,
+                preview_origin: None,
+            }],
+        )?;
+        let routes = ["/blog/a", "/blog/b", "/blog/old"]
+            .into_iter()
+            .map(|path| {
+                let alias = path.ends_with("old");
+                (
+                    path.to_owned(),
+                    Route {
+                        route: path.into(),
+                        owner_key: if alias {
+                            OWNER.into()
+                        } else {
+                            format!("content:{path}")
+                        },
+                        status: if alias { "redirect" } else { "active" }.into(),
+                        target: alias.then(|| "https://example.test/blog/b".into()),
+                    },
+                )
+            })
+            .collect();
+        let scan = Scan {
+            site,
+            binding,
+            claims,
+            routes,
+        };
+        let mut index = Index::default();
+        let head = r#"<title>نام</title><meta name="description" content="A &amp; B"><link rel="canonical" href="/blog/a">"#;
+        scan.inspect(
+            &mut index,
+            "/blog/a",
+            &format!(
+                r#"{head}
+            <a href="old">Old</a><a href="a">Self</a>
+            <a href="missing?private=1#section">Broken</a>
+            <a href="/blog/admin">Management</a><a href="/another">Sibling</a>"#
+            ),
+        )?;
+        scan.inspect(&mut index, "/blog/b", head)?;
+        let report = index.finish(&scan.routes);
+        assert_eq!(report.pages_checked, 2);
+        assert_eq!(
+            report.broken_links,
+            BTreeMap::from([("/blog/a".into(), BTreeSet::from(["/blog/missing".into()]))])
+        );
+        assert_eq!(report.orphan_pages, vec!["/blog/a"]);
+        let shared = vec![vec!["/blog/a", "/blog/b"]];
+        assert_eq!(report.duplicate_titles, shared);
+        assert_eq!(report.duplicate_descriptions, shared);
+        assert_eq!(report.duplicate_canonicals, shared);
         Ok(())
     }
 
