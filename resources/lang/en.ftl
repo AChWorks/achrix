@@ -844,6 +844,34 @@ inventory_uncertain = The change could not be confirmed. Refresh the list to che
 inventory_groups_failed = Groups could not be refreshed. Group information may be missing or outdated.
 inventory_no_match = No sites match these filters.
 inventory_previous = Previous page
+
+site_add = Add site
+site_add_resume = Resume adding site
+site_add_review = Review site
+site_add_confirm = Register site
+site_add_edit = Edit details
+site_add_preview = Preview origin
+site_add_preview_optional = Preview origin (optional)
+site_add_help = Public and management addresses can include a subpath. For isolated previews, use a separate hostname without a path.
+site_add_placement = Storage prepared on the host
+site_add_select = Choose a site and storage
+site_add_data = Database
+site_add_media = Media
+site_add_shared = Shared
+site_add_dedicated = Dedicated
+site_add_private = Private
+site_add_publication = Publication destination
+site_add_configured = Configured
+site_add_unconfigured = Not configured
+site_add_empty = No site is ready to add. Ask the host administrator to prepare a site and its storage, then refresh.
+site_add_impact = Control administrators will manage this site. Registration leaves administrator accounts unchanged and does not publish content.
+site_add_host = Set up hosting, routing and TLS separately. Registering an address does not make the site publicly available.
+site_add_conflict = An address or site conflicts with an existing registration, or the prepared storage changed. Check the addresses and storage, then review again.
+site_add_invalid = Check the site and full addresses. Use a separate hostname with no path for the preview origin.
+site_add_unavailable = Site registration is unavailable. Check the host configuration and try again.
+site_add_uncertain = Registration could not be confirmed. Check the site list or retry this exact request. Editing clears the saved request.
+site_added = Registered in Control. Public availability has not been verified.
+
 site_open = Open
 operations_diagnostics = Diagnostics
 
