@@ -41,7 +41,7 @@ while todo:
     seen.add(ident)
     todo.extend(d["pkg"] for d in nodes[ident]["deps"] if any(k["kind"] is None for k in d["dep_kinds"]))
 
-notice_name = re.compile(r"^(?:licen[cs]e|unlicense|copying|notice|copyright|authors)(?:$|[_. -])", re.I)
+notice_name = re.compile(r"^(?:licen[cs]e|unlicense|copying|notice|copyright|authors|patents)(?:$|[_. -])", re.I)
 not_text = {".rs", ".c", ".h", ".js", ".ts", ".toml", ".json", ".py", ".sh", ".yml", ".yaml", ".lock"}
 
 
