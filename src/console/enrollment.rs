@@ -107,10 +107,9 @@ async fn execute(intent: Intent) -> Result<String> {
             {
                 continue;
             }
-            if topology.site(id)?.publication_root.is_some()
-                && (id == site || store::verify_required_routes(id, &parent, &before).is_ok())
-            {
-                store::verify_required_routes(id, &parent, &after).map_err(|_| conflict())?;
+            if topology.site(id)?.publication_root.is_some() {
+                store::verify_required_routes(id, &parent, (id != site).then_some(&before), &after)
+                    .map_err(|_| conflict())?;
             }
         }
         origins.push(before.identity()?);

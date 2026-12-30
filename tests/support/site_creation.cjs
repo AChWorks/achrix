@@ -71,7 +71,11 @@ module.exports=async({client,request,site_id,page,connect})=>{
   const child={...fields,preview_url:null,public_url:process.env.PUBLIC_URL+'/local'}
   sql("UPDATE sites SET preview_origin=NULL WHERE id='"+site_id+"'")
   try{
-    assert.equal((await request(review,{...child,management_url:process.env.PUBLIC_URL+'/sitemap.xml'})).status,409)
+    for(const path of ['/sitemap.xml','/_achrix/sitemaps','/_achrix/theme']){
+      assert.equal((await request(review,{...child,management_url:process.env.PUBLIC_URL+path})).status,409,path)
+      assert.equal((await request(review,{...child,management_url:child.public_url+path})).status,409,path)
+    }
+    await http(review,{...child,management_url:process.env.PUBLIC_URL+'/_achrix/theme-demo'})
     const reviewed=await http(review,child)
     sql("INSERT INTO publication_routes(site_id,route,owner_key,status) VALUES ('"+site_id+"','/local/news','fixture:child','active')",true)
     assert.equal((await request(apply,{input:reviewed.input,review_digest:reviewed.review_digest})).status,409)
@@ -154,6 +158,24 @@ module.exports=async({client,request,site_id,page,connect})=>{
   await page.locator('article[data-site="'+second.site_id+'"]').getByText('https://second.example.test/blog',{exact:true}).waitFor()
   assert.deepEqual(await listing(),[])
   assert.equal(sql('SELECT count(*) FROM sites'),'3')
+  // Confirm first publication under the built-in profile using a new,
+  // independently narrowed connection. sites:create cannot publish.
+  const writer=await connect('api',false,'draft:write content:publish')
+  const publish=async(name,input)=>{
+    const response=await request(name,{site_id:second.site_id,input},writer)
+    assert.equal(response.status,200,name)
+    return response.json()
+  }
+  const {randomUUID}=require('node:crypto')
+  const draft={content_id:randomUUID(),operation_id:randomUUID(),expected_head:null,kind:'post',schema_version:1,
+    title:'First publication',description:'',route:'/hello',language:'en',direction:'ltr',
+    document:{type:'doc',content:[{type:'paragraph',content:[{type:'text',text:'Hello'}]}]}}
+  const saved=await publish('draft_save',{draft})
+  const content={content_id:draft.content_id,revision_id:saved.receipt.revision_id}
+  const conditions=await publish('content_publish_review',content)
+  const live=await publish('content_publish',{...content,conditions,operation_id:randomUUID()})
+  assert.equal(live.state,'confirmed')
   assert.equal(original(),before)
+  console.log('PASS: first publication on nested public path with built-in Theme and separate authorization')
   console.log('PASS: Control enrollment on shared DB with private Media, lost committed response, reload, exact retry and unchanged sibling')
 }
