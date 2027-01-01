@@ -9,6 +9,8 @@ use serde_json::{Value, json};
 use std::{collections::BTreeSet, fmt::Write as _};
 use url::Url;
 
+mod diagnostic;
+pub(crate) use diagnostic::Diagnostic;
 pub(crate) mod picture;
 use picture::{Picture, Slot, Thumbnail};
 
@@ -365,7 +367,21 @@ pub(super) fn schema(generator: &mut SchemaGenerator) -> Schema {
         return std::collections::BTreeMap::<String, Value>::json_schema(generator);
     }
     let mut schema = generator.subschema_for::<Node>();
-    schema.insert("properties".into(), json!({"type":{"const":"doc"}}));
+    // Only the doc branch is legal at the root. Expose its fields directly
+    // to clients that omit oneOf or references in their tool signatures.
+    if let Some(doc) = schema
+        .get("oneOf")
+        .and_then(Value::as_array)
+        .and_then(|nodes| {
+            nodes
+                .iter()
+                .find(|n| n["properties"]["type"]["const"] == "doc")
+        })
+    {
+        schema = Schema::try_from(doc.clone()).expect("doc object schema");
+    } else {
+        schema.insert("properties".into(), json!({"type":{"const":"doc"}}));
+    }
     schema.insert("examples".into(), json!([super::store::new_document()]));
     schema
 }
@@ -612,6 +628,17 @@ pub struct Document {
 }
 
 impl Document {
+    pub(crate) fn parse_input(version: i32, value: &Value) -> laravel::Result<Self> {
+        Self::parse(version, value).map_err(|error| {
+            if error == DocumentError::UnsupportedStructure
+                && let Some(diagnostic) = diagnostic::locate(value)
+            {
+                return laravel::Error::new(422, diagnostic);
+            }
+            super::store::invalid(&error.to_string())
+        })
+    }
+
     pub fn parse(version: i32, value: &Value) -> R<Self> {
         if version != SCHEMA_VERSION {
             return Err(DocumentError::UnsupportedVersion);

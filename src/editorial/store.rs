@@ -262,8 +262,7 @@ impl Draft {
             return Err(invalid("invalid_content_language"));
         }
         blocks::canonicalize(&mut self.document)?;
-        let document = Document::parse(self.schema_version, &self.document)
-            .map_err(|e| invalid(&e.to_string()))?;
+        let document = Document::parse_input(self.schema_version, &self.document)?;
         if self.kind != Kind::Page && document.template().is_some() {
             return Err(invalid("invalid_document_template"));
         }

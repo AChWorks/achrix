@@ -131,7 +131,7 @@ pub(crate) async fn write(actor: &Principal, site: Uuid, input: Write) -> Result
     }
     // Titles, routes and language may still be incomplete. Never pass
     // unvalidated editor nodes to another session or grant Media access.
-    Document::parse(draft.schema_version, &draft.document).map_err(|e| invalid(&e.to_string()))?;
+    Document::parse_input(draft.schema_version, &draft.document)?;
     let snapshot = serde_json::to_value(snapshot)?;
     let conn = accounts::site_connection(site).await?;
     conn.transaction(async |_,tx|{

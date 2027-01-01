@@ -39,6 +39,15 @@ pub(super) fn example(name: &str, targeted: bool) -> Option<Value> {
             "document":{"type":"doc","attrs":{"seo":{"title":"بهار در باغ","noindex":false}},
                 "content":[{"type":"paragraph","content":[{"type":"text","text":"بهار رسید."}]}]}
         }}),
+        "draft_recovery_save" => {
+            let mut draft = example("draft_save", false)?["draft"].take();
+            draft["document"]["attrs"]["featuredImage"] = json!({
+                "mediaId":"63694168-e9e3-4374-9723-40d576f5a960",
+                "sourceRevision":"ca85fc8a-cbb6-44e8-b951-76bc323088e3",
+                "alt":"گل‌های بهاری در باغ"
+            });
+            json!({"id":"196fc8da-f33b-4989-b511-edb369931e96","snapshot":{"route_edited":true,"draft":draft}})
+        }
         "draft_receipt" => json!({"operation_id":"4977ebcf-a373-4ed2-b842-c31ff77d39ec"}),
         "content_patch" => {
             json!({"operation_id":"5be80401-6f6e-470d-881f-b5497b3ff691","content_id":content,
