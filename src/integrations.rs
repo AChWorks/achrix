@@ -875,7 +875,7 @@ operations! {
     draft_recovery_discard(recovery::Discard)->recovery::Changed,"draft:write",Change,"Dismiss only the specified private working copy. Never removes a saved revision.";
     content_history(content_ops::History)->Page<store::RevisionInfo>,"content:read",Read,"List saved revisions newest first. Continue with the next cursor.";
     content_observation(content_ops::Observe)->store::ContentObservation,"content:read",Read,"Read the current head, lock, pending selection and active revision without the document body.";
-    content_preview(content_ops::Preview)->content_ops::PreviewResult,"content:read",Read,"Render a private saved revision as HTML. Resolve image placeholders with revision_image. Keep the preview private.";
+    content_preview(content_ops::Preview)->content_ops::PreviewResult,"content:read",Read,"Inspect content-only HTML and structural checks. Resolve image placeholders with revision_image. For visual QA use theme_preview with this saved revision. Keep previews private.";
     draft_defaults(content_ops::Defaults)->content_ops::DraftDefaults,"draft:write",Read,"Start a post or page with the published language and direction, current schema version and empty document. Preserve deliberate overrides.";
     page_templates(content_ops::Templates)->content_ops::TemplateList,"draft:write",Read,"List active Theme layout keys and labels for page drafts.";
     content_restore(store::Restore)->store::SaveOutcome,"content:read draft:write",Change,"Copy a saved revision to a fresh draft at expected_head. Reuse the same operation UUID on retry. Does not publish.";
@@ -928,7 +928,7 @@ operations! {
     theme_save(themes::Save)->themes::Saved,"theme:author",Change,"Save Theme source without activating it. Use a fresh revision UUID and the observed head.";
     theme_asset(ThemeAsset)->model::AssetRef,"theme:author",Create,"Upload base64 Theme asset bytes using a path such as assets/logo.png. Repeating the same bytes returns the same reference.";
     theme_receipt(ThemeReceipt)->Receipt<themes::Saved>,"theme:author",Read,"Check this client's exact committed Theme draft.";
-    theme_preview(preview::Issue)->preview::Issued,"theme:author",Create,"Create a private preview tied to this grant. Open the returned URL, not the preview origin. A content snapshot also requires content:read. Unpublished site identity images require media:read. Keep the URL private.";
+    theme_preview(preview::Issue)->preview::Issued,"theme:author",Create,"Preview a Theme privately. Choose sample (synthetic), content_id + content_revision (saved), or collection_path such as / (selected batch). Real data requires content:read. Set inspect=true for structural checks. Open the returned URL privately in a browser if available. Navigation can leave preview for public pages. Unpublished identity images require media:read.";
     content_publish_review(ContentReview)->publication::Preconditions,"content:publish",Read,"Get conditions bound to the supplied content and revision IDs with active settings and Theme. Check the current head separately.";
     content_publish(PublishContent)->publication::Applied,"content:publish",Publish,"Publish only the reviewed content head. Retry with the identical operation UUID and conditions.";
     content_publish_receipt(ContentStatus)->Receipt<publication::Applied>,"content:publish",Read,"Inspect this client's single-content publication operation.";

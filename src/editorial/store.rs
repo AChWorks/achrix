@@ -968,10 +968,6 @@ pub(crate) async fn replace_media_usage(
 
 /// Resolve the document's canonical public address from its owning site,
 /// independently of the management address and interface locale.
-pub(crate) async fn canonical(site: Uuid, route: &str) -> Result<url::Url> {
-    canonical_at(&public_binding(site).await?, route)
-}
-
 async fn public_binding(site: Uuid) -> Result<crate::sites::binding::Binding> {
     catalog::find(&site.to_string())
         .await?

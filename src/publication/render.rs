@@ -28,7 +28,7 @@ use url::Url;
 
 // Advance for changes to public semantics outside the checked examples.
 // See the publication contract in docs/architecture.md.
-const OUTPUT_VERSION: &str = "achrix.public-output.v9";
+const OUTPUT_VERSION: &str = "achrix.public-output.v10";
 const REFERENCE_OUTPUT: &str = "1bbe2f7d2cdfa22e0d1b014684818cc572a7411e8a35ad5107dceac1ad937d18";
 
 pub(crate) fn identity() -> String {
@@ -1227,6 +1227,7 @@ pub(crate) fn collection_page(
         );
     }
     body.push_str("</section>");
+    let archive_description;
     let description = if is_home {
         &presentation.settings.description
     } else if let Some(t) = taxonomy {
@@ -1235,6 +1236,11 @@ pub(crate) fn collection_page(
         } else {
             t.seo_description
         }
+    } else if let Some(first) = entries.first() {
+        // The page's newest title distinguishes numbered archives even
+        // without a configured site description. Keep original date labels.
+        archive_description = format!("{title} — {}", first.title);
+        &archive_description
     } else {
         ""
     };
@@ -1816,6 +1822,9 @@ mod tests {
             assert_eq!(html.matches(r#"alt="A &lt;B&gt;""#).count(), 2);
             assert_eq!(html.matches(r#"fetchpriority="high""#).count(), 1);
             assert_eq!(html.matches(r#"loading="lazy""#).count(), 1);
+            if !home {
+                assert!(html.contains(r#"<meta name="description" content="Post — Post">"#));
+            }
             assert!(html.contains("min(240px"));
         }
         let mut theme = Theme::builtin();

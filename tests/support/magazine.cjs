@@ -46,6 +46,13 @@ module.exports=async({call,http,draft,source,mediaProbe})=>{
   const preview=await http('theme_preview',{revision_id,sample:'home',allow_external:false})
   assert.match(await (await fetch(preview.url)).text(),/مجله/)
   assert.doesNotMatch(live('/'),/id="picks"/)
+  assert.equal(preview.mode,'sample')
+  const real=await http('theme_preview',{revision_id,collection_path:'/',allow_external:false})
+  assert.equal(real.mode,'selected_collections')
+  const selectedHtml=await (await fetch(real.url)).text()
+  assert.match(selectedHtml,/ستاره\|نویسنده\|1\|تصویر/)
+  assert.doesNotMatch(selectedHtml,/سیاره/)
+  assert.doesNotMatch(live('/'),/id="picks"/)
   const select=async revision_id=>{
     const {conditions}=await call('theme_publish_review',{revision_id})
     assert.equal((await http('theme_publish',{conditions,revision_id,operation_id:uuid()})).state,'confirmed')
