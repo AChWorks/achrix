@@ -1859,21 +1859,27 @@ def check_http_redirects(observation, configuration):
                            "Test with nginx -t and retry the same operation. Installation settings are retained.")
 
 
+def reviewed_nginx_start(argv):
+    start = ingress.native_nginx_argv(argv)
+    binary = Path(start[0])
+    source.protected_root_directory(binary.parent)
+    source.protected_root_artifact(binary.resolve(strict=True))
+    return start
+
+
 def direct_activation_plan(state, profile, certificates, addresses, *, unit="nginx.service",
                            include_dir=Path("/etc/nginx/conf.d"),
                            systemd_dir=Path("/etc/systemd/system"), previous=None, domains=None, control_url=None):
     """Build the exact candidate against the real native service, before effects."""
     start = ingress.unit_start_observation(unit)
     if previous is None:
-        native_start = ingress.native_nginx_argv(start["argv"])
+        native_start = reviewed_nginx_start(start["argv"])
     else:
         require(previous["phase"] == "configured" and previous.get("previous") is None
                 and start["argv"] == previous["wrapped_argv"],
                 "Retained direct service differs from its configured start")
         verify_activation_files(previous, candidate_only=True)
-        native_start = ingress.native_nginx_argv(previous["original_argv"])
-    source.protected_root_directory(Path(native_start[0]).parent)
-    source.protected_root_artifact(Path(native_start[0]).resolve(strict=True))
+        native_start = reviewed_nginx_start(previous["original_argv"])
     status = ingress.native_service_state(unit)
     unit = status["unit"]
     require(status["active"] in ("active", "inactive", "failed"),
@@ -2203,7 +2209,7 @@ def check_theme_hosts(state):
         return
     # Reject conflicting names before anchoring a fresh topology and again
     # before certificate issuance. No shared host is reconfigured here.
-    argv = ingress.unit_start_observation("nginx.service")["argv"]
+    argv = reviewed_nginx_start(ingress.unit_start_observation("nginx.service")["argv"])
     checked = ingress.checked_service_configuration(argv, new_host=direct_hosts(state), ports=direct_ports(state))
     require(checked["shared_configuration_verified"] and not checked["host_claimed"],
             "Check Nginx for website, management or preview hostname conflicts")
@@ -2255,8 +2261,7 @@ def obtain_direct_certificates(state, state_path):
             require(dns["state"] != "unresolved",
                     f"DNS does not resolve for {host}; configure the public origin before issuance")
             print(f"DNS {host}: " + ", ".join(dns["addresses"]))
-        start = ingress.native_nginx_argv(ingress.unit_start_observation("nginx.service")["argv"])
-        source.protected_root_artifact(Path(start[0]).resolve(strict=True))
+        start = reviewed_nginx_start(ingress.unit_start_observation("nginx.service")["argv"])
         config = ingress.checked_service_configuration(start)
         require(config["shared_configuration_verified"] and config["main_config"],
                 "Verify the selected native Nginx configuration before certificate issuance")
@@ -2379,8 +2384,7 @@ def domain_nginx(previous, hosts):
     verify_activation_files(previous, candidate_only=True)
     require(ingress.unit_start_observation(previous["unit"])["argv"] == previous["wrapped_argv"],
             "The retained Nginx service start has changed")
-    start = ingress.native_nginx_argv(previous["original_argv"])
-    source.protected_root_artifact(Path(start[0]).resolve(strict=True))
+    start = reviewed_nginx_start(previous["original_argv"])
     checked = ingress.checked_service_configuration(start, previous["include"], new_host=hosts)
     require(checked["shared_configuration_verified"], "Verify the existing Nginx configuration first")
     require(not checked["host_claimed"], "Nginx already claims a selected hostname. Review the existing virtual hosts first.")

@@ -1162,9 +1162,23 @@ class FirstUseTests(unittest.TestCase):
             installer.preview_installation(self.account, None, None, selection, state, self.state_path)
             self.assertEqual(list(preview.call_args.args[-3:]), installer.binding_urls(state))
         self.assertEqual(installer.direct_hosts(state), expected)
-        with patch.object(installer.ingress, "unit_start_observation", return_value={"argv": ["nginx"]}), \
+        with tempfile.TemporaryDirectory() as directory, \
+                patch.object(installer.source, "protected_root_directory") as parent, \
+                patch.object(installer.source, "protected_root_artifact") as executable, \
+                patch.object(installer.ingress, "unit_start_observation",
+                             return_value={"argv": [str(Path(directory) / "nginx")]}), \
                 patch.object(installer.ingress, "checked_service_configuration",
                              return_value={"shared_configuration_verified": True, "host_claimed": True}) as check:
+            binary = Path(directory) / "nginx"
+            binary.touch()
+            for guard in (parent, executable):
+                guard.side_effect = ValueError("unprotected")
+                with self.assertRaisesRegex(ValueError, "unprotected"):
+                    installer.check_theme_hosts(state)
+                check.assert_not_called()
+                guard.side_effect = None
+            parent.assert_called_with(binary.parent)
+            executable.assert_called_with(binary.resolve())
             with self.assertRaisesRegex(installer.InstallError, "hostname conflicts"):
                 installer.check_theme_hosts(state)
             self.assertEqual(check.call_args.kwargs["new_host"], expected)
