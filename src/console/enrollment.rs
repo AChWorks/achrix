@@ -184,7 +184,7 @@ async fn execute(intent: Intent) -> Result<String> {
             &public,
             &management,
             preview.as_ref(),
-            Some(&actor),
+            catalog::Registration::Control(&actor),
         )
         .await?;
     }

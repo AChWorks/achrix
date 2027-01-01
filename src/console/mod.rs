@@ -6,6 +6,7 @@ use crate::{
 use laravel::console::{Console, command};
 
 mod enrollment;
+mod managed_domain;
 mod setup;
 
 /// Verify the initialized Control database, or an explicitly selected site.
@@ -60,6 +61,7 @@ async fn register_site(
     #[arg(long)] public_base_path: Option<String>,
     #[arg(long)] management_base_path: Option<String>,
     #[arg(long)] preview_origin: Option<String>,
+    #[arg(long)] managed_domain: bool,
     console: &mut Console,
 ) -> laravel::Result<()> {
     let (public, management, preview) = site_bindings(
@@ -69,14 +71,15 @@ async fn register_site(
         management_base_path,
         preview_origin,
     )?;
-    crate::lifecycle::register_site(
-        laravel::config().section::<Topology>(),
-        parse_id(&id)?,
-        &public,
-        &management,
-        preview.as_ref(),
-    )
-    .await?;
+    let config = laravel::config();
+    let topology = config.section::<Topology>();
+    let site = parse_id(&id)?;
+    if managed_domain {
+        managed_domain::register(topology, site, &public, &management, preview.as_ref()).await?;
+    } else {
+        crate::lifecycle::register_site(topology, site, &public, &management, preview.as_ref())
+            .await?;
+    }
     console.success(format!("Site {id}: catalog registration verified"));
     Ok(())
 }
