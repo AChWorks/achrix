@@ -455,7 +455,10 @@ async function checkManagementBrowser(page, context, { management, control, publ
         check(await grant.isChecked()!==enabled,"Ready image access requires explicit selection");
         await grant.setChecked(enabled);
         await row.getByRole("button",{name:"Save",exact:true}).click();
-        await row.getByText(enabled?"Edit drafts · Select ready images":"Edit drafts",{exact:true}).waitFor();
+        // "Edit drafts" is also a label inside the still-open form.
+        // Observe the acknowledged grants in the account summary only.
+        await grant.waitFor({state:"detached"});
+        await row.locator("tr").first().getByText(enabled?"Edit drafts · Select ready images":"Edit drafts",{exact:true}).waitFor();
     };
     await checkEditorialRoles(context,a,editorial,{reader:localName,drafter:draftName,password:localPassword,selectReady});
     await checkWorkspaceRecovery(page,context,a,draftName,localPassword);
@@ -660,6 +663,10 @@ async function checkPublicSettingsBrowser(page) {
     await link("Settings").click();
     await page.getByRole("heading",{name:"Public site settings",exact:true}).waitFor();
     const before=await state();
+    if(!before.selected_revision&&!before.intended_revision&&!before.active_revision){
+        await status("Built-in settings selected.");
+        check(await page.getByText("This selection matches the active settings.",{exact:true}).count()===0,"Defaults do not imply publication");
+    }
     await page.getByLabel("Site title",{exact:true}).fill("Browser public settings");
     for(const slot of ["logo","favicon"]){
         await button("Choose "+slot).click();
@@ -707,6 +714,7 @@ async function checkPublicSettingsBrowser(page) {
     await page.getByLabel("Link address",{exact:true}).last().fill("contact");
     await button("Save settings draft").click();
     await status("Settings draft saved.");
+    await status("Select it to include it.");
     const saved=await state();
     check(saved.head_revision!==before.head_revision&&saved.active_revision===before.active_revision&&saved.intended_revision===before.intended_revision,"Save must only create an immutable settings draft");
     check(saved.settings.title==="Browser public settings"&&saved.settings.discovery.openai_training_opt_out,"Exact saved settings");
@@ -714,6 +722,7 @@ async function checkPublicSettingsBrowser(page) {
     check(menus.at(-2).links.at(-1).children[0].href==="latest"&&menus.at(-1).placement==="footer"&&menus.at(-1).links[0].label==="Contact","Nested and placed links saved together");
     await button("Select saved revision").click();
     await status("Publication intent saved.");
+    await status("Review publication and confirm to update the live site.");
     const selected=await state();
     check(saved.settings.logo?.sourceRevision&&saved.settings.favicon?.sourceRevision===saved.settings.logo.sourceRevision,"Both identity slots retain exact shared Media");
     check(selected.intended_revision===saved.head_revision&&selected.active_revision===before.active_revision,"Selection must not activate settings");
@@ -728,6 +737,7 @@ async function checkPublicSettingsBrowser(page) {
     await status("Generation activation confirmed.");
     await link("Settings").click();
     await page.getByRole("heading",{name:"Public site settings",exact:true}).waitFor();
+    await status("This selection matches the active settings.");
     check((await state()).active_revision===saved.head_revision,"Applied generation owns exact settings revision");
     await button("Select built-in defaults").click();
     await status("Publication intent saved.");
@@ -1825,8 +1835,9 @@ async function checkEditorialRoles(context,address,editorial,users) {
         await page.getByRole("button",{name:"Save draft",exact:true}).click();
         await page.getByRole("status").filter({hasText:"Draft revision saved."}).waitFor();
         check(await page.getByRole("button",{name:"Publish",exact:true}).count()===0,"Image selection grants no publication");
-        await users.selectReady(false);
         selected.searchParams.set("action","media-image");
+        check((await page.request.get(selected.toString())).status()===200,"Ready image available before revocation");
+        await users.selectReady(false);
         check((await page.request.get(selected.toString())).status()===403,"Live revocation denies clean image access");
     });
     console.log("PASS: browser read-only and draft-only workflows, keyboard creation/save, opt-in ready images, private original denial and revocation");
