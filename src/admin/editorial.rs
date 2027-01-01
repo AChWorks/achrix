@@ -95,7 +95,7 @@ async fn context(actor: &Principal, q: &Selection) -> Result<Uuid> {
 }
 /// The rendered workspace identity is a consistency precondition, never
 /// a credential or a replacement for native current-user authorization.
-const WORKSPACE_ACTOR: &str = "x-achrix-workspace-actor";
+pub(super) const WORKSPACE_ACTOR: &str = "x-achrix-workspace-actor";
 const WORKSPACE_SITE: &str = "x-achrix-workspace-site";
 fn workspace_matches(
     actor: &Principal,

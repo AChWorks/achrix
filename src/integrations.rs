@@ -154,6 +154,11 @@ impl inventory::Query {
         inventory::list(actor, self).await
     }
 }
+impl inventory::DailyQuery {
+    async fn run_owner(self, actor: &crate::accounts::Principal) -> Result<inventory::DailyPage> {
+        inventory::daily(actor, self).await
+    }
+}
 impl inventory::Inspect {
     async fn run_owner(self, actor: &crate::accounts::Principal) -> Result<insights::Observation> {
         inventory::observe(actor, self).await
@@ -691,7 +696,8 @@ operations! {
         profile_associate(admin::Associate)->admin::Updated,"profile:associate",Change,"Replace your local site login with an existing shared identity. Requires both passwords and confirmation. Invalidates old access. Sign in again to reconcile uncertain results.";
     }
     control {
-        site_inventory(inventory::Query)->inventory::Listing,"inventory:read",Read,"Search and sort active sites and their shared Control groups. Use group_id to filter and site_id to request one observation.";
+        site_inventory(inventory::Query)->inventory::Listing,"inventory:read",Read,"Search and sort active sites and their shared Control groups. Use group_id to filter. Pass site_id to site_observation for a single site, or use site_daily for daily checks.";
+        site_daily(inventory::DailyQuery)->inventory::DailyPage,"inventory:read",Read,"Check daily publishing across active sites. Optionally filter by group_id. Follow next with after until null. Statuses may overlap. Use content:read and content:publish for warnings and exact links. Unknown or stale data must be rechecked before acting.";
         site_observation(inventory::Inspect)->insights::Observation,"inventory:read",Read,"Read site updates, latest live post, today's activity in the site zone, next schedule and error count. For next_schedule warnings and IDs include content:read and content:publish. Use schedule_list with attention_only for errors. Set details=true for more.";
         site_group_save(inventory::Change)->inventory::Groups,"inventory:manage",Change,"Organize active sites in shared Control groups without changing access. For creation use a new id and null expected. Otherwise pass the exact observed group as expected. A null group deletes it.";
         site_availability_list(availability::List)->availability::Listing,"sites:availability",Read,"List active, disabled and interrupted sites for explicit availability changes. An unfinished change must be resumed in its original direction.";

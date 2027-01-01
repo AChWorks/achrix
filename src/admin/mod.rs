@@ -69,6 +69,7 @@ struct Selection {
     content: Option<String>,
     theme: Option<String>,
     revision: Option<String>,
+    group_id: Option<String>,
     history_after: Option<String>,
     after: Option<String>,
     search: Option<String>,
@@ -222,9 +223,16 @@ async fn get_dispatch(
         return Err(laravel::abort(404));
     }
     let q: Selection = request.query().await?;
-    if let Some(action @ ("site-groups" | "site-observation")) = q.action.as_deref() {
+    if let Some(action @ ("site-groups" | "site-observation" | "site-daily")) = q.action.as_deref()
+    {
         let actor = auth.user().await?.ok_or_else(|| laravel::abort(401))?;
         sessions::renew_activity_only();
+        if request
+            .header(editorial::WORKSPACE_ACTOR)
+            .is_some_and(|key| key != accounts::site_actor_key(&actor))
+        {
+            return Err(laravel::abort(403));
+        }
         return inventory::get(&actor, action, &q).await;
     }
     if q.action.as_deref() == Some("switch-titles") {

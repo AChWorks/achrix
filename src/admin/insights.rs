@@ -19,6 +19,8 @@ use uuid::Uuid;
 pub(crate) struct Observation {
     site_id: String,
     observed_at: String,
+    local_day: String,
+    next_day_at: String,
     /// Site data was readable. This is not a public HTTP health check.
     available: bool,
     /// confirmed, unpublished, recovery or unknown. Independent of site reachability.
@@ -60,8 +62,12 @@ struct ControlRow {
     public_origin: String,
     public_base_path: String,
     observed_at: String,
+    local_day: String,
+    next_day_at: String,
     attention: i64,
     next_schedule_id: Option<String>,
+    queued: Option<i64>,
+    scheduled_today: Option<bool>,
     next_scheduled_at: Option<String>,
     publication_zone: String,
     connections: Option<i64>,
@@ -81,9 +87,108 @@ struct SiteRow {
     media_bytes: Option<String>,
 }
 
+/// An explicit network check uses the same per-site observations as the
+/// light inventory. Only this path inspects the remainder of the queue.
+#[derive(Serialize, JsonSchema)]
+pub(crate) struct Daily {
+    site_id: String,
+    public_url: String,
+    observation: Option<Observation>,
+    /// Overlapping facts in the site's publication zone.
+    statuses: Vec<Status>,
+    /// A future queued instant on this local day. Null during uncertain delivery.
+    scheduled_today: Option<bool>,
+    /// Number of queued posts with warnings, not the number of reasons.
+    /// Null if a full check is unavailable or not authorized.
+    warning_count: Option<usize>,
+    first_warning: Option<schedule::Warning>,
+}
+
+#[derive(Serialize, JsonSchema, Debug, PartialEq)]
+#[serde(rename_all = "snake_case")]
+enum Status {
+    Posted,
+    Scheduled,
+    /// No new live post today and no remaining post scheduled today.
+    Missing,
+    Warning,
+    Error,
+    Unknown,
+}
+
+struct Reading {
+    value: Observation,
+    scheduled_today: Option<bool>,
+    queue: Option<schedule::QueueReview>,
+}
+
+impl Reading {
+    fn statuses(&self) -> Vec<Status> {
+        let mut result = Vec::new();
+        if self.value.posted_today == Some(true) {
+            result.push(Status::Posted);
+        }
+        if self.scheduled_today == Some(true) {
+            result.push(Status::Scheduled);
+        } else if self.scheduled_today == Some(false) && self.value.posted_today == Some(false) {
+            result.push(Status::Missing);
+        }
+        if self.queue.as_ref().is_some_and(|q| q.warnings > 0) {
+            result.push(Status::Warning);
+        }
+        if self.value.attention.is_some_and(|n| n > 0) {
+            result.push(Status::Error);
+        }
+        if self.value.posted_today.is_none()
+            || self.scheduled_today.is_none()
+            || self.queue.as_ref().is_none_or(|q| q.uncertain)
+        {
+            result.push(Status::Unknown);
+        }
+        result
+    }
+}
+
+pub(super) async fn daily(actor: &Principal, site: Uuid, public_url: String) -> Result<Daily> {
+    let site_id = site.to_string();
+    match read(actor, site, false, true).await {
+        Ok(reading) => Ok(Daily {
+            site_id,
+            public_url,
+            statuses: reading.statuses(),
+            observation: Some(reading.value),
+            scheduled_today: reading.scheduled_today,
+            warning_count: reading.queue.as_ref().map(|r| r.warnings),
+            first_warning: reading.queue.and_then(|r| r.first_warning),
+        }),
+        Err(error) if error.status().is_server_error() || error.status().as_u16() == 404 => {
+            // Validate the catalog again before returning this page. A failed
+            // tenant read does not imply that the site needs another post.
+            eprintln!(
+                "Control daily observation unavailable: site={site} status={}",
+                error.status()
+            );
+            Ok(Daily {
+                site_id,
+                public_url,
+                statuses: vec![Status::Unknown],
+                observation: None,
+                scheduled_today: None,
+                warning_count: None,
+                first_warning: None,
+            })
+        }
+        Err(error) => Err(error),
+    }
+}
+
 // The caller admits the specific inventory operation for delegated clients.
 // Check current Control management and the enabled target at observation time.
 pub(crate) async fn observe(actor: &Principal, site: Uuid, details: bool) -> Result<Observation> {
+    Ok(read(actor, site, details, false).await?.value)
+}
+
+async fn read(actor: &Principal, site: Uuid, details: bool, daily: bool) -> Result<Reading> {
     accounts::authorize_management(actor, Scope::Control).await?;
     let site_id = site.to_string();
     let owner = Scope::Site(site).key();
@@ -91,6 +196,9 @@ pub(crate) async fn observe(actor: &Principal, site: Uuid, details: bool) -> Res
         db::connection("control")?,
         r#"SELECT s.public_origin,s.public_base_path,to_char(statement_timestamp() AT TIME ZONE 'UTC','YYYY-MM-DD"T"HH24:MI:SS.US"Z"') AS observed_at,
                s.publication_zone,
+               to_char(day.local_date,'YYYY-MM-DD') AS local_day,
+               to_char(((day.local_date+1)::timestamp AT TIME ZONE s.publication_zone) AT TIME ZONE 'UTC','YYYY-MM-DD"T"HH24:MI:SS"Z"') AS next_day_at,
+               d.queued, d.scheduled_today,
                q.id::text AS next_schedule_id,
                to_char(q.scheduled_at AT TIME ZONE 'UTC','YYYY-MM-DD"T"HH24:MI:SS"Z"') AS next_scheduled_at,
                (SELECT count(*) FROM scheduled_posts WHERE site_id=s.id AND state='attention') AS attention,
@@ -103,6 +211,15 @@ pub(crate) async fn observe(actor: &Principal, site: Uuid, details: bool) -> Res
                                         s.management_origin || rtrim(s.management_base_path,'/') || '/api')
                ) END AS connections
            FROM sites s
+           CROSS JOIN LATERAL (SELECT (statement_timestamp() AT TIME ZONE s.publication_zone)::date AS local_date) day
+           LEFT JOIN LATERAL (
+               SELECT count(*) FILTER (WHERE state='scheduled') AS queued,
+                      CASE WHEN bool_or(state='scheduled' AND scheduled_at>statement_timestamp()
+                                   AND (scheduled_at AT TIME ZONE s.publication_zone)::date=day.local_date) THEN true
+                           WHEN bool_or(state='processing' OR scheduled_at<=statement_timestamp()) THEN NULL
+                           ELSE false END AS scheduled_today
+               FROM scheduled_posts WHERE {daily} AND site_id=s.id AND state IN ('scheduled','processing')
+           ) d ON {daily}
            LEFT JOIN LATERAL (
                SELECT id,scheduled_at FROM scheduled_posts
                WHERE site_id=s.id AND state='scheduled' ORDER BY scheduled_at,id LIMIT 1
@@ -126,28 +243,38 @@ pub(crate) async fn observe(actor: &Principal, site: Uuid, details: bool) -> Res
         }
     };
     let id = control.next_schedule_id.clone();
-    let mut result = project(site_id, control, row, details);
-    if result.available
-        && let (Some(id), Some(at)) = (id, result.next_scheduled_at.as_deref())
-    {
-        result.next_schedule = match schedule::next_schedule(actor, site, &id, at).await {
-            Ok(next) => next,
-            Err(error) if error.status().as_u16() == 403 => {
-                // A grant can allow inventory only. Do not mask loss of that access.
-                super::inventory::authorize(actor, accounts::SiteCapability::ReadInventory).await?;
-                None
+    let scheduled_today = control.scheduled_today;
+    let expected_count = control.queued;
+    let mut value = project(site_id, control, row, details);
+    let mut queue = match (id, value.next_scheduled_at.as_deref()) {
+        (None, None) => Some(schedule::QueueReview::default()),
+        (Some(id), Some(at)) if value.available => {
+            match schedule::review_queue(actor, site, &id, at, expected_count).await {
+                Ok(review) => review,
+                Err(error) if error.status().as_u16() == 403 => {
+                    // A grant can allow inventory only. Do not mask loss of that access.
+                    super::inventory::authorize(actor, accounts::SiteCapability::ReadInventory)
+                        .await?;
+                    None
+                }
+                Err(error) if error.status().is_server_error() => {
+                    eprintln!(
+                        "Control inventory schedule unavailable: site={site} status={}",
+                        error.status()
+                    );
+                    None
+                }
+                Err(error) => return Err(error),
             }
-            Err(error) if error.status().is_server_error() => {
-                eprintln!(
-                    "Control inventory schedule unavailable: site={site} status={}",
-                    error.status()
-                );
-                None
-            }
-            Err(error) => return Err(error),
-        };
-    }
-    Ok(result)
+        }
+        _ => None,
+    };
+    value.next_schedule = queue.as_mut().and_then(|r| r.next.take());
+    Ok(Reading {
+        value,
+        scheduled_today,
+        queue,
+    })
 }
 
 async fn site_summary(
@@ -245,6 +372,8 @@ fn project(
     Observation {
         site_id,
         observed_at: control.observed_at,
+        local_day: control.local_day,
+        next_day_at: control.next_day_at,
         available,
         publication_state,
         last_publication,
@@ -269,12 +398,39 @@ mod tests {
             public_origin: "https://example.test".into(),
             public_base_path: "/".into(),
             observed_at: "2026-12-30T10:00:00Z".into(),
+            local_day: "2026-12-30".into(),
+            next_day_at: "2026-12-30T20:30:00Z".into(),
+            queued: None,
+            scheduled_today: None,
             attention: 2,
             next_schedule_id: Some(Uuid::new_v4().to_string()),
             next_scheduled_at: Some("2027-01-01T12:00:00Z".into()),
             publication_zone: "Asia/Tehran".into(),
             connections: Some(0),
         }
+    }
+
+    #[test]
+    fn daily_statuses_preserve_overlap_without_guessing_a_missing_post() {
+        let mut reading = Reading {
+            value: project(Uuid::new_v4().to_string(), control(), None, false),
+            scheduled_today: Some(false),
+            queue: None,
+        };
+        use Status::*;
+        assert_eq!(reading.statuses(), [Error, Unknown]);
+        reading.value.posted_today = Some(false);
+        reading.scheduled_today = None;
+        assert_eq!(reading.statuses(), [Error, Unknown]);
+        reading.value.attention = Some(0);
+        reading.queue = Some(schedule::QueueReview::default());
+        reading.scheduled_today = Some(false);
+        assert_eq!(reading.statuses(), [Missing]);
+        reading.scheduled_today = Some(true);
+        assert_eq!(reading.statuses(), [Scheduled]);
+        reading.value.posted_today = Some(true);
+        reading.queue.as_mut().unwrap().warnings = 2;
+        assert_eq!(reading.statuses(), [Posted, Scheduled, Warning]);
     }
 
     #[test]

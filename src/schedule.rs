@@ -326,33 +326,80 @@ pub(crate) struct NextSchedule {
     connection_warning: Option<String>,
 }
 
-pub(crate) async fn next_schedule(
+/// A single preflight link, even when the first risky post is not next.
+#[derive(Serialize, JsonSchema)]
+pub(crate) struct Warning {
+    pub(crate) publish_at: String,
+    #[serde(flatten)]
+    item: NextSchedule,
+}
+
+impl From<&Schedule> for NextSchedule {
+    fn from(item: &Schedule) -> Self {
+        Self {
+            schedule_id: item.schedule_id.clone(),
+            content_id: item.content_id.clone(),
+            revision_warning: item.revision_warning.clone(),
+            connection_warning: item.connection_warning.clone(),
+        }
+    }
+}
+
+#[derive(Default)]
+pub(crate) struct QueueReview {
+    pub(crate) next: Option<NextSchedule>,
+    pub(crate) warnings: usize,
+    pub(crate) first_warning: Option<Warning>,
+    pub(crate) uncertain: bool,
+}
+
+/// Ordinary observations inspect only the expected next UUID. The explicit
+/// daily view follows the same authorized schedule pages as an editor. Never
+/// report an all-clear when the observed queue changed while being read.
+pub(crate) async fn review_queue(
     actor: &Principal,
     site: Uuid,
     schedule_id: &str,
     publish_at: &str,
-) -> Result<Option<NextSchedule>> {
-    let page = List {
-        schedule_id: Some(schedule_id.to_owned()),
-        content_id: None,
-        after: None,
-        attention_only: None,
-        month: None,
+    expected_count: Option<i64>,
+) -> Result<Option<QueueReview>> {
+    let mut review = QueueReview::default();
+    let mut after = None;
+    let mut count = 0;
+    loop {
+        let page = List {
+            schedule_id: expected_count.is_none().then(|| schedule_id.to_owned()),
+            content_id: None,
+            after,
+            attention_only: None,
+            month: None,
+        }
+        .handle(actor, site)
+        .await?;
+        for item in page.items.iter().filter(|s| s.state == "scheduled") {
+            if count == 0 {
+                if item.schedule_id != schedule_id || item.publish_at != publish_at {
+                    return Ok(None);
+                }
+                review.next = Some(item.into());
+            }
+            count += 1;
+            if expected_count.is_some_and(|expected| count > expected) {
+                return Ok(None);
+            }
+            if item.revision_warning.is_some() || item.connection_warning.is_some() {
+                review.warnings += 1;
+                review.uncertain |= item.connection_warning.as_deref() == Some("check_unavailable");
+                review.first_warning.get_or_insert_with(|| Warning {
+                    publish_at: item.publish_at.clone(),
+                    item: item.into(),
+                });
+            }
+        }
+        let Some(cursor) = page.next else { break };
+        after = Some(cursor);
     }
-    .handle(actor, site)
-    .await?;
-    // Never attach a replacement, completed or cancelled job to an older sample.
-    Ok(page
-        .items
-        .into_iter()
-        .next()
-        .filter(|s| s.state == "scheduled" && s.publish_at == publish_at)
-        .map(|s| NextSchedule {
-            schedule_id: s.schedule_id,
-            content_id: s.content_id,
-            revision_warning: s.revision_warning,
-            connection_warning: s.connection_warning,
-        }))
+    Ok((count == expected_count.unwrap_or(1)).then_some(review))
 }
 
 impl List {

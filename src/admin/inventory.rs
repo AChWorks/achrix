@@ -196,6 +196,77 @@ pub(crate) async fn observe(actor: &Principal, q: Inspect) -> Result<insights::O
     insights::observe(actor, site, q.details).await
 }
 
+/// Explicit daily check. Leave ordinary inventory and the switcher catalog-only.
+#[derive(Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct DailyQuery {
+    /// A shared Control group, or omit for all active sites.
+    group_id: Option<String>,
+    /// Continue with the preceding page's next value.
+    after: Option<String>,
+}
+
+#[derive(Serialize, JsonSchema)]
+pub(crate) struct DailyPage {
+    items: Vec<insights::Daily>,
+    next: Option<String>,
+}
+
+#[derive(db::FromRow, PartialEq)]
+struct Target {
+    site_id: String,
+    public_url: String,
+}
+
+const DAILY_PAGE_SIZE: usize = 20;
+
+impl DailyQuery {
+    async fn targets(&self) -> Result<Vec<Target>> {
+        let limit = (DAILY_PAGE_SIZE + 1) as i64;
+        let group = self.group_id.as_deref();
+        let after = self.after.as_deref();
+        let conn = db::connection("control")?;
+        if let Some(key) = group
+            && db::query!(
+                conn,
+                "SELECT EXISTS(SELECT 1 FROM site_groups WHERE id={key}::uuid)"
+            )
+            .scalar::<bool>()
+            .await?
+                != Some(true)
+        {
+            return Err(laravel::abort(404));
+        }
+        // Keyset paging, including for groups spanning many inventory pages.
+        db::query!(conn, "SELECT s.id::text AS site_id, s.public_origin || s.public_base_path AS public_url
+             FROM sites s WHERE s.enabled AND ({after}::uuid IS NULL OR s.id>{after}::uuid)
+             AND ({group}::uuid IS NULL OR EXISTS (
+                 SELECT 1 FROM site_group_members m WHERE m.site_id=s.id AND m.group_id={group}::uuid))
+             ORDER BY s.id LIMIT {limit}").select_as().await
+    }
+}
+
+pub(crate) async fn daily(actor: &Principal, mut query: DailyQuery) -> Result<DailyPage> {
+    authorize(actor, SiteCapability::ReadInventory).await?;
+    query.group_id = query.group_id.as_deref().map(id).transpose()?;
+    query.after = query.after.as_deref().map(id).transpose()?;
+    let targets = query.targets().await?;
+    let mut items = Vec::new();
+    for target in targets.iter().take(DAILY_PAGE_SIZE) {
+        let site = parse_id(&target.site_id)?;
+        items.push(insights::daily(actor, site, target.public_url.clone()).await?);
+    }
+    // An observation can span several tenant reads. Never deliver a page
+    // from a grant that was revoked or a set that changed during the check.
+    authorize(actor, SiteCapability::ReadInventory).await?;
+    if query.targets().await? != targets {
+        return Err(laravel::abort(409));
+    }
+    let next =
+        (targets.len() > DAILY_PAGE_SIZE).then(|| targets[DAILY_PAGE_SIZE - 1].site_id.clone());
+    Ok(DailyPage { items, next })
+}
+
 impl Change {
     fn normalize(&mut self) -> Result<()> {
         self.id = id(&self.id)?;
@@ -275,6 +346,18 @@ pub(super) fn private(value: impl Serialize) -> Response {
         .with_header("cache-control", "private, no-store")
 }
 pub(super) async fn get(actor: &Principal, action: &str, q: &Selection) -> Result<Response> {
+    if action == "site-daily" {
+        return Ok(private(
+            daily(
+                actor,
+                DailyQuery {
+                    group_id: q.group_id.clone(),
+                    after: q.after.clone(),
+                },
+            )
+            .await?,
+        ));
+    }
     if action == "site-groups" {
         authorize(actor, SiteCapability::ReadInventory).await?;
         return Ok(private(groups(&db::connection("control")?, false).await?));
