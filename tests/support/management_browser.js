@@ -720,7 +720,10 @@ async function checkPublicSettingsBrowser(page) {
     await link("Review publication").click();
     await page.getByRole("heading",{name:"Other changes",exact:true}).waitFor();
     check(await page.getByText("Browser public settings",{exact:true}).count()>0,"Review presents the selected settings difference");
+    check(!(await page.locator(".admin-changes").innerText()).includes("No pending content changes."),"Settings changes appear in the main review");
+    await page.getByText("Changes to categories and tags have their own publication review.",{exact:true}).waitFor();
     await page.getByRole("button",{name:/^(Publish now|Update now|Publish all reviewed changes)$/}).click();
+    await page.locator("dialog[open]").getByText(/Public site settings/).waitFor();
     await page.locator("dialog[open] .admin-primary").click();
     await status("Generation activation confirmed.");
     await link("Settings").click();
@@ -730,6 +733,7 @@ async function checkPublicSettingsBrowser(page) {
     await status("Publication intent saved.");
     await link("Review publication").click();
     await page.getByRole("button",{name:/^(Publish now|Update now|Publish all reviewed changes)$/}).click();
+    await page.locator("dialog[open]").getByText(/Public site settings/).waitFor();
     await page.locator("dialog[open] .admin-primary").click();
     await status("Generation activation confirmed.");
     await link("Settings").click();
