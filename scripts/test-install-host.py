@@ -2512,6 +2512,31 @@ class RefreshActivationTests(unittest.TestCase):
         self.assert_previous()
         self.assertEqual(self.restarts, 0)
 
+    def test_interrupted_domain_rollback_checks_only_surviving_certificates(self):
+        previous_domains = {"old.test": {"certificate": ["old", "key"]}}
+        self.previous["domains"] = previous_domains
+        record = self.state["direct_activation"]
+        record["previous"]["domains"] = previous_domains
+        record.update(phase="rollback-required", rollback_restart_required=True,
+                      domains={**previous_domains, "new.test": {"certificate": ["new", "key"]}})
+        self.state.update(pending_domain={"domain": "new.test"},
+                          native_binding_preview=installer.domain_bindings("first.test"),
+                          direct_certificates={"first.test": ["first", "key"]})
+        self.include.write_text(record["configuration"])
+        installer.atomic_json(self.path, self.state)
+        invalid = {"first.test", "old.test", "new.test"}
+        with patch.object(installer, "verified_direct_certificate", side_effect=lambda name, pair: name not in invalid):
+            for name in ("first.test", "old.test"):
+                with self.assertRaisesRegex(installer.InstallError, name):
+                    self.apply()
+                self.assertEqual(self.restarts, 0)
+                self.state = json.loads(self.path.read_text())
+                self.assertEqual(self.state["direct_activation"]["phase"], "rollback-required")
+                invalid.remove(name)
+            self.assertEqual(self.apply()["state"], "previous-profile-restored")
+        self.assert_previous()
+        self.assertEqual(self.restarts, 1)
+
     def test_external_restart_during_partial_publication_restores_previous_live_config(self):
         self.include.write_text(self.candidate["configuration"])
         self.invocation = "external"

@@ -1925,6 +1925,10 @@ def rollback_direct_activation(state, state_path):
                 "The reviewed prior Nginx configuration was not restored")
     if requested:
         if record["prior_active"] == "active":
+            if previous is not None and state.get("pending_domain"):
+                # Recovery reloads only the predecessor. A failed new lineage
+                # must never prevent restoration of the surviving hosts.
+                verify_retained_certificates(state, previous.get("domains", {}))
             execute(["systemctl", "restart", record["unit"]])
             require(ingress.native_service_state(record["unit"])["active"] == "active",
                     "Prior active native service was not restored")
