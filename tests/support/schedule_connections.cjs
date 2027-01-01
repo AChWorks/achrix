@@ -2,6 +2,7 @@
 // The clock and database belong exclusively to check-postgres.sh.
 const {randomUUID,createHash}=require('node:crypto')
 const sql=require('./connection_sql.cjs')
+const {panel}=require('./daily_connections.cjs')
 const assert=require('node:assert/strict')
 const {setTimeout:pause}=require('node:timers/promises')
 
@@ -29,11 +30,35 @@ async function due(id,state='confirmed'){
   assert.fail('Schedule did not reach '+state)
 }
 
-module.exports=async({call,http,request,argsFor,network,draft,admin,site_id,page,base,selected,client,client_id,connect})=>{
+module.exports=async({call,http,request,argsFor,network,draft,admin,site_id,page,base,selected,client,client_id,connect,mcpClient})=>{
+  const localDay=(instant,timeZone)=>new Intl.DateTimeFormat('sv-SE',{timeZone}).format(new Date(instant))
+  const daily=async check=>{
+    const response=await request('site_daily',{})
+    assert.equal(response.status,200)
+    const result=await client.callTool({name:'site_daily',arguments:{}})
+    assert.ok(!result.isError)
+    for(const data of [await response.json(),result.structuredContent]){
+      assert.equal(data.next,null)
+      assert.equal(data.items.length,1)
+      const item=data.items[0],info=item.observation
+      assert.equal(item.site_id,site_id)
+      assert.equal(info.site_id,site_id)
+      assert.equal(info.local_day,localDay(info.observed_at,info.publication_zone))
+      assert.ok(Date.parse(info.next_day_at)>Date.parse(info.observed_at))
+      assert.equal(localDay(Date.parse(info.next_day_at)-1,info.publication_zone),info.local_day)
+      assert.notEqual(localDay(info.next_day_at,info.publication_zone),info.local_day)
+      assert.equal(item.statuses.includes('posted'),info.posted_today)
+      assert.equal(item.statuses.includes('scheduled'),item.scheduled_today)
+      assert.equal(item.statuses.includes('missing'),!info.posted_today&&!item.scheduled_today)
+      check(item,info)
+    }
+  }
   const observe=async()=>{
     const response=await request('site_observation',{site_id})
     assert.equal(response.status,200)
     const info=await response.json()
+    assert.equal(info.local_day,localDay(info.observed_at,info.publication_zone))
+    assert.ok(Date.parse(info.next_day_at)>Date.parse(info.observed_at))
     const mcp=await client.callTool({name:'site_observation',arguments:{site_id}})
     assert.ok(!mcp.isError)
     for(const key of ['last_post_at','last_post_on','next_scheduled_at','next_schedule','attention','publication_zone']){
@@ -76,22 +101,57 @@ module.exports=async({call,http,request,argsFor,network,draft,admin,site_id,page
     assert.equal(info.publication_zone,'Asia/Tehran')
     assert.deepEqual(info.next_schedule,{content_id:first.content_id,schedule_id:first.schedule_id,
       revision_warning:null,connection_warning:'renewal_needed'})
+    const redacted=data=>{
+      const item=data.items[0]
+      assert.equal(item.observation.next_scheduled_at,first.publish_at)
+      assert.equal(item.observation.next_schedule,null)
+      assert.equal(item.first_warning,null)
+      assert.equal(item.warning_count,null)
+      assert.ok(!item.statuses.includes('warning'))
+      const raw=JSON.stringify(data)
+      for(const value of [first.content_id,first.schedule_id,first.revision_id,first.connection_warning]){
+        assert.ok(!raw.includes(value))
+      }
+    }
+    const revoke=async token=>{
+      const revoked=await fetch(base+'/oauth/revoke',{method:'POST',body:new URLSearchParams({client_id,token})})
+      assert.equal(revoked.status,200)
+    }
+    const readOnly=await connect('mcp',false,'inventory:read')
+    const restricted=await mcpClient(readOnly)
+    try{
+      await restricted.listTools()
+      const result=await restricted.callTool({name:'site_daily',arguments:{}})
+      assert.ok(!result.isError)
+      redacted(result.structuredContent)
+    }finally{await restricted.close();await revoke(readOnly)}
     for(const scope of ['inventory:read','content:read inventory:read','content:publish inventory:read']){
       const token=await connect('api',false,scope)
       try{
         const res=await request('site_observation',{site_id,details:true},token)
         assert.equal(res.status,200)
         const limited=await res.json()
+        const summary=await request('site_daily',{},token)
+        assert.equal(summary.status,200)
+        redacted(await summary.json())
         assert.equal(limited.next_scheduled_at,first.publish_at)
         assert.equal(limited.next_schedule,null)
         for(const id of [first.content_id,first.schedule_id,first.revision_id]){
           assert.ok(!JSON.stringify(limited).includes(id))
         }
       }finally{
-        const revoked=await fetch(base+'/oauth/revoke',{method:'POST',body:new URLSearchParams({client_id,token})})
-        assert.equal(revoked.status,200)
+        await revoke(token)
+        assert.equal((await request('site_daily',{},token)).status,401)
       }
     }
+    const reviewer=await connect('api',false,'content:read content:publish inventory:read')
+    try{
+      const response=await request('site_daily',{},reviewer)
+      assert.equal(response.status,200)
+      const [item]=(await response.json()).items
+      assert.deepEqual(item.first_warning,{...info.next_schedule,publish_at:first.publish_at})
+      assert.equal(item.warning_count,1)
+    }finally{await revoke(reviewer)}
     await page.goto(base+'?view=overview&lang=en'+selected)
   }
   assert.equal(first.publish_at,year+'-04-15T09:30:00Z')
@@ -146,7 +206,58 @@ module.exports=async({call,http,request,argsFor,network,draft,admin,site_id,page
       await page.keyboard.press('Escape')
     }
     await page.goto(base+'?view=overview&lang=en'+selected)
-    console.log('PASS: scoped schedule warnings and exact site/post navigation, FA and EN')
+    // At 18:00 in the chosen zone the clean session job is 6–18 hours
+    // away. The later delegated job has two warnings on just one Post.
+    const clock=new Date()
+    const today=clock.getUTCHours()<12?'UTC':'Etc/GMT+12'
+    let currentZone=today
+    await http('schedule_timezone',zone('Asia/Tehran',today))
+    try{
+      const clean=await admin('schedule/schedule_save',{...await make(),time_zone:today,local_time:clock.toISOString().slice(0,10)+'T18:00'})
+      try{
+        const earliest=await observe()
+        assert.deepEqual(earliest.next_schedule,{content_id:clean.content_id,schedule_id:clean.schedule_id,
+          revision_warning:null,connection_warning:null})
+        await daily((item,observation)=>{
+          assert.equal(observation.publication_zone,today)
+          assert.deepEqual(observation.next_schedule,earliest.next_schedule)
+          assert.equal(item.scheduled_today,true)
+          assert.ok(item.statuses.includes('warning'))
+          assert.equal(item.warning_count,1)
+          assert.deepEqual(item.first_warning,{...info.next_schedule,publish_at:stale.publish_at})
+        })
+        for(const [lang,width] of [['fa',390],['en',1366]]){
+          await page.setViewportSize({width,height:820})
+          await panel(page,lang)
+          const filter=page.locator('select[name=daily-status]')
+          const row=page.locator('article[data-site="'+site_id+'"]')
+          await filter.selectOption('scheduled')
+          await row.locator('a[href*="schedules='+clean.schedule_id+'"]').waitFor()
+          await filter.selectOption('warning')
+          const warning=row.locator('a[data-warning="'+stale.schedule_id+'"]')
+          const url=new URL(await warning.getAttribute('href'),base)
+          assert.equal(url.searchParams.get('site'),site_id)
+          assert.equal(url.searchParams.get('content'),stale.content_id)
+          assert.equal(url.searchParams.get('schedules'),stale.schedule_id)
+          assert.ok(await page.evaluate(()=>document.documentElement.scrollWidth<=innerWidth+1))
+          await warning.click()
+          await page.locator('dialog[open]').getByText(lang==='fa'?/پیش از انتشار، اتصال باید تمدید شود/:/connection needs renewal/).first().waitFor()
+          await page.keyboard.press('Escape')
+        }
+        // The same instant usually lands tomorrow on the opposite
+        // side of midnight. Use the server sample if the day just changed.
+        const other=today==='UTC'?'Etc/GMT+12':'UTC'
+        await http('schedule_timezone',zone(today,other))
+        currentZone=other
+        await daily((item,observation)=>{
+          assert.equal(observation.publication_zone,other)
+          assert.equal(observation.next_scheduled_at,clean.publish_at)
+          assert.equal(item.scheduled_today,localDay(clean.publish_at,other)===observation.local_day)
+        })
+      }finally{await http('schedule_cancel',action(clean))}
+    }finally{await http('schedule_timezone',zone(currentZone,'Asia/Tehran'))}
+    await page.goto(base+'?view=overview&lang=en'+selected)
+    console.log('PASS: scoped schedule warnings, later queued warning after a clean job and exact site/post navigation, FA and EN')
   }
   const run=await call('schedule_save',await make())
   const now=await http('schedule_save',await make())
@@ -169,8 +280,16 @@ module.exports=async({call,http,request,argsFor,network,draft,admin,site_id,page
   assert.equal(filtered.items.find(s=>s.schedule_id===blocked.schedule_id).error,'route_already_owned')
   if(network){
     await page.setViewportSize({width:390,height:844})
-    await page.goto(base+'?view=sites&lang=fa')
-    const link=page.locator('a[href*="schedules=attention"]').first()
+    await daily((item,info)=>{
+      assert.equal(info.attention,1)
+      assert.ok(item.statuses.includes('error'))
+      assert.ok(item.statuses.includes('warning'))
+      assert.equal(item.warning_count,2)
+      assert.equal(item.scheduled_today,false)
+    })
+    await panel(page,'fa')
+    await page.locator('select[name=daily-status]').selectOption('error')
+    const link=page.locator('article[data-site="'+site_id+'"] a[href*="schedules=attention"]')
     await link.waitFor()
     assert.equal(new URL(await link.getAttribute('href'),base).searchParams.get('site'),site_id)
     await link.click()
@@ -196,7 +315,6 @@ module.exports=async({call,http,request,argsFor,network,draft,admin,site_id,page
   assert.equal((await read(stale)).error,'schedule_conflict')
   assert.equal((await call('schedule_cancel',action(stale))).state,'cancelled')
   const published=await read(run)
-  const localDay=(instant,timeZone)=>new Intl.DateTimeFormat('sv-SE',{timeZone}).format(new Date(instant))
   const stamp=html=>html.match(/<time datetime="([^"]+)">([^<]+)<\/time>/)
   const [,instant,day]=stamp(live(published))
   assert.equal(day,localDay(instant,localZone))
@@ -210,6 +328,14 @@ module.exports=async({call,http,request,argsFor,network,draft,admin,site_id,page
     assert.equal(fresh.last_post_at,instant)
     assert.equal(fresh.last_post_on,day)
     assert.equal(fresh.posted_today,day===localDay(new Date(fresh.observed_at),localZone))
+    await daily((item,info)=>{
+      assert.equal(info.publication_zone,localZone)
+      assert.equal(info.last_post_at,instant)
+      assert.equal(info.last_post_on,day)
+      assert.equal(info.posted_today,day===info.local_day)
+      assert.equal(item.warning_count,0)
+      assert.ok(!item.statuses.includes('error'))
+    })
     const pageDraft=await make('page')
     const target={content_id:pageDraft.content_id,revision_id:pageDraft.revision_id}
     const result=await call('content_publish',{...target,conditions:await http('content_publish_review',target),operation_id:randomUUID()})
@@ -231,6 +357,13 @@ module.exports=async({call,http,request,argsFor,network,draft,admin,site_id,page
     assert.equal(changed.last_post_at,instant)
     assert.equal(changed.last_post_on,day)
     assert.equal(changed.posted_today,localDay(new Date(instant),original)===localDay(new Date(changed.observed_at),original))
+    await daily((item,info)=>{
+      assert.equal(info.publication_zone,original)
+      assert.equal(info.last_post_at,instant)
+      assert.equal(info.last_post_on,day)
+      assert.equal(info.posted_today,localDay(instant,original)===info.local_day)
+      assert.equal(item.scheduled_today,false)
+    })
   }
   assert.equal(row(),[day,day,instant].join('|'))
   console.log('PASS: scheduled local publication day and exact UTC instant survive zone change and explicit update')

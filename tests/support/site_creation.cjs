@@ -201,7 +201,7 @@ module.exports=async({client,request,site_id,page,connect})=>{
   assert.equal(original(),before)
   console.log('PASS: first publication on nested public path with built-in Theme and separate authorization')
   console.log('PASS: Control enrollment on shared DB with private Media, lost committed response, reload, exact retry and unchanged sibling')
-  return {source:first.site_id,target:second.site_id}
+  return {source:first.site_id,target:second.site_id,firstPost:content}
 }
 
 module.exports.revokeWhileWaiting=revokeWhileWaiting

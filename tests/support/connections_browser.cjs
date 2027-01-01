@@ -152,6 +152,7 @@ async function test(browser,network){
   const client=await mcpClient(mcp)
   try{
     const {tools}=await client.listTools()
+    assert.equal(tools.length,Object.keys(spec.paths).length)
     assert.deepEqual(tools.map(t=>t.name).sort(),Object.keys(paths).sort())
     // Validate both catalogs, including nested map values and schema definitions.
     for(const catalog of [spec,tools]){
@@ -191,10 +192,20 @@ async function test(browser,network){
     assert.deepEqual(catalog,await (await request('connection_capabilities',{})).json())
     assert.equal(catalog.network,network)
     assert.deepEqual([...catalog.scopes].sort(),full.split(' ').sort())
+    assert.deepEqual([...catalog.operations].sort(),Object.keys(paths).sort())
     assert.ok(catalog.operations.includes('theme_publish'))
     console.log('PASS: MCP tool effects, OpenAPI scopes and connection capabilities')
     if(network){
       assert.ok(paths.sites_list)
+      const daily=tools.find(t=>t.name==='site_daily')
+      const operation=spec.paths[paths.site_daily].post
+      const keys=schema=>Object.keys(schema.properties).sort()
+      assert.deepEqual(keys(daily.inputSchema),['after','group_id'])
+      assert.deepEqual(keys(operation.requestBody.content['application/json'].schema),keys(daily.inputSchema))
+      assert.deepEqual(keys(operation.responses[200].content['application/json'].schema),['items','next'])
+      assert.equal(daily.annotations.readOnlyHint,true)
+      assert.equal(daily.annotations.destructiveHint,false)
+      assert.equal(daily.annotations.openWorldHint,false)
       assert.equal(hints('site_availability_review').readOnlyHint,true)
       assert.equal(hints('site_availability_apply').destructiveHint,true)
       assert.equal(hints('site_availability_apply').openWorldHint,true)
@@ -224,7 +235,7 @@ async function test(browser,network){
       })
       assert.ok(invalid.isError)
     }else{
-      for(const name of ['sites_list','site_inventory','site_observation','site_group_save','site_create_options','site_create_review','site_create','site_availability_list','site_availability_review','site_availability_apply','theme_copy','public_settings_reuse_review']){
+      for(const name of ['sites_list','site_inventory','site_observation','site_daily','site_group_save','site_create_options','site_create_review','site_create','site_availability_list','site_availability_review','site_availability_apply','theme_copy','public_settings_reuse_review']){
         assert.equal(paths[name],undefined)
         assert.ok(!catalog.operations.includes(name))
         const direct=await fetch(base+'/api/'+name,{method:'POST',headers:{authorization:'Bearer '+api,'content-type':'application/json'},body:'{}'})
@@ -463,7 +474,7 @@ async function test(browser,network){
     await require('./magazine.cjs')({call,http,draft,source,mediaProbe})
     await require('./p3_admin.cjs')({page,base,selected,network,call,http,request,argsFor,client,paths})
     await require('./p3_remote.cjs')({network,call,http,request,argsFor,client,callback})
-    afterDisconnect=await require('./schedule_connections.cjs')({call,http,request,argsFor,network,draft,admin,site_id,page,base,selected,client,client_id,connect})
+    afterDisconnect=await require('./schedule_connections.cjs')({call,http,request,argsFor,network,draft,admin,site_id,page,base,selected,client,client_id,connect,mcpClient})
     console.log('PASS: TypeScript MCP and HTTP/OpenAPI draft, replay, lookup isolation, exact head and search')
   }finally{await client.close()}
   await page.goto(network?base+'?view=settings':base)
@@ -562,6 +573,7 @@ async function test(browser,network){
       const scoped={client,request:(name,input,grant=token)=>request(name,input,grant),site_id,page,connect}
       await require('./control_inventory.cjs').onboarding(scoped)
       const sites=await require('./site_creation.cjs')(scoped)
+      await require('./daily_connections.cjs')({...scoped,...sites,mcpClient})
       await require('./site_reuse.cjs')({...scoped,...sites,mcpClient})
       await require('./site_availability.cjs')({...scoped,...sites,mcpClient,request})
     }finally{await client.close()}
@@ -577,4 +589,4 @@ async function main(){
   const browser=await chromium.launch({args})
   try{await test(browser,true);if(!themes)await test(browser,false)}finally{await browser.close()}
 }
-main().catch(e=>{console.error(e.name, e.stack.split('\n').filter(l=>/three_themes|site_availability|site_reuse|site_creation|control_inventory|smart_media|chat_files|cimd|p3_|connections_browser|taxonomy_panel|taxonomy_connections|editorial_collaboration|editorial_bulk|editorial_connections|schedule_panel|schedule_connections|refresh.cjs/.test(l)).map(l=>l.split('/').pop()),String(e.message).split('\n')[0].replace(/\?.*/,'').replace(/\/p\/[a-f0-9]{64}/g,'/p/[private]').slice(0,130));process.exitCode=1})
+main().catch(e=>{console.error(e.name, e.stack.split('\n').filter(l=>/three_themes|site_availability|site_reuse|site_creation|control_inventory|daily_connections|smart_media|chat_files|cimd|p3_|connections_browser|taxonomy_panel|taxonomy_connections|editorial_collaboration|editorial_bulk|editorial_connections|schedule_panel|schedule_connections|refresh.cjs/.test(l)).map(l=>l.split('/').pop()),String(e.message).split('\n')[0].replace(/\?.*/,'').replace(/\/p\/[a-f0-9]{64}/g,'/p/[private]').slice(0,130));process.exitCode=1})

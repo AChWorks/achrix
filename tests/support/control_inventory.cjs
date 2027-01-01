@@ -5,7 +5,7 @@ const {randomUUID}=require('node:crypto')
 
 const permissions={
   site_availability_list:'sites:availability',site_availability_review:'sites:availability',site_availability_apply:'sites:availability',
-  site_inventory:'inventory:read',site_observation:'inventory:read',site_group_save:'inventory:manage',
+  site_inventory:'inventory:read',site_observation:'inventory:read',site_daily:'inventory:read',site_group_save:'inventory:manage',
   site_create_options:'sites:create',site_create_review:'sites:create',site_create:'sites:create'
 }
 const proposal=site_id=>({site_id,public_url:'https://public.example.org/',management_url:'https://admin.example.org/',preview_url:null})
@@ -37,6 +37,7 @@ module.exports=async({client,request,site_id,paths,spec,hints})=>{
     assert.equal(effect.destructiveHint,false)
     assert.equal(effect.openWorldHint,false)
   }
+  assert.equal((await request('site_daily',{site_id})).status,400)
   const first=create(site_id),second=create(site_id)
   await http('site_group_save',first)
   const both=await call('site_group_save',second)
@@ -58,6 +59,8 @@ module.exports=async({client,request,site_id,paths,spec,hints})=>{
   try{
     const inactive=await http('site_inventory',{})
     assert.deepEqual(inactive.sites,[])
+    assert.deepEqual(await http('site_daily',{}),{items:[],next:null})
+    assert.deepEqual(await call('site_daily',{group_id:first.id}),{items:[],next:null})
     const visible=inactive.groups.find(g=>g.id===first.id)
     assert.deepEqual(visible,{...first.group,site_ids:[]})
     const next={...visible,name:renamed.name}
@@ -128,7 +131,7 @@ module.exports.narrow=async({request,site_id,scope,token,grants,legacy=false})=>
   if(!legacy&&!scope.startsWith('inventory:')&&!scope.startsWith('sites:'))return
   assert.equal((await request('site_availability_list',{},token)).status,allowed('site_availability_list')?200:403)
   const change=create(site_id)
-  for(const [name,input] of [['site_inventory',{}],['site_observation',{site_id}],['site_group_save',change]]){
+  for(const [name,input] of [['site_inventory',{}],['site_observation',{site_id}],['site_daily',{}],['site_group_save',change]]){
     assert.equal((await request(name,input,token)).status,allowed(name)?200:403,name)
   }
   if(allowed('site_group_save')){
@@ -155,6 +158,9 @@ module.exports.onboarding=async({client,request})=>{
   const grants=await read('connection_capabilities')
   assert.deepEqual(grants.scopes,['sites:create'])
   assert.deepEqual(grants.operations.sort(),['connection_capabilities','site_create','site_create_options','site_create_review','sites_list'])
+  const denied=await client.callTool({name:'site_daily',arguments:{}})
+  assert.ok(denied.isError)
+  assert.match(denied.content[0].text,/insufficient_scope/)
   const {targets}=await read('site_create_options')
   assert.ok(targets.length)
   const input=proposal(targets[0].site_id)
