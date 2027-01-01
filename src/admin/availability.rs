@@ -47,7 +47,9 @@ impl Status {
 #[derive(Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct Review {
+    /// Site UUID from site_availability_list, including disabled sites.
     site_id: String,
+    /// True to reactivate, false to disable. Match pending_enabled if present.
     enabled: bool,
 }
 #[derive(Serialize, JsonSchema)]
@@ -63,9 +65,13 @@ pub(crate) struct Plan {
 #[derive(Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct Apply {
+    /// Exact site UUID from the reviewed plan.
     site_id: String,
+    /// Reviewed target state from the plan's top-level enabled field.
     enabled: bool,
+    /// Exact digest from site_availability_review. Retry the same request on uncertainty.
     review_digest: String,
+    /// Set true after reviewing delivery and scheduled post impact.
     confirm: bool,
 }
 #[derive(Serialize, JsonSchema)]

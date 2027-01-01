@@ -30,7 +30,9 @@ pub(crate) struct Updated {
 #[derive(JsonSchema, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct MediaList {
+    /// Continue with next from media_list. Omit for the first page.
     after: Option<String>,
+    /// Positive page size. Defaults to 25.
     size: Option<i64>,
 }
 impl MediaList {
@@ -48,8 +50,11 @@ impl MediaList {
 #[derive(JsonSchema, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct MediaHistory {
+    /// Media item UUID from media_list or an upload.
     media_id: String,
+    /// Continue with versions.next for this Media item.
     after: Option<String>,
+    /// Positive page size. Defaults to 25.
     size: Option<i64>,
 }
 impl MediaHistory {
@@ -68,10 +73,15 @@ impl MediaHistory {
 #[derive(JsonSchema, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct MediaUpload {
+    /// New UUID for a new item or the existing item's UUID to add a version.
     media_id: String,
+    /// Fresh UUID for this original. Keep the ID, bytes and filename on retry.
     source_id: String,
+    /// For replacement, copy head_revision from media_history. Omit for a new item.
     expected_head: Option<String>,
+    /// Display name including the image extension. The server corrects mismatched extensions.
     filename: String,
+    /// Standard base64 of the original image bytes without a data URL prefix.
     base64: String,
 }
 impl MediaUpload {
@@ -94,7 +104,9 @@ impl MediaUpload {
 #[derive(JsonSchema, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct MediaPrepare {
+    /// Media item UUID from media_list or an upload.
     media_id: String,
+    /// Exact source UUID for this item from media_history or an upload.
     source_id: String,
 }
 impl MediaPrepare {
@@ -106,7 +118,9 @@ impl MediaPrepare {
 #[derive(JsonSchema, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct MediaRegenerate {
+    /// Media item UUID from media_list or an upload.
     media_id: String,
+    /// Exact source UUID for this item from media_history or an upload.
     source_id: String,
 }
 impl MediaRegenerate {
@@ -117,7 +131,9 @@ impl MediaRegenerate {
 #[derive(JsonSchema, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct MediaReceipt {
+    /// Item UUID used in the upload request.
     media_id: String,
+    /// Source UUID from that upload. Check before resending the file.
     source_id: String,
 }
 impl MediaReceipt {
@@ -132,9 +148,13 @@ impl MediaReceipt {
 #[derive(JsonSchema, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct MediaUsages {
+    /// Media item UUID from media_list or an upload.
     media_id: String,
+    /// Exact source UUID for this item from media_history or an upload.
     source_id: String,
+    /// Continue with next from media_usages for this source.
     after: Option<String>,
+    /// Positive page size. Defaults to 25.
     size: Option<i64>,
 }
 impl MediaUsages {
@@ -162,10 +182,15 @@ impl media::UpdateUsages {
 #[derive(JsonSchema, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct ThemeView {
+    /// Saved Theme UUID from themes.items. Omit for the built-in source.
     theme_id: Option<String>,
+    /// Exact revision UUID of the specified Theme. Omit to read its current head.
     revision_id: Option<String>,
+    /// Continue the Theme library with themes.next.
     after: Option<String>,
+    /// Continue revision history with history.next for the same theme_id.
     history_after: Option<String>,
+    /// Positive page size for both the library and history. Defaults to 25.
     size: Option<i64>,
 }
 impl ThemeView {
@@ -206,7 +231,9 @@ impl themes::Save {
 #[derive(JsonSchema, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct ThemeAsset {
+    /// Relative path under assets/ with a matching extension, such as assets/logo.png.
     path: String,
+    /// Standard base64 of the asset bytes without a data URL prefix.
     base64: String,
 }
 impl ThemeAsset {
@@ -223,7 +250,9 @@ impl ThemeAsset {
 #[derive(JsonSchema, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct ThemeReceipt {
+    /// Destination Theme UUID from the draft request.
     theme_id: String,
+    /// Exact revision UUID submitted for that draft.
     revision_id: String,
 }
 impl ThemeReceipt {
@@ -244,7 +273,9 @@ impl preview::Issue {
 #[derive(JsonSchema, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct ContentReview {
+    /// Post or page UUID from content_list or a saved draft.
     content_id: String,
+    /// Current head revision UUID of that post or page.
     revision_id: String,
 }
 impl ContentReview {
@@ -256,9 +287,13 @@ impl ContentReview {
 #[derive(JsonSchema, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct PublishContent {
+    /// Post or page UUID used for content_publish_review.
     content_id: String,
+    /// Same head revision UUID supplied for review.
     revision_id: String,
+    /// Fresh UUID for this publication. Reuse it with identical inputs after an uncertain response.
     operation_id: String,
+    /// Complete response from content_publish_review for these exact IDs.
     conditions: publication::Preconditions,
 }
 impl PublishContent {
@@ -278,6 +313,7 @@ impl PublishContent {
 #[derive(JsonSchema, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct ContentStatus {
+    /// Operation UUID sent to content_publish on this connection.
     operation_id: String,
 }
 impl ContentStatus {
@@ -297,6 +333,7 @@ impl ContentStatus {
 #[derive(JsonSchema, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct ThemeReview {
+    /// Exact saved revision UUID from theme_view or the string builtin.
     revision_id: String,
 }
 impl ThemeReview {
@@ -308,8 +345,11 @@ impl ThemeReview {
 #[derive(JsonSchema, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct PublishTheme {
+    /// Same revision UUID or builtin value supplied for review.
     revision_id: String,
+    /// Fresh UUID for this publication. Reuse it with identical inputs after an uncertain response.
     operation_id: String,
+    /// Copy conditions from theme_publish_review after checking the Theme and external resources.
     conditions: publication::Preconditions,
 }
 impl PublishTheme {
@@ -329,6 +369,7 @@ impl PublishTheme {
 #[derive(JsonSchema, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct ThemeStatus {
+    /// Operation UUID sent to theme_publish on this connection.
     operation_id: String,
 }
 impl ThemeStatus {

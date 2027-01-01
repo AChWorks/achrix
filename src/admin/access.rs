@@ -120,10 +120,12 @@ impl Created {
 struct NewCredential {
     /// New UUID per intended creation. Keep it for reconciliation.
     creation_id: String,
+    /// Nonempty sign-in name unique in the target credential store.
     login: String,
     /// At least 12 characters, within the configured hash input capacity.
     #[schemars(extend("writeOnly" = true))]
     password: String,
+    /// Repeat the new password exactly.
     #[schemars(extend("writeOnly" = true))]
     password_confirmation: String,
 }
@@ -144,7 +146,9 @@ impl NewCredential {
 #[derive(Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct CreateLocal {
+    /// New login details. Retry with the same creation ID and credentials.
     credential: NewCredential,
+    /// Initial account permissions for this site or Control.
     grants: Grants,
 }
 
@@ -183,8 +187,11 @@ impl CreateShared {
 #[derive(Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct CreateLinked {
+    /// Fresh UUID for membership creation. Retry with the same UUID, identity and grants.
     creation_id: String,
+    /// Enabled identity UUID from shared_identities_list.
     shared_id: String,
+    /// Initial permissions on the selected site only.
     grants: Grants,
 }
 
@@ -206,7 +213,9 @@ pub(crate) struct Updated {
 #[derive(Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct SetGrants {
+    /// Account number as a string from the target's account list.
     account_id: String,
+    /// Complete replacement. Include all permissions to retain.
     grants: Grants,
 }
 
@@ -221,10 +230,13 @@ impl SetGrants {
 #[derive(Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct Recover {
+    /// Unlinked site account number as a string from accounts_list.
     account_id: String,
     /// Observed epoch from accounts_list. Keep unchanged on retry.
     epoch: String,
+    /// Enabled identity UUID from shared_identities_list.
     shared_id: String,
+    /// Set true to give the selected identity access through this account.
     confirmed: bool,
 }
 
@@ -257,9 +269,12 @@ impl Recover {
 #[derive(Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct Associate {
+    /// Password for your current local site login.
     #[schemars(extend("writeOnly" = true))]
     current_password: String,
+    /// Sign-in name of the shared identity to use instead.
     shared_login: String,
+    /// Password for that shared identity.
     #[schemars(extend("writeOnly" = true))]
     shared_password: String,
     /// Explicitly confirm retirement of the local credential.
