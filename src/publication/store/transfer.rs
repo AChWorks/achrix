@@ -509,7 +509,7 @@ pub(crate) async fn prepare_transferred_publication(
         source: source.clone(),
     };
     let changes: Vec<Change> = conn.query(
-        "SELECT p.content_id::text AS content_id,p.kind,p.active_revision::text AS revision_id,NULL::text AS route,to_char(p.first_published_at AT TIME ZONE 'UTC','YYYY-MM-DD\"T\"HH24:MI:SS.US\"Z\"') AS published_at,p.archive_month,p.archive_page AS previous_page,true AS dirty FROM publication_content p WHERE active_revision IS NOT NULL ORDER BY content_id"
+        "SELECT p.content_id::text AS content_id,p.kind,p.active_revision::text AS revision_id,NULL::text AS route,to_char(p.first_published_at AT TIME ZONE 'UTC','YYYY-MM-DD\"T\"HH24:MI:SS.US\"Z\"') AS published_at,to_char(p.first_published_on,'YYYY-MM-DD') AS published_on,p.archive_page AS previous_page,true AS dirty FROM publication_content p WHERE active_revision IS NOT NULL ORDER BY content_id"
     ).select_as().await?;
     let selection = PresentationSelection {
         publish_terms:false,

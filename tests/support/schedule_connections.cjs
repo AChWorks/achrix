@@ -13,7 +13,9 @@ function live(result){
   assert.match(url.pathname,/^\/queue-/)
   const hash=createHash('sha256').update(url.pathname).digest('hex')
   const path=require('node:path').join(process.env.FIXTURE_DIR,'kind-public','current',hash.slice(0,2),hash.slice(2,4),hash+'.html')
-  assert.match(require('node:fs').readFileSync(path,'utf8'),/نمونه/)
+  const html=require('node:fs').readFileSync(path,'utf8')
+  assert.match(html,/نمونه/)
+  return html
 }
 async function due(id,state='confirmed'){
   assert.match(id,/^[a-f0-9-]{36}$/)
@@ -120,13 +122,35 @@ module.exports=async({call,http,request,argsFor,network,draft,admin,site_id,page
   }
   await http('schedule_cancel',action(blocked))
   console.log('PASS: scheduled route warning, expiry, live revision, failure, attention filter and recovery')
-  await http('schedule_timezone',zone('Asia/Tehran',original))
+  // Publish in a zone on the other side of midnight from UTC. Pending
+  // schedules retain their deadline. The first live day uses the site zone.
+  const east='Pacific/Kiritimati',west='Etc/GMT+12'
+  const started=new Date()
+  const localZone=started.getUTCHours()>=11?east:west
+  await http('schedule_timezone',zone('Asia/Tehran',localZone))
   assert.equal((await read(run)).publish_at,run.publish_at)
   await Promise.all([due(run.schedule_id),due(stale.schedule_id,'attention')])
   assert.equal((await read(stale)).error,'schedule_conflict')
   assert.equal((await call('schedule_cancel',action(stale))).state,'cancelled')
   const published=await read(run)
-  live(published)
+  const localDay=(instant,timeZone)=>new Intl.DateTimeFormat('sv-SE',{timeZone}).format(new Date(instant))
+  const stamp=html=>html.match(/<time datetime="([^"]+)">([^<]+)<\/time>/)
+  const [,instant,day]=stamp(live(published))
+  assert.equal(day,localDay(instant,localZone))
+  if(started.toISOString().slice(0,10)===instant.slice(0,10))assert.notEqual(day,instant.slice(0,10))
+  const route=new URL(published.public_url).pathname
+  assert.match(run.content_id,/^[a-f0-9-]{36}$/)
+  const row=()=>sql("SELECT first_published_on,listing->>'published_on',listing->>'published_at' FROM publication_content WHERE content_id='"+run.content_id+"'",true)
+  assert.equal(row(),[day,day,instant].join('|'))
+  await call('schedule_timezone',zone(localZone,original))
+  const update=await http('draft_save',{draft:{...draft,content_id:run.content_id,expected_head:run.revision_id,route,
+    title:'تاریخ انتشار',operation_id:randomUUID()}})
+  const target={content_id:run.content_id,revision_id:update.receipt.revision_id}
+  const edited=await call('content_publish',{...target,conditions:await http('content_publish_review',target),operation_id:randomUUID()})
+  assert.equal(edited.state,'confirmed')
+  assert.deepEqual(stamp(live(edited)).slice(1),[instant,day])
+  assert.equal(row(),[day,day,instant].join('|'))
+  console.log('PASS: scheduled local publication day and exact UTC instant survive zone change and explicit update')
   // Interrupt after publication confirmation, before recording the queue outcome.
   assert.match(run.schedule_id,/^[a-f0-9-]{36}$/)
   sql("UPDATE scheduled_posts SET state='processing',next_check=now(),public_url=NULL WHERE id='"+run.schedule_id+"'")

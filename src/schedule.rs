@@ -6,7 +6,7 @@ use crate::{
     config::topology::{Scope, parse_id},
     editorial::store::invalid,
     publication::store,
-    sites::data::Data,
+    sites::{catalog::publication_zone, data::Data},
 };
 use laravel::{Error, Result, db};
 use schemars::JsonSchema;
@@ -141,16 +141,6 @@ fn id(raw: &str) -> Result<String> {
 }
 async fn authorize(actor: &Principal, site: Uuid) -> Result<()> {
     accounts::admit_site_mutation(actor, site, SiteCapability::PublishContent).await
-}
-
-async fn zone(conn: &db::Connection, site: &str) -> Result<String> {
-    db::query!(
-        conn,
-        "SELECT publication_zone FROM sites WHERE id={site}::uuid AND enabled"
-    )
-    .scalar::<String>()
-    .await?
-    .ok_or_else(|| laravel::abort(404))
 }
 
 impl ZoneList {
@@ -332,7 +322,7 @@ impl List {
         accounts::authorize_site(actor, site, SiteCapability::ReadContent).await?;
         let conn = db::connection("control")?;
         let key = site.to_string();
-        let time_zone = zone(&conn, &key).await?;
+        let time_zone = publication_zone(&conn, &key).await?;
         if let Some(month) = &self.month
             && !(month.len() == 7
                 && month.as_bytes()[..4].iter().all(u8::is_ascii_digit)
@@ -546,7 +536,7 @@ impl Command {
         site: Uuid,
         key: &str,
     ) -> Result<Value> {
-        let current = zone(conn, key).await?;
+        let current = publication_zone(conn, key).await?;
         let authority = serde_json::to_value(ScheduledAuthority::of(actor))?;
         let attempt = Uuid::new_v4().to_string();
         let item = match self {

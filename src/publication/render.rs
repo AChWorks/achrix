@@ -28,7 +28,7 @@ use url::Url;
 
 // Advance for changes to public semantics outside the checked examples.
 // See the publication contract in docs/architecture.md.
-const OUTPUT_VERSION: &str = "achrix.public-output.v8";
+const OUTPUT_VERSION: &str = "achrix.public-output.v9";
 const REFERENCE_OUTPUT: &str = "1bbe2f7d2cdfa22e0d1b014684818cc572a7411e8a35ad5107dceac1ad937d18";
 
 pub(crate) fn identity() -> String {
@@ -122,6 +122,7 @@ pub(crate) struct Entry {
     pub route: String,
     pub kind: String,
     pub published_at: String,
+    pub published_on: String,
     pub modified_at: String,
 }
 #[derive(Serialize)]
@@ -150,6 +151,7 @@ struct Page<'a> {
     content_id: Option<&'a str>,
     revision_id: Option<&'a str>,
     published_at: Option<&'a str>,
+    published_on: Option<&'a str>,
     modified_at: Option<&'a str>,
     template: Option<String>,
 }
@@ -447,6 +449,7 @@ impl Presentation {
                     self.home.strip_prefix(&self.origin).unwrap_or("/")
                 ),
                 published_at: "2026-01-01".into(),
+                published_on: "2026-01-01".into(),
                 modified_at: "2026-01-01".into(),
                 byline: Some("Example author".into()),
                 description: "Sample content".into(),
@@ -1032,6 +1035,7 @@ fn render_item(
         content_id: Some(&revision.content_id),
         revision_id: Some(&revision.revision_id),
         published_at: entry.map(|v| v.published_at.as_str()),
+        published_on: entry.map(|v| v.published_on.as_str()),
         modified_at: entry.map(|v| v.modified_at.as_str()),
         template: None,
     };
@@ -1042,7 +1046,7 @@ fn render_item(
         format!(
             "<p><time datetime=\"{}\">{}</time></p>",
             escape(&entry.published_at),
-            escape(entry.published_at.get(..10).unwrap_or(&entry.published_at))
+            escape(&entry.published_on)
         )
     } else {
         let fa = persian(&revision.language);
@@ -1234,6 +1238,7 @@ pub(crate) fn collection_page(
             content_id: None,
             revision_id: None,
             published_at: None,
+            published_on: None,
             modified_at: None,
             template: None,
         },
@@ -1310,6 +1315,7 @@ pub(crate) fn not_found(presentation: &Presentation) -> Result<Vec<u8>> {
             content_id: None,
             revision_id: None,
             published_at: None,
+            published_on: None,
             modified_at: None,
             template: None,
         },
@@ -1383,6 +1389,7 @@ pub(crate) fn sample_layout(presentation: &Presentation, layout: Layout) -> Resu
         route: address.path().into(),
         kind: "post".into(),
         published_at: "2026-01-01".into(),
+        published_on: "2026-01-01".into(),
         modified_at: "2026-01-01".into(),
     }];
     let archive = home.join(&format!("{}/example", layout.kind()))?;
@@ -1464,6 +1471,7 @@ mod tests {
                 route: revision.route.clone(),
                 kind: kind.into(),
                 published_at: revision.created_at.clone(),
+                published_on: revision.created_at.clone(),
                 modified_at: revision.created_at.clone(),
             };
             bytes.extend(article(
@@ -1525,7 +1533,8 @@ mod tests {
             description: revision.description.clone(),
             route: "/site/guide".into(),
             kind: revision.kind.clone(),
-            published_at: revision.created_at.clone(),
+            published_at: "2026-12-31T21:30:00Z".into(),
+            published_on: "2027-01-01".into(),
             modified_at: revision.created_at.clone(),
         };
         let doc = Document::parse(1, &revision.document).unwrap();
@@ -1556,6 +1565,7 @@ mod tests {
         let html =
             String::from_utf8(article(&revision, &entry, &url, body, &presentation)?).unwrap();
         for part in [
+            r#"<time datetime="2026-12-31T21:30:00Z">2027-01-01</time>"#,
             r#"<title>SEO &lt;Guide&gt;</title>"#,
             r#"<meta name="description" content="راهنما &amp; details">"#,
             r#"<link rel="canonical" href="https://other.test/guide?x=1&amp;y=2">"#,
@@ -1730,6 +1740,7 @@ mod tests {
             route: "/news/post".into(),
             kind: "post".into(),
             published_at: "2026-01-01".into(),
+            published_on: "2026-01-01".into(),
             modified_at: "2026-01-01".into(),
             thumbnail: Some(Thumbnail {
                 alt: "A <B>".into(),

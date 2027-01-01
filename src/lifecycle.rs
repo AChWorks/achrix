@@ -12,6 +12,7 @@ use std::{
 };
 use uuid::Uuid;
 
+pub use crate::outbound::check_connections;
 pub(crate) mod capture;
 mod postgres;
 

@@ -101,6 +101,12 @@ fn run() -> Result<ExitCode> {
         println!("{}", serde_json::to_string(&preview)?);
         return Ok(ExitCode::SUCCESS);
     }
+    if args.as_slice() == ["achrix:check-connections"] {
+        let mut input = String::new();
+        std::io::stdin().read_to_string(&mut input)?;
+        println!("{}", app::lifecycle::check_connections(&input)?);
+        return Ok(ExitCode::SUCCESS);
+    }
     if args.as_slice() == ["--probe-install-database"]
         || args.as_slice() == ["--probe-install-runtime"]
     {

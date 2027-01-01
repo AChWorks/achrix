@@ -105,7 +105,7 @@ function SiteFacts({site,reading,locale,t,expanded,generation}:{
   ] as const
   return <div className="space-y-2 text-sm">
     <div className="flex flex-wrap items-center gap-x-5 gap-y-2">
-      <span><span className="admin-muted">{t('inventory_last')}</span> {value.last_publication?timestamp(value.last_publication):value.publication_state==='unpublished'?t('not_published'):unavailable}</span>
+      <span><span className="admin-muted">{t('inventory_last')}</span> {value.last_publication?<time dir="ltr" dateTime={value.last_publication}>{siteTime(value.last_publication,value.publication_zone)}</time>:value.publication_state==='unpublished'?t('not_published'):unavailable}</span>
       <span><span className="admin-muted">{t('inventory_pending')}</span> {count(value.pending)}</span>
       <span><span className="admin-muted">{t('inventory_next_schedule')}</span> {value.next_scheduled_at?
         <time dir="ltr" dateTime={value.next_scheduled_at}>{siteTime(value.next_scheduled_at,value.publication_zone)}</time>:t('inventory_no_schedule')}</span>

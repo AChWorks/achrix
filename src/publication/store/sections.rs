@@ -206,7 +206,7 @@ pub(super) async fn expand(
                 kind: e.kind,
                 revision_id: Some(e.revision_id),
                 route: Some(e.route),
-                archive_month: e.published_at[..7].to_owned(),
+                published_on: e.published_on,
                 published_at: e.published_at,
                 previous_page: row.archive_page,
                 dirty: false,

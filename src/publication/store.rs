@@ -705,7 +705,7 @@ struct Change {
     revision_id: Option<String>,
     route: Option<String>,
     published_at: String,
-    archive_month: String,
+    published_on: String,
     previous_page: Option<i32>,
     dirty: bool,
 }
@@ -1033,6 +1033,7 @@ fn entry(
         route: change.route.clone().expect("selected route"),
         kind: change.kind.clone(),
         published_at: change.published_at.clone(),
+        published_on: change.published_on.clone(),
         modified_at: revision.created_at.clone(),
     }
 }
@@ -1990,7 +1991,7 @@ async fn finish(tx: &mut db::Transaction<'_>, op: &Operation) -> Result<()> {
     }
     if !delta.contents.is_empty() {
         let contents = serde_json::to_value(&delta.contents)?;
-        db::query!(tx,"UPDATE publication_content p SET active_revision=c.revision_id,active_route=c.route,listing=NULL,first_published_at=COALESCE(p.first_published_at,c.published_at),archive_month=c.archive_month,archive_page=CASE WHEN c.revision_id IS NULL THEN NULL ELSE p.archive_page END FROM jsonb_to_recordset({contents}::jsonb) AS c(content_id uuid,revision_id uuid,route text,published_at timestamptz,archive_month text) WHERE p.content_id=c.content_id").statement().await?;
+        db::query!(tx,"UPDATE publication_content p SET active_revision=c.revision_id,active_route=c.route,listing=NULL,first_published_at=COALESCE(p.first_published_at,c.published_at),first_published_on=COALESCE(p.first_published_on,c.published_on),archive_page=CASE WHEN c.revision_id IS NULL THEN NULL ELSE p.archive_page END FROM jsonb_to_recordset({contents}::jsonb) AS c(content_id uuid,revision_id uuid,route text,published_at timestamptz,published_on date) WHERE p.content_id=c.content_id").statement().await?;
     }
     if !delta.listings.is_empty() {
         let listings = serde_json::to_value(&delta.listings)?;
@@ -2178,6 +2179,7 @@ async fn projection_changes(
     tx: &mut db::Transaction<'_>,
     direct: Option<&Direct>,
     refresh: bool,
+    zone: &str,
 ) -> Result<Vec<Change>> {
     let batch = direct.is_none();
     let (content, revision) = match direct {
@@ -2188,18 +2190,18 @@ async fn projection_changes(
         _ => (None, None),
     };
     db::query!(tx,"WITH chosen AS (
-      SELECT p.content_id,p.kind,p.intended_revision AS revision,p.first_published_at,p.archive_page,p.dirty
+      SELECT p.content_id,p.kind,p.intended_revision AS revision,p.first_published_at,p.first_published_on,p.archive_page,p.dirty
       FROM publication_content p WHERE {batch} AND (dirty OR ({refresh} AND intended_revision IS NOT NULL))
       UNION ALL
-      SELECT e.id,e.kind,{revision}::uuid,p.first_published_at,p.archive_page,true
+      SELECT e.id,e.kind,{revision}::uuid,p.first_published_at,p.first_published_on,p.archive_page,true
       FROM editorial_content e LEFT JOIN publication_content p ON p.content_id=e.id WHERE e.id={content}::uuid
       UNION ALL
-      SELECT content_id,kind,active_revision,first_published_at,archive_page,false
+      SELECT content_id,kind,active_revision,first_published_at,first_published_on,archive_page,false
       FROM publication_content WHERE NOT {batch} AND {refresh} AND active_revision IS NOT NULL AND content_id IS DISTINCT FROM {content}::uuid
     )
     SELECT content_id::text AS content_id,kind,revision::text AS revision_id,NULL::text AS route,
       to_char(COALESCE(first_published_at,statement_timestamp()) AT TIME ZONE 'UTC','YYYY-MM-DD\"T\"HH24:MI:SS.US\"Z\"') AS published_at,
-      to_char(COALESCE(first_published_at,statement_timestamp()) AT TIME ZONE 'UTC','YYYY-MM') AS archive_month,
+      to_char(COALESCE(first_published_on,(statement_timestamp() AT TIME ZONE {zone})::date),'YYYY-MM-DD') AS published_on,
       archive_page AS previous_page,dirty FROM chosen ORDER BY content_id").select_as().await
 }
 
@@ -2321,7 +2323,12 @@ pub async fn apply(actor: &Principal, site: Uuid, mut request: Apply) -> Result<
                 || theme.source.render_identity()? != previous_theme.render_identity()?
                 || (theme.source.custom_markup() && selected.public_context_differs(&prior));
             let refresh_articles = refresh_renderer || selected.articles_differ(&prior);
-            let changes = projection_changes(tx, request.direct.as_ref(), refresh_articles).await?;
+            // The first publication fixes the civil day alongside the exact instant.
+            // Recovery replays the prepared projection, even if the site zone changes.
+            let zone =
+                catalog::publication_zone(&db::connection("control")?, &site.to_string()).await?;
+            let changes =
+                projection_changes(tx, request.direct.as_ref(), refresh_articles, &zone).await?;
             Ok(Admission::Ready(
                 s,
                 changes,

@@ -68,7 +68,9 @@ pub(super) async fn initialize(tx: &mut Transaction<'_>) -> laravel::Result<()> 
             active_route text,
             listing jsonb,
             first_published_at timestamptz,
-            archive_month text,
+            first_published_on date,
+            CHECK((first_published_at IS NULL)=(first_published_on IS NULL)),
+            CHECK(active_revision IS NULL OR first_published_on IS NOT NULL),
             archive_page integer CHECK(archive_page > 0),
             dirty boolean GENERATED ALWAYS AS (intended_revision IS DISTINCT FROM active_revision) STORED,
             PRIMARY KEY (site_id,content_id),
@@ -85,8 +87,8 @@ pub(super) async fn initialize(tx: &mut Transaction<'_>) -> laravel::Result<()> 
     .await?;
     tx.query("CREATE INDEX publication_latest_posts ON publication_content(site_id,first_published_at DESC,content_id DESC) WHERE active_revision IS NOT NULL AND kind='post'").statement().await?;
     tx.query("CREATE INDEX publication_sitemap_bucket ON publication_content(site_id,bucket,content_id) WHERE active_revision IS NOT NULL").statement().await?;
-    tx.query("CREATE INDEX publication_archive_month ON publication_content(site_id,archive_month,first_published_at DESC,content_id DESC) WHERE active_revision IS NOT NULL AND kind='post'").statement().await?;
-    tx.query("CREATE INDEX publication_archive_page ON publication_content(site_id,archive_month,archive_page,first_published_at DESC,content_id DESC) WHERE active_revision IS NOT NULL AND kind='post'").statement().await?;
+    tx.query("CREATE INDEX publication_archive_month ON publication_content(site_id,date_trunc('month',first_published_on::timestamp),first_published_at DESC,content_id DESC) WHERE active_revision IS NOT NULL AND kind='post'").statement().await?;
+    tx.query("CREATE INDEX publication_archive_page ON publication_content(site_id,date_trunc('month',first_published_on::timestamp),archive_page,first_published_at DESC,content_id DESC) WHERE active_revision IS NOT NULL AND kind='post'").statement().await?;
     tx.query("CREATE INDEX publication_active_revision ON publication_content(site_id,active_revision) WHERE active_revision IS NOT NULL").statement().await?;
     tx.query(r"
         CREATE TABLE publication_routes(

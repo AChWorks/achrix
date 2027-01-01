@@ -213,7 +213,7 @@ The disposable integration profile combines the actual verified management middl
 
 Before Stable, there is no compatibility obligation to historical development schemas or artifacts. Historical qualification is recoverable from its exact Git/release sources. A replacement build must first admit the retained current native schema and protected configuration without mutation. If it refuses an earlier prerelease schema, use the matching old build for separately authorized export or preservation; never reset the retained database or relabel its history. For an explicitly verified compatible current-schema replacement, drain the previous process, retain the topology and application key/session configuration, stage the matching executable/resources, verify readiness and restart/login at the real configured addresses. Use the managed host lifecycle below for its reviewed transition and exact recovery. A binary replacement is not a database rollback.
 
-Current source requires a fresh Control database (`0001_control_daily_schema`) and fresh site pools (`0001_site_daily_schema`). The [native site capture](../src/lifecycle/capture.rs) format is `achrix-site-capture-v12`. Earlier prerelease captures cannot be restored by this build. Do not relabel their manifests or migration history. Keep any retained prerelease environment with its matching build, configuration, keys, databases, private files and public generations. Recover them together. Never point this build at the retained evaluation installation.
+Current source requires a fresh Control database (`0001_control_daily_schema`) and fresh site pools (`0001_site_local_date_schema`). The [native site capture](../src/lifecycle/capture.rs) format is `achrix-site-capture-v13`. Earlier prerelease captures cannot be restored by this build. Do not relabel their manifests or migration history. Keep any retained prerelease environment with its matching build, configuration, keys, databases, private files and public generations. Recover them together. Never point this build at the retained evaluation installation.
 
 ### Disposable integration checks
 
@@ -310,7 +310,11 @@ Create with a new content UUID and a null expected head. For edits use the obser
 
 Open **Settings → API and MCP** on a site, or **Network API and MCP connections** in Control. After enabling the binding, check the two server policies before choosing a setup method. The same values are in `connection_settings` and `control_connection_settings` as `cimd_https` and `file_https`. Each is `disabled`, `trusted` (selected origins), `public` (public HTTPS) or `invalid` (check configuration). Policies describe the host configuration. They cannot confirm an individual client, callback or URL. Enabling a binding does not change either policy. Manual registration and inline uploads work independently with the corresponding permissions.
 
-Set these installation environment variables on the management process and restart it to apply a change. Each purpose is independent. Keep both off when using only local enrollment and direct uploads.
+On a fresh installation managed by the guided operator, run `achrix` as the server administrator and choose **Connection policies (HTTPS)**. Review client metadata and temporary file downloads separately. Enter keeps a value. Use `off`, a list of exact HTTPS origins or `public`. Use `:cancel` to leave without applying. Review the normalized values before confirming a brief application restart across all sites and Control. Check the policies again in Settings. This does not enable any binding, revoke grants or give clients new permissions.
+
+The installer verifies the protected environment, running build, listener, health and applied policy values. It attempts to restore and verify the previous settings on failure. If interrupted, reopen `achrix` and choose **Recover connection policies** to restore the previous settings. Avoid editing the managed environment file or adding a service override. These changes would invalidate installation ownership checks.
+
+For an independently managed service, set the installation environment variables on the management process and restart it. Keep both off when using only local enrollment and direct uploads.
 
 | Setting | Default | Meaning |
 | --- | --- | --- |
@@ -331,6 +335,8 @@ Use standard base64 without a data URL prefix for original and asset bytes. Keep
 For content, send `content_id` and `revision_id` to `content_publish_review`. Pass the returned object as `conditions` alongside the same IDs and a fresh `operation_id` to `content_publish`. For Themes, review the exact `revision_id`, digest and external resources, then pass the returned `conditions`, revision and operation UUID to `theme_publish`. Each publishes its target only. Pending changes outside that target stay queued. Check the corresponding receipt or retry the exact request after an uncertain result. Only `confirmed` establishes activation. For `stale` or `not_started`, review the current state before starting another operation. Keep the same site, account, client registration and resource for recovery.
 
 #### One-time post scheduling
+
+On first publication the article and its archive use the site's local day. For example, 01:00 on January 1 in Tehran belongs to January even when the UTC timestamp is in December. A later zone change leaves previously published dates and archive paths in place. A queued post keeps its exact deadline and takes its public day from the site zone when first published. The built-in date and `article.date` display the local day. Custom Themes can use `page.published_on` and `entries[].published_on` for that same YYYY-MM-DD value. Use `published_at` for the exact UTC instant.
 
 Use **Schedule** in the post editor or **Scheduled posts** from the post list. Saving a changed draft creates a revision first. Check the site's zone and choose a future local minute. The panel also supports changing the zone, rescheduling, cancellation and immediate publication.
 

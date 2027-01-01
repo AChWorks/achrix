@@ -176,6 +176,33 @@ impl Destinations {
     }
 }
 
+/// Protected installer probe. Reuse the exact runtime parser, without
+/// contacting a destination or copying rejected input into diagnostics.
+pub fn check_connections(input: &str) -> Result<String> {
+    #[derive(serde::Deserialize, serde::Serialize)]
+    #[serde(deny_unknown_fields)]
+    struct Settings {
+        cimd_https: String,
+        file_https: String,
+    }
+    fn canonical(value: &str) -> Result<String> {
+        Ok(match Destinations::parse(value)? {
+            Destinations::Disabled => "off".into(),
+            Destinations::Public => "public".into(),
+            Destinations::Trusted(items) => items
+                .iter()
+                .map(Origin::ascii_serialization)
+                .collect::<Vec<_>>()
+                .join(","),
+        })
+    }
+    let request: Settings = serde_json::from_str(input).map_err(|_| configuration_error())?;
+    Ok(serde_json::to_string(&Settings {
+        cimd_https: canonical(&request.cimd_https)?,
+        file_https: canonical(&request.file_https)?,
+    })?)
+}
+
 fn literal(url: &Url) -> Option<IpAddr> {
     match url.host()? {
         Host::Ipv4(ip) => Some(ip.into()),
@@ -366,6 +393,29 @@ mod tests {
     use super::*;
     use dns::Resolve;
     use laravel::axum::http::Response;
+
+    #[test]
+    fn installer_checks_both_policies_without_echoing_invalid_input() {
+        let input = r#"{"cimd_https":" https://Example.ORG:443/, https://[::1]:8443 ","file_https":"public"}"#;
+        let normalized = check_connections(input).unwrap();
+        assert_eq!(
+            normalized,
+            r#"{"cimd_https":"https://example.org,https://[::1]:8443","file_https":"public"}"#
+        );
+        assert_eq!(check_connections(&normalized).unwrap(), normalized);
+        for bad in [
+            r#"{"cimd_https":"off","file_https":"https://example.org/secret"}"#,
+            r#"{"cimd_https":"https://secret@host","file_https":"off"}"#,
+            r#"{"secret":true}"#,
+        ] {
+            assert!(
+                !check_connections(bad)
+                    .unwrap_err()
+                    .to_string()
+                    .contains("secret")
+            );
+        }
+    }
 
     #[test]
     fn policies_reject_malformed_settings_and_scope_by_exact_origin() {
