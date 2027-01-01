@@ -179,6 +179,7 @@ async function test(browser,network){
     }
     assert.equal(client.getInstructions(),spec.info.description)
     assert.match(client.getInstructions(),/connection_capabilities/)
+    assert.match(client.getInstructions(),/only when that operation explicitly supports retries/)
     if(network)assert.match(client.getInstructions(),/sites_list/)
     const Ajv=require('ajv/dist/2020')
     const validator=new Ajv({strict:false,validateFormats:false})

@@ -301,7 +301,10 @@ fn hint(code: &str) -> Option<&'static str> {
         "invalid_content_cursor" | "invalid_history_cursor" | "invalid_media_cursor" => {
             "Use next from the previous page of the same query or omit after to restart."
         }
-        "invalid_media_identity" | "invalid_theme_identity" | "invalid_theme_asset_identity" => {
+        "invalid_theme_asset_identity" => {
+            "Copy the exact digest and byte_count returned by theme_asset or theme_asset_file."
+        }
+        "invalid_media_identity" | "invalid_theme_identity" => {
             "Check non-nil resource and revision UUIDs against the selected site."
         }
         "invalid_content_status" => "Use draft, published, pending or trash, or omit status.",
@@ -319,7 +322,7 @@ fn hint(code: &str) -> Option<&'static str> {
             "Inspect media_history for this source before retrying preparation."
         }
         "host_operation_unconfirmed" => {
-            "Check operations_status for the original operation before dispatching again."
+            "With operations:read check operations_status for the latest host result. A missing or different operation ID does not rule out execution. Reconcile before dispatching again."
         }
         "invalid_shared_block" => {
             "Use a saved block with its exact snapshot or detach the content to edit independently."
@@ -787,7 +790,7 @@ operations! {
         site_create(onboarding::Apply)->onboarding::Created,"sites:create",Create,"Register a site in Control with the exact input and review_digest from site_create_review. Retry unchanged after an uncertain response. Registration does not configure ingress or certificates or imply public availability.";
         control_accounts_list(admin::ControlList)->admin::Accounts,"accounts:manage",Read,"List Control accounts and their grants.";
         control_accounts_create_local(admin::ControlCreate)->admin::Created,"accounts:manage",Create,"Create a Control account, distinct from a shared credential. Retry with identical creation UUID and input.";
-        control_accounts_set_grants(admin::ControlGrants)->admin::Updated,"accounts:manage",Change,"Replace grants for a Control account. Removing your own administrator rights also ends network access.";
+        control_accounts_set_grants(admin::ControlGrants)->admin::Updated,"accounts:manage",Change,"Replace grants for a Control account. Read control_accounts_list before reconciling an uncertain update. Removing your own administrator rights also ends network access.";
         shared_identities_list(admin::SharedList)->admin::Identities,"accounts:manage",Read,"List installation-owned shared identities and status.";
         shared_identity_create(admin::CreateShared)->admin::Created,"accounts:manage",Create,"Create a shared identity without site membership or Control access. Retry with identical creation UUID and input.";
         control_session_policy(admin::ControlPolicy)->crate::sessions::IdlePolicy,"settings:manage",Read,"Read the installation default interactive session lifetime in minutes.";
@@ -795,7 +798,7 @@ operations! {
         control_connection_settings(remote::ControlSettings)->oauth::Settings,"connections:manage",Read,"Read Control connection status, registered clients and host policies for CIMD and file intake.";
         control_connections_enable(remote::ControlEnable)->remote::Updated,"connections:manage",Change,"Control connections. Enable or disable connections. Disabling requires confirm=true and revokes existing grants.";
         control_client_register(remote::ControlRegister)->remote::Updated,"connections:manage",Change,"Control connections. Register a public client with exact callback URLs.";
-        control_client_unregister(remote::ControlUnregister)->remote::Updated,"connections:manage",Change,"Control connections. Confirm removal of a registered client and its grants.";
+        control_client_unregister(remote::ControlUnregister)->remote::Updated,"connections:manage",Change,"Control connections. Confirm removal of a registered client and its grants. If uncertain, inspect registrations before any further change.";
     }
     network {
         theme_copy(themes::ThemeCopy)->themes::Saved,"theme:archive",Create,"Copy source_site_id and exact source_revision_id with its assets to the selected site. Use fresh destination theme_id and revision_id. Retry unchanged. Does not publish.";
@@ -805,7 +808,7 @@ operations! {
     }
     accounts_list(admin::List)->admin::Accounts,"accounts:manage",Read,"List accounts, credential status, current grants and account pictures.";
     accounts_create_local(admin::CreateLocal)->admin::Created,"accounts:manage",Create,"Create a local site account. Reuse the same creation UUID and input to check retained state on retry.";
-    accounts_set_grants(admin::SetGrants)->admin::Updated,"accounts:manage",Change,"Replace grants on one account. Removing your own administrator rights takes effect immediately.";
+    accounts_set_grants(admin::SetGrants)->admin::Updated,"accounts:manage",Change,"Replace grants on one account. Read accounts_list before reconciling an uncertain update. Removing your own administrator rights takes effect immediately.";
     session_policy(admin::Policy)->crate::sessions::IdlePolicy,"settings:manage",Read,"Read the default, override and effective interactive session lifetime in minutes.";
     session_policy_set(admin::SetPolicy)->admin::Updated,"settings:manage",Change,"Change the site's interactive session lifetime, including current sessions. Reset to inherit the Control default.";
     content_suggest(suggestions::Suggest)->Page<suggestions::Suggestion>,"content:read",Read,"Find similar articles by title and body, excluding an optional content UUID. Use active_title and the confirmed public_url when linking to live pages.";
@@ -837,7 +840,7 @@ operations! {
     connection_settings(remote::Settings)->oauth::Settings,"connections:manage",Read,"Read site connection status, registered clients and host policies for CIMD and file intake.";
     connections_enable(remote::Enable)->remote::Updated,"connections:manage",Change,"Site connections. Enable or disable connections. Disabling requires confirm=true and revokes existing grants.";
     client_register(remote::Register)->remote::Updated,"connections:manage",Change,"Site connections. Register a public client with exact callback URLs.";
-    client_unregister(remote::Unregister)->remote::Updated,"connections:manage",Change,"Site connections. Confirm removal of a registered client and its grants.";
+    client_unregister(remote::Unregister)->remote::Updated,"connections:manage",Change,"Site connections. Confirm removal of a registered client and its grants. If uncertain, inspect registrations before any further change.";
     site_overview(remote::Summary)->overview::Overview,"content:read",Read,"Read the selected site inventory. Includes recent post schedules with content:publish and pending publication with publication:manage.";
     operations_status(remote::Status)->operations::OperationsView,"operations:read",Read,"Inspect site health and enrolled host operations with their current status.";
     host_operation_review(remote::Review)->operations::HostReview,"operations:run",Create,"Review an enrolled host task for this site with a fresh operation UUID before dispatch.";
@@ -852,7 +855,7 @@ operations! {
     schedule_list(sched::List)->sched::Page,"content:read content:publish",Read,"List scheduled posts and current warnings. Filter by month in the site zone or attention_only for failures. Query a schedule_id for terminal results.";
     schedule_zones(sched::ZoneList)->sched::Zones,"content:publish",Read,"List supported time zones.";
     schedule_timezone(sched::SetZone)->sched::Zone,"content:publish",Change,"Set the site zone for future scheduling. Existing instants stay fixed.";
-    schedule_save(sched::Save)->sched::Schedule,"content:publish",Publish,"Schedule the current unpublished post head outside the pending batch. Check revision_warning and connection_warning. Warnings do not block scheduling. Use expected_schedule to replace. Retry with the same operation UUID.";
+    schedule_save(sched::Save)->sched::Schedule,"content:publish",Publish,"Schedule the current post head if it differs from the live revision and matches any pending selection. Check revision_warning and connection_warning. Warnings do not block scheduling. Use expected_schedule to replace. Retry with the same operation UUID.";
     schedule_cancel(sched::Cancel)->sched::Schedule,"content:publish",Change,"Cancel a pending schedule by its current ID.";
     schedule_publish_now(sched::PublishNow)->sched::Schedule,"content:publish",Publish,"Publish the scheduled revision immediately. Query schedule_list by schedule_id if processing.";
     content_list(List)->store::Page<store::Summary>,"content:read",Read,"List content by kind, filtering current titles, routes and body text in Persian or English, optionally by status.";
