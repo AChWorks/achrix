@@ -459,7 +459,7 @@ async function test(browser,network){
     await require('./magazine.cjs')({call,http,draft,source,mediaProbe})
     await require('./p3_admin.cjs')({page,base,selected,network,call,http,request,argsFor,client,paths})
     await require('./p3_remote.cjs')({network,call,http,request,argsFor,client,callback})
-    afterDisconnect=await require('./schedule_connections.cjs')({call,http,request,argsFor,network,draft,admin,site_id,page,base,selected})
+    afterDisconnect=await require('./schedule_connections.cjs')({call,http,request,argsFor,network,draft,admin,site_id,page,base,selected,client,client_id,connect})
     console.log('PASS: TypeScript MCP and HTTP/OpenAPI draft, replay, lookup isolation, exact head and search')
   }finally{await client.close()}
   await page.goto(network?base+'?view=settings':base)

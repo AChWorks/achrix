@@ -137,6 +137,10 @@ pub(super) async fn check(
     let unavailable = row(app, control, SITE_B, true).await;
     assert_eq!(unavailable["available"], false);
     assert!(unavailable["pending"].is_null());
+    assert!(unavailable["last_post_at"].is_null());
+    assert!(unavailable["last_post_on"].is_null());
+    assert!(unavailable["posted_today"].is_null());
+    assert!(unavailable["next_schedule"].is_null());
     assert!(unavailable["attention"].is_number());
     assert_eq!(row(app, control, &a, false).await["available"], true);
     owner

@@ -692,7 +692,7 @@ operations! {
     }
     control {
         site_inventory(inventory::Query)->inventory::Listing,"inventory:read",Read,"Search and sort active sites and their shared Control groups. Use group_id to filter and site_id to request one observation.";
-        site_observation(inventory::Inspect)->insights::Observation,"inventory:read",Read,"Read active site publication, next scheduled time, zone and attention count. Use schedule_list with attention_only for errors. Set details=true for more.";
+        site_observation(inventory::Inspect)->insights::Observation,"inventory:read",Read,"Read site updates, latest live post, today's activity in the site zone, next schedule and error count. For next_schedule warnings and IDs include content:read and content:publish. Use schedule_list with attention_only for errors. Set details=true for more.";
         site_group_save(inventory::Change)->inventory::Groups,"inventory:manage",Change,"Organize active sites in shared Control groups without changing access. For creation use a new id and null expected. Otherwise pass the exact observed group as expected. A null group deletes it.";
         site_availability_list(availability::List)->availability::Listing,"sites:availability",Read,"List active, disabled and interrupted sites for explicit availability changes. An unfinished change must be resumed in its original direction.";
         site_availability_review(availability::Review)->availability::Plan,"sites:availability",Read,"Review the site_id, desired enabled state, addresses, public delivery and schedule impact before confirmation.";

@@ -29,7 +29,18 @@ async function due(id,state='confirmed'){
   assert.fail('Schedule did not reach '+state)
 }
 
-module.exports=async({call,http,request,argsFor,network,draft,admin,site_id,page,base,selected})=>{
+module.exports=async({call,http,request,argsFor,network,draft,admin,site_id,page,base,selected,client,client_id,connect})=>{
+  const observe=async()=>{
+    const response=await request('site_observation',{site_id})
+    assert.equal(response.status,200)
+    const info=await response.json()
+    const mcp=await client.callTool({name:'site_observation',arguments:{site_id}})
+    assert.ok(!mcp.isError)
+    for(const key of ['last_post_at','last_post_on','next_scheduled_at','next_schedule','attention','publication_zone']){
+      assert.deepEqual(mcp.structuredContent[key],info[key],key)
+    }
+    return info
+  }
   const zone=(expected_zone,time_zone)=>({operation_id:randomUUID(),expected_zone,time_zone})
   const original=(await http('schedule_list',{})).time_zone
   assert.ok((await call('schedule_zones',{})).zones.includes('Asia/Tehran'))
@@ -60,9 +71,28 @@ module.exports=async({call,http,request,argsFor,network,draft,admin,site_id,page
   assert.ok(!Object.hasOwn(first,'delegated_authority'))
   assert.equal(first.connection_warning,'renewal_needed')
   if(network){
-    const info=await (await request('site_observation',{site_id})).json()
+    const info=await observe()
     assert.equal(info.next_scheduled_at,first.publish_at)
     assert.equal(info.publication_zone,'Asia/Tehran')
+    assert.deepEqual(info.next_schedule,{content_id:first.content_id,schedule_id:first.schedule_id,
+      revision_warning:null,connection_warning:'renewal_needed'})
+    for(const scope of ['inventory:read','content:read inventory:read','content:publish inventory:read']){
+      const token=await connect('api',false,scope)
+      try{
+        const res=await request('site_observation',{site_id,details:true},token)
+        assert.equal(res.status,200)
+        const limited=await res.json()
+        assert.equal(limited.next_scheduled_at,first.publish_at)
+        assert.equal(limited.next_schedule,null)
+        for(const id of [first.content_id,first.schedule_id,first.revision_id]){
+          assert.ok(!JSON.stringify(limited).includes(id))
+        }
+      }finally{
+        const revoked=await fetch(base+'/oauth/revoke',{method:'POST',body:new URLSearchParams({client_id,token})})
+        assert.equal(revoked.status,200)
+      }
+    }
+    await page.goto(base+'?view=overview&lang=en'+selected)
   }
   assert.equal(first.publish_at,year+'-04-15T09:30:00Z')
   assert.deepEqual(await http('schedule_save',data),first)
@@ -85,6 +115,39 @@ module.exports=async({call,http,request,argsFor,network,draft,admin,site_id,page
   const stale=await http('schedule_save',await make())
   await call('draft_save',{draft:{...draft,route:'/changed-'+randomUUID(),operation_id:randomUUID(),content_id:stale.content_id,expected_head:stale.revision_id}})
   assert.equal((await read(stale)).revision_warning,'revision_changed')
+  if(network){
+    const info=await observe()
+    assert.equal(info.next_schedule.schedule_id,stale.schedule_id)
+    assert.equal(info.next_schedule.revision_warning,'revision_changed')
+    assert.equal(info.next_schedule.connection_warning,'renewal_needed')
+    assert.equal(info.attention,0)
+    for(const [lang,width] of [['fa',390],['en',1366]]){
+      await page.setViewportSize({width,height:820})
+      await page.goto(base+'?view=sites&lang='+lang)
+      const row=page.locator('article[data-site="'+site_id+'"]')
+      await row.getByText(lang==='fa'?'پیش‌نویس تغییر کرده':'Draft changed',{exact:true}).waitFor()
+      await row.getByText(lang==='fa'?'اتصال نیاز به تمدید دارد':'Connection needs renewal',{exact:true}).waitFor()
+      assert.ok(await page.evaluate(()=>document.documentElement.scrollWidth<=innerWidth+1))
+      const link=row.locator('a[href*="schedules='+stale.schedule_id+'"]')
+      const target=new URL(await link.getAttribute('href'),base)
+      assert.equal(target.searchParams.get('site'),site_id)
+      assert.equal(target.searchParams.get('content'),stale.content_id)
+      await link.click()
+      const dialog=page.locator('dialog[open]')
+      await dialog.getByText(lang==='fa'?/پیش از انتشار، اتصال باید تمدید شود/:/connection needs renewal/).first().waitFor()
+      assert.ok(await dialog.evaluate(el=>el.scrollWidth<=el.clientWidth+1))
+      await page.keyboard.press('Escape')
+      // A stale link must not silently act on a different job.
+      target.searchParams.set('schedules',first.schedule_id)
+      await page.goto(target.href)
+      const reopened=page.locator('dialog[open]')
+      await reopened.getByRole('alert').waitFor()
+      assert.ok(await reopened.locator('input[type=datetime-local]').isDisabled())
+      await page.keyboard.press('Escape')
+    }
+    await page.goto(base+'?view=overview&lang=en'+selected)
+    console.log('PASS: scoped schedule warnings and exact site/post navigation, FA and EN')
+  }
   const run=await call('schedule_save',await make())
   const now=await http('schedule_save',await make())
   const immediate=action(now)
@@ -142,6 +205,20 @@ module.exports=async({call,http,request,argsFor,network,draft,admin,site_id,page
   assert.match(run.content_id,/^[a-f0-9-]{36}$/)
   const row=()=>sql("SELECT first_published_on,listing->>'published_on',listing->>'published_at' FROM publication_content WHERE content_id='"+run.content_id+"'",true)
   assert.equal(row(),[day,day,instant].join('|'))
+  if(network){
+    const fresh=await observe()
+    assert.equal(fresh.last_post_at,instant)
+    assert.equal(fresh.last_post_on,day)
+    assert.equal(fresh.posted_today,day===localDay(new Date(fresh.observed_at),localZone))
+    const pageDraft=await make('page')
+    const target={content_id:pageDraft.content_id,revision_id:pageDraft.revision_id}
+    const result=await call('content_publish',{...target,conditions:await http('content_publish_review',target),operation_id:randomUUID()})
+    assert.equal(result.state,'confirmed')
+    const changed=await observe()
+    assert.notEqual(changed.last_publication,fresh.last_publication)
+    assert.equal(changed.last_post_at,instant)
+    assert.equal(changed.last_post_on,day)
+  }
   await call('schedule_timezone',zone(localZone,original))
   const update=await http('draft_save',{draft:{...draft,content_id:run.content_id,expected_head:run.revision_id,route,
     title:'تاریخ انتشار',operation_id:randomUUID()}})
@@ -149,6 +226,12 @@ module.exports=async({call,http,request,argsFor,network,draft,admin,site_id,page
   const edited=await call('content_publish',{...target,conditions:await http('content_publish_review',target),operation_id:randomUUID()})
   assert.equal(edited.state,'confirmed')
   assert.deepEqual(stamp(live(edited)).slice(1),[instant,day])
+  if(network){
+    const changed=await observe()
+    assert.equal(changed.last_post_at,instant)
+    assert.equal(changed.last_post_on,day)
+    assert.equal(changed.posted_today,localDay(new Date(instant),original)===localDay(new Date(changed.observed_at),original))
+  }
   assert.equal(row(),[day,day,instant].join('|'))
   console.log('PASS: scheduled local publication day and exact UTC instant survive zone change and explicit update')
   // Interrupt after publication confirmation, before recording the queue outcome.

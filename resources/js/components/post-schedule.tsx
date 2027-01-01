@@ -67,7 +67,7 @@ function problem(error:unknown){
   return failureMessage(error,'schedule_failed')
 }
 
-export function PostSchedule({ctx,t,editor,filters,onChanged,openErrors=false}:{openErrors?:boolean;ctx:Workspace;t:Translate;editor?:Editor;filters?:Record<string,string>;onChanged?:()=>void}){
+export function PostSchedule({ctx,t,editor,filters,onChanged,openErrors=false,linkedSchedule}:{linkedSchedule?:string|null;openErrors?:boolean;ctx:Workspace;t:Translate;editor?:Editor;filters?:Record<string,string>;onChanged?:()=>void}){
   const alive=useAlive()
   const [open,setOpen]=useState(false),[busy,setBusy]=useState(false)
   const [attention,setAttention]=useState(false)
@@ -94,16 +94,22 @@ export function PostSchedule({ctx,t,editor,filters,onChanged,openErrors=false}:{
 
   useEffect(()=>{
     if(openErrors){setOpen(true);void load(undefined,true)}
-  },[openErrors])
+    else if(linkedSchedule&&editor){setOpen(true);void load(undefined,false,linkedSchedule)}
+  },[openErrors,linkedSchedule])
 
-  async function load(cursor?:string,errors=attention){
+  async function load(cursor?:string,errors=attention,expected?:string){
     setAttention(errors)
     setBusy(true);setList(null);setAfter(cursor);setResult(null);setZones(null);setDraftSaved(false);edit()
     try{
       const data=await request<List>(endpoint('list'),ctx,{content_id:editor?.content,after:cursor,attention_only:errors||undefined},live)
       if(!live())return
       setList(data)
-      if(editor)edit(data.items[0],data.time_zone)
+      if(editor){
+        edit(data.items[0],data.time_zone)
+        // The inventory is a snapshot. Review the current schedule, never
+        // submit against a replacement or cancelled job from the old link.
+        if(expected&&data.items[0]?.schedule_id!==expected)setError('schedule_conflict')
+      }
     }catch(e){if(live())setError(problem(e))}
     finally{if(live())setBusy(false)}
   }
