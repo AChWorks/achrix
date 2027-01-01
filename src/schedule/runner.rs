@@ -78,7 +78,13 @@ pub(super) async fn execute(item: &str) -> Result<()> {
         match job.publish(&conn, item).await {
             Ok(applied) if applied.state == "confirmed" => (None, applied.public_url),
             Ok(applied) if applied.state == "prepared" => return Ok(()),
-            Ok(_) => (Some("publication_conflict"), None),
+            Ok(applied) => (
+                Some(match applied.rejection {
+                    Some(store::Rejection::RouteAlreadyOwned) => "route_already_owned",
+                    None => "publication_conflict",
+                }),
+                None,
+            ),
             Err(error) => match error.status().as_u16() {
                 401 | 403 | 404 | 410 => (Some("authority_unavailable"), None),
                 409 => (Some("schedule_conflict"), None),

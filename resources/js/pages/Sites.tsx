@@ -3,6 +3,7 @@ import { Link, router } from '@inertiajs/react'
 import { ChevronDown, ChevronRight, Plus, RefreshCw } from 'lucide-react'
 import { lazy, Suspense, useEffect, useMemo, useRef, useState } from 'react'
 import { Empty, ReviewDialog, Section, Status, inputClass, primary, secondary } from '../components/admin'
+import { siteTime } from '../components/schedule-status'
 import { AddSite, controlPost } from './AddSite'
 import type { Translate } from '../language'
 
@@ -17,6 +18,7 @@ type Props = {
 type Observation = {
   site_id:string; observed_at:string; available:boolean
   publication_state:'confirmed'|'unpublished'|'recovery'|'unknown'
+  next_scheduled_at:string|null; publication_zone:string
   last_publication:string|null; pending:number|null; attention:number|null
   details:{theme:string|null; build:string; media_bytes:string|null; connections:number|null; backup:string|null; tls:string|null}|null
 }
@@ -79,13 +81,17 @@ function useReadings(base:string,visible:Site[],open:string,generation:number) {
   return rows
 }
 
-function SiteFacts({reading,locale,t,expanded,generation}:{
+function SiteFacts({site,reading,locale,t,expanded,generation}:{
+  site:Site;
   reading?:Reading; locale:string; t:Translate; expanded:boolean; generation:number
 }) {
   const value=reading?.value
   const unavailable=t('not_available')
   const loading=t('operations_refreshing')
   if(!value)return <p className="admin-muted text-sm">{reading?.failed?unavailable:loading}</p>
+  const errors=new URL(site.manage_url,window.location.href)
+  errors.searchParams.set('view','posts')
+  errors.searchParams.set('schedules','attention')
   const details=value.details
   const count=(n:number|null)=>n==null?unavailable:n.toLocaleString(locale)
   const timestamp=(s:string)=><time dateTime={s}>{new Date(s).toLocaleString(locale,{dateStyle:'medium',timeStyle:'short'})}</time>
@@ -101,7 +107,11 @@ function SiteFacts({reading,locale,t,expanded,generation}:{
     <div className="flex flex-wrap items-center gap-x-5 gap-y-2">
       <span><span className="admin-muted">{t('inventory_last')}</span> {value.last_publication?timestamp(value.last_publication):value.publication_state==='unpublished'?t('not_published'):unavailable}</span>
       <span><span className="admin-muted">{t('inventory_pending')}</span> {count(value.pending)}</span>
-      <Status tone={value.attention?'warning':'neutral'}>{t('inventory_attention')} {count(value.attention)}</Status>
+      <span><span className="admin-muted">{t('inventory_next_schedule')}</span> {value.next_scheduled_at?
+        <time dir="ltr" dateTime={value.next_scheduled_at}>{siteTime(value.next_scheduled_at,value.publication_zone)}</time>:t('inventory_no_schedule')}</span>
+      {value.attention?<Link className="admin-text-link" href={errors.href}>
+        <Status tone="warning">{t('inventory_attention')} {count(value.attention)}</Status>
+      </Link>:<Status>{t('inventory_attention')} {count(value.attention)}</Status>}
     </div>
     {value.available&&(value.publication_state==='recovery'||value.publication_state==='unknown')&&
       <Status tone="warning">{t('overview_publication_'+value.publication_state)}</Status>}
@@ -423,7 +433,7 @@ export default function Sites({p,t}:{p:Props;t:Translate}) {
               </>}
             </div>
           </div>
-          {site.enabled&&<SiteFacts reading={rows.get(site.id)} expanded={open===site.id} generation={generation} locale={p.locale} t={t}/>}
+          {site.enabled&&<SiteFacts site={site} reading={rows.get(site.id)} expanded={open===site.id} generation={generation} locale={p.locale} t={t}/>}
         </article>)}
       </div>}
       {lastPage>0&&<div className="admin-actions justify-between border-t border-slate-200 p-4">

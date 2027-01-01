@@ -27,6 +27,11 @@ pub(crate) struct Schedule {
     publish_at: String,
     state: String,
     error: Option<String>,
+    /// Advisory for pending work: route_already_owned or revision_changed.
+    revision_warning: Option<String>,
+    /// authority_unavailable, renewal_needed or grant_expires_before_publication.
+    /// A connection can be renewed or revoked before publication.
+    connection_warning: Option<String>,
     public_url: Option<String>,
 }
 #[derive(JsonSchema, Serialize)]
@@ -52,6 +57,8 @@ pub(crate) struct List {
     schedule_id: Option<String>,
     /// Calendar month (YYYY-MM) of the scheduled instant in the current site zone.
     month: Option<String>,
+    /// Only schedules that need a decision from the publisher.
+    attention_only: Option<bool>,
     after: Option<String>,
 }
 #[derive(JsonSchema, Deserialize)]
@@ -157,24 +164,40 @@ impl ZoneList {
         })
     }
 }
-// Never expose a draft title under a publish-only grant. Read titles in
-// one scoped query from the corresponding immutable revisions.
-async fn titles(actor: &Principal, site: Uuid, items: &mut [Schedule]) -> Result<()> {
+// Read only the exact revisions in this page or save. A publish-only
+// receipt must never include titles, routes or the other route owner.
+async fn inspect_revisions(
+    actor: &Principal,
+    site: Uuid,
+    items: &mut [Schedule],
+    include_titles: bool,
+) -> Result<()> {
     if items.is_empty() {
         return Ok(());
     }
     #[derive(db::FromRow)]
-    struct Title {
+    struct Check {
         id: String,
         title: String,
+        warning: Option<String>,
     }
     let ids = serde_json::to_value(items.iter().map(|s| &s.revision_id).collect::<Vec<_>>())?;
-    let rows: Vec<Title> =
-        accounts::read_site(actor, site, SiteCapability::ReadContent, async |conn| {
+    let capability = if include_titles {
+        SiteCapability::ReadContent
+    } else {
+        SiteCapability::PublishContent
+    };
+    let rows: Vec<Check> =
+        accounts::read_site(actor, site, capability, async |conn| {
             db::query!(
                 conn,
-                "SELECT id::text AS id,title FROM editorial_revisions WHERE id IN (
-            SELECT value::uuid FROM jsonb_array_elements_text({ids}::jsonb))"
+                "SELECT r.id::text AS id, CASE WHEN {include_titles} THEN r.title ELSE '' END AS title,
+                  CASE WHEN c.head_revision<>r.id THEN 'revision_changed'
+                       WHEN p.owner_key<>('content:' || r.content_id::text) THEN 'route_already_owned'
+                  END AS warning
+                 FROM editorial_revisions r JOIN editorial_content c ON c.id=r.content_id
+                 LEFT JOIN publication_routes p ON p.route=r.route
+                 WHERE r.id IN (SELECT value::uuid FROM jsonb_array_elements_text({ids}::jsonb))"
             )
             .select_as()
             .await
@@ -182,10 +205,15 @@ async fn titles(actor: &Principal, site: Uuid, items: &mut [Schedule]) -> Result
         .await?;
     let mut map = rows
         .into_iter()
-        .map(|r| (r.id, r.title))
+        .map(|r| (r.id, (r.title, r.warning)))
         .collect::<std::collections::BTreeMap<_, _>>();
     for i in items {
-        i.title = map.remove(&i.revision_id).unwrap_or_default();
+        if let Some((title, warning)) = map.remove(&i.revision_id) {
+            i.title = title;
+            if i.state == "scheduled" {
+                i.revision_warning = warning;
+            }
+        }
     }
     Ok(())
 }
@@ -230,11 +258,23 @@ async fn rows(
     schedule: Option<&str>,
     after: Option<&str>,
     period: Option<(&str, &str)>,
+    attention_only: bool,
 ) -> Result<Vec<Schedule>> {
     let (month, zone) = period.unzip();
     db::query!(conn,r#"SELECT id::text AS schedule_id,content_id::text AS content_id,revision_id::text AS revision_id,
        ''::text AS title,local_time,time_zone,to_char(scheduled_at AT TIME ZONE 'UTC','YYYY-MM-DD"T"HH24:MI:SS"Z"') AS publish_at,
-       state,error,public_url FROM scheduled_posts WHERE site_id={site}::uuid
+       state,error,public_url,NULL::text AS revision_warning,
+       CASE WHEN state='scheduled' AND authority->>'connection' IS NOT NULL THEN
+         NULLIF(COALESCE((SELECT CASE
+             WHEN COALESCE(g.grant_expires_at,g.expires_at)<=statement_timestamp() THEN 'authority_unavailable'
+             WHEN COALESCE(g.grant_expires_at,g.expires_at)<=scheduled_at THEN
+                 CASE WHEN g.renewable THEN 'renewal_needed' ELSE 'grant_expires_before_publication' END
+             ELSE 'ok' END
+             FROM oauth_connections g JOIN oauth_owners o USING(owner_key)
+             WHERE g.id=(authority->>'connection')::uuid AND o.enabled AND g.token_digest IS NOT NULL),
+             'authority_unavailable'),'ok') END AS connection_warning
+       FROM scheduled_posts WHERE site_id={site}::uuid
+       AND (NOT {attention_only} OR state='attention')
        AND ({month}::text IS NULL OR to_char(scheduled_at AT TIME ZONE {zone}::text,'YYYY-MM')={month}::text)
        AND ({content}::uuid IS NULL OR content_id={content}::uuid)
        AND (CASE WHEN {schedule}::uuid IS NULL THEN state IN ('scheduled','attention','processing') ELSE id={schedule}::uuid END)
@@ -266,6 +306,7 @@ impl List {
             self.schedule_id.as_deref().map(id).transpose()?.as_deref(),
             self.after.as_deref().map(id).transpose()?.as_deref(),
             self.month.as_deref().map(|m| (m, time_zone.as_str())),
+            self.attention_only.unwrap_or(false),
         )
         .await?;
         let next = if items.len() > 25 {
@@ -274,7 +315,7 @@ impl List {
         } else {
             None
         };
-        titles(actor, site, &mut items).await?;
+        inspect_revisions(actor, site, &mut items, true).await?;
         Ok(Page {
             time_zone,
             items,
@@ -307,7 +348,7 @@ mutation!(Cancel, Cancel, Schedule);
 mutation!(PublishNow, Now, Schedule);
 
 async fn one(conn: &db::Connection, key: &str, item: &str) -> Result<Schedule> {
-    rows(conn, key, None, Some(item), None, None)
+    rows(conn, key, None, Some(item), None, None, false)
         .await?
         .pop()
         .ok_or_else(conflict)
@@ -493,7 +534,7 @@ impl Command {
                     AND t.instant AT TIME ZONE {current}={local}::text::timestamp
                     ON CONFLICT DO NOTHING RETURNING true").scalar::<bool>().await?;
                 if inserted.is_none() {
-                    if rows(conn, key, Some(&content), None, None, None)
+                    if rows(conn, key, Some(&content), None, None, None, false)
                         .await?
                         .is_empty()
                     {
@@ -518,6 +559,10 @@ impl Command {
                 item
             }
         };
-        Ok(serde_json::to_value(one(conn, key, &item).await?)?)
+        let mut result = one(conn, key, &item).await?;
+        if matches!(self, Self::Save(_)) {
+            inspect_revisions(actor, site, std::slice::from_mut(&mut result), false).await?;
+        }
+        Ok(serde_json::to_value(result)?)
     }
 }

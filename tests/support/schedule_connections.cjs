@@ -27,7 +27,7 @@ async function due(id,state='confirmed'){
   assert.fail('Schedule did not reach '+state)
 }
 
-module.exports=async({call,http,request,argsFor,network,draft,admin})=>{
+module.exports=async({call,http,request,argsFor,network,draft,admin,site_id,page,base,selected})=>{
   const zone=(expected_zone,time_zone)=>({operation_id:randomUUID(),expected_zone,time_zone})
   const original=(await http('schedule_list',{})).time_zone
   assert.ok((await call('schedule_zones',{})).zones.includes('Asia/Tehran'))
@@ -39,8 +39,8 @@ module.exports=async({call,http,request,argsFor,network,draft,admin})=>{
   await fail('schedule_timezone',zone(original,'Unknown/Unknown'),422)
   await http('schedule_timezone',zone(original,'America/New_York'))
   const year=new Date().getUTCFullYear()+1
-  const make=async(kind='post')=>{
-    const copy={...draft,kind,operation_id:randomUUID(),content_id:randomUUID(),route:'/queue-'+randomUUID()}
+  const make=async(kind='post',route='/queue-'+randomUUID())=>{
+    const copy={...draft,kind,operation_id:randomUUID(),content_id:randomUUID(),route}
     const {revision_id}= (await call('draft_save',{draft:copy})).receipt
     return {content_id:copy.content_id,revision_id,operation_id:randomUUID(),expected_schedule:null,local_time:year+'-04-15T13:00',time_zone:'Asia/Tehran'}
   }
@@ -54,6 +54,13 @@ module.exports=async({call,http,request,argsFor,network,draft,admin})=>{
   await call('schedule_timezone',zone('America/New_York','Asia/Tehran'))
   await fail('schedule_save',await make('page'),409)
   const first=await http('schedule_save',data)
+  assert.equal(first.revision_warning,null)
+  assert.equal(first.connection_warning,'renewal_needed')
+  if(network){
+    const info=await (await request('site_observation',{site_id})).json()
+    assert.equal(info.next_scheduled_at,first.publish_at)
+    assert.equal(info.publication_zone,'Asia/Tehran')
+  }
   assert.equal(first.publish_at,year+'-04-15T09:30:00Z')
   assert.deepEqual(await http('schedule_save',data),first)
   for(const read of [call,http]){
@@ -74,6 +81,7 @@ module.exports=async({call,http,request,argsFor,network,draft,admin})=>{
   assert.equal((await http('schedule_cancel',cancel)).state,'cancelled')
   const stale=await http('schedule_save',await make())
   await call('draft_save',{draft:{...draft,route:'/changed-'+randomUUID(),operation_id:randomUUID(),content_id:stale.content_id,expected_head:stale.revision_id}})
+  assert.equal((await read(stale)).revision_warning,'revision_changed')
   const run=await call('schedule_save',await make())
   const now=await http('schedule_save',await make())
   const immediate=action(now)
@@ -81,6 +89,36 @@ module.exports=async({call,http,request,argsFor,network,draft,admin})=>{
   assert.equal(posted.state,'confirmed')
   assert.deepEqual(await http('schedule_publish_now',immediate),posted)
   live(posted)
+  const blockedInput=await make('post',new URL(posted.public_url).pathname)
+  const blocked=await call('schedule_save',blockedInput)
+  assert.equal(blocked.state,'scheduled')
+  assert.equal(blocked.revision_warning,'route_already_owned')
+  assert.equal(blocked.connection_warning,'renewal_needed')
+  assert.deepEqual(await call('schedule_save',blockedInput),blocked)
+  assert.equal((await http('schedule_list',{schedule_id:blocked.schedule_id})).items[0].revision_warning,'route_already_owned')
+  await due(blocked.schedule_id,'attention')
+  const filtered=await call('schedule_list',{attention_only:true})
+  assert.deepEqual(filtered,await http('schedule_list',{attention_only:true}))
+  assert.ok(filtered.items.every(s=>s.state==='attention'))
+  assert.equal(filtered.items.find(s=>s.schedule_id===blocked.schedule_id).error,'route_already_owned')
+  if(network){
+    await page.setViewportSize({width:390,height:844})
+    await page.goto(base+'?view=sites&lang=fa')
+    const link=page.locator('a[href*="schedules=attention"]').first()
+    await link.waitFor()
+    assert.equal(new URL(await link.getAttribute('href'),base).searchParams.get('site'),site_id)
+    await link.click()
+    const dialog=page.locator('dialog[open]')
+    await dialog.getByText(/این نشانی قبلاً استفاده شده/).first().waitFor()
+    assert.ok(await dialog.evaluate(el=>el.scrollWidth<=el.clientWidth+1))
+    await dialog.getByRole('button',{name:'نمایش همهٔ زمان‌بندی‌ها'}).click()
+    await dialog.getByText(/پیش از انتشار، اتصال باید تمدید شود/).first().waitFor()
+    await page.keyboard.press('Escape')
+    await page.goto(base+'?view=overview&lang=en'+selected)
+    await page.setViewportSize({width:1280,height:720})
+  }
+  await http('schedule_cancel',action(blocked))
+  console.log('PASS: scheduled route warning, expiry, live revision, failure, attention filter and recovery')
   await http('schedule_timezone',zone('Asia/Tehran',original))
   assert.equal((await read(run)).publish_at,run.publish_at)
   await Promise.all([due(run.schedule_id),due(stale.schedule_id,'attention')])
@@ -136,6 +174,8 @@ module.exports=async({call,http,request,argsFor,network,draft,admin})=>{
       assert.match(interrupted.schedule_id,/^[a-f0-9-]{36}$/)
       sql("UPDATE scheduled_posts SET data_epoch=data_epoch-1 WHERE id IN ('"+posted.schedule_id+"','"+interrupted.schedule_id+"')")
     }
+    const before=await admin('schedule/schedule_list',{schedule_id:revoked.schedule_id})
+    assert.equal(before.items[0].connection_warning,'authority_unavailable')
     await Promise.all([due(revoked.schedule_id,'attention'),due(posted.schedule_id),due(interrupted.schedule_id,network?'confirmed':'attention')])
     const status=async s=>(await admin('schedule/schedule_list',{schedule_id:s.schedule_id})).items[0]
     assert.equal((await status(posted)).public_url,posted.public_url)

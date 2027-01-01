@@ -258,7 +258,7 @@ async function test(browser,network){
       base64:await page.evaluate(()=>document.createElement('canvas').toDataURL('image/png').split(',')[1])}
     const mediaProbe=await require('./smart_media.cjs')({page,browser,base,network,site_id,call,http,request,argsFor,draft})
     const server=await get('/.well-known/oauth-authorization-server'+prefix+'/oauth')
-    await require('./cimd.cjs')({connect,request,callback,network,server,page,argsFor})
+    await require('./cimd.cjs')({connect,request,callback,network,server,page,argsFor,single,http})
     await require('./chat_files.cjs')({client,tools,request,call,site_id,original,connect,base,client_id,page})
     const media=await call('media_upload',original)
     assert.equal(media.source_id,original.source_id)
@@ -459,7 +459,7 @@ async function test(browser,network){
     await require('./magazine.cjs')({call,http,draft,source,mediaProbe})
     await require('./p3_admin.cjs')({page,base,selected,network,call,http,request,argsFor,client,paths})
     await require('./p3_remote.cjs')({network,call,http,request,argsFor,client,callback})
-    afterDisconnect=await require('./schedule_connections.cjs')({call,http,request,argsFor,network,draft,admin})
+    afterDisconnect=await require('./schedule_connections.cjs')({call,http,request,argsFor,network,draft,admin,site_id,page,base,selected})
     console.log('PASS: TypeScript MCP and HTTP/OpenAPI draft, replay, lookup isolation, exact head and search')
   }finally{await client.close()}
   await page.goto(network?base+'?view=settings':base)

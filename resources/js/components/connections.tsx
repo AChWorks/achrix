@@ -5,6 +5,7 @@ import type {Translate} from '../language'
 import {inputClass, panel, primary, secondary} from './admin'
 
 type Consent={full:boolean;renewable:boolean;refresh_minutes:number;network:boolean;client:string;callback:string;resource:string;scope:string;action:string;login:string}
+type Policy='public'|'trusted'|'disabled'|'invalid'
 type Client={client_id:string;redirect_uris:string[]}
 type Grant={id:string;client_id:string;resource:string;expires_at:string;pending:boolean;scope:string}
 export type ConnectionProps={
@@ -12,7 +13,7 @@ export type ConnectionProps={
   target_kind?:string
   consent?:Consent
   connections?:Grant[]
-  integration_settings?:{enabled:boolean;clients:Client[]}
+  integration_settings?:{enabled:boolean;clients:Client[];cimd_https:Policy;file_https:Policy}
   csrf:string
   address:string
   selected_address?:string|null
@@ -145,6 +146,22 @@ export function Connections({p,t}:Params){
           {copied===base+path&&<span role="status">{t('daily_copied')}</span>}
         </dd></div>)}</dl>
       {copied==='manual'&&<p role="status">{t('daily_copy_manual')}</p>}
+      <dl className="space-y-2 text-sm">
+        {([['connection_metadata',settings.cimd_https],['connection_attachments',settings.file_https]] as const).map(([name,mode])=>
+          <div key={name} className="flex flex-wrap items-center justify-between gap-2">
+            <dt className="admin-muted">{t(name)}</dt>
+            <dd className={mode==='invalid'?'text-amber-800':''}>{t('connection_policy_'+mode)}</dd>
+          </div>)}
+      </dl>
+      <details className="text-sm">
+        <summary className="admin-text-link cursor-pointer">{t('connection_setup_help')}</summary>
+        <p className="mt-2">{t('connection_setup_manual')}</p>
+        <ul className="mt-2 space-y-1">
+          <li><code dir="ltr">ACHRIX_CIMD_HTTPS</code> · {t('connection_metadata')}</li>
+          <li><code dir="ltr">ACHRIX_FILE_HTTPS</code> · {t('connection_attachments')}</li>
+        </ul>
+        <p className="mt-2">{t('connection_setup_operator')}</p>
+      </details>
       {settings.clients.map(c=><div key={c.client_id} className="space-y-2 border-t border-[var(--admin-line)] pt-3">
         <h3 dir="ltr" className="font-medium">{c.client_id}</h3>
         {c.redirect_uris.map((u,i)=><p key={i} dir="ltr" className="text-sm">{u}</p>)}
