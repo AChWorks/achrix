@@ -105,6 +105,29 @@ impl Preview {
 
 #[derive(JsonSchema, Deserialize)]
 #[serde(deny_unknown_fields)]
+pub(crate) struct Defaults {}
+#[derive(JsonSchema, Serialize)]
+pub(crate) struct DraftDefaults {
+    language: String,
+    direction: super::document::Direction,
+    schema_version: i32,
+    document: serde_json::Value,
+}
+impl Defaults {
+    pub(crate) async fn run(self, a: SiteAccess<'_>) -> Result<DraftDefaults> {
+        let (actor, site) = a.target_actor();
+        let (language, direction) = publication::writing_defaults(actor, site).await?;
+        Ok(DraftDefaults {
+            language,
+            direction,
+            schema_version: store::schema_version(),
+            document: store::new_document(),
+        })
+    }
+}
+
+#[derive(JsonSchema, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub(crate) struct Templates {}
 #[derive(JsonSchema, Serialize)]
 pub(crate) struct TemplateList {

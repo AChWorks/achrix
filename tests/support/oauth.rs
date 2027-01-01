@@ -407,9 +407,12 @@ async fn verify() -> Result<()> {
     .await?;
     let author = fixture_principal(site(A), LoginNamespace::Local, "delegated").await;
     assert!(author.grants().can_select_media());
-    for scope in ["media:read", "media:manage"] {
-        assert!(consent(&author, &request(MCP, scope)).await.is_err());
-    }
+    assert!(
+        consent(&author, &request(MCP, "media:manage"))
+            .await
+            .is_err()
+    );
+    let picker = approved(&author, &request(MCP, "media:read")).await?;
     assert!(
         consent(&author, &request(MCP, "theme:author theme:publish"))
             .await
@@ -417,6 +420,7 @@ async fn verify() -> Result<()> {
     );
     let theme = approved(&author, &request(MCP, "theme:author")).await?;
     accounts::set_grants(&owner, site(A), member.account_id(), MEMBER).await?;
+    assert!(exchange(site(A), &picker).await.is_err());
     assert!(exchange(site(A), &theme).await.is_err());
     let member = fixture_principal(site(A), LoginNamespace::Local, "delegated").await;
     let member_pair = exchange(

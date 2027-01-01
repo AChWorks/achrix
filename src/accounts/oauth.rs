@@ -249,8 +249,8 @@ pub(crate) const SCOPES: &[(&str, SiteCapability, &str)] = &[
     ),
     (
         "media:read",
-        SiteCapability::ReadMedia,
-        "Read private originals and prepared Media",
+        SiteCapability::SelectMedia,
+        "Select prepared images. Administrators can also read private originals.",
     ),
     (
         "theme:archive",
@@ -383,9 +383,15 @@ pub(crate) fn offered_scope(owner: Scope, requested: &str, available: &[&str]) -
 }
 
 fn permits(scope: &str, capability: SiteCapability) -> bool {
+    // The same read consent covers the account's own Media access.
+    // Private originals still require the live administrator check.
+    let requested = match capability {
+        SiteCapability::ReadMedia => SiteCapability::SelectMedia,
+        other => other,
+    };
     SCOPES
         .iter()
-        .any(|(name, cap, _)| *cap == capability && scope.split(' ').any(|s| s == *name))
+        .any(|(name, cap, _)| *cap == requested && scope.split(' ').any(|s| s == *name))
 }
 
 fn challenge(method: &str, value: &str) -> Result<String> {

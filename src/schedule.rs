@@ -190,7 +190,7 @@ async fn titles(actor: &Principal, site: Uuid, items: &mut [Schedule]) -> Result
     Ok(())
 }
 
-#[derive(Serialize, db::FromRow)]
+#[derive(Serialize, schemars::JsonSchema, db::FromRow)]
 pub(crate) struct PostStatus {
     content_id: String,
     revision_id: String,

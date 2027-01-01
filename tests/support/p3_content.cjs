@@ -28,6 +28,10 @@ module.exports=async({call,http,request,argsFor,draft,source,admin,sql,revision}
   assert.equal(image.mime,'image/png')
   assert.ok(image.base64)
   assert.equal((await request('revision_image',argsFor({...target,revision_id:second.revision_id,...source}))).status,404)
+  const defaults=await call('draft_defaults',{})
+  assert.deepEqual(defaults,await http('draft_defaults',{}))
+  assert.equal(defaults.schema_version,draft.schema_version)
+  assert.equal(defaults.document.type,'doc')
   assert.deepEqual(await call('page_templates',{}),await http('page_templates',{}))
 
   const lock={...target,lock_id:randomUUID(),acquire:true}
@@ -53,7 +57,7 @@ module.exports=async({call,http,request,argsFor,draft,source,admin,sql,revision}
   const navigation=[{name:'مجله',placement:'header',links:[{label:'خانه',href:'/',children:[
     {label:'نمونه',href:draft.route,children:[]}]}]},{name:'پایین',placement:'footer',links:[]}]
   const settings={revision_id:randomUUID(),expected_head:view.head_revision,
-    settings:{...view.settings,title:'Batch '+randomUUID(),logo,favicon:logo,navigation}}
+    settings:{...view.settings,language:defaults.language==='fa'?'en':'fa',direction:defaults.direction==='rtl'?'ltr':'rtl',title:'Batch '+randomUUID(),logo,favicon:logo,navigation}}
   const mismatch={...settings,revision_id:randomUUID(),settings:{...settings.settings,logo:{...logo,mediaId:randomUUID()}}}
   assert.equal((await request('public_settings_save',argsFor(mismatch))).status,404)
   assert.equal((await call('public_settings_save',settings)).status,'saved')
@@ -82,6 +86,7 @@ module.exports=async({call,http,request,argsFor,draft,source,admin,sql,revision}
   const current=await review()
   assert.equal(current.focused_content.intended_revision,restored.receipt.revision_id)
   assert.equal(current.intended_settings,settings.revision_id)
+  assert.deepEqual(await http('draft_defaults',{}),defaults)
   assert.equal(current.intended_theme,revision)
   assert.deepEqual(await http('publication_review',{}),await admin('publication-review'))
   const apply=batch(current)
@@ -109,6 +114,9 @@ module.exports=async({call,http,request,argsFor,draft,source,admin,sql,revision}
   const recovered=await http('publication_apply',resume_operation)
   assert.equal(recovered.state,'confirmed')
   assert.equal(recovered.generation,prepared.generation)
+  for(const read of [http,call]){
+    assert.deepEqual(await read('draft_defaults',{}),{...defaults,language:settings.settings.language,direction:settings.settings.direction})
+  }
   assert.deepEqual((await http('publication_receipt',lookup)).receipt,recovered)
   const active=await review()
   assert.equal(active.active_settings,settings.revision_id)

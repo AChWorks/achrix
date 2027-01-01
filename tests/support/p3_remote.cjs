@@ -54,7 +54,11 @@ module.exports.narrow=async({request,argsFor,network,token,scope})=>{
   ]){
     const response=await request(name,input,token)
     assert.equal(response.status,scope.split(' ').includes(required)?200:403,scope+' / '+name)
-    if(name==='site_overview'&&response.ok)assert.equal((await response.json()).publication,undefined)
+    if(name==='site_overview'&&response.ok){
+      const overview=await response.json()
+      assert.equal(overview.publication,undefined)
+      assert.equal(overview.post_schedules,undefined)
+    }
   }
 }
 module.exports.consent=async({connect,page,button,request,argsFor})=>{

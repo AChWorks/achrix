@@ -174,13 +174,19 @@ impl Summary {
     pub(crate) async fn run(self, a: SiteAccess<'_>) -> Result<overview::Overview> {
         let (actor, site) = a.target_actor();
         accounts::admit_site_mutation(actor, site, Cap::ReadContent).await?;
-        let include_publication =
-            match accounts::admit_site_mutation(actor, site, Cap::Publish).await {
-                Ok(()) => true,
-                Err(e) if e.status().as_u16() == 403 => false,
-                Err(e) => return Err(e),
+        let allowed =
+            async |capability| match accounts::admit_site_mutation(actor, site, capability).await {
+                Ok(()) => Ok(true),
+                Err(e) if e.status().as_u16() == 403 => Ok(false),
+                Err(e) => Err(e),
             };
-        overview::projection(actor, site, include_publication).await
+        overview::projection(
+            actor,
+            site,
+            allowed(Cap::Publish).await?,
+            allowed(Cap::PublishContent).await?,
+        )
+        .await
     }
 }
 

@@ -396,11 +396,14 @@ impl CapabilitiesRequest {
     async fn execute(self, access: &Access) -> Result<Capabilities> {
         let network = access.owner().scope() == Scope::Control;
         let scopes = access.effective_scopes();
-        let operations = if network {
+        let mut operations = if network {
             Network::eligible(&scopes)
         } else {
             Bridge::eligible(&scopes)
         };
+        if !access.owner().grants().administrator {
+            operations.retain(|&op| op != "media_original");
+        }
         Ok(Capabilities {
             network,
             renewable: access.renewable,
@@ -732,6 +735,7 @@ operations! {
     content_history(content_ops::History)->Page<store::RevisionInfo>,"content:read",Read,"List saved revisions newest first. Continue with the next cursor.";
     content_observation(content_ops::Observe)->store::ContentObservation,"content:read",Read,"Read the current head, lock, pending selection and active revision without the document body.";
     content_preview(content_ops::Preview)->content_ops::PreviewResult,"content:read",Read,"Render a private saved revision as HTML. Resolve image placeholders with revision_image. Keep the preview private.";
+    draft_defaults(content_ops::Defaults)->content_ops::DraftDefaults,"draft:write",Read,"Start a post or page with the published language and direction, current schema version and empty document. Preserve deliberate overrides.";
     page_templates(content_ops::Templates)->content_ops::TemplateList,"draft:write",Read,"List active Theme layout keys and labels for page drafts.";
     content_restore(store::Restore)->store::SaveOutcome,"content:read draft:write",Change,"Copy a saved revision to a fresh draft at expected_head. Reuse the same operation UUID on retry. Does not publish.";
     bulk_content(store::bulk::Bulk)->store::bulk::Results,"content:read draft:write",Change,"Trash or restore drafts without changing history, or duplicate saved heads as private drafts. Withdraw or cancel publication before trashing. Each item commits separately. Inspect draft_receipt or retry the same item and UUID on uncertainty.";
@@ -749,12 +753,12 @@ operations! {
     connections_enable(remote::Enable)->remote::Updated,"connections:manage",Change,"Site connections. Enable or disable connections. Disabling requires confirm=true and revokes existing grants.";
     client_register(remote::Register)->remote::Updated,"connections:manage",Change,"Site connections. Register a public client with exact callback URLs.";
     client_unregister(remote::Unregister)->remote::Updated,"connections:manage",Change,"Site connections. Confirm removal of a registered client and its grants.";
-    site_overview(remote::Summary)->overview::Overview,"content:read",Read,"Read the selected site inventory. Includes pending publication when publication:manage is granted.";
+    site_overview(remote::Summary)->overview::Overview,"content:read",Read,"Read the selected site inventory. Includes recent post schedules with content:publish and pending publication with publication:manage.";
     operations_status(remote::Status)->operations::OperationsView,"operations:read",Read,"Inspect site health and enrolled host operations with their current status.";
     host_operation_review(remote::Review)->operations::HostReview,"operations:run",Create,"Review an enrolled host task for this site with a fresh operation UUID before dispatch.";
     host_operation_apply(remote::Apply)->operations::HostReview,"operations:run",Publish,"Dispatch the reviewed host task using its exact digest, task and operation UUID. Check status after uncertain responses.";
     media_ready_list(assets::ReadyList)->Page<media::MediaItem>,"media:read",Read,"List the latest selectable prepared version per Media item.";
-    media_original(assets::Original)->assets::Download,"media:read",Read,"Download the exact private Media original as base64.";
+    media_original(assets::Original)->assets::Download,"media:read",Read,"Download the exact private Media original as base64. Requires a current administrator.";
     media_image(assets::Image)->assets::Download,"media:read",Read,"Download the clean prepared image for one exact Media source as base64.";
     revision_image(assets::RevisionImage)->assets::Download,"content:read",Read,"Download a prepared image referenced by this exact saved content revision as base64.";
     theme_export(assets::ThemeExport)->assets::Download,"theme:archive",Read,"Download an exact Theme revision and assets as a base64 ZIP. Omit revision_id for the built-in Theme.";
@@ -768,7 +772,7 @@ operations! {
     schedule_publish_now(sched::PublishNow)->sched::Schedule,"content:publish",Publish,"Publish the scheduled revision immediately. Query schedule_list by schedule_id if processing.";
     content_list(List)->store::Page<store::Summary>,"content:read",Read,"List content by kind, filtering current titles, routes and body text in Persian or English, optionally by status.";
     content_open(Open)->store::Revision,"content:read",Read,"Read one revision or the current head.";
-    draft_save(Save)->store::SaveOutcome,"draft:write",Change,"Save a draft without publishing. Use a new UUID per operation. Replay the same operation on uncertain delivery.";
+    draft_save(Save)->store::SaveOutcome,"draft:write",Change,"Save a draft without publishing. Adding image references requires media:read or media:manage. Use a new UUID per operation. Replay the same operation on uncertain delivery.";
     media_list(MediaList)->Page<media::MediaItem>,"media:manage",Read,"List current Media originals and preparation status.";
     media_history(MediaHistory)->media::MediaHistory,"media:manage",Read,"List immutable source versions and the current Media head.";
     media_upload(MediaUpload)->media::MediaItem,"media:manage",Change,"Upload JPEG, PNG, WebP, AVIF or SVG as base64. Inspect outputs and processing status. Replace only an observed head. Reuse the exact source UUID and bytes on retry.";

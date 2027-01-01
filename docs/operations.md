@@ -191,7 +191,7 @@ In Control, choose **Sites → Open** for a site’s Overview or **Sites → Acc
 
 To let a writer insert existing images, open the site's **Accounts → Manage** and enable **Select ready images** alongside **Edit drafts**. The picker lists the latest ready image per asset. The writer can preview clean representations and save exact references in the document, featured image and social image. **Read content** separately permits browsing saved content and previewing saved revisions. Removing image selection takes effect on the next request. A writer can still retain exact references from the current saved head.
 
-The site grant `media_select` defaults to false for non-administrators and applies to site memberships with local or shared sign-in. It grants no access to original bytes, uploads, Media management, publishing or account administration. Account management through Control, API and MCP can set it on a site. It adds no delegated OAuth access. Existing `media:read` and `media:manage` scopes still require administrator authority.
+The site grant `media_select` defaults to false for non-administrators and applies to site memberships with local or shared sign-in. It grants no access to original bytes, uploads, Media management, publishing or account administration. Account management through Control, API and MCP can set it on a site. With `media:read` consent, clients can browse and preview the same ready images. With `draft:write` they can also insert them. Reading private originals requires current administrator rights and `media:read`. Only administrators may grant `media:manage`.
 
 On site Overview, the site selector leads to **Switch site** when authorized destinations are available. Choose the destination by its full address. If another account is signed in there, sign out at that destination before switching.
 
@@ -275,12 +275,12 @@ Scheduling and zone changes require publication authority. If the grant expires 
 | `content:publish` + `content:read` | `schedule_list` | Inspect schedules, titles and the default time zone. |
 | `theme:author` | `theme_view`, `theme_asset`, `theme_save`, `theme_receipt`, `theme_preview` | Read history, author trusted code and preview an exact revision. A private content snapshot also requires `content:read`. |
 | `theme:publish` | `theme_publish_review`, `theme_publish`, `theme_publish_receipt` | Activate a specific saved Theme revision, including an older one, or `builtin`. |
-| `content:read` | `site_overview`, `content_history`, `content_observation`, `content_preview`, `revision_image` | Inspect inventory, locks, history, private previews and exact referenced images. Publication totals require batch permission. |
-| `draft:write` | `page_templates` | List active page layouts. |
+| `content:read` | `site_overview`, `content_history`, `content_observation`, `content_preview`, `revision_image` | Inspect inventory, locks, history, private previews and exact referenced images. Overview includes recent post schedules with `content:publish`. Publication totals require batch permission. |
+| `draft:write` | `draft_defaults`, `page_templates` | Start with the published language and direction, empty document and schema version. List active page layouts. |
 | `draft:write` | `draft_recoveries`, `draft_recovery_open`, `draft_recovery_save`, `draft_recovery_discard` | Manage only the calling grant's private working copies. |
 | `content:read` + `draft:write` | `content_patch`, `block_save`, `bulk_content` | Edit a block range, keep a reusable block or perform per-item draft actions. Adding Media references requires the normal selection grant. |
 | `content:read` + `draft:write` | `content_restore`, `content_lock` | Restore to a new draft. Acquiring or releasing a lock requires an additional `locks:manage` grant. Recovering another editor’s lock also needs `locks:recover`. |
-| `media:read` | `media_ready_list`, `media_original`, `media_image` | Select prepared versions or download private bytes. |
+| `media:read` | `media_ready_list`, `media_original`, `media_image` | Browse and preview ready images. Only administrators can download private originals. |
 | `theme:archive` | `theme_import`, `theme_export`, `theme_asset_download` | Exchange trusted code, assets and ZIP archives. Import creates an inactive revision. |
 | `publication:manage` | `public_settings_view`, `public_settings_save`, `public_settings_select`, `theme_select`, `publication_select`, `publication_review`, `publication_apply`, `publication_receipt` | Queue, review and activate a whole pending batch, including withdrawals, settings and Theme changes. |
 | `accounts:manage` | `accounts_list`, `accounts_create_local`, `accounts_set_grants` | Site and Control accounts. Control also has `shared_identities_list`, `shared_identity_create`, and two targeted tools `accounts_create_linked` and `accounts_recover_shared`. |
@@ -304,7 +304,7 @@ For a batch, select specific saved revisions. Send an explicit null revision to 
 
 Use the recursive document definition in the OpenAPI or MCP input for `draft_save` to construct blocks and marks. For a rejected input, inspect the error code and any hint before correcting the field. Confirmed single-content publication returns `public_url` from that activation, including on replay.
 
-Create with a new content UUID and a null expected head. For edits use the observed revision. Use a fresh operation UUID per change. On uncertain delivery, check the receipt or replay the identical payload with that UUID. Inspect the returned status before treating a save as committed. Adding a new Media reference requires Media authority. Enrollment and existing grants give no new permissions automatically.
+Create with a new content UUID and a null expected head. For edits use the observed revision. Use a fresh operation UUID per change. On uncertain delivery, check the receipt or replay the identical payload with that UUID. Inspect the returned status before treating a save as committed. Adding a new Media reference to a draft requires `media:read` with selection access or `media:manage` with administrator access. Enrollment and existing grants give no new permissions automatically.
 
 #### Direct clients and attachments
 
