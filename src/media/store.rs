@@ -778,9 +778,13 @@ pub async fn usages(
 #[derive(schemars::JsonSchema, Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct UpdateUsages {
+    /// Media item UUID shared by both versions.
     pub media_id: String,
+    /// Source UUID whose draft references were listed with media_usages.
     pub from_source: String,
+    /// Different, prepared source UUID of the same item.
     pub to_source: String,
+    /// Draft heads chosen from media_usages. Each update commits independently. Check every result.
     pub selections: Vec<editorial::UsageSelection>,
 }
 

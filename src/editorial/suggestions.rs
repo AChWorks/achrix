@@ -16,8 +16,11 @@ use uuid::Uuid;
 pub(crate) struct Suggest {
     /// Use a title for similar posts or a search phrase for link candidates.
     query: String,
+    /// Content UUID to skip, typically the item being edited.
     exclude: Option<String>,
+    /// Copy next from the previous page with the same filters. Omit to start.
     after: Option<String>,
+    /// Positive page size. Defaults to 25.
     size: Option<i64>,
 }
 #[derive(JsonSchema, Serialize, db::FromRow)]

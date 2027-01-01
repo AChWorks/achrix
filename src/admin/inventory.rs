@@ -18,8 +18,11 @@ use std::collections::BTreeSet;
 #[derive(Serialize, Deserialize, JsonSchema, PartialEq, Debug)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct Group {
+    /// Group UUID matching the change ID.
     id: String,
+    /// Nonblank group name, unique after trimming.
     name: String,
+    /// Complete list of active site UUIDs in this group. Use [] for an empty group.
     site_ids: Vec<String>,
 }
 
@@ -40,11 +43,16 @@ enum Sort {
 #[derive(Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct Query {
+    /// Match part of a public URL, management URL or group name.
     search: Option<String>,
+    /// Limit sites to a group UUID from site_inventory.
     group_id: Option<String>,
+    /// Omit or use true. False returns no sites. See site_availability_list for disabled sites.
     enabled: Option<bool>,
+    /// Order sites by public URL (default), management URL or status.
     #[serde(default)]
     sort: Sort,
+    /// Reverse the sort order, including site ID ties. Defaults to false.
     #[serde(default)]
     descending: bool,
 }
@@ -66,7 +74,9 @@ pub(crate) struct Listing {
 #[derive(Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct Inspect {
+    /// Active site UUID from site_inventory.
     site_id: String,
+    /// Set true for build, Theme, Media and connection details where available.
     #[serde(default)]
     details: bool,
 }
@@ -79,6 +89,7 @@ fn nullable_group(generator: &mut schemars::SchemaGenerator) -> schemars::Schema
 #[derive(Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct Change {
+    /// Fresh UUID for creation or the existing group UUID. Keep it on retry.
     id: String,
     /// Exact prior group, or null for creation.
     #[serde(deserialize_with = "Deserialize::deserialize")]
@@ -200,7 +211,7 @@ pub(crate) async fn observe(actor: &Principal, q: Inspect) -> Result<insights::O
 #[derive(Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct DailyQuery {
-    /// A shared Control group, or omit for all active sites.
+    /// Group UUID from site_inventory. Omit for all active sites.
     group_id: Option<String>,
     /// Continue with the preceding page's next value.
     after: Option<String>,

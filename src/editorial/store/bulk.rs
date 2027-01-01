@@ -22,6 +22,7 @@ enum Action {
 #[derive(JsonSchema, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct Bulk {
+    /// Restore returns trashed content to drafts. Duplicate creates a separate draft.
     action: Action,
     /// Each item needs a fresh operation UUID and the observed head revision.
     /// Preserve these exact IDs and the action on retry.

@@ -89,7 +89,9 @@ impl ProfileRead {
 #[derive(Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct ProfileWrite {
+    /// Copy revision from media_profile. Use null if the site has no saved profile.
     expected_revision: Option<String>,
+    /// Complete settings for future image processing. Use media_regenerate for existing sources.
     profile: Profile,
 }
 impl ProfileWrite {

@@ -44,7 +44,9 @@ impl ProfileView {
 #[derive(Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct Avatar {
+    /// Copy owner from profile_view for the connected account.
     owner: String,
+    /// Preset number as a string (0–23) or standard base64 of raw 128×128 RGB bytes.
     value: String,
 }
 impl Avatar {
@@ -74,7 +76,9 @@ impl ConnectionsList {
 #[derive(Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct Disconnect {
+    /// Grant UUID from connections_list. Check current before disconnecting yourself.
     connection_id: String,
+    /// Set true to revoke access and renewal for this grant.
     confirm: bool,
 }
 impl Disconnect {
@@ -98,18 +102,23 @@ pub(crate) struct Settings {}
 #[derive(Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct Enable {
+    /// Enable connections on this binding, or disable them and revoke its grants.
     enabled: bool,
+    /// Required and true when disabling. Omit when enabling.
     confirm: Option<bool>,
 }
 #[derive(Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct Register {
+    /// Public client to register on this enabled binding.
     client: oauth::Client,
 }
 #[derive(Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct Unregister {
+    /// Exact registered ID from the target's connection settings.
     client_id: String,
+    /// Set true to remove this client and revoke its grants.
     confirm: bool,
 }
 
@@ -203,14 +212,19 @@ impl Status {
 #[derive(Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct Review {
+    /// Enrolled task UUID from host.tasks in operations_status.
     task: String,
+    /// Fresh UUID to identify this review and its subsequent dispatch.
     operation_id: String,
 }
 #[derive(Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct Apply {
+    /// Task UUID returned by host_operation_review.
     task: String,
+    /// Reviewed operation UUID. Check operations_status if dispatch is uncertain.
     operation_id: String,
+    /// Exact digest from the same review after checking the host impact.
     review_digest: String,
 }
 async fn host(

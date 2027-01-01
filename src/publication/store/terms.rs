@@ -6,14 +6,18 @@ use super::*;
 #[derive(schemars::JsonSchema, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct Publish {
+    /// Fresh UUID for this operation. Retry the identical request with the same UUID.
     operation_id: String,
+    /// Copy taxonomy_digest from taxonomy_publish_review.
     taxonomy_digest: String,
+    /// Pass the entire conditions object from the same review unchanged.
     conditions: Preconditions,
 }
 
 #[derive(schemars::JsonSchema, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct Lookup {
+    /// UUID sent to taxonomy_publish by this connection.
     operation_id: String,
 }
 

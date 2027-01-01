@@ -18,6 +18,7 @@ use uuid::Uuid;
 #[derive(Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct Reuse {
+    /// Source site UUID in Control. The selected site is the destination.
     source_site_id: String,
     /// Use an exact settings revision or null for built-in defaults.
     source_revision_id: Option<String>,

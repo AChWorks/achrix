@@ -368,9 +368,13 @@ pub async fn view(
 #[derive(schemars::JsonSchema, Clone, Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct Save {
+    /// New Theme UUID or the existing Theme UUID from theme_view.
     pub theme_id: String,
+    /// Fresh revision UUID. Reuse it with identical input on retry.
     pub revision_id: String,
+    /// Copy head_revision from theme_view for edits. Omit for a new Theme.
     pub expected_head: Option<String>,
+    /// Complete Theme definition. Start from builtin or revision.source in theme_view.
     pub source: Theme,
 }
 #[derive(schemars::JsonSchema, Debug, Serialize)]
@@ -494,9 +498,13 @@ pub(crate) async fn import_reader<R: std::io::Read + std::io::Seek>(
 #[derive(Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct ThemeCopy {
+    /// Source UUID from sites_list. Theme archive access is required on both sites.
     pub source_site_id: String,
+    /// Saved Theme revision UUID on the source site.
     pub source_revision_id: String,
+    /// Fresh UUID for the independent destination Theme.
     pub theme_id: String,
+    /// Fresh destination revision UUID. Keep all four IDs unchanged on retry.
     pub revision_id: String,
 }
 

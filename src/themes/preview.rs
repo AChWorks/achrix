@@ -28,12 +28,16 @@ use uuid::Uuid;
 #[derive(schemars::JsonSchema, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct Issue {
+    /// Saved Theme revision UUID. Omit for the built-in Theme. Check theme_view.preview_address.
     pub revision_id: Option<String>,
+    /// Post or page UUID for a private preview. Requires content_revision and content:read.
     pub content_id: Option<String>,
+    /// Exact saved revision UUID for content_id. Omit both IDs for a sample.
     pub content_revision: Option<String>,
     /// Show a synthetic example instead of a private content revision.
     /// Defaults to home. The 404 sample requires a declared error layout.
     pub sample: Option<model::Layout>,
+    /// Use false to block external resources. True allows the Theme's declared origins.
     pub allow_external: bool,
 }
 #[derive(schemars::JsonSchema, Serialize)]
