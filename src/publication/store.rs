@@ -114,6 +114,18 @@ pub(super) struct State {
 pub(super) async fn state(conn: &db::Connection) -> Result<State> {
     db::query!(conn,"SELECT s.intent_version,s.active_generation::text AS active_generation,g.root_id::text AS root_id,g.settings_revision::text AS settings_revision,g.theme_revision::text AS theme_revision,g.renderer_digest,g.claim_identity FROM publication_state s LEFT JOIN publication_generations g ON g.site_id=s.site_id AND g.id=s.active_generation").select_one_as().await?.ok_or_else(||Error::msg("Missing site publication state"))
 }
+/// An editor can inherit the active presentation without access to settings drafts.
+pub(crate) async fn writing_defaults(
+    actor: &Principal,
+    site: Uuid,
+) -> Result<(String, crate::editorial::document::Direction)> {
+    accounts::read_site(actor, site, SiteCapability::EditDraft, async |conn| {
+        let active = state(conn).await?.settings_revision;
+        let settings = settings::value(conn, active.as_deref()).await?;
+        Ok((settings.language, settings.direction))
+    })
+    .await
+}
 /// Only declared labels from the active public Theme enter the page editor.
 pub(crate) async fn page_templates(
     actor: &Principal,
@@ -797,7 +809,21 @@ impl Apply {
     }
 }
 #[derive(schemars::JsonSchema, Debug, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Rejection {
+    RouteAlreadyOwned,
+}
+
+fn plan_rejection(error: &Error) -> Option<Rejection> {
+    // Never forward arbitrary error details from a failed plan.
+    (error.status().as_u16() == 409 && error.to_string() == "publication_route_already_owned")
+        .then_some(Rejection::RouteAlreadyOwned)
+}
+
+#[derive(schemars::JsonSchema, Debug, Deserialize, Serialize)]
 pub struct Applied {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rejection: Option<Rejection>,
     /// Canonical URL at this confirmed single-content activation. Replays
     /// return the original URL even if a later generation moved the item.
     pub public_url: Option<String>,
@@ -891,6 +917,11 @@ fn confirmed_content_url(op: &Operation) -> Option<String> {
 }
 fn outcome(op: &Operation) -> Applied {
     Applied {
+        rejection: if op.state == "not_started" {
+            serde_json::from_value(op.delta["rejection"].clone()).ok()
+        } else {
+            None
+        },
         public_url: confirmed_content_url(op),
         operation_id: op.id.clone(),
         generation: op.generation.clone(),
@@ -1896,8 +1927,8 @@ async fn not_started(
     key: &str,
     expected_intent: i64,
     expected: &Option<String>,
-    expected_dependencies: &Option<String>,
-    direct: &Option<Direct>,
+    request: &Apply,
+    rejection: Option<Rejection>,
 ) -> Result<Applied> {
     if let Some(generation) = expected {
         let known = db::query!(
@@ -1911,9 +1942,12 @@ async fn not_started(
             return Err(conflict("publication_review_changed"));
         }
     }
-    let delta = serde_json::json!({"expected_dependencies":expected_dependencies,"direct":direct});
+    let delta = serde_json::json!({
+        "expected_dependencies":request.expected_dependencies,"direct":request.direct,"rejection":rejection
+    });
     db::query!(tx,"INSERT INTO publication_operations(id,actor_key,expected_intent,expected_generation,state,delta) VALUES({op}::uuid,{key},{expected_intent},{expected}::uuid,'not_started',{delta}::jsonb)").statement().await?;
     Ok(Applied {
+        rejection,
         public_url: None,
         operation_id: op.into(),
         generation: None,
@@ -2228,16 +2262,7 @@ pub async fn apply(actor: &Principal, site: Uuid, mut request: Apply) -> Result<
                 || Direct::changed(request.direct.as_ref(), conn).await?
             {
                 return Ok(Admission::Terminal(
-                    not_started(
-                        tx,
-                        &op,
-                        &key,
-                        expected_intent,
-                        &expected,
-                        &request.expected_dependencies,
-                        &request.direct,
-                    )
-                    .await?,
+                    not_started(tx, &op, &key, expected_intent, &expected, &request, None).await?,
                 ));
             }
             let settings_revision = if request.direct.is_some() {
@@ -2267,16 +2292,7 @@ pub async fn apply(actor: &Principal, site: Uuid, mut request: Apply) -> Result<
             // reconcile the exact original request, including a no-effect result.
             if request.expected_dependencies.as_deref() != Some(reviewed.as_str()) {
                 return Ok(Admission::Terminal(
-                    not_started(
-                        tx,
-                        &op,
-                        &key,
-                        expected_intent,
-                        &expected,
-                        &request.expected_dependencies,
-                        &request.direct,
-                    )
-                    .await?,
+                    not_started(tx, &op, &key, expected_intent, &expected, &request, None).await?,
                 ));
             }
             let prior = settings::value(conn, s.settings_revision.as_deref()).await?;
@@ -2327,6 +2343,7 @@ pub async fn apply(actor: &Principal, site: Uuid, mut request: Apply) -> Result<
         // A rejected direct plan never staged or activated anything. Record a
         // terminal result even when the first response is lost.
         Err(e) if request.direct.is_some() && matches!(e.status().as_u16(), 404 | 409 | 422) => {
+            let rejection = plan_rejection(&e);
             return conn
                 .transaction(async |_, tx| {
                     accounts::admit_site_mutation(actor, site, capability).await?;
@@ -2336,8 +2353,8 @@ pub async fn apply(actor: &Principal, site: Uuid, mut request: Apply) -> Result<
                         &key,
                         expected_intent,
                         &expected,
-                        &request.expected_dependencies,
-                        &request.direct,
+                        &request,
+                        rejection,
                     )
                     .await
                 })
@@ -2377,8 +2394,8 @@ pub async fn apply(actor: &Principal, site: Uuid, mut request: Apply) -> Result<
                         &key,
                         expected_intent,
                         &expected,
-                        &request.expected_dependencies,
-                        &request.direct,
+                        &request,
+                        None,
                     )
                     .await?,
                 ));
@@ -2435,6 +2452,16 @@ pub async fn apply(actor: &Principal, site: Uuid, mut request: Apply) -> Result<
         .await?
         .ok_or_else(|| Error::msg("Missing persisted publication operation"))?;
     Ok(outcome(&retained))
+}
+
+#[test]
+fn only_route_ownership_conflicts_explain_a_rejected_plan() {
+    assert!(matches!(
+        plan_rejection(&conflict("publication_route_already_owned")),
+        Some(Rejection::RouteAlreadyOwned)
+    ));
+    assert!(plan_rejection(&conflict("publication_review_changed")).is_none());
+    assert!(plan_rejection(&editorial::invalid("publication_route_already_owned")).is_none());
 }
 
 #[test]

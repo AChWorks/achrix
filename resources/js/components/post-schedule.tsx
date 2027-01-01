@@ -5,6 +5,7 @@ import {Link,router} from '@inertiajs/react'
 import {action,address,request,RequestFailure,failureMessage,known,type Workspace} from '../workspace'
 import type {Translate} from '../language'
 import {ReviewDialog,Status,primary,secondary,inputClass} from './admin'
+import {displayRoute} from './content-state'
 import {useAlive} from './admin-hooks'
 
 type Schedule={
@@ -27,16 +28,35 @@ type Editor={
 
 export function PublicationLink({url}:{url?:string|null}){
   if(!url||!/^https?:\/\//i.test(url))return null
-  return <a dir="ltr" className="admin-text-link break-all" href={url} target="_blank" rel="noopener noreferrer">{url}</a>
+  return <a dir="ltr" className="admin-text-link break-all" href={url} target="_blank" rel="noopener noreferrer">{displayRoute(url)}</a>
 }
 
-function ScheduleTime({item,t}:{item:Schedule;t:Translate}){
+export type PostStatus=Pick<Schedule,'state'|'publish_at'|'time_zone'|'revision_id'>
+
+function siteTime(instant:string,zone:string){
+  // Some PostgreSQL zone aliases are unsupported by older browsers.
+  const date=new Date(instant)
+  try{
+    const parts=new Intl.DateTimeFormat('en-CA',{
+      timeZone:zone,year:'numeric',month:'2-digit',day:'2-digit',hour:'2-digit',minute:'2-digit',hourCycle:'h23'
+    }).formatToParts(date)
+    const field=(name:string)=>parts.find(part=>part.type===name)?.value
+    return field('year')+'-'+field('month')+'-'+field('day')+' '+field('hour')+':'+field('minute')+' · '+zone
+  }catch{return date.toISOString().slice(0,16).replace('T',' ')+' UTC'}
+}
+
+export function ScheduleStatus({item,t,zone=item.time_zone}:{item:PostStatus;t:Translate;zone?:string}){
+  return <div className="flex flex-wrap items-center gap-2">
+    <Status tone={item.state==='attention'?'warning':'neutral'}>{t('schedule_'+item.state)}</Status>
+    <time className="min-w-0 break-words" dir="ltr" dateTime={item.publish_at}>{siteTime(item.publish_at,zone)}</time>
+  </div>
+}
+
+function ScheduleTime({item,t,zone}:{item:Schedule;t:Translate;zone:string}){
   return <div className="space-y-1 text-sm">
-    <div className="flex flex-wrap items-center gap-2">
-      <Status tone={item.state==='attention'?'warning':'neutral'}>{t('schedule_'+item.state)}</Status>
-      <time className="min-w-0 break-words" dir="ltr" dateTime={item.publish_at}>{item.local_time.replace('T',' ')} · {item.time_zone}</time>
-    </div>
-    <p className="admin-muted text-xs"><bdi dir="ltr">{new Date(item.publish_at).toISOString().slice(0,16).replace('T',' ')} UTC</bdi></p>
+    <ScheduleStatus item={item} t={t} zone={zone}/>
+    {item.time_zone!==zone&&<p className="admin-muted text-xs">{t('daily_editor_original_time')} <bdi dir="ltr">{item.local_time.replace('T',' ')} · {item.time_zone}</bdi></p>}
+    {zone!=='UTC'&&item.time_zone!=='UTC'&&<p className="admin-muted text-xs"><bdi dir="ltr">{new Date(item.publish_at).toISOString().slice(0,16).replace('T',' ')} UTC</bdi></p>}
     {item.state==='attention'&&<p className="admin-notice admin-notice-warning">{t('schedule_attention_help')}</p>}
     {item.error&&<details><summary className="cursor-pointer">{t('details')}</summary><bdi className="break-all">{item.error}</bdi></details>}
   </div>
@@ -60,6 +80,7 @@ export function PostSchedule({ctx,t,editor}:{ctx:Workspace;t:Translate;editor?:E
   const [result,setResult]=useState<Schedule|null>(null),[error,setError]=useState('')
   const [retry,setRetry]=useState<Operation|null>(null)
   const [zoneSaved,setZoneSaved]=useState(false)
+  const [draftSaved,setDraftSaved]=useState(false)
   const label=t(editor?'schedule_post':'schedule_list')
   const changeTime=!!(editor||editing)
   const blocked=busy||!!retry||error==='schedule_conflict'
@@ -75,7 +96,7 @@ export function PostSchedule({ctx,t,editor}:{ctx:Workspace;t:Translate;editor?:E
   }
 
   async function load(cursor?:string){
-    setBusy(true);setList(null);setAfter(cursor);setResult(null);setZones(null);edit()
+    setBusy(true);setList(null);setAfter(cursor);setResult(null);setZones(null);setDraftSaved(false);edit()
     try{
       const data=await request<List>(endpoint('list'),ctx,{content_id:editor?.content,after:cursor},live)
       if(!live())return
@@ -106,6 +127,7 @@ export function PostSchedule({ctx,t,editor}:{ctx:Workspace;t:Translate;editor?:E
         if(!live())return
         if(data.time_zone!==exact.input.time_zone)throw new Error('unexpected_timezone')
         setList({...list!,time_zone:data.time_zone});setZones(null);setZoneSaved(true)
+        if(!editor)router.reload()
       }else{
         const data=await request<Schedule>(endpoint(exact.op),ctx,body,dispatch)
         if(!live())return
@@ -114,10 +136,8 @@ export function PostSchedule({ctx,t,editor}:{ctx:Workspace;t:Translate;editor?:E
           throw new Error('unexpected_schedule')
         const original=list?.items.find(row=>row.content_id===data.content_id)
         setResult({...data,title:data.title||editor?.title||original?.title||''})
-        if(data.state==='confirmed'){
-          if(editor)editor.refresh()
-          else router.reload()
-        }
+        if(!editor)router.reload()
+        else if(data.state==='confirmed')editor.refresh()
       }
       setRetry(null)
     }catch(e){
@@ -137,6 +157,7 @@ export function PostSchedule({ctx,t,editor}:{ctx:Workspace;t:Translate;editor?:E
       revision=await editor.save()
       if(!live())return
       if(!revision){setBusy(false);setOpen(false);return}
+      setDraftSaved(true)
     }
     if(!revision)return
     await submit({op:'save',input:{content_id:editor?.content??editing!.content_id,revision_id:revision,
@@ -163,7 +184,7 @@ export function PostSchedule({ctx,t,editor}:{ctx:Workspace;t:Translate;editor?:E
         {result.state==='confirmed'?<>
           <p>{t('publication_confirmed')}</p>
           <PublicationLink url={result.public_url}/>
-        </>:result.state==='cancelled'?<p>{t('schedule_cancelled')}</p>:<ScheduleTime item={result} t={t}/>}
+        </>:result.state==='cancelled'?<p>{t('schedule_cancelled')}</p>:<ScheduleTime item={result} t={t} zone={list!.time_zone}/>}
       </div>:list&&(zones?<form className="space-y-3" onSubmit={event=>{
         event.preventDefault()
         if(!blocked&&zone!==list.time_zone)void submit({op:'timezone',input:{expected_zone:list.time_zone,time_zone:zone}})
@@ -177,7 +198,7 @@ export function PostSchedule({ctx,t,editor}:{ctx:Workspace;t:Translate;editor?:E
         <button className={primary} disabled={blocked||zone===list.time_zone}>{t('save')}</button>
       </form>:changeTime?<div className="space-y-3">
         <p className="break-words font-semibold" dir="auto">{editor?.title??editing?.title}</p>
-        {editing&&<ScheduleTime item={editing} t={t}/>}
+        {editing&&<ScheduleTime item={editing} t={t} zone={list!.time_zone}/>}
         {editing&&editor&&editing.revision_id!==editor.revision&&<p className="admin-notice admin-notice-warning">{t('schedule_revision_changed')}</p>}
         <form className="space-y-3" onSubmit={event=>{event.preventDefault();if(canSubmit)void save()}}>
           <label>{t('schedule_time')} · <bdi dir="ltr">{list.time_zone}</bdi>
@@ -201,13 +222,14 @@ export function PostSchedule({ctx,t,editor}:{ctx:Workspace;t:Translate;editor?:E
         {!list.items.length&&<p className="admin-muted">{t('schedule_empty')}</p>}
         {list.items.map(item=><section className="space-y-2 border-t border-slate-200 pt-3" key={item.schedule_id}>
           <h3 className="break-words font-semibold">{ctx.can_read?<Link href={address(ctx,{view:'posts',content:item.content_id})} className="admin-text-link"><bdi>{item.title}</bdi></Link>:<bdi>{item.title}</bdi>}</h3>
-          <ScheduleTime item={item} t={t}/>
+          <ScheduleTime item={item} t={t} zone={list!.time_zone}/>
           {ctx.can_read&&<a href={action(ctx,'content-preview',{content:item.content_id,revision:item.revision_id})} target="_blank" rel="noopener" className="admin-text-link block w-fit text-sm">{t('preview_saved')}</a>}
           {controls(item)}
         </section>)}
         {list.next&&<button type="button" className={secondary} disabled={blocked} onClick={()=>void load(list.next!)}>{t('next_page')}</button>}
       </>)}
       {busy&&<p role="status" className="admin-muted">{t('schedule_working')}</p>}
+      {draftSaved&&error&&!retry&&<p role="status" className="admin-notice">{t('daily_editor_saved_unscheduled')}</p>}
       {error&&<p role="alert" className="admin-notice admin-notice-warning">{t(error)}</p>}
       <div className="admin-actions justify-end">
         {retry?<button type="button" className={primary} disabled={busy} onClick={()=>void submit(retry,retry.operation_id)}>{t('retry_exact')}</button>

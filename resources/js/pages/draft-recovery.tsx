@@ -2,6 +2,7 @@
 import {useEffect,useRef,useState} from 'react'
 import {action,request,RequestFailure,failureMessage,sessionIssue,type Workspace} from '../workspace'
 import {useAlive} from '../components/admin-hooks'
+import {formattedDate} from '../components/content-state'
 import {panel,secondary} from '../components/admin'
 import type {Translate} from '../language'
 import type {Draft} from './Editorial'
@@ -13,7 +14,7 @@ type Listing={items:Row[];next:string|null}
 type Channel={id:string|null;pending?:Change;busy:boolean;dismissed:boolean}
 const channel=():Channel=>({id:null,busy:false,dismissed:false})
 
-export function useDraftRecovery(ctx:Workspace,t:Translate,draft:Draft,routeEdited:boolean,enabled:boolean,dirty:boolean,
+export function useDraftRecovery(ctx:Workspace,t:Translate,locale:string,draft:Draft,routeEdited:boolean,enabled:boolean,dirty:boolean,
   blocked:boolean,content:string|null,apply:(s:Snapshot)=>void){
   const alive=useAlive()
   const current=useRef<Channel>(channel())
@@ -121,8 +122,8 @@ export function useDraftRecovery(ctx:Workspace,t:Translate,draft:Draft,routeEdit
     {error&&<p role="alert">{t(error)} <button type="button" className="admin-text-link" onClick={()=>refresh(n=>n+1)}>{t('copy_retry')}</button></p>}
     {rows.length>0&&<h2 className="text-sm font-semibold">{t('copy_available')}</h2>}
     {rows.map(row=><div key={row.id} className="flex flex-wrap items-center gap-2">
-      <bdi className="min-w-0 flex-1 break-words">{row.title||t('editor_new_draft')}</bdi>
-      <time dateTime={row.saved_at} className="admin-muted text-xs">{new Date(row.saved_at).toLocaleString()}</time>
+      <bdi className="w-full min-w-0 break-words font-medium">{row.title||t('editor_new_draft')}</bdi>
+      <time dateTime={row.saved_at} className="admin-muted text-xs"><bdi>{formattedDate(row.saved_at,locale)}</bdi></time>
       <button className={secondary} type="button" disabled={dirty||blocked||loading} onClick={()=>void recover(row)}>{t('copy_recover')}</button>
       <button className="admin-text-link" type="button" disabled={loading} onClick={()=>{if(window.confirm(t('copy_confirm')))void discard(row.id).catch(fail)}}>{t('copy_discard')}</button>
     </div>)}

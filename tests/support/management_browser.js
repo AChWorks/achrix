@@ -1261,6 +1261,7 @@ async function checkEditorialBrowser(page, context) {
         await signInInTab(authTab,management.toString(),"owner","synthetic-local-a-password");
         await button("Inspect receipt").click();
         await status("Draft revision saved.");
+        await page.waitForURL(url=>url.searchParams.get("content")===exactSave.content_id&&!url.searchParams.has("new"));
         console.log("PASS: actual native session termination and same-actor reentry reconcile exact committed save without remount");
     }finally{await authTab.close();}
     const preview=await link("Preview").getAttribute("href");

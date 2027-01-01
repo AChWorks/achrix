@@ -211,29 +211,38 @@ pub(super) async fn show(
                     .with("open_revision", saved)
                     .with("revision_history", history);
             } else if q.new.as_deref() == Some("1") {
-                accounts::authorize_site(actor, site, SiteCapability::EditDraft).await?;
+                let (language, direction) = publication::writing_defaults(actor, site).await?;
                 page = page
+                    .with("new_content_language", language)
+                    .with("new_content_direction", direction)
                     .with("new_content_id", Uuid::new_v4().to_string())
                     .with("new_document", content::new_document())
                     .with("schema_version", content::schema_version());
             } else if actor.grants().can_read() {
-                page = page.with(
-                    "content_rows",
-                    content::filtered_list(
-                        actor,
-                        site,
-                        kind,
-                        q.after.as_deref(),
-                        30,
-                        content::Filter {
-                            search: q.search.as_deref().unwrap_or_default(),
-                            status: q.status.as_deref().unwrap_or_default(),
-                            term_id: q.term_id.as_deref(),
-                            block_id: q.block_id.as_deref(),
-                        },
-                    )
-                    .await?,
-                );
+                let rows = content::filtered_list(
+                    actor,
+                    site,
+                    kind,
+                    q.after.as_deref(),
+                    30,
+                    content::Filter {
+                        search: q.search.as_deref().unwrap_or_default(),
+                        status: q.status.as_deref().unwrap_or_default(),
+                        term_id: q.term_id.as_deref(),
+                        block_id: q.block_id.as_deref(),
+                    },
+                )
+                .await?;
+                if kind == content::Kind::Post
+                    && actor.grants().administrator
+                    && !rows.items.is_empty()
+                {
+                    page = page.with(
+                        "post_schedules",
+                        crate::schedule::post_statuses(actor, site, &rows.items).await?,
+                    );
+                }
+                page = page.with("content_rows", rows);
             } else {
                 accounts::authorize_site(actor, site, SiteCapability::EditDraft).await?;
             }

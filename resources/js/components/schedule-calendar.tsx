@@ -2,7 +2,7 @@
 import {useEffect,useState} from 'react'
 import {Link} from '@inertiajs/react'
 import {action,address,request, failureMessage,type Workspace} from '../workspace'
-import type {List} from './post-schedule'
+import type {List,PostStatus} from './post-schedule'
 import type {Translate} from '../language'
 import {secondary,panel} from './admin'
 
@@ -11,7 +11,7 @@ function dateKey(instant:Date,timeZone:string){
   return ['year','month','day'].map(key=>parts.find(p=>p.type===key)?.value).join('-')
 }
 
-export default function ScheduleCalendar({ctx,t,locale}:{ctx:Workspace;t:Translate;locale:string}){
+export default function ScheduleCalendar({ctx,t,locale,inventory}:{ctx:Workspace;t:Translate;locale:string;inventory?:Record<string,PostStatus>}){
   const [month,setMonth]=useState(''),[data,setData]=useState<List|null>(null),[error,setError]=useState('')
   const [version,reload]=useState(0)
   useEffect(()=>{
@@ -31,7 +31,7 @@ export default function ScheduleCalendar({ctx,t,locale}:{ctx:Workspace;t:Transla
     }
     void load().catch(e=>{if(valid)setError(failureMessage(e,'schedule_failed'))})
     return ()=>{valid=false}
-  },[month,ctx.site,ctx.actor_key,version])
+  },[month,ctx.site,ctx.actor_key,version,inventory])
   const first=new Date(month+'-01T00:00:00Z')
   const move=(n:number)=>{
     first.setUTCMonth(first.getUTCMonth()+n)

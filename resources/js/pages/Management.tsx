@@ -844,7 +844,9 @@ function Management(p:Props) {
       <Suspense fallback={<Loading t={t}/>}><Taxonomy key={JSON.stringify([ctx.site,ctx.actor_key,p.screen])} ctx={ctx} locale={p.locale} t={t} kind={p.screen==='tags'?'tag':'category'}/></Suspense>
     </CurrentHistoryView>}
     {ctx&&p.screen==='themes'&&p.theme_view&&<Suspense fallback={<Loading t={t}/>}><Themes key={JSON.stringify([ctx.site,ctx.actor_key])} p={p} t={t}/></Suspense>}
-    {ctx&&[...contentViews,'media','publication'].includes(p.screen)&&<Suspense fallback={<Loading t={t}/>}><Editorial key={[ctx.site,ctx.actor_key,p.screen,p.open_revision?.content_id,query.get('revision'),p.new_content_id?'new':''].join(':')} p={p} t={t}/></Suspense>}
+    {/* The first confirmed save adopts its content URL in place. Keep the
+        editor mounted during locale visits, including that first saved entry. */}
+    {ctx&&[...contentViews,'media','publication'].includes(p.screen)&&<Suspense fallback={<Loading t={t}/>}><Editorial key={[ctx.site,ctx.actor_key,p.screen,query.get('revision'),p.open_revision||p.new_content_id?'editor':''].join(':')} p={p} t={t}/></Suspense>}
   </>
 }
 // Inertia's persistent layout keeps only the shell across ordinary visits.

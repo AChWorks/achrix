@@ -32,6 +32,19 @@ export function formattedDate(value:string,locale:string) {
     year:'numeric',month:'short',day:'numeric',hour:'numeric',minute:'2-digit',timeZoneName:'short',
   }).format(date)
 }
+// Decode UTF-8 for reading only. Never reinterpret escaped ASCII separators,
+// malformed escapes or invisible direction controls. Keep the actual href intact.
+export function displayRoute(value:string){
+  return value.replace(/(?:%[89a-f][\da-f])+/gi,bytes=>{
+    try{
+      const decoded=decodeURIComponent(bytes)
+      return /[\p{Cc}\p{Bidi_Control}]/u.test(decoded)?bytes:decoded
+    }catch{return bytes}
+  })
+}
+export function isCopyRoute(route:string,id:string){
+  return route==='/copy-'+id
+}
 // Presentation only: retain the route's exact relative path semantics.
 // The owning server still validates and canonicalizes routes.
 export function routeInput(value:string) {

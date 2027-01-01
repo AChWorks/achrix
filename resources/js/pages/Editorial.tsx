@@ -1,14 +1,13 @@
 // SPDX-License-Identifier: MPL-2.0
 import {OtherPublication,publicationScope} from '../components/other-publication'
 import {MenuChecks,type MenuCheck} from '../components/menu-checks'
-import {displayRoute} from '../components/content-state'
 import {useDraftRecovery} from './draft-recovery'
 import {useContentBulk} from '../components/content-bulk'
 import {SeoDetails,type Seo} from '../components/seo-details'
 import {Diagnostics,RedirectList,RoutingFields,type RoutingSettings} from '../components/public-routing'
 import {ImageSettings} from '../components/image-settings'
 import {MenuEditor,MenuList,type Menu} from '../components/navigation'
-import {PostSchedule,PublicationLink} from '../components/post-schedule'
+import {PostSchedule,PublicationLink,ScheduleStatus,type PostStatus} from '../components/post-schedule'
 import {PostTerms,AssignmentSummary} from '../components/post-terms'
 import {sameAssignments,type Assignment} from '../components/term-selection'
 import {type ContentKind, contentForView} from '../components/content-kinds'
@@ -16,7 +15,7 @@ import { Updated, PageActions, ContentStatuses, primary, secondary, panel, input
 import {Link,router,usePage} from '@inertiajs/react'
 import {type ReactNode,Fragment,lazy,Suspense,useEffect,useRef,useState} from 'react'
 import {ArrowLeft, Eye, Pencil, Plus, RefreshCw, Check, Send} from 'lucide-react'
-import {formattedDate,routeInput,routeFromInput,routeValue,suggestSlug,publicUrl,unpublishedContent,type ContentPublication,type SaveReceipt as Receipt,type SaveResult} from '../components/content-state'
+import {displayRoute,isCopyRoute,formattedDate,routeInput,routeFromInput,routeValue,suggestSlug,publicUrl,unpublishedContent,type ContentPublication,type SaveReceipt as Receipt,type SaveResult} from '../components/content-state'
 import type {JSONContent} from '@tiptap/core'
 import type {Translate} from '../language'
 const EditorTools=lazy(()=>import('../components/editor-tools'))
@@ -45,14 +44,14 @@ type SettingsHistory={id:string;parent_revision:string|null;actor_key:string;cre
 type RobotsPlan={origin:string;base_path:string;owner:'site'|'host';excluded_bindings:string[];opt_out_agents:string[];sitemap:string|null}
 export type PublicSettingsView={head_revision:string|null;selected_revision:string|null;intended_revision:string|null;active_revision:string|null;settings:PublicSettingsValue;history:Page<SettingsHistory>;draft_robots:RobotsPlan;active_robots:RobotsPlan}
 export type Review={menu_checks:MenuCheck[];theme_pending:boolean;intended_theme:string|null;active_theme:string|null;proposed_theme_name:string;previous_theme_name:string;theme_digest:string;intended_theme_id:string|null;proposed_theme_resources:Record<string,string[]>;settings_pending:boolean;intended_settings:string|null;active_settings:string|null;renderer_pending:boolean;origin_pending:boolean;robots:RobotsPlan;dependency_digest:string;proposed_settings:PublicSettingsValue;previous_settings:PublicSettingsValue;affected_articles:number|null;intent_version:string;active_generation:string|null;serving_configured:boolean;pointer_matches:boolean;generation_status:'confirmed'|'unpublished'|'unknown'|'recovery';confirmed_public_address:string|null;public_address:string;prepared_operation:string|null;resume_operation:ApplyIntent|null;pending_count:number;pending:Page<Pending>;focused_content:Pending|null}
-export type EditorialProps={page_templates?:Record<string,string>;theme_view?:import("./Themes").ThemeView;public_settings?:PublicSettingsView;editorial_context?:Workspace;content_rows?:Page<Summary>;open_revision?:Revision;revision_history?:Page<History>;new_content_id?:string;new_document?:JSONContent;schema_version?:number;media_rows?:Page<MediaItem>;publication_review?:Review}
+export type EditorialProps={page_templates?:Record<string,string>;theme_view?:import("./Themes").ThemeView;public_settings?:PublicSettingsView;editorial_context?:Workspace;content_rows?:Page<Summary>;open_revision?:Revision;revision_history?:Page<History>;new_content_id?:string;new_content_language?:string;new_content_direction?:Draft['direction'];post_schedules?:Record<string,PostStatus>;new_document?:JSONContent;schema_version?:number;media_rows?:Page<MediaItem>;publication_review?:Review}
 type Props=EditorialProps&{navigation:{save_settings:string};screen:string;csrf:string;locale:string}
 type T=Translate
 type RequestProps={p:Props;t:T}
 export type Draft={operation_id:string;content_id:string;expected_head:string|null;kind:ContentKind;schema_version:number;title:string;description:string;route:string;language:string;direction:'ltr'|'rtl'|'auto';document:JSONContent;terms?:Assignment[]}
 
 
-function More({p,next,t,extra={}}:RequestProps&{next:string|null;extra?:Record<string,string>}){return next?<Link className={secondary} href={address(p.editorial_context!,{view:p.screen,after:next,...extra})}>{t('next_page')}</Link>:null}
+function More({p,next,t,extra={}}:RequestProps&{next:string|null;extra?:Record<string,string>}){return next?<Link className={secondary} href={address(p.editorial_context!,{view:p.screen,...extra,after:next})}>{t('next_page')}</Link>:null}
 async function selectIntent(ctx:Workspace,review:Review,content:string,revision:string|null) {
   const result=await request<{intent_version:string}>(action(ctx,'publication-select'),ctx,{
     content_id:content,revision_id:revision,expected_intent:review.intent_version,expected_generation:review.active_generation
@@ -109,7 +108,7 @@ function Comparison({p,t,left,right,leftRevision,replace}:{p:Props;t:T;left:Draf
       <div className="min-w-0 space-y-2"><h3 className="font-medium">{t('comparison_yours')}</h3>{leftRevision&&<a className={secondary} target="_blank" rel="noopener" href={action(ctx,'content-preview',{content:left.content_id,revision:leftRevision})}>{t('preview_saved')}</a>}</div>
       <div className="min-w-0 space-y-2"><h3 className="font-medium">{t('comparison_current')}</h3><a className={secondary} target="_blank" rel="noopener" href={action(ctx,'content-preview',{content:right.content_id,revision:right.revision_id})}>{t('preview_saved')}</a></div>
     </div>
-    {fields.map(field=><div key={field} className="space-y-1"><p className="text-xs font-medium text-slate-600">{t(field==='route'?'public_route':field==='language'?'content_language':field==='direction'?'content_direction':field)} · {t(left[field]===right[field]?'comparison_same':'comparison_changed')}</p><div className="grid gap-2 sm:grid-cols-2">{[left[field],right[field]].map((value,i)=><p key={i} dir="auto" className="min-w-0 whitespace-pre-wrap break-words rounded bg-slate-50 p-2 text-sm">{value}</p>)}</div></div>)}
+    {fields.map(field=><div key={field} className="space-y-1"><p className="text-xs font-medium text-slate-600">{t(field==='route'?'public_route':field==='language'?'content_language':field==='direction'?'content_direction':field)} · {t(left[field]===right[field]?'comparison_same':'comparison_changed')}</p><div className="grid gap-2 sm:grid-cols-2">{[left[field],right[field]].map((value,i)=><p key={i} dir="auto" className="min-w-0 whitespace-pre-wrap break-words rounded bg-slate-50 p-2 text-sm">{field==='route'?displayRoute(String(value)):value}</p>)}</div></div>)}
     {left.kind==='post'&&!sameAssignments(left.terms??[],right.terms??[])&&<>
       <p className="text-xs font-medium text-slate-600">{t('categories')} · {t('tags')} · {t('comparison_changed')}</p>
       <div className="grid gap-2 sm:grid-cols-2">{[left.terms,right.terms].map((terms,i)=>
@@ -160,13 +159,42 @@ type EditorSnapshot={
   restoreSource:string|null;conflicted:boolean;routeEdited:boolean;historical:boolean;
   message:string;saveDiagnostic:string
 }
+function contentFilters(params:URLSearchParams,view:string){
+  const values:Record<string,string>={}
+  for(const name of ['search','status','block_id','after',...(view==='posts'?['term_id']:[])]){
+    const value=params.get(name)
+    if(value)values[name]=value
+  }
+  return values
+}
+function focusEditorField(id:string){
+  const field=document.getElementById(id)
+  const details=field?.closest('details')
+  if(details)details.open=true
+  field?.focus()
+  field?.scrollIntoView({block:'center'})
+}
 function Editor({p,t}:RequestProps){
   const ctx=p.editorial_context!,saved=p.open_revision,alive=useAlive()
-  const revisionParam=new URL(usePage().url,window.location.origin).searchParams.get('revision')
-  const initial:Draft={operation_id:'',content_id:saved?.content_id||p.new_content_id!,expected_head:saved?.head_revision||null,kind:contentForView(p.screen).kind,schema_version:saved?.schema_version||p.schema_version!,title:saved?.title||'',description:saved?.description||'',route:saved?.route||'',language:saved?.language||'en',direction:saved?.direction||'auto',document:saved?.document||p.new_document!,terms:saved?.terms}
-  const memory=useHistoryWorkspace<EditorSnapshot>(JSON.stringify(['achrix.editor',ctx.site,ctx.actor_key,p.screen,saved?.content_id||'new',revisionParam]))
+  const pageUrl=usePage().url
+  const params=new URL(pageUrl,window.location.origin).searchParams
+  const revisionParam=params.get('revision')
+  const filters=contentFilters(params,p.screen)
+  const initial:Draft={operation_id:'',content_id:saved?.content_id||p.new_content_id!,expected_head:saved?.head_revision||null,kind:contentForView(p.screen).kind,schema_version:saved?.schema_version||p.schema_version!,title:saved?.title||'',description:saved?.description||'',route:saved?.route||'',language:saved?.language||p.new_content_language||'en',direction:saved?.direction||p.new_content_direction||'auto',document:saved?.document||p.new_document!,terms:saved?.terms}
+  const memory=useHistoryWorkspace<EditorSnapshot>(JSON.stringify(['achrix.editor',ctx.site,ctx.actor_key,p.screen,saved?.content_id||params.get('content')||'new',revisionParam]))
   const restored=memory.restored,historyRestore=useHistoryRestoration()
   const [draft,setDraft]=useState(restored?.draft||initial),[confirmed,setConfirmed]=useState(restored?restored.confirmed:saved?.revision_id||null),[pending,setPending]=useState<Draft|null>(restored?.pending||null),[dirty,setDirty]=useState(restored?.dirty||false),[busy,setBusy]=useState(false),[message,setMessage]=useState(restored&&(restored.pending||restored.conflicted)?restored.message:''),[invalid,setInvalid]=useState(restored?.invalid??!!saved?.document_error)
+  // Preserve this very history entry and its mounted workspace, including
+  // an open schedule, preview or publication. Replacing only after a receipt
+  // also covers recovered operations and locale responses that raced the save.
+  useEffect(()=>{
+    if(!ctx.can_read||saved||!confirmed||memory.discard.current)return
+    const url=new URL(pageUrl,window.location.origin)
+    if(url.searchParams.get('new')!=='1'||url.href!==window.location.href)return
+    url.searchParams.delete('new')
+    url.searchParams.set('content',draft.content_id)
+    router.replace({url:url.href,preserveState:true,preserveScroll:true})
+  },[ctx.can_read,saved,confirmed,draft.content_id,pageUrl])
   const [upload,setUpload]=useState<PickerUpload|null>(ctx.can_media?restored?.upload??null:null)
   const [unsent,setUnsent]=useState<UploadDraft|null>(ctx.can_media?restored?.unsent??null:null)
   const [previewReady,setPreviewReady]=useState(false)
@@ -203,7 +231,7 @@ function Editor({p,t}:RequestProps){
   memory.latest.current=unsent||upload||dirty||pending||confirmed!==(saved?.revision_id||null)||conflicted||(revisionParam!==null&&!historical)
     ?{pickerTarget,unsent,upload,draft,confirmed,pending,dirty,invalid,restoreSource,conflicted,routeEdited,historical,message,saveDiagnostic}:undefined
   const locked=!restoring&&!!lock&&lock.actor_key!==ctx.actor_key
-  const copies=useDraftRecovery(ctx,t,draft,routeEdited,!trashed&&ctx.can_edit&&!historical&&!invalid,dirty,
+  const copies=useDraftRecovery(ctx,t,p.locale,draft,routeEdited,!trashed&&ctx.can_edit&&!historical&&!invalid,dirty,
     busy||!!pending||publishing||!!unsent||!!upload||!!retry,confirmed?draft.content_id:null,({draft:copy,route_edited})=>{
       setDraft({...copy,operation_id:''})
       if(!ctx.can_read)setConfirmed(copy.expected_head)
@@ -302,7 +330,10 @@ function Editor({p,t}:RequestProps){
   }
   useLeaveGuard(!!unsent||!!upload||dirty||!!pending||publishing,t,()=>{memory.discard.current=true})
   useEffect(()=>router.on('finish',()=>{if(alive.current)memory.discard.current=false}),[])
-  function change<K extends keyof Draft>(field:K,value:Draft[K]){memory.discard.current=false;setDraft(d=>({...d,[field]:value}));setDirty(true)}
+  function change<K extends keyof Draft>(field:K,value:Draft[K]){
+    if(field==='route'&&message==='daily_editor_route_owned')setMessage('')
+    memory.discard.current=false;setDraft(d=>({...d,[field]:value}));setDirty(true)
+  }
   function replaceDocument(doc:JSONContent){
     if(!editable)return
     change('document',doc)
@@ -379,7 +410,7 @@ function Editor({p,t}:RequestProps){
         operation={operation_id:crypto.randomUUID(),expected_intent:review.expected_intent,expected_generation:review.expected_generation,expected_dependencies:review.expected_dependencies,direct:{content_id:draft.content_id,revision_id:revision}}
       }
       const exact=operation
-      const result=await request<{operation_id:string;state:string;public_url?:string|null}>(action(ctx,'publication-apply'),ctx,exact,()=>{
+      const result=await request<{operation_id:string;state:string;public_url?:string|null;rejection?:string}>(action(ctx,'publication-apply'),ctx,exact,()=>{
         if(!alive.current)return false
         const prior=readPublicationRecovery(recoveryKey)
         if(prior&&prior.operation_id!==exact.operation_id)return false
@@ -393,7 +424,8 @@ function Editor({p,t}:RequestProps){
       if(!alive.current)return
       setRetry(null)
       setPublishedUrl(result.state==='confirmed'?result.public_url??null:null)
-      setMessage(result.state==='confirmed'?'publication_confirmed':'editor_publish_changed')
+      setMessage(result.state==='confirmed'?'publication_confirmed':
+        result.state==='not_started'&&result.rejection==='route_already_owned'?'daily_editor_route_owned':'editor_publish_changed')
       await refreshObservation(draft.content_id,true)
     }catch(error){
       const rejected=known(error)&&!retry
@@ -413,7 +445,7 @@ function Editor({p,t}:RequestProps){
   const suggestedSlug=suggestSlug(draft.title)
   return <div className="space-y-4">
     {copies.controls}
-    <PageActions><Link className={secondary} href={address(ctx,{view:p.screen,status:trashed?'trash':null})}><ArrowLeft size={17} className="rtl:rotate-180" aria-hidden="true"/>{t('back_to_content')}</Link></PageActions>
+    <PageActions><Link className={secondary} href={address(ctx,{view:p.screen,status:trashed?'trash':null,...filters})}><ArrowLeft size={17} className="rtl:rotate-180" aria-hidden="true"/>{t('back_to_content')}</Link></PageActions>
     {trashed&&<div className="admin-notice">{t('content_trashed')}</div>}
     <div className="admin-editor-actions">
       <div>
@@ -434,6 +466,13 @@ function Editor({p,t}:RequestProps){
         {ctx.can_publish&&!trashed&&!historical&&!invalid&&<button type="button" className={primary} disabled={retry?busy||publishing:!canSave||(!dirty&&!!confirmed&&publication?.active_revision===confirmed)} onClick={()=>void publish()}><Send size={16} aria-hidden="true"/>{t(publishing?'editor_preparing_publication':retry?'retry_exact':publishLabel)}</button>}
       </div>
     </div>
+    {editable&&(!draft.title.trim()||!draft.route)&&<p className="text-sm" role="status">
+      <button type="button" className="admin-text-link" onClick={()=>focusEditorField(draft.title.trim()?'editorial-route':'titleinput')}>
+        {t(draft.title.trim()?'daily_editor_enter_route':'daily_editor_enter_title')}
+      </button>
+    </p>}
+    {editable&&isCopyRoute(draft.route,draft.content_id)&&<button type="button" className="admin-text-link text-sm" onClick={()=>focusEditorField('editorial-route')}>{t('daily_editor_copy_route')}</button>}
+    {ctx.can_read&&<p className="admin-muted text-xs">{t(dirty&&confirmed?'editor_preview_saved_help':'daily_editor_preview')} {ctx.can_theme&&<Link className="admin-text-link" href={address(ctx,{view:'themes'})}>{t('daily_editor_theme_preview')}</Link>}</p>}
     {upload&&(!picker||!editable)&&ctx.can_media&&<div className="admin-notice admin-notice-warning">{t(upload.prepare?'media_preparation_failed':'upload_uncertain')} <button type="button" className="admin-text-link" disabled={!editable} onClick={()=>setPicker(true)}>{t('media_resume_upload')}</button></div>}
     {observationRequired&&(!currentObservation||observationFeedback||invalid)&&<div className="flex flex-wrap items-center gap-2 text-sm">
       {observationFeedback&&<p role="status" className="admin-muted">{t(observationFeedback)}</p>}
@@ -447,8 +486,9 @@ function Editor({p,t}:RequestProps){
         <a autoFocus className={primary} target="_blank" rel="noopener" href={action(ctx,'content-preview',{content:draft.content_id,revision:confirmed})} onClick={()=>setPreviewReady(false)}>{t('preview_saved')}</a>
       </div>
     </ReviewDialog>}
-    {dirty&&confirmed&&ctx.can_read&&<p className="admin-muted text-xs">{t('editor_preview_saved_help')}</p>}
-    {message!==copies.statusKey&&<Feedback message={message} t={t}/>}
+    {message==='daily_editor_route_owned'?<p role="alert" className="admin-notice admin-notice-warning">
+      {t(message)} {editable&&<button type="button" className="admin-text-link" onClick={()=>focusEditorField('editorial-route')}>{t('public_route')}</button>}
+    </p>:message!==copies.statusKey&&<Feedback message={message} t={t}/>}
     {message==='publication_confirmed'&&<PublicationLink url={publishedUrl}/>}
     {saveDiagnostic&&<details className="admin-notice"><summary className="cursor-pointer font-medium">{t('details')}</summary><p className="break-all pt-2" dir="auto">{t(saveDiagnostic)}</p></details>}
     {pending&&<div className={panel+' space-y-2'}><p className="text-sm">{t('uncertain_help')}</p><details><summary className="cursor-pointer text-sm">{t('details')}</summary><p className="break-all text-xs" dir="ltr">{pending.operation_id}</p></details><div className="flex flex-wrap gap-2"><button className={secondary} disabled={busy} onClick={()=>void reconcile()}>{t('inspect_receipt')}</button><button className={primary} disabled={busy} onClick={()=>void send(pending)}>{t('retry_exact')}</button></div></div>}
@@ -480,7 +520,7 @@ function Editor({p,t}:RequestProps){
         <div className="space-y-2">
           <label htmlFor="editorial-route" className="block text-sm font-medium">{t('public_route')}</label>
           <p className="admin-muted break-all text-xs" dir="ltr">{ctx.public_address.replace(/\/$/,'')}/</p>
-          <div className="admin-permalink" dir="ltr"><span aria-hidden="true">/</span><input id="editorial-route" className={input} dir="ltr" value={routeInput(draft.route)} disabled={!editable} autoComplete="off" aria-describedby="editorial-route-help" onChange={e=>{setRouteEdited(true);change('route',routeFromInput(e.target.value,ctx.public_address))}}/></div>
+          <div className="admin-permalink" dir="ltr"><span aria-hidden="true">/</span><input id="editorial-route" className={input} dir="ltr" value={displayRoute(routeInput(draft.route))} disabled={!editable} autoComplete="off" aria-describedby="editorial-route-help" onChange={e=>{setRouteEdited(true);change('route',routeFromInput(e.target.value,ctx.public_address))}}/></div>
           <p id="editorial-route-help" className="admin-muted text-xs">{t('editor_slug_help')}</p>
           {editable&&suggestedSlug&&routeInput(draft.route)!==suggestedSlug&&<button type="button" className="admin-text-link text-xs" onClick={()=>{setRouteEdited(true);change('route',routeValue(suggestedSlug))}}>{t('editor_suggest_slug')} <bdi dir="ltr">{suggestedSlug}</bdi></button>}
         </div>
@@ -523,7 +563,7 @@ function Editor({p,t}:RequestProps){
           {ctx.can_read&&<section className="space-y-2"><h2 className="text-sm font-semibold">{t('editing_lock')}</h2><p className="text-sm">{t(!currentObservation?'editor_observation_unknown':lock?(locked?'document_locked':'own_lock'):'document_unlocked')}</p>{lock&&<p className="break-all text-xs"><bdi>{lock.actor_key}</bdi> · <bdi>{lock.acquired_at}</bdi></p>}<div className="flex flex-wrap gap-2">{!newerHead&&<button type="button" className={secondary} disabled={busy||!!pending||publishing} onClick={()=>void inspectCurrent()}>{t('compare_current')}</button>}{ctx.can_edit&&(!lock||!locked||ctx.can_publish)&&<button type="button" className={secondary} disabled={busy||!!pending||publishing} onClick={()=>{if(!locked||window.confirm(t('recover_lock_confirm')))void changeLock(!lock)}}>{t(lock?'unlock_document':'lock_document')}</button>}</div></section>}
           {ctx.can_publish&&!trashed&&!invalid&&<section className="space-y-2 border-t border-slate-200 pt-3"><h2 className="text-sm font-semibold">{t('publication')}</h2><Intent p={p} t={t} content={draft.content_id} revision={confirmed} changed={acceptObservation} disabled={busy||!!pending||publishing}/></section>}
         </details>}
-        {history&&<details className="admin-history"><summary className="cursor-pointer font-semibold">{t('history')}</summary><div className="space-y-2"><div className="divide-y divide-slate-200">{history.items.map(row=><div key={row.id} className="flex flex-wrap items-center justify-between gap-2 py-3"><div className="min-w-0"><p dir="auto" className="break-words text-sm font-medium">{row.title}</p><time dateTime={row.created_at} className="admin-muted text-xs">{formattedDate(row.created_at,p.locale)}</time><details><summary className="cursor-pointer text-xs">{t('details')}</summary><p className="break-all text-xs admin-muted"><bdi>{row.id}</bdi> · <bdi>{row.actor_key}</bdi></p></details></div><Link className={secondary} href={address(ctx,{view:p.screen,content:draft.content_id,revision:row.id})}>{t('open_revision')}</Link></div>)}</div>{history.next&&<button className={secondary} disabled={busy||!!pending||publishing} onClick={()=>void refreshHistory(history.next!)}>{t('next_page')}</button>}</div></details>}
+        {history&&<details className="admin-history"><summary className="cursor-pointer font-semibold">{t('history')}</summary><div className="space-y-2"><div className="divide-y divide-slate-200">{history.items.map(row=><div key={row.id} className="flex flex-wrap items-center justify-between gap-2 py-3"><div className="min-w-0"><p dir="auto" className="break-words text-sm font-medium">{row.title}</p><time dateTime={row.created_at} className="admin-muted text-xs">{formattedDate(row.created_at,p.locale)}</time><details><summary className="cursor-pointer text-xs">{t('details')}</summary><p className="break-all text-xs admin-muted"><bdi>{row.id}</bdi> · <bdi>{row.actor_key}</bdi></p></details></div><Link className={secondary} href={address(ctx,{view:p.screen,...filters,content:draft.content_id,revision:row.id})}>{t('open_revision')}</Link></div>)}</div>{history.next&&<button className={secondary} disabled={busy||!!pending||publishing} onClick={()=>void refreshHistory(history.next!)}>{t('next_page')}</button>}</div></details>}
       </details>
     </div>
 
@@ -532,16 +572,10 @@ function Editor({p,t}:RequestProps){
 function ContentList({p,t}:RequestProps){
   const [calendar,showCalendar]=useState(false)
   const ctx=p.editorial_context!,rows=p.content_rows
-  const bulk=useContentBulk(ctx,p.screen,rows?.items??[],t)
   const params=new URL(usePage().url,window.location.origin).searchParams
-  const search=params.get('search')||'',status=params.get('status')||''
-  const blockId=params.get('block_id')
-  const termId=p.screen==='posts'?params.get('term_id'):null
-  const filters:Record<string,string>={}
-  if(termId)filters.term_id=termId
-  if(blockId)filters.block_id=blockId
-  if(search)filters.search=search
-  if(status)filters.status=status
+  const filters=contentFilters(params,p.screen)
+  const {search='',status='',block_id:blockId,term_id:termId}=filters
+  const bulk=useContentBulk(ctx,p.screen,rows?.items??[],t,filters,p.post_schedules)
   const timer=useRef<number|undefined>(undefined)
   const searchInput=useRef<HTMLInputElement>(null)
   const statusInput=useRef<HTMLSelectElement>(null)
@@ -563,8 +597,8 @@ function ContentList({p,t}:RequestProps){
     <PageActions>
       {p.screen==='posts'&&ctx.can_publish&&ctx.can_read&&<button className={secondary} type="button" aria-expanded={calendar} onClick={()=>showCalendar(!calendar)}>{t('cal_view')}</button>}
       {p.screen==='posts'&&ctx.can_publish&&<PostSchedule ctx={ctx} t={t}/>}
-      {ctx.can_edit&&<Link className={primary} href={address(ctx,{view:p.screen,new:'1'})}><Plus size={17} aria-hidden="true"/>{t(contentForView(p.screen).create)}</Link>}</PageActions>
-    {calendar&&p.screen==='posts'&&ctx.can_publish&&ctx.can_read&&<Suspense fallback={null}><ScheduleCalendar ctx={ctx} t={t} locale={p.locale}/></Suspense>}
+      {ctx.can_edit&&<Link className={primary} href={address(ctx,{view:p.screen,...filters,new:'1'})}><Plus size={17} aria-hidden="true"/>{t(contentForView(p.screen).create)}</Link>}</PageActions>
+    {calendar&&p.screen==='posts'&&ctx.can_publish&&ctx.can_read&&<Suspense fallback={null}><ScheduleCalendar ctx={ctx} t={t} locale={p.locale} inventory={p.post_schedules}/></Suspense>}
     {ctx.can_read&&<form role="search" className="admin-filter" onSubmit={event=>{event.preventDefault();applyFilters(event.currentTarget)}}>
       <input ref={searchInput} type="search" dir={search?'auto':undefined} onChange={event=>{
         window.clearTimeout(timer.current)
@@ -588,14 +622,21 @@ function ContentList({p,t}:RequestProps){
       {(search||status||termId)&&<Link className="admin-text-link" href={address(ctx,{view:p.screen})}>{t('content_clear')}</Link>}
     </form>}
     {bulk.toolbar}
-    {!ctx.can_read?<Empty>{t('draft_only_help')}</Empty>:rows?.items.length===0?<Empty>{search||status||termId?t('no_page_matches'):<><strong>{t('no_content')}</strong>{ctx.can_edit&&<><span>{t(contentForView(p.screen).first)}</span><Link className={primary} href={address(ctx,{view:p.screen,new:'1'})}><Plus size={17} aria-hidden="true"/>{t(contentForView(p.screen).create)}<span className="sr-only"> · {t(contentForView(p.screen).first)}</span></Link></>}</>}</Empty>:<div className="admin-table-wrap"><table className="admin-table admin-content-table">
+    {!ctx.can_read?<Empty>{t('draft_only_help')}</Empty>:rows?.items.length===0?<Empty>{search||status||termId?t('no_page_matches'):<><strong>{t('no_content')}</strong>{ctx.can_edit&&<><span>{t(contentForView(p.screen).first)}</span><Link className={primary} href={address(ctx,{view:p.screen,...filters,new:'1'})}><Plus size={17} aria-hidden="true"/>{t(contentForView(p.screen).create)}<span className="sr-only"> · {t(contentForView(p.screen).first)}</span></Link></>}</>}</Empty>:<div className="admin-table-wrap"><table className="admin-table admin-content-table">
       <thead><tr><th scope="col">{bulk.selectAll}{t('title')}</th><th scope="col">{t('status')}</th><th scope="col">{t('overview_modified')}</th><th scope="col"><span className="sr-only">{t('content_actions')}</span></th></tr></thead>
       <tbody>{rows?.items.map(row=><tr key={row.id}>
-        <td>{bulk.checkbox(row)}<Link className="admin-row-link font-semibold" href={address(ctx,{view:p.screen,content:row.id})}><bdi>{row.title}</bdi></Link><p className="admin-muted text-xs break-all mt-1" dir="ltr">{row.route}</p></td>
-        <td><ContentStatuses value={row} t={t}/></td>
+        <td>{bulk.checkbox(row)}<Link className="admin-row-link font-semibold" href={address(ctx,{view:p.screen,...filters,content:row.id})}><bdi>{row.title}</bdi></Link><p className="admin-muted text-xs break-all mt-1" dir="ltr">{displayRoute(row.route)}</p>
+          {isCopyRoute(row.route,row.id)&&<Status tone="neutral">{t('daily_editor_copy')}</Status>}
+        </td>
+        <td><ContentStatuses value={row} t={t}/>
+          {p.post_schedules?.[row.id]&&<div className="mt-1 space-y-1 text-xs">
+            <ScheduleStatus item={p.post_schedules[row.id]} t={t}/>
+            {p.post_schedules[row.id].revision_id!==row.head_revision&&<p>{t('daily_editor_older_revision')}</p>}
+          </div>}
+        </td>
         <td className="admin-muted"><Updated value={row.modified_at} locale={p.locale}/></td>
         <td><div className="admin-actions admin-post-actions">
-          <Link className="admin-button admin-ghost" href={address(ctx,{view:p.screen,content:row.id})}>
+          <Link className="admin-button admin-ghost" href={address(ctx,{view:p.screen,...filters,content:row.id})}>
             {ctx.can_edit&&!row.trashed?<Pencil size={16} aria-hidden="true"/>:<Eye size={16} aria-hidden="true"/>}{t(ctx.can_edit&&!row.trashed?'edit_content':'view_content')}<bdi className="sr-only">{row.title}</bdi>
           </Link>
           <a className="admin-button admin-ghost" target="_blank" rel="noopener" href={action(ctx,'content-preview',{content:row.id,revision:row.head_revision})} title={t('preview_saved')}>
