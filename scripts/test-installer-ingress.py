@@ -170,6 +170,51 @@ fastcgi_temp_path {root}; scgi_temp_path {root}; uwsgi_temp_path {root}; {includ
         self.assertIn('client_max_body_size 0;', value)
         self.assertNotIn('alias ', value)
 
+    def test_control_uses_only_the_original_management_origin(self):
+        first = dict(public_url="https://site.test/", management_url="https://admin.test/manage")
+        second = dict(public_url="https://blog.test/", management_url="https://blog.test/admin")
+        certs = {host: ("/cert/" + host, "/key/" + host) for host in ("site.test", "admin.test", "blog.test")}
+        def render(control=None):
+            return ingress.render(first, 8010, "/srv/one", PROFILE, certs, ["127.0.0.1"],
+                                  extra_sites=[(second, "/srv/two")], control_url=control)
+        self.assertNotIn('location = "/control"', render())
+        config = render("https://admin.test:443/control")
+        servers = [server for server in config.split('server {') if 'location = "/control"' in server]
+        self.assertEqual(len(servers), 2)
+        https, http = servers
+        for server in servers:
+            self.assertIn('server_name "admin.test";', server)
+            self.assertIn('location = "/control"', server)
+            self.assertIn('location ^~ "/control/"', server)
+            self.assertIn('location = "/manage"', server)
+        self.assertIn('return 308 "https://admin.test$request_uri";', http)
+        self.assertIn('location = "/.well-known/oauth-protected-resource/control/mcp"', https)
+        self.assertNotIn('@achrix_discovery', https)
+        for origin in ("https://site.test", "https://admin.test:8443", "https://blog.test", "http://admin.test"):
+            with self.subTest(origin=origin), self.assertRaises(ingress.IngressError):
+                render(origin + "/control")
+
+    def test_control_keeps_reserved_claims_and_segment_boundaries(self):
+        origin = "https://admin.test"
+        def check(path, management="/panel/login", public="/news/archive"):
+            return ingress.binding_groups(dict(public_url=origin + public, management_url=origin + management),
+                                          control_url=origin + path)
+        for path in ("/", "/panel", "/panel/login", "/news", "/news/archive", "/panel/login/api",
+                     "/panel/login/mcp/action", "/panel/login/oauth/token", "/.well-known",
+                     "/.well-known/oauth-protected-resource/panel/login/mcp"):
+            with self.subTest(path=path), self.assertRaises(ingress.IngressError):
+                check(path)
+        for endpoint in ("/api", "/oauth/token", "/mcp"):
+            with self.assertRaises(ingress.IngressError):
+                check(endpoint, management="/")
+        with self.assertRaises(ingress.IngressError):
+            check("/control", public="/.well-known/oauth-authorization-server/control/oauth")
+        with self.assertRaises(ingress.IngressError):
+            check("/control", management="/.well-known/oauth-protected-resource")
+        for path in ("/panel/login-other", "/news/archive/control", "/panel/login/api-admin"):
+            self.assertEqual(check(path)[("admin.test", 443)]["control"], path)
+        self.assertEqual(check("/control", management="/")[("admin.test", 443)]["control"], "/control")
+
     def test_independent_domains_share_only_the_adapter_and_listeners(self):
         first = dict(public_url="https://site.test/", management_url="https://site.test/admin")
         second = dict(public_url="https://blog.test/", management_url="https://editor.test/manage")
@@ -571,8 +616,10 @@ server_name first.test 'Neighbor.test' retained.test.;
                 if self.path == "/wrong":
                     self.wfile.write(b"<html>not management</html>")
                     return
-                props = {"address": f"http://127.0.0.1:{self.server.server_port}/management",
-                         "screen": "login", "scope": "site", "csrf": "fixture-secret"}
+                control = self.path == "/control"
+                path = "/control" if control else "/management"
+                props = {"address": f"http://127.0.0.1:{self.server.server_port}{path}",
+                         "screen": "login", "scope": "control" if control else "site", "csrf": "fixture-secret"}
                 self.wfile.write(('<script data-page="app" type="application/json">' +
                                   json.dumps({"component": "Management", "props": props}) +
                                   '</script>').encode())
@@ -586,7 +633,11 @@ server_name first.test 'Neighbor.test' retained.test.;
                 self.assertEqual(result["state"], "guest-management-verified")
                 self.assertFalse(result["administrator_login_verified"])
                 self.assertNotIn("fixture-secret", json.dumps(result))
-                for path in ("/wrong", "/other"):
+                for path, state in (("/control", "guest-management-verified"), ("/management", "unexpected-management-page")):
+                    raw = subprocess.check_output([sys.executable, "-I", ingress.__file__, "probe-control", url + path])
+                    self.assertEqual(json.loads(raw)["state"], state)
+                    self.assertNotIn(b"fixture-secret", raw)
+                for path in ("/wrong", "/other", "/control"):
                     self.assertEqual(ingress.probe_management(url + path)["state"], "unexpected-management-page")
                 self.assertEqual(ingress.probe_management(url + "/redirect")["http_status"], 302)
             finally:
@@ -599,10 +650,11 @@ server_name first.test 'Neighbor.test' retained.test.;
             def do_GET(self):
                 self.send_response(200)
                 self.end_headers()
-                if self.path == "/management/guest":
+                if self.path in ("/management/guest", "/control"):
+                    scope = "control" if self.path == "/control" else "site"
                     address = "https://" + self.headers["Host"] + self.path
                     self.wfile.write(('<script data-page="app" type="application/json">' +
-                                      json.dumps({"component": "Management", "props": {"address": address, "scope": "site", "screen": "login"}}) +
+                                      json.dumps({"component": "Management", "props": {"address": address, "scope": scope, "screen": "login"}}) +
                                       '</script>').encode())
                 else:
                     self.wfile.write(('management:' + self.path + ':' + self.headers['X-Forwarded-Proto']).encode())
@@ -657,7 +709,8 @@ tree.mkdir(parents=True)
 for route in ('/', '/management', '/management-other', '/gone-fixture', '/redirect-fixture',
               '/invalid-directory', '/invalid-stat', '/invalid-missing-body',
               '/invalid-record', '/invalid-kind', '/invalid-svg-policy', '/invalid-redirect', '/wrong-key',
-              '/.well-known/oauth-protected-resource/management/api', '/compressed-fixture'):
+              '/.well-known/oauth-protected-resource/management/api', '/compressed-fixture',
+              '/.well-known/oauth-protected-resource/control/api', '/control-other'):
     digest = hashlib.sha256(route.encode()).hexdigest()
     leaf = tree / digest[:2] / digest[2:4] / digest
     leaf.parent.mkdir(parents=True, exist_ok=True)
@@ -733,14 +786,18 @@ for route in ('/', '/management', '/management-other', '/gone-fixture', '/redire
             self.assertEqual(review["certificates"][0]["state"], "verified")
             self.assertEqual(review["listeners"][0]["state"], "available-at-probe")
             blog = dict(public_url=f'https://blog.test:{tls}/', management_url=f'https://blog.test:{tls}/management')
+            control = f"https://site.test:{tls}/control"
             include = ingress.render(bindings, backend.server_port, publication, PROFILE,
                                      {"site.test": (cert, key), "blog.test": (cert2, key2)}, ["127.0.0.1"],
-                                     gzip_static=ingress.gzip_static_available(nginx), extra_sites=[(blog, second)])
-            self.assertTrue(include.startswith(review["configuration"]))
+                                     gzip_static=ingress.gzip_static_available(nginx),
+                                     extra_sites=[(blog, second)], control_url=control)
+            self.assertNotIn('location = "/control"', review["configuration"])
+            self.assertEqual(include.count('location @achrix_discovery '), 2)
             # Use an unprivileged socket for the real port-80 server block.
             clear = port()
             groups = ingress.binding_groups(dict(public_url="https://site.test/news",
-                                                 management_url="https://site.test/manage"))
+                                                 management_url="https://site.test/manage"),
+                                             control_url="https://site.test/control")
             redirect, = ingress.http_redirects(groups, ["127.0.0.1"])
             redirect = redirect.replace("127.0.0.1:80;", f"127.0.0.1:{clear};")
             redirect = redirect[:-1] + "location = /.well-known/acme-challenge/check { return 200; } }"
@@ -826,6 +883,8 @@ ssl_certificate "{cert}"; ssl_certificate_key "{key}"; location / {{ return 200 
                 path = "/news/item%20one?a=1&b=%2F"
                 self.assertEqual(http_status(path, "SITE.TEST:80", "POST"), (308, "https://site.test" + path))
                 self.assertEqual(http_status("/manage"), (308, "https://site.test/manage"))
+                self.assertEqual(http_status("/control?view=sites"), (308, "https://site.test/control?view=sites"))
+                self.assertEqual(http_status("/control-other"), (404, None))
                 self.assertEqual(http_status("/newsroom"), (404, None))
                 self.assertEqual(http_status("/news", "unknown.test"), (204, None))
                 self.assertEqual(http_status("/news", "sibling.test"), (204, None))
@@ -914,12 +973,25 @@ ssl_certificate "{cert}"; ssl_certificate_key "{key}"; location / {{ return 200 
                 self.assertEqual((status, data), (200, b'management:/management:https'))
                 self.assertNotIn('content-encoding', headers)
                 self.assertEqual(get('/management'), (200,b'management:/management:https'))
+                guest = ingress.probe_management(control, scope="control", connect_address="127.0.0.1", context=context)
+                self.assertEqual(guest["state"], "guest-management-verified")
+                self.assertTrue(guest["tls_verified"])
+                wrong = ingress.probe_management(control, connect_address="127.0.0.1", context=context)
+                self.assertEqual(wrong["state"], "unexpected-management-page")
+                self.assertEqual(get('/control-other'), (200, b'public:/control-other'))
+                self.assertEqual(get('/control', 'blog.test')[0], 404)
+                self.assertEqual(get('/control/mcp', 'blog.test')[0], 404)
+                self.assertEqual(get('/.well-known/oauth-protected-resource/control/mcp', 'blog.test')[0], 404)
                 for path in ('/.well-known/oauth-authorization-server/management/oauth',
-                             '/.well-known/oauth-protected-resource/management/mcp'):
+                             '/.well-known/oauth-protected-resource/management/mcp',
+                             '/control/mcp', '/control/oauth/token', '/control/api/openapi.json',
+                             '/.well-known/oauth-authorization-server/control/oauth',
+                             '/.well-known/oauth-protected-resource/control/mcp'):
                     self.assertEqual(get(path), (200, f'management:{path}:https'.encode()))
-                collision = '/.well-known/oauth-protected-resource/management/api'
-                self.assertEqual(get(collision), (200, f'public:{collision}'.encode()))
-                self.assertEqual(get(collision+'-other')[0], 404)
+                for base in ('management', 'control'):
+                    collision = f'/.well-known/oauth-protected-resource/{base}/api'
+                    self.assertEqual(get(collision), (200, f'public:{collision}'.encode()))
+                    self.assertEqual(get(collision+'-other')[0], 404)
                 self.assertEqual(get('/.well-known/acme-challenge/other')[0], 404)
                 self.assertEqual(get('/management/assets'), (200,b'management:/management/assets:https'))
                 guest = ingress.probe_management(f"https://site.test:{tls}/management/guest",

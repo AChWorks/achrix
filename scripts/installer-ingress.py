@@ -71,7 +71,18 @@ class DirectBindingError(IngressError):
         self.field = field
 
 
-def binding_groups(bindings):
+def discovery_paths(base):
+    base = base.rstrip('/')
+    return (f'/.well-known/oauth-authorization-server{base}/oauth',
+            f'/.well-known/oauth-protected-resource{base}/api',
+            f'/.well-known/oauth-protected-resource{base}/mcp')
+
+
+def owns_path(base, path):
+    return path == base or path.startswith(base.rstrip('/') + '/')
+
+
+def binding_groups(bindings, *, control_url=None):
     """Validate and group the canonical native HTTPS claims, without effects."""
     groups = {}
     for channel in ('public', 'management'):
@@ -84,6 +95,24 @@ def binding_groups(bindings):
         if path in group.values():
             raise DirectBindingError(field, "Public and management direct routes need distinct claims")
         group[channel] = path
+    if control_url is not None:
+        host, port, control = binding(control_url)
+        group = groups.get((host, port), {})
+        require('management' in group, "Control must use the original management origin")
+        management = group['management']
+        require(not any(owns_path(control, path) for path in group.values()),
+                "Control overlaps an existing direct binding")
+        require(not any(owns_path(management.rstrip('/') + endpoint, control)
+                        for endpoint in ('/api', '/oauth', '/mcp')),
+                "Control overlaps a management endpoint")
+        # A discovery URL lives outside its own management prefix. Neither
+        # management address may take over the other's metadata.
+        require(not any(owns_path(control, path) for path in discovery_paths(management))
+                and not any(path == group.get('public')
+                            or (management != '/' and owns_path(management, path))
+                            or owns_path(control, path) for path in discovery_paths(control)),
+                "Control conflicts with an OAuth discovery path")
+        group['control'] = control
     return groups
 
 
@@ -145,11 +174,11 @@ def gzip_static_available(nginx, *, runner=subprocess.run):
     return False
 
 
-def site_groups(bindings, publication, extra_sites=()):
+def site_groups(bindings, publication, extra_sites=(), *, control_url=None):
     """Keep each direct site's hostnames, routes and publication tree together."""
     sites, hosts, roots = [], set(), set()
     for claims, root in ((bindings, publication), *extra_sites):
-        groups = binding_groups(claims)
+        groups = binding_groups(claims, control_url=control_url if not sites else None)
         names = {host.rstrip('.') for host, _ in groups}
         require(hosts.isdisjoint(names), "Another direct site already owns this hostname")
         root = Path(root)
@@ -166,7 +195,7 @@ def site_groups(bindings, publication, extra_sites=()):
 
 
 def render(bindings, backend_port, publication, profile, certificates, listen_addresses,
-           *, gzip_static=False, extra_sites=()):
+           *, gzip_static=False, extra_sites=(), control_url=None):
     """Return an http-context include; all inputs are explicit reviewed data.
 
     Native registration still owns the binding claims. Longer, segment-bound
@@ -179,7 +208,7 @@ def render(bindings, backend_port, publication, profile, certificates, listen_ad
     require(addresses, "Select observed ingress listen addresses")
     profile = Path(profile)
     result = [f'js_import achrix from {path_literal(profile / "publication.js")};']
-    for groups, root in site_groups(bindings, publication, extra_sites):
+    for groups, root in site_groups(bindings, publication, extra_sites, control_url=control_url):
         result.extend(site_servers(groups, root, backend_port, profile, certificates, addresses, gzip_static))
         result.extend(http_redirects(groups, addresses))
     return '\n\n'.join(result) + '\n'
@@ -222,27 +251,27 @@ def site_servers(groups, publication, backend_port, profile, certificates, addre
                 lines += ['    gzip_static on;', '    gzip_vary on;']
             lines += location(group['public'], public)
             lines.append(f'    include {path_literal(profile / "static-location.conf")};')
-        if 'management' in group:
-            management = group['management']
+        fallback = False
+        for channel in ('management', 'control'):
+            if channel not in group:
+                continue
+            management = group[channel]
             lines += location(management, proxy)
             # Discovery prefixes precede the issuer/resource path (RFC 8414,
             # RFC 9728). Prefer an existing public route on an exact collision.
-            if management != '/':
-                fallback = False
-                for prefix, suffix in (('oauth-authorization-server', '/oauth'),
-                                       ('oauth-protected-resource', '/api'),
-                                       ('oauth-protected-resource', '/mcp')):
-                    path = f'/.well-known/{prefix}{management}{suffix}'
-                    content = proxy
-                    if 'public' in group:
-                        if path == group['public']:
-                            continue
-                        if path.startswith(group['public'].rstrip('/') + '/'):
-                            fallback = True
-                            content = public + '\n        error_page 404 = @achrix_discovery;'
-                    lines.append(f'    location = {literal(path)} {{\n{content}\n    }}')
-                if fallback:
-                    lines.append(f'    location @achrix_discovery {{\n{proxy}\n    }}')
+            if management == '/':
+                continue
+            for path in discovery_paths(management):
+                content = proxy
+                if 'public' in group:
+                    if path == group['public']:
+                        continue
+                    if owns_path(group['public'], path):
+                        fallback = True
+                        content = public + '\n        error_page 404 = @achrix_discovery;'
+                lines.append(f'    location = {literal(path)} {{\n{content}\n    }}')
+        if fallback:
+            lines.append(f'    location @achrix_discovery {{\n{proxy}\n    }}')
         if '/' not in group.values():
             lines.append('    location / { return 404; }')
         lines.append('}')
@@ -1065,8 +1094,9 @@ def probe_connection(url, *, connect_address=None, context=None, timeout=10):
     return parts, connection, context
 
 
-def probe_management(url, *, connect_address=None, context=None, timeout=10):
+def probe_management(url, *, scope="site", connect_address=None, context=None, timeout=10):
     """Verify the actual unauthenticated management page, not login."""
+    require(scope in ("site", "control"), "Expected site or Control management")
     parts, connection, context = probe_connection(url, connect_address=connect_address, context=context, timeout=timeout)
     result = {"state": "unverified", "http_status": None,
               "tls_verified": False, "administrator_login_verified": False}
@@ -1091,7 +1121,7 @@ def probe_management(url, *, connect_address=None, context=None, timeout=10):
         data = json.loads(page.pages[0])
         props = data["props"]
         if (data.get("component") != "Management" or props.get("address") != url
-                or props.get("scope") != "site" or props.get("screen") != "login"):
+                or props.get("scope") != scope or props.get("screen") != "login"):
             return {**result, "state": "unexpected-management-page"}
         return {**result, "state": "guest-management-verified"}
     except ssl.SSLError:
@@ -1149,6 +1179,8 @@ def main():
     preview.add_argument("--include", type=Path, help="exact include expected in the selected native configuration")
     probe = commands.add_parser("probe-management", help="observe the actual guest management page, not login")
     probe.add_argument("url")
+    control = commands.add_parser("probe-control", help="observe the actual Control guest page, not login")
+    control.add_argument("url")
     public = commands.add_parser("probe-publication", help="observe the public adapter response, not content identity")
     public.add_argument("url")
     start = commands.add_parser("reader-start", help="start the selected native serving process with shared directory leases")
@@ -1173,7 +1205,7 @@ def main():
         elif args.command == "probe-publication":
             result = probe_publication(args.url)
         else:
-            result = probe_management(args.url)
+            result = probe_management(args.url, scope="control" if args.command == "probe-control" else "site")
         print(json.dumps(result, sort_keys=True, indent=2))
     except (OSError, ValueError, KeyError, TypeError) as exc:
         raise SystemExit(f"AChrix ingress: {exc}") from None
