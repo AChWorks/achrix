@@ -135,6 +135,7 @@ pub enum Setting {
 /// A portable, declarative query. Never includes the resolved site's cards.
 #[derive(schemars::JsonSchema, Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(tag = "source", rename_all = "snake_case", deny_unknown_fields)]
+#[schemars(transform = crate::schema::portable_integers)]
 pub enum Section {
     Latest {
         count: Option<usize>,
@@ -491,7 +492,7 @@ impl Theme {
     }
     // The appearance controls are data. Generate only known declarations in
     // the existing external stylesheet, never a style attribute or a URL.
-    fn appearance_css(&self) -> Result<String> {
+    pub(crate) fn appearance_css(&self) -> Result<String> {
         let mut css = String::new();
         for (key, selector, property) in [
             ("appearance.font", "body", "font-family"),
@@ -614,6 +615,14 @@ mod tests {
         assert!(serde_json::from_value::<Theme>(value).is_err());
         Ok(())
     }
+    #[test]
+    fn any_change_to_builtin_footer_is_custom_markup() {
+        let mut theme = Theme::builtin();
+        assert!(!theme.executable_capable());
+        theme.sources.footer.push_str("<p>Extra link</p>");
+        assert!(theme.executable_capable());
+    }
+
     #[test]
     fn appearance_is_data_and_owns_the_rendered_stylesheet_identity() -> Result<()> {
         let mut theme = Theme::builtin();

@@ -42,12 +42,14 @@ const MEMBER: Grants = Grants {
     content_read: true,
     draft_edit: false,
     theme_author: false,
+    media_select: false,
 };
 const EDITOR: Grants = Grants {
     administrator: false,
     content_read: false,
     draft_edit: true,
     theme_author: false,
+    media_select: false,
 };
 
 fn id(n: u128) -> Uuid {

@@ -1,4 +1,6 @@
 // SPDX-License-Identifier: MPL-2.0
+import {OtherPublication,publicationScope} from '../components/other-publication'
+import {MenuChecks,type MenuCheck} from '../components/menu-checks'
 import {useDraftRecovery} from './draft-recovery'
 import {useContentBulk} from '../components/content-bulk'
 import {SeoDetails,type Seo} from '../components/seo-details'
@@ -6,6 +8,7 @@ import {Diagnostics,RedirectList,RoutingFields,type RoutingSettings} from '../co
 import {ImageSettings} from '../components/image-settings'
 import {MenuEditor,MenuList,type Menu} from '../components/navigation'
 import {PostSchedule,PublicationLink} from '../components/post-schedule'
+import {ScheduledRevision,type PostStatus} from '../components/schedule-status'
 import {PostTerms,AssignmentSummary} from '../components/post-terms'
 import {sameAssignments,type Assignment} from '../components/term-selection'
 import {type ContentKind, contentForView} from '../components/content-kinds'
@@ -13,7 +16,7 @@ import { Updated, PageActions, ContentStatuses, primary, secondary, panel, input
 import {Link,router,usePage} from '@inertiajs/react'
 import {type ReactNode,Fragment,lazy,Suspense,useEffect,useRef,useState} from 'react'
 import {ArrowLeft, Eye, Pencil, Plus, RefreshCw, Check, Send} from 'lucide-react'
-import {formattedDate,routeInput,routeFromInput,routeValue,suggestSlug,publicUrl,unpublishedContent,type ContentPublication,type SaveReceipt as Receipt,type SaveResult} from '../components/content-state'
+import {displayRoute,isCopyRoute,formattedDate,routeInput,routeFromInput,routeValue,suggestSlug,publicUrl,unpublishedContent,type ContentPublication,type SaveReceipt as Receipt,type SaveResult} from '../components/content-state'
 import type {JSONContent} from '@tiptap/core'
 import type {Translate} from '../language'
 const EditorTools=lazy(()=>import('../components/editor-tools'))
@@ -41,15 +44,15 @@ export type PublicSettingsValue=RoutingSettings&Record<IdentitySlot,IdentityImag
 type SettingsHistory={id:string;parent_revision:string|null;actor_key:string;created_at:string}
 type RobotsPlan={origin:string;base_path:string;owner:'site'|'host';excluded_bindings:string[];opt_out_agents:string[];sitemap:string|null}
 export type PublicSettingsView={head_revision:string|null;selected_revision:string|null;intended_revision:string|null;active_revision:string|null;settings:PublicSettingsValue;history:Page<SettingsHistory>;draft_robots:RobotsPlan;active_robots:RobotsPlan}
-export type Review={theme_pending:boolean;intended_theme:string|null;active_theme:string|null;proposed_theme_name:string;previous_theme_name:string;theme_digest:string;intended_theme_id:string|null;proposed_theme_resources:Record<string,string[]>;settings_pending:boolean;intended_settings:string|null;active_settings:string|null;renderer_pending:boolean;origin_pending:boolean;robots:RobotsPlan;dependency_digest:string;proposed_settings:PublicSettingsValue;previous_settings:PublicSettingsValue;affected_articles:number|null;intent_version:string;active_generation:string|null;serving_configured:boolean;pointer_matches:boolean;generation_status:'confirmed'|'unpublished'|'unknown'|'recovery';confirmed_public_address:string|null;public_address:string;prepared_operation:string|null;resume_operation:ApplyIntent|null;pending_count:number;pending:Page<Pending>;focused_content:Pending|null}
-export type EditorialProps={page_templates?:Record<string,string>;theme_view?:import("./Themes").ThemeView;public_settings?:PublicSettingsView;editorial_context?:Workspace;content_rows?:Page<Summary>;open_revision?:Revision;revision_history?:Page<History>;new_content_id?:string;new_document?:JSONContent;schema_version?:number;media_rows?:Page<MediaItem>;publication_review?:Review}
+export type Review={menu_checks:MenuCheck[];theme_pending:boolean;intended_theme:string|null;active_theme:string|null;proposed_theme_name:string;previous_theme_name:string;theme_digest:string;intended_theme_id:string|null;proposed_theme_resources:Record<string,string[]>;settings_pending:boolean;intended_settings:string|null;active_settings:string|null;renderer_pending:boolean;origin_pending:boolean;robots:RobotsPlan;dependency_digest:string;proposed_settings:PublicSettingsValue;previous_settings:PublicSettingsValue;affected_articles:number|null;intent_version:string;active_generation:string|null;serving_configured:boolean;pointer_matches:boolean;generation_status:'confirmed'|'unpublished'|'unknown'|'recovery';confirmed_public_address:string|null;public_address:string;prepared_operation:string|null;resume_operation:ApplyIntent|null;pending_count:number;pending:Page<Pending>;focused_content:Pending|null}
+export type EditorialProps={page_templates?:Record<string,string>;theme_view?:import("./Themes").ThemeView;public_settings?:PublicSettingsView;editorial_context?:Workspace;content_rows?:Page<Summary>;open_revision?:Revision;revision_history?:Page<History>;new_content_id?:string;new_content_language?:string;new_content_direction?:Draft['direction'];post_schedules?:Record<string,PostStatus>;new_document?:JSONContent;schema_version?:number;media_rows?:Page<MediaItem>;publication_review?:Review}
 type Props=EditorialProps&{navigation:{save_settings:string};screen:string;csrf:string;locale:string}
 type T=Translate
 type RequestProps={p:Props;t:T}
 export type Draft={operation_id:string;content_id:string;expected_head:string|null;kind:ContentKind;schema_version:number;title:string;description:string;route:string;language:string;direction:'ltr'|'rtl'|'auto';document:JSONContent;terms?:Assignment[]}
 
 
-function More({p,next,t,extra={}}:RequestProps&{next:string|null;extra?:Record<string,string>}){return next?<Link className={secondary} href={address(p.editorial_context!,{view:p.screen,after:next,...extra})}>{t('next_page')}</Link>:null}
+function More({p,next,t,extra={}}:RequestProps&{next:string|null;extra?:Record<string,string>}){return next?<Link className={secondary} href={address(p.editorial_context!,{view:p.screen,...extra,after:next})}>{t('next_page')}</Link>:null}
 async function selectIntent(ctx:Workspace,review:Review,content:string,revision:string|null) {
   const result=await request<{intent_version:string}>(action(ctx,'publication-select'),ctx,{
     content_id:content,revision_id:revision,expected_intent:review.intent_version,expected_generation:review.active_generation
@@ -98,7 +101,7 @@ function Comparison({p,t,left,right,leftRevision,replace}:{p:Props;t:T;left:Draf
     if(node.type==='hardBreak')return <br/>
     if(node.type==='button')return <span>{node.attrs?.label} · <bdi>{node.attrs?.href}</bdi></span>
     if(node.type==='tableOfContents')return <bdi>{t('block_contents')}</bdi>
-    if(node.type==='mediaReference')return <span className="block rounded border border-slate-200 p-2 text-xs" dir="auto">{(revision||ctx.can_media)&&<img loading="lazy" alt={String(node.attrs?.alt||'')} src={action(ctx,revision?'revision-image':'media-image',{content:left.content_id,revision,media:String(node.attrs?.mediaId||''),source:String(node.attrs?.sourceRevision||'')})} className="max-h-40 max-w-full object-contain"/>}{t('media')} · {String(node.attrs?.alt||'')}<span className="block break-all"><bdi>{String(node.attrs?.mediaId||'')}</bdi> / <bdi>{String(node.attrs?.sourceRevision||'')}</bdi></span></span>
+    if(node.type==='mediaReference')return <span className="block rounded border border-slate-200 p-2 text-xs" dir="auto">{(revision||ctx.can_select_media)&&<img loading="lazy" alt={String(node.attrs?.alt||'')} src={action(ctx,revision?'revision-image':'media-image',{content:left.content_id,revision,media:String(node.attrs?.mediaId||''),source:String(node.attrs?.sourceRevision||'')})} className="max-h-40 max-w-full object-contain"/>}{t('media')} · {String(node.attrs?.alt||'')}<span className="block break-all"><bdi>{String(node.attrs?.mediaId||'')}</bdi> / <bdi>{String(node.attrs?.sourceRevision||'')}</bdi></span></span>
     return <div className="space-y-1" dir={node.attrs?.dir||'auto'}>{node.content?.map((child,i)=><Fragment key={i}>{blocks(child,revision)}</Fragment>)}</div>
   }
   return <div className="space-y-3">
@@ -106,7 +109,7 @@ function Comparison({p,t,left,right,leftRevision,replace}:{p:Props;t:T;left:Draf
       <div className="min-w-0 space-y-2"><h3 className="font-medium">{t('comparison_yours')}</h3>{leftRevision&&<a className={secondary} target="_blank" rel="noopener" href={action(ctx,'content-preview',{content:left.content_id,revision:leftRevision})}>{t('preview_saved')}</a>}</div>
       <div className="min-w-0 space-y-2"><h3 className="font-medium">{t('comparison_current')}</h3><a className={secondary} target="_blank" rel="noopener" href={action(ctx,'content-preview',{content:right.content_id,revision:right.revision_id})}>{t('preview_saved')}</a></div>
     </div>
-    {fields.map(field=><div key={field} className="space-y-1"><p className="text-xs font-medium text-slate-600">{t(field==='route'?'public_route':field==='language'?'content_language':field==='direction'?'content_direction':field)} · {t(left[field]===right[field]?'comparison_same':'comparison_changed')}</p><div className="grid gap-2 sm:grid-cols-2">{[left[field],right[field]].map((value,i)=><p key={i} dir="auto" className="min-w-0 whitespace-pre-wrap break-words rounded bg-slate-50 p-2 text-sm">{value}</p>)}</div></div>)}
+    {fields.map(field=><div key={field} className="space-y-1"><p className="text-xs font-medium text-slate-600">{t(field==='route'?'public_route':field==='language'?'content_language':field==='direction'?'content_direction':field)} · {t(left[field]===right[field]?'comparison_same':'comparison_changed')}</p><div className="grid gap-2 sm:grid-cols-2">{[left[field],right[field]].map((value,i)=><p key={i} dir="auto" className="min-w-0 whitespace-pre-wrap break-words rounded bg-slate-50 p-2 text-sm">{field==='route'?displayRoute(String(value)):value}</p>)}</div></div>)}
     {left.kind==='post'&&!sameAssignments(left.terms??[],right.terms??[])&&<>
       <p className="text-xs font-medium text-slate-600">{t('categories')} · {t('tags')} · {t('comparison_changed')}</p>
       <div className="grid gap-2 sm:grid-cols-2">{[left.terms,right.terms].map((terms,i)=>
@@ -157,13 +160,42 @@ type EditorSnapshot={
   restoreSource:string|null;conflicted:boolean;routeEdited:boolean;historical:boolean;
   message:string;saveDiagnostic:string
 }
+function contentFilters(params:URLSearchParams,view:string){
+  const values:Record<string,string>={}
+  for(const name of ['search','status','block_id','after',...(view==='posts'?['term_id']:[])]){
+    const value=params.get(name)
+    if(value)values[name]=value
+  }
+  return values
+}
+function focusEditorField(id:string){
+  const field=document.getElementById(id)
+  const details=field?.closest('details')
+  if(details)details.open=true
+  field?.focus()
+  field?.scrollIntoView({block:'center'})
+}
 function Editor({p,t}:RequestProps){
   const ctx=p.editorial_context!,saved=p.open_revision,alive=useAlive()
-  const revisionParam=new URL(usePage().url,window.location.origin).searchParams.get('revision')
-  const initial:Draft={operation_id:'',content_id:saved?.content_id||p.new_content_id!,expected_head:saved?.head_revision||null,kind:contentForView(p.screen).kind,schema_version:saved?.schema_version||p.schema_version!,title:saved?.title||'',description:saved?.description||'',route:saved?.route||'',language:saved?.language||'en',direction:saved?.direction||'auto',document:saved?.document||p.new_document!,terms:saved?.terms}
-  const memory=useHistoryWorkspace<EditorSnapshot>(JSON.stringify(['achrix.editor',ctx.site,ctx.actor_key,p.screen,saved?.content_id||'new',revisionParam]))
+  const pageUrl=usePage().url
+  const params=new URL(pageUrl,window.location.origin).searchParams
+  const revisionParam=params.get('revision')
+  const filters=contentFilters(params,p.screen)
+  const initial:Draft={operation_id:'',content_id:saved?.content_id||p.new_content_id!,expected_head:saved?.head_revision||null,kind:contentForView(p.screen).kind,schema_version:saved?.schema_version||p.schema_version!,title:saved?.title||'',description:saved?.description||'',route:saved?.route||'',language:saved?.language||p.new_content_language||'en',direction:saved?.direction||p.new_content_direction||'auto',document:saved?.document||p.new_document!,terms:saved?.terms}
+  const memory=useHistoryWorkspace<EditorSnapshot>(JSON.stringify(['achrix.editor',ctx.site,ctx.actor_key,p.screen,saved?.content_id||params.get('content')||'new',revisionParam]))
   const restored=memory.restored,historyRestore=useHistoryRestoration()
   const [draft,setDraft]=useState(restored?.draft||initial),[confirmed,setConfirmed]=useState(restored?restored.confirmed:saved?.revision_id||null),[pending,setPending]=useState<Draft|null>(restored?.pending||null),[dirty,setDirty]=useState(restored?.dirty||false),[busy,setBusy]=useState(false),[message,setMessage]=useState(restored&&(restored.pending||restored.conflicted)?restored.message:''),[invalid,setInvalid]=useState(restored?.invalid??!!saved?.document_error)
+  // Preserve this very history entry and its mounted workspace, including
+  // an open schedule, preview or publication. Replacing only after a receipt
+  // also covers recovered operations and locale responses that raced the save.
+  useEffect(()=>{
+    if(!ctx.can_read||saved||!confirmed||memory.discard.current)return
+    const url=new URL(pageUrl,window.location.origin)
+    if(url.searchParams.get('new')!=='1'||url.href!==window.location.href)return
+    url.searchParams.delete('new')
+    url.searchParams.set('content',draft.content_id)
+    router.replace({url:url.href,preserveState:true,preserveScroll:true})
+  },[ctx.can_read,saved,confirmed,draft.content_id,pageUrl])
   const [upload,setUpload]=useState<PickerUpload|null>(ctx.can_media?restored?.upload??null:null)
   const [unsent,setUnsent]=useState<UploadDraft|null>(ctx.can_media?restored?.unsent??null:null)
   const [previewReady,setPreviewReady]=useState(false)
@@ -200,7 +232,7 @@ function Editor({p,t}:RequestProps){
   memory.latest.current=unsent||upload||dirty||pending||confirmed!==(saved?.revision_id||null)||conflicted||(revisionParam!==null&&!historical)
     ?{pickerTarget,unsent,upload,draft,confirmed,pending,dirty,invalid,restoreSource,conflicted,routeEdited,historical,message,saveDiagnostic}:undefined
   const locked=!restoring&&!!lock&&lock.actor_key!==ctx.actor_key
-  const copies=useDraftRecovery(ctx,t,draft,routeEdited,!trashed&&ctx.can_edit&&!historical&&!invalid,dirty,
+  const copies=useDraftRecovery(ctx,t,p.locale,draft,routeEdited,!trashed&&ctx.can_edit&&!historical&&!invalid,dirty,
     busy||!!pending||publishing||!!unsent||!!upload||!!retry,confirmed?draft.content_id:null,({draft:copy,route_edited})=>{
       setDraft({...copy,operation_id:''})
       if(!ctx.can_read)setConfirmed(copy.expected_head)
@@ -299,7 +331,10 @@ function Editor({p,t}:RequestProps){
   }
   useLeaveGuard(!!unsent||!!upload||dirty||!!pending||publishing,t,()=>{memory.discard.current=true})
   useEffect(()=>router.on('finish',()=>{if(alive.current)memory.discard.current=false}),[])
-  function change<K extends keyof Draft>(field:K,value:Draft[K]){memory.discard.current=false;setDraft(d=>({...d,[field]:value}));setDirty(true)}
+  function change<K extends keyof Draft>(field:K,value:Draft[K]){
+    if(field==='route'&&message==='daily_editor_route_owned')setMessage('')
+    memory.discard.current=false;setDraft(d=>({...d,[field]:value}));setDirty(true)
+  }
   function replaceDocument(doc:JSONContent){
     if(!editable)return
     change('document',doc)
@@ -376,7 +411,7 @@ function Editor({p,t}:RequestProps){
         operation={operation_id:crypto.randomUUID(),expected_intent:review.expected_intent,expected_generation:review.expected_generation,expected_dependencies:review.expected_dependencies,direct:{content_id:draft.content_id,revision_id:revision}}
       }
       const exact=operation
-      const result=await request<{operation_id:string;state:string;public_url?:string|null}>(action(ctx,'publication-apply'),ctx,exact,()=>{
+      const result=await request<{operation_id:string;state:string;public_url?:string|null;rejection?:string}>(action(ctx,'publication-apply'),ctx,exact,()=>{
         if(!alive.current)return false
         const prior=readPublicationRecovery(recoveryKey)
         if(prior&&prior.operation_id!==exact.operation_id)return false
@@ -390,7 +425,8 @@ function Editor({p,t}:RequestProps){
       if(!alive.current)return
       setRetry(null)
       setPublishedUrl(result.state==='confirmed'?result.public_url??null:null)
-      setMessage(result.state==='confirmed'?'publication_confirmed':'editor_publish_changed')
+      setMessage(result.state==='confirmed'?'publication_confirmed':
+        result.state==='not_started'&&result.rejection==='route_already_owned'?'daily_editor_route_owned':'editor_publish_changed')
       await refreshObservation(draft.content_id,true)
     }catch(error){
       const rejected=known(error)&&!retry
@@ -410,7 +446,7 @@ function Editor({p,t}:RequestProps){
   const suggestedSlug=suggestSlug(draft.title)
   return <div className="space-y-4">
     {copies.controls}
-    <PageActions><Link className={secondary} href={address(ctx,{view:p.screen,status:trashed?'trash':null})}><ArrowLeft size={17} className="rtl:rotate-180" aria-hidden="true"/>{t('back_to_content')}</Link></PageActions>
+    <PageActions><Link className={secondary} href={address(ctx,{view:p.screen,status:trashed?'trash':null,...filters})}><ArrowLeft size={17} className="rtl:rotate-180" aria-hidden="true"/>{t('back_to_content')}</Link></PageActions>
     {trashed&&<div className="admin-notice">{t('content_trashed')}</div>}
     <div className="admin-editor-actions">
       <div>
@@ -431,6 +467,13 @@ function Editor({p,t}:RequestProps){
         {ctx.can_publish&&!trashed&&!historical&&!invalid&&<button type="button" className={primary} disabled={retry?busy||publishing:!canSave||(!dirty&&!!confirmed&&publication?.active_revision===confirmed)} onClick={()=>void publish()}><Send size={16} aria-hidden="true"/>{t(publishing?'editor_preparing_publication':retry?'retry_exact':publishLabel)}</button>}
       </div>
     </div>
+    {editable&&(!draft.title.trim()||!draft.route)&&<p className="text-sm" role="status">
+      <button type="button" className="admin-text-link" onClick={()=>focusEditorField(draft.title.trim()?'editorial-route':'titleinput')}>
+        {t(draft.title.trim()?'daily_editor_enter_route':'daily_editor_enter_title')}
+      </button>
+    </p>}
+    {editable&&isCopyRoute(draft.route,draft.content_id)&&<button type="button" className="admin-text-link text-sm" onClick={()=>focusEditorField('editorial-route')}>{t('daily_editor_copy_route')}</button>}
+    {ctx.can_read&&<p className="admin-muted text-xs">{t(dirty&&confirmed?'editor_preview_saved_help':'daily_editor_preview')} {ctx.can_theme&&<Link className="admin-text-link" href={address(ctx,{view:'themes'})}>{t('daily_editor_theme_preview')}</Link>}</p>}
     {upload&&(!picker||!editable)&&ctx.can_media&&<div className="admin-notice admin-notice-warning">{t(upload.prepare?'media_preparation_failed':'upload_uncertain')} <button type="button" className="admin-text-link" disabled={!editable} onClick={()=>setPicker(true)}>{t('media_resume_upload')}</button></div>}
     {observationRequired&&(!currentObservation||observationFeedback||invalid)&&<div className="flex flex-wrap items-center gap-2 text-sm">
       {observationFeedback&&<p role="status" className="admin-muted">{t(observationFeedback)}</p>}
@@ -444,8 +487,9 @@ function Editor({p,t}:RequestProps){
         <a autoFocus className={primary} target="_blank" rel="noopener" href={action(ctx,'content-preview',{content:draft.content_id,revision:confirmed})} onClick={()=>setPreviewReady(false)}>{t('preview_saved')}</a>
       </div>
     </ReviewDialog>}
-    {dirty&&confirmed&&ctx.can_read&&<p className="admin-muted text-xs">{t('editor_preview_saved_help')}</p>}
-    {message!==copies.statusKey&&<Feedback message={message} t={t}/>}
+    {message==='daily_editor_route_owned'?<p role="alert" className="admin-notice admin-notice-warning">
+      {t(message)} {editable&&<button type="button" className="admin-text-link" onClick={()=>focusEditorField('editorial-route')}>{t('public_route')}</button>}
+    </p>:message!==copies.statusKey&&<Feedback message={message} t={t}/>}
     {message==='publication_confirmed'&&<PublicationLink url={publishedUrl}/>}
     {saveDiagnostic&&<details className="admin-notice"><summary className="cursor-pointer font-medium">{t('details')}</summary><p className="break-all pt-2" dir="auto">{t(saveDiagnostic)}</p></details>}
     {pending&&<div className={panel+' space-y-2'}><p className="text-sm">{t('uncertain_help')}</p><details><summary className="cursor-pointer text-sm">{t('details')}</summary><p className="break-all text-xs" dir="ltr">{pending.operation_id}</p></details><div className="flex flex-wrap gap-2"><button className={secondary} disabled={busy} onClick={()=>void reconcile()}>{t('inspect_receipt')}</button><button className={primary} disabled={busy} onClick={()=>void send(pending)}>{t('retry_exact')}</button></div></div>}
@@ -460,7 +504,7 @@ function Editor({p,t}:RequestProps){
       <div className="admin-card admin-writing">
         <input id="titleinput" autoComplete="off" aria-label={t('title')} placeholder={t('editor_add_title')} className="admin-editor-title" dir={draft.title?'auto':undefined} value={draft.title} readOnly={!editable} onChange={e=>changeTitle(e.target.value)}/>
         <Suspense fallback={<p role="status">{t('loading_editorial')}</p>}><RichDocument openPicker={()=>{setPickerTarget('inline');setPicker(true)}} key={editorGeneration} initial={draft.document} editable={editable} direction={draft.direction} context={ctx} revision={confirmed?{content_id:draft.content_id,revision_id:confirmed}:undefined} selected={selection?.item||null} selectedAlt={selection?.alt||''} clearSelection={()=>setSelection(null)} onUpdate={value=>change('document',{...value,attrs:{...draft.document.attrs,...value.attrs}})} onInvalid={()=>setInvalid(true)} t={t}/></Suspense>
-        {picker&&editable&&ctx.can_media&&<MediaPicker ctx={ctx} unsent={unsent} stage={value=>{memory.discard.current=false;setUnsent(value)}} pending={upload} retain={value=>{memory.discard.current=false;setUpload(value)}} locale={p.locale} t={t} close={()=>setPicker(false)} onSelect={(item,alt)=>{
+        {picker&&editable&&ctx.can_select_media&&<MediaPicker ctx={ctx} unsent={unsent} stage={value=>{memory.discard.current=false;setUnsent(value)}} pending={upload} retain={value=>{memory.discard.current=false;setUpload(value)}} locale={p.locale} t={t} close={()=>setPicker(false)} onSelect={(item,alt)=>{
           const image={mediaId:item.media_id,sourceRevision:item.source_id,alt}
           if(pickerTarget==='featured')changeAttribute('featuredImage',image)
           else if(pickerTarget==='social')changeSeo({socialImage:image})
@@ -477,7 +521,7 @@ function Editor({p,t}:RequestProps){
         <div className="space-y-2">
           <label htmlFor="editorial-route" className="block text-sm font-medium">{t('public_route')}</label>
           <p className="admin-muted break-all text-xs" dir="ltr">{ctx.public_address.replace(/\/$/,'')}/</p>
-          <div className="admin-permalink" dir="ltr"><span aria-hidden="true">/</span><input id="editorial-route" className={input} dir="ltr" value={routeInput(draft.route)} disabled={!editable} autoComplete="off" aria-describedby="editorial-route-help" onChange={e=>{setRouteEdited(true);change('route',routeFromInput(e.target.value,ctx.public_address))}}/></div>
+          <div className="admin-permalink" dir="ltr"><span aria-hidden="true">/</span><input id="editorial-route" className={input} dir="ltr" value={displayRoute(routeInput(draft.route))} disabled={!editable} autoComplete="off" aria-describedby="editorial-route-help" onChange={e=>{setRouteEdited(true);change('route',routeFromInput(e.target.value,ctx.public_address))}}/></div>
           <p id="editorial-route-help" className="admin-muted text-xs">{t('editor_slug_help')}</p>
           {editable&&suggestedSlug&&routeInput(draft.route)!==suggestedSlug&&<button type="button" className="admin-text-link text-xs" onClick={()=>{setRouteEdited(true);change('route',routeValue(suggestedSlug))}}>{t('editor_suggest_slug')} <bdi dir="ltr">{suggestedSlug}</bdi></button>}
         </div>
@@ -487,14 +531,14 @@ function Editor({p,t}:RequestProps){
             <label htmlFor="editorial-byline">{t('editor_byline')}</label>
             <input id="editorial-byline" className={input} autoComplete="off" dir="auto" disabled={!editable} value={attrs.byline??''} onChange={e=>changeAttribute('byline',e.target.value)}/>
           </div>
-          {(featured||ctx.can_media&&editable)&&<div className="space-y-2 text-sm">
+          {(featured||ctx.can_select_media&&editable)&&<div className="space-y-2 text-sm">
             <h3>{t('editor_featured')}</h3>
             {featured&&<figure className="space-y-1">
-              {(ctx.can_media||confirmed)&&<img className="max-h-40 max-w-full rounded object-contain" alt={featured.alt} src={action(ctx,ctx.can_media?'media-image':'revision-image',{media:featured.mediaId,source:featured.sourceRevision,...(ctx.can_media?{}:{content:draft.content_id,revision:confirmed})})}/>}
+              {(ctx.can_select_media||confirmed)&&<img className="max-h-40 max-w-full rounded object-contain" alt={featured.alt} src={action(ctx,ctx.can_select_media?'media-image':'revision-image',{media:featured.mediaId,source:featured.sourceRevision,...(ctx.can_select_media?{}:{content:draft.content_id,revision:confirmed})})}/>}
               <figcaption dir="auto" className="admin-muted break-words">{featured.alt}</figcaption>
             </figure>}
             <div className="flex flex-wrap gap-2">
-              {editable&&ctx.can_media&&<button type="button" className={secondary} aria-haspopup="dialog" onClick={()=>{setPickerTarget('featured');setPicker(true)}}>{t(featured?'editor_change_featured':'editor_choose_featured')}</button>}
+              {editable&&ctx.can_select_media&&<button type="button" className={secondary} aria-haspopup="dialog" onClick={()=>{setPickerTarget('featured');setPicker(true)}}>{t(featured?'editor_change_featured':'editor_choose_featured')}</button>}
               {editable&&featured&&<button type="button" className="admin-text-link" onClick={()=>changeAttribute('featuredImage',undefined)}>{t('editor_remove_featured')}</button>}
             </div>
           </div>}
@@ -520,7 +564,7 @@ function Editor({p,t}:RequestProps){
           {ctx.can_read&&<section className="space-y-2"><h2 className="text-sm font-semibold">{t('editing_lock')}</h2><p className="text-sm">{t(!currentObservation?'editor_observation_unknown':lock?(locked?'document_locked':'own_lock'):'document_unlocked')}</p>{lock&&<p className="break-all text-xs"><bdi>{lock.actor_key}</bdi> · <bdi>{lock.acquired_at}</bdi></p>}<div className="flex flex-wrap gap-2">{!newerHead&&<button type="button" className={secondary} disabled={busy||!!pending||publishing} onClick={()=>void inspectCurrent()}>{t('compare_current')}</button>}{ctx.can_edit&&(!lock||!locked||ctx.can_publish)&&<button type="button" className={secondary} disabled={busy||!!pending||publishing} onClick={()=>{if(!locked||window.confirm(t('recover_lock_confirm')))void changeLock(!lock)}}>{t(lock?'unlock_document':'lock_document')}</button>}</div></section>}
           {ctx.can_publish&&!trashed&&!invalid&&<section className="space-y-2 border-t border-slate-200 pt-3"><h2 className="text-sm font-semibold">{t('publication')}</h2><Intent p={p} t={t} content={draft.content_id} revision={confirmed} changed={acceptObservation} disabled={busy||!!pending||publishing}/></section>}
         </details>}
-        {history&&<details className="admin-history"><summary className="cursor-pointer font-semibold">{t('history')}</summary><div className="space-y-2"><div className="divide-y divide-slate-200">{history.items.map(row=><div key={row.id} className="flex flex-wrap items-center justify-between gap-2 py-3"><div className="min-w-0"><p dir="auto" className="break-words text-sm font-medium">{row.title}</p><time dateTime={row.created_at} className="admin-muted text-xs">{formattedDate(row.created_at,p.locale)}</time><details><summary className="cursor-pointer text-xs">{t('details')}</summary><p className="break-all text-xs admin-muted"><bdi>{row.id}</bdi> · <bdi>{row.actor_key}</bdi></p></details></div><Link className={secondary} href={address(ctx,{view:p.screen,content:draft.content_id,revision:row.id})}>{t('open_revision')}</Link></div>)}</div>{history.next&&<button className={secondary} disabled={busy||!!pending||publishing} onClick={()=>void refreshHistory(history.next!)}>{t('next_page')}</button>}</div></details>}
+        {history&&<details className="admin-history"><summary className="cursor-pointer font-semibold">{t('history')}</summary><div className="space-y-2"><div className="divide-y divide-slate-200">{history.items.map(row=><div key={row.id} className="flex flex-wrap items-center justify-between gap-2 py-3"><div className="min-w-0"><p dir="auto" className="break-words text-sm font-medium">{row.title}</p><time dateTime={row.created_at} className="admin-muted text-xs">{formattedDate(row.created_at,p.locale)}</time><details><summary className="cursor-pointer text-xs">{t('details')}</summary><p className="break-all text-xs admin-muted"><bdi>{row.id}</bdi> · <bdi>{row.actor_key}</bdi></p></details></div><Link className={secondary} href={address(ctx,{view:p.screen,...filters,content:draft.content_id,revision:row.id})}>{t('open_revision')}</Link></div>)}</div>{history.next&&<button className={secondary} disabled={busy||!!pending||publishing} onClick={()=>void refreshHistory(history.next!)}>{t('next_page')}</button>}</div></details>}
       </details>
     </div>
 
@@ -528,17 +572,13 @@ function Editor({p,t}:RequestProps){
 }
 function ContentList({p,t}:RequestProps){
   const [calendar,showCalendar]=useState(false)
+  // The site-wide calendar can change while every filtered list row stays identical.
+  const [scheduleVersion,refreshCalendar]=useState(0)
   const ctx=p.editorial_context!,rows=p.content_rows
-  const bulk=useContentBulk(ctx,p.screen,rows?.items??[],t)
   const params=new URL(usePage().url,window.location.origin).searchParams
-  const search=params.get('search')||'',status=params.get('status')||''
-  const blockId=params.get('block_id')
-  const termId=p.screen==='posts'?params.get('term_id'):null
-  const filters:Record<string,string>={}
-  if(termId)filters.term_id=termId
-  if(blockId)filters.block_id=blockId
-  if(search)filters.search=search
-  if(status)filters.status=status
+  const filters=contentFilters(params,p.screen)
+  const {search='',status='',block_id:blockId,term_id:termId}=filters
+  const bulk=useContentBulk(ctx,p.screen,rows?.items??[],t,filters,p.post_schedules)
   const timer=useRef<number|undefined>(undefined)
   const searchInput=useRef<HTMLInputElement>(null)
   const statusInput=useRef<HTMLSelectElement>(null)
@@ -559,9 +599,9 @@ function ContentList({p,t}:RequestProps){
   return <section className="admin-card">
     <PageActions>
       {p.screen==='posts'&&ctx.can_publish&&ctx.can_read&&<button className={secondary} type="button" aria-expanded={calendar} onClick={()=>showCalendar(!calendar)}>{t('cal_view')}</button>}
-      {p.screen==='posts'&&ctx.can_publish&&<PostSchedule ctx={ctx} t={t}/>}
-      {ctx.can_edit&&<Link className={primary} href={address(ctx,{view:p.screen,new:'1'})}><Plus size={17} aria-hidden="true"/>{t(contentForView(p.screen).create)}</Link>}</PageActions>
-    {calendar&&p.screen==='posts'&&ctx.can_publish&&ctx.can_read&&<Suspense fallback={null}><ScheduleCalendar ctx={ctx} t={t} locale={p.locale}/></Suspense>}
+      {p.screen==='posts'&&ctx.can_publish&&<PostSchedule ctx={ctx} t={t} filters={filters} onChanged={()=>refreshCalendar(v=>v+1)}/>}
+      {ctx.can_edit&&<Link className={primary} href={address(ctx,{view:p.screen,...filters,new:'1'})}><Plus size={17} aria-hidden="true"/>{t(contentForView(p.screen).create)}</Link>}</PageActions>
+    {calendar&&p.screen==='posts'&&ctx.can_publish&&ctx.can_read&&<Suspense fallback={null}><ScheduleCalendar ctx={ctx} t={t} locale={p.locale} filters={filters} scheduleVersion={scheduleVersion}/></Suspense>}
     {ctx.can_read&&<form role="search" className="admin-filter" onSubmit={event=>{event.preventDefault();applyFilters(event.currentTarget)}}>
       <input ref={searchInput} type="search" dir={search?'auto':undefined} onChange={event=>{
         window.clearTimeout(timer.current)
@@ -585,18 +625,22 @@ function ContentList({p,t}:RequestProps){
       {(search||status||termId)&&<Link className="admin-text-link" href={address(ctx,{view:p.screen})}>{t('content_clear')}</Link>}
     </form>}
     {bulk.toolbar}
-    {!ctx.can_read?<Empty>{t('draft_only_help')}</Empty>:rows?.items.length===0?<Empty>{search||status||termId?t('no_page_matches'):<><strong>{t('no_content')}</strong>{ctx.can_edit&&<><span>{t(contentForView(p.screen).first)}</span><Link className={primary} href={address(ctx,{view:p.screen,new:'1'})}><Plus size={17} aria-hidden="true"/>{t(contentForView(p.screen).create)}<span className="sr-only"> · {t(contentForView(p.screen).first)}</span></Link></>}</>}</Empty>:<div className="admin-table-wrap"><table className="admin-table admin-content-table">
+    {!ctx.can_read?<Empty>{t('draft_only_help')}</Empty>:rows?.items.length===0?<Empty>{search||status||termId?t('no_page_matches'):<><strong>{t('no_content')}</strong>{ctx.can_edit&&<><span>{t(contentForView(p.screen).first)}</span><Link className={primary} href={address(ctx,{view:p.screen,...filters,new:'1'})}><Plus size={17} aria-hidden="true"/>{t(contentForView(p.screen).create)}<span className="sr-only"> · {t(contentForView(p.screen).first)}</span></Link></>}</>}</Empty>:<div className="admin-table-wrap"><table className="admin-table admin-content-table">
       <thead><tr><th scope="col">{bulk.selectAll}{t('title')}</th><th scope="col">{t('status')}</th><th scope="col">{t('overview_modified')}</th><th scope="col"><span className="sr-only">{t('content_actions')}</span></th></tr></thead>
       <tbody>{rows?.items.map(row=><tr key={row.id}>
-        <td>{bulk.checkbox(row)}<Link className="admin-row-link font-semibold" href={address(ctx,{view:p.screen,content:row.id})}><bdi>{row.title}</bdi></Link><p className="admin-muted text-xs break-all mt-1" dir="ltr">{row.route}</p></td>
-        <td><ContentStatuses value={row} t={t}/></td>
+        <td>{bulk.checkbox(row)}<Link className="admin-row-link font-semibold" href={address(ctx,{view:p.screen,...filters,content:row.id})}><bdi>{row.title}</bdi></Link><p className="admin-muted text-xs break-all mt-1" dir="ltr">{displayRoute(row.route)}</p>
+          {isCopyRoute(row.route,row.id)&&<Status tone="neutral">{t('daily_editor_copy')}</Status>}
+        </td>
+        <td><ContentStatuses value={row} t={t}/>
+          <ScheduledRevision item={p.post_schedules?.[row.id]} head={row.head_revision} t={t}/>
+        </td>
         <td className="admin-muted"><Updated value={row.modified_at} locale={p.locale}/></td>
         <td><div className="admin-actions admin-post-actions">
-          <Link className="admin-button admin-ghost" href={address(ctx,{view:p.screen,content:row.id})}>
+          <Link className="admin-button admin-ghost" href={address(ctx,{view:p.screen,...filters,content:row.id})}>
             {ctx.can_edit&&!row.trashed?<Pencil size={16} aria-hidden="true"/>:<Eye size={16} aria-hidden="true"/>}{t(ctx.can_edit&&!row.trashed?'edit_content':'view_content')}<bdi className="sr-only">{row.title}</bdi>
           </Link>
           <a className="admin-button admin-ghost" target="_blank" rel="noopener" href={action(ctx,'content-preview',{content:row.id,revision:row.head_revision})} title={t('preview_saved')}>
-            <Eye size={16} aria-hidden="true"/>{t('preview_content')}<bdi className="sr-only">{row.title}</bdi>
+            <Eye size={16} aria-hidden="true"/>{t('daily_preview_saved')}<bdi className="sr-only">{row.title}</bdi>
           </a>
         </div></td>
       </tr>)}</tbody>
@@ -645,8 +689,8 @@ export function SettingsChanges({before,after,t,ctx}:{before:PublicSettingsValue
   </div>
 }
 type SettingsSave={revision_id:string;expected_head:string|null;settings:PublicSettingsValue}
-type SettingsProps=RequestProps&{sessions?:ReactNode}
-function PublicSettings({p,t,sessions}:SettingsProps){
+type SettingsProps=RequestProps&{sessions?:ReactNode;connections?:ReactNode}
+function PublicSettings({p,t,sessions,connections}:SettingsProps){
   const ctx=p.editorial_context!,alive=useAlive(),initial=p.public_settings!
   const memory=useHistoryWorkspace<{draft:PublicSettingsValue;pending:SettingsSave|null;group:string;view:PublicSettingsView;upload:PickerUpload|null;unsent:UploadDraft|null;target:IdentitySlot}>(
     JSON.stringify(['achrix.settings',ctx.site,ctx.actor_key,new URL(usePage().url,window.location.origin).searchParams.get('revision')]))
@@ -656,14 +700,21 @@ function PublicSettings({p,t,sessions}:SettingsProps){
   const [unsent,setUnsent]=useState<UploadDraft|null>(ctx.can_media?restored?.unsent??null:null)
   const [picker,setPicker]=useState(!!unsent)
   const showDiscovery=new URL(usePage().url,window.location.origin).searchParams.get('group')==='discovery'
-  const [group,setGroup]=useState(restored?.group||(showDiscovery?'discovery':'general'))
+  const groups=['general','navigation','discovery','images',...(sessions?['sessions']:[]),...(connections?['connections']:[])]
+  const [group,setGroup]=useState(restored&&groups.includes(restored.group)?restored.group:(showDiscovery?'discovery':'general'))
   const [view,setView]=useState(restored?.view.selected_revision===initial.selected_revision?initial:restored?.view||initial),[draft,setDraft]=useState(restored?.draft||initial.settings),[pending,setPending]=useState<SettingsSave|null>(restored?.pending||null),[busy,setBusy]=useState(false),[message,setMessage]=useState(''),[conflict,setConflict]=useState<PublicSettingsView|null>(restored&&!restored.pending&&restored.view.head_revision!==initial.head_revision?initial:null)
   const dirty=JSON.stringify(draft)!==JSON.stringify(view.settings)
   const historical=view.selected_revision!==view.head_revision
   const editable=!historical&&!busy&&!pending&&!conflict
   const retained=dirty||!!pending||!!upload||!!unsent
   memory.latest.current=retained?{draft,pending,group,view,upload,unsent,target}:undefined
-  useLeaveGuard(retained,t,()=>{memory.discard.current=true},sessions?p.navigation.save_settings:undefined)
+  const preservedPosts=sessions?[p.navigation.save_settings]:[]
+  if(connections){
+    const url=new URL(p.navigation.save_settings,window.location.href)
+    url.searchParams.set('action','connections')
+    preservedPosts.push(url.href)
+  }
+  useLeaveGuard(retained,t,()=>{memory.discard.current=true},preservedPosts)
   async function fetchView(revision?:string|null,after?:string){return request<PublicSettingsView>(action(ctx,'public-settings',{revision,after}),ctx)}
   async function open(revision?:string|null,after?:string){
     if(dirty&&!window.confirm(t('discard_unsaved')))return
@@ -714,18 +765,19 @@ function PublicSettings({p,t,sessions}:SettingsProps){
   const recorded=view.selected_revision===view.active_revision
   return <div className="admin-card admin-settings">
     <div role="group" aria-label={t('settings')} className="admin-card-head admin-settings-groups">
-      {['general','navigation','discovery','images',...(sessions?['sessions']:[])].map(name=>
+      {groups.map(name=>
         <button key={name} type="button" className="admin-button" aria-pressed={name===group}
           onClick={()=>setGroup(name)}>{t('settings_'+name)}</button>)}
     </div>
-    <div hidden={group!=='sessions'}>
+    <div hidden={group!=='sessions'&&group!=='connections'}>
       {(dirty||pending||conflict)&&<p className="admin-notice admin-notice-warning mx-4 mt-4">
         {t('public_settings')} · {t(pending?(busy?'saving':'public_settings_uncertain'):conflict?'compare_current':'unsaved')}
       </p>}
-      {sessions}
+      <div hidden={group!=='sessions'}>{sessions}</div>
+      <div hidden={group!=='connections'}>{connections}</div>
     </div>
     <div hidden={group!=='images'}><ImageSettings active={group==='images'} ctx={ctx} t={t}/></div>
-    <section hidden={group==='sessions'||group==='images'} className="admin-card-pad space-y-4">
+    <section hidden={group==='sessions'||group==='images'||group==='connections'} className="admin-card-pad space-y-4">
       <div className="admin-editor-actions">
         <h2 className="text-lg font-semibold">{t('public_settings')}</h2>
         <div className="flex flex-wrap gap-2">
@@ -786,8 +838,10 @@ function PublicSettings({p,t,sessions}:SettingsProps){
             <RoutingFields draft={draft} setField={(key,value)=>setDraft(old=>({...old,[key]:value}))} t={t}/>
           </fieldset>
         </fieldset>
+        {!pending&&!conflict&&<p className="admin-muted text-sm" role="status">{t(dirty?'daily_save':!selected?'daily_select':!recorded?'daily_review':view.selected_revision?'daily_live':'daily_builtin')}</p>}
         <div className="admin-actions">
           {!historical&&<button className={primary} disabled={!editable||!dirty}><Check size={16} aria-hidden="true"/>{t('save_public_settings')}</button>}
+          <button type="button" className={secondary} disabled={blocked||dirty||!!conflict||selected} onClick={()=>void select(view.selected_revision)}>{t('select_revision')}</button>
           <Link className={secondary} href={address(ctx,{view:'publication'})}>{t('review_publication')}</Link>
         </div>
       </form>
@@ -800,7 +854,7 @@ function PublicSettings({p,t,sessions}:SettingsProps){
       {conflict&&<div className="admin-notice admin-notice-warning space-y-2"><h3 className="font-medium">{t('compare_current')}</h3><SettingsChanges ctx={ctx} before={draft} after={conflict.settings} t={t}/><div className="flex flex-wrap gap-2"><button className={secondary} onClick={()=>{if(window.confirm(t('use_current_confirm'))){setView(conflict);setDraft(conflict.settings);setConflict(null)}}}>{t('use_current')}</button><button className={secondary} onClick={()=>{if(window.confirm(t('reconcile_confirm'))){setView(conflict);setConflict(null)}}}>{t('reconcile_manually')}</button></div></div>}
       <Feedback message={message} t={t}/>
       <div hidden={group!=='discovery'} className="space-y-2"><h3 className="font-semibold">{t('robots_saved_scope')}</h3><RobotsSummary value={view.draft_robots} t={t}/><details><summary>{t('robots_active_scope')}</summary><RobotsSummary value={view.active_robots} t={t}/></details></div>
-      <div className="flex flex-wrap gap-2"><button className={secondary} disabled={blocked||dirty||!!conflict||selected} onClick={()=>void select(view.selected_revision)}>{t('select_revision')}</button><button className={secondary} disabled={blocked||dirty||!!conflict||view.intended_revision===null} onClick={()=>void select(null)}>{t('settings_select_builtin')}</button></div>
+      <div className="flex flex-wrap gap-2"><button className={secondary} disabled={blocked||dirty||!!conflict||view.intended_revision===null} onClick={()=>void select(null)}>{t('settings_select_builtin')}</button></div>
       <details className="text-sm">
         <summary className="cursor-pointer font-semibold">{t('details')}</summary>
         <dl className="mt-2 grid gap-2 rounded-lg bg-slate-50 p-3">
@@ -829,7 +883,10 @@ function Publication({p,t}:RequestProps){
   const dependencyChanges=review.theme_pending||review.settings_pending||review.renderer_pending||review.origin_pending
   const single=review.pending_count===1&&review.pending.items.length===1&&!review.pending.next&&!afterCursor&&!dependencyChanges&&!review.prepared_operation&&review.pending.items[0].intended_revision!==null&&(!focus||focusMatches&&review.pending.items[0].content_id===focus)?review.pending.items[0]:null
   const applyLabel=single?(single.active_revision?'editor_update_now':'editor_publish_now'):'editor_publish_all'
-  const applyConfirmation=single?t(single.active_revision?'editor_confirm_update':'editor_confirm_publish',{title:single.title||single.proposed_route||''}):t('editor_confirm_all',{count:review.pending_count})
+  const first=review.generation_status==='unpublished'
+  const scope=publicationScope(review,t)
+  const affected=review.affected_articles!=null&&review.affected_articles>0?t('publication_affected_count',{count:review.affected_articles}):''
+  const applyConfirmation=single?t(single.active_revision?'editor_confirm_update':'editor_confirm_publish',{title:single.title||displayRoute(single.proposed_route||'')}):review.pending_count?t('editor_confirm_all',{count:review.pending_count}):t('daily_confirm_site')
   if(!fresh)return <section className={panel+' space-y-3'}>
     <p role="status">{t(busy?'editor_observation_refreshing':'editor_observation_unknown')}</p>
     <Feedback message={message} t={t}/>
@@ -846,12 +903,15 @@ function Publication({p,t}:RequestProps){
         {!review.serving_configured&&<p role="alert" className="text-sm">{t('serving_not_configured')}</p>}
         {review.generation_status==='unknown'&&<p role="alert" className="text-sm">{t('publication_uncertain')}</p>}
         {review.prepared_operation&&<div className="admin-notice admin-notice-warning"><p>{t('overview_publication_recovery')}</p><details><summary className="cursor-pointer text-xs">{t('details')}</summary><p className="break-all text-xs"><bdi>{review.prepared_operation}</bdi></p></details></div>}
-        {review.pending.items.length===0?<Empty>{t('overview_no_pending')}</Empty>:<div className="divide-y divide-slate-200">
+        {scope&&<p className="font-medium">{scope}</p>}
+        {affected&&<p className="admin-muted text-sm">{affected}</p>}
+        {review.settings_pending&&review.proposed_settings?.navigation&&<MenuChecks checks={review.menu_checks} menus={review.proposed_settings.navigation} t={t}/>}
+        {review.pending.items.length===0?(!scope&&<Empty>{t('overview_no_pending')}</Empty>):<div className="divide-y divide-slate-200">
           {review.pending.items.map(item=><div key={item.content_id} className="space-y-2 py-3">
             <div className="flex flex-wrap items-center justify-between gap-2"><p className="font-medium" dir="auto">{item.title||item.active_route||t('withdraw_pending')}</p><Status tone="warning">{t(!item.intended_revision?'withdraw_pending':item.active_revision?'overview_pending_update':'publication_pending')}</Status></div>
             <div className="grid gap-2 sm:grid-cols-2">
-              <div className="min-w-0"><p className="admin-muted text-xs">{t('editor_current_public_address')}</p><p className="break-all text-sm" dir="ltr">{item.active_route?(review.confirmed_public_address?new URL(review.confirmed_public_address).origin+item.active_route:item.active_route):'—'}</p></div>
-              <div className="min-w-0"><p className="admin-muted text-xs">{t('editor_proposed_public_address')}</p><p className="break-all text-sm" dir="ltr">{item.proposed_route?publicUrl(review.public_address,item.proposed_route):'—'}</p></div>
+              <div className="min-w-0"><p className="admin-muted text-xs">{t('editor_current_public_address')}</p><p className="break-all text-sm" dir="ltr">{item.active_route?displayRoute(review.confirmed_public_address?new URL(review.confirmed_public_address).origin+item.active_route:item.active_route):'—'}</p></div>
+              <div className="min-w-0"><p className="admin-muted text-xs">{t('editor_proposed_public_address')}</p><p className="break-all text-sm" dir="ltr">{item.proposed_route?displayRoute(publicUrl(review.public_address,item.proposed_route)):'—'}</p></div>
             </div>
             {ctx.can_read&&item.intended_revision&&<a target="_blank" rel="noopener" className="admin-text-link text-sm" href={action(ctx,'content-preview',{content:item.content_id,revision:item.intended_revision})}>{t('preview_saved')}</a>}
             <details><summary className="cursor-pointer text-xs">{t('details')}</summary><p className="break-all text-xs admin-muted"><bdi>{item.active_revision||'—'}</bdi> → <bdi>{item.intended_revision||'—'}</bdi></p></details>
@@ -862,8 +922,9 @@ function Publication({p,t}:RequestProps){
     </section>
     {dependencyChanges&&<section className="admin-card admin-dependencies">
       <h2 className="admin-card-head">{t('settings_publication_changes')}</h2>
-      <div className="admin-card-pad space-y-3">{review.settings_pending&&<><details><summary className="cursor-pointer text-xs">{t('saved_revision')}</summary><p className="break-all text-xs"><bdi>{review.active_settings||t('settings_builtin')}</bdi> → <bdi>{review.intended_settings||t('settings_builtin')}</bdi></p></details><SettingsChanges ctx={ctx} before={review.previous_settings} after={review.proposed_settings} t={t}/></>}{review.theme_pending&&<div className="space-y-1 rounded border border-slate-200 p-3"><h3 className="text-sm font-medium">{t('theme_change')}</h3><p dir="auto">{review.previous_theme_name} → {review.proposed_theme_name}</p><details><summary className="cursor-pointer text-xs">{t('saved_revision')}</summary><p dir="ltr" className="break-all text-xs">{review.active_theme||t('theme_builtin')} → {review.intended_theme||t('theme_builtin')}</p><p dir="ltr" className="break-all text-xs">{review.theme_digest}</p></details><div className="space-y-1 text-sm"><h4 className="font-medium">{t('theme_external')}</h4>{Object.entries(review.proposed_theme_resources).some(([,origins])=>origins.length)?<dl className="space-y-1">{Object.entries(review.proposed_theme_resources).filter(([,origins])=>origins.length).map(([kind,origins])=><div key={kind}><dt dir="ltr" className="font-mono text-xs">{kind}</dt>{origins.map(origin=><dd key={origin} dir="ltr" className="break-all font-mono text-xs">{origin}</dd>)}</div>)}</dl>:<p>{t('theme_no_external')}</p>}</div><Link className={secondary} href={address(ctx,{view:'themes',theme:review.intended_theme_id??'builtin',revision:review.intended_theme})}>{t(review.intended_theme?'theme_open_revision':'theme_builtin')}</Link></div>}{review.renderer_pending&&<p className="text-sm">{t('renderer_pending')}</p>}{review.origin_pending&&<p className="text-sm">{t('origin_pending')}</p>}{review.affected_articles!==null&&<p className="text-sm">{t('publication_affected_count',{count:review.affected_articles})}</p>}<RobotsSummary value={review.robots} t={t}/></div>
+      <div className="admin-card-pad space-y-3">{review.settings_pending&&<><details><summary className="cursor-pointer text-xs">{t('saved_revision')}</summary><p className="break-all text-xs"><bdi>{review.active_settings||t('settings_builtin')}</bdi> → <bdi>{review.intended_settings||t('settings_builtin')}</bdi></p></details><SettingsChanges ctx={ctx} before={review.previous_settings} after={review.proposed_settings} t={t}/></>}{review.theme_pending&&<div className="space-y-1 rounded border border-slate-200 p-3"><h3 className="text-sm font-medium">{t('theme_change')}</h3><p dir="auto">{review.active_theme?review.previous_theme_name:t('theme_builtin')} → {review.intended_theme?review.proposed_theme_name:t('theme_builtin')}</p><details><summary className="cursor-pointer text-xs">{t('saved_revision')}</summary><p dir="ltr" className="break-all text-xs">{review.active_theme||t('theme_builtin')} → {review.intended_theme||t('theme_builtin')}</p><p dir="ltr" className="break-all text-xs">{review.theme_digest}</p></details><div className="space-y-1 text-sm"><h4 className="font-medium">{t('theme_external')}</h4>{Object.entries(review.proposed_theme_resources).some(([,origins])=>origins.length)?<dl className="space-y-1">{Object.entries(review.proposed_theme_resources).filter(([,origins])=>origins.length).map(([kind,origins])=><div key={kind}><dt dir="ltr" className="font-mono text-xs">{kind}</dt>{origins.map(origin=><dd key={origin} dir="ltr" className="break-all font-mono text-xs">{origin}</dd>)}</div>)}</dl>:<p>{t('theme_no_external')}</p>}</div><Link className={secondary} href={address(ctx,{view:'themes',theme:review.intended_theme_id??'builtin',revision:review.intended_theme})}>{t(review.intended_theme?'theme_open_revision':'theme_builtin')}</Link></div>}{!first&&review.renderer_pending&&<p className="text-sm">{t('renderer_pending')}</p>}{!first&&review.origin_pending&&<p className="text-sm">{t('origin_pending')}</p>}<details className="text-sm"><summary className="cursor-pointer">robots.txt</summary><RobotsSummary value={review.robots} t={t}/></details></div>
     </section>}
+    {ctx.can_taxonomy_publish&&<OtherPublication ctx={ctx} t={t} taxonomy revision={review}/>}
     <Diagnostics key={review.active_generation} ctx={ctx} generation={review.generation_status==='confirmed'?review.active_generation:null} t={t}/>
     </div>
     <section className="admin-card admin-publication-status">
@@ -871,9 +932,9 @@ function Publication({p,t}:RequestProps){
       <div className="admin-card-pad space-y-4">
         <dl className="admin-facts">
           <div><dt>{t('current_site')}</dt><dd className="break-all" dir="ltr">{review.public_address}</dd></div>
-          <div><dt>{t('pending_changes')}</dt><dd>{new Intl.NumberFormat(p.locale).format(review.pending_count)}</dd></div>
+          <div><dt>{t('pending_changes')}</dt><dd>{scope||t('overview_no_pending')}</dd></div>
           <div><dt>{t('overview_recorded_generation')}</dt><dd><Status tone={review.generation_status==='confirmed'?'success':review.generation_status==='unpublished'?'neutral':'warning'}>{t('overview_publication_'+review.generation_status)}</Status></dd></div>
-          <div><dt>{t('overview_dependency_theme')}</dt><dd className="break-words"><bdi>{review.proposed_theme_name}</bdi> {review.theme_pending&&<Status tone="warning">{t('overview_pending_update')}</Status>}</dd></div>
+          <div><dt>{t('overview_dependency_theme')}</dt><dd className="break-words"><bdi>{review.intended_theme?review.proposed_theme_name:t('theme_builtin')}</bdi> {review.theme_pending&&<Status tone="warning">{t('overview_pending_update')}</Status>}</dd></div>
         </dl>
         {review.generation_status==='unpublished'&&<p className="admin-notice admin-notice-info">{t('first_publication_help')}</p>}
         {review.generation_status==='confirmed'&&review.confirmed_public_address&&<a href={review.confirmed_public_address} className="admin-text-link" target="_blank" rel="noopener noreferrer">{t('nav_view_site')}</a>}
@@ -890,6 +951,8 @@ function Publication({p,t}:RequestProps){
     </section>
     {confirming===review&&!busy&&!pending&&<ReviewDialog title={t(applyLabel)} close={()=>setConfirming(null)}>
       <p>{applyConfirmation}</p>
+      {!single&&<p className="font-medium">{scope}</p>}
+      {!single&&affected&&<p>{affected}</p>}
       <p dir="ltr" className="admin-muted break-all">{review.public_address}</p>
       <div className="admin-actions justify-end">
         <button type="button" autoFocus className={secondary} onClick={()=>setConfirming(null)}>{t('editor_cancel')}</button>
@@ -902,8 +965,8 @@ function Publication({p,t}:RequestProps){
   </div>
 
 }
-export default function Editorial({p,t,sessions}:SettingsProps){
-  if(p.screen==='settings'&&p.public_settings)return <CurrentHistoryView t={t}><PublicSettings p={p} t={t} sessions={sessions}/></CurrentHistoryView>
+export default function Editorial({p,t,sessions,connections}:SettingsProps){
+  if(p.screen==='settings'&&p.public_settings)return <CurrentHistoryView t={t}><PublicSettings p={p} t={t} sessions={sessions} connections={connections}/></CurrentHistoryView>
   if(p.screen==='media')return <Suspense fallback={<p role="status">{t('loading_editorial')}</p>}><Media p={p} t={t}/></Suspense>
   if(p.screen==='publication'&&p.publication_review)return <Publication p={p} t={t}/>
   return p.open_revision||p.new_content_id?<Editor p={p} t={t}/>:<CurrentHistoryView t={t}><ContentList p={p} t={t}/></CurrentHistoryView>

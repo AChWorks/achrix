@@ -417,7 +417,7 @@ async fn show(auth: Auth<Principal>, session: Session, request: Request) -> Resu
     match screen {
         "overview" => {
             if let Scope::Site(site) = target {
-                page = page.with("overview", overview::view(&actor, site).await?);
+                page = overview::view(&actor, site, page).await?;
                 if !control
                     && resolved.binding.origin().starts_with("https://")
                     && accounts::oauth::enabled(target).await?
@@ -545,6 +545,7 @@ struct LocalForm {
     content_read: bool,
     draft_edit: bool,
     theme_author: bool,
+    media_select: Option<bool>,
 }
 #[laravel::input]
 #[validate(anyone)]
@@ -555,6 +556,7 @@ struct LinkForm {
     content_read: bool,
     draft_edit: bool,
     theme_author: bool,
+    media_select: Option<bool>,
 }
 
 #[laravel::input]
@@ -565,9 +567,16 @@ struct GrantForm {
     content_read: bool,
     draft_edit: bool,
     theme_author: bool,
+    media_select: Option<bool>,
 }
 
-fn grants(administrator: bool, content_read: bool, draft_edit: bool, theme_author: bool) -> Grants {
+fn grants(
+    administrator: bool,
+    content_read: bool,
+    draft_edit: bool,
+    theme_author: bool,
+    media_select: Option<bool>,
+) -> Grants {
     if administrator {
         Grants::ADMINISTRATOR
     } else {
@@ -576,6 +585,7 @@ fn grants(administrator: bool, content_read: bool, draft_edit: bool, theme_autho
             content_read,
             draft_edit,
             theme_author,
+            media_select: media_select.unwrap_or(false),
         }
     }
 }
@@ -897,6 +907,7 @@ async fn submit(auth: Auth<Principal>, session: Session, request: Request) -> Re
                     form.content_read,
                     form.draft_edit,
                     form.theme_author,
+                    form.media_select,
                 );
                 accounts::set_grants(&actor, target, id, next_grants).await?;
                 // A deliberate change to one's own grants can remove the
@@ -949,6 +960,7 @@ async fn submit(auth: Auth<Principal>, session: Session, request: Request) -> Re
                                     form.content_read,
                                     form.draft_edit,
                                     form.theme_author,
+                                    form.media_select,
                                 ),
                             },
                         )
@@ -976,6 +988,7 @@ async fn submit(auth: Auth<Principal>, session: Session, request: Request) -> Re
                             form.content_read,
                             form.draft_edit,
                             form.theme_author,
+                            form.media_select,
                         ),
                     )
                     .await

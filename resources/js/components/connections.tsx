@@ -91,6 +91,11 @@ export function ConsentPage({p,t}:Params){
 
 export function Connections({p,t}:Params){
   const [busy,setBusy]=useState(false)
+  const [copied,setCopied]=useState('')
+  async function copyAddress(value:string){
+    try{await navigator.clipboard.writeText(value);setCopied(value)}
+    catch{setCopied('manual')}
+  }
   const [metadata,setMetadata]=useState(false)
   const [confirm,setConfirm]=useState('')
   const settings=p.integration_settings
@@ -99,7 +104,7 @@ export function Connections({p,t}:Params){
     const url=new URL(p.navigation.save_settings)
     url.searchParams.set('action','connections')
     setBusy(true)
-    router.post(url.toString(),{command,...data},{headers:{'X-CSRF-TOKEN':p.csrf},preserveScroll:true,
+    router.post(url.toString(),{command,...data},{headers:{'X-CSRF-TOKEN':p.csrf},preserveScroll:true,preserveState:true,
       onFinish:()=>{setBusy(false);setConfirm('')}})
   }
   function control(command:string,label:string,data:Record<string,string>={}){
@@ -128,12 +133,18 @@ export function Connections({p,t}:Params){
   if(!settings)return mine
   return <><section className={panel+' space-y-4 [overflow-wrap:anywhere]'}>
     <h2 className="font-semibold">{t(network?'oauth_network':'oauth_settings')}</h2>
-    {network&&<p className="text-sm">{t('oauth_network_intro')}</p>}
+    {network?<p className="text-sm">{t('oauth_network_intro')}</p>:<p className="text-sm">{t('current_site')} · <bdi dir="ltr">{base}</bdi></p>}
     <p className="admin-muted text-sm">{t(network?'oauth_network_settings_help':'oauth_intro')}</p>
     {settings.enabled?control('disable',network?'oauth_network_disable':'oauth_disable'):<button type="button" className={secondary} disabled={busy} onClick={()=>send('enable')}>{t(network?'oauth_network_enable':'oauth_enable')}</button>}
     {settings.enabled&&<>
+      <p className="text-sm">{t('daily_mcp_help')}</p>
       <dl className="text-sm space-y-2">{['/mcp','/api/openapi.json'].map(path=>
-        <div key={path}><dt className="admin-muted">{path==='/mcp'?'MCP':'OpenAPI'}</dt><dd dir="ltr">{base+path}</dd></div>)}</dl>
+        <div key={path}><dt className="admin-muted">{path==='/mcp'?'MCP':'OpenAPI'}</dt><dd className="flex flex-wrap items-center gap-2">
+          <bdi dir="ltr" className="select-all">{base+path}</bdi>
+          <button type="button" className={secondary} onClick={()=>void copyAddress(base+path)}>{t('daily_copy')} {path==='/mcp'?'MCP':'OpenAPI'}</button>
+          {copied===base+path&&<span role="status">{t('daily_copied')}</span>}
+        </dd></div>)}</dl>
+      {copied==='manual'&&<p role="status">{t('daily_copy_manual')}</p>}
       {settings.clients.map(c=><div key={c.client_id} className="space-y-2 border-t border-[var(--admin-line)] pt-3">
         <h3 dir="ltr" className="font-medium">{c.client_id}</h3>
         {c.redirect_uris.map((u,i)=><p key={i} dir="ltr" className="text-sm">{u}</p>)}

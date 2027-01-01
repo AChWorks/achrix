@@ -11,7 +11,7 @@ function dateKey(instant:Date,timeZone:string){
   return ['year','month','day'].map(key=>parts.find(p=>p.type===key)?.value).join('-')
 }
 
-export default function ScheduleCalendar({ctx,t,locale}:{ctx:Workspace;t:Translate;locale:string}){
+export default function ScheduleCalendar({ctx,t,locale,scheduleVersion,filters}:{ctx:Workspace;t:Translate;locale:string;scheduleVersion:number;filters:Record<string,string>}){
   const [month,setMonth]=useState(''),[data,setData]=useState<List|null>(null),[error,setError]=useState('')
   const [version,reload]=useState(0)
   useEffect(()=>{
@@ -31,7 +31,7 @@ export default function ScheduleCalendar({ctx,t,locale}:{ctx:Workspace;t:Transla
     }
     void load().catch(e=>{if(valid)setError(failureMessage(e,'schedule_failed'))})
     return ()=>{valid=false}
-  },[month,ctx.site,ctx.actor_key,version])
+  },[month,ctx.site,ctx.actor_key,version,scheduleVersion])
   const first=new Date(month+'-01T00:00:00Z')
   const move=(n:number)=>{
     first.setUTCMonth(first.getUTCMonth()+n)
@@ -61,7 +61,7 @@ export default function ScheduleCalendar({ctx,t,locale}:{ctx:Workspace;t:Transla
           const date=month+'-'+String(i+1).padStart(2,'0'),rows=byDate.get(date)??[]
           return <div key={date} className={'min-w-0 rounded border border-slate-200 p-2 text-sm sm:min-h-20 '+(rows.length?'':'hidden sm:block')}>
             <time dateTime={date}>{(i+1).toLocaleString(locale)}</time>
-            {rows.map(row=><Link key={row.schedule_id} href={address(ctx,{view:'posts',content:row.content_id,revision:row.revision_id})} className="admin-text-link block break-words">
+            {rows.map(row=><Link key={row.schedule_id} href={address(ctx,{view:'posts',...filters,content:row.content_id,revision:row.revision_id})} className="admin-text-link block break-words">
               <time dateTime={row.publish_at}>{new Date(row.publish_at).toLocaleTimeString(locale,{hour:'2-digit',minute:'2-digit',timeZone:data.time_zone})}</time> <bdi>{row.title}</bdi>
               {row.state!=='scheduled'&&<span> · {t('schedule_'+row.state)}</span>}
             </Link>)}

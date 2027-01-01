@@ -70,6 +70,10 @@ async function test(browser,network){
   await login()
   await button('Sign out').waitFor()
   await page.goto(base+'?view=settings')
+  if(!network){
+    assert.equal(await button('Enable for this site').count(),0)
+    await button('API and MCP').click()
+  }
   await button(network?'Enable for the network':'Enable for this site').click()
   await page.locator('[name=client_id]').fill(client_id)
   await page.locator('[name=callbacks]').fill(callback)
@@ -146,6 +150,29 @@ async function test(browser,network){
   try{
     const {tools}=await client.listTools()
     assert.deepEqual(tools.map(t=>t.name).sort(),Object.keys(paths).sort())
+    // Validate both catalogs, including nested map values and schema definitions.
+    for(const catalog of [spec,tools]){
+      assert.doesNotMatch(JSON.stringify(catalog),/"format":"uint[0-9]*"/)
+      const counts=new Set()
+      function walk(value){
+        if(!value||typeof value!=='object')return
+        if(value.properties){
+          for(const key of ['pages_checked','missing_paths','count','offset','index','remove']){
+            if(!Object.hasOwn(value.properties,key))continue
+            if(key==='count'&&!value.properties.source)continue
+            if(key==='index'&&!value.properties.remove&&!value.properties.left)continue
+            let field=value.properties[key]
+            if(key==='missing_paths')field=field.additionalProperties
+            assert.ok([field.type].flat().includes('integer'),key)
+            assert.equal(field.minimum,0,key)
+            counts.add(key)
+          }
+        }
+        Object.values(value).forEach(walk)
+      }
+      walk(catalog)
+      assert.equal(counts.size,6)
+    }
     for(const tool of tools){
       const op=spec.paths[paths[tool.name]].post
       assert.deepEqual(tool._meta.securitySchemes,[{type:'oauth2',scopes:op.security[0].oauth}])

@@ -400,11 +400,16 @@ async fn verify() -> Result<()> {
         member.account_id(),
         accounts::Grants {
             theme_author: true,
+            media_select: true,
             ..MEMBER
         },
     )
     .await?;
     let author = fixture_principal(site(A), LoginNamespace::Local, "delegated").await;
+    assert!(author.grants().can_select_media());
+    for scope in ["media:read", "media:manage"] {
+        assert!(consent(&author, &request(MCP, scope)).await.is_err());
+    }
     assert!(
         consent(&author, &request(MCP, "theme:author theme:publish"))
             .await

@@ -573,7 +573,7 @@ async fn postgres_web_management() -> Result<()> {
     let member = login(&app, B, login_name, password, "local").await;
     assert_eq!(
         props(&member)["actor"]["grants"],
-        json!({"administrator":false,"content_read":false,"draft_edit":true,"theme_author":false})
+        json!({"administrator":false,"content_read":false,"draft_edit":true,"theme_author":false,"media_select":false})
     );
     assert_eq!(props(&member)["screen"], "overview");
     assert_eq!(props(&member)["overview"], json!({}));
@@ -717,11 +717,11 @@ async fn postgres_web_management() -> Result<()> {
     let shared_a = login(&app, A, "web-fixture-shared", shared_password, "shared").await;
     assert_eq!(
         props(&shared_b)["actor"]["grants"],
-        json!({"administrator":false,"content_read":true,"draft_edit":false,"theme_author":false})
+        json!({"administrator":false,"content_read":true,"draft_edit":false,"theme_author":false,"media_select":false})
     );
     assert_eq!(
         props(&shared_a)["actor"]["grants"],
-        json!({"administrator":false,"content_read":false,"draft_edit":true,"theme_author":false})
+        json!({"administrator":false,"content_read":false,"draft_edit":true,"theme_author":false,"media_select":false})
     );
     let logout = action(
         &app,
@@ -1143,7 +1143,7 @@ async fn qualify_switch(
     assert_eq!(props(&logged)["actor"]["login"], "web-fixture-shared");
     assert_eq!(
         props(&logged)["actor"]["grants"],
-        json!({"administrator":false,"content_read":true,"draft_edit":false,"theme_author":false})
+        json!({"administrator":false,"content_read":true,"draft_edit":false,"theme_author":false,"media_select":false})
     );
     let session_cookie = scoped_cookie_name(SITE_B);
     let old = logged
@@ -2203,7 +2203,7 @@ async fn postgres_editorial_publication() -> Result<()> {
     let preview = app.get(&preview_url).with_cookies_from(&a).await;
     preview
         .assert_ok()
-        .assert_see("Private saved-revision preview")
+        .assert_see("پیش‌نمایش خصوصی محتوای ذخیره‌شده")
         .assert_see("متن فارسی");
     assert!(preview.header("x-robots-tag").unwrap().contains("noindex"));
     assert!(preview.text().contains("<p>") && !preview.text().contains("&lt;p&gt;"));

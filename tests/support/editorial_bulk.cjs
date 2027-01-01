@@ -142,6 +142,7 @@ module.exports=async({call,http,request,argsFor,draft,source,page,base,selected,
   await resultsUI.getByText('Moved to Trash.',{exact:true}).nth(1).waitFor()
   assert.equal((await call('content_observation',target(two))).trashed,true)
   await page.locator('select[name=status]').selectOption('trash')
+  await resultsUI.waitFor({state:'detached'})
   await checkbox(one).check()
   await button('Restore from Trash').click()
   await page.getByText('Restored as a draft.',{exact:true}).waitFor()
@@ -150,6 +151,9 @@ module.exports=async({call,http,request,argsFor,draft,source,page,base,selected,
   await checkbox(two).check()
   await button('ساخت نسخهٔ کپی').click()
   await page.getByText(/پیش‌نویس جدید ساخته شد/).waitFor()
+  await page.getByRole('link',{name:/ویرایش کپی/}).click()
+  await page.getByRole('button',{name:/پیوند یکتای خودکار/}).waitFor()
+  assert.equal(await page.locator('#editorial-route').inputValue(),'copy-'+new URL(page.url()).searchParams.get('content'))
   await go('&lang=en')
   console.log('PASS: bulk item receipts, mixed outcomes, lock and publication guards, schedule and draft races, EN/FA panel recovery')
 }

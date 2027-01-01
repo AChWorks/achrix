@@ -5,7 +5,7 @@ import type {Draft} from '../pages/Editorial'
 import type {Translate} from '../language'
 import {action,type Workspace} from '../workspace'
 import {inputClass,secondary} from './admin'
-import {publicUrl} from './content-state'
+import {displayRoute,publicUrl} from './content-state'
 
 type ImageRef={mediaId:string;sourceRevision:string;alt:string}
 export type Seo={title?:string;description?:string;canonical?:string;noindex?:boolean;socialImage?:ImageRef}
@@ -50,8 +50,8 @@ function SeoFields({ctx,t,draft,revision,editable,change,chooseImage}:Props){
   const address=publicUrl(ctx.public_address,draft.route||'/')
   const canonical=preferred(seo.canonical,address)
   const image:ImageRef|undefined=seo.socialImage||attrs?.featuredImage||first(draft.document,n=>n.type==='mediaReference'?n.attrs:undefined)
-  const src=image&&(ctx.can_media||ctx.can_read&&revision)?action(ctx,ctx.can_media?'media-image':'revision-image',{
-    media:image.mediaId,source:image.sourceRevision,...(ctx.can_media?{}:{content:draft.content_id,revision})
+  const src=image&&(ctx.can_select_media||ctx.can_read&&revision)?action(ctx,ctx.can_select_media?'media-image':'revision-image',{
+    media:image.mediaId,source:image.sourceRevision,...(ctx.can_select_media?{}:{content:draft.content_id,revision})
   }):undefined
   return <>
     <p className="admin-muted text-xs">{t('seo_defaults')}</p>
@@ -63,7 +63,7 @@ function SeoFields({ctx,t,draft,revision,editable,change,chooseImage}:Props){
     </label>
     <div className="space-y-1">
       <label htmlFor="editorial-canonical">{t('seo_canonical')}</label>
-      <input id="editorial-canonical" className={inputClass} dir="ltr" value={seo.canonical??''} placeholder={address} disabled={!editable}
+      <input id="editorial-canonical" className={inputClass} dir="ltr" value={seo.canonical??''} placeholder={displayRoute(address)} disabled={!editable}
         aria-invalid={canonical===null} aria-describedby="editorial-canonical-help" onChange={e=>change({canonical:e.target.value})}/>
       <p id="editorial-canonical-help" className="admin-muted text-xs" role={canonical===null?'alert':undefined}>{t(canonical===null?'seo_invalid':'seo_canonical_help')}</p>
     </div>
@@ -75,14 +75,14 @@ function SeoFields({ctx,t,draft,revision,editable,change,chooseImage}:Props){
       <h3>{t('seo_image')}</h3>
       <p className="admin-muted text-xs">{t('seo_image_help')}</p>
       {editable&&<div className="flex flex-wrap gap-2">
-        {ctx.can_media&&<button type="button" className={secondary} aria-haspopup="dialog" onClick={chooseImage}>{t(seo.socialImage?'seo_change_image':'seo_choose_image')}</button>}
+        {ctx.can_select_media&&<button type="button" className={secondary} aria-haspopup="dialog" onClick={chooseImage}>{t(seo.socialImage?'seo_change_image':'seo_choose_image')}</button>}
         {seo.socialImage&&<button type="button" className="admin-text-link" onClick={()=>change({socialImage:undefined})}>{t('seo_reset_image')}</button>}
       </div>}
     </div>
     <figure className="space-y-1 min-w-0 break-words rounded border border-slate-200 p-3" aria-label={t('seo_preview')}>
       <figcaption className="admin-muted text-xs">{t('seo_preview')}</figcaption>
       {src&&<img className="max-h-40 max-w-full rounded object-contain" alt={image?.alt||''} src={src}/>}
-      {canonical&&<p dir="ltr" className="admin-muted break-all text-xs">{canonical}</p>}
+      {canonical&&<p dir="ltr" className="admin-muted break-all text-xs">{displayRoute(canonical)}</p>}
       <p dir="auto" className="font-semibold line-clamp-2">{seo.title?.trim()||draft.title}</p>
       <p dir="auto" className="whitespace-pre-wrap line-clamp-3">{seo.description?.trim()||description}</p>
     </figure>

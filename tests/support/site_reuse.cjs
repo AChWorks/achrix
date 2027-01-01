@@ -77,6 +77,11 @@ module.exports=async({source,target,request,connect,mcpClient,page})=>{
     assert.equal(plan.proposed.navigation[0].links[0].href,'./article?q=1#top')
     assert.equal(plan.proposed.navigation[0].links[0].children[0].href,'https://new-public.example.test/newsletter')
     assert.equal(plan.proposed.navigation[0].links[0].children[1].href,'./post/?x=1#p')
+    assert.deepEqual(plan.menu_checks,[
+      {href:'./article?q=1#top',status:'missing'},
+      {href:'./post/?x=1#p',status:'missing'},
+      {href:'https://new-public.example.test/newsletter',status:'unchecked'},
+    ])
     assert.equal(plan.proposed.title,'Chosen title')
     const changed={revision_id:randomUUID(),expected_head:plan.expected_head,settings:{...plan.current,description:'Destination only'}}
     assert.equal((await http(target,'public_settings_save',changed)).status,'saved')
@@ -95,7 +100,7 @@ module.exports=async({source,target,request,connect,mcpClient,page})=>{
     await dialog.getByRole('combobox',{name:'Theme name',exact:true}).selectOption(theme_id)
     await dialog.getByRole('combobox',{name:'Saved revision',exact:true}).selectOption(revision_id)
     await dialog.getByText('Journal source',{exact:true}).waitFor()
-    await dialog.locator('summary').click()
+    await dialog.locator('summary').filter({hasText:'Compare with current revision'}).click()
     await dialog.locator('.cm-mergeView').waitFor()
     const intercept=url=>url.searchParams.get('action')==='theme-copy'
     let applied=false,original
@@ -137,6 +142,9 @@ module.exports=async({source,target,request,connect,mcpClient,page})=>{
     await dialog.getByRole('combobox',{name:'Saved revision',exact:true}).selectOption(chosen.revision_id)
     await dialog.getByRole('checkbox',{name:'Site title',exact:true}).check()
     await dialog.getByRole('checkbox',{name:'Site navigation',exact:true}).check()
+    const warnings=dialog.locator('[data-menu-target=missing]')
+    assert.equal(await warnings.count(),2)
+    assert.ok((await warnings.first().textContent()).includes('./article?q=1#top'))
     await button(dialog,'Choose logo').click()
     const picker=page.locator('dialog[open]').last()
     await button(picker,'Choose image').first().click()
@@ -148,6 +156,8 @@ module.exports=async({source,target,request,connect,mcpClient,page})=>{
     await dialog.getByRole('alert').waitFor()
     assert.equal(await href.inputValue(),'')
     await href.fill('./hello#intro')
+    assert.equal(await warnings.count(),1)
+    assert.equal(await dialog.locator('[data-menu-target=unchecked]').count(),2)
     const concurrent={revision_id:randomUUID(),expected_head:changed.revision_id,
       settings:{...changed.settings,description:'Updated elsewhere',title:'Concurrent title'}}
     assert.equal((await http(target,'public_settings_save',concurrent)).status,'saved')

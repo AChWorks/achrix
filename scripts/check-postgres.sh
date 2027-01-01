@@ -512,21 +512,21 @@ test "$(admin -At -d "${prefix}_a" -c "SELECT to_regclass('public.migrations') I
 # record must never initiate a historical upgrade or alter retained data.
 test "$(admin -At -d "${prefix}_control" -c 'SELECT identity FROM achrix_ownership')" = "$control"
 test "$(admin -At -d "${prefix}_control" -c "SELECT string_agg(migration,',' ORDER BY id) FROM migrations")" = "$control_history"
-admin -d "${prefix}_control" -c "UPDATE migrations SET migration='0001_control_schema' WHERE migration='0001_control_inventory_schema'" >/dev/null
+admin -d "${prefix}_control" -c "UPDATE migrations SET migration='0001_control_inventory_schema' WHERE migration='0001_control_daily_schema'" >/dev/null
 expect_failure historical-control-history "incompatible migration history" "$app" achrix:ready
 expect_failure historical-control-migration "incompatible migration history" migrate control
-test "$(admin -At -d "${prefix}_control" -c 'SELECT migration FROM migrations ORDER BY id LIMIT 1')" = 0001_control_schema
+test "$(admin -At -d "${prefix}_control" -c 'SELECT migration FROM migrations ORDER BY id LIMIT 1')" = 0001_control_inventory_schema
 test "$(admin -At -d "${prefix}_control" -c 'SELECT count(*) FROM sites')" = 0
-admin -d "${prefix}_control" -c "UPDATE migrations SET migration='0001_control_inventory_schema' WHERE migration='0001_control_schema'" >/dev/null
+admin -d "${prefix}_control" -c "UPDATE migrations SET migration='0001_control_daily_schema' WHERE migration='0001_control_inventory_schema'" >/dev/null
 admin -d "${prefix}_control" -c "UPDATE migrations SET batch=2" >/dev/null
 expect_failure invalid-native-batch-readiness "incompatible migration history" "$app" achrix:ready
 expect_failure invalid-native-batch "incompatible migration history" migrate control
 test "$(admin -At -d "${prefix}_control" -c 'SELECT DISTINCT batch FROM migrations')" = 2
 admin -d "${prefix}_control" -c "UPDATE migrations SET batch=1" >/dev/null
-duplicate_id="$(admin -qAt -d "${prefix}_control" -c "INSERT INTO migrations(migration,batch) VALUES ('0001_control_inventory_schema',1) RETURNING id")"
+duplicate_id="$(admin -qAt -d "${prefix}_control" -c "INSERT INTO migrations(migration,batch) VALUES ('0001_control_daily_schema',1) RETURNING id")"
 expect_failure duplicate-native-history-readiness "incompatible migration history" "$app" achrix:ready
 expect_failure duplicate-native-history "incompatible migration history" migrate control
-test "$(admin -At -d "${prefix}_control" -c "SELECT string_agg(migration,',' ORDER BY id) FROM migrations")" = "$control_history,0001_control_inventory_schema"
+test "$(admin -At -d "${prefix}_control" -c "SELECT string_agg(migration,',' ORDER BY id) FROM migrations")" = "$control_history,0001_control_daily_schema"
 admin -d "${prefix}_control" -c "DELETE FROM migrations WHERE id=$duplicate_id" >/dev/null
 admin -d "${prefix}_control" -c "ALTER TABLE public.site_placement_moves RENAME COLUMN review_digest TO review_digest_missing" >/dev/null
 expect_failure missing-placement-history-column "Incompatible Control" "$app" achrix:ready
@@ -822,10 +822,10 @@ test "$(admin -At -d "${prefix}_a" -c "SELECT to_regclass('public.migrations') I
 test "$(admin -At -d "${prefix}_a" -c "SELECT string_agg(migration,',' ORDER BY id) FROM migrations_saved")" = "$site_history"
 expect_failure owned-missing-history-migration "incompatible migration history" env ACHRIX_MIGRATION_TARGET="site-pool:$pool_a" "$app" migrate --force
 admin -d "${prefix}_a" -c 'ALTER TABLE migrations_saved RENAME TO migrations' >/dev/null
-admin -d "${prefix}_b" -c "UPDATE migrations SET migration='0001_site_media_schema' WHERE migration='0001_site_magazine_schema'" >/dev/null
+admin -d "${prefix}_b" -c "UPDATE migrations SET migration='0001_site_magazine_schema' WHERE migration='0001_site_daily_schema'" >/dev/null
 expect_failure incompatible-native-history "incompatible migration history" "$app" achrix:ready --site "$b"
-test "$(admin -At -d "${prefix}_b" -c "SELECT count(*) FROM migrations WHERE migration='0001_site_media_schema'")" = 1
-admin -d "${prefix}_b" -c "UPDATE migrations SET migration='0001_site_magazine_schema' WHERE migration='0001_site_media_schema'" >/dev/null
+test "$(admin -At -d "${prefix}_b" -c "SELECT count(*) FROM migrations WHERE migration='0001_site_magazine_schema'")" = 1
+admin -d "${prefix}_b" -c "UPDATE migrations SET migration='0001_site_daily_schema' WHERE migration='0001_site_magazine_schema'" >/dev/null
 "$app" achrix:ready
 test "$(admin -At -d "${prefix}_control" -c 'SELECT count(*) FROM sites')" = 2
 test "$(admin -At -d "${prefix}_a" -c 'SELECT identity FROM achrix_ownership')" = "$pool_a"

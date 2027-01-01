@@ -190,6 +190,39 @@ async fn titles(actor: &Principal, site: Uuid, items: &mut [Schedule]) -> Result
     Ok(())
 }
 
+#[derive(Serialize, db::FromRow)]
+pub(crate) struct PostStatus {
+    content_id: String,
+    revision_id: String,
+    publish_at: String,
+    time_zone: String,
+    state: String,
+}
+
+/// Bounded by the visible page. Do not page the schedule queue or expose
+/// other scheduled titles and diagnostics to the content inventory.
+pub(crate) async fn post_statuses(
+    actor: &Principal,
+    site: Uuid,
+    posts: &[crate::editorial::store::Summary],
+) -> Result<std::collections::BTreeMap<String, PostStatus>> {
+    authorize(actor, site).await?;
+    accounts::authorize_site(actor, site, SiteCapability::ReadContent).await?;
+    let ids = serde_json::to_value(posts.iter().map(|row| &row.id).collect::<Vec<_>>())?;
+    let site = site.to_string();
+    let conn = db::connection("control")?;
+    let rows:Vec<PostStatus>=db::query!(conn,r#"SELECT p.content_id::text AS content_id,p.revision_id::text AS revision_id,
+        to_char(p.scheduled_at AT TIME ZONE 'UTC','YYYY-MM-DD"T"HH24:MI:SS"Z"') AS publish_at,
+        s.publication_zone AS time_zone,p.state
+        FROM scheduled_posts p JOIN sites s ON s.id=p.site_id
+        WHERE s.enabled AND p.site_id={site}::uuid AND p.state IN ('scheduled','attention','processing')
+        AND p.content_id IN (SELECT value::uuid FROM jsonb_array_elements_text({ids}::jsonb))"#).select_as().await?;
+    Ok(rows
+        .into_iter()
+        .map(|row| (row.content_id.clone(), row))
+        .collect())
+}
+
 async fn rows(
     conn: &db::Connection,
     site: &str,

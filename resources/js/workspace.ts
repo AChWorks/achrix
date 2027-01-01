@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MPL-2.0
-export type Workspace={site:string;actor_key:string;public_address:string;management_address:string;selected_site?:string|null;can_read:boolean;can_edit:boolean;can_media:boolean;can_publish:boolean;can_theme:boolean;can_taxonomy_manage:boolean;can_taxonomy_publish:boolean}
+export type Workspace={site:string;actor_key:string;public_address:string;management_address:string;selected_site?:string|null;can_read:boolean;can_edit:boolean;can_media:boolean;can_select_media:boolean;can_publish:boolean;can_theme:boolean;can_taxonomy_manage:boolean;can_taxonomy_publish:boolean}
 
 export function address(ctx:Workspace,parameters:Record<string,string|null|undefined>){
   const url=new URL(ctx.management_address);if(ctx.selected_site)url.searchParams.set('site',ctx.selected_site)
@@ -26,7 +26,12 @@ export async function request<T>(url:string,ctx:Workspace,body?:FormData|object|
   const response=await fetch(url,{method:body?'POST':'GET',credentials:'same-origin',redirect:'error',cache:'no-store',headers,body:body instanceof FormData?body:body?JSON.stringify({draft_json:typeof body==='string'?body:JSON.stringify(body)}):undefined})
   if(!response.ok){
     let diagnostic:string|undefined
-    if(response.status===422){try{const value=await response.json();if(typeof value.message==='string')diagnostic=value.message}catch{/* No trusted structured diagnostic. */}}
+    if(response.status===422||response.status===409){
+      try{
+        const value=await response.json()
+        if(typeof value.message==='string'&&(response.status===422||value.message==='publication_route_already_owned'))diagnostic=value.message
+      }catch{/* No trusted structured diagnostic. */}
+    }
     throw new RequestFailure(response.status,response.headers.get('x-achrix-session-transition')==='unconfirmed',diagnostic)
   }
   if(!response.headers.get('content-type')?.includes('application/json'))throw new Error('unexpected_response')

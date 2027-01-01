@@ -6,4 +6,4 @@
   {% endfor %}</ul>
 </nav>
 {% endfor %}
-{% if site.sitemap %}<a href="{{ site.sitemap }}">Sitemap</a>{% endif %}</footer>
+{% if site.sitemap %}<a href="{{ site.sitemap }}">{{ "نقشهٔ سایت" if page.language[:2]|lower == "fa" else "Sitemap" }}</a>{% endif %}</footer>

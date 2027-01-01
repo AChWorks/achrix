@@ -263,6 +263,14 @@ function Availability({site,p,t,close}:{site:Site;p:Props;t:Translate;close:(ref
 }
 
 const pageSize=20
+// Volatile navigation state only. Never persist an inventory or its observations.
+let lastList:{owner:string;group:string;query:string;filter:string;sort:string;page:number;open:string}|undefined
+export function clearSiteList(){lastList=undefined}
+export function overviewUrl(site:Site){
+  const url=new URL(site.manage_url,window.location.href)
+  url.searchParams.set('view','overview')
+  return url.href
+}
 
 export default function Sites({p,t}:{p:Props;t:Translate}) {
   const [failed,setFailed]=useState('')
@@ -276,12 +284,17 @@ export default function Sites({p,t}:{p:Props;t:Translate}) {
   const [groups,setGroups]=useState<Group[]>([])
   const [groupStatus,setGroupStatus]=useState<'loading'|'failed'|'ready'>('loading')
   const [editor,setEditor]=useState<Group|null>()
-  const [group,setGroup]=useState('')
-  const [query,setQuery]=useState('')
-  const [filter,setFilter]=useState('')
-  const [sort,setSort]=useState('public')
-  const [page,setPage]=useState(0)
-  const [open,setOpen]=useState('')
+  const owner=JSON.stringify([p.address,p.control_actor_key,p.actor?.id])
+  const initial=lastList?.owner===owner?lastList:undefined
+  const [group,setGroup]=useState(initial?.group??'')
+  const [query,setQuery]=useState(initial?.query??'')
+  const [filter,setFilter]=useState(initial?.filter??'')
+  const [sort,setSort]=useState(initial?.sort??'public')
+  const [page,setPage]=useState(initial?.page??0)
+  const [open,setOpen]=useState(initial?.open??'')
+  useEffect(()=>{
+    lastList={owner,group,query,filter,sort,page,open}
+  },[owner,group,query,filter,sort,page,open])
   const [generation,refresh]=useState(0)
   const [refreshing,setRefreshing]=useState(false)
   const [denied,setDenied]=useState(false)
@@ -396,7 +409,8 @@ export default function Sites({p,t}:{p:Props;t:Translate}) {
                 {t('details')}<ChevronDown size={16} aria-hidden="true" className={open===site.id?'rotate-180':''}/>
               </button>
               {reuse&&<button type="button" className={secondary} onClick={()=>setDestination(site.id)}>{t('reuse_site')}</button>}
-              <Link className={primary} href={site.manage_url}
+              <Link className={secondary} href={site.manage_url}>{t('accounts')}</Link>
+              <Link className={primary} href={overviewUrl(site)}
                 onStart={()=>setFailed('')}
                 onHttpException={({status})=>{
                   if(status!==403&&status!==404)return

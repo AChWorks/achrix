@@ -71,6 +71,7 @@ pub(super) fn archive_path(binding: &Binding, month: &str, page: i32) -> String 
 pub(super) fn archive_navigation(
     binding: &Binding,
     collections: &Collections,
+    labels: &render::Labels,
 ) -> Vec<(String, String)> {
     collections
         .values()
@@ -79,24 +80,30 @@ pub(super) fn archive_navigation(
         .map(|c| {
             (
                 absolute(binding, &archive_path(binding, &c.bucket, 1)),
-                format!("Archive {}", c.bucket),
+                format!("{} {}", labels.archive, c.bucket),
             )
         })
         .collect()
 }
 
-fn page_navigation(binding: &Binding, month: &str, page: i32, count: i32) -> Vec<(String, String)> {
+fn page_navigation(
+    binding: &Binding,
+    labels: &render::Labels,
+    month: &str,
+    page: i32,
+    count: i32,
+) -> Vec<(String, String)> {
     let mut nav = Vec::new();
     if page > 1 {
         nav.push((
             absolute(binding, &archive_path(binding, month, page - 1)),
-            "Previous page".into(),
+            labels.previous.into(),
         ));
     }
     if page < count {
         nav.push((
             absolute(binding, &archive_path(binding, month, page + 1)),
-            "Next page".into(),
+            labels.next.into(),
         ));
     }
     nav
@@ -118,19 +125,30 @@ fn render_page(plan: &mut Plan<'_>, page: ArchivePage<'_>) -> Result<()> {
     if page.current.is_empty() {
         return plan.add(path, owner, super::Artifact::Gone);
     }
-    let navigation = page_navigation(binding, page.month, page.number, page.count);
+    let labels = plan.presentation.labels();
+    let navigation = page_navigation(binding, labels, page.month, page.number, page.count);
     if !plan.refresh_archives
         && same_listing(
             page.previous,
             page.current,
             plan.presentation.custom_markup(),
         )
-        && navigation == page_navigation(binding, page.month, page.number, page.previous_count)
+        && navigation
+            == page_navigation(
+                binding,
+                labels,
+                page.month,
+                page.number,
+                page.previous_count,
+            )
         && plan.retained_html(&path)
     {
         return Ok(());
     }
-    let title = format!("Archive {} - Page {}", page.month, page.number);
+    let title = format!(
+        "{} {} - {} {}",
+        labels.archive, page.month, labels.page, page.number
+    );
     let canonical = absolute(binding, &path);
     let body = render::collection(
         &title,

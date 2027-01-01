@@ -390,6 +390,14 @@ async function checkManagementBrowser(page, context, { management, control, publ
     await fillPassword("local-create",localPassword);
     await retry("create-local",local,localId,"The existing account or identity matches this request.");
     check(await countAccount(localName)===1,"No duplicate local account");
+    await page.locator("#local-create-login").fill(localName);
+    await fillPassword("local-create",localPassword);
+    await local.locator("input[type=checkbox]").first().check();
+    await local.getByRole("button",{name:"Create account",exact:true}).click();
+    await page.locator("#local-create-taken").waitFor();
+    check(await countAccount(localName)===1&&await pendingCount()===0,"Known duplicate directs to existing permissions");
+    await page.locator("#local-create-login").fill("");
+    await page.locator("#local-create-taken").waitFor({state:"detached"});
     await page.setViewportSize({width:1280,height:844});
 
     // A lost request before the server received it is also uncertain. It
@@ -432,7 +440,7 @@ async function checkManagementBrowser(page, context, { management, control, publ
 
     // Ordinary UI-created accounts exercise the already-approved distinct
     // grants in fresh browser contexts. The parent administrator remains
-    // logged in and no grant is broadened for a test.
+    // logged in and controls only the disposable member account.
     const draftName="browser-draft-only";
     await page.locator("#local-create-login").fill(draftName);
     await fillPassword("local-create",localPassword);
@@ -440,7 +448,19 @@ async function checkManagementBrowser(page, context, { management, control, publ
     await local.getByLabel("Edit drafts",{exact:true}).check();
     await local.getByRole("button",{name:"Create account",exact:true}).click();
     await page.getByRole("status").filter({hasText:"Account or identity created."}).waitFor();
-    await checkEditorialRoles(context,a,editorial,{reader:localName,drafter:draftName,password:localPassword});
+    const selectReady=async enabled=>{
+        const row=accountRows().locator("tbody").filter({has:page.getByText(draftName,{exact:true})});
+        await row.getByRole("button",{name:"Manage",exact:true}).click();
+        const grant=row.getByLabel("Select ready images",{exact:true});
+        check(await grant.isChecked()!==enabled,"Ready image access requires explicit selection");
+        await grant.setChecked(enabled);
+        await row.getByRole("button",{name:"Save",exact:true}).click();
+        // "Edit drafts" is also a label inside the still-open form.
+        // Observe the acknowledged grants in the account summary only.
+        await grant.waitFor({state:"detached"});
+        await row.locator("tr").first().getByText(enabled?"Edit drafts · Select ready images":"Edit drafts",{exact:true}).waitFor();
+    };
+    await checkEditorialRoles(context,a,editorial,{reader:localName,drafter:draftName,password:localPassword,selectReady});
     await checkWorkspaceRecovery(page,context,a,draftName,localPassword);
 
     await login(b, "synthetic-local-b-password");
@@ -456,12 +476,20 @@ async function checkManagementBrowser(page, context, { management, control, publ
         check(!!target, "Selected-site destination");
         await manage.nth(index).click();
         await page.waitForURL(new URL(target,page.url()).href);
+        await page.getByRole("heading",{name:"Overview",exact:true}).first().waitFor();
+        await page.getByRole("link",{name:"Accounts",exact:true}).click();
         await page.getByRole("heading", {name:"Accounts",exact:true}).first().waitFor();
     };
     const backToSites = async () => {
         await page.getByRole("link",{name:"Back to sites",exact:true}).click();
         await page.getByRole("heading",{name:"Sites",exact:true}).first().waitFor();
     };
+    const inventorySearch=page.getByLabel("Search address or group",{exact:true});
+    await inventorySearch.fill("localhost");
+    await selectSite(1);
+    await backToSites();
+    check(await inventorySearch.inputValue()==="localhost","Back to sites keeps the inventory query");
+    await inventorySearch.fill("");
     await selectSite(1);
     check((await page.locator("main").innerText()).includes(b), "Selected-site address");
     const selectedAddress=await page.locator(".admin-shell > .admin-sidebar .admin-site").getAttribute("title");
@@ -606,7 +634,7 @@ async function checkLinkedBrowser(page, context, a, b, control) {
     await page.goto(control);
     await login(control,"owner","synthetic-control-password","local");
     const selected=page.locator("article[data-site]").filter({has:page.getByText(b,{exact:true})});
-    await selected.getByRole("link",{name:"Open",exact:true}).click();
+    await selected.getByRole("link",{name:"Accounts",exact:true}).click();
     await page.getByRole("button",{name:"Recover account",exact:true}).waitFor();
     await page.getByRole("button",{name:"Recover account",exact:true}).click();
     const recovery=page.locator("form").filter({has:page.getByLabel("I confirm this exact account should be connected to the selected shared identity.")});
@@ -635,6 +663,10 @@ async function checkPublicSettingsBrowser(page) {
     await link("Settings").click();
     await page.getByRole("heading",{name:"Public site settings",exact:true}).waitFor();
     const before=await state();
+    if(!before.selected_revision&&!before.intended_revision&&!before.active_revision){
+        await status("Built-in settings selected.");
+        check(await page.getByText("This selection matches the active settings.",{exact:true}).count()===0,"Defaults do not imply publication");
+    }
     await page.getByLabel("Site title",{exact:true}).fill("Browser public settings");
     for(const slot of ["logo","favicon"]){
         await button("Choose "+slot).click();
@@ -682,6 +714,7 @@ async function checkPublicSettingsBrowser(page) {
     await page.getByLabel("Link address",{exact:true}).last().fill("contact");
     await button("Save settings draft").click();
     await status("Settings draft saved.");
+    await status("Select it to include it.");
     const saved=await state();
     check(saved.head_revision!==before.head_revision&&saved.active_revision===before.active_revision&&saved.intended_revision===before.intended_revision,"Save must only create an immutable settings draft");
     check(saved.settings.title==="Browser public settings"&&saved.settings.discovery.openai_training_opt_out,"Exact saved settings");
@@ -689,22 +722,28 @@ async function checkPublicSettingsBrowser(page) {
     check(menus.at(-2).links.at(-1).children[0].href==="latest"&&menus.at(-1).placement==="footer"&&menus.at(-1).links[0].label==="Contact","Nested and placed links saved together");
     await button("Select saved revision").click();
     await status("Publication intent saved.");
+    await status("Review publication and confirm to update the live site.");
     const selected=await state();
     check(saved.settings.logo?.sourceRevision&&saved.settings.favicon?.sourceRevision===saved.settings.logo.sourceRevision,"Both identity slots retain exact shared Media");
     check(selected.intended_revision===saved.head_revision&&selected.active_revision===before.active_revision,"Selection must not activate settings");
     await link("Review publication").click();
     await page.getByRole("heading",{name:"Other changes",exact:true}).waitFor();
     check(await page.getByText("Browser public settings",{exact:true}).count()>0,"Review presents the selected settings difference");
+    check(!(await page.locator(".admin-changes").innerText()).includes("No pending content changes."),"Settings changes appear in the main review");
+    await page.getByText("Changes to categories and tags have their own publication review.",{exact:true}).waitFor();
     await page.getByRole("button",{name:/^(Publish now|Update now|Publish all reviewed changes)$/}).click();
+    await page.locator("dialog[open]").getByText(/Public site settings/).waitFor();
     await page.locator("dialog[open] .admin-primary").click();
     await status("Generation activation confirmed.");
     await link("Settings").click();
     await page.getByRole("heading",{name:"Public site settings",exact:true}).waitFor();
+    await status("This selection matches the active settings.");
     check((await state()).active_revision===saved.head_revision,"Applied generation owns exact settings revision");
     await button("Select built-in defaults").click();
     await status("Publication intent saved.");
     await link("Review publication").click();
     await page.getByRole("button",{name:/^(Publish now|Update now|Publish all reviewed changes)$/}).click();
+    await page.locator("dialog[open]").getByText(/Public site settings/).waitFor();
     await page.locator("dialog[open] .admin-primary").click();
     await status("Generation activation confirmed.");
     await link("Settings").click();
@@ -1089,7 +1128,7 @@ async function checkEditorialBrowser(page, context) {
     const regenerated=page.waitForResponse(r=>new URL(r.url()).searchParams.get("action")==="media-regenerate"&&r.ok());
     await mediaDetail.getByRole("button",{name:"Regenerate",exact:true}).click();
     await regenerated;
-    await mediaDetail.getByText("Optimizing",{exact:true}).waitFor();
+    await mediaDetail.getByText("Ready to use · Optimizing sizes",{exact:true}).waitFor();
     await prepared.waitFor();
     const originalDownload=await link("Download private original").getAttribute("href");
     const uploadedCard=page.getByRole("article",{name:"editorial-browser-fixture.png",exact:true});
@@ -1236,6 +1275,7 @@ async function checkEditorialBrowser(page, context) {
         await signInInTab(authTab,management.toString(),"owner","synthetic-local-a-password");
         await button("Inspect receipt").click();
         await status("Draft revision saved.");
+        await page.waitForURL(url=>url.searchParams.get("content")===exactSave.content_id&&!url.searchParams.has("new"));
         console.log("PASS: actual native session termination and same-actor reentry reconcile exact committed save without remount");
     }finally{await authTab.close();}
     const preview=await link("Preview").getAttribute("href");
@@ -1704,6 +1744,16 @@ async function checkEditorialRoles(context,address,editorial,users) {
         }finally{await roleContext.close();}
     }
     await withRole(users.reader,async(page,link)=>{
+        check(await page.evaluate(async address=>{
+            const url=new URL(address);
+            url.searchParams.set("view","overview");
+            const response=await fetch(url);
+            const doc=new DOMParser().parseFromString(await response.text(),"text/html");
+            const data=doc.querySelector('script[type="application/json"]')?.textContent||doc.querySelector('#app').dataset.page;
+            const {props}=JSON.parse(data);
+            return response.ok&&props.screen==="overview"&&props.editorial_context.can_read&&
+                !props.editorial_context.can_publish&&!Object.hasOwn(props,"post_schedules");
+        },address),"A reader receives no schedule data");
         await link("Posts").click();
         await page.getByRole("link",{name:"Browser editorial fixture",exact:true}).waitFor();
         check(await link("New post").count()===0,"Reader must not gain draft creation");
@@ -1768,7 +1818,39 @@ async function checkEditorialRoles(context,address,editorial,users) {
         await page.getByText("Your grant allows creating drafts, but does not grant browsing saved content.",{exact:true}).waitFor();
         check(await page.getByText("Browser draft-only fixture",{exact:true}).count()===0,"Own saved receipt does not grant broad discovery");
     });
-    console.log("PASS: actual browser read-only and draft-only workflows, exact revision image/preview, keyboard creation/save and distinct grants");
+    await users.selectReady(true);
+    await withRole(users.drafter,async(page,link)=>{
+        await link("Posts").click();
+        await link("New post").click();
+        const doc=page.getByRole("textbox",{name:"Content",exact:true});
+        await doc.waitFor();
+        await page.getByLabel("Title",{exact:true}).fill("Writer image selection");
+        await page.getByLabel("Permalink",{exact:true}).fill("/writer-image-selection");
+        await doc.fill("Ready images only");
+        await page.getByRole("button",{name:"Insert image",exact:true}).click();
+        const picker=page.getByRole("dialog",{name:"Choose image",exact:true});
+        const tile=picker.getByRole("article").first();
+        await tile.waitFor();
+        check(await picker.getByRole("button",{name:/^(Upload image|Versions)$/}).count()===0,"No media management for writers");
+        await tile.getByRole("button",{name:"Choose image",exact:true}).click();
+        await picker.getByLabel("Alternative text").fill("Writer selection");
+        await picker.getByRole("button",{name:"Insert image",exact:true}).click();
+        const image=doc.locator('img[alt="Writer selection"]');
+        await image.waitFor();
+        await image.evaluate(img=>img.decode());
+        const selected=new URL(await image.getAttribute("src"));
+        check(selected.searchParams.get("action")==="media-image","Writer sees clean image preview");
+        selected.searchParams.set("action","media-original");
+        check((await page.request.get(selected.toString())).status()===403,"No original bytes for writers");
+        await page.getByRole("button",{name:"Save draft",exact:true}).click();
+        await page.getByRole("status").filter({hasText:"Draft revision saved."}).waitFor();
+        check(await page.getByRole("button",{name:"Publish",exact:true}).count()===0,"Image selection grants no publication");
+        selected.searchParams.set("action","media-image");
+        check((await page.request.get(selected.toString())).status()===200,"Ready image available before revocation");
+        await users.selectReady(false);
+        check((await page.request.get(selected.toString())).status()===403,"Live revocation denies clean image access");
+    });
+    console.log("PASS: browser read-only and draft-only workflows, keyboard creation/save, opt-in ready images, private original denial and revocation");
 }
 
 // Repository-owned executable test. The browser runtime is supplied by the

@@ -509,10 +509,15 @@ impl Projection {
         Ok(result)
     }
 
-    fn crumbs(&self, binding: &Binding, path: &[&Term]) -> Vec<settings::NavLink> {
+    fn crumbs(
+        &self,
+        binding: &Binding,
+        labels: &render::Labels,
+        path: &[&Term],
+    ) -> Vec<settings::NavLink> {
         let mut links = vec![settings::NavLink {
             href: absolute(binding, &path_at(binding, "/")),
-            label: "Home".to_owned(),
+            label: labels.home.to_owned(),
         }];
         links.extend(path.iter().rev().map(|t| settings::NavLink {
             href: absolute(binding, &self.paths[&t.id]),
@@ -555,6 +560,7 @@ impl Projection {
         &self,
         binding: &Binding,
         revision: &str,
+        labels: &render::Labels,
         body: &mut crate::editorial::document::Rendered,
     ) -> Result<()> {
         let Some(members) = self.selected.get(revision) else {
@@ -568,12 +574,13 @@ impl Projection {
                 && seen.insert(term.id.clone())
             {
                 if member.is_primary {
-                    let crumbs = self.crumbs(binding, &path);
+                    let crumbs = self.crumbs(binding, labels, &path);
                     body.breadcrumbs = crumbs
                         .iter()
                         .map(|link| (link.label.clone(), link.href.clone()))
                         .collect();
-                    body.content.insert_str(0, &render::breadcrumbs(&crumbs));
+                    body.content
+                        .insert_str(0, &render::breadcrumbs(&crumbs, labels));
                 } else {
                     links.push_str(&format!(
                         r#"<li><a class="achrix-{}" href="{}">{}</a></li>"#,
@@ -736,7 +743,8 @@ impl Projection {
                     collections::count_pages(whole.len())?.max(1)
                 };
                 let term = &self.graph.0[id];
-                let crumbs = self.crumbs(&plan.binding, &self.graph.path(id)?[1..]);
+                let labels = plan.presentation.labels();
+                let crumbs = self.crumbs(&plan.binding, labels, &self.graph.path(id)?[1..]);
                 let image = term.image().and_then(|reference| images.get(&reference));
                 let changed = if self.stable {
                     listing.changed
@@ -755,13 +763,13 @@ impl Projection {
                     if number > 1 {
                         navigation.push((
                             absolute(&plan.binding, &page_path(path, number - 1)),
-                            "Previous page".into(),
+                            labels.previous.into(),
                         ));
                     }
                     if number < count {
                         navigation.push((
                             absolute(&plan.binding, &page_path(path, number + 1)),
-                            "Next page".into(),
+                            labels.next.into(),
                         ));
                     }
                     let mut title = if term.seo_title.is_empty() {
@@ -1023,7 +1031,7 @@ mod tests {
             content: "<p>Text</p>".into(),
             ..Default::default()
         };
-        projection.decorate(&binding, "post", &mut body)?;
+        projection.decorate(&binding, "post", render::labels("en"), &mut body)?;
         assert!(
             body.content
                 .contains("https://example.test/blog/category/root")

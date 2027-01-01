@@ -735,7 +735,7 @@ pub async fn ready_list(
     after: Option<&str>,
     size: i64,
 ) -> Result<Page<MediaItem>> {
-    accounts::read_site(actor, site, SiteCapability::ReadMedia, async |conn| {
+    accounts::read_site(actor, site, actor.ready_media_access(), async |conn| {
     let after = after.map(id).transpose()?;
     let fetch = editorial::page_fetch(size)?;
     let rows:Vec<MediaItem>=db::query!(conn,"SELECT s.media_id::text AS media_id,s.id::text AS source_id,s.filename,s.format,s.byte_count,s.created_at::text AS created_at,s.processing_error,s.optimization_request IS NOT NULL AS optimizing,s.optimization_failed,
@@ -931,7 +931,7 @@ pub(crate) async fn library_image(
     site: Uuid,
     reference: &MediaRef,
 ) -> Result<Representation> {
-    accounts::read_site(actor, site, SiteCapability::ReadMedia, async |conn| {
+    accounts::read_site(actor, site, actor.ready_media_access(), async |conn| {
         representation(conn, site, reference).await
     })
     .await

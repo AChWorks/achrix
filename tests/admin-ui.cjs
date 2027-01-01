@@ -9,7 +9,7 @@ const script=manifest['resources/js/app.tsx'].file
 const css=Object.values(manifest).find(asset=>asset.file.endsWith('.css')).file
 const management='https://admin.test/manage'
 const public_address='https://site.test/blog'
-const ctx={management_address:management,public_address,actor_key:'actor',site:'site',can_read:true,can_edit:true,can_media:true,can_theme:true,can_publish:true}
+const ctx={management_address:management,public_address,actor_key:'actor',site:'site',can_read:true,can_edit:true,can_media:true,can_select_media:true,can_theme:true,can_publish:true}
 const readyImage=(width,height,byte_count)=>({width,height,byte_count,optimizing:false,optimization_failed:false,
   processing_error:null,outputs:[{format:'png',width,height,byte_count}]})
 const empty={items:[],next:null}
@@ -581,7 +581,7 @@ async function run(browser){
     const saved=props('posts',locale)
     saved.open_revision={...row,content_id:'post',revision_id:'head',document:{type:'doc',content:[{type:'paragraph'}]},
       publication:{active_revision:null,intended_revision:null},language:'en',direction:'auto',description:'',created_at:row.modified_at}
-    current={...saved,editorial_context:{...ctx,can_media:false,can_edit:false,can_publish:false}}
+    current={...saved,editorial_context:{...ctx,can_media:false,can_select_media:false,can_edit:false,can_publish:false}}
     await page.goto(management+'?view=posts&content=post')
     await page.locator('.editorial-document').waitFor()
     assert.equal(await page.locator('.admin-editor-title').isEditable(),false)
@@ -604,6 +604,20 @@ async function run(browser){
       assert.equal(page.url(),here)
       assert.equal(await page.locator('dialog[open]').count(),0)
       assert.ok(await page.locator('.editorial-document').evaluate(el=>el===window.editorBefore))
+    }
+    const label=key=>current.language_sources[0].source.split('\n').find(line=>line.startsWith(key+' = ')).slice(key.length+3).trim()
+    for(const status of ['not_configured','unpublished','confirmed']){
+      current=props('overview',locale)
+      Object.assign(current.overview.publication,{status,renderer_pending:true,origin_pending:true,settings_pending:status==='unpublished'})
+      current.post_schedules={post:{state:'scheduled',publish_at:'2027-01-01T12:00:00Z',time_zone:'Asia/Tehran',revision_id:'older'}}
+      await page.goto(management+'?view=overview')
+      await page.getByText(label('overview_publication_'+status),{exact:true}).first().waitFor()
+      for(const change of ['renderer','origin','settings']){
+        const expected=change==='settings'?status==='unpublished':status==='confirmed'
+        assert.equal(await page.getByText(label('overview_dependency_'+change),{exact:true}).count(),expected?1:0)
+      }
+      await page.getByText(label('daily_editor_older_revision'),{exact:true}).waitFor()
+      await page.locator('.admin-recent-table').getByText(/Asia\/Tehran/).waitFor()
     }
     applied=undefined
     current={...props('publication',locale),publication_review:{...publication,renderer_pending:true,robots,affected_articles:1}}
@@ -838,7 +852,7 @@ async function enrollment(browser,locale){
     if(action==='site-groups')return route.fulfill({json:{groups:[]}})
     if(action==='site-observation')return route.fulfill({status:503,body:''})
     if(action==='theme-view')return route.fulfill({json:current.theme_view})
-    if(action==='public-settings')return route.fulfill({json:{history:{items:[{id:'chosen',created_at:'2026-12-30'}],next:null}}})
+    if(action==='public-settings')return route.fulfill({json:{head_revision:'chosen',intended_revision:'prior',active_revision:'prior',history:{items:[{id:'chosen',created_at:'2026-12-30T12:52:00Z'},{id:'prior',created_at:'2026-12-30T10:45:00Z'}],next:null}}})
     if(action==='workspace-session')return route.fulfill({json:{csrf:current.csrf}})
     if(action==='settings-reuse-review'||action==='public-settings-save'){
       assert.equal(req.headers()['x-achrix-workspace-actor'],current.control_actor_key)
@@ -967,7 +981,11 @@ async function enrollment(browser,locale){
     await button('Reuse from another site','استفاده از سایت دیگر',afterAdd).click()
     await select.first().selectOption('site')
     await button('Public site settings','تنظیمات عمومی سایت').click()
-    await dialog.locator('select').filter({has:page.locator('option[value=chosen]')}).selectOption('chosen')
+    const history=dialog.locator('select').filter({has:page.locator('option[value=chosen]')})
+    await history.waitFor()
+    assert.match(await history.locator('[value=chosen]').innerText(),rtl?/تازه‌ترین/:/Latest/)
+    assert.match(await history.locator('[value=prior]').innerText(),rtl?/منتشرشده/:/Published/)
+    await history.selectOption('chosen')
     await dialog.getByRole('checkbox',{name:rtl?'عنوان سایت':'Site title',exact:true}).check()
     await dialog.getByText('Selected title',{exact:true}).waitFor()
     await fits()

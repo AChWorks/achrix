@@ -212,9 +212,9 @@ def prepare_publication(route, title, document=None):
 
 
 scopes = [
-    (a, "/", "synthetic-local-a-password", {"administrator": True, "content_read": True, "draft_edit": True, "theme_author": True}),
-    (b, "/team", "synthetic-local-b-password", {"administrator": False, "content_read": True, "draft_edit": False, "theme_author": False}),
-    (control, "/control", "synthetic-control-password", {"administrator": True, "content_read": True, "draft_edit": True, "theme_author": True}),
+    (a, "/", "synthetic-local-a-password", {"administrator": True, "content_read": True, "draft_edit": True, "theme_author": True, "media_select": True}),
+    (b, "/team", "synthetic-local-b-password", {"administrator": False, "content_read": True, "draft_edit": False, "theme_author": False, "media_select": False}),
+    (control, "/control", "synthetic-control-password", {"administrator": True, "content_read": True, "draft_edit": True, "theme_author": True, "media_select": True}),
 ]
 if mode == "before":
     for base, path, password, grants in scopes:

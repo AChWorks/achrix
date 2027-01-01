@@ -1,9 +1,11 @@
 // SPDX-License-Identifier: MPL-2.0
+import {formattedDate} from '../components/content-state'
 import {Link} from '@inertiajs/react'
 import {lazy,Suspense,useState} from 'react'
 import {ReviewDialog,inputClass,primary,secondary} from '../components/admin'
 import {type ThemeView} from '../components/themes'
 import {useLeaveGuard} from '../components/admin-hooks'
+import {MenuChecks,type MenuCheck} from '../components/menu-checks'
 import {MenuEditor} from '../components/navigation'
 import {RoutingFields} from '../components/public-routing'
 import {MediaPicker} from '../components/media'
@@ -14,7 +16,7 @@ import type {Site} from './Sites'
 
 const Diff=lazy(()=>import('./ThemeDiff'))
 type Props={address:string;actor:string;target:Site;sites:Site[];locale:string;t:Translate;close:()=>void}
-type Proposal={site_id:string;source_site_id:string;source_revision_id:string|null;expected_head:string|null;current:Settings;proposed:Settings;source_has_logo:boolean;source_has_favicon:boolean}
+type Proposal={menu_checks:MenuCheck[];site_id:string;source_site_id:string;source_revision_id:string|null;expected_head:string|null;current:Settings;proposed:Settings;source_has_logo:boolean;source_has_favicon:boolean}
 type Copy={theme_id:string;revision_id:string;source_site_id:string;source_revision_id:string}
 type Save={revision_id:string;expected_head:string|null;settings:Settings}
 type Intent={kind:'theme-copy';body:Copy}|{kind:'public-settings-save';body:Save}
@@ -23,7 +25,7 @@ type Image='logo'|'favicon'
 
 function workspace(p:Props,site:Site):Workspace {
   return {site:site.id,actor_key:p.actor,management_address:p.address,public_address:site.public_address,selected_site:site.id,
-    can_read:true,can_edit:true,can_media:true,can_publish:true,can_theme:true,can_taxonomy_manage:true,can_taxonomy_publish:true}
+    can_read:true,can_edit:true,can_media:true,can_select_media:true,can_publish:true,can_theme:true,can_taxonomy_manage:true,can_taxonomy_publish:true}
 }
 function retained(key:string):Snapshot|null{
   try{
@@ -76,7 +78,8 @@ function Choices({review,ctx,t,locale,patch,change,save,conflict}:ChoiceProps){
         </label>)}
       </div>
       {patch.navigation&&<><p className="admin-muted text-sm">{t('reuse_links')}</p>
-        <MenuEditor menus={draft.navigation} t={t} change={navigation=>change({...patch,navigation})}/></>}
+        <MenuEditor menus={draft.navigation} t={t} change={navigation=>change({...patch,navigation})}/>
+        <MenuChecks checks={review.menu_checks} menus={draft.navigation} t={t}/></>}
       {patch.redirects&&<RoutingFields redirectsOnly draft={draft} t={t} setField={(key,value)=>change({...patch,[key]:value})}/>}
       <p className="admin-muted text-sm">{t('reuse_images')}</p>
       <div className="grid gap-2 sm:grid-cols-2">
@@ -88,7 +91,7 @@ function Choices({review,ctx,t,locale,patch,change,save,conflict}:ChoiceProps){
         </div>)}
       </div>
     </fieldset>
-    {picker&&<MediaPicker ctx={{...ctx,can_media:false}} t={t} locale={locale} decorative
+    {picker&&<MediaPicker ctx={ctx} allowUpload={false} t={t} locale={locale} decorative
       unsent={null} stage={()=>{}} pending={null} retain={()=>{}} close={()=>setPicker(undefined)}
       onSelect={item=>{change({...patch,[picker]:{mediaId:item.media_id,sourceRevision:item.source_id}});setPicker(undefined)}}/>}
     <h3 className="font-medium">{t('reuse_compare')}</h3>
@@ -115,6 +118,14 @@ export default function SiteReuse(p:Props){
   const [themes,setThemes]=useState<ThemeView['themes']>()
   const [theme,setTheme]=useState('')
   const [history,setHistory]=useState<PublicSettingsView['history']>()
+  const [versions,setVersions]=useState<Pick<PublicSettingsView,'head_revision'|'active_revision'|'intended_revision'>>()
+  function describeRevision(id:string){
+    return [versions?.head_revision===id&&t('daily_latest'),versions?.active_revision===id&&t('daily_recorded'),
+      versions?.intended_revision===id&&versions.active_revision!==id&&t('settings_intended')].filter(Boolean).join(' · ')
+  }
+  function readVersions({head_revision,active_revision,intended_revision}:Pick<PublicSettingsView,'head_revision'|'active_revision'|'intended_revision'>){
+    setVersions({head_revision,active_revision,intended_revision})
+  }
   const [revision,setRevision]=useState('')
   const [proposal,setProposal]=useState<Proposal>()
   const [comparison,setComparison]=useState<{source:ThemeView;current:ThemeView}>()
@@ -133,15 +144,17 @@ export default function SiteReuse(p:Props){
   async function load(site:Site,useSettings:boolean,id='',after?:string){
     const origin=workspace(p,site)
     if(!after){
-      clear();setHistory(undefined);setTheme(id)
+      clear();setHistory(undefined);setVersions(undefined);setTheme(id)
       if(!id)setThemes(undefined)
     }
     await run(async()=>{
       if(useSettings){
         const view=await request<PublicSettingsView>(action(origin,'public-settings',{after}),origin)
+        readVersions(view)
         setHistory(old=>after&&old?{...view.history,items:appendCursorRows(old.items,view.history.items,row=>row.id)}:view.history)
       }else{
         const view=await request<ThemeView>(action(origin,'theme-view',{theme:id||null,after:id?null:after,history_after:id?after:null}),origin)
+        if(id)readVersions(view)
         if(id)setHistory(old=>after&&old?{...view.history,items:appendCursorRows(old.items,view.history.items,row=>row.id)}:view.history)
         else setThemes(old=>after&&old?{...view.themes,items:appendCursorRows(old.items,view.themes.items,row=>row.theme_id)}:view.themes)
       }
@@ -240,7 +253,7 @@ export default function SiteReuse(p:Props){
             {!themes.items.length?<p className="admin-muted">{t('reuse_no_themes')}</p>:<label>{t('theme_name')}<select className={inputClass} value={theme}
               onChange={e=>void load(source,false,e.target.value)}>
                 <option value="" disabled>{t('reuse_choose_theme')}</option>
-                {themes.items.map(row=><option key={row.theme_id} value={row.theme_id}>{row.name} · {row.theme_id}</option>)}
+                {themes.items.map((row,i)=><option key={row.theme_id} title={row.theme_id} value={row.theme_id}>{i+1} · {'\u2068'+row.name+'\u2069'}</option>)}
               </select></label>}
             {themes.next&&<button className={secondary} onClick={()=>void load(source,false,'',themes.next!)}>{t('tax_more')}</button>}
           </>}
@@ -248,8 +261,11 @@ export default function SiteReuse(p:Props){
             <label>{t('saved_revision')}<select className={inputClass} value={comparison||proposal?revision:'-'} onChange={e=>void review(source,e.target.value)}>
               <option disabled value="-">{t('select_revision')}</option>
               {settings&&<option value="">{t('settings_builtin')}</option>}
-              {history.items.map(item=><option key={item.id} value={item.id}>{item.created_at} · {item.id}</option>)}
+              {history.items.map((item,i)=><option key={item.id} title={item.id} value={item.id}>{[i+1,describeRevision(item.id),formattedDate(item.created_at,p.locale)].filter(Boolean).join(' · ')}</option>)}
             </select></label>
+            {(comparison||proposal)&&revision&&history.items.filter(item=>item.id===revision).map(item=>
+              <p key={item.id} className="text-sm"><bdi>{formattedDate(item.created_at,p.locale)}</bdi> {describeRevision(item.id)}</p>)}
+            {(comparison||proposal)&&revision&&<details className="text-sm admin-muted break-all"><summary>{t('details')}</summary>{!settings&&<p dir="ltr">{theme}</p>}<p dir="ltr">{revision}</p></details>}
             {history.next&&<button className={secondary} onClick={()=>void load(source,settings,theme,history.next!)}>{t('tax_more')}</button>}
           </>}
           {comparison&&<>

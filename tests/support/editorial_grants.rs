@@ -2,8 +2,8 @@
 //! Exercise the current distinct draft/read/media/publication capabilities
 //! through the existing real management routes, with a disposable member.
 use super::{
-    Application, B, CONTROL, MakesHttpRequests, Result, SITE_B, TestResponse, editorial_action,
-    page, props, workspace_identity,
+    Application, B, CONTROL, MakesHttpRequests, Result, SITE_B, TestResponse, action,
+    editorial_action, page, props, workspace_identity,
 };
 use serde_json::json;
 use uuid::Uuid;
@@ -20,6 +20,7 @@ pub(super) async fn run(
     assert_eq!(p["editorial_context"]["can_edit"], true);
     assert_eq!(p["editorial_context"]["can_read"], false);
     assert_eq!(p["editorial_context"]["can_media"], false);
+    assert_eq!(p["editorial_context"]["can_select_media"], false);
     assert_eq!(p["editorial_context"]["can_publish"], false);
     assert!(p.get("content_rows").is_none());
     let new = page(app, &format!("{B}?view=posts&new=1"), Some(member)).await;
@@ -123,8 +124,69 @@ pub(super) async fn run(
         .await
         .assert_status(403);
     edited["operation_id"] = json!(Uuid::new_v4().to_string());
-    let with_media = editorial_action(app, &target, control, "content-save", edited.clone()).await;
+    // Change the same live member's site grant through selected-site Control.
+    // A known source or previous interactive session never supplies permission.
+    let grant_url = format!("{target}&action=set-grants");
+    let grants = |allow| {
+        json!({
+            "account_id":props(member)["actor"]["id"],"administrator":false,
+            "content_read":false,"draft_edit":true,"theme_author":false,"media_select":allow
+        })
+    };
+    let ready_url = format!("{B}?action=media-ready-list");
+    app.get(ready_url.as_str())
+        .with_cookies_from(member)
+        .await
+        .assert_status(403);
+    let allowed = action(app, &grant_url, control, grants(true)).await;
+    assert_eq!(props(&allowed)["notice"], "grants_saved");
+    let writer = page(app, &format!("{B}?view=posts"), Some(member)).await;
+    let ctx = &props(&writer)["editorial_context"];
+    assert_eq!(ctx["can_select_media"], true);
+    for key in ["can_media", "can_publish", "can_read", "can_theme"] {
+        assert_eq!(ctx[key], false);
+    }
+    let ready = app.get(ready_url.as_str()).with_cookies_from(member).await;
+    ready.assert_ok();
+    assert!(
+        ready.json()["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|item| item["media_id"] == media && item["source_id"] == source)
+    );
+    app.get(format!(
+        "{B}?action=media-image&media={media}&source={source}"
+    ))
+    .with_cookies_from(member)
+    .await
+    .assert_ok();
+    for endpoint in [
+        "media-list",
+        "media-original",
+        "media-history",
+        "media-status",
+    ] {
+        app.get(format!(
+            "{B}?action={endpoint}&media={media}&source={source}"
+        ))
+        .with_cookies_from(member)
+        .await
+        .assert_status(403);
+    }
+    editorial_action(app, B, member, "media-upload", json!({}))
+        .await
+        .assert_status(403);
+    editorial_action(app,B,member,"publication-select",json!({"content_id":id,"revision_id":revision,"expected_intent":"0","expected_generation":null})).await.assert_status(403);
+    let with_media = editorial_action(app, B, member, "content-save", edited.clone()).await;
     with_media.assert_ok();
+    assert_eq!(with_media.json()["status"], "saved");
+    let revoked = action(app, &grant_url, control, grants(false)).await;
+    assert_eq!(props(&revoked)["notice"], "grants_saved");
+    app.get(ready_url.as_str())
+        .with_cookies_from(member)
+        .await
+        .assert_status(403);
     edited["operation_id"] = json!(Uuid::new_v4().to_string());
     edited["expected_head"] = with_media.json()["receipt"]["revision_id"].clone();
     edited["title"] = json!("Draft-only retained reference");
@@ -298,7 +360,7 @@ pub(super) async fn run(
             .any(|r| r["id"] == head)
     );
     println!(
-        "PASS: draft-only grants, exact own receipt, retained Media, explicit lock/stale token/replay, restored historical draft through owning save, exact history and no implicit publication"
+        "PASS: draft-only grants, exact own receipt, ready-image selection and revocation, retained Media, explicit lock/stale token/replay, restored historical draft through owning save, exact history and no implicit publication"
     );
     Ok(id.to_owned())
 }

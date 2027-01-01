@@ -198,21 +198,7 @@ pub(super) async fn project(
         retire(plan, path_at(&plan.binding, source))?;
     }
     // Only unchanged destinations of new rules need a retained lookup.
-    let mut retained = BTreeMap::new();
-    if !requested.is_empty() {
-        let paths = serde_json::to_value(requested)?;
-        let rows: Vec<Route> = db::query!(
-            plan.conn,
-            "SELECT r.route,r.owner_key,r.status,r.target
-            FROM jsonb_array_elements_text({paths}::jsonb) AS sites(path)
-            JOIN publication_routes r ON r.route=sites.path"
-        )
-        .select_as()
-        .await?;
-        for row in rows {
-            retained.insert(row.route.clone(), row);
-        }
-    }
+    let retained = retained_routes(plan.conn, requested).await?;
     for (rule, local, same) in changed {
         let artifact = match local {
             None => Artifact::Redirect(rule.target.clone()),
@@ -240,7 +226,98 @@ pub(super) async fn project(
     Ok(())
 }
 
+async fn retained_routes(
+    conn: &db::Connection,
+    requested: BTreeSet<String>,
+) -> Result<BTreeMap<String, Route>> {
+    let mut retained = BTreeMap::new();
+    if !requested.is_empty() {
+        let paths = serde_json::to_value(requested)?;
+        let rows: Vec<Route> = db::query!(
+            conn,
+            "SELECT r.route,r.owner_key,r.status,r.target
+            FROM jsonb_array_elements_text({paths}::jsonb) AS sites(path)
+            JOIN publication_routes r ON r.route=sites.path"
+        )
+        .select_as()
+        .await?;
+        for row in rows {
+            retained.insert(row.route.clone(), row);
+        }
+    }
+    Ok(retained)
+}
+
+#[derive(schemars::JsonSchema, Debug, Serialize)]
+#[serde(rename_all = "snake_case")]
+enum MenuTarget {
+    Home,
+    Published,
+    Missing,
+    Unchecked,
+}
+
+#[derive(schemars::JsonSchema, Debug, Serialize)]
+pub struct MenuCheck {
+    href: String,
+    status: MenuTarget,
+}
+
+/// Advisory only, against the recorded routes of this site. Never fetch a
+/// supplied URL or probe another mount. Newly queued pages may still change
+/// the result at publication, and the home page is generated on first apply.
+pub(in crate::publication) async fn menu_checks(
+    conn: &db::Connection,
+    site: Uuid,
+    binding: &Binding,
+    claims: &OriginClaims,
+    menus: &[settings::Menu],
+) -> Result<Vec<MenuCheck>> {
+    if menus.is_empty() {
+        return Ok(Vec::new());
+    }
+    let base = Url::parse(&format!("{}/", binding.address().trim_end_matches('/')))?;
+    let home = path_at(binding, "/");
+    let mut paths = BTreeMap::new();
+    let mut links: Vec<_> = menus.iter().flat_map(|m| &m.links).collect();
+    while let Some(link) = links.pop() {
+        links.extend(&link.children);
+        paths.entry(&link.href).or_insert_with(|| {
+            let url = base.join(&link.href).ok()?;
+            if url.origin() != base.origin() {
+                return None;
+            }
+            let path = exact(url.path()).ok()?;
+            verify_route(site, claims, &path).ok()?;
+            Some(path)
+        });
+    }
+    let routes = retained_routes(conn, paths.values().flatten().cloned().collect()).await?;
+    Ok(paths
+        .into_iter()
+        .map(|(href, path)| {
+            let status = match path {
+                None => MenuTarget::Unchecked,
+                Some(path) if path == home => MenuTarget::Home,
+                Some(path)
+                    if routes
+                        .get(&path)
+                        .is_some_and(|r| matches!(r.status.as_str(), "active" | "redirect")) =>
+                {
+                    MenuTarget::Published
+                }
+                Some(_) => MenuTarget::Missing,
+            };
+            MenuCheck {
+                href: href.clone(),
+                status,
+            }
+        })
+        .collect())
+}
+
 #[derive(schemars::JsonSchema, Serialize, Default)]
+#[schemars(transform = crate::schema::portable_integers)]
 pub(crate) struct Report {
     generation: String,
     pages_checked: usize,

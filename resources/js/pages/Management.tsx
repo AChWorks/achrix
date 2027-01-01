@@ -9,14 +9,14 @@ import {address,action,request,failureMessage,type Workspace} from '../workspace
 import {WorkspaceMemory,HistoryRestoration,CurrentHistoryView} from '../components/workspace-memory'
 import { Check, Activity, FolderTree, Tags, Eye, EyeOff, Plus, ChevronRight, ChevronDown, ExternalLink,  Globe, Images, LayoutDashboard, LogOut, Menu, Palette, Settings as SettingsIcon, Users, ListChecks, X, type LucideIcon } from 'lucide-react'
 import {Connections, ConsentPage, type ConnectionProps} from '../components/connections'
-import Sites, { type Site } from './Sites'
+import Sites, { clearSiteList, overviewUrl, type Site } from './Sites'
 import Overview, { type OverviewView } from './Overview'
 import Operations, { type OperationsView } from './Operations'
 import { translator, type Translate, type LanguageSource } from '../language'
 const Editorial = lazy(() => import('./Editorial'))
 const Taxonomy = lazy(() => import('./Taxonomy'))
 const Themes = lazy(() => import('./Themes'))
-type Grants = { administrator: boolean; content_read: boolean; draft_edit: boolean; theme_author: boolean }
+type Grants = { administrator: boolean; content_read: boolean; draft_edit: boolean; theme_author: boolean; media_select: boolean }
 type Account = { id: string; creation_id: string; epoch: string; credential_id: string | null; login: string | null; kind: 'local' | 'shared' | 'unlinked'; enabled: boolean; credential_enabled: boolean; grants: Grants }
 type Actor = { id: string; login: string; grants: Grants; kind: 'local' | 'shared' }
 type Identity = { id: string; login: string; enabled: boolean }
@@ -95,19 +95,35 @@ function Login({ p, t }: { p: Props; t: Translate }) {
     </div>
   </main>
 }
+const grantFields = [
+  {key:'administrator',label:'administrator',siteOnly:false},
+  {key:'content_read',label:'read_content',siteOnly:false},
+  {key:'draft_edit',label:'edit_drafts',siteOnly:false},
+  {key:'theme_author',label:'theme_author',siteOnly:true},
+  {key:'media_select',label:'daily_media_select',siteOnly:true},
+] as const
+
 function GrantFields({ prefix, value, change, t, disabled, site }: { prefix: string; value: Grants; change: (g: Grants) => void; t: Translate; disabled?: boolean; site: boolean }) {
   return <fieldset className="grid min-w-0 gap-2 sm:grid-cols-2" disabled={disabled}>
     <legend className="mb-1 text-sm font-medium">{t('permissions')}</legend>
-    {(['administrator','content_read','draft_edit','theme_author'] as const).filter(key=>site||key!=='theme_author').map((key) => <label className="flex items-center gap-2 text-sm" key={key} htmlFor={prefix + '-' + key}><input type="checkbox" id={prefix + '-' + key} className="size-4 shrink-0 accent-[var(--admin-brand)]" checked={key !== 'administrator' && value.administrator ? true : value[key]} disabled={key !== 'administrator' && value.administrator} onChange={(event) => change({...value, [key]:event.target.checked})} />{t(key === 'content_read' ? 'read_content' : key === 'draft_edit' ? 'edit_drafts' : key)}</label>)}
+    {grantFields.filter(field=>site||!field.siteOnly).map(({key,label})=>{
+      const inherited=key!=='administrator'&&value.administrator
+      return <label className="flex items-center gap-2 text-sm" key={key} htmlFor={prefix+'-'+key}>
+        <input type="checkbox" id={prefix+'-'+key} className="size-4 shrink-0 accent-[var(--admin-brand)]"
+          checked={inherited||value[key]} disabled={inherited} onChange={event=>change({...value,[key]:event.target.checked})}/>
+        {t(label)}
+      </label>
+    })}
   </fieldset>
 }
 function GrantSummary({ grants, t }: { grants: Grants; t: Translate }) {
-  const values = grants.administrator ? [t('administrator')] : [grants.content_read && t('read_content'), grants.draft_edit && t('edit_drafts'), grants.theme_author && t('theme_author')].filter(Boolean)
+  const values = grants.administrator ? [t('administrator')] : grantFields.filter(({key})=>grants[key]).map(({label})=>t(label))
   return <span>{values.join(' · ') || t('member')}</span>
 }
-const member: Grants = {administrator:false,content_read:true,draft_edit:false,theme_author:false}
+const member: Grants = {administrator:false,content_read:true,draft_edit:false,theme_author:false,media_select:false}
 function AccountEditor({ p, t, account, close }: { p: Props; t: Translate; account: Account; close: () => void }) {
-  const form = useForm({account_id: account.id, ...account.grants})
+  // Demotion requires an explicit choice to retain ready-image access.
+  const form = useForm({account_id: account.id, ...account.grants, media_select: !account.grants.administrator && account.grants.media_select})
   return <form className="space-y-3 rounded-lg bg-slate-50 p-4" onSubmit={(e) => {
     e.preventDefault()
     form.post(p.navigation.set_grants, { headers: headers(p), preserveScroll:true, onSuccess: (page) => { if (page.props.notice === 'grants_saved') close() } })
@@ -248,6 +264,7 @@ const intent = (d:CreationIntent):CreationIntent => ({
   content_read:d.administrator || d.content_read,
   draft_edit:d.administrator || d.draft_edit,
   theme_author:d.administrator || !!d.theme_author,
+  media_select:d.administrator || !!d.media_select,
 })
 const draft = (d:CreationIntent):CreationDraft => ({...d,password:'',password_confirmation:''})
 const creationId = (p:Props,kind:CreationKind) =>
@@ -273,7 +290,8 @@ function readPending(key:string):CreationIntent|null {
     const value=JSON.parse(sessionStorage.getItem(key)||'null')
     if(value&&typeof value.creation_id==='string'&&typeof value.login==='string'&&
       typeof value.shared_id==='string'&&typeof value.administrator==='boolean'&&
-      typeof value.content_read==='boolean'&&typeof value.draft_edit==='boolean'&&(value.theme_author===undefined||typeof value.theme_author==='boolean'))return intent(value)
+      typeof value.content_read==='boolean'&&typeof value.draft_edit==='boolean'&&(value.theme_author===undefined||typeof value.theme_author==='boolean')&&
+      (value.media_select===undefined||typeof value.media_select==='boolean'))return intent(value)
   } catch { /* Browser storage is best effort; the mounted document also retains the intent. */ }
   return null
 }
@@ -295,7 +313,7 @@ function retainedConflict(p:Props,kind:CreationKind,d:CreationIntent) {
   if(!row)return false
   return !row.enabled||!row.credential_enabled||
     row.grants.administrator!==d.administrator||row.grants.content_read!==d.content_read||
-    row.grants.draft_edit!==d.draft_edit||row.grants.theme_author!==d.theme_author||
+    row.grants.draft_edit!==d.draft_edit||row.grants.theme_author!==d.theme_author||row.grants.media_select!==d.media_select||
     (kind==='linked'?(row.kind!=='shared'||row.credential_id!==d.shared_id):
       (row.kind!=='local'||row.credential_id!==d.creation_id||row.login!==d.login))
 }
@@ -307,7 +325,7 @@ function useCreation(p:Props,kind:CreationKind) {
   const [processing,setProcessing]=useState(false)
   const [message,setMessage]=useState<string|null>(null)
   const active=useRef(false)
-  function change(values:Partial<CreationDraft>) {setData(d=>({...d,...values}))}
+  function change(values:Partial<CreationDraft>) {if(values.login!==undefined&&message==='daily_login_taken')setMessage(null);setData(d=>({...d,...values}))}
   function remember(value:CreationIntent) {
     savePending(key,value)
     setPending(value)
@@ -335,8 +353,8 @@ function useCreation(p:Props,kind:CreationKind) {
       (kind==='local'||Array.isArray(next.shared_identities))?next:null
   }
   function post(next:Props,operation:CreationIntent,recovery:boolean,secrets:{password:string;password_confirmation:string}) {
-    const {creation_id,login,shared_id,administrator,content_read,draft_edit,theme_author}=operation
-    const grants={administrator,content_read,draft_edit,theme_author}
+    const {creation_id,login,shared_id,administrator,content_read,draft_edit,theme_author,media_select}=operation
+    const grants={administrator,content_read,draft_edit,theme_author,media_select}
     const body=kind==='linked'?{creation_id,shared_id,...grants}:
       {creation_id,login,...secrets,...grants}
     router.post(creationUrl(next,kind),body,{
@@ -356,7 +374,12 @@ function useCreation(p:Props,kind:CreationKind) {
         } else if(!result.success) {
           // A known refusal of a retry does not resolve the earlier
           // uncertain outcome. Keep its exact identity for reconciliation.
-          if(!recovery)clear(operation)
+          if(!recovery){
+            clear(operation)
+            if(kind==='local'&&result.message==='creation_conflict'&&current.accounts?.some(a=>a.kind==='local'&&a.login===login)){
+              setMessage('daily_login_taken')
+            }
+          }
         } else setMessage('request_failed')
       },
       onError:()=>setMessage('request_failed'),
@@ -414,7 +437,7 @@ function useCreation(p:Props,kind:CreationKind) {
 function CreationFeedback({form,t,kind}:{form:ReturnType<typeof useCreation>;t:Translate;kind:CreationKind}) {
   if(form.processing)return <p role="status" className="admin-muted text-sm">{t('saving')}</p>
   return <>
-    {form.message&&form.message!=='request_failed'&&<p role="alert" className="text-sm text-red-900">{t(form.message)}</p>}
+    {form.message&&form.message!=='request_failed'&&form.message!=='daily_login_taken'&&<p role="alert" className="text-sm text-red-900">{t(form.message)}</p>}
     {form.pending&&<p role="status" className="admin-notice admin-notice-warning">{t('request_failed')}{kind!=='linked'&&' '+t('retry_password')}</p>}
   </>
 }
@@ -433,7 +456,8 @@ function CreateAccount({ p,t,shared=false }: { p:Props;t:Translate;shared?:boole
     {shared&&<p className="text-sm text-slate-600">{t('shared_identity_help')}</p>}
     <CreationFeedback form={form} t={t} kind={kind}/>
     <form className="space-y-4" onSubmit={form.submit}>
-      <Field id={prefix+'-login'} label={t('username')}><input className={inputClass} dir="auto" autoComplete="off" id={prefix+'-login'} required disabled={form.processing||!!form.pending} value={form.data.login} onChange={(e)=>form.change({login:e.target.value})}/></Field>
+      <Field id={prefix+'-login'} label={t('username')}><input className={inputClass} dir="auto" autoComplete="off" id={prefix+'-login'} aria-invalid={form.message==='daily_login_taken'} aria-describedby={form.message==='daily_login_taken'?prefix+'-taken':undefined} required disabled={form.processing||!!form.pending} value={form.data.login} onChange={(e)=>form.change({login:e.target.value})}/></Field>
+      {form.message==='daily_login_taken'&&<p id={prefix+'-taken'} role="alert" className="text-sm text-red-900">{t(form.message)}</p>}
       <div className="grid gap-4 md:grid-cols-2">
         <PasswordField id={prefix+'-password'} label={t('password')} value={form.data.password} change={(s)=>form.change({password:s})} t={t} autoComplete="new-password"/>
         <PasswordField id={prefix+'-confirm'} label={t('confirm_password')} value={form.data.password_confirmation} change={(s)=>form.change({password_confirmation:s})} t={t} autoComplete="new-password"/>
@@ -480,13 +504,18 @@ function Accounts({p,t}:{p:Props;t:Translate}) {
 }
 function SessionSettings({p,t}:{p:Props;t:Translate}) {
   const policy=p.policy!
+  function duration(minutes:number){
+    if(!Number.isSafeInteger(minutes)||minutes<1)return ''
+    const parts=[['day',Math.floor(minutes/1440)],['hour',Math.floor(minutes%1440/60)],['minute',minutes%60]] as const
+    return parts.filter(([,count])=>count>0).map(([unit,count])=>new Intl.NumberFormat(p.locale,{style:'unit',unit,unitDisplay:'long'}).format(count)).join(' ')
+  }
   const site=p.target_kind==='site'
   const form=useForm({minutes:String(policy.effective_minutes),inherit:site&&policy.override_minutes===null})
   useEffect(()=>{form.setData({minutes:String(policy.effective_minutes),inherit:site&&policy.override_minutes===null})},[policy.effective_minutes,policy.override_minutes,site])
   return <section className="admin-card-pad space-y-4">
     <h2 className="text-lg font-semibold">{t('settings_sessions')}</h2>
     <p className="admin-notice">{t('session_immediate')}</p>
-    <dl className="grid gap-2 rounded-lg bg-slate-50 p-4 text-sm"><div className="flex flex-wrap justify-between gap-2"><dt>{t('effective_idle')}</dt><dd className="font-medium">{new Intl.NumberFormat(p.locale).format(policy.effective_minutes)}</dd></div>{site&&<div className="flex flex-wrap justify-between gap-2"><dt>{t('default_idle')}</dt><dd>{new Intl.NumberFormat(p.locale).format(policy.default_minutes)}</dd></div>}</dl>
+    <dl className="grid gap-2 rounded-lg bg-slate-50 p-4 text-sm"><div className="flex flex-wrap justify-between gap-2"><dt>{t('effective_idle')}</dt><dd className="font-medium"><bdi>{new Intl.NumberFormat(p.locale).format(policy.effective_minutes)}</bdi> · {duration(policy.effective_minutes)}</dd></div>{site&&<div className="flex flex-wrap justify-between gap-2"><dt>{t('default_idle')}</dt><dd><bdi>{new Intl.NumberFormat(p.locale).format(policy.default_minutes)}</bdi> · {duration(policy.default_minutes)}</dd></div>}</dl>
     <p className="text-sm text-slate-600">{t('settings_help')}</p>
     <form className="space-y-4" onSubmit={(e)=>{
       e.preventDefault()
@@ -495,6 +524,7 @@ function SessionSettings({p,t}:{p:Props;t:Translate}) {
     }}>
       <label className="flex items-center gap-2 text-sm"><input type="checkbox" className="size-4 shrink-0 accent-[var(--admin-brand)]" checked={form.data.inherit} onChange={(e)=>form.setData('inherit',e.target.checked)}/>{t(site?'inherit':'restore_default')}</label>
       {!form.data.inherit&&<Field id="session-minutes" label={t('session_idle')}><input className={inputClass} id="session-minutes" type="number" inputMode="numeric" min={1} step={1} required value={form.data.minutes} onChange={(e)=>form.setData('minutes',e.target.value)}/></Field>}
+      {!form.data.inherit&&<output className="block text-sm admin-muted" htmlFor="session-minutes">{duration(Number(form.data.minutes))}</output>}
       <button className={primary} disabled={form.processing}>{t(form.processing?'saving':'save')}</button>
     </form>
   </section>
@@ -586,7 +616,7 @@ function SiteSwitcher({p,t,mobile,events}:{p:Props;t:Translate;mobile:boolean;ev
     {open&&<div id={id} className="admin-destinations" role="group" aria-label={t('switch_site')}>
       {control?sites.map(site=>site.id===active?
         <div key={site.id} aria-current="true">{item(site.id,site.public_address,true)}</div>:
-        <Link key={site.id} {...events} onClick={()=>setOpen(false)} href={site.manage_url}>{item(site.id,site.public_address,false)}</Link>):
+        <Link key={site.id} {...events} onClick={()=>setOpen(false)} href={overviewUrl(site)}>{item(site.id,site.public_address,false)}</Link>):
         <>
           <div aria-current="true">{item(active!,p.address,true)}</div>
           {shared.map(site=><form key={site.id} method="post" action={p.navigation.switch_begin}>
@@ -782,6 +812,7 @@ function Shell({p,t,children}:{p:Props;t:Translate;children:ReactNode}) {
   </div></AvatarContext.Provider>
 }
 function Management(p:Props) {
+  useEffect(()=>{if(!p.actor||p.screen==='login'||p.screen==='switching')clearSiteList()},[p.actor,p.screen])
   const query=new URL(usePage().url,window.location.origin).searchParams
   const t=useMemo(()=>translator(p.language_sources),[p.language_sources])
   if(p.screen==='switching')return <Switching p={p} t={t}/>
@@ -794,7 +825,7 @@ function Management(p:Props) {
   return <>
     <Head title={t(p.screen)+' · AChrix'}/>
     {p.screen==='overview'&&p.scope==='control'&&!ctx&&!actor.grants.administrator&&<p className="admin-notice">{t('control_limited')}</p>}
-    {p.screen==='overview'&&ctx&&p.overview&&<CurrentHistoryView t={t}><Overview ctx={ctx} value={p.overview} locale={p.locale} t={t}/></CurrentHistoryView>}
+    {p.screen==='overview'&&ctx&&p.overview&&<CurrentHistoryView t={t}><Overview ctx={ctx} value={p.overview} schedules={p.post_schedules} locale={p.locale} t={t}/></CurrentHistoryView>}
     {p.screen==='overview'&&p.can_associate&&<AssociateAccount p={p} t={t}/>}
     {p.screen==='overview'&&<details className={panel}><summary className="cursor-pointer font-medium">{t('account')}</summary><div className="mt-3 space-y-2"><MyAvatar t={t} large/><p className="text-sm text-slate-600">{t('signed_in_as')}</p><p className="text-lg font-semibold"><bdi className="whitespace-pre-wrap break-all">{actor.login}</bdi></p><p className="text-sm text-slate-600">{t('account_id')} <bdi>{actor.id}</bdi> · {t(actor.kind)}</p><GrantSummary grants={actor.grants} t={t}/></div></details>}
     {p.screen==='sites'&&<Sites key={p.address+':'+p.actor?.id} p={p} t={t}/>}
@@ -802,9 +833,9 @@ function Management(p:Props) {
     {p.screen==='operations'&&p.operations&&ctx&&<Operations key={[p.operations.site,ctx.actor_key].join(':')} ctx={ctx} value={p.operations} t={t} back={p.navigation.settings} publication={editorialUrl('publication')} />}
     {p.screen==='settings'&&(ctx&&p.public_settings?
       <Suspense fallback={<Loading t={t}/>}>
-        <Editorial key={[ctx.site,ctx.actor_key,'settings'].join(':')} p={p} t={t} sessions={p.policy&&<SessionSettings p={p} t={t}/>}/>
+        <Editorial key={[ctx.site,ctx.actor_key,'settings'].join(':')} p={p} t={t} sessions={p.policy&&<SessionSettings p={p} t={t}/>} connections={(p.integration_settings||p.connections)&&<Connections key={target} p={p} t={t}/>}/>
       </Suspense>:p.policy&&<div className="admin-card"><SessionSettings key={target} p={p} t={t}/></div>)}
-    {(p.integration_settings||p.connections)&&<Connections key={target} p={p} t={t}/>}
+    {!(p.screen==='settings'&&ctx&&p.public_settings)&&(p.integration_settings||p.connections)&&<Connections key={target} p={p} t={t}/>}
     {p.screen==='settings'&&ctx&&actor.grants.administrator&&<div className="admin-editor-actions">
       <p className="admin-muted text-sm">{t('operations_intro')}</p>
       <Link href={editorialUrl('operations')} className={secondary}><Activity size={17} aria-hidden="true"/>{t('operations_open')}</Link>
@@ -813,7 +844,9 @@ function Management(p:Props) {
       <Suspense fallback={<Loading t={t}/>}><Taxonomy key={JSON.stringify([ctx.site,ctx.actor_key,p.screen])} ctx={ctx} locale={p.locale} t={t} kind={p.screen==='tags'?'tag':'category'}/></Suspense>
     </CurrentHistoryView>}
     {ctx&&p.screen==='themes'&&p.theme_view&&<Suspense fallback={<Loading t={t}/>}><Themes key={JSON.stringify([ctx.site,ctx.actor_key])} p={p} t={t}/></Suspense>}
-    {ctx&&[...contentViews,'media','publication'].includes(p.screen)&&<Suspense fallback={<Loading t={t}/>}><Editorial key={[ctx.site,ctx.actor_key,p.screen,p.open_revision?.content_id,query.get('revision'),p.new_content_id?'new':''].join(':')} p={p} t={t}/></Suspense>}
+    {/* The first confirmed save adopts its content URL in place. Keep the
+        editor mounted during locale visits, including that first saved entry. */}
+    {ctx&&[...contentViews,'media','publication'].includes(p.screen)&&<Suspense fallback={<Loading t={t}/>}><Editorial key={[ctx.site,ctx.actor_key,p.screen,query.get('revision'),p.open_revision||p.new_content_id?'editor':''].join(':')} p={p} t={t}/></Suspense>}
   </>
 }
 // Inertia's persistent layout keeps only the shell across ordinary visits.

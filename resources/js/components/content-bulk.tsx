@@ -6,7 +6,7 @@ import {action,address,failureMessage,known,request,type Workspace} from '../wor
 import {secondary} from './admin'
 import {useAlive,useLeaveGuard} from './admin-hooks'
 
-type Row={id:string;title:string;head_revision:string;trashed:boolean}
+type Row={id:string;title:string;head_revision:string;trashed:boolean;active_revision:string|null;intended_revision:string|null}
 type Action='trash'|'restore'|'duplicate'
 type Selection={operation_id:string;content_id:string;expected_head:string}
 type Receipt={action:string;operation_id:string;content_id:string;revision_id:string;source_content_id:string|null;source_revision_id:string|null}
@@ -32,7 +32,7 @@ function matches({kind,item}:Entry,r:Receipt){
       r.content_id===item.content_id&&r.revision_id===item.expected_head)
 }
 
-export function useContentBulk(ctx:Workspace,view:string,rows:Row[],t:Translate){
+export function useContentBulk(ctx:Workspace,view:string,rows:Row[],t:Translate,filters:Record<string,string>,schedules?:Record<string,unknown>){
   const key=JSON.stringify(['achrix.bulk',ctx.site,ctx.actor_key,view])
   const enabled=ctx.can_edit&&ctx.can_read
   const alive=useAlive(),sending=useRef(false)
@@ -43,6 +43,13 @@ export function useContentBulk(ctx:Workspace,view:string,rows:Row[],t:Translate)
   const uncertain=results.filter(e=>e.status==='unconfirmed')
   useLeaveGuard(busy||uncertain.length>0,t)
   useEffect(()=>{setSelected(previous=>previous.length?[]:previous)},[rows])
+  const scope=JSON.stringify(filters)
+  useEffect(()=>{
+    // Receipts from a different search are no longer relevant. Exact
+    // unresolved operations must survive both filtering and reloading.
+    setResults(previous=>previous.some(e=>e.status!=='unconfirmed')?previous.filter(e=>e.status==='unconfirmed'):previous)
+    setMessage('')
+  },[scope])
   // A refresh must never silently retarget a prior selection to a newer head.
   const checked=selected.filter(row=>rows.includes(row))
   const all=checked.length>0&&checked.length===rows.length
@@ -105,6 +112,13 @@ export function useContentBulk(ctx:Workspace,view:string,rows:Row[],t:Translate)
       aria-label={t('bulk_select',{title:row.title})}
       onChange={e=>setSelected(e.target.checked?[...checked,row]:checked.filter(r=>r!==row))}/>
   }
+  // The server rechecks every head and guard. Show known blockers now,
+  // keeping eligible items and other actions usable in mixed selections.
+  const warnings=[
+    ['bulk_active',checked.filter(row=>row.active_revision).length],
+    ['bulk_queued',checked.filter(row=>!row.active_revision&&row.intended_revision).length],
+    ['bulk_scheduled',checked.filter(row=>schedules?.[row.id]).length],
+  ] as const
   const toolbar=enabled&&<>
     {!!checked.length&&<div className="admin-actions admin-card-pad">
       <span className="text-sm">{t('bulk_count',{count:checked.length})}</span>
@@ -112,6 +126,9 @@ export function useContentBulk(ctx:Workspace,view:string,rows:Row[],t:Translate)
       {checked[0].trashed
         ?<button type="button" className={secondary} disabled={busy} onClick={()=>submit('restore')}>{t('bulk_restore')}</button>
         :<button type="button" className={secondary} disabled={busy} onClick={()=>submit('trash')}>{t('bulk_trash')}</button>}
+      {!checked[0].trashed&&warnings.some(([,count])=>count>0)&&<div role="status" className="admin-notice admin-notice-warning w-full text-sm">
+        {warnings.map(([reason,count])=>count>0&&<p key={reason}>{t('daily_editor_trash_warning',{count})} {t(reason)}</p>)}
+      </div>}
     </div>}
     {!!results.length&&<section className="admin-card-pad space-y-2 text-sm" aria-label={t('bulk_results')} aria-live="polite">
       <div className="admin-actions">
@@ -126,7 +143,8 @@ export function useContentBulk(ctx:Workspace,view:string,rows:Row[],t:Translate)
         const content=receipt?.content_id||item.content_id
         return <li className="py-2 space-y-1" key={item.operation_id}>
           <div className="flex flex-wrap items-center gap-2">
-            <Link className="admin-text-link break-all" href={address(ctx,{view,content})}><bdi>{title||item.content_id}</bdi></Link>
+            <Link className="admin-text-link break-all" href={address(ctx,{view,...filters,content})}>
+              {kind==='duplicate'&&receipt&&<>{t('daily_editor_edit_copy')} · </>}<bdi>{title||item.content_id}</bdi></Link>
             <span>{t(receipt?'bulk_done_'+kind:busy&&status==='unconfirmed'?'bulk_busy':'bulk_'+status)}</span>
             {status==='unconfirmed'&&!busy&&<>
               <button type="button" className={secondary} onClick={()=>void send([entry],true,true)}>{t('inspect_receipt')}</button>

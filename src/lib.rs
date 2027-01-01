@@ -9,6 +9,7 @@ mod integrations;
 pub mod lifecycle;
 mod outbound;
 mod schedule;
+mod schema;
 mod search;
 pub mod sessions;
 pub mod sites;

@@ -187,8 +187,8 @@ export default function Operations({value:v,t,back,publication,ctx}:{value:Opera
             <Fact label={t('operations_management')} value={<Status>{t('operations_responding')}</Status>}/>
             <Fact label={t('operations_database')} value={<Status tone={v.database_ready?'success':'warning'}>{t(v.database_ready?'operations_verified':'operations_unknown')}</Status>}/>
             <Fact label={t('operations_host_state')} value={
-              <Status tone={!service?'warning':service==='failed'?'danger':service==='active'?'success':'neutral'}>
-                {service?t('operations_service_'+service):t('operations_unknown')}
+              <Status tone={!v.host&&!v.host_unavailable?'neutral':!service?'warning':service==='failed'?'danger':service==='active'?'success':'neutral'}>
+                {service?t('operations_service_'+service):t(v.host_unavailable||v.host?'operations_unknown':'daily_host_off')}
               </Status>}/>
             <Fact label={t('publication')} value={
               <Status tone={v.publication_state==='confirmed'?'success':v.publication_state==='unpublished'?'neutral':'warning'}>
@@ -210,21 +210,22 @@ export default function Operations({value:v,t,back,publication,ctx}:{value:Opera
               {v.prepared_operation&&<Fact label={t('operations_receipt')} value={v.prepared_operation} technical/>}
             </dl>
           </details>
+          {ctx.can_publish&&<div className="flex flex-wrap items-center justify-between gap-2"><h3>{t('publication')}</h3><Link href={publication} className={recovery?primary:'admin-text-link text-sm'}>{t('operations_publication_open')}</Link></div>}
           <Link href={back} className="admin-text-link text-sm">{t('operations_back')}</Link>
         </div>
       </section>
       <Section title={t('operations_host_tasks')}>
         <div className="admin-card-pad space-y-4">
-          {ctx.can_publish&&<div className="flex flex-wrap items-center justify-between gap-2"><h3>{t('publication')}</h3><Link href={publication} className={recovery?primary:'admin-text-link text-sm'}>{t('operations_publication_open')}</Link></div>}
           {v.host?<HostMaintenance key={pendingKey(v.host,ctx)} host={v.host} ctx={ctx} t={t} refresh={refresh}/>:<>
-            <Status tone={v.host_unavailable?'warning':'neutral'}>{t(v.host_unavailable?'operations_unknown':'not_available')}</Status>
+            <Status tone={v.host_unavailable?'warning':'neutral'}>{t(v.host_unavailable?'operations_unknown':'daily_host_off')}</Status>
             <p className="admin-muted text-sm">{t(v.host_unavailable?'operations_host_unavailable':'operations_host_note')}</p>
+            <details><summary className="cursor-pointer text-sm font-medium">{t('details')}</summary>
             <div className="divide-y divide-slate-200">
               {['update','backup','transfer'].map(task=><div key={task} className="py-3">
                 <h3 className="text-sm font-semibold">{t('operations_'+task)}</h3>
                 <p className="admin-muted mt-1 text-sm">{t('operations_'+task+'_help')}</p>
               </div>)}
-            </div>
+            </div></details>
           </>}
         </div>
       </Section>

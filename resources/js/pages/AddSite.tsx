@@ -178,6 +178,16 @@ export function AddSite(props:Props) {
       </div>:
         <form id="site-add" className="space-y-3" onSubmit={event=>{event.preventDefault();void check()}}>
           <fieldset disabled={busy} className="min-w-0 space-y-3">
+            {options===null?<p role="status">{t('operations_refreshing')}</p>:Array.isArray(options)?
+              <label>{t('site_add_placement')}<select required className={inputClass} value={target?.site_id??''}
+                onChange={event=>setSelected(event.target.value)}>
+                <option value="">{t('site_add_select')}</option>
+                {targets.map((row,index)=><option key={row.site_id} value={row.site_id}>
+                  {index+1} · {t('site_add_data')} {t('site_add_'+row.data_placement)} / {t('site_add_media')} {t('site_add_'+row.media_placement)}
+                </option>)}
+              </select></label>:
+              <p role="alert" className="admin-notice admin-notice-warning">{t(options)}</p>}
+            {target&&<details><summary className="cursor-pointer text-sm">{t('details')} · {t(target.publication?'site_add_configured':'site_add_unconfigured')}</summary><dl className="space-y-2 rounded-lg bg-slate-50 p-3 text-sm [overflow-wrap:anywhere]"><Placement target={target} t={t}/></dl></details>}
             <label>{t('inventory_public')}<input required autoFocus type="url" className={inputClass} dir="ltr" placeholder="https://example.org/blog"
               value={url} onChange={event=>setUrl(event.target.value)}/></label>
             <label>{t('management_address')}<input required type="url" className={inputClass} dir="ltr"
@@ -185,16 +195,6 @@ export function AddSite(props:Props) {
             <label>{t('site_add_preview_optional')}<input type="url" className={inputClass} dir="ltr" placeholder="https://preview.example.org"
               value={preview} onChange={event=>setPreview(event.target.value)}/></label>
             <p className="admin-muted text-sm">{t('site_add_help')}</p>
-            {options===null?<p role="status">{t('operations_refreshing')}</p>:Array.isArray(options)?
-              <label>{t('site_add_placement')}<select required className={inputClass} value={target?.site_id??''}
-                onChange={event=>setSelected(event.target.value)}>
-                <option value="">{t('site_add_select')}</option>
-                {targets.map(row=><option key={row.site_id} value={row.site_id}>
-                  {t('site_add_data')} · {t('site_add_'+row.data_placement)} / {t('site_add_media')} · {t('site_add_'+row.media_placement)} · {row.site_id}
-                </option>)}
-              </select></label>:
-              <p role="alert" className="admin-notice admin-notice-warning">{t(options)}</p>}
-            {target&&<dl className="space-y-2 rounded-lg bg-slate-50 p-3 text-sm [overflow-wrap:anywhere]"><Placement target={target} t={t}/></dl>}
           </fieldset>
         </form>}
       {error&&<p ref={notice} tabIndex={-1} role="alert" className="admin-notice admin-notice-warning">{t(error)}</p>}

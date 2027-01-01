@@ -212,24 +212,32 @@ impl Apply {
         let reservation = control
             .transaction(async |_, tx| {
                 authorize(actor).await?;
-                let lease = lifecycle::site_lease(site, true)
-                    .map_err(|_| laravel::abort_with(503, "site_maintenance_active"))?;
+                // Concurrent readers must not hide a superseded review. Under a
+                // shared lease we can reject stale input but never admit a write.
+                let busy = |_| laravel::abort_with(503, "site_maintenance_active");
+                let (lease, exclusive) = match lifecycle::site_lease(site, true) {
+                    Ok(lease) => (lease, true),
+                    Err(_) => (lifecycle::site_lease(site, false).map_err(busy)?, false),
+                };
                 catalog::ensure_no_pending_move(site).await?;
                 let observed = observe(site, enabled).await?;
                 let current = &observed.plan.site;
-                if current.pending_enabled.is_none()
+                let replay = current.pending_enabled.is_none()
                     && current.enabled == enabled
-                    && observed.state.receipt.as_ref() == Some(digest)
-                {
+                    && observed.state.receipt.as_ref() == Some(digest);
+                if !replay && observed.plan.review_digest != *digest {
+                    return Err(conflict());
+                }
+                if !exclusive {
+                    return Err(laravel::abort_with(503, "site_maintenance_active"));
+                }
+                if replay {
                     if let Some(tree) = &observed.tree {
                         tree.check_availability(enabled, None)?;
                     }
                     return Ok(None);
                 }
                 observed.check()?;
-                if observed.plan.review_digest != *digest {
-                    return Err(conflict());
-                }
                 if current.pending_enabled.is_none() {
                     let root = &observed.root;
                     db::query!(
