@@ -182,12 +182,18 @@ pub(super) async fn register(
         || onboarding::restore_targets()?.contains(&site)
         || topology.pool_placement(topology.site_data_pool(site)?)? != PoolPlacement::Shared
         || topology.media_pool(pool)?.placement != PoolPlacement::Shared
-        || preview.is_some()
         || (current.revision() == review.after && !sites.iter().any(|s| s.id == site.to_string()))
     {
         return Err(changed());
     }
-    catalog::validate_domain_claim(topology, &site.to_string(), public, management, &sites)?;
+    catalog::validate_domain_claim(
+        topology,
+        &site.to_string(),
+        public,
+        management,
+        preview,
+        &sites,
+    )?;
     for owner in &mut sites {
         owner.enabled = true;
     }
@@ -198,7 +204,7 @@ pub(super) async fn register(
             &site.to_string(),
             public,
             management,
-            None,
+            preview,
             &sites,
         );
     }
@@ -212,7 +218,7 @@ pub(super) async fn register(
         &site.to_string(),
         public,
         management,
-        None,
+        preview,
         catalog::Registration::ManagedDomain,
     )
     .await?;

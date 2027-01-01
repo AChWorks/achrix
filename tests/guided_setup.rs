@@ -16,7 +16,8 @@ use std::path::PathBuf;
 
 const SITE: &str = "20000000-0000-4000-8000-000000000002";
 const RESUME_SITE: &str = "20000000-0000-4000-8000-000000000003";
-const PUBLIC: &str = "https://guided.example.test/";
+const PUBLIC: &str = "https://first.guided.example.test/";
+const PREVIEW: &str = "https://preview.guided.example.test";
 const MANAGEMENT: &str = "https://manage.guided.example.test/admin";
 const LOGIN: &str = "guided-owner";
 const PASSWORD: &str = "synthetic-guided-password";
@@ -175,7 +176,7 @@ async fn postgres_guided_setup() -> Result<()> {
     assert!(regular().boot().await.is_err());
     assert_empty(&app).await?;
     let plan = |confirm| {
-        app.command("achrix:setup")
+        app.command(&format!("achrix:setup --preview-origin {PREVIEW}"))
             .expects_question("Website URL (HTTP or HTTPS)", PUBLIC)
             .expects_question("Management URL (HTTP or HTTPS)", MANAGEMENT)
             .expects_question("Administrator username", LOGIN)
@@ -204,6 +205,13 @@ async fn postgres_guided_setup() -> Result<()> {
     .await
     .assert_successful()
     .assert_error_output_contains("Cancelled");
+    assert_empty(&app).await?;
+    app.command(&format!("achrix:setup --public-url {PUBLIC} --management-url {MANAGEMENT} --preview-origin {PREVIEW}"))
+        .expects_question("Administrator username", LOGIN)
+        .expects_password("Administrator password", PASSWORD)
+        .expects_password("Confirm password", PASSWORD)
+        .expects_confirmation("Apply this setup plan?", false)
+        .await.assert_successful().assert_error_output_contains(&format!("Theme preview: {PREVIEW}"));
     assert_empty(&app).await?;
     // A failed child can echo a physical connection key even in ordinary setup.
     #[cfg(unix)]
@@ -257,7 +265,23 @@ async fn postgres_guided_setup() -> Result<()> {
     let serving = regular();
     serving.boot().await?;
     let original = retained(&serving, 1).await?;
+    serving
+        .scope(async || {
+            let preview = db::connection("control")?
+                .query("SELECT preview_origin FROM sites")
+                .scalar::<String>()
+                .await?;
+            assert_eq!(preview.as_deref(), Some(PREVIEW));
+            Ok::<_, laravel::Error>(())
+        })
+        .await?;
     verify_login(&serving).await;
+    guided("GUIDED_TOPOLOGY_FILE")
+        .command("achrix:setup --preview-origin https://other.example.test")
+        .await
+        .assert_failed()
+        .assert_error_output_contains("Site binding changed since review");
+    assert_eq!(retained(&regular(), 1).await?, original);
     // Reentry must not ask for bindings or the retained administrator.
     // The scripted prompt API fails if any additional question is asked.
     guided("GUIDED_TOPOLOGY_FILE")

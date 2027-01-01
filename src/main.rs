@@ -94,10 +94,19 @@ fn run() -> Result<ExitCode> {
         println!("AChrix {}", env!("CARGO_PKG_VERSION"));
         return Ok(ExitCode::SUCCESS);
     }
-    if let [flag, public, management] = args.as_slice()
+    if let [flag, public, management, extra @ ..] = args.as_slice()
         && flag == "--validate-install-bindings"
     {
-        let preview = app::sites::binding::installation_preview(public, management)?;
+        if extra.len() > 1 {
+            return Err(Error::msg(
+                "Expected website, management and optional preview origin",
+            ));
+        }
+        let preview = app::sites::binding::installation_preview(
+            public,
+            management,
+            extra.first().map(String::as_str),
+        )?;
         println!("{}", serde_json::to_string(&preview)?);
         return Ok(ExitCode::SUCCESS);
     }
