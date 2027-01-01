@@ -6,6 +6,7 @@ use scraper::{Html, Selector};
 use serde::Serialize;
 
 #[derive(JsonSchema, Serialize)]
+#[schemars(transform = crate::schema::portable_integers)]
 pub(crate) struct Checks {
     language: String,
     direction: String,
