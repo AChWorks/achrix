@@ -1744,6 +1744,16 @@ async function checkEditorialRoles(context,address,editorial,users) {
         }finally{await roleContext.close();}
     }
     await withRole(users.reader,async(page,link)=>{
+        check(await page.evaluate(async address=>{
+            const url=new URL(address);
+            url.searchParams.set("view","overview");
+            const response=await fetch(url);
+            const doc=new DOMParser().parseFromString(await response.text(),"text/html");
+            const data=doc.querySelector('script[type="application/json"]')?.textContent||doc.querySelector('#app').dataset.page;
+            const {props}=JSON.parse(data);
+            return response.ok&&props.screen==="overview"&&props.editorial_context.can_read&&
+                !props.editorial_context.can_publish&&!Object.hasOwn(props,"post_schedules");
+        },address),"A reader receives no schedule data");
         await link("Posts").click();
         await page.getByRole("link",{name:"Browser editorial fixture",exact:true}).waitFor();
         check(await link("New post").count()===0,"Reader must not gain draft creation");

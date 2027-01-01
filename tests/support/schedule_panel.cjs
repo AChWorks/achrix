@@ -68,10 +68,14 @@ module.exports=async function panel({page,base,selected,network,button,admin}){
   await click('Close')
   await page.reload()
   assert.equal(await page.locator('#titleinput').inputValue(),title)
+  await go('overview')
+  const recent=page.locator('.admin-recent-table tr').filter({hasText:title})
+  await recent.getByText('Scheduled',{exact:true}).waitFor()
+  const overviewTime=await recent.locator('time[datetime]').filter({hasText:zone}).innerText()
   await go('posts&search='+encodeURIComponent(title)+'&status=draft')
   const scheduledRow=page.locator('.admin-content-table tr').filter({hasText:title})
   await scheduledRow.getByText('Scheduled',{exact:true}).waitFor()
-  await scheduledRow.getByText(zone,{exact:false}).waitFor()
+  assert.equal(await scheduledRow.getByText(zone,{exact:false}).innerText(),overviewTime)
   await scheduledRow.getByRole('checkbox').check()
   await page.getByText(/Cancel the schedule before moving/).waitFor()
   await scheduledRow.getByRole('checkbox').uncheck()
@@ -120,10 +124,16 @@ module.exports=async function panel({page,base,selected,network,button,admin}){
   assert.equal(cancel.schedule_id,latest.schedule_id)
   assert.equal(cancel.state,'cancelled')
   await click('Scheduled posts')
+  const calendar=page.locator('section').filter({has:page.locator('input[type=month]')}).last()
+  await calendar.getByText('No posts scheduled this month.',{exact:true}).waitFor()
   await changeZone(originalZone)
   await click('Close')
+  await calendar.getByText(originalZone,{exact:true}).waitFor()
   await page.getByText('No posts scheduled this month.',{exact:true}).waitFor()
   assert.equal(await entry.count(),0)
+  await go('overview')
+  await recent.waitFor()
+  assert.equal(await recent.getByText('Scheduled',{exact:true}).count(),0)
 
   await go('posts&content='+content_id)
   await page.getByLabel('Summary',{exact:true}).fill('Saved before lost response')
@@ -236,7 +246,45 @@ module.exports=async function panel({page,base,selected,network,button,admin}){
   await warning.waitFor()
   const unchanged=await admin('publication-review')
   assert.equal(unchanged.active_generation,previous.active_generation)
+  // Lose the batch refusal after the server processed it. Only an
+  // acknowledged receipt can settle an earlier unknown outcome.
+  await page.reload()
+  await page.locator('.admin-publication-status .admin-primary').click()
+  const apply=actionIs('publication-apply')
+  let batch,refusal
+  const lose=async route=>{
+    batch=route.request().postDataJSON().draft_json
+    refusal=(await route.fetch()).status()
+    await route.abort()
+  }
+  await page.route(apply,lose)
+  const retry=button('Retry exact request')
+  try{
+    await dialog.locator('.admin-primary').click()
+    await page.getByText(/Publication state is unresolved/).first().waitFor()
+    assert.equal(refusal,409)
+    assert.ok(await retry.isEnabled())
+  }finally{await page.unroute(apply,lose)}
+  const replay=async status=>{
+    const sent=page.waitForRequest(r=>apply(new URL(r.url())))
+    const reply=await submit('publication-apply',()=>retry.click(),status)
+    assert.equal((await sent).postDataJSON().draft_json,batch)
+    return reply
+  }
+  for(const status of [403,409]){
+    const reject=route=>route.fulfill({status,json:{message:'unrelated'}})
+    await page.route(apply,reject)
+    try{await replay(status)}finally{await page.unroute(apply,reject)}
+    await page.getByText(/Publication state is unresolved/).first().waitFor()
+    assert.equal(await warning.count(),0)
+  }
+  assert.equal((await replay(409)).message,'publication_route_already_owned')
+  await page.getByText(/original publication result is still unconfirmed/).waitFor()
+  await warning.waitFor()
+  assert.equal((await admin('publication-review')).active_generation,previous.active_generation)
   await select(null,unchanged)
+  assert.equal((await replay(200)).state,'not_started')
+  await retry.waitFor({state:'detached'})
   await page.goto(canonical)
   await path.fill('راهنما')
   await page.locator('#titleinput').evaluate(el=>{window.savedTitleInput=el})

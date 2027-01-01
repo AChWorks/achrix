@@ -48,8 +48,28 @@ fn observation<T>(site: Uuid, operation: &str, result: Result<T>) -> Result<Opti
     }
 }
 
-pub(super) async fn view(actor: &Principal, site: Uuid) -> Result<Overview> {
-    projection(actor, site, true).await
+pub(super) async fn view(
+    actor: &Principal,
+    site: Uuid,
+    mut page: laravel::inertia::Page,
+) -> Result<laravel::inertia::Page> {
+    let overview = projection(actor, site, true).await?;
+    // Keep schedule details in the authorized panel, outside delegated overview responses.
+    if actor.grants().administrator
+        && let Some(Some(inventory)) = &overview.content
+        && inventory
+            .recent
+            .iter()
+            .any(|row| row.kind == content::Kind::Post.as_str())
+        && let Some(schedules) = observation(
+            site,
+            "recent schedules",
+            crate::schedule::post_statuses(actor, site, &inventory.recent).await,
+        )?
+    {
+        page = page.with("post_schedules", schedules);
+    }
+    Ok(page.with("overview", overview))
 }
 pub(super) async fn projection(
     actor: &Principal,

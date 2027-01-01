@@ -7,7 +7,8 @@ import {SeoDetails,type Seo} from '../components/seo-details'
 import {Diagnostics,RedirectList,RoutingFields,type RoutingSettings} from '../components/public-routing'
 import {ImageSettings} from '../components/image-settings'
 import {MenuEditor,MenuList,type Menu} from '../components/navigation'
-import {PostSchedule,PublicationLink,ScheduleStatus,type PostStatus} from '../components/post-schedule'
+import {PostSchedule,PublicationLink} from '../components/post-schedule'
+import {ScheduledRevision,type PostStatus} from '../components/schedule-status'
 import {PostTerms,AssignmentSummary} from '../components/post-terms'
 import {sameAssignments,type Assignment} from '../components/term-selection'
 import {type ContentKind, contentForView} from '../components/content-kinds'
@@ -571,6 +572,8 @@ function Editor({p,t}:RequestProps){
 }
 function ContentList({p,t}:RequestProps){
   const [calendar,showCalendar]=useState(false)
+  // The site-wide calendar can change while every filtered list row stays identical.
+  const [scheduleVersion,refreshCalendar]=useState(0)
   const ctx=p.editorial_context!,rows=p.content_rows
   const params=new URL(usePage().url,window.location.origin).searchParams
   const filters=contentFilters(params,p.screen)
@@ -596,9 +599,9 @@ function ContentList({p,t}:RequestProps){
   return <section className="admin-card">
     <PageActions>
       {p.screen==='posts'&&ctx.can_publish&&ctx.can_read&&<button className={secondary} type="button" aria-expanded={calendar} onClick={()=>showCalendar(!calendar)}>{t('cal_view')}</button>}
-      {p.screen==='posts'&&ctx.can_publish&&<PostSchedule ctx={ctx} t={t} filters={filters}/>}
+      {p.screen==='posts'&&ctx.can_publish&&<PostSchedule ctx={ctx} t={t} filters={filters} onChanged={()=>refreshCalendar(v=>v+1)}/>}
       {ctx.can_edit&&<Link className={primary} href={address(ctx,{view:p.screen,...filters,new:'1'})}><Plus size={17} aria-hidden="true"/>{t(contentForView(p.screen).create)}</Link>}</PageActions>
-    {calendar&&p.screen==='posts'&&ctx.can_publish&&ctx.can_read&&<Suspense fallback={null}><ScheduleCalendar ctx={ctx} t={t} locale={p.locale} filters={filters} inventory={rows?.items}/></Suspense>}
+    {calendar&&p.screen==='posts'&&ctx.can_publish&&ctx.can_read&&<Suspense fallback={null}><ScheduleCalendar ctx={ctx} t={t} locale={p.locale} filters={filters} scheduleVersion={scheduleVersion}/></Suspense>}
     {ctx.can_read&&<form role="search" className="admin-filter" onSubmit={event=>{event.preventDefault();applyFilters(event.currentTarget)}}>
       <input ref={searchInput} type="search" dir={search?'auto':undefined} onChange={event=>{
         window.clearTimeout(timer.current)
@@ -629,10 +632,7 @@ function ContentList({p,t}:RequestProps){
           {isCopyRoute(row.route,row.id)&&<Status tone="neutral">{t('daily_editor_copy')}</Status>}
         </td>
         <td><ContentStatuses value={row} t={t}/>
-          {p.post_schedules?.[row.id]&&<div className="mt-1 space-y-1 text-xs">
-            <ScheduleStatus item={p.post_schedules[row.id]} t={t}/>
-            {p.post_schedules[row.id].revision_id!==row.head_revision&&<p>{t('daily_editor_older_revision')}</p>}
-          </div>}
+          <ScheduledRevision item={p.post_schedules?.[row.id]} head={row.head_revision} t={t}/>
         </td>
         <td className="admin-muted"><Updated value={row.modified_at} locale={p.locale}/></td>
         <td><div className="admin-actions admin-post-actions">

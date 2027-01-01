@@ -679,6 +679,7 @@ editor_advanced = Advanced
 daily_editor_enter_title = Enter a title to save this draft.
 daily_editor_enter_route = Enter a permalink to save. Persian and English are supported.
 daily_editor_route_owned = Publication stopped because a public address is already reserved. Check the permalink and choose another address if it is taken.
+daily_retry_route_owned = The retry was refused because a public address is already reserved. Check the permalink. The original publication result is still unconfirmed.
 daily_editor_preview = Preview shows the saved content.
 daily_editor_theme_preview = For the full design, use Isolated preview in Themes.
 daily_editor_edit_copy = Edit copy

@@ -11,7 +11,7 @@ function dateKey(instant:Date,timeZone:string){
   return ['year','month','day'].map(key=>parts.find(p=>p.type===key)?.value).join('-')
 }
 
-export default function ScheduleCalendar({ctx,t,locale,inventory,filters}:{ctx:Workspace;t:Translate;locale:string;inventory?:unknown[];filters:Record<string,string>}){
+export default function ScheduleCalendar({ctx,t,locale,scheduleVersion,filters}:{ctx:Workspace;t:Translate;locale:string;scheduleVersion:number;filters:Record<string,string>}){
   const [month,setMonth]=useState(''),[data,setData]=useState<List|null>(null),[error,setError]=useState('')
   const [version,reload]=useState(0)
   useEffect(()=>{
@@ -31,7 +31,7 @@ export default function ScheduleCalendar({ctx,t,locale,inventory,filters}:{ctx:W
     }
     void load().catch(e=>{if(valid)setError(failureMessage(e,'schedule_failed'))})
     return ()=>{valid=false}
-  },[month,ctx.site,ctx.actor_key,version,inventory])
+  },[month,ctx.site,ctx.actor_key,version,scheduleVersion])
   const first=new Date(month+'-01T00:00:00Z')
   const move=(n:number)=>{
     first.setUTCMonth(first.getUTCMonth()+n)

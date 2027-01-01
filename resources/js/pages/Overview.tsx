@@ -3,6 +3,7 @@ import {type ContentKind as Kind, contentKinds, contentOrder} from '../component
 import {Link} from '@inertiajs/react'
 import {FileText, Globe, Clock, Plus, RefreshCw, Palette, ChevronRight, Activity, Pencil} from 'lucide-react'
 import type {Translate} from '../language'
+import {ScheduledRevision,type PostStatus} from '../components/schedule-status'
 import {address,type Workspace} from '../workspace'
 import {Updated,PageActions,ContentStatuses, Empty, Section, Status, primary, secondary, type Tone} from '../components/admin'
 
@@ -17,7 +18,7 @@ function href(ctx:Workspace,view:string,extra:Record<string,string>={}) {
   return address(ctx,{view,...extra})
 }
 
-export default function Overview({ctx,value,locale,t}:{ctx:Workspace;value:OverviewView;locale:string;t:Translate}) {
+export default function Overview({ctx,value,schedules,locale,t}:{ctx:Workspace;value:OverviewView;schedules?:Record<string,PostStatus>;locale:string;t:Translate}) {
   const format=new Intl.NumberFormat(locale)
   const n=(v:number)=>format.format(v)
   const counts=contentOrder.map(kind=>value.content?.counts.find(item=>item.kind===kind)||{kind,total:0,active:0})
@@ -29,7 +30,8 @@ export default function Overview({ctx,value,locale,t}:{ctx:Workspace;value:Overv
   const recovery=pub?.status==='recovery'||pub?.status==='unknown'
   const recorded=pub?.status!=='confirmed'&&pub?.status!=='unpublished'
   const statusTone:Tone=pub?.status==='confirmed'?'success':pub?.status==='unpublished'?'neutral':'warning'
-  const dependencies=pub?([['theme',pub.theme_pending],['settings',pub.settings_pending],['renderer',pub.status!=='unpublished'&&pub.renderer_pending],['origin',pub.status!=='unpublished'&&pub.origin_pending]] as const).filter(([,pending])=>pending):[]
+  const first=pub?.status==='unpublished'||pub?.status==='not_configured'
+  const dependencies=pub?([['theme',pub.theme_pending],['settings',pub.settings_pending],['renderer',!first&&pub.renderer_pending],['origin',!first&&pub.origin_pending]] as const).filter(([,pending])=>pending):[]
   return <div className="space-y-5">
     <PageActions>
       {ctx.can_edit&&<div className="flex flex-wrap gap-2"><Link className={primary} href={href(ctx,'posts',{new:'1'})}><Plus size={17} aria-hidden="true"/>{t('overview_new_post')}</Link><Link className={secondary} href={href(ctx,'pages',{new:'1'})}><Plus size={17} aria-hidden="true"/>{t('overview_new_page')}</Link></div>}
@@ -75,7 +77,7 @@ export default function Overview({ctx,value,locale,t}:{ctx:Workspace;value:Overv
             <thead><tr><th scope="col">{t('title')}</th><th scope="col">{t('status')}</th><th scope="col">{t('overview_modified')}</th></tr></thead>
             <tbody>{value.content.recent.map(row=><tr key={row.id}>
               <td><Link className="admin-row-link font-semibold" href={href(ctx,contentKinds[row.kind].view,{content:row.id})}><bdi>{row.title}</bdi></Link></td>
-              <td><ContentStatuses value={row} t={t}/></td>
+              <td><ContentStatuses value={row} t={t}/><ScheduledRevision item={schedules?.[row.id]} head={row.head_revision} t={t}/></td>
               <td className="admin-muted"><Updated value={row.modified_at} locale={locale}/></td>
             </tr>)}</tbody>
           </table></div>}

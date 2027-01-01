@@ -82,11 +82,15 @@ export function usePublicationRecovery(p:EditorialProps,t:Translate){
       }else setMessage('publication_uncertain')
     }catch(error){
       if(!alive.current)return
+      const owned=error instanceof RequestFailure&&error.status===409&&error.diagnostic==='publication_route_already_owned'
       if(known(error)&&!retrying){
         remember(null,exact)
-        setMessage(error instanceof RequestFailure&&error.diagnostic==='publication_route_already_owned'?'daily_editor_route_owned':'publication_review_required')
+        setMessage(owned?'daily_editor_route_owned':'publication_review_required')
         await refresh(undefined,true)
-      }else setMessage(failureMessage(error,'publication_uncertain'))
+      }else{
+        // Explain a refused retry without settling the original, unacknowledged attempt.
+        setMessage(owned?'daily_retry_route_owned':failureMessage(error,'publication_uncertain'))
+      }
     }finally{if(alive.current)setBusy(false)}
   }
   const fresh=reviewFresh&&(historyRestore===null||observedRestore.current===historyRestore)

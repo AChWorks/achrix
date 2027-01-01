@@ -825,7 +825,7 @@ function Management(p:Props) {
   return <>
     <Head title={t(p.screen)+' · AChrix'}/>
     {p.screen==='overview'&&p.scope==='control'&&!ctx&&!actor.grants.administrator&&<p className="admin-notice">{t('control_limited')}</p>}
-    {p.screen==='overview'&&ctx&&p.overview&&<CurrentHistoryView t={t}><Overview ctx={ctx} value={p.overview} locale={p.locale} t={t}/></CurrentHistoryView>}
+    {p.screen==='overview'&&ctx&&p.overview&&<CurrentHistoryView t={t}><Overview ctx={ctx} value={p.overview} schedules={p.post_schedules} locale={p.locale} t={t}/></CurrentHistoryView>}
     {p.screen==='overview'&&p.can_associate&&<AssociateAccount p={p} t={t}/>}
     {p.screen==='overview'&&<details className={panel}><summary className="cursor-pointer font-medium">{t('account')}</summary><div className="mt-3 space-y-2"><MyAvatar t={t} large/><p className="text-sm text-slate-600">{t('signed_in_as')}</p><p className="text-lg font-semibold"><bdi className="whitespace-pre-wrap break-all">{actor.login}</bdi></p><p className="text-sm text-slate-600">{t('account_id')} <bdi>{actor.id}</bdi> · {t(actor.kind)}</p><GrantSummary grants={actor.grants} t={t}/></div></details>}
     {p.screen==='sites'&&<Sites key={p.address+':'+p.actor?.id} p={p} t={t}/>}

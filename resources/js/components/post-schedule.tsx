@@ -4,11 +4,12 @@ import {CalendarClock} from 'lucide-react'
 import {Link,router} from '@inertiajs/react'
 import {action,address,request,RequestFailure,failureMessage,known,type Workspace} from '../workspace'
 import type {Translate} from '../language'
-import {ReviewDialog,Status,primary,secondary,inputClass} from './admin'
+import {ReviewDialog,primary,secondary,inputClass} from './admin'
 import {displayRoute} from './content-state'
 import {useAlive} from './admin-hooks'
+import {ScheduleStatus} from './schedule-status'
 
-type Schedule={
+export type Schedule={
   schedule_id:string;content_id:string;revision_id:string;title:string
   local_time:string;time_zone:string;publish_at:string
   state:'scheduled'|'attention'|'processing'|'confirmed'|'cancelled'
@@ -31,27 +32,6 @@ export function PublicationLink({url}:{url?:string|null}){
   return <a dir="ltr" className="admin-text-link break-all" href={url} target="_blank" rel="noopener noreferrer">{displayRoute(url)}</a>
 }
 
-export type PostStatus=Pick<Schedule,'state'|'publish_at'|'time_zone'|'revision_id'>
-
-function siteTime(instant:string,zone:string){
-  // Some PostgreSQL zone aliases are unsupported by older browsers.
-  const date=new Date(instant)
-  try{
-    const parts=new Intl.DateTimeFormat('en-CA',{
-      timeZone:zone,year:'numeric',month:'2-digit',day:'2-digit',hour:'2-digit',minute:'2-digit',hourCycle:'h23'
-    }).formatToParts(date)
-    const field=(name:string)=>parts.find(part=>part.type===name)?.value
-    return field('year')+'-'+field('month')+'-'+field('day')+' '+field('hour')+':'+field('minute')+' · '+zone
-  }catch{return date.toISOString().slice(0,16).replace('T',' ')+' UTC'}
-}
-
-export function ScheduleStatus({item,t,zone=item.time_zone}:{item:PostStatus;t:Translate;zone?:string}){
-  return <div className="flex flex-wrap items-center gap-2">
-    <Status tone={item.state==='attention'?'warning':'neutral'}>{t('schedule_'+item.state)}</Status>
-    <time className="min-w-0 break-words" dir="ltr" dateTime={item.publish_at}>{siteTime(item.publish_at,zone)}</time>
-  </div>
-}
-
 function ScheduleTime({item,t,zone}:{item:Schedule;t:Translate;zone:string}){
   return <div className="space-y-1 text-sm">
     <ScheduleStatus item={item} t={t} zone={zone}/>
@@ -71,7 +51,7 @@ function problem(error:unknown){
   return failureMessage(error,'schedule_failed')
 }
 
-export function PostSchedule({ctx,t,editor,filters}:{ctx:Workspace;t:Translate;editor?:Editor;filters?:Record<string,string>}){
+export function PostSchedule({ctx,t,editor,filters,onChanged}:{ctx:Workspace;t:Translate;editor?:Editor;filters?:Record<string,string>;onChanged?:()=>void}){
   const alive=useAlive()
   const [open,setOpen]=useState(false),[busy,setBusy]=useState(false)
   const [list,setList]=useState<List|null>(null),[after,setAfter]=useState<string>()
@@ -127,7 +107,6 @@ export function PostSchedule({ctx,t,editor,filters}:{ctx:Workspace;t:Translate;e
         if(!live())return
         if(data.time_zone!==exact.input.time_zone)throw new Error('unexpected_timezone')
         setList({...list!,time_zone:data.time_zone});setZones(null);setZoneSaved(true)
-        if(!editor)router.reload()
       }else{
         const data=await request<Schedule>(endpoint(exact.op),ctx,body,dispatch)
         if(!live())return
@@ -136,8 +115,11 @@ export function PostSchedule({ctx,t,editor,filters}:{ctx:Workspace;t:Translate;e
           throw new Error('unexpected_schedule')
         const original=list?.items.find(row=>row.content_id===data.content_id)
         setResult({...data,title:data.title||editor?.title||original?.title||''})
-        if(!editor)router.reload()
-        else if(data.state==='confirmed')editor.refresh()
+        if(editor&&data.state==='confirmed')editor.refresh()
+      }
+      if(!editor){
+        onChanged?.()
+        router.reload()
       }
       setRetry(null)
     }catch(e){

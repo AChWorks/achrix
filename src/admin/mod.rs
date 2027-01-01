@@ -417,7 +417,7 @@ async fn show(auth: Auth<Principal>, session: Session, request: Request) -> Resu
     match screen {
         "overview" => {
             if let Scope::Site(site) = target {
-                page = page.with("overview", overview::view(&actor, site).await?);
+                page = overview::view(&actor, site, page).await?;
                 if !control
                     && resolved.binding.origin().starts_with("https://")
                     && accounts::oauth::enabled(target).await?

@@ -605,6 +605,20 @@ async function run(browser){
       assert.equal(await page.locator('dialog[open]').count(),0)
       assert.ok(await page.locator('.editorial-document').evaluate(el=>el===window.editorBefore))
     }
+    const label=key=>current.language_sources[0].source.split('\n').find(line=>line.startsWith(key+' = ')).slice(key.length+3).trim()
+    for(const status of ['not_configured','unpublished','confirmed']){
+      current=props('overview',locale)
+      Object.assign(current.overview.publication,{status,renderer_pending:true,origin_pending:true,settings_pending:status==='unpublished'})
+      current.post_schedules={post:{state:'scheduled',publish_at:'2027-01-01T12:00:00Z',time_zone:'Asia/Tehran',revision_id:'older'}}
+      await page.goto(management+'?view=overview')
+      await page.getByText(label('overview_publication_'+status),{exact:true}).first().waitFor()
+      for(const change of ['renderer','origin','settings']){
+        const expected=change==='settings'?status==='unpublished':status==='confirmed'
+        assert.equal(await page.getByText(label('overview_dependency_'+change),{exact:true}).count(),expected?1:0)
+      }
+      await page.getByText(label('daily_editor_older_revision'),{exact:true}).waitFor()
+      await page.locator('.admin-recent-table').getByText(/Asia\/Tehran/).waitFor()
+    }
     applied=undefined
     current={...props('publication',locale),publication_review:{...publication,renderer_pending:true,robots,affected_articles:1}}
     await page.goto(management+'?view=publication')
