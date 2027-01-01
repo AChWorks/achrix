@@ -36,7 +36,7 @@ curl -qfsSL --proto =https --proto-redir =https https://raw.githubusercontent.co
 
 Choose **local** for evaluation on the same machine, **direct** for public HTTPS with Nginx, or **external** for a proxy you manage. Review each change. APT may ask for its own confirmation. Create the first administrator and open the printed management URL. For public setups, publish your first post or page before checking the website. Local mode serves management only.
 
-Run `achrix` to manage the installation or resume after the command has been installed. See [recovery and removal](docs/operations.md#resuming-or-removing-an-installation) before changing an existing installation. To connect an authorized client, open **Settings → API and MCP** on the site. See [client metadata and file downloads](docs/operations.md#direct-clients-and-attachments) for the server settings.
+Run `achrix` to manage the installation or resume after the command has been installed. See [recovery and removal](docs/operations.md#resuming-or-removing-an-installation) before changing an existing installation. On an HTTPS site, open **Settings → API and MCP** to connect an authorized client. See [client metadata and file downloads](docs/operations.md#direct-clients-and-attachments) for the server settings.
 
 For an already provisioned host, see the [standalone bootstrap](docs/operations.md#official-release-source-and-standalone-bootstrap-development-adapter). Bootstrapping alone does not install the service.
 
