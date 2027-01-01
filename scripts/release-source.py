@@ -463,6 +463,33 @@ def protected_root_artifact(path):
     return path
 
 
+CONNECTION_KEYS = {"cimd_https": "ACHRIX_CIMD_HTTPS", "file_https": "ACHRIX_FILE_HTTPS"}
+
+
+def connection_environment(base, values):
+    """Append only the two managed settings. The native parser owns URL semantics."""
+    require(isinstance(values, dict) and values.keys() == CONNECTION_KEYS.keys(),
+            "Expected both HTTPS policies")
+    for value in values.values():
+        require(isinstance(value, str) and value and value.isascii() and value.isprintable()
+                and not re.search(r"[\s\\@?#*]", value) and (value in ("off", "public")
+                    or all(origin.startswith("https://") and "/" not in origin[8:]
+                           for origin in value.split(","))),
+                "Invalid HTTPS policy response")
+    return base + "".join(f"{name}={values[key]}\n" for key, name in CONNECTION_KEYS.items()).encode()
+
+
+def split_connection_environment(raw):
+    # First-use files are generated, not shell scripts. Never parse, expand
+    # or rewrite any other environment setting.
+    lines = raw.splitlines(keepends=True)
+    base = b"".join(lines[:-2])
+    values = {key: line.partition(b"=")[2].rstrip(b"\n").decode()
+              for key, line in zip(CONNECTION_KEYS, lines[-2:])}
+    require(connection_environment(base, values) == raw, "Expected the managed HTTPS settings")
+    return base, values
+
+
 def read_installer_state(path):
     """One protected state reader for both selection and native coordinator."""
     if not path.parent.exists() and not path.parent.is_symlink():

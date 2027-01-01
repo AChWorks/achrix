@@ -34,6 +34,16 @@ impl Site {
     }
 }
 
+pub(crate) async fn publication_zone(conn: &db::Connection, site: &str) -> Result<String> {
+    db::query!(
+        conn,
+        "SELECT publication_zone FROM sites WHERE id={site}::uuid AND enabled"
+    )
+    .scalar::<String>()
+    .await?
+    .ok_or_else(|| laravel::abort(404))
+}
+
 fn conflict() -> Error {
     Error::msg("Conflicting site binding ownership; retained binding unchanged")
 }

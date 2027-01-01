@@ -117,7 +117,7 @@ with zipfile.ZipFile(d/'site.zip') as z:
     m=json.loads(z.read('manifest.json'))
     assert set(z.namelist())=={'manifest.json','site.dump','private.tar.gz','media.tar.gz','publication.tar.gz'}
     assert m['site']==os.environ['SITE_A'] and m['source_installation']==os.environ['CONTROL_ID']
-    assert m['format']=='achrix-site-capture-v12' and m['session_idle_minutes']==480
+    assert m['format']=='achrix-site-capture-v13' and m['session_idle_minutes']==480
     assert set(m['components'])=={'site.dump','private.tar.gz','media.tar.gz','publication.tar.gz'}
     assert 'database_url' not in json.dumps(m) and 'APP_KEY' not in json.dumps(m)
     with tempfile.NamedTemporaryFile(dir=d) as dump:
@@ -670,7 +670,7 @@ def query(db, sql):
 source=os.environ['FIXTURE_PREFIX']+'_a'
 target=os.environ['CAPTURE_NEW_SITE']
 for sql in [
-    'SELECT content_id,kind,bucket,intended_revision,active_revision,first_published_at,archive_month,archive_page,dirty FROM publication_content ORDER BY content_id',
+    'SELECT content_id,kind,bucket,intended_revision,active_revision,first_published_at,first_published_on,archive_page,dirty FROM publication_content ORDER BY content_id',
     'SELECT intent_version FROM publication_state',
     'SELECT theme_revision,settings_revision FROM publication_generations WHERE id=(SELECT active_generation FROM publication_state)',
 ]:

@@ -48,7 +48,7 @@ fn main() {
         }
         names.sort();
         let baseline = if set == "site" {
-            "0001_site_daily_schema"
+            "0001_site_local_date_schema"
         } else {
             "0001_control_daily_schema"
         };

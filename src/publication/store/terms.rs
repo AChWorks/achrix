@@ -435,7 +435,7 @@ impl Projection {
                 *changes=db::query!(conn,r#"SELECT p.content_id::text AS content_id,p.kind,
                     p.active_revision::text AS revision_id,NULL::text AS route,
                     to_char(p.first_published_at AT TIME ZONE 'UTC','YYYY-MM-DD"T"HH24:MI:SS.US"Z"') AS published_at,
-                    p.archive_month,p.archive_page AS previous_page,false AS dirty
+                    to_char(p.first_published_on,'YYYY-MM-DD') AS published_on,p.archive_page AS previous_page,false AS dirty
                     FROM publication_content p WHERE p.active_revision IN (
                         SELECT m.revision_id FROM jsonb_array_elements_text({targets}::jsonb) i
                         JOIN editorial_revision_terms m ON m.term_id=i.value::uuid)

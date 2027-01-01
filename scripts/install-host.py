@@ -1097,7 +1097,8 @@ def prepare_topology(state, account, cluster, state_path, topology_path, probe=N
 def prepare_environment(state, account, state_path, environment_path):
     def generate():
         key = base64.b64encode(secrets.token_bytes(32)).decode()
-        return f"APP_ENV=production\nAPP_DEBUG=false\nAPP_KEY=base64:{key}\nSESSION_COOKIE=achrix_session\nSESSION_ENCRYPT=true\n".encode()
+        base = f"APP_ENV=production\nAPP_DEBUG=false\nAPP_KEY=base64:{key}\nSESSION_COOKIE=achrix_session\nSESSION_ENCRYPT=true\n".encode()
+        return source.connection_environment(base, dict.fromkeys(source.CONNECTION_KEYS, "off"))
     anchored_config(state, account, state_path, environment_path, "environment", generate)
 
 
@@ -3589,6 +3590,98 @@ def reinstall_retained(state, selection):
             native(account, helper, "apply", "--human", *args, "--yes", "--expected-review", plan["review_digest"])
 
 
+def reviewed_connections(account, helper, base, current):
+    source.heading("Connection policies (HTTPS) · all sites and Control")
+    print("Enter keeps the current setting. Use off, public, or comma-separated HTTPS origins")
+    print("such as https://files.example.org,https://cdn.example.org:8443. Use :cancel to return.")
+    print("Public allows any public HTTPS destination. A listed IP may allow access to a private service.")
+    print("Manual registration and direct uploads stay available. This does not enable connections or grant access.")
+    labels = {"cimd_https": "Client metadata (CIMD)", "file_https": "Temporary file downloads"}
+    while True:
+        values = {key: field_input(f"{label} [{current[key]}]: ") or current[key] for key, label in labels.items()}
+        if values == current:
+            return
+        try:
+            result = user_run(account, [helper.parent.parent / "achrix", "achrix:check-connections"],
+                              data=json.dumps(values).encode(), capture=True)
+            proposed = json.loads(result)
+            raw = source.connection_environment(base, proposed)
+        except InstallError:
+            print("Could not validate the policies. Check the active build and use exact HTTPS origins"
+                  " without credentials, paths, wildcards or queries.")
+            continue
+        if proposed == current:
+            return
+        source.heading("Review connection policies")
+        for key, label in labels.items():
+            print(f"{label}: {current[key]} → {proposed[key]}")
+        print("The application will restart briefly for all sites. If verification fails, the installer"
+              " will try to restore and check the previous settings.")
+        if confirm("Apply and restart?"):
+            return proposed, hashlib.sha256(raw).hexdigest()
+        return
+
+
+def setup_connections(state, path):
+    account, helper, _, status = source.observe_runtime(state)
+    artifact = status.get("artifact")
+    require(source.settled_active(status) and artifact and status["backend_port"] == state["port"],
+            "Check the active application version, port and pending operations")
+    environment = HOME / "config/runtime.env"
+    before = state["environment_digest"]
+    pending = state.get("pending_connections")
+
+    def activate(values, previous, target, *, restore=False):
+        command = [sys.executable, "-I", helper, "--root", HOME / "runtime", "connection-policy",
+                   "--artifact", artifact]
+        request = {"environment": str(environment), "before": previous, "after": target,
+                   "values": values, "restore": restore}
+        user_run(account, command, data=json.dumps(request).encode(), capture=True)
+        require(hashlib.sha256(user_read(account, environment)).hexdigest() == target,
+                "Could not verify the protected environment after restart")
+
+    if pending:
+        source.heading("Recover connection policies")
+        if pending["artifact"] != artifact:
+            print("The active build changed. Recovery will use the current build and check the exact environment.")
+        source.show_details(pending["previous"])
+        if not confirm("Restore these previous policies and verify the service? All sites may restart."):
+            return
+    else:
+        require(status["running_exact_artifact"] and status["owned_loopback_listener"],
+                "Verify the running application before changing connection policies")
+        raw = user_read(account, environment)
+        require(hashlib.sha256(raw).hexdigest() == before, "Protected environment changed since setup")
+        base, current = source.split_connection_environment(raw)
+        review = reviewed_connections(account, helper, base, current)
+        if not review:
+            print("Connection policies unchanged.")
+            return
+        proposed, after = review
+        # Preserve only the previous two settings. The root anchor stays on
+        # the original bytes until the new file and live service are verified.
+        pending = state["pending_connections"] = {"artifact": artifact, "previous": current, "after": after}
+        atomic_json(path, state)
+        try:
+            activate(proposed, before, after)
+        except (OSError, ValueError, KeyboardInterrupt) as exc:
+            print("Change not confirmed. Restoring previous policies. " + source.diagnostic(exc))
+        else:
+            state["environment_digest"] = after
+            del state["pending_connections"]
+            atomic_json(path, state)
+            print("Connection policies applied. Restart and local service health verified.")
+            return
+    try:
+        activate(pending["previous"], pending["after"], before, restore=True)
+    except (OSError, ValueError, KeyboardInterrupt) as exc:
+        raise InstallError("Recovery not confirmed. Check service diagnostics and reopen achrix → "
+                           "Recover connection policies. " + source.diagnostic(exc)) from None
+    del state["pending_connections"]
+    atomic_json(path, state)
+    print("Previous connection policies restored and verified.")
+
+
 def operator_menu(*, timeout=source.DEFAULT_NETWORK_TIMEOUT, refresh_channel=None, refresh_tag=None):
     require(os.geteuid() == 0, "AChrix management requires an authorized root operator")
     with state_lock() as path:
@@ -3647,12 +3740,23 @@ def operator_menu(*, timeout=source.DEFAULT_NETWORK_TIMEOUT, refresh_channel=Non
         if managed:
             pending = state.get("pending_domain")
             print("5. " + ("Resume setup for " + pending["domain"] if pending else "Add an HTTPS site"))
+        if source.first_use_complete(state):
+            print("6. " + ("Recover connection policies" if state.get("pending_connections")
+                           else "Connection policies (HTTPS)"))
         print("0. Exit")
         choice = input(source.style("Choose an operation (:details for status): ", "choice")).strip()
         if choice in ("", "0"):
             return
         if choice == ":details":
             source.show_details({"installation": identity, "first_use": selection.record(), "status": status})
+            continue
+        if choice == "6" and source.first_use_complete(state):
+            try:
+                with state_lock() as locked:
+                    require(read_state(locked) == state, "Retained installation changed; reopen achrix")
+                    setup_connections(state, locked)
+            except (InstallCancelled, PreviousInput):
+                print("Cancelled.")
             continue
         if choice == "5" and managed:
             domain = pending["domain"] if pending else field_input("New domain (example.org): ")

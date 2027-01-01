@@ -27,6 +27,7 @@ import subprocess
 import sys
 import termios
 import time
+from unittest.mock import patch
 from urllib.parse import urlsplit
 import uuid
 
@@ -120,7 +121,7 @@ def assert_actor(port, path, cookies):
     # The ordinary management regression deliberately demotes the second
     # site's owner before this fixture. Preserve its exact current grants.
     expected = {"administrator": path == "/", "content_read": True,
-                "draft_edit": path == "/", "theme_author": path == "/"}
+                "draft_edit": path == "/", "theme_author": path == "/", "media_select": path == "/"}
     check(props.get("actor", {}).get("login") == "owner"
           and props["actor"]["grants"] == expected, "Retained actual account session and current grants")
 
@@ -1009,6 +1010,40 @@ def qualify_web_operations(helper, install, root, prefix, unit, port, cookies_a,
             command("systemctl", "--user", "stop", unit.removesuffix(".service") + "-web-operation.service")
 
 
+def qualify_connection_policies(root, install, environment, port, cookies):
+    """Keep the disposable operator record and subprocesses under this user."""
+    spec = importlib.util.spec_from_file_location("installer", Path(__file__).with_name("install-host.py"))
+    installer = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(installer)
+    installer.HOME = root
+    installer.source.runtime_argv = lambda account, argv: argv
+    installer.source.runtime_environment = lambda account: os.environ
+    helper = install / "current/scripts/host-lifecycle.py"
+
+    def observe(state):
+        status = json.loads(invoke(helper, install, "status", capture=True))
+        return None, helper, None, status
+
+    installer.source.observe_runtime = observe
+    record = root / "installation.json"
+    original = digest(environment)
+    state = {"port": port, "environment_digest": original}
+    installer.atomic_json(record, state)
+    for inputs, expected in (
+            (["https://bad.example/path", "off", "https://Client.example:443/", "public", "yes"],
+             {"cimd_https": "https://client.example", "file_https": "public"}),
+            (["off", "off", "yes"], {"cimd_https": "off", "file_https": "off"})):
+        with patch("builtins.input", side_effect=inputs):
+            installer.setup_connections(state, record)
+        state = json.loads(record.read_text())
+        check("pending_connections" not in state and state["environment_digest"] == digest(environment)
+              and installer.source.split_connection_environment(environment.read_bytes())[1] == expected,
+              "Managed HTTPS settings and protected operator record")
+        assert_actor(port, "/", cookies)
+    check(digest(environment) == original, "Exact environment restored after policy changes")
+    print("PASS: native HTTPS policy validation, live settings, verified restart and retained session")
+
+
 def fixture():
     check(os.environ.get("ACHRIX_TEST_POSTGRES") == "1", "Disposable PostgreSQL required")
     prefix = os.environ["FIXTURE_PREFIX"]
@@ -1045,10 +1080,11 @@ def fixture():
     )
     wrapper.chmod(0o700)
     values["PATH"] = str(gate) + ":" + values["PATH"]
+    values.update(ACHRIX_CIMD_HTTPS="off", ACHRIX_FILE_HTTPS="off")
     environment.write_text("".join(f"{key}={value}\n" for key, value in values.items()))
     topology.chmod(0o600); environment.chmod(0o600)
     configuration = (digest(topology), digest(environment))
-    install = root / "host"
+    install = root / "runtime"
     unit = f"achrix-{os.environ['CONTROL_ID']}.service"
     check(host.unit_state(unit)["LoadState"] == "not-found", "Fixture unit name already owned")
     port = free_port()
@@ -1119,6 +1155,7 @@ def fixture():
         qualify_web_operations(helper, install, root, prefix, unit, port, cookies_a, cookies_b, receipt)
         assert_actor(port, "/", cookies_a)
         assert_actor(port, "/team", cookies_b)
+        qualify_connection_policies(root, install, environment, port, cookies_a)
         # Refuse unknown release files before any service effect.
         unknown = install / "current" / "unrelated-fixture.txt"
         unknown.write_text("retained")

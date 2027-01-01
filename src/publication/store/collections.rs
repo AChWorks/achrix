@@ -35,10 +35,10 @@ async fn archive_entries(
     let whole_month = pages.is_empty();
     let pages = serde_json::to_value(pages)?;
     db::query!(conn,"WITH members AS (
-        SELECT p.* FROM publication_content p WHERE {whole_month}::boolean AND p.active_revision IS NOT NULL AND p.kind='post' AND p.archive_month={month}
+        SELECT p.* FROM publication_content p WHERE {whole_month}::boolean AND p.active_revision IS NOT NULL AND p.kind='post' AND date_trunc('month',p.first_published_on::timestamp)=({month} || '-01')::date
         UNION ALL
         SELECT p.* FROM jsonb_array_elements_text({pages}::jsonb) AS wanted(page)
-        CROSS JOIN LATERAL (SELECT p.* FROM publication_content p WHERE p.active_revision IS NOT NULL AND p.kind='post' AND p.archive_month={month} AND p.archive_page=wanted.page::integer OFFSET 0) p
+        CROSS JOIN LATERAL (SELECT p.* FROM publication_content p WHERE p.active_revision IS NOT NULL AND p.kind='post' AND date_trunc('month',p.first_published_on::timestamp)=({month} || '-01')::date AND p.archive_page=wanted.page::integer OFFSET 0) p
     )
     SELECT p.listing,p.archive_page
     FROM members p
@@ -211,7 +211,12 @@ pub(super) async fn archives(
         .filter(|c| crate::editorial::kind::archived(&c.kind))
     {
         months
-            .entry(&change.archive_month)
+            .entry(
+                change
+                    .published_on
+                    .get(..7)
+                    .ok_or_else(|| Error::msg("Invalid publication day"))?,
+            )
             .or_default()
             .push(change);
     }
