@@ -708,7 +708,13 @@ function PublicSettings({p,t,sessions,connections}:SettingsProps){
   const editable=!historical&&!busy&&!pending&&!conflict
   const retained=dirty||!!pending||!!upload||!!unsent
   memory.latest.current=retained?{draft,pending,group,view,upload,unsent,target}:undefined
-  useLeaveGuard(retained,t,()=>{memory.discard.current=true},sessions?p.navigation.save_settings:undefined)
+  const preservedPosts=sessions?[p.navigation.save_settings]:[]
+  if(connections){
+    const url=new URL(p.navigation.save_settings,window.location.href)
+    url.searchParams.set('action','connections')
+    preservedPosts.push(url.href)
+  }
+  useLeaveGuard(retained,t,()=>{memory.discard.current=true},preservedPosts)
   async function fetchView(revision?:string|null,after?:string){return request<PublicSettingsView>(action(ctx,'public-settings',{revision,after}),ctx)}
   async function open(revision?:string|null,after?:string){
     if(dirty&&!window.confirm(t('discard_unsaved')))return

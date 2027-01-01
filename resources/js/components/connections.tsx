@@ -104,7 +104,7 @@ export function Connections({p,t}:Params){
     const url=new URL(p.navigation.save_settings)
     url.searchParams.set('action','connections')
     setBusy(true)
-    router.post(url.toString(),{command,...data},{headers:{'X-CSRF-TOKEN':p.csrf},preserveScroll:true,
+    router.post(url.toString(),{command,...data},{headers:{'X-CSRF-TOKEN':p.csrf},preserveScroll:true,preserveState:true,
       onFinish:()=>{setBusy(false);setConfirm('')}})
   }
   function control(command:string,label:string,data:Record<string,string>={}){

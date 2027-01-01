@@ -1,12 +1,9 @@
 // SPDX-License-Identifier: MPL-2.0
+import {displayRoute} from './content-state'
 import type {Translate} from '../language'
 import type {Menu} from './navigation'
 
 export type MenuCheck={href:string;status:'home'|'published'|'missing'|'unchecked'}
-
-function address(href:string){
-  try{return decodeURI(href.replace(/%25/gi,'%2525'))}catch{return href}
-}
 
 export function MenuChecks({menus,checks,t}:{menus:Menu[];checks?:MenuCheck[];t:Translate}){
   const byAddress=new Map(checks?.map(({href,status})=>[href,status]))
@@ -26,7 +23,7 @@ export function MenuChecks({menus,checks,t}:{menus:Menu[];checks?:MenuCheck[];t:
   function list(rows:typeof results){
     return <ul className="list-inside list-disc">
       {rows.map(({label,href,status},i)=><li key={i} data-menu-target={status}>
-        <bdi>{label}</bdi> · <bdi dir="ltr">{address(href)}</bdi> · {t('daily_public_'+status)}
+        <bdi>{label}</bdi> · <bdi dir="ltr">{displayRoute(href)}</bdi> · {t('daily_public_'+status)}
       </li>)}
     </ul>
   }

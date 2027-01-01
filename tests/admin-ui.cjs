@@ -9,7 +9,7 @@ const script=manifest['resources/js/app.tsx'].file
 const css=Object.values(manifest).find(asset=>asset.file.endsWith('.css')).file
 const management='https://admin.test/manage'
 const public_address='https://site.test/blog'
-const ctx={management_address:management,public_address,actor_key:'actor',site:'site',can_read:true,can_edit:true,can_media:true,can_theme:true,can_publish:true}
+const ctx={management_address:management,public_address,actor_key:'actor',site:'site',can_read:true,can_edit:true,can_media:true,can_select_media:true,can_theme:true,can_publish:true}
 const readyImage=(width,height,byte_count)=>({width,height,byte_count,optimizing:false,optimization_failed:false,
   processing_error:null,outputs:[{format:'png',width,height,byte_count}]})
 const empty={items:[],next:null}
@@ -581,7 +581,7 @@ async function run(browser){
     const saved=props('posts',locale)
     saved.open_revision={...row,content_id:'post',revision_id:'head',document:{type:'doc',content:[{type:'paragraph'}]},
       publication:{active_revision:null,intended_revision:null},language:'en',direction:'auto',description:'',created_at:row.modified_at}
-    current={...saved,editorial_context:{...ctx,can_media:false,can_edit:false,can_publish:false}}
+    current={...saved,editorial_context:{...ctx,can_media:false,can_select_media:false,can_edit:false,can_publish:false}}
     await page.goto(management+'?view=posts&content=post')
     await page.locator('.editorial-document').waitFor()
     assert.equal(await page.locator('.admin-editor-title').isEditable(),false)
