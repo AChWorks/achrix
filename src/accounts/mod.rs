@@ -19,7 +19,7 @@ pub use management::{
 };
 pub(crate) use management::{
     InitialAccountState, SharedIdentitySummary, authorize as authorize_management,
-    authorize_settings, bootstrap_initial, inspect_initial_accounts,
+    authorize_settings, bootstrap_initial, control_administrator_present, inspect_initial_accounts,
     recover_transferred_administrator,
 };
 pub use provider::{Accounts, Principal, login_options, with_login_namespace, with_request_scope};

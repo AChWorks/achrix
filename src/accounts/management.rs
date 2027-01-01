@@ -133,6 +133,24 @@ struct InitialAccountObservation {
     enabled_local_administrator: bool,
 }
 
+const INITIAL_ACCOUNTS: &str = "SELECT EXISTS(SELECT 1 FROM accounts) AS accounts_present,
+                EXISTS(SELECT 1 FROM accounts WHERE enabled AND administrator) AS enabled_administrator,
+                EXISTS(SELECT 1 FROM accounts a JOIN credentials c ON c.id=a.local_credential_id
+                    WHERE a.enabled AND a.administrator AND c.enabled) AS enabled_local_administrator";
+
+/// Control accounts use local credentials only. A nonempty but unusable
+/// account scope requires recovery, never a second bootstrap attempt.
+pub(crate) async fn control_administrator_present() -> Result<bool> {
+    connection(Scope::Control).await?.read(async |conn| {
+        let observed: InitialAccountObservation = conn.query(INITIAL_ACCOUNTS).select_one_as().await?
+            .ok_or_else(|| laravel::Error::msg("Cannot determine retained Control account state"))?;
+        if observed.accounts_present && !observed.enabled_local_administrator {
+            return Err(laravel::Error::msg("Control accounts retained without an enabled administrator. Use authorized recovery."));
+        }
+        Ok(observed.enabled_local_administrator)
+    }).await
+}
+
 /// The host caller has already verified the site's ownership and account
 /// migration. Inspect metadata only, including retained scopes before their
 /// registration. An uninitialized Control database cannot establish
@@ -145,12 +163,7 @@ pub(crate) async fn inspect_initial_accounts(
     use InitialAccountState::*;
     let conn = crate::sites::data::Data::lifecycle(site)?;
     conn.read(async |conn| {
-    let observed: InitialAccountObservation = conn.query(
-        "SELECT EXISTS(SELECT 1 FROM accounts) AS accounts_present,
-                EXISTS(SELECT 1 FROM accounts WHERE enabled AND administrator) AS enabled_administrator,
-                EXISTS(SELECT 1 FROM accounts a JOIN credentials c ON c.id=a.local_credential_id
-                    WHERE a.enabled AND a.administrator AND c.enabled) AS enabled_local_administrator"
-    ).select_one_as().await?
+    let observed: InitialAccountObservation = conn.query(INITIAL_ACCOUNTS).select_one_as().await?
         .ok_or_else(|| laravel::Error::msg("Cannot determine retained account state"))?;
     if !observed.accounts_present {
         return Ok(Empty);

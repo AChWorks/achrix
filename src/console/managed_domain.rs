@@ -1,13 +1,15 @@
 // SPDX-License-Identifier: MPL-2.0
-//! The protected operator stages one additional site beside the live topology.
-//! Both paths use the same runtime lease and lifecycle lock (see main.rs).
-//! Commit the catalog first so Control never sees an unclaimed destination.
+//! Review the proposal in memory. Apply stages it beside the live topology
+//! under the same native lifecycle lock. Commit the catalog first so Control
+//! never sees an unclaimed destination.
 use crate::{
     admin::onboarding,
-    config::topology::{PoolPlacement, Scope, Topology},
+    config::topology::{PoolPlacement, Scope, Topology, parse_id},
+    integrations::{AUTH_SERVER, RESOURCE},
     lifecycle,
     media::placement,
-    sites::{binding::Binding, catalog, ownership, private_root},
+    publication::store,
+    sites::{binding::Binding, catalog, ingress::OriginClaims, ownership, private_root},
 };
 use laravel::{Error, Result};
 use std::{
@@ -22,6 +24,7 @@ struct Review {
     live: PathBuf,
     before: String,
     after: String,
+    check: Option<String>,
 }
 
 fn changed() -> Error {
@@ -29,31 +32,132 @@ fn changed() -> Error {
 }
 
 impl Review {
-    fn verify(&self, selected: &Path, site: Uuid, topology: &Topology) -> Result<bool> {
+    fn verify(&self, selected: &Path, site: Uuid, topology: &Topology) -> Result<Topology> {
         let staged = selected != self.live;
         if self.live.canonicalize()? != self.live
-            || (staged && selected != self.live.with_file_name(format!(".achrix-domain-{site}")))
+            || (staged
+                && (self.check.is_some()
+                    || selected != self.live.with_file_name(format!(".achrix-domain-{site}"))))
             || selected.canonicalize()? != selected
             || topology.revision() != self.after
             || self.before == self.after
-            || crate::digest::file(selected)?.0 != self.after
+            || (staged && crate::digest::file(selected)?.0 != self.after)
         {
             return Err(changed());
         }
         let current = Topology::load(&self.live)?;
         if current.identity(Scope::Control) != topology.identity(Scope::Control)
-            || (staged
-                && (current.revision() != self.before || current.site_ids().any(|id| id == site)))
-            || (!staged && current.revision() != self.after)
+            || (current.revision() == self.before
+                && (current.site_ids().any(|id| id == site) || (!staged && self.check.is_none())))
+            || (current.revision() != self.before && (staged || current.revision() != self.after))
         {
             return Err(changed());
         }
-        Ok(staged)
+        Ok(current)
     }
 }
 
+fn conflict() -> Error {
+    eprintln!("Control route conflict");
+    Error::msg("Choose another Control path and review it again")
+}
+
+// An existing public or management parent may already serve other paths.
+// The new prefix cannot take an address or integration from an existing owner.
+fn control_claims(
+    current: &Topology,
+    proposed: &Topology,
+    control: &Binding,
+    original_site: &str,
+    sites: &[catalog::Site],
+) -> Result<Vec<Binding>> {
+    let origin = control.origin();
+    let base = control.base_path();
+    if base == "/"
+        || !sites
+            .iter()
+            .any(|s| s.id == original_site && s.management_origin == origin)
+    {
+        return Err(conflict());
+    }
+    catalog::validate_inventory(proposed, sites).map_err(|_| conflict())?;
+    let before = OriginClaims::from_inventory(current, origin, sites)?;
+    let after = OriginClaims::from_inventory(proposed, origin, sites)?;
+    if !before.preserves_discovery(&after, Scope::Control)? {
+        return Err(conflict());
+    }
+    for item in sites {
+        let management = item.management_binding()?;
+        if management.origin() == origin {
+            let parent = management.base_path().trim_end_matches('/');
+            if control.owns(management.base_path())
+                || ["/api", "/oauth", "/mcp"].iter().any(|part| {
+                    let reserved = format!("{parent}{part}");
+                    base == reserved || base.starts_with(&format!("{reserved}/"))
+                })
+            {
+                return Err(conflict());
+            }
+        }
+        let public = item.public_binding()?;
+        if public.origin() == origin {
+            if control.owns(public.base_path()) {
+                return Err(conflict());
+            }
+            let id = parse_id(&item.id)?;
+            if public.owns(base) && proposed.site(id)?.publication_root.is_some() {
+                store::verify_required_routes(id, &public, Some(&before), &after)
+                    .map_err(|_| conflict())?;
+            }
+        }
+    }
+    Ok(vec![
+        control.clone(),
+        Binding::from_parts(origin, &format!("{AUTH_SERVER}{base}/oauth"))?,
+        Binding::from_parts(origin, &format!("{RESOURCE}{base}/api"))?,
+        Binding::from_parts(origin, &format!("{RESOURCE}{base}/mcp"))?,
+    ])
+}
+
+async fn protect_control(
+    review: &Review,
+    current: &Topology,
+    proposed: &Topology,
+    sites: &[catalog::Site],
+) -> Result<Vec<store::FileMutation>> {
+    if current.control_management() == proposed.control_management() {
+        return Ok(Vec::new());
+    }
+    let control = proposed.control_management().ok_or_else(changed)?;
+    let applying = review.check.is_none();
+    let config = laravel::config();
+    if current.control_management().is_some()
+        || (applying && config.get::<lifecycle::OfflineMaintenance>().is_none())
+    {
+        return Err(changed());
+    }
+    let live: serde_json::Value = serde_json::from_slice(&fs::read(&review.live)?)?;
+    let original = live["sites"][0]["id"].as_str().ok_or_else(changed)?;
+    let paths = control_claims(current, proposed, control, original, sites)?;
+    let addresses: Vec<_> = paths.iter().collect();
+    super::enrollment::protect_public_routes(
+        config.section::<Topology>(),
+        sites,
+        &addresses,
+        applying,
+    )
+    .await
+    .map_err(|err| {
+        if err.status().as_u16() == 409 {
+            conflict()
+        } else {
+            err
+        }
+    })
+}
+
 pub(super) async fn register(
-    topology: &Topology,
+    configured: &Topology,
     site: Uuid,
     public: &Binding,
     management: &Binding,
@@ -61,17 +165,44 @@ pub(super) async fn register(
 ) -> Result<()> {
     let review: Review = serde_json::from_reader(std::io::stdin().lock())?;
     let selected = PathBuf::from(std::env::var_os("ACHRIX_TOPOLOGY_FILE").ok_or_else(changed)?);
-    let staged = review.verify(&selected, site, topology)?;
+    let candidate;
+    let topology = if let Some(raw) = &review.check {
+        candidate = Topology::from_json(raw.as_bytes())?;
+        candidate.validate_serving_layout(&selected, &laravel::config())?;
+        &candidate
+    } else {
+        configured
+    };
+    let current = review.verify(&selected, site, topology)?;
     let binding = topology.site(site)?;
     let pool = topology.proposed_media_pool(site)?.ok_or_else(changed)?;
+    let mut sites = catalog::all().await?;
     if binding.reserved_for_restore
         || binding.publication_root.is_none()
         || onboarding::restore_targets()?.contains(&site)
         || topology.pool_placement(topology.site_data_pool(site)?)? != PoolPlacement::Shared
         || topology.media_pool(pool)?.placement != PoolPlacement::Shared
-        || placement::registration_target(topology, site).await?.pool != Some(pool)
-        || (!staged && catalog::find(&site.to_string()).await?.is_none())
+        || preview.is_some()
+        || (current.revision() == review.after && !sites.iter().any(|s| s.id == site.to_string()))
     {
+        return Err(changed());
+    }
+    catalog::validate_domain_claim(topology, &site.to_string(), public, management, &sites)?;
+    for owner in &mut sites {
+        owner.enabled = true;
+    }
+    let _locks = protect_control(&review, &current, topology, &sites).await?;
+    if review.check.is_some() {
+        return catalog::validate_claim(
+            topology,
+            &site.to_string(),
+            public,
+            management,
+            None,
+            &sites,
+        );
+    }
+    if placement::registration_target(topology, site).await?.pool != Some(pool) {
         return Err(changed());
     }
     private_root::inspect(topology, site)?;
@@ -81,7 +212,7 @@ pub(super) async fn register(
         &site.to_string(),
         public,
         management,
-        preview,
+        None,
         catalog::Registration::ManagedDomain,
     )
     .await?;
@@ -92,7 +223,8 @@ pub(super) async fn register(
     placement::root(site).await?;
     // A crash before rename can replay the exact registration. After rename
     // the same request verifies the committed target and syncs the parent.
-    if review.verify(&selected, site, topology)? {
+    review.verify(&selected, site, topology)?;
+    if selected != review.live {
         fs::rename(&selected, &review.live)?;
     }
     fs::File::open(review.live.parent().ok_or_else(changed)?)?.sync_all()?;

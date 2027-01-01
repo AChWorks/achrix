@@ -62,6 +62,7 @@ async fn register_site(
     #[arg(long)] management_base_path: Option<String>,
     #[arg(long)] preview_origin: Option<String>,
     #[arg(long)] managed_domain: bool,
+    #[arg(long)] activate_control: bool,
     console: &mut Console,
 ) -> laravel::Result<()> {
     let (public, management, preview) = site_bindings(
@@ -74,6 +75,11 @@ async fn register_site(
     let config = laravel::config();
     let topology = config.section::<Topology>();
     let site = parse_id(&id)?;
+    if activate_control && !managed_domain {
+        return Err(laravel::Error::msg(
+            "Control activation requires managed domain setup",
+        ));
+    }
     if managed_domain {
         managed_domain::register(topology, site, &public, &management, preview.as_ref()).await?;
     } else {
@@ -403,7 +409,11 @@ async fn site(id: String, console: &mut Console) -> laravel::Result<()> {
 /// The operator already has protected installation configuration access.
 /// This is neither password recovery nor an ordinary account-creation path.
 #[command("achrix:bootstrap-admin")]
-async fn bootstrap_admin(scope: String, console: &mut Console) -> laravel::Result<()> {
+async fn bootstrap_admin(
+    scope: String,
+    #[arg(long)] managed_control_url: Option<String>,
+    console: &mut Console,
+) -> laravel::Result<()> {
     use crate::accounts::CreationOutcome;
     use laravel::Error;
 
@@ -422,21 +432,38 @@ async fn bootstrap_admin(scope: String, console: &mut Console) -> laravel::Resul
             Some(site.management_binding()?.address())
         }
     };
+    if let Some(expected) = &managed_control_url {
+        if scope != Scope::Control || address.as_ref() != Some(expected) {
+            return Err(Error::msg("Control address changed since review"));
+        }
+        if crate::accounts::control_administrator_present().await? {
+            console.success("Enabled Control administrator retained");
+            return Ok(());
+        }
+    }
     console.info(format!("Initial local administrator: {}", scope.key()));
     if let Some(address) = &address {
         console.info(format!("Configured management address: {address}"));
     }
     console.info("Creates the first administrator or verifies an exact retained match; does not reset an existing account.");
-    let (login, password) = initial_credentials(console, false).await?;
+    let (login, password) = initial_credentials(console, managed_control_url.is_some()).await?;
     if !console
         .confirm("Initialize this administrator?")
         .default(false)
         .await?
     {
         console.info("Cancelled; no account was changed.");
+        if managed_control_url.is_some()
+            && !crate::accounts::control_administrator_present().await?
+        {
+            return Err(Error::msg("Control administrator setup was not completed"));
+        }
         return Ok(());
     }
     let outcome = initialize_admin(scope, &login, &password).await?;
+    if managed_control_url.is_some() && !crate::accounts::control_administrator_present().await? {
+        return Err(Error::msg("Control administrator was not verified"));
+    }
     match outcome {
         CreationOutcome::Created(id) => {
             console.success(format!("Initial administrator created: account {id}"))

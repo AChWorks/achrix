@@ -466,7 +466,7 @@ pub(crate) enum Registration<'a> {
 // The direct adapter serves the entire hostname. Even disabled sites and
 // distinct paths or ports retain ownership. Ordinary prepared registrations
 // continue to use the existing path-aware rules.
-fn validate_domain_claim(
+pub(crate) fn validate_domain_claim(
     topology: &Topology,
     id: &str,
     public: &Binding,

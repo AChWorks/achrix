@@ -46,6 +46,9 @@ impl CommandMode {
                 }
             }
             Some("achrix:setup" | "achrix:status" | "achrix:host-plan") => Self::Setup,
+            Some("achrix:register-site") if options.any(|word| word == "--activate-control") => {
+                Self::Offline
+            }
             Some("achrix:register-site" | "achrix:bootstrap-admin" | "achrix:control-site") => {
                 Self::Locked
             }
@@ -214,6 +217,11 @@ mod tests {
             ("", CommandMode::Serving),
             ("-vv -n achrix:setup", CommandMode::Setup),
             ("achrix:control-site", CommandMode::Locked),
+            ("achrix:register-site --managed-domain", CommandMode::Locked),
+            (
+                "achrix:register-site --managed-domain --activate-control",
+                CommandMode::Offline,
+            ),
             ("achrix:restore-site --bundle migrate", CommandMode::Restore),
             ("achrix:restore-site --plan", CommandMode::Locked),
             ("achrix:restore-site -- --plan", CommandMode::Restore),
