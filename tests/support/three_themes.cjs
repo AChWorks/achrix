@@ -223,7 +223,9 @@ module.exports=async({browser,client,site_id})=>{
     assert.equal((await call('taxonomy_save',example('taxonomy_save'))).operation_id,example('taxonomy_save').operation_id)
     assert.equal((await call('theme_save',example('theme_save'))).status,'saved')
     const ticket=await call('theme_preview',example('theme_preview'))
-    assert.equal((await fetch(ticket.url)).status,200)
+    assert.equal(new URL(ticket.url).origin,hosts[1].preview_url)
+    const opened=await page.goto(ticket.url).catch(()=>{throw Error('Example preview navigation failed')})
+    assert.equal(opened.status(),200)
     console.log('PASS: discovered examples for drafts, SEO, receipts, patch, schedule, media, taxonomy and private Theme preview')
   }finally{await page.close()}
 }
