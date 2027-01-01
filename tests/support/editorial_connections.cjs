@@ -46,6 +46,8 @@ module.exports=async function exercise({spec,tools,client,call,http,request,args
   assert.ok((network?sample.input:sample).snapshot.draft.document.attrs.featuredImage.alt)
   const image={mediaId:source.media_id,sourceRevision:source.source_id,caption:'private-value'}
   for(const [name,document,field] of [
+    ['draft_save',{type:'doc',content:[{type:'heading',attrs:{level:-1}}]},'content[0].attrs.level'],
+    ['draft_recovery_save',{type:'doc',content:[{type:'heading',attrs:{level:256}}]},'content[0].attrs.level'],
     ['draft_save',{...draft.document,attrs:{featuredImage:image}},'attrs.featuredImage.alt'],
     ['draft_recovery_save',{...draft.document,attrs:{seo:{socialImage:image}}},'attrs.seo.socialImage.alt'],
     ['draft_save',{type:'doc',content:[{type:'gallery',content:[{type:'mediaReference',attrs:{...image,alt:1}}]}]},'content[0].content[0].attrs.alt']
@@ -59,7 +61,7 @@ module.exports=async function exercise({spec,tools,client,call,http,request,args
     assert.equal(result.error,'unsupported_document_structure')
     assert.equal(result.field,(network?'input.':'')+(working?'snapshot.':'')+'draft.document.'+field)
     assert.ok(result.hint.includes(result.field))
-    assert.match(result.hint,/"alt":"/)
+    assert.match(result.hint,field.endsWith(".level")?/for example 1\./:/"alt":"/)
     assert.doesNotMatch(result.hint,/private-value/)
     const rejection=await client.callTool({name,arguments:payload})
     assert.equal(rejection.isError,true)

@@ -29,23 +29,37 @@ pub(crate) async fn image(
     let missing = || laravel::abort(404);
     let (source, file) = tail.split_once('/').ok_or_else(missing)?;
     let source = parse_id(source).map_err(|_| missing())?.to_string();
-    let media_id = db::query!(
+    #[derive(db::FromRow)]
+    struct Cover {
+        media_id: String,
+        featured: Option<String>,
+    }
+    // Source UUIDs in immutable documents may use any spelling accepted by
+    // the editor. Compare the parsed identity, not the submitted text.
+    let covers: Vec<Cover> = db::query!(
         conn,
-        r#"SELECT s.media_id::text FROM media_sources s
-      WHERE s.id={source}::uuid AND (EXISTS(
-          SELECT 1 FROM editorial_revision_media m
-          JOIN publication_content p ON p.intended_revision=m.revision_id
-          JOIN editorial_revisions r ON r.id=m.revision_id
-          WHERE m.source_id=s.id AND m.media_id=s.media_id
-            AND r.document->'attrs'->'featuredImage'->>'sourceRevision' = s.id::text
-      ) OR EXISTS(
-          SELECT 1 FROM taxonomy_terms t JOIN taxonomy_revisions r ON t.active_revision=r.id
-          WHERE NOT r.retired AND r.image_revision=s.id AND r.image_id=s.media_id
-      ))"#
+        r#"SELECT DISTINCT m.media_id::text AS media_id,
+        r.document->'attrs'->'featuredImage'->>'sourceRevision' AS featured
+        FROM editorial_revision_media m
+        JOIN publication_content p ON p.intended_revision=m.revision_id
+        JOIN editorial_revisions r ON r.id=m.revision_id
+        WHERE m.source_id={source}::uuid
+        UNION SELECT r.image_id::text AS media_id, r.image_revision::text AS featured
+        FROM taxonomy_terms t JOIN taxonomy_revisions r ON t.active_revision=r.id
+        WHERE NOT r.retired AND r.image_revision={source}::uuid"#
     )
-    .scalar::<String>()
-    .await?
-    .ok_or_else(missing)?;
+    .select_as()
+    .await?;
+    let media_id = covers
+        .into_iter()
+        .find(|r| {
+            r.featured
+                .as_deref()
+                .and_then(|v| parse_id(v).ok())
+                .is_some_and(|id| id.to_string() == source)
+        })
+        .ok_or_else(missing)?
+        .media_id;
     let reference = MediaRef {
         media_id,
         source_revision: source,

@@ -117,8 +117,20 @@ fn inspect(root: &Value, value: &Value, schema: &Value, path: &str) -> Option<Di
         return Some(issue(path, "Use a string."));
     } else if accepts("boolean") && !value.is_boolean() {
         return Some(issue(path, "Use a boolean."));
-    } else if accepts("integer") && !value.is_i64() {
-        return Some(issue(path, "Use an integer."));
+    } else if accepts("integer") {
+        let min = schema["minimum"].as_f64();
+        let max = schema["maximum"].as_f64();
+        if !value.is_i64()
+            || value
+                .as_f64()
+                .is_some_and(|v| min.is_some_and(|n| v < n) || max.is_some_and(|n| v > n))
+        {
+            let example = min.or(max).unwrap_or(1.0);
+            return Some(issue(
+                path,
+                &format!("Use an integer within the declared range, for example {example}."),
+            ));
+        }
     } else if let Some(options) = schema["enum"].as_array()
         && !options.contains(value)
     {
@@ -143,6 +155,14 @@ mod tests {
             (
                 json!({"type":"paragraph","content":[{"type":"text","text":"private","marks":[{"type":"link","attrs":{}}]}]}),
                 "content[0].content[0].marks[0].attrs.href",
+            ),
+            (
+                json!({"type":"heading","attrs":{"level":-1}}),
+                "content[0].attrs.level",
+            ),
+            (
+                json!({"type":"heading","attrs":{"level":256}}),
+                "content[0].attrs.level",
             ),
             (json!({"type":"private"}), "content[0].type"),
             (json!({"type":"paragraph","private":true}), "content[0]"),

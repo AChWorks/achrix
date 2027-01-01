@@ -30,6 +30,18 @@ module.exports=async({call,http,draft,source,mediaProbe})=>{
     a.document.attrs.featuredImage.mediaId=mediaProbe.ref.media_id
     a.document.attrs.featuredImage.sourceRevision=mediaProbe.ref.source_id
   }
+  const cover={media_id:uuid(),source_id:uuid(),expected_head:null,filename:'selected.png',base64:(await http('media_image',source)).base64}
+  await call('media_upload',cover)
+  const ref={media_id:cover.media_id,source_id:cover.source_id}
+  await http('media_prepare',ref)
+  const special={...story('مرور تصویر'),terms:[],document:{...a.document,attrs:{featuredImage:{mediaId:ref.media_id,sourceRevision:ref.source_id.toUpperCase(),alt:'preview-cover'}}}}
+  await publish(special)
+  const realCards=await call('theme_preview',{collection_path:'/',allow_external:false})
+  const previewHtml=await (await fetch(realCards.url)).text()
+  const url=Array.from(previewHtml.matchAll(/<img[^>]*src="([^"]+)"/g),m=>m[1]).find(u=>u.includes(ref.source_id))
+  assert.ok(url && url.includes('/covers/'))
+  assert.equal((await fetch(url)).status,200)
+  assert.equal((await fetch(url.replace(ref.source_id,uuid()))).status,404)
   const head=await publish(a)
   const {builtin}=await call('theme_view',{})
   const card='<a href="{{ card.url }}">{{ card.title }}|{{ card.byline }}|{{ card.reading_minutes }}|{% if card.thumbnail %}{{ card.thumbnail.alt }}|{{ card.thumbnail.picture.variants|length }}{% endif %}</a>'
