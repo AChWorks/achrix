@@ -481,16 +481,28 @@ pub(crate) fn validate_domain_claim(
     id: &str,
     public: &Binding,
     management: &Binding,
+    preview: Option<&Binding>,
     sites: &[Site],
 ) -> Result<()> {
-    let host = public.hostname();
-    if public.origin() != format!("https://{host}")
-        || public.base_path() != "/"
-        || public.origin() != management.origin()
+    let bindings = [Some(public), Some(management), preview];
+    let mut hosts = std::collections::BTreeSet::new();
+    for binding in bindings.into_iter().flatten() {
+        let host = binding.hostname();
+        if binding.origin() != format!("https://{host}")
+            || topology
+                .control_management()
+                .is_some_and(|b| b.hostname() == host)
+        {
+            return Err(conflict());
+        }
+        hosts.insert(host);
+    }
+    // The simple profile owns one host. An isolated Theme owns three.
+    // A preview must never silently substitute for a retained registration.
+    if public.base_path() != "/"
         || management.base_path() != "/management"
-        || topology
-            .control_management()
-            .is_some_and(|b| b.hostname() == host)
+        || preview.is_some_and(|b| b.base_path() != "/")
+        || hosts.len() != if preview.is_some() { 3 } else { 1 }
     {
         return Err(conflict());
     }
@@ -498,16 +510,16 @@ pub(crate) fn validate_domain_claim(
         if site.id == id {
             if !site.enabled
                 || site.availability_pending.is_some()
-                || site.preview_origin.is_some()
+                || site.preview_binding()?.as_ref() != preview
                 || !site.matches(public, management)?
             {
                 return Err(conflict());
             }
-        } else if site.public_binding()?.hostname() == host
-            || site.management_binding()?.hostname() == host
+        } else if hosts.contains(&site.public_binding()?.hostname())
+            || hosts.contains(&site.management_binding()?.hostname())
             || site
                 .preview_binding()?
-                .is_some_and(|b| b.hostname() == host)
+                .is_some_and(|b| hosts.contains(&b.hostname()))
         {
             return Err(conflict());
         }
@@ -531,9 +543,7 @@ pub(crate) async fn register_checked(
     let id = parse_id(site_id)?;
     topology.site(id)?;
     let resolved = effective_topology(topology, id).await?;
-    if domain
-        && (preview.is_some() || resolved.site_data_pool(id)? != topology.site_data_pool(id)?)
-    {
+    if domain && resolved.site_data_pool(id)? != topology.site_data_pool(id)? {
         return Err(conflict());
     }
     let topology = &resolved;
@@ -576,7 +586,7 @@ pub(crate) async fn register_checked(
     validate_claim(topology, &key, public, management, preview, &candidates)?;
     let owner = topology.connection(Scope::Site(id))?;
     if domain {
-        validate_domain_claim(topology, &key, public, management, &candidates)?;
+        validate_domain_claim(topology, &key, public, management, preview, &candidates)?;
         if observed_epoch != epoch
             || super::ownership::restore_receipt(&owner, id)
                 .await?
@@ -619,7 +629,7 @@ pub(crate) async fn register_checked(
         let candidates:Vec<Site>=tx.query("SELECT id::text AS id, public_origin, public_base_path, management_origin, management_base_path, enabled, availability_pending, preview_origin FROM sites ORDER BY id").select_as().await?;
         validate_claim(topology, &key, public, management, preview, &candidates)?;
         if domain {
-            validate_domain_claim(topology, &key, public, management, &candidates)?;
+            validate_domain_claim(topology, &key, public, management, preview, &candidates)?;
             if super::ownership::restore_receipt(&owner,id).await?.is_some() {
                 return Err(conflict());
             }
@@ -772,6 +782,7 @@ mod profile_tests {
                 "new",
                 &Binding::parse(&origin).unwrap(),
                 &Binding::from_parts(&origin, "/management").unwrap(),
+                None,
                 sites,
             )
         };
@@ -790,6 +801,36 @@ mod profile_tests {
         check("new", &sites).unwrap();
         sites[0].enabled = false;
         assert!(check("new", &sites).is_err());
+    }
+
+    #[test]
+    fn managed_isolated_profile_owns_all_three_hosts() {
+        let (topology, mut sites) = inventory(2);
+        sites[1].enabled = false;
+        let check = |admin: &str, preview: &str, sites: &[Site]| {
+            validate_domain_claim(
+                &topology,
+                "new",
+                &Binding::parse("https://new.example.test").unwrap(),
+                &Binding::parse(&format!("https://{admin}.example.test/management")).unwrap(),
+                Some(&Binding::parse(&format!("https://{preview}.example.test")).unwrap()),
+                sites,
+            )
+        };
+        check("dash", "demo", &sites).unwrap();
+        for host in ["new", "control", "public0", "admin", "preview1", "public1"] {
+            assert!(check(host, "demo", &sites).is_err());
+            assert!(check("dash", host, &sites).is_err());
+        }
+        assert!(check("dash", "dash", &sites).is_err());
+        let site = &mut sites[0];
+        site.id = "new".into();
+        site.public_origin = "https://new.example.test".into();
+        site.management_origin = "https://dash.example.test".into();
+        site.management_base_path = "/management".into();
+        site.preview_origin = Some("https://demo.example.test".into());
+        check("dash", "demo", &sites).unwrap();
+        assert!(check("dash", "other", &sites).is_err());
     }
 
     #[test]

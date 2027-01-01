@@ -80,15 +80,34 @@ impl Binding {
 /// Read-only first-use binding preview, without a topology or database.
 /// The same parser owns the subsequent native registration. This preview
 /// does not grant ownership or replace the actual catalog review.
-pub fn installation_preview(public: &str, management: &str) -> Result<serde_json::Value> {
+pub fn installation_preview(
+    public: &str,
+    management: &str,
+    preview: Option<&str>,
+) -> Result<serde_json::Value> {
     let public = Binding::parse(public)?;
     let management = Binding::parse(management)?;
-    let hosts = std::collections::BTreeSet::from([public.hostname(), management.hostname()]);
-    Ok(serde_json::json!({
+    let mut hosts = std::collections::BTreeSet::from([public.hostname(), management.hostname()]);
+    let mut result = serde_json::json!({
         "public_url": public.address(),
         "management_url": management.address(),
-        "hosts": hosts,
-    }))
+    });
+    if let Some(url) = preview {
+        let preview = Binding::from_parts(url, "/")?;
+        hosts.insert(preview.hostname());
+        if hosts.len() != 3
+            || [&public, &management, &preview]
+                .iter()
+                .any(|b| !b.origin().starts_with("https://"))
+        {
+            return Err(Error::msg(
+                "Use three separate HTTPS hostnames for website, management and Theme preview",
+            ));
+        }
+        result["preview_url"] = preview.origin().into();
+    }
+    result["hosts"] = serde_json::json!(hosts);
+    Ok(result)
 }
 
 pub(super) fn request_origin(origin: &str) -> Result<String> {
@@ -142,4 +161,33 @@ pub(crate) fn normalize_path(path: &str) -> Result<String> {
         }
     }
     Ok(canonical.path().to_owned())
+}
+
+#[cfg(test)]
+mod installer_tests {
+    use super::*;
+
+    #[test]
+    fn custom_theme_setup_previews_canonical_dedicated_origins() {
+        let site = "https://example.test";
+        let admin = "https://admin.example.test/management";
+        let plan =
+            installation_preview(site, admin, Some("https://Preview.Example.test:443/")).unwrap();
+        assert_eq!(plan["preview_url"], "https://preview.example.test");
+        assert_eq!(
+            plan["hosts"],
+            serde_json::json!(["admin.example.test", "example.test", "preview.example.test"])
+        );
+        for invalid in [
+            "https://example.test:9443",
+            "https://admin.example.test.",
+            "https://preview.example.test/path",
+            "http://preview.example.test",
+        ] {
+            assert!(installation_preview(site, admin, Some(invalid)).is_err());
+        }
+        let simple = installation_preview(site, "https://example.test/management", None).unwrap();
+        assert!(simple.get("preview_url").is_none());
+        assert_eq!(simple["hosts"], serde_json::json!(["example.test"]));
+    }
 }

@@ -93,7 +93,7 @@ function DomainSetup({t}:{t:Translate}){
     {value.trim()&&!host&&<p role="alert" className="admin-notice admin-notice-warning">{t('domain_invalid')}</p>}
     {host&&<div className="space-y-2 rounded-lg bg-slate-50 p-3">
       <div>{t('inventory_public')} · <bdi dir="ltr">https://{host}</bdi></div>
-      <div>{t('management_address')} · <bdi dir="ltr">https://{host}/management</bdi></div>
+      <div>{t('domain_simple_management')} · <bdi dir="ltr">https://{host}/management</bdi></div>
       <code dir="ltr" className="block select-all rounded bg-white p-2 text-left">{command}</code>
       <button type="button" className={primary} onClick={copy}>{t('domain_copy')}</button>
       {copied&&(copied===command||copied==='manual')&&<p role="status">{t(copied==='manual'?'domain_manual':'daily_copied')}</p>}

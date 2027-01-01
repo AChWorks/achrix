@@ -22,7 +22,7 @@ Built with Laravel Rust and PostgreSQL. Public content is generated incrementall
 
 ## Quick start
 
-The commands below install the published Development candidate. The [image optimization](docs/operations.md#image-optimization), [taxonomy](docs/operations.md#categories-and-tags), [scheduling](docs/operations.md#one-time-post-scheduling) and expanded [connection permissions](docs/operations.md#site-connections) including renewal require the current source and matching migrations. They are absent from the published candidate.
+The commands below install the published Development candidate. The [guided custom Theme setup](docs/operations.md#custom-theme-hosting) and daily post observations in Control are available in the current source only. The [image optimization](docs/operations.md#image-optimization), [taxonomy](docs/operations.md#categories-and-tags), [scheduling](docs/operations.md#one-time-post-scheduling) and expanded [connection permissions](docs/operations.md#site-connections) including renewal require the current source and matching migrations. They are absent from the published candidate.
 
 [AChrix v0.1.0-rc.2](https://github.com/AChWorks/achrix/releases/tag/v0.1.0-rc.2) is a Development prerelease for evaluation. Start on a fresh Linux x86_64 GNU host with systemd, trusted CA certificates and curl. On Debian 13 the installer can prepare Python 3.11+, PostgreSQL and direct HTTPS prerequisites after review. No Rust, Node.js or PHP build tools are needed.
 

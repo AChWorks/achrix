@@ -316,6 +316,45 @@ async fn inspect_connections(site: Uuid, items: &mut [Schedule]) -> Result<()> {
     Ok(())
 }
 
+/// Minimal link and preflight for an observed schedule. Use the real list
+/// authorization and warnings even when called from a Control inventory row.
+#[derive(Serialize, JsonSchema)]
+pub(crate) struct NextSchedule {
+    schedule_id: String,
+    content_id: String,
+    revision_warning: Option<String>,
+    connection_warning: Option<String>,
+}
+
+pub(crate) async fn next_schedule(
+    actor: &Principal,
+    site: Uuid,
+    schedule_id: &str,
+    publish_at: &str,
+) -> Result<Option<NextSchedule>> {
+    let page = List {
+        schedule_id: Some(schedule_id.to_owned()),
+        content_id: None,
+        after: None,
+        attention_only: None,
+        month: None,
+    }
+    .handle(actor, site)
+    .await?;
+    // Never attach a replacement, completed or cancelled job to an older sample.
+    Ok(page
+        .items
+        .into_iter()
+        .next()
+        .filter(|s| s.state == "scheduled" && s.publish_at == publish_at)
+        .map(|s| NextSchedule {
+            schedule_id: s.schedule_id,
+            content_id: s.content_id,
+            revision_warning: s.revision_warning,
+            connection_warning: s.connection_warning,
+        }))
+}
+
 impl List {
     async fn handle(self, actor: &Principal, site: Uuid) -> Result<Page> {
         authorize(actor, site).await?;

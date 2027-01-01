@@ -207,6 +207,10 @@ async function test(browser,network){
       assert.equal(sites.length,1)
       site_id=sites[0].site_id
       assert.ok(site_id)
+      if(process.env.ACHRIX_TEST_THEMES==='1'){
+        try{await require('./three_themes.cjs')({browser,client,site_id})}finally{await context.close()}
+        return
+      }
       await require('./control_inventory.cjs')({client,request,site_id,paths,spec,hints})
       const limited=await checkConcurrentMediaRead(page,base,site_id,connect)
       const revoked=await fetch(base+'/oauth/revoke',{method:'POST',body:new URLSearchParams({client_id,token:limited})})
@@ -459,7 +463,7 @@ async function test(browser,network){
     await require('./magazine.cjs')({call,http,draft,source,mediaProbe})
     await require('./p3_admin.cjs')({page,base,selected,network,call,http,request,argsFor,client,paths})
     await require('./p3_remote.cjs')({network,call,http,request,argsFor,client,callback})
-    afterDisconnect=await require('./schedule_connections.cjs')({call,http,request,argsFor,network,draft,admin,site_id,page,base,selected})
+    afterDisconnect=await require('./schedule_connections.cjs')({call,http,request,argsFor,network,draft,admin,site_id,page,base,selected,client,client_id,connect})
     console.log('PASS: TypeScript MCP and HTTP/OpenAPI draft, replay, lookup isolation, exact head and search')
   }finally{await client.close()}
   await page.goto(network?base+'?view=settings':base)
@@ -567,7 +571,10 @@ async function test(browser,network){
 }
 
 async function main(){
-  const browser=await chromium.launch({args:['--ignore-certificate-errors-spki-list='+process.env.ACHRIX_TEST_CERT_SPKI]})
-  try{await test(browser,true);await test(browser,false)}finally{await browser.close()}
+  const args=['--ignore-certificate-errors-spki-list='+process.env.ACHRIX_TEST_CERT_SPKI]
+  const themes=process.env.ACHRIX_TEST_THEMES==='1'
+  if(themes)args.push('--host-resolver-rules=MAP *.example.test 127.0.0.1')
+  const browser=await chromium.launch({args})
+  try{await test(browser,true);if(!themes)await test(browser,false)}finally{await browser.close()}
 }
-main().catch(e=>{console.error(e.name, e.stack.split('\n').filter(l=>/site_availability|site_reuse|site_creation|control_inventory|smart_media|chat_files|cimd|p3_|connections_browser|taxonomy_panel|taxonomy_connections|editorial_collaboration|editorial_bulk|editorial_connections|schedule_panel|schedule_connections|refresh.cjs/.test(l)).map(l=>l.split('/').pop()),String(e.message).split('\n')[0].replace(/\?.*/,'').slice(0,130));process.exitCode=1})
+main().catch(e=>{console.error(e.name, e.stack.split('\n').filter(l=>/three_themes|site_availability|site_reuse|site_creation|control_inventory|smart_media|chat_files|cimd|p3_|connections_browser|taxonomy_panel|taxonomy_connections|editorial_collaboration|editorial_bulk|editorial_connections|schedule_panel|schedule_connections|refresh.cjs/.test(l)).map(l=>l.split('/').pop()),String(e.message).split('\n')[0].replace(/\?.*/,'').replace(/\/p\/[a-f0-9]{64}/g,'/p/[private]').slice(0,130));process.exitCode=1})

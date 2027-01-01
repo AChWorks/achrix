@@ -15,10 +15,15 @@ type Props = {
   address:string; csrf:string; locale:string; sites?:Site[]
   scope:string; control_actor_key?:string; actor?:{id:string; grants:{administrator:boolean}}
 }
+type NextSchedule = {
+  content_id:string; schedule_id:string
+  revision_warning:string|null; connection_warning:string|null
+}
 type Observation = {
   site_id:string; observed_at:string; available:boolean
   publication_state:'confirmed'|'unpublished'|'recovery'|'unknown'
-  next_scheduled_at:string|null; publication_zone:string
+  next_scheduled_at:string|null; publication_zone:string; next_schedule:NextSchedule|null
+  last_post_at:string|null; last_post_on:string|null; posted_today:boolean|null
   last_publication:string|null; pending:number|null; attention:number|null
   details:{theme:string|null; build:string; media_bytes:string|null; connections:number|null; backup:string|null; tls:string|null}|null
 }
@@ -92,6 +97,14 @@ function SiteFacts({site,reading,locale,t,expanded,generation}:{
   const errors=new URL(site.manage_url,window.location.href)
   errors.searchParams.set('view','posts')
   errors.searchParams.set('schedules','attention')
+  const next=value.next_schedule
+  const post=new URL(site.manage_url,window.location.href)
+  post.searchParams.set('view','posts')
+  if(next){
+    post.searchParams.set('content',next.content_id)
+    post.searchParams.set('schedules',next.schedule_id)
+  }
+  const latest=value.last_post_at&&siteTime(value.last_post_at,value.publication_zone)
   const details=value.details
   const count=(n:number|null)=>n==null?unavailable:n.toLocaleString(locale)
   const timestamp=(s:string)=><time dateTime={s}>{new Date(s).toLocaleString(locale,{dateStyle:'medium',timeStyle:'short'})}</time>
@@ -103,12 +116,35 @@ function SiteFacts({site,reading,locale,t,expanded,generation}:{
     ['inventory_backup',details?.backup?timestamp(details.backup):null],
     ['inventory_tls',details?.tls],
   ] as const
-  return <div className="space-y-2 text-sm">
-    <div className="flex flex-wrap items-center gap-x-5 gap-y-2">
+  return <div className="space-y-2 text-sm [overflow-wrap:anywhere]">
+    <div className="grid gap-x-5 gap-y-2 lg:grid-cols-2">
+      <div>
+        <div className="flex flex-wrap items-center gap-2">
+          <span className="admin-muted">{t('inventory_latest_post')}</span>
+          {value.posted_today!=null&&value.last_post_at&&<Status tone={value.posted_today?'success':'neutral'}>
+            {t(value.posted_today?'inventory_post_today':'inventory_no_post_today')}
+          </Status>}
+        </div>
+        {value.last_post_at?<time dir="ltr" dateTime={value.last_post_at}>{latest}</time>:
+          value.posted_today===false?t('inventory_no_live_post'):unavailable}
+        {value.last_post_at&&value.posted_today==null&&<p className="admin-muted text-xs">{t('inventory_today_unknown')}</p>}
+      </div>
+      <div>
+        <div className="flex flex-wrap items-center gap-2">
+          <span className="admin-muted">{t('inventory_next_schedule')}</span>
+          {next&&<Link className="admin-text-link" href={post.href}>{t('inventory_review_post')}</Link>}
+        </div>
+        {value.next_scheduled_at?<time dir="ltr" dateTime={value.next_scheduled_at}>{siteTime(value.next_scheduled_at,value.publication_zone)}</time>:t('inventory_no_schedule')}
+        {value.next_scheduled_at&&!next&&<p className="admin-muted text-xs">{t('inventory_schedule_unknown')}</p>}
+        {next&&(next.revision_warning||next.connection_warning)&&<div className="mt-1 flex flex-wrap gap-1">
+          {[next.revision_warning,next.connection_warning].map(code=>code&&
+            <Status key={code} tone="warning">{t('inventory_'+code)}</Status>)}
+        </div>}
+      </div>
+    </div>
+    <div className="flex flex-wrap items-center gap-x-5 gap-y-2 text-xs">
       <span><span className="admin-muted">{t('inventory_last')}</span> {value.last_publication?<time dir="ltr" dateTime={value.last_publication}>{siteTime(value.last_publication,value.publication_zone)}</time>:value.publication_state==='unpublished'?t('not_published'):unavailable}</span>
       <span><span className="admin-muted">{t('inventory_pending')}</span> {count(value.pending)}</span>
-      <span><span className="admin-muted">{t('inventory_next_schedule')}</span> {value.next_scheduled_at?
-        <time dir="ltr" dateTime={value.next_scheduled_at}>{siteTime(value.next_scheduled_at,value.publication_zone)}</time>:t('inventory_no_schedule')}</span>
       {value.attention?<Link className="admin-text-link" href={errors.href}>
         <Status tone="warning">{t('inventory_attention')} {count(value.attention)}</Status>
       </Link>:<Status>{t('inventory_attention')} {count(value.attention)}</Status>}
@@ -116,6 +152,10 @@ function SiteFacts({site,reading,locale,t,expanded,generation}:{
     {value.available&&(value.publication_state==='recovery'||value.publication_state==='unknown')&&
       <Status tone="warning">{t('overview_publication_'+value.publication_state)}</Status>}
     {expanded && (details?<dl className="grid gap-3 rounded-lg bg-slate-50 p-3 sm:grid-cols-2 xl:grid-cols-3">
+      {value.last_post_on&&latest?.slice(0,10)!==value.last_post_on&&<div>
+        <dt className="admin-muted text-xs">{t('inventory_post_date')}</dt>
+        <dd><time dir="ltr" dateTime={value.last_post_on}>{value.last_post_on}</time></dd>
+      </div>}
       {fields.map(([key,v])=><div key={key} className="min-w-0 [overflow-wrap:anywhere]">
         <dt className="admin-muted text-xs">{t(key)}</dt>
         <dd className="mt-1"><bdi>{v??unavailable}</bdi></dd>

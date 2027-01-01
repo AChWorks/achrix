@@ -90,7 +90,7 @@ pub(crate) struct Change {
     group: Option<Group>,
 }
 
-async fn authorize(actor: &Principal, capability: SiteCapability) -> Result<()> {
+pub(super) async fn authorize(actor: &Principal, capability: SiteCapability) -> Result<()> {
     accounts::authorize_management(actor, Scope::Control).await?;
     oauth::owner_permission(actor, capability).await
 }

@@ -458,7 +458,7 @@ function Editor({p,t}:RequestProps){
         {ctx.can_read&&(!confirmed&&canSave?<button className={secondary} type="button" onClick={async()=>{if(await send({...draft,operation_id:crypto.randomUUID()},null)&&alive.current)setPreviewReady(true)}}><Eye size={16} aria-hidden="true"/>{t('editor_save_preview')}</button>:confirmed?<a className={secondary} target="_blank" rel="noopener" title={t('preview_saved')} href={action(ctx,'content-preview',{content:draft.content_id,revision:confirmed})}>
           <Eye size={16} aria-hidden="true"/>{t('preview_content')}
         </a>:<button className={secondary} type="button" disabled title={t('editor_preview_after_save')}><Eye size={16} aria-hidden="true"/>{t('preview_content')}</button>)}
-        {draft.kind==='post'&&ctx.can_publish&&!trashed&&!historical&&!invalid&&<PostSchedule ctx={ctx} t={t} editor={{
+        {draft.kind==='post'&&ctx.can_publish&&!trashed&&!historical&&!invalid&&<PostSchedule ctx={ctx} t={t} linkedSchedule={saved?params.get('schedules'):null} editor={{
           content:draft.content_id,title:draft.title,revision:confirmed,dirty,
           canSave:canSave&&!newerHead,busy:busy||!!pending||publishing||!!retry||(!confirmed&&!canSave),
           save:async()=>(await send({...draft,operation_id:crypto.randomUUID()},null))?.revision_id??null,

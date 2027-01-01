@@ -129,9 +129,10 @@ impl Observed {
         id: Uuid,
         public: &Binding,
         management: &Binding,
+        preview: Option<&Binding>,
     ) -> Result<()> {
         if let Some(site) = self.registered(id)
-            && !site.matches(public, management)?
+            && (!site.matches(public, management)? || site.preview_binding()?.as_ref() != preview)
         {
             return Err(Error::msg(
                 "Site binding changed since review; retained binding unchanged. Run setup again.",
@@ -142,7 +143,7 @@ impl Observed {
             &id.to_string(),
             public,
             management,
-            None,
+            preview,
             &self.inventory,
         )
     }
@@ -278,11 +279,15 @@ async fn status(
         let sites = inventory
             .iter()
             .map(|site| {
-                Ok(serde_json::json!({
+                let mut record = serde_json::json!({
                     "id": site.id,
                     "enabled": site.enabled,
                     "management_address": site.management_binding()?.address()
-                }))
+                });
+                if let Some(preview) = site.preview_binding()? {
+                    record["preview_address"] = preview.origin().into();
+                }
+                Ok(record)
             })
             .collect::<Result<Vec<_>>>()?;
         let control_ready = control.ready();
@@ -499,11 +504,15 @@ async fn host_plan(app: &Application) -> Result<()> {
                 "database_identity": ownership::physical_identity(&connection).await?
             }));
         }
-        sites.push(serde_json::json!({
+        let mut record = serde_json::json!({
             "id": id, "enabled": site.enabled,
             "management_url": site.management_binding()?.address(),
             "public_url": site.public_binding()?.address()
-        }));
+        });
+        if let Some(preview) = site.preview_binding()? {
+            record["preview_url"] = preview.origin().into();
+        }
+        sites.push(record);
     }
     println!(
         "{}",
@@ -551,12 +560,16 @@ fn show_setup_plan(
     id: Uuid,
     public: &Binding,
     management: &Binding,
+    preview: Option<&Binding>,
     create_admin: bool,
 ) {
     console.new_line();
     console.markup("<options=bold>Review setup</>");
     console.info(format!("Website: {}", public.address()));
     console.info(format!("Management: {}", management.address()));
+    if let Some(preview) = preview {
+        console.info(format!("Theme preview: {}", preview.origin()));
+    }
     for (label, progress) in [
         ("Control database", &observed.control),
         ("Site database", &observed.site),
@@ -642,6 +655,9 @@ async fn setup(
     /// Previously reviewed management address from the host installer.
     #[arg(long)]
     management_url: Option<String>,
+    /// Dedicated Theme preview origin reviewed during first use.
+    #[arg(long)]
+    preview_origin: Option<String>,
     console: &mut Console,
     app: &Application,
 ) -> Result<()> {
@@ -750,7 +766,14 @@ async fn setup(
             ));
         }
     }
-    observed.verify_claim(topology, id, &public, &management)?;
+    let preview = match preview_origin {
+        Some(value) => Some(Binding::from_parts(&value, "/")?),
+        None => match observed.registered(id) {
+            Some(site) => site.preview_binding()?,
+            None => None,
+        },
+    };
+    observed.verify_claim(topology, id, &public, &management, preview.as_ref())?;
     let credentials = if !enabled {
         console.warn("Site is disabled; setup will preserve that state.");
         None
@@ -769,6 +792,7 @@ async fn setup(
         id,
         &public,
         &management,
+        preview.as_ref(),
         credentials.is_some(),
     );
     if !console
@@ -811,7 +835,7 @@ async fn setup(
             "Migration state is incomplete. Run setup again to resume.",
         ));
     }
-    current.verify_claim(topology, id, &public, &management)?;
+    current.verify_claim(topology, id, &public, &management, preview.as_ref())?;
     if current
         .registered(id)
         .is_some_and(|site| site.enabled != enabled)
@@ -823,7 +847,7 @@ async fn setup(
         ));
     }
     console.step("Verifying site registration and owned private root");
-    lifecycle::register_site(topology, id, &public, &management,None).await
+    lifecycle::register_site(topology, id, &public, &management,preview.as_ref()).await
         .map_err(|e| e.context("Native migrations retained; site registration not confirmed. Inspect the error and run setup again."))?;
     let initialized_login = if let Some((login, password)) = credentials {
         console.step("Initializing the first site administrator");
@@ -841,7 +865,7 @@ async fn setup(
     let registered = catalog::find(&id.to_string())
         .await?
         .ok_or_else(|| Error::msg("Site registration could not be confirmed"))?;
-    if !registered.matches(&public, &management)? {
+    if !registered.matches(&public, &management)? || registered.preview_binding()? != preview {
         return Err(Error::msg(
             "Retained site binding changed; inspect current registration",
         ));

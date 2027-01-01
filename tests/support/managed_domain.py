@@ -103,11 +103,12 @@ def sha(data):
     return hashlib.sha256(data).hexdigest()
 
 
-def propose(domain, route='/control'):
+def propose(domain, route='/control', **profile):
     before = live.read_bytes()
     request = {"site": str(uuid.uuid4()), "domain": domain, "before": sha(before)}
     if not json.loads(before).get("control_management_url"):
         request.update(new_control=True, control_url="https://first.test" + route)
+    request.update(profile)
     raw = host.domain_topology(state, request, before)
     return request["site"], domain, artifact, sha(before), sha(raw), raw
 
@@ -149,3 +150,28 @@ with install.locked():
     assert live.read_bytes() == args[-1] and restart == [artifact]
     assert install.native_plan(app.parent, build)["registered_sites"] == records
     print("PASS: managed domain, original site retained, interrupted restart and exact retry, duplicate refused")
+
+    profile = dict(management_host="admin.third.test", preview_host="preview.third.test")
+    custom = propose("third.test", **profile)
+    assert set(json.loads(custom[-1])["trusted_hosts"]) >= {"third.test", *profile.values()}
+    install.domain_register(*custom, check=True, **profile)
+    assert sha(live.read_bytes()) == custom[3]
+    for location in host.site_paths(state, custom[0]):
+        location.mkdir(parents=True, mode=0o700)
+    install.domain_register(*custom, **profile)
+    install.domain_register(*custom, **profile)
+    added = install.native_plan(app.parent, build)["registered_sites"]
+    assert [r for r in added if r["id"] != custom[0]] == records
+    assert next(r for r in added if r["id"] == custom[0]) == {
+        "id": custom[0], "enabled": True, "public_url": "https://third.test/",
+        "management_url": "https://admin.third.test/management", "preview_url": "https://preview.third.test"}
+    for name in ("admin.third.test", "preview.third.test"):
+        try:
+            install.domain_register(*propose(name), check=True)
+        except RuntimeError as failure:
+            assert "achrix:register-site" in str(failure)
+        else:
+            raise AssertionError("Managed domain must not take another site's reserved hostname")
+    assert live.read_bytes() == custom[-1]
+    assert install.native_plan(app.parent, build)["registered_sites"] == added
+    print("PASS: isolated managed Theme domain, exact replay, sibling preservation and exclusive hosts")

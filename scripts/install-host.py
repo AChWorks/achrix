@@ -108,7 +108,7 @@ def execute(argv, *, data=None, stream=None, capture=False, confidential=False, 
             # Do not forward arbitrary child stderr across the privilege boundary.
             if (b"Artifact verification failed: Native binding validation failed" in result.stderr
                     and "--bindings" in argv):
-                raise source.InvalidBindings("Native binding validation failed. Review both addresses.")
+                raise source.InvalidBindings("Native binding validation failed. Review the addresses.")
             if b"Control route conflict" in result.stderr and "domain-register" in argv:
                 raise ControlConflict("Control route conflict. Repeat setup with a different Control path.")
             if b"Failed to connect to user scope bus" in result.stderr:
@@ -336,6 +336,27 @@ def ask_address(prompt, default=None, *, https=False):
                   " address without credentials, query or fragment.")
 
 
+def custom_themes(enabled=False):
+    print("Choose custom for isolated Theme previews and custom HTML or JavaScript. "
+          "It needs two more hostnames for management and preview. Simple uses no extra hosts by default.")
+    default = "custom" if enabled else "simple"
+    return ask_choice(f"Theme hosting [simple / custom] ({default}): ", ("simple", "custom"), default) == "custom"
+
+
+def suggested_url(public, key):
+    host = urlsplit(public).hostname
+    try:
+        ipaddress.ip_address(host)
+        return None
+    except ValueError:
+        return ("https://admin." + host + "/management" if key == "management_url"
+                else "https://preview." + host)
+
+
+ADDRESS_LABELS = {"public_url": "Website URL", "management_url": "Management URL",
+                  "preview_url": "Preview origin (no path)"}
+
+
 def collect(selection, retained=None):
     source.heading("AChrix / Installation")
     print(f"Release: {source.brief(selection.tag)} ({selection.channel})")
@@ -345,7 +366,8 @@ def collect(selection, retained=None):
     values.setdefault("ingress", "local")
     if "port" not in values:
         values["port"] = choose_port()
-    fields = ["database", "ingress", "public_url", "management_url"]
+    fields = ["database", "ingress", "public_url"]
+    custom = bool(values.get("preview_url"))
     step = 0
     while step < len(fields):
         key = fields[step]
@@ -363,16 +385,28 @@ def collect(selection, retained=None):
                 previous = default
                 values[key] = ask_choice(f"Ingress [local / direct / external] ({default}): ",
                                          ("local", "direct", "external"), default)
+                if values[key] != "direct":
+                    values.pop("preview_url", None)
+                    custom = False
                 if previous != values[key] and previous == "local":
                     values.pop("public_url", None)
                     values.pop("management_url", None)
+            elif key == "theme":
+                selected = custom_themes(custom)
+                if selected != custom:
+                    values.pop("management_url", None)
+                    values.pop("preview_url", None)
+                custom = selected
+                fields[step + 1:] = ["management_url", "preview_url"] if custom else ["management_url"]
             else:
-                label = "Website URL" if key == "public_url" else "Management URL"
                 direct = values["ingress"] == "direct"
-                if direct and key == "management_url" and not default:
-                    default = values["public_url"].rstrip("/") + "/management"
-                values[key] = ask_address(label + (f" ({default})" if default else "") + ": ", default,
-                                          https=direct)
+                if direct and key != "public_url" and not default:
+                    default = (suggested_url(values["public_url"], key) if custom else
+                               values["public_url"].rstrip("/") + "/management")
+                values[key] = ask_address(ADDRESS_LABELS[key] + (f" ({default})" if default else "") + ": ",
+                                          default, https=direct)
+                if key == "public_url":
+                    fields[step + 1:] = ["theme"] if direct else ["management_url"]
         except PreviousInput:
             if step == 0:
                 raise InstallCancelled() from None
@@ -416,6 +450,9 @@ def review(state, plan):
     if state["ingress"] != "local":
         print("Website: " + source.safe_text(state["public_url"]))
     print("Management: " + source.safe_text(state["management_url"]))
+    if state.get("preview_url"):
+        print("Theme preview: " + source.safe_text(state["preview_url"]))
+        print("Point the website, management and preview DNS records to this server.")
     if state["ingress"] == "external":
         print("External ingress/TLS remains operator-managed; it is not provisioned or claimed here.")
     elif state["ingress"] == "direct":
@@ -964,7 +1001,7 @@ def initial_topology(state, urls):
     media = {"id": media_id, "placement": "shared", "root": str(HOME / "media")}
     return {"installation_id": state["installation"], "control_database_url": urls["control"],
             "trusted_hosts": sorted({"127.0.0.1", *state.get("native_binding_preview", {}).get("hosts",
-                                     [urlsplit(state["public_url"]).hostname, urlsplit(state["management_url"]).hostname])}),
+                                     [urlsplit(url).hostname for url in binding_urls(state)])}),
             "trusted_proxies": ["127.0.0.1"] if state["ingress"] in ("external", "direct") else [],
             "site_data_pools": [pool], "media_pools": [media],
             "sites": [{"id": state["site"], "data_pool_id": pool_id, "media_pool_id": media_id,
@@ -1227,13 +1264,17 @@ def admit_runtime(account, archive, selection):
     return tools / "host-lifecycle.py", receipt
 
 
+def binding_urls(config):
+    return [config["public_url"], config["management_url"], *([config["preview_url"]] if config.get("preview_url") else [])]
+
+
 def checked_binding_preview(result, selection):
     source.verify_build(result["build"], selection)
     binding = result["bindings"]
     require(isinstance(binding["hosts"], list) and all(isinstance(h, str) for h in binding["hosts"]),
             "Native binding preview did not return hostnames")
-    for field in ("public_url", "management_url"):
-        address(binding[field])
+    for url in binding_urls(binding):
+        address(url)
     return binding
 
 
@@ -1273,17 +1314,18 @@ def early_native_preview(archive, selection, state):
                                   cwd=root, user=account.pw_uid, group=account.pw_gid,
                                   extra_groups=[])
         result = source.native_preview(stage / "achrix", expected,
-                                       bindings=[state["public_url"], state["management_url"]],
+                                       bindings=binding_urls(state),
                                        runner=run)
         return checked_binding_preview(result, selection)
 
 
-def native_binding_preview(account, helper, receipt, selection, public_url, management_url):
+def native_binding_preview(account, helper, receipt, selection, public_url, management_url, preview_url=None):
     archive = receipt.parent / selection.name
     try:
         raw = user_run(account, [sys.executable, "-I", helper.with_name("check-artifact.py"),
                                 archive, "--sha256", selection.sha256, "--source", selection.source_commit,
-                                "--check-native", "--bindings", public_url, management_url], capture=True)
+                                "--check-native", "--bindings", public_url, management_url,
+                                *([preview_url] if preview_url else [])], capture=True)
         result = json.loads(raw)
         return checked_binding_preview(result, selection)
     except source.InvalidBindings:
@@ -1307,6 +1349,9 @@ def validated_binding_preview(state, preview, *, correct=False):
                 try:
                     state["management_url"] = ask_address(f"Management URL ({state['management_url']}): ",
                                                           state["management_url"], https=direct)
+                    if state.get("preview_url"):
+                        state["preview_url"] = ask_address(f"Preview origin ({state['preview_url']}): ",
+                                                          state["preview_url"], https=True)
                     break
                 except PreviousInput:
                     continue
@@ -1315,6 +1360,8 @@ def validated_binding_preview(state, preview, *, correct=False):
         if binding is None or state["ingress"] != "direct":
             return binding
         try:
+            require(bool(binding.get("preview_url")) == bool(state.get("preview_url")),
+                    "The selected build did not confirm the requested preview profile")
             ingress.binding_groups(binding)
             return binding
         except ingress.DirectBindingError as exc:
@@ -1323,12 +1370,14 @@ def validated_binding_preview(state, preview, *, correct=False):
             print(f"Direct HTTPS binding: {source.diagnostic(exc)}. Correct the unresolved address.")
             field = exc.field
         while True:
-            label = "Website URL" if field == "public_url" else "Management URL"
+            label = ADDRESS_LABELS[field]
             try:
                 state[field] = ask_address(f"{label} ({state[field]}): ", state[field], https=True)
                 break
             except PreviousInput:
-                if field == "management_url":
+                if field == "preview_url":
+                    field = "management_url"
+                elif field == "management_url":
                     field = "public_url"
                 else:
                     raise InstallCancelled("Address correction cancelled; review the retained inputs on reentry") from None
@@ -1338,13 +1387,15 @@ def validated_binding_preview(state, preview, *, correct=False):
 
 
 def preview_installation(account, helper, receipt, selection, state, state_path, *, correct_direct=False):
-    previous = (state["public_url"], state["management_url"])
+    previous = binding_urls(state)
     binding = validated_binding_preview(
         state, lambda values: native_binding_preview(
-            account, helper, receipt, selection, values["public_url"], values["management_url"]),
+            account, helper, receipt, selection, *binding_urls(values)),
         correct=correct_direct)
-    if correct_direct and previous != (state["public_url"], state["management_url"]):
+    if correct_direct and previous != binding_urls(state):
         print(f"Website: {source.safe_text(binding['public_url'])}\nManagement: {source.safe_text(binding['management_url'])}")
+        if binding.get("preview_url"):
+            print("Theme preview: " + source.safe_text(binding["preview_url"]))
         if not confirm("Use these corrected addresses?"):
             raise InstallCancelled("Corrected addresses declined; retained preparation can be resumed")
     if "native_binding_preview" in state:
@@ -1354,7 +1405,7 @@ def preview_installation(account, helper, receipt, selection, state, state_path,
         require("topology_digest" not in state,
                 "Existing prepared topology needs its original native configuration review")
         state["native_binding_preview"] = binding
-        state.update(public_url=binding["public_url"], management_url=binding["management_url"])
+        state.update({k: binding[k] for k in ADDRESS_LABELS if k in binding})
         atomic_json(state_path, state)
     return binding
 
@@ -1607,18 +1658,27 @@ def observe_management(account, helper, url, *, control=False):
         return source.unobserved_management("probe-unavailable")
 
 
-def observe_publication(account, helper, url):
+def observe_publication(account, helper, url, *, preview=False):
     try:
         raw = user_run(account, [sys.executable, "-I", helper.with_name("installer-ingress.py"),
-                                "probe-publication", url], capture=True, confidential=True)
+                                "probe-preview" if preview else "probe-publication", url], capture=True, confidential=True)
         result = json.loads(raw)
         require(result["state"] in ("public-route-observed", "unexpected-public-response",
+                                   "preview-route-observed", "unexpected-preview-response",
                                    "tls-unverified", "unreachable"), "Invalid public observation")
         status = result["http_status"]
         require(status is None or (type(status) is int and 100 <= status <= 599), "Invalid HTTP observation")
         return {"state": result["state"], "http_status": status, "tls_verified": result["tls_verified"] is True}
     except (InstallError, OSError, ValueError, KeyError, TypeError, AttributeError):
         return {"state": "probe-unavailable", "http_status": None, "tls_verified": False}
+
+
+def preview_verified(account, helper, urls):
+    if not urls.get("preview_url"):
+        return True
+    result = observe_publication(account, helper, urls["preview_url"], preview=True)
+    print("Theme preview: " + source.safe_text(urls["preview_url"]) + "  " + result["state"])
+    return result["state"] == "preview-route-observed" and result["tls_verified"]
 
 
 def root_owned_file(path, content, *, remove=False, previous=None):
@@ -1729,7 +1789,11 @@ def ingress_details(record, certificates):
 
 def review_http_redirects(state):
     bindings = state["native_binding_preview"]
-    for host in ingress.redirect_hosts(ingress.binding_groups(bindings)):
+    groups = ingress.binding_groups(bindings)
+    for host in ingress.redirect_hosts(groups):
+        if "preview" in groups[host, 443]:
+            print(f"Preview: {host} rejects plain HTTP requests.")
+            continue
         print(f"HTTP redirect: {host} on port 80 to HTTPS on port 443 (308, configured paths only)")
 
 
@@ -1795,21 +1859,27 @@ def check_http_redirects(observation, configuration):
                            "Test with nginx -t and retry the same operation. Installation settings are retained.")
 
 
+def reviewed_nginx_start(argv):
+    start = ingress.native_nginx_argv(argv)
+    binary = Path(start[0])
+    source.protected_root_directory(binary.parent)
+    source.protected_root_artifact(binary.resolve(strict=True))
+    return start
+
+
 def direct_activation_plan(state, profile, certificates, addresses, *, unit="nginx.service",
                            include_dir=Path("/etc/nginx/conf.d"),
                            systemd_dir=Path("/etc/systemd/system"), previous=None, domains=None, control_url=None):
     """Build the exact candidate against the real native service, before effects."""
     start = ingress.unit_start_observation(unit)
     if previous is None:
-        native_start = ingress.native_nginx_argv(start["argv"])
+        native_start = reviewed_nginx_start(start["argv"])
     else:
         require(previous["phase"] == "configured" and previous.get("previous") is None
                 and start["argv"] == previous["wrapped_argv"],
                 "Retained direct service differs from its configured start")
         verify_activation_files(previous, candidate_only=True)
-        native_start = ingress.native_nginx_argv(previous["original_argv"])
-    source.protected_root_directory(Path(native_start[0]).parent)
-    source.protected_root_artifact(Path(native_start[0]).resolve(strict=True))
+        native_start = reviewed_nginx_start(previous["original_argv"])
     status = ingress.native_service_state(unit)
     unit = status["unit"]
     require(status["active"] in ("active", "inactive", "failed"),
@@ -1844,9 +1914,8 @@ def direct_activation_plan(state, profile, certificates, addresses, *, unit="ngi
     if domains and not state.get("pending_domain"):
         verify_retained_certificates(state, domains)
     for hostname, item in sorted(domains.items()):
-        pair = item["certificate"]
-        extras.append((domain_bindings(hostname), site_paths(state, item["site"])[1]))
-        certificates[hostname] = pair
+        extras.append((domain_bindings(hostname, item), site_paths(state, item["site"])[1]))
+        certificates.update(item["certificates"])
     roots = [str(publication), *(str(root) for _, root in extras)] if extras else publication
     options = {"extra_sites": extras, "control_url": control_url} if extras else {}
     config = ingress.render(state["native_binding_preview"], state["port"], publication,
@@ -1998,8 +2067,13 @@ def apply_direct_activation(state, state_path):
             check_http_redirects(before, record["configuration"])
             require(before["shared_configuration_verified"], "Existing Nginx configuration failed revalidation")
         root_owned_file(include, owned[0][1], previous=owned[0][2])
-        domain = state.get("pending_domain", {}).get("domain")
-        options = {"new_host": domain, "exclude_owned": True} if domain else {}
+        request = state.get("pending_domain")
+        options = {}
+        if request:
+            options = {"new_host": domain_hosts(request["domain"], request), "exclude_owned": True}
+        elif state.get("preview_url") and not previous:
+            options = {"new_host": direct_hosts(state), "exclude_owned": True,
+                       "ports": direct_ports(state)}
         checked = ingress.checked_service_configuration(record["original_argv"], include, **options)
         require(not checked.get("host_claimed"), "Another Nginx server now claims the reviewed domain")
         check_http_redirects(checked, record["configuration"])
@@ -2123,16 +2197,32 @@ def issue_certificates(obtain, name, config_root, executable):
 
 
 def direct_hosts(state):
-    return {ingress.binding(state["native_binding_preview"][key])[0]
-            for key in ("public_url", "management_url")}
+    return {ingress.binding(url)[0] for url in binding_urls(state["native_binding_preview"])}
+
+
+def direct_ports(state):
+    return {80} | {ingress.binding(url)[1] for url in binding_urls(state["native_binding_preview"])}
+
+
+def check_theme_hosts(state):
+    if not state.get("preview_url") or "direct_activation" in state:
+        return
+    # Reject conflicting names before anchoring a fresh topology and again
+    # before certificate issuance. No shared host is reconfigured here.
+    argv = reviewed_nginx_start(ingress.unit_start_observation("nginx.service")["argv"])
+    checked = ingress.checked_service_configuration(argv, new_host=direct_hosts(state), ports=direct_ports(state))
+    require(checked["shared_configuration_verified"] and not checked["host_claimed"],
+            "Check Nginx for website, management or preview hostname conflicts")
 
 
 def verify_retained_certificates(state, domains):
-    certificates = state["direct_certificates"]
-    require(set(certificates) == direct_hosts(state),
-            "Check the retained certificates for the original public and management hosts")
-    pairs = dict(certificates)
-    pairs.update((host, row["certificate"]) for host, row in domains.items())
+    pairs = dict(state["direct_certificates"])
+    require(set(pairs) == direct_hosts(state), "Check the retained certificates for the original site")
+    for host, row in domains.items():
+        extra = row["certificates"]
+        require(set(extra) == set(domain_hosts(host, row)) and set(pairs).isdisjoint(extra),
+                "Check the retained domain certificates for " + host)
+        pairs.update(extra)
     for name, pair in pairs.items():
         require(verified_direct_certificate(name, pair),
                 f"Retained TLS material is not currently valid for {name}. Renew or recover the original certificate paths.")
@@ -2171,8 +2261,7 @@ def obtain_direct_certificates(state, state_path):
             require(dns["state"] != "unresolved",
                     f"DNS does not resolve for {host}; configure the public origin before issuance")
             print(f"DNS {host}: " + ", ".join(dns["addresses"]))
-        start = ingress.native_nginx_argv(ingress.unit_start_observation("nginx.service")["argv"])
-        source.protected_root_artifact(Path(start[0]).resolve(strict=True))
+        start = reviewed_nginx_start(ingress.unit_start_observation("nginx.service")["argv"])
         config = ingress.checked_service_configuration(start)
         require(config["shared_configuration_verified"] and config["main_config"],
                 "Verify the selected native Nginx configuration before certificate issuance")
@@ -2220,11 +2309,33 @@ def domain_name(value, account, helper):
     return domain
 
 
-def domain_bindings(host):
-    return {"public_url": "https://" + host, "management_url": "https://" + host + "/management"}
+def domain_hosts(domain, request):
+    if "preview_host" not in request and "management_host" not in request:
+        return [domain]
+    hosts = [domain, request["management_host"], request["preview_host"]]
+    require(len(set(hosts)) == 3, "Use separate website, management and preview domains")
+    return hosts
 
 
-def domain_dns(state, domain):
+def domain_bindings(host, request=None):
+    hosts = domain_hosts(host, request or {})
+    urls = {"public_url": "https://" + host, "management_url": "https://" + host + "/management"}
+    if len(hosts) == 3:
+        urls.update(management_url="https://" + hosts[1] + "/management", preview_url="https://" + hosts[2])
+    return urls
+
+
+def choose_domain_profile(request, account, helper):
+    if not custom_themes():
+        return
+    domain = request["domain"]
+    for field, label, prefix in (("management_host", "Management", "admin"), ("preview_host", "Preview", "preview")):
+        default = prefix + "." + domain
+        value = field_input(f"{label} domain [{default}]: ") or default
+        request[field] = domain_name(value, account, helper)
+
+
+def domain_dns(state, domain, *, website=None):
     # A shared address is a useful suggestion, not proof of routing. The
     # original host may itself be proxied, load balanced or behind NAT.
     primary = urlsplit(state["public_url"]).hostname
@@ -2237,7 +2348,7 @@ def domain_dns(state, domain):
         for address in reference:
             kind = "AAAA" if ipaddress.ip_address(address).version == 6 else "A"
             print(f"  {domain}  {kind}  {address}  (observed for {primary}, verify before use)")
-    require(observed["addresses"], f"Wait for DNS to resolve, then run achrix --add-site {domain} again")
+    require(observed["addresses"], f"Wait for DNS to resolve, then run achrix --add-site {website or domain} again")
     return observed["addresses"]
 
 
@@ -2262,22 +2373,21 @@ def domain_topology(state, request, raw):
     topology["sites"].append({"id": site, "data_pool_id": original["data_pool_id"],
                               "media_pool_id": original["media_pool_id"],
                               "private_root": str(private), "publication_root": str(publication)})
-    topology["trusted_hosts"] = sorted(set(topology["trusted_hosts"]) | {request["domain"]})
+    topology["trusted_hosts"] = sorted(set(topology["trusted_hosts"]) | set(domain_hosts(request["domain"], request)))
     candidate = topology_bytes(topology)
     require("after" not in request or hashlib.sha256(candidate).hexdigest() == request["after"],
             "The retained domain request differs from the current topology")
     return candidate
 
 
-def domain_nginx(previous, domain):
+def domain_nginx(previous, hosts):
     verify_activation_files(previous, candidate_only=True)
     require(ingress.unit_start_observation(previous["unit"])["argv"] == previous["wrapped_argv"],
             "The retained Nginx service start has changed")
-    start = ingress.native_nginx_argv(previous["original_argv"])
-    source.protected_root_artifact(Path(start[0]).resolve(strict=True))
-    checked = ingress.checked_service_configuration(start, previous["include"], new_host=domain)
+    start = reviewed_nginx_start(previous["original_argv"])
+    checked = ingress.checked_service_configuration(start, previous["include"], new_host=hosts)
     require(checked["shared_configuration_verified"], "Verify the existing Nginx configuration first")
-    require(not checked["host_claimed"], f"Nginx already has a server name for {domain}. Review it first.")
+    require(not checked["host_claimed"], "Nginx already claims a selected hostname. Review the existing virtual hosts first.")
     return start, checked
 
 
@@ -2286,8 +2396,8 @@ def review_domain_listeners(state, previous, request, checked):
     # An existing site can use a custom TLS port, including port 80.
     extras = []
     for name, row in previous.get("domains", {}).items():
-        extras.append((domain_bindings(name), site_paths(state, row["site"])[1]))
-    extras.append((domain_bindings(request["domain"]), site_paths(state, request["site"])[1]))
+        extras.append((domain_bindings(name, row), site_paths(state, row["site"])[1]))
+    extras.append((domain_bindings(request["domain"], request), site_paths(state, request["site"])[1]))
     sites = ingress.site_groups(state["native_binding_preview"], publication_root(state), extras,
                                 control_url=request["control_url"])
     redirects = "\n".join(block for groups, _ in sites
@@ -2296,25 +2406,48 @@ def review_domain_listeners(state, previous, request, checked):
     check_http_owners(previous["unit"], redirects)
 
 
-def domain_certificate(state, domain, site, pair):
-    if pair:
-        require(verified_direct_certificate(domain, pair), "Certificate changed. Check its name, key and trust.")
-        return pair
-    start, checked = domain_nginx(state["direct_activation"], domain)
-    require(checked.get("main_config") and Path(checked["main_config"]).name == "nginx.conf",
-            "The Certbot Nginx plugin needs a standard nginx.conf. Choose an existing certificate.")
-    directory = Path(checked["main_config"]).parent
-    source.protected_root_directory(directory)
-    # Never replace the first installation's lineage when adding a site.
-    issue_certificates([domain], "achrix-" + state["installation"] + "-" + site, directory, start[0])
-    pair = trusted_existing_certificates([domain]).get(domain)
-    require(pair, "Certbot finished without a verified certificate for " + domain)
-    return pair
+def domain_certificates(state, request, hosts):
+    existing = request.get("certificates", {})
+    pairs = {}
+    for host in hosts:
+        pair = existing.get(host)
+        if pair and verified_direct_certificate(host, pair):
+            pairs[host] = pair
+        else:
+            require(not state["direct_activation"].get("previous"),
+                    "Recover the reviewed certificate for " + host + " before resuming")
+    missing = [host for host in hosts if host not in pairs]
+    if missing:
+        observed = trusted_existing_certificates(missing)
+        for host in missing:
+            pair = observed.get(host) or certificate_choice(host)
+            if pair:
+                pairs[host] = pair
+    return pairs
+
+
+def complete_domain_certificates(state, request, hosts, pairs):
+    obtain = [host for host in hosts if host not in pairs]
+    if obtain:
+        start, checked = domain_nginx(state["direct_activation"], hosts)
+        require(checked.get("main_config") and Path(checked["main_config"]).name == "nginx.conf",
+                "The Certbot Nginx plugin needs a standard nginx.conf. Choose an existing certificate.")
+        directory = Path(checked["main_config"]).parent
+        source.protected_root_directory(directory)
+        # A new site always gets its own lineage, never another site's.
+        issue_certificates(obtain, "achrix-" + state["installation"] + "-" + request["site"], directory, start[0])
+        pairs.update(trusted_existing_certificates(obtain))
+    for host in hosts:
+        require(host in pairs, "Certbot finished without a verified certificate for " + host)
+        require(verified_direct_certificate(host, pairs[host]), "Certificate changed for " + host)
+    request["certificates"] = pairs
 
 
 def register_domain(account, helper, request, proposed, *, check=False):
     command = [sys.executable, "-I", helper, "--root", HOME / "runtime", "domain-register",
                "--site", request["site"], "--domain", request["domain"], "--artifact", request["artifact"]]
+    if request.get("preview_host"):
+        command.extend(("--management-host", request["management_host"], "--preview-host", request["preview_host"]))
     if check:
         command.append("--check")
     data = json.dumps({"before": request["before"], "after": request["after"],
@@ -2343,8 +2476,8 @@ def review_control(state, request, raw):
     request.update(new_control=True, control_url=control)
 
 
-def verify_domain(account, helper, domain, control_url):
-    urls = domain_bindings(domain)
+def verify_domain(account, helper, domain, control_url, row):
+    urls = domain_bindings(domain, row)
     management = observe_management(account, helper, urls["management_url"])
     public = observe_publication(account, helper, urls["public_url"])
     print("Website: " + urls["public_url"] + "  " + public["state"])
@@ -2352,6 +2485,7 @@ def verify_domain(account, helper, domain, control_url):
     require(management["state"] == "guest-management-verified" and management["tls_verified"]
             and public["state"] == "public-route-observed" and public["tls_verified"],
             "Routing not confirmed. Check DNS, TLS and the two addresses, then repeat this command.")
+    require(preview_verified(account, helper, urls), "Check the preview hostname, TLS and proxy. Repeat this command.")
     control = observe_management(account, helper, control_url, control=True)
     print("Control: " + control_url + "  " + control["state"])
     require(control["state"] == "guest-management-verified" and control["tls_verified"],
@@ -2386,16 +2520,19 @@ def setup_domain(state, path, value):
     require(status["direct_profile_files"] == hashes, "Refresh the protected ingress profile before adding a domain")
     known = current.get("domains", {})
     if current["phase"] == "configured" and domain in known:
+        verify_retained_certificates(state, known)
         if pending:
             require(known[domain]["site"] == pending["site"], "Retained domain identity changed")
             state.pop("pending_domain")
             atomic_json(path, state)
         print("Already registered. Checking the existing routes.")
-        return verify_domain(account, helper, domain, current["control_url"])
-    require(domain not in {ingress.binding(state["native_binding_preview"][k])[0]
-                           for k in ("public_url", "management_url")}, "Domain belongs to the original installation")
+        return verify_domain(account, helper, domain, current["control_url"], known[domain])
     request = pending or {"domain": domain, "site": str(uuid.uuid4()), "artifact": status["artifact"],
                           "before": state["topology_digest"]}
+    if not pending:
+        choose_domain_profile(request, account, helper)
+    hosts = domain_hosts(domain, request)
+    require(direct_hosts(state).isdisjoint(hosts), "A hostname belongs to the original installation")
     site = request["site"]
     require(request["artifact"] == status["artifact"], "Active build changed during domain setup")
     if current.get("previous"):
@@ -2405,8 +2542,8 @@ def setup_domain(state, path, value):
             rollback_direct_activation(state, path)
             raise InstallError("Previous Nginx configuration restored. Repeat this command to resume.")
     else:
-        _, checked = domain_nginx(previous, domain)
-    resolved = domain_dns(state, domain)
+        _, checked = domain_nginx(previous, hosts)
+    resolved = {name: domain_dns(state, name, website=domain) for name in hosts}
     topology = HOME / "config/topology.json"
     raw = user_read(account, topology)
     reviewing = not pending or pending.get("choose_control")
@@ -2428,30 +2565,30 @@ def setup_domain(state, path, value):
                 "An existing site directory cannot be adopted")
     if reviewing:
         register_domain(account, helper, request, proposed, check=True)
-    pair = request.get("certificate")
-    if not pair or not current.get("previous") and not verified_direct_certificate(domain, pair):
-        pair = trusted_existing_certificates([domain]).get(domain)
-    if not pair:
-        pair = certificate_choice(domain)
+    pairs = domain_certificates(state, request, hosts)
     source.heading("Review HTTPS site" if not pending else "Resume HTTPS site")
-    urls = domain_bindings(domain)
+    urls = domain_bindings(domain, request)
+    if urls.get("preview_url"):
+        print("Theme preview: " + urls["preview_url"])
     print("Website: " + urls["public_url"])
     print("Management: " + urls["management_url"])
     print("Control: " + request["control_url"])
     print("Shared database and Media pools, separate site directories. Existing accounts stay unchanged.")
     print("Control administrators and existing network connections retain their approved access to new sites.")
-    print("TLS: " + ("reuse " + source.safe_text(str(pair[0])) if pair else
-                     "request a certificate using Certbot. Its Nginx plugin may temporarily reload the service."))
+    for host in hosts:
+        print(f"TLS for {host}: " + ("reuse " + source.safe_text(str(pairs[host][0])) if host in pairs else
+              "request a certificate using Certbot. Its Nginx plugin may temporarily reload the service."))
     print("The application and Nginx may restart, briefly interrupting other sites. No content will be published.")
     if not confirm("Continue with this domain?", details={"site": site, "ingress": previous["include"],
                                                           "private": str(private), "publication": str(publication)}):
         raise InstallCancelled("Domain setup declined")
-    require(set(ingress.resolve_origin(domain, 443)["addresses"]) == set(resolved), "DNS changed. Review the domain again.")
-    if not pair:
-        verify_retained_certificates(state, known)
-    request["certificate"] = domain_certificate(state, domain, site, pair)
+    for name in hosts:
+        require(set(ingress.resolve_origin(name, 443)["addresses"]) == set(resolved[name]),
+                "DNS changed. Review the domain again.")
+    verify_retained_certificates(state, known)
+    complete_domain_certificates(state, request, hosts, pairs)
     if not current.get("previous"):
-        _, checked = domain_nginx(previous, domain)
+        _, checked = domain_nginx(previous, hosts)
         verify_retained_certificates(state, known)
         review_domain_listeners(state, previous, request, checked)
     state["pending_domain"] = request
@@ -2482,7 +2619,9 @@ def setup_domain(state, path, value):
             and source.retained_profile(state, previous)[2] == hashes and user_read(account, topology) == proposed,
             "Application or topology changed. Check the service before resuming this domain.")
     if not current.get("previous"):
-        domains = {**known, domain: {"site": site, "certificate": request["certificate"]}}
+        record = {key: request[key] for key in ("site", "certificates", "management_host", "preview_host")
+                  if key in request}
+        domains = {**known, domain: record}
         candidate = direct_activation_plan(state, profile, state["direct_certificates"], previous["addresses"],
                                            unit=previous["unit"], include_dir=Path(previous["include"]).parent,
                                            systemd_dir=Path(previous["dropin"]).parent.parent,
@@ -2495,7 +2634,7 @@ def setup_domain(state, path, value):
     require(result["complete_inventory_verified"], "Previous Nginx configuration restored. Retry this command.")
     state.pop("pending_domain")
     atomic_json(path, state)
-    verify_domain(account, helper, domain, request["control_url"])
+    verify_domain(account, helper, domain, request["control_url"], state["direct_activation"]["domains"][domain])
 
 
 def installation_summary(state, account, helper, observation, *, checks, public=None):
@@ -2549,6 +2688,7 @@ def retain_ingress_profile(state, state_path, archive, selection):
 
 def finish_direct_ingress(state, state_path, account, helper, archive, selection):
     profile, hashes = retain_ingress_profile(state, state_path, archive, selection)
+    check_theme_hosts(state)
     certificates = obtain_direct_certificates(state, state_path)
     if "direct_activation" not in state:
         addresses = ["0.0.0.0"]
@@ -2592,7 +2732,8 @@ def finish_direct_ingress(state, state_path, account, helper, archive, selection
     observation = observe_management(account, helper, state["management_url"])
     state["last_management_observation"] = observation
     public = observe_publication(account, helper, state["public_url"])
-    state["direct_ingress_verified"] = (observation["state"] == "guest-management-verified" and observation["tls_verified"]
+    preview_ok = preview_verified(account, helper, state)
+    state["direct_ingress_verified"] = (preview_ok and observation["state"] == "guest-management-verified" and observation["tls_verified"]
                                         and public["state"] == "public-route-observed" and public["tls_verified"])
     atomic_json(state_path, state)
     # Ingress work can span a separate invocation. A retained flag is not a
@@ -2604,6 +2745,8 @@ def finish_direct_ingress(state, state_path, account, helper, archive, selection
     except (OSError, ValueError, KeyError, TypeError) as exc:
         checks = {}
         print(source.style("[ACTION] Native recheck: " + source.diagnostic(exc), "warning"))
+    if state.get("preview_url") and checks:
+        checks["Preview HTTPS route"] = preview_ok
     installation_summary(state, account, helper, observation, checks=checks, public=public)
     if not state["direct_ingress_verified"]:
         print("Native ingress is retained. Check DNS, public routing and certificate trust, then repeat the exact installation.")
@@ -2650,6 +2793,7 @@ def report_refreshed_ingress(state, selection):
         public = observe_publication(account, helper, state["public_url"])
         source.show_endpoint("Management", observation)
         source.show_endpoint("Public route", public)
+        preview_verified(account, helper, state)
         print("Administrator sign-in and published content require separate verification.")
     except (OSError, ValueError, KeyError, TypeError):
         print("Protected native ingress was activated; current application reachability was not verified.")
@@ -2781,6 +2925,11 @@ def verify_native_preparation(state, selection, status, diagnostics):
               "Site enabled": site["enabled"], "Administrator account": site["administrator_observed"],
               "Service running exact artifact": status["running_exact_artifact"],
               "Owned loopback listener": status["owned_loopback_listener"], "Start at boot": status["enabled"] == "enabled"}
+    if state.get("preview_url"):
+        checks["Theme profile"] = any(row.get("id") == state["site"] and
+                                      row.get("management_address") == state["management_url"] and
+                                      row.get("preview_address", "").rstrip("/") == state["preview_url"]
+                                      for row in diagnostics["sites"])
     if any(value is not True for value in checks.values()):
         raise IncompleteSetup(checks)
     return checks
@@ -3447,7 +3596,7 @@ def install(receipt, *, timeout=source.DEFAULT_NETWORK_TIMEOUT, resume=None):
                     require("topology_digest" not in state,
                             "Existing prepared topology needs its original native configuration review")
                     state["native_binding_preview"] = early
-                    state.update(public_url=early["public_url"], management_url=early["management_url"])
+                    state.update({k: early[k] for k in ADDRESS_LABELS if k in early})
             plan = prerequisites.discover(state["database"], state["ingress"])
             if "operator" not in state:
                 print(f"Retain verified installer and release in {STATE} and install {source.OPERATOR}")
@@ -3501,6 +3650,7 @@ def install(receipt, *, timeout=source.DEFAULT_NETWORK_TIMEOUT, resume=None):
             account = service_account(state, state_path=state_path)
             helper, admitted_receipt = admit_runtime(account, archive, selection)
             preview_installation(account, helper, admitted_receipt, selection, state, state_path)
+        check_theme_hosts(state)
         source.heading("Prerequisite verification / Runtime user manager")
         runtime_manager(account)
         print(source.style("[OK] Transient user unit executed and collected", "ok"))
@@ -3527,7 +3677,8 @@ def install(receipt, *, timeout=source.DEFAULT_NETWORK_TIMEOUT, resume=None):
                     raise
         source.heading("First site and administrator setup")
         native(account, helper, "setup", "--site", state["site"], "--public-url", state["public_url"],
-               "--management-url", state["management_url"])
+               "--management-url", state["management_url"],
+               *(["--preview-origin", state["preview_url"]] if state.get("preview_url") else []))
         try:
             checks = observe_native_preparation(state, selection, account, helper)
         except IncompleteSetup as exc:

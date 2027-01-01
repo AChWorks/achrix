@@ -69,6 +69,7 @@ pub(super) async fn run(
     let status = control_inventory::row(app, control, &site.to_string(), true).await;
     assert_eq!(status["publication_state"], "recovery");
     assert!(status["last_publication"].is_string() && status["details"]["theme"].is_null());
+    assert!(status["last_post_at"].is_null() && status["posted_today"].is_null());
     let exact = json!({"operation_id":op,"expected_intent":intent.to_string(),"expected_generation":generation,"expected_dependencies":before["dependency_digest"]});
     let unrelated = json!({"operation_id":Uuid::new_v4().to_string(),"expected_intent":intent.to_string(),"expected_generation":generation,"expected_dependencies":before["dependency_digest"]});
     editorial_action(
@@ -195,6 +196,7 @@ pub(super) async fn run(
     let status = control_inventory::row(app, control, &site.to_string(), true).await;
     assert_eq!(status["publication_state"], "unknown");
     assert!(status["last_publication"].is_string() && status["details"]["theme"].is_null());
+    assert!(status["last_post_at"].is_null() && status["posted_today"].is_null());
     editorial_action(app,A,session,"publication-apply",json!({"operation_id":Uuid::new_v4().to_string(),"expected_intent":intent.to_string(),"expected_generation":generation,"expected_dependencies":observed["dependency_digest"]})).await.assert_status(409);
     assert_eq!(tree.active()?, Some(unknown.root));
     let refused = app.scope(async || maintenance::reclaim(site).await).await;

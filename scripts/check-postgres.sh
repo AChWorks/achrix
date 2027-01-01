@@ -221,7 +221,7 @@ offline['site_data_pools'][1]['database_url']=url('b')+'_missing'
 offline['site_data_pools'][1]['runtime_database_url']=runtime_url('b')+'_missing'
 offline['sites'][1]['private_root']=str(root/'not-mounted')
 (root/'offline.json').write_text(json.dumps(offline))
-guided={'installation_id':'20000000-0000-4000-8000-000000000001','control_database_url':url('guided_control'),'trusted_hosts':['guided.example.test','manage.guided.example.test']}
+guided={'installation_id':'20000000-0000-4000-8000-000000000001','control_database_url':url('guided_control'),'trusted_hosts':['guided.example.test','manage.guided.example.test','first.guided.example.test','preview.guided.example.test']}
 add_site(guided,'20000000-0000-4000-8000-000000000002','guided_site','guided-site')
 (root/'guided.json').write_text(json.dumps(guided))
 add_site(guided,'20000000-0000-4000-8000-000000000003','guided_resume','guided-resume')

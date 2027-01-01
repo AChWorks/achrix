@@ -42,7 +42,7 @@ async function checkControlInventory(page) {
     const check=(condition,message)=>{if(!condition)throw new Error(message)};
     const original=await rows.evaluateAll(rs=>rs.map(r=>r.dataset.site));
     const firstId=original[0];
-    await first.getByText("Last publication",{exact:true}).waitFor();
+    await first.getByText("Last site update",{exact:true}).waitFor();
     await button("Details",first).click();
     await first.getByText("Active theme",{exact:true}).waitFor();
     await first.getByText("Logical media size (bytes)",{exact:true}).waitFor();
@@ -53,7 +53,7 @@ async function checkControlInventory(page) {
         await button("Refresh").click();
         await first.getByRole("alert").waitFor();
         check(await first.locator("time").count()>0,"Failed refresh retains the dated observation");
-        await rows.last().getByText("Last publication",{exact:true}).waitFor();
+        await rows.last().getByText("Last site update",{exact:true}).waitFor();
     }finally{await page.unroute(interrupt)}
     await button("Refresh").click();
     await first.getByRole("alert").waitFor({state:"detached"});
@@ -61,7 +61,7 @@ async function checkControlInventory(page) {
     try{
         await button("Refresh").click();
         await first.locator("time").first().waitFor({state:"detached"});
-        await rows.last().getByText("Last publication",{exact:true}).waitFor();
+        await rows.last().getByText("Last site update",{exact:true}).waitFor();
     }finally{await page.unroute(interrupt)}
     const here=page.url();
     await page.route(here,async route=>{
@@ -74,14 +74,14 @@ async function checkControlInventory(page) {
         await button("Refresh").click();
         await first.getByText("Disabled",{exact:true}).waitFor();
         check(!await first.locator("a, time").count()&&!await button("Details",first).count(),"Disabled site loses observations and actions");
-        await rows.last().getByText("Last publication",{exact:true}).waitFor();
+        await rows.last().getByText("Last site update",{exact:true}).waitFor();
         await page.getByRole("combobox",{name:"Site status",exact:true}).selectOption("disabled");
         check(await rows.count()===1&&await first.getAttribute("data-site")===firstId,"Filter follows refreshed status");
     }finally{await page.unroute(here)}
     await button("Refresh").click();
     await page.getByText("No sites match these filters.",{exact:true}).waitFor();
     await page.getByRole("combobox",{name:"Site status",exact:true}).selectOption("");
-    await first.getByText("Last publication",{exact:true}).waitFor();
+    await first.getByText("Last site update",{exact:true}).waitFor();
     await button("Details",first).waitFor();
     await page.getByRole("combobox",{name:"Sort by",exact:true}).selectOption("reverse");
     check(await first.getAttribute("data-site")===original[1],"Ordering keeps exact site identities");
