@@ -1175,9 +1175,11 @@ daily_media_select = Select ready images
 daily_other_unavailable = Open the separate review to check for changes.
 daily_term_count = Pending category and tag changes: { $count }
 
-daily_public_warning = These menu links may lead to a 404. Edit them or include the destination pages before publishing.
+daily_public_warning = These menu links may stop working. Edit them or include the destination pages before publishing.
 daily_public_checked = Menu link details
-daily_public_scope = Checks use this site's published paths. Pending changes are excluded. External links and new addresses need review.
+daily_public_scope = Publication review checks published paths and queued content. Settings reuse checks published paths only. Verify external links separately.
+daily_public_pending = Queued for publication
+daily_public_withdrawing = Queued for withdrawal
 daily_public_missing = No published path
 daily_public_home = Site home
 daily_public_published = Published path

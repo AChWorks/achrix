@@ -312,6 +312,9 @@ fn hint(code: &str) -> Option<&'static str> {
             "Read schedule_list and the current post head again before changing a schedule."
         }
         "taxonomy_head_conflict" => "Read taxonomy_open again and reconcile with the current head.",
+        "duplicate_publication_selection" => {
+            "Use each content_id only once across the first selection and additional items."
+        }
         "publication_review_changed" => {
             "Repeat the matching publication review and check the updated plan before applying."
         }
@@ -882,11 +885,11 @@ operations! {
     public_settings_save(public_settings::Save)->public_settings::Saved,"publication:manage",Change,"Save complete public settings privately. Adding a new logo or favicon source requires media:read. Use a new revision UUID and the observed head. Replay exactly after uncertain delivery.";
     public_settings_select(content_ops::SettingsSelect)->content_ops::Intent,"publication:manage",Change,"Queue a public settings revision for batch publication. Null selects defaults.";
     theme_select(content_ops::ThemeSelect)->content_ops::Intent,"publication:manage",Change,"Queue a retained Theme revision for batch publication. Null selects the built-in Theme.";
-    publication_select(content_ops::Selection)->content_ops::Intent,"publication:manage",Change,"Queue an exact post or page revision. Null queues withdrawal or cancels an unpublished selection.";
+    publication_select(content_ops::Selection)->content_ops::Intent,"publication:manage",Change,"Copy intent_version and active_generation from publication_review. Queue a post or page and optional additional items atomically. Use a saved revision_id or explicit null for withdrawal or cancellation. Review again before applying.";
     publication_diagnostics(PublicationDiagnostics)->publication::routing::Report,"publication:manage",Read,"Check confirmed public HTML for broken internal links, orphan pages and duplicate metadata. Include anonymous missing path counts if enabled and available.";
     publication_review(content_ops::Review)->publication::Review,"publication:manage",Read,"Review the whole pending batch, dependencies and recovery state. Inspect every pending page before applying.";
-    publication_apply(content_ops::Batch)->publication::Applied,"publication:manage",Publish,"Activate all reviewed content, withdrawals, settings and Theme changes. Retry the identical batch, including operation UUID, to recover.";
-    publication_receipt(content_ops::BatchStatus)->Receipt<publication::Applied>,"publication:manage",Read,"Inspect this connection’s batch operation by UUID, including prepared or terminal outcomes.";
+    publication_apply(content_ops::Batch)->publication::Applied,"publication:manage",Publish,"Activate all reviewed content, withdrawals, settings and Theme changes. Confirmed batch_items include per-item URLs. To recover, retry the identical batch with its original operation UUID.";
+    publication_receipt(content_ops::BatchStatus)->Receipt<publication::Applied>,"publication:manage",Read,"Inspect this connection’s batch operation by UUID. On confirmation, read batch_items for each activated revision and public URL. Withdrawals have null URLs.";
     connection_settings(remote::Settings)->oauth::Settings,"connections:manage",Read,"Read site connection status, registered clients and host policies for CIMD and file intake.";
     connections_enable(remote::Enable)->remote::Updated,"connections:manage",Change,"Site connections. Enable or disable connections. Disabling requires confirm=true and revokes existing grants.";
     client_register(remote::Register)->remote::Updated,"connections:manage",Change,"Site connections. Register a public client with exact callback URLs.";

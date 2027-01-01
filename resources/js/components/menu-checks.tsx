@@ -3,7 +3,7 @@ import {displayRoute} from './content-state'
 import type {Translate} from '../language'
 import type {Menu} from './navigation'
 
-export type MenuCheck={href:string;status:'home'|'published'|'missing'|'unchecked'}
+export type MenuCheck={href:string;status:'home'|'published'|'pending'|'withdrawing'|'missing'|'unchecked'}
 
 export function MenuChecks({menus,checks,t}:{menus:Menu[];checks?:MenuCheck[];t:Translate}){
   const byAddress=new Map(checks?.map(({href,status})=>[href,status]))
@@ -18,8 +18,9 @@ export function MenuChecks({menus,checks,t}:{menus:Menu[];checks?:MenuCheck[];t:
   for(const menu of menus??[])add(menu.links)
   if(!links.length)return null
   const results=links.map(({label,href})=>({label,href,status:byAddress.get(href)??'unchecked'}))
-  const missing=results.filter(row=>row.status==='missing')
-  const other=results.filter(row=>row.status!=='missing')
+  const warning=(row:typeof results[number])=>row.status==='missing'||row.status==='withdrawing'
+  const missing=results.filter(warning)
+  const other=results.filter(row=>!warning(row))
   function list(rows:typeof results){
     return <ul className="list-inside list-disc">
       {rows.map(({label,href,status},i)=><li key={i} data-menu-target={status}>

@@ -257,7 +257,19 @@ impl ThemeSelect {
 
 #[derive(JsonSchema, Deserialize)]
 #[serde(deny_unknown_fields)]
+struct AdditionalSelection {
+    /// A different post or page UUID in this site.
+    content_id: String,
+    /// Saved revision UUID. Only explicit null clears the selection.
+    revision_id: Choice,
+}
+
+#[derive(JsonSchema, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub(crate) struct Selection {
+    /// Other posts and pages to queue atomically with this choice. Use each content UUID once.
+    #[serde(default)]
+    additional: Vec<AdditionalSelection>,
     /// Copy id from the post or page returned by content_list.
     content_id: String,
     /// Saved revision UUID. Explicit null queues withdrawal or cancels a pending first publication.
@@ -276,8 +288,15 @@ impl Selection {
             expected_intent: self.expected_intent,
             expected_generation: self.expected_generation,
         };
+        let additional = self
+            .additional
+            .into_iter()
+            .map(|item| (item.content_id, item.revision_id.revision()))
+            .collect();
         Ok(Intent {
-            intent_version: publication::select(actor, site, input).await?.to_string(),
+            intent_version: publication::select_many(actor, site, input, additional)
+                .await?
+                .to_string(),
         })
     }
 }

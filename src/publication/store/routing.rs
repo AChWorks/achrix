@@ -198,7 +198,7 @@ pub(super) async fn project(
         retire(plan, path_at(&plan.binding, source))?;
     }
     // Only unchanged destinations of new rules need a retained lookup.
-    let retained = retained_routes(plan.conn, requested).await?;
+    let retained = retained_routes(plan.conn, &requested).await?;
     for (rule, local, same) in changed {
         let artifact = match local {
             None => Artifact::Redirect(rule.target.clone()),
@@ -228,7 +228,7 @@ pub(super) async fn project(
 
 async fn retained_routes(
     conn: &db::Connection,
-    requested: BTreeSet<String>,
+    requested: &BTreeSet<String>,
 ) -> Result<BTreeMap<String, Route>> {
     let mut retained = BTreeMap::new();
     if !requested.is_empty() {
@@ -248,11 +248,15 @@ async fn retained_routes(
     Ok(retained)
 }
 
-#[derive(schemars::JsonSchema, Debug, Serialize)]
+#[derive(schemars::JsonSchema, Clone, Copy, Debug, Serialize)]
 #[serde(rename_all = "snake_case")]
 enum MenuTarget {
     Home,
     Published,
+    /// Selected content targets this path but is not live there yet.
+    Pending,
+    /// The current page or redirect belongs to content queued for withdrawal.
+    Withdrawing,
     Missing,
     Unchecked,
 }
@@ -263,15 +267,81 @@ pub struct MenuCheck {
     status: MenuTarget,
 }
 
-/// Advisory only, against the recorded routes of this site. Never fetch a
-/// supplied URL or probe another mount. Newly queued pages may still change
-/// the result at publication, and the home page is generated on first apply.
+/// Overlay the full content queue, independently of the displayed review page.
+/// Only a batch reviewer may consult it. A settings reuse proposal must not
+/// disclose another grant's unpublished destinations.
+async fn content_targets(
+    conn: &db::Connection,
+    binding: &Binding,
+    routes: &BTreeMap<String, Route>,
+    paths: &BTreeSet<String>,
+) -> Result<BTreeMap<String, MenuTarget>> {
+    #[derive(db::FromRow)]
+    struct Target {
+        owner_key: String,
+        route: Option<String>,
+    }
+    // Only return queued destinations mentioned by this menu or withdrawals
+    // of their recorded owners (including earlier addresses that redirect).
+    let base = binding.base_path().trim_end_matches('/');
+    let local = serde_json::to_value(
+        paths
+            .iter()
+            .filter_map(|p| p.strip_prefix(base))
+            .collect::<Vec<_>>(),
+    )?;
+    let owners = serde_json::to_value(
+        routes
+            .values()
+            .map(|r| &r.owner_key)
+            .collect::<BTreeSet<_>>(),
+    )?;
+    let targets: Vec<Target> = db::query!(
+        conn,
+        "SELECT 'content:'||p.content_id::text AS owner_key,r.route
+         FROM publication_content p LEFT JOIN editorial_revisions r ON r.id=p.intended_revision
+         WHERE p.dirty AND (r.route IN (SELECT jsonb_array_elements_text({local}::jsonb))
+            OR (p.intended_revision IS NULL AND 'content:'||p.content_id::text IN
+                (SELECT jsonb_array_elements_text({owners}::jsonb))))"
+    )
+    .select_as()
+    .await?;
+    let mut result = BTreeMap::new();
+    let mut withdrawing = BTreeSet::new();
+    for target in targets {
+        if let Some(route) = target.route {
+            // Revisions store normalized site-local paths. Retained route
+            // keys already include the public binding's mount.
+            let path = path_at(binding, &route);
+            if routes
+                .get(&path)
+                .is_none_or(|r| r.owner_key == target.owner_key && r.status != "active")
+            {
+                result.insert(path, MenuTarget::Pending);
+            }
+        } else {
+            withdrawing.insert(target.owner_key);
+        }
+    }
+    for (path, route) in routes {
+        if matches!(route.status.as_str(), "active" | "redirect")
+            && withdrawing.contains(&route.owner_key)
+        {
+            result.insert(path.clone(), MenuTarget::Withdrawing);
+        }
+    }
+    Ok(result)
+}
+
+/// Advisory only. Never fetch a supplied URL or probe another mount.
+/// The home page is generated on first apply.
 pub(in crate::publication) async fn menu_checks(
     conn: &db::Connection,
     site: Uuid,
     binding: &Binding,
     claims: &OriginClaims,
     menus: &[settings::Menu],
+    include_queue: bool,
 ) -> Result<Vec<MenuCheck>> {
     if menus.is_empty() {
         return Ok(Vec::new());
@@ -292,13 +362,20 @@ pub(in crate::publication) async fn menu_checks(
             Some(path)
         });
     }
-    let routes = retained_routes(conn, paths.values().flatten().cloned().collect()).await?;
+    let requested: BTreeSet<_> = paths.values().flatten().cloned().collect();
+    let routes = retained_routes(conn, &requested).await?;
+    let queued = if include_queue && !requested.is_empty() {
+        content_targets(conn, binding, &routes, &requested).await?
+    } else {
+        BTreeMap::new()
+    };
     Ok(paths
         .into_iter()
         .map(|(href, path)| {
             let status = match path {
                 None => MenuTarget::Unchecked,
                 Some(path) if path == home => MenuTarget::Home,
+                Some(path) if queued.contains_key(&path) => queued[&path],
                 Some(path)
                     if routes
                         .get(&path)

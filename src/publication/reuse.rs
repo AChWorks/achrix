@@ -101,6 +101,7 @@ pub(crate) async fn reuse_review(actor: &Principal, site: Uuid, input: Reuse) ->
                 &destination,
                 &destination_claims,
                 &proposed.navigation,
+                false,
             )
             .await?;
             Ok((head, settings, checks))
