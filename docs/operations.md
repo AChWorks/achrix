@@ -412,7 +412,7 @@ A busy site can be retried when its current operation finishes. Control records 
 
 #### Custom Theme hosting
 
-For a **new** website with the current Direct HTTPS installer, choose **custom** at the **Theme hosting** prompt during installation or when adding a domain. Choose **simple** to keep the standard setup with no extra hosts by default. The built-in layouts and appearance settings work in simple mode. Select custom for isolated previews, modified HTML, JavaScript or executable-capable Theme assets. The published rc.2 installer predates this choice.
+For a **new** website with the current Direct HTTPS installer, choose **custom** at the **Theme hosting** prompt during installation or when adding a domain. Choose **simple** to keep the standard setup with no extra hosts by default. The built-in layouts and appearance settings work in simple mode. Select custom for isolated previews, modified HTML, JavaScript or executable-capable Theme assets.
 
 For example, point `blog.example.org`, `admin.blog.example.org` and `preview.blog.example.org` at the server. Review the suggested names or supply your own. Use separate hostnames, even for sites sharing a server. The management address defaults to `https://admin.blog.example.org/management`. The preview origin has no path. Only the operator can confirm host, certificate and service changes. DNS stays under your control. Check the addresses and certificates before publishing.
 
@@ -801,6 +801,8 @@ python3 scripts/host-lifecycle.py --root /protected/achrix-runtime remove --yes
 ~~~
 
 ### Updating an existing guided installation
+
+For rc.3, start with [fresh Control and site databases](#current-schema-replacement-and-recovery). The update steps below require a compatible schema. They cannot convert an earlier preview database to rc.3.
 
 Running the quick start on a prepared installation reopens management. It does not replace the installed release. Keep the original protected installer state, archive and operator command. Back up the databases, configuration, private files and Media first. Resolve any unfinished operation before selecting another release.
 
