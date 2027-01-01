@@ -41,6 +41,27 @@ pub(super) async fn row(
     value
 }
 
+async fn local_boundaries(owner: &Application) -> Result<()> {
+    // Historical transitions keep these cases independent of future time zone policy.
+    let local_day = include_str!("../../src/admin/local_day.sql");
+    owner.scope(async || {
+        let checked = db::connection("control")?.query(db::AssertSqlSafe(format!(
+            r#"WITH sample(publication_zone,observed,expected) AS (VALUES
+               ('America/Havana','2024-11-03T03:59:00Z'::timestamptz,'2024-11-03T04:00:00Z'::timestamptz),
+               ('America/Havana','2024-03-10T04:59:00Z','2024-03-10T05:00:00Z'),
+               ('Asia/Tehran','2027-01-01T20:29:59.5Z','2027-01-01T20:30:00Z'),
+               ('America/New_York','2024-11-03T04:00:00Z','2024-11-04T05:00:00Z'))
+               SELECT bool_and(day.next_day_at=expected
+                 AND (day.next_day_at AT TIME ZONE s.publication_zone)::date<>day.local_date
+                 AND ((day.next_day_at-interval '1 second') AT TIME ZONE s.publication_zone)::date=day.local_date)
+                 AND count(*)=4 FROM sample s CROSS JOIN LATERAL ({local_day}) day"#
+        ))).scalar::<bool>().await?;
+        assert_eq!(checked,Some(true));
+        Ok::<_,laravel::Error>(())
+    }).await?;
+    Ok(())
+}
+
 async fn daily(app: &Application, control: &TestResponse, filter: &str) -> Value {
     let result = app
         .get(format!("{CONTROL}?action=site-daily&{filter}"))
@@ -151,6 +172,7 @@ pub(super) async fn check(
             .await
             .assert_status(status);
     }
+    local_boundaries(owner).await?;
     daily_pages(owner, app, control).await?;
     let summary = row(app, control, SITE_B, false).await;
     assert_eq!(summary["available"], true);

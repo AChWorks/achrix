@@ -366,10 +366,11 @@ function Inventory({p,t,owner}:{p:Props;t:Translate;owner:string}) {
   const selected=groups.find(g=>g.id===group)
   const targets=useMemo(()=>group?active.filter(s=>membership.get(s.id)?.some(g=>g.id===group)):active,[active,membership,group])
   const ready=groupStatus==='ready'&&!refreshing
-  const {result,withdraw}=useDaily(p.address,p.control_actor_key,!!daily&&!denied&&!refreshing&&(!group||ready),group,targets,generation,deny)
+  const {result,withdraw}=useDaily(p.address,p.control_actor_key,!!daily&&!denied&&!refreshing&&(!group||ready),group,targets,generation,deny,reload)
   const list=useMemo(()=>{
     const term=fold(query)
     const sites=(denied?[]:daily?targets:p.sites??[]).filter(s=>{
+      if(daily&&result?.members&&!result.members.has(s.id))return false
       if(!daily&&filter&&s.enabled!==(filter==='active'))return false
       const labels=membership.get(s.id)??[]
       if(group&&!labels.some(g=>g.id===group))return false
@@ -379,7 +380,7 @@ function Inventory({p,t,owner}:{p:Props;t:Translate;owner:string}) {
     if(sort==='management')sites.sort((a,b)=>a.management_address.localeCompare(b.management_address))
     if(sort==='reverse')sites.reverse()
     return sites
-  },[denied,daily,p.sites,targets,query,membership,group,filter,sort])
+  },[denied,daily,p.sites,targets,query,membership,group,filter,sort,result?.members])
   function statuses(site:Site):DailyStatus[]{
     return result?.rows.get(site.id)?.statuses??['unknown']
   }

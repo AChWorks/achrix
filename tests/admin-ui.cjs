@@ -1067,7 +1067,7 @@ async function dailyInventory(browser,locale){
   const early={content_id:'first',schedule_id:'early',revision_warning:null,connection_warning:null}
   const warning={...early,content_id:'second',schedule_id:'later',publish_at:'2027-01-04T10:00:00Z',revision_warning:'revision_changed'}
   const errors=[],observed=[],requests=[]
-  let day=1,status=200,stall=false,stale=false,detailsStatus=200
+  let day=1,status=200,stall=false,stale=false,detailsStatus=200,tail=20
   const started=Promise.withResolvers(),release=Promise.withResolvers()
   const observation=id=>({
     site_id:id,observed_at:'2027-01-0'+day+'T20:29:00Z',available:true,publication_state:'confirmed',
@@ -1108,7 +1108,7 @@ async function dailyInventory(browser,locale){
         expired.observation.next_day_at='2027-01-02T20:30:00Z'
         return route.fulfill({json:{items:[expired],next:null}})
       }
-      return route.fulfill({json:after?{items:[item(sites[20])],next:null}:{items:sites.slice(0,20).map(item),next:ids[19]}})
+      return route.fulfill({json:after?{items:[item(sites[tail])],next:null}:{items:sites.slice(0,20).map(item),next:ids[19]}})
     }
     const initial={component:'Management',props:current,url:url.pathname+url.search,version:'test'}
     if(req.headers()['x-inertia'])return route.fulfill({headers:{'X-Inertia':'true'},json:initial})
@@ -1194,6 +1194,19 @@ async function dailyInventory(browser,locale){
     await focus()
     await select.selectOption('warning')
     await rows.locator('[data-warning]').waitFor()
+    // A different tab disables the warning site and activates a sibling.
+    // Unlike a failed continuation, a complete new roster replaces it.
+    sites[20].enabled=false
+    sites[21].enabled=true
+    tail=21
+    await focus()
+    await select.locator('option[value=missing]').filter({hasText:rtl?'(۲۰)':'(20)'}).waitFor({state:'attached'})
+    await count('all',21)
+    await count('unknown',1)
+    await count('warning',0)
+    await select.selectOption('missing')
+    await page.locator('article[data-site="'+ids[21]+'"]').waitFor()
+    assert.equal(await page.locator('article[data-site="'+ids[20]+'"]').count(),0)
     status=403
     await focus()
     await page.getByRole('alert').filter({hasText:rtl?/نشست و مجوزهای کنترل/:/Control session/}).waitFor()

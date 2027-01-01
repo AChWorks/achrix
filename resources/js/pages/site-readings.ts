@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MPL-2.0
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import { useCallback, useEffect, useEffectEvent, useMemo, useRef, useState } from 'react'
 import type { Site } from './Sites'
 
 type NextSchedule = {
@@ -98,13 +98,15 @@ export type Daily={
   first_warning:(NextSchedule&{publish_at:string})|null
 }
 type DailyRequest={group:string;sites:Site[];generation:number}
-type DailyResult={request:DailyRequest;rows:Map<string,Daily>;partial:boolean;midnight:number}
+type DailyResult={request:DailyRequest;rows:Map<string,Daily>;members?:Set<string>;partial:boolean;midnight:number}
 
 // One request identity per scope and refresh. Search, sort, pagination and
 // overlapping status filters only refine an already requested result.
-export function useDaily(base:string,actor:string|undefined,enabled:boolean,group:string,sites:Site[],generation:number,deny:()=>void){
+export function useDaily(base:string,actor:string|undefined,enabled:boolean,group:string,sites:Site[],generation:number,deny:()=>void,reload:()=>void){
   const request=useMemo(()=>enabled?{group,sites,generation}:null,[enabled,group,sites,generation])
   const [result,setResult]=useState<DailyResult>()
+  const syncing=useRef(false)
+  const resync=useEffectEvent(reload)
   useEffect(()=>{
     setResult(undefined)
     if(!request)return
@@ -112,17 +114,22 @@ export function useDaily(base:string,actor:string|undefined,enabled:boolean,grou
     const {signal}=controller
     const targets=new Map(request.sites.map(site=>[site.id,site.public_address]))
     const rows=new Map<string,Daily>()
+    const members=new Set<string>()
     async function check(scope:DailyRequest){
       const params:Record<string,string>={}
       if(scope.group)params.group_id=scope.group
-      let partial=false,midnight=Infinity
+      let partial=false,complete=false,changed=false,midnight=Infinity
       try{
         for(;;){
           const page=await read<{items:Daily[];next:string|null}>(endpoint(base,'site-daily',params),signal,actor)
           if(signal.aborted)return
           for(const item of page.items){
-            if(targets.get(item.site_id)!==item.public_url || rows.has(item.site_id) ||
-              (item.observation&&item.observation.site_id!==item.site_id)){
+            if(targets.get(item.site_id)!==item.public_url){
+              changed=true
+              continue
+            }
+            members.add(item.site_id)
+            if(rows.has(item.site_id)||(item.observation&&item.observation.site_id!==item.site_id)){
               partial=true
               continue
             }
@@ -133,7 +140,7 @@ export function useDaily(base:string,actor:string|undefined,enabled:boolean,grou
             }
             rows.set(item.site_id,item)
           }
-          if(page.next===null)break
+          if(page.next===null){complete=true;break}
           if(!page.next||page.next<=(params.after??''))throw new Error('inventory_cursor')
           params.after=page.next
         }
@@ -145,9 +152,17 @@ export function useDaily(base:string,actor:string|undefined,enabled:boolean,grou
         }
         partial=true
       }
+      // A complete response can prove that the active catalog changed in
+      // another tab. Reconcile once, without looping if the change persists.
+      if(complete&&(changed||members.size!==targets.size)&&!syncing.current){
+        syncing.current=true
+        resync()
+        return
+      }
+      syncing.current=false
       // Unread members of a failed continuation remain unknown. Never infer
       // missing posts from an interrupted check or a changed catalog.
-      setResult({request:scope,rows,midnight,partial:partial||rows.size!==targets.size})
+      setResult({request:scope,rows,members:complete?members:undefined,midnight,partial:partial||changed||rows.size!==targets.size})
     }
     void check(request)
     return ()=>controller.abort()

@@ -90,6 +90,7 @@ struct SiteRow {
 /// An explicit network check uses the same per-site observations as the
 /// light inventory. Only this path inspects the remainder of the queue.
 #[derive(Serialize, JsonSchema)]
+#[schemars(transform = crate::schema::portable_integers)]
 pub(crate) struct Daily {
     site_id: String,
     public_url: String,
@@ -192,39 +193,40 @@ async fn read(actor: &Principal, site: Uuid, details: bool, daily: bool) -> Resu
     accounts::authorize_management(actor, Scope::Control).await?;
     let site_id = site.to_string();
     let owner = Scope::Site(site).key();
-    let control: ControlRow = db::query!(
-        db::connection("control")?,
+    let local_day = include_str!("local_day.sql");
+    let control: ControlRow = db::connection("control")?.query(db::AssertSqlSafe(format!(
         r#"SELECT s.public_origin,s.public_base_path,to_char(statement_timestamp() AT TIME ZONE 'UTC','YYYY-MM-DD"T"HH24:MI:SS.US"Z"') AS observed_at,
                s.publication_zone,
                to_char(day.local_date,'YYYY-MM-DD') AS local_day,
-               to_char(((day.local_date+1)::timestamp AT TIME ZONE s.publication_zone) AT TIME ZONE 'UTC','YYYY-MM-DD"T"HH24:MI:SS"Z"') AS next_day_at,
+               to_char(day.next_day_at AT TIME ZONE 'UTC','YYYY-MM-DD"T"HH24:MI:SS"Z"') AS next_day_at,
                d.queued, d.scheduled_today,
                q.id::text AS next_schedule_id,
                to_char(q.scheduled_at AT TIME ZONE 'UTC','YYYY-MM-DD"T"HH24:MI:SS"Z"') AS next_scheduled_at,
                (SELECT count(*) FROM scheduled_posts WHERE site_id=s.id AND state='attention') AS attention,
-               CASE WHEN {details} THEN (
+               CASE WHEN $3 THEN (
                    SELECT count(*) FROM oauth_connections g
                    JOIN oauth_owners o USING(owner_key)
-                   WHERE g.owner_key={owner} AND o.enabled AND g.token_digest IS NOT NULL
+                   WHERE g.owner_key=$4 AND o.enabled AND g.token_digest IS NOT NULL
                      AND COALESCE(g.grant_expires_at,g.expires_at)>statement_timestamp()
                      AND g.resource IN (s.management_origin || rtrim(s.management_base_path,'/') || '/mcp',
                                         s.management_origin || rtrim(s.management_base_path,'/') || '/api')
                ) END AS connections
-           FROM sites s
-           CROSS JOIN LATERAL (SELECT (statement_timestamp() AT TIME ZONE s.publication_zone)::date AS local_date) day
+           FROM (SELECT *,statement_timestamp() AS observed FROM sites) s
+           CROSS JOIN LATERAL ({local_day}) day
            LEFT JOIN LATERAL (
                SELECT count(*) FILTER (WHERE state='scheduled') AS queued,
                       CASE WHEN bool_or(state='scheduled' AND scheduled_at>statement_timestamp()
                                    AND (scheduled_at AT TIME ZONE s.publication_zone)::date=day.local_date) THEN true
                            WHEN bool_or(state='processing' OR scheduled_at<=statement_timestamp()) THEN NULL
                            ELSE false END AS scheduled_today
-               FROM scheduled_posts WHERE {daily} AND site_id=s.id AND state IN ('scheduled','processing')
-           ) d ON {daily}
+               FROM scheduled_posts WHERE $2 AND site_id=s.id AND state IN ('scheduled','processing')
+           ) d ON $2
            LEFT JOIN LATERAL (
                SELECT id,scheduled_at FROM scheduled_posts
                WHERE site_id=s.id AND state='scheduled' ORDER BY scheduled_at,id LIMIT 1
-           ) q ON true WHERE s.id={site_id}::uuid AND s.enabled"#
-    )
+           ) q ON true WHERE s.id=$1::uuid AND s.enabled"#
+    )))
+    .bind(site_id.clone()).bind(daily).bind(details).bind(owner)
     .select_one_as()
     .await?
     .ok_or_else(|| laravel::abort(404))?;

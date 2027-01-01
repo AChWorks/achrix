@@ -161,7 +161,7 @@ async function test(browser,network){
       function walk(value){
         if(!value||typeof value!=='object')return
         if(value.properties){
-          for(const key of ['pages_checked','missing_paths','count','offset','index','remove']){
+          for(const key of ['pages_checked','missing_paths','count','offset','index','remove',...(network?['warning_count']:[])]){
             if(!Object.hasOwn(value.properties,key))continue
             if(key==='count'&&!value.properties.source)continue
             if(key==='index'&&!value.properties.remove&&!value.properties.left)continue
@@ -175,7 +175,7 @@ async function test(browser,network){
         Object.values(value).forEach(walk)
       }
       walk(catalog)
-      assert.equal(counts.size,6)
+      assert.equal(counts.size,network?7:6)
     }
     for(const tool of tools){
       const op=spec.paths[paths[tool.name]].post
