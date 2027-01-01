@@ -170,6 +170,79 @@ fastcgi_temp_path {root}; scgi_temp_path {root}; uwsgi_temp_path {root}; {includ
         self.assertIn('client_max_body_size 0;', value)
         self.assertNotIn('alias ', value)
 
+    def test_control_uses_only_the_original_management_origin(self):
+        first = dict(public_url="https://site.test/", management_url="https://admin.test/manage")
+        second = dict(public_url="https://blog.test/", management_url="https://blog.test/admin")
+        certs = {host: ("/cert/" + host, "/key/" + host) for host in ("site.test", "admin.test", "blog.test")}
+        def render(control=None):
+            return ingress.render(first, 8010, "/srv/one", PROFILE, certs, ["127.0.0.1"],
+                                  extra_sites=[(second, "/srv/two")], control_url=control)
+        self.assertNotIn('location = "/control"', render())
+        config = render("https://admin.test:443/control")
+        servers = [server for server in config.split('server {') if 'location = "/control"' in server]
+        self.assertEqual(len(servers), 2)
+        https, http = servers
+        for server in servers:
+            self.assertIn('server_name "admin.test";', server)
+            self.assertIn('location = "/control"', server)
+            self.assertIn('location ^~ "/control/"', server)
+            self.assertIn('location = "/manage"', server)
+        self.assertIn('return 308 "https://admin.test$request_uri";', http)
+        self.assertIn('location = "/.well-known/oauth-protected-resource/control/mcp"', https)
+        self.assertNotIn('@achrix_discovery', https)
+        for origin in ("https://site.test", "https://admin.test:8443", "https://blog.test", "http://admin.test"):
+            with self.subTest(origin=origin), self.assertRaises(ingress.IngressError):
+                render(origin + "/control")
+
+    def test_control_keeps_reserved_claims_and_segment_boundaries(self):
+        origin = "https://admin.test"
+        def check(path, management="/panel/login", public="/news/archive"):
+            return ingress.binding_groups(dict(public_url=origin + public, management_url=origin + management),
+                                          control_url=origin + path)
+        for path in ("/", "/panel", "/panel/login", "/news", "/news/archive", "/panel/login/api",
+                     "/panel/login/mcp/action", "/panel/login/oauth/token", "/.well-known",
+                     "/.well-known/oauth-protected-resource/panel/login/mcp"):
+            with self.subTest(path=path), self.assertRaises(ingress.IngressError):
+                check(path)
+        for endpoint in ("/api", "/oauth/token", "/mcp"):
+            with self.assertRaises(ingress.IngressError):
+                check(endpoint, management="/")
+        with self.assertRaises(ingress.IngressError):
+            check("/control", public="/.well-known/oauth-authorization-server/control/oauth")
+        with self.assertRaises(ingress.IngressError):
+            check("/control", management="/.well-known/oauth-protected-resource")
+        for path in ("/panel/login-other", "/news/archive/control", "/panel/login/api-admin"):
+            self.assertEqual(check(path)[("admin.test", 443)]["control"], path)
+        self.assertEqual(check("/control", management="/")[("admin.test", 443)]["control"], "/control")
+
+    def test_independent_domains_share_only_the_adapter_and_listeners(self):
+        first = dict(public_url="https://site.test/", management_url="https://site.test/admin")
+        second = dict(public_url="https://blog.test/", management_url="https://editor.test/manage")
+        certs = {host: ("/cert/" + host, "/key/" + host) for host in ("site.test", "blog.test", "editor.test")}
+        def render(*sites):
+            return ingress.render(first, 8010, "/srv/one", PROFILE, certs, ["0.0.0.0", "::"],
+                                  extra_sites=iter(sites))
+        config = render((second, "/srv/two"))
+        self.assertTrue(config.startswith(render()))
+        self.assertEqual(config.count('js_import achrix from'), 1)
+        for family in ("0.0.0.0", "[::]"):
+            self.assertEqual(config.count(f"listen {family}:443 ssl;"), 3)
+            self.assertEqual(config.count(f"listen {family}:80;"), 3)
+        for host in certs:
+            self.assertIn(f'ssl_certificate "/cert/{host}";', config)
+            self.assertIn(f'return 308 "https://{host}$request_uri";', config)
+        self.assertIn('set $achrix_publication_root "/srv/two";', config)
+        for url, message in (("https://SITE.test:8443/panel", "hostname"),
+                             ("https://site.test./panel", "hostname"),
+                             ("https://editor.test:80/manage", "port 80"),
+                             ("https://missing.test/manage", "certificate")):
+            with self.subTest(url=url), self.assertRaisesRegex(ingress.IngressError, message):
+                render(({**second, "management_url": url}, "/srv/two"))
+        with self.assertRaisesRegex(ingress.IngressError, "publication roots"):
+            render((second, Path("/srv/one")))
+        with self.assertRaisesRegex(ingress.IngressError, "hostname"):
+            render((second, "/srv/two"), (second, "/srv/three"))
+
     def test_separate_origins_and_unclaimed_paths(self):
         value = ingress.render({'public_url': 'https://site.test/news',
                                 'management_url': 'https://admin.test/ops'},
@@ -303,6 +376,41 @@ fastcgi_temp_path {root}; scgi_temp_path {root}; uwsgi_temp_path {root}; {includ
         self.assertIn('"/srv/$$site%%"', override)
         self.assertIn('"value $FOO %%literal"', override)
 
+    def test_multiple_reader_roots_preserve_exact_argv(self):
+        original = ["/usr/sbin/nginx", "-g", "value $FOO %literal"]
+        launcher = "/opt/ingress.py"
+        roots = [Path("/srv/$one"), "/srv/two % $", "/srv/three"]
+        command = ingress.systemd_reader_command(original, roots, launcher)
+        self.assertEqual(ingress.native_nginx_argv(command, tuple(roots), launcher), original)
+        for wrong in (roots[0], roots[:-1], list(reversed(roots))):
+            with self.assertRaises(ingress.IngressError):
+                ingress.native_nginx_argv(command, wrong, launcher)
+        override = ingress.systemd_reader_override(original, roots, launcher)
+        self.assertIn('"/srv/$$one"', override)
+        self.assertIn('"/srv/two %% $$"', override)
+        self.assertIn('"value $FOO %%literal"', override)
+        for invalid in ([], ["/absolute", "relative"]):
+            with self.assertRaises(ingress.IngressError):
+                ingress.systemd_reader_command(original, invalid, launcher)
+
+    def test_busy_second_root_prevents_exec_and_releases_first(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            first, second = Path(tmp) / "first", Path(tmp) / "second"
+            first.mkdir()
+            second.mkdir()
+            busy = os.open(second, os.O_RDONLY | os.O_DIRECTORY)
+            probe = os.open(first, os.O_RDONLY | os.O_DIRECTORY)
+            try:
+                fcntl.flock(busy, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                with patch.object(ingress.os, "execv") as execute:
+                    with self.assertRaisesRegex(ingress.IngressError, "maintenance owns"):
+                        ingress.reader_start([first, second], ["/usr/sbin/nginx"])
+                    execute.assert_not_called()
+                fcntl.flock(probe, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            finally:
+                os.close(busy)
+                os.close(probe)
+
     def test_acquisition_refuses_busy_or_replaced_directory_inode(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp) / "publication"
@@ -375,6 +483,38 @@ fastcgi_temp_path {root}; scgi_temp_path {root}; uwsgi_temp_path {root}; {includ
                                             b"conflicting server name site.test ignored"))
         self.assertFalse(observation["shared_configuration_verified"])
 
+    def test_new_host_checks_native_names_including_owned_and_nested_http_servers(self):
+        dump = b"""# configuration file /fixture/nginx.conf:
+http {
+    include owned.conf;
+    server { listen 80; include names.conf; }
+    server { listen [::]:443 ssl; server_name .apex.test; }
+    server { server_name only.other.test; listen 8443; }
+    server { server_name *.wild.test; return 200 "server_name text.test;"; }
+}
+stream { server { listen 5000; server_name stream.test; } }
+# configuration file /fixture/owned.conf:
+server { listen 443 ssl; server_name "owned.test"; }
+# configuration file /fixture/names.conf:
+# server_name comment.test;
+server_name first.test 'Neighbor.test' retained.test.;
+"""
+        def inspect(**options):
+            return ingress.checked_service_configuration(
+                ["/usr/sbin/nginx"], "/fixture/owned.conf", parse_dump=lambda data: data,
+                runner=lambda *args, **kwargs: subprocess.CompletedProcess(args, 0, dump, b""), **options)
+        self.assertNotIn("host_claimed", inspect())
+        for host in ("owned.test", "first.test", "NEIGHBOR.TEST", "retained.test", "apex.test", "sub.apex.test",
+                     "another.sub.wild.test"):
+            with self.subTest(host=host):
+                result = inspect(new_host=host)
+                self.assertTrue(result["shared_configuration_verified"])
+                self.assertTrue(result["include_loaded"])
+                self.assertTrue(result["host_claimed"])
+                self.assertNotIn("Neighbor.test", json.dumps(result))
+        for host in ("wild.test", "text.test", "stream.test", "comment.test", "other.test", "only.other.test"):
+            self.assertFalse(inspect(new_host=host)["host_claimed"], host)
+
     def test_service_reader_inventory_checks_all_pids_and_stable_invocation(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -401,6 +541,27 @@ fastcgi_temp_path {root}; scgi_temp_path {root}; uwsgi_temp_path {root}; {includ
                 observe=lambda path, pids: {**observed, "state": "reader-enrollment-unverified"})
             self.assertFalse(result["complete_inventory_verified"])
 
+
+    def test_service_requires_every_root_on_the_same_readers(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            roots = [Path(tmp) / name for name in ("one", "two")]
+            for root in roots:
+                root.mkdir()
+            def observe():
+                return ingress.service_reader_observation(roots, "nginx.service", snapshot=lambda unit: {
+                    "main_pid": os.getpid(), "invocation": "first", "processes": [os.getpid()]})
+            leases = []
+            try:
+                for root in roots:
+                    self.assertFalse(observe()["complete_inventory_verified"])
+                    leases.append(ingress.acquire_reader_lease(root))
+                self.assertTrue(observe()["complete_inventory_verified"])
+                roots[-1].rename(Path(tmp) / "old")
+                roots[-1].mkdir()
+                self.assertFalse(observe()["complete_inventory_verified"])
+            finally:
+                for fd in leases:
+                    os.close(fd)
 
     def test_adapter_review_checks_exact_file_identity_without_claiming_release_trust(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -457,8 +618,10 @@ fastcgi_temp_path {root}; scgi_temp_path {root}; uwsgi_temp_path {root}; {includ
                 if self.path == "/wrong":
                     self.wfile.write(b"<html>not management</html>")
                     return
-                props = {"address": f"http://127.0.0.1:{self.server.server_port}/management",
-                         "screen": "login", "scope": "site", "csrf": "fixture-secret"}
+                control = self.path == "/control"
+                path = "/control" if control else "/management"
+                props = {"address": f"http://127.0.0.1:{self.server.server_port}{path}",
+                         "screen": "login", "scope": "control" if control else "site", "csrf": "fixture-secret"}
                 self.wfile.write(('<script data-page="app" type="application/json">' +
                                   json.dumps({"component": "Management", "props": props}) +
                                   '</script>').encode())
@@ -472,7 +635,11 @@ fastcgi_temp_path {root}; scgi_temp_path {root}; uwsgi_temp_path {root}; {includ
                 self.assertEqual(result["state"], "guest-management-verified")
                 self.assertFalse(result["administrator_login_verified"])
                 self.assertNotIn("fixture-secret", json.dumps(result))
-                for path in ("/wrong", "/other"):
+                for path, state in (("/control", "guest-management-verified"), ("/management", "unexpected-management-page")):
+                    raw = subprocess.check_output([sys.executable, "-I", ingress.__file__, "probe-control", url + path])
+                    self.assertEqual(json.loads(raw)["state"], state)
+                    self.assertNotIn(b"fixture-secret", raw)
+                for path in ("/wrong", "/other", "/control"):
                     self.assertEqual(ingress.probe_management(url + path)["state"], "unexpected-management-page")
                 self.assertEqual(ingress.probe_management(url + "/redirect")["http_status"], 302)
             finally:
@@ -485,10 +652,11 @@ fastcgi_temp_path {root}; scgi_temp_path {root}; uwsgi_temp_path {root}; {includ
             def do_GET(self):
                 self.send_response(200)
                 self.end_headers()
-                if self.path == "/management/guest":
+                if self.path in ("/management/guest", "/control"):
+                    scope = "control" if self.path == "/control" else "site"
                     address = "https://" + self.headers["Host"] + self.path
                     self.wfile.write(('<script data-page="app" type="application/json">' +
-                                      json.dumps({"component": "Management", "props": {"address": address, "scope": "site", "screen": "login"}}) +
+                                      json.dumps({"component": "Management", "props": {"address": address, "scope": scope, "screen": "login"}}) +
                                       '</script>').encode())
                 else:
                     self.wfile.write(('management:' + self.path + ':' + self.headers['X-Forwarded-Proto']).encode())
@@ -543,7 +711,8 @@ tree.mkdir(parents=True)
 for route in ('/', '/management', '/management-other', '/gone-fixture', '/redirect-fixture',
               '/invalid-directory', '/invalid-stat', '/invalid-missing-body',
               '/invalid-record', '/invalid-kind', '/invalid-svg-policy', '/invalid-redirect', '/wrong-key',
-              '/.well-known/oauth-protected-resource/management/api', '/compressed-fixture'):
+              '/.well-known/oauth-protected-resource/management/api', '/compressed-fixture',
+              '/.well-known/oauth-protected-resource/control/api', '/control-other'):
     digest = hashlib.sha256(route.encode()).hexdigest()
     leaf = tree / digest[:2] / digest[2:4] / digest
     leaf.parent.mkdir(parents=True, exist_ok=True)
@@ -573,14 +742,23 @@ for route in ('/', '/management', '/management-other', '/gone-fixture', '/redire
     elif route == '/wrong-key':
         record = 'html\\n/different'
     elif route != '/invalid-missing-body':
-        leaf.with_suffix('.html').write_text('public:' + route)
+        leaf.with_suffix('.html').write_text(sys.argv[3] + route)
     leaf.with_suffix('.record').write_text(record)
 """
-            argv = [sys.executable, "-c", make_tree, publication, str(uuid.uuid4())]
+            # Give a separate SNI identity its own content at the same URL
+            # path and on the very same listener.
+            second = work / "second publication"
+            second.mkdir(mode=0o755)
             if root_fixture:
-                runtime_run(runtime, argv)
-            else:
-                subprocess.run(list(map(str, argv)), check=True)
+                os.chown(second, runtime.pw_uid, runtime.pw_gid)
+                second.chmod(0o755)
+            roots = [publication, second]
+            for root, label in ((publication, "public:"), (second, "second:")):
+                argv = [sys.executable, "-c", make_tree, root, str(uuid.uuid4()), label]
+                if root_fixture:
+                    runtime_run(runtime, argv)
+                else:
+                    subprocess.run(list(map(str, argv)), check=True)
             cert, key = work / 'cert.pem', work / 'key.pem'
             subprocess.run(['openssl', 'req', '-x509', '-newkey', 'rsa:2048', '-nodes', '-days', '1',
                             '-subj', '/CN=site.test', '-addext', 'subjectAltName=DNS:site.test,IP:127.0.0.1',
@@ -591,6 +769,11 @@ for route in ('/', '/management', '/management-other', '/gone-fixture', '/redire
             self.assertEqual(ingress.certificate_observation("other.test", cert, key, ca_file=cert)["state"], "chain-name-or-lifetime-unverified")
             self.assertEqual(ingress.certificate_observation("site.test", cert, key)["state"], "chain-name-or-lifetime-unverified")
             self.assertEqual(ingress.certificate_observation("site.test", cert, work / "missing-key", ca_file=cert)["state"], "unusable-certificate-or-key")
+            cert2, key2 = work / 'blog-cert.pem', work / 'blog-key.pem'
+            subprocess.run(['openssl', 'req', '-x509', '-newkey', 'rsa:2048', '-nodes', '-days', '1',
+                            '-subj', '/CN=blog.test', '-addext', 'subjectAltName=DNS:blog.test',
+                            '-keyout', str(key2), '-out', str(cert2)], check=True, capture_output=True)
+            blog_context = ssl.create_default_context(cafile=str(cert2))
             backend = http.server.ThreadingHTTPServer(('127.0.0.1', 0), Backend)
             thread = threading.Thread(target=backend.serve_forever, daemon=True); thread.start()
             tls = port()
@@ -604,11 +787,19 @@ for route in ('/', '/management', '/management-other', '/gone-fixture', '/redire
             self.assertFalse(review["candidate_configuration_check"]["shared_configuration_verified"])
             self.assertEqual(review["certificates"][0]["state"], "verified")
             self.assertEqual(review["listeners"][0]["state"], "available-at-probe")
-            include = review["configuration"]
+            blog = dict(public_url=f'https://blog.test:{tls}/', management_url=f'https://blog.test:{tls}/management')
+            control = f"https://site.test:{tls}/control"
+            include = ingress.render(bindings, backend.server_port, publication, PROFILE,
+                                     {"site.test": (cert, key), "blog.test": (cert2, key2)}, ["127.0.0.1"],
+                                     gzip_static=ingress.gzip_static_available(nginx),
+                                     extra_sites=[(blog, second)], control_url=control)
+            self.assertNotIn('location = "/control"', review["configuration"])
+            self.assertEqual(include.count('location @achrix_discovery '), 2)
             # Use an unprivileged socket for the real port-80 server block.
             clear = port()
             groups = ingress.binding_groups(dict(public_url="https://site.test/news",
-                                                 management_url="https://site.test/manage"))
+                                                 management_url="https://site.test/manage"),
+                                             control_url="https://site.test/control")
             redirect, = ingress.http_redirects(groups, ["127.0.0.1"])
             redirect = redirect.replace("127.0.0.1:80;", f"127.0.0.1:{clear};")
             redirect = redirect[:-1] + "location = /.well-known/acme-challenge/check { return 200; } }"
@@ -630,7 +821,7 @@ uwsgi_temp_path "{body}"; scgi_temp_path "{body}";
 include "{include_path}";
 {redirect}
 server {{ listen 127.0.0.1:{clear} default_server; server_name sibling.test; return 204; }}
-server {{ listen 127.0.0.1:{tls} ssl; server_name unrelated.test;
+server {{ listen 127.0.0.1:{tls} ssl; server_name unrelated.test *.wild.test .apex.test office.* ~^staff[0-9]+[.]test$;
 ssl_certificate "{cert}"; ssl_certificate_key "{key}"; location / {{ return 200 "unrelated"; }} }}
 }}''')
             args = [str(nginx), '-p', str(work), '-c', str(conf)]
@@ -646,14 +837,22 @@ ssl_certificate "{cert}"; ssl_certificate_key "{key}"; location / {{ return 200 
                     connection.close()
             try:
                 subprocess.run([*args, '-t'], check=True, capture_output=True)
-                full = ingress.checked_service_configuration(args, include_path)
+                def check_name(host, **options):
+                    return ingress.checked_service_configuration(args, include_path, new_host=host,
+                                                                 ports=(clear, tls), **options)
+                full = check_name("unrelated.test")
+                self.assertTrue(full["host_claimed"], full)
                 self.assertTrue(full["shared_configuration_verified"], full)
+                self.assertTrue(check_name("blog.test")["host_claimed"])
+                self.assertFalse(check_name("blog.test", exclude_owned=True)["host_claimed"])
+                for unused in ("unused.test", "wild.test", "staff.test", "notapex.test", "officer.test"):
+                    self.assertFalse(check_name(unused)["host_claimed"])
                 self.assertTrue(full["include_loaded"], full)
                 self.assertFalse(full["activation_verified"])
                 self.assertFalse(ingress.checked_service_configuration(
                     args, work / "not-loaded.conf")["shared_configuration_verified"])
                 launcher = Path(__file__).with_name("installer-ingress.py").resolve()
-                command = ingress.systemd_reader_command(args, publication, launcher)
+                command = ingress.systemd_reader_command(args, roots, launcher)
                 child = subprocess.Popen(command, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
                 for _ in range(100):
                     try:
@@ -665,6 +864,24 @@ ssl_certificate "{cert}"; ssl_certificate_key "{key}"; location / {{ return 200 
                     time.sleep(.02)
                 else:
                     self.fail('isolated Nginx did not serve the generated profile')
+                def blog_home():
+                    _, connection, _ = ingress.probe_connection(
+                        blog["public_url"], connect_address="127.0.0.1", context=blog_context, timeout=2)
+                    try:
+                        connection.request("GET", "/")
+                        response = connection.getresponse()
+                        return response.status, response.read()
+                    finally:
+                        connection.close()
+                self.assertEqual(blog_home(), (200, b'second:/'))
+                self.assertEqual(get('/'), (200, b'public:/'))
+                for name in ("sub.wild.test", "apex.test", "sub.apex.test", "office.example.test", "staff5.test"):
+                    self.assertTrue(check_name(name, exclude_owned=True)["host_claimed"], name)
+                    self.assertEqual(get("/", name), (200, b"unrelated"))
+                guest = ingress.probe_management(blog["management_url"] + "/guest",
+                                                 connect_address="127.0.0.1", context=blog_context)
+                self.assertEqual(guest["state"], "guest-management-verified")
+                self.assertTrue(guest["tls_verified"])
                 def http_status(path, host="site.test", method="GET"):
                     conn = http.client.HTTPConnection("127.0.0.1", clear, timeout=3)
                     try:
@@ -676,6 +893,8 @@ ssl_certificate "{cert}"; ssl_certificate_key "{key}"; location / {{ return 200 
                 path = "/news/item%20one?a=1&b=%2F"
                 self.assertEqual(http_status(path, "SITE.TEST:80", "POST"), (308, "https://site.test" + path))
                 self.assertEqual(http_status("/manage"), (308, "https://site.test/manage"))
+                self.assertEqual(http_status("/control?view=sites"), (308, "https://site.test/control?view=sites"))
+                self.assertEqual(http_status("/control-other"), (404, None))
                 self.assertEqual(http_status("/newsroom"), (404, None))
                 self.assertEqual(http_status("/news", "unknown.test"), (204, None))
                 self.assertEqual(http_status("/news", "sibling.test"), (204, None))
@@ -690,9 +909,16 @@ ssl_certificate "{cert}"; ssl_certificate_key "{key}"; location / {{ return 200 
                             uid_line = next(line for line in Path(f"/proc/{pid}/status").read_text().splitlines()
                                             if line.startswith("Uid:"))
                             self.assertEqual(int(uid_line.split()[2]), reader.pw_uid)
-                    observation = ingress.reader_lease_observation(publication, readers)
-                    self.assertEqual(observation["state"], "selected-readers-observed", observation)
-                    self.assertFalse(observation["complete_inventory_verified"])
+                    for root in roots:
+                        observation = ingress.reader_lease_observation(root, readers)
+                        self.assertEqual(observation["state"], "selected-readers-observed", observation)
+                        self.assertFalse(observation["complete_inventory_verified"])
+                        probe = os.open(root, os.O_RDONLY | os.O_DIRECTORY)
+                        try:
+                            with self.assertRaises(BlockingIOError):
+                                fcntl.flock(probe, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                        finally:
+                            os.close(probe)
                 reader_snapshot()
                 def encoded(path, encoding, method='GET', extra=None):
                     connection = http.client.HTTPSConnection('127.0.0.1', tls, context=context, timeout=2)
@@ -757,12 +983,25 @@ ssl_certificate "{cert}"; ssl_certificate_key "{key}"; location / {{ return 200 
                 self.assertEqual((status, data), (200, b'management:/management:https'))
                 self.assertNotIn('content-encoding', headers)
                 self.assertEqual(get('/management'), (200,b'management:/management:https'))
+                guest = ingress.probe_management(control, scope="control", connect_address="127.0.0.1", context=context)
+                self.assertEqual(guest["state"], "guest-management-verified")
+                self.assertTrue(guest["tls_verified"])
+                wrong = ingress.probe_management(control, connect_address="127.0.0.1", context=context)
+                self.assertEqual(wrong["state"], "unexpected-management-page")
+                self.assertEqual(get('/control-other'), (200, b'public:/control-other'))
+                self.assertEqual(get('/control', 'blog.test')[0], 404)
+                self.assertEqual(get('/control/mcp', 'blog.test')[0], 404)
+                self.assertEqual(get('/.well-known/oauth-protected-resource/control/mcp', 'blog.test')[0], 404)
                 for path in ('/.well-known/oauth-authorization-server/management/oauth',
-                             '/.well-known/oauth-protected-resource/management/mcp'):
+                             '/.well-known/oauth-protected-resource/management/mcp',
+                             '/control/mcp', '/control/oauth/token', '/control/api/openapi.json',
+                             '/.well-known/oauth-authorization-server/control/oauth',
+                             '/.well-known/oauth-protected-resource/control/mcp'):
                     self.assertEqual(get(path), (200, f'management:{path}:https'.encode()))
-                collision = '/.well-known/oauth-protected-resource/management/api'
-                self.assertEqual(get(collision), (200, f'public:{collision}'.encode()))
-                self.assertEqual(get(collision+'-other')[0], 404)
+                for base in ('management', 'control'):
+                    collision = f'/.well-known/oauth-protected-resource/{base}/api'
+                    self.assertEqual(get(collision), (200, f'public:{collision}'.encode()))
+                    self.assertEqual(get(collision+'-other')[0], 404)
                 self.assertEqual(get('/.well-known/acme-challenge/other')[0], 404)
                 self.assertEqual(get('/management/assets'), (200,b'management:/management/assets:https'))
                 guest = ingress.probe_management(f"https://site.test:{tls}/management/guest",
@@ -804,12 +1043,7 @@ ssl_certificate "{cert}"; ssl_certificate_key "{key}"; location / {{ return 200 
                 self.assertEqual(get('/'), (200,b'public:/'))
                 self.assertEqual(get('/', 'unrelated.test'), (200,b'unrelated'))
                 self.assertEqual(get('/', 'unclaimed.test')[0], 404)
-                probe = os.open(publication, os.O_RDONLY | os.O_DIRECTORY)
-                try:
-                    with self.assertRaises(BlockingIOError):
-                        fcntl.flock(probe, fcntl.LOCK_EX | fcntl.LOCK_NB)
-                finally:
-                    os.close(probe)
+                self.assertEqual(blog_home(), (200, b'second:/'))
                 candidate = work / 'candidate.conf'
                 candidate.write_text(conf.read_text().replace('X-Fixture-Revision first', 'X-Fixture-Revision second'))
                 subprocess.run([str(nginx), '-p', str(work), '-c', str(candidate), '-t'], check=True, capture_output=True)
@@ -823,21 +1057,17 @@ ssl_certificate "{cert}"; ssl_certificate_key "{key}"; location / {{ return 200 
                     self.fail('new Nginx configuration was not observed after reload')
                 self.assertEqual(get('/management'), (200,b'management:/management:https'))
                 reader_snapshot()
-                probe = os.open(publication, os.O_RDONLY | os.O_DIRECTORY)
-                try:
-                    with self.assertRaises(BlockingIOError):
-                        fcntl.flock(probe, fcntl.LOCK_EX | fcntl.LOCK_NB)
-                finally:
-                    os.close(probe)
+                self.assertEqual(blog_home(), (200, b'second:/'))
             finally:
                 if child is not None and child.poll() is None:
                     subprocess.run([*args, '-s', 'quit'], check=False, capture_output=True)
                     try: child.wait(timeout=10)
                     except subprocess.TimeoutExpired: child.terminate(); child.wait(timeout=10)
                 backend.shutdown(); backend.server_close(); thread.join(timeout=5)
-            probe = os.open(publication, os.O_RDONLY | os.O_DIRECTORY)
-            try: fcntl.flock(probe, fcntl.LOCK_EX | fcntl.LOCK_NB)
-            finally: os.close(probe)
+            for root in roots:
+                probe = os.open(root, os.O_RDONLY | os.O_DIRECTORY)
+                try: fcntl.flock(probe, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                finally: os.close(probe)
 
 
 @unittest.skipUnless(os.geteuid() == 0 and os.environ.get("ACHRIX_TEST_SYSTEMD_READER") == "1",

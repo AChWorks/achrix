@@ -184,7 +184,7 @@ async fn execute(intent: Intent) -> Result<String> {
             &public,
             &management,
             preview.as_ref(),
-            Some(&actor),
+            catalog::Registration::Control(&actor),
         )
         .await?;
     }
@@ -205,7 +205,6 @@ async fn protect_routes(
     new: [&Binding; 2],
     applying: bool,
 ) -> Result<Vec<store::FileMutation>> {
-    let mut locks = Vec::new();
     for old in std::iter::once(new[1].clone())
         .chain(topology.control_management().cloned())
         .chain(
@@ -230,6 +229,16 @@ async fn protect_routes(
             }
         }
     }
+    protect_public_routes(topology, sites, &new, applying).await
+}
+
+pub(super) async fn protect_public_routes(
+    topology: &Topology,
+    sites: &[catalog::Site],
+    new: &[&Binding],
+    applying: bool,
+) -> Result<Vec<store::FileMutation>> {
+    let mut locks = Vec::new();
     for old in sites {
         let parent = old.public_binding()?;
         let mut paths = Vec::new();

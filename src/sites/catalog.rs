@@ -446,7 +446,63 @@ pub async fn register(
     management: &Binding,
     preview: Option<&Binding>,
 ) -> Result<()> {
-    register_checked(topology, site_id, public, management, preview, None).await
+    register_checked(
+        topology,
+        site_id,
+        public,
+        management,
+        preview,
+        Registration::Operator,
+    )
+    .await
+}
+
+pub(crate) enum Registration<'a> {
+    Operator,
+    Control(&'a crate::accounts::Principal),
+    ManagedDomain,
+}
+
+// The direct adapter serves the entire hostname. Even disabled sites and
+// distinct paths or ports retain ownership. Ordinary prepared registrations
+// continue to use the existing path-aware rules.
+pub(crate) fn validate_domain_claim(
+    topology: &Topology,
+    id: &str,
+    public: &Binding,
+    management: &Binding,
+    sites: &[Site],
+) -> Result<()> {
+    let host = public.hostname();
+    if public.origin() != format!("https://{host}")
+        || public.base_path() != "/"
+        || public.origin() != management.origin()
+        || management.base_path() != "/management"
+        || topology
+            .control_management()
+            .is_some_and(|b| b.hostname() == host)
+    {
+        return Err(conflict());
+    }
+    for site in sites {
+        if site.id == id {
+            if !site.enabled
+                || site.availability_pending.is_some()
+                || site.preview_origin.is_some()
+                || !site.matches(public, management)?
+            {
+                return Err(conflict());
+            }
+        } else if site.public_binding()?.hostname() == host
+            || site.management_binding()?.hostname() == host
+            || site
+                .preview_binding()?
+                .is_some_and(|b| b.hostname() == host)
+        {
+            return Err(conflict());
+        }
+    }
+    Ok(())
 }
 
 pub(crate) async fn register_checked(
@@ -455,11 +511,21 @@ pub(crate) async fn register_checked(
     public: &Binding,
     management: &Binding,
     preview: Option<&Binding>,
-    control_actor: Option<&crate::accounts::Principal>,
+    registration: Registration<'_>,
 ) -> Result<()> {
+    let control_actor = match registration {
+        Registration::Control(actor) => Some(actor),
+        _ => None,
+    };
+    let domain = matches!(registration, Registration::ManagedDomain);
     let id = parse_id(site_id)?;
     topology.site(id)?;
     let resolved = effective_topology(topology, id).await?;
+    if domain
+        && (preview.is_some() || resolved.site_data_pool(id)? != topology.site_data_pool(id)?)
+    {
+        return Err(conflict());
+    }
     let topology = &resolved;
     let key = id.to_string();
     let pool = topology.site_data_pool(id)?.to_string();
@@ -499,6 +565,16 @@ pub(crate) async fn register_checked(
     let candidates = all().await?;
     validate_claim(topology, &key, public, management, preview, &candidates)?;
     let owner = topology.connection(Scope::Site(id))?;
+    if domain {
+        validate_domain_claim(topology, &key, public, management, &candidates)?;
+        if observed_epoch != epoch
+            || super::ownership::restore_receipt(&owner, id)
+                .await?
+                .is_some()
+        {
+            return Err(conflict());
+        }
+    }
     let (progress, _) = super::ownership::inspect_site_preparation(
         &owner,
         topology,
@@ -532,6 +608,12 @@ pub(crate) async fn register_checked(
         }
         let candidates:Vec<Site>=tx.query("SELECT id::text AS id, public_origin, public_base_path, management_origin, management_base_path, enabled, availability_pending, preview_origin FROM sites ORDER BY id").select_as().await?;
         validate_claim(topology, &key, public, management, preview, &candidates)?;
+        if domain {
+            validate_domain_claim(topology, &key, public, management, &candidates)?;
+            if super::ownership::restore_receipt(&owner,id).await?.is_some() {
+                return Err(conflict());
+            }
+        }
         let current = find(&key).await?;
         if let Some(actor) = control_actor {
             crate::admin::onboarding::authorize(actor).await?;
@@ -668,6 +750,36 @@ mod profile_tests {
             })
             .collect();
         (topology, sites)
+    }
+
+    #[test]
+    fn managed_domain_requires_a_free_host_or_exact_enabled_replay() {
+        let (topology, mut sites) = inventory(2);
+        let check = |host: &str, sites: &[Site]| {
+            let origin = format!("https://{host}.example.test");
+            validate_domain_claim(
+                &topology,
+                "new",
+                &Binding::parse(&origin).unwrap(),
+                &Binding::from_parts(&origin, "/management").unwrap(),
+                sites,
+            )
+        };
+        sites[1].public_origin = "http://public1.example.test:8080".into();
+        for host in ["control", "public0", "public1", "admin", "preview1"] {
+            assert!(check(host, &sites).is_err(), "{host}");
+        }
+        check("new", &sites).unwrap();
+        let site = &mut sites[0];
+        site.id = "new".into();
+        site.public_origin = "https://new.example.test".into();
+        site.management_origin = site.public_origin.clone();
+        site.management_base_path = "/management".into();
+        assert!(check("new", &sites).is_err());
+        sites[0].preview_origin = None;
+        check("new", &sites).unwrap();
+        sites[0].enabled = false;
+        assert!(check("new", &sites).is_err());
     }
 
     #[test]

@@ -40,6 +40,10 @@ class HostError(Exception):
     pass
 
 
+class ControlRouteConflict(HostError):
+    pass
+
+
 class WebDenied(HostError):
     pass
 
@@ -171,11 +175,13 @@ def disjoint(a, b):
     return not a.is_relative_to(b) and not b.is_relative_to(a)
 
 
-def run(args, *, capture=False, allow_failure=False, operation=None):
-    result = subprocess.run([str(x) for x in args], text=True,
+def run(args, *, capture=False, allow_failure=False, operation=None, input_text=None):
+    result = subprocess.run([str(x) for x in args], text=True, input=input_text,
                             stdout=subprocess.PIPE if capture else None, stderr=subprocess.PIPE if operation else None, check=False)
     if not allow_failure and result.returncode:
         if operation:
+            if operation == "achrix:register-site" and "Control route conflict" in (result.stderr or "").splitlines():
+                raise ControlRouteConflict("Control route conflict")
             # Native output can contain credentials and SQL. Only translate
             # known diagnostic categories, never forward the child payload.
             message = ((result.stderr or "") + " " + (result.stdout or "")).lower()
@@ -507,10 +513,10 @@ class Installation:
             self.recover_stage()
         return self.release(digest, verify=False)
 
-    def argv(self, tree, *, port=None):
+    def argv(self, tree, *, port=None, topology_file=None):
         return ["/usr/bin/env", "-u", "ACHRIX_MIGRATION_TARGET", "-u", "ACHRIX_EXPECT_TOPOLOGY_REVISION",
                 "-u", "ACHRIX_OFFLINE_MIGRATION", f"APP_BASE_PATH={tree}",
-                f"ACHRIX_TOPOLOGY_FILE={self.topology_path}", "SERVER_HOST=127.0.0.1",
+                f"ACHRIX_TOPOLOGY_FILE={topology_file or self.topology_path}", "SERVER_HOST=127.0.0.1",
                 f"SERVER_PORT={self.config['port'] if port is None else port}"]
 
     def maintenance_idle(self):
@@ -519,9 +525,10 @@ class Installation:
                 (state["ActiveState"] in ("inactive", "failed") and state.get("MainPID", "0") == "0"),
                 f"Previous native operation still active: {self.maintenance_unit}; inspect before retry")
 
-    def native(self, tree, *args, migration=None, topology_revision=None, database_identity=None, capture=False, interactive=False):
+    def native(self, tree, *args, migration=None, topology_revision=None, database_identity=None,
+               capture=False, interactive=False, topology_file=None, input_text=None):
         self.maintenance_idle()
-        argv = self.argv(tree)
+        argv = self.argv(tree, topology_file=topology_file)
         argv[1:1] = ["-u", "ACHRIX_EXPECT_DATABASE_IDENTITY"]
         if migration:
             argv += [f"ACHRIX_MIGRATION_TARGET={migration}", "ACHRIX_OFFLINE_MIGRATION=1",
@@ -535,7 +542,8 @@ class Installation:
         return run(["systemd-run", "--user", "--quiet", "--wait", "--collect", "--expand-environment=no",
                     "--pty" if interactive else "--pipe", f"--unit={self.maintenance_unit}",
                     f"--property=EnvironmentFile={self.environment}",
-                    f"--property=WorkingDirectory={tree}", *argv], capture=capture, operation=args[0] if self.human and capture else None)
+                    f"--property=WorkingDirectory={tree}", *argv], capture=capture, input_text=input_text,
+                   operation=args[0] if capture and (self.human or input_text is not None) else None)
 
     def native_plan(self, tree, build):
         result = json.loads(self.native(tree, "achrix:host-plan", capture=True).stdout)
@@ -1396,6 +1404,134 @@ class Installation:
                 and result["review_digest"] == receipt["review"]["review_digest"],
                 "Native restore result does not match the reviewed source/target")
         return result
+
+    def domain_register(self, site, domain, artifact, before, after, raw, check=False):
+        """Apply one operator-reviewed addition under the host lock.
+
+        Only the locked native command can promote the staged configuration.
+        A failed command may have committed enrollment or the rename. The
+        exact protected operator intent supplies the same request on retry.
+        """
+        require(str(uuid.UUID(site)) == site and uuid.UUID(site).int
+                and all(re.fullmatch("[a-z0-9](?:[a-z0-9-]*[a-z0-9])?", label)
+                        for label in domain.split(".")), "Expected a canonical site UUID and domain")
+        require(not os.path.lexists(self.pending) and not self.pending_activation(),
+                "Resume the pending transition before domain registration")
+        require(self.active() == exact_digest(artifact), "Active artifact changed since domain review")
+        tree, build = self.release(artifact)
+        live = private_file(self.topology_path)
+        owned_dir(live.parent)
+        require(live == live.resolve(strict=True) and live.stat().st_nlink == 1,
+                "Expected the protected installation topology")
+        previous = live.read_bytes()
+        revision = hashlib.sha256(previous).hexdigest()
+        require(exact_digest(before) != exact_digest(after) and revision in (before, after)
+                and hashlib.sha256(raw).hexdigest() == after,
+                "Protected topology changed since domain review")
+        proposal = json.loads(raw)
+        require(isinstance(proposal, dict) and isinstance(proposal.get("sites"), list)
+                and proposal["sites"], "Expected a domain installation topology")
+        added = proposal["sites"][-1]
+        require(added["id"] == site and set(added) == {
+                    "id", "data_pool_id", "media_pool_id", "private_root", "publication_root"}
+                and domain in proposal["trusted_hosts"]
+                and all(peer["id"] != site for peer in proposal["sites"][:-1]),
+                "Site or domain differs from the reviewed addition")
+        activate = False
+        if revision == before:
+            expected = json.loads(previous)
+            if expected.get("control_management_url") is None and proposal.get("control_management_url"):
+                expected["control_management_url"] = proposal["control_management_url"]
+                activate = True
+            expected["sites"].append(added)
+            expected["trusted_hosts"] = sorted(set(expected["trusted_hosts"]) | {domain})
+            require(proposal == expected, "Domain setup cannot change unrelated topology")
+        for key, section in (("data_pool_id", "site_data_pools"), ("media_pool_id", "media_pools")):
+            require(any(pool["id"] == added[key] and pool["placement"] == "shared"
+                        for pool in proposal[section]), "Domain setup needs existing shared pools")
+        for key in ("private_root", "publication_root"):
+            path = Path(added[key])
+            if not check:
+                owned_dir(path)
+            require(path == path.resolve(strict=not check) and disjoint(self.root, path)
+                    and disjoint(live.parent, path), "Unsafe domain storage layout")
+        origin = "https://" + domain
+        args = ["achrix:register-site", site, "--public-origin", origin,
+                "--management-origin", origin, "--management-base-path", "/management", "--managed-domain"]
+        review = {"live": str(live), "before": before, "after": after}
+        if check:
+            # The native review uses the current operator configuration. The
+            # new site's directories need not exist yet. No stage is created.
+            review["check"] = raw.decode()
+            self.native(tree, *args, topology_file=live, input_text=json.dumps(review), capture=True)
+            require(self.active() == artifact and sha(private_file(live)) == revision,
+                    "Installation changed during domain review")
+            return
+        stage = live.with_name(".achrix-domain-" + site)
+        interrupted = revision == after or (activate and os.path.lexists(stage) and sha(private_file(stage)) == after)
+        state = self.owned_unit()
+        require((state["ActiveState"] == "active" and self.listener_matches(state, artifact))
+                or (interrupted and state["ActiveState"] in ("failed", "inactive")
+                    and state.get("MainPID", "0") == "0"),
+                "Expected the owned active service or an interrupted domain restart")
+
+        # Staging beside the live file preserves the native lock directory
+        # and atomic rename boundary. Never adopt unrelated or linked files.
+        selected = live
+        if revision == before:
+            selected = stage
+            fd = os.open(selected, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_NONBLOCK, 0o600)
+            with os.fdopen(fd, "r+b") as stream:
+                meta = os.fstat(fd)
+                require(stat.S_ISREG(meta.st_mode) and meta.st_uid == os.getuid()
+                        and stat.S_IMODE(meta.st_mode) == 0o600 and meta.st_nlink == 1,
+                        "Unsafe domain staging file")
+                retained = stream.read(len(raw) + 1)
+                require(raw.startswith(retained), "Domain staging file differs from the reviewed addition")
+                stream.write(raw[len(retained):])
+                stream.flush()
+                os.fsync(fd)
+            sync_dir(live.parent)
+        try:
+            if activate:
+                # A process with the old Control routing table must not
+                # publish a conflicting route between admission and restart.
+                args.append("--activate-control")
+                self.stop()
+            self.native(tree, *args, topology_file=selected, input_text=json.dumps(review), capture=True)
+            require(sha(private_file(live)) == after, "Native domain topology publication was not confirmed")
+            plan = self.native_plan(tree, build)
+            require(any(record == {"id": site, "enabled": True, "public_url": origin + "/",
+                                   "management_url": origin + "/management"}
+                        for record in plan["registered_sites"]),
+                    "Native domain registration was not confirmed")
+            require(self.active() == artifact and sha(private_file(live)) == after,
+                    "Installation changed before domain restart")
+        except BaseException as exc:
+            if activate and self.active() == artifact and sha(private_file(live)) in (before, after):
+                self.start_owned(artifact, 30)
+                # Only this explicit pre-registration refusal permits a new
+                # Control path. Ambiguous failures retain their exact stage.
+                if (isinstance(exc, ControlRouteConflict) and sha(private_file(live)) == before
+                        and os.path.samestat(meta, private_file(stage).stat()) and sha(stage) == after):
+                    stage.unlink()
+                    sync_dir(live.parent)
+            raise
+        self.start_owned(artifact, 30, restart=True)
+        require(self.active() == artifact and sha(private_file(live)) == after,
+                "Installation changed during domain restart")
+
+    def domain_admin(self, artifact, control_url):
+        """A separate interactive operation. The native command owns credentials."""
+        require(not os.path.lexists(self.pending) and not self.pending_activation()
+                and self.active() == exact_digest(artifact), "Expected the reviewed active installation")
+        tree, _ = self.release(artifact)
+        require(self.topology().get("control_management_url") == control_url,
+                "Control address changed since review")
+        self.native(tree, "achrix:bootstrap-admin", "control", "--managed-control-url", control_url,
+                    interactive=True)
+        require(self.active() == artifact and self.topology().get("control_management_url") == control_url,
+                "Installation changed during Control administrator setup")
 
     def setup(self, site=None, public_url=None, management_url=None):
         require(not self.pending.exists() and not self.pending_activation(),
@@ -2413,6 +2549,13 @@ def main():
     sub.add_parser("stop")
     restart = sub.add_parser("restart")
     restart.add_argument("--health-timeout", type=float, default=30)
+    admin = sub.add_parser("domain-admin", allow_abbrev=False)
+    admin.add_argument("--artifact", required=True)
+    admin.add_argument("--control-url", required=True)
+    register = sub.add_parser("domain-register", allow_abbrev=False)
+    register.add_argument("--check", action="store_true")
+    for name in ("site", "domain", "artifact"):
+        register.add_argument("--" + name, required=True)
     setup = sub.add_parser("setup")
     setup.add_argument("--site")
     setup.add_argument("--public-url")
@@ -2436,7 +2579,7 @@ def main():
         root = root.resolve(strict=True)
         install = Installation(root)
         install.human = getattr(args, "human", False)
-        if args.command in ("menu", "setup"):
+        if args.command in ("menu", "setup", "domain-admin"):
             require(sys.stdin.isatty() and sys.stdout.isatty(), "Use a visible interactive terminal for this task")
         if args.command == "menu":
             OperatorMenu(install, args.site).run()
@@ -2484,6 +2627,15 @@ def main():
                 install.apply(archive, digest, getattr(args, "yes", False),
                               getattr(args, "health_timeout", 30), args.command == "plan", release,
                               getattr(args, "expected_review", None))
+            elif args.command == "domain-register":
+                review = json.load(sys.stdin.buffer)
+                require(isinstance(review, dict) and set(review) == {"before", "after", "topology"}
+                        and all(isinstance(item, str) for item in review.values()),
+                        "Expected the reviewed domain configuration on standard input")
+                install.domain_register(args.site, args.domain, args.artifact, review["before"], review["after"],
+                                        review["topology"].encode(), check=args.check)
+            elif args.command == "domain-admin":
+                install.domain_admin(args.artifact, args.control_url)
             elif args.command == "setup":
                 install.setup(args.site, args.public_url, args.management_url)
             elif args.command == "diagnostics":

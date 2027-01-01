@@ -1,12 +1,13 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: MPL-2.0
-"""Render a reviewed single-site direct HTTPS profile, without host effects.
+"""Render a reviewed direct HTTPS profile, without host effects.
 
 Use the exact native binding preview, matching publication adapter, existing
 TLS material and observed listen addresses. This does not enroll a live Nginx
 master, provision certificates, or activate a shared host configuration.
 """
 import argparse
+from contextlib import ExitStack
 import errno
 import fcntl
 from html.parser import HTMLParser
@@ -70,7 +71,18 @@ class DirectBindingError(IngressError):
         self.field = field
 
 
-def binding_groups(bindings):
+def discovery_paths(base):
+    base = base.rstrip('/')
+    return (f'/.well-known/oauth-authorization-server{base}/oauth',
+            f'/.well-known/oauth-protected-resource{base}/api',
+            f'/.well-known/oauth-protected-resource{base}/mcp')
+
+
+def owns_path(base, path):
+    return path == base or path.startswith(base.rstrip('/') + '/')
+
+
+def binding_groups(bindings, *, control_url=None):
     """Validate and group the canonical native HTTPS claims, without effects."""
     groups = {}
     for channel in ('public', 'management'):
@@ -83,6 +95,24 @@ def binding_groups(bindings):
         if path in group.values():
             raise DirectBindingError(field, "Public and management direct routes need distinct claims")
         group[channel] = path
+    if control_url is not None:
+        host, port, control = binding(control_url)
+        group = groups.get((host, port), {})
+        require('management' in group, "Control must use the original management origin")
+        management = group['management']
+        require(not any(owns_path(control, path) for path in group.values()),
+                "Control overlaps an existing direct binding")
+        require(not any(owns_path(management.rstrip('/') + endpoint, control)
+                        for endpoint in ('/api', '/oauth', '/mcp')),
+                "Control overlaps a management endpoint")
+        # A discovery URL lives outside its own management prefix. Neither
+        # management address may take over the other's metadata.
+        require(not any(owns_path(control, path) for path in discovery_paths(management))
+                and not any(path == group.get('public')
+                            or (management != '/' and owns_path(management, path))
+                            or owns_path(control, path) for path in discovery_paths(control)),
+                "Control conflicts with an OAuth discovery path")
+        group['control'] = control
     return groups
 
 
@@ -144,8 +174,28 @@ def gzip_static_available(nginx, *, runner=subprocess.run):
     return False
 
 
+def site_groups(bindings, publication, extra_sites=(), *, control_url=None):
+    """Keep each direct site's hostnames, routes and publication tree together."""
+    sites, hosts, roots = [], set(), set()
+    for claims, root in ((bindings, publication), *extra_sites):
+        groups = binding_groups(claims, control_url=control_url if not sites else None)
+        names = {host.rstrip('.') for host, _ in groups}
+        require(hosts.isdisjoint(names), "Another direct site already owns this hostname")
+        root = Path(root)
+        require(root not in roots, "Direct sites need distinct publication roots")
+        hosts.update(names)
+        roots.add(root)
+        sites.append((groups, root))
+    # The sites share listen addresses. Never mix plain and TLS traffic on
+    # :80 or silently drop an existing site's redirect when adding a domain.
+    if any(port == 80 for groups, _ in sites for _, port in groups):
+        require(not any(redirect_hosts(groups) for groups, _ in sites),
+                "A direct TLS listener on port 80 conflicts with an HTTP redirect")
+    return sites
+
+
 def render(bindings, backend_port, publication, profile, certificates, listen_addresses,
-           *, gzip_static=False):
+           *, gzip_static=False, extra_sites=(), control_url=None):
     """Return an http-context include; all inputs are explicit reviewed data.
 
     Native registration still owns the binding claims. Longer, segment-bound
@@ -156,7 +206,15 @@ def render(bindings, backend_port, publication, profile, certificates, listen_ad
             "Select a valid native loopback service port")
     addresses = tuple(dict.fromkeys(str(ipaddress.ip_address(a)) for a in listen_addresses))
     require(addresses, "Select observed ingress listen addresses")
-    groups = binding_groups(bindings)
+    profile = Path(profile)
+    result = [f'js_import achrix from {path_literal(profile / "publication.js")};']
+    for groups, root in site_groups(bindings, publication, extra_sites, control_url=control_url):
+        result.extend(site_servers(groups, root, backend_port, profile, certificates, addresses, gzip_static))
+        result.extend(http_redirects(groups, addresses))
+    return '\n\n'.join(result) + '\n'
+
+
+def site_servers(groups, publication, backend_port, profile, certificates, addresses, gzip_static):
     public = f'''        set $achrix_publication_root {path_literal(publication)};
         add_header Cache-Control "no-cache" always;
         add_header X-Content-Type-Options nosniff always;
@@ -170,8 +228,6 @@ def render(bindings, backend_port, publication, profile, certificates, listen_ad
         proxy_set_header X-Forwarded-For $remote_addr;
         proxy_request_buffering on;
         client_max_body_size 0;'''
-    profile = Path(profile)
-    result = [f'js_import achrix from {path_literal(profile / "publication.js")};']
     for (host, port), group in sorted(groups.items()):
         require(host in certificates, "No reviewed certificate material for selected origin")
         certificate, key = certificates[host]
@@ -195,33 +251,31 @@ def render(bindings, backend_port, publication, profile, certificates, listen_ad
                 lines += ['    gzip_static on;', '    gzip_vary on;']
             lines += location(group['public'], public)
             lines.append(f'    include {path_literal(profile / "static-location.conf")};')
-        if 'management' in group:
-            management = group['management']
+        fallback = False
+        for channel in ('management', 'control'):
+            if channel not in group:
+                continue
+            management = group[channel]
             lines += location(management, proxy)
             # Discovery prefixes precede the issuer/resource path (RFC 8414,
             # RFC 9728). Prefer an existing public route on an exact collision.
-            if management != '/':
-                fallback = False
-                for prefix, suffix in (('oauth-authorization-server', '/oauth'),
-                                       ('oauth-protected-resource', '/api'),
-                                       ('oauth-protected-resource', '/mcp')):
-                    path = f'/.well-known/{prefix}{management}{suffix}'
-                    content = proxy
-                    if 'public' in group:
-                        if path == group['public']:
-                            continue
-                        if path.startswith(group['public'].rstrip('/') + '/'):
-                            fallback = True
-                            content = public + '\n        error_page 404 = @achrix_discovery;'
-                    lines.append(f'    location = {literal(path)} {{\n{content}\n    }}')
-                if fallback:
-                    lines.append(f'    location @achrix_discovery {{\n{proxy}\n    }}')
+            if management == '/':
+                continue
+            for path in discovery_paths(management):
+                content = proxy
+                if 'public' in group:
+                    if path == group['public']:
+                        continue
+                    if owns_path(group['public'], path):
+                        fallback = True
+                        content = public + '\n        error_page 404 = @achrix_discovery;'
+                lines.append(f'    location = {literal(path)} {{\n{content}\n    }}')
+        if fallback:
+            lines.append(f'    location @achrix_discovery {{\n{proxy}\n    }}')
         if '/' not in group.values():
             lines.append('    location / { return 404; }')
         lines.append('}')
-        result.append('\n'.join(lines))
-    result.extend(http_redirects(groups, addresses))
-    return '\n\n'.join(result) + '\n'
+        yield '\n'.join(lines)
 
 
 def resolve_origin(host, port, expected=(), *, resolver=socket.getaddrinfo):
@@ -414,15 +468,29 @@ def acquire_reader_lease(publication):
         raise
 
 
+def publication_roots(publication):
+    roots = publication if isinstance(publication, (list, tuple)) else (publication,)
+    require(roots and all(Path(root).is_absolute() for root in roots),
+            "Use absolute publication roots")
+    return roots
+
+
 def reader_start(publication, argv):
-    """Exec the native service with the shared lease inherited by its workers."""
+    """Acquire every serving lease before starting the master and workers."""
     require(argv and Path(argv[0]).is_absolute(), "Use the observed native executable")
-    fd = acquire_reader_lease(publication)
-    try:
-        os.set_inheritable(fd, True)
+    with ExitStack() as leases:
+        for root in publication_roots(publication):
+            fd = acquire_reader_lease(root)
+            leases.callback(os.close, fd)
+            os.set_inheritable(fd, True)
         os.execv(argv[0], argv)
-    finally:
-        os.close(fd)
+
+
+def reader_arguments(publication, launcher):
+    first, *others = publication_roots(publication)
+    return ["-I", str(launcher), "reader-start",
+            *(arg for root in others for arg in ("--also-publication", str(root))),
+            str(first), "--"]
 
 
 def systemd_reader_command(argv, publication, launcher, python=None):
@@ -437,9 +505,9 @@ def systemd_reader_command(argv, publication, launcher, python=None):
             all(isinstance(value, str) and
                 not any(ord(c) < 32 or ord(c) == 127 for c in value) for value in argv),
             "Cannot represent the observed native service command")
-    require(all(Path(value).is_absolute() for value in (argv[0], python, launcher, publication)),
+    require(all(Path(value).is_absolute() for value in (argv[0], python, launcher)),
             "Use exact observed executable, launcher and publication paths")
-    return [str(python), "-I", str(launcher), "reader-start", str(publication), "--", *argv]
+    return [str(python), *reader_arguments(publication, launcher), *argv]
 
 
 def systemd_reader_override(argv, publication, launcher, python=None):
@@ -458,7 +526,7 @@ def systemd_reader_override(argv, publication, launcher, python=None):
     # ExecStartEx contains the original parsed argv, including any native
     # environment expansion. Only new prefix arguments are literal data.
     return "[Service]\nExecStart=\nExecStart=" + " ".join(
-        word(value, index < 6) for index, value in enumerate(command)) + "\n"
+        word(value, index < len(command) - len(argv)) for index, value in enumerate(command)) + "\n"
 
 
 def unit_start_observation(unit, *, runner=subprocess.run):
@@ -506,9 +574,10 @@ def native_nginx_argv(argv, publication=None, launcher=None):
     Custom wrappers remain operator-managed until their behavior is reviewed.
     """
     args = list(argv)
-    if (launcher is not None and publication is not None and len(args) > 6
-            and args[1:6] == ["-I", str(launcher), "reader-start", str(publication), "--"]):
-        args = args[6:]
+    if launcher is not None and publication is not None:
+        prefix = reader_arguments(publication, launcher)
+        if args[1:1 + len(prefix)] == prefix:
+            args = args[1 + len(prefix):]
     require(args and Path(args[0]).is_absolute() and Path(args[0]).name == "nginx",
             "Selected service does not expose an ordinary native Nginx start command")
     index = 1
@@ -573,25 +642,90 @@ def nginx_directives(files, filename, base, owned, visited):
         words = []
 
 
-def http_listener_conflicts(dump, owned=None, main=None):
-    """Report only socket facts, never sibling config text or certificate paths."""
+def dump_directives(dump, main=None, owned=None):
+    """Walk only the already checked -T snapshot, following its nested includes."""
     sections = re.split(rb"(?m)^# configuration file (/[^\n]+):\n", dump)
     files = {os.path.normpath(os.fsdecode(path)): os.fsdecode(body)
              for path, body in zip(sections[1::2], sections[2::2])}
     if not files:
-        return {}
+        return
     # -g can preload configuration files before the main configuration.
     # Resolve all relative includes against the native configuration prefix.
     base = Path(main or next(iter(files))).parent
-    def directives():
-        visited = set()
-        for filename in files:
-            if filename not in visited:
-                yield from nginx_directives(files, filename, base, str(owned), visited)
+    visited = set()
+    for filename in files:
+        if filename not in visited:
+            yield from nginx_directives(files, filename, base, str(owned), visited)
 
+
+def server_name_matches(name, host):
+    if name.startswith("~"):
+        # GNU grep -P uses PCRE on the supported Linux hosts. Keep sibling
+        # regular expressions out of process arguments and diagnostics.
+        pattern = name[1:]
+        require(pattern and "\n" not in pattern, "Review the Nginx server name pattern")
+        with tempfile.TemporaryFile() as rules:
+            rules.write(os.fsencode(pattern) + b"\n")
+            rules.seek(0)
+            flags = "-Piq" if re.search("[A-Z]", pattern) else "-Pq"
+            match = subprocess.run(["/usr/bin/grep", flags, "-f", f"/proc/self/fd/{rules.fileno()}"],
+                                   pass_fds=(rules.fileno(),), input=host.encode() + b"\n",
+                                   env={"LC_ALL": "C"}, capture_output=True, check=False)
+        require(match.returncode in (0, 1), "Check the Nginx server name pattern and PCRE support")
+        return match.returncode == 0
+    if name == "$hostname":
+        name = socket.gethostname()
+    name = name.lower().rstrip(".")
+    if name.startswith("*."):
+        return host.endswith(name[1:])
+    if name.startswith("."):
+        return host == name[1:] or host.endswith(name)
+    if name.endswith(".*"):
+        return host.startswith(name[:-1])
+    return name == host
+
+
+def listener_endpoint(endpoint):
+    if re.fullmatch(r"[0-9]+(?:-[0-9]+)?", endpoint):
+        return "*", endpoint
+    if ":" in endpoint and not endpoint.endswith("]"):
+        return endpoint.rsplit(":", 1)
+    return endpoint, "80"
+
+
+def http_host_claimed(dump, host, main, *, ports=(80, 443), owned=None):
+    """Check server names only on the TCP ports used by the new site."""
+    host = host.lower().rstrip(".")
+    stack = []
+    for fields, mark in dump_directives(dump, main, owned):
+        if mark == "{":
+            stack.append(fields[0] if fields else "")
+            if stack == ["http", "server"]:
+                names, listens = [], []
+        elif mark == "}":
+            if stack == ["http", "server"] and (any(listens) if listens else 80 in ports):
+                if any(server_name_matches(name, host) for name in names):
+                    return True
+            if stack:
+                stack.pop()
+        elif stack == ["http", "server"]:
+            if fields[:1] == ["server_name"]:
+                names.extend(fields[1:])
+            if fields[:1] == ["listen"] and len(fields) >= 2:
+                if fields[1].startswith("unix:") or {"udp", "quic"}.intersection(fields[2:]):
+                    listens.append(False)
+                    continue
+                _, port = listener_endpoint(fields[1])
+                start, _, end = port.partition("-")
+                listens.append(not start.isdecimal() or any(int(start) <= p <= int(end or start) for p in ports))
+    return False
+
+
+def http_listener_conflicts(dump, owned=None, main=None):
+    """Report only socket facts, never sibling config text or certificate paths."""
     stack, wildcard, defaults, conflicts = [], set(), set(), {}
     has_listen = False
-    for fields, mark in directives():
+    for fields, mark in dump_directives(dump, main, owned):
         if mark == "{":
             stack.append(fields[0] if fields else "")
             if stack == ["http", "server"]:
@@ -609,12 +743,7 @@ def http_listener_conflicts(dump, owned=None, main=None):
             endpoint = fields[1]
             if endpoint.startswith("unix:"):
                 continue
-            if re.fullmatch(r"[0-9]+(?:-[0-9]+)?", endpoint):
-                address, port = "*", endpoint
-            elif ":" in endpoint and not endpoint.endswith("]"):
-                address, port = endpoint.rsplit(":", 1)
-            else:
-                address, port = endpoint, "80"
+            address, port = listener_endpoint(endpoint)
             start, _, end = port.partition("-")
             if start.isdecimal() and not int(start) <= 80 <= int(end or start):
                 continue
@@ -661,12 +790,15 @@ def native_dump(dump):
     return b"".join(parts)
 
 
-def checked_service_configuration(argv, include=None, *, runner=subprocess.run, parse_dump=native_dump):
+def checked_service_configuration(argv, include=None, *, new_host=None, ports=(80, 443),
+                                  exclude_owned=False, runner=subprocess.run, parse_dump=native_dump):
     """Check the full observed native configuration and the exact include.
 
     The complete nginx -T output stays local; unrelated vhosts can contain
     private values. Syntax success or an include on disk is not activation.
+    A host claim observation requires shared_configuration_verified.
     """
+    claim = {} if new_host is None else {"host_claimed": False}
     argv = native_nginx_argv(argv)
     try:
         # Keep native syntax diagnostics so the root is available even with -g includes.
@@ -679,14 +811,14 @@ def checked_service_configuration(argv, include=None, *, runner=subprocess.run, 
                     flags.append(next(options))
         result = runner([*flags, "-T"], capture_output=True, check=False)
     except OSError:
-        return {"state": "check-unavailable", "include_loaded": False,
+        return {**claim, "state": "check-unavailable", "include_loaded": False,
                 "shared_configuration_verified": False, "activation_verified": False}
     observation = configuration_observation(result)
     if observation["state"] == "candidate-config-verified":
         try:
             result.stdout = parse_dump(result.stdout)
         except (OSError, ValueError):
-            return {**observation, "state": "configuration-changed", "include_loaded": False,
+            return {**claim, **observation, "state": "configuration-changed", "include_loaded": False,
                     "activation_verified": False}
     main = next((os.fsdecode(line[len(b"# configuration file "):-1])
                  for line in (result.stdout or b"").splitlines()
@@ -702,7 +834,11 @@ def checked_service_configuration(argv, include=None, *, runner=subprocess.run, 
         if not loaded and observation["state"] == "candidate-config-verified":
             observation["state"] = "candidate-include-not-loaded"
     verified = observation["state"] == "candidate-config-verified" and loaded is not False
-    return {**observation, "http_conflicts": http_listener_conflicts(result.stdout or b"", include, main) if verified else {},
+    if verified and new_host is not None:
+        claim["host_claimed"] = http_host_claimed(result.stdout or b"", new_host, main, ports=ports,
+                                                  owned=include if exclude_owned else None)
+    return {**claim, **observation,
+            "http_conflicts": http_listener_conflicts(result.stdout or b"", include, main) if verified else {},
             "main_config": main, "include_loaded": loaded, "shared_configuration_verified": verified,
             "activation_verified": False}
 
@@ -771,16 +907,21 @@ def service_reader_observation(publication, unit, *, snapshot=unit_process_snaps
     if before is None:
         return {"state": "service-inventory-unverified", "unit": unit,
                 "complete_inventory_verified": False}
-    readers = observe(publication, before["processes"])
+    roots = publication_roots(publication)
+    observations = [observe(root, before["processes"]) for root in roots]
+    readers = observations[0] if len(roots) == 1 else {"publications": observations}
     after = snapshot(unit)
     if before != after:
         return {**readers, "state": "service-inventory-changed", "unit": unit,
                 "complete_inventory_verified": False}
-    verified = readers["state"] == "selected-readers-observed"
+    verified = all(result["state"] == "selected-readers-observed" for result in observations)
     if verified:
         try:
-            root = Path(publication).stat()
-            verified = readers["root"] == {"device": root.st_dev, "inode": root.st_ino}
+            for path, result in zip(roots, observations):
+                root = Path(path).lstat()
+                if result["root"] != {"device": root.st_dev, "inode": root.st_ino}:
+                    verified = False
+                    break
         except OSError:
             verified = False
     return {**readers, "state": "unit-readers-observed" if verified else "reader-enrollment-unverified",
@@ -993,8 +1134,9 @@ def probe_connection(url, *, connect_address=None, context=None, timeout=10):
     return parts, connection, context
 
 
-def probe_management(url, *, connect_address=None, context=None, timeout=10):
+def probe_management(url, *, scope="site", connect_address=None, context=None, timeout=10):
     """Verify the actual unauthenticated management page, not login."""
+    require(scope in ("site", "control"), "Expected site or Control management")
     parts, connection, context = probe_connection(url, connect_address=connect_address, context=context, timeout=timeout)
     result = {"state": "unverified", "http_status": None,
               "tls_verified": False, "administrator_login_verified": False}
@@ -1019,7 +1161,7 @@ def probe_management(url, *, connect_address=None, context=None, timeout=10):
         data = json.loads(page.pages[0])
         props = data["props"]
         if (data.get("component") != "Management" or props.get("address") != url
-                or props.get("scope") != "site" or props.get("screen") != "login"):
+                or props.get("scope") != scope or props.get("screen") != "login"):
             return {**result, "state": "unexpected-management-page"}
         return {**result, "state": "guest-management-verified"}
     except ssl.SSLError:
@@ -1077,16 +1219,20 @@ def main():
     preview.add_argument("--include", type=Path, help="exact include expected in the selected native configuration")
     probe = commands.add_parser("probe-management", help="observe the actual guest management page, not login")
     probe.add_argument("url")
+    control = commands.add_parser("probe-control", help="observe the actual Control guest page, not login")
+    control.add_argument("url")
     public = commands.add_parser("probe-publication", help="observe the public adapter response, not content identity")
     public.add_argument("url")
-    start = commands.add_parser("reader-start", help="start the selected native serving process with its shared directory lease")
+    start = commands.add_parser("reader-start", help="start the selected native serving process with shared directory leases")
+    start.add_argument("--also-publication", type=Path, action="append", default=[],
+                       help="additional served publication root to lease (repeat before the primary root)")
     start.add_argument("publication", type=Path)
     start.add_argument("argv", nargs=argparse.REMAINDER)
     args = parser.parse_args()
     try:
         if args.command == "reader-start":
             argv = args.argv[1:] if args.argv[:1] == ["--"] else args.argv
-            reader_start(args.publication, argv)
+            reader_start([args.publication, *args.also_publication], argv)
             return
         if args.command == "plan":
             result = plan(json.loads(args.bindings.read_text()), args.backend_port,
@@ -1099,7 +1245,7 @@ def main():
         elif args.command == "probe-publication":
             result = probe_publication(args.url)
         else:
-            result = probe_management(args.url)
+            result = probe_management(args.url, scope="control" if args.command == "probe-control" else "site")
         print(json.dumps(result, sort_keys=True, indent=2))
     except (OSError, ValueError, KeyError, TypeError) as exc:
         raise SystemExit(f"AChrix ingress: {exc}") from None
