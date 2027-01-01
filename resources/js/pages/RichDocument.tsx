@@ -28,7 +28,7 @@ export default function RichDocument(p:Props){
       figure.append(image,caption)
       showCaption(node.attrs.caption)
       const params={media:String(node.attrs.mediaId),source:String(node.attrs.sourceRevision)}
-      if(p.context.can_media)image.src=action(p.context,'media-image',params)
+      if(p.context.can_select_media)image.src=action(p.context,'media-image',params)
       else if(p.revision)image.src=action(p.context,'revision-image',{...params,content:p.revision.content_id,revision:p.revision.revision_id})
       image.addEventListener('error',()=>{image.remove();showCaption(caption.textContent||'')})
       return {dom:figure,update(next){
@@ -89,8 +89,8 @@ export default function RichDocument(p:Props){
         {button('undo',Undo2,undefined,()=>editor.chain().focus().undo().run())}
         {button('redo',Redo2,undefined,()=>editor.chain().focus().redo().run())}
       </div>
-      <BlockTools editor={editor} t={p.t} openPicker={p.context.can_media?pick:undefined}/>
-      {p.context.can_media&&<button type="button" className="editorial-tool editorial-insert" onMouseDown={e=>e.preventDefault()} aria-haspopup="dialog" onClick={()=>pick('single')}>
+      <BlockTools editor={editor} t={p.t} openPicker={p.context.can_select_media?pick:undefined}/>
+      {p.context.can_select_media&&<button type="button" className="editorial-tool editorial-insert" onMouseDown={e=>e.preventDefault()} aria-haspopup="dialog" onClick={()=>pick('single')}>
         <ImagePlus size={18} aria-hidden="true"/>{p.t('insert_media')}
       </button>}
       {showLink&&<form className="flex w-full flex-wrap gap-2 p-1" onSubmit={e=>{e.preventDefault();if(link)editor.chain().focus().extendMarkRange('link').setLink({href:link}).run();else editor.chain().focus().unsetLink().run();setShowLink(false)}}>

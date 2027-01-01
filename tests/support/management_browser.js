@@ -440,7 +440,7 @@ async function checkManagementBrowser(page, context, { management, control, publ
 
     // Ordinary UI-created accounts exercise the already-approved distinct
     // grants in fresh browser contexts. The parent administrator remains
-    // logged in and no grant is broadened for a test.
+    // logged in and controls only the disposable member account.
     const draftName="browser-draft-only";
     await page.locator("#local-create-login").fill(draftName);
     await fillPassword("local-create",localPassword);
@@ -448,7 +448,16 @@ async function checkManagementBrowser(page, context, { management, control, publ
     await local.getByLabel("Edit drafts",{exact:true}).check();
     await local.getByRole("button",{name:"Create account",exact:true}).click();
     await page.getByRole("status").filter({hasText:"Account or identity created."}).waitFor();
-    await checkEditorialRoles(context,a,editorial,{reader:localName,drafter:draftName,password:localPassword});
+    const selectReady=async enabled=>{
+        const row=accountRows().locator("tbody").filter({has:page.getByText(draftName,{exact:true})});
+        await row.getByRole("button",{name:"Manage",exact:true}).click();
+        const grant=row.getByLabel("Select ready images",{exact:true});
+        check(await grant.isChecked()!==enabled,"Ready image access requires explicit selection");
+        await grant.setChecked(enabled);
+        await row.getByRole("button",{name:"Save",exact:true}).click();
+        await row.getByText(enabled?"Edit drafts · Select ready images":"Edit drafts",{exact:true}).waitFor();
+    };
+    await checkEditorialRoles(context,a,editorial,{reader:localName,drafter:draftName,password:localPassword,selectReady});
     await checkWorkspaceRecovery(page,context,a,draftName,localPassword);
 
     await login(b, "synthetic-local-b-password");
@@ -1784,7 +1793,38 @@ async function checkEditorialRoles(context,address,editorial,users) {
         await page.getByText("Your grant allows creating drafts, but does not grant browsing saved content.",{exact:true}).waitFor();
         check(await page.getByText("Browser draft-only fixture",{exact:true}).count()===0,"Own saved receipt does not grant broad discovery");
     });
-    console.log("PASS: actual browser read-only and draft-only workflows, exact revision image/preview, keyboard creation/save and distinct grants");
+    await users.selectReady(true);
+    await withRole(users.drafter,async(page,link)=>{
+        await link("Posts").click();
+        await link("New post").click();
+        const doc=page.getByRole("textbox",{name:"Content",exact:true});
+        await doc.waitFor();
+        await page.getByLabel("Title",{exact:true}).fill("Writer image selection");
+        await page.getByLabel("Permalink",{exact:true}).fill("/writer-image-selection");
+        await doc.fill("Ready images only");
+        await page.getByRole("button",{name:"Insert image",exact:true}).click();
+        const picker=page.getByRole("dialog",{name:"Choose image",exact:true});
+        const tile=picker.getByRole("article").first();
+        await tile.waitFor();
+        check(await picker.getByRole("button",{name:/^(Upload image|Versions)$/}).count()===0,"No media management for writers");
+        await tile.getByRole("button",{name:"Choose image",exact:true}).click();
+        await picker.getByLabel("Alternative text").fill("Writer selection");
+        await picker.getByRole("button",{name:"Insert image",exact:true}).click();
+        const image=doc.locator('img[alt="Writer selection"]');
+        await image.waitFor();
+        await image.evaluate(img=>img.decode());
+        const selected=new URL(await image.getAttribute("src"));
+        check(selected.searchParams.get("action")==="media-image","Writer sees clean image preview");
+        selected.searchParams.set("action","media-original");
+        check((await page.request.get(selected.toString())).status()===403,"No original bytes for writers");
+        await page.getByRole("button",{name:"Save draft",exact:true}).click();
+        await page.getByRole("status").filter({hasText:"Draft revision saved."}).waitFor();
+        check(await page.getByRole("button",{name:"Publish",exact:true}).count()===0,"Image selection grants no publication");
+        await users.selectReady(false);
+        selected.searchParams.set("action","media-image");
+        check((await page.request.get(selected.toString())).status()===403,"Live revocation denies clean image access");
+    });
+    console.log("PASS: browser read-only and draft-only workflows, keyboard creation/save, opt-in ready images, private original denial and revocation");
 }
 
 // Repository-owned executable test. The browser runtime is supplied by the

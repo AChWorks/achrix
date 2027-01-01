@@ -359,7 +359,7 @@ async fn save_inner(
                 LEFT JOIN media_sources s ON s.media_id=wanted."mediaId" AND s.id=wanted."sourceRevision"
                 LEFT JOIN media_representations r ON r.source_id=s.id AND r.profile={REPRESENTATION_PROFILE}"#).select_one_as().await?.ok_or_else(||Error::msg("Missing Media reference admission"))?;
             if !admission.all_retained {
-                accounts::authorize_site(actor,site,SiteCapability::ManageMedia).await?;
+                accounts::authorize_site(actor,site,actor.draft_media_access()).await?;
             }
             if !admission.all_ready {return Err(invalid("media_representation_unavailable"));}
         }

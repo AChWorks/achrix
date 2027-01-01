@@ -100,7 +100,7 @@ function Comparison({p,t,left,right,leftRevision,replace}:{p:Props;t:T;left:Draf
     if(node.type==='hardBreak')return <br/>
     if(node.type==='button')return <span>{node.attrs?.label} · <bdi>{node.attrs?.href}</bdi></span>
     if(node.type==='tableOfContents')return <bdi>{t('block_contents')}</bdi>
-    if(node.type==='mediaReference')return <span className="block rounded border border-slate-200 p-2 text-xs" dir="auto">{(revision||ctx.can_media)&&<img loading="lazy" alt={String(node.attrs?.alt||'')} src={action(ctx,revision?'revision-image':'media-image',{content:left.content_id,revision,media:String(node.attrs?.mediaId||''),source:String(node.attrs?.sourceRevision||'')})} className="max-h-40 max-w-full object-contain"/>}{t('media')} · {String(node.attrs?.alt||'')}<span className="block break-all"><bdi>{String(node.attrs?.mediaId||'')}</bdi> / <bdi>{String(node.attrs?.sourceRevision||'')}</bdi></span></span>
+    if(node.type==='mediaReference')return <span className="block rounded border border-slate-200 p-2 text-xs" dir="auto">{(revision||ctx.can_select_media)&&<img loading="lazy" alt={String(node.attrs?.alt||'')} src={action(ctx,revision?'revision-image':'media-image',{content:left.content_id,revision,media:String(node.attrs?.mediaId||''),source:String(node.attrs?.sourceRevision||'')})} className="max-h-40 max-w-full object-contain"/>}{t('media')} · {String(node.attrs?.alt||'')}<span className="block break-all"><bdi>{String(node.attrs?.mediaId||'')}</bdi> / <bdi>{String(node.attrs?.sourceRevision||'')}</bdi></span></span>
     return <div className="space-y-1" dir={node.attrs?.dir||'auto'}>{node.content?.map((child,i)=><Fragment key={i}>{blocks(child,revision)}</Fragment>)}</div>
   }
   return <div className="space-y-3">
@@ -462,7 +462,7 @@ function Editor({p,t}:RequestProps){
       <div className="admin-card admin-writing">
         <input id="titleinput" autoComplete="off" aria-label={t('title')} placeholder={t('editor_add_title')} className="admin-editor-title" dir={draft.title?'auto':undefined} value={draft.title} readOnly={!editable} onChange={e=>changeTitle(e.target.value)}/>
         <Suspense fallback={<p role="status">{t('loading_editorial')}</p>}><RichDocument openPicker={()=>{setPickerTarget('inline');setPicker(true)}} key={editorGeneration} initial={draft.document} editable={editable} direction={draft.direction} context={ctx} revision={confirmed?{content_id:draft.content_id,revision_id:confirmed}:undefined} selected={selection?.item||null} selectedAlt={selection?.alt||''} clearSelection={()=>setSelection(null)} onUpdate={value=>change('document',{...value,attrs:{...draft.document.attrs,...value.attrs}})} onInvalid={()=>setInvalid(true)} t={t}/></Suspense>
-        {picker&&editable&&ctx.can_media&&<MediaPicker ctx={ctx} unsent={unsent} stage={value=>{memory.discard.current=false;setUnsent(value)}} pending={upload} retain={value=>{memory.discard.current=false;setUpload(value)}} locale={p.locale} t={t} close={()=>setPicker(false)} onSelect={(item,alt)=>{
+        {picker&&editable&&ctx.can_select_media&&<MediaPicker ctx={ctx} unsent={unsent} stage={value=>{memory.discard.current=false;setUnsent(value)}} pending={upload} retain={value=>{memory.discard.current=false;setUpload(value)}} locale={p.locale} t={t} close={()=>setPicker(false)} onSelect={(item,alt)=>{
           const image={mediaId:item.media_id,sourceRevision:item.source_id,alt}
           if(pickerTarget==='featured')changeAttribute('featuredImage',image)
           else if(pickerTarget==='social')changeSeo({socialImage:image})
@@ -489,14 +489,14 @@ function Editor({p,t}:RequestProps){
             <label htmlFor="editorial-byline">{t('editor_byline')}</label>
             <input id="editorial-byline" className={input} autoComplete="off" dir="auto" disabled={!editable} value={attrs.byline??''} onChange={e=>changeAttribute('byline',e.target.value)}/>
           </div>
-          {(featured||ctx.can_media&&editable)&&<div className="space-y-2 text-sm">
+          {(featured||ctx.can_select_media&&editable)&&<div className="space-y-2 text-sm">
             <h3>{t('editor_featured')}</h3>
             {featured&&<figure className="space-y-1">
-              {(ctx.can_media||confirmed)&&<img className="max-h-40 max-w-full rounded object-contain" alt={featured.alt} src={action(ctx,ctx.can_media?'media-image':'revision-image',{media:featured.mediaId,source:featured.sourceRevision,...(ctx.can_media?{}:{content:draft.content_id,revision:confirmed})})}/>}
+              {(ctx.can_select_media||confirmed)&&<img className="max-h-40 max-w-full rounded object-contain" alt={featured.alt} src={action(ctx,ctx.can_select_media?'media-image':'revision-image',{media:featured.mediaId,source:featured.sourceRevision,...(ctx.can_select_media?{}:{content:draft.content_id,revision:confirmed})})}/>}
               <figcaption dir="auto" className="admin-muted break-words">{featured.alt}</figcaption>
             </figure>}
             <div className="flex flex-wrap gap-2">
-              {editable&&ctx.can_media&&<button type="button" className={secondary} aria-haspopup="dialog" onClick={()=>{setPickerTarget('featured');setPicker(true)}}>{t(featured?'editor_change_featured':'editor_choose_featured')}</button>}
+              {editable&&ctx.can_select_media&&<button type="button" className={secondary} aria-haspopup="dialog" onClick={()=>{setPickerTarget('featured');setPicker(true)}}>{t(featured?'editor_change_featured':'editor_choose_featured')}</button>}
               {editable&&featured&&<button type="button" className="admin-text-link" onClick={()=>changeAttribute('featuredImage',undefined)}>{t('editor_remove_featured')}</button>}
             </div>
           </div>}

@@ -280,7 +280,7 @@ BEGIN
     END;
     -- Same omitted-site point lookup as the observed product regression.
     -- The policy itself must supply the tenant-leading index condition.
-    EXECUTE 'EXPLAIN (FORMAT JSON, ANALYZE, BUFFERS) SELECT id, creation_id::text, local_credential_id::text, shared_installation_id::text, shared_credential_id::text, enabled, epoch, administrator, content_read, draft_edit, theme_author FROM accounts WHERE id=5000' INTO plan;
+    EXECUTE 'EXPLAIN (FORMAT JSON, ANALYZE, BUFFERS) SELECT id, creation_id::text, local_credential_id::text, shared_installation_id::text, shared_credential_id::text, enabled, epoch, administrator, content_read, draft_edit, theme_author, media_select FROM accounts WHERE id=5000' INTO plan;
     cond := plan->0->'Plan'->>'Index Cond';
     IF cond IS NULL OR position('site_id' in cond)=0 OR position('id = 5000' in cond)=0
        OR (plan->0->'Plan'->>'Actual Rows')::int<>1 THEN

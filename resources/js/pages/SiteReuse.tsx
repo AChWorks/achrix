@@ -24,7 +24,7 @@ type Image='logo'|'favicon'
 
 function workspace(p:Props,site:Site):Workspace {
   return {site:site.id,actor_key:p.actor,management_address:p.address,public_address:site.public_address,selected_site:site.id,
-    can_read:true,can_edit:true,can_media:true,can_publish:true,can_theme:true,can_taxonomy_manage:true,can_taxonomy_publish:true}
+    can_read:true,can_edit:true,can_media:true,can_select_media:true,can_publish:true,can_theme:true,can_taxonomy_manage:true,can_taxonomy_publish:true}
 }
 function retained(key:string):Snapshot|null{
   try{
@@ -89,7 +89,7 @@ function Choices({review,ctx,t,locale,patch,change,save,conflict}:ChoiceProps){
         </div>)}
       </div>
     </fieldset>
-    {picker&&<MediaPicker ctx={{...ctx,can_media:false}} t={t} locale={locale} decorative
+    {picker&&<MediaPicker ctx={ctx} allowUpload={false} t={t} locale={locale} decorative
       unsent={null} stage={()=>{}} pending={null} retain={()=>{}} close={()=>setPicker(undefined)}
       onSelect={item=>{change({...patch,[picker]:{mediaId:item.media_id,sourceRevision:item.source_id}});setPicker(undefined)}}/>}
     <h3 className="font-medium">{t('reuse_compare')}</h3>

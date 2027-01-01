@@ -4,7 +4,7 @@ const {randomUUID}=require('node:crypto')
 const {execFileSync}=require('node:child_process')
 const assert=require('node:assert/strict')
 
-const member={administrator:false,content_read:true,draft_edit:false,theme_author:false}
+const member={administrator:false,content_read:true,draft_edit:false,theme_author:false,media_select:false}
 const credential=()=>{
   const password=randomUUID()
   return {creation_id:randomUUID(),login:'account-'+randomUUID(),password,password_confirmation:password}
@@ -42,7 +42,7 @@ module.exports=async({page,base,selected,network,call,http,request,argsFor,clien
   assert.deepEqual(all.accounts,(await panel('accounts')).accounts)
   assert.ok(all.pictures[account_id])
   assert.ok(!JSON.stringify(all).includes(input.credential.password))
-  const grants={...member,draft_edit:true}
+  const grants={...member,draft_edit:true,media_select:true}
   assert.ok((await call('accounts_set_grants',{account_id,grants})).saved)
   assert.deepEqual((await panel('accounts')).accounts.find(a=>a.id===account_id).grants,grants)
   assert.equal((await request(create,argsFor(input))).status,409)
@@ -87,7 +87,7 @@ module.exports=async({page,base,selected,network,call,http,request,argsFor,clien
   const control=await tool('control_accounts_create_local',{credential:credential(),grants:member})
   await owner('control_accounts_set_grants',{account_id:control.id,grants})
   const accounts=await tool('control_accounts_list')
-  assert.deepEqual(accounts.accounts.find(a=>a.id===control.id).grants,grants)
+  assert.deepEqual(accounts.accounts.find(a=>a.id===control.id).grants,{...grants,media_select:false})
   assert.ok(!accounts.accounts.some(a=>a.creation_id===input.credential.creation_id))
 
   const login=credential()

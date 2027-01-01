@@ -50,8 +50,8 @@ function SeoFields({ctx,t,draft,revision,editable,change,chooseImage}:Props){
   const address=publicUrl(ctx.public_address,draft.route||'/')
   const canonical=preferred(seo.canonical,address)
   const image:ImageRef|undefined=seo.socialImage||attrs?.featuredImage||first(draft.document,n=>n.type==='mediaReference'?n.attrs:undefined)
-  const src=image&&(ctx.can_media||ctx.can_read&&revision)?action(ctx,ctx.can_media?'media-image':'revision-image',{
-    media:image.mediaId,source:image.sourceRevision,...(ctx.can_media?{}:{content:draft.content_id,revision})
+  const src=image&&(ctx.can_select_media||ctx.can_read&&revision)?action(ctx,ctx.can_select_media?'media-image':'revision-image',{
+    media:image.mediaId,source:image.sourceRevision,...(ctx.can_select_media?{}:{content:draft.content_id,revision})
   }):undefined
   return <>
     <p className="admin-muted text-xs">{t('seo_defaults')}</p>
@@ -75,7 +75,7 @@ function SeoFields({ctx,t,draft,revision,editable,change,chooseImage}:Props){
       <h3>{t('seo_image')}</h3>
       <p className="admin-muted text-xs">{t('seo_image_help')}</p>
       {editable&&<div className="flex flex-wrap gap-2">
-        {ctx.can_media&&<button type="button" className={secondary} aria-haspopup="dialog" onClick={chooseImage}>{t(seo.socialImage?'seo_change_image':'seo_choose_image')}</button>}
+        {ctx.can_select_media&&<button type="button" className={secondary} aria-haspopup="dialog" onClick={chooseImage}>{t(seo.socialImage?'seo_change_image':'seo_choose_image')}</button>}
         {seo.socialImage&&<button type="button" className="admin-text-link" onClick={()=>change({socialImage:undefined})}>{t('seo_reset_image')}</button>}
       </div>}
     </div>

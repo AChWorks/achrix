@@ -73,6 +73,25 @@ pub struct Principal {
 }
 
 impl Principal {
+    // The picker grant applies only to interactive sessions. Delegated calls
+    // still require their existing media:read / media:manage scopes and the
+    // current administrator grant, even after a demotion.
+    pub(crate) fn ready_media_access(&self) -> super::SiteCapability {
+        if self.delegation.is_some() {
+            super::SiteCapability::ReadMedia
+        } else {
+            super::SiteCapability::SelectMedia
+        }
+    }
+
+    pub(crate) fn draft_media_access(&self) -> super::SiteCapability {
+        if self.delegation.is_some() {
+            super::SiteCapability::ManageMedia
+        } else {
+            super::SiteCapability::SelectMedia
+        }
+    }
+
     pub(super) fn creation_id(&self) -> &str {
         &self.account.creation_id
     }
@@ -262,7 +281,7 @@ pub(super) async fn shared_principal(site: Uuid, credential: Uuid) -> Result<Opt
     connection(scope).await?.read(async |conn| {
     let install = installation().to_string();
     let credential = credential.to_string();
-    let account: Option<Account> = db::query!(conn, "SELECT id, creation_id::text AS creation_id, local_credential_id::text AS local_credential_id, shared_installation_id::text AS shared_installation_id, shared_credential_id::text AS shared_credential_id, enabled, epoch, administrator, content_read, draft_edit, theme_author FROM accounts WHERE shared_installation_id={install}::uuid AND shared_credential_id={credential}::uuid AND enabled").select_one_as().await?;
+    let account: Option<Account> = db::query!(conn, "SELECT id, creation_id::text AS creation_id, local_credential_id::text AS local_credential_id, shared_installation_id::text AS shared_installation_id, shared_credential_id::text AS shared_credential_id, enabled, epoch, administrator, content_read, draft_edit, theme_author, media_select FROM accounts WHERE shared_installation_id={install}::uuid AND shared_credential_id={credential}::uuid AND enabled").select_one_as().await?;
     match account {
         Some(account) => principal(conn, scope, account).await,
         None => Ok(None),
@@ -427,10 +446,10 @@ impl UserProvider for Accounts {
         };
         let id = &credential.id;
         let account: Option<Account> = if source == scope {
-            db::query!(conn, "SELECT id, creation_id::text AS creation_id, local_credential_id::text AS local_credential_id, shared_installation_id::text AS shared_installation_id, shared_credential_id::text AS shared_credential_id, enabled, epoch, administrator, content_read, draft_edit, theme_author FROM accounts WHERE local_credential_id={id}::uuid AND enabled").select_one_as().await?
+            db::query!(conn, "SELECT id, creation_id::text AS creation_id, local_credential_id::text AS local_credential_id, shared_installation_id::text AS shared_installation_id, shared_credential_id::text AS shared_credential_id, enabled, epoch, administrator, content_read, draft_edit, theme_author, media_select FROM accounts WHERE local_credential_id={id}::uuid AND enabled").select_one_as().await?
         } else {
             let source_installation = installation().to_string();
-            db::query!(conn, "SELECT id, creation_id::text AS creation_id, local_credential_id::text AS local_credential_id, shared_installation_id::text AS shared_installation_id, shared_credential_id::text AS shared_credential_id, enabled, epoch, administrator, content_read, draft_edit, theme_author FROM accounts WHERE shared_installation_id={source_installation}::uuid AND shared_credential_id={id}::uuid AND enabled").select_one_as().await?
+            db::query!(conn, "SELECT id, creation_id::text AS creation_id, local_credential_id::text AS local_credential_id, shared_installation_id::text AS shared_installation_id, shared_credential_id::text AS shared_credential_id, enabled, epoch, administrator, content_read, draft_edit, theme_author, media_select FROM accounts WHERE shared_installation_id={source_installation}::uuid AND shared_credential_id={id}::uuid AND enabled").select_one_as().await?
         };
         let Some(account) = account else {
             return Ok(None);

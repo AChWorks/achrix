@@ -39,6 +39,7 @@ pub(super) async fn initialize(tx: &mut Transaction<'_>) -> laravel::Result<()> 
         content_read boolean NOT NULL DEFAULT false,
         draft_edit boolean NOT NULL DEFAULT false,
         theme_author boolean NOT NULL DEFAULT false,
+        media_select boolean NOT NULL DEFAULT false,
         CHECK ((shared_installation_id IS NULL) = (shared_credential_id IS NULL)),
         CHECK (local_credential_id IS NULL OR shared_credential_id IS NULL)
     )",

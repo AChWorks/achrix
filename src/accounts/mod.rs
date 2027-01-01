@@ -46,6 +46,8 @@ pub struct Grants {
     pub content_read: bool,
     pub draft_edit: bool,
     pub theme_author: bool,
+    #[serde(default)]
+    pub media_select: bool,
 }
 
 impl Grants {
@@ -54,9 +56,13 @@ impl Grants {
         content_read: true,
         draft_edit: true,
         theme_author: true,
+        media_select: true,
     };
     pub fn can_read(self) -> bool {
         self.administrator || self.content_read
+    }
+    pub fn can_select_media(self) -> bool {
+        self.administrator || self.media_select
     }
     pub fn can_author_theme(self) -> bool {
         self.administrator || self.theme_author
@@ -67,6 +73,7 @@ impl Grants {
         } else if scope == Scope::Control {
             Self {
                 theme_author: false,
+                media_select: false,
                 ..self
             }
         } else {
@@ -91,6 +98,7 @@ struct Account {
     content_read: bool,
     draft_edit: bool,
     theme_author: bool,
+    media_select: bool,
 }
 
 impl Account {
@@ -100,6 +108,7 @@ impl Account {
             content_read: self.content_read,
             draft_edit: self.draft_edit,
             theme_author: self.theme_author,
+            media_select: self.media_select,
         }
     }
 
@@ -152,7 +161,7 @@ async fn account_by_id(scope: Scope, id: i64) -> Result<Option<Account>> {
 }
 
 async fn account_by_id_on(conn: &db::Connection, id: i64) -> Result<Option<Account>> {
-    db::query!(conn, "SELECT id, creation_id::text AS creation_id, local_credential_id::text AS local_credential_id, shared_installation_id::text AS shared_installation_id, shared_credential_id::text AS shared_credential_id, enabled, epoch, administrator, content_read, draft_edit, theme_author FROM accounts WHERE id={id}").select_one_as().await
+    db::query!(conn, "SELECT id, creation_id::text AS creation_id, local_credential_id::text AS local_credential_id, shared_installation_id::text AS shared_installation_id, shared_credential_id::text AS shared_credential_id, enabled, epoch, administrator, content_read, draft_edit, theme_author, media_select FROM accounts WHERE id={id}").select_one_as().await
 }
 
 // Short domain mutation gates retain current authority. Site gates now
@@ -182,6 +191,7 @@ pub(crate) enum SiteCapability {
     TaxonomyManage,
     TaxonomyPublish,
     ReadMedia,
+    SelectMedia,
     ThemeArchive,
     ManageAccounts,
     ManageSettings,
@@ -226,6 +236,7 @@ pub(crate) async fn authorize_site(
 
 fn require_capability(grants: Grants, capability: SiteCapability) -> Result<()> {
     let allowed = match capability {
+        SiteCapability::SelectMedia => grants.can_select_media(),
         SiteCapability::ReadContent => grants.can_read(),
         SiteCapability::EditDraft | SiteCapability::ManageEditLock => grants.can_edit_draft(),
         SiteCapability::AuthorTheme | SiteCapability::ThemeArchive => grants.can_author_theme(),

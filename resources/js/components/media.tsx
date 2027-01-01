@@ -128,14 +128,15 @@ export async function prepareMedia(ctx:Workspace,item:Pick<MediaItem,'media_id'|
 }
 export type PickerUpload=MediaUpload & {prepare?:boolean}
 export type UploadDraft=Pick<MediaUpload,'file'|'filename'>
-export function MediaPicker({ctx,t,locale,onSelect,close,pending,retain,unsent,stage,decorative=false}:{decorative?:boolean;unsent:UploadDraft|null;stage:(draft:UploadDraft|null)=>void;pending:PickerUpload|null;retain:(upload:PickerUpload|null)=>void;ctx:Workspace;t:Translate;locale:string;onSelect:(item:MediaItem,alt:string)=>void;close:()=>void}){
+export function MediaPicker({ctx,t,locale,onSelect,close,pending,retain,unsent,stage,decorative=false,allowUpload=true}:{allowUpload?:boolean;decorative?:boolean;unsent:UploadDraft|null;stage:(draft:UploadDraft|null)=>void;pending:PickerUpload|null;retain:(upload:PickerUpload|null)=>void;ctx:Workspace;t:Translate;locale:string;onSelect:(item:MediaItem,alt:string)=>void;close:()=>void}){
   const alive=useAlive()
   const [rows,setRows]=useState<CursorPage<MediaItem>|null>(null),[selected,setSelected]=useState<MediaItem|null>(null),[alt,setAlt]=useState(''),[error,setError]=useState('')
   const [busy,setBusy]=useState(false),[versions,setVersions]=useState<MediaHistory|null>(null),[asset,setAsset]=useState<string|null>(null)
-  const [uploading,setUploading]=useState(!!pending||!!unsent)
+  const canUpload=ctx.can_media&&allowUpload
+  const [uploading,setUploading]=useState(canUpload&&(!!pending||!!unsent))
   const file=unsent?.file??null,filename=unsent?.filename??''
   async function upload(exact:PickerUpload){
-    if(busy||!ctx.can_media)return
+    if(busy||!canUpload)return
     setBusy(true);setError('');retain(exact)
     try{
       const item=exact.prepare?await prepareMedia(ctx,exact):await uploadMedia(ctx,exact)
@@ -168,7 +169,7 @@ export function MediaPicker({ctx,t,locale,onSelect,close,pending,retain,unsent,s
   // Escape, cancel and exact retry remain available while offline.
   useEffect(()=>{if(!uploading&&!selected&&!rows&&!error)void load()},[uploading,selected])
   const items=asset?versions?.versions.items:rows?.items
-  if(uploading&&ctx.can_media)return <ReviewDialog title={t('upload_media')} close={close}>
+  if(uploading&&canUpload)return <ReviewDialog title={t('upload_media')} close={close}>
     <div className="grid grid-cols-[minmax(0,1fr)_auto] items-start gap-3">
       <p className="admin-muted">{t('media_help')}</p>
       <button className={secondary} type="button" onClick={close}>{t('close')}</button>
@@ -191,7 +192,7 @@ export function MediaPicker({ctx,t,locale,onSelect,close,pending,retain,unsent,s
   </ReviewDialog>
   return <ReviewDialog wide title={t('select_media')} close={close}>
     <div className="admin-actions">
-      {!selected&&!asset&&ctx.can_media&&<button type="button" className={primary} disabled={busy} onClick={()=>{setError('');setUploading(true)}}><Upload size={17} aria-hidden="true"/>{t(pending?'media_resume_upload':'upload_media')}</button>}
+      {!selected&&!asset&&canUpload&&<button type="button" className={primary} disabled={busy} onClick={()=>{setError('');setUploading(true)}}><Upload size={17} aria-hidden="true"/>{t(pending?'media_resume_upload':'upload_media')}</button>}
       <button className={secondary} type="button" onClick={close}>{t('close')}</button>
     </div>
     <WorkspaceFeedback message={error} t={t}/>
@@ -200,7 +201,7 @@ export function MediaPicker({ctx,t,locale,onSelect,close,pending,retain,unsent,s
     {error&&<button type="button" className={secondary} disabled={busy} onClick={()=>void (asset?loadVersions(asset):load())}>{t('overview_refresh')}</button>}
     {!selected&&items&&<div className="admin-media-grid">{items.map(item=><MediaTile key={item.source_id} ctx={ctx} item={item} t={t} locale={locale} detail={!!asset} current={!!asset&&item.source_id===versions?.head_revision}>
       <button type="button" className={secondary} disabled={!imageRepresentation(item)||busy} onClick={()=>{setSelected(item);setAlt('')}}>{t('select_media')}</button>
-      {!asset&&<button type="button" className={secondary} disabled={busy} onClick={()=>{setVersions(null);void loadVersions(item.media_id)}}><Layers size={16} aria-hidden="true"/>{t('media_versions')}</button>}
+      {!asset&&ctx.can_media&&<button type="button" className={secondary} disabled={busy} onClick={()=>{setVersions(null);void loadVersions(item.media_id)}}><Layers size={16} aria-hidden="true"/>{t('media_versions')}</button>}
     </MediaTile>)}</div>}
     {!selected&&!busy&&!error&&items?.length===0&&<Empty>{t('no_ready_media')}</Empty>}
     {!selected&&(asset?versions?.versions.next&&<button type="button" disabled={busy} className={secondary} onClick={()=>void loadVersions(asset,versions.versions.next!)}>{t('next_page')}</button>:rows?.next&&<button type="button" disabled={busy} className={secondary} onClick={()=>void load(rows.next!)}>{t('next_page')}</button>)}

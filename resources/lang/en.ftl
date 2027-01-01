@@ -1122,3 +1122,4 @@ daily_copy_manual = Select the address to copy it manually.
 daily_jump_preview = Go to preview
 daily_theme_guide = Start with fonts and colors in Settings. Templates and source files let you edit the layout. Save a copy to preview your changes.
 daily_host_off = Host management not connected
+daily_media_select = Select ready images

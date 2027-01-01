@@ -16,7 +16,7 @@ import { translator, type Translate, type LanguageSource } from '../language'
 const Editorial = lazy(() => import('./Editorial'))
 const Taxonomy = lazy(() => import('./Taxonomy'))
 const Themes = lazy(() => import('./Themes'))
-type Grants = { administrator: boolean; content_read: boolean; draft_edit: boolean; theme_author: boolean }
+type Grants = { administrator: boolean; content_read: boolean; draft_edit: boolean; theme_author: boolean; media_select: boolean }
 type Account = { id: string; creation_id: string; epoch: string; credential_id: string | null; login: string | null; kind: 'local' | 'shared' | 'unlinked'; enabled: boolean; credential_enabled: boolean; grants: Grants }
 type Actor = { id: string; login: string; grants: Grants; kind: 'local' | 'shared' }
 type Identity = { id: string; login: string; enabled: boolean }
@@ -95,19 +95,35 @@ function Login({ p, t }: { p: Props; t: Translate }) {
     </div>
   </main>
 }
+const grantFields = [
+  {key:'administrator',label:'administrator',siteOnly:false},
+  {key:'content_read',label:'read_content',siteOnly:false},
+  {key:'draft_edit',label:'edit_drafts',siteOnly:false},
+  {key:'theme_author',label:'theme_author',siteOnly:true},
+  {key:'media_select',label:'daily_media_select',siteOnly:true},
+] as const
+
 function GrantFields({ prefix, value, change, t, disabled, site }: { prefix: string; value: Grants; change: (g: Grants) => void; t: Translate; disabled?: boolean; site: boolean }) {
   return <fieldset className="grid min-w-0 gap-2 sm:grid-cols-2" disabled={disabled}>
     <legend className="mb-1 text-sm font-medium">{t('permissions')}</legend>
-    {(['administrator','content_read','draft_edit','theme_author'] as const).filter(key=>site||key!=='theme_author').map((key) => <label className="flex items-center gap-2 text-sm" key={key} htmlFor={prefix + '-' + key}><input type="checkbox" id={prefix + '-' + key} className="size-4 shrink-0 accent-[var(--admin-brand)]" checked={key !== 'administrator' && value.administrator ? true : value[key]} disabled={key !== 'administrator' && value.administrator} onChange={(event) => change({...value, [key]:event.target.checked})} />{t(key === 'content_read' ? 'read_content' : key === 'draft_edit' ? 'edit_drafts' : key)}</label>)}
+    {grantFields.filter(field=>site||!field.siteOnly).map(({key,label})=>{
+      const inherited=key!=='administrator'&&value.administrator
+      return <label className="flex items-center gap-2 text-sm" key={key} htmlFor={prefix+'-'+key}>
+        <input type="checkbox" id={prefix+'-'+key} className="size-4 shrink-0 accent-[var(--admin-brand)]"
+          checked={inherited||value[key]} disabled={inherited} onChange={event=>change({...value,[key]:event.target.checked})}/>
+        {t(label)}
+      </label>
+    })}
   </fieldset>
 }
 function GrantSummary({ grants, t }: { grants: Grants; t: Translate }) {
-  const values = grants.administrator ? [t('administrator')] : [grants.content_read && t('read_content'), grants.draft_edit && t('edit_drafts'), grants.theme_author && t('theme_author')].filter(Boolean)
+  const values = grants.administrator ? [t('administrator')] : grantFields.filter(({key})=>grants[key]).map(({label})=>t(label))
   return <span>{values.join(' · ') || t('member')}</span>
 }
-const member: Grants = {administrator:false,content_read:true,draft_edit:false,theme_author:false}
+const member: Grants = {administrator:false,content_read:true,draft_edit:false,theme_author:false,media_select:false}
 function AccountEditor({ p, t, account, close }: { p: Props; t: Translate; account: Account; close: () => void }) {
-  const form = useForm({account_id: account.id, ...account.grants})
+  // Demotion requires an explicit choice to retain ready-image access.
+  const form = useForm({account_id: account.id, ...account.grants, media_select: !account.grants.administrator && account.grants.media_select})
   return <form className="space-y-3 rounded-lg bg-slate-50 p-4" onSubmit={(e) => {
     e.preventDefault()
     form.post(p.navigation.set_grants, { headers: headers(p), preserveScroll:true, onSuccess: (page) => { if (page.props.notice === 'grants_saved') close() } })
@@ -248,6 +264,7 @@ const intent = (d:CreationIntent):CreationIntent => ({
   content_read:d.administrator || d.content_read,
   draft_edit:d.administrator || d.draft_edit,
   theme_author:d.administrator || !!d.theme_author,
+  media_select:d.administrator || !!d.media_select,
 })
 const draft = (d:CreationIntent):CreationDraft => ({...d,password:'',password_confirmation:''})
 const creationId = (p:Props,kind:CreationKind) =>
@@ -273,7 +290,8 @@ function readPending(key:string):CreationIntent|null {
     const value=JSON.parse(sessionStorage.getItem(key)||'null')
     if(value&&typeof value.creation_id==='string'&&typeof value.login==='string'&&
       typeof value.shared_id==='string'&&typeof value.administrator==='boolean'&&
-      typeof value.content_read==='boolean'&&typeof value.draft_edit==='boolean'&&(value.theme_author===undefined||typeof value.theme_author==='boolean'))return intent(value)
+      typeof value.content_read==='boolean'&&typeof value.draft_edit==='boolean'&&(value.theme_author===undefined||typeof value.theme_author==='boolean')&&
+      (value.media_select===undefined||typeof value.media_select==='boolean'))return intent(value)
   } catch { /* Browser storage is best effort; the mounted document also retains the intent. */ }
   return null
 }
@@ -295,7 +313,7 @@ function retainedConflict(p:Props,kind:CreationKind,d:CreationIntent) {
   if(!row)return false
   return !row.enabled||!row.credential_enabled||
     row.grants.administrator!==d.administrator||row.grants.content_read!==d.content_read||
-    row.grants.draft_edit!==d.draft_edit||row.grants.theme_author!==d.theme_author||
+    row.grants.draft_edit!==d.draft_edit||row.grants.theme_author!==d.theme_author||row.grants.media_select!==d.media_select||
     (kind==='linked'?(row.kind!=='shared'||row.credential_id!==d.shared_id):
       (row.kind!=='local'||row.credential_id!==d.creation_id||row.login!==d.login))
 }
@@ -335,8 +353,8 @@ function useCreation(p:Props,kind:CreationKind) {
       (kind==='local'||Array.isArray(next.shared_identities))?next:null
   }
   function post(next:Props,operation:CreationIntent,recovery:boolean,secrets:{password:string;password_confirmation:string}) {
-    const {creation_id,login,shared_id,administrator,content_read,draft_edit,theme_author}=operation
-    const grants={administrator,content_read,draft_edit,theme_author}
+    const {creation_id,login,shared_id,administrator,content_read,draft_edit,theme_author,media_select}=operation
+    const grants={administrator,content_read,draft_edit,theme_author,media_select}
     const body=kind==='linked'?{creation_id,shared_id,...grants}:
       {creation_id,login,...secrets,...grants}
     router.post(creationUrl(next,kind),body,{
