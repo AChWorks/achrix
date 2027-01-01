@@ -214,7 +214,13 @@ module.exports=async({call,http,request,argsFor,network,draft,admin,site_id,page
     await http('schedule_timezone',zone('Asia/Tehran',today))
     try{
       const clean=await admin('schedule/schedule_save',{...await make(),time_zone:today,local_time:clock.toISOString().slice(0,10)+'T18:00'})
+      const jobs=[clean]
       try{
+        // Put the first warning beyond the 25-row schedule_list page.
+        for(let i=0;i<24;i++){
+          jobs.push(await admin('schedule/schedule_save',{...await make(),time_zone:today,
+            local_time:clock.toISOString().slice(0,10)+'T19:00'}))
+        }
         const earliest=await observe()
         assert.deepEqual(earliest.next_schedule,{content_id:clean.content_id,schedule_id:clean.schedule_id,
           revision_warning:null,connection_warning:null})
@@ -254,10 +260,10 @@ module.exports=async({call,http,request,argsFor,network,draft,admin,site_id,page
           assert.equal(observation.next_scheduled_at,clean.publish_at)
           assert.equal(item.scheduled_today,localDay(clean.publish_at,other)===observation.local_day)
         })
-      }finally{await http('schedule_cancel',action(clean))}
+      }finally{for(const job of jobs)await http('schedule_cancel',action(job))}
     }finally{await http('schedule_timezone',zone(currentZone,'Asia/Tehran'))}
     await page.goto(base+'?view=overview&lang=en'+selected)
-    console.log('PASS: scoped schedule warnings, later queued warning after a clean job and exact site/post navigation, FA and EN')
+    console.log('PASS: scoped schedule warnings, queued warning after 25 clean jobs and exact site/post navigation, FA and EN')
   }
   const run=await call('schedule_save',await make())
   const now=await http('schedule_save',await make())
