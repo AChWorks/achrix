@@ -230,3 +230,66 @@ pub(super) async fn register(
     fs::File::open(review.live.parent().ok_or_else(changed)?)?.sync_all()?;
     Ok(())
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn control_preserves_original_bindings_and_discovery() {
+        let origin = "https://original.test";
+        let site = Uuid::from_u128(2).to_string();
+        let pool = Uuid::from_u128(3).to_string();
+        let topology = |control: Option<&str>| {
+            let raw = serde_json::json!({
+                "installation_id": Uuid::from_u128(1).to_string(),
+                "control_management_url": control,
+                "control_database_url": "postgres://control@localhost/control",
+                "site_data_pools": [{"id": pool, "placement":"shared",
+                    "database_url":"postgres://owner@localhost/sites",
+                    "runtime_database_url":"postgres://runtime@localhost/sites"}],
+                "sites": [{"id": site, "data_pool_id":pool, "private_root":"/test/private"}]
+            });
+            Topology::from_json(raw.to_string().as_bytes()).unwrap()
+        };
+        let current = topology(None);
+        let mut owner = catalog::Site {
+            id: site.clone(),
+            public_origin: origin.into(),
+            public_base_path: "/".into(),
+            management_origin: origin.into(),
+            management_base_path: "/management".into(),
+            enabled: true,
+            availability_pending: None,
+            preview_origin: None,
+        };
+        let check = |address: &str, owner: &catalog::Site| {
+            let proposed = topology(Some(address));
+            control_claims(
+                &current,
+                &proposed,
+                proposed.control_management().unwrap(),
+                &site,
+                std::slice::from_ref(owner),
+            )
+        };
+        let paths = check("https://original.test/control", &owner).unwrap();
+        assert_eq!(paths.len(), 4);
+        for address in [
+            "https://sibling.test/control",
+            "https://original.test/",
+            "https://original.test/management",
+            "https://original.test/management/api/posts",
+            "https://original.test/management/mcp",
+            "https://original.test/management/oauth/token",
+            "https://original.test/.well-known/oauth-protected-resource",
+        ] {
+            assert!(check(address, &owner).is_err(), "{address}");
+        }
+        owner.public_base_path = "/control/blog".into();
+        assert!(check("https://original.test/control", &owner).is_err());
+        check("https://original.test/network", &owner).unwrap();
+        owner.management_base_path = "/".into();
+        check("https://original.test/network", &owner).unwrap();
+    }
+}
