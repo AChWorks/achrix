@@ -21,7 +21,11 @@ module.exports=async({network,call,http,request,argsFor,client,callback})=>{
   const prefix=network?'control_':''
   const client_id='extra-'+randomUUID()
   const settings=async()=>owner(prefix+'connection_settings')
-  assert.equal((await settings()).enabled,true)
+  const config=await settings()
+  assert.equal(config.enabled,true)
+  assert.equal(config.cimd_https,'trusted')
+  assert.equal(config.file_https,'trusted')
+  assert.deepEqual(config,await (await request(prefix+'connection_settings',{})).json())
   assert.equal((await request(prefix+'connections_enable',{enabled:false})).status,422)
   assert.equal((await request(prefix+'client_register',{client:{client_id,redirect_uris:[callback]}})).status,200)
   assert.ok((await settings()).clients.some(c=>c.client_id===client_id))

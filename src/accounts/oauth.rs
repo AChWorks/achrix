@@ -445,6 +445,10 @@ pub(crate) async fn enabled(owner: Scope) -> Result<bool> {
 pub(crate) struct Settings {
     pub(crate) enabled: bool,
     clients: Vec<Client>,
+    /// Installation policy for HTTPS client metadata, independent of manual registration.
+    cimd_https: crate::outbound::Mode,
+    /// Installation policy for temporary attachment URLs, independent of inline uploads.
+    file_https: crate::outbound::Mode,
 }
 pub(crate) async fn settings(actor: &Principal, owner: Scope) -> Result<Settings> {
     super::authorize_management(actor, owner).await?;
@@ -455,6 +459,8 @@ pub(crate) async fn settings(actor: &Principal, owner: Scope) -> Result<Settings
     Ok(Settings {
         enabled: active,
         clients,
+        cimd_https: crate::outbound::Purpose::Metadata.mode(),
+        file_https: crate::outbound::Purpose::File.mode(),
     })
 }
 

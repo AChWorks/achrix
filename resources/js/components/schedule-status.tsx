@@ -5,7 +5,7 @@ import type {Schedule} from './post-schedule'
 
 export type PostStatus=Pick<Schedule,'state'|'publish_at'|'time_zone'|'revision_id'>
 
-function siteTime(instant:string,zone:string){
+export function siteTime(instant:string,zone:string){
   // Some PostgreSQL zone aliases are unsupported by older browsers.
   const date=new Date(instant)
   try{

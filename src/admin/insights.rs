@@ -28,6 +28,9 @@ pub(crate) struct Observation {
     pending: Option<i64>,
     /// Scheduled posts requiring attention, independent of tenant availability.
     attention: Option<i64>,
+    /// Earliest queued instant (UTC), without disclosing any draft identity.
+    next_scheduled_at: Option<String>,
+    publication_zone: String,
     details: Option<Details>,
 }
 
@@ -49,6 +52,8 @@ struct ControlRow {
     public_base_path: String,
     observed_at: String,
     attention: i64,
+    next_scheduled_at: Option<String>,
+    publication_zone: String,
     connections: Option<i64>,
 }
 
@@ -72,6 +77,9 @@ pub(crate) async fn observe(actor: &Principal, site: Uuid, details: bool) -> Res
     let control: ControlRow = db::query!(
         db::connection("control")?,
         r#"SELECT s.public_origin,s.public_base_path,to_char(statement_timestamp() AT TIME ZONE 'UTC','YYYY-MM-DD"T"HH24:MI:SS.US"Z"') AS observed_at,
+               s.publication_zone,
+               (SELECT to_char(scheduled_at AT TIME ZONE 'UTC','YYYY-MM-DD"T"HH24:MI:SS"Z"')
+                FROM scheduled_posts WHERE site_id=s.id AND state='scheduled' ORDER BY scheduled_at,id LIMIT 1) AS next_scheduled_at,
                (SELECT count(*) FROM scheduled_posts WHERE site_id=s.id AND state='attention') AS attention,
                CASE WHEN {details} THEN (
                    SELECT count(*) FROM oauth_connections g
@@ -175,6 +183,8 @@ fn project(
         last_publication,
         pending,
         attention: Some(control.attention),
+        next_scheduled_at: control.next_scheduled_at,
+        publication_zone: control.publication_zone,
         details,
     }
 }
@@ -189,6 +199,8 @@ mod tests {
             public_base_path: "/".into(),
             observed_at: "2026-12-30T10:00:00Z".into(),
             attention: 2,
+            next_scheduled_at: Some("2027-01-01T12:00:00Z".into()),
+            publication_zone: "Asia/Tehran".into(),
             connections: Some(0),
         }
     }
@@ -199,6 +211,10 @@ mod tests {
         assert!(!value.available);
         assert_eq!(value.pending, None);
         assert_eq!(value.attention, Some(2));
+        assert_eq!(
+            value.next_scheduled_at.as_deref(),
+            Some("2027-01-01T12:00:00Z")
+        );
         let detail = value.details.unwrap();
         assert_eq!(detail.connections, Some(0));
         assert_eq!(detail.media_bytes, None);

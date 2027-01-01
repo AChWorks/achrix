@@ -6,7 +6,7 @@ const {randomUUID}=require('node:crypto')
 const {writeFile}=require('node:fs/promises')
 const {join}=require('node:path')
 
-module.exports=async({connect,request,callback,network,server,page,argsFor})=>{
+module.exports=async({connect,request,callback,network,server,page,argsFor,single,http})=>{
   assert.equal(server.client_id_metadata_document_supported,true)
   const name=randomUUID()+'.json'
   const client_id=callback+name
@@ -47,6 +47,18 @@ module.exports=async({connect,request,callback,network,server,page,argsFor})=>{
   assert.equal(caps.renewable,false)
   assert.ok(caps.operations.includes('schedule_zones'))
   assert.equal((await request('schedule_zones',argsFor({}),once.access_token)).status,200)
+  const time_zone=(await http('schedule_list',{})).time_zone
+  const input={...single,operation_id:randomUUID(),time_zone,expected_schedule:null,
+    local_time:(new Date().getUTCFullYear()+1)+'-06-01T15:30'}
+  const scheduled=await request('schedule_save',argsFor(input),once.access_token)
+  assert.equal(scheduled.status,200)
+  const receipt=await scheduled.json()
+  assert.equal(receipt.state,'scheduled')
+  assert.equal(receipt.connection_warning,'grant_expires_before_publication')
+  assert.equal(receipt.title,'')
+  assert.equal((await request('schedule_list',argsFor({}),once.access_token)).status,403)
+  await http('schedule_cancel',{operation_id:randomUUID(),content_id:single.content_id,expected_schedule:receipt.schedule_id})
+  console.log('PASS: nonrenewable publish-only schedule warns without blocking or disclosing the draft')
   assert.equal((await request(prefix+'client_unregister',{client_id,confirm:true})).status,200)
   const manual=await request(prefix+'client_register',{client:{client_id,redirect_uris:[callback]}})
   assert.equal(manual.status,200)

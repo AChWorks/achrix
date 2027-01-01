@@ -133,7 +133,7 @@ module.exports.narrow=async({request,argsFor,network,token,scope})=>{
 }
 
 module.exports.associate=async({page,base,button,connect,request,mcpClient})=>{
-  const operator=await connect('api',false,'accounts:manage')
+  const operator=await connect('api',false,'content:read content:publish accounts:manage')
   await page.goto(base)
   await button('Sign out').click()
   const login=async(user,type)=>{
@@ -240,7 +240,24 @@ async function comparePermissions({page,base,connect,request,mcpClient,operator,
       await set({...grants,administrator:true})
       await check(token,client,'media_original',source,true)
       await check(token,client,'accounts_list',{},false)
+      const publisher=await connect('api',false,'content:publish')
+      const schedule=async(name,input,grant=operator)=>{
+        const response=await request(name,input,grant)
+        assert.equal(response.status,200,name)
+        return response.json()
+      }
+      const time_zone=(await schedule('schedule_list',{})).time_zone
+      const content_id=input.draft.content_id
+      const job=await schedule('schedule_save',{content_id,revision_id:receipt.revision_id,time_zone,expected_schedule:null,
+        operation_id:randomUUID(),local_time:(new Date().getUTCFullYear()+1)+'-07-12T13:00'},publisher)
+      const checkSchedule=async()=> (await schedule('schedule_list',{schedule_id:job.schedule_id})).items[0]
+      assert.equal((await checkSchedule()).connection_warning,'renewal_needed')
       await set({...grants,media_select:false})
+      const changed=await checkSchedule()
+      assert.equal(changed.connection_warning,'authority_unavailable')
+      assert.ok(!Object.hasOwn(changed,'delegated_authority'))
+      await schedule('schedule_cancel',{content_id,expected_schedule:job.schedule_id,operation_id:randomUUID()})
+      console.log('PASS: role loss appears on a pending schedule before the deadline')
       await check(token,client,'media_original',source,false)
       await check(token,client,'media_ready_list',{},false)
       await check(token,client,'media_image',source,false)

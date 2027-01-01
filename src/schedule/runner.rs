@@ -78,9 +78,18 @@ pub(super) async fn execute(item: &str) -> Result<()> {
         match job.publish(&conn, item).await {
             Ok(applied) if applied.state == "confirmed" => (None, applied.public_url),
             Ok(applied) if applied.state == "prepared" => return Ok(()),
-            Ok(_) => (Some("publication_conflict"), None),
+            Ok(applied) => (
+                Some(match applied.rejection {
+                    Some(store::Rejection::RouteAlreadyOwned) => "route_already_owned",
+                    None => "publication_conflict",
+                }),
+                None,
+            ),
             Err(error) => match error.status().as_u16() {
                 401 | 403 | 404 | 410 => (Some("authority_unavailable"), None),
+                409 if error.to_string() == "site_placement_changed" => {
+                    (Some("site_placement_changed"), None)
+                }
                 409 => (Some("schedule_conflict"), None),
                 400 | 422 => (Some("invalid_publication"), None),
                 _ => {
@@ -131,7 +140,7 @@ impl Job {
         .await?
             != Some(true)
         {
-            return Err(laravel::abort(403));
+            return Err(laravel::abort_with(409, "site_placement_changed"));
         }
         let site = parse_id(&self.site)?;
         let authority: ScheduledAuthority = serde_json::from_value(self.authority.clone())?;

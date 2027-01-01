@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MPL-2.0
-import {useState} from 'react'
+import {useEffect,useState} from 'react'
 import {CalendarClock} from 'lucide-react'
 import {Link,router} from '@inertiajs/react'
 import {action,address,request,RequestFailure,failureMessage,known,type Workspace} from '../workspace'
@@ -14,6 +14,7 @@ export type Schedule={
   local_time:string;time_zone:string;publish_at:string
   state:'scheduled'|'attention'|'processing'|'confirmed'|'cancelled'
   error:string|null;public_url:string|null
+  revision_warning:string|null;connection_warning:string|null
 }
 export type List={time_zone:string;items:Schedule[];next:string|null}
 type Target={content_id:string;expected_schedule:string}
@@ -32,12 +33,27 @@ export function PublicationLink({url}:{url?:string|null}){
   return <a dir="ltr" className="admin-text-link break-all" href={url} target="_blank" rel="noopener noreferrer">{displayRoute(url)}</a>
 }
 
+const guidance:Record<string,string>={
+  route_already_owned:'schedule_reserved',
+  revision_changed:'schedule_latest',
+  authority_unavailable:'schedule_authority',
+  renewal_needed:'schedule_renew',
+  grant_expires_before_publication:'schedule_expiry',
+  site_disabled:'schedule_paused',
+  site_placement_changed:'schedule_moved',
+  check_unavailable:'schedule_check_unavailable',
+  schedule_conflict:'schedule_latest',
+  publication_conflict:'schedule_publication',
+  invalid_publication:'schedule_invalid',
+}
+
 function ScheduleTime({item,t,zone}:{item:Schedule;t:Translate;zone:string}){
   return <div className="space-y-1 text-sm">
     <ScheduleStatus item={item} t={t} zone={zone}/>
     {item.time_zone!==zone&&<p className="admin-muted text-xs">{t('daily_editor_original_time')} <bdi dir="ltr">{item.local_time.replace('T',' ')} · {item.time_zone}</bdi></p>}
     {zone!=='UTC'&&item.time_zone!=='UTC'&&<p className="admin-muted text-xs"><bdi dir="ltr">{new Date(item.publish_at).toISOString().slice(0,16).replace('T',' ')} UTC</bdi></p>}
-    {item.state==='attention'&&<p className="admin-notice admin-notice-warning">{t('schedule_attention_help')}</p>}
+    {[item.revision_warning,item.connection_warning,item.error].map(code=>code&&
+      <p key={code} className="admin-notice admin-notice-warning">{t(guidance[code]??'schedule_attention_help')}</p>)}
     {item.error&&<details><summary className="cursor-pointer">{t('details')}</summary><bdi className="break-all">{item.error}</bdi></details>}
   </div>
 }
@@ -51,9 +67,10 @@ function problem(error:unknown){
   return failureMessage(error,'schedule_failed')
 }
 
-export function PostSchedule({ctx,t,editor,filters,onChanged}:{ctx:Workspace;t:Translate;editor?:Editor;filters?:Record<string,string>;onChanged?:()=>void}){
+export function PostSchedule({ctx,t,editor,filters,onChanged,openErrors=false}:{openErrors?:boolean;ctx:Workspace;t:Translate;editor?:Editor;filters?:Record<string,string>;onChanged?:()=>void}){
   const alive=useAlive()
   const [open,setOpen]=useState(false),[busy,setBusy]=useState(false)
+  const [attention,setAttention]=useState(false)
   const [list,setList]=useState<List|null>(null),[after,setAfter]=useState<string>()
   const [editing,setEditing]=useState<Schedule|null>(null),[time,setTime]=useState('')
   const [zones,setZones]=useState<string[]|null>(null),[zone,setZone]=useState('')
@@ -75,10 +92,15 @@ export function PostSchedule({ctx,t,editor,filters,onChanged}:{ctx:Workspace;t:T
     setError('');setZoneSaved(false)
   }
 
-  async function load(cursor?:string){
+  useEffect(()=>{
+    if(openErrors){setOpen(true);void load(undefined,true)}
+  },[openErrors])
+
+  async function load(cursor?:string,errors=attention){
+    setAttention(errors)
     setBusy(true);setList(null);setAfter(cursor);setResult(null);setZones(null);setDraftSaved(false);edit()
     try{
-      const data=await request<List>(endpoint('list'),ctx,{content_id:editor?.content,after:cursor},live)
+      const data=await request<List>(endpoint('list'),ctx,{content_id:editor?.content,after:cursor,attention_only:errors||undefined},live)
       if(!live())return
       setList(data)
       if(editor)edit(data.items[0],data.time_zone)
@@ -159,7 +181,7 @@ export function PostSchedule({ctx,t,editor,filters,onChanged}:{ctx:Workspace;t:T
   return <>
     <button type="button" className={secondary} aria-haspopup="dialog" disabled={editor?.busy&&!retry} onClick={()=>{
       setOpen(true)
-      if(!retry)void load()
+      if(!retry)void load(undefined,false)
     }}><CalendarClock size={16} aria-hidden="true"/>{label}</button>
     {open&&<ReviewDialog title={label} wide={!editor} busy={busy} close={()=>setOpen(false)}>
       {result?<div role="status" className="space-y-3">
@@ -202,7 +224,11 @@ export function PostSchedule({ctx,t,editor,filters,onChanged}:{ctx:Workspace;t:T
           <button type="button" className="admin-text-link" disabled={blocked} onClick={()=>void chooseZone()}>{t('schedule_change_zone')}</button>
         </div>
         {zoneSaved&&<p role="status" className="admin-notice">{t('schedule_zone_saved')}</p>}
-        {!list.items.length&&<p className="admin-muted">{t('schedule_empty')}</p>}
+        {attention&&<div className="admin-editor-actions text-sm">
+          <strong>{t('inventory_attention')}</strong>
+          <button type="button" className="admin-text-link" disabled={blocked} onClick={()=>void load(undefined,false)}>{t('schedule_show_all')}</button>
+        </div>}
+        {!list.items.length&&<p className="admin-muted">{t(attention?'schedule_no_errors':'schedule_empty')}</p>}
         {list.items.map(item=><section className="space-y-2 border-t border-slate-200 pt-3" key={item.schedule_id}>
           <h3 className="break-words font-semibold">{ctx.can_read?<Link href={address(ctx,{view:'posts',...filters,content:item.content_id})} className="admin-text-link"><bdi>{item.title}</bdi></Link>:<bdi>{item.title}</bdi>}</h3>
           <ScheduleTime item={item} t={t} zone={list!.time_zone}/>

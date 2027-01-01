@@ -181,6 +181,23 @@ module.exports=async({client,request,site_id,page,connect})=>{
   const conditions=await publish('content_publish_review',content)
   const live=await publish('content_publish',{...content,conditions,operation_id:randomUUID()})
   assert.equal(live.state,'confirmed')
+  assert.equal(new URL(live.public_url).pathname,'/blog/hello')
+  const inspector=await connect('api',false,'content:read content:publish')
+  for(const [route,expected] of [['/hello','route_already_owned'],['/blog/hello',null]]){
+    const copy={...draft,route,content_id:randomUUID(),operation_id:randomUUID()}
+    const revision=(await publish('draft_save',{draft:copy})).receipt.revision_id
+    const input={content_id:copy.content_id,revision_id:revision,operation_id:randomUUID(),expected_schedule:null,
+      time_zone:'UTC',local_time:(new Date().getUTCFullYear()+1)+'-06-01T15:30'}
+    const job=await publish('schedule_save',input)
+    assert.equal(job.revision_warning,expected)
+    assert.equal(job.title,'')
+    assert.deepEqual(await publish('schedule_save',input),job)
+    const r=await request('schedule_list',{site_id:second.site_id,input:{schedule_id:job.schedule_id}},inspector)
+    assert.equal(r.status,200)
+    assert.equal((await r.json()).items[0].revision_warning,expected)
+    await publish('schedule_cancel',{content_id:copy.content_id,expected_schedule:job.schedule_id,operation_id:randomUUID()})
+  }
+  console.log('PASS: nested site canonical route collision and free prefixed route, save, list and replay')
   assert.equal(original(),before)
   console.log('PASS: first publication on nested public path with built-in Theme and separate authorization')
   console.log('PASS: Control enrollment on shared DB with private Media, lost committed response, reload, exact retry and unchanged sibling')

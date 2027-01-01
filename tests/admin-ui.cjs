@@ -569,7 +569,7 @@ async function run(browser){
     // Keep the keyboard on the non-destructive choice during inline confirmation.
     const expiry='2027-01-02T03:04:05Z'
     current={...props('settings',locale),scope:'control',target_kind:'control',editorial_context:null,
-      integration_settings:{enabled:true,clients:[]},connections:[{id:'one',client_id:'client',resource:management+'/mcp',
+      integration_settings:{enabled:true,clients:[],cimd_https:'disabled',file_https:'trusted'},connections:[{id:'one',client_id:'client',resource:management+'/mcp',
         scope:'content:read',expires_at:expiry,pending:false}]}
     await page.goto(management+'?view=settings')
     const disconnect=page.getByRole('button',{name:locale==='fa'?'قطع اتصال':'Disconnect',exact:true})
@@ -577,6 +577,10 @@ async function run(browser){
     const networkHelp=await page.locator('main').innerText()
     assert.match(networkHelp,locale==='fa'?/همهٔ سایت‌های فعال فعلی و آینده.*اتصال مستقیم سایت خاموش/:/discover all current and future active sites.*direct site connections are off/)
     assert.match(networkHelp,locale==='fa'?/فقط مدیران Control.*مجوزهای دلخواه شبکه/:/Only Control administrators.*choose and approve/)
+    assert.match(networkHelp,locale==='fa'?/نشانی‌های منتخب/:/Selected origins/)
+    await page.getByText(locale==='fa'?'راهنمای تنظیم اتصال':'How to set up a connection',{exact:true}).click()
+    await page.getByText('ACHRIX_FILE_HTTPS',{exact:true}).waitFor()
+    await page.getByText('ACHRIX_CIMD_HTTPS',{exact:true}).waitFor()
     await disconnect.press('Enter')
     await page.locator('main [role=alert]').waitFor()
     const cancel=page.getByRole('button',{name:locale==='fa'?'انصراف':'Cancel',exact:true})

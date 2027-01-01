@@ -692,7 +692,7 @@ operations! {
     }
     control {
         site_inventory(inventory::Query)->inventory::Listing,"inventory:read",Read,"Search and sort active sites and their shared Control groups. Use group_id to filter and site_id to request one observation.";
-        site_observation(inventory::Inspect)->insights::Observation,"inventory:read",Read,"Read current publication and work counts by active site_id. Set details=true for operational details. Missing observations are unknown.";
+        site_observation(inventory::Inspect)->insights::Observation,"inventory:read",Read,"Read active site publication, next scheduled time, zone and attention count. Use schedule_list with attention_only for errors. Set details=true for more.";
         site_group_save(inventory::Change)->inventory::Groups,"inventory:manage",Change,"Organize active sites in shared Control groups without changing access. For creation use a new id and null expected. Otherwise pass the exact observed group as expected. A null group deletes it.";
         site_availability_list(availability::List)->availability::Listing,"sites:availability",Read,"List active, disabled and interrupted sites for explicit availability changes. An unfinished change must be resumed in its original direction.";
         site_availability_review(availability::Review)->availability::Plan,"sites:availability",Read,"Review the site_id, desired enabled state, addresses, public delivery and schedule impact before confirmation.";
@@ -707,7 +707,7 @@ operations! {
         shared_identity_create(admin::CreateShared)->admin::Created,"accounts:manage",Create,"Create a shared identity without site membership or Control access. Retry with identical creation UUID and input.";
         control_session_policy(admin::ControlPolicy)->crate::sessions::IdlePolicy,"settings:manage",Read,"Read the installation default interactive session lifetime in minutes.";
         control_session_policy_set(admin::ControlSetPolicy)->admin::Updated,"settings:manage",Change,"Change or reset the network default lifetime, including current sessions on inheriting sites.";
-        control_connection_settings(remote::ControlSettings)->oauth::Settings,"connections:manage",Read,"Control connections. Read connection availability and registered clients.";
+        control_connection_settings(remote::ControlSettings)->oauth::Settings,"connections:manage",Read,"Read Control connection status, registered clients and host policies for CIMD and file intake.";
         control_connections_enable(remote::ControlEnable)->remote::Updated,"connections:manage",Change,"Control connections. Enable or disable connections. Disabling requires confirm=true and revokes existing grants.";
         control_client_register(remote::ControlRegister)->remote::Updated,"connections:manage",Change,"Control connections. Register a public client with exact callback URLs.";
         control_client_unregister(remote::ControlUnregister)->remote::Updated,"connections:manage",Change,"Control connections. Confirm removal of a registered client and its grants.";
@@ -749,7 +749,7 @@ operations! {
     publication_review(content_ops::Review)->publication::Review,"publication:manage",Read,"Review the whole pending batch, dependencies and recovery state. Inspect every pending page before applying.";
     publication_apply(content_ops::Batch)->publication::Applied,"publication:manage",Publish,"Activate all reviewed content, withdrawals, settings and Theme changes. Retry the identical batch, including operation UUID, to recover.";
     publication_receipt(content_ops::BatchStatus)->Receipt<publication::Applied>,"publication:manage",Read,"Inspect this connection’s batch operation by UUID, including prepared or terminal outcomes.";
-    connection_settings(remote::Settings)->oauth::Settings,"connections:manage",Read,"Site connections. Read connection availability and registered clients.";
+    connection_settings(remote::Settings)->oauth::Settings,"connections:manage",Read,"Read site connection status, registered clients and host policies for CIMD and file intake.";
     connections_enable(remote::Enable)->remote::Updated,"connections:manage",Change,"Site connections. Enable or disable connections. Disabling requires confirm=true and revokes existing grants.";
     client_register(remote::Register)->remote::Updated,"connections:manage",Change,"Site connections. Register a public client with exact callback URLs.";
     client_unregister(remote::Unregister)->remote::Updated,"connections:manage",Change,"Site connections. Confirm removal of a registered client and its grants.";
@@ -764,10 +764,10 @@ operations! {
     theme_export(assets::ThemeExport)->assets::Download,"theme:archive",Read,"Download an exact Theme revision and assets as a base64 ZIP. Omit revision_id for the built-in Theme.";
     theme_import(assets::ThemeImport)->themes::Saved,"theme:archive",Change,"Import a base64 Theme ZIP as an inactive revision. Use a fresh revision UUID and observed head. Repeat unchanged on retry.";
     theme_asset_download(assets::ThemeAssetDownload)->assets::Download,"theme:archive",Read,"Download one declared Theme asset by exact revision_id and path as base64.";
-    schedule_list(sched::List)->sched::Page,"content:read content:publish",Read,"List upcoming and unresolved posts, optionally by month YYYY-MM in the site zone, or query a schedule_id including terminal states.";
+    schedule_list(sched::List)->sched::Page,"content:read content:publish",Read,"List scheduled posts and current warnings. Filter by month in the site zone or attention_only for failures. Query a schedule_id for terminal results.";
     schedule_zones(sched::ZoneList)->sched::Zones,"content:publish",Read,"List supported time zones.";
     schedule_timezone(sched::SetZone)->sched::Zone,"content:publish",Change,"Set the site zone for future scheduling. Existing instants stay fixed.";
-    schedule_save(sched::Save)->sched::Schedule,"content:publish",Publish,"Schedule the saved head of a post once. Pass expected_schedule to replace an existing schedule. Retry with the same operation UUID.";
+    schedule_save(sched::Save)->sched::Schedule,"content:publish",Publish,"Schedule a saved post once. Check revision_warning and connection_warning. Warnings do not block scheduling. Use expected_schedule to replace. Retry with the same operation UUID.";
     schedule_cancel(sched::Cancel)->sched::Schedule,"content:publish",Change,"Cancel a pending schedule by its current ID.";
     schedule_publish_now(sched::PublishNow)->sched::Schedule,"content:publish",Publish,"Publish the scheduled revision immediately. Query schedule_list by schedule_id if processing.";
     content_list(List)->store::Page<store::Summary>,"content:read",Read,"List content by kind, filtering current titles, routes and body text in Persian or English, optionally by status.";

@@ -599,7 +599,7 @@ function ContentList({p,t}:RequestProps){
   return <section className="admin-card">
     <PageActions>
       {p.screen==='posts'&&ctx.can_publish&&ctx.can_read&&<button className={secondary} type="button" aria-expanded={calendar} onClick={()=>showCalendar(!calendar)}>{t('cal_view')}</button>}
-      {p.screen==='posts'&&ctx.can_publish&&<PostSchedule ctx={ctx} t={t} filters={filters} onChanged={()=>refreshCalendar(v=>v+1)}/>}
+      {p.screen==='posts'&&ctx.can_publish&&<PostSchedule ctx={ctx} t={t} openErrors={params.get('schedules')==='attention'} filters={filters} onChanged={()=>refreshCalendar(v=>v+1)}/>}
       {ctx.can_edit&&<Link className={primary} href={address(ctx,{view:p.screen,...filters,new:'1'})}><Plus size={17} aria-hidden="true"/>{t(contentForView(p.screen).create)}</Link>}</PageActions>
     {calendar&&p.screen==='posts'&&ctx.can_publish&&ctx.can_read&&<Suspense fallback={null}><ScheduleCalendar ctx={ctx} t={t} locale={p.locale} filters={filters} scheduleVersion={scheduleVersion}/></Suspense>}
     {ctx.can_read&&<form role="search" className="admin-filter" onSubmit={event=>{event.preventDefault();applyFilters(event.currentTarget)}}>

@@ -19,6 +19,16 @@ pub(crate) enum Purpose {
     File,
 }
 
+/// Expose only the operating mode, never hostnames, URLs or credentials.
+#[derive(Clone, Copy, PartialEq, Eq, serde::Serialize, schemars::JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum Mode {
+    Disabled,
+    Public,
+    Trusted,
+    Invalid,
+}
+
 struct Policy {
     origins: Destinations,
     max_bytes: u64,
@@ -78,9 +88,17 @@ impl Purpose {
         })
     }
 
+    pub(crate) fn mode(self) -> Mode {
+        match self.policy().map(|p| p.origins) {
+            Ok(Destinations::Disabled) => Mode::Disabled,
+            Ok(Destinations::Trusted(_)) => Mode::Trusted,
+            Ok(Destinations::Public) => Mode::Public,
+            Err(_) => Mode::Invalid,
+        }
+    }
+
     pub(crate) fn enabled(self) -> bool {
-        self.policy()
-            .is_ok_and(|policy| !matches!(policy.origins, Destinations::Disabled))
+        matches!(self.mode(), Mode::Trusted | Mode::Public)
     }
 }
 
