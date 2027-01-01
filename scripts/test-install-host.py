@@ -2545,6 +2545,185 @@ class RefreshActivationTests(unittest.TestCase):
         self.assertEqual(self.restarts, 1)
 
 
+class ConnectionPolicyTests(unittest.TestCase):
+    """Real config, operator record and process environment, modeled build and service manager."""
+
+    def setUp(self):
+        spec = importlib.util.spec_from_file_location("host", Path(__file__).with_name("host-lifecycle.py"))
+        self.host = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(self.host)
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        root = Path(temp.name)
+        self.mock(installer, "HOME", new=root)
+        self.path = root / "installation.json"
+        self.env = root / "config/runtime.env"
+        self.env.parent.mkdir()
+        state = {"port": 9911, "ingress": "external", "native_prepared": True}
+        self.mock(installer, "user_exists", side_effect=lambda account, path: path.exists())
+        self.mock(installer, "user_file", side_effect=lambda account, path, raw: self.host.write_atomic(path, raw))
+        self.mock(installer, "user_read", side_effect=lambda account, path: path.read_bytes())
+        installer.prepare_environment(state, None, self.path, self.env)
+        self.original = self.env.read_bytes()
+        self.install = self.host.Installation(root / "runtime")
+        self.install.root.mkdir()
+        self.install.config = {"environment": str(self.env)}
+        self.artifact = "a" * 64
+        self.status = dict(operation_lock="idle", artifact=self.artifact, backend_port=9911,
+                           running_exact_artifact=True, owned_loopback_listener=True)
+        self.mock(installer.source, "observe_runtime", return_value=(None, root / "scripts/helper", None, self.status))
+        self.mock(installer, "user_run", side_effect=self.dispatch)
+        self.mock(self.install, "active", return_value=self.artifact)
+        self.mock(self.install, "release")
+        self.mock(self.install, "maintenance_idle")
+        self.mock(self.install, "pid_matches", return_value=True)
+        self.mock(self.install, "listener_matches", return_value=True)
+        self.mock(self.install, "health")
+        self.mock(self.install, "owned_unit", side_effect=lambda: {"ActiveState": "active",
+                                                                  "MainPID": str(self.process.pid)})
+        self.restarts = self.mock(self.install, "start_owned", side_effect=self.start)
+        self.failures = 0
+        self.start()
+        self.output = StringIO()
+
+    def mock(self, obj, name, **kw):
+        handle = patch.object(obj, name, **kw)
+        self.addCleanup(handle.stop)
+        return handle.start()
+
+    def start(self, *args, **kwargs):
+        if self.failures:
+            self.failures -= 1
+            raise self.host.HostError("failed verification")
+        env = dict(line.split("=", 1) for line in self.env.read_text().splitlines())
+        self.process = subprocess.Popen([sys.executable, "-c", "import sys; sys.stdin.read()"],
+                                        stdin=subprocess.PIPE, env=env)
+        self.addCleanup(self.process.communicate)
+
+    def dispatch(self, account, argv, *, data, capture):
+        self.assertTrue(capture)
+        self.assertNotIn(b"APP_KEY", data)
+        self.assertNotIn("https://", str(argv))
+        if argv[1] == "achrix:check-connections":
+            if b"/bad" in data:
+                raise installer.InstallError("invalid")
+            return data
+        self.assertEqual(argv[-3:], ["connection-policy", "--artifact", self.artifact])
+        with self.install.locked():
+            try:
+                self.install.connection_policy(self.artifact, json.loads(data))
+            except self.host.HostError as exc:
+                raise installer.InstallError(str(exc)) from None
+
+    def change(self, *entries):
+        with redirect_stdout(self.output), patch("builtins.input", side_effect=entries):
+            installer.setup_connections(json.loads(self.path.read_text()), self.path)
+
+    def test_independent_modes_reentry_and_credentials(self):
+        self.change("https://client.example,https://[::1]:8443", "", "yes")
+        self.change("", "public", "yes")
+        self.change("", "")
+        self.assertEqual(self.restarts.call_count, 2)
+        raw = self.env.read_bytes()
+        base, values = installer.source.split_connection_environment(raw)
+        self.assertEqual(values, {"cimd_https": "https://client.example,https://[::1]:8443", "file_https": "public"})
+        self.assertEqual(base, installer.source.split_connection_environment(self.original)[0])
+        self.assertEqual(stat.S_IMODE(self.env.stat().st_mode), 0o600)
+        installer.prepare_environment(json.loads(self.path.read_text()), None, self.path, self.env)
+        self.assertEqual(raw, self.env.read_bytes())
+        self.change("off", "off", "yes")
+        self.assertEqual(self.original, self.env.read_bytes())
+        self.assertNotIn("APP_KEY", self.output.getvalue() + self.path.read_text())
+
+    def test_operator_menu_cancel_and_apply(self):
+        with patch.object(installer.os, "geteuid", return_value=1234), self.assertRaisesRegex(
+                installer.InstallError, "authorized root operator"):
+            installer.operator_menu()
+        self.mock(installer.os, "geteuid", return_value=0)
+        self.mock(installer, "state_lock").return_value.__enter__.return_value = self.path
+        self.mock(installer, "read_state", side_effect=lambda path: json.loads(path.read_text()))
+        self.mock(installer, "complete_operator")
+        self.mock(installer.source, "host_target", return_value="x86_64")
+        self.status["service_state"] = "active"
+        selection = installer.source.Selection(
+            "development", "fixture", 1, 2, "achrix-0.1.0-bbbbbbbbbbbb-x86_64-release.tar.gz",
+            "x86_64", "0.1.0", "b" * 40, self.artifact, 123)
+        state = json.loads(self.path.read_text())
+        state.update(installation=str(installer.uuid.uuid4()), operator={}, selection=selection.record(),
+                     management_url="https://manage.example.org")
+        installer.atomic_json(self.path, state)
+        with redirect_stdout(self.output), patch("builtins.input", side_effect=[
+                "6", ":cancel", "6", "public", "", "yes", "0"]):
+            installer.operator_menu()
+        self.assertIn("6. Connection policies (HTTPS)", self.output.getvalue())
+        self.assertIn("Cancelled.", self.output.getvalue())
+        self.restarts.assert_called_once()
+        self.assertEqual(installer.source.split_connection_environment(self.env.read_bytes())[1],
+                         {"cimd_https": "public", "file_https": "off"})
+
+    def test_invalid_retry_decline_cancel_and_untrusted_response(self):
+        original = self.path.read_bytes()
+        self.change("https://client.example/bad", "", "public", "", "n")
+        self.assertIn("Could not validate", self.output.getvalue())
+        with self.assertRaises(installer.InstallCancelled):
+            self.change("public", ":cancel")
+        with self.assertRaisesRegex(ValueError, "Invalid HTTPS policy"):
+            self.change("https://client.example\nAPP_DEBUG=true", "off")
+        self.assertEqual(original, self.path.read_bytes())
+        self.assertEqual(self.original, self.env.read_bytes())
+        self.restarts.assert_not_called()
+
+    def test_healthy_process_with_stale_environment_triggers_rollback(self):
+        self.restarts.side_effect = [None, None]
+        self.change("public", "", "yes")
+        self.assertEqual(self.restarts.call_count, 2)
+        self.assertEqual(self.original, self.env.read_bytes())
+        self.assertIn("restored and verified", self.output.getvalue())
+
+    def test_restart_failure_restores_and_rechecks(self):
+        self.failures = 1
+        self.change("public", "", "yes")
+        self.assertEqual(self.restarts.call_count, 2)
+        self.assertEqual(self.original, self.env.read_bytes())
+        self.assertNotIn("pending_connections", json.loads(self.path.read_text()))
+        self.assertIn("restored and verified", self.output.getvalue())
+
+    def test_unconfirmed_rollback_and_retry(self):
+        self.failures = 2
+        with self.assertRaisesRegex(installer.InstallError, "Recovery not confirmed"):
+            self.change("", "public", "yes")
+        self.assertIn("pending_connections", json.loads(self.path.read_text()))
+        self.change("n")
+        self.change("yes")
+        self.assertEqual(self.restarts.call_count, 2)
+        self.install.health.assert_called_once()
+        self.assertNotIn("pending_connections", json.loads(self.path.read_text()))
+        self.assertEqual(self.original, self.env.read_bytes())
+
+    def test_interruption_between_verified_restart_and_operator_commit(self):
+        save = installer.atomic_json
+        def interrupted(path, state):
+            if "pending_connections" not in state:
+                raise OSError("interrupted")
+            save(path, state)
+        with patch.object(installer, "atomic_json", side_effect=interrupted), self.assertRaises(OSError):
+            self.change("", "public", "yes")
+        self.assertNotEqual(self.original, self.env.read_bytes())
+        self.change("yes")
+        self.assertEqual(self.original, self.env.read_bytes())
+        self.assertEqual(self.restarts.call_count, 2)
+
+    def test_protected_environment_and_busy_service(self):
+        self.status["operation_lock"] = "busy"
+        with self.assertRaisesRegex(installer.InstallError, "pending operations"):
+            self.change()
+        self.status["operation_lock"] = "idle"
+        self.env.write_bytes(self.original + b"ACHRIX_CIMD_HTTPS=public\n")
+        with self.assertRaisesRegex(installer.InstallError, "environment changed"):
+            self.change()
+        self.restarts.assert_not_called()
+
+
 class DomainSetupTests(unittest.TestCase):
     """Run the operator transaction with disposable state and no host privileges."""
     def setUp(self):

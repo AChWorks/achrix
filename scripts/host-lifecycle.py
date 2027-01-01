@@ -74,12 +74,14 @@ def native_scratch(root):
     return tuple(root / name for name in terminal.native_scratch_names(meta))
 
 
-def write_atomic(path, data):
+def write_atomic(path, data, *, lock_root=None):
     # All installation writes run under the native lock, including receipt
     # writes in nested release slots. Never leave temporary files in a slot.
     root = path.parents[2] if path.name == "receipt.json" and path.parent.parent.name == "releases" else path.parent
-    if os.path.lexists(root / ".host.lock"):
-        temp, _ = native_scratch(root)
+    if lock_root is not None or os.path.lexists(root / ".host.lock"):
+        temp, _ = native_scratch(lock_root or root)
+        if lock_root is not None:
+            temp = path.parent / temp.name
         if os.path.lexists(temp):
             meta = temp.lstat()
             require(stat.S_ISREG(meta.st_mode) and meta.st_uid == os.getuid()
@@ -1559,6 +1561,51 @@ class Installation:
                 "Native status differs from selected installation/build")
         return result
 
+    def connection_policy(self, artifact, request):
+        """Change only the reviewed managed suffix under the native lifecycle lock."""
+        require(not os.path.lexists(self.pending) and not self.pending_activation()
+                and self.active() == exact_digest(artifact), "Expected the reviewed active installation")
+        self.maintenance_idle()
+        self.release(artifact)
+        live = private_file(self.environment)
+        owned_dir(live.parent)
+        require(live == live.resolve(strict=True) == Path(request["environment"]) and live.stat().st_nlink == 1,
+                "Expected the protected managed environment")
+        raw = live.read_bytes()
+        revision = hashlib.sha256(raw).hexdigest()
+        before, after = exact_digest(request["before"]), exact_digest(request["after"])
+        restore = request["restore"] is True
+        require(before != after and (revision == before or restore and revision == after),
+                "Protected environment changed since review")
+        base, _ = terminal.split_connection_environment(raw)
+        values = request["values"]
+        proposed = terminal.connection_environment(base, values)
+        require(hashlib.sha256(proposed).hexdigest() == after, "Expected only the reviewed HTTPS settings")
+
+        def running_with_settings():
+            state = self.owned_unit()
+            if state["ActiveState"] != "active" or not self.listener_matches(state, artifact):
+                return False
+            entries = (Path("/proc") / state["MainPID"] / "environ").read_bytes().split(b"\0")
+            return all(f"{name}={values[key]}".encode() in entries
+                       for key, name in terminal.CONNECTION_KEYS.items())
+
+        state = self.owned_unit()
+        require((state["ActiveState"] == "active" and self.pid_matches(state, artifact))
+                or (restore and state["ActiveState"] in ("failed", "inactive", "activating")
+                    and state.get("MainPID", "0") == "0"),
+                "Expected the owned service or an interrupted policy restart")
+        require(self.active() == artifact and sha(private_file(live)) == revision,
+                "Installation changed before the policy restart")
+        if revision != after or os.path.lexists(live.parent / native_scratch(self.root)[0].name):
+            write_atomic(live, proposed, lock_root=self.root)
+        if restore and revision == after and running_with_settings():
+            self.health(artifact, 30)
+        else:
+            self.start_owned(artifact, 30, restart=True)
+        require(self.active() == artifact and sha(private_file(live)) == after and running_with_settings(),
+                "Could not verify the live HTTPS policies after restart")
+
     def restart(self, timeout):
         require(not self.pending.exists() and not self.pending_activation(),
                 "A transition is pending; resume it instead of restarting")
@@ -2547,6 +2594,8 @@ def main():
     move_mode.add_argument("--plan", action="store_true")
     move_mode.add_argument("--yes", action="store_true")
     sub.add_parser("stop")
+    policy = sub.add_parser("connection-policy", help="apply the operator-reviewed HTTPS policies")
+    policy.add_argument("--artifact", required=True)
     restart = sub.add_parser("restart")
     restart.add_argument("--health-timeout", type=float, default=30)
     admin = sub.add_parser("domain-admin", allow_abbrev=False)
@@ -2651,6 +2700,8 @@ def main():
             elif args.command == "move-placement":
                 install.move_placement(args.site, args.operation_id, args.target_pool,
                                        args.target_media_pool, args.yes, args.expected_review)
+            elif args.command == "connection-policy":
+                install.connection_policy(args.artifact, json.load(sys.stdin.buffer))
             elif args.command == "restart":
                 install.restart(args.health_timeout)
             elif args.command == "stop":
