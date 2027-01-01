@@ -1,12 +1,13 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: MPL-2.0
-"""Render a reviewed single-site direct HTTPS profile, without host effects.
+"""Render a reviewed direct HTTPS profile, without host effects.
 
 Use the exact native binding preview, matching publication adapter, existing
 TLS material and observed listen addresses. This does not enroll a live Nginx
 master, provision certificates, or activate a shared host configuration.
 """
 import argparse
+from contextlib import ExitStack
 import errno
 import fcntl
 from html.parser import HTMLParser
@@ -144,8 +145,28 @@ def gzip_static_available(nginx, *, runner=subprocess.run):
     return False
 
 
+def site_groups(bindings, publication, extra_sites=()):
+    """Keep each direct site's hostnames, routes and publication tree together."""
+    sites, hosts, roots = [], set(), set()
+    for claims, root in ((bindings, publication), *extra_sites):
+        groups = binding_groups(claims)
+        names = {host.rstrip('.') for host, _ in groups}
+        require(hosts.isdisjoint(names), "Another direct site already owns this hostname")
+        root = Path(root)
+        require(root not in roots, "Direct sites need distinct publication roots")
+        hosts.update(names)
+        roots.add(root)
+        sites.append((groups, root))
+    # The sites share listen addresses. Never mix plain and TLS traffic on
+    # :80 or silently drop an existing site's redirect when adding a domain.
+    if any(port == 80 for groups, _ in sites for _, port in groups):
+        require(not any(redirect_hosts(groups) for groups, _ in sites),
+                "A direct TLS listener on port 80 conflicts with an HTTP redirect")
+    return sites
+
+
 def render(bindings, backend_port, publication, profile, certificates, listen_addresses,
-           *, gzip_static=False):
+           *, gzip_static=False, extra_sites=()):
     """Return an http-context include; all inputs are explicit reviewed data.
 
     Native registration still owns the binding claims. Longer, segment-bound
@@ -156,7 +177,15 @@ def render(bindings, backend_port, publication, profile, certificates, listen_ad
             "Select a valid native loopback service port")
     addresses = tuple(dict.fromkeys(str(ipaddress.ip_address(a)) for a in listen_addresses))
     require(addresses, "Select observed ingress listen addresses")
-    groups = binding_groups(bindings)
+    profile = Path(profile)
+    result = [f'js_import achrix from {path_literal(profile / "publication.js")};']
+    for groups, root in site_groups(bindings, publication, extra_sites):
+        result.extend(site_servers(groups, root, backend_port, profile, certificates, addresses, gzip_static))
+        result.extend(http_redirects(groups, addresses))
+    return '\n\n'.join(result) + '\n'
+
+
+def site_servers(groups, publication, backend_port, profile, certificates, addresses, gzip_static):
     public = f'''        set $achrix_publication_root {path_literal(publication)};
         add_header Cache-Control "no-cache" always;
         add_header X-Content-Type-Options nosniff always;
@@ -170,8 +199,6 @@ def render(bindings, backend_port, publication, profile, certificates, listen_ad
         proxy_set_header X-Forwarded-For $remote_addr;
         proxy_request_buffering on;
         client_max_body_size 0;'''
-    profile = Path(profile)
-    result = [f'js_import achrix from {path_literal(profile / "publication.js")};']
     for (host, port), group in sorted(groups.items()):
         require(host in certificates, "No reviewed certificate material for selected origin")
         certificate, key = certificates[host]
@@ -219,9 +246,7 @@ def render(bindings, backend_port, publication, profile, certificates, listen_ad
         if '/' not in group.values():
             lines.append('    location / { return 404; }')
         lines.append('}')
-        result.append('\n'.join(lines))
-    result.extend(http_redirects(groups, addresses))
-    return '\n\n'.join(result) + '\n'
+        yield '\n'.join(lines)
 
 
 def resolve_origin(host, port, expected=(), *, resolver=socket.getaddrinfo):
@@ -414,15 +439,29 @@ def acquire_reader_lease(publication):
         raise
 
 
+def publication_roots(publication):
+    roots = publication if isinstance(publication, (list, tuple)) else (publication,)
+    require(roots and all(Path(root).is_absolute() for root in roots),
+            "Use absolute publication roots")
+    return roots
+
+
 def reader_start(publication, argv):
-    """Exec the native service with the shared lease inherited by its workers."""
+    """Acquire every serving lease before starting the master and workers."""
     require(argv and Path(argv[0]).is_absolute(), "Use the observed native executable")
-    fd = acquire_reader_lease(publication)
-    try:
-        os.set_inheritable(fd, True)
+    with ExitStack() as leases:
+        for root in publication_roots(publication):
+            fd = acquire_reader_lease(root)
+            leases.callback(os.close, fd)
+            os.set_inheritable(fd, True)
         os.execv(argv[0], argv)
-    finally:
-        os.close(fd)
+
+
+def reader_arguments(publication, launcher):
+    first, *others = publication_roots(publication)
+    return ["-I", str(launcher), "reader-start",
+            *(arg for root in others for arg in ("--also-publication", str(root))),
+            str(first), "--"]
 
 
 def systemd_reader_command(argv, publication, launcher, python=None):
@@ -437,9 +476,9 @@ def systemd_reader_command(argv, publication, launcher, python=None):
             all(isinstance(value, str) and
                 not any(ord(c) < 32 or ord(c) == 127 for c in value) for value in argv),
             "Cannot represent the observed native service command")
-    require(all(Path(value).is_absolute() for value in (argv[0], python, launcher, publication)),
+    require(all(Path(value).is_absolute() for value in (argv[0], python, launcher)),
             "Use exact observed executable, launcher and publication paths")
-    return [str(python), "-I", str(launcher), "reader-start", str(publication), "--", *argv]
+    return [str(python), *reader_arguments(publication, launcher), *argv]
 
 
 def systemd_reader_override(argv, publication, launcher, python=None):
@@ -458,7 +497,7 @@ def systemd_reader_override(argv, publication, launcher, python=None):
     # ExecStartEx contains the original parsed argv, including any native
     # environment expansion. Only new prefix arguments are literal data.
     return "[Service]\nExecStart=\nExecStart=" + " ".join(
-        word(value, index < 6) for index, value in enumerate(command)) + "\n"
+        word(value, index < len(command) - len(argv)) for index, value in enumerate(command)) + "\n"
 
 
 def unit_start_observation(unit, *, runner=subprocess.run):
@@ -506,9 +545,10 @@ def native_nginx_argv(argv, publication=None, launcher=None):
     Custom wrappers remain operator-managed until their behavior is reviewed.
     """
     args = list(argv)
-    if (launcher is not None and publication is not None and len(args) > 6
-            and args[1:6] == ["-I", str(launcher), "reader-start", str(publication), "--"]):
-        args = args[6:]
+    if launcher is not None and publication is not None:
+        prefix = reader_arguments(publication, launcher)
+        if args[1:1 + len(prefix)] == prefix:
+            args = args[1 + len(prefix):]
     require(args and Path(args[0]).is_absolute() and Path(args[0]).name == "nginx",
             "Selected service does not expose an ordinary native Nginx start command")
     index = 1
@@ -573,25 +613,47 @@ def nginx_directives(files, filename, base, owned, visited):
         words = []
 
 
-def http_listener_conflicts(dump, owned=None, main=None):
-    """Report only socket facts, never sibling config text or certificate paths."""
+def dump_directives(dump, main=None, owned=None):
+    """Walk only the already checked -T snapshot, following its nested includes."""
     sections = re.split(rb"(?m)^# configuration file (/[^\n]+):\n", dump)
     files = {os.path.normpath(os.fsdecode(path)): os.fsdecode(body)
              for path, body in zip(sections[1::2], sections[2::2])}
     if not files:
-        return {}
+        return
     # -g can preload configuration files before the main configuration.
     # Resolve all relative includes against the native configuration prefix.
     base = Path(main or next(iter(files))).parent
-    def directives():
-        visited = set()
-        for filename in files:
-            if filename not in visited:
-                yield from nginx_directives(files, filename, base, str(owned), visited)
+    visited = set()
+    for filename in files:
+        if filename not in visited:
+            yield from nginx_directives(files, filename, base, str(owned), visited)
 
+
+def http_host_claimed(dump, host, main):
+    """Check exact HTTP names, including the apex of Nginx's .example shortcut.
+
+    Include the installation's own servers too. This preflight is for a new
+    hostname, before requesting a certificate or adding the new virtual host.
+    """
+    host = host.lower().rstrip(".")
+    stack = []
+    for fields, mark in dump_directives(dump, main):
+        if mark == "{":
+            stack.append(fields[0] if fields else "")
+        elif mark == "}":
+            if stack:
+                stack.pop()
+        elif stack == ["http", "server"] and fields[:1] == ["server_name"]:
+            if any(name.lower().rstrip(".") in (host, "." + host) for name in fields[1:]):
+                return True
+    return False
+
+
+def http_listener_conflicts(dump, owned=None, main=None):
+    """Report only socket facts, never sibling config text or certificate paths."""
     stack, wildcard, defaults, conflicts = [], set(), set(), {}
     has_listen = False
-    for fields, mark in directives():
+    for fields, mark in dump_directives(dump, main, owned):
         if mark == "{":
             stack.append(fields[0] if fields else "")
             if stack == ["http", "server"]:
@@ -661,12 +723,14 @@ def native_dump(dump):
     return b"".join(parts)
 
 
-def checked_service_configuration(argv, include=None, *, runner=subprocess.run, parse_dump=native_dump):
+def checked_service_configuration(argv, include=None, *, new_host=None, runner=subprocess.run, parse_dump=native_dump):
     """Check the full observed native configuration and the exact include.
 
     The complete nginx -T output stays local; unrelated vhosts can contain
     private values. Syntax success or an include on disk is not activation.
+    A host claim observation requires shared_configuration_verified.
     """
+    claim = {} if new_host is None else {"host_claimed": False}
     argv = native_nginx_argv(argv)
     try:
         # Keep native syntax diagnostics so the root is available even with -g includes.
@@ -679,14 +743,14 @@ def checked_service_configuration(argv, include=None, *, runner=subprocess.run, 
                     flags.append(next(options))
         result = runner([*flags, "-T"], capture_output=True, check=False)
     except OSError:
-        return {"state": "check-unavailable", "include_loaded": False,
+        return {**claim, "state": "check-unavailable", "include_loaded": False,
                 "shared_configuration_verified": False, "activation_verified": False}
     observation = configuration_observation(result)
     if observation["state"] == "candidate-config-verified":
         try:
             result.stdout = parse_dump(result.stdout)
         except (OSError, ValueError):
-            return {**observation, "state": "configuration-changed", "include_loaded": False,
+            return {**claim, **observation, "state": "configuration-changed", "include_loaded": False,
                     "activation_verified": False}
     main = next((os.fsdecode(line[len(b"# configuration file "):-1])
                  for line in (result.stdout or b"").splitlines()
@@ -702,7 +766,10 @@ def checked_service_configuration(argv, include=None, *, runner=subprocess.run, 
         if not loaded and observation["state"] == "candidate-config-verified":
             observation["state"] = "candidate-include-not-loaded"
     verified = observation["state"] == "candidate-config-verified" and loaded is not False
-    return {**observation, "http_conflicts": http_listener_conflicts(result.stdout or b"", include, main) if verified else {},
+    if verified and new_host is not None:
+        claim["host_claimed"] = http_host_claimed(result.stdout or b"", new_host, main)
+    return {**claim, **observation,
+            "http_conflicts": http_listener_conflicts(result.stdout or b"", include, main) if verified else {},
             "main_config": main, "include_loaded": loaded, "shared_configuration_verified": verified,
             "activation_verified": False}
 
@@ -771,16 +838,21 @@ def service_reader_observation(publication, unit, *, snapshot=unit_process_snaps
     if before is None:
         return {"state": "service-inventory-unverified", "unit": unit,
                 "complete_inventory_verified": False}
-    readers = observe(publication, before["processes"])
+    roots = publication_roots(publication)
+    observations = [observe(root, before["processes"]) for root in roots]
+    readers = observations[0] if len(roots) == 1 else {"publications": observations}
     after = snapshot(unit)
     if before != after:
         return {**readers, "state": "service-inventory-changed", "unit": unit,
                 "complete_inventory_verified": False}
-    verified = readers["state"] == "selected-readers-observed"
+    verified = all(result["state"] == "selected-readers-observed" for result in observations)
     if verified:
         try:
-            root = Path(publication).stat()
-            verified = readers["root"] == {"device": root.st_dev, "inode": root.st_ino}
+            for path, result in zip(roots, observations):
+                root = Path(path).lstat()
+                if result["root"] != {"device": root.st_dev, "inode": root.st_ino}:
+                    verified = False
+                    break
         except OSError:
             verified = False
     return {**readers, "state": "unit-readers-observed" if verified else "reader-enrollment-unverified",
@@ -1079,14 +1151,16 @@ def main():
     probe.add_argument("url")
     public = commands.add_parser("probe-publication", help="observe the public adapter response, not content identity")
     public.add_argument("url")
-    start = commands.add_parser("reader-start", help="start the selected native serving process with its shared directory lease")
+    start = commands.add_parser("reader-start", help="start the selected native serving process with shared directory leases")
+    start.add_argument("--also-publication", type=Path, action="append", default=[],
+                       help="additional served publication root to lease (repeat before the primary root)")
     start.add_argument("publication", type=Path)
     start.add_argument("argv", nargs=argparse.REMAINDER)
     args = parser.parse_args()
     try:
         if args.command == "reader-start":
             argv = args.argv[1:] if args.argv[:1] == ["--"] else args.argv
-            reader_start(args.publication, argv)
+            reader_start([args.publication, *args.also_publication], argv)
             return
         if args.command == "plan":
             result = plan(json.loads(args.bindings.read_text()), args.backend_port,
