@@ -32,7 +32,7 @@ SQL
     rm -rf -- "$work"
 }
 trap cleanup EXIT
-scopes=(kind_control kind_site control a b guided_control guided_site guided_resume unowned_target placement_control placement_a placement_b mixed_control mixed_shared mixed_dedicated mixed_rebound mixed_move_dedicated mixed_move_shared mixed_fourth mixed_combined)
+scopes=(domains_control domains_site kind_control kind_site control a b guided_control guided_site guided_resume unowned_target placement_control placement_a placement_b mixed_control mixed_shared mixed_dedicated mixed_rebound mixed_move_dedicated mixed_move_shared mixed_fourth mixed_combined)
 if [[ -n "${ACHRIX_TEST_HOST_ARTIFACT:-}" ]]; then scopes+=(host_control host_site); fi
 if [[ "${ACHRIX_TEST_CAPTURE:-}" = 1 ]]; then scopes+=(mixed_copy_control mixed_copy_site); fi
 if [[ "${ACHRIX_TEST_EVOLUTION:-}" = 1 ]]; then
@@ -54,7 +54,7 @@ SQL
 done
 # Actual product site operations use independent limited logins; the
 # disposable owner remains available solely for lifecycle and assertions.
-runtime_scopes=(kind_site a b guided_site guided_resume placement_a placement_b unowned_target mixed_shared mixed_dedicated mixed_rebound mixed_move_dedicated mixed_move_shared mixed_fourth mixed_combined)
+runtime_scopes=(domains_site kind_site a b guided_site guided_resume placement_a placement_b unowned_target mixed_shared mixed_dedicated mixed_rebound mixed_move_dedicated mixed_move_shared mixed_fourth mixed_combined)
 if [[ -n "${ACHRIX_TEST_HOST_ARTIFACT:-}" ]]; then runtime_scopes+=(host_site); fi
 if [[ "${ACHRIX_TEST_CAPTURE:-}" = 1 ]]; then runtime_scopes+=(mixed_copy_site); fi
 if [[ "${ACHRIX_TEST_EVOLUTION:-}" = 1 ]]; then runtime_scopes+=(fresh_site); fi
@@ -88,6 +88,8 @@ data={'installation_id':e['CONTROL_ID'],'control_database_url':url('control'),'c
 add_site(data,e['SITE_A'],'a','a','publication-a')
 add_site(data,e['SITE_B'],'b','b','publication-b')
 (root/'topology.json').write_text(json.dumps(data))
+(root/'domains.json').write_text(json.dumps({'control': url('domains_control'), 'site': url('domains_site'),
+                                             'site_runtime': runtime_url('domains_site')}))
 unbound=json.loads(json.dumps(data)); unbound['sites']=[]
 (root/'unbound.json').write_text(json.dumps(unbound))
 # Runtime selection must fail before any site schema effect.
@@ -296,6 +298,7 @@ if [[ "${ACHRIX_TEST_HTTPS:-}" = connections ]]; then
     bash scripts/check-management-https.sh "$app"
     exit 0
 fi
+python3 -B tests/support/managed_domain.py "$app" "$work/domains.json"
 ACHRIX_TOPOLOGY_FILE="$work/kind.json" KIND_NATIVE="$app" BCRYPT_ROUNDS=4 cargo test --locked --lib postgres_third_kind -- --ignored --nocapture
 python3 tests/support/dedicated_placement.py "$app"
 

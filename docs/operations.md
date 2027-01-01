@@ -388,7 +388,20 @@ A busy site can be retried when its current operation finishes. Control records 
 
 #### Add a site from Control
 
-Open **Control → Sites → Add site**. Enter the full public URL, check or edit the suggested management URL, then choose the prepared data and Media placement. Ordinary sites can use domains or nested paths. An optional executable Theme preview needs a dedicated origin and the existing isolation checks. **Review site** shows the canonical addresses, site and storage identities and whether a publication destination is configured. Check those values before **Register site**.
+**New domain on managed Direct HTTPS**
+
+On a completed installation with the domain-capable operator and application, open **Control → Sites → Add site → Set up a new domain** and copy the command. If you have only a site login, start directly on the server. As the server administrator run `achrix --add-site blog.example.org` in an interactive terminal, or choose **Add an HTTPS site** in `achrix`. The panel formats a domain name locally. It cannot run privileged commands.
+
+1. Check the DNS answers. At your DNS provider, point A and any AAAA records to the public addresses serving this host. The original site's answers are hints, especially with a CDN or NAT. The installer never changes DNS. Resolve incorrect records and make HTTP and HTTPS reachable before continuing.
+2. For the first expansion, separately confirm a Control path on the original management origin (default `/control`). If an existing route conflicts, choose another path when retrying. Keep the existing site login. The terminal will guide you through creating a separate Control administrator. Existing accounts and AI grants are unchanged. Existing network-wide grants include new active sites.
+3. Review the new website, its `/management` address, separate directories and shared database and Media pools. Reuse a verified certificate or confirm obtaining one with Certbot's Nginx plugin. Review any package and Certbot prompts. Application and Nginx restarts can briefly affect other sites.
+4. Check the HTTPS results for the site, management and Control. Sign in to Control and refresh **Sites**. An unpublished site can return 404. Publish content separately.
+
+After interruption, repeat the same command. Resolve the reported DNS, certificate, placement or service problem first. Keep the protected state and active build intact. The operator resumes the same identity, can restore the previous Nginx configuration after failed activation, and verifies an already configured domain without registering it again. A restored proxy does not undo site registration. Finish this operation before another host change. For external ingress, paths or separate management origins, use prepared storage.
+
+**Prepared storage**
+
+Open **Control → Sites → Add site** and use the prepared storage option. Enter the full public URL, check or edit the suggested management URL, then choose the prepared data and Media placement. Ordinary sites can use domains or nested paths. An optional executable Theme preview needs a dedicated origin and the existing isolation checks. **Review site** shows the canonical addresses, site and storage identities and whether a publication destination is configured. Check those values before **Register site**.
 
 The host prepares a unique site UUID and non-overlapping private and optional publication roots in the protected topology, with an initialized data pool and the chosen private or external Media placement. After the service loads that topology, unregistered entries are candidates by default. The host may set `reserved_for_restore: true` on any destination held for recovery. Managed restore tasks and pending restore transitions automatically reserve their destinations. A site can use a shared pool without sharing its credentials or membership. Review verifies the selected physical database, placement, roots, binding ownership and preview profile. An unavailable target can be repaired on the host and reviewed again. No new database login, certificate, DNS record, proxy rule, administrator account or publication is created by this workflow. Host changes require separate operator review. Confirm actual management and public ingress independently.
 

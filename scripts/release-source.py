@@ -856,7 +856,7 @@ def protected_component_hashes(directory, inventory):
 
 def pending_ingress_refresh(state):
     record = state.get("direct_activation", {})
-    return record if record.get("previous") is not None else None
+    return record if record.get("previous") is not None and not state.get("pending_domain") else None
 
 
 def retained_profile(state, record):
@@ -1426,13 +1426,14 @@ def recover_operator(github, channel, tag, target):
         return {"state": "operator-recovered", "installation": state["installation"]}
 
 
-def run_operator(state, *, purge=False, timeout=DEFAULT_NETWORK_TIMEOUT, channel=None, tag=None):
+def run_operator(state, *, purge=False, domain=None, timeout=DEFAULT_NETWORK_TIMEOUT, channel=None, tag=None):
     """Check all privileged imports before starting the retained coordinator."""
     require(os.geteuid() == 0, "AChrix management requires an authorized root operator")
     require(state and "operator" in state, "No retained AChrix operator installation")
     selection = selection_record(state["selection"])
     require(selection.target == host_target(), "Retained installation target differs from this host")
     if "purge" in state:
+        require(domain is None, "Full uninstall pending. Reopen achrix --purge.")
         if state["purge"]["phase"] == "recovery":
             return resume_retirement(state)
         purge = True
@@ -1440,6 +1441,9 @@ def run_operator(state, *, purge=False, timeout=DEFAULT_NETWORK_TIMEOUT, channel
     require(protected_component_hashes(tools, INSTALLER_TOOLS) == state["operator"]["tools"],
             "Retained installer tools changed; inspect the protected installation")
     options = ["--purge" if purge else "--operator", "--timeout", str(timeout)]
+    if domain is not None:
+        require(not purge, "Choose one host task")
+        options = ["--add-site=" + domain]
     # Only an explicitly reviewed ingress refresh may need an active release
     # locator. This never selects the coordinator or changes first-use identity.
     if tag is not None and not purge:
@@ -1451,7 +1455,9 @@ def run_operator(state, *, purge=False, timeout=DEFAULT_NETWORK_TIMEOUT, channel
 
 def installed_main():
     parser = argparse.ArgumentParser(description="Manage the retained AChrix installation", allow_abbrev=False)
-    parser.add_argument("--purge", action="store_true", help="review full uninstall for confirmation")
+    actions = parser.add_mutually_exclusive_group()
+    actions.add_argument("--purge", action="store_true", help="review full uninstall for confirmation")
+    actions.add_argument("--add-site", metavar="DOMAIN", help="review a new managed HTTPS domain")
     args = parser.parse_args()
     try:
         require(os.geteuid() == 0, "AChrix management requires an authorized root operator")
@@ -1462,7 +1468,7 @@ def installed_main():
         with path.open("rb") as stream:
             require(hashlib.file_digest(stream, "sha256").hexdigest() == state["operator"]["launcher"],
                     "Installed command differs from retained installation")
-        run_operator(state, purge=args.purge)
+        run_operator(state, purge=args.purge, domain=args.add_site)
     except (OSError, ValueError, KeyError, TypeError) as exc:
         raise SystemExit(f"AChrix: {diagnostic(exc)}") from None
 

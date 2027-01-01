@@ -65,7 +65,46 @@ function Placement({target,t}:{target:Target; t:Translate}){
   </>
 }
 
+// Only a canonical DNS hostname can become part of a terminal command.
+// Subpaths, custom ports and separate management URLs use a prepared target.
+function hostName(value:string){
+  const name=value.trim().replace(/^https:\/\//i,'').replace(/\/$/,'').replace(/\.$/,'')
+  if(!name||/[\s\\/?#@%:\u0000-\u001f\u007f]/u.test(name))return ''
+  try{
+    const host=new URL('https://'+name).hostname
+    if(host.length>253||!host.includes('.')||/^[\d.]+$/.test(host))return ''
+    return host.split('.').every(label=>/^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/.test(label))?host:''
+  }catch{return ''}
+}
+
+function DomainSetup({t}:{t:Translate}){
+  const [value,setValue]=useState('')
+  const [copied,setCopied]=useState('')
+  const host=hostName(value)
+  const command=host?'achrix --add-site '+host:''
+  async function copy(){
+    try{await navigator.clipboard.writeText(command);setCopied(command)}
+    catch{setCopied('manual')}
+  }
+  return <div className="min-w-0 space-y-3 text-sm [overflow-wrap:anywhere]">
+    <label>{t('domain_name')}<input autoFocus dir="ltr" autoCapitalize="none" spellCheck={false} inputMode="url"
+      className={inputClass} placeholder="blog.example.org" value={value}
+      onChange={e=>{setValue(e.target.value);setCopied('')}}/></label>
+    {value.trim()&&!host&&<p role="alert" className="admin-notice admin-notice-warning">{t('domain_invalid')}</p>}
+    {host&&<div className="space-y-2 rounded-lg bg-slate-50 p-3">
+      <div>{t('inventory_public')} · <bdi dir="ltr">https://{host}</bdi></div>
+      <div>{t('management_address')} · <bdi dir="ltr">https://{host}/management</bdi></div>
+      <code dir="ltr" className="block select-all rounded bg-white p-2 text-left">{command}</code>
+      <button type="button" className={primary} onClick={copy}>{t('domain_copy')}</button>
+      {copied&&(copied===command||copied==='manual')&&<p role="status">{t(copied==='manual'?'domain_manual':'daily_copied')}</p>}
+    </div>}
+    <p>{t('domain_run')}</p>
+    <p className="admin-muted">{t('domain_after')}</p>
+  </div>
+}
+
 export function AddSite(props:Props) {
+  const [domain,setDomain]=useState(false)
   const {address,actor,csrf,t}=props
   const key=JSON.stringify(['achrix.site-create',address,actor])
   const [pending,setPending]=useState(()=>retained(key))
@@ -93,6 +132,7 @@ export function AddSite(props:Props) {
   }
 
   function start(){
+    setDomain(false)
     setSelected(pending?.input.site_id??'')
     setUrl(pending?.input.public_url??'')
     setManual(pending?.input.management_url??null)
@@ -165,6 +205,8 @@ export function AddSite(props:Props) {
       <Plus size={16} aria-hidden="true"/>{t(pending?'site_add_resume':'site_add')}
     </button>
     {open&&<ReviewDialog title={t(review?'site_add_review':'site_add')} close={close} busy={busy}>
+      {!review&&targets.length>0&&<button type="button" className={secondary} disabled={busy} aria-pressed={domain}
+        onClick={()=>{setError('');setDomain(!domain)}}>{t(domain?'domain_prepared':'domain_new')}</button>}
       {review?<div className="space-y-3 text-sm">
         <dl tabIndex={-1} ref={summary} className="space-y-2 rounded-lg bg-slate-50 p-3 [overflow-wrap:anywhere]">
           <div><dt className="admin-muted">{t('inventory_public')}</dt><dd><bdi dir="ltr">{review.input.public_url}</bdi></dd></div>
@@ -176,7 +218,10 @@ export function AddSite(props:Props) {
         <p>{t('site_add_host')}</p>
         {pending&&!busy&&error!=='site_add_uncertain'&&<p role="status" className="admin-notice admin-notice-warning">{t('site_add_uncertain')}</p>}
       </div>:
-        <form id="site-add" className="space-y-3" onSubmit={event=>{event.preventDefault();void check()}}>
+        domain||options==='site_add_empty'?<>
+          {options==='site_add_empty'&&<p className="admin-muted text-sm">{t('site_add_empty')}</p>}
+          <DomainSetup t={t}/>
+        </>:<form id="site-add" className="space-y-3" onSubmit={event=>{event.preventDefault();void check()}}>
           <fieldset disabled={busy} className="min-w-0 space-y-3">
             {options===null?<p role="status">{t('operations_refreshing')}</p>:Array.isArray(options)?
               <label>{t('site_add_placement')}<select required className={inputClass} value={target?.site_id??''}
@@ -202,7 +247,7 @@ export function AddSite(props:Props) {
         <button type="button" className={secondary} disabled={busy} onClick={close}>{t(pending?'close':'editor_cancel')}</button>
         {review?<><button type="button" className={secondary} disabled={busy} onClick={()=>{remember(null);setError('');setReview(null)}}>{t('site_add_edit')}</button>
           <button type="button" className={primary} disabled={busy} onClick={apply}>{t(busy?'saving':pending?'retry_exact':'site_add_confirm')}</button></>:
-          !targets.length?<button type="button" className={secondary} disabled={busy||options===null} onClick={()=>setOptions(null)}>{t('overview_refresh')}</button>:
+          domain?null:!targets.length?<button type="button" className={secondary} disabled={busy||options===null} onClick={()=>setOptions(null)}>{t('overview_refresh')}</button>:
           <button type="submit" form="site-add" className={primary} disabled={!target||busy}>{t(busy?'operations_refreshing':'site_add_review')}</button>}
       </div>
     </ReviewDialog>}
