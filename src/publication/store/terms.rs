@@ -710,6 +710,13 @@ impl Projection {
         Ok(listings)
     }
 
+    pub(super) fn focus(&mut self, route: &str) {
+        self.affected.retain(|id| {
+            self.paths.get(id).is_some_and(|path| {
+                route == path || route.strip_prefix(path).is_some_and(|s| s.starts_with('/'))
+            })
+        });
+    }
     pub(super) fn images(&self) -> BTreeSet<MediaRef> {
         self.affected
             .iter()
@@ -763,6 +770,9 @@ impl Projection {
                         &whole[start..whole.len().min(start + collections::ARCHIVE_PAGE_SIZE)]
                     };
                     let route = page_path(path, number);
+                    if plan.preview_path.is_some_and(|target| target != route) {
+                        continue;
+                    }
                     let mut navigation = Vec::new();
                     if number > 1 {
                         navigation.push((
@@ -848,6 +858,9 @@ impl Projection {
             for route in previous {
                 plan.add(route.route, route.owner_key, Artifact::Gone)?;
             }
+        }
+        if plan.preview_path.is_some() {
+            return Ok(());
         }
         if plan.base.is_some() && (self.refresh || self.heads) {
             self.history(plan, collections).await?;

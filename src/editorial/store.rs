@@ -700,13 +700,14 @@ pub(crate) async fn preview(
     let saved = open(actor, site, content, Some(revision)).await?.revision;
     let document = Document::parse(saved.schema_version, &saved.document)
         .map_err(|e| invalid(&e.to_string()))?;
-    let canonical = canonical(site, &saved.route).await?;
+    let binding = public_binding(site).await?;
+    let canonical = canonical_at(&binding, &saved.route)?;
     crate::media::store::revision_images(actor, site, content, revision, document.references())
         .await?;
     let body = document
         .render(&canonical, |reference| Some(image_url(reference)))
         .map_err(|e| invalid(&e.to_string()))?;
-    crate::publication::render::preview(&saved, &canonical, body)
+    crate::publication::render::preview(&binding, &saved, &canonical, body)
 }
 
 pub async fn history(
@@ -969,12 +970,15 @@ pub(crate) async fn replace_media_usage(
 /// Resolve the document's canonical public address from its owning site,
 /// independently of the management address and interface locale.
 pub(crate) async fn canonical(site: Uuid, route: &str) -> Result<url::Url> {
-    let binding = catalog::find(&site.to_string())
+    canonical_at(&public_binding(site).await?, route)
+}
+
+async fn public_binding(site: Uuid) -> Result<crate::sites::binding::Binding> {
+    catalog::find(&site.to_string())
         .await?
         .filter(|s| s.enabled)
         .ok_or_else(|| laravel::abort(404))?
-        .public_binding()?;
-    canonical_at(&binding, route)
+        .public_binding()
 }
 
 pub(crate) fn canonical_at(

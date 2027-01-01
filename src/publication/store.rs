@@ -40,6 +40,7 @@ use uuid::Uuid;
 
 mod collections;
 mod discovery;
+pub(crate) mod preview;
 mod sections;
 use discovery::missing_paths;
 pub(crate) mod routing;
@@ -1058,6 +1059,7 @@ struct Plan<'a> {
     presentation: render::Presentation,
     refresh_archives: bool,
     refresh_home: bool,
+    preview_path: Option<&'a str>,
     claims: OriginClaims,
     base: Option<Uuid>,
     tree: &'a Tree,
@@ -1330,6 +1332,7 @@ async fn plan(
         presentation,
         refresh_archives,
         refresh_home,
+        preview_path: None,
         claims,
         base,
         tree,
@@ -1583,21 +1586,7 @@ async fn plan(
         previous_latest.clone()
     };
     plan.work.latest_rows += previous_latest.len();
-    let mut latest = retained
-        .into_iter()
-        .chain(
-            entries
-                .iter()
-                .filter(|e| crate::editorial::kind::archived(&e.kind))
-                .cloned(),
-        )
-        .collect::<Vec<_>>();
-    latest.sort_by(|a, b| {
-        b.published_at
-            .cmp(&a.published_at)
-            .then_with(|| b.content_id.cmp(&a.content_id))
-    });
-    latest.truncate(10);
+    let latest = latest_posts(retained, &entries);
     // Stable sitemap partitions avoid a scan of all published documents on
     // an ordinary local edit. Each XML document honors sitemap protocol size
     // and entry boundaries, not a product/content-count restriction.
@@ -1770,6 +1759,25 @@ async fn plan(
         transfer_target: None,
     };
     Ok((delta, plan.artifacts, plan.work))
+}
+
+fn latest_posts(retained: Vec<Entry>, entries: &[Entry]) -> Vec<Entry> {
+    let mut latest = retained
+        .into_iter()
+        .chain(
+            entries
+                .iter()
+                .filter(|e| crate::editorial::kind::archived(&e.kind))
+                .cloned(),
+        )
+        .collect::<Vec<_>>();
+    latest.sort_by(|a, b| {
+        b.published_at
+            .cmp(&a.published_at)
+            .then_with(|| b.content_id.cmp(&a.content_id))
+    });
+    latest.truncate(10);
+    latest
 }
 
 fn archive_page_counts(collections: &BTreeMap<(String, String), Collection>) -> Vec<(&str, i32)> {
@@ -2179,7 +2187,7 @@ async fn reconcile(
 /// Only the direct head is dirty in editor mode. When the renderer needs
 /// a refresh, other rows come from their live revisions, never their queue.
 async fn projection_changes(
-    tx: &mut db::Transaction<'_>,
+    conn: &db::Connection,
     direct: Option<&Direct>,
     refresh: bool,
     zone: &str,
@@ -2192,7 +2200,7 @@ async fn projection_changes(
         }) => (Some(content_id.as_str()), Some(revision_id.as_str())),
         _ => (None, None),
     };
-    db::query!(tx,"WITH chosen AS (
+    db::query!(conn,"WITH chosen AS (
       SELECT p.content_id,p.kind,p.intended_revision AS revision,p.first_published_at,p.first_published_on,p.archive_page,p.dirty
       FROM publication_content p WHERE {batch} AND (dirty OR ({refresh} AND intended_revision IS NOT NULL))
       UNION ALL
@@ -2331,7 +2339,7 @@ pub async fn apply(actor: &Principal, site: Uuid, mut request: Apply) -> Result<
             let zone =
                 catalog::publication_zone(&db::connection("control")?, &site.to_string()).await?;
             let changes =
-                projection_changes(tx, request.direct.as_ref(), refresh_articles, &zone).await?;
+                projection_changes(conn, request.direct.as_ref(), refresh_articles, &zone).await?;
             Ok(Admission::Ready(
                 s,
                 changes,

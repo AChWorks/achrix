@@ -121,6 +121,9 @@ struct ArchivePage<'a> {
 fn render_page(plan: &mut Plan<'_>, page: ArchivePage<'_>) -> Result<()> {
     let binding = &plan.binding;
     let path = archive_path(binding, page.month, page.number);
+    if plan.preview_path.is_some_and(|requested| requested != path) {
+        return Ok(());
+    }
     let owner = format!("archive:{}", page.month);
     if page.current.is_empty() {
         return plan.add(path, owner, super::Artifact::Gone);
@@ -230,6 +233,14 @@ pub(super) async fn archives(
         Vec::new()
     };
     for month in &refresh_months {
+        if plan.preview_path.is_some_and(|target| {
+            !target.starts_with(&path_at(
+                &plan.binding,
+                &format!("{}/{month}/", crate::publication::ARCHIVES),
+            ))
+        }) {
+            continue;
+        }
         months.entry(month).or_default();
     }
     let mut memberships = Vec::new();

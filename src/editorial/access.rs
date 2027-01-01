@@ -69,6 +69,7 @@ pub(crate) struct PreviewResult {
     content_id: String,
     revision_id: String,
     html: String,
+    checks: crate::themes::checks::Checks,
     /// Map each private img src to revision_image arguments. Pass the
     /// content_id and revision_id above with each pair. Never fetch the src.
     images: BTreeMap<String, Image>,
@@ -101,6 +102,7 @@ impl Preview {
         )
         .await?;
         Ok(PreviewResult {
+            checks: crate::themes::checks::inspect(&html),
             html,
             content_id: self.content_id,
             revision_id: self.revision_id,
