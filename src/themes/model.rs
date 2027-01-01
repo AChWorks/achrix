@@ -64,16 +64,22 @@ impl Layout {
 #[derive(schemars::JsonSchema, Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct Sources {
+    /// MiniJinja fragment appended to the generated HTML head.
     #[serde(rename = "head.html")]
     pub head: String,
+    /// Shared HTML template before the page content.
     #[serde(rename = "header.html")]
     pub header: String,
+    /// Default page template. Use {{ body }} to render the generated content.
     #[serde(rename = "body.html")]
     pub body: String,
+    /// Shared HTML template after the page content.
     #[serde(rename = "footer.html")]
     pub footer: String,
+    /// Stylesheet source without style tags. Use an empty string for none.
     #[serde(rename = "site.css")]
     pub css: String,
+    /// JavaScript module source without script tags. Use an empty string for none.
     #[serde(rename = "site.js")]
     pub javascript: String,
     /// Optional MiniJinja templates by page kind. Unset kinds use body.html,
@@ -138,26 +144,36 @@ pub enum Setting {
 #[schemars(transform = crate::schema::portable_integers)]
 pub enum Section {
     Latest {
+        /// Maximum number of posts to include. Omit for all matches.
         count: Option<usize>,
+        /// Number of matching posts to skip. Defaults to zero.
         #[serde(default)]
         offset: usize,
     },
     Selected {
+        /// Site-relative routes in display order, such as /about. Omit the site's base path.
         items: Vec<String>,
     },
     Category {
+        /// Term slug from taxonomy_list for the selected kind.
         term: String,
+        /// Maximum number of posts to include. Omit for all matches.
         count: Option<usize>,
+        /// Number of matching posts to skip. Defaults to zero.
         #[serde(default)]
         offset: usize,
     },
     Tag {
+        /// Term slug from taxonomy_list for the selected kind.
         term: String,
+        /// Maximum number of posts to include. Omit for all matches.
         count: Option<usize>,
+        /// Number of matching posts to skip. Defaults to zero.
         #[serde(default)]
         offset: usize,
     },
     Related {
+        /// Maximum number of posts to include. Omit for all matches.
         count: Option<usize>,
     },
 }
@@ -246,8 +262,11 @@ impl AssetKind {
 #[derive(schemars::JsonSchema, Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct AssetRef {
+    /// Returned asset type matching the declared path extension.
     pub kind: AssetKind,
+    /// Lowercase SHA-256 hex digest returned for the asset.
     pub digest: String,
+    /// Exact uploaded byte count from the asset reference.
     pub byte_count: i64,
 }
 
@@ -367,17 +386,23 @@ fn validate_resources(resources: &ExternalResources) -> Result<()> {
 #[derive(schemars::JsonSchema, Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct Theme {
+    /// Nonblank display name for this revision.
     pub name: String,
+    /// Optional description of the Theme. Defaults to an empty string.
     #[serde(default)]
     pub description: String,
+    /// Map setting names to strings, numbers, booleans or section queries.
     /// Optional appearance strings use "appearance.font" and "appearance.heading_font"
     /// for individual families, and "appearance.background", "appearance.text" and
     /// "appearance.link" for hexadecimal CSS colors. Omit to use the Theme defaults.
     #[serde(default)]
     pub settings: BTreeMap<String, Setting>,
+    /// Map resource kinds to lists of canonical HTTP(S) origins without trailing slashes.
     #[serde(default)]
     pub external_resources: ExternalResources,
+    /// All six source files plus any layout overrides and reusable parts.
     pub sources: Sources,
+    /// Map assets/ paths to existing references or results of theme_asset or theme_asset_file.
     #[serde(default)]
     pub assets: BTreeMap<String, AssetRef>,
 }

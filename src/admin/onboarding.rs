@@ -34,9 +34,13 @@ pub(crate) struct Target {
 #[derive(Deserialize, Serialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct Input {
+    /// Host-prepared destination UUID from site_create_options.
     pub(crate) site_id: String,
+    /// Full HTTP(S) public base URL without credentials, query or fragment.
     pub(crate) public_url: String,
+    /// Full HTTP(S) management URL including its base path, such as /management.
     pub(crate) management_url: String,
+    /// Dedicated HTTP(S) origin without a path for isolated Theme previews. Omit if unused.
     pub(crate) preview_url: Option<String>,
 }
 #[derive(Serialize, JsonSchema)]
@@ -48,7 +52,9 @@ pub(crate) struct Review {
 #[derive(Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct Apply {
+    /// Canonical input returned by site_create_review. Keep it unchanged on retry.
     input: Input,
+    /// Digest from that review after checking the addresses and storage placement.
     review_digest: String,
 }
 #[derive(Serialize, JsonSchema)]

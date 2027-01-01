@@ -204,5 +204,28 @@ module.exports=async({browser,client,site_id})=>{
     await activate(call,draft.revision_id)
     for(const [i,host] of hosts.entries())assert.equal(await digest(host),snapshots[i])
     console.log('PASS: MCP update, rollback and sibling byte identity')
+
+    // Exercise the published inputs on a disposable site. Substitute observed
+    // revisions and the local zone just as a client following discovery would.
+    const {tools}=await client.listTools()
+    const example=name=>tools.find(tool=>tool.name===name).inputSchema.examples[0].input
+    const saved=await call('draft_save',example('draft_save'))
+    assert.equal(saved.status,'saved')
+    assert.deepEqual((await call('draft_receipt',example('draft_receipt'))).receipt,saved.receipt)
+    assert.equal((await call('content_open',example('content_open'))).document.attrs.seo.title,example('draft_save').draft.document.attrs.seo.title)
+    const patched=await call('content_patch',{...example('content_patch'),expected_head:saved.receipt.revision_id})
+    assert.equal(patched.status,'saved')
+    const {content_id,revision_id}=patched.receipt
+    const schedule=await call('schedule_save',{...example('schedule_save'),revision_id,
+      local_time:(new Date().getUTCFullYear()+1)+'-05-15T12:00',time_zone:(await call('schedule_list')).time_zone})
+    assert.equal((await call('schedule_cancel',{content_id,expected_schedule:schedule.schedule_id,operation_id:uuid()})).state,'cancelled')
+    assert.equal((await call('media_upload',example('media_upload'))).source_id,example('media_upload').source_id)
+    assert.equal((await call('taxonomy_save',example('taxonomy_save'))).operation_id,example('taxonomy_save').operation_id)
+    assert.equal((await call('theme_save',example('theme_save'))).status,'saved')
+    const ticket=await call('theme_preview',example('theme_preview'))
+    assert.equal(new URL(ticket.url).origin,hosts[1].preview_url)
+    const opened=await page.goto(ticket.url).catch(()=>{throw Error('Example preview navigation failed')})
+    assert.equal(opened.status(),200)
+    console.log('PASS: discovered examples for drafts, SEO, receipts, patch, schedule, media, taxonomy and private Theme preview')
   }finally{await page.close()}
 }

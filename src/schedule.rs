@@ -56,6 +56,7 @@ pub(crate) struct Zone {
 #[derive(JsonSchema, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct List {
+    /// Limit results to one post UUID.
     content_id: Option<String>,
     /// Include a specific schedule even after confirmation or cancellation.
     schedule_id: Option<String>,
@@ -63,6 +64,7 @@ pub(crate) struct List {
     month: Option<String>,
     /// Only schedules that need a decision from the publisher.
     attention_only: Option<bool>,
+    /// Copy next from the previous page with the same filters. Omit to start.
     after: Option<String>,
 }
 #[derive(JsonSchema, Deserialize)]
@@ -71,19 +73,26 @@ pub(crate) struct ZoneList {}
 #[derive(JsonSchema, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct SetZone {
+    /// Fresh UUID for this operation. Retry the identical request with the same UUID.
     operation_id: String,
+    /// Current site time_zone from schedule_list.
     expected_zone: String,
+    /// New zone name from schedule_zones. Existing publication instants stay fixed.
     time_zone: String,
 }
 #[derive(JsonSchema, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct Save {
+    /// Fresh UUID for this operation. Retry the identical request with the same UUID.
     operation_id: String,
+    /// Post UUID from content_list. Pages cannot be scheduled.
     content_id: String,
+    /// Current post head_revision. It must differ from the live revision and match any pending
+    /// selection.
     revision_id: String,
     /// Current schedule UUID when rescheduling, null for a new schedule.
     expected_schedule: Option<String>,
-    /// Site-local Gregorian YYYY-MM-DDTHH:mm, without an offset.
+    /// Future site-local Gregorian minute in YYYY-MM-DDTHH:mm format without an offset.
     local_time: String,
     /// IANA time zone from schedule_list. Stored with this exact instant.
     time_zone: String,
@@ -91,15 +100,21 @@ pub(crate) struct Save {
 #[derive(JsonSchema, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct Cancel {
+    /// Fresh UUID for this operation. Retry the identical request with the same UUID.
     operation_id: String,
+    /// Post UUID from the schedule_list entry.
     content_id: String,
+    /// Current schedule_id of the entry to cancel.
     expected_schedule: String,
 }
 #[derive(JsonSchema, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct PublishNow {
+    /// Fresh UUID for this operation. Retry the identical request with the same UUID.
     operation_id: String,
+    /// Post UUID from the schedule_list entry.
     content_id: String,
+    /// Current schedule_id to run immediately using its pinned revision.
     expected_schedule: String,
 }
 

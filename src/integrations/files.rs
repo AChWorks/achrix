@@ -10,9 +10,11 @@ use tempfile::NamedTempFile;
 pub(super) struct Attachment {
     /// Temporary HTTPS download URL. Never persist or log it.
     download_url: String,
+    /// Nonblank attachment ID supplied by the client.
     file_id: String,
+    /// Original filename. Used as the Media display name unless overridden.
     file_name: Option<String>,
-    // May be missing or wrong. The owning operation checks actual bytes.
+    /// Optional hint. The server checks the actual bytes.
     #[serde(rename = "mime_type")]
     _mime_type: Option<String>,
 }
@@ -35,7 +37,9 @@ impl Attachment {
 #[derive(JsonSchema, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct Direct<T> {
+    /// Temporary attachment reference for this site. The host must allow its HTTPS origin.
     pub file: Attachment,
+    /// Operation arguments for this file, alongside file at the top level.
     pub input: T,
 }
 
@@ -44,17 +48,22 @@ pub(super) struct Direct<T> {
 pub(super) struct Selected<T> {
     /// Exact destination from sites_list.
     pub site_id: String,
+    /// Temporary attachment reference. The host must allow its HTTPS origin.
     pub file: Attachment,
+    /// Operation arguments for the destination, alongside file and site_id.
     pub input: T,
 }
 
 #[derive(JsonSchema, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct Original {
+    /// New UUID for a new item or the existing item's UUID to add a version.
     media_id: String,
+    /// Fresh UUID for this original. Keep the ID, bytes and filename on retry.
     source_id: String,
+    /// For replacement, copy head_revision from media_history. Omit for a new item.
     expected_head: Option<String>,
-    /// Override the attachment's display name.
+    /// Override file_name. If both names are omitted, the server uses image as the stem.
     filename: Option<String>,
 }
 
@@ -82,6 +91,7 @@ impl Original {
 #[derive(JsonSchema, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct Asset {
+    /// Relative path under assets/ with a matching extension, such as assets/logo.png.
     path: String,
 }
 
@@ -96,8 +106,11 @@ impl Asset {
 #[derive(JsonSchema, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct Bundle {
+    /// New Theme UUID or the existing Theme UUID from theme_view.
     theme_id: String,
+    /// Fresh revision UUID. Keep the IDs and ZIP bytes even if the URL expires.
     revision_id: String,
+    /// Copy head_revision from theme_view for edits. Omit for a new Theme.
     expected_head: Option<String>,
 }
 

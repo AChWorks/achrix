@@ -77,7 +77,9 @@ impl Download {
 #[derive(JsonSchema, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct ReadyList {
+    /// Continue with next from media_ready_list. Omit for the first page.
     after: Option<String>,
+    /// Positive page size. Defaults to 25.
     size: Option<i64>,
 }
 
@@ -91,7 +93,9 @@ impl ReadyList {
 #[derive(JsonSchema, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct Original {
+    /// Media item UUID. Downloading private originals requires administrator rights.
     media_id: String,
+    /// Exact source UUID for this item from media_history or an upload.
     source_id: String,
 }
 
@@ -118,7 +122,9 @@ impl Original {
 #[derive(JsonSchema, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct Image {
+    /// Item UUID from media_ready_list.
     media_id: String,
+    /// Prepared source UUID paired with that item. It can differ from the latest upload.
     source_id: String,
 }
 
@@ -140,9 +146,13 @@ impl Image {
 #[derive(JsonSchema, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct RevisionImage {
+    /// Post or page UUID containing the image.
     content_id: String,
+    /// Saved content revision UUID containing this exact image reference.
     revision_id: String,
+    /// Use media_id from content_preview images or mediaId from the saved document.
     media_id: String,
+    /// Use the matching source_id from content_preview or sourceRevision from the document.
     source_id: String,
 }
 
@@ -166,6 +176,7 @@ impl RevisionImage {
 #[derive(JsonSchema, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct ThemeExport {
+    /// Saved Theme revision UUID. Omit for the built-in Theme.
     revision_id: Option<String>,
 }
 
@@ -189,7 +200,9 @@ impl ThemeExport {
 #[derive(JsonSchema, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct ThemeAssetDownload {
+    /// Saved Theme revision UUID declaring this asset.
     revision_id: String,
+    /// Exact key in the revision's source.assets map, such as assets/logo.png.
     path: String,
 }
 
@@ -224,9 +237,13 @@ impl ThemeAssetDownload {
 #[derive(JsonSchema, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct ThemeImport {
+    /// New Theme UUID or the existing Theme UUID from theme_view.
     theme_id: String,
+    /// Fresh revision UUID. Reuse it with identical input on retry.
     revision_id: String,
+    /// Copy head_revision from theme_view for edits. Omit for a new Theme.
     expected_head: Option<String>,
+    /// Standard base64 of a trusted Theme ZIP, such as the base64 from theme_export.
     base64: String,
 }
 

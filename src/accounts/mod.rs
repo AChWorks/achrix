@@ -42,10 +42,15 @@ use uuid::Uuid;
 )]
 #[serde(deny_unknown_fields)]
 pub struct Grants {
+    /// Grants all permissions in scope. Required to manage sites from Control.
     pub administrator: bool,
+    /// Read saved site content and preview private revisions.
     pub content_read: bool,
+    /// Edit drafts and manage edit locks without granting publication.
     pub draft_edit: bool,
+    /// Author, preview and transfer site Themes. Ignored for non-admin Control accounts.
     pub theme_author: bool,
+    /// Select prepared images without original access. Defaults to false for site members.
     #[serde(default)]
     pub media_select: bool,
 }

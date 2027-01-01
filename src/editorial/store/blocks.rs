@@ -76,8 +76,11 @@ pub(super) async fn verify(
 #[derive(JsonSchema, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct List {
+    /// Limit results to one reusable block UUID. Omit to browse all block heads.
     block_id: Option<String>,
+    /// Copy next from the previous page with the same filters. Omit to start.
     after: Option<String>,
+    /// Positive page size. Defaults to 25.
     size: Option<i64>,
 }
 #[derive(JsonSchema, Serialize, db::FromRow)]
@@ -108,11 +111,17 @@ impl List {
 #[derive(JsonSchema, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct Keep {
+    /// Fresh UUID for a new block or the existing block_id from block_list.
     block_id: String,
+    /// Fresh block revision UUID. Keep it on an identical retry.
     revision_id: String,
+    /// Current block revision_id from block_list, or null for a new block.
     expected_revision: Option<String>,
+    /// Nonblank library name for the block.
     label: String,
+    /// Post or page UUID containing the source block.
     content_id: String,
+    /// Saved content revision UUID containing the block. The block cannot contain a sharedBlock.
     source_revision: String,
     /// Zero-based top-level block in the specified saved source revision.
     index: i32,
@@ -162,8 +171,11 @@ impl Keep {
 #[derive(JsonSchema, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct Compare {
+    /// Copy id from the post or page returned by content_list.
     content_id: String,
+    /// Baseline revision UUID from content_history.
     left_revision: String,
+    /// Revision UUID of the same item to compare against the baseline.
     right_revision: String,
 }
 #[derive(JsonSchema, Serialize)]
@@ -203,11 +215,15 @@ impl Compare {
 #[serde(deny_unknown_fields)]
 #[schemars(transform = crate::schema::portable_integers)]
 pub(crate) struct Patch {
+    /// Copy id from the post or page returned by content_list.
     content_id: String,
+    /// Fresh UUID for this operation. Retry the identical request with the same UUID.
     operation_id: String,
+    /// Current head_revision from content_open or content_observation.
     expected_head: String,
     /// Zero-based top-level position, including the end when inserting.
     index: usize,
+    /// Number of consecutive top-level blocks to remove at index. Use zero for insertion only.
     remove: usize,
     /// Replacement blocks in draft_save document.content format. Empty deletes the range.
     #[schemars(schema_with = "crate::editorial::document::block_array")]

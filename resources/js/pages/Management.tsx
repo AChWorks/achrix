@@ -833,7 +833,7 @@ function Management(p:Props) {
     {p.screen==='operations'&&p.operations&&ctx&&<Operations key={[p.operations.site,ctx.actor_key].join(':')} ctx={ctx} value={p.operations} t={t} back={p.navigation.settings} publication={editorialUrl('publication')} />}
     {p.screen==='settings'&&(ctx&&p.public_settings?
       <Suspense fallback={<Loading t={t}/>}>
-        <Editorial key={[ctx.site,ctx.actor_key,'settings'].join(':')} p={p} t={t} sessions={p.policy&&<SessionSettings p={p} t={t}/>} connections={(p.integration_settings||p.connections)&&<Connections key={target} p={p} t={t}/>}/>
+        <Editorial key={[ctx.site,ctx.actor_key,'settings'].join(':')} p={p} t={t} sessions={p.policy&&<SessionSettings p={p} t={t}/>} connections={(p.integration_settings||p.connections)&&<Connections key={target} p={p} t={t} embedded/>}/>
       </Suspense>:p.policy&&<div className="admin-card"><SessionSettings key={target} p={p} t={t}/></div>)}
     {!(p.screen==='settings'&&ctx&&p.public_settings)&&(p.integration_settings||p.connections)&&<Connections key={target} p={p} t={t}/>}
     {p.screen==='settings'&&ctx&&actor.grants.administrator&&<div className="admin-editor-actions">

@@ -169,7 +169,9 @@ module.exports.onboarding=async({client,request})=>{
     assert.equal(response.status,status)
     const result=await client.callTool({name:'site_create_review',arguments:fields})
     assert.ok(result.isError)
-    assert.equal(result.content[0].text,(await response.json()).error)
+    const {error,hint}=await response.json()
+    assert.ok(hint)
+    assert.equal(result.content[0].text,error+': '+hint)
   }
   for(const [name,args] of [
     ['site_create_options',{command:'provision'}],

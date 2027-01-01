@@ -63,7 +63,10 @@ async fn address(owner: Scope) -> Result<String> {
 #[derive(Serialize, Deserialize, db::FromRow, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct Client {
+    /// Unique public client ID on this binding. Use nonempty visible ASCII without spaces.
     pub client_id: String,
+    /// One or more exact HTTPS callbacks, or HTTP on a loopback IP. Omit credentials, fragments and
+    /// the code, state, iss and error query fields.
     #[db(json)]
     pub redirect_uris: Vec<String>,
 }
