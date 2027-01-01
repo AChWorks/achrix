@@ -40,6 +40,7 @@ use uuid::Uuid;
 
 mod collections;
 mod discovery;
+pub(crate) mod preview;
 mod sections;
 use discovery::missing_paths;
 pub(crate) mod routing;
@@ -572,7 +573,7 @@ pub async fn review(
         intended_theme_id: selected_theme.theme_id,
         proposed_theme_resources: selected_theme.source.external_resources,
         affected_articles,
-        menu_checks: routing::menu_checks(conn, site, &binding, &claims, &current_settings.navigation).await?,
+        menu_checks: routing::menu_checks(conn, site, &binding, &claims, &current_settings.navigation, pending_count > 0).await?,
         proposed_settings: current_settings,
         previous_settings,
         settings_pending: s.settings_revision != h.intended_revision,
@@ -625,10 +626,27 @@ async fn preserve_selection(tx: &mut db::Transaction<'_>, content: Option<&str>)
 }
 
 pub async fn select(actor: &Principal, site: Uuid, selection: Selection) -> Result<i64> {
+    select_many(actor, site, selection, Vec::new()).await
+}
+
+/// A single intent fence for the entire request. A later invalid target must
+/// roll back earlier choices and any changes to prepared direct operations.
+pub(crate) async fn select_many(
+    actor: &Principal,
+    site: Uuid,
+    selection: Selection,
+    additional: Vec<(String, Option<String>)>,
+) -> Result<i64> {
     accounts::authorize_site(actor, site, SiteCapability::Publish).await?;
     let expected_intent = intent_version(&selection.expected_intent)?;
-    let content = identity(&selection.content_id)?;
-    let revision = selection.revision_id.as_deref().map(identity).transpose()?;
+    let mut choices = BTreeMap::new();
+    let first = (selection.content_id, selection.revision_id);
+    for (id, revision) in std::iter::once(first).chain(additional) {
+        let revision = revision.as_deref().map(identity).transpose()?;
+        if choices.insert(identity(&id)?, revision).is_some() {
+            return Err(editorial::invalid("duplicate_publication_selection"));
+        }
+    }
     let expected = selection
         .expected_generation
         .as_deref()
@@ -639,19 +657,23 @@ pub async fn select(actor: &Principal, site: Uuid, selection: Selection) -> Resu
         accounts::admit_site_mutation(actor,site,SiteCapability::Publish).await?;
         let s=state(conn).await?;
         if s.intent_version!=expected_intent||s.active_generation!=expected{return Err(conflict("publication_review_changed"));}
-        let kind=if let Some(revision)=&revision{
-            let saved=editorial::exact_revision(conn,&content,Some(revision)).await?;
-            if saved.trashed{return Err(conflict("content_trashed"));}
-            Document::parse(saved.schema_version,&saved.document).map_err(|e|editorial::invalid(&e.to_string()))?;
-            saved.kind
-        }else{
-            db::query!(tx,"SELECT kind FROM editorial_content WHERE id={content}::uuid").scalar::<String>().await?.ok_or_else(||laravel::abort(404))?
-        };
-        let bucket=&content[..2];
-        db::query!(tx,"INSERT INTO publication_content(content_id,kind,bucket) VALUES({content}::uuid,{kind},{bucket}) ON CONFLICT(site_id,content_id) DO NOTHING").statement().await?;
-        let changed=db::query!(tx,"UPDATE publication_content SET intended_revision={revision}::uuid WHERE content_id={content}::uuid AND intended_revision IS DISTINCT FROM {revision}::uuid RETURNING content_id::text").scalar::<String>().await?;
-        let preserved = preserve_selection(tx,Some(&content)).await?;
-        if changed.is_none() && !preserved{return Ok(s.intent_version);}
+        let mut any_changed = false;
+        for (content,revision) in choices {
+            let kind=if let Some(revision)=&revision{
+                let saved=editorial::exact_revision(conn,&content,Some(revision)).await?;
+                if saved.trashed{return Err(conflict("content_trashed"));}
+                Document::parse(saved.schema_version,&saved.document).map_err(|e|editorial::invalid(&e.to_string()))?;
+                saved.kind
+            }else{
+                db::query!(tx,"SELECT kind FROM editorial_content WHERE id={content}::uuid").scalar::<String>().await?.ok_or_else(||laravel::abort(404))?
+            };
+            let bucket=&content[..2];
+            db::query!(tx,"INSERT INTO publication_content(content_id,kind,bucket) VALUES({content}::uuid,{kind},{bucket}) ON CONFLICT(site_id,content_id) DO NOTHING").statement().await?;
+            let changed=db::query!(tx,"UPDATE publication_content SET intended_revision={revision}::uuid WHERE content_id={content}::uuid AND intended_revision IS DISTINCT FROM {revision}::uuid RETURNING content_id::text").scalar::<String>().await?;
+            let preserved = preserve_selection(tx,Some(&content)).await?;
+            any_changed |= changed.is_some() || preserved;
+        }
+        if !any_changed{return Ok(s.intent_version);}
         db::query!(tx,"UPDATE publication_state SET intent_version=intent_version+1 WHERE site_id=public.achrix_current_site() RETURNING intent_version").scalar::<i64>().await?.ok_or_else(||Error::msg("Missing site publication state"))
     }).await
 }
@@ -826,7 +848,19 @@ fn plan_rejection(error: &Error) -> Option<Rejection> {
 }
 
 #[derive(schemars::JsonSchema, Debug, Deserialize, Serialize)]
+pub struct BatchItem {
+    pub content_id: String,
+    /// The exact activated revision, or null on withdrawal.
+    pub revision_id: Option<String>,
+    /// The mounted URL at activation, or null on withdrawal.
+    pub public_url: Option<String>,
+}
+
+#[derive(schemars::JsonSchema, Debug, Deserialize, Serialize)]
 pub struct Applied {
+    /// Content changes at this confirmed batch activation. Empty before
+    /// confirmation, on unsuccessful operations and on single-target publishes.
+    pub batch_items: Vec<BatchItem>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rejection: Option<Rejection>,
     /// Canonical URL at this confirmed single-content activation. Replays
@@ -920,8 +954,41 @@ fn confirmed_content_url(op: &Operation) -> Option<String> {
     let route = published["route"].as_str()?;
     Some(format!("{origin}{route}"))
 }
+fn confirmed_batch_items(op: &Operation) -> Vec<BatchItem> {
+    if op.state != "confirmed"
+        || op.generation.is_none()
+        || !op.delta["direct"].is_null()
+        || !op.delta["transfer_target"].is_null()
+        || !op.delta["replaced_routes"].is_null()
+    {
+        return Vec::new();
+    }
+    let Some(origin) = op.delta["origin"].as_str() else {
+        return Vec::new();
+    };
+    op.delta["contents"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|change| {
+            let revision_id = change["revision_id"].as_str().map(str::to_owned);
+            let public_url = if revision_id.is_some() {
+                Some(format!("{origin}{}", change["route"].as_str()?))
+            } else {
+                None
+            };
+            Some(BatchItem {
+                content_id: change["content_id"].as_str()?.to_owned(),
+                revision_id,
+                public_url,
+            })
+        })
+        .collect()
+}
+
 fn outcome(op: &Operation) -> Applied {
     Applied {
+        batch_items: confirmed_batch_items(op),
         rejection: if op.state == "not_started" {
             serde_json::from_value(op.delta["rejection"].clone()).ok()
         } else {
@@ -1058,6 +1125,7 @@ struct Plan<'a> {
     presentation: render::Presentation,
     refresh_archives: bool,
     refresh_home: bool,
+    preview_path: Option<&'a str>,
     claims: OriginClaims,
     base: Option<Uuid>,
     tree: &'a Tree,
@@ -1330,6 +1398,7 @@ async fn plan(
         presentation,
         refresh_archives,
         refresh_home,
+        preview_path: None,
         claims,
         base,
         tree,
@@ -1583,21 +1652,7 @@ async fn plan(
         previous_latest.clone()
     };
     plan.work.latest_rows += previous_latest.len();
-    let mut latest = retained
-        .into_iter()
-        .chain(
-            entries
-                .iter()
-                .filter(|e| crate::editorial::kind::archived(&e.kind))
-                .cloned(),
-        )
-        .collect::<Vec<_>>();
-    latest.sort_by(|a, b| {
-        b.published_at
-            .cmp(&a.published_at)
-            .then_with(|| b.content_id.cmp(&a.content_id))
-    });
-    latest.truncate(10);
+    let latest = latest_posts(retained, &entries);
     // Stable sitemap partitions avoid a scan of all published documents on
     // an ordinary local edit. Each XML document honors sitemap protocol size
     // and entry boundaries, not a product/content-count restriction.
@@ -1770,6 +1825,25 @@ async fn plan(
         transfer_target: None,
     };
     Ok((delta, plan.artifacts, plan.work))
+}
+
+fn latest_posts(retained: Vec<Entry>, entries: &[Entry]) -> Vec<Entry> {
+    let mut latest = retained
+        .into_iter()
+        .chain(
+            entries
+                .iter()
+                .filter(|e| crate::editorial::kind::archived(&e.kind))
+                .cloned(),
+        )
+        .collect::<Vec<_>>();
+    latest.sort_by(|a, b| {
+        b.published_at
+            .cmp(&a.published_at)
+            .then_with(|| b.content_id.cmp(&a.content_id))
+    });
+    latest.truncate(10);
+    latest
 }
 
 fn archive_page_counts(collections: &BTreeMap<(String, String), Collection>) -> Vec<(&str, i32)> {
@@ -1959,6 +2033,7 @@ async fn not_started(
     });
     db::query!(tx,"INSERT INTO publication_operations(id,actor_key,expected_intent,expected_generation,state,delta) VALUES({op}::uuid,{key},{expected_intent},{expected}::uuid,'not_started',{delta}::jsonb)").statement().await?;
     Ok(Applied {
+        batch_items: Vec::new(),
         rejection,
         public_url: None,
         operation_id: op.into(),
@@ -2179,7 +2254,7 @@ async fn reconcile(
 /// Only the direct head is dirty in editor mode. When the renderer needs
 /// a refresh, other rows come from their live revisions, never their queue.
 async fn projection_changes(
-    tx: &mut db::Transaction<'_>,
+    conn: &db::Connection,
     direct: Option<&Direct>,
     refresh: bool,
     zone: &str,
@@ -2192,7 +2267,7 @@ async fn projection_changes(
         }) => (Some(content_id.as_str()), Some(revision_id.as_str())),
         _ => (None, None),
     };
-    db::query!(tx,"WITH chosen AS (
+    db::query!(conn,"WITH chosen AS (
       SELECT p.content_id,p.kind,p.intended_revision AS revision,p.first_published_at,p.first_published_on,p.archive_page,p.dirty
       FROM publication_content p WHERE {batch} AND (dirty OR ({refresh} AND intended_revision IS NOT NULL))
       UNION ALL
@@ -2331,7 +2406,7 @@ pub async fn apply(actor: &Principal, site: Uuid, mut request: Apply) -> Result<
             let zone =
                 catalog::publication_zone(&db::connection("control")?, &site.to_string()).await?;
             let changes =
-                projection_changes(tx, request.direct.as_ref(), refresh_articles, &zone).await?;
+                projection_changes(conn, request.direct.as_ref(), refresh_articles, &zone).await?;
             Ok(Admission::Ready(
                 s,
                 changes,
@@ -2514,6 +2589,27 @@ fn only_the_confirmed_exact_target_has_a_public_url() {
     assert_eq!(outcome(&op).public_url, None);
     op.delta["direct"] = serde_json::json!({"theme_revision":"builtin"});
     assert_eq!(outcome(&op).public_url, None);
+    assert!(outcome(&op).batch_items.is_empty());
+    op.delta.as_object_mut().unwrap().remove("direct");
+    op.delta["contents"]
+        .as_array_mut()
+        .unwrap()
+        .push(serde_json::json!({"content_id":"withdrawn","revision_id":null,"route":null}));
+    let batch = outcome(&op);
+    assert_eq!(batch.public_url, None);
+    assert_eq!(batch.batch_items.len(), 3);
+    assert_eq!(
+        batch.batch_items[1].public_url.as_deref(),
+        Some("https://example.test:8443/mounted/%D8%A2")
+    );
+    assert!(batch.batch_items[2].public_url.is_none());
+    op.delta["transfer_target"] = serde_json::json!({});
+    assert!(outcome(&op).batch_items.is_empty());
+    op.delta.as_object_mut().unwrap().remove("transfer_target");
+    op.state = "prepared".into();
+    assert!(outcome(&op).batch_items.is_empty());
+    op.state = "stale".into();
+    assert!(outcome(&op).batch_items.is_empty());
 }
 
 #[cfg(test)]

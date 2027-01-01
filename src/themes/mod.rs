@@ -2,6 +2,7 @@
 //! Site-owned code-first Theme sources. The portable bundle is a presentation
 //! contract, never a server-side plugin or a second content authority.
 pub mod bundle;
+pub(crate) mod checks;
 pub mod model;
 pub mod store;
 

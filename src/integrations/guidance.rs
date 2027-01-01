@@ -39,6 +39,15 @@ pub(super) fn example(name: &str, targeted: bool) -> Option<Value> {
             "document":{"type":"doc","attrs":{"seo":{"title":"بهار در باغ","noindex":false}},
                 "content":[{"type":"paragraph","content":[{"type":"text","text":"بهار رسید."}]}]}
         }}),
+        "draft_recovery_save" => {
+            let mut draft = example("draft_save", false)?["draft"].take();
+            draft["document"]["attrs"]["featuredImage"] = json!({
+                "mediaId":"63694168-e9e3-4374-9723-40d576f5a960",
+                "sourceRevision":"ca85fc8a-cbb6-44e8-b951-76bc323088e3",
+                "alt":"گل‌های بهاری در باغ"
+            });
+            json!({"id":"196fc8da-f33b-4989-b511-edb369931e96","snapshot":{"route_edited":true,"draft":draft}})
+        }
         "draft_receipt" => json!({"operation_id":"4977ebcf-a373-4ed2-b842-c31ff77d39ec"}),
         "content_patch" => {
             json!({"operation_id":"5be80401-6f6e-470d-881f-b5497b3ff691","content_id":content,
@@ -52,6 +61,14 @@ pub(super) fn example(name: &str, targeted: bool) -> Option<Value> {
         }
         "schedule_save" => json!({"operation_id":"4492c203-c873-46f4-afa5-313c33acd685",
             "content_id":content,"revision_id":revision,"local_time":"2030-03-21T09:00","time_zone":"Asia/Tehran"}),
+        "publication_select" => json!({"expected_intent":"1","expected_generation":null,
+            "content_id":content,"revision_id":revision,
+            "additional":[{"content_id":"0de80f90-c88f-48df-af82-77ae9fbe8517","revision_id":"762be3b2-410a-408c-a0d9-f3380a046364"}]}),
+        "publication_review" => json!({"size":25}),
+        "publication_apply" => json!({"expected_intent":"2","expected_generation":null,
+            "expected_dependencies":conditions()["expected_dependencies"],
+            "operation_id":"272dd792-491c-4ef8-868e-f10e55c65970"}),
+        "publication_receipt" => json!({"operation_id":"272dd792-491c-4ef8-868e-f10e55c65970"}),
         "content_publish_review" => json!({"content_id":content,"revision_id":revision}),
         "content_publish" => json!({"operation_id":"89a67bcc-1ba4-4cee-852d-ba12db87b07e",
             "content_id":content,"revision_id":revision,"conditions":conditions()}),

@@ -21,6 +21,10 @@ module.exports=async({call,http,request,argsFor,draft,source,admin,sql,revision}
   const preview=await call('content_preview',exact)
   assert.deepEqual(preview,await http('content_preview',exact))
   assert.match(preview.html,/نمونه/)
+  assert.equal(preview.checks.h1_count,1)
+  assert.equal(preview.checks.images_without_alt,0)
+  const header=preview.html.split('</header>')[0].replaceAll('&#x2f;','/')
+  for (const attr of ['href','action']) assert.ok(header.includes(attr+'="'+process.env.PUBLIC_URL+'/"'))
   const [url]=Object.keys(preview.images)
   assert.ok(preview.html.includes(url))
   assert.deepEqual(preview.images[url],source)
@@ -52,10 +56,15 @@ module.exports=async({call,http,request,argsFor,draft,source,admin,sql,revision}
   assert.deepEqual((await call('content_open',target)).document,copy.document)
   assert.equal((await call('content_observation',target)).publication.active_revision,null)
 
+  const sibling={...draft,kind:'page',content_id:randomUUID(),operation_id:randomUUID(),route:'/batch-page-'+randomUUID()+'/آزمون'}
+  const savedPage=(await http('draft_save',{draft:sibling})).receipt
+  const pageChoice={content_id:sibling.content_id,revision_id:savedPage.revision_id}
   const view=await http('public_settings_view',{})
   const logo={mediaId:source.media_id,sourceRevision:source.source_id}
   const navigation=[{name:'مجله',placement:'header',links:[{label:'خانه',href:'/',children:[
-    {label:'نمونه',href:draft.route,children:[]}]}]},{name:'پایین',placement:'footer',links:[]}]
+    {label:'نمونه',href:draft.route,children:[]},
+    {label:'صفحه',href:'.'+sibling.route+'?x=1#heading',children:[]},
+    {label:'مطلب',href:copy.route,children:[]}]}]},{name:'پایین',placement:'footer',links:[]}]
   const settings={revision_id:randomUUID(),expected_head:view.head_revision,
     settings:{...view.settings,language:defaults.language==='fa'?'en':'fa',direction:defaults.direction==='rtl'?'ltr':'rtl',title:'Batch '+randomUUID(),logo,favicon:logo,navigation}}
   const mismatch={...settings,revision_id:randomUUID(),settings:{...settings.settings,logo:{...logo,mediaId:randomUUID()}}}
@@ -77,18 +86,39 @@ module.exports=async({call,http,request,argsFor,draft,source,admin,sql,revision}
   }
   const stale=batch(before)
   const choice={...target,revision_id:restored.receipt.revision_id,...preconditions(before)}
-  const selected=await http('publication_select',choice)
+  const invalidAdditional=extra=>request('publication_select',argsFor({...choice,additional:[extra]}))
+  assert.equal((await invalidAdditional({content_id:sibling.content_id})).status,400)
+  assert.equal((await invalidAdditional({...target,revision_id:null})).status,422)
+  // This nonexistent UUID sorts after the valid first item. The transaction
+  // must undo the earlier selection and preserve the observed intent.
+  assert.equal((await invalidAdditional({content_id:'ffffffff-ffff-ffff-ffff-ffffffffffff',revision_id:null})).status,404)
+  assert.deepEqual(await review(),before)
+  const selected=await http('publication_select',{...choice,additional:[pageChoice]})
+  assert.equal(BigInt(selected.intent_version),BigInt(before.intent_version)+1n)
   assert.equal(selected.intent_version,(await review()).intent_version)
   assert.equal((await request('publication_select',argsFor(choice))).status,409)
   assert.equal((await call('publication_apply',stale)).state,'not_started')
   await call('public_settings_select',{revision_id:settings.revision_id,...preconditions(await review())})
   await http('theme_select',{revision_id:revision,...preconditions(await review())})
   const current=await review()
+  const check=(review,href)=>review.menu_checks.find(m=>m.href===href)?.status
+  const limited=await call('publication_review',{size:1})
+  assert.ok(limited.pending.next)
+  for(const href of [copy.route,'.'+sibling.route+'?x=1#heading']){
+    assert.equal(check(limited,href),'pending')
+  }
   assert.equal(current.focused_content.intended_revision,restored.receipt.revision_id)
   assert.equal(current.intended_settings,settings.revision_id)
   assert.deepEqual(await http('draft_defaults',{}),defaults)
   assert.equal(current.intended_theme,revision)
   assert.deepEqual(await http('publication_review',{}),await admin('publication-review'))
+  const selectedPreview=await call('theme_preview',{collection_path:'/',allow_external:false})
+  assert.equal(selectedPreview.mode,'selected_collections')
+  assert.equal(selectedPreview.checks.h1_count,1)
+  const pendingResult=await fetch(selectedPreview.url)
+  assert.equal(pendingResult.status,200)
+  assert.match(pendingResult.headers.get('cache-control'),/no-store/)
+  assert.ok((await pendingResult.text()).includes(copy.route))
   const apply=batch(current)
   assert.equal((await request('publication_apply',argsFor({...apply,direct:exact}))).status,400)
 
@@ -106,6 +136,7 @@ module.exports=async({call,http,request,argsFor,draft,source,admin,sql,revision}
   const lookup={operation_id:apply.operation_id}
   const prepared=(await http('publication_receipt',lookup)).receipt
   assert.equal(prepared.state,'prepared')
+  assert.deepEqual(prepared.batch_items,[])
   assert.equal((await call('publication_receipt',lookup)).receipt,null)
   assert.equal((await http('content_publish_receipt',lookup)).receipt,null)
   assert.equal((await review()).resume_operation,null)
@@ -113,6 +144,12 @@ module.exports=async({call,http,request,argsFor,draft,source,admin,sql,revision}
   assert.deepEqual(resume_operation,apply)
   const recovered=await http('publication_apply',resume_operation)
   assert.equal(recovered.state,'confirmed')
+  assert.equal((await fetch(selectedPreview.url)).status,410)
+  assert.equal(recovered.public_url,null)
+  for(const [input,id] of [[copy,restored.receipt.revision_id],[sibling,pageChoice.revision_id]]){
+    const item=recovered.batch_items.find(row=>row.content_id===input.content_id)
+    assert.deepEqual(item,{content_id:input.content_id,revision_id:id,public_url:new URL(input.route,process.env.PUBLIC_URL).href})
+  }
   assert.equal(recovered.generation,prepared.generation)
   for(const read of [http,call]){
     assert.deepEqual(await read('draft_defaults',{}),{...defaults,language:settings.settings.language,direction:settings.settings.direction})
@@ -123,10 +160,16 @@ module.exports=async({call,http,request,argsFor,draft,source,admin,sql,revision}
   assert.equal(active.active_theme,revision)
   assert.equal(active.focused_content.active_revision,restored.receipt.revision_id)
   assert.equal(active.pending_count,0)
-  await call('publication_select',{...target,revision_id:null,...preconditions(active)})
+  assert.equal(check(active,copy.route),'published')
+  await call('publication_select',{...target,revision_id:null,additional:[{content_id:sibling.content_id,revision_id:null}],...preconditions(active)})
   const withdrawal=await review()
   assert.equal(withdrawal.focused_content.intended_revision,null)
-  assert.equal((await call('publication_apply',batch(withdrawal))).state,'confirmed')
+  assert.equal(check(withdrawal,copy.route),'withdrawing')
+  const removed=await call('publication_apply',batch(withdrawal))
+  assert.equal(removed.state,'confirmed')
+  assert.equal(removed.batch_items.length,2)
+  assert.ok(removed.batch_items.every(item=>item.revision_id===null&&item.public_url===null))
+  assert.equal(check(await review(),copy.route),'missing')
   assert.equal((await admin('content-observation&content='+target.content_id)).publication.active_revision,null)
   assert.deepEqual((await review()).previous_settings.logo,logo)
   assert.deepEqual(await http('publication_apply',apply),recovered)

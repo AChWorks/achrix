@@ -905,7 +905,7 @@ function Publication({p,t}:RequestProps){
         {review.prepared_operation&&<div className="admin-notice admin-notice-warning"><p>{t('overview_publication_recovery')}</p><details><summary className="cursor-pointer text-xs">{t('details')}</summary><p className="break-all text-xs"><bdi>{review.prepared_operation}</bdi></p></details></div>}
         {scope&&<p className="font-medium">{scope}</p>}
         {affected&&<p className="admin-muted text-sm">{affected}</p>}
-        {review.settings_pending&&review.proposed_settings?.navigation&&<MenuChecks checks={review.menu_checks} menus={review.proposed_settings.navigation} t={t}/>}
+        {(review.settings_pending||review.menu_checks?.some(m=>m.status==='pending'||m.status==='withdrawing'))&&review.proposed_settings?.navigation&&<MenuChecks checks={review.menu_checks} menus={review.proposed_settings.navigation} t={t}/>}
         {review.pending.items.length===0?(!scope&&<Empty>{t('overview_no_pending')}</Empty>):<div className="divide-y divide-slate-200">
           {review.pending.items.map(item=><div key={item.content_id} className="space-y-2 py-3">
             <div className="flex flex-wrap items-center justify-between gap-2"><p className="font-medium" dir="auto">{item.title||item.active_route||t('withdraw_pending')}</p><Status tone="warning">{t(!item.intended_revision?'withdraw_pending':item.active_revision?'overview_pending_update':'publication_pending')}</Status></div>

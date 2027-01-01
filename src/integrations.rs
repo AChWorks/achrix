@@ -312,6 +312,9 @@ fn hint(code: &str) -> Option<&'static str> {
             "Read schedule_list and the current post head again before changing a schedule."
         }
         "taxonomy_head_conflict" => "Read taxonomy_open again and reconcile with the current head.",
+        "duplicate_publication_selection" => {
+            "Use each content_id only once across the first selection and additional items."
+        }
         "publication_review_changed" => {
             "Repeat the matching publication review and check the updated plan before applying."
         }
@@ -411,7 +414,41 @@ fn hint(code: &str) -> Option<&'static str> {
     })
 }
 
-fn tool_problem(error: laravel::Error) -> String {
+fn field_advice(
+    error: &laravel::Error,
+    network: bool,
+    operation: &str,
+) -> Option<(String, String)> {
+    let detail = error.downcast_ref::<crate::editorial::document::Diagnostic>()?;
+    let prefix = match operation {
+        "draft_save" => "draft.document",
+        "draft_recovery_save" => "snapshot.draft.document",
+        // Patches are validated against the resulting full document.
+        _ => "document",
+    };
+    let wrapper = if network && operation.starts_with("draft_") {
+        "input."
+    } else {
+        ""
+    };
+    let mut field = format!("{wrapper}{prefix}");
+    if !detail.field.is_empty() {
+        field.push('.');
+        field.push_str(&detail.field);
+    }
+    let example = if field.ends_with(".alt") {
+        r#" Set "alt":"Window light on a coffee cup" or use "" for a decorative image."#
+    } else {
+        " See the draft_save schema and example."
+    };
+    let message = format!("{field}: {}{example}", detail.advice);
+    Some((field, message))
+}
+
+fn tool_problem(error: laravel::Error, network: bool, operation: &str) -> String {
+    if let Some((_, message)) = field_advice(&error, network, operation) {
+        return format!("{}: {message}", problem(error));
+    }
     let code = problem(error);
     match hint(&code) {
         Some(message) => format!("{code}: {message}"),
@@ -486,6 +523,23 @@ impl Effect {
     }
 }
 
+// Inline non-recursive inputs on both transports. Some hosts discard the
+// reference target when converting a tool signature to model arguments.
+// The catalog is built once. Keep recursive types in each tool's own $defs.
+fn input_settings() -> SchemaSettings {
+    SchemaSettings::draft2020_12().with(|s| s.inline_subschemas = true)
+}
+
+fn tool_input<I: JsonSchema>() -> rmcp::model::JsonObject {
+    let mut schema = input_settings()
+        .into_generator()
+        .into_root_schema_for::<I>();
+    let fields = schema.ensure_object();
+    fields.remove("title");
+    fields.remove("description");
+    std::mem::take(fields)
+}
+
 fn describe(tool: &mut rmcp::model::Tool, effect: Effect, required: &str) {
     let targeted = tool
         .input_schema
@@ -535,7 +589,7 @@ fn operation_schema<I: JsonSchema, O: JsonSchema>(
         "operationId":tool.name,"summary":tool.description,"security":[{"oauth":required.split_ascii_whitespace().collect::<Vec<_>>()}],
         "requestBody":{"required":true,"content":{"application/json":request}},
         "responses":{"200":{"description":"Operation result","content":{"application/json":{"schema":outputs.subschema_for::<O>()}}},
-        "default":{"description":"Request rejected or unavailable","content":{"application/json":{"schema":{"type":"object","required":["error"],"properties":{"error":{"type":"string"},"hint":{"type":"string"}}}}}}}
+        "default":{"description":"Request rejected or unavailable","content":{"application/json":{"schema":{"type":"object","required":["error"],"properties":{"error":{"type":"string"},"hint":{"type":"string"},"field":{"type":"string","description":"Path to a malformed field when it can be identified safely."}}}}}}}
     }})
 }
 
@@ -576,10 +630,10 @@ macro_rules! surface {
         #[tool_router]
         impl $bridge {
             $(
-            #[tool(description=$description)]
+            #[tool(description=$description, input_schema=tool_input::<$input>())]
             async fn $name(&self,Parameters(input):Parameters<$input>)->std::result::Result<rmcp::Json<$output>,String>{
                 let bridge=self.bridge();
-                bridge.context.clone().scope(async {input.execute(&bridge.access).await.map(rmcp::Json).map_err(tool_problem)}).await
+                bridge.context.clone().scope(async {input.execute(&bridge.access).await.map(rmcp::Json).map_err(|error|tool_problem(error,Self::NETWORK,stringify!($name)))}).await
             }
             )+
         }
@@ -600,8 +654,7 @@ macro_rules! surface {
         fn $paths()->(Value,Value){
             // OpenAPI references resolve against the entire document. MCP
             // independently generates a self-contained schema for each tool.
-            let mut inputs=SchemaSettings::draft2020_12().with(|s|{
-                s.inline_subschemas=true;
+            let mut inputs=input_settings().with(|s|{
                 s.definitions_path="/components/schemas".into();
             }).into_generator();
             // A recursive type can have different required fields in each direction.
@@ -818,11 +871,11 @@ operations! {
     content_patch(store::blocks::Patch)->store::SaveOutcome,"content:read draft:write",Change,"Replace a block range in the exact expected head. Save as a draft only. Use a fresh operation UUID and retry unchanged. Check draft_receipt.";
     draft_recoveries(recovery::List)->Page<recovery::Entry>,"draft:write",Read,"List this grant's private working copies by kind and content. Omit content_id to include all private copies of the kind. Set new_only to list only new drafts.";
     draft_recovery_open(recovery::Exact)->recovery::Snapshot,"draft:write",Read,"Read one private working copy by its observed snapshot UUID.";
-    draft_recovery_save(recovery::Write)->recovery::Changed,"draft:write",Change,"Back up without advancing draft history. Choose a new UUID. Pass previous_id to replace an observed snapshot. Retry an uncertain request unchanged.";
+    draft_recovery_save(recovery::Write)->recovery::Changed,"draft:write",Change,"Back up without advancing draft history. Send snapshot with draft in draft_save format and route_edited (boolean). Choose a new UUID. Pass previous_id to replace an observed snapshot. Retry an uncertain request unchanged.";
     draft_recovery_discard(recovery::Discard)->recovery::Changed,"draft:write",Change,"Dismiss only the specified private working copy. Never removes a saved revision.";
     content_history(content_ops::History)->Page<store::RevisionInfo>,"content:read",Read,"List saved revisions newest first. Continue with the next cursor.";
     content_observation(content_ops::Observe)->store::ContentObservation,"content:read",Read,"Read the current head, lock, pending selection and active revision without the document body.";
-    content_preview(content_ops::Preview)->content_ops::PreviewResult,"content:read",Read,"Render a private saved revision as HTML. Resolve image placeholders with revision_image. Keep the preview private.";
+    content_preview(content_ops::Preview)->content_ops::PreviewResult,"content:read",Read,"Inspect content-only HTML and structural checks. Resolve image placeholders with revision_image. For visual QA use theme_preview with this saved revision. Keep previews private.";
     draft_defaults(content_ops::Defaults)->content_ops::DraftDefaults,"draft:write",Read,"Start a post or page with the published language and direction, current schema version and empty document. Preserve deliberate overrides.";
     page_templates(content_ops::Templates)->content_ops::TemplateList,"draft:write",Read,"List active Theme layout keys and labels for page drafts.";
     content_restore(store::Restore)->store::SaveOutcome,"content:read draft:write",Change,"Copy a saved revision to a fresh draft at expected_head. Reuse the same operation UUID on retry. Does not publish.";
@@ -832,11 +885,11 @@ operations! {
     public_settings_save(public_settings::Save)->public_settings::Saved,"publication:manage",Change,"Save complete public settings privately. Adding a new logo or favicon source requires media:read. Use a new revision UUID and the observed head. Replay exactly after uncertain delivery.";
     public_settings_select(content_ops::SettingsSelect)->content_ops::Intent,"publication:manage",Change,"Queue a public settings revision for batch publication. Null selects defaults.";
     theme_select(content_ops::ThemeSelect)->content_ops::Intent,"publication:manage",Change,"Queue a retained Theme revision for batch publication. Null selects the built-in Theme.";
-    publication_select(content_ops::Selection)->content_ops::Intent,"publication:manage",Change,"Queue an exact post or page revision. Null queues withdrawal or cancels an unpublished selection.";
+    publication_select(content_ops::Selection)->content_ops::Intent,"publication:manage",Change,"Copy intent_version and active_generation from publication_review. Queue a post or page and optional additional items atomically. Use a saved revision_id or explicit null for withdrawal or cancellation. Review again before applying.";
     publication_diagnostics(PublicationDiagnostics)->publication::routing::Report,"publication:manage",Read,"Check confirmed public HTML for broken internal links, orphan pages and duplicate metadata. Include anonymous missing path counts if enabled and available.";
     publication_review(content_ops::Review)->publication::Review,"publication:manage",Read,"Review the whole pending batch, dependencies and recovery state. Inspect every pending page before applying.";
-    publication_apply(content_ops::Batch)->publication::Applied,"publication:manage",Publish,"Activate all reviewed content, withdrawals, settings and Theme changes. Retry the identical batch, including operation UUID, to recover.";
-    publication_receipt(content_ops::BatchStatus)->Receipt<publication::Applied>,"publication:manage",Read,"Inspect this connection’s batch operation by UUID, including prepared or terminal outcomes.";
+    publication_apply(content_ops::Batch)->publication::Applied,"publication:manage",Publish,"Activate all reviewed content, withdrawals, settings and Theme changes. Confirmed batch_items include per-item URLs. To recover, retry the identical batch with its original operation UUID.";
+    publication_receipt(content_ops::BatchStatus)->Receipt<publication::Applied>,"publication:manage",Read,"Inspect this connection’s batch operation by UUID. On confirmation, read batch_items for each activated revision and public URL. Withdrawals have null URLs.";
     connection_settings(remote::Settings)->oauth::Settings,"connections:manage",Read,"Read site connection status, registered clients and host policies for CIMD and file intake.";
     connections_enable(remote::Enable)->remote::Updated,"connections:manage",Change,"Site connections. Enable or disable connections. Disabling requires confirm=true and revokes existing grants.";
     client_register(remote::Register)->remote::Updated,"connections:manage",Change,"Site connections. Register a public client with exact callback URLs.";
@@ -860,7 +913,7 @@ operations! {
     schedule_publish_now(sched::PublishNow)->sched::Schedule,"content:publish",Publish,"Publish the scheduled revision immediately. Query schedule_list by schedule_id if processing.";
     content_list(List)->store::Page<store::Summary>,"content:read",Read,"List content by kind, filtering current titles, routes and body text in Persian or English, optionally by status.";
     content_open(Open)->store::Revision,"content:read",Read,"Read a revision or the current head. For edits send the complete draft with its observed expected_head.";
-    draft_save(Save)->store::SaveOutcome,"draft:write",Change,"Save privately. Start with draft_defaults. Inspect status: saved or replayed returns a receipt. On head_conflict reopen and reconcile. Adding image references requires media:read or media:manage. Use a new UUID per operation. Replay the same operation on uncertain delivery.";
+    draft_save(Save)->store::SaveOutcome,"draft:write",Change,"Save privately. Start with draft_defaults. Optional document.attrs.featuredImage and document.attrs.seo.socialImage each require mediaId, sourceRevision and alt. Use the same fields for mediaReference.attrs. Inspect status: saved or replayed returns a receipt. On head_conflict reopen and reconcile. Adding image references requires media:read or media:manage. Use a new UUID per operation. Replay the same operation on uncertain delivery.";
     media_list(MediaList)->Page<media::MediaItem>,"media:manage",Read,"List current Media originals and preparation status.";
     media_history(MediaHistory)->media::MediaHistory,"media:manage",Read,"List immutable source versions and the current Media head.";
     media_upload(MediaUpload)->media::MediaItem,"media:manage",Change,"Upload JPEG, PNG, WebP, AVIF or SVG as base64. Inspect outputs and processing status. Replace only an observed head. Reuse the exact source UUID and bytes on retry.";
@@ -875,7 +928,7 @@ operations! {
     theme_save(themes::Save)->themes::Saved,"theme:author",Change,"Save Theme source without activating it. Use a fresh revision UUID and the observed head.";
     theme_asset(ThemeAsset)->model::AssetRef,"theme:author",Create,"Upload base64 Theme asset bytes using a path such as assets/logo.png. Repeating the same bytes returns the same reference.";
     theme_receipt(ThemeReceipt)->Receipt<themes::Saved>,"theme:author",Read,"Check this client's exact committed Theme draft.";
-    theme_preview(preview::Issue)->preview::Issued,"theme:author",Create,"Create a private preview tied to this grant. Open the returned URL, not the preview origin. A content snapshot also requires content:read. Unpublished site identity images require media:read. Keep the URL private.";
+    theme_preview(preview::Issue)->preview::Issued,"theme:author",Create,"Preview a Theme privately. Choose sample (synthetic), content_id + content_revision (saved), or collection_path such as / (selected batch). Real data requires content:read. Set inspect=true for structural checks. Open the returned URL privately in a browser if available. Navigation can leave preview for public pages. Unpublished identity images require media:read.";
     content_publish_review(ContentReview)->publication::Preconditions,"content:publish",Read,"Get conditions bound to the supplied content and revision IDs with active settings and Theme. Check the current head separately.";
     content_publish(PublishContent)->publication::Applied,"content:publish",Publish,"Publish only the reviewed content head. Retry with the identical operation UUID and conditions.";
     content_publish_receipt(ContentStatus)->Receipt<publication::Applied>,"content:publish",Read,"Inspect this client's single-content publication operation.";
@@ -1100,7 +1153,14 @@ pub(crate) async fn serve(
         .await
         .unwrap_or_else(|e| {
             let status = e.status().as_u16();
-            if status == 400 && path.starts_with("/api/") {
+            if let Some(operation) = path.strip_prefix("/api/")
+                && let Some((field, advice)) = field_advice(&e, owner == Scope::Control, operation)
+            {
+                Response::new(Json(
+                    json!({"error":problem(e),"hint":advice,"field":field}),
+                ))
+                .with_status(status)
+            } else if status == 400 && path.starts_with("/api/") {
                 invalid_request(None)
             } else {
                 error(status, &problem(e))

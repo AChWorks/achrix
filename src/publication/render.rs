@@ -28,7 +28,7 @@ use url::Url;
 
 // Advance for changes to public semantics outside the checked examples.
 // See the publication contract in docs/architecture.md.
-const OUTPUT_VERSION: &str = "achrix.public-output.v9";
+const OUTPUT_VERSION: &str = "achrix.public-output.v10";
 const REFERENCE_OUTPUT: &str = "1bbe2f7d2cdfa22e0d1b014684818cc572a7411e8a35ad5107dceac1ad937d18";
 
 pub(crate) fn identity() -> String {
@@ -324,6 +324,28 @@ impl Presentation {
             true,
             allow_external,
         )
+    }
+    // Retained listing entries hold absolute responsive URLs. Rebase only
+    // the typed Media slots, never arbitrary strings in text or Theme code.
+    pub(crate) fn preview_picture(&self, picture: &mut Picture) -> Result<()> {
+        let prefix = format!("{}{}", self.home, &super::MEDIA[1..]);
+        for c in std::iter::once(&mut picture.fallback).chain(&mut picture.variants) {
+            let tail = c
+                .url
+                .strip_prefix(&prefix)
+                .and_then(|v| v.strip_prefix('/'))
+                .ok_or_else(|| Error::msg("Invalid projected Media address"))?;
+            c.url = self.asset_base.join(&format!("covers/{tail}"))?.to_string();
+        }
+        Ok(())
+    }
+    pub(crate) fn preview_cards(&self, cards: &mut [Entry]) -> Result<()> {
+        for card in cards {
+            if let Some(thumb) = card.thumbnail.as_mut() {
+                self.preview_picture(&mut thumb.picture)?;
+            }
+        }
+        Ok(())
     }
     pub(crate) fn resolve_identity(
         &mut self,
@@ -1131,6 +1153,14 @@ pub(crate) fn collection_page(
     } else {
         title
     };
+    let mut private_entries;
+    let entries = if presentation.private {
+        private_entries = entries.to_vec();
+        presentation.preview_cards(&mut private_entries)?;
+        &private_entries[..]
+    } else {
+        entries
+    };
     let mut body = String::from("<section data-achrix-content>");
     if let Some(t) = taxonomy {
         body.push_str(&breadcrumbs(&t.breadcrumbs, presentation.labels()));
@@ -1197,6 +1227,7 @@ pub(crate) fn collection_page(
         );
     }
     body.push_str("</section>");
+    let archive_description;
     let description = if is_home {
         &presentation.settings.description
     } else if let Some(t) = taxonomy {
@@ -1205,6 +1236,11 @@ pub(crate) fn collection_page(
         } else {
             t.seo_description
         }
+    } else if let Some(first) = entries.first() {
+        // The page's newest title distinguishes numbered archives even
+        // without a configured site description. Keep original date labels.
+        archive_description = format!("{title} — {}", first.title);
+        &archive_description
     } else {
         ""
     };
@@ -1252,12 +1288,16 @@ pub(crate) fn collection_page(
         presentation,
     )
 }
-pub(crate) fn preview(revision: &Revision, canonical: &Url, body: Rendered) -> Result<String> {
+pub(crate) fn preview(
+    binding: &Binding,
+    revision: &Revision,
+    canonical: &Url,
+    body: Rendered,
+) -> Result<String> {
     // The retained content-only preview uses the same default renderer,
     // remains code-free and never acquires an executable Theme.
-    let binding = Binding::parse(canonical.as_str())?;
     let presentation = Presentation::with_theme(
-        &binding,
+        binding,
         &Settings::default(),
         Arc::clone(&DEFAULT),
         canonical.clone(),
@@ -1596,6 +1636,7 @@ mod tests {
         assert_eq!(trail[1]["name"], "News");
         assert_eq!(trail[2]["item"], url.as_str());
         let preview = preview(
+            &binding,
             &revision,
             &url,
             doc.render(&url, |_| Some("https://preview.invalid/exact".into()))
@@ -1605,6 +1646,18 @@ mod tests {
         assert!(preview.contains(r#"property="og:image" content="https://preview.invalid/exact""#));
         assert!(preview.contains("<title>SEO &lt;Guide&gt;</title>"));
         assert!(!preview.contains("?feed=rss"));
+        for (selector_text, attr) in [("header a", "href"), ("form[role=search]", "action")] {
+            let parsed = Html::parse_document(&preview);
+            assert_eq!(
+                parsed
+                    .select(&selector(selector_text))
+                    .next()
+                    .unwrap()
+                    .value()
+                    .attr(attr),
+                Some("https://example.test/site/")
+            );
+        }
         Ok(())
     }
 
@@ -1769,6 +1822,9 @@ mod tests {
             assert_eq!(html.matches(r#"alt="A &lt;B&gt;""#).count(), 2);
             assert_eq!(html.matches(r#"fetchpriority="high""#).count(), 1);
             assert_eq!(html.matches(r#"loading="lazy""#).count(), 1);
+            if !home {
+                assert!(html.contains(r#"<meta name="description" content="Post — Post">"#));
+            }
             assert!(html.contains("min(240px"));
         }
         let mut theme = Theme::builtin();

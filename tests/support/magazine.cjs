@@ -30,6 +30,18 @@ module.exports=async({call,http,draft,source,mediaProbe})=>{
     a.document.attrs.featuredImage.mediaId=mediaProbe.ref.media_id
     a.document.attrs.featuredImage.sourceRevision=mediaProbe.ref.source_id
   }
+  const cover={media_id:uuid(),source_id:uuid(),expected_head:null,filename:'selected.png',base64:(await http('media_image',source)).base64}
+  await call('media_upload',cover)
+  const ref={media_id:cover.media_id,source_id:cover.source_id}
+  await http('media_prepare',ref)
+  const special={...story('مرور تصویر'),terms:[],document:{...a.document,attrs:{featuredImage:{mediaId:ref.media_id,sourceRevision:ref.source_id.toUpperCase(),alt:'preview-cover'}}}}
+  await publish(special)
+  const realCards=await call('theme_preview',{collection_path:'/',allow_external:false})
+  const previewHtml=await (await fetch(realCards.url)).text()
+  const url=Array.from(previewHtml.matchAll(/<img[^>]*src="([^"]+)"/g),m=>m[1]).find(u=>u.includes(ref.source_id))
+  assert.ok(url && url.includes('/covers/'))
+  assert.equal((await fetch(url)).status,200)
+  assert.equal((await fetch(url.replace(ref.source_id,uuid()))).status,404)
   const head=await publish(a)
   const {builtin}=await call('theme_view',{})
   const card='<a href="{{ card.url }}">{{ card.title }}|{{ card.byline }}|{{ card.reading_minutes }}|{% if card.thumbnail %}{{ card.thumbnail.alt }}|{{ card.thumbnail.picture.variants|length }}{% endif %}</a>'
@@ -45,6 +57,13 @@ module.exports=async({call,http,draft,source,mediaProbe})=>{
   assert.equal((await call('theme_save',input)).status,'saved')
   const preview=await http('theme_preview',{revision_id,sample:'home',allow_external:false})
   assert.match(await (await fetch(preview.url)).text(),/مجله/)
+  assert.doesNotMatch(live('/'),/id="picks"/)
+  assert.equal(preview.mode,'sample')
+  const real=await http('theme_preview',{revision_id,collection_path:'/',allow_external:false})
+  assert.equal(real.mode,'selected_collections')
+  const selectedHtml=await (await fetch(real.url)).text()
+  assert.match(selectedHtml,/ستاره\|نویسنده\|1\|تصویر/)
+  assert.doesNotMatch(selectedHtml,/سیاره/)
   assert.doesNotMatch(live('/'),/id="picks"/)
   const select=async revision_id=>{
     const {conditions}=await call('theme_publish_review',{revision_id})
@@ -84,6 +103,11 @@ module.exports=async({call,http,draft,source,mediaProbe})=>{
     try{
       await call('media_regenerate',mediaProbe.ref)
       assert.equal((await mediaProbe.ready(mediaProbe.ref)).length,1)
+      const retained=await call('theme_preview',{collection_path:'/',allow_external:false})
+      const cards=await (await fetch(retained.url)).text()
+      const variants=Array.from(cards.matchAll(/https?:[^"\s,]+\.(?:webp|avif)/g),m=>m[0]).filter(x=>x.includes('/covers/'+mediaProbe.ref.source_id+'/'))
+      assert.ok(variants.length>0)
+      for(const link of new Set(variants))assert.equal((await fetch(link)).status,200)
       const previous=live(a.route)
       await publish({...oldest,title:'ویرایش قدیمی',expected_head:first})
       assert.equal(live(a.route),previous)
