@@ -431,6 +431,7 @@ class DomainRegistrationTests(unittest.TestCase):
         self.enterContext(patch.object(self.install, "owned_unit", return_value=self.state))
         self.enterContext(patch.object(self.install, "listener_matches", return_value=True))
         self.enterContext(patch.object(self.install, "maintenance_idle"))
+        self.stop = self.enterContext(patch.object(self.install, "stop"))
         self.start = self.enterContext(patch.object(self.install, "start_owned"))
         self.run = self.enterContext(patch.object(host.subprocess, "run", side_effect=self.command))
 
@@ -447,12 +448,22 @@ class DomainRegistrationTests(unittest.TestCase):
                     "id": self.site, "enabled": True, "public_url": "https://new.example.test/",
                     "management_url": "https://new.example.test/management"}]}))
         origin = "https://" + self.domain
+        review = json.loads(input)
+        check = review.pop("check", None)
+        selected = self.live if check or host.sha(self.live) == self.after else self.stage
+        activate = selected == self.stage and "control_management_url" in json.loads(self.raw)
         self.assertEqual(argv[argv.index("achrix:register-site"):],
                          ["achrix:register-site", self.site, "--public-origin", origin,
                           "--management-origin", origin, "--management-base-path", "/management",
-                          "--managed-domain"])
-        self.assertEqual(json.loads(input), {"live": str(self.live), "before": self.before, "after": self.after})
-        selected = self.live if host.sha(self.live) == self.after else self.stage
+                          "--managed-domain"] + (["--activate-control"] if activate else []))
+        self.assertEqual(review, {"live": str(self.live), "before": self.before, "after": self.after})
+        if check:
+            self.assertEqual(check, self.raw.decode())
+            self.assertIn(f"ACHRIX_TOPOLOGY_FILE={self.live}", argv)
+            self.assertFalse(self.stage.exists())
+            return SimpleNamespace(returncode=0)
+        if activate:
+            self.stop.assert_called_once_with()
         self.assertIn(f"ACHRIX_TOPOLOGY_FILE={selected}", argv)
         self.assertEqual(selected.read_bytes(), self.raw)
         self.assertEqual(selected.stat().st_mode & 0o777, 0o600)
@@ -460,11 +471,95 @@ class DomainRegistrationTests(unittest.TestCase):
             selected.replace(self.live)
         return SimpleNamespace(returncode=0)
 
-    def apply(self, raw=None, artifact=None):
+    def apply(self, raw=None, artifact=None, check=False):
         raw = self.raw if raw is None else raw
         with self.install.locked():
             self.install.domain_register(self.site, self.domain, artifact or self.artifact, self.before,
-                                         hashlib.sha256(raw).hexdigest(), raw)
+                                         hashlib.sha256(raw).hexdigest(), raw, check=check)
+
+    def add_control(self):
+        self.url = "https://first.test/control"
+        self.raw = json.dumps({**json.loads(self.raw), "control_management_url": self.url}).encode()
+        self.after = hashlib.sha256(self.raw).hexdigest()
+
+    def test_control_preflight_needs_no_new_directories_or_runtime_effects(self):
+        self.add_control()
+        for key in ("private_root", "publication_root"):
+            Path(json.loads(self.raw)["sites"][-1][key]).rmdir()
+        self.apply(check=True)
+        self.run.side_effect = None
+        self.run.return_value = SimpleNamespace(returncode=1, stdout="", stderr="private\nControl route conflict\n")
+        with self.assertRaisesRegex(host.HostError, "^Control route conflict$"):
+            self.apply(check=True)
+        self.assertFalse(self.stage.exists())
+        self.assertEqual(host.sha(self.live), self.before)
+        self.stop.assert_not_called()
+        self.start.assert_not_called()
+
+    def test_control_drains_only_once_and_replay_preserves_existing_address(self):
+        self.add_control()
+        self.apply()
+        self.stop.assert_called_once_with()
+        self.start.assert_called_once_with(self.artifact, 30, restart=True)
+        self.apply()
+        self.stop.assert_called_once_with()
+        self.before = self.after
+        self.site = "10000000-0000-4000-8000-000000000003"
+        data = json.loads(self.raw)
+        data["sites"].append({**data["sites"][-1], "id": self.site})
+        data["control_management_url"] = "https://other.test/control"
+        with self.assertRaisesRegex(host.HostError, "unrelated"):
+            self.apply(json.dumps(data).encode())
+
+    def test_control_post_drain_refusal_resumes_verified_service(self):
+        self.add_control()
+        self.run.side_effect = host.HostError("conflict")
+        with self.assertRaisesRegex(host.HostError, "conflict"):
+            self.apply()
+        self.stop.assert_called_once_with()
+        self.start.assert_called_once_with(self.artifact, 30)
+        self.assertEqual(host.sha(self.live), self.before)
+
+    def test_explicit_pre_registration_conflict_can_review_an_alternative_path(self):
+        self.add_control()
+        self.run.side_effect = None
+        self.run.return_value = SimpleNamespace(returncode=1, stdout="", stderr="Control route conflict\n")
+        with self.assertRaisesRegex(host.HostError, "Control route conflict"):
+            self.apply()
+        self.assertEqual(host.sha(self.live), self.before)
+        self.assertFalse(self.stage.exists())
+        self.start.assert_called_once_with(self.artifact, 30)
+        self.stop.reset_mock()
+        self.run.side_effect = self.command
+        self.raw = self.raw.replace(b"/control", b"/network")
+        self.after = hashlib.sha256(self.raw).hexdigest()
+        self.apply()
+        self.assertEqual(host.sha(self.live), self.after)
+
+    def test_control_retry_after_interrupted_stop_needs_exact_stage(self):
+        self.add_control()
+        self.state["ActiveState"] = "inactive"
+        with self.assertRaisesRegex(host.HostError, "interrupted domain restart"):
+            self.apply()
+        self.stage.touch(mode=0o600)
+        self.stage.write_bytes(self.raw)
+        self.apply()
+        self.assertEqual(host.sha(self.live), self.after)
+        self.start.assert_called_once_with(self.artifact, 30, restart=True)
+
+    def test_admin_is_a_separate_interactive_control_only_invocation(self):
+        self.add_control()
+        self.apply()
+        with self.assertRaisesRegex(host.HostError, "address changed"):
+            self.install.domain_admin(self.artifact, "https://other.test/control")
+        self.run.side_effect = None
+        self.run.return_value = SimpleNamespace(returncode=0)
+        self.install.domain_admin(self.artifact, self.url)
+        argv = self.run.call_args.args[0]
+        self.assertIn("--pty", argv)
+        self.assertNotIn("--pipe", argv)
+        self.assertEqual(argv[-4:], ["achrix:bootstrap-admin", "control", "--managed-control-url", self.url])
+        self.assertIsNone(self.run.call_args.kwargs["input"])
 
     def test_interrupted_stage_then_restart_failure_and_reentry(self):
         self.stage.touch(mode=0o600)
@@ -496,7 +591,7 @@ class DomainRegistrationTests(unittest.TestCase):
         with self.assertRaisesRegex(host.HostError, "artifact"):
             self.apply(artifact="b" * 64)
         for field, value in (("installation_id", "different"), ("trusted_hosts", [self.domain]),
-                             ("control_management_url", "https://first.test/control")):
+                             ("trusted_proxies", ["unrelated"])):
             with self.subTest(field=field), self.assertRaisesRegex(host.HostError, "unrelated"):
                 self.apply(json.dumps({**json.loads(self.raw), field: value}).encode())
         self.live.write_bytes(self.live.read_bytes() + b" ")
