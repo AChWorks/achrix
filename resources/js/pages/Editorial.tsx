@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: MPL-2.0
+import {OtherPublication,publicationScope} from '../components/other-publication'
 import {MenuChecks,type MenuCheck} from '../components/menu-checks'
 import {displayRoute} from '../components/content-state'
 import {useDraftRecovery} from './draft-recovery'
@@ -836,15 +837,8 @@ function Publication({p,t}:RequestProps){
   const single=review.pending_count===1&&review.pending.items.length===1&&!review.pending.next&&!afterCursor&&!dependencyChanges&&!review.prepared_operation&&review.pending.items[0].intended_revision!==null&&(!focus||focusMatches&&review.pending.items[0].content_id===focus)?review.pending.items[0]:null
   const applyLabel=single?(single.active_revision?'editor_update_now':'editor_publish_now'):'editor_publish_all'
   const first=review.generation_status==='unpublished'
-  const scope=[
-    review.pending_count>0&&t('daily_content_count',{count:review.pending_count}),
-    review.settings_pending&&t('public_settings'),
-    review.theme_pending&&t('overview_dependency_theme'),
-    first&&t('daily_first'),
-    !first&&review.renderer_pending&&t('overview_dependency_renderer'),
-    !first&&review.origin_pending&&t('overview_dependency_origin'),
-    !!review.prepared_operation&&t('overview_publication_recovery')
-  ].filter(Boolean).join(' · ')
+  const scope=publicationScope(review,t)
+  const affected=review.affected_articles!=null&&review.affected_articles>0?t('publication_affected_count',{count:review.affected_articles}):''
   const applyConfirmation=single?t(single.active_revision?'editor_confirm_update':'editor_confirm_publish',{title:single.title||single.proposed_route||''}):review.pending_count?t('editor_confirm_all',{count:review.pending_count}):t('daily_confirm_site')
   if(!fresh)return <section className={panel+' space-y-3'}>
     <p role="status">{t(busy?'editor_observation_refreshing':'editor_observation_unknown')}</p>
@@ -863,6 +857,7 @@ function Publication({p,t}:RequestProps){
         {review.generation_status==='unknown'&&<p role="alert" className="text-sm">{t('publication_uncertain')}</p>}
         {review.prepared_operation&&<div className="admin-notice admin-notice-warning"><p>{t('overview_publication_recovery')}</p><details><summary className="cursor-pointer text-xs">{t('details')}</summary><p className="break-all text-xs"><bdi>{review.prepared_operation}</bdi></p></details></div>}
         {scope&&<p className="font-medium">{scope}</p>}
+        {affected&&<p className="admin-muted text-sm">{affected}</p>}
         {review.settings_pending&&review.proposed_settings?.navigation&&<MenuChecks checks={review.menu_checks} menus={review.proposed_settings.navigation} t={t}/>}
         {review.pending.items.length===0?(!scope&&<Empty>{t('overview_no_pending')}</Empty>):<div className="divide-y divide-slate-200">
           {review.pending.items.map(item=><div key={item.content_id} className="space-y-2 py-3">
@@ -880,12 +875,9 @@ function Publication({p,t}:RequestProps){
     </section>
     {dependencyChanges&&<section className="admin-card admin-dependencies">
       <h2 className="admin-card-head">{t('settings_publication_changes')}</h2>
-      <div className="admin-card-pad space-y-3">{review.settings_pending&&<><details><summary className="cursor-pointer text-xs">{t('saved_revision')}</summary><p className="break-all text-xs"><bdi>{review.active_settings||t('settings_builtin')}</bdi> → <bdi>{review.intended_settings||t('settings_builtin')}</bdi></p></details><SettingsChanges ctx={ctx} before={review.previous_settings} after={review.proposed_settings} t={t}/></>}{review.theme_pending&&<div className="space-y-1 rounded border border-slate-200 p-3"><h3 className="text-sm font-medium">{t('theme_change')}</h3><p dir="auto">{review.active_theme?review.previous_theme_name:t('theme_builtin')} → {review.intended_theme?review.proposed_theme_name:t('theme_builtin')}</p><details><summary className="cursor-pointer text-xs">{t('saved_revision')}</summary><p dir="ltr" className="break-all text-xs">{review.active_theme||t('theme_builtin')} → {review.intended_theme||t('theme_builtin')}</p><p dir="ltr" className="break-all text-xs">{review.theme_digest}</p></details><div className="space-y-1 text-sm"><h4 className="font-medium">{t('theme_external')}</h4>{Object.entries(review.proposed_theme_resources).some(([,origins])=>origins.length)?<dl className="space-y-1">{Object.entries(review.proposed_theme_resources).filter(([,origins])=>origins.length).map(([kind,origins])=><div key={kind}><dt dir="ltr" className="font-mono text-xs">{kind}</dt>{origins.map(origin=><dd key={origin} dir="ltr" className="break-all font-mono text-xs">{origin}</dd>)}</div>)}</dl>:<p>{t('theme_no_external')}</p>}</div><Link className={secondary} href={address(ctx,{view:'themes',theme:review.intended_theme_id??'builtin',revision:review.intended_theme})}>{t(review.intended_theme?'theme_open_revision':'theme_builtin')}</Link></div>}{!first&&review.renderer_pending&&<p className="text-sm">{t('renderer_pending')}</p>}{!first&&review.origin_pending&&<p className="text-sm">{t('origin_pending')}</p>}{review.affected_articles!==null&&<p className="text-sm">{t('publication_affected_count',{count:review.affected_articles})}</p>}<RobotsSummary value={review.robots} t={t}/></div>
+      <div className="admin-card-pad space-y-3">{review.settings_pending&&<><details><summary className="cursor-pointer text-xs">{t('saved_revision')}</summary><p className="break-all text-xs"><bdi>{review.active_settings||t('settings_builtin')}</bdi> → <bdi>{review.intended_settings||t('settings_builtin')}</bdi></p></details><SettingsChanges ctx={ctx} before={review.previous_settings} after={review.proposed_settings} t={t}/></>}{review.theme_pending&&<div className="space-y-1 rounded border border-slate-200 p-3"><h3 className="text-sm font-medium">{t('theme_change')}</h3><p dir="auto">{review.active_theme?review.previous_theme_name:t('theme_builtin')} → {review.intended_theme?review.proposed_theme_name:t('theme_builtin')}</p><details><summary className="cursor-pointer text-xs">{t('saved_revision')}</summary><p dir="ltr" className="break-all text-xs">{review.active_theme||t('theme_builtin')} → {review.intended_theme||t('theme_builtin')}</p><p dir="ltr" className="break-all text-xs">{review.theme_digest}</p></details><div className="space-y-1 text-sm"><h4 className="font-medium">{t('theme_external')}</h4>{Object.entries(review.proposed_theme_resources).some(([,origins])=>origins.length)?<dl className="space-y-1">{Object.entries(review.proposed_theme_resources).filter(([,origins])=>origins.length).map(([kind,origins])=><div key={kind}><dt dir="ltr" className="font-mono text-xs">{kind}</dt>{origins.map(origin=><dd key={origin} dir="ltr" className="break-all font-mono text-xs">{origin}</dd>)}</div>)}</dl>:<p>{t('theme_no_external')}</p>}</div><Link className={secondary} href={address(ctx,{view:'themes',theme:review.intended_theme_id??'builtin',revision:review.intended_theme})}>{t(review.intended_theme?'theme_open_revision':'theme_builtin')}</Link></div>}{!first&&review.renderer_pending&&<p className="text-sm">{t('renderer_pending')}</p>}{!first&&review.origin_pending&&<p className="text-sm">{t('origin_pending')}</p>}<details className="text-sm"><summary className="cursor-pointer">robots.txt</summary><RobotsSummary value={review.robots} t={t}/></details></div>
     </section>}
-    {ctx.can_taxonomy_publish&&<div className="admin-card admin-card-pad space-y-2 text-sm">
-      <p>{t('daily_tax_separate')}</p>
-      <div className="admin-actions">{['categories','tags'].map(view=><Link key={view} className={secondary} href={address(ctx,{view})}>{t(view)}</Link>)}</div>
-    </div>}
+    {ctx.can_taxonomy_publish&&<OtherPublication ctx={ctx} t={t} taxonomy revision={review}/>}
     <Diagnostics key={review.active_generation} ctx={ctx} generation={review.generation_status==='confirmed'?review.active_generation:null} t={t}/>
     </div>
     <section className="admin-card admin-publication-status">
@@ -913,6 +905,7 @@ function Publication({p,t}:RequestProps){
     {confirming===review&&!busy&&!pending&&<ReviewDialog title={t(applyLabel)} close={()=>setConfirming(null)}>
       <p>{applyConfirmation}</p>
       {!single&&<p className="font-medium">{scope}</p>}
+      {!single&&affected&&<p>{affected}</p>}
       <p dir="ltr" className="admin-muted break-all">{review.public_address}</p>
       <div className="admin-actions justify-end">
         <button type="button" autoFocus className={secondary} onClick={()=>setConfirming(null)}>{t('editor_cancel')}</button>

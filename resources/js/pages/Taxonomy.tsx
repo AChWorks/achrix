@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: MPL-2.0
+import {OtherPublication} from '../components/other-publication'
 import {useState} from 'react'
 import {Link} from '@inertiajs/react'
 import {ChevronRight,Plus,RefreshCw} from 'lucide-react'
@@ -101,7 +102,7 @@ export default function Taxonomy({kind,...p}:Context&{kind:Kind}){
       {ctx.can_taxonomy_publish&&<button type="button" className={secondary} aria-haspopup="dialog" onClick={()=>setModal({action:'review'})}>{t('tax_review')}</button>}
       {ctx.can_taxonomy_manage&&<button type="button" className={primary} aria-haspopup="dialog" onClick={()=>setModal({action:'form'})}><Plus size={16} aria-hidden="true"/>{t('tax_add_'+kind)}</button>}
     </PageActions>
-    {ctx.can_taxonomy_publish&&<p className="admin-muted text-sm">{t('daily_tax_separate')} {ctx.can_publish&&<Link className="admin-text-link" href={address(ctx,{view:'publication'})}>{t('review_publication')}</Link>}</p>}
+    {ctx.can_taxonomy_publish&&(ctx.can_publish?<OtherPublication ctx={ctx} t={t} taxonomy={false} revision={version}/>:<p className="admin-muted text-sm">{t('daily_tax_separate')}</p>)}
     {message&&<p role="status" className="admin-notice admin-notice-info">{t(message)}</p>}
     <section className="admin-card">
       {!!selection.length&&<div className="admin-filter text-sm">
