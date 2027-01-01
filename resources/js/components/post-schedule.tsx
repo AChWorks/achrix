@@ -71,7 +71,7 @@ function problem(error:unknown){
   return failureMessage(error,'schedule_failed')
 }
 
-export function PostSchedule({ctx,t,editor}:{ctx:Workspace;t:Translate;editor?:Editor}){
+export function PostSchedule({ctx,t,editor,filters}:{ctx:Workspace;t:Translate;editor?:Editor;filters?:Record<string,string>}){
   const alive=useAlive()
   const [open,setOpen]=useState(false),[busy,setBusy]=useState(false)
   const [list,setList]=useState<List|null>(null),[after,setAfter]=useState<string>()
@@ -142,8 +142,9 @@ export function PostSchedule({ctx,t,editor}:{ctx:Workspace;t:Translate;editor?:E
       setRetry(null)
     }catch(e){
       if(!live())return
-      if(!known(e)&&(sent||retry)){
-        setRetry(exact);setError(failureMessage(e,'schedule_uncertain'))
+      // A refused retry cannot settle an earlier, unacknowledged write.
+      if(retry||(sent&&!known(e))){
+        setRetry(exact);setError(known(e)?problem(e):failureMessage(e,'schedule_uncertain'))
       }else{
         setRetry(null);setError(problem(e))
       }
@@ -221,7 +222,7 @@ export function PostSchedule({ctx,t,editor}:{ctx:Workspace;t:Translate;editor?:E
         {zoneSaved&&<p role="status" className="admin-notice">{t('schedule_zone_saved')}</p>}
         {!list.items.length&&<p className="admin-muted">{t('schedule_empty')}</p>}
         {list.items.map(item=><section className="space-y-2 border-t border-slate-200 pt-3" key={item.schedule_id}>
-          <h3 className="break-words font-semibold">{ctx.can_read?<Link href={address(ctx,{view:'posts',content:item.content_id})} className="admin-text-link"><bdi>{item.title}</bdi></Link>:<bdi>{item.title}</bdi>}</h3>
+          <h3 className="break-words font-semibold">{ctx.can_read?<Link href={address(ctx,{view:'posts',...filters,content:item.content_id})} className="admin-text-link"><bdi>{item.title}</bdi></Link>:<bdi>{item.title}</bdi>}</h3>
           <ScheduleTime item={item} t={t} zone={list!.time_zone}/>
           {ctx.can_read&&<a href={action(ctx,'content-preview',{content:item.content_id,revision:item.revision_id})} target="_blank" rel="noopener" className="admin-text-link block w-fit text-sm">{t('preview_saved')}</a>}
           {controls(item)}
@@ -229,6 +230,7 @@ export function PostSchedule({ctx,t,editor}:{ctx:Workspace;t:Translate;editor?:E
         {list.next&&<button type="button" className={secondary} disabled={blocked} onClick={()=>void load(list.next!)}>{t('next_page')}</button>}
       </>)}
       {busy&&<p role="status" className="admin-muted">{t('schedule_working')}</p>}
+      {retry&&error&&error!=='schedule_uncertain'&&<p role="status" className="admin-notice">{t('schedule_uncertain')}</p>}
       {draftSaved&&error&&!retry&&<p role="status" className="admin-notice">{t('daily_editor_saved_unscheduled')}</p>}
       {error&&<p role="alert" className="admin-notice admin-notice-warning">{t(error)}</p>}
       <div className="admin-actions justify-end">

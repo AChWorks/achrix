@@ -82,11 +82,14 @@ module.exports=async function panel({page,base,selected,network,button,admin}){
   assert.equal(await page.locator('select[name=status]').inputValue(),'draft')
   await button('Calendar').click()
   await page.locator('input[type=month]').fill(firstTime.slice(0,7))
-  await page.locator('a').filter({hasText:title}).filter({has:page.locator('time')}).first().waitFor()
+  const entry=page.locator('a').filter({hasText:title}).filter({has:page.locator('time')}).first()
+  await entry.waitFor()
+  assert.equal(new URL(await entry.getAttribute('href')).searchParams.get('search'),title)
   assert.ok((await api('list',{month:firstTime.slice(0,7)})).items.some(r=>r.schedule_id===first.schedule_id))
   assert.ok(!(await api('list',{month:firstTime.slice(0,4)+'-03'})).items.some(r=>r.schedule_id===first.schedule_id))
   await button('Calendar').click()
   await list()
+  assert.equal(new URL(await row.getByRole('link',{name:title,exact:true}).getAttribute('href')).searchParams.get('status'),'draft')
   await changeZone('UTC')
   await row.getByText(new RegExp(utc+' · UTC')).waitFor()
   await row.getByText(/Originally scheduled for/).waitFor()
@@ -98,6 +101,14 @@ module.exports=async function panel({page,base,selected,network,button,admin}){
   assert.notEqual(second.schedule_id,first.schedule_id)
   assert.equal(second.revision_id,revision_id)
   await click('Scheduled posts')
+  await row.getByText(/16:00/).first().waitFor()
+  // A calendar is site-wide even when no post matches the current filter.
+  await click('Close')
+  await go('posts&search='+randomUUID())
+  await button('Calendar').click()
+  await page.locator('input[type=month]').fill(firstTime.slice(0,7))
+  await entry.waitFor()
+  await list()
   await row.getByText(/16:00/).first().waitFor()
   // Another client changes the exact schedule the panel is displaying.
   const latest=await api('save',{content_id,revision_id,operation_id:randomUUID(),expected_schedule:second.schedule_id,
@@ -111,8 +122,11 @@ module.exports=async function panel({page,base,selected,network,button,admin}){
   await click('Scheduled posts')
   await changeZone(originalZone)
   await click('Close')
+  await page.getByText('No posts scheduled this month.',{exact:true}).waitFor()
+  assert.equal(await entry.count(),0)
 
   await go('posts&content='+content_id)
+  await page.getByLabel('Summary',{exact:true}).fill('Saved before lost response')
   await button('Schedule').click()
   await time.fill(firstTime)
   // Lose the response after the server has committed. Retry the identical
@@ -132,10 +146,23 @@ module.exports=async function panel({page,base,selected,network,button,admin}){
       await session.send('Fetch.failRequest',{requestId:event.requestId,errorReason:'Failed'})
     })
     await session.send('Fetch.enable',{patterns:[{urlPattern:'*action=*schedule_save*',requestStage:'Response'}]})
-    lost=await send('Schedule post')
+    lost=await send('Save draft and schedule')
     await dialog.getByRole('button',{name:'Retry exact request'}).waitFor()
     assert.equal(ack,200)
   }finally{await session.detach()}
+  const deny=route=>route.fulfill({status:403,body:''})
+  for(const blocked of [save,actionIs('workspace-session')]){
+    await page.route(blocked,deny)
+    try{
+      const rejected=page.waitForResponse(r=>blocked(new URL(r.url()))&&r.status()===403)
+      if(blocked===save)assert.deepEqual(await send('Retry exact request'),lost)
+      else await click('Retry exact request')
+      await rejected
+      await dialog.getByRole('alert').filter({hasText:'permission'}).waitFor()
+      await dialog.getByText(/result could not be confirmed/).waitFor()
+      assert.equal(await dialog.getByText(/schedule was not changed/).count(),0)
+    }finally{await page.unroute(blocked,deny)}
+  }
   assert.deepEqual(await send('Retry exact request'),lost)
   await dialog.getByText('Scheduled',{exact:true}).waitFor()
   const pending=(await api('list',{content_id})).items
@@ -152,7 +179,7 @@ module.exports=async function panel({page,base,selected,network,button,admin}){
   await list()
   const now=await submit('schedule/schedule_publish_now',()=>row.getByRole('button',{name:'Publish now'}).click())
   assert.equal(now.state,'confirmed')
-  assert.equal(now.revision_id,revision_id)
+  assert.equal(now.revision_id,lost.revision_id)
   assert.match(now.public_url,/^https?:\/\//)
   assert.equal(await dialog.getByRole('link',{name:now.public_url}).getAttribute('href'),now.public_url)
   await click('Close')
@@ -179,11 +206,38 @@ module.exports=async function panel({page,base,selected,network,button,admin}){
   const conflict=await submit('publication-apply',()=>button('Publish').click())
   assert.equal(conflict.state,'not_started')
   assert.equal(conflict.rejection,'route_already_owned')
-  assert.deepEqual(await admin('publication-apply',JSON.parse((await sent).postDataJSON().draft_json)),conflict)
+  const rejectedPlan=JSON.parse((await sent).postDataJSON().draft_json)
+  assert.deepEqual(await admin('publication-apply',rejectedPlan),conflict)
   await page.getByRole('alert').filter({hasText:'a public address is already reserved'}).waitFor()
   const canonical=page.url()
   assert.ok(new URL(canonical).searchParams.get('content'))
   assert.ok(!new URL(canonical).searchParams.has('new'))
+  // Publication can also be opened with the unsettled direct operation.
+  await go('publication')
+  await page.evaluate(exact=>{
+    const data=document.querySelector('script[type="application/json"]')?.textContent||document.querySelector('#app').dataset.page
+    const ctx=JSON.parse(data).props.editorial_context
+    sessionStorage.setItem(JSON.stringify(['achrix.publication',ctx.site,ctx.actor_key]),JSON.stringify(exact))
+  },rejectedPlan)
+  await page.reload()
+  await button('Retry exact request').click()
+  const warning=page.getByText(/a public address is already reserved/).first()
+  await warning.waitFor()
+  const previous=await admin('publication-review')
+  const select=async(rev,review)=>admin('publication-select',{
+    content_id:rejectedPlan.direct.content_id,revision_id:rev,
+    expected_intent:review.intent_version,expected_generation:review.active_generation
+  })
+  await select(rejectedPlan.direct.revision_id,previous)
+  await go('publication')
+  await page.locator('.admin-publication-status .admin-primary').click()
+  const refused=await submit('publication-apply',()=>dialog.locator('.admin-primary').click(),409)
+  assert.equal(refused.message,'publication_route_already_owned')
+  await warning.waitFor()
+  const unchanged=await admin('publication-review')
+  assert.equal(unchanged.active_generation,previous.active_generation)
+  await select(null,unchanged)
+  await page.goto(canonical)
   await path.fill('راهنما')
   await page.locator('#titleinput').evaluate(el=>{window.savedTitleInput=el})
   for(const lang of ['fa','en']){

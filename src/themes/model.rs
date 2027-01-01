@@ -471,15 +471,11 @@ impl Theme {
         })
     }
     pub fn custom_markup(&self) -> bool {
-        // A saved appearance-only theme with the exact v7 built-in footer
-        // still requires no executable Theme profile after localization.
-        const V7_FOOTER: &str = "d283179585043ee00260812fae623bd8eeef45f713f074562ce84cb4e07bb0cd";
         let builtin = Sources::builtin();
         self.sources.head != builtin.head
             || self.sources.header != builtin.header
             || self.sources.body != builtin.body
-            || (self.sources.footer != builtin.footer
-                && crate::digest::bytes(self.sources.footer.as_bytes()) != V7_FOOTER)
+            || self.sources.footer != builtin.footer
             || !self.sources.layouts.is_empty()
             || !self.sources.parts.is_empty()
     }
@@ -620,15 +616,10 @@ mod tests {
         Ok(())
     }
     #[test]
-    fn saved_builtin_footer_stays_non_executable_only_while_unmodified() {
+    fn any_change_to_builtin_footer_is_custom_markup() {
         let mut theme = Theme::builtin();
-        theme.sources.footer = theme.sources.footer.replace(
-            r#"{{ "نقشهٔ سایت" if page.language[:2]|lower == "fa" else "Sitemap" }}"#,
-            "Sitemap",
-        );
-        assert_ne!(theme.sources.footer, Sources::builtin().footer);
         assert!(!theme.executable_capable());
-        theme.sources.footer.push_str("<script>alert(1)</script>");
+        theme.sources.footer.push_str("<p>Extra link</p>");
         assert!(theme.executable_capable());
     }
 

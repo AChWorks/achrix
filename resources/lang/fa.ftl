@@ -1142,3 +1142,7 @@ daily_public_missing = مسیر منتشر نشده است
 daily_public_home = صفحهٔ اصلی سایت
 daily_public_published = مسیر منتشرشده
 daily_public_unchecked = بررسی نشده
+daily_latest = تازه‌ترین
+daily_recorded = منتشرشده
+daily_preview_saved = پیش‌نمایش محتوا
+daily_builtin = تنظیمات پیش‌فرض انتخاب شده‌اند. برای دیدن نتیجه، انتشار را بررسی کنید.

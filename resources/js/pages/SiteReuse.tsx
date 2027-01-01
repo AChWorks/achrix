@@ -118,6 +118,14 @@ export default function SiteReuse(p:Props){
   const [themes,setThemes]=useState<ThemeView['themes']>()
   const [theme,setTheme]=useState('')
   const [history,setHistory]=useState<PublicSettingsView['history']>()
+  const [versions,setVersions]=useState<Pick<PublicSettingsView,'head_revision'|'active_revision'|'intended_revision'>>()
+  function describeRevision(id:string){
+    return [versions?.head_revision===id&&t('daily_latest'),versions?.active_revision===id&&t('daily_recorded'),
+      versions?.intended_revision===id&&versions.active_revision!==id&&t('settings_intended')].filter(Boolean).join(' · ')
+  }
+  function readVersions({head_revision,active_revision,intended_revision}:Pick<PublicSettingsView,'head_revision'|'active_revision'|'intended_revision'>){
+    setVersions({head_revision,active_revision,intended_revision})
+  }
   const [revision,setRevision]=useState('')
   const [proposal,setProposal]=useState<Proposal>()
   const [comparison,setComparison]=useState<{source:ThemeView;current:ThemeView}>()
@@ -136,15 +144,17 @@ export default function SiteReuse(p:Props){
   async function load(site:Site,useSettings:boolean,id='',after?:string){
     const origin=workspace(p,site)
     if(!after){
-      clear();setHistory(undefined);setTheme(id)
+      clear();setHistory(undefined);setVersions(undefined);setTheme(id)
       if(!id)setThemes(undefined)
     }
     await run(async()=>{
       if(useSettings){
         const view=await request<PublicSettingsView>(action(origin,'public-settings',{after}),origin)
+        readVersions(view)
         setHistory(old=>after&&old?{...view.history,items:appendCursorRows(old.items,view.history.items,row=>row.id)}:view.history)
       }else{
         const view=await request<ThemeView>(action(origin,'theme-view',{theme:id||null,after:id?null:after,history_after:id?after:null}),origin)
+        if(id)readVersions(view)
         if(id)setHistory(old=>after&&old?{...view.history,items:appendCursorRows(old.items,view.history.items,row=>row.id)}:view.history)
         else setThemes(old=>after&&old?{...view.themes,items:appendCursorRows(old.items,view.themes.items,row=>row.theme_id)}:view.themes)
       }
@@ -251,8 +261,10 @@ export default function SiteReuse(p:Props){
             <label>{t('saved_revision')}<select className={inputClass} value={comparison||proposal?revision:'-'} onChange={e=>void review(source,e.target.value)}>
               <option disabled value="-">{t('select_revision')}</option>
               {settings&&<option value="">{t('settings_builtin')}</option>}
-              {history.items.map((item,i)=><option key={item.id} title={item.id} value={item.id}>{i+1} · {formattedDate(item.created_at,p.locale)}</option>)}
+              {history.items.map((item,i)=><option key={item.id} title={item.id} value={item.id}>{[i+1,describeRevision(item.id),formattedDate(item.created_at,p.locale)].filter(Boolean).join(' · ')}</option>)}
             </select></label>
+            {(comparison||proposal)&&revision&&history.items.filter(item=>item.id===revision).map(item=>
+              <p key={item.id} className="text-sm"><bdi>{formattedDate(item.created_at,p.locale)}</bdi> {describeRevision(item.id)}</p>)}
             {(comparison||proposal)&&revision&&<details className="text-sm admin-muted break-all"><summary>{t('details')}</summary>{!settings&&<p dir="ltr">{theme}</p>}<p dir="ltr">{revision}</p></details>}
             {history.next&&<button className={secondary} onClick={()=>void load(source,settings,theme,history.next!)}>{t('tax_more')}</button>}
           </>}

@@ -2,7 +2,7 @@
 import {useEffect,useRef,useState} from 'react'
 import {usePage} from '@inertiajs/react'
 import type {Translate} from '../language'
-import {action,request,known,failureMessage,type Workspace} from '../workspace'
+import {action,request,RequestFailure,known,failureMessage,type Workspace} from '../workspace'
 import {useAlive,useLeaveGuard} from '../components/admin-hooks'
 import {useHistoryWorkspace,useHistoryRestoration} from '../components/workspace-memory'
 import type {Review,EditorialProps} from './Editorial'
@@ -67,12 +67,28 @@ export function usePublicationRecovery(p:EditorialProps,t:Translate){
       setMessage('');void refresh(undefined,false,true)
     }
   },[historyRestore])
-  async function apply(exact:ApplyIntent){const retrying=!!pending;remember(exact);setBusy(true);try{const result=await request<{operation_id:string;generation:string|null;state:string}>(action(ctx,'publication-apply'),ctx,exact)
-    if(!alive.current)return
-    if(result.operation_id!==exact.operation_id)throw new Error('unknown_publication')
-    if(result.state==='confirmed'||result.state==='stale'||result.state==='not_started'){remember(null,exact);setMessage(result.state==='confirmed'?'publication_confirmed':'publication_review_required');await refresh(undefined,true)}
-    else setMessage('publication_uncertain')
-  }catch(error){if(alive.current){if(known(error)&&!retrying){remember(null,exact);setMessage('publication_review_required');await refresh(undefined,true)}else setMessage(failureMessage(error,'publication_uncertain'))}}finally{if(alive.current)setBusy(false)}}
+  async function apply(exact:ApplyIntent){
+    const retrying=!!pending
+    remember(exact);setBusy(true)
+    try{
+      const result=await request<{operation_id:string;state:string;rejection?:string}>(action(ctx,'publication-apply'),ctx,exact)
+      if(!alive.current)return
+      if(result.operation_id!==exact.operation_id)throw new Error('unknown_publication')
+      if(['confirmed','stale','not_started'].includes(result.state)){
+        remember(null,exact)
+        setMessage(result.state==='confirmed'?'publication_confirmed':
+          result.state==='not_started'&&result.rejection==='route_already_owned'?'daily_editor_route_owned':'publication_review_required')
+        await refresh(undefined,true)
+      }else setMessage('publication_uncertain')
+    }catch(error){
+      if(!alive.current)return
+      if(known(error)&&!retrying){
+        remember(null,exact)
+        setMessage(error instanceof RequestFailure&&error.diagnostic==='publication_route_already_owned'?'daily_editor_route_owned':'publication_review_required')
+        await refresh(undefined,true)
+      }else setMessage(failureMessage(error,'publication_uncertain'))
+    }finally{if(alive.current)setBusy(false)}
+  }
   const fresh=reviewFresh&&(historyRestore===null||observedRestore.current===historyRestore)
   return {ctx,review,pending,busy,message,focus,focusRevision,afterCursor,refresh,apply,fresh}
 }

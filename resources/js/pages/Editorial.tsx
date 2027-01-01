@@ -596,9 +596,9 @@ function ContentList({p,t}:RequestProps){
   return <section className="admin-card">
     <PageActions>
       {p.screen==='posts'&&ctx.can_publish&&ctx.can_read&&<button className={secondary} type="button" aria-expanded={calendar} onClick={()=>showCalendar(!calendar)}>{t('cal_view')}</button>}
-      {p.screen==='posts'&&ctx.can_publish&&<PostSchedule ctx={ctx} t={t}/>}
+      {p.screen==='posts'&&ctx.can_publish&&<PostSchedule ctx={ctx} t={t} filters={filters}/>}
       {ctx.can_edit&&<Link className={primary} href={address(ctx,{view:p.screen,...filters,new:'1'})}><Plus size={17} aria-hidden="true"/>{t(contentForView(p.screen).create)}</Link>}</PageActions>
-    {calendar&&p.screen==='posts'&&ctx.can_publish&&ctx.can_read&&<Suspense fallback={null}><ScheduleCalendar ctx={ctx} t={t} locale={p.locale} inventory={p.post_schedules}/></Suspense>}
+    {calendar&&p.screen==='posts'&&ctx.can_publish&&ctx.can_read&&<Suspense fallback={null}><ScheduleCalendar ctx={ctx} t={t} locale={p.locale} filters={filters} inventory={rows?.items}/></Suspense>}
     {ctx.can_read&&<form role="search" className="admin-filter" onSubmit={event=>{event.preventDefault();applyFilters(event.currentTarget)}}>
       <input ref={searchInput} type="search" dir={search?'auto':undefined} onChange={event=>{
         window.clearTimeout(timer.current)
@@ -640,7 +640,7 @@ function ContentList({p,t}:RequestProps){
             {ctx.can_edit&&!row.trashed?<Pencil size={16} aria-hidden="true"/>:<Eye size={16} aria-hidden="true"/>}{t(ctx.can_edit&&!row.trashed?'edit_content':'view_content')}<bdi className="sr-only">{row.title}</bdi>
           </Link>
           <a className="admin-button admin-ghost" target="_blank" rel="noopener" href={action(ctx,'content-preview',{content:row.id,revision:row.head_revision})} title={t('preview_saved')}>
-            <Eye size={16} aria-hidden="true"/>{t('preview_content')}<bdi className="sr-only">{row.title}</bdi>
+            <Eye size={16} aria-hidden="true"/>{t('daily_preview_saved')}<bdi className="sr-only">{row.title}</bdi>
           </a>
         </div></td>
       </tr>)}</tbody>
@@ -838,7 +838,7 @@ function PublicSettings({p,t,sessions,connections}:SettingsProps){
             <RoutingFields draft={draft} setField={(key,value)=>setDraft(old=>({...old,[key]:value}))} t={t}/>
           </fieldset>
         </fieldset>
-        {!pending&&!conflict&&<p className="admin-muted text-sm" role="status">{t(dirty?'daily_save':!selected?'daily_select':!recorded?'daily_review':'daily_live')}</p>}
+        {!pending&&!conflict&&<p className="admin-muted text-sm" role="status">{t(dirty?'daily_save':!selected?'daily_select':!recorded?'daily_review':view.selected_revision?'daily_live':'daily_builtin')}</p>}
         <div className="admin-actions">
           {!historical&&<button className={primary} disabled={!editable||!dirty}><Check size={16} aria-hidden="true"/>{t('save_public_settings')}</button>}
           <button type="button" className={secondary} disabled={blocked||dirty||!!conflict||selected} onClick={()=>void select(view.selected_revision)}>{t('select_revision')}</button>
@@ -886,7 +886,7 @@ function Publication({p,t}:RequestProps){
   const first=review.generation_status==='unpublished'
   const scope=publicationScope(review,t)
   const affected=review.affected_articles!=null&&review.affected_articles>0?t('publication_affected_count',{count:review.affected_articles}):''
-  const applyConfirmation=single?t(single.active_revision?'editor_confirm_update':'editor_confirm_publish',{title:single.title||single.proposed_route||''}):review.pending_count?t('editor_confirm_all',{count:review.pending_count}):t('daily_confirm_site')
+  const applyConfirmation=single?t(single.active_revision?'editor_confirm_update':'editor_confirm_publish',{title:single.title||displayRoute(single.proposed_route||'')}):review.pending_count?t('editor_confirm_all',{count:review.pending_count}):t('daily_confirm_site')
   if(!fresh)return <section className={panel+' space-y-3'}>
     <p role="status">{t(busy?'editor_observation_refreshing':'editor_observation_unknown')}</p>
     <Feedback message={message} t={t}/>

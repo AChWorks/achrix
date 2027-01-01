@@ -93,17 +93,14 @@ function page(r, config, code, title, content, query) {
     r.headersOut['X-Robots-Tag'] = 'noindex';
     r.headersOut['Referrer-Policy'] = 'no-referrer';
     r.headersOut['Content-Security-Policy'] = "default-src 'none'; img-src 'self'; style-src 'unsafe-inline'; form-action 'self'; base-uri 'none'; frame-ancestors 'none'";
-    // Older selected generations only supply a title and home address.
-    // New generations include trusted built-in markup and no theme scripts.
+    // The selected generation supplies built-in markup without theme scripts.
     const shell = config.shell;
-    const head = shell ? shell.head : '<style>body{font:1rem/1.75 system-ui;max-width:48rem;margin:2rem auto;padding:0 1rem;overflow-wrap:anywhere}h1{font-size:1.6rem}h2{font-size:1.15rem;margin-bottom:0}p{margin-top:.25rem}input,button{font:inherit;padding:.3rem .6rem;max-width:100%;box-sizing:border-box}a{color:#1846a5}form,nav{display:flex;gap:.6rem;flex-wrap:wrap}nav{margin-block:2rem}input{flex:auto;min-width:0}</style>';
-    const header = shell ? shell.before_query + ' value="' + html(query || '') + '"' + shell.after_query :
-        '<header><a href="' + html(config.home) + '">' + html(config.title || config.home) + '</a></header>';
+    const header = shell.before_query + ' value="' + html(query || '') + '"' + shell.after_query;
     const body = '<!doctype html><html lang="' + html(config.language) + '" dir="' + html(config.direction) +
         '"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>' +
-        html(title) + (shell && config.title ? ' · ' + html(config.title) : '') + '</title>' + head +
+        html(title) + (config.title ? ' · ' + html(config.title) : '') + '</title>' + shell.head +
         '</head><body>' + header + '<main><h1>' + html(title) + '</h1>' + content + '</main>' +
-        (shell ? shell.footer : '') + '</body></html>';
+        shell.footer + '</body></html>';
     return r.return(code, body);
 }
 
@@ -203,8 +200,7 @@ async function search(r, root, selected, config, query) {
     }
     const fa = /^fa(-|$)/i.test(config.language);
     const title = fa ? 'جست‌وجو' : 'Search';
-    let result = config.shell ? '' : '<form role="search" action="' + html(config.home) + '"><input type="search" name="q" dir="auto" aria-label="' +
-        title + '" value="' + html(query) + '"><button>' + title + '</button></form>';
+    let result = '';
     const size = 20;
     const n = Number(r.args.page);
     const current = Number.isSafeInteger(n) && n > 0 && (n-1)*size < matches.length ? n : 1;

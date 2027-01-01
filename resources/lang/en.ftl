@@ -1145,3 +1145,7 @@ daily_public_missing = No published path
 daily_public_home = Site home
 daily_public_published = Published path
 daily_public_unchecked = Not checked
+daily_latest = Latest
+daily_recorded = Published
+daily_preview_saved = Preview content
+daily_builtin = Built-in settings selected. Review publication to see what will go live.

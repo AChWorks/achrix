@@ -26,7 +26,12 @@ export async function request<T>(url:string,ctx:Workspace,body?:FormData|object|
   const response=await fetch(url,{method:body?'POST':'GET',credentials:'same-origin',redirect:'error',cache:'no-store',headers,body:body instanceof FormData?body:body?JSON.stringify({draft_json:typeof body==='string'?body:JSON.stringify(body)}):undefined})
   if(!response.ok){
     let diagnostic:string|undefined
-    if(response.status===422){try{const value=await response.json();if(typeof value.message==='string')diagnostic=value.message}catch{/* No trusted structured diagnostic. */}}
+    if(response.status===422||response.status===409){
+      try{
+        const value=await response.json()
+        if(typeof value.message==='string'&&(response.status===422||value.message==='publication_route_already_owned'))diagnostic=value.message
+      }catch{/* No trusted structured diagnostic. */}
+    }
     throw new RequestFailure(response.status,response.headers.get('x-achrix-session-transition')==='unconfirmed',diagnostic)
   }
   if(!response.headers.get('content-type')?.includes('application/json'))throw new Error('unexpected_response')
