@@ -133,6 +133,10 @@ async function run(browser){
     for(const [screen,selector] of Object.entries({login:'.admin-login',sites:'.admin-main .admin-card',overview:'.admin-metrics',accounts:'.admin-accounts',settings:'.admin-settings-groups',operations:'.admin-facts',themes:'.admin-overview-grid',media:'.admin-library',publication:'.admin-publication',posts:'.admin-content-table',pages:'.admin-content-table',editor:'.editorial-document'})){
       current=props(screen==='editor'?'posts':screen,locale)
       if(screen==='login')delete current.actor
+      if(screen==='settings')Object.assign(current,{
+        integration_settings:{enabled:true,clients:[],cimd_https:'disabled',file_https:'trusted'},
+        connections:[{id:'site-grant',client_id:'client',resource:management+'/mcp',scope:'content:read',expires_at:'2027-01-02T03:04:05Z',pending:false}]
+      })
       if(screen==='sites'){
         delete current.editorial_context
         current.scope='control'
@@ -203,7 +207,20 @@ async function run(browser){
       }
       if(screen==='settings'){
         const buttons=await page.locator('.admin-settings-groups button').evaluateAll(items=>items.map(el=>el.offsetTop))
-        assert.ok(buttons.length===5&&buttons[0]===buttons[1]&&buttons[1]<buttons[2]&&buttons[2]===buttons[3]&&buttons[3]<buttons[4])
+        assert.ok(buttons.length===6&&buttons[0]===buttons[1]&&buttons[1]<buttons[2]&&buttons[2]===buttons[3]&&buttons[3]<buttons[4]&&buttons[4]===buttons[5])
+        const tabs=page.locator('.admin-settings-groups button')
+        for(const width of [320,390,768,1366,2048]){
+          await page.setViewportSize({width,height:900})
+          for(const tab of await tabs.all()){
+            await tab.press('Enter')
+            assert.equal(await tab.getAttribute('aria-pressed'),'true')
+            assert.equal(await page.locator('.admin-settings .admin-card:visible').count(),0,locale+' duplicate frame '+width+' '+await tab.textContent())
+            assert.equal(await page.evaluate(()=>document.documentElement.scrollWidth),width,locale+' overflow '+width+' '+await tab.textContent())
+          }
+          assert.equal(await page.locator('.admin-settings section.admin-card-pad:visible').count(),2)
+          if(process.env.ADMIN_SCREENSHOTS)await page.screenshot({path:process.env.ADMIN_SCREENSHOTS+'/connections-'+locale+'-'+width+'.png'})
+        }
+        await page.setViewportSize({width:320,height:900})
         assert.equal(await page.locator('.admin-settings-groups button').nth(3).textContent(),locale==='fa'?'تصاویر':'Images')
         const button=(en,fa)=>page.getByRole('button',{name:locale==='fa'?fa:en,exact:true})
         const focus=path=>page.locator('[data-navigation] [data-position="'+path+'"]:focus').waitFor()
@@ -574,6 +591,7 @@ async function run(browser){
     await page.goto(management+'?view=settings')
     const disconnect=page.getByRole('button',{name:locale==='fa'?'قطع اتصال':'Disconnect',exact:true})
     await disconnect.waitFor()
+    assert.equal(await page.locator('section.admin-card:visible').filter({has:disconnect}).count(),1)
     const networkHelp=await page.locator('main').innerText()
     assert.match(networkHelp,locale==='fa'?/همهٔ سایت‌های فعال فعلی و آینده.*اتصال مستقیم سایت خاموش/:/discover all current and future active sites.*direct site connections are off/)
     assert.match(networkHelp,locale==='fa'?/فقط مدیران Control.*مجوزهای دلخواه شبکه/:/Only Control administrators.*choose and approve/)

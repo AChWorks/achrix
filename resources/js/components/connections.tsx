@@ -90,7 +90,8 @@ export function ConsentPage({p,t}:Params){
   </main>
 }
 
-export function Connections({p,t}:Params){
+export function Connections({p,t,embedded=false}:Params&{embedded?:boolean}){
+  const frame=embedded?'admin-card-pad':panel
   const [busy,setBusy]=useState(false)
   const [copied,setCopied]=useState('')
   async function copyAddress(value:string){
@@ -121,7 +122,7 @@ export function Connections({p,t}:Params){
     </div>
   }
   const network=p.target_kind==='control'
-  const mine=p.connections?.length?<section className={panel+' space-y-3'}>
+  const mine=p.connections?.length?<section className={frame+' space-y-3'+(embedded&&settings?' border-t border-[var(--admin-line)]':'')}>
     <h2 className="font-semibold">{t('oauth_mine')}</h2>
     {p.connections.map(g=><div key={g.id} className="space-y-2 border-t border-[var(--admin-line)] pt-3 [overflow-wrap:anywhere]">
       <h3 className="font-medium" dir="ltr">{g.client_id}</h3>
@@ -132,7 +133,7 @@ export function Connections({p,t}:Params){
     </div>)}
   </section>:null
   if(!settings)return mine
-  return <><section className={panel+' space-y-4 [overflow-wrap:anywhere]'}>
+  return <><section className={frame+' space-y-4 [overflow-wrap:anywhere]'}>
     <h2 className="font-semibold">{t(network?'oauth_network':'oauth_settings')}</h2>
     {network?<p className="text-sm">{t('oauth_network_intro')}</p>:<p className="text-sm">{t('current_site')} · <bdi dir="ltr">{base}</bdi></p>}
     <p className="admin-muted text-sm">{t(network?'oauth_network_settings_help':'oauth_intro')}</p>
