@@ -121,7 +121,7 @@ def assert_actor(port, path, cookies):
     # The ordinary management regression deliberately demotes the second
     # site's owner before this fixture. Preserve its exact current grants.
     expected = {"administrator": path == "/", "content_read": True,
-                "draft_edit": path == "/", "theme_author": path == "/"}
+                "draft_edit": path == "/", "theme_author": path == "/", "media_select": path == "/"}
     check(props.get("actor", {}).get("login") == "owner"
           and props["actor"]["grants"] == expected, "Retained actual account session and current grants")
 
