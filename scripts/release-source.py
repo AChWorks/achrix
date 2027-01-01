@@ -593,10 +593,11 @@ def native_preview(binary, expected, *, bindings=None, database_dsn=None, runtim
     run = runner or subprocess.run
     result = {"build": native_build_info(binary, expected, runner=runner), "host_effects": False}
     if bindings is not None:
+        require(len(bindings) in (2, 3), "Supply website and management URLs and an optional preview origin")
         completed = run([str(binary), "--validate-install-bindings", *bindings],
                         text=True, capture_output=True, check=False)
         if completed.returncode == 1:
-            raise InvalidBindings("Native binding validation failed (exit 1). Review both addresses.")
+            raise InvalidBindings("Native binding validation failed (exit 1). Review the addresses.")
         require(completed.returncode == 0, f"Native address preview stopped (exit {completed.returncode})")
         try:
             result["bindings"] = json.loads(completed.stdout)
@@ -1569,7 +1570,7 @@ def main():
             cmd.add_argument("--output-dir", type=Path, required=True)
         if operation == "prepare-install":
             cmd.add_argument("--check-native", action="store_true", help="run the exact native compatibility preview as the current non-root user")
-            cmd.add_argument("--bindings", nargs=2, metavar=("WEBSITE", "MANAGEMENT"), help="validate both addresses using the selected native artifact")
+            cmd.add_argument("--bindings", nargs="+", metavar="URL", help="validate website, management and optional preview using the selected native artifact")
     args = parser.parse_args()
     try:
         require(0 < args.timeout < float("inf"), "Choose a positive finite network timeout")

@@ -243,6 +243,25 @@ fastcgi_temp_path {root}; scgi_temp_path {root}; uwsgi_temp_path {root}; {includ
         with self.assertRaisesRegex(ingress.IngressError, "hostname"):
             render((second, "/srv/two"), (second, "/srv/three"))
 
+    def test_custom_theme_profile_preflight(self):
+        site = dict(public_url='https://site.test/', management_url='https://admin.test/management',
+                    preview_url='https://preview.test')
+        certs = {host: ('/cert/' + host, '/key/' + host) for host in ('site.test', 'admin.test', 'preview.test')}
+        config = ingress.render(site, 8010, '/site', PROFILE, certs, ['127.0.0.1'])
+        self.assertEqual(config.count('server_name "preview.test";'), 2)
+        self.assertEqual(config.count("access_log off;"), 2)
+        self.assertEqual(config.count("error_log /dev/null;"), 2)
+        self.assertNotIn('return 308 "https://preview.test', config)
+        self.assertNotIn('proxy_cache on;', config)
+        for changed in (dict(preview_url='https://admin.test:8443'),
+                        dict(preview_url='https://preview.test/path'),
+                        dict(management_url='https://site.test/management')):
+            with self.subTest(changed=changed), self.assertRaises(ingress.DirectBindingError):
+                ingress.binding_groups({**site, **changed})
+        other = dict(public_url='https://second.test/', management_url='https://preview.test/admin')
+        with self.assertRaisesRegex(ingress.IngressError, 'another direct site|Another direct site'):
+            ingress.site_groups(site, '/site', [(other, '/second')])
+
     def test_separate_origins_and_unclaimed_paths(self):
         value = ingress.render({'public_url': 'https://site.test/news',
                                 'management_url': 'https://admin.test/ops'},
@@ -650,6 +669,13 @@ server_name first.test 'Neighbor.test' retained.test.;
     def test_real_direct_tls_routes_and_inherited_reader_lease(self):
         class Backend(http.server.BaseHTTPRequestHandler):
             def do_GET(self):
+                if self.path.startswith("/p/"):
+                    self.send_response(410 if self.path == "/p/" + "0" * 64 + "/" else 200)
+                    self.send_header("Cache-Control", "public")
+                    self.send_header("Set-Cookie", "untrusted=fixture")
+                    self.end_headers()
+                    self.wfile.write(str(("Cookie" in self.headers, "Authorization" in self.headers)).encode())
+                    return
                 self.send_response(200)
                 self.end_headers()
                 if self.path in ("/management/guest", "/control"):
@@ -771,7 +797,7 @@ for route in ('/', '/management', '/management-other', '/gone-fixture', '/redire
             self.assertEqual(ingress.certificate_observation("site.test", cert, work / "missing-key", ca_file=cert)["state"], "unusable-certificate-or-key")
             cert2, key2 = work / 'blog-cert.pem', work / 'blog-key.pem'
             subprocess.run(['openssl', 'req', '-x509', '-newkey', 'rsa:2048', '-nodes', '-days', '1',
-                            '-subj', '/CN=blog.test', '-addext', 'subjectAltName=DNS:blog.test',
+                            '-subj', '/CN=blog.test', '-addext', 'subjectAltName=DNS:blog.test,DNS:editor.test,DNS:preview.test',
                             '-keyout', str(key2), '-out', str(cert2)], check=True, capture_output=True)
             blog_context = ssl.create_default_context(cafile=str(cert2))
             backend = http.server.ThreadingHTTPServer(('127.0.0.1', 0), Backend)
@@ -787,16 +813,20 @@ for route in ('/', '/management', '/management-other', '/gone-fixture', '/redire
             self.assertFalse(review["candidate_configuration_check"]["shared_configuration_verified"])
             self.assertEqual(review["certificates"][0]["state"], "verified")
             self.assertEqual(review["listeners"][0]["state"], "available-at-probe")
-            blog = dict(public_url=f'https://blog.test:{tls}/', management_url=f'https://blog.test:{tls}/management')
+            blog = dict(public_url=f'https://blog.test:{tls}/', management_url=f'https://editor.test:{tls}/management',
+                        preview_url=f'https://preview.test:{tls}')
             control = f"https://site.test:{tls}/control"
             include = ingress.render(bindings, backend.server_port, publication, PROFILE,
-                                     {"site.test": (cert, key), "blog.test": (cert2, key2)}, ["127.0.0.1"],
+                                     {"site.test": (cert, key), "blog.test": (cert2, key2),
+                                      "editor.test": (cert2, key2), "preview.test": (cert2, key2)}, ["127.0.0.1"],
                                      gzip_static=ingress.gzip_static_available(nginx),
                                      extra_sites=[(blog, second)], control_url=control)
             self.assertNotIn('location = "/control"', review["configuration"])
-            self.assertEqual(include.count('location @achrix_discovery '), 2)
+            self.assertEqual(include.count('location @achrix_discovery '), 1)
             # Use an unprivileged socket for the real port-80 server block.
             clear = port()
+            private_http, = ingress.http_redirects({("preview.test", 443): {"preview": "/"}}, ["127.0.0.1"])
+            private_http = private_http.replace("127.0.0.1:80;", f"127.0.0.1:{clear};")
             groups = ingress.binding_groups(dict(public_url="https://site.test/news",
                                                  management_url="https://site.test/manage"),
                                              control_url="https://site.test/control")
@@ -806,7 +836,7 @@ for route in ('/', '/management', '/management-other', '/gone-fixture', '/redire
             self.assertEqual(ingress.check_rendered_configuration(include + "\ninvalid_fixture_directive;", nginx, module)["state"], "candidate-config-unverified")
             conf = work / 'nginx.conf'
             include_path = work / "achrix.conf"
-            include_path.write_text(include)
+            include_path.write_text(include + private_http + "\n")
             conf.write_text(f'''load_module "{module}";
 {user_directive}
 daemon off; master_process on; worker_processes 2;
@@ -814,7 +844,7 @@ pid "{work / 'nginx.pid'}";
 error_log "{work / 'error.log'}" info;
 lock_file "{work / 'lock'}";
 events {{ worker_connections 128; }}
-http {{ access_log off;
+http {{ access_log "{work / 'requests.log'}";
 add_header X-Fixture-Revision first always;
 client_body_temp_path "{body}"; proxy_temp_path "{body}"; fastcgi_temp_path "{body}";
 uwsgi_temp_path "{body}"; scgi_temp_path "{body}";
@@ -844,6 +874,8 @@ ssl_certificate "{cert}"; ssl_certificate_key "{key}"; location / {{ return 200 
                 self.assertTrue(full["host_claimed"], full)
                 self.assertTrue(full["shared_configuration_verified"], full)
                 self.assertTrue(check_name("blog.test")["host_claimed"])
+                self.assertTrue(check_name(["unused.test", "preview.test"])["host_claimed"])
+                self.assertFalse(check_name(["editor.test", "preview.test"], exclude_owned=True)["host_claimed"])
                 self.assertFalse(check_name("blog.test", exclude_owned=True)["host_claimed"])
                 for unused in ("unused.test", "wild.test", "staff.test", "notapex.test", "officer.test"):
                     self.assertFalse(check_name(unused)["host_claimed"])
@@ -890,6 +922,29 @@ ssl_certificate "{cert}"; ssl_certificate_key "{key}"; location / {{ return 200 
                         return response.status, response.getheader("Location")
                     finally:
                         conn.close()
+                self.assertEqual(get('/management', 'preview.test')[0], 404)
+                self.assertEqual(get('/', 'preview.test')[0], 404)
+                probe = ingress.probe_publication(blog['preview_url'], preview=True,
+                                                  connect_address='127.0.0.1', context=blog_context)
+                self.assertEqual(probe, dict(state='preview-route-observed', tls_verified=True, http_status=410))
+                self.assertNotEqual(ingress.probe_publication(blog['public_url'], preview=True,
+                                    connect_address='127.0.0.1', context=blog_context)['state'], 'preview-route-observed')
+                ticket = '/p/not-an-actual-preview-credential/'
+                self.assertEqual(http_status(ticket, 'preview.test'), (404, None))
+                _, connection, _ = ingress.probe_connection(
+                    blog['preview_url'], connect_address='127.0.0.1', context=blog_context, timeout=2)
+                try:
+                    connection.request('GET', ticket, headers={"Cookie": "account=site", "Authorization": "test"})
+                    response = connection.getresponse()
+                    self.assertEqual(response.status, 200)
+                    self.assertEqual(response.read(), b'(False, False)')
+                    self.assertEqual(response.getheader('Cache-Control'), 'private, no-store')
+                    self.assertIsNone(response.getheader('Set-Cookie'))
+                finally:
+                    connection.close()
+                self.assertIn('GET /', (work / 'requests.log').read_text())
+                for log in ('requests.log', 'error.log'):
+                    self.assertNotIn(ticket, (work / log).read_text())
                 path = "/news/item%20one?a=1&b=%2F"
                 self.assertEqual(http_status(path, "SITE.TEST:80", "POST"), (308, "https://site.test" + path))
                 self.assertEqual(http_status("/manage"), (308, "https://site.test/manage"))

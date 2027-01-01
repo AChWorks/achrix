@@ -25,7 +25,7 @@ def main():
     parser.add_argument("--source")
     parser.add_argument("--extract-to", type=Path)
     parser.add_argument("--check-native", action="store_true", help="read-only exact native compatibility preview")
-    parser.add_argument("--bindings", nargs=2, metavar=("WEBSITE", "MANAGEMENT"))
+    parser.add_argument("--bindings", nargs="+", metavar="URL", help="website, management and optional preview")
     probe = parser.add_mutually_exclusive_group()
     probe.add_argument("--probe-database", action="store_true", help="read protected PostgreSQL owner URL from stdin and check actual native tools")
     probe.add_argument("--probe-runtime", action="store_true", help="read protected PostgreSQL runtime URL from stdin and check restricted login")

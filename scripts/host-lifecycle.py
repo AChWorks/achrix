@@ -1407,16 +1407,21 @@ class Installation:
                 "Native restore result does not match the reviewed source/target")
         return result
 
-    def domain_register(self, site, domain, artifact, before, after, raw, check=False):
+    def domain_register(self, site, domain, artifact, before, after, raw, check=False, *,
+                        management_host=None, preview_host=None):
         """Apply one operator-reviewed addition under the host lock.
 
         Only the locked native command can promote the staged configuration.
         A failed command may have committed enrollment or the rename. The
         exact protected operator intent supplies the same request on retry.
         """
+        hosts = {domain}
+        if management_host is not None or preview_host is not None:
+            hosts.update((management_host, preview_host))
+            require(len(hosts) == 3 and None not in hosts, "Use three distinct hosts for custom Themes")
         require(str(uuid.UUID(site)) == site and uuid.UUID(site).int
                 and all(re.fullmatch("[a-z0-9](?:[a-z0-9-]*[a-z0-9])?", label)
-                        for label in domain.split(".")), "Expected a canonical site UUID and domain")
+                        for host in hosts for label in host.split(".")), "Expected a canonical site UUID and domains")
         require(not os.path.lexists(self.pending) and not self.pending_activation(),
                 "Resume the pending transition before domain registration")
         require(self.active() == exact_digest(artifact), "Active artifact changed since domain review")
@@ -1436,7 +1441,7 @@ class Installation:
         added = proposal["sites"][-1]
         require(added["id"] == site and set(added) == {
                     "id", "data_pool_id", "media_pool_id", "private_root", "publication_root"}
-                and domain in proposal["trusted_hosts"]
+                and hosts.issubset(proposal["trusted_hosts"])
                 and all(peer["id"] != site for peer in proposal["sites"][:-1]),
                 "Site or domain differs from the reviewed addition")
         activate = False
@@ -1446,7 +1451,7 @@ class Installation:
                 expected["control_management_url"] = proposal["control_management_url"]
                 activate = True
             expected["sites"].append(added)
-            expected["trusted_hosts"] = sorted(set(expected["trusted_hosts"]) | {domain})
+            expected["trusted_hosts"] = sorted(set(expected["trusted_hosts"]) | hosts)
             require(proposal == expected, "Domain setup cannot change unrelated topology")
         for key, section in (("data_pool_id", "site_data_pools"), ("media_pool_id", "media_pools")):
             require(any(pool["id"] == added[key] and pool["placement"] == "shared"
@@ -1458,8 +1463,14 @@ class Installation:
             require(path == path.resolve(strict=not check) and disjoint(self.root, path)
                     and disjoint(live.parent, path), "Unsafe domain storage layout")
         origin = "https://" + domain
+        management = "https://" + (management_host or domain)
         args = ["achrix:register-site", site, "--public-origin", origin,
-                "--management-origin", origin, "--management-base-path", "/management", "--managed-domain"]
+                "--management-origin", management, "--management-base-path", "/management", "--managed-domain"]
+        expected_site = {"id": site, "enabled": True, "public_url": origin + "/",
+                         "management_url": management + "/management"}
+        if preview_host:
+            expected_site["preview_url"] = "https://" + preview_host
+            args.extend(("--preview-origin", expected_site["preview_url"]))
         review = {"live": str(live), "before": before, "after": after}
         if check:
             # The native review uses the current operator configuration. The
@@ -1503,9 +1514,7 @@ class Installation:
             self.native(tree, *args, topology_file=selected, input_text=json.dumps(review), capture=True)
             require(sha(private_file(live)) == after, "Native domain topology publication was not confirmed")
             plan = self.native_plan(tree, build)
-            require(any(record == {"id": site, "enabled": True, "public_url": origin + "/",
-                                   "management_url": origin + "/management"}
-                        for record in plan["registered_sites"]),
+            require(expected_site in plan["registered_sites"],
                     "Native domain registration was not confirmed")
             require(self.active() == artifact and sha(private_file(live)) == after,
                     "Installation changed before domain restart")
@@ -1535,7 +1544,7 @@ class Installation:
         require(self.active() == artifact and self.topology().get("control_management_url") == control_url,
                 "Installation changed during Control administrator setup")
 
-    def setup(self, site=None, public_url=None, management_url=None):
+    def setup(self, site=None, public_url=None, management_url=None, preview_origin=None):
         require(not self.pending.exists() and not self.pending_activation(),
                 "Resume the pending transition before setup")
         digest = self.active()
@@ -1543,7 +1552,7 @@ class Installation:
         tree, _ = self.release(digest)
         args = ["achrix:setup"]
         for key, value in (("--site", site), ("--public-url", public_url),
-                           ("--management-url", management_url)):
+                           ("--management-url", management_url), ("--preview-origin", preview_origin)):
             if value is not None:
                 args.extend((key, value))
         self.native(tree, *args, interactive=True)
@@ -2605,10 +2614,13 @@ def main():
     register.add_argument("--check", action="store_true")
     for name in ("site", "domain", "artifact"):
         register.add_argument("--" + name, required=True)
+    register.add_argument("--management-host")
+    register.add_argument("--preview-host")
     setup = sub.add_parser("setup")
     setup.add_argument("--site")
     setup.add_argument("--public-url")
     setup.add_argument("--management-url")
+    setup.add_argument("--preview-origin")
     diagnostics = sub.add_parser("diagnostics")
     diagnostics.add_argument("--site")
     diagnostics.add_argument("--summary-json", action="store_true")
@@ -2682,11 +2694,12 @@ def main():
                         and all(isinstance(item, str) for item in review.values()),
                         "Expected the reviewed domain configuration on standard input")
                 install.domain_register(args.site, args.domain, args.artifact, review["before"], review["after"],
-                                        review["topology"].encode(), check=args.check)
+                                        review["topology"].encode(), check=args.check,
+                                        management_host=args.management_host, preview_host=args.preview_host)
             elif args.command == "domain-admin":
                 install.domain_admin(args.artifact, args.control_url)
             elif args.command == "setup":
-                install.setup(args.site, args.public_url, args.management_url)
+                install.setup(args.site, args.public_url, args.management_url, args.preview_origin)
             elif args.command == "diagnostics":
                 result = install.diagnostics(args.site, args.summary_json)
                 if args.summary_json:

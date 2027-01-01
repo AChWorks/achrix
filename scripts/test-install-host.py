@@ -1139,12 +1139,48 @@ class FirstUseTests(unittest.TestCase):
     def test_direct_https_uses_same_origin_management_default(self):
         selection = SimpleNamespace(tag="v-fixture", channel="development", record=lambda: {})
         with patch("builtins.input", side_effect=["local", "direct", "http://site.test/",
-                                                  "https://site.test/", ""]), \
+                                                  "https://site.test/", "", ""]), \
                 patch.object(installer, "choose_port", return_value=8010), redirect_stdout(StringIO()):
             state = installer.collect(selection)
         self.assertEqual(state["ingress"], "direct")
         self.assertEqual(state["public_url"], "https://site.test/")
         self.assertEqual(state["management_url"], "https://site.test/management")
+
+    def test_direct_custom_theme_hosts_and_back_to_simple(self):
+        selection = SimpleNamespace(tag="v-fixture", channel="development", record=lambda: {})
+        with patch("builtins.input", side_effect=["local", "direct", "https://site.test/", "custom", "", ""]), \
+                redirect_stdout(StringIO()):
+            state = installer.collect(selection)
+        self.assertEqual(installer.binding_urls(state), ["https://site.test/", "https://admin.site.test/management",
+                                                         "https://preview.site.test"])
+        expected = {"site.test", "admin.site.test", "preview.site.test"}
+        topology = installer.initial_topology(state, dict(site="", control="", site_runtime=""))
+        self.assertEqual(set(topology["trusted_hosts"]), {"127.0.0.1", *expected})
+        binding = {k: state[k] for k in installer.ADDRESS_LABELS}
+        binding["hosts"] = sorted(expected)
+        with patch.object(installer, "native_binding_preview", return_value=binding) as preview:
+            installer.preview_installation(self.account, None, None, selection, state, self.state_path)
+            self.assertEqual(list(preview.call_args.args[-3:]), installer.binding_urls(state))
+        self.assertEqual(installer.direct_hosts(state), expected)
+        with patch.object(installer.ingress, "unit_start_observation", return_value={"argv": ["nginx"]}), \
+                patch.object(installer.ingress, "checked_service_configuration",
+                             return_value={"shared_configuration_verified": True, "host_claimed": True}) as check:
+            with self.assertRaisesRegex(installer.InstallError, "hostname conflicts"):
+                installer.check_theme_hosts(state)
+            self.assertEqual(check.call_args.kwargs["new_host"], expected)
+        pairs = {host: ["/cert/" + host, "/key"] for host in expected}
+        with patch.object(installer, "trusted_existing_certificates",
+                          side_effect=lambda hosts: {k: pairs[k] for k in hosts}), \
+                patch.object(installer, "verified_direct_certificate", return_value=True):
+            self.assertEqual(installer.obtain_direct_certificates(state, self.state_path), pairs)
+        # Re-open unanchored inputs. Selecting simple should clear pending
+        # custom addresses while retaining the site's original identity.
+        with patch("builtins.input", side_effect=["", "", "", "custom", "", ":back", ":back", "simple", ""]), \
+                redirect_stdout(StringIO()):
+            edited = installer.collect(selection, state)
+        self.assertEqual(edited["site"], state["site"])
+        self.assertNotIn("preview_url", edited)
+        self.assertEqual(edited["management_url"], "https://site.test/management")
 
     def test_exact_receipt_revalidation_uses_selected_network_timeout(self):
         selection = SimpleNamespace(channel="development", tag="fixture", name="artifact.tar.gz")
@@ -1188,6 +1224,14 @@ class FirstUseTests(unittest.TestCase):
                              ("control_ready", False)):
             with self.subTest(diagnostics=field, value=value), self.assertRaises(ValueError):
                 installer.verify_native_preparation(self.state, selection, status, {**diagnostics, field: value})
+
+        self.state.update(management_url="https://admin.site.test/management", preview_url="https://preview.site.test")
+        diagnostics["sites"] = [dict(id=site["id"], management_address=self.state["management_url"],
+                                     preview_address=self.state["preview_url"])]
+        installer.verify_native_preparation(self.state, selection, status, diagnostics)
+        diagnostics["sites"][0]["preview_address"] = "https://other.test"
+        with self.assertRaises(installer.IncompleteSetup):
+            installer.verify_native_preparation(self.state, selection, status, diagnostics)
 
     def test_coordinator_cli_forwards_network_timeout_for_both_online_operations(self):
         receipt = Path("/fixture/receipt.json")
@@ -2513,12 +2557,12 @@ class RefreshActivationTests(unittest.TestCase):
         self.assertEqual(self.restarts, 0)
 
     def test_interrupted_domain_rollback_checks_only_surviving_certificates(self):
-        previous_domains = {"old.test": {"certificate": ["old", "key"]}}
+        previous_domains = {"old.test": {"certificates": {"old.test": ["old", "key"]}}}
         self.previous["domains"] = previous_domains
         record = self.state["direct_activation"]
         record["previous"]["domains"] = previous_domains
         record.update(phase="rollback-required", rollback_restart_required=True,
-                      domains={**previous_domains, "new.test": {"certificate": ["new", "key"]}})
+                      domains={**previous_domains, "new.test": {"certificates": {"new.test": ["new", "key"]}}})
         self.state.update(pending_domain={"domain": "new.test"},
                           native_binding_preview=installer.domain_bindings("first.test"),
                           direct_certificates={"first.test": ["first", "key"]})
@@ -2596,9 +2640,11 @@ class ConnectionPolicyTests(unittest.TestCase):
             self.failures -= 1
             raise self.host.HostError("failed verification")
         env = dict(line.split("=", 1) for line in self.env.read_text().splitlines())
-        self.process = subprocess.Popen([sys.executable, "-c", "import sys; sys.stdin.read()"],
-                                        stdin=subprocess.PIPE, env=env)
+        # Mirror start_owned's readiness barrier before inspecting the live process environment.
+        self.process = subprocess.Popen([sys.executable, "-c", "import sys; print('ready', flush=True); sys.stdin.read()"],
+                                        stdin=subprocess.PIPE, stdout=subprocess.PIPE, env=env)
         self.addCleanup(self.process.communicate)
+        self.assertEqual(self.process.stdout.readline(), b"ready\n")
 
     def dispatch(self, account, argv, *, data, capture):
         self.assertTrue(capture)
@@ -2788,6 +2834,76 @@ class DomainSetupTests(unittest.TestCase):
             self.state = json.loads(self.path.read_text())
         with redirect_stdout(self.output):
             installer.setup_domain(self.state, self.path, self.domain)
+
+    def test_custom_domain_interruption_reuses_reviewed_origins_and_preserves_siblings(self):
+        self.choice.side_effect = ["custom", "", "", ""]
+        hosts = [self.domain, "admin.second.test", "preview.second.test"]
+        pairs = {name: ["/cert/" + name, "/key"] for name in hosts}
+        self.certs.return_value = pairs
+        self.activation.side_effect = InterruptedError
+        original = json.loads(self.raw)
+        with self.assertRaises(InterruptedError):
+            self.setup_site()
+        self.assertEqual(installer.domain_nginx.call_args.args[1], hosts)
+        request = self.state["pending_domain"]
+        self.assertEqual(installer.domain_hosts(self.domain, request), hosts)
+        self.assertEqual(request["certificates"], pairs)
+        self.assertEqual(json.loads(self.raw)["sites"][:-1], original["sites"])
+        self.assertEqual(json.loads(self.raw)["trusted_hosts"], sorted(set(hosts + original["trusted_hosts"])))
+        raw = self.raw
+        installer.verified_direct_certificate.side_effect = lambda name, _: name != hosts[2]
+        with self.assertRaisesRegex(installer.InstallError, hosts[2]):
+            self.setup_site()
+        installer.verified_direct_certificate.side_effect = None
+        self.activation.side_effect = self.activate
+        self.setup_site()
+        self.setup_site()
+        self.assertEqual(self.raw, raw)
+        self.assertNotIn("pending_domain", self.state)
+        self.assertEqual(self.register.call_count, 2)
+        self.assertEqual(self.verify.call_count, 2)
+        self.admin.assert_called_once()
+        self.issue.assert_not_called()
+        row = self.state["direct_activation"]["domains"][self.domain]
+        self.assertEqual(installer.domain_bindings(self.domain, row), {
+            "public_url": "https://second.test", "management_url": "https://admin.second.test/management",
+            "preview_url": "https://preview.second.test"})
+        # A simple third site cannot claim the second site's preview host.
+        self.domain = hosts[2]
+        self.choice.side_effect = None
+        with self.assertRaisesRegex(installer.ingress.IngressError, "already owns"):
+            self.setup_site()
+        self.assertEqual(self.raw, raw)
+
+    def test_custom_domain_manual_names_and_partial_certificate_issuance(self):
+        self.choice.side_effect = ["custom", "edit.test", "view.test", ""]
+        self.certs.side_effect = [{self.domain: ["cert", "key"]},
+                                  {"edit.test": ["edit", "key"], "view.test": ["view", "key"]}]
+        self.mock(installer, "certificate_choice", return_value=None)
+        self.mock(installer.source, "protected_root_directory")
+        self.setup_site()
+        self.issue.assert_called_once()
+        self.assertEqual(self.issue.call_args.args[0], ["edit.test", "view.test"])
+        self.assertEqual(self.verify.call_args.args[-1]["preview_host"], "view.test")
+        self.assertEqual(self.verify.call_args.args[-1]["management_host"], "edit.test")
+
+    def test_custom_domain_conflicts_and_changed_dns_do_not_register(self):
+        for admin, preview in (("second.test", ""), ("admin.test", "admin.test"), ("", "first.test")):
+            self.choice.side_effect = ["custom", admin, preview]
+            with self.assertRaises(installer.InstallError):
+                self.setup_site()
+        self.choice.side_effect = ["custom", "", "", ""]
+        self.certs.return_value = {name: ["cert", "key"] for name in
+                                   (self.domain, "admin.second.test", "preview.second.test")}
+        self.dns.side_effect = [{"addresses": ["192.0.2.1"]}] * 8 + [{"addresses": ["192.0.2.2"]}]
+        with self.assertRaisesRegex(installer.InstallError, "DNS changed"):
+            self.setup_site()
+        self.assertFalse(self.path.exists())
+        self.register.assert_called_once()
+        self.assertTrue(self.register.call_args.kwargs["check"])
+        self.issue.assert_not_called()
+        self.admin.assert_not_called()
+        self.prepare.assert_not_called()
 
     def test_domain_input(self):
         self.assertEqual(installer.domain_name(" HTTPS://Blog.Example.org./ ", None, None), "blog.example.org")

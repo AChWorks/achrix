@@ -95,6 +95,15 @@ def binding_groups(bindings, *, control_url=None):
         if path in group.values():
             raise DirectBindingError(field, "Public and management direct routes need distinct claims")
         group[channel] = path
+    if 'preview_url' in bindings:
+        try:
+            host, port, path = binding(bindings['preview_url'])
+        except ValueError as exc:
+            raise DirectBindingError('preview_url', str(exc)) from None
+        if path != '/' or len({name.rstrip('.') for name, _ in groups} | {host.rstrip('.')}) != 3:
+            raise DirectBindingError('preview_url',
+                                     "Use separate website, management and preview hosts and no preview path")
+        groups[host, port] = {'preview': '/'}
     if control_url is not None:
         host, port, control = binding(control_url)
         group = groups.get((host, port), {})
@@ -131,6 +140,12 @@ def redirect_hosts(groups):
     return sorted(host for host, port in groups if port == 443)
 
 
+def private_preview_server():
+    # The URL itself is a temporary bearer credential. Inherited access
+    # logs and upstream error messages can include the complete URI.
+    return ['    access_log off;', '    error_log /dev/null;']
+
+
 def http_redirects(groups, addresses):
     blocks = []
     for host in redirect_hosts(groups):
@@ -144,6 +159,12 @@ def http_redirects(groups, addresses):
             lines.append(f'    listen {endpoint}:80;')
         lines += [f'    server_name {literal(authority)};',
                   f'    if ($http_host !~* {guard}) {{ return 404; }}']
+        if 'preview' in groups[host, 443]:
+            # Never reflect a private preview locator into a Location header.
+            lines += private_preview_server()
+            lines += ['    location / { return 404; }', '}']
+            blocks.append('\n'.join(lines))
+            continue
         # Location-level returns let Certbot install exact challenge locations.
         for path in groups[host, 443].values():
             lines += location(path, f'        return 308 {target};')
@@ -251,6 +272,20 @@ def site_servers(groups, publication, backend_port, profile, certificates, addre
                 lines += ['    gzip_static on;', '    gzip_vary on;']
             lines += location(group['public'], public)
             lines.append(f'    include {path_literal(profile / "static-location.conf")};')
+        if 'preview' in group:
+            lines += private_preview_server()
+            # Forward only the preview namespace. It must never inherit a
+            # proxy cache or carry management credentials to the application.
+            lines += ['    location ^~ /p/ {', proxy,
+                      '        proxy_set_header Cookie "";',
+                      '        proxy_set_header Authorization "";',
+                      '        proxy_hide_header Set-Cookie;',
+                      '        proxy_cache off;',
+                      '        proxy_buffering off;',
+                      '        proxy_intercept_errors off;',
+                      '        proxy_hide_header Cache-Control;',
+                      '        add_header Cache-Control "private, no-store" always;',
+                      '    }', '    location / { return 404; }']
         fallback = False
         for channel in ('management', 'control'):
             if channel not in group:
@@ -835,8 +870,10 @@ def checked_service_configuration(argv, include=None, *, new_host=None, ports=(8
             observation["state"] = "candidate-include-not-loaded"
     verified = observation["state"] == "candidate-config-verified" and loaded is not False
     if verified and new_host is not None:
-        claim["host_claimed"] = http_host_claimed(result.stdout or b"", new_host, main, ports=ports,
-                                                  owned=include if exclude_owned else None)
+        hosts = [new_host] if isinstance(new_host, str) else new_host
+        claim["host_claimed"] = any(http_host_claimed(result.stdout or b"", host, main, ports=ports,
+                                                     owned=include if exclude_owned else None)
+                                    for host in hosts)
     return {**claim, **observation,
             "http_conflicts": http_listener_conflicts(result.stdout or b"", include, main) if verified else {},
             "main_config": main, "include_loaded": loaded, "shared_configuration_verified": verified,
@@ -1037,8 +1074,7 @@ def plan(bindings, backend_port, publication, profile, certificates, listen_addr
     """Review direct ingress prerequisites without changing a host."""
     addresses = sorted({str(ipaddress.ip_address(value)) for value in listen_addresses})
     require(addresses, "Select observed ingress listen addresses")
-    origins = sorted({binding(bindings[channel + "_url"])[:2]
-                      for channel in ("public", "management")})
+    origins = sorted(binding_groups(bindings))
     dns = [resolve_origin(host, port, expected_dns) for host, port in origins]
     ports = {p for _, p in origins}
     if redirect_hosts(origins):
@@ -1174,17 +1210,24 @@ def probe_management(url, *, scope="site", connect_address=None, context=None, t
         connection.close()
 
 
-def probe_publication(url, *, connect_address=None, context=None, timeout=10):
+def probe_publication(url, *, connect_address=None, context=None, timeout=10, preview=False):
     """Observe the public adapter at the exact URL, not published content identity."""
     parts, connection, context = probe_connection(url, connect_address=connect_address,
                                                    context=context, timeout=timeout)
     result = {"state": "unverified", "http_status": None, "tls_verified": False}
     try:
-        connection.request("GET", parts.path or "/", headers={"Host": parts.netloc, "Connection": "close"})
+        # No real ticket is needed. A valid-shaped, unissued token should
+        # reach the preview handler, not a public 404 or a management login.
+        path = "/p/" + "0" * 64 + "/" if preview else parts.path or "/"
+        connection.request("GET", path, headers={"Host": parts.netloc, "Connection": "close"})
         response = connection.getresponse()
         result["http_status"] = response.status
         result["tls_verified"] = (parts.scheme == "https" and context.verify_mode == ssl.CERT_REQUIRED
                                   and context.check_hostname)
+        if preview:
+            private = (response.status == 410 and response.getheader("Cache-Control") == "private, no-store"
+                       and response.getheader("Set-Cookie") is None)
+            return {**result, "state": "preview-route-observed" if private else "unexpected-preview-response"}
         headers = (response.getheader("X-Content-Type-Options") == "nosniff" and
                    response.getheader("Cache-Control") == "no-cache")
         if headers and (200 <= response.status < 400 or response.status in (404, 410)):
@@ -1223,6 +1266,7 @@ def main():
     control.add_argument("url")
     public = commands.add_parser("probe-publication", help="observe the public adapter response, not content identity")
     public.add_argument("url")
+    commands.add_parser("probe-preview", help="check the isolated preview route without a ticket").add_argument("url")
     start = commands.add_parser("reader-start", help="start the selected native serving process with shared directory leases")
     start.add_argument("--also-publication", type=Path, action="append", default=[],
                        help="additional served publication root to lease (repeat before the primary root)")
@@ -1242,8 +1286,8 @@ def main():
                           reader_pids=args.reader_pid, nginx=args.nginx, module=args.njs_module,
                           manifest=json.loads(args.manifest.read_text()) if args.manifest else None,
                           service_unit=args.systemd_unit, include=args.include)
-        elif args.command == "probe-publication":
-            result = probe_publication(args.url)
+        elif args.command in ("probe-publication", "probe-preview"):
+            result = probe_publication(args.url, preview=args.command == "probe-preview")
         else:
             result = probe_management(args.url, scope="control" if args.command == "probe-control" else "site")
         print(json.dumps(result, sort_keys=True, indent=2))
