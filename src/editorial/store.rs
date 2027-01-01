@@ -87,6 +87,7 @@ pub struct Receipt {
 
 #[derive(schemars::JsonSchema, Debug, Clone, Serialize)]
 #[serde(tag = "status", rename_all = "snake_case")]
+#[schemars(extend("type" = "object"))]
 pub enum SaveOutcome {
     Saved { receipt: Receipt },
     Replayed { receipt: Receipt },

@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MPL-2.0
 //! Bearer-only transports. Neither protocol can construct a browser identity.
 mod files;
+mod guidance;
 use crate::editorial::{recovery, suggestions};
 use crate::schedule as sched;
 use crate::{
@@ -46,9 +47,13 @@ use tower::ServiceExt;
 #[derive(JsonSchema, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct List {
+    /// Choose post or page. Use the same kind and filters across pages.
     kind: store::Kind,
+    /// Pass next from the previous page. Omit for the first page and stop on null.
     after: Option<String>,
+    /// Positive page size. Defaults to 25.
     size: Option<i64>,
+    /// Text to match in title, route or body. Omit to browse.
     search: Option<String>,
     /// Use draft, published, pending or trash. Omitting status excludes trash.
     status: Option<String>,
@@ -60,7 +65,9 @@ struct List {
 #[derive(JsonSchema, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Open {
+    /// Content UUID from content_list or a saved draft receipt.
     content_id: String,
+    /// Exact revision UUID from content_history. Omit for the current head.
     revision: Option<String>,
 }
 #[derive(JsonSchema, Deserialize)]
@@ -72,6 +79,7 @@ struct Save {
 #[derive(JsonSchema, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Lookup {
+    /// Original draft operation UUID on this connection and site.
     operation_id: String,
 }
 #[derive(JsonSchema, Serialize)]
@@ -129,6 +137,7 @@ impl Lookup {
 struct Targeted<T> {
     /// Exact UUID from sites_list. Keep the same target when retrying.
     site_id: String,
+    /// The selected site's arguments. Pass {} for a no-argument operation.
     input: T,
 }
 
@@ -277,6 +286,41 @@ fn problem(error: laravel::Error) -> String {
 // Advice is allowlisted and never includes submitted content or internal errors.
 fn hint(code: &str) -> Option<&'static str> {
     Some(match code {
+        "invalid_token" => {
+            "Use a valid bearer for this exact API or MCP resource. Refresh if renewable or reconnect."
+        }
+        "insufficient_scope" => {
+            "Check connection_capabilities, the selected site and any additional permissions for this input. Do not repeat unchanged."
+        }
+        "invalid_input" => {
+            "Compare the arguments with the input schema and check IDs on this site."
+        }
+        "not_found" => "Check the operation name, target and exact IDs on this connection.",
+        "conflict" => "Read current state and check the operation receipt before retrying.",
+        "invalid_page_size" => "Use a positive integer page size or omit size to use the default.",
+        "invalid_content_cursor" | "invalid_history_cursor" | "invalid_media_cursor" => {
+            "Use next from the previous page of the same query or omit after to restart."
+        }
+        "invalid_media_identity" | "invalid_theme_identity" | "invalid_theme_asset_identity" => {
+            "Check non-nil resource and revision UUIDs against the selected site."
+        }
+        "invalid_content_status" => "Use draft, published, pending or trash, or omit status.",
+        "schedule_conflict" => {
+            "Read schedule_list and the current post head again before changing a schedule."
+        }
+        "taxonomy_head_conflict" => "Read taxonomy_open again and reconcile with the current head.",
+        "publication_review_changed" => {
+            "Repeat the matching publication review and check the updated plan before applying."
+        }
+        "publication_prepared_exists" | "publication_generation_unknown" => {
+            "Inspect publication_review and the original receipt before further publication."
+        }
+        "media_preparation_unconfirmed" => {
+            "Inspect media_history for this source before retrying preparation."
+        }
+        "host_operation_unconfirmed" => {
+            "Check operations_status for the original operation before dispatching again."
+        }
         "invalid_shared_block" => {
             "Use a saved block with its exact snapshot or detach the content to edit independently."
         }
@@ -390,8 +434,11 @@ struct CapabilitiesRequest {}
 
 #[derive(JsonSchema, Serialize)]
 struct Capabilities {
+    /// True for Control connections. Use sites_list for target IDs.
     network: bool,
+    /// Whether this grant supports renewal.
     renewable: bool,
+    /// Effective permissions for this connection after account checks.
     scopes: Vec<&'static str>,
     /// Satisfies the baseline scopes. Specific inputs and targets can require more.
     operations: Vec<&'static str>,
@@ -437,6 +484,13 @@ impl Effect {
 }
 
 fn describe(tool: &mut rmcp::model::Tool, effect: Effect, required: &str) {
+    let targeted = tool
+        .input_schema
+        .get("properties")
+        .is_some_and(|p| p.get("site_id").is_some() && p.get("input").is_some());
+    if let Some(input) = guidance::example(&tool.name, targeted) {
+        Arc::make_mut(&mut tool.input_schema).insert("examples".into(), json!([input]));
+    }
     tool.annotations = Some(
         rmcp::model::ToolAnnotations::default()
             .read_only(matches!(effect, Effect::Read))
@@ -465,15 +519,19 @@ type HttpOperation =
     ) -> std::pin::Pin<Box<dyn Future<Output = Result<Response>> + Send + 'a>>;
 
 fn operation_schema<I: JsonSchema, O: JsonSchema>(
-    generator: &mut schemars::SchemaGenerator,
-    name: &str,
-    description: &str,
+    inputs: &mut schemars::SchemaGenerator,
+    outputs: &mut schemars::SchemaGenerator,
+    tool: &rmcp::model::Tool,
     required: &str,
 ) -> Value {
+    let mut request = json!({"schema":inputs.subschema_for::<I>()});
+    if let Some(examples) = tool.input_schema.get("examples") {
+        request["example"] = examples[0].clone();
+    }
     json!({"post":{
-        "operationId":name,"summary":description,"security":[{"oauth":required.split_ascii_whitespace().collect::<Vec<_>>()}],
-        "requestBody":{"required":true,"content":{"application/json":{"schema":generator.subschema_for::<I>()}}},
-        "responses":{"200":{"description":"Operation result","content":{"application/json":{"schema":generator.subschema_for::<O>()}}},
+        "operationId":tool.name,"summary":tool.description,"security":[{"oauth":required.split_ascii_whitespace().collect::<Vec<_>>()}],
+        "requestBody":{"required":true,"content":{"application/json":request}},
+        "responses":{"200":{"description":"Operation result","content":{"application/json":{"schema":outputs.subschema_for::<O>()}}},
         "default":{"description":"Request rejected or unavailable","content":{"application/json":{"schema":{"type":"object","required":["error"],"properties":{"error":{"type":"string"},"hint":{"type":"string"}}}}}}}
     }})
 }
@@ -482,7 +540,13 @@ fn operation_schema<I: JsonSchema, O: JsonSchema>(
 macro_rules! surface {
     ($bridge:ident,$call:ident,$paths:ident; $($name:ident($input:ty) -> $output:ty, $required:literal, $effect:ident, $description:literal;)+)=>{
         #[rmcp::tool_handler(router = Self::catalog())]
-        impl rmcp::ServerHandler for $bridge {}
+        impl rmcp::ServerHandler for $bridge {
+            fn get_info(&self) -> rmcp::model::ServerConfig {
+                rmcp::model::ServerConfig::new(rmcp::model::ServerCapabilities::builder().enable_tools().build())
+                    .with_server_info(rmcp::model::Implementation::new("AChrix",env!("CARGO_PKG_VERSION")))
+                    .with_instructions(guidance::instructions(Self::NETWORK))
+            }
+        }
 
         impl $bridge {
             fn catalog() -> &'static rmcp::handler::server::router::tool::ToolRouter<Self> {
@@ -520,7 +584,10 @@ macro_rules! surface {
             // Allocate only the selected future, independent of catalog size.
             let handler: HttpOperation = match name{
                 $(stringify!($name)=>|body,access|Box::pin(async move {
-                    let input=serde_json::from_slice::<$input>(body).map_err(|_|laravel::abort(400))?;
+                    let input=match serde_json::from_slice::<$input>(body){
+                        Ok(value)=>value,
+                        Err(err)=>return Ok(invalid_request(Some(err))),
+                    };
                     Ok(Response::new(Json(input.execute(access).await?)))
                 }),)+
                 _=>return Err(laravel::abort(404))
@@ -530,23 +597,35 @@ macro_rules! surface {
         fn $paths()->(Value,Value){
             // OpenAPI references resolve against the entire document. MCP
             // independently generates a self-contained schema for each tool.
-            let mut generator=SchemaSettings::draft2020_12().with(|s|{
+            let mut inputs=SchemaSettings::draft2020_12().with(|s|{
                 s.inline_subschemas=true;
                 s.definitions_path="/components/schemas".into();
             }).into_generator();
+            // A recursive type can have different required fields in each direction.
+            let mut outputs=SchemaSettings::draft2020_12().for_serialize().with(|s|{
+                s.inline_subschemas=true;
+                s.definitions_path="/components/schemas/Results/$defs".into();
+            }).into_generator();
             let mut paths=json!({});
-            $(if $bridge::catalog().has_route(stringify!($name)) { paths[concat!("/",stringify!($name))]=operation_schema::<$input,$output>(&mut generator,stringify!($name),$description,$required); })+
-            (paths,Value::Object(generator.take_definitions(true)))
+            $(if let Some(route)=$bridge::catalog().map.get(stringify!($name)) {
+                paths[concat!("/",stringify!($name))]=operation_schema::<$input,$output>(&mut inputs,&mut outputs,&route.attr,$required);
+            })+
+            let mut schemas=Value::Object(inputs.take_definitions(true));
+            let defs=outputs.take_definitions(true);
+            if !defs.is_empty(){ schemas["Results"]=json!({"$defs":defs}); }
+            (paths,schemas)
         }
     }
 }
 
 impl Bridge {
+    const NETWORK: bool = false;
     fn bridge(&self) -> &Bridge {
         self
     }
 }
 impl Network {
+    const NETWORK: bool = true;
     fn bridge(&self) -> &Bridge {
         &self.0
     }
@@ -669,7 +748,7 @@ operations! {
     taxonomy {
     taxonomy_list(tax::List)->tax::Terms,"content:read",Read,"List categories and tags with counts. Filter by kind, parent or search text.";
     taxonomy_tree(tax::Tree)->tax::Terms,"content:read",Read,"Browse roots or one parent at a time. Continue with the next cursor.";
-    taxonomy_resolve(tax::Resolve)->tax::Terms,"content:read",Read,"Find candidate names, slugs and aliases by normalized search. Never creates or merges.";
+    taxonomy_resolve(tax::Resolve)->tax::Terms,"content:read",Read,"Supply searchable text to find candidate names, slugs and aliases. Never creates or merges.";
     taxonomy_open(tax::Open)->tax::Term,"content:read",Read,"Read one site term including its current head and public revision.";
     taxonomy_usages(tax::Usages)->tax::UsagePage,"content:read",Read,"Inspect assignments on current drafts and published posts.";
     taxonomy_save(tax::Save)->tax::Saved,"taxonomy:manage",Change,"Create or edit a category or tag with a fresh operation UUID. New image selections need media:manage.";
@@ -773,12 +852,12 @@ operations! {
     schedule_list(sched::List)->sched::Page,"content:read content:publish",Read,"List scheduled posts and current warnings. Filter by month in the site zone or attention_only for failures. Query a schedule_id for terminal results.";
     schedule_zones(sched::ZoneList)->sched::Zones,"content:publish",Read,"List supported time zones.";
     schedule_timezone(sched::SetZone)->sched::Zone,"content:publish",Change,"Set the site zone for future scheduling. Existing instants stay fixed.";
-    schedule_save(sched::Save)->sched::Schedule,"content:publish",Publish,"Schedule a saved post once. Check revision_warning and connection_warning. Warnings do not block scheduling. Use expected_schedule to replace. Retry with the same operation UUID.";
+    schedule_save(sched::Save)->sched::Schedule,"content:publish",Publish,"Schedule the current unpublished post head outside the pending batch. Check revision_warning and connection_warning. Warnings do not block scheduling. Use expected_schedule to replace. Retry with the same operation UUID.";
     schedule_cancel(sched::Cancel)->sched::Schedule,"content:publish",Change,"Cancel a pending schedule by its current ID.";
     schedule_publish_now(sched::PublishNow)->sched::Schedule,"content:publish",Publish,"Publish the scheduled revision immediately. Query schedule_list by schedule_id if processing.";
     content_list(List)->store::Page<store::Summary>,"content:read",Read,"List content by kind, filtering current titles, routes and body text in Persian or English, optionally by status.";
-    content_open(Open)->store::Revision,"content:read",Read,"Read one revision or the current head.";
-    draft_save(Save)->store::SaveOutcome,"draft:write",Change,"Save a draft without publishing. Adding image references requires media:read or media:manage. Use a new UUID per operation. Replay the same operation on uncertain delivery.";
+    content_open(Open)->store::Revision,"content:read",Read,"Read a revision or the current head. For edits send the complete draft with its observed expected_head.";
+    draft_save(Save)->store::SaveOutcome,"draft:write",Change,"Save privately. Start with draft_defaults. Inspect status: saved or replayed returns a receipt. On head_conflict reopen and reconcile. Adding image references requires media:read or media:manage. Use a new UUID per operation. Replay the same operation on uncertain delivery.";
     media_list(MediaList)->Page<media::MediaItem>,"media:manage",Read,"List current Media originals and preparation status.";
     media_history(MediaHistory)->media::MediaHistory,"media:manage",Read,"List immutable source versions and the current Media head.";
     media_upload(MediaUpload)->media::MediaItem,"media:manage",Change,"Upload JPEG, PNG, WebP, AVIF or SVG as base64. Inspect outputs and processing status. Replace only an observed head. Reuse the exact source UUID and bytes on retry.";
@@ -793,8 +872,8 @@ operations! {
     theme_save(themes::Save)->themes::Saved,"theme:author",Change,"Save Theme source without activating it. Use a fresh revision UUID and the observed head.";
     theme_asset(ThemeAsset)->model::AssetRef,"theme:author",Create,"Upload base64 Theme asset bytes using a path such as assets/logo.png. Repeating the same bytes returns the same reference.";
     theme_receipt(ThemeReceipt)->Receipt<themes::Saved>,"theme:author",Read,"Check this client's exact committed Theme draft.";
-    theme_preview(preview::Issue)->preview::Issued,"theme:author",Create,"Create a private preview tied to this grant. A content snapshot also requires content:read. Unpublished site identity images require media:read. Keep the URL private.";
-    content_publish_review(ContentReview)->publication::Preconditions,"content:publish",Read,"Review dependencies for one exact content head using active settings and Theme.";
+    theme_preview(preview::Issue)->preview::Issued,"theme:author",Create,"Create a private preview tied to this grant. Open the returned URL, not the preview origin. A content snapshot also requires content:read. Unpublished site identity images require media:read. Keep the URL private.";
+    content_publish_review(ContentReview)->publication::Preconditions,"content:publish",Read,"Get conditions bound to the supplied content and revision IDs with active settings and Theme. Check the current head separately.";
     content_publish(PublishContent)->publication::Applied,"content:publish",Publish,"Publish only the reviewed content head. Retry with the identical operation UUID and conditions.";
     content_publish_receipt(ContentStatus)->Receipt<publication::Applied>,"content:publish",Read,"Inspect this client's single-content publication operation.";
     theme_publish_review(ThemeReview)->publication::ThemeReview,"theme:publish",Read,"Review a retained Theme revision UUID or builtin for activation on live content.";
@@ -803,18 +882,54 @@ operations! {
     draft_receipt(Lookup)->LookupResult,"draft:write",Read,"Look up a committed draft operation for this connection.";
 }
 
+#[test]
+fn contracts_describe_inputs_and_results() {
+    for (paths, _) in [paths(), network_paths()] {
+        for (path, item) in paths.as_object().unwrap() {
+            let op = &item["post"];
+            let request = &op["requestBody"]["content"]["application/json"];
+            let schema = &request["schema"];
+            for fields in [
+                &schema["properties"],
+                &schema["properties"]["input"]["properties"],
+            ] {
+                if let Some(properties) = fields.as_object() {
+                    for (key, field) in properties {
+                        assert!(
+                            field["description"].as_str().is_some_and(|d| !d.is_empty()),
+                            "{path}.{key}"
+                        );
+                    }
+                }
+            }
+            if path == "/draft_save" {
+                assert!(request["example"].is_object());
+                let result = &op["responses"]["200"]["content"]["application/json"]["schema"];
+                assert_eq!(result["type"], "object");
+                assert!(result["oneOf"].is_array());
+            }
+        }
+    }
+}
+
 // The TypeScript MCP client validates every top-level property before it
 // accepts the catalog. A boolean schema here makes even unrelated tools unusable.
 #[test]
 fn mcp_tool_properties_are_object_schemas() {
-    let direct = Bridge::tool_router();
-    let network = Network::tool_router();
+    let direct = Bridge::catalog();
+    let network = Network::catalog();
     for tool in direct
         .map
         .values()
         .map(|r| &r.attr)
         .chain(network.map.values().map(|r| &r.attr))
     {
+        assert_eq!(
+            tool.output_schema.as_deref().and_then(|s| s.get("type")),
+            Some(&json!("object")),
+            "{}",
+            tool.name
+        );
         for schema in std::iter::once(&tool.input_schema).chain(tool.output_schema.iter()) {
             if let Some(props) = schema.get("properties").and_then(Value::as_object) {
                 for (field, definition) in props {
@@ -879,6 +994,21 @@ pub(crate) fn fields(bytes: &[u8]) -> Result<Value> {
         }
     }
     Ok(Value::Object(fields))
+}
+
+fn invalid_request(cause: Option<serde_json::Error>) -> Response {
+    // Only the expected field identifier may be shown. Serde diagnostics can contain secrets.
+    let reason = cause.map(|e| e.to_string()).unwrap_or_default();
+    let missing = reason
+        .strip_prefix("missing field `")
+        .and_then(|s| s.split_once('`'))
+        .map(|(field, _)| field)
+        .filter(|s| !s.is_empty() && s.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_'));
+    let advice = match missing {
+        Some(field) => format!("Missing required field {field}. Check the operation input schema."),
+        None => "Send an application/json object matching the input schema, including required fields and the correct site wrapper.".into(),
+    };
+    Response::new(Json(json!({"error":"invalid_request","hint":advice}))).with_status(400)
 }
 
 fn error(status: u16, key: &str) -> Response {
@@ -967,7 +1097,11 @@ pub(crate) async fn serve(
         .await
         .unwrap_or_else(|e| {
             let status = e.status().as_u16();
-            error(status, &problem(e))
+            if status == 400 && path.starts_with("/api/") {
+                invalid_request(None)
+            } else {
+                error(status, &problem(e))
+            }
         })
         .with_header("cache-control", "private, no-store")
         .with_header("x-content-type-options", "nosniff")
@@ -1006,7 +1140,7 @@ async fn dispatch(
                 } else {
                     paths()
                 };
-                json!({"openapi":"3.1.0","info":{"title":"AChrix","version":"1"},
+                json!({"openapi":"3.1.0","info":{"title":"AChrix","version":"1","description":guidance::instructions(owner==Scope::Control)},
             "servers":[{"url":format!("{base}/api")}],"paths":paths,
             "components":{"schemas":schemas,"securitySchemes":{"oauth":{"type":"oauth2","flows":{"authorizationCode":{
             "authorizationUrl":authorize,"tokenUrl":token_url,"refreshUrl":token_url,"scopes":(oauth::scopes(owner).map(|(s,_,desc)|(*s,*desc)).collect::<std::collections::BTreeMap<_,_>>())}}}}}})
@@ -1063,7 +1197,7 @@ async fn dispatch(
         return mcp(owner == Scope::Control, request, binding, access).await;
     }
     if !content_type.eq_ignore_ascii_case("application/json") {
-        return Ok(error(415, "invalid_request"));
+        return Ok(invalid_request(None).with_status(415));
     }
     request.load_input().await?;
     let name = &path[5..];

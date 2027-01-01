@@ -177,11 +177,36 @@ async function test(browser,network){
       walk(catalog)
       assert.equal(counts.size,network?7:6)
     }
+    assert.equal(client.getInstructions(),spec.info.description)
+    assert.match(client.getInstructions(),/connection_capabilities/)
+    if(network)assert.match(client.getInstructions(),/sites_list/)
+    const Ajv=require('ajv/dist/2020')
+    const validator=new Ajv({strict:false,validateFormats:false})
+    const examples={}
     for(const tool of tools){
       const op=spec.paths[paths[tool.name]].post
+      assert.equal(tool.description,op.summary,tool.name)
+      const request=op.requestBody.content['application/json']
+      const result=op.responses[200].content['application/json'].schema
+      assert.equal(tool.outputSchema?.type,'object',tool.name)
+      for(const [mcp,http] of [[tool.inputSchema,request.schema],[tool.outputSchema,result]]){
+        assert.deepEqual(mcp.required,http.required,tool.name)
+        assert.deepEqual(Object.keys(mcp.properties||{}).sort(),Object.keys(http.properties||{}).sort(),tool.name)
+      }
+      assert.deepEqual(tool.inputSchema.examples?.[0],request.example,tool.name)
+      if(request.example){
+        for(const schema of [tool.inputSchema,{...request.schema,components:spec.components}]){
+          assert.ok(validator.validate(schema,request.example),tool.name+' '+validator.errorsText())
+        }
+        examples[tool.name]=request.example
+      }
       assert.deepEqual(tool._meta.securitySchemes,[{type:'oauth2',scopes:op.security[0].oauth}])
       for(const field of ['readOnlyHint','destructiveHint','openWorldHint'])
         assert.equal(typeof tool.annotations[field],'boolean',tool.name+' '+field)
+    }
+    for(const name of ['draft_save','media_upload','content_patch','theme_save','theme_preview','content_publish','schedule_save']){
+      assert.ok(examples[name],name)
+      assert.equal(!!examples[name].site_id,network,name)
     }
     const hints=name=>tools.find(t=>t.name===name).annotations
     assert.equal(hints('content_list').readOnlyHint,true)
@@ -248,12 +273,20 @@ async function test(browser,network){
       assert.ok(!result.isError,name+' '+(result.isError?result.content[0]?.text:''))
       return result.structuredContent
     }
+    const missing=await request('content_list',argsFor({}))
+    assert.equal(missing.status,400)
+    assert.match((await missing.json()).hint,/kind/)
+    const malformed=await request('content_list',argsFor({kind:'private-value'}))
+    assert.equal(malformed.status,400)
+    assert.doesNotMatch(await malformed.text(),/private-value/)
     const draft={content_id:randomUUID(),operation_id:randomUUID(),expected_head:null,kind:'post',schema_version:1,
       title:'آزمون اتصال',description:'',route:'/probe-'+randomUUID(),language:'fa',direction:'rtl',
       document:{type:'doc',content:[{type:'paragraph',content:[{type:'text',text:'نمونه'}]}]}}
     const saved=await call('draft_save',{draft})
     assert.equal(saved.status,'saved')
     assert.equal((await call('draft_save',{draft})).status,'replayed')
+    const conflict=await call('draft_save',{draft:{...draft,operation_id:randomUUID()}})
+    assert.equal(conflict.status,'head_conflict')
     const another={...draft,content_id:randomUUID(),operation_id:randomUUID(),route:'/single-'+randomUUID()}
     single={content_id:another.content_id,revision_id:(await call('draft_save',{draft:another})).receipt.revision_id}
     const lookup={operation_id:draft.operation_id}
@@ -561,7 +594,7 @@ async function test(browser,network){
   try{
     const denied=await peer.callTool({name:'content_lock',arguments:argsFor(unlock)})
     assert.ok(denied.isError)
-    assert.match(denied.content[0].text,/insufficient_scope/)
+    assert.match(denied.content[0].text,/insufficient_scope: .*connection_capabilities/)
   }finally{await peer.close()}
   assert.equal((await (await change(unlock,locker)).json()).status,'released')
   console.log('PASS: explicit editing lock consent and separate recovery authority')
