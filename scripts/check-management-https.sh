@@ -16,6 +16,11 @@ if [[ "$mode" = host-browser ]]; then : "${ACHRIX_TEST_HOST_ARTIFACT:?Pass the e
 proxy_profile="${ACHRIX_TEST_HTTPS_PROXY:-caddy}"
 case "$proxy_profile" in caddy|nginx|nginx-aligned) ;; *) echo "Expected HTTPS fixture proxy: caddy, nginx or nginx-aligned" >&2; exit 2;; esac
 
+themes="${ACHRIX_TEST_THEMES:-0}"
+if [[ "$themes" = 1 && ( "$mode" != connections || "$proxy_profile" != nginx-aligned ) ]]; then
+    echo 'Use ACHRIX_TEST_HTTPS=connections ACHRIX_TEST_HTTPS_PROXY=nginx-aligned for the three-site Theme fixture' >&2
+    exit 2
+fi
 d="$FIXTURE_DIR/https"
 mkdir "$d" "$d/public-a" "$d/public-b"
 app_pid= proxy_pid=
@@ -65,7 +70,10 @@ topology["trusted_hosts"]=["127.0.0.1","localhost","127.0.0.3"]
 PY
 export ACHRIX_TOPOLOGY_FILE="$d/topology.json"
 probe="$MANAGEMENT_URL/"
-if [[ "$mode" = connections ]]; then
+if [[ "$themes" = 1 ]]; then
+    probe="$CONTROL_URL"
+    python3 -B tests/support/theme_hosts.py prepare "$backend"
+elif [[ "$mode" = connections ]]; then
     probe="$MANAGEMENT_URL/team"
     psql -X -v ON_ERROR_STOP=1 -d "${FIXTURE_PREFIX}_kind_control" -v preview="$PREVIEW_URL" -v public="$PUBLIC_URL" -v management="$MANAGEMENT_URL" <<'SQL' >/dev/null
 UPDATE sites SET public_origin=:'public', management_origin=:'management', management_base_path='/team', preview_origin=:'preview';
@@ -83,9 +91,11 @@ printf '%s\n' 'asset A' >"$d/public-a/asset.txt"
 printf '%s\n' 'asset B' >"$d/public-b/asset.txt"
 if [[ "$mode" = connections ]]; then
     # The CA and key never leave this private disposable directory.
-    openssl req -x509 -newkey rsa:2048 -nodes -days 1 -subj /CN=achrix-fixture-ca -addext 'basicConstraints=critical,CA:TRUE' -keyout "$d/ca.key" -out "$d/ca.pem" >/dev/null 2>&1
+    openssl req -x509 -newkey rsa:2048 -nodes -days 1 -subj /CN=achrix-fixture-ca -addext 'basicConstraints=critical,CA:TRUE' -addext 'keyUsage=critical,keyCertSign,cRLSign' -keyout "$d/ca.key" -out "$d/ca.pem" >/dev/null 2>&1
     openssl req -new -newkey rsa:2048 -nodes -subj /CN=localhost -keyout "$d/key.pem" -out "$d/leaf.csr" >/dev/null 2>&1
-    printf '%s\n' 'basicConstraints=critical,CA:FALSE' 'subjectAltName=DNS:localhost,IP:127.0.0.1,IP:127.0.0.2,IP:127.0.0.3' >"$d/leaf.ext"
+    names=DNS:localhost,IP:127.0.0.1,IP:127.0.0.2,IP:127.0.0.3
+    if [[ "$themes" = 1 ]]; then names+=',DNS:*.example.test'; fi
+    printf '%s\n' 'basicConstraints=critical,CA:FALSE' 'authorityKeyIdentifier=keyid:always' "subjectAltName=$names" >"$d/leaf.ext"
     openssl x509 -req -days 1 -in "$d/leaf.csr" -CA "$d/ca.pem" -CAkey "$d/ca.key" -CAcreateserial -extfile "$d/leaf.ext" -out "$d/cert.pem" >/dev/null 2>&1
     export SSL_CERT_FILE="$d/ca.pem"
     export ACHRIX_FILE_HTTPS="$PUBLIC_URL" ACHRIX_CIMD_HTTPS="$PUBLIC_URL"
@@ -145,7 +155,9 @@ if [[ "$proxy_profile" != caddy ]]; then
         budget_js="$(realpath profiles/nginx/transport-budget.js)"
         nginx_main="load_module $module; env ACHRIX_REQUEST_BODY_BYTES; env ACHRIX_UPLOAD_BODY_BYTES;"
         nginx_http="js_import achrixBudget from $budget_js; js_set \$achrix_budget_rejected achrixBudget.rejected;"
-        if [[ "$mode" = connections ]]; then
+        if [[ "$themes" = 1 ]]; then
+            nginx_http+=" include $d/themes.conf;"
+        elif [[ "$mode" = connections ]]; then
             profile="$(realpath profiles/nginx)"
             nginx_http+=" js_import achrix from $profile/publication.js;"
             nginx_public="location /blog/ { set \$achrix_publication_root \"$FIXTURE_DIR/new-public\"; js_content achrix.serve; }
@@ -220,6 +232,10 @@ if [[ "$mode" = connections ]]; then
     export ACHRIX_TEST_CERT_SPKI
     ACHRIX_TEST_CERT_SPKI="$(openssl x509 -in "$d/cert.pem" -pubkey -noout | openssl pkey -pubin -outform DER | openssl dgst -sha256 -binary | base64 -w0)"
     NODE_EXTRA_CA_CERTS="$d/ca.pem" node tests/support/connections_browser.cjs
+    if [[ "$themes" = 1 ]]; then
+        python3 -B tests/support/theme_hosts.py verify
+        exit 0
+    fi
     # An offline deadline must fire on restart, without any incoming request.
     stop_app
     [[ "$FIXTURE_PREFIX" =~ ^achrixt_[0-9a-f]{12}$ ]]

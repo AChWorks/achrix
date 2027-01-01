@@ -207,6 +207,10 @@ async function test(browser,network){
       assert.equal(sites.length,1)
       site_id=sites[0].site_id
       assert.ok(site_id)
+      if(process.env.ACHRIX_TEST_THEMES==='1'){
+        try{await require('./three_themes.cjs')({browser,client,site_id})}finally{await context.close()}
+        return
+      }
       await require('./control_inventory.cjs')({client,request,site_id,paths,spec,hints})
       const limited=await checkConcurrentMediaRead(page,base,site_id,connect)
       const revoked=await fetch(base+'/oauth/revoke',{method:'POST',body:new URLSearchParams({client_id,token:limited})})
@@ -567,7 +571,10 @@ async function test(browser,network){
 }
 
 async function main(){
-  const browser=await chromium.launch({args:['--ignore-certificate-errors-spki-list='+process.env.ACHRIX_TEST_CERT_SPKI]})
-  try{await test(browser,true);await test(browser,false)}finally{await browser.close()}
+  const args=['--ignore-certificate-errors-spki-list='+process.env.ACHRIX_TEST_CERT_SPKI]
+  const themes=process.env.ACHRIX_TEST_THEMES==='1'
+  if(themes)args.push('--host-resolver-rules=MAP *.example.test 127.0.0.1')
+  const browser=await chromium.launch({args})
+  try{await test(browser,true);if(!themes)await test(browser,false)}finally{await browser.close()}
 }
-main().catch(e=>{console.error(e.name, e.stack.split('\n').filter(l=>/site_availability|site_reuse|site_creation|control_inventory|smart_media|chat_files|cimd|p3_|connections_browser|taxonomy_panel|taxonomy_connections|editorial_collaboration|editorial_bulk|editorial_connections|schedule_panel|schedule_connections|refresh.cjs/.test(l)).map(l=>l.split('/').pop()),String(e.message).split('\n')[0].replace(/\?.*/,'').slice(0,130));process.exitCode=1})
+main().catch(e=>{console.error(e.name, e.stack.split('\n').filter(l=>/three_themes|site_availability|site_reuse|site_creation|control_inventory|smart_media|chat_files|cimd|p3_|connections_browser|taxonomy_panel|taxonomy_connections|editorial_collaboration|editorial_bulk|editorial_connections|schedule_panel|schedule_connections|refresh.cjs/.test(l)).map(l=>l.split('/').pop()),String(e.message).split('\n')[0].replace(/\?.*/,'').replace(/\/p\/[a-f0-9]{64}/g,'/p/[private]').slice(0,130));process.exitCode=1})
